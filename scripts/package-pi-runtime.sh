@@ -61,6 +61,11 @@ cp "$SPEC/extensions/cypher-file-references.ts" "$STAGE/extensions/"
 # `../policy/`, beside `extensions/` as in the source tree.
 mkdir -p "$STAGE/policy"
 cp "$SPEC"/policy/*.ts "$STAGE/policy/"
+# The shared tool module (docs/design/runtimes.md §6.1): the checked file and
+# shell tools, defined once, and their Pi adapter; the extension imports them
+# from `../tools/`. Only the modules ship (not the snapshot helper or tests).
+mkdir -p "$STAGE/tools"
+cp "$SPEC"/tools/*.ts "$STAGE/tools/"
 # Desktops up to 0.4.10 write a chat's live permission level only when the
 # Runtime has `extensions/cypher-permissions/level.ts` (harness spawn.rs
 # `follows_live_levels`), the library's old place. Keep that file, as a
@@ -293,6 +298,10 @@ CYPHER_PI_RUNTIME_STAGE="$STAGE" \
 # the sandbox, the grep and apply_patch hooks and the approval dialogs.
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/extensions/cypher-permissions.staged.test.mjs"
+# What Pi receives from Cypher's tool extensions is byte-identical to before the
+# shared tool module (fixtures/pi-registrations-4e75fcf9.json).
+CYPHER_PI_RUNTIME_STAGE="$STAGE" \
+  "$STAGE/bin/node" --test "$SPEC/tools/pi-registrations.staged.test.mjs"
 # Settings → MCP signs in through Pi's built-in `/mcp login`: the RPC dialog
 # shapes and the credential key the engine reads, against a local OAuth fixture.
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \

@@ -194,8 +194,8 @@ const SCENARIOS = {
 
 test("W1: every entry point the code lists has a scenario, and each consults the denials and the floor", async () => {
   assert.deepEqual(Object.keys(SCENARIOS).sort(), Object.keys(ENTRY_POINTS).sort(), "a new entry point needs its scenario here");
-  // The extension's own file tools, read from its source: each has its access in FILE_TOOL_ACCESS.
-  const source = readFileSync(new URL("./cypher-permissions.ts", import.meta.url), "utf8");
+  // The extension's own file tools, read from their source (the shared tool module): each has its access in FILE_TOOL_ACCESS.
+  const source = readFileSync(new URL("../tools/checked-tools.ts", import.meta.url), "utf8");
   const own = JSON.parse(/OWN_TOOLS = new Set\((\[[^\]]*\])\)/.exec(source)[1]);
   for (const tool of own.filter((name) => name !== "bash" && name !== "request_permission")) assert.ok(tool in FILE_TOOL_ACCESS, `${tool} is a file tool the gate knows`);
   for (const [entry, run] of Object.entries(SCENARIOS)) {

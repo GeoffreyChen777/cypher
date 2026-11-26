@@ -57,6 +57,9 @@ export async function verifyRuntime(directory, { brokenExtension = false } = {})
     // (harness spawn.rs `follows_live_levels`).
     await access(join(runtime, "policy/core.ts"));
     await access(join(runtime, "policy/host.ts"));
+    // The shared tool module the extension imports from ../tools/ (docs/design/runtimes.md §6.1).
+    await access(join(runtime, "tools/checked-tools.ts"));
+    await access(join(runtime, "tools/pi.ts"));
     await access(join(runtime, "extensions/cypher-permissions/level.ts"));
     const extensions = [
       join(runtime, "extensions/cypher-provider-auth.ts"),

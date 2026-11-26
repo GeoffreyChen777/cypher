@@ -255,7 +255,8 @@ export const DEFAULT_PROTECTED: readonly string[] = [
  */
 /**
  * This extension's own files, where this process loaded them from: the library
- * (`…/policy/**`), the Pi extension beside it (`…/extensions/cypher-permissions.ts`) and the
+ * (`…/policy/**`), the checked tools it enforces through (`…/tools/**`, the shared tool
+ * module), the Pi extension beside it (`…/extensions/cypher-permissions.ts`) and the
  * library's old place (`…/extensions/cypher-permissions/**`, which a Runtime still carries).
  */
 const SELF_EXTENSION: readonly string[] = (() => {
@@ -266,7 +267,7 @@ const SELF_EXTENSION: readonly string[] = (() => {
       real = realpathSync.native(here);
     } catch {}
     const root = dirname(real);
-    return [`${real}/**`, `${root}/extensions/cypher-permissions.ts`, `${root}/extensions/cypher-permissions/**`];
+    return [`${real}/**`, `${root}/tools/**`, `${root}/extensions/cypher-permissions.ts`, `${root}/extensions/cypher-permissions/**`];
   } catch {
     return [];
   }
@@ -281,6 +282,9 @@ export const DEFAULT_PERMISSION_SYSTEM: readonly string[] = [
   // The permission library's place since the runtime redesign (`<runtime>/policy/`).
   "~/.cypher/pi-runtime/current/policy/**",
   "~/.cypher/pi-runtime/versions/*/policy/**",
+  // The checked tools the library enforces through (the shared tool module, `<runtime>/tools/`).
+  "~/.cypher/pi-runtime/current/tools/**",
+  "~/.cypher/pi-runtime/versions/*/tools/**",
   // Any Cypher instance's or Pi's policy, settings, extensions, audit and sessions.
   "~/.cypher*/pi-runtime/agent/permissions.json",
   "~/.cypher*/*/pi-runtime/agent/permissions.json",
@@ -311,6 +315,8 @@ export const DEFAULT_PERMISSION_SYSTEM: readonly string[] = [
   "~/.cypher*/*/pi-runtime/versions/*/extensions/cypher-permissions/**",
   "~/.cypher*/pi-runtime/versions/*/policy/**",
   "~/.cypher*/*/pi-runtime/versions/*/policy/**",
+  "~/.cypher*/pi-runtime/versions/*/tools/**",
+  "~/.cypher*/*/pi-runtime/versions/*/tools/**",
   // A project's own rules, settings and the code Pi loads from it, in any checkout (Pi reads
   // `<cwd>/.pi/settings.json` and loads `<cwd>/.pi/extensions/` and the packages it installs under
   // `.pi/npm`, `.pi/git` in a trusted project).
