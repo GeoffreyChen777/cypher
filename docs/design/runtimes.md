@@ -5,7 +5,8 @@ Step 1's evidence is in
 [prototypes/claude-runtime/RESULTS.md](../../prototypes/claude-runtime/RESULTS.md) (harness
 in [prototypes/claude-runtime/](../../prototypes/claude-runtime/), raw logs in
 `~/.cypher-development/runtime-redesign/`). Code references are against `origin/main`
-`e01dc9d6`. §12 says what step 1 changed; §14 lists the decisions left to the owner.
+`e01dc9d6`. §12 says what step 1 changed; §14 records the owner's decisions D1–D9
+(decided 2026-11-26), which the sections below already follow.
 
 Related: [Pi RPC harness](pi-rpc.md) (today's only harness),
 [Permission control](permission-control.md) and [Permission friction](permission-friction.md)
@@ -23,8 +24,9 @@ Code (CC) process with `tools: []`, mirrors the Pi session onto a throwaway CC t
   `-response-model`, `-session-cleanup`, `-web-search`) plus `pi-web-search-claude-code`
   and the `pi-agent-squad-prompt-options` workaround for prompts the bridge dropped;
 - a class of bugs from keeping two transcripts in step: the 2026-11-25 "Session boundary …
-  is absent from the transcript" wedge (late CC writers recreating a deleted mirror; fix
-  still unreleased, see the long comment in `pi-runtime/patches/pi-claude-bridge-session-cleanup.mjs`);
+  is absent from the transcript" wedge (late CC writers recreating a deleted mirror; fixed
+  by PR #92, shipped in Runtime 1.5.2.6, see the long comment in
+  `pi-runtime/patches/pi-claude-bridge-session-cleanup.mjs`);
 - latency: step 1 measured the SDK ~0.5 s faster cold and ~0.3 s faster per warm turn than
   the bridge (RESULTS.md §6), before Cypher's six extra extensions are loaded;
 - CC's own tools (WebSearch, WebFetch, Artifact) are out of reach without more patches.
@@ -131,39 +133,49 @@ sequenceDiagram
 ```
 
 - One driver per chat, parked between turns while the chat's mailbox lives — the same
-  lifecycle as a Pi child today. Crash containment and per-chat env (`CYPHER_CHAT_ID`,
+  lifecycle as a Pi child today, including the close after idle (D9, decided): a parked
+  run nobody comes back to is reaped after the engine's `SESSION_IDLE`
+  (`crates/engine/src/session/engine/run_task.rs:224`), which ends the driver and its CC
+  child; the next send starts a new driver that resumes by id (~0.3 s, 1f). Crash containment and per-chat env (`CYPHER_CHAT_ID`,
   `CYPHER_TASK_ID`, `CYPHER_OWNER_WORDS`, level file; `crates/harness/src/pi/spawn.rs`) carry
   over unchanged. Cost: driver Node plus a CC child (~230–260 MB for a parked `prewarm()`
-  spare, RESULTS.md API table); `prewarm()` stays off until measured.
+  spare, RESULTS.md API table); not kept warm past the idle grace, and `prewarm()` stays
+  off until measured.
 - Options every session sets (step 1's working set): `tools` allowlist (§4),
   `mcpServers: {cypher: createSdkMcpServer(...)}`, `canUseTool` + `hooks.PreToolUse` → policy,
   `includePartialMessages: true`, `settingSources: []`,
   `settings: {disableClaudeAiConnectors: true}`, `env: {...process.env,
-  ENABLE_CLAUDEAI_MCP_SERVERS: "false", CLAUDE_CODE_ARTIFACT: <per §4>}` (`env` *replaces* the
-  child env), `disallowedTools` for anything CC adds unasked, `systemPrompt` preset +
-  append (§7), `cwd` = the chat's cwd.
+  ENABLE_CLAUDEAI_MCP_SERVERS: "false", CLAUDE_CODE_ARTIFACT: "1",
+  CLAUDE_CODE_ARTIFACT_DELETE: "1"}` (Artifact on, D4; `env` *replaces* the child env),
+  `disallowedTools` for anything CC adds unasked (`ArtifactComments`, `ArtifactData`),
+  `systemPrompt` preset + append (§7), `cwd` = the chat's cwd, and the Cypher-owned
+  transcript store (§10, D2).
 - The driver must be the long-lived owner: in-process MCP tools die with it (RESULTS.md
   "Why in-process MCP").
 
 ## 4. Tool kinds
 
-Rule: CC runs only **read-only built-ins and its web tools**; anything that writes or
-executes is a Cypher tool, so the same enforcement code (checked filesystem operations,
-Landstrip for shell) runs on both runtimes. `tools` is a real allowlist for built-ins (5c);
-`Bash`, `Edit`, `Write`, `Agent`/`Task`, `NotebookEdit`, `ExitPlanMode` stay out.
+Rule: CC runs only **read-only built-ins (`Read`, `Glob`), its web tools and Artifact**;
+anything that writes to disk or executes is a Cypher tool, so the same enforcement code
+(checked filesystem operations, Landstrip for shell) runs on both runtimes. `tools` is a
+real allowlist for built-ins (5c); `Bash`, `Edit`, `Write`, `Grep` (D3: Cypher's `grep`
+serves search), `Agent`/`Task`, `NotebookEdit`, `ExitPlanMode` stay out. Artifact is the
+one outward-facing built-in (D4, decided 2026-11-26): it is on, the floor asks the owner
+before every publish, and delete is allowed. This reverses the step-2 recommendation to
+leave Artifact off.
 
 | Tool the model sees | Runtime | `ToolCall` variant (`crates/proto/src/agent.rs:252`) | Policy entry | Parallel |
 |---|---|---|---|---|
 | `Read` | CC built-in | `ReadFile {path}` | PreToolUse only (auto-allowed in cwd, 2a) | CC decides |
-| `Grep` | CC built-in, or Cypher `grep` (decision D3) | `Search {pattern, path}` | PreToolUse only in cwd | CC decides |
-| `Glob` | CC built-in | `Glob {pattern}` | PreToolUse | CC decides |
+| `mcp__cypher__grep` (not CC's `Grep`, D3) | Cypher | `Search {pattern, path}` | PreToolUse + checked fs ops (sensitive files excluded) | yes (`readOnlyHint`) |
+| `Glob` | CC built-in (D3) | `Glob {pattern}` | PreToolUse | CC decides |
 | `WebSearch` | CC built-in | `WebSearch {query}` | PreToolUse → canUseTool | — |
 | `WebFetch` | CC built-in | `WebFetch {url, prompt}` | PreToolUse → canUseTool | — |
 | `TodoWrite` | CC built-in | `Todo {items}` under `LIVE_PLAN_TOOL_ID` | PreToolUse | — |
-| `Artifact` (publish/delete on claude.ai) | CC built-in, off by default (D4) | `Unknown {name:"artifact", input:{title,url,action}}` | PreToolUse → canUseTool; outward-facing, so the floor asks | — |
-| `ArtifactComments`, `ArtifactData` | CC adds them with Artifact | `Unknown {name}` | `disallowedTools` unless D4 wants them | — |
+| `Artifact` (publish/delete on claude.ai) | CC built-in, **on** (D4; `CLAUDE_CODE_ARTIFACT=1`, `_DELETE=1`) | `Unknown {name:"artifact", input:{title,url,action}}` | PreToolUse → canUseTool; publish is outward-facing, so the floor asks the owner every time; delete is allowed | — |
+| `ArtifactComments`, `ArtifactData` | CC adds them with Artifact | `Unknown {name}` | `disallowedTools` (D4 enables publish and delete only) | — |
 | `mcp__cypher__bash` | Cypher | `Exec {command}` | PreToolUse → canUseTool | no |
-| `mcp__cypher__read/write/edit/ls/find/grep` | Cypher | `ReadFile` / `WriteFile` / `EditFile` / `Search` / `Glob` | PreToolUse + checked fs ops at execution | read-only ones yes |
+| `mcp__cypher__write/edit/ls` | Cypher (`read` and `find` stay Pi-only: CC's `Read` and `Glob` serve them, D3) | `WriteFile` / `EditFile` / `Search {path}` | PreToolUse + checked fs ops at execution | `ls` yes |
 | `mcp__cypher__subagent` | Cypher | `Unknown {name:"subagent"}` (as Pi today, `crates/doc/src/parts.rs:558`) | PreToolUse → canUseTool | **yes** (`readOnlyHint`) |
 | `mcp__cypher__ask_user`, `request_permission` | Cypher | `Unknown` (as Pi today) | own flow | — |
 | bot / memory tools | Cypher | `Unknown` / `Mcp` (as Pi today) | per-call engine checks | read-only ones yes |
@@ -229,7 +241,8 @@ policy prefers deny-with-reason and, when it does rewrite, says so in the result
 - **Parity suite** (new): every replay and eval case is fed through both adapters — the Pi
   `tool_call`/`execute` path and a fake SDK that calls PreToolUse then canUseTool with the
   CC tool vocabulary — asserting the same outcome, reason class and owner question. The
-  pairs (Pi `bash` ↔ `mcp__cypher__bash`, Pi `read` ↔ CC `Read`, …) live in one JSON table
+  pairs (Pi `bash` ↔ `mcp__cypher__bash`, Pi `read` ↔ CC `Read`, Pi `find` ↔ CC `Glob`,
+  Pi `grep` ↔ `mcp__cypher__grep`, …; D3) live in one JSON table
   shared by both, `policy-calls-v1.json`.
 - `cypher-permissions-replay/eval/` (blind, mutation, red-team sets) gains a `--runtime
   claude` switch; live judge runs stay manual (they need the network and the account).
@@ -250,14 +263,14 @@ identical on both runtimes.
 | Tool | Source today | Notes |
 |---|---|---|
 | `bash` (exec) | `cypher-permissions.ts` + Landstrip | streams stdout/stderr lines as `ToolProgress`; 15-min run verified (3a); cancel via `extra.signal` (1e) |
-| `read`, `write`, `edit`, `ls`, `find`, `grep` | `cypher-permissions.ts` | checked fs ops; `apply_patch` stays Pi-only (Codex tools) |
+| `read`, `write`, `edit`, `ls`, `find`, `grep` | `cypher-permissions.ts` | checked fs ops; the Claude adapter registers only `write`, `edit`, `ls`, `grep` (CC's `Read` and `Glob` replace `read` and `find`, D3); `apply_patch` stays Pi-only (Codex tools) |
 | `subagent` | `pi-agent-squad` + `cypher-host.ts` patch | calls `StartSubagent` / `WatchAgentEvents` / `QueueCommand` (`crates/rpc/src/lib.rs:310`) directly; `readOnlyHint: true` |
 | `ask_user` | `pi-ask-user` | `request_input` with options, as Pi's dialog |
 | `request_permission` | `cypher-permissions.ts:581` | |
 | bot tools (28) | `crates/harness/src/pi/bot-tools.ts` | engine `BotTool` RPC; bot runs only |
 | `memory`, `search_history`, `read_history` | `crates/harness/src/pi/memory.ts` | engine `MemoryTool` RPC |
 
-`readOnlyHint: true` is set on every tool that must run concurrently (`subagent`,
+`readOnlyHint: true` is set on every tool that must run concurrently (`subagent`, `grep`,
 `read_session`, `wait_for_session`, the read-only bot and memory tools). It only lets CC
 run them in parallel (3b); it does **not** skip canUseTool, but because CC would treat it as
 "safe", every decision for these tools must come from our policy, never CC's heuristics.
@@ -294,6 +307,10 @@ parent can run a Pi child and the reverse. Profiles (`agents/<name>.md`,
 same table as §4. The `ChildChat` metadata (`crates/proto/src/entities.rs:44`) and the
 inspector stay as they are.
 
+Pi moves to the same `subagent` tool after phase 4 (D5, decided 2026-11-26), so Pi
+parents also start child chats through the Cypher tool and `pi-agent-squad` with its
+four patches can be deleted (§11). Until then Pi parents keep `pi-agent-squad`.
+
 ## 7. The prompt addendum
 
 `systemPrompt: {type: "preset", preset: "claude_code", append}`. `append` is built by the
@@ -312,8 +329,28 @@ engine in the same order Pi's addendum uses, and kept byte-stable across turns (
    bot, memory pass) then the memory section;
 6. `/explain` and other per-chat modes, when on.
 
-Not carried in phase 2: message translation (`cypher-translation.ts` is a Pi render
-side-band) and Fast mode; the picker hides them on Claude chats until ported.
+### 7.1 Translation and Fast mode (ported in phase 2, D8)
+
+Both are ported in phase 2, so a Claude chat offers them from the first flagged build
+(D8, decided 2026-11-26; this reverses the earlier recommendation to hide them on Claude
+chats until a later port).
+
+- **Translation** (`pi-runtime/extensions/cypher-translation.ts`) becomes a runtime-neutral
+  module behind a host adapter, like the policy (§5.1). Its Pi hooks map onto driver
+  points: `input` → before the driver pushes the `SDKUserMessage` (the uuid stays
+  Cypher's; the original text goes to the chat's sidecar, the job of the
+  `cypher-translation-input` entry that `crates/harness/src/pi/fork.rs` reads);
+  `message_end` → the end of the final `assistant` message; `tool_call`/`tool_result` →
+  the `ask_user` handler. Status frames (`ctx.ui.setStatus`) leave as the same
+  `AgentEvent`s the Pi harness turns them into, and keep streaming, so the turn is never
+  silent long enough to be parked. The translation model call goes through the adapter's
+  `complete` (§5.1).
+- **Fast mode** (`pi-runtime/extensions/cypher-fast-mode.ts`, GPT priority tier today) on a
+  Claude chat turns on Claude Code's own fast mode for models that support it. The chat's
+  toggle state and the workspace request (`CYPHER_FAST_MODE`) keep their meaning; the
+  state lives in the sidecar, and the engine's `/` menu
+  (`crates/engine/src/pi/session_modes.rs`) reads it from there for Claude chats. How the
+  SDK switches it per session is still to verify (§15).
 
 ## 8. Handoff: model switch and host change
 
@@ -322,14 +359,18 @@ handoff**, never a live translation of transcripts:
 
 - **When:** the owner picks a model of the other class; a chat moves to another device
   ([Moving sessions](../features/session-migration.md)) whose runtime cannot resume the
-  file; a legacy `claude-bridge` chat is sent to after phase 4.
-- **What:** the engine builds a brief from the doc (the source of display truth): the user
-  messages and final answers verbatim, tool calls as their one-line chips, the live plan,
-  open questions, capped to a budget; optionally condensed by a model, reusing the
-  [Context recovery](../features/context-recovery.md) machinery. It opens a fresh session
-  on the target and prefixes the brief to the next user message as hidden context.
+  file; a legacy `claude-bridge` chat is sent to after phase 4; a legacy (unmarked)
+  `claude-code` chat is sent to (D1).
+- **What** (D7, decided 2026-11-26): the engine builds a verbatim brief from the doc (the
+  source of display truth): the user messages and final answers verbatim, tool calls as
+  their one-line chips, the live plan, open questions. Only when that exceeds the budget is
+  the older part replaced by a model-written summary, reusing the
+  [Context recovery](../features/context-recovery.md) machinery; the latest turns stay
+  verbatim. It opens a fresh session on the target and prefixes the brief to the next user
+  message as hidden context.
 - **Record:** the chat row keeps the old session id per runtime, and the doc gets a
-  `Notice` "Continued on Pi from a summary of the earlier conversation". Switching back
+  `Notice` "Continued on Pi from the earlier conversation" ("… from a summary of the
+  earlier conversation" when the model summary was used). Switching back
   resumes the old session and hands off only what happened since.
 - Host change between two Claude-runtime devices may copy the CC transcript instead
   (cheap, lossless) once phase 3 verifies CC resumes it under another cwd; the CC store is
@@ -352,16 +393,24 @@ handoff**, never a live translation of transcripts:
   variant: shipped desktops decode the tool part with the strict serde enum, so a new
   `kind` would not decode; new tools ride `Unknown {name}` (rendered as a generic tool chip
   by desktop and by iOS's `default: "Tool"`, `apps/ios/Cypher/Transcript/ToolChipContent.swift`)
-  until a client knows them. The chat's harness id must also decode on 0.4.7: see D1.
+  until a client knows them. The chat's harness id must also decode on 0.4.7, so Claude
+  chats revive `claude-code` (D1, decided 2026-11-26): every shipped client decodes it
+  (`crates/engine/src/registry.rs:22` lists it as retired, so legacy chats still load). An
+  additive new/legacy marker on the chat row tells a native-SDK `claude-code` chat from a
+  legacy one; old clients ignore it, newer code dispatches only marked chats to the
+  Claude runtime and treats unmarked ones as legacy (hand off on next send, §8).
 - **Versioning:** the driver reports its wire version in `ready`; the Rust side refuses an
   unknown major. The Runtime's `release.json` min-app gate covers the bundle.
 
 ## 10. Sessions on disk
 
-- CC transcripts: by default `~/.claude/projects/<cwd>/<id>.jsonl`, beside the owner's own
-  CLI sessions (visible to `claude --resume`). Preferred: a Cypher-owned store under the
-  profile (`sessionStore` / `persistSession` options exist, not exercised; or
-  `CLAUDE_CONFIG_DIR`, whose effect on Keychain OAuth is unverified). Decision D2.
+- CC transcripts (D2, decided 2026-11-26): in a Cypher-owned directory under the profile
+  (`sessionStore` / `persistSession` options exist, not exercised; or `CLAUDE_CONFIG_DIR`,
+  whose effect on Keychain OAuth is unverified), not beside the owner's own CLI sessions.
+  If OAuth does not work there, fall back to CC's default
+  `~/.claude/projects/<cwd>/<id>.jsonl` (then visible to `claude --resume`). Phase 2
+  decides which by testing OAuth in the Cypher-owned directory; the chat's runtime state
+  records where its transcript is, so deletion, fork and host-change copy look there.
 - Deleting or archiving a chat deletes its transcript with `deleteSession` — the job the
   bridge's session-cleanup patch did for mirrors, but for one file the driver owns, with no
   late-writer race: the engine deletes only after the driver and its CC child have exited.
@@ -373,9 +422,9 @@ handoff**, never a live translation of transcripts:
 |---|---|---|
 | `pi-claude-bridge` and `pi-web-search-claude-bridge` packages | phase 4 | no chat on `claude-bridge/*` without a completed handoff path |
 | patches `pi-claude-bridge-context-files`, `-response-model`, `-session-cleanup`, `-web-search`, `pi-web-search-claude-code` (+ staged tests) | phase 4 | with the packages |
-| the unreleased boundary-race fix (`cypher/session-boundary-fix`) | not shipped if phase 4 lands first | owner decision D6 |
+| the boundary-race fix (PR #92, shipped in Runtime 1.5.2.6) | phase 4 | it lives in `pi-claude-bridge-session-cleanup.mjs` and its staged test, so it goes with that patch (D6 moot) |
 | `claude-bridge` special cases in Rust/Swift (`crates/engine/src/pi/providers.rs`, `web_search.rs`, `crates/harness/src/pi/models.rs`, `apps/ios/Cypher/Models/HarnessCatalog.swift`, …) | phase 4 | |
-| `pi-agent-squad` + its four patches (`cypher-host`, `model-options`, `permission-tool`, `prompt-options`) | after phase 4 | once Pi also uses the Cypher `subagent` tool (D5) |
+| `pi-agent-squad` + its four patches (`cypher-host`, `model-options`, `permission-tool`, `prompt-options`) | after phase 4 | once Pi also uses the Cypher `subagent` tool (D5, decided: Pi moves after phase 4, §6.4) |
 | `crates/harness/src/pi/bot-tools.ts`, `memory.ts` as separate extensions | phase 1 | folded into the shared tool module |
 
 Pi itself, its file-tool patches (`grep-spawn-hook`, `codex-tools-permissions`,
@@ -394,7 +443,7 @@ Pi itself, its file-tool patches (`grep-spawn-hook`, `codex-tools-permissions`,
 | 1d: interrupt ends as `error_during_execution` | an "interrupted" result | driver tracks its own interrupt to emit `Done {Interrupted}` |
 | surprise 6: `system/init` every turn | once per process | `SessionStarted` only on the first |
 | surprise 1: claude.ai connectors load despite `settingSources: []` | `settingSources: []` isolates | `ENABLE_CLAUDEAI_MCP_SERVERS=false` + `disableClaudeAiConnectors` always; init's tool list is checked against the allowlist and a stray tool fails the start |
-| 5a: Artifact is `sdk_default_off`, adds two tools, delete is separately gated | Artifact is just a built-in | explicit env, `disallowedTools` for the extras, outward-facing publish goes through the floor; default off (D4) |
+| 5a: Artifact is `sdk_default_off`, adds two tools, delete is separately gated | Artifact is just a built-in | on (D4): `CLAUDE_CODE_ARTIFACT=1` + `_DELETE=1`, `disallowedTools` for the extras, every outward-facing publish asks the owner through the floor, delete allowed |
 | 4c: our `uuid` becomes the transcript uuid | a Cypher↔CC uuid table | no table for user messages; only last-assistant uuids are stored (§9) |
 | 3a: progress notifications don't reach the model or extend timeouts | MCP progress for live output | Cypher's own side channel for `ToolProgress`; explicit server `timeout` only if a cap is wanted |
 
@@ -405,23 +454,26 @@ Each phase ships alone; phases 1–3 change nothing for a user who has not turne
 | Phase | Ships | Flag | Tests | Size | Risks |
 |---|---|---|---|---|---|
 | **1. Extract policy service + Cypher tools; Pi uses them** | `pi-runtime/policy/` package and the shared tool module; the Pi extension and `bot-tools.ts`/`memory.ts` become adapters. No behaviour change | none (refactor) | all `test` and `test:staged` suites unchanged; new parity suite (Pi adapter only so far, fake-SDK adapter stubbed); `tool-kinds-v1.json` for Pi names | ~1–1.5 weeks; mostly moves, ~1.5k lines of adapters/tests | a silent behaviour change in the move (mitigated by the replay suites and a before/after eval run); bundle layout change needs a Runtime release |
-| **2. Claude runtime behind a flag** | Node driver (~1.5k lines TS), `crates/harness/src/claude/` (~1k Rust), registry entry, picker group "Claude subscription", additive proto (neutral fork request, harness marker), `agent-events-v1.json` | Settings → Agents → "Run Claude models natively (beta)", off; dev env override | driver unit tests against a fake `query()`; Rust tests with a scripted driver (as `crates/harness/tests/pi.rs` scripts pi); parity suite through the fake-SDK adapter; a manual live smoke reusing the step-1 experiments | ~2–3 weeks | `tool_use_id` correlation (§6.2); steer boundary timing; SDK/CLI version drift (pin the SDK in the bundle); Keychain OAuth in a non-default config dir |
-| **3. Parity + dogfood** | handoff (§8), fork/edit on Claude chats, host-change copy, subagents across runtimes, translation/fast-mode decision, old-client checks on 0.4.7 desktop + iOS 48 | flag on for the owner's devices | live eval `--runtime claude`; a parity checklist per feature (steer from iPhone, answer from iPhone, fork, edit, compact, interrupt mid-tool, kill -9 + resume, 15-min exec, 2 parallel subagents) | ~2 weeks of use, fixes as found | gaps only real use finds (rate limits, compaction, long chats); model notices policy behaviour differently |
+| **2. Claude runtime behind a flag** | Node driver (~1.5k lines TS), `crates/harness/src/claude/` (~1k Rust), registry entry reviving `claude-code` (D1), picker group "Claude subscription", additive proto (neutral fork request, new/legacy harness marker), `agent-events-v1.json`, Cypher-owned transcript dir with `~/.claude` fallback (D2), Artifact on (D4); translation and Fast mode ported (§7.1, D8: translation module behind a host adapter, ~0.5k lines of adapter + tests) | Settings → Agents → "Run Claude models natively (beta)", off; dev env override | driver unit tests against a fake `query()`; Rust tests with a scripted driver (as `crates/harness/tests/pi.rs` scripts pi); parity suite through the fake-SDK adapter; `cypher-translation`/`cypher-fast-mode` tests run through both adapters; a manual live smoke reusing the step-1 experiments | ~3–4 weeks (was ~2–3 before D8 moved translation and Fast mode in) | `tool_use_id` correlation (§6.2); steer boundary timing; SDK/CLI version drift (pin the SDK in the bundle); Keychain OAuth in a non-default config dir (fallback `~/.claude`); translation frames keeping a Claude turn audible; how the SDK sets Fast mode |
+| **3. Parity + dogfood** | handoff (§8), fork/edit on Claude chats, host-change copy, subagents across runtimes, old-client checks on 0.4.7 desktop + iOS 48 | flag on for the owner's devices | live eval `--runtime claude`; a parity checklist per feature (steer from iPhone, answer from iPhone, fork, edit, compact, interrupt mid-tool, kill -9 + resume, 15-min exec, 2 parallel subagents, translation, Fast mode, Artifact publish ask, idle close + resume) | ~2 weeks of use, fixes as found | gaps only real use finds (rate limits, compaction, long chats); model notices policy behaviour differently |
 | **4. Default + delete the bridge** | flag defaults on; `claude-bridge/*` chats hand off on next send; §11 deletions | flag kept one release as an escape hatch, then removed | the suites minus bridge staged tests; release checklist | ~1 week + one release cycle | a bridge-only feature someone relied on; Runtime + desktop + iOS must ship together (min-version gate) |
 
-## 14. Open owner decisions
+## 14. Owner decisions
 
-| # | Decision | Recommendation |
-|---|---|---|
-| D1 | Harness id for the Claude runtime: revive `claude-code` (decodes on every shipped client; `crates/engine/src/registry.rs:22` lists it as retired) with a marker that tells new chats from legacy ACP ones, or add a new id (fails to decode on 0.4.7 desktops) | revive `claude-code` + marker; legacy chats hand off |
-| D2 | Where CC transcripts live: the owner's `~/.claude/projects` or a Cypher-owned store | Cypher-owned, if phase 2 shows OAuth still works there |
-| D3 | `Grep`/`Glob`: CC built-ins (model knows them; only input-level policy, and ripgrep reads every file under the path) or Cypher's `grep`/`find` (fs-checked, sensitive files excluded) | Cypher's `grep`; keep CC `Read` and `Glob` |
-| D4 | CC's Artifact (publishes to claude.ai, outward-facing) next to Cypher's own in-chat artifacts | off; if on, publish always asks and delete is enabled |
-| D5 | Should Pi move to the Cypher `subagent` tool too, so `pi-agent-squad` and its four patches can go | yes, after phase 4 |
-| D6 | Release the boundary-race fix for the bridge now, or wait for phase 4 | release it: phase 4 is weeks away |
-| D7 | Handoff brief: verbatim doc digest only, or also a model-written summary | digest by default; model summary when the digest exceeds the budget |
-| D8 | Translation and Fast mode on Claude chats in phase 2 | hidden on Claude chats until ported |
-| D9 | Claude-runtime cost of a parked chat (driver + CC child, a few hundred MB): park and close after idle like Pi, or keep warm | close after the same idle grace as Pi; resume is ~0.3 s |
+All nine were DECIDED by the owner on 2026-11-26. "Reverses" marks where the decision is
+the opposite of the step-2 recommendation; the sections named are written to follow it.
+
+| # | Question | Decision (2026-11-26, owner) | Sections |
+|---|---|---|---|
+| D1 | Harness id for the Claude runtime: revive `claude-code` (decodes on every shipped client; `crates/engine/src/registry.rs:22` lists it as retired) or add a new id (fails to decode on 0.4.7 desktops) | **DECIDED: revive `claude-code`, plus a new/legacy marker** so newer code tells a revived native-SDK `claude-code` chat from a legacy one | §8, §9, §13 |
+| D2 | Where CC transcripts live: the owner's `~/.claude/projects` or a Cypher-owned store | **DECIDED: a Cypher-owned directory; fall back to `~/.claude` if OAuth fails there** | §3, §10, §13 |
+| D3 | `Grep`/`Glob`: CC built-ins (model knows them; only input-level policy, ripgrep reads every file under the path) or Cypher's `grep`/`find` (fs-checked, sensitive files excluded) | **DECIDED: Cypher's `grep`; CC's own `Read` and `Glob`** | §4, §5.3, §6.1 |
+| D4 | CC's Artifact (publishes to claude.ai, outward-facing) next to Cypher's own in-chat artifacts | **DECIDED: on. Every publish asks the owner through the permission floor; delete is allowed.** Reverses the recommendation (off by default) | §3, §4, §12, §13 |
+| D5 | Should Pi move to the Cypher `subagent` tool too, so `pi-agent-squad` and its four patches can go | **DECIDED: yes, after phase 4** | §6.4, §11 |
+| D6 | Release the bridge's boundary-race fix now, or wait for phase 4 | **Moot:** the fix shipped as PR #92 in Runtime 1.5.2.6; it goes with the session-cleanup patch in phase 4 | §1, §11 |
+| D7 | Handoff brief: verbatim doc digest only, or also a model-written summary | **DECIDED: verbatim handoff, plus a model-written summary when over budget** | §8 |
+| D8 | Translation and Fast mode on Claude chats in phase 2 | **DECIDED: port both in phase 2.** Reverses the recommendation (hide them on Claude chats until ported) | §7.1, §13 |
+| D9 | Claude-runtime cost of a parked chat (driver + CC child, a few hundred MB): close after idle like Pi, or keep warm | **DECIDED: close the SDK session after idle, like Pi**; resume is ~0.3 s | §3 |
 
 ## 15. Not verified yet
 
@@ -433,7 +485,11 @@ Carried from RESULTS.md "Not run", plus what this design adds:
 - `kill -9` mid-generation (expected loss: unflushed text);
 - whether a PreToolUse `allow` skips CC's own canUseTool prompt (step 1's hook mostly
   passed with `{}`);
-- PreToolUse waits beyond 75 s; `sessionStore` / `CLAUDE_CONFIG_DIR` with Keychain OAuth;
+- PreToolUse waits beyond 75 s; `sessionStore` / `CLAUDE_CONFIG_DIR` with Keychain OAuth
+  (decides D2's Cypher-owned directory or its `~/.claude` fallback);
+- how the SDK turns on Claude Code's fast mode per session, and whether the translation
+  model (configured from Pi's catalogue) is reachable from the driver's `complete` adapter
+  (D8);
 - resuming a copied transcript under another cwd (host change);
 - the deleted artifact URL, fetched afterwards;
 - latency with Cypher's own extensions loaded on the bridge side.
