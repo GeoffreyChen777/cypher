@@ -896,6 +896,10 @@ fn tool_kinds_vectors() {
         let got = pi_typed_call(case["tool"].as_str().unwrap(), &case["input"], &servers);
         assert_eq!(got, expected, "{name}");
         // The serde form is the vector's, field for field.
-        assert_eq!(serde_json::to_value(&got).unwrap(), case["expect"], "{name}");
+        assert_eq!(
+            serde_json::to_value(&got).unwrap(),
+            case["expect"],
+            "{name}"
+        );
     }
 }
