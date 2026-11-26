@@ -62,7 +62,20 @@ use models::{
     expected_model_providers, models_from_response, models_from_responses,
 };
 use session::*;
+pub(crate) use spawn::{
+    apply_profile_env, bot_tools_module, level_file, memory_tools_module, write_level_file,
+};
 use spawn::{resolve_executable, write_temp_prompt};
+
+/// Pi's tool-call table ([`wire::pi_typed_call`]), for the Claude runtime's
+/// `mcp__cypher__*` tools, which decode as their Pi twins.
+pub(crate) fn typed_call(
+    name: &str,
+    args: &Value,
+    mcp_servers: &[String],
+) -> cypher_proto::ToolCall {
+    pi_typed_call(name, args, mcp_servers)
+}
 use wire::{
     INPUT_TRANSLATION_STATUS_KEY, SUBAGENTS_STATUS_KEY, TRANSLATION_STATUS_KEY, mcp_server_names,
     parse_input_translation_status, parse_subagent_status, parse_translation_status,

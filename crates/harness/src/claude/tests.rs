@@ -1,0 +1,200 @@
+//! The Rust half of `protocol/vectors/agent-events-v1.json`: every driver
+//! line decodes to exactly the vector's AgentEvent, every driver frame to
+//! its frame, and the control frames Rust writes are the vector's.
+//! (`tool-kinds-v1.json`'s claude rows: `tool_kinds_vectors` in
+//! crates/harness/src/pi/tests.rs.)
+
+use serde_json::Value;
+
+use super::wire::{self, DriverFrame};
+use cypher_proto::{AgentEvent, SandboxLevel, UserInputAnswer};
+
+fn vectors() -> Value {
+    serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/agent-events-v1.json"
+    ))
+    .unwrap()
+}
+
+#[test]
+fn the_wire_major_is_the_vectors() {
+    assert_eq!(vectors()["wire"]["major"], wire::WIRE_MAJOR);
+}
+
+#[test]
+fn every_event_line_decodes_to_the_vectors_event() {
+    let vectors = vectors();
+    let mut lines = 0;
+    for case in vectors["events"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        for line in case["lines"].as_array().unwrap() {
+            // As the driver prints it: one JSON object on one line.
+            let text = serde_json::to_string(line).unwrap();
+            assert!(!text.contains('\n'), "{name}");
+            let frame = wire::decode_line(&format!("{text}\r")).unwrap();
+            let DriverFrame::Event(event) = frame else {
+                panic!("{name}: not an event frame: {frame:?}");
+            };
+            let expected: AgentEvent = serde_json::from_value(line["event"].clone()).unwrap();
+            assert_eq!(*event, expected, "{name}");
+            assert_eq!(
+                serde_json::to_value(&*event).unwrap(),
+                line["event"],
+                "{name}"
+            );
+            lines += 1;
+        }
+    }
+    assert!(lines >= 20, "{lines}");
+}
+
+#[test]
+fn driver_frames_decode() {
+    let vectors = vectors();
+    let mut seen = std::collections::BTreeSet::new();
+    for frame in vectors["driverFrames"].as_array().unwrap() {
+        let name = frame["name"].as_str().unwrap();
+        let line = &frame["line"];
+        let decoded = wire::decode_frame(line.clone()).unwrap();
+        match decoded {
+            DriverFrame::Ready { major, minor, .. } => {
+                assert_eq!((major, minor), (Some(1), Some(0)), "{name}");
+                seen.insert("ready");
+            }
+            DriverFrame::PolicyAsk {
+                request_id,
+                questions,
+                timeout_ms,
+            } => {
+                assert_eq!(request_id, line["requestId"].as_str().unwrap(), "{name}");
+                assert_eq!(
+                    serde_json::to_value(&questions).unwrap(),
+                    line["questions"],
+                    "{name}"
+                );
+                assert_eq!(timeout_ms, None);
+                seen.insert("policyAsk");
+            }
+            DriverFrame::AskWithdrawn { request_id } => {
+                assert_eq!(request_id, "ask-3");
+                seen.insert("askWithdrawn");
+            }
+            DriverFrame::Reaped(groups) => {
+                assert_eq!(groups[0]["pgid"], 48211);
+                seen.insert("reaped");
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+    assert_eq!(seen.len(), 4, "{seen:?}");
+}
+
+#[test]
+fn unknown_frames_and_bad_lines() {
+    assert!(matches!(
+        wire::decode_line(r#"{"type":"futureThing","x":1}"#),
+        Ok(DriverFrame::Unknown(kind)) if kind == "futureThing"
+    ));
+    // An event that is no AgentEvent, a line that is no JSON, a frame
+    // without a type: protocol errors, never panics.
+    for line in [
+        r#"{"type":"event","event":{"type":"noSuchEvent"}}"#,
+        r#"{"type":"event"}"#,
+        "not json at all",
+        r#"{"no":"type"}"#,
+        r#"{"type":"policyAsk","requestId":"a","questions":"x"}"#,
+    ] {
+        assert!(wire::decode_line(line).is_err(), "{line}");
+    }
+    // U+2028 inside a string is data, not a separator.
+    let line = "{\"type\":\"event\",\"event\":{\"type\":\"textDelta\",\"text\":\"a\u{2028}b\"}}";
+    let Ok(DriverFrame::Event(event)) = wire::decode_line(line) else {
+        panic!()
+    };
+    assert_eq!(
+        *event,
+        AgentEvent::TextDelta {
+            text: "a\u{2028}b".into()
+        }
+    );
+}
+
+#[test]
+fn control_frames_are_the_vectors() {
+    let vectors = vectors();
+    let control = vectors["control"].as_array().unwrap();
+    let line = |kind: &str| -> Value {
+        control
+            .iter()
+            .find(|frame| frame["line"]["type"] == kind)
+            .unwrap()["line"]
+            .clone()
+    };
+    let send = line("send");
+    let attachments: Vec<String> = serde_json::from_value(send["attachments"].clone()).unwrap();
+    assert_eq!(
+        wire::send_frame(
+            send["uuid"].as_str().unwrap(),
+            send["text"].as_str().unwrap(),
+            &attachments
+        ),
+        send
+    );
+    for frame in control.iter().filter(|f| f["line"]["type"] == "answer") {
+        let answer = &frame["line"];
+        let answers: Vec<UserInputAnswer> =
+            serde_json::from_value(answer["answers"].clone()).unwrap();
+        assert_eq!(
+            wire::answer_frame(answer["requestId"].as_str().unwrap(), &answers),
+            *answer
+        );
+    }
+    assert_eq!(wire::interrupt_frame(), line("interrupt"));
+    assert_eq!(wire::close_frame(), line("close"));
+    let level = wire::level_frame(SandboxLevel::ReadOnly);
+    assert_eq!(level["type"], "level");
+    assert_eq!(level["sandbox"], line("level")["sandbox"]);
+    // `start` carries every key of the vector's config, in its types.
+    let start = line("start");
+    let config = super::wire::StartConfig {
+        cwd: "/Users/owner/src/app".into(),
+        model: Some("claude-opus-5-5".into()),
+        reasoning: Some(cypher_proto::ReasoningLevel::High),
+        fast_mode: false,
+        sandbox: SandboxLevel::WorkspaceWrite,
+        resume: None,
+        append_system_prompt: Some("x".into()),
+        mcp_servers: start["config"]["mcpServers"].as_object().unwrap().clone(),
+        bot_tools_module: None,
+        memory_tools_module: Some("/tmp/cypher-pi-ext-123/memory.ts".into()),
+    };
+    let ours = config.frame();
+    assert_eq!(ours["type"], "start");
+    let theirs = start["config"].as_object().unwrap();
+    let mine = ours["config"].as_object().unwrap();
+    assert_eq!(
+        mine.keys().collect::<Vec<_>>().len(),
+        theirs.keys().collect::<Vec<_>>().len()
+    );
+    for (key, value) in theirs {
+        let got = &mine[key];
+        if key == "appendSystemPrompt" {
+            continue;
+        }
+        assert_eq!(got, value, "start.config.{key}");
+    }
+}
+
+#[test]
+fn picker_ids_become_cc_model_ids() {
+    assert_eq!(
+        super::cc_model(Some("claude-bridge/claude-opus-5-5")).as_deref(),
+        Some("claude-opus-5-5")
+    );
+    assert_eq!(
+        super::cc_model(Some("claude-haiku-5-5")).as_deref(),
+        Some("claude-haiku-5-5")
+    );
+    assert_eq!(super::cc_model(Some("claude-bridge/")), None);
+    assert_eq!(super::cc_model(None), None);
+}

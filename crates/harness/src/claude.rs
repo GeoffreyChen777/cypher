@@ -1,0 +1,240 @@
+//! The Claude runtime (docs/design/runtimes.md §2, §3): a Claude-subscription
+//! chat runs on the Claude Agent SDK through a Node driver, one per chat,
+//! that ships in the Runtime bundle (`<runtime>/claude-driver/main.mjs`).
+//!
+//! This module is transport and process lifecycle only. The driver maps SDK
+//! messages to `AgentEvent`s and prints them as `{"type":"event"}` lines
+//! (`protocol/vectors/agent-events-v1.json`); Rust passes them through,
+//! applying only the Pi harness's ToolResult output cap and ToolProgress
+//! throttle. Owner dialogs arrive as `policyAsk` and go to
+//! `RunControls::request_input`; the answer goes back as `answer`. The
+//! steering mailbox becomes `send`, the interrupt token `interrupt`, a closed
+//! mailbox while parked `close` (D9), and [`Harness::apply_level`] a `level`
+//! frame. The driver runs in its own process group; its `bash` groups are
+//! swept from the chat's pid file when it exits and at engine boot (§6.3,
+//! [`reap`]).
+//!
+//! The chat's harness id is `claude-code` (D1): every shipped client decodes
+//! it. Only chats the engine marked as native-runtime chats are dispatched
+//! here; legacy `claude-code` chats stay retired (crates/engine registry).
+
+pub mod reap;
+mod session;
+mod spawn;
+pub mod wire;
+
+pub use spawn::{DRIVER_ENTRY, ENV_LEVEL_FILE, ENV_PID_FILE, cc_model, pid_file};
+pub use wire::{WIRE_MAJOR, claude_typed_call};
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures::StreamExt;
+use futures::stream::BoxStream;
+use tokio::sync::mpsc;
+
+use cypher_proto::{
+    AgentEvent, HarnessId, Model, ReasoningLevel, RunRequest, SandboxLevel, SteeringMode,
+};
+
+use crate::{Harness, HarnessError, RunControls};
+
+/// The reasoning levels the driver maps onto CC's effort/thinking budget.
+const LEVELS: [ReasoningLevel; 5] = [
+    ReasoningLevel::Low,
+    ReasoningLevel::Medium,
+    ReasoningLevel::High,
+    ReasoningLevel::XHigh,
+    ReasoningLevel::Max,
+];
+
+pub struct ClaudeHarness {
+    /// Test seam: a fixed program + args instead of `node <driver>`.
+    command: Option<(PathBuf, Vec<String>)>,
+    /// The Runtime root (`pi-runtime/current`): `bin/node` and the driver.
+    runtime_dir: Option<PathBuf>,
+    /// Dev override for the driver entry point (`CYPHER_CLAUDE_DRIVER`).
+    driver_override: Option<PathBuf>,
+    /// The Runtime's agent dir (policy state, level files, `mcp.json`).
+    agent_dir: Option<PathBuf>,
+    /// Where per-chat runtime state lives (`claude-runtime/<chat>/pids.jsonl`).
+    state_dir: PathBuf,
+    engine_socket: Option<String>,
+    interrupt_grace: Duration,
+    kill_grace: Duration,
+    close_grace: Duration,
+    handshake_timeout: Duration,
+    /// Each live run's control channel, by chat (for `level`).
+    live: session::Live,
+    next_token: AtomicU64,
+}
+
+impl ClaudeHarness {
+    pub fn new(state_dir: PathBuf) -> Self {
+        Self {
+            command: None,
+            runtime_dir: None,
+            driver_override: None,
+            agent_dir: None,
+            state_dir,
+            engine_socket: None,
+            // Above the driver's own 5 s interrupt fallback, so its Done
+            // {interrupted} lands before Rust signals the group.
+            interrupt_grace: Duration::from_secs(6),
+            kill_grace: Duration::from_secs(3),
+            close_grace: Duration::from_secs(3),
+            handshake_timeout: Duration::from_secs(120),
+            live: Arc::new(Mutex::new(HashMap::new())),
+            next_token: AtomicU64::new(1),
+        }
+    }
+
+    /// The Runtime root holding `bin/node` and `claude-driver/main.mjs`,
+    /// and the agent dir its policy shares with Pi.
+    pub fn with_runtime(mut self, runtime_dir: PathBuf, agent_dir: PathBuf) -> Self {
+        self.runtime_dir = Some(runtime_dir);
+        self.agent_dir = Some(agent_dir);
+        self
+    }
+
+    /// Use another driver entry point (dev: a driver checked out in a
+    /// worktree instead of the installed Runtime's).
+    pub fn with_driver(mut self, driver: Option<PathBuf>) -> Self {
+        self.driver_override = driver;
+        self
+    }
+
+    pub fn with_engine_bridge(mut self, socket: Option<String>) -> Self {
+        self.engine_socket = socket;
+        self
+    }
+
+    /// Test seam: spawn `program args…` instead of `node <driver>`.
+    pub fn with_command(mut self, program: impl Into<PathBuf>, args: Vec<String>) -> Self {
+        self.command = Some((program.into(), args));
+        self
+    }
+
+    /// Test seam: the agent dir alone (level files, `mcp.json`).
+    pub fn with_agent_dir(mut self, agent_dir: PathBuf) -> Self {
+        self.agent_dir = Some(agent_dir);
+        self
+    }
+
+    pub fn with_graces(mut self, interrupt: Duration, kill: Duration, close: Duration) -> Self {
+        self.interrupt_grace = interrupt;
+        self.kill_grace = kill;
+        self.close_grace = close;
+        self
+    }
+
+    pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout;
+        self
+    }
+
+    /// Engine boot: kill the `bash` groups a driver of an earlier engine
+    /// left behind (§6.3). Blocking.
+    pub fn sweep_stale_groups(&self) -> Vec<reap::ReapedGroup> {
+        reap::sweep_all(&self.state_dir, self.kill_grace)
+    }
+
+    /// Test seam: the `start` frame a run would write.
+    #[doc(hidden)]
+    pub fn start_frame(
+        &self,
+        request: &RunRequest,
+        host: &crate::RunHostContext,
+    ) -> Result<serde_json::Value, HarnessError> {
+        Ok(self.start_config(request, host)?.frame())
+    }
+}
+
+#[async_trait]
+impl Harness for ClaudeHarness {
+    fn id(&self) -> HarnessId {
+        HarnessId::ClaudeCode
+    }
+    fn display_name(&self) -> &str {
+        "Claude"
+    }
+    fn supports_steering(&self) -> bool {
+        true
+    }
+    /// CC folds a steer at its next model call, after the running tool.
+    fn steering_mode(&self) -> SteeringMode {
+        SteeringMode::StepBoundary
+    }
+    fn reasoning_levels(&self) -> &[ReasoningLevel] {
+        &LEVELS
+    }
+    fn installed(&self) -> bool {
+        self.program().is_ok()
+    }
+    /// Phase 2a: Claude chats keep the model picked from the Pi catalog's
+    /// `claude-bridge/*` rows; the picker group of their own is phase 2b.
+    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+        Ok(Vec::new())
+    }
+    /// The policy re-reads the level file before each decision; the `level`
+    /// frame makes the change immediate in a live driver.
+    fn apply_level(&self, chat_id: &str, level: SandboxLevel) -> bool {
+        if let Some(agent_dir) = &self.agent_dir
+            && let Err(err) = crate::pi::write_level_file(agent_dir, chat_id, level)
+        {
+            tracing::warn!(chat = %chat_id, error = %err, "could not write the live level file");
+        }
+        if let Some((_, control)) = crate::lock(&self.live).get(chat_id) {
+            let _ = control.send(wire::level_frame(level));
+        }
+        true
+    }
+
+    async fn run(
+        &self,
+        request: RunRequest,
+        controls: RunControls,
+    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        let start = self.start_config(&request, &controls.host)?;
+        let pid_file = pid_file(&self.state_dir, controls.host.chat_id.as_deref());
+        if let Some(dir) = pid_file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        // A pid file a crashed engine left: its groups go before a new
+        // driver appends to it.
+        {
+            let path = pid_file.clone();
+            let grace = self.kill_grace;
+            let _ = tokio::task::spawn_blocking(move || reap::sweep_file(&path, grace)).await;
+        }
+        let (child, tail, stderr_reader) = self.spawn_driver(&request, &controls.host)?;
+        let (event_tx, event_rx) = mpsc::channel::<Result<AgentEvent, HarnessError>>(256);
+        tokio::spawn(session::run_session(session::Session {
+            child,
+            tail,
+            stderr_reader,
+            event_tx,
+            controls,
+            request,
+            start,
+            interrupt_grace: self.interrupt_grace,
+            kill_grace: self.kill_grace,
+            close_grace: self.close_grace,
+            handshake_timeout: self.handshake_timeout,
+            pid_file,
+            live: self.live.clone(),
+            live_token: self.next_token.fetch_add(1, Ordering::Relaxed),
+        }));
+        Ok(futures::stream::unfold(event_rx, |mut rx| async move {
+            rx.recv().await.map(|ev| (ev, rx))
+        })
+        .boxed())
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,5 +1,6 @@
 //! cypher-harness — one interface over coding agents: the native Pi harness
-//! (`pi --mode rpc`, the [`pi`] module) and a mock for tests and dev rigs.
+//! (`pi --mode rpc`, the [`pi`] module), the Claude runtime (the Agent SDK
+//! through a Node driver, the [`claude`] module) and a mock for tests and dev rigs.
 //! Protocol notes: docs/design/pi-rpc.md.
 
 use async_trait::async_trait;
@@ -79,6 +80,11 @@ pub struct RunHostContext {
     /// memory pass, a child whose parent row is gone) unsets it: lineage
     /// unknown.
     pub task_id: Option<String>,
+    /// The Cypher user entry id of the message that starts the run. The
+    /// Claude runtime sends it as the first `SDKUserMessage.uuid`, which
+    /// becomes the CC transcript uuid (docs/design/runtimes.md §9). `None`
+    /// mints one.
+    pub message_id: Option<String>,
 }
 
 impl RunHostContext {
@@ -278,6 +284,7 @@ pub trait Harness: Send + Sync {
     }
 }
 
+pub mod claude;
 pub mod mock;
 pub mod pi;
 mod process;

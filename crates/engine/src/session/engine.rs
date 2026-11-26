@@ -1014,7 +1014,12 @@ impl SessionsEngine {
             request_input,
             steering: steer_rx,
             interrupt: interrupt_token.clone(),
-            host: self.inner.host_context(chat_id),
+            host: RunHostContext {
+                // The first user message's entry id: the Claude runtime
+                // sends it as the CC transcript uuid (runtimes.md §9).
+                message_id: Some(user_id.clone()),
+                ..self.inner.host_context(chat_id)
+            },
         };
 
         lock(&self.inner.runs).insert(
@@ -1947,6 +1952,7 @@ impl Inner {
             memory_prompt: memory.and_then(|m| m.prompt_for(chat_id)),
             owner_words: self.owner_words(chat_id),
             task_id: task,
+            message_id: None,
         }
     }
 

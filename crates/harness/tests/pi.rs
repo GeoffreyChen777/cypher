@@ -282,6 +282,7 @@ fn run_profiles_spawn_exact_args() {
             agent: "reviewer".into(),
             child_index: 0,
         }),
+        message_id: None,
     };
     let (_, both) = remembering_child.appended_prompt().unwrap();
     assert_eq!(both, "You review code.\n\n<memory>…</memory>");
@@ -314,6 +315,7 @@ fn run_profiles_spawn_exact_args() {
             agent: "reviewer".into(),
             child_index: 2,
         }),
+        message_id: None,
     };
     let cmd = harness
         .spawn_command(None, &child, Some(&prompt))
@@ -358,6 +360,7 @@ fn run_profiles_spawn_exact_args() {
                 system_prompt: "You are a bot.".into(),
                 workspace_roots: Vec::new(),
             }),
+            message_id: None,
         };
         let cmd = harness
             .spawn_command(None, &bot, Some(&prompt))
@@ -416,6 +419,7 @@ fn run_profiles_spawn_exact_args() {
                         system_prompt: String::new(),
                         workspace_roots: Vec::new(),
                     }),
+                    message_id: None,
                 },
                 None,
             )
@@ -453,6 +457,7 @@ fn run_profiles_spawn_exact_args() {
                             system_prompt: String::new(),
                             workspace_roots: Vec::new(),
                         }),
+                        message_id: None,
                     },
                     None,
                 )
@@ -480,6 +485,7 @@ fn run_profiles_spawn_exact_args() {
             system_prompt: String::new(),
             workspace_roots: Vec::new(),
         }),
+        message_id: None,
     };
     let args = args_of(
         &harness
@@ -702,6 +708,7 @@ fn subagents_with_file_tools_can_request_permission() {
                 agent: "actor".into(),
                 child_index: 0,
             }),
+            message_id: None,
         };
         let cmd = harness
             .spawn_command(None, &host, None)
@@ -2798,6 +2805,7 @@ fn a_bot_working_directly_gets_its_roots_and_level() {
             system_prompt: "You are a bot.".into(),
             workspace_roots: vec!["/work/billing".into(), "/work/web app".into()],
         }),
+        message_id: None,
     };
     let folder = std::env::temp_dir();
     let request = cypher_proto::RunRequest {

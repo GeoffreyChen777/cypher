@@ -1,0 +1,707 @@
+//! ClaudeHarness against the scripted driver in
+//! `tests/fixtures/fake-claude-driver.sh` (no Node, no SDK): the wire of
+//! protocol/vectors/agent-events-v1.json, the run lifecycle, and the §6.3
+//! process-group sweep.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures::StreamExt;
+use futures::stream::BoxStream;
+use serde_json::Value;
+use tokio::sync::{mpsc, oneshot};
+
+use common::{controls_answering, dones, request};
+use cypher_harness::claude::ClaudeHarness;
+use cypher_harness::{
+    BotRunEnv, CancellationToken, Harness, HarnessError, RunControls, RunHostContext, RunProfile,
+    SteerMessage,
+};
+use cypher_proto::{
+    AgentEvent, BotOrigin, DoneStatus, HarnessId, SandboxLevel, ToolCall, UserInputAnswer,
+};
+
+type Events = BoxStream<'static, Result<AgentEvent, HarnessError>>;
+
+struct Rig {
+    dir: tempfile::TempDir,
+    harness: ClaudeHarness,
+}
+
+impl Rig {
+    fn new() -> Self {
+        Self::with_major("1")
+    }
+
+    fn with_major(major: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("driver.log");
+        let harness = ClaudeHarness::new(dir.path().join("state"))
+            .with_command(
+                common::fixture("fake-claude-driver.sh"),
+                vec![log.display().to_string(), major.into()],
+            )
+            .with_agent_dir(dir.path().join("agent"))
+            .with_graces(
+                Duration::from_millis(300),
+                Duration::from_millis(300),
+                Duration::from_millis(500),
+            );
+        Self { dir, harness }
+    }
+
+    fn log_path(&self) -> PathBuf {
+        self.dir.path().join("driver.log")
+    }
+
+    /// Every frame the driver read, in order.
+    fn frames(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.log_path())
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn frames_of(&self, kind: &str) -> Vec<Value> {
+        self.frames()
+            .into_iter()
+            .filter(|f| f["type"] == kind)
+            .collect()
+    }
+}
+
+fn host(chat: &str) -> RunHostContext {
+    RunHostContext {
+        chat_id: Some(chat.into()),
+        task_id: Some(format!("chat:{chat}")),
+        owner_words: Some(r#"["push it"]"#.into()),
+        message_id: Some("5d0c6a52-2a3e-4d36-9b8e-0e9f4a8f4c11".into()),
+        ..Default::default()
+    }
+}
+
+fn with_host(
+    (mut controls, steer, token): (RunControls, mpsc::Sender<SteerMessage>, CancellationToken),
+    chat: &str,
+) -> (RunControls, mpsc::Sender<SteerMessage>, CancellationToken) {
+    controls.host = host(chat);
+    (controls, steer, token)
+}
+
+async fn next(stream: &mut Events) -> Option<AgentEvent> {
+    tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("an event in time")
+        .map(|event| event.expect("stream event"))
+}
+
+/// Events up to and including the next Done.
+async fn until_done(stream: &mut Events) -> Vec<AgentEvent> {
+    let mut events = Vec::new();
+    while let Some(event) = next(stream).await {
+        let done = matches!(event, AgentEvent::Done { .. });
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    events
+}
+
+async fn rest(stream: &mut Events) -> Vec<AgentEvent> {
+    let mut events = Vec::new();
+    while let Some(event) = next(stream).await {
+        events.push(event);
+    }
+    events
+}
+
+#[tokio::test]
+async fn streams_text_and_thinking_and_closes_when_the_mailbox_closes() {
+    let rig = Rig::new();
+    let (controls, steer, _token) = with_host(controls_answering("x"), "chat-1");
+    drop(steer);
+    let mut stream = rig
+        .harness
+        .run(
+            request("scenario:stream", Some("claude-bridge/claude-haiku-5-5")),
+            controls,
+        )
+        .await
+        .unwrap();
+    let events = rest(&mut stream).await;
+    let kinds: Vec<&str> = events
+        .iter()
+        .map(|e| match e {
+            AgentEvent::SessionStarted { .. } => "started",
+            AgentEvent::AvailableCommands { .. } => "commands",
+            AgentEvent::ReasoningDelta { .. } => "reasoning",
+            AgentEvent::TextDelta { .. } => "text",
+            AgentEvent::Error { .. } => "error",
+            AgentEvent::AssistantMessageCompleted { .. } => "completed",
+            AgentEvent::Usage { .. } => "usage",
+            AgentEvent::Done { .. } => "done",
+            _ => "other",
+        })
+        .collect();
+    // The unknown frame is ignored; the line that is no JSON is a protocol
+    // error, and the run goes on.
+    assert_eq!(
+        kinds,
+        [
+            "started",
+            "commands",
+            "reasoning",
+            "text",
+            "error",
+            "text",
+            "completed",
+            "usage",
+            "done"
+        ]
+    );
+    let AgentEvent::SessionStarted { harness, .. } = &events[0] else {
+        panic!()
+    };
+    assert_eq!(*harness, HarnessId::ClaudeCode);
+    assert!(
+        matches!(&events[4], AgentEvent::Error { message } if message.contains("protocol error"))
+    );
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::Done { status: DoneStatus::Completed, result: Some(r), session_id: Some(_), .. }) if r == "Hello world"
+    ));
+    // start, then the first send under the Cypher message id, then close.
+    let frames = rig.frames();
+    let types: Vec<&str> = frames.iter().map(|f| f["type"].as_str().unwrap()).collect();
+    assert_eq!(types, ["start", "send", "close"]);
+    let config = &frames[0]["config"];
+    assert_eq!(config["model"], "claude-haiku-5-5");
+    assert_eq!(config["sandbox"], "workspace-write");
+    assert_eq!(config["resume"], Value::Null);
+    assert_eq!(config["configDir"], Value::Null);
+    assert_eq!(frames[1]["uuid"], "5d0c6a52-2a3e-4d36-9b8e-0e9f4a8f4c11");
+    assert_eq!(frames[1]["text"], "scenario:stream");
+}
+
+#[tokio::test]
+async fn tool_call_progress_and_capped_result() {
+    let rig = Rig::new();
+    let (controls, steer, _token) = with_host(controls_answering("x"), "chat-2");
+    drop(steer);
+    let mut stream = rig
+        .harness
+        .run(request("scenario:tool", None), controls)
+        .await
+        .unwrap();
+    let events = rest(&mut stream).await;
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::ToolCall { id, call: ToolCall::Exec { command } } if id == "toolu_1" && command == "cargo test"
+    )));
+    // The second update came within the throttle; the late one after the
+    // result is dropped.
+    let progress: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::ToolProgress { output, .. } => Some(output.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(progress, ["running 1"]);
+    let output = events
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::ToolResult {
+                output,
+                is_error: false,
+                ..
+            } => output.clone(),
+            _ => None,
+        })
+        .unwrap();
+    assert!(output.len() < 20_000, "{}", output.len());
+    assert!(output.ends_with("[truncated]"));
+    assert_eq!(dones(&events), [(DoneStatus::Completed, None)]);
+}
+
+#[tokio::test]
+async fn policy_ask_goes_to_request_input_and_the_answer_back() {
+    let rig = Rig::new();
+    let (controls, steer, _token) = with_host(controls_answering("Allow once"), "chat-3");
+    drop(steer);
+    let mut stream = rig
+        .harness
+        .run(request("scenario:ask", None), controls)
+        .await
+        .unwrap();
+    let events = rest(&mut stream).await;
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::ToolResult { id, output: Some(o), permission: Some(_), .. } if id == "toolu_push" && o == "pushed"
+    )));
+    let answers = rig.frames_of("answer");
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0]["requestId"], "ask-3");
+    let decoded: Vec<UserInputAnswer> =
+        serde_json::from_value(answers[0]["answers"].clone()).unwrap();
+    assert_eq!(decoded[0].question_id, "ask-3");
+    assert_eq!(decoded[0].labels, ["Allow once"]);
+}
+
+#[tokio::test]
+async fn a_withdrawn_ask_drops_the_receiver_and_sends_no_answer() {
+    let rig = Rig::new();
+    let (mut controls, steer, _token) = with_host(controls_answering("x"), "chat-4");
+    drop(steer);
+    let held: Arc<Mutex<Vec<oneshot::Sender<Vec<UserInputAnswer>>>>> = Arc::default();
+    let slot = held.clone();
+    controls.request_input = Box::new(move |_questions| {
+        let (tx, rx) = oneshot::channel();
+        slot.lock().unwrap().push(tx);
+        rx
+    });
+    let mut stream = rig
+        .harness
+        .run(request("scenario:withdraw", None), controls)
+        .await
+        .unwrap();
+    let events = until_done(&mut stream).await;
+    assert_eq!(dones(&events), [(DoneStatus::Completed, None)]);
+    {
+        let senders = held.lock().unwrap();
+        assert_eq!(senders.len(), 1);
+        assert!(
+            senders[0].is_closed(),
+            "the engine sees the dialog resolved"
+        );
+    }
+    rest(&mut stream).await;
+    assert!(rig.frames_of("answer").is_empty());
+}
+
+#[tokio::test]
+async fn a_steer_rides_send_and_comes_back_as_steered() {
+    let rig = Rig::new();
+    let (controls, steer, _token) = with_host(controls_answering("x"), "chat-5");
+    let mut stream = rig
+        .harness
+        .run(request("scenario:steer", None), controls)
+        .await
+        .unwrap();
+    loop {
+        if let Some(AgentEvent::TextDelta { text }) = next(&mut stream).await
+            && text == "before"
+        {
+            break;
+        }
+    }
+    steer
+        .send(SteerMessage {
+            prompt: "Also end with BANANA".into(),
+            message_id: Some("steer-1".into()),
+            attachments: vec!["/tmp/a.png".into()],
+        })
+        .await
+        .unwrap();
+    let events = until_done(&mut stream).await;
+    assert!(matches!(
+        &events[0],
+        AgentEvent::Steered { assistant_message_id, next_assistant_message_id } if assistant_message_id.as_deref() == Some("m-1") && next_assistant_message_id.as_deref() == Some("m-2")
+    ));
+    assert!(matches!(&events[1], AgentEvent::TextDelta { text } if text == "after"));
+    // Parked: the next mailbox message opens another turn.
+    steer
+        .send(SteerMessage {
+            prompt: "again".into(),
+            message_id: Some("m-next".into()),
+            attachments: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let events = until_done(&mut stream).await;
+    assert!(matches!(&events[0], AgentEvent::Steered { .. }));
+    assert_eq!(dones(&events), [(DoneStatus::Completed, None)]);
+    // A live level change reaches the parked driver.
+    assert!(rig.harness.apply_level("chat-5", SandboxLevel::ReadOnly));
+    drop(steer);
+    assert!(rest(&mut stream).await.is_empty());
+    let sends = rig.frames_of("send");
+    assert_eq!(sends.len(), 3);
+    assert_eq!(sends[1]["uuid"], "steer-1");
+    assert_eq!(sends[1]["text"], "Also end with BANANA");
+    assert_eq!(sends[1]["attachments"][0], "/tmp/a.png");
+    assert_eq!(sends[2]["uuid"], "m-next");
+    let levels = rig.frames_of("level");
+    assert_eq!(levels.len(), 1);
+    assert_eq!(levels[0]["sandbox"], "read-only");
+    assert_eq!(rig.frames().last().unwrap()["type"], "close");
+    // The policy's level file follows too.
+    let level: Value = serde_json::from_slice(
+        &std::fs::read(
+            rig.dir
+                .path()
+                .join("agent/cypher-permissions/levels/chat-5.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(level["level"], "read-only");
+}
+
+#[tokio::test]
+async fn interrupt_writes_interrupt_and_ends_with_done_interrupted() {
+    let rig = Rig::new();
+    let (controls, _steer, token) = with_host(controls_answering("x"), "chat-6");
+    let mut stream = rig
+        .harness
+        .run(request("scenario:interrupt", None), controls)
+        .await
+        .unwrap();
+    loop {
+        if let Some(AgentEvent::TextDelta { .. }) = next(&mut stream).await {
+            break;
+        }
+    }
+    token.cancel();
+    let events = rest(&mut stream).await;
+    assert_eq!(dones(&events), [(DoneStatus::Interrupted, None)]);
+    assert_eq!(rig.frames_of("interrupt").len(), 1);
+}
+
+#[tokio::test]
+async fn a_driver_deaf_to_interrupt_is_killed_with_its_group() {
+    let rig = Rig::new();
+    let (controls, _steer, token) = with_host(controls_answering("x"), "chat-7");
+    let mut stream = rig
+        .harness
+        .run(request("scenario:deaf", None), controls)
+        .await
+        .unwrap();
+    assert!(matches!(
+        next(&mut stream).await,
+        Some(AgentEvent::SessionStarted { .. })
+    ));
+    token.cancel();
+    let started = std::time::Instant::now();
+    let events = rest(&mut stream).await;
+    assert_eq!(dones(&events), [(DoneStatus::Interrupted, None)]);
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn a_crash_is_error_and_done_errored_and_the_next_run_resumes() {
+    let rig = Rig::new();
+    let (controls, _steer, _token) = with_host(controls_answering("x"), "chat-8");
+    let mut stream = rig
+        .harness
+        .run(request("scenario:crash", None), controls)
+        .await
+        .unwrap();
+    let events = rest(&mut stream).await;
+    let error = events
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::Error { message } => Some(message.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(error.contains("something broke"), "{error}");
+    assert!(error.contains("exit code 3"), "{error}");
+    let Some(AgentEvent::Done {
+        status: DoneStatus::Errored,
+        session_id: Some(session),
+        error: Some(_),
+        ..
+    }) = events.last()
+    else {
+        panic!("{events:?}")
+    };
+    assert_eq!(session, "crashed-session");
+
+    // The engine stores Done's session id and hands it back as `resume`.
+    let rig2 = Rig::new();
+    let (controls, steer, _token) = with_host(controls_answering("x"), "chat-8");
+    drop(steer);
+    let mut resumed = request("scenario:resume", None);
+    resumed.resume = Some(session.clone());
+    let mut stream = rig2.harness.run(resumed, controls).await.unwrap();
+    let events = rest(&mut stream).await;
+    assert_eq!(dones(&events), [(DoneStatus::Completed, None)]);
+    assert_eq!(
+        rig2.frames_of("start")[0]["config"]["resume"],
+        "crashed-session"
+    );
+}
+
+#[tokio::test]
+async fn another_wire_major_is_refused() {
+    let rig = Rig::with_major("2");
+    let (controls, _steer, _token) = with_host(controls_answering("x"), "chat-9");
+    let mut stream = rig
+        .harness
+        .run(request("scenario:stream", None), controls)
+        .await
+        .unwrap();
+    let events = rest(&mut stream).await;
+    let [
+        AgentEvent::Error { message },
+        AgentEvent::Done {
+            status: DoneStatus::Errored,
+            ..
+        },
+    ] = events.as_slice()
+    else {
+        panic!("{events:?}")
+    };
+    assert!(message.contains("wire version 2"), "{message}");
+    assert!(message.contains("version 1"), "{message}");
+    assert!(rig.frames_of("start").is_empty());
+}
+
+#[cfg(unix)]
+fn alive(pid: i32) -> bool {
+    // A zombie no longer counts: it has nothing left to run.
+    let out = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8_lossy(&out.stdout);
+    !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_pid_file_sweep_kills_a_stray_group_when_the_driver_exits() {
+    let rig = Rig::new();
+    let (controls, steer, _token) = with_host(controls_answering("x"), "chat-stray");
+    drop(steer);
+    let mut stream = rig
+        .harness
+        .run(request("scenario:stray", None), controls)
+        .await
+        .unwrap();
+    let events = rest(&mut stream).await;
+    assert_eq!(dones(&events), [(DoneStatus::Completed, None)]);
+    let stray: i32 = std::fs::read_to_string(rig.dir.path().join("driver.log.stray"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while alive(stray) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let ps = std::process::Command::new("ps")
+        .args(["-o", "pid,ppid,pgid,stat,command", "-p", &stray.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        !alive(stray),
+        "the recorded bash group was not reaped: {}",
+        String::from_utf8_lossy(&ps.stdout)
+    );
+    let pid_file =
+        cypher_harness::claude::pid_file(&rig.dir.path().join("state"), Some("chat-stray"));
+    assert_eq!(std::fs::read_to_string(pid_file).unwrap(), "");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_boot_sweep_spares_a_reused_pid() {
+    // A live process the file names with another start time: not ours.
+    let dir = tempfile::tempdir().unwrap();
+    let mut other = std::process::Command::new("perl")
+        .args(["-e", "setpgrp(0, 0); exec @ARGV", "sleep", "30"])
+        .spawn()
+        .unwrap();
+    let pid = other.id();
+    let state = dir.path().join("state");
+    let file = cypher_harness::claude::pid_file(&state, Some("c"));
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &file,
+        format!("{{\"op\":\"spawn\",\"pgid\":{pid},\"pid\":{pid},\"startMs\":1000,\"toolUseId\":\"t\"}}\n"),
+    )
+    .unwrap();
+    let harness = ClaudeHarness::new(state.clone());
+    let reaped = tokio::task::spawn_blocking(move || harness.sweep_stale_groups())
+        .await
+        .unwrap();
+    assert!(reaped.is_empty());
+    assert!(alive(pid as i32));
+    let _ = other.kill();
+    let _ = other.wait();
+}
+
+fn env_of(cmd: &tokio::process::Command, key: &str) -> Option<Option<String>> {
+    cmd.as_std()
+        .get_envs()
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+}
+
+#[test]
+fn per_chat_env_and_start_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let agent = dir.path().join("agent");
+    let runtime = dir.path().join("runtime");
+    std::fs::create_dir_all(runtime.join("bin")).unwrap();
+    std::fs::create_dir_all(runtime.join("claude-driver")).unwrap();
+    std::fs::write(runtime.join("bin/node"), "").unwrap();
+    std::fs::write(runtime.join("claude-driver/main.mjs"), "").unwrap();
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(
+        agent.join("mcp.json"),
+        r#"{"mcpServers":{"github":{"command":"github-mcp"},"cypher":{"command":"x"}}}"#,
+    )
+    .unwrap();
+    let harness = ClaudeHarness::new(state.clone())
+        .with_runtime(runtime.clone(), agent.clone())
+        .with_engine_bridge(Some("/tmp/engine.sock".into()));
+    assert!(harness.installed());
+    let mut req = request("hi", Some("claude-bridge/claude-opus-5-5"));
+    req.model_options
+        .insert(cypher_proto::FAST_MODEL_OPTION.into(), Value::Bool(true));
+    req.resume = Some("sess-1".into());
+    let mut host = host("chat/1");
+    host.memory_prompt = Some("## Memory".into());
+    let cmd = harness.spawn_command(&req, &host).unwrap();
+    // `node <runtime>/claude-driver/main.mjs`, nothing else on argv.
+    assert_eq!(cmd.as_std().get_program(), runtime.join("bin/node"));
+    let args: Vec<String> = cmd
+        .as_std()
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        args,
+        [runtime.join("claude-driver/main.mjs").display().to_string()]
+    );
+    let path = env_of(&cmd, "PATH").flatten().unwrap();
+    assert!(
+        path.starts_with(&runtime.join("bin").display().to_string()),
+        "{path}"
+    );
+    assert_eq!(env_of(&cmd, "CYPHER_CHAT_ID"), Some(Some("chat/1".into())));
+    assert_eq!(
+        env_of(&cmd, "CYPHER_TASK_ID"),
+        Some(Some("chat:chat/1".into()))
+    );
+    assert_eq!(
+        env_of(&cmd, "CYPHER_OWNER_WORDS"),
+        Some(Some(r#"["push it"]"#.into()))
+    );
+    assert_eq!(
+        env_of(&cmd, "CYPHER_PERMISSION_LEVEL"),
+        Some(Some("workspace-write".into()))
+    );
+    assert_eq!(
+        env_of(&cmd, "CYPHER_ENGINE_SOCKET"),
+        Some(Some("/tmp/engine.sock".into()))
+    );
+    assert_eq!(env_of(&cmd, "CYPHER_MEMORY"), Some(Some("1".into())));
+    assert_eq!(env_of(&cmd, "CYPHER_BOT_ID"), Some(None), "cleared");
+    assert_eq!(env_of(&cmd, "CLAUDE_CONFIG_DIR"), Some(None), "cleared");
+    assert_eq!(
+        env_of(&cmd, "CYPHER_CLAUDE_PID_FILE"),
+        Some(Some(
+            state
+                .join("claude-runtime/chat_1/pids.jsonl")
+                .display()
+                .to_string()
+        ))
+    );
+    assert_eq!(
+        env_of(&cmd, "CYPHER_PERMISSION_LEVEL_FILE"),
+        Some(Some(
+            agent
+                .join("cypher-permissions/levels/chat_1.json")
+                .display()
+                .to_string()
+        ))
+    );
+    assert!(
+        env_of(&cmd, "CYPHER_ENGINE_CLIENT_MODULE")
+            .flatten()
+            .is_some()
+    );
+
+    let start = harness.start_frame(&req, &host).unwrap();
+    let config = &start["config"];
+    assert_eq!(config["model"], "claude-opus-5-5");
+    assert_eq!(config["fastMode"], true);
+    assert_eq!(config["resume"], "sess-1");
+    assert_eq!(config["appendSystemPrompt"], "## Memory");
+    assert_eq!(config["botToolsModule"], Value::Null);
+    let memory = config["memoryToolsModule"].as_str().unwrap();
+    assert!(Path::new(memory).is_file(), "{memory}");
+    assert_eq!(
+        config["mcpServers"],
+        serde_json::json!({"github": {"command": "github-mcp"}})
+    );
+
+    // A bot thread gets the bot tools file and the bot env.
+    host.profile = RunProfile::Bot(BotRunEnv {
+        bot_id: "bot-1".into(),
+        origin: BotOrigin::Owner,
+        tools: vec!["bash".into()],
+        system_prompt: "You are a bot.".into(),
+        workspace_roots: Vec::new(),
+    });
+    let start = harness.start_frame(&req, &host).unwrap();
+    let bot = start["config"]["botToolsModule"].as_str().unwrap();
+    assert!(Path::new(bot).is_file(), "{bot}");
+    let prompt = start["config"]["appendSystemPrompt"].as_str().unwrap();
+    assert!(prompt.starts_with("You are a bot."), "{prompt}");
+    let cmd = harness.spawn_command(&req, &host).unwrap();
+    assert_eq!(env_of(&cmd, "CYPHER_BOT_ID"), Some(Some("bot-1".into())));
+
+    // No driver in the Runtime: not installed, and a run says so.
+    let bare = ClaudeHarness::new(state).with_runtime(dir.path().join("nowhere"), agent);
+    assert!(!bare.installed());
+    assert!(matches!(
+        bare.spawn_command(&req, &host),
+        Err(HarnessError::NotInstalled(_))
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_boot_sweep_kills_a_recorded_live_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let start_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let mut stray = std::process::Command::new("perl")
+        .args(["-e", "setpgrp(0, 0); exec @ARGV", "sleep", "30"])
+        .spawn()
+        .unwrap();
+    let pid = stray.id();
+    let state = dir.path().join("state");
+    let file = cypher_harness::claude::pid_file(&state, Some("c"));
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &file,
+        format!("{{\"op\":\"spawn\",\"pgid\":{pid},\"pid\":{pid},\"startMs\":{start_ms},\"toolUseId\":\"t\"}}\n"),
+    )
+    .unwrap();
+    // setpgrp has run once perl is exec'd into sleep.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let harness = ClaudeHarness::new(state.clone());
+    let reaped = tokio::task::spawn_blocking(move || harness.sweep_stale_groups())
+        .await
+        .unwrap();
+    assert_eq!(reaped.len(), 1, "{reaped:?}");
+    assert_eq!(reaped[0].pgid, pid as i32);
+    assert_eq!(reaped[0].tool_use_id.as_deref(), Some("t"));
+    let status = stray.wait().unwrap();
+    assert!(!status.success());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
+}

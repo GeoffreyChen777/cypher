@@ -278,6 +278,30 @@ fn inject_engine_client(cmd: &mut Command) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The run profile's env (bot id and roots, memory switch, child role) and
+/// the engine client module, on another runtime's process: the Claude
+/// driver loads the same app-shipped bot/memory tool files Pi does, and
+/// they key on the same variables. Cleared first, as for Pi.
+pub(crate) fn apply_profile_env(cmd: &mut Command, host: &RunHostContext) -> std::io::Result<()> {
+    for key in PROFILE_ENV {
+        cmd.env_remove(key);
+    }
+    for (key, value) in profile_launch(host, None)?.env {
+        cmd.env(key, value);
+    }
+    inject_engine_client(cmd)
+}
+
+/// The bot tools file (`bot-tools.ts`) as written for Pi's `-e`.
+pub(crate) fn bot_tools_module() -> std::io::Result<PathBuf> {
+    Ok(private_support_dir()?.join(BOT_TOOLS_EXTENSION))
+}
+
+/// The memory tools file (`memory.ts`) as written for Pi's `--extension`.
+pub(crate) fn memory_tools_module() -> std::io::Result<PathBuf> {
+    Ok(private_support_dir()?.join(MEMORY_EXTENSION))
+}
+
 /// The wire name of a sandbox level (`SandboxLevel`'s serde form).
 /// What a process is launched with beyond its host context: the requested
 /// model and thinking level, the permission level and GPT Fast mode.

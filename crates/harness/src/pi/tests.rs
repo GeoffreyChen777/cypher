@@ -883,11 +883,6 @@ fn tool_kinds_vectors() {
     assert!(cases.len() >= 20);
     for case in cases {
         let name = case["name"].as_str().unwrap();
-        // `runtime: "claude"` rows are checked by crates/harness/src/claude/
-        // (phase 2a step 3).
-        if case["runtime"] != "pi" {
-            continue;
-        }
         let servers: Vec<String> = case["mcpServers"]
             .as_array()
             .map(|list| {
@@ -897,7 +892,14 @@ fn tool_kinds_vectors() {
             })
             .unwrap_or_default();
         let expected: ToolCall = serde_json::from_value(case["expect"].clone()).unwrap();
-        let got = pi_typed_call(case["tool"].as_str().unwrap(), &case["input"], &servers);
+        let tool = case["tool"].as_str().unwrap();
+        let got = match case["runtime"].as_str() {
+            Some("pi") => pi_typed_call(tool, &case["input"], &servers),
+            // The Claude runtime's table: CC built-ins, `mcp__cypher__*` as
+            // the Pi twin, owner MCP servers as on Pi.
+            Some("claude") => crate::claude::claude_typed_call(tool, &case["input"], &servers),
+            other => panic!("{name}: unknown runtime {other:?}"),
+        };
         assert_eq!(got, expected, "{name}");
         // The serde form is the vector's, field for field.
         assert_eq!(
