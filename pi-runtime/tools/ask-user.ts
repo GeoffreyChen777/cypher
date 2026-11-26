@@ -18,8 +18,9 @@ export function askUserTool(registered: PiDefinition): CypherTool<unknown, unkno
   return fromPiDefinition(registered, {
     ...(registered.exposure ? { exposure: registered.exposure } : {}),
     async handler() {
-      // TODO(phase 2): ask through the driver's request_input, as Pi's RPC dialog does.
-      throw new Error("ask_user is registered by pi-ask-user on Pi; the Claude runtime's handler comes in phase 2.");
+      // The Claude runtime offers its own (claude-driver/ask-user.ts: pi-ask-user's definition is TypeScript
+      // inside node_modules, which Node does not strip, so the driver cannot load it to wrap it).
+      throw new Error("ask_user is registered by pi-ask-user on Pi; the Claude runtime uses claude-driver/ask-user.ts.");
     },
   });
 }
