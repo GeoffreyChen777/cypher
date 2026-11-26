@@ -883,7 +883,11 @@ fn tool_kinds_vectors() {
     assert!(cases.len() >= 20);
     for case in cases {
         let name = case["name"].as_str().unwrap();
-        assert_eq!(case["runtime"], "pi", "{name}: phase 1 lists Pi names only");
+        // `runtime: "claude"` rows are checked by crates/harness/src/claude/
+        // (phase 2a step 3).
+        if case["runtime"] != "pi" {
+            continue;
+        }
         let servers: Vec<String> = case["mcpServers"]
             .as_array()
             .map(|list| {

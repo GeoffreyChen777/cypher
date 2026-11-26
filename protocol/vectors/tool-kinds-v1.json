@@ -1,5 +1,5 @@
 {
- "about": "What each tool call a runtime reports becomes in Cypher's transcript: (runtime, tool name, input) -> ToolCall (crates/proto/src/agent.rs, serde form, `kind`-tagged). docs/design/runtimes.md §4. Phase 1 lists the Pi runtime's names only, checked against `pi_typed_call` (crates/harness/src/pi/wire.rs) by cypher-harness (`tool_kinds_vectors` in crates/harness/src/pi/tests.rs); `mcpServers` are the owner's configured MCP servers (default none). Phase 2 adds `runtime: \"claude\"` rows (CC `Read`/`Glob`/`WebSearch`/`WebFetch`/`TodoWrite`/`Artifact`, `mcp__cypher__*` stripped to the Pi twin's row) and the iOS chip test.",
+ "about": "What each tool call a runtime reports becomes in Cypher's transcript: (runtime, tool name, input) -> ToolCall (crates/proto/src/agent.rs, serde form, `kind`-tagged). docs/design/runtimes.md §4. `runtime: \"pi\"` rows are checked against `pi_typed_call` (crates/harness/src/pi/wire.rs) by cypher-harness (`tool_kinds_vectors` in crates/harness/src/pi/tests.rs). `runtime: \"claude\"` rows (phase 2a) pin the Claude runtime's decoding: CC built-ins `Read` (file_path), `Glob`, `WebSearch`, `WebFetch`, `TodoWrite` (todos -> items, done = status \"completed\"; emitted under LIVE_PLAN_TOOL_ID, given as `toolCallId`), and `Artifact`/`ArtifactComments`/`ArtifactData` or any other CC name -> Unknown with the input minus keys starting `__`; a name starting `mcp__cypher__` is stripped and then decodes exactly as the Pi row of the bare name (`pi_typed_call`); any other `mcp__` name decodes against the run's `mcpServers` as on Pi. The Rust check of the claude rows comes with crates/harness/src/claude/ (phase 2a step 3), the iOS chip test with phase 2. `mcpServers` are the owner's configured MCP servers (default none).",
  "cases": [
   {
    "name": "bash: the command",
@@ -427,6 +427,466 @@
     "kind": "unknown",
     "name": "mcp__lonely",
     "input": {}
+   }
+  },
+  {
+   "name": "Read: file_path is the path",
+   "runtime": "claude",
+   "tool": "Read",
+   "input": {
+    "file_path": "/repo/src/main.rs",
+    "offset": 10,
+    "limit": 20
+   },
+   "expect": {
+    "kind": "readFile",
+    "path": "/repo/src/main.rs"
+   }
+  },
+  {
+   "name": "Read without a path",
+   "runtime": "claude",
+   "tool": "Read",
+   "input": {},
+   "expect": {
+    "kind": "readFile",
+    "path": ""
+   }
+  },
+  {
+   "name": "Glob: the pattern (path dropped, as Pi find)",
+   "runtime": "claude",
+   "tool": "Glob",
+   "input": {
+    "pattern": "**/*.rs",
+    "path": "crates"
+   },
+   "expect": {
+    "kind": "glob",
+    "pattern": "**/*.rs"
+   }
+  },
+  {
+   "name": "WebSearch: the query",
+   "runtime": "claude",
+   "tool": "WebSearch",
+   "input": {
+    "query": "rust serde",
+    "mode": "standard"
+   },
+   "expect": {
+    "kind": "webSearch",
+    "query": "rust serde"
+   }
+  },
+  {
+   "name": "WebSearch without a query is an unknown tool, input kept",
+   "runtime": "claude",
+   "tool": "WebSearch",
+   "input": {
+    "queries": [
+     "a"
+    ]
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "WebSearch",
+    "input": {
+     "queries": [
+      "a"
+     ]
+    }
+   }
+  },
+  {
+   "name": "WebFetch: url and prompt",
+   "runtime": "claude",
+   "tool": "WebFetch",
+   "input": {
+    "url": "https://example.com",
+    "prompt": "title?"
+   },
+   "expect": {
+    "kind": "webFetch",
+    "url": "https://example.com",
+    "prompt": "title?"
+   }
+  },
+  {
+   "name": "WebFetch without a prompt",
+   "runtime": "claude",
+   "tool": "WebFetch",
+   "input": {
+    "url": "https://example.com"
+   },
+   "expect": {
+    "kind": "webFetch",
+    "url": "https://example.com"
+   }
+  },
+  {
+   "name": "TodoWrite: items, done = completed (the call's id is LIVE_PLAN_TOOL_ID acp-plan)",
+   "runtime": "claude",
+   "tool": "TodoWrite",
+   "input": {
+    "todos": [
+     {
+      "content": "Run tests",
+      "status": "completed",
+      "activeForm": "Running tests"
+     },
+     {
+      "content": "Fix",
+      "status": "in_progress",
+      "activeForm": "Fixing"
+     },
+     {
+      "content": "Ship",
+      "status": "pending",
+      "activeForm": "Shipping"
+     }
+    ]
+   },
+   "toolCallId": "acp-plan",
+   "expect": {
+    "kind": "todo",
+    "items": [
+     {
+      "text": "Run tests",
+      "done": true
+     },
+     {
+      "text": "Fix",
+      "done": false
+     },
+     {
+      "text": "Ship",
+      "done": false
+     }
+    ]
+   }
+  },
+  {
+   "name": "Artifact publish: an unknown tool, input kept",
+   "runtime": "claude",
+   "tool": "Artifact",
+   "input": {
+    "file_path": "report.html"
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "Artifact",
+    "input": {
+     "file_path": "report.html"
+    }
+   }
+  },
+  {
+   "name": "Artifact delete: an unknown tool, input kept",
+   "runtime": "claude",
+   "tool": "Artifact",
+   "input": {
+    "action": "delete",
+    "url": "https://claude.ai/artifact/JB2mKy8iZW4LiUzE3c3dXK"
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "Artifact",
+    "input": {
+     "action": "delete",
+     "url": "https://claude.ai/artifact/JB2mKy8iZW4LiUzE3c3dXK"
+    }
+   }
+  },
+  {
+   "name": "Artifact: CC's internal __artifact* keys are dropped from the input",
+   "runtime": "claude",
+   "tool": "Artifact",
+   "input": {
+    "file_path": "report.html",
+    "__artifactPublishPin": "x",
+    "__artifactAskedIn": "y"
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "Artifact",
+    "input": {
+     "file_path": "report.html"
+    }
+   }
+  },
+  {
+   "name": "ArtifactComments (disallowed, if ever seen): an unknown tool",
+   "runtime": "claude",
+   "tool": "ArtifactComments",
+   "input": {
+    "url": "https://claude.ai/artifact/x"
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "ArtifactComments",
+    "input": {
+     "url": "https://claude.ai/artifact/x"
+    }
+   }
+  },
+  {
+   "name": "ArtifactData (disallowed, if ever seen): an unknown tool",
+   "runtime": "claude",
+   "tool": "ArtifactData",
+   "input": {
+    "url": "https://claude.ai/artifact/x"
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "ArtifactData",
+    "input": {
+     "url": "https://claude.ai/artifact/x"
+    }
+   }
+  },
+  {
+   "name": "a CC built-in outside the allowlist (Bash): an unknown tool, never exec",
+   "runtime": "claude",
+   "tool": "Bash",
+   "input": {
+    "command": "ls"
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "Bash",
+    "input": {
+     "command": "ls"
+    }
+   }
+  },
+  {
+   "name": "mcp__cypher__bash: stripped, decodes as Pi bash",
+   "runtime": "claude",
+   "tool": "mcp__cypher__bash",
+   "input": {
+    "command": "ls -la",
+    "timeout": 30
+   },
+   "expect": {
+    "kind": "exec",
+    "command": "ls -la"
+   }
+  },
+  {
+   "name": "mcp__cypher__write: content stripped",
+   "runtime": "claude",
+   "tool": "mcp__cypher__write",
+   "input": {
+    "path": "a.txt",
+    "content": "x"
+   },
+   "expect": {
+    "kind": "writeFile",
+    "path": "a.txt"
+   }
+  },
+  {
+   "name": "mcp__cypher__edit: edits stripped",
+   "runtime": "claude",
+   "tool": "mcp__cypher__edit",
+   "input": {
+    "path": "a.txt",
+    "edits": [
+     {
+      "oldText": "a",
+      "newText": "b"
+     }
+    ]
+   },
+   "expect": {
+    "kind": "editFile",
+    "path": "a.txt"
+   }
+  },
+  {
+   "name": "mcp__cypher__ls: a search with no pattern",
+   "runtime": "claude",
+   "tool": "mcp__cypher__ls",
+   "input": {
+    "path": "."
+   },
+   "expect": {
+    "kind": "search",
+    "pattern": "",
+    "path": "."
+   }
+  },
+  {
+   "name": "mcp__cypher__grep: pattern and path (D3)",
+   "runtime": "claude",
+   "tool": "mcp__cypher__grep",
+   "input": {
+    "pattern": "foo",
+    "path": "src",
+    "glob": "*.rs"
+   },
+   "expect": {
+    "kind": "search",
+    "pattern": "foo",
+    "path": "src"
+   }
+  },
+  {
+   "name": "mcp__cypher__subagent: unknown subagent, input kept",
+   "runtime": "claude",
+   "tool": "mcp__cypher__subagent",
+   "input": {
+    "task": "review",
+    "agent": "reviewer"
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "subagent",
+    "input": {
+     "task": "review",
+     "agent": "reviewer"
+    }
+   }
+  },
+  {
+   "name": "mcp__cypher__ask_user: unknown ask_user",
+   "runtime": "claude",
+   "tool": "mcp__cypher__ask_user",
+   "input": {
+    "question": "Which?",
+    "options": [
+     {
+      "title": "A"
+     }
+    ]
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "ask_user",
+    "input": {
+     "question": "Which?",
+     "options": [
+      {
+       "title": "A"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "name": "mcp__cypher__request_permission: unknown request_permission",
+   "runtime": "claude",
+   "tool": "mcp__cypher__request_permission",
+   "input": {
+    "capability": "write",
+    "paths": [
+     "/etc/hosts"
+    ],
+    "reason": "r"
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "request_permission",
+    "input": {
+     "capability": "write",
+     "paths": [
+      "/etc/hosts"
+     ],
+     "reason": "r"
+    }
+   }
+  },
+  {
+   "name": "a bot tool (mcp__cypher__propose_plan): unknown propose_plan",
+   "runtime": "claude",
+   "tool": "mcp__cypher__propose_plan",
+   "input": {
+    "title": "T",
+    "steps": [
+     {
+      "title": "s"
+     }
+    ]
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "propose_plan",
+    "input": {
+     "title": "T",
+     "steps": [
+      {
+       "title": "s"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "name": "a memory tool (mcp__cypher__memory): unknown memory",
+   "runtime": "claude",
+   "tool": "mcp__cypher__memory",
+   "input": {
+    "command": "view",
+    "path": "/project/MEMORY.md"
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "memory",
+    "input": {
+     "command": "view",
+     "path": "/project/MEMORY.md"
+    }
+   }
+  },
+  {
+   "name": "mcp__cypher__read (Pi-only, D3; if ever seen): decodes as Pi read",
+   "runtime": "claude",
+   "tool": "mcp__cypher__read",
+   "input": {
+    "path": "a.txt"
+   },
+   "expect": {
+    "kind": "readFile",
+    "path": "a.txt"
+   }
+  },
+  {
+   "name": "an owner's MCP server's tool (not cypher): Mcp",
+   "runtime": "claude",
+   "tool": "mcp__github__create_issue",
+   "input": {
+    "title": "bug"
+   },
+   "mcpServers": [
+    "github"
+   ],
+   "expect": {
+    "kind": "mcp",
+    "server": "github",
+    "tool": "create_issue",
+    "input": {
+     "title": "bug"
+    }
+   }
+  },
+  {
+   "name": "an owner's server whose name is sanitized",
+   "runtime": "claude",
+   "tool": "mcp__my_server__lookup",
+   "input": {
+    "q": "x"
+   },
+   "mcpServers": [
+    "my-server"
+   ],
+   "expect": {
+    "kind": "mcp",
+    "server": "my-server",
+    "tool": "lookup",
+    "input": {
+     "q": "x"
+    }
    }
   }
  ]
