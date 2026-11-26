@@ -1,0 +1,439 @@
+# Runtimes: Pi for model providers, the Agent SDK for the Claude subscription
+
+Status: **design** (runtime redesign, phase 0, step 2, 2026-11-26). Nothing here is built.
+Step 1's evidence is in
+[prototypes/claude-runtime/RESULTS.md](../../prototypes/claude-runtime/RESULTS.md) (harness
+in [prototypes/claude-runtime/](../../prototypes/claude-runtime/), raw logs in
+`~/.cypher-development/runtime-redesign/`). Code references are against `origin/main`
+`e01dc9d6`. §12 says what step 1 changed; §14 lists the decisions left to the owner.
+
+Related: [Pi RPC harness](pi-rpc.md) (today's only harness),
+[Permission control](permission-control.md) and [Permission friction](permission-friction.md)
+(the policy this design moves), [chat2 sync](chat2-sync.md) (how transcripts reach devices),
+[Agent bots](agent-bots.md) and [Memory](memory.md) (tools the runtimes must carry).
+
+## 1. Why two runtime classes
+
+Today every chat runs on Pi (`crates/harness/src/pi.rs`). A Claude **subscription** model is
+a Pi provider, `claude-bridge/*`, served by `pi-claude-bridge`: per turn it starts a Claude
+Code (CC) process with `tools: []`, mirrors the Pi session onto a throwaway CC transcript in
+`~/.claude/projects/<cwd>/`, and hands Pi's tools to CC. That costs:
+
+- four Runtime patches only for the bridge (`pi-claude-bridge-context-files`,
+  `-response-model`, `-session-cleanup`, `-web-search`) plus `pi-web-search-claude-code`
+  and the `pi-agent-squad-prompt-options` workaround for prompts the bridge dropped;
+- a class of bugs from keeping two transcripts in step: the 2026-11-25 "Session boundary …
+  is absent from the transcript" wedge (late CC writers recreating a deleted mirror; fix
+  still unreleased, see the long comment in `pi-runtime/patches/pi-claude-bridge-session-cleanup.mjs`);
+- latency: step 1 measured the SDK ~0.5 s faster cold and ~0.3 s faster per warm turn than
+  the bridge (RESULTS.md §6), before Cypher's six extra extensions are loaded;
+- CC's own tools (WebSearch, WebFetch, Artifact) are out of reach without more patches.
+
+Model providers (API keys, OpenAI, Devin, NewAPI, …) have none of these problems: Pi *is*
+their agent loop. So:
+
+| Runtime class | Serves | Agent loop | Transcript truth | Driver |
+|---|---|---|---|---|
+| **Pi** (unchanged) | every model-type provider in Pi's catalogue | Pi | Pi session file (`--session-dir`) | `pi --mode rpc`, `crates/harness/src/pi/` |
+| **Claude** (new) | the owner's Claude subscription (OAuth) | Claude Code, via `@anthropic-ai/claude-agent-sdk` | CC transcript (one per chat, resumed by id) | a Node driver per chat, `crates/harness/src/claude/` (new) |
+
+One long-lived SDK `query()` per chat, with the prompt as a never-ending
+`AsyncIterable<SDKUserMessage>` — the shape step 1 ran for every experiment. Both classes
+share one policy service (§5) and one Cypher tool set (§6); the engine, journal, doc fold,
+sync and every client stay runtime-agnostic because both emit the same `AgentEvent`s.
+
+```mermaid
+flowchart LR
+  E["engine: session engine, journal, doc fold"] -->|"Harness trait"| PH["PiHarness"]
+  E -->|"Harness trait"| CH["ClaudeHarness (new)"]
+  PH -->|"pi rpc JSONL"| PI["pi process"]
+  CH -->|"driver JSONL"| DR["claude driver (Node)"]
+  DR --> SDK["SDK query() → claude child"]
+  PI --> POL["policy service (library)"]
+  DR --> POL
+  PI --> TOOLS["Cypher tools"]
+  DR --> TOOLS
+  TOOLS -->|"engine IPC: StartSubagent, BotTool, MemoryTool"| E
+```
+
+## 2. The runtime interface
+
+The engine-side seam stays the `Harness` trait (`crates/harness/src/lib.rs:212`): `run()`
+takes a `RunRequest` plus `RunControls` (input bridge, steering mailbox, interrupt token,
+`RunHostContext`) and returns a stream of `AgentEvent`s ending in `Done`. The Claude runtime
+implements it; nothing above `cypher-harness` learns a new verb except fork and handoff.
+
+| Operation | Today (Pi) | Claude runtime | Step-1 evidence |
+|---|---|---|---|
+| **start** | spawn `pi --mode rpc`, `prompt` (`session/run.rs:1153`) | spawn driver; driver calls `query({prompt: iterable, options})`, pushes the first `SDKUserMessage` with `uuid` = Cypher message id | 1a, 4c |
+| **send** (parked chat) | `prompt` with `streamingBehavior:"steer"` | push the next `SDKUserMessage` into the same iterable | 1c |
+| **steer** (mid-run) | `prompt` steer → `Steered` at next `message_start` (`pi.rs` header) | push into the iterable; CC folds it into the running turn at the next model call; the `result` lists every folded uuid in `user_message_uuids` | 1c |
+| **interrupt** | RPC `abort`, then SIGTERM/SIGKILL (`session/run.rs:817`) | `Query.interrupt()` (~100 ms); the driver remembers it asked, because the turn ends as `error_during_execution`, not "interrupted" | 1d, 1e |
+| **answer** | `extension_ui_request` → `InputRequested` (`session/ui.rs`) | canUseTool (or the `ask_user` tool) awaits `request_input`; ≥10 min waits are fine | 2c |
+| **resume** | `switch_session <path>` | `resume: <sessionId>`; tolerate CC's synthetic "interrupted" tool_result and "No response requested." entries | 1f |
+| **fork** | helper process aligning visible prompts by text (`crates/harness/src/pi/fork.rs`) | `forkSession(sid, {upToMessageId})` or `resume + resumeSessionAt + forkSession: true`; exact by uuid, ~7 ms | 4a–4c |
+| **handoff** | none | new session on the other runtime/host, seeded with a brief (§8) | — |
+
+The driver speaks a Cypher-owned JSONL wire on stdio, not Pi's RPC: control frames in
+(`send {uuid, text, attachments}`, `interrupt`, `answer {requestId, labels}`, `level`,
+`close`), and `AgentEvent` JSON out (the proto's serde shape, `crates/proto/src/agent.rs:566`)
+plus a few driver frames (`ready`, `policyAsk`, `reaped`). SDK churn is absorbed in the
+driver, which ships in the Runtime bundle next to the SDK it already contains; the Rust
+module is transport and process lifecycle only (StderrTail, SIGTERM→SIGKILL, the reap of
+§6.3). A cross-language vector file of driver output lines (`agent-events-v1.json` under
+`protocol/vectors/`, new) pins the TS emitter against the Rust decoder.
+
+### 2.1 SDK messages → AgentEvent
+
+| SDK message | AgentEvent | Notes |
+|---|---|---|
+| first `system/init` of a process | `SessionStarted {harness, model, tools, cwd, session_id}` | init is re-sent **every turn** (surprise 6): later ones only refresh model/tools |
+| `system/init.slash_commands` | `AvailableCommands` | |
+| `stream_event` `content_block_delta/text_delta` | `TextDelta` | API-chunk granularity (1a) |
+| `stream_event` `thinking_delta` | `ReasoningDelta` | Haiku 5.5 thinks by default (surprise 9) |
+| `stream_event` `input_json_delta` | — | the tool call is emitted whole from the `assistant` message (~10 ms before policy runs, 1b) |
+| `stream_event` `message_start` after a folded steer | `Steered {prev, next}` | the engine splits the doc entry there; exact trigger still to verify (§15) |
+| `assistant` content `tool_use` | `ToolCall {id: tool_use.id, call}` (§4) | |
+| `assistant` message end (grouped by `message.id`) | `AssistantMessageCompleted {id, model}` | `model` = what the API said answered (replaces the `response-model` patches) |
+| `user` content `tool_result` | `ToolResult {id, is_error, output (capped), permission}` | `permission` comes from the policy record for that `tool_use_id` |
+| Cypher tool side channel (§6) | `ToolProgress {id, output}` | throttled per id like `on_tool_update` (`session/run.rs:496`) |
+| `user` synthetic `[Request interrupted …]` | — | dropped; the driver's own interrupt flag labels the turn |
+| `system/compact_boundary` | `ContextUsage` refresh + `Notice` "Context compacted" | as Pi's `compaction_end` (`session/run.rs:317`) |
+| `system/thinking_tokens`; rate-limit status messages | dropped; `Notice` | the rate-limit warning the bridge's `notify` gives today |
+| `result` `success` | `Usage`, `ContextUsage`, then `Done {Completed, result, session_id}` | `user_message_uuids` retires every steer the turn folded |
+| `result` `error_during_execution` after our interrupt | `Done {Interrupted}` | |
+| `result` other errors, driver EOF | `Error` + `Done {Errored}` | the next send resumes by id (1f) |
+| canUseTool waiting for the owner | `InputRequested` / `InputResolved` | built by the policy service's ask adapter (§5.2) |
+
+## 3. Process model of a Claude chat
+
+```mermaid
+sequenceDiagram
+  participant Eng as engine
+  participant Drv as driver (Node, per chat)
+  participant CC as claude child (SDK)
+  participant Pol as policy (in driver)
+  participant T as Cypher tool (in driver)
+  Eng->>Drv: spawn (own process group), send {uuid, text}
+  Drv->>CC: SDKUserMessage {uuid}
+  CC-->>Drv: assistant tool_use
+  Drv-->>Eng: ToolCall
+  CC->>Pol: PreToolUse
+  Pol-->>CC: allow / deny / rewrite / ask
+  CC->>Pol: canUseTool (only on ask or CC's own prompt)
+  Pol-->>Eng: InputRequested (owner's phone)
+  Eng-->>Pol: answer
+  CC->>T: MCP call (in-process, AbortSignal)
+  T-->>Eng: ToolProgress (side channel)
+  T-->>CC: result
+  CC-->>Drv: tool_result, deltas, result
+  Drv-->>Eng: ToolResult, TextDelta, Done
+```
+
+- One driver per chat, parked between turns while the chat's mailbox lives — the same
+  lifecycle as a Pi child today. Crash containment and per-chat env (`CYPHER_CHAT_ID`,
+  `CYPHER_TASK_ID`, `CYPHER_OWNER_WORDS`, level file; `crates/harness/src/pi/spawn.rs`) carry
+  over unchanged. Cost: driver Node plus a CC child (~230–260 MB for a parked `prewarm()`
+  spare, RESULTS.md API table); `prewarm()` stays off until measured.
+- Options every session sets (step 1's working set): `tools` allowlist (§4),
+  `mcpServers: {cypher: createSdkMcpServer(...)}`, `canUseTool` + `hooks.PreToolUse` → policy,
+  `includePartialMessages: true`, `settingSources: []`,
+  `settings: {disableClaudeAiConnectors: true}`, `env: {...process.env,
+  ENABLE_CLAUDEAI_MCP_SERVERS: "false", CLAUDE_CODE_ARTIFACT: <per §4>}` (`env` *replaces* the
+  child env), `disallowedTools` for anything CC adds unasked, `systemPrompt` preset +
+  append (§7), `cwd` = the chat's cwd.
+- The driver must be the long-lived owner: in-process MCP tools die with it (RESULTS.md
+  "Why in-process MCP").
+
+## 4. Tool kinds
+
+Rule: CC runs only **read-only built-ins and its web tools**; anything that writes or
+executes is a Cypher tool, so the same enforcement code (checked filesystem operations,
+Landstrip for shell) runs on both runtimes. `tools` is a real allowlist for built-ins (5c);
+`Bash`, `Edit`, `Write`, `Agent`/`Task`, `NotebookEdit`, `ExitPlanMode` stay out.
+
+| Tool the model sees | Runtime | `ToolCall` variant (`crates/proto/src/agent.rs:252`) | Policy entry | Parallel |
+|---|---|---|---|---|
+| `Read` | CC built-in | `ReadFile {path}` | PreToolUse only (auto-allowed in cwd, 2a) | CC decides |
+| `Grep` | CC built-in, or Cypher `grep` (decision D3) | `Search {pattern, path}` | PreToolUse only in cwd | CC decides |
+| `Glob` | CC built-in | `Glob {pattern}` | PreToolUse | CC decides |
+| `WebSearch` | CC built-in | `WebSearch {query}` | PreToolUse → canUseTool | — |
+| `WebFetch` | CC built-in | `WebFetch {url, prompt}` | PreToolUse → canUseTool | — |
+| `TodoWrite` | CC built-in | `Todo {items}` under `LIVE_PLAN_TOOL_ID` | PreToolUse | — |
+| `Artifact` (publish/delete on claude.ai) | CC built-in, off by default (D4) | `Unknown {name:"artifact", input:{title,url,action}}` | PreToolUse → canUseTool; outward-facing, so the floor asks | — |
+| `ArtifactComments`, `ArtifactData` | CC adds them with Artifact | `Unknown {name}` | `disallowedTools` unless D4 wants them | — |
+| `mcp__cypher__bash` | Cypher | `Exec {command}` | PreToolUse → canUseTool | no |
+| `mcp__cypher__read/write/edit/ls/find/grep` | Cypher | `ReadFile` / `WriteFile` / `EditFile` / `Search` / `Glob` | PreToolUse + checked fs ops at execution | read-only ones yes |
+| `mcp__cypher__subagent` | Cypher | `Unknown {name:"subagent"}` (as Pi today, `crates/doc/src/parts.rs:558`) | PreToolUse → canUseTool | **yes** (`readOnlyHint`) |
+| `mcp__cypher__ask_user`, `request_permission` | Cypher | `Unknown` (as Pi today) | own flow | — |
+| bot / memory tools | Cypher | `Unknown` / `Mcp` (as Pi today) | per-call engine checks | read-only ones yes |
+| owner's MCP servers (Settings → MCP) | passed as stdio/http `mcpServers` | `Mcp {server, tool, input}` | `toolOverride` as today | per server's hints |
+
+The Rust mapping is a table, like `pi_typed_call` (`crates/harness/src/pi/wire.rs:294`); the
+driver strips the `mcp__cypher__` prefix so a Cypher tool decodes exactly as its Pi twin. A
+cross-language vector `tool-kinds-v1.json` (new, `protocol/vectors/`) lists `(runtime, name,
+input) → ToolCall` and runs in the Rust harness and the iOS chip tests.
+
+## 5. The policy service
+
+### 5.1 What moves
+
+`pi-runtime/extensions/cypher-permissions/` (~24k lines) is already a library behind a thin
+Pi extension: `Permissions` (`core.ts:718`) decides from a `RequestContext`
+(`cypher-permissions.ts:141`), and the Pi-specific parts are few. Extraction = move the
+folder to a runtime-neutral package (`pi-runtime/policy/`, shipped in the same bundle) and
+give it a host adapter instead of Pi's `ExtensionContext`:
+
+| `RequestContext` today | Pi host adapter | Claude host adapter |
+|---|---|---|
+| `ui.select(title, options)` | `ctx.ui.select` → `extension_ui_request` | `policyAsk` frame → engine `InputRequested`; resolves inside canUseTool |
+| `branch()` (conversation for the judge, owner turns) | `sessionManager.getBranch()` | the driver's running transcript (user texts by uuid, recent tool calls) |
+| `complete(system, prompt)` (the judge, `core.ts:1255`) | `ctx.modelRegistry.stream` | a one-off tool-less SDK `query()` (what `cypher-permissions-replay/eval/models.mjs` already does live) |
+| `appendEntry` (chat grants, roots, created records) | Pi custom session entries | a per-chat sidecar JSONL next to the CC transcript; copied on fork |
+| `abort()` | `ctx.abort()` | `Query.interrupt()` |
+| `signal`, `toolCallId`, `cwd` | as today | canUseTool `signal`, `toolUseID`, `cwd` |
+
+Everything already file-backed and cross-process stays where it is: `permissions.json`,
+the level file (`level.ts`), the ledger, denials, audit log, task ids.
+
+### 5.2 Process model and order of calls
+
+The policy runs **in-process in each runtime's host process** (the Pi child via its
+extension; the driver via its hooks), one `Permissions` per chat process, exactly as today.
+Not a daemon: both hosts are Node, the state is already file-backed for cross-chat rules,
+a daemon would add an IPC hop and a single point of failure to every tool call, and
+in-process is also what makes `mcpServer.source === "sdk"` a trust anchor.
+
+On the Claude runtime the **PreToolUse hook is the entry point** for every call (2a):
+
+1. PreToolUse → `policy.decide(tool, input)` → `allow` (with optional `updatedInput`),
+   `deny` (reason reaches the model), or `ask`.
+2. `ask` forces canUseTool even for auto-allowed reads (step `read-secret-ask`); canUseTool
+   then runs the slow part — judge, owner question — and returns `allow`/`deny`.
+3. A canUseTool call the hook did not route (CC's own prompt, e.g. Read outside cwd) is
+   answered from the hook's recorded decision for the same `tool_use_id` (the two calls
+   share it, 2d); CC's `suggestions` are ignored. Whether a hook `allow` suppresses CC's
+   own prompt is not yet verified (§15).
+4. Cypher tools re-check at execution (checked fs ops, Landstrip), so a policy bug in
+   step 1 cannot widen what a write or command touches.
+
+Long waits stay in canUseTool (10.5 min verified, 2c); PreToolUse answers fast (75 s
+verified, longer untested). Rewrites work in both (2b), but the model notices them, so the
+policy prefers deny-with-reason and, when it does rewrite, says so in the result.
+
+### 5.3 Keeping the eval sets green
+
+- Phase 1 moves code, not behaviour: every suite in `pi-runtime/package.json` `test` (the
+  `cypher-permissions-*.test.mjs` family, replay against `audit-2026-11.json`) and the
+  staged suites keep importing the same sources from the new path and must pass unchanged.
+- **Parity suite** (new): every replay and eval case is fed through both adapters — the Pi
+  `tool_call`/`execute` path and a fake SDK that calls PreToolUse then canUseTool with the
+  CC tool vocabulary — asserting the same outcome, reason class and owner question. The
+  pairs (Pi `bash` ↔ `mcp__cypher__bash`, Pi `read` ↔ CC `Read`, …) live in one JSON table
+  shared by both, `policy-calls-v1.json`.
+- `cypher-permissions-replay/eval/` (blind, mutation, red-team sets) gains a `--runtime
+  claude` switch; live judge runs stay manual (they need the network and the account).
+
+## 6. The Cypher tools
+
+### 6.1 One tool module, two adapters
+
+Tools are defined once (name, JSON schema, `handler(args, {signal, progress, toolUseId, chat})`)
+and registered by two adapters: a Pi extension (`registerTool`) and the in-process SDK
+server (`createSdkMcpServer` + `tool()`; the adapter converts the JSON schema to the zod
+shape `tool()` wants). The file and shell tools reuse Pi's own factories
+(`createBashToolDefinition`, `createReadToolDefinition`, … from
+`@earendil-works/pi-coding-agent`) wrapped with the checked operations, as
+`cypher-permissions.ts` does today — so the model-facing schemas and the enforcement are
+identical on both runtimes.
+
+| Tool | Source today | Notes |
+|---|---|---|
+| `bash` (exec) | `cypher-permissions.ts` + Landstrip | streams stdout/stderr lines as `ToolProgress`; 15-min run verified (3a); cancel via `extra.signal` (1e) |
+| `read`, `write`, `edit`, `ls`, `find`, `grep` | `cypher-permissions.ts` | checked fs ops; `apply_patch` stays Pi-only (Codex tools) |
+| `subagent` | `pi-agent-squad` + `cypher-host.ts` patch | calls `StartSubagent` / `WatchAgentEvents` / `QueueCommand` (`crates/rpc/src/lib.rs:310`) directly; `readOnlyHint: true` |
+| `ask_user` | `pi-ask-user` | `request_input` with options, as Pi's dialog |
+| `request_permission` | `cypher-permissions.ts:581` | |
+| bot tools (28) | `crates/harness/src/pi/bot-tools.ts` | engine `BotTool` RPC; bot runs only |
+| `memory`, `search_history`, `read_history` | `crates/harness/src/pi/memory.ts` | engine `MemoryTool` RPC |
+
+`readOnlyHint: true` is set on every tool that must run concurrently (`subagent`,
+`read_session`, `wait_for_session`, the read-only bot and memory tools). It only lets CC
+run them in parallel (3b); it does **not** skip canUseTool, but because CC would treat it as
+"safe", every decision for these tools must come from our policy, never CC's heuristics.
+
+### 6.2 Progress
+
+Cypher tools write progress to an in-process side channel keyed by `tool_use_id`; the
+driver turns it into `ToolProgress`. Progress notifications do not reach the model and do
+not extend timeouts (3a). How a handler learns its `tool_use_id`: the MCP `extra._meta`
+(present, contents not yet read), else the PreToolUse record of the same tool name and
+input that ran ~10 ms earlier (1b). To verify in phase 2.
+
+### 6.3 Process ownership
+
+`kill -9` of driver + CC orphaned the exec's grandchild (1f, surprise 5). So:
+
+- the engine spawns the driver in its own process group;
+- `bash` spawns each command in a new process group and records `(pgid, chat, tool_use_id)`
+  in a per-chat pid file under the runtime state dir;
+- on driver exit (any cause) and at engine boot, the engine kills every recorded group
+  that is still alive and was started by that driver (pid + start time, against pid reuse),
+  then emits `reaped`;
+- a resumed turn sees CC's synthetic "interrupted" tool_result, which is the truth.
+
+The same sweep is worth applying to Pi's bash; it is not required for parity.
+
+### 6.4 Subagents as child chats on any runtime
+
+The `subagent` tool asks the engine for a child chat (`StartSubagent`), exactly like
+`pi-runtime/patches/pi-agent-squad-cypher-host/cypher-host.ts`. The child's runtime comes
+from its own model (a Claude-subscription model → Claude runtime, else Pi), so a Claude
+parent can run a Pi child and the reverse. Profiles (`agents/<name>.md`,
+`crates/engine/src/pi/subagents.rs`) keep their format; their `tools` names map through the
+same table as §4. The `ChildChat` metadata (`crates/proto/src/entities.rs:44`) and the
+inspector stay as they are.
+
+## 7. The prompt addendum
+
+`systemPrompt: {type: "preset", preset: "claude_code", append}`. `append` is built by the
+engine in the same order Pi's addendum uses, and kept byte-stable across turns (cache):
+
+1. what the chat renders (`crates/harness/src/pi/chat-rendering.ts`) and file-reference
+   rules (`pi-runtime/extensions/cypher-file-references.ts`);
+2. tool notes: the shell is `bash` (Cypher's), files are written with Cypher's tools,
+   delegation goes through `subagent`; the squad's delegation guard
+   (`pi-agent-squad-prompt-options` today);
+3. context files: the cwd's `AGENTS.md` / `CLAUDE.md` and the agent dir's, never an
+   ancestor's, never `CLAUDE.local.md` — CC loads none itself under `settingSources: []`,
+   so Cypher passes Pi's list (the rule of `pi-coding-agent-cwd-context-files.mjs`);
+4. the owner's system prompt (see [System prompt](../features/system-prompt.md));
+5. `RunHostContext::appended_prompt()` (`crates/harness/src/lib.rs`): profile prompt (child,
+   bot, memory pass) then the memory section;
+6. `/explain` and other per-chat modes, when on.
+
+Not carried in phase 2: message translation (`cypher-translation.ts` is a Pi render
+side-band) and Fast mode; the picker hides them on Claude chats until ported.
+
+## 8. Handoff: model switch and host change
+
+A chat's transcript truth lives in one runtime, so changing class is a **one-time
+handoff**, never a live translation of transcripts:
+
+- **When:** the owner picks a model of the other class; a chat moves to another device
+  ([Moving sessions](../features/session-migration.md)) whose runtime cannot resume the
+  file; a legacy `claude-bridge` chat is sent to after phase 4.
+- **What:** the engine builds a brief from the doc (the source of display truth): the user
+  messages and final answers verbatim, tool calls as their one-line chips, the live plan,
+  open questions, capped to a budget; optionally condensed by a model, reusing the
+  [Context recovery](../features/context-recovery.md) machinery. It opens a fresh session
+  on the target and prefixes the brief to the next user message as hidden context.
+- **Record:** the chat row keeps the old session id per runtime, and the doc gets a
+  `Notice` "Continued on Pi from a summary of the earlier conversation". Switching back
+  resumes the old session and hands off only what happened since.
+- Host change between two Claude-runtime devices may copy the CC transcript instead
+  (cheap, lossless) once phase 3 verifies CC resumes it under another cwd; the CC store is
+  cwd-keyed, like the `harness_session_cwd` guard (`crates/proto/src/entities.rs:179`).
+
+## 9. Multi-device
+
+- **Steer and answers from iOS / other desktops** already arrive at the host engine
+  (`QueueCommand` → mailbox → `SteerMessage`; answers → `request_input`). The Claude runtime
+  consumes the same `RunControls`, so nothing changes on clients.
+- **Fork mapping:** Cypher's user entry ids are UUIDs (`crates/engine/src/util.rs:17`,
+  iOS `UUID()`), and the uuid we set on `SDKUserMessage` becomes the transcript uuid (4c), so
+  user messages need no table. Per turn the driver records the last assistant uuid (where
+  `user_message_uuid` = ours) in the chat's runtime state. "Fork before message *m*" =
+  `forkSession(upToMessageId: m)`; "edit turn *n*" = `resumeSessionAt: <turn n−1 last
+  assistant uuid>, forkSession: true`. A fork re-maps every CC uuid, so the new chat keeps
+  its own map. `PiSessionForkRequest` (`crates/proto/src/session_fork.rs:167`) gains a
+  runtime-neutral sibling keyed by message id (additive).
+- **Old clients:** new behaviour reaches them only as existing shapes. No new `ToolCall`
+  variant: shipped desktops decode the tool part with the strict serde enum, so a new
+  `kind` would not decode; new tools ride `Unknown {name}` (rendered as a generic tool chip
+  by desktop and by iOS's `default: "Tool"`, `apps/ios/Cypher/Transcript/ToolChipContent.swift`)
+  until a client knows them. The chat's harness id must also decode on 0.4.7: see D1.
+- **Versioning:** the driver reports its wire version in `ready`; the Rust side refuses an
+  unknown major. The Runtime's `release.json` min-app gate covers the bundle.
+
+## 10. Sessions on disk
+
+- CC transcripts: by default `~/.claude/projects/<cwd>/<id>.jsonl`, beside the owner's own
+  CLI sessions (visible to `claude --resume`). Preferred: a Cypher-owned store under the
+  profile (`sessionStore` / `persistSession` options exist, not exercised; or
+  `CLAUDE_CONFIG_DIR`, whose effect on Keychain OAuth is unverified). Decision D2.
+- Deleting or archiving a chat deletes its transcript with `deleteSession` — the job the
+  bridge's session-cleanup patch did for mirrors, but for one file the driver owns, with no
+  late-writer race: the engine deletes only after the driver and its CC child have exited.
+- Per-chat runtime state (uuid map, policy sidecar, pid file) sits next to it.
+
+## 11. What gets deleted, and when
+
+| Item | Deleted in | Condition |
+|---|---|---|
+| `pi-claude-bridge` and `pi-web-search-claude-bridge` packages | phase 4 | no chat on `claude-bridge/*` without a completed handoff path |
+| patches `pi-claude-bridge-context-files`, `-response-model`, `-session-cleanup`, `-web-search`, `pi-web-search-claude-code` (+ staged tests) | phase 4 | with the packages |
+| the unreleased boundary-race fix (`cypher/session-boundary-fix`) | not shipped if phase 4 lands first | owner decision D6 |
+| `claude-bridge` special cases in Rust/Swift (`crates/engine/src/pi/providers.rs`, `web_search.rs`, `crates/harness/src/pi/models.rs`, `apps/ios/Cypher/Models/HarnessCatalog.swift`, …) | phase 4 | |
+| `pi-agent-squad` + its four patches (`cypher-host`, `model-options`, `permission-tool`, `prompt-options`) | after phase 4 | once Pi also uses the Cypher `subagent` tool (D5) |
+| `crates/harness/src/pi/bot-tools.ts`, `memory.ts` as separate extensions | phase 1 | folded into the shared tool module |
+
+Pi itself, its file-tool patches (`grep-spawn-hook`, `codex-tools-permissions`,
+`cwd-context-files`), `pi-ai-response-model` and every model provider stay.
+
+## 12. What step 1 changed in the design
+
+| Step-1 result | Assumed before | Design now |
+|---|---|---|
+| 2a **partial**: canUseTool never fires for Read/Grep inside cwd, including a secret file | canUseTool is the single policy point | PreToolUse is the entry point for every call; `ask` routes into canUseTool for owner waits (§5.2) |
+| 2c + hook test: canUseTool waits 10.5 min; PreToolUse only tested to 75 s | either callback can wait | hook decides fast; all owner waits live in canUseTool |
+| 2b: rewrites work but the model notices | silent rewrites are fine | prefer deny-with-reason; a rewrite is announced; Artifact's `__artifact*` keys force input spreading |
+| 3b **partial**: two MCP calls in one message ran serially | parallel subagents for free | `readOnlyHint: true` on every concurrent tool, and policy must not lean on CC's read-only heuristics (§6.1) |
+| 1f leak: `kill -9` orphaned the exec grandchild | the SDK cleans up | engine-owned process groups, pid file, sweep on exit and boot (§6.3) |
+| 1f: CC inserts synthetic entries on resume / interrupt | transcript holds only real turns | mapper drops/labels them; fork map tolerates them |
+| 1d: interrupt ends as `error_during_execution` | an "interrupted" result | driver tracks its own interrupt to emit `Done {Interrupted}` |
+| surprise 6: `system/init` every turn | once per process | `SessionStarted` only on the first |
+| surprise 1: claude.ai connectors load despite `settingSources: []` | `settingSources: []` isolates | `ENABLE_CLAUDEAI_MCP_SERVERS=false` + `disableClaudeAiConnectors` always; init's tool list is checked against the allowlist and a stray tool fails the start |
+| 5a: Artifact is `sdk_default_off`, adds two tools, delete is separately gated | Artifact is just a built-in | explicit env, `disallowedTools` for the extras, outward-facing publish goes through the floor; default off (D4) |
+| 4c: our `uuid` becomes the transcript uuid | a Cypher↔CC uuid table | no table for user messages; only last-assistant uuids are stored (§9) |
+| 3a: progress notifications don't reach the model or extend timeouts | MCP progress for live output | Cypher's own side channel for `ToolProgress`; explicit server `timeout` only if a cap is wanted |
+
+## 13. Build plan
+
+Each phase ships alone; phases 1–3 change nothing for a user who has not turned the flag on.
+
+| Phase | Ships | Flag | Tests | Size | Risks |
+|---|---|---|---|---|---|
+| **1. Extract policy service + Cypher tools; Pi uses them** | `pi-runtime/policy/` package and the shared tool module; the Pi extension and `bot-tools.ts`/`memory.ts` become adapters. No behaviour change | none (refactor) | all `test` and `test:staged` suites unchanged; new parity suite (Pi adapter only so far, fake-SDK adapter stubbed); `tool-kinds-v1.json` for Pi names | ~1–1.5 weeks; mostly moves, ~1.5k lines of adapters/tests | a silent behaviour change in the move (mitigated by the replay suites and a before/after eval run); bundle layout change needs a Runtime release |
+| **2. Claude runtime behind a flag** | Node driver (~1.5k lines TS), `crates/harness/src/claude/` (~1k Rust), registry entry, picker group "Claude subscription", additive proto (neutral fork request, harness marker), `agent-events-v1.json` | Settings → Agents → "Run Claude models natively (beta)", off; dev env override | driver unit tests against a fake `query()`; Rust tests with a scripted driver (as `crates/harness/tests/pi.rs` scripts pi); parity suite through the fake-SDK adapter; a manual live smoke reusing the step-1 experiments | ~2–3 weeks | `tool_use_id` correlation (§6.2); steer boundary timing; SDK/CLI version drift (pin the SDK in the bundle); Keychain OAuth in a non-default config dir |
+| **3. Parity + dogfood** | handoff (§8), fork/edit on Claude chats, host-change copy, subagents across runtimes, translation/fast-mode decision, old-client checks on 0.4.7 desktop + iOS 48 | flag on for the owner's devices | live eval `--runtime claude`; a parity checklist per feature (steer from iPhone, answer from iPhone, fork, edit, compact, interrupt mid-tool, kill -9 + resume, 15-min exec, 2 parallel subagents) | ~2 weeks of use, fixes as found | gaps only real use finds (rate limits, compaction, long chats); model notices policy behaviour differently |
+| **4. Default + delete the bridge** | flag defaults on; `claude-bridge/*` chats hand off on next send; §11 deletions | flag kept one release as an escape hatch, then removed | the suites minus bridge staged tests; release checklist | ~1 week + one release cycle | a bridge-only feature someone relied on; Runtime + desktop + iOS must ship together (min-version gate) |
+
+## 14. Open owner decisions
+
+| # | Decision | Recommendation |
+|---|---|---|
+| D1 | Harness id for the Claude runtime: revive `claude-code` (decodes on every shipped client; `crates/engine/src/registry.rs:22` lists it as retired) with a marker that tells new chats from legacy ACP ones, or add a new id (fails to decode on 0.4.7 desktops) | revive `claude-code` + marker; legacy chats hand off |
+| D2 | Where CC transcripts live: the owner's `~/.claude/projects` or a Cypher-owned store | Cypher-owned, if phase 2 shows OAuth still works there |
+| D3 | `Grep`/`Glob`: CC built-ins (model knows them; only input-level policy, and ripgrep reads every file under the path) or Cypher's `grep`/`find` (fs-checked, sensitive files excluded) | Cypher's `grep`; keep CC `Read` and `Glob` |
+| D4 | CC's Artifact (publishes to claude.ai, outward-facing) next to Cypher's own in-chat artifacts | off; if on, publish always asks and delete is enabled |
+| D5 | Should Pi move to the Cypher `subagent` tool too, so `pi-agent-squad` and its four patches can go | yes, after phase 4 |
+| D6 | Release the boundary-race fix for the bridge now, or wait for phase 4 | release it: phase 4 is weeks away |
+| D7 | Handoff brief: verbatim doc digest only, or also a model-written summary | digest by default; model summary when the digest exceeds the budget |
+| D8 | Translation and Fast mode on Claude chats in phase 2 | hidden on Claude chats until ported |
+| D9 | Claude-runtime cost of a parked chat (driver + CC child, a few hundred MB): park and close after idle like Pi, or keep warm | close after the same idle grace as Pi; resume is ~0.3 s |
+
+## 15. Not verified yet
+
+Carried from RESULTS.md "Not run", plus what this design adds:
+
+- how a Cypher tool handler learns its `tool_use_id` (`extra._meta` contents);
+- exactly when a folded steer starts the next assistant message (for `Steered`), and
+  `priority`/`shouldQuery` on injected messages;
+- `kill -9` mid-generation (expected loss: unflushed text);
+- whether a PreToolUse `allow` skips CC's own canUseTool prompt (step 1's hook mostly
+  passed with `{}`);
+- PreToolUse waits beyond 75 s; `sessionStore` / `CLAUDE_CONFIG_DIR` with Keychain OAuth;
+- resuming a copied transcript under another cwd (host change);
+- the deleted artifact URL, fetched afterwards;
+- latency with Cypher's own extensions loaded on the bridge side.

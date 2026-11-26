@@ -1,5 +1,7 @@
 # Claude runtime prototype: results (runtime redesign, phase 0, step 1)
 
+The design built on these results: [docs/design/runtimes.md](../../docs/design/runtimes.md).
+
 Run on 2026-11-26, 08:54–09:42 UTC, on the shared Mac mini, with the owner's real Claude subscription (OAuth from the Keychain).
 
 - **SDK:** `@anthropic-ai/claude-agent-sdk` 0.3.321, copied from the installed Pi runtime with `cp -c -R` (gitignored `node_modules/`). It bundles Claude Code CLI **2.1.321** (`claude-agent-sdk-darwin-arm64/claude`).
