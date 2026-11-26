@@ -639,3 +639,29 @@ On `cypher/runtime-redesign-phase2` (commit only):
   marked `claude-code` chat with model `<model>`; an unmarked `claude-code` chat stays retired.
 - Left for 2b/3: the picker group (Claude chats show the bare CC id meanwhile), forks and side
   chats of a native chat (they start unmarked), handoff.
+
+### 15.3 Phase 2a live smoke (2026-11-26)
+
+Private dev instance `claude-native` (real Pi harness, staged Runtime 1.5.2.6 with this
+branch's driver, `CYPHER_CLAUDE_NATIVE=1`, Haiku 5.5 on the owner's subscription); shots in
+`~/.cypher-development/runtime-redesign/phase2/shots/`.
+
+- Seen on screen: streamed text and thinking (thinking only after `--thinking-display
+  summarized`: CC asks the API for `omitted` by default, so every thinking block arrived
+  empty), a minute-long bash run, an edit and its diff (the turn's changes, as on Pi), a floor
+  ask answered from the UI (secret upload, Deny), WebSearch + WebFetch, Artifact publish and
+  delete each asking (Allow once; the delete's tool result confirms it), a steer folded into
+  the running turn, Stop, and a restart of engine + UI followed by a send that resumed the
+  same CC session id.
+- Permission control is off on a fresh device (`permissions.json` without `enabled: true`):
+  then the driver enforces nothing, exactly as Pi without the extension; a secret upload ran
+  unasked until it was switched on in Settings → Permissions. The driver reads the switch at
+  its start, so a running native chat takes it at its next driver start (Stop or restart).
+- Live bash output: the driver emits ToolProgress (4 ticks seen on its stdout) and the doc
+  fold keeps `Tool.progress`, but the desktop transcript renders no progress for any harness
+  (`crates/ui/src/transcript/rows.rs` `tool_item` ignores it); Pi chats show the same.
+- Stop ends the run and the driver (by design, as Pi's run); the next send respawns it with
+  `resume`.
+- First token (QueueCommand → first TextDelta over `WatchAgentEvents`, Haiku 5.5, reasoning
+  low): cold (first send after an engine restart) native 2.55–2.74 s vs bridge 2.72–3.14 s;
+  warm native 0.80–0.89 s vs bridge 1.21–1.63 s.
