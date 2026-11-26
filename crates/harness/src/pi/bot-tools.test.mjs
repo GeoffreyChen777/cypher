@@ -44,7 +44,7 @@ process.env.CYPHER_ENGINE_CLIENT_MODULE = client;
 process.env.CYPHER_BOT_ID = "bot-1";
 process.env.CYPHER_CHAT_ID = "bot-chat";
 
-const { default: extension, PLAN_LIMITS } = await import("./bot-tools.ts");
+const { default: extension, PLAN_LIMITS, BOT_TOOL_DESCRIPTORS } = await import("./bot-tools.ts");
 const tools = new Map();
 const handlers = new Map();
 extension({
@@ -138,4 +138,31 @@ test("a routine's prompt and a shortcut's request carry their cap", () => {
     assert.equal(field.maxLength, PLAN_LIMITS.PROMPT_MAX);
     assert.match(field.description, /at most 4,000 characters$/);
   }
+});
+
+test("the tools are descriptors in the shared module's shape, registered through the Pi adapter", async () => {
+  // pi-runtime/tools/tool.ts `CypherTool` (docs/design/runtimes.md §6.1): name, label, description, schema, handler.
+  assert.deepEqual(BOT_TOOL_DESCRIPTORS.map((tool) => tool.name), [...tools.keys()]);
+  for (const descriptor of BOT_TOOL_DESCRIPTORS) {
+    for (const key of ["name", "label", "description"]) assert.equal(typeof descriptor[key], "string", `${descriptor.name}.${key}`);
+    assert.equal(typeof descriptor.parameters, "object", descriptor.name);
+    assert.equal(typeof descriptor.handler, "function", descriptor.name);
+    // What Pi receives is the descriptor without the shared module's own fields.
+    const registered = tools.get(descriptor.name);
+    assert.ok(!("handler" in registered) && !("readOnly" in registered), descriptor.name);
+    assert.equal(registered.parameters, descriptor.parameters, descriptor.name);
+  }
+  // Read-only ones may run beside other calls (the SDK adapter's readOnlyHint); nothing that changes state is.
+  const readOnly = BOT_TOOL_DESCRIPTORS.filter((tool) => tool.readOnly).map((tool) => tool.name);
+  assert.ok(readOnly.includes("read_session") && readOnly.includes("wait_for_session"));
+  for (const name of readOnly) assert.match(name, /^(list_|get_|read_|search_|session_activity|project_git|wait_for_session)/);
+  // The handler is the same call execute makes.
+  const calls = [];
+  globalThis.botToolsEngine = async (method, params) => {
+    calls.push({ method, params });
+    return { text: "ok" };
+  };
+  const listed = BOT_TOOL_DESCRIPTORS.find((tool) => tool.name === "list_work");
+  assert.deepEqual((await listed.handler({}, { toolUseId: "call-9" })).content, [{ type: "text", text: "ok" }]);
+  assert.deepEqual(calls, [{ method: "BotTool", params: { chatId: "bot-chat", tool: "list_work", args: {}, toolCallId: "call-9" } }]);
 });
