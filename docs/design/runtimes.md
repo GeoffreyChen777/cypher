@@ -612,3 +612,30 @@ logs in `~/.cypher-development/runtime-redesign/phase2/e7-<probe>/`; details in 
 | d. `CLAUDE_CONFIG_DIR` / `sessionStore` / `persistSession` and Keychain OAuth (D2) | a Cypher-owned config dir holds and resumes the transcript, but OAuth fails there ("Not logged in"); `sessionStore` only mirrors, `persistSession: false` disables resume; so D2's fallback `~/.claude` | §3, §10, §14 D2 |
 | e. Fast mode per session | `settings.fastMode` at start, `applyFlagSettings({fastMode})` live; `fast_mode_state`/`fast_mode_disabled_reason` on init and result; Opus 5.5/Fable 5.2 support it, Haiku/Sonnet 5.5 do not; the owner's account says `extra_usage_disabled` | §7.1, wire `level` |
 | f. When a folded steer starts the next assistant message; `priority` | `command_lifecycle started` for the steer's uuid, right after the running tool's result, ~1 s before the next `message_start`; `priority: "now"` cancels the running tool and turn and runs the steer as its own turn, so the driver never sets it | §2.1, §3, wire notes |
+
+### 15.2 Phase 2a delivered: the Rust side (2026-11-26)
+
+On `cypher/runtime-redesign-phase2` (commit only):
+
+- `crates/harness/src/claude/` (`ClaudeHarness`, harness id `claude-code`): spawns
+  `node <runtime>/claude-driver/main.mjs` (`<runtime>` = `pi-runtime/current`, Node =
+  `<runtime>/bin/node`; `CYPHER_CLAUDE_DRIVER` overrides the entry point for dev) in its own
+  process group, with a Pi child's per-chat env plus `CYPHER_PERMISSION_LEVEL_FILE` and
+  `CYPHER_CLAUDE_PID_FILE` (`<device root>/claude-runtime/<chat>/pids.jsonl`, §6.3). Handshake,
+  pass-through of event lines (Pi's ToolResult cap and ToolProgress throttle), `policyAsk` →
+  `request_input` → `answer`, steering → `send`, interrupt → `interrupt` then group
+  SIGTERM/SIGKILL, `close` when the mailbox closes while parked (D9), `apply_level` → `level`
+  frame, crash → Error + Done {errored} with the last session id. The pid-file sweep runs when
+  a driver exits and at engine boot, guarded by the leader's start time.
+- The driver maps tool calls; Rust keeps the same table as `claude_typed_call`, checked
+  against every `runtime: "claude"` row of `tool-kinds-v1.json`. `agent-events-v1.json` is
+  decoded on the Rust side too (`crates/harness/src/claude/tests.rs`).
+- D1: `Chat.runtime = "claude-sdk"` (additive) marks a native chat. The registry's
+  `claude-code` slot is hidden (never listed, enabled or toggled). Flag: Settings → Agents →
+  "Run Claude models natively (beta)" (`claudeNative` in `harness-prefs.json`, off by default;
+  `CYPHER_CLAUDE_NATIVE=1/0` overrides; RPCs `GetClaudeNative`/`SetClaudeNative`). Routing
+  (`registry::route_claude_native`): a marked chat runs on `claude-code` with the CC model id;
+  with the flag on, a chat's first run on Pi with a `claude-bridge/<model>` pick becomes a
+  marked `claude-code` chat with model `<model>`; an unmarked `claude-code` chat stays retired.
+- Left for 2b/3: the picker group (Claude chats show the bare CC id meanwhile), forks and side
+  chats of a native chat (they start unmarked), handoff.
