@@ -437,7 +437,7 @@ async function runBash(params: any, { signal, progress: onUpdate, toolUseId: id,
     ? (update: AnyResult) =>
         onUpdate({
           ...update,
-          content: update.content.map((part) => (part.type === "text" ? { ...part, text: parseDenials(part.text ?? "").rest } : part)),
+          content: update.content.map((part) => (part.type === "text" ? { ...part, text: parseDenials(part.text as string).rest } : part)),
         })
     : undefined;
   try {
