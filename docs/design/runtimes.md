@@ -269,10 +269,14 @@ outcome, reason class (`decidedBy`, `tier`, `kind`) and owner questions (title +
 [`pi-runtime/tools/policy-calls.staged.test.mjs`](../../pi-runtime/tools/policy-calls.staged.test.mjs)
 puts each row through the permission extension's real Pi adapter (`installPermissions`, the
 registered tool's `execute`; Pi's `ExtensionContext` faked: dialogs answer Deny, the judge
-stubbed through `modelRegistry.stream`, a shell that runs nothing) and asserts the vector, and
-that the library alone (the replay) gives the same outcome, tier, kind, `decidedBy` and, word for
-word, the same question (the adapter's machine-readable line also carries the call's
-`toolCallId`). It runs in `package-pi-runtime.sh` and `test:staged`. The fake-SDK half is a
+stubbed through `modelRegistry.stream`, a shell that runs nothing, every `CYPHER_*` variable
+dropped so a run from inside a chat cannot reach that chat's engine) and asserts the vector's
+outcome, reason class and each question's headline and options, and that the library alone (the
+replay) gives the same outcome, tier, kind, `decidedBy` and, word for word, the same question
+(the adapter's machine-readable line also carries the call's `toolCallId`). Full question text is
+held to the library's in the same run rather than to the vector because a note can read the
+host: row #136's floor note differs inside the agent sandbox (cause not traced; likely the
+hidden process list). It runs in `package-pi-runtime.sh` and `test:staged`. The fake-SDK half is a
 skipped test until phase 2. The stored eval corpora (`~/.cypher-development/permissions-eval/`,
 not in the repository) still run at the library level only, by hand (`run-evals.sh`); feeding
 them through both adapters comes with the `--runtime claude` switch.
