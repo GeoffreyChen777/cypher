@@ -302,6 +302,10 @@ CYPHER_PI_RUNTIME_STAGE="$STAGE" \
 # shared tool module (fixtures/pi-registrations-4e75fcf9.json).
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/tools/pi-registrations.staged.test.mjs"
+# The parity suite: every audit-replay case through the Pi adapter's tool path
+# ends as protocol/vectors/policy-calls-v1.json says, and as the library alone.
+CYPHER_PI_RUNTIME_STAGE="$STAGE" \
+  "$STAGE/bin/node" --test "$SPEC/tools/policy-calls.staged.test.mjs"
 # Settings → MCP signs in through Pi's built-in `/mcp login`: the RPC dialog
 # shapes and the credential key the engine reads, against a local OAuth fixture.
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \

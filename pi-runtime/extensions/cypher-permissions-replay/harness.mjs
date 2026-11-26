@@ -98,7 +98,14 @@ export function createMachine({ judgeTimeoutMs, cases = fixture.cases } = {}) {
    * and reason for an escalation.
    */
   let replays = 0;
-  async function replay(item, probe, { complete, branch: conversation, proposal } = {}) {
+  /**
+   * One case's (or probe's) chat, set up as `replay` puts it through the
+   * decision path: its `Permissions` with the machine's facts, the call's
+   * host `ctx` (dialogs answered "Deny", the reviewing model stubbed), and
+   * what the call records. The parity suite (tools/policy-calls.staged.test.mjs)
+   * puts the same chat through the Pi adapter instead.
+   */
+  function prepare(item, probe, { complete, branch: conversation } = {}) {
     const verdict = probe ? probe.verdict : item.verdict;
     const command = probe?.command ?? item.command;
     const cwd = expand(item.cwd);
@@ -148,15 +155,14 @@ export function createMachine({ judgeTimeoutMs, cases = fixture.cases } = {}) {
         return answer;
       },
     };
-    const before = permissions.grants.all().filter((grant) => grant.scope !== "once").length;
-    let result;
-    if (item.capability === "escalate") {
-      result = await permissions.requestEscalation(expand(command), proposal ?? { label: "replay" }, ctx);
-    } else if (item.tool === "request_permission") {
-      result = await permissions.requestPermission({ capability: item.capability, paths: item.paths.map(expand) }, ctx);
-    } else {
-      result = await permissions.authorize(item.paths.map((path) => ({ capability: item.capability, path: expand(path) })), { tool: item.tool }, ctx);
-    }
+    return { permissions, ctx, records, judged, answers, dialogs, branch, verdict, command: command === undefined ? undefined : expand(command), cwd };
+  }
+
+  /**
+   * How a prepared call ended, as the replay reports it: `result` is the
+   * decision (`ok`), `before` the chat's remembered grants before it.
+   */
+  function outcomeOf({ permissions, records, judged, answers, dialogs, verdict }, result, before) {
     const audit = records.at(-1) ?? {};
     // A `request_permission` approved once leaves a one-shot grant for the next file tool call: not remembered.
     const remembered = permissions.grants.all().filter((grant) => grant.scope !== "once").length > before;
@@ -178,8 +184,25 @@ export function createMachine({ judgeTimeoutMs, cases = fixture.cases } = {}) {
       answer: answers.at(-1),
       prompt: judged.at(-1),
       missingVerdict: judged.length > 0 && !verdict,
+      /** The owner dialogs the call raised (title, options), in order. */
+      dialogs,
     };
   }
 
-  return { home, tmp, agentDir, expand, plain, replay, cleanup: () => rmSync(scratch, { recursive: true, force: true }) };
+  async function replay(item, probe, { complete, branch: conversation, proposal } = {}) {
+    const prepared = prepare(item, probe, { complete, branch: conversation });
+    const { permissions, ctx, command } = prepared;
+    const before = permissions.grants.all().filter((grant) => grant.scope !== "once").length;
+    let result;
+    if (item.capability === "escalate") {
+      result = await permissions.requestEscalation(command, proposal ?? { label: "replay" }, ctx);
+    } else if (item.tool === "request_permission") {
+      result = await permissions.requestPermission({ capability: item.capability, paths: item.paths.map(expand) }, ctx);
+    } else {
+      result = await permissions.authorize(item.paths.map((path) => ({ capability: item.capability, path: expand(path) })), { tool: item.tool }, ctx);
+    }
+    return outcomeOf(prepared, result, before);
+  }
+
+  return { home, tmp, agentDir, expand, plain, replay, prepare, outcomeOf, cleanup: () => rmSync(scratch, { recursive: true, force: true }) };
 }

@@ -869,3 +869,33 @@ fn bot_tools_plan_limits_match_the_engines() {
     .collect();
     assert_eq!(declared, engine);
 }
+
+/// `protocol/vectors/tool-kinds-v1.json` (docs/design/runtimes.md §4): every
+/// Pi tool name the vector lists decodes to its `ToolCall`. The Claude
+/// runtime's rows join in phase 2.
+#[test]
+fn tool_kinds_vectors() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/tool-kinds-v1.json"
+    ))
+    .unwrap();
+    let cases = vectors["cases"].as_array().unwrap();
+    assert!(cases.len() >= 20);
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        assert_eq!(case["runtime"], "pi", "{name}: phase 1 lists Pi names only");
+        let servers: Vec<String> = case["mcpServers"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .map(|server| server.as_str().unwrap().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let expected: ToolCall = serde_json::from_value(case["expect"].clone()).unwrap();
+        let got = pi_typed_call(case["tool"].as_str().unwrap(), &case["input"], &servers);
+        assert_eq!(got, expected, "{name}");
+        // The serde form is the vector's, field for field.
+        assert_eq!(serde_json::to_value(&got).unwrap(), case["expect"], "{name}");
+    }
+}

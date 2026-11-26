@@ -49,19 +49,33 @@ export { OWN_TOOLS };
 
 export default function cypherPermissions(pi: ExtensionAPI): void {
   if (!permissionControlEnabled(getAgentDir())) return;
-
-  let permissions: Permissions | undefined;
-
-  const state = (ctx: { cwd: string; sessionManager?: ExtensionContext["sessionManager"] }): Permissions => {
-    if (!permissions) {
-      permissions = new Permissions({
+  installPermissions(
+    pi,
+    (ctx) =>
+      new Permissions({
         agentDir: getAgentDir(),
         chatId: process.env.CYPHER_CHAT_ID || undefined,
         cwd: ctx.cwd,
         levelEnv: process.env.CYPHER_PERMISSION_LEVEL,
         // What the owner wrote, as the engine knows it (agent-written briefs and steering left out).
         ownerWords: parseOwnerWords(process.env[OWNER_WORDS_ENV]),
-      });
+      }),
+  );
+}
+
+/**
+ * The Pi adapter itself: the checked tools, the `tool_call` gate for every
+ * other tool, the fs hook, events and commands, around the chat's one
+ * `Permissions` (made by `create` on first use). The default export passes
+ * the one this process's environment describes; the parity suite
+ * (tools/policy-calls.staged.test.mjs) passes the replay machine's.
+ */
+export function installPermissions(pi: ExtensionAPI, create: (ctx: { cwd: string }) => Permissions): void {
+  let permissions: Permissions | undefined;
+
+  const state = (ctx: { cwd: string; sessionManager?: ExtensionContext["sessionManager"] }): Permissions => {
+    if (!permissions) {
+      permissions = create(ctx);
       permissions.useHost(piChatHost(ctx));
       permissions.reload(ctx.cwd, ctx.sessionManager?.getBranch() ?? []);
     }
