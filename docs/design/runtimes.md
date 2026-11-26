@@ -208,6 +208,17 @@ give it a host adapter instead of Pi's `ExtensionContext`:
 Everything already file-backed and cross-process stays where it is: `permissions.json`,
 the level file (`level.ts`), the ledger, denials, audit log, task ids.
 
+**Done in phase 1 (2026-11-26).** The library is `pi-runtime/policy/` (stage: `<runtime>/policy/`;
+the stage keeps `extensions/cypher-permissions/level.ts` as a re-export, because shipped
+desktops' `follows_live_levels` looks for it there). `policy/host.ts` names the two hosts:
+`RequestHost` (the table above, per decision; `RequestContext` is its alias) and `ChatHost`
+(`appendEntry`, `transcript`, `ownerWordsNow`, `levelNow`; `Permissions.useHost`). The Pi
+extension builds both from `ExtensionContext`; no library module imports anything but `./`
+and `node:`. The tests and `cypher-permissions-replay/` stay in `pi-runtime/extensions/`.
+Still Pi-shaped for phase 2: Landstrip is found through `PI_PACKAGE_DIR` (sandbox.ts
+`requireLandstrip`), the tool vocabulary is Pi's (D3 table), and `config.judge.model` is a
+Pi `provider/model` id.
+
 ### 5.2 Process model and order of calls
 
 The policy runs **in-process in each runtime's host process** (the Pi child via its
