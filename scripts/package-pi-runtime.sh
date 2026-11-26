@@ -66,6 +66,12 @@ cp "$SPEC"/policy/*.ts "$STAGE/policy/"
 # from `../tools/`. Only the modules ship (not the snapshot helper or tests).
 mkdir -p "$STAGE/tools"
 cp "$SPEC"/tools/*.ts "$STAGE/tools/"
+# The Claude runtime's driver (docs/design/runtimes.md §2, §3): the engine spawns
+# `node <runtime>/claude-driver/main.mjs`; the bundle's Node strips the types of
+# its TypeScript modules (and of policy/ and tools/) as they are, and its bare
+# imports (the Agent SDK, zod, Pi's tool factories) resolve from `npm/`.
+mkdir -p "$STAGE/claude-driver"
+cp "$SPEC"/claude-driver/*.ts "$SPEC/claude-driver/main.mjs" "$SPEC/claude-driver/package.json" "$STAGE/claude-driver/"
 # Desktops up to 0.4.10 write a chat's live permission level only when the
 # Runtime has `extensions/cypher-permissions/level.ts` (harness spawn.rs
 # `follows_live_levels`), the library's old place. Keep that file, as a
@@ -240,9 +246,11 @@ const spec = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
 const dependencies = { ...spec.dependencies };
 const piVersion = dependencies["@earendil-works/pi-coding-agent"];
 // Pi itself and the Landstrip sandbox runner ship in the bundle but are not
-// Pi packages: only the rest are registered as plugins.
+// Pi packages: only the rest are registered as plugins. So are the Claude
+// driver's own libraries (the Agent SDK and zod, imported by claude-driver/).
+const DRIVER_LIBRARIES = new Set(["@anthropic-ai/claude-agent-sdk", "zod"]);
 for (const name of Object.keys(dependencies)) {
-  if (name.startsWith("@earendil-works/") || name.startsWith("@landstrip/")) delete dependencies[name];
+  if (name.startsWith("@earendil-works/") || name.startsWith("@landstrip/") || DRIVER_LIBRARIES.has(name)) delete dependencies[name];
 }
 fs.writeFileSync(process.argv[3], JSON.stringify({
   version: process.argv[4],
@@ -306,6 +314,12 @@ CYPHER_PI_RUNTIME_STAGE="$STAGE" \
 # ends as protocol/vectors/policy-calls-v1.json says, and as the library alone.
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/tools/policy-calls.staged.test.mjs"
+# The Claude driver: its mapper against agent-events-v1.json and tool-kinds-v1.json,
+# the driver against a fake query(), and the staged driver (ready from the bundle
+# alone, the real SDK adapter over every tool the Claude runtime offers).
+"$STAGE/bin/node" --test "$SPEC/claude-driver/mapper.test.mjs" "$SPEC/claude-driver/driver.test.mjs"
+CYPHER_PI_RUNTIME_STAGE="$STAGE" \
+  "$STAGE/bin/node" --test "$SPEC/claude-driver/driver.staged.test.mjs"
 # Settings → MCP signs in through Pi's built-in `/mcp login`: the RPC dialog
 # shapes and the credential key the engine reads, against a local OAuth fixture.
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \

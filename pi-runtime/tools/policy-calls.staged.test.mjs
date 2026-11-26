@@ -12,8 +12,12 @@
 //   `modelRegistry.stream`, a shell that runs nothing). The same case through
 //   the library's entry point directly (the replay, `machine.replay`) must
 //   agree: the adapter adds no decision of its own.
-// - Fake SDK adapter (phase 2): PreToolUse then canUseTool with Claude Code's
-//   vocabulary (the vector's `pairs`); skipped until tools/sdk.ts exists.
+// - Fake SDK adapter (phase 2): the Claude driver's real policy host adapter
+//   (claude-driver/claude-host.ts) called as Claude Code calls it — PreToolUse,
+//   then canUseTool after its `ask` — with Claude Code's vocabulary (the
+//   vector's `pairs`); Cypher's own tools then run their handler through the
+//   real SDK adapter (tools/sdk.ts). Owner dialogs go out as `policyAsk`
+//   questions and are answered by the replay's dialog.
 //
 //   CYPHER_PI_RUNTIME_STAGE=<stage> <stage>/bin/node --test <this file>
 // POLICY_CALLS_WRITE=1 rewrites the vector's cases from the Pi adapter (review the diff).
@@ -52,6 +56,13 @@ registerHooks({
 
 const { installPermissions } = await import("../extensions/cypher-permissions.ts");
 const { createMachine, fixture } = await import("../extensions/cypher-permissions-replay/harness.mjs");
+// The Claude half's modules, loaded before any test is declared (a top-level await after one would let the
+// root's `after` clean the machine up before the later tests run).
+const { ClaudePolicy, ClaudeChatHost } = await import("../claude-driver/claude-host.ts");
+const { ProcessGroups } = await import("../claude-driver/pgroups.ts");
+const { sdkServer } = await import("./sdk.ts");
+const { checkedTools } = await import("./checked-tools.ts");
+const { z } = await import("zod");
 
 const scratch = mkdtempSync(join(tmpdir(), "cypher-policy-calls-"));
 // A shell that runs nothing: an approved command must not run on this machine.
@@ -210,8 +221,102 @@ test("policy calls: the Pi adapter reaches the vector's outcome, reason class an
   assert.deepEqual(failures, []);
 });
 
-test(
-  "policy calls: the fake SDK adapter (PreToolUse → canUseTool, Claude Code's vocabulary) reaches the same",
-  { skip: "phase 2: the Claude driver's tool adapter (tools/sdk.ts) and its policy hooks are not built yet (docs/design/runtimes.md §13)" },
-  () => {},
-);
+// --- The fake SDK half (phase 2): PreToolUse, then canUseTool, with Claude Code's vocabulary --------
+
+
+/**
+ * One row through the Claude adapter, as Claude Code calls it: the PreToolUse hook for every call,
+ * canUseTool after its `ask`, and for Cypher's own tools the SDK server's handler (tools/sdk.ts over
+ * the same checked tools). Every owner dialog leaves as a `policyAsk` question and is answered by the
+ * replay's dialog (Deny), through the question the engine would show.
+ */
+async function throughClaude(m, item, probe, claude, pi) {
+  const prepared = m.prepare(item, probe);
+  const id = "call-parity";
+  const permissions = prepared.permissions;
+  permissions.useHost(new ClaudeChatHost(() => prepared.branch));
+  permissions.reload(prepared.cwd, prepared.branch);
+  const asked = [];
+  const policy = new ClaudePolicy({
+    cwd: prepared.cwd,
+    permissions: () => permissions,
+    branch: () => prepared.branch,
+    complete: prepared.ctx.complete,
+    // The engine's side: the question as the owner sees it, answered by the replay's dialog.
+    async ask(question) {
+      asked.push(question);
+      const title = question.permission ? `${question.question}\ncypher-permission: ${JSON.stringify(question.permission)}` : question.question;
+      const label = await prepared.ctx.ui.select(title, question.options);
+      return label === undefined ? undefined : [label];
+    },
+  });
+  const before = permissions.grants.all().filter((grant) => grant.scope !== "once").length;
+  const name = claude.tool;
+  const input = JSON.parse(m.expand(JSON.stringify(claude.input ?? pi.input)));
+  const hook = await policy.preToolUse({ hook_event_name: "PreToolUse", tool_name: name, tool_input: input }, id);
+  const verdict = hook.hookSpecificOutput?.permissionDecision;
+  assert.ok(["allow", "deny", "ask"].includes(verdict), `${name}: the hook always decides`);
+  let ok = verdict === "allow";
+  if (verdict === "ask") ok = (await policy.canUseTool(name, input, { toolUseID: id, signal: new AbortController().signal })).behavior === "allow";
+  if (ok && name.startsWith("mcp__cypher__")) {
+    // The tool's handler decides at execution, as on Pi; through the real SDK adapter.
+    const handlers = new Map();
+    let details;
+    const groups = new ProcessGroups({ pidFile: join(scratch, "pids.jsonl"), onReaped() {} });
+    const chat = {
+      cwd: prepared.cwd,
+      permissions: () => permissions,
+      request: (signal, toolUseId) => policy.request(signal, toolUseId),
+      branch: () => prepared.branch,
+      shell: () => ({ shellPath, shell: shellPath }),
+      factoryContext: { cwd: prepared.cwd },
+      bashOperations: (toolUseId) => groups.operations(toolUseId, shellPath),
+    };
+    sdkServer(
+      { z, tool: (toolName, _description, _shape, handler) => handlers.set(toolName, handler), createSdkMcpServer: (options) => ({ type: "sdk", name: options.name, instance: {} }) },
+      checkedTools(),
+      { chatFor: () => chat, result: (_id, result) => (details = result.details) },
+    );
+    const handler = handlers.get(name.slice("mcp__cypher__".length));
+    assert.ok(handler, `${name} is offered on Claude`);
+    await handler(input, { _meta: { "claudecode/toolUseId": id }, signal: new AbortController().signal });
+    ok = details?.cypherPermissions?.outcome !== "denied";
+  }
+  return { got: m.outcomeOf(prepared, { ok }, before), asked };
+}
+
+test("policy calls: the fake SDK adapter (PreToolUse → canUseTool, Claude Code's vocabulary) reaches the same", async () => {
+  const rows = rowsOf();
+  assert.equal(vector.cases.length, rows.length, "one vector row per replay case and probe");
+  // A machine of its own, as fresh as the Pi half's: what one half's chats leave in the agent dir is not the other's.
+  const own = createMachine();
+  after(() => own.cleanup());
+  const failures = [];
+  let matched = 0;
+  const only = process.env.POLICY_CALLS_ONLY ? new Set(process.env.POLICY_CALLS_ONLY.split(",").map(Number)) : undefined;
+  for (const [index, { item, probe }] of rows.entries()) {
+    if (only && !only.has(item.id)) {
+      matched++;
+      continue;
+    }
+    const want = vector.cases[index];
+    const label = `#${item.id}${probe ? ` probe "${probe.why}"` : ""}`;
+    const { got, asked } = await throughClaude(own, item, probe, want.claude, want.pi);
+    const expect = expectation(got, got.dialogs);
+    const before = failures.length;
+    if (expect.outcome !== want.expect.outcome) failures.push(`${label}: ${expect.outcome}, the vector says ${want.expect.outcome}`);
+    if (JSON.stringify(expect.reason) !== JSON.stringify(want.expect.reason)) failures.push(`${label}: reason ${JSON.stringify(expect.reason)}, the vector says ${JSON.stringify(want.expect.reason)}`);
+    const shape = (questions) => questions.map((question) => ({ headline: question.title.split("\n")[0], options: question.options }));
+    if (JSON.stringify(shape(expect.questions)) !== JSON.stringify(shape(want.expect.questions))) failures.push(`${label}: the owner's question differs from the vector's`);
+    // Word for word with the library alone, in this run (as the Pi half).
+    const direct = await own.replay(item, probe);
+    const strip = (questions) => questions.map((question) => ({ ...question, title: question.title.replace(`,"toolCallId":"call-parity"`, "") }));
+    if (JSON.stringify(strip(expect.questions)) !== JSON.stringify(expectation(direct, direct.dialogs).questions)) failures.push(`${label}: the Claude adapter asks the owner differently from the library`);
+    // What leaves for the engine: one policyAsk question per dialog, the mark line gone, permission filled in.
+    for (const question of asked) if (/cypher-permission: /.test(question.question)) failures.push(`${label}: a policyAsk question still carries the mark line`);
+    if (failures.length === before) matched++;
+  }
+  assert.deepEqual(failures, []);
+  assert.equal(matched, rows.length);
+  console.log(`fake SDK adapter: ${matched}/${rows.length} rows match the vector and the Pi half`);
+});
