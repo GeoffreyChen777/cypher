@@ -1,0 +1,346 @@
+/**
+ * The permission library's Claude host adapter (docs/design/runtimes.md §5.1, §5.2): the
+ * library's `ChatHost` and `RequestHost` (policy/host.ts) built from the driver's session, and
+ * the two SDK entry points that call it.
+ *
+ * - PreToolUse is the entry point for every call and always answers allow, deny or ask (a hook
+ *   `allow` is final and `{}` would hand the call to CC's own rules, probe b):
+ *   - Cypher's own tools (`mcp__cypher__*`) are allowed here: their handlers decide at execution
+ *     through the same library calls the Pi adapter makes (tools/checked-tools.ts), so a
+ *     decision and its owner question are the Pi tool's, word for word;
+ *   - CC's `Read` and `Glob` are decided as Pi's `read` and `find` (`authorize`, D3);
+ *   - `Artifact` (publish and delete) always asks the owner (D4, amended 2026-11-26);
+ *   - every other tool (WebSearch, WebFetch, the owner's MCP servers) as Pi's `tool_call` gate.
+ *   When the decision needs the owner (the library opens a dialog) the hook answers `ask` at
+ *   once and the decision keeps running; canUseTool, which CC calls next, waits for it.
+ * - canUseTool answers from the record PreToolUse left for its tool_use_id; with none, denies.
+ * - Every owner dialog leaves as a `policyAsk` (the `ask` callback) and comes back as `answer`.
+ */
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { pathToFileURL } from "node:url";
+
+import { Permissions, toolOverride } from "../policy/core.ts";
+import type { PermissionRecord } from "../policy/core.ts";
+import type { FloorHit } from "../policy/floor.ts";
+import type { ChatHost, HostEntry, RequestHost } from "../policy/host.ts";
+import { parseOwnerWords } from "../policy/explicit.ts";
+import { CYPHER_PREFIX } from "./tool-kinds.ts";
+import type { ToolPermission } from "./mapper.ts";
+
+const PROMPT_MARK = "cypher-permission: ";
+
+/** One owner question (proto UserInputQuestion, serde form). */
+export type Question = { id: string; header: string; question: string; options: string[]; multiSelect: boolean; permission?: { kind: string; toolCallId?: string } };
+
+/** Ask the owner (a `policyAsk` frame): the chosen labels, or undefined when cancelled/withdrawn. */
+export type Ask = (question: Question, toolUseId: string | null, signal: AbortSignal | undefined) => Promise<string[] | undefined>;
+
+/** A dialog title without its machine-readable last line, and what that line says (wire.rs `permission_prompt`). */
+export function permissionPrompt(title: string): { text: string; permission?: Question["permission"] } {
+  const lines = title.split("\n");
+  let permission: Question["permission"];
+  const kept = lines.filter((line) => {
+    if (!line.startsWith(PROMPT_MARK)) return true;
+    try {
+      permission = JSON.parse(line.slice(PROMPT_MARK.length));
+    } catch {
+      permission = undefined;
+    }
+    return false;
+  });
+  if (kept.length === lines.length) return { text: title };
+  return { text: kept.join("\n").trimEnd(), ...(permission ? { permission } : {}) };
+}
+
+type Decision = { ok: true; permission?: ToolPermission; updatedInput?: Record<string, unknown> } | { ok: false; reason: string; permission?: ToolPermission; abort?: boolean };
+type HookOutput = { hookSpecificOutput: { hookEventName: "PreToolUse"; permissionDecision: "allow" | "deny" | "ask"; permissionDecisionReason?: string; updatedInput?: Record<string, unknown> } };
+type Record_ = { decision: "allow" | "deny" | "ask"; reason?: string; permission?: ToolPermission; pending?: Promise<Decision>; controller: AbortController };
+
+export interface ClaudeHostInit {
+  cwd: string;
+  /** The chat's one Permissions (made on first use). */
+  permissions: () => Permissions;
+  ask: Ask;
+  /** A passing notice for the chat (Pi's ctx.ui.notify). */
+  notify?: (text: string, level: "info" | "warning") => void;
+  /** The conversation so far (user texts, tool calls), in Pi's entry shape. */
+  branch: () => readonly HostEntry[];
+  /** The judge: one completion from a tool-less model call. */
+  complete?: RequestHost["complete"];
+  /** Stop the turn (Query.interrupt()). */
+  abort?: () => void;
+  /** The owner's MCP servers' names (their tools' `mcp__<server>__` prefix). */
+  servers?: readonly string[];
+}
+
+export class ClaudePolicy {
+  readonly init: ClaudeHostInit;
+  private records = new Map<string, Record_>();
+
+  constructor(init: ClaudeHostInit) {
+    this.init = init;
+  }
+
+  /** One call's host (policy/host.ts `RequestHost`): dialogs leave as `policyAsk`. */
+  request(signal: AbortSignal | undefined, toolUseId: string | undefined, onAsk?: () => void): RequestHost {
+    const { init } = this;
+    // A task grant lasts until the user's next message (as the Pi adapter's requestContext).
+    try {
+      init.permissions().setTurn(init.branch() as never);
+    } catch {
+      // Not made yet: the next call's reload brings it up to date.
+    }
+    return {
+      toolCallId: toolUseId,
+      cwd: init.cwd,
+      hasUI: true,
+      signal,
+      branch: () => init.branch(),
+      complete: init.complete,
+      abort: init.abort,
+      ui: {
+        async select(title, options, opts) {
+          onAsk?.();
+          const { text, permission } = permissionPrompt(String(title));
+          const question: Question = { id: "", header: text.split("\n")[0], question: text, options: [...options], multiSelect: false, ...(permission ? { permission } : {}) };
+          const labels = await init.ask(question, toolUseId ?? null, opts?.signal ?? signal);
+          return labels?.[0];
+        },
+        notify(message, type) {
+          init.notify?.(String(message), type === "info" ? "info" : "warning");
+        },
+      },
+    };
+  }
+
+  /** What the policy recorded for a call (ToolResult.permission), and a Cypher tool's own record from its result. */
+  permissionOf(toolUseId: string): ToolPermission | undefined {
+    return this.records.get(toolUseId)?.permission;
+  }
+  recordResult(toolUseId: string, permission: PermissionRecord | undefined): void {
+    if (!permission) return;
+    const record = this.records.get(toolUseId) ?? { decision: "allow" as const, controller: new AbortController() };
+    record.permission = permission as ToolPermission;
+    this.records.set(toolUseId, record);
+  }
+  forget(toolUseId: string): void {
+    this.records.delete(toolUseId);
+  }
+
+  /** Withdraw every owner question still open (interrupt, close). */
+  withdrawAll(): void {
+    for (const record of this.records.values()) if (record.pending) record.controller.abort();
+  }
+
+  /** The SDK's PreToolUse hook callback. */
+  preToolUse = async (input: any, toolUseID: string | undefined, _options?: { signal?: AbortSignal }): Promise<HookOutput | Record<string, never>> => {
+    if (input?.hook_event_name !== "PreToolUse") return {};
+    const id = toolUseID ?? input.tool_use_id ?? "";
+    const name: string = input.tool_name;
+    const toolInput = (input.tool_input ?? {}) as Record<string, unknown>;
+    const controller = new AbortController();
+    let asked!: () => void;
+    const firstAsk = new Promise<"ask">((resolve) => (asked = () => resolve("ask")));
+    const decision = this.decide(name, toolInput, this.request(controller.signal, id, asked)).catch(
+      (error): Decision => ({ ok: false, reason: `Permission check failed: ${error instanceof Error ? error.message : String(error)}` }),
+    );
+    const first = await Promise.race([decision, firstAsk]);
+    if (first === "ask") {
+      this.records.set(id, { decision: "ask", pending: decision, controller });
+      return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask" } };
+    }
+    return this.settle(id, first, controller);
+  };
+
+  private settle(id: string, decision: Decision, controller: AbortController): HookOutput {
+    if (decision.ok) {
+      this.records.set(id, { decision: "allow", controller, ...(decision.permission ? { permission: decision.permission } : {}) });
+      return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", ...(decision.updatedInput ? { updatedInput: decision.updatedInput } : {}) } };
+    }
+    this.records.set(id, { decision: "deny", reason: decision.reason, controller, permission: decision.permission ?? { outcome: "denied", scope: "rule" } });
+    if (decision.abort) this.init.abort?.();
+    return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: decision.reason } };
+  }
+
+  /** The SDK's canUseTool: only reached after the hook's `ask` (or CC's own rules, which never decide here). */
+  canUseTool = async (_toolName: string, input: Record<string, unknown>, options: { signal?: AbortSignal; toolUseID?: string }): Promise<{ behavior: "allow"; updatedInput: Record<string, unknown> } | { behavior: "deny"; message: string; interrupt?: boolean }> => {
+    const id = options?.toolUseID ?? "";
+    const record = this.records.get(id);
+    if (!record) return { behavior: "deny", message: "Permission denied: this call was not checked by Cypher's permission policy." };
+    if (record.pending) {
+      const onAbort = () => record.controller.abort();
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+      try {
+        const decision = await record.pending;
+        record.pending = undefined;
+        if (decision.ok) {
+          record.decision = "allow";
+          if (decision.permission) record.permission = decision.permission;
+          return { behavior: "allow", updatedInput: decision.updatedInput ?? input };
+        }
+        record.decision = "deny";
+        record.reason = decision.reason;
+        record.permission = decision.permission ?? { outcome: "denied" };
+        return { behavior: "deny", message: decision.reason, ...(decision.abort ? { interrupt: true } : {}) };
+      } finally {
+        options.signal?.removeEventListener("abort", onAbort);
+      }
+    }
+    if (record.decision === "allow") return { behavior: "allow", updatedInput: input };
+    return { behavior: "deny", message: record.reason ?? "Permission denied." };
+  };
+
+  /** One call's decision, by tool (see the header). */
+  async decide(name: string, input: Record<string, unknown>, host: RequestHost): Promise<Decision> {
+    if (name.startsWith(CYPHER_PREFIX)) return { ok: true };
+    if (name === "TodoWrite") return { ok: true };
+    if (name === "Read") return this.files("read", [{ capability: "read", path: String(input.file_path ?? "") }], host);
+    if (name === "Glob") return this.files("find", [{ capability: "read", path: typeof input.path === "string" && input.path ? input.path : "." }], host);
+    if (name === "Artifact") return this.artifact(input, host);
+    return this.tool(name, input, host);
+  }
+
+  /** As tools/checked-tools.ts `guarded`, for a built-in that runs in CC (no checked operations after it). */
+  private async files(tool: string, requests: { capability: "read" | "write"; path: string }[], host: RequestHost): Promise<Decision> {
+    const st = this.init.permissions();
+    await st.syncLevel();
+    if (!st.enforcing) {
+      if (!st.floorOnly) return { ok: true };
+      const held = await st.fullAccessFiles(requests, { tool, toolCallId: host.toolCallId }, host);
+      return held.ok ? { ok: true } : { ok: false, reason: held.reason };
+    }
+    const auth = await st.authorize(requests, { tool, toolCallId: host.toolCallId }, host);
+    if (!auth.ok) return { ok: false, reason: auth.reason, permission: { outcome: "denied" }, abort: auth.abort };
+    return { ok: true, ...(auth.record ? { permission: auth.record as ToolPermission } : {}) };
+  }
+
+  /** As the Pi adapter's `tool_call` gate for MCP and extension tools. */
+  private async tool(name: string, input: Record<string, unknown>, host: RequestHost): Promise<Decision> {
+    const st = this.init.permissions();
+    await st.syncLevel();
+    if (!st.enforcing) {
+      if (!st.floorOnly) return { ok: true };
+      const held = await st.fullAccessTool(name, input, host);
+      return held.ok ? { ok: true } : { ok: false, reason: held.reason, abort: held.abort };
+    }
+    const server = this.serverOf(name);
+    const decision = toolOverride(st.config, name, server);
+    const held = decision === "allow" ? await st.gateTool("tool:setting", name, input) : undefined;
+    if (decision === "allow" && !held) return { ok: true };
+    if (decision === "deny") return { ok: false, reason: `Permission denied: the ${name} tool is disabled by the permission settings.` };
+    const outcome = await st.requestToolUse(name, input, host, held ? { held } : {});
+    return outcome.ok ? { ok: true } : { ok: false, reason: outcome.reason, permission: { outcome: "denied" }, abort: outcome.abort };
+  }
+
+  /** Artifact publishes to (or deletes from) claude.ai: the owner decides every call (D4). */
+  private async artifact(input: Record<string, unknown>, host: RequestHost): Promise<Decision> {
+    const st = this.init.permissions();
+    const deleting = input.action === "delete";
+    const target = String((deleting ? input.url : input.file_path) ?? "");
+    const held: FloorHit = {
+      id: "owner-rule",
+      reason: deleting ? "it deletes an artifact published on claude.ai" : "it publishes a file on claude.ai, outside this machine",
+      detail: target || "Artifact",
+    };
+    const shown = Object.fromEntries(Object.entries(input).filter(([key]) => !key.startsWith("__artifact")));
+    const outcome = await st.requestToolUse("Artifact", shown, host, { held });
+    return outcome.ok ? { ok: true, permission: { outcome: "allowed", scope: "once" } } : { ok: false, reason: outcome.reason, permission: { outcome: "denied" } };
+  }
+
+  private serverOf(name: string): string | undefined {
+    if (!name.startsWith("mcp__")) return undefined;
+    const sanitize = (server: string) => server.replace(/[^A-Za-z0-9_]/g, "_");
+    const listed = (this.init.servers ?? []).filter((server) => name.startsWith(`mcp__${sanitize(server)}__`)).sort((a, b) => b.length - a.length)[0];
+    return listed ?? name.slice(5).split("__")[0];
+  }
+}
+
+/**
+ * The chat's host (policy/host.ts `ChatHost`): custom entries go to a per-chat sidecar JSONL
+ * next to CC's transcript (§5.1), held in memory until the session id (and so the file) is known.
+ */
+export class ClaudeChatHost implements ChatHost {
+  private path: string | undefined;
+  private buffered: { type: string; data: unknown }[] = [];
+  private entries: HostEntry[] = [];
+  private readonly conversation: () => readonly HostEntry[];
+
+  constructor(conversation: () => readonly HostEntry[]) {
+    this.conversation = conversation;
+  }
+
+  /** The sidecar's path, once known: earlier entries are read back (resume) and the buffered ones written. */
+  attach(path: string): void {
+    if (this.path === path) return;
+    this.path = path;
+    if (existsSync(path)) {
+      for (const line of readFileSync(path, "utf8").split("\n")) {
+        if (!line.trim()) continue;
+        try {
+          const entry = JSON.parse(line);
+          this.entries.push({ type: "custom", customType: entry.type, data: entry.data });
+        } catch {
+          // A torn last line: the rest stands.
+        }
+      }
+    }
+    const pending = this.buffered;
+    this.buffered = [];
+    for (const entry of pending) this.write(entry);
+  }
+
+  appendEntry(type: string, data: unknown): void {
+    this.entries.push({ type: "custom", customType: type, data });
+    if (this.path) this.write({ type, data });
+    else this.buffered.push({ type, data });
+  }
+
+  private write(entry: { type: string; data: unknown }): void {
+    mkdirSync(dirname(this.path!), { recursive: true });
+    appendFileSync(this.path!, `${JSON.stringify({ ...entry, time: new Date().toISOString() })}\n`);
+  }
+
+  transcript(): readonly HostEntry[] {
+    return [...this.entries, ...this.conversation()];
+  }
+
+  ownerWordsNow = async () => {
+    const reply = await engineCall<{ words?: unknown }>("OwnerWords");
+    return reply?.words ? parseOwnerWords(JSON.stringify(reply.words)) : undefined;
+  };
+
+  levelNow = async () => {
+    const reply = await engineCall<{ level?: unknown }>("PermissionLevel");
+    return typeof reply?.level === "string" ? reply.level : undefined;
+  };
+}
+
+/** One call on the engine's agent socket, as the Pi adapter makes it; undefined when the engine can't be asked. */
+async function engineCall<T>(method: string): Promise<T | undefined> {
+  const chatId = process.env.CYPHER_CHAT_ID;
+  const module = process.env.CYPHER_ENGINE_CLIENT_MODULE;
+  if (!chatId || !module) return undefined;
+  let client: { call(method: string, params?: unknown, options?: { timeoutMs?: number }): Promise<T | undefined>; close(): void } | undefined;
+  try {
+    const { connectEngine } = await import(pathToFileURL(module).href);
+    client = await connectEngine({ timeoutMs: 2000 });
+    return await client!.call(method, { chatId }, { timeoutMs: 3000 });
+  } catch {
+    return undefined;
+  } finally {
+    client?.close();
+  }
+}
+
+/** Permissions for a Claude chat, as the Pi extension makes them; with permission control off, nothing is enforced (as Pi without the extension). */
+export function chatPermissions(init: { agentDir: string; cwd: string; enabled: boolean }): Permissions {
+  return new Permissions({
+    agentDir: init.agentDir,
+    chatId: process.env.CYPHER_CHAT_ID || undefined,
+    cwd: init.cwd,
+    levelEnv: process.env.CYPHER_PERMISSION_LEVEL,
+    ownerWords: parseOwnerWords(process.env.CYPHER_OWNER_WORDS),
+    ...(init.enabled ? {} : { landstrip: { available: false } }),
+  } as never);
+}

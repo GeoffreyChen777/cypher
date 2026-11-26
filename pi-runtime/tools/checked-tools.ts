@@ -60,6 +60,11 @@ export interface CheckedChat {
   shell(): { shellPath?: string; commandPrefix?: string; shell: string };
   /** What Pi's tool factories' `execute` takes as its last argument (Pi's `ExtensionContext` on Pi). */
   factoryContext: unknown;
+  /**
+   * The shell backend for one `bash` call (Pi's `BashOperations`); undefined: Pi's own local one.
+   * The Claude driver runs each command in a recorded process group (docs/design/runtimes.md §6.3).
+   */
+  bashOperations?(toolUseId: string): unknown;
 }
 
 type AnyResult = ToolResult;
@@ -344,8 +349,9 @@ async function runBash(params: any, { signal, progress: onUpdate, toolUseId: id,
   // Every command carries the chat's marker, so its processes can be told from the user's (`ownsProcesses`).
   const marker = st.processMarker;
   const marked = (env: NodeJS.ProcessEnv) => (marker ? { ...env, [marker.name]: marker.value } : env);
+  const operations = chat.bashOperations?.(id) as never;
   const outside = () =>
-    createBashToolDefinition(chat.cwd, { shellPath, commandPrefix, spawnHook: (context) => ({ ...context, env: marked(context.env) }) });
+    createBashToolDefinition(chat.cwd, { shellPath, commandPrefix, operations, spawnHook: (context) => ({ ...context, env: marked(context.env) }) });
   await st.syncLevel();
   if (!st.enforcing) {
     if (st.floorOnly) {
@@ -427,6 +433,7 @@ async function runBash(params: any, { signal, progress: onUpdate, toolUseId: id,
   const tool = createBashToolDefinition(chat.cwd, {
     shellPath,
     commandPrefix,
+    operations,
     spawnHook: (context) => ({
       command: wrapCommand(binary, policy.path, shell, context.command),
       cwd: context.cwd,
