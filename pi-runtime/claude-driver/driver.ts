@@ -83,6 +83,8 @@ export interface DriverDeps {
   interruptFallbackMs?: number;
   pidFile?: string;
   exit?(code: number): void;
+  /** A resumed session's earlier messages (SDK getSessionMessages): the judge's conversation so far. */
+  history?(sessionId: string, cwd: string): Promise<any[]>;
   /** Extra query options (tests, the CC executable). */
   extraOptions?: Record<string, unknown>;
 }
@@ -125,6 +127,17 @@ function effortOf(reasoning: string | null | undefined): string | null | undefin
   return ["low", "medium", "high", "xhigh", "max"].includes(reasoning) ? reasoning : undefined;
 }
 
+/**
+ * The judge's model on this runtime: `config.judge.model` is a Pi `provider/model` id; a
+ * claude-bridge one names a Claude Code model, any other provider's is not reachable from here,
+ * so the chat's own model judges (as Pi's adapter falls back to the chat's model).
+ */
+export function judgeModel(configured: string | undefined): string | undefined {
+  if (!configured) return undefined;
+  if (configured.startsWith("claude-bridge/")) return configured.slice("claude-bridge/".length);
+  return configured.includes("/") ? undefined : configured;
+}
+
 export class Driver {
   readonly deps: DriverDeps;
   config: StartConfig | undefined;
@@ -136,7 +149,7 @@ export class Driver {
   private input = new InputQueue();
   /** uuids pushed and not yet completed/cancelled by CC (send is idempotent by uuid). */
   private pending = new Set<string>();
-  private conversation: HostEntry[] = [];
+  conversation: HostEntry[] = [];
   private asks = new Map<string, { resolve: (labels: string[] | undefined) => void; toolUseId: string | null }>();
   private askSeq = 0;
   private turnOpen = false;
@@ -271,7 +284,14 @@ export class Driver {
       allowedTool: (name) => this.allowedTool(name),
       permissionOf: (id) => this.policy!.permissionOf(id),
     });
-    if (config.resume) this.chatHost.attach(join(transcriptDir(cwd, config.configDir), `${config.resume}.cypher.jsonl`));
+    if (config.resume) {
+      this.chatHost.attach(join(transcriptDir(cwd, config.configDir), `${config.resume}.cypher.jsonl`));
+      try {
+        for (const message of (await this.deps.history?.(config.resume, cwd)) ?? []) this.noteHistory(message);
+      } catch (error) {
+        process.stderr.write(`claude-driver: the resumed session's messages could not be read: ${String(error)}\n`);
+      }
+    }
 
     let server;
     try {
@@ -373,6 +393,16 @@ export class Driver {
       return;
     }
     this.emit(lines);
+  }
+
+  /** One earlier message of a resumed session, into the judge's conversation (the owner's texts, the assistant's words and calls). */
+  private noteHistory(message: any): void {
+    if (message?.parent_tool_use_id) return;
+    if (message?.type === "assistant") return this.noteAssistant(message);
+    if (message?.type !== "user") return;
+    const content = message.message?.content;
+    const text = typeof content === "string" ? content : Array.isArray(content) ? content.filter((part: any) => part?.type === "text").map((part: any) => part.text).join("\n") : "";
+    if (text && !text.startsWith("[Request interrupted")) this.conversation.push({ type: "message", message: { role: "user", content: text } });
   }
 
   /** The judge's conversation: what the assistant said and which tools it called (Pi's entry shape). */

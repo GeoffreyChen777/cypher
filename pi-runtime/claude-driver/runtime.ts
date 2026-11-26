@@ -7,7 +7,7 @@ import { mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { createSdkMcpServer, query, tool } from "@anthropic-ai/claude-agent-sdk";
+import { createSdkMcpServer, getSessionMessages, query, tool } from "@anthropic-ai/claude-agent-sdk";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
 
@@ -16,7 +16,7 @@ import { checkedTools } from "../tools/checked-tools.ts";
 import type { CypherTool } from "../tools/tool.ts";
 import { askUserTool } from "./ask-user.ts";
 import { chatPermissions } from "./claude-host.ts";
-import { Driver } from "./driver.ts";
+import { Driver, judgeModel } from "./driver.ts";
 import type { StartConfig } from "./driver.ts";
 
 /** What claude-bridge strips from a Claude Code child's env: a parent session's markers (eval/models.mjs). */
@@ -42,7 +42,7 @@ async function descriptorsFrom(module: string | null | undefined, name: string):
 }
 
 /** The judge's completion: a one-off tool-less query() (eval/models.mjs `liveModel`). */
-function judge(cwd: string, model: () => string | undefined) {
+function judge(model: () => string | undefined) {
   return async (system: string, prompt: string, signal: AbortSignal): Promise<string | undefined> => {
     const env: Record<string, string | undefined> = { ...process.env, ENABLE_CLAUDEAI_MCP_SERVERS: "false", DISABLE_AUTO_COMPACT: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" };
     for (const name of PARENT_SESSION_VARS) delete env[name];
@@ -104,8 +104,9 @@ export async function runDriver({ runtime }: { runtime: string }): Promise<void>
       const agentDir = getAgentDir();
       return chatPermissions({ agentDir, cwd: config.cwd, enabled: permissionControlEnabled(agentDir) });
     },
-    complete: (system, prompt, signal) => judge(driver.config?.cwd ?? process.cwd(), () => (driver.permissions().config.judge.model?.includes("/") ? undefined : driver.permissions().config.judge.model) ?? model)(system, prompt, signal),
+    complete: (system, prompt, signal) => judge(() => judgeModel(driver.permissions().config.judge.model) ?? model)(system, prompt, signal),
     shell: () => ({ shell }),
+    history: (sessionId) => getSessionMessages(sessionId, {}),
     exit: (code) => {
       // Let stdout drain first.
       process.stdout.write("", () => process.exit(code));

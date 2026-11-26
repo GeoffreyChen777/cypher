@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { Driver } from "./driver.ts";
+import { Driver, judgeModel } from "./driver.ts";
 import { ProcessGroups } from "./pgroups.ts";
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -242,13 +242,23 @@ test("interrupt with no result in time ends the turn itself; the late result is 
   driver.close();
 });
 
-test("resume: start.config.resume / resumeSessionAt / forkSession reach the query", async () => {
-  const { driver, sdk } = harness();
+test("resume: start.config.resume / resumeSessionAt / forkSession reach the query; earlier messages feed the judge", async () => {
+  const history = [
+    { type: "user", message: { role: "user", content: "push the release" }, parent_tool_use_id: null },
+    { type: "assistant", message: { content: [{ type: "text", text: "pushing" }, { type: "tool_use", id: "t1", name: "mcp__cypher__bash", input: { command: "git push" } }] }, parent_tool_use_id: null },
+    { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] }, parent_tool_use_id: null },
+    { type: "user", message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] }, parent_tool_use_id: null },
+  ];
+  const { driver, sdk } = harness({ history: async (id) => (id === "sess-0" ? history : []) });
   await driver.handle({ type: "start", config: { cwd: "/w", resume: "sess-0", resumeSessionAt: "a-uuid", forkSession: true, configDir: join(scratch, "cc") } });
   assert.equal(sdk.state.options.resume, "sess-0");
   assert.equal(sdk.state.options.resumeSessionAt, "a-uuid");
   assert.equal(sdk.state.options.forkSession, true);
   assert.equal(sdk.state.options.env.CLAUDE_CONFIG_DIR, join(scratch, "cc"));
+  assert.deepEqual(driver.conversation, [
+    { type: "message", message: { role: "user", content: "push the release" } },
+    { type: "message", message: { role: "assistant", content: [{ type: "text", text: "pushing" }, { type: "toolCall", id: "t1", name: "bash", arguments: { command: "git push" } }] } },
+  ]);
   driver.close();
 });
 
@@ -388,4 +398,11 @@ test("close: closes CC's input and the query, reaps live groups, exits 0", async
   const reaped = out.find((frame) => frame.type === "reaped");
   assert.equal(reaped.groups[0].toolUseId, "toolu_long");
   assert.deepEqual(out.at(-1), { type: "exit", code: 0 });
+});
+
+test("the judge's model: a claude-bridge id names a Claude Code model; another provider's falls back to the chat's", () => {
+  assert.equal(judgeModel("claude-bridge/claude-haiku-5-5"), "claude-haiku-5-5");
+  assert.equal(judgeModel("openai/gpt-5.5"), undefined);
+  assert.equal(judgeModel("claude-opus-5-5"), "claude-opus-5-5");
+  assert.equal(judgeModel(undefined), undefined);
 });
