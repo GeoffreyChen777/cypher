@@ -30,8 +30,8 @@ registerHooks({
   },
 });
 
-// Landstrip (the policy's sandbox runner) is found through Pi's package dir, as in a Pi child.
-process.env.PI_PACKAGE_DIR ||= join(runtime, "pi");
+// Landstrip (the policy's sandbox runner) is found through Pi's package dir: this Runtime's, always.
+process.env.PI_PACKAGE_DIR = join(runtime, "pi");
 
 const { runDriver } = await import("./runtime.ts");
 await runDriver({ runtime });
