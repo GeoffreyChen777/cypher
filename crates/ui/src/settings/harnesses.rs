@@ -35,6 +35,21 @@ pub struct HarnessesPage {
     progress_task: Option<Task<()>>,
     runtime_status: Option<PiRuntimeStatus>,
     installing_runtime: bool,
+    /// "Run Claude models natively (beta)" on the selected device; `None`
+    /// until loaded, or when its engine predates the setting.
+    claude_native: Option<ClaudeNativeSetting>,
+    claude_native_task: Option<Task<()>>,
+}
+
+/// `GetClaudeNative` / `SetClaudeNative`'s reply (the engine's
+/// `registry::ClaudeNativeSetting`).
+#[derive(Debug, Clone, Copy, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ClaudeNativeSetting {
+    enabled: bool,
+    effective: bool,
+    available: bool,
+    overridden: bool,
 }
 
 impl HarnessesPage {
@@ -55,6 +70,8 @@ impl HarnessesPage {
                 page.progress_task = None;
                 page.runtime_status = None;
                 page.installing_runtime = false;
+                page.claude_native = None;
+                page.claude_native_task = None;
                 page.load(cx);
             }
             cx.notify();
@@ -80,6 +97,8 @@ impl HarnessesPage {
             progress_task: None,
             runtime_status: None,
             installing_runtime: false,
+            claude_native: None,
+            claude_native_task: None,
         };
         page.load(cx);
         page
@@ -102,6 +121,7 @@ impl HarnessesPage {
         };
         let params = ticket.params(serde_json::json!({}));
         let status_params = ticket.params(serde_json::json!({}));
+        self.call_claude_native(methods::GET_CLAUDE_NATIVE, serde_json::json!({}), cx);
         self.packages = Loadable::Loading;
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let result = engine
@@ -132,6 +152,106 @@ impl HarnessesPage {
             })
             .ok();
         }));
+    }
+
+    /// Read or set the native-Claude flag on the selected device. A device
+    /// whose engine predates it answers an error: the row stays hidden.
+    fn call_claude_native(
+        &mut self,
+        method: &'static str,
+        params: serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(ticket) = self.target.read(cx).ticket(cx) else {
+            return;
+        };
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        self.claude_native_task = Some(cx.spawn(async move |this, cx| {
+            let result = engine.client().call(method, ticket.params(params)).await;
+            this.update(cx, |page, cx| {
+                if !page.target.read(cx).matches(&ticket) {
+                    return;
+                }
+                page.claude_native = result
+                    .ok()
+                    .and_then(|value| serde_json::from_value(value).ok());
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn toggle_claude_native(&mut self, cx: &mut Context<Self>) {
+        let Some(setting) = self.claude_native else {
+            return;
+        };
+        if !self.target.read(cx).can_write(cx) {
+            return;
+        }
+        self.call_claude_native(
+            methods::SET_CLAUDE_NATIVE,
+            serde_json::json!({ "enabled": !setting.enabled }),
+            cx,
+        );
+    }
+
+    fn claude_native_row(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let setting = self.claude_native.filter(|s| s.available)?;
+        let writable = self.target.read(cx).can_write(cx) && !setting.overridden;
+        let note = if setting.overridden {
+            if setting.effective {
+                "On for this run of the app (CYPHER_CLAUDE_NATIVE)."
+            } else {
+                "Off for this run of the app (CYPHER_CLAUDE_NATIVE)."
+            }
+        } else {
+            "New chats on a Claude subscription model run on Claude's own agent instead of Pi. Existing chats keep their runtime."
+        };
+        Some(
+            widgets::section_card(theme)
+                .child(
+                    div()
+                        .px(px(20.0))
+                        .py(px(16.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(widgets::row_title(
+                                    theme,
+                                    "Run Claude models natively (beta)",
+                                ))
+                                .child(
+                                    div()
+                                        .mt(px(3.0))
+                                        .text_size(px(12.0))
+                                        .line_height(px(17.0))
+                                        .text_color(theme.text_muted)
+                                        .child(SharedString::from(note)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("agents-claude-native-toggle")
+                                .debug_selector(|| "agents-claude-native-toggle".into())
+                                .flex_none()
+                                .when(writable, |el| el.cursor_pointer())
+                                .opacity(if writable { 1.0 } else { 0.5 })
+                                .on_click(cx.listener(move |page, _, _, cx| {
+                                    if writable {
+                                        page.toggle_claude_native(cx);
+                                    }
+                                }))
+                                .child(widgets::toggle_switch(theme, setting.effective)),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     fn install_pi(&mut self, cx: &mut Context<Self>) {
@@ -360,6 +480,7 @@ impl Render for HarnessesPage {
                         ))
                     })
                     .child(body)
+                    .children(self.claude_native_row(&theme, cx))
                     .child(self.system_prompt.clone())
                     .child(self.translation.clone())
                     .child(self.recovery.clone())
