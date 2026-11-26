@@ -213,8 +213,27 @@ export class Driver {
       request: (signal, toolUseId) => this.policy!.request(signal, toolUseId),
       branch: () => this.conversation,
       shell: () => this.deps.shell?.() ?? { shell: "/bin/bash" },
-      factoryContext: this.deps.factoryContext?.(cwd) ?? { cwd },
+      factoryContext: this.deps.factoryContext?.(cwd) ?? this.factoryContext(),
       bashOperations: (toolUseId) => this.groups.operations(toolUseId, this.deps.shell?.().shell ?? "/bin/bash"),
+    };
+  }
+
+  /**
+   * What Pi's tool factories read from their last argument (Pi's ExtensionContext): the cwd, the session
+   * (bash exports PI_SESSION_ID / PI_SESSION_FILE), the model and the reasoning level.
+   */
+  factoryContext(): Record<string, unknown> {
+    const config = this.config!;
+    const mapper = this.mapper;
+    return {
+      cwd: config.cwd,
+      sessionManager: {
+        getSessionId: () => mapper?.sessionId ?? config.resume ?? "",
+        getSessionFile: () => (mapper?.sessionId ? join(transcriptDir(config.cwd, config.configDir), `${mapper.sessionId}.jsonl`) : undefined),
+        getBranch: () => this.conversation,
+      },
+      model: mapper?.initModel ? { provider: "claude-code", id: mapper.initModel } : undefined,
+      thinkingLevel: config.reasoning ?? undefined,
     };
   }
 
@@ -299,7 +318,7 @@ export class Driver {
       server = sdkServer(this.deps.sdk, tools, {
         chatFor: () => this.checkedChat(),
         progress: (id, output) => {
-          if (this.progressText.get(id) === output) return;
+          if (!output || this.progressText.get(id) === output) return;
           this.progressText.set(id, output);
           this.emit([this.mapper!.progress(id, output)]);
         },

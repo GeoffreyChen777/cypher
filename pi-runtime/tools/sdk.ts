@@ -12,8 +12,9 @@
  * - `promptSnippet` / `promptGuidelines` go into the prompt addendum (§7): MCP has no slot for them.
  * - The handler's `toolUseId` is `extra._meta["claudecode/toolUseId"]` (probe a), `signal` is
  *   `extra.signal`, `progress` goes to the driver's side channel keyed by that id (§6.2).
- * - The handler's `ToolResult` becomes a `CallToolResult` (`content`, `isError`,
- *   `structuredContent`); `details.cypherPermissions` goes to the driver (ToolResult.permission).
+ * - The handler's `ToolResult` becomes a `CallToolResult` (`content`, `isError`; not
+ *   `structuredContent`, which CC would show the model instead of the text); `details` (with
+ *   `cypherPermissions`, ToolResult.permission) goes to the driver.
  *
  * The SDK and zod are passed in (`SdkApi`): they live in the Runtime bundle's npm tree, which
  * the driver's entry point resolves; the unit tests pass fakes.
@@ -119,13 +120,16 @@ const textOf = (result: ToolResult | undefined): string =>
     .map((part) => part.text)
     .join("\n");
 
-/** A handler's result as MCP's CallToolResult. */
+/**
+ * A handler's result as MCP's CallToolResult: its text and image parts, and whether it failed. Not
+ * `structuredContent`: Claude Code hands that to the model instead of the text (live smoke,
+ * 2026-11-26: bash's `{output, exit_code, …}` JSON), while on Pi the model reads the text.
+ */
 function callToolResult(result: ToolResult): Record<string, unknown> {
   const content = (result.content ?? []).filter((part) => part.type === "text" || part.type === "image");
   return {
     content: content.length ? content : [{ type: "text", text: "" }],
     ...(result.isError ? { isError: true } : {}),
-    ...(result.structuredContent && typeof result.structuredContent === "object" && !Array.isArray(result.structuredContent) ? { structuredContent: result.structuredContent } : {}),
   };
 }
 

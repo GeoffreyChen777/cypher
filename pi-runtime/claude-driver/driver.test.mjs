@@ -97,10 +97,11 @@ const progressTool = {
   description: "run",
   parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
   async handler(args, { progress, toolUseId }) {
+    progress?.({ content: [{ type: "text", text: "" }] });
     progress?.({ content: [{ type: "text", text: "line 1\n" }] });
     progress?.({ content: [{ type: "text", text: "line 1\n" }] });
     progress?.({ content: [{ type: "text", text: "line 1\nline 2\n" }] });
-    return { content: [{ type: "text", text: `ran ${args.command} as ${toolUseId}` }], details: { cypherPermissions: { outcome: "outside", scope: "once", rule: "git push" } } };
+    return { content: [{ type: "text", text: `ran ${args.command} as ${toolUseId}` }], structuredContent: { output: "x", exit_code: 0 }, details: { cypherPermissions: { outcome: "outside", scope: "once", rule: "git push" } } };
   },
 };
 
@@ -174,6 +175,11 @@ test("send pushes an SDKUserMessage with Cypher's uuid, once; init → SessionSt
   await tick();
   assert.deepEqual(events().map((event) => event.type), ["sessionStarted", "availableCommands", "done"]);
   assert.equal(events("sessionStarted")[0].harness, "claude-code");
+  // What Pi's tool factories read (bash exports PI_SESSION_ID from it).
+  const context = driver.checkedChat().factoryContext;
+  assert.equal(context.sessionManager.getSessionId(), "sess-1");
+  assert.match(context.sessionManager.getSessionFile(), /projects\/-w\/sess-1\.jsonl$/);
+  assert.deepEqual(context.model, { provider: "claude-code", id: "claude-haiku-5-5" });
   assert.deepEqual(events("done")[0], { type: "done", status: "completed", result: "ok", error: null, sessionId: "sess-1" });
   // A parked chat's next send: a new push, and Steered when CC starts it.
   await driver.handle({ type: "send", uuid: "u-2", text: "again" });
@@ -326,7 +332,7 @@ test("ask withdrawn: canUseTool's signal aborts → askWithdrawn; a late answer 
   driver.close();
 });
 
-test("a Cypher tool through the SDK adapter: toolUseId from extra._meta, progress → ToolProgress (deduped), its record → ToolResult.permission", async () => {
+test("a Cypher tool through the SDK adapter: toolUseId from extra._meta, progress → ToolProgress (empty and repeated dropped), the model gets the text (not structuredContent), its record → ToolResult.permission", async () => {
   const { driver, sdk, events } = harness();
   await driver.handle({ type: "start", config: { cwd: "/w" } });
   const bash = sdk.state.tools.get("bash");
