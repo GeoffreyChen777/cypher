@@ -18,6 +18,13 @@
  * On a host where Landstrip cannot sandbox (Linux without Landlock), the
  * extension stands down: tools run as they would without it, and the chat is
  * told once.
+ *
+ * The decisions are made by the runtime-neutral library in `../policy/`; this
+ * file is its Pi adapter (docs/design/runtimes.md §5.1): it builds the
+ * library's hosts (policy/host.ts) from Pi's `ExtensionContext` — the chat's
+ * (`piChatHost`: session entries, transcript, the engine's owner words and
+ * level) and each call's (`piRequestHost`: dialog, branch, judge model, abort)
+ * — and wires Pi's tools and events to the library's entry points.
  */
 
 import { constants, existsSync, statSync } from "node:fs";
@@ -49,7 +56,8 @@ import {
   Permissions,
   toolOverride,
 } from "../policy/core.ts";
-import type { AccessRequest, PermissionRecord, RequestContext } from "../policy/core.ts";
+import type { AccessRequest, PermissionRecord } from "../policy/core.ts";
+import type { ChatHost, RequestHost } from "../policy/host.ts";
 import { DENIAL_TEXT, parseDenials, scrubEnv, wrapCommand, writePolicyFile } from "../policy/sandbox.ts";
 import { isUnder } from "../policy/paths.ts";
 import { permissionControlEnabled } from "../policy/config.ts";
@@ -77,15 +85,20 @@ export default function cypherPermissions(pi: ExtensionAPI): void {
         // What the owner wrote, as the engine knows it (agent-written briefs and steering left out).
         ownerWords: parseOwnerWords(process.env[OWNER_WORDS_ENV]),
       });
-      permissions.appendEntry = (type, data) => pi.appendEntry(type, data);
-      // The chat's own transcript: what its tools wrote is this task's (code it runs is read, core.ts `taskWrote`).
-      permissions.transcript = () => ctx.sessionManager?.getBranch() ?? [];
-      permissions.ownerWordsNow = ownerWordsNow;
-      permissions.levelNow = levelNow;
+      permissions.useHost(piChatHost(ctx));
       permissions.reload(ctx.cwd, ctx.sessionManager?.getBranch() ?? []);
     }
     return permissions;
   };
+
+  /** The chat's host on Pi (policy/host.ts `ChatHost`). */
+  const piChatHost = (ctx: { sessionManager?: ExtensionContext["sessionManager"] }): ChatHost => ({
+    appendEntry: (type, data) => pi.appendEntry(type, data),
+    // The chat's own transcript: what its tools wrote is this task's (code it runs is read, core.ts `taskWrote`).
+    transcript: () => ctx.sessionManager?.getBranch() ?? [],
+    ownerWordsNow,
+    levelNow,
+  });
 
   /**
    * The owner's words as the engine knows them now (its `OwnerWords` call
@@ -132,13 +145,15 @@ export default function cypherPermissions(pi: ExtensionAPI): void {
     }
   };
 
-  const requestContext = (ctx: ExtensionContext, signal: AbortSignal | undefined, toolCallId?: string): RequestContext => {
+  /** One call's host, after the turn is brought up to date. */
+  const requestContext = (ctx: ExtensionContext, signal: AbortSignal | undefined, toolCallId?: string): RequestHost => {
     // A task grant lasts until the user's next message.
     permissions?.setTurn(ctx.sessionManager.getBranch());
-    return requestContextFor(ctx, signal, toolCallId);
+    return piRequestHost(ctx, signal, toolCallId);
   };
 
-  const requestContextFor = (ctx: ExtensionContext, signal: AbortSignal | undefined, toolCallId?: string): RequestContext => ({
+  /** One call's host on Pi (policy/host.ts `RequestHost`). */
+  const piRequestHost = (ctx: ExtensionContext, signal: AbortSignal | undefined, toolCallId?: string): RequestHost => ({
     toolCallId,
     cwd: ctx.cwd,
     hasUI: ctx.hasUI,

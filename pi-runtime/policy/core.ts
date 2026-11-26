@@ -58,6 +58,7 @@ import type { FloorHit, FloorSubject } from "./floor.ts";
 import { describeGrade, gradesOf, kindGrades } from "./grades.ts";
 import { isUnder, PathContext } from "./paths.ts";
 import { above, levelFile, levelName, levelStamp, readLevelFile } from "./level.ts";
+import type { ChatHost, HostEntry, RequestHost, UiLike } from "./host.ts";
 import type { Classification } from "./paths.ts";
 import { decide, describe } from "./policy.ts";
 import type { Verdict } from "./policy.ts";
@@ -78,26 +79,12 @@ import type { ParsedLine, SimpleCommand } from "./shell.ts";
 
 export const UNAVAILABLE_ENTRY = "cypher-permissions.unavailable";
 
-export interface UiLike {
-  select(title: string, options: string[], opts?: { signal?: AbortSignal; timeout?: number }): Promise<string | undefined>;
-  notify(message: string, type?: "info" | "warning" | "error"): void;
-}
+export type { ChatHost, HostEntry, RequestHost, UiLike } from "./host.ts";
 
-type Entry = { type?: string; customType?: string; data?: unknown; message?: { role?: string; content?: unknown } };
+type Entry = HostEntry;
 
-/** What a request needs from Pi: the UI, the session, the judge's model and a way to stop the turn. */
-export interface RequestContext {
-  cwd: string;
-  hasUI: boolean;
-  ui: UiLike;
-  signal?: AbortSignal;
-  branch(): readonly Entry[];
-  /** One completion from the judge model; undefined when it gives none, or it throws with why. */
-  complete?(system: string, prompt: string, signal: AbortSignal): Promise<string | undefined>;
-  abort?(): void;
-  /** The tool call a dialog gates, so Cypher files the dialog under it. */
-  toolCallId?: string;
-}
+/** What a request needs from its host (host.ts `RequestHost`): the UI, the session, the judge's model and a way to stop the turn. */
+export type RequestContext = RequestHost;
 
 /**
  * How permission control treated one tool call: the `cypherPermissions`
@@ -1131,8 +1118,20 @@ export class Permissions {
     };
   }
 
-  /** Set by the extension: persist a custom session entry. */
+  /** Set by the host (`useHost`): persist a custom session entry. */
   appendEntry?: (type: string, data: unknown) => void;
+
+  /**
+   * Take the chat's host (host.ts `ChatHost`): its session entries, its
+   * transcript, and the engine's current owner words and level. Call once,
+   * before the first decision.
+   */
+  useHost(host: ChatHost): void {
+    this.appendEntry = (type, data) => host.appendEntry(type, data);
+    this.transcript = () => host.transcript();
+    if (host.ownerWordsNow) this.ownerWordsNow = () => host.ownerWordsNow!();
+    if (host.levelNow) this.levelNow = () => host.levelNow!();
+  }
 
   private persistGrant(capability: Capability, classifications: Classification[], scope: Exclude<Scope, "once" | "rule">, by: Grant["approvedBy"]): void {
     const sensitive = classifications.some((item) => item.zone === "sensitive");

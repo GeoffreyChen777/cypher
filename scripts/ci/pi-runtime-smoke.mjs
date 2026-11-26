@@ -52,6 +52,12 @@ export async function verifyRuntime(directory, { brokenExtension = false } = {})
     await access(join(squad, "cypher-host.ts"));
     assert.ok((await readFile(join(squad, "spawn.ts"), "utf8")).includes("CYPHER-RUNTIME-PATCH: cypher-host"),
       "pi-agent-squad must host subagents as Cypher child chats");
+    // The permission library the extension imports from ../policy/, and the old
+    // path shipped desktops look for before they write a chat's live level
+    // (harness spawn.rs `follows_live_levels`).
+    await access(join(runtime, "policy/core.ts"));
+    await access(join(runtime, "policy/host.ts"));
+    await access(join(runtime, "extensions/cypher-permissions/level.ts"));
     const extensions = [
       join(runtime, "extensions/cypher-provider-auth.ts"),
       join(runtime, "extensions/cypher-translation.ts"),
