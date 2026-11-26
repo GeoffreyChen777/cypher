@@ -56,7 +56,8 @@ export async function snapshot(stage, piRuntimeDir, harnessPiDir) {
     writeFileSync(join(agentDir, "permissions.json"), JSON.stringify({ enabled: true }));
     const result = {};
     for (const extension of extensionsOf(piRuntimeDir, harnessPiDir)) {
-      for (const key of ["CYPHER_BOT_ID", "CYPHER_MEMORY", "CYPHER_CHAT_ID"]) delete process.env[key];
+      // Only what each extension is given: none of a Cypher chat's own environment (this may run inside one).
+      for (const key of Object.keys(process.env)) if (key.startsWith("CYPHER_") && key !== "CYPHER_PI_RUNTIME_STAGE") delete process.env[key];
       Object.assign(process.env, { PI_CODING_AGENT_DIR: agentDir, ...extension.env });
       const loaded = await loader.loadExtensions([extension.path], scratch);
       if (loaded.errors.length) throw new Error(`${extension.id}: ${loaded.errors.map((error) => error.error).join("; ")}`);

@@ -27,6 +27,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const stage = process.env.CYPHER_PI_RUNTIME_STAGE;
 assert.ok(stage, "CYPHER_PI_RUNTIME_STAGE must point at a staged Pi runtime");
+// Hermetic: run from inside a Cypher chat, the adapter would ask that chat's engine for the
+// owner's words and level (CYPHER_CHAT_ID, CYPHER_ENGINE_CLIENT_MODULE) and decide by them.
+for (const key of Object.keys(process.env)) if (key.startsWith("CYPHER_") && key !== "CYPHER_PI_RUNTIME_STAGE") delete process.env[key];
 const here = dirname(fileURLToPath(import.meta.url));
 const vectorPath = join(here, "..", "..", "protocol", "vectors", "policy-calls-v1.json");
 const vector = JSON.parse(readFileSync(vectorPath, "utf8"));
@@ -198,7 +201,11 @@ test("policy calls: the Pi adapter reaches the vector's outcome, reason class an
     assert.deepEqual(row.claude, want.claude, `${label}: the Claude call`);
     if (row.expect.outcome !== want.expect.outcome) failures.push(`${label}: ${row.expect.outcome}, the vector says ${want.expect.outcome}`);
     if (JSON.stringify(row.expect.reason) !== JSON.stringify(want.expect.reason)) failures.push(`${label}: reason ${JSON.stringify(row.expect.reason)}, the vector says ${JSON.stringify(want.expect.reason)}`);
-    if (JSON.stringify(row.expect.questions) !== JSON.stringify(want.expect.questions)) failures.push(`${label}: the owner's question differs from the vector's`);
+    // Against the vector: how many questions, each one's headline and its options. The full text is
+    // compared with the library's in this same run (above): a question's notes can read the host
+    // (#136's floor note differs where the process list is hidden, as in the agent sandbox).
+    const shape = (questions) => questions.map((question) => ({ headline: question.title.split("\n")[0], options: question.options }));
+    if (JSON.stringify(shape(row.expect.questions)) !== JSON.stringify(shape(want.expect.questions))) failures.push(`${label}: the owner's question differs from the vector's`);
   }
   assert.deepEqual(failures, []);
 });
