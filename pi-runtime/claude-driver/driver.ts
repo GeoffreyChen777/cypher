@@ -357,6 +357,9 @@ export class Driver {
       },
       stderr: (data: string) => process.stderr.write(data),
       ...(effort === null ? { thinking: { type: "disabled" } } : effort ? { effort } : {}),
+      // CC asks the API for `display: omitted` by default, so every thinking block arrives
+      // empty (live smoke, Haiku 5.5); the bridge passes the same flag.
+      ...(effort === null ? {} : { extraArgs: { "thinking-display": "summarized" } }),
       ...(config.resume ? { resume: config.resume } : {}),
       ...(config.resumeSessionAt ? { resumeSessionAt: config.resumeSessionAt } : {}),
       ...(config.forkSession ? { forkSession: true } : {}),

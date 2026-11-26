@@ -140,6 +140,7 @@ test("ready, then start sets the options §3 asks for", async () => {
   assert.deepEqual(Object.keys(options.mcpServers).sort(), ["cypher", "github"]);
   assert.deepEqual(options.settingSources, []);
   assert.deepEqual(options.settings, { disableClaudeAiConnectors: true, fastMode: false });
+  assert.deepEqual(options.extraArgs, { "thinking-display": "summarized" }, "thinking text is not omitted");
   assert.equal(options.env.ENABLE_CLAUDEAI_MCP_SERVERS, "false");
   assert.equal(options.env.CLAUDE_CODE_ARTIFACT, "1");
   assert.equal(options.env.CLAUDE_CODE_ARTIFACT_DELETE, "1");
