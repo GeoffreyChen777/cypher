@@ -57,8 +57,20 @@ cp "$SPEC/extensions/cypher-fast-mode.ts" "$STAGE/extensions/"
 cp "$SPEC/extensions/cypher-codemode.ts" "$STAGE/extensions/"
 cp "$SPEC/extensions/cypher-permissions.ts" "$STAGE/extensions/"
 cp "$SPEC/extensions/cypher-file-references.ts" "$STAGE/extensions/"
+# The permission library, runtime-neutral: the Pi extension imports it from
+# `../policy/`, beside `extensions/` as in the source tree.
+mkdir -p "$STAGE/policy"
+cp "$SPEC"/policy/*.ts "$STAGE/policy/"
+# Desktops up to 0.4.10 write a chat's live permission level only when the
+# Runtime has `extensions/cypher-permissions/level.ts` (harness spawn.rs
+# `follows_live_levels`), the library's old place. Keep that file, as a
+# re-export of the moved module, so they keep doing so.
 mkdir -p "$STAGE/extensions/cypher-permissions"
-cp "$SPEC"/extensions/cypher-permissions/*.ts "$STAGE/extensions/cypher-permissions/"
+printf '%s\n' \
+  '// The permission library moved to ../../policy/; this file only tells older' \
+  '// desktops that the Runtime follows live levels (harness spawn.rs follows_live_levels).' \
+  'export * from "../../policy/level.ts";' \
+  > "$STAGE/extensions/cypher-permissions/level.ts"
 cp "$SPEC/provider-service.mjs" "$STAGE/"
 
 # A private production dependency tree: Pi and every Cypher-curated extension

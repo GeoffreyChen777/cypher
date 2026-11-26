@@ -367,7 +367,7 @@ pub(super) fn without_codemode_header(result: &Value) -> Value {
 }
 
 /// The line a permission dialog's title ends with (Cypher's Pi permission
-/// extension, `cypher-permissions/core.ts` `PROMPT_MARK`): what the prompt is
+/// extension, `pi-runtime/policy/core.ts` `PROMPT_MARK`): what the prompt is
 /// about, as JSON.
 const PERMISSION_PROMPT_MARK: &str = "cypher-permission: ";
 

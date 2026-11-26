@@ -492,7 +492,7 @@ const TOOLS: ToolDef[] = [
 
 // ── work directly (P2): workspace roots and the direct-tool gate ──
 
-/** The permission extension's root entry (pi-runtime cypher-permissions/grants.ts). */
+/** The permission extension's root entry (pi-runtime/policy/grants.ts). */
 const ROOT_ENTRY = "cypher-permissions.root";
 /** Pi's own tools a bot gets with Work directly (cypher_proto::BOT_DIRECT_TOOLS). */
 const DIRECT_TOOLS = new Set(["bash", "read", "write", "edit", "grep", "find", "ls", "request_permission"]);

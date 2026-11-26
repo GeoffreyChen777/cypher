@@ -17,7 +17,7 @@ repo=$(git -C "$EVAL" rev-parse --show-toplevel)
 ext=$D/$label/pi-runtime/extensions
 if [ ! -d "$ext" ]; then
   mkdir -p "$D/$label"
-  git -C "$repo" archive "$sha" pi-runtime/extensions | tar -x -C "$D/$label"
+  git -C "$repo" archive "$sha" pi-runtime | tar -x -C "$D/$label"
   git -C "$repo" rev-parse "$sha" > "$D/$label/COMMIT"
 fi
 cd "$D"

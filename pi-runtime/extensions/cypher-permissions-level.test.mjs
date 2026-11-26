@@ -7,8 +7,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 
-import { Permissions } from "./cypher-permissions/core.ts";
-import { levelFile, readLevelFile } from "./cypher-permissions/level.ts";
+import { Permissions } from "../policy/core.ts";
+import { levelFile, readLevelFile } from "../policy/level.ts";
 
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "cypher-level-")));
 after(() => rmSync(scratch, { recursive: true, force: true }));

@@ -17,7 +17,7 @@ const ENV_CHILD_INDEX: &str = "PI_SUBAGENT_CHILD_INDEX";
 /// Cypher bridge.
 const ENV_CYPHER_CHAT_ID: &str = "CYPHER_CHAT_ID";
 /// The task the run belongs to ([`RunHostContext::task_id`]), read by the
-/// permission extension's ledger (`extensions/cypher-permissions/ledger.ts`):
+/// permission extension's ledger (`policy/ledger.ts`):
 /// chats of one task are never each other's "other task". Set or cleared on
 /// every spawn, like the chat id.
 const ENV_CYPHER_TASK_ID: &str = "CYPHER_TASK_ID";
@@ -39,7 +39,7 @@ const ENV_AGENT_DIR: &str = "PI_CODING_AGENT_DIR";
 /// which then use the extension's configured default.
 const ENV_PERMISSION_LEVEL: &str = "CYPHER_PERMISSION_LEVEL";
 /// The owner's own words ([`RunHostContext::owner_words`]), read by the
-/// same extension (`extensions/cypher-permissions/explicit.ts`): the only
+/// same extension (`policy/explicit.ts`): the only
 /// text a dangerous command may run on without a dialog. Set or cleared on
 /// every spawn, so a run never inherits another chat's (or the engine's).
 const ENV_OWNER_WORDS: &str = "CYPHER_OWNER_WORDS";
@@ -310,7 +310,7 @@ fn permission_level(level: SandboxLevel) -> &'static str {
 }
 
 /// Where a chat's live permission level is kept for its running Pi
-/// (`extensions/cypher-permissions/level.ts` `levelFile`): under the agent
+/// (`policy/level.ts` `levelFile`): under the agent
 /// directory's `cypher-permissions/`, which is the permission system's own
 /// (config.ts `permissionSystemPatterns`): outside every sandbox's writable
 /// roots, and on the floor for a file tool or a command that would write
@@ -338,7 +338,8 @@ pub fn level_file(agent_dir: &std::path::Path, chat_id: &str) -> PathBuf {
 /// Whether the Runtime whose Pi package is `package_dir` (`<runtime>/pi`)
 /// ships a permission extension that follows [`level_file`]: its
 /// `extensions/cypher-permissions/level.ts`. An older Runtime's never reads
-/// the file.
+/// the file. (The library now lives in the Runtime's `policy/`; the package
+/// script keeps this file as a re-export so the check still holds.)
 pub fn follows_live_levels(package_dir: &std::path::Path) -> bool {
     package_dir.parent().is_some_and(|runtime| {
         runtime

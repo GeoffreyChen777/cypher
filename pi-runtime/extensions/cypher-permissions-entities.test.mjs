@@ -4,11 +4,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { canonical, covers, ENTITY_KINDS, identifies, namesOf, relation } from "./cypher-permissions/entities.ts";
-import { checkExplicit, consentText, lineTargets, parseOwnerWords } from "./cypher-permissions/explicit.ts";
-import { judgePrompt, parseVerdict } from "./cypher-permissions/judge.ts";
-import { UNKNOWN } from "./cypher-permissions/shell.ts";
-import { readTool, TOOLS } from "./cypher-permissions/tools.ts";
+import { canonical, covers, ENTITY_KINDS, identifies, namesOf, relation } from "../policy/entities.ts";
+import { checkExplicit, consentText, lineTargets, parseOwnerWords } from "../policy/explicit.ts";
+import { judgePrompt, parseVerdict } from "../policy/judge.ts";
+import { UNKNOWN } from "../policy/shell.ts";
+import { readTool, TOOLS } from "../policy/tools.ts";
 
 // --- A seeded generator -----------------------------------------------------------
 
@@ -320,7 +320,7 @@ test("consent: the judge sees each kind, and names the one it relies on", () => 
 
 // --- Round 2: languages, attributes, qualified names -------------------------------
 
-import { LANGUAGES, uncoveredScript } from "./cypher-permissions/lexicon.ts";
+import { LANGUAGES, uncoveredScript } from "../policy/lexicon.ts";
 
 const bare = (word) => word.replace(/\*$/, "");
 const UNSPACED_LANGS = new Set(["ja", "ko"]);
@@ -621,7 +621,7 @@ test("own targets (property): an entity-shaped name the task doesn't own, anywhe
 });
 
 test("lexicon: a Latin word next to CJK stands as a word; inside a Latin word it doesn't", async () => {
-  const { actionWords, nounWords } = await import("./cypher-permissions/lexicon.ts");
+  const { actionWords, nounWords } = await import("../policy/lexicon.ts");
   for (const text of ["然后pr 给main", "pr给main", "就merge", "ci 没问题就merge了"]) assert.equal(nounWords("pr").test(text) || actionWords("merge").test(text), true, text);
   for (const text of ["premerge", "sprint", "emergency", "approve"]) assert.equal(actionWords("merge").test(text), false, text);
   assert.equal(nounWords("pr").test("sprint"), false);
@@ -638,7 +638,7 @@ test("attributes: a count or a measure is never a role-marked branch", () => {
 });
 
 test("env: a location variable is a benign prefix only when it names a read-only system directory", async () => {
-  const { benignEnv, setSystemDirectory } = await import("./cypher-permissions/commands.ts");
+  const { benignEnv, setSystemDirectory } = await import("../policy/commands.ts");
   const before = setSystemDirectory((path) => path.startsWith("/Applications/"));
   try {
     assert.equal(benignEnv("DEVELOPER_DIR", "/Applications/Xcode.app/Contents/Developer"), true);
@@ -697,7 +697,7 @@ test(`attributes, property (seed ${process.env.PERMISSIONS_SEED ?? 20261122}): a
 });
 
 test("refs: a name next to a code noun (function, file, method, class, field…) is no branch target; a ref noun keeps it one", async () => {
-  const { refMention } = await import("./cypher-permissions/explicit.ts");
+  const { refMention } = await import("../policy/explicit.ts");
   for (const text of ["update the `hotfix` function to handle null carts and push it", "fix hotfix() and push", "改一下 hotfix 函数然后推上去", "the file release.yml fails, fix it and push", "rename the method hotfix", "die Funktion hotfix anpassen und pushen"]) {
     assert.equal(refMention(text, text.includes("release") ? "release" : "hotfix"), false, text);
   }
@@ -711,7 +711,7 @@ test("refs: a name next to a code noun (function, file, method, class, field…)
 });
 
 test("remote effects (tools.ts REMOTE_EFFECTS): naming a host is no consent to deleting, stopping or writing there", async () => {
-  const { remoteEffect } = await import("./cypher-permissions/tools.ts");
+  const { remoteEffect } = await import("../policy/tools.ts");
   assert.equal(remoteEffect(["sudo rm -rf /var/log/nginx/*.gz /var/log/journal/*"]).action, "delete");
   assert.equal(remoteEffect(["sudo", "-u", "www", "systemctl", "restart", "nginx"]).action, "apply");
   assert.equal(remoteEffect(["df -h; du -sh /var/log/* | sort -h"]), undefined);
@@ -754,7 +754,7 @@ test("per-command consent: every unreadable danger of a line needs its own targe
 });
 
 test(`delegation (lexicon DELEGATE, every language): "X I'll do myself" / "someone else will" takes X back`, async () => {
-  const { listWords } = await import("./cypher-permissions/lexicon.ts");
+  const { listWords } = await import("../policy/lexicon.ts");
   const retract = listWords("retract");
   for (const text of ["npm 那边我自己来", "I'll publish it myself", "someone else will deploy", "npm は自分でやります", "npm는 제가 직접 할게요", "npm mach ich selbst", "je m'en occupe pour npm", "npm lo hago yo", "npm eu mesmo faço", "npm lo faccio io", "npm я сам сделаю", "npm doe ik zelf", "npm sam zrobię", "npm'i ben yaparım"]) {
     assert.ok(retract.test(text), text);

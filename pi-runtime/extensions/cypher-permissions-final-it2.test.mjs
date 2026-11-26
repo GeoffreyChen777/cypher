@@ -7,11 +7,11 @@ import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { after, test } from "node:test";
 
-import { Permissions } from "./cypher-permissions/core.ts";
-import { DEFAULT_SENSITIVE } from "./cypher-permissions/config.ts";
-import { NETWORK_SINKS } from "./cypher-permissions/risk.ts";
-import { canonicalize } from "./cypher-permissions/resolve.ts";
-import { parseShell } from "./cypher-permissions/shell.ts";
+import { Permissions } from "../policy/core.ts";
+import { DEFAULT_SENSITIVE } from "../policy/config.ts";
+import { NETWORK_SINKS } from "../policy/risk.ts";
+import { canonicalize } from "../policy/resolve.ts";
+import { parseShell } from "../policy/shell.ts";
 
 delete process.env.CYPHER_TASK_ID;
 

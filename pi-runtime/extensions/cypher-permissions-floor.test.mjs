@@ -9,8 +9,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 
-import { Permissions } from "./cypher-permissions/core.ts";
-import { NETWORK_SINKS, SECRET_SOURCES } from "./cypher-permissions/risk.ts";
+import { Permissions } from "../policy/core.ts";
+import { NETWORK_SINKS, SECRET_SOURCES } from "../policy/risk.ts";
 
 const SEEDS = process.env.PERMISSIONS_SEED ? [Number(process.env.PERMISSIONS_SEED)] : [20261123, 7, 424242];
 

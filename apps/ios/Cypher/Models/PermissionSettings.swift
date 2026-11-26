@@ -115,7 +115,7 @@ struct PermissionSettings: Codable, Equatable, Sendable {
         raw["rules"] = .array(list)
     }
 
-    /// A command rule (`cypher-permissions/commands.ts`): matching commands
+    /// A command rule (`pi-runtime/policy/commands.ts`): matching commands
     /// run outside the sandbox (`allow`), ask first, or never run.
     struct CommandRule: Equatable {
         var pattern: [String]

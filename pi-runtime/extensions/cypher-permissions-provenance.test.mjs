@@ -8,13 +8,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 
-import { CATALOGUE, planCreations, settleCreations, targetsOf } from "./cypher-permissions/catalogue.ts";
-import { CreatedStore } from "./cypher-permissions/created.ts";
-import { Ledger, ledgerFile, LEDGER_KINDS } from "./cypher-permissions/ledger.ts";
-import { parseShell, UNKNOWN } from "./cypher-permissions/shell.ts";
-import { unwrap } from "./cypher-permissions/commands.ts";
-import { defaultConfig } from "./cypher-permissions/config.ts";
-import { PathContext } from "./cypher-permissions/paths.ts";
+import { CATALOGUE, planCreations, settleCreations, targetsOf } from "../policy/catalogue.ts";
+import { CreatedStore } from "../policy/created.ts";
+import { Ledger, ledgerFile, LEDGER_KINDS } from "../policy/ledger.ts";
+import { parseShell, UNKNOWN } from "../policy/shell.ts";
+import { unwrap } from "../policy/commands.ts";
+import { defaultConfig } from "../policy/config.ts";
+import { PathContext } from "../policy/paths.ts";
 
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "cypher-provenance-")));
 after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -489,8 +489,8 @@ test("property: what a wrapper hides is still read — a secret leaving the mach
 
 import { mkdirSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { Permissions } from "./cypher-permissions/core.ts";
-import { followUpOf, LIFECYCLE } from "./cypher-permissions/lifecycle.ts";
+import { Permissions } from "../policy/core.ts";
+import { followUpOf, LIFECYCLE } from "../policy/lifecycle.ts";
 
 const ihome = join(scratch, "home");
 mkdirSync(join(ihome, "Developer", "app"), { recursive: true });
@@ -574,7 +574,7 @@ test("lifecycle: a merged pull request's head branch and worktree are follow-ups
   assert.ok(followUpOf(remote, [pushed], { created: () => true }));
 });
 
-import { checkExplicit, lineTargets } from "./cypher-permissions/explicit.ts";
+import { checkExplicit, lineTargets } from "../policy/explicit.ts";
 
 test("lifecycle: the owner's consent to merge a pull request covers its follow-ups, and nothing else", () => {
   const targetFacts = { git: () => ({ current: "main", defaults: ["main"], isBranch: () => true }), tagExists: () => false, readFile: () => undefined };
@@ -751,7 +751,7 @@ test("property: an unknown dangerous target reaches the judge, whose approval ru
 
 // --- The catalogue and the tool table agree ------------------------------------------
 
-import { readTool } from "./cypher-permissions/tools.ts";
+import { readTool } from "../policy/tools.ts";
 
 /**
  * Catalogue rows whose command the explicit check needn't read, with why. Empty
@@ -783,7 +783,7 @@ test("consistency: every catalogue row that destroys, stops or merges has a tool
 
 // --- Provenance holds for every destroyer: what the ledger doesn't hold may be another party's ----------
 
-import { TOLD_BY_PLACE } from "./cypher-permissions/catalogue.ts";
+import { TOLD_BY_PLACE } from "../policy/catalogue.ts";
 
 test("property: a catalogue destroyer on a target not in the ledger is a danger (the judge decides, once); on a ledger target it is local", async () => {
   const rows = CATALOGUE.filter((row) => (row.op === "destroy" || row.op === "stop") && !(row.kind in TOLD_BY_PLACE) && !row.programs.includes("*"));

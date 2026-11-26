@@ -253,7 +253,11 @@ export const DEFAULT_PROTECTED: readonly string[] = [
  *
  * Reading them is ordinary work (a diagnosis reads the audit log).
  */
-/** This extension's own files, where this process loaded them from (`…/extensions/cypher-permissions{.ts,/**}`). */
+/**
+ * This extension's own files, where this process loaded them from: the library
+ * (`…/policy/**`), the Pi extension beside it (`…/extensions/cypher-permissions.ts`) and the
+ * library's old place (`…/extensions/cypher-permissions/**`, which a Runtime still carries).
+ */
 const SELF_EXTENSION: readonly string[] = (() => {
   try {
     const here = dirname(fileURLToPath(import.meta.url));
@@ -261,7 +265,8 @@ const SELF_EXTENSION: readonly string[] = (() => {
     try {
       real = realpathSync.native(here);
     } catch {}
-    return [`${real}/**`, `${dirname(real)}/cypher-permissions.ts`];
+    const root = dirname(real);
+    return [`${real}/**`, `${root}/extensions/cypher-permissions.ts`, `${root}/extensions/cypher-permissions/**`];
   } catch {
     return [];
   }
@@ -273,6 +278,9 @@ export const DEFAULT_PERMISSION_SYSTEM: readonly string[] = [
   "~/.cypher/pi-runtime/current/**/extensions/cypher-permissions/**",
   "~/.cypher/pi-runtime/versions/*/**/extensions/cypher-permissions.ts",
   "~/.cypher/pi-runtime/versions/*/**/extensions/cypher-permissions/**",
+  // The permission library's place since the runtime redesign (`<runtime>/policy/`).
+  "~/.cypher/pi-runtime/current/policy/**",
+  "~/.cypher/pi-runtime/versions/*/policy/**",
   // Any Cypher instance's or Pi's policy, settings, extensions, audit and sessions.
   "~/.cypher*/pi-runtime/agent/permissions.json",
   "~/.cypher*/*/pi-runtime/agent/permissions.json",
@@ -301,6 +309,8 @@ export const DEFAULT_PERMISSION_SYSTEM: readonly string[] = [
   "~/.cypher*/pi-runtime/versions/*/extensions/cypher-permissions/**",
   "~/.cypher*/*/pi-runtime/versions/*/extensions/cypher-permissions*",
   "~/.cypher*/*/pi-runtime/versions/*/extensions/cypher-permissions/**",
+  "~/.cypher*/pi-runtime/versions/*/policy/**",
+  "~/.cypher*/*/pi-runtime/versions/*/policy/**",
   // A project's own rules, settings and the code Pi loads from it, in any checkout (Pi reads
   // `<cwd>/.pi/settings.json` and loads `<cwd>/.pi/extensions/` and the packages it installs under
   // `.pi/npm`, `.pi/git` in a trusted project).

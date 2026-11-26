@@ -17,8 +17,8 @@
 
 Status: **phases 0–4 implemented** (Runtime 1.1.0.2; off by default since 1.1.0.3; leaving the sandbox since 1.1.0.4, which needs Cypher 0.3.49; §10).
 
-The Runtime extension `pi-runtime/extensions/cypher-permissions.ts` (modules in
-`pi-runtime/extensions/cypher-permissions/`) replaces the npm package
+The Runtime extension `pi-runtime/extensions/cypher-permissions.ts` (the runtime-neutral library in
+`pi-runtime/policy/`, behind a host adapter; [Runtimes](runtimes.md) §5) replaces the npm package
 `pi-permission-control` 0.2.0, which Cypher used to ship disabled. That package is
 dropped from the bundle; the engine prunes its stale `settings.json` entry like any
 retired curated package.

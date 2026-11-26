@@ -1,5 +1,5 @@
 //! A permission request from the Runtime's permission extension
-//! (`pi-runtime/extensions/cypher-permissions/core.ts` `approvalTitle`), read
+//! (`pi-runtime/policy/core.ts` `approvalTitle`), read
 //! out of the plain question it arrives as so the question card can lay it out:
 //! the question, then one `Label: value` line per fact, a `Change:` or `Input:`
 //! block last. A request is recognised by its "Deny and stop" option, which

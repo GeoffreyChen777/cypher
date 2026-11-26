@@ -9,7 +9,7 @@ import SwiftUI
 /// composer/permission_card.rs `PermissionRequest`: a permission prompt read
 /// as its question, `Label: value` facts, sentences and a `Change:` or
 /// `Input:` block. The labels are a contract with the Runtime's permission
-/// extension (`cypher-permissions/core.ts` `approvalTitle`).
+/// extension (`pi-runtime/policy/core.ts` `approvalTitle`).
 struct PermissionRequest: Equatable {
     /// What a permission prompt from a Runtime that does not mark its
     /// prompts is recognised by.

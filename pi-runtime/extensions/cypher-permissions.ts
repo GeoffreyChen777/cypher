@@ -8,7 +8,7 @@
  * actually touch; `bash` and the ripgrep behind `grep` run inside Landstrip
  * with a policy compiled per launch. The chat's level comes from Cypher's
  * per-chat sandbox setting (`CYPHER_PERMISSION_LEVEL`), and follows it when the
- * owner changes it mid-run (cypher-permissions/level.ts). At Full access
+ * owner changes it mid-run (policy/level.ts). At Full access
  * nothing is sandboxed or reviewed, but the floor still asks the owner.
  *
  * Off unless `permissions.json` says `"enabled": true` (Settings →
@@ -48,13 +48,13 @@ import {
   PermissionDenied,
   Permissions,
   toolOverride,
-} from "./cypher-permissions/core.ts";
-import type { AccessRequest, PermissionRecord, RequestContext } from "./cypher-permissions/core.ts";
-import { DENIAL_TEXT, parseDenials, scrubEnv, wrapCommand, writePolicyFile } from "./cypher-permissions/sandbox.ts";
-import { isUnder } from "./cypher-permissions/paths.ts";
-import { permissionControlEnabled } from "./cypher-permissions/config.ts";
-import { describePattern } from "./cypher-permissions/commands.ts";
-import { OWNER_WORDS_ENV, parseOwnerWords } from "./cypher-permissions/explicit.ts";
+} from "../policy/core.ts";
+import type { AccessRequest, PermissionRecord, RequestContext } from "../policy/core.ts";
+import { DENIAL_TEXT, parseDenials, scrubEnv, wrapCommand, writePolicyFile } from "../policy/sandbox.ts";
+import { isUnder } from "../policy/paths.ts";
+import { permissionControlEnabled } from "../policy/config.ts";
+import { describePattern } from "../policy/commands.ts";
+import { OWNER_WORDS_ENV, parseOwnerWords } from "../policy/explicit.ts";
 
 const FS_HOOK = Symbol.for("cypher.permissions.fs");
 const APPLY_PATCH = "apply_patch";

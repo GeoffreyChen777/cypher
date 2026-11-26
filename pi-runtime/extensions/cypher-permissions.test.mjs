@@ -7,8 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 
-import { globBase, globToRegExp } from "./cypher-permissions/glob.ts";
-import { canonicalize, PathContext } from "./cypher-permissions/paths.ts";
+import { globBase, globToRegExp } from "../policy/glob.ts";
+import { canonicalize, PathContext } from "../policy/paths.ts";
 import {
   defaultConfig,
   loadConfig,
@@ -17,20 +17,20 @@ import {
   permissionControlEnabled,
   resolveLevel,
   approvalMode,
-} from "./cypher-permissions/config.ts";
-import { decide } from "./cypher-permissions/policy.ts";
-import { GRANT_ENTRY, GrantStore, newGrant, REVOKE_ENTRY } from "./cypher-permissions/grants.ts";
-import { compilePolicy, entryPattern, parseDenials, scrubEnv, splitSelf, wrapCommand } from "./cypher-permissions/sandbox.ts";
-import { judgePrompt, JUDGE_SYSTEM_PROMPT, parseVerdict, conversationContext } from "./cypher-permissions/judge.ts";
-import { anchorDirectories, expandAbsolute, splitPatterns } from "./cypher-permissions/discover.ts";
-import { checkedReadFile, checkedWriteFile, domainMatches, patchPaths, PermissionDenied, Permissions, PROCESS_MARKER } from "./cypher-permissions/core.ts";
+} from "../policy/config.ts";
+import { decide } from "../policy/policy.ts";
+import { GRANT_ENTRY, GrantStore, newGrant, REVOKE_ENTRY } from "../policy/grants.ts";
+import { compilePolicy, entryPattern, parseDenials, scrubEnv, splitSelf, wrapCommand } from "../policy/sandbox.ts";
+import { judgePrompt, JUDGE_SYSTEM_PROMPT, parseVerdict, conversationContext } from "../policy/judge.ts";
+import { anchorDirectories, expandAbsolute, splitPatterns } from "../policy/discover.ts";
+import { checkedReadFile, checkedWriteFile, domainMatches, patchPaths, PermissionDenied, Permissions, PROCESS_MARKER } from "../policy/core.ts";
 import { spawn, spawnSync } from "node:child_process";
-import { awkProgramOnlyFilters, categoryPattern, fileSha256, filterInputs, patternError, patternMatches, sedScriptOnlyFilters } from "./cypher-permissions/commands.ts";
+import { awkProgramOnlyFilters, categoryPattern, fileSha256, filterInputs, patternError, patternMatches, sedScriptOnlyFilters } from "../policy/commands.ts";
 
 const categoryOf = (line) => categoryPattern(parseShell(line, home).commands[0].words);
-import { parseShell, UNKNOWN } from "./cypher-permissions/shell.ts";
-import { secretName } from "./cypher-permissions/risk.ts";
-import { normalize, parseOwnerWords } from "./cypher-permissions/explicit.ts";
+import { parseShell, UNKNOWN } from "../policy/shell.ts";
+import { secretName } from "../policy/risk.ts";
+import { normalize, parseOwnerWords } from "../policy/explicit.ts";
 import { chmodSync } from "node:fs";
 
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "cypher-permissions-")));
@@ -3161,7 +3161,7 @@ test("a prompt closed without an answer is no denial: audited as dismissed, noth
 // --- Round 4: the owner's denials are evidence (denials.ts); other tasks' work (core.ts `notThisTask`) ---
 
 test("round 4/5 denials: classes match by effect class and typed target, whatever the tool; a newer owner word asking for it lifts", async () => {
-  const { classMatch, scopeMatches, liftedBy, wordHash, unitsOf } = await import("./cypher-permissions/denials.ts");
+  const { classMatch, scopeMatches, liftedBy, wordHash, unitsOf } = await import("../policy/denials.ts");
   const path = (name) => ({ kind: "path", name });
   assert.equal(scopeMatches(path("/h/.cypher/orgs/o/u"), path("/h/.cypher/orgs/o/u/db.sqlite")), true, "a file inside a denied directory");
   assert.equal(scopeMatches(path("/h/.cypher/orgs/o/u/db.sqlite"), path("/h/.cypher/orgs/o/u")), true, "a directory holding the denied file");
@@ -3256,7 +3256,7 @@ test("round 4 denials: a file tool's Deny makes the same access ask", async () =
 test("round 4 other tasks: an entity another chat's ledger made asks unless the owner's words name it; this chat's own is the judge's", async () => {
   const repo = gitRepo("other-task-repo");
   const dir = mkdtempSync(join(scratch, "agent-"));
-  const { Ledger, ledgerFile } = await import("./cypher-permissions/ledger.ts");
+  const { Ledger, ledgerFile } = await import("../policy/ledger.ts");
   // Another chat made the branch feat/payments-v2 and a worktree.
   const theirs = join(home, "Developer", "their-worktree");
   mkdirSync(theirs, { recursive: true });
