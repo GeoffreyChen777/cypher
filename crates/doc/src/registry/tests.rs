@@ -303,6 +303,7 @@ fn chat(id: &str, device_id: &str) -> Chat {
         bot: None,
         memory: None,
         started_by: None,
+        runtime: None,
     }
 }
 

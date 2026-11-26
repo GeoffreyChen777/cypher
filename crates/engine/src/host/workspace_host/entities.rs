@@ -67,6 +67,7 @@ impl WorkspaceHost {
                 bot: None,
                 memory: None,
                 started_by: None,
+                runtime: None,
             })
         })?;
         Ok(())
@@ -249,6 +250,11 @@ impl WorkspaceHost {
     /// LWW full-config replace on the chat row (zeron `SetChatConfig` — the
     /// composer's mid-session model/reasoning/options changes). Returns false
     /// when the chat doesn't exist.
+    /// Mark the runtime a chat runs on ([`cypher_proto::Chat::runtime`]).
+    pub fn set_chat_runtime(&self, chat_id: &str, runtime: &str) -> Result<bool, EngineError> {
+        Ok(self.mutate(|doc| doc.set_chat_runtime(chat_id, runtime))?)
+    }
+
     pub fn set_chat_config(&self, chat_id: &str, config: &ChatConfig) -> Result<bool, EngineError> {
         Ok(self.mutate(|doc| doc.set_chat_config(chat_id, config))?)
     }
@@ -314,6 +320,7 @@ impl WorkspaceHost {
                 bot: None,
                 memory: None,
                 started_by: None,
+                runtime: None,
             })
         })?;
         Ok(true)
@@ -373,6 +380,7 @@ impl WorkspaceHost {
                 bot: None,
                 memory: None,
                 started_by: None,
+                runtime: None,
             })
         })?;
         Ok(())
@@ -453,6 +461,7 @@ impl WorkspaceHost {
                     profile,
                 }),
                 bot: None,
+                runtime: None,
             })
         })?;
         Ok(ChildChatOutcome::Created(chat_id))

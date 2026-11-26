@@ -47,6 +47,7 @@ fn chat(id: &str, space: &str, last: i64) -> Chat {
         bot: None,
         memory: None,
         started_by: None,
+        runtime: None,
     }
 }
 

@@ -823,6 +823,7 @@ fn hidden_chat(
         bot: Some(marker),
         memory: None,
         started_by: None,
+        runtime: None,
     }
 }
 

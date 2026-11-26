@@ -47,6 +47,11 @@ pub mod methods {
     /// Flip a harness's enablement on the target device (Settings → Agents);
     /// replies with the device's fresh `ListHarnesses` catalog.
     pub const SET_HARNESS_ENABLED: &str = "SetHarnessEnabled";
+    /// Settings → Agents → "Run Claude models natively (beta)" on the target
+    /// device: `{enabled, effective, available, overridden}`.
+    pub const GET_CLAUDE_NATIVE: &str = "GetClaudeNative";
+    /// Set it (`{enabled}`); replies with the same shape.
+    pub const SET_CLAUDE_NATIVE: &str = "SetClaudeNative";
     pub const LIST_PI_PACKAGES: &str = "ListPiPackages";
     pub const INSTALL_PI: &str = "InstallPi";
     pub const INSTALL_PI_PACKAGE: &str = "InstallPiPackage";
@@ -476,6 +481,8 @@ pub mod methods {
     pub const SPECS: &[MethodSpec] = &[
         MethodSpec::unary(LIST_HARNESSES).forwardable(),
         MethodSpec::unary(SET_HARNESS_ENABLED).forwardable(),
+        MethodSpec::unary(GET_CLAUDE_NATIVE).forwardable(),
+        MethodSpec::unary(SET_CLAUDE_NATIVE).forwardable(),
         MethodSpec::unary(LIST_PI_PACKAGES).forwardable(),
         MethodSpec::unary(INSTALL_PI).forwardable(),
         MethodSpec::unary(INSTALL_PI_PACKAGE).forwardable(),

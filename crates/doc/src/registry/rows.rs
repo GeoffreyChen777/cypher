@@ -170,6 +170,8 @@ pub(crate) struct RawChat {
     started_by: Option<cypher_proto::ChatStartedBy>,
     #[serde(default)]
     pinned: bool,
+    #[serde(default)]
+    runtime: Option<String>,
 }
 
 impl From<RawChat> for Chat {
@@ -196,6 +198,7 @@ impl From<RawChat> for Chat {
             bot: raw.bot,
             memory: raw.memory,
             started_by: raw.started_by,
+            runtime: raw.runtime,
         }
     }
 }

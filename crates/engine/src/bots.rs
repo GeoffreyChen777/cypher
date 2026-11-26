@@ -333,6 +333,7 @@ impl Bots {
             bot: Some(BotChat::owner(&bot.id)),
             memory: None,
             started_by: None,
+            runtime: None,
         };
         self.inner.workspace.create_bot(&bot, &chat)?;
         tracing::info!(bot = %bot.id, chat = %bot.chat_id, "bot created");

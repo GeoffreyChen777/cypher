@@ -340,6 +340,7 @@ impl Shell {
                     bot: None,
                     memory: None,
                     started_by: None,
+                    runtime: None,
                 });
                 cx.notify();
             }

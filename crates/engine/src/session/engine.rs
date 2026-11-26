@@ -691,6 +691,12 @@ impl SessionsEngine {
         })
     }
 
+    /// Whether new Claude-subscription chats run on the native Claude
+    /// runtime ([`crate::registry::HarnessRegistry::claude_native`]).
+    pub fn claude_native(&self) -> bool {
+        self.inner.registry.claude_native()
+    }
+
     /// The last request dispatched for a chat (steer→new-turn fallback).
     pub fn last_request(&self, chat_id: &str) -> Option<RunRequest> {
         lock(&self.inner.last_requests).get(chat_id).cloned()
@@ -918,6 +924,17 @@ impl SessionsEngine {
             self.interrupt(chat_id).await?;
         }
 
+        // `claude-code` is the native Claude runtime only for chats marked
+        // so (D1); a legacy chat stays retired, as before.
+        if harness_id == HarnessId::ClaudeCode
+            && !self
+                .inner
+                .workspace()
+                .and_then(|ws| ws.chat(chat_id).ok().flatten())
+                .is_some_and(|chat| chat.is_claude_native())
+        {
+            return Err(crate::registry::legacy_claude_error().into());
+        }
         let harness = self.inner.registry.resolve(harness_id)?;
         let handle = self.doc_handle(chat_id)?;
         // A fresh run, so no run is live here: a streaming entry still in the

@@ -103,6 +103,7 @@ mod tests {
             bot: None,
             memory: None,
             started_by: None,
+            runtime: None,
         }
     }
 

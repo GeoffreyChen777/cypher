@@ -906,6 +906,65 @@ impl DocHost {
         request.harness.unwrap_or_else(|| self.harness_for(chat_id))
     }
 
+    /// The harness a run dispatches on, after the native-Claude routing
+    /// ([`crate::registry::route_claude_native`]): a marked chat runs on
+    /// `claude-code` with its CC model id; with the flag on, a chat's first
+    /// run of a `claude-bridge/*` pick becomes such a chat, and this stamps
+    /// the marker and the row's config (`claude-code`, the CC model).
+    pub(crate) fn route_run(
+        &self,
+        flag: bool,
+        chat_id: &str,
+        request: &mut cypher_proto::RunRequest,
+    ) -> HarnessId {
+        let harness = self.harness_for_request(chat_id, request);
+        let Some(ws) = self.workspace() else {
+            return harness;
+        };
+        let chat = ws.chat(chat_id).ok().flatten();
+        let native = chat
+            .as_ref()
+            .is_some_and(cypher_proto::Chat::is_claude_native);
+        let fresh = chat
+            .as_ref()
+            .is_none_or(|chat| chat.harness_session_id.is_none());
+        let chat_model = chat
+            .as_ref()
+            .and_then(|chat| chat.config.as_ref())
+            .and_then(|config| config.model.clone());
+        let (harness, stamp) = crate::registry::route_claude_native(
+            native,
+            chat_model.as_deref(),
+            fresh,
+            flag,
+            harness,
+            request,
+        );
+        if stamp {
+            if let Err(err) = ws.set_chat_runtime(chat_id, cypher_proto::CLAUDE_SDK_RUNTIME) {
+                tracing::warn!(chat = %chat_id, error = %err, "native Claude marker failed");
+            }
+            let config = cypher_proto::ChatConfig {
+                harness,
+                model: request.model.clone(),
+                ..chat
+                    .and_then(|chat| chat.config)
+                    .unwrap_or(cypher_proto::ChatConfig {
+                        harness,
+                        model: None,
+                        reasoning: request.reasoning,
+                        model_options: request.model_options.clone(),
+                        sandbox: request.sandbox,
+                    })
+            };
+            if let Err(err) = ws.set_chat_config(chat_id, &config) {
+                tracing::warn!(chat = %chat_id, error = %err, "native Claude config failed");
+            }
+            tracing::info!(chat = %chat_id, model = ?request.model, "chat runs on the native Claude runtime");
+        }
+        harness
+    }
+
     fn save_snapshot(&self, handle: &ChatDocHandle) {
         // Temporary Side Chats never persist until promotion (host-memory
         // only by contract — dispose leaves no durable remnants).

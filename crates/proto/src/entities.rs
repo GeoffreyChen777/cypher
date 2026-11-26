@@ -213,7 +213,19 @@ pub struct Chat {
     /// field or is the owner's own session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_by: Option<ChatStartedBy>,
+    /// Which runtime a chat's harness id runs on, when that is not the id's
+    /// only one (docs/design/runtimes.md §9, D1). [`CLAUDE_SDK_RUNTIME`]
+    /// marks a `claude-code` chat of the native Claude runtime (the Agent
+    /// SDK); a `claude-code` chat without it is a legacy one, which stays
+    /// retired. Written once by the host when it creates the chat's first
+    /// run; clients that predate the field ignore it, and an upsert from one
+    /// never clears it (written only when set, like `startedBy`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
 }
+
+/// [`Chat::runtime`] of a native Claude runtime chat.
+pub const CLAUDE_SDK_RUNTIME: &str = "claude-sdk";
 
 /// Who started a session when a workspace did ([`Chat::started_by`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,6 +255,12 @@ impl Chat {
             .as_ref()
             .filter(|marker| matches!(marker.thread, crate::BotThread::RoutineSession { .. }))
             .map(|marker| marker.bot_id.as_str())
+    }
+
+    /// True for a `claude-code` chat of the native Claude runtime
+    /// ([`Chat::runtime`]); a legacy `claude-code` chat is not.
+    pub fn is_claude_native(&self) -> bool {
+        self.runtime.as_deref() == Some(CLAUDE_SDK_RUNTIME)
     }
 
     /// True for a bot's own conversation (see [`crate::BotChat`]).

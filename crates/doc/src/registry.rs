@@ -975,8 +975,25 @@ impl RegistryDoc {
         if let Some(by) = &chat.started_by {
             set.insert("startedBy".into(), serde_json::to_value(by)?);
         }
+        if let Some(runtime) = &chat.runtime {
+            set.insert("runtime".into(), json!(runtime));
+        }
         self.write(KIND_CHATS, &chat.id.clone(), OpKind::Upsert, set);
         Ok(())
+    }
+
+    /// Mark the runtime a chat runs on ([`Chat::runtime`]).
+    pub fn set_chat_runtime(&mut self, chat_id: &str, runtime: &str) -> Result<bool, DocError> {
+        if !self.row_exists(KIND_CHATS, chat_id) {
+            return Ok(false);
+        }
+        self.write(
+            KIND_CHATS,
+            chat_id,
+            OpKind::Update,
+            fields([("runtime", json!(runtime))]),
+        );
+        Ok(true)
     }
 
     /// Mark a session as started by a workspace ([`Chat::started_by`]).

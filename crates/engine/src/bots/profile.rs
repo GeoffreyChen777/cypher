@@ -240,6 +240,7 @@ mod tests {
             bot,
             memory: None,
             started_by: None,
+            runtime: None,
         }
     }
 

@@ -566,6 +566,7 @@ impl Bots {
                     work_id: work.id.clone(),
                 },
             )),
+            runtime: None,
         };
         ws.import_chat_row(&chat)?;
         Ok(chat)

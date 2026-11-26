@@ -250,7 +250,7 @@ impl DocHost {
                 }
             }
         }
-        let harness = self.harness_for_request(chat_id, &request);
+        let harness = self.route_run(sessions.claude_native(), chat_id, &mut request);
         // A row with no config renders no harness glyph (and every
         // later dispatch falls back to the engine default), so stamp
         // what this run actually executes with. Claimed rows and
@@ -343,7 +343,7 @@ impl DocHost {
                 // This steer's own attachments — never the PREVIOUS turn's
                 // a reused config carries.
                 request.attachments = attachments;
-                let harness = self.harness_for_request(chat_id, &request);
+                let harness = self.route_run(sessions.claude_native(), chat_id, &mut request);
                 sessions
                     .dispatch_augmented(
                         chat_id,
@@ -506,6 +506,17 @@ impl DocHost {
             .launch_config(chat_id)
             .as_ref()
             .map(crate::session::engine::LaunchConfig::of_chat)?;
+        // A native Claude chat runs what its row names, as routing
+        // dispatches it ([`Self::route_run`]): `claude-code`, the CC model.
+        if let Some(chat) = workspace.chat(chat_id).ok().flatten()
+            && chat.is_claude_native()
+        {
+            launch.harness = HarnessId::ClaudeCode;
+            launch.model = crate::registry::native_claude_model(
+                launch.model.as_deref(),
+                launch.model.as_deref(),
+            );
+        }
         // A bot thread runs at the level the engine decides (dispatch does
         // the same), so a parked bot run is not retired over the row's.
         if let Some(chat) = workspace.chat(chat_id).ok().flatten()

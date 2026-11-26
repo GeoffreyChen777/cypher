@@ -33,6 +33,7 @@ pub fn chat() -> Chat {
         bot: None,
         memory: None,
         started_by: None,
+        runtime: None,
     }
 }
 

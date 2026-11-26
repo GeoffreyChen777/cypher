@@ -366,6 +366,7 @@ impl Memory {
                 scope: scope.clone(),
                 pass_id: pass_id.clone(),
             }),
+            runtime: None,
         };
         workspace.import_chat_row(&chat)?;
         self.inner.taint.track_usage(&chat.id);
