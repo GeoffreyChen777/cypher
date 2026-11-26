@@ -185,6 +185,10 @@ The Rust mapping is a table, like `pi_typed_call` (`crates/harness/src/pi/wire.r
 driver strips the `mcp__cypher__` prefix so a Cypher tool decodes exactly as its Pi twin. A
 cross-language vector `tool-kinds-v1.json` (new, `protocol/vectors/`) lists `(runtime, name,
 input) → ToolCall` and runs in the Rust harness and the iOS chip tests.
+Phase 1 (2026-11-26) wrote it for the Pi names (27 rows, checked against `pi_typed_call` by
+cypher-harness `tool_kinds_vectors`); one row pins why the prefix must be stripped (a server
+the run does not list splits at the first `__`, so `mcp__cypher__bash` would decode as
+`Mcp {server: "cypher"}`). The `runtime: "claude"` rows and the iOS chip test come with phase 2.
 
 ## 5. The policy service
 
@@ -258,6 +262,21 @@ policy prefers deny-with-reason and, when it does rewrite, says so in the result
 - `cypher-permissions-replay/eval/` (blind, mutation, red-team sets) gains a `--runtime
   claude` switch; live judge runs stay manual (they need the network and the account).
 
+**Done in phase 1 (2026-11-26), Pi half.** [`policy-calls-v1.json`](../../protocol/vectors/policy-calls-v1.json)
+holds the pairs (D3; `args` renames, e.g. `read.path` → `Read.file_path`) and all 204 rows of
+the audit replay (174 cases + 30 probes): the Pi call, the Claude call, and the expected
+outcome, reason class (`decidedBy`, `tier`, `kind`) and owner questions (title + options).
+[`pi-runtime/tools/policy-calls.staged.test.mjs`](../../pi-runtime/tools/policy-calls.staged.test.mjs)
+puts each row through the permission extension's real Pi adapter (`installPermissions`, the
+registered tool's `execute`; Pi's `ExtensionContext` faked: dialogs answer Deny, the judge
+stubbed through `modelRegistry.stream`, a shell that runs nothing) and asserts the vector, and
+that the library alone (the replay) gives the same outcome, tier, kind, `decidedBy` and, word for
+word, the same question (the adapter's machine-readable line also carries the call's
+`toolCallId`). It runs in `package-pi-runtime.sh` and `test:staged`. The fake-SDK half is a
+skipped test until phase 2. The stored eval corpora (`~/.cypher-development/permissions-eval/`,
+not in the repository) still run at the library level only, by hand (`run-evals.sh`); feeding
+them through both adapters comes with the `--runtime claude` switch.
+
 ## 6. The Cypher tools
 
 ### 6.1 One tool module, two adapters
@@ -285,6 +304,36 @@ identical on both runtimes.
 `read_session`, `wait_for_session`, the read-only bot and memory tools). It only lets CC
 run them in parallel (3b); it does **not** skip canUseTool, but because CC would treat it as
 "safe", every decision for these tools must come from our policy, never CC's heuristics.
+
+**Done in phase 1 (2026-11-26).** The module is `pi-runtime/tools/` (shipped in the Runtime
+as `<runtime>/tools/`, beside `policy/`):
+
+| File | What |
+|---|---|
+| `tool.ts` | the descriptor (`CypherTool`: name, label, description, JSON-schema `parameters`, `promptSnippet`/`promptGuidelines`, `exposure`, `readOnly` → the SDK's `readOnlyHint`, `runtimes` for D3, `pi` = the fields only Pi reads, `handler(args, {signal, progress, toolUseId, chat})`), `fromPiDefinition`, `modelFacing` |
+| `checked-tools.ts` | `read`, `write`, `edit`, `ls`, `find`, `grep`, `bash`, `request_permission`: Pi's factories wrapped with the checked operations and Landstrip, as before; the handlers reach the chat only through `CheckedChat` (`permissions()`, `request()`, `branch()`, `shell()`, `factoryContext`). `read` and `find` are `runtimes: ["pi"]` (D3) |
+| `pi.ts` | the Pi adapter (`registerPiTools`); `extensions/cypher-permissions.ts` builds `CheckedChat` from the `ExtensionContext` and keeps the `tool_call` gate, fs hook, events and commands |
+| `sdk.ts` | the SDK adapter: interface + TODO only (phase 2: `createSdkMcpServer` + `tool()`, JSON schema → zod, `readOnlyHint`, prompt text into the addendum, `CallToolResult`) |
+| `ask-user.ts` | `ask_user`'s descriptor, taken from pi-ask-user's own definition. On Pi the tool stays pi-ask-user's registration, untouched: its handler is a whole dialog on Pi's `ctx.ui`, so wrapping it would only re-plumb Pi into Pi; the Claude handler (an `InputRequested`, as Pi's RPC dialog) is phase 2 |
+
+What Pi receives did not change: `tools/pi-registrations.staged.test.mjs` loads the
+permission, bot and memory extensions through the staged Pi's own loader and compares every
+`registerTool` definition (all fields, the parameters' JSON bytes, prompt text, renderer source
+hashes), the commands and the event handlers with `tools/fixtures/pi-registrations-4e75fcf9.json`,
+taken from the tree before the module.
+
+**Where each tool ships.** The checked tools, `ask_user`'s descriptor and both adapters ship in
+the Runtime. The bot tools (`crates/harness/src/pi/bot-tools.ts`) and memory tools
+(`memory.ts`) keep shipping inside the desktop app (`spawn.rs` `include_str!`, written beside
+`engine-client.mjs`, loaded with `-e`). They follow the descriptor shape structurally — each
+exports its descriptors (`BOT_TOOL_DESCRIPTORS`, `MEMORY_TOOL_DESCRIPTORS`, with `readOnly`
+and `handler`) and registers them through a local copy of the Pi adapter's few lines — and do
+not import `pi-runtime/tools/`. Importing it would make an app-shipped file depend on the
+installed Runtime's layout and version (a desktop on an older Runtime could not load its bot
+tools); embedding a copy of the module beside them through the same `include_str!` mechanism
+would only be that copy with an extra file to keep in step. Neither side now depends on the
+other's version. The Claude driver (phase 2) gets the bot and memory descriptors the same way
+the engine hands Pi their files today.
 
 ### 6.2 Progress
 
@@ -468,6 +517,17 @@ Each phase ships alone; phases 1–3 change nothing for a user who has not turne
 | **2. Claude runtime behind a flag** | Node driver (~1.5k lines TS), `crates/harness/src/claude/` (~1k Rust), registry entry reviving `claude-code` (D1), picker group "Claude subscription", additive proto (neutral fork request, new/legacy harness marker), `agent-events-v1.json`, Cypher-owned transcript dir with `~/.claude` fallback (D2), Artifact on (D4); translation and Fast mode ported (§7.1, D8: translation module behind a host adapter, ~0.5k lines of adapter + tests) | Settings → Agents → "Run Claude models natively (beta)", off; dev env override | driver unit tests against a fake `query()`; Rust tests with a scripted driver (as `crates/harness/tests/pi.rs` scripts pi); parity suite through the fake-SDK adapter; `cypher-translation`/`cypher-fast-mode` tests run through both adapters; a manual live smoke reusing the step-1 experiments | ~3–4 weeks (was ~2–3 before D8 moved translation and Fast mode in) | `tool_use_id` correlation (§6.2); steer boundary timing; SDK/CLI version drift (pin the SDK in the bundle); Keychain OAuth in a non-default config dir (fallback `~/.claude`); translation frames keeping a Claude turn audible; how the SDK sets Fast mode |
 | **3. Parity + dogfood** | handoff (§8), fork/edit on Claude chats, host-change copy, subagents across runtimes, old-client checks on 0.4.7 desktop + iOS 48 | flag on for the owner's devices | live eval `--runtime claude`; a parity checklist per feature (steer from iPhone, answer from iPhone, fork, edit, compact, interrupt mid-tool, kill -9 + resume, 15-min exec, 2 parallel subagents, translation, Fast mode, Artifact publish ask, idle close + resume) | ~2 weeks of use, fixes as found | gaps only real use finds (rate limits, compaction, long chats); model notices policy behaviour differently |
 | **4. Default + delete the bridge** | flag defaults on; `claude-bridge/*` chats hand off on next send; §11 deletions | flag kept one release as an escape hatch, then removed | the suites minus bridge staged tests; release checklist | ~1 week + one release cycle | a bridge-only feature someone relied on; Runtime + desktop + iOS must ship together (min-version gate) |
+
+**Phase 1 delivered (2026-11-26, branch `cypher/runtime-redesign-phase1`, unreleased):** the
+policy library in `pi-runtime/policy/` behind `policy/host.ts` (§5.1); the shared tool module
+`pi-runtime/tools/` with its Pi adapter, the SDK adapter stubbed (§6.1); bot and memory tools as
+descriptors in the app-shipped files (§6.1, "Where each tool ships"); `tool-kinds-v1.json` for
+Pi names, checked by cypher-harness (§4); the parity suite's Pi half on `policy-calls-v1.json`
+(§5.3). Replay before/after identical; registrations byte-identical. Shipping it needs a Runtime
+release (the bundle gains `policy/` and `tools/`); the desktop's bot-tools.ts and memory.ts
+changed only in shape and go out with the next desktop release, with no version dependency
+between the two. Left for phase 2: the SDK adapter, the fake-SDK half of the parity suite, the
+`runtime: "claude"` rows of `tool-kinds-v1.json` and the iOS chip test that runs it.
 
 ## 14. Owner decisions
 
