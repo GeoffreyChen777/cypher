@@ -98,6 +98,12 @@ struct Chat: Identifiable, Hashable {
     /// session). Same vector, `fork`.
     var isForkable: Bool { isControllable }
 
+    /// entities.rs `is_compactable`: a chat whose composer offers Compact
+    /// (the context ring's button, which sends `/compact`), a Pi chat or a
+    /// native Claude chat, whose `/compact` is Claude Code's own. Same
+    /// vector, `compact`.
+    var isCompactable: Bool { isControllable }
+
     /// entities.rs `is_bot`: any workspace marker.
     var isBotChat: Bool { bot != nil }
 

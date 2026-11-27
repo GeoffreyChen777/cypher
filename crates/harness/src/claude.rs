@@ -39,10 +39,23 @@ use futures::stream::BoxStream;
 use tokio::sync::mpsc;
 
 use cypher_proto::{
-    AgentEvent, HarnessId, Model, ReasoningLevel, RunRequest, SandboxLevel, SteeringMode,
+    AgentEvent, HarnessId, Model, ReasoningLevel, RunRequest, SandboxLevel, SlashCommand,
+    SteeringMode,
 };
 
 use crate::{Harness, HarnessError, RunControls};
+
+/// The slash commands a native chat's host lists (`ListCommands` for
+/// `claude-code`, docs/design/runtimes.md §15.12): Claude Code built-ins the
+/// driver passes through as a prompt, which CC runs itself. Both clients'
+/// `/` menus show what the host lists, so this table is all that offers them
+/// (`/fast` is each client's own action for a native chat, not listed here).
+/// `protocol/vectors/chat-controls-v1.json` `nativeCommands`.
+pub const NATIVE_COMMANDS: [(&str, &str, &str); 1] = [(
+    "compact",
+    "Compact the conversation context (Claude Code built-in)",
+    "custom instructions",
+)];
 
 /// The reasoning levels the driver maps onto CC's effort/thinking budget.
 const LEVELS: [ReasoningLevel; 5] = [
@@ -184,6 +197,16 @@ impl Harness for ClaudeHarness {
     /// `claude-bridge/*` rows; the picker group of their own is phase 2b.
     async fn models(&self) -> Result<Vec<Model>, HarnessError> {
         Ok(Vec::new())
+    }
+    async fn commands(&self) -> Result<Vec<SlashCommand>, HarnessError> {
+        Ok(NATIVE_COMMANDS
+            .iter()
+            .map(|(name, description, hint)| SlashCommand {
+                name: (*name).to_owned(),
+                description: (*description).to_owned(),
+                input_hint: Some((*hint).to_owned()),
+            })
+            .collect())
     }
     /// The policy re-reads the level file before each decision; the `level`
     /// frame makes the change immediate in a live driver.

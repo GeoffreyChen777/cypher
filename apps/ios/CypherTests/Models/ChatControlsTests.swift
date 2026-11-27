@@ -54,7 +54,27 @@ final class ChatControlsTests: XCTestCase {
             let chat = try chat(row)
             XCTAssertEqual(chat.isControllable, expect["control"], "\(name): control")
             XCTAssertEqual(chat.isForkable, expect["fork"], "\(name): fork")
+            XCTAssertEqual(chat.isCompactable, expect["compact"], "\(name): compact")
         }
+    }
+
+    /// docs/design/runtimes.md §15.12: a native chat's host lists Claude
+    /// Code's `/compact` (the vector's `nativeCommands`, cypher-harness
+    /// `ClaudeHarness::commands`), and the phone's `/` menu shows it under
+    /// Conversation beside the chat's own `/fast`, as cypher-ui's
+    /// `a_native_chats_menu_offers_its_hosts_compact` does.
+    func testANativeChatsMenuOffersItsHostsCompact() throws {
+        let root = try vectors()
+        let rows = try XCTUnwrap(root["nativeCommands"] as? [[String: Any]])
+        let host = try JSONDecoder().decode(
+            [SlashCommand].self, from: JSONSerialization.data(withJSONObject: rows))
+        XCTAssertEqual(host.map(\.name), ["compact"])
+        let listed = SlashMenu.withComposerCommands(host, permissions: false, fastMode: true)
+        XCTAssertEqual(listed.map(\.name), ["fast", "compact"])
+        let sections = SlashMenu.sections(listed, query: "")
+        let conversation = try XCTUnwrap(sections.first { $0.group == .conversation })
+        XCTAssertEqual(conversation.commands.map(\.name), ["compact"])
+        XCTAssertEqual(SlashMenu.sections(listed, query: "comp").first?.commands.map(\.name), ["compact"])
     }
 
     /// A native chat's status row checks its model under the chat's own id:

@@ -586,6 +586,41 @@ mod tests {
         assert_eq!(action_badge(Action::FastMode, &facts(None)), None);
     }
 
+    /// docs/design/runtimes.md §15.12: a native chat's `/` menu lists its
+    /// host's commands as a Pi chat's does: `/compact` (Claude Code's own,
+    /// the host's `nativeCommands` in chat-controls-v1.json) under
+    /// Conversation, beside the chat's own `/fast`.
+    #[test]
+    fn a_native_chats_menu_offers_its_hosts_compact() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../protocol/vectors/chat-controls-v1.json"
+        ))
+        .unwrap();
+        let commands: Vec<SlashCommand> =
+            serde_json::from_value(vectors["nativeCommands"].clone()).unwrap();
+        let actions = [Action::Attach, Action::Memory, Action::FastMode];
+        let shown = |name: &str| crate::prefs::slash_commands::SHOWN_BY_DEFAULT.contains(&name);
+        let menu = command_level(&actions, &commands, shown, "");
+        assert_eq!(
+            names(&menu, &commands),
+            [
+                "# Message",
+                "Attach files",
+                "# Conversation",
+                "/memory",
+                "compact",
+                "# Agent modes",
+                "/fast"
+            ]
+        );
+        let menu = command_level(&actions, &commands, shown, "comp");
+        assert_eq!(
+            menu.preferred
+                .map(|ix| menu.rows[menu.selectable[ix]].clone()),
+            Some(Row::Command(0))
+        );
+    }
+
     fn command(name: &str) -> SlashCommand {
         SlashCommand {
             name: name.into(),

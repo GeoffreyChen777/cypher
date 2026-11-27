@@ -287,6 +287,14 @@ impl Chat {
         self.is_controllable()
     }
 
+    /// True for a chat whose composer offers Compact (the context ring's
+    /// click, which sends `/compact`): a Pi chat, or a native Claude chat,
+    /// whose `/compact` is Claude Code's own, passed through by the driver
+    /// (docs/design/runtimes.md §15.12). Same vector, `compact`.
+    pub fn is_compactable(&self) -> bool {
+        self.is_controllable()
+    }
+
     /// True for a bot's own conversation (see [`crate::BotChat`]).
     pub fn is_bot(&self) -> bool {
         self.bot.is_some()

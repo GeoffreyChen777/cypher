@@ -85,7 +85,7 @@ struct ComposerView: View {
     private var sessionRow: SessionRow? { model.sessionRow(chatId: chat.id) }
 
     private var compactAvailability: CompactAvailability {
-        if harness != "pi" { return .unsupported }
+        if !chat.isCompactable { return .unsupported }
         guard canControl else { return .offline }
         let status = effectiveStatus(sessionRow, now: nowMs())
         if runLive || uploading || status == .working || status == .awaitingInput { return .busy }

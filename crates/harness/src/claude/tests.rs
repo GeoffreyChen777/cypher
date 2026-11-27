@@ -230,3 +230,20 @@ fn picker_ids_become_cc_model_ids() {
     assert_eq!(super::cc_model(Some("claude-bridge/")), None);
     assert_eq!(super::cc_model(None), None);
 }
+
+/// A native chat's host lists Claude Code's pass-through built-ins
+/// (`ListCommands` for `claude-code`), the vector's `nativeCommands`, which
+/// both clients' `/` menus show (docs/design/runtimes.md §15.12).
+#[tokio::test]
+async fn a_native_chat_lists_the_vectors_commands() {
+    let vectors: Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/chat-controls-v1.json"
+    ))
+    .unwrap();
+    let expected: Vec<cypher_proto::SlashCommand> =
+        serde_json::from_value(vectors["nativeCommands"].clone()).unwrap();
+    let harness = super::ClaudeHarness::new(std::env::temp_dir());
+    let listed = crate::Harness::commands(&harness).await.unwrap();
+    assert_eq!(listed, expected);
+    assert!(listed.iter().any(|command| command.name == "compact"));
+}

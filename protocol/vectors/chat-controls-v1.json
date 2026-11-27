@@ -1,5 +1,5 @@
 {
-  "about": "Which chats a client may drive (docs/design/runtimes.md §9, §15.10). `control`: send, steer, Stop, answer questions, pick model and effort, comment; true for a Pi chat and a native Claude chat (`claude-code` with `runtime: \"claude-sdk\"`), false for a legacy chat (unmarked `claude-code`, another runtime marker, codex, mock, no config), which the phone shows read-only and the desktop hands off on its next send (§8). `fork`: ForkSession / RewindSession from the transcript: a Pi chat or a native Claude chat (the host forks it through its CC session, §9), nothing else; side chats are not this rule. Each case patches `baseRow` (a host's chat row, serde form of cypher_proto::Chat): `harness` replaces `config.harness` (null drops `config`), `runtime` sets the marker (absent = no marker). Run by cypher-proto (`Chat::is_controllable` / `is_forkable`, crates/proto/tests/chat_controls.rs), cypher-ui (transcript `fork_gate` / `rewind_gate`) and iOS (`Chat.isControllable` / `isForkable`, ChatControlsTests). Phase 3 step 4 (2026-11-27).",
+  "about": "Which chats a client may drive (docs/design/runtimes.md §9, §15.10). `control`: send, steer, Stop, answer questions, pick model and effort, comment; true for a Pi chat and a native Claude chat (`claude-code` with `runtime: \"claude-sdk\"`), false for a legacy chat (unmarked `claude-code`, another runtime marker, codex, mock, no config), which the phone shows read-only and the desktop hands off on its next send (§8). `fork`: ForkSession / RewindSession from the transcript: a Pi chat or a native Claude chat (the host forks it through its CC session, §9), nothing else; side chats are not this rule. Each case patches `baseRow` (a host's chat row, serde form of cypher_proto::Chat): `harness` replaces `config.harness` (null drops `config`), `runtime` sets the marker (absent = no marker). Run by cypher-proto (`Chat::is_controllable` / `is_forkable`, crates/proto/tests/chat_controls.rs), cypher-ui (transcript `fork_gate` / `rewind_gate`) and iOS (`Chat.isControllable` / `isForkable`, ChatControlsTests). Phase 3 step 4 (2026-11-27). `compact`: the composer offers Compact (the context ring's click, which sends `/compact`): a Pi chat or a native Claude chat, whose `/compact` is Claude Code's own (refactor step 1, §15.12; Chat::is_compactable, the desktop's `context_ring_reading`, iOS `Chat.isCompactable` in ComposerView). `nativeCommands`: what a native chat's host answers `ListCommands {harness: \"claude-code\"}` with (crates/harness ClaudeHarness::commands, the Claude Code built-ins the driver passes through as a prompt), so both clients' `/` menus list them as they list Pi's; run by cypher-harness, and by cypher-ui and iOS as the host's list of a native chat's `/` menu.",
   "baseRow": {
     "id": "c-1",
     "deviceId": "mac-1",
@@ -19,15 +19,18 @@
     "lastMessageAt": null,
     "createdAt": "2026-11-27T10:00:00Z"
   },
+  "nativeCommands": [
+    {"name": "compact", "description": "Compact the conversation context (Claude Code built-in)", "inputHint": "custom instructions"}
+  ],
   "cases": [
-    {"name": "a Pi chat", "harness": "pi", "expect": {"control": true, "fork": true}},
-    {"name": "a native Claude chat", "harness": "claude-code", "runtime": "claude-sdk", "expect": {"control": true, "fork": true}},
-    {"name": "a legacy (unmarked) claude-code chat", "harness": "claude-code", "expect": {"control": false, "fork": false}},
-    {"name": "a claude-code chat with a runtime this build does not know", "harness": "claude-code", "runtime": "some-later-runtime", "expect": {"control": false, "fork": false}},
-    {"name": "the marker on a Pi chat changes nothing", "harness": "pi", "runtime": "claude-sdk", "expect": {"control": true, "fork": true}},
-    {"name": "the marker does not revive another retired harness", "harness": "codex", "runtime": "claude-sdk", "expect": {"control": false, "fork": false}},
-    {"name": "a legacy codex chat", "harness": "codex", "expect": {"control": false, "fork": false}},
-    {"name": "a mock chat", "harness": "mock", "expect": {"control": false, "fork": false}},
-    {"name": "a row without a config", "harness": null, "expect": {"control": false, "fork": false}}
+    {"name": "a Pi chat", "harness": "pi", "expect": {"control": true, "fork": true, "compact": true}},
+    {"name": "a native Claude chat", "harness": "claude-code", "runtime": "claude-sdk", "expect": {"control": true, "fork": true, "compact": true}},
+    {"name": "a legacy (unmarked) claude-code chat", "harness": "claude-code", "expect": {"control": false, "fork": false, "compact": false}},
+    {"name": "a claude-code chat with a runtime this build does not know", "harness": "claude-code", "runtime": "some-later-runtime", "expect": {"control": false, "fork": false, "compact": false}},
+    {"name": "the marker on a Pi chat changes nothing", "harness": "pi", "runtime": "claude-sdk", "expect": {"control": true, "fork": true, "compact": true}},
+    {"name": "the marker does not revive another retired harness", "harness": "codex", "runtime": "claude-sdk", "expect": {"control": false, "fork": false, "compact": false}},
+    {"name": "a legacy codex chat", "harness": "codex", "expect": {"control": false, "fork": false, "compact": false}},
+    {"name": "a mock chat", "harness": "mock", "expect": {"control": false, "fork": false, "compact": false}},
+    {"name": "a row without a config", "harness": null, "expect": {"control": false, "fork": false, "compact": false}}
   ]
 }
