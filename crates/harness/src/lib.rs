@@ -90,6 +90,14 @@ pub struct RunHostContext {
     /// it with `forkSession: true`, cut at `resume_session_at` when set, so
     /// the new session id is the fork's own. Other harnesses ignore it.
     pub native_fork: Option<NativeFork>,
+    /// A one-shot run (a chat title, a progress reading, a handoff or
+    /// context-recovery summary: the engine's `collect_text`): nothing of it
+    /// is kept for later. The Claude runtime runs it with the Agent SDK's
+    /// `persistSession: false`, so no CC transcript or policy sidecar lands in
+    /// `~/.claude/projects` (D2 keeps CHAT transcripts there, which also list
+    /// in `claude --resume`; docs/design/runtimes.md §15.12). Other harnesses
+    /// ignore it.
+    pub one_shot: bool,
 }
 
 /// Where a native Claude fork starts (§9): `resume_session_at` is the CC

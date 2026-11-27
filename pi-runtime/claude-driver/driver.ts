@@ -48,6 +48,10 @@ export type StartConfig = {
   forkSession?: boolean;
   /** A child's profile tools (§6.4) as CC names (`mcp__cypher__<name>` for Cypher's); absent: all. */
   tools?: string[] | null;
+  /** `false`: a one-shot run (a title, a progress reading, a summary; Rust's
+   *  `RunHostContext::one_shot`): the SDK's `persistSession: false` and no sidecar, so nothing of
+   *  it lands in ~/.claude/projects. Absent (an older engine) or true: a chat, kept (D2). */
+  persistSession?: boolean | null;
   configDir?: string | null;
   appendSystemPrompt?: string | null;
   mcpServers?: Record<string, unknown> | null;
@@ -325,7 +329,7 @@ export class Driver {
       allowedTool: (name) => this.allowedTool(name),
       permissionOf: (id) => this.policy!.permissionOf(id),
     });
-    if (config.resume) {
+    if (config.resume && this.persists) {
       this.chatHost.attach(join(transcriptDir(cwd, config.configDir), `${config.resume}.cypher.jsonl`));
       try {
         for (const message of (await this.deps.history?.(config.resume, cwd)) ?? []) this.noteHistory(message);
@@ -414,10 +418,17 @@ export class Driver {
       ...(config.resume ? { resume: config.resume } : {}),
       ...(config.resumeSessionAt ? { resumeSessionAt: config.resumeSessionAt } : {}),
       ...(config.forkSession ? { forkSession: true } : {}),
+      // A one-shot run is never saved as a CC transcript (§15.12).
+      ...(this.persists ? {} : { persistSession: false }),
       ...(this.deps.extraOptions ?? {}),
     };
     this.query = this.deps.query({ prompt: this.input, options });
     this.pump = this.run();
+  }
+
+  /** Whether this session is kept: a chat's is, a one-shot run's is not (start config `persistSession`). */
+  get persists(): boolean {
+    return this.config?.persistSession !== false;
   }
 
   /** Whether init's tool is one the driver asked for (§12, surprise 1). */
@@ -450,7 +461,7 @@ export class Driver {
       const notice = this.fast?.observe(message);
       if (notice) this.deps.write({ type: "event", event: { type: "notice", level: "warning", text: notice } });
     }
-    if (message?.type === "system" && message.subtype === "init" && message.session_id) {
+    if (message?.type === "system" && message.subtype === "init" && message.session_id && this.persists) {
       const dir = transcriptDir(this.config!.cwd, this.config!.configDir);
       const sidecar = join(dir, `${message.session_id}.cypher.jsonl`);
       // A fork gets a new session id: it carries the parent's policy sidecar, as Pi's session

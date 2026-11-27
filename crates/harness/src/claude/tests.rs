@@ -166,6 +166,7 @@ fn control_frames_are_the_vectors() {
         fork_session: false,
         resume_session_at: None,
         tools: None,
+        persist_session: true,
         append_system_prompt: Some("x".into()),
         mcp_servers: start["config"]["mcpServers"].as_object().unwrap().clone(),
         bot_tools_module: None,

@@ -3,12 +3,12 @@
 // withdrawn), tool progress, the options it sets, a stray init tool, bash process groups and
 // the pid file (docs/design/runtimes.md §2, §3, §5.2, §6.2, §6.3).
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { Driver, judgeModel } from "./driver.ts";
+import { Driver, judgeModel, transcriptDir } from "./driver.ts";
 import { ProcessGroups } from "./pgroups.ts";
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -431,4 +431,33 @@ test("a child's profile tools (start config `tools`) restrict built-ins and Cyph
   assert.deepEqual([...all.sdk.state.tools.keys()].sort(), ["bash", "write"]);
   assert.equal(all.sdk.state.options.forkSession, undefined);
   all.driver.close();
+});
+
+// docs/design/runtimes.md §15.12: one-off Claude Code runs (the engine's titles, progress
+// readings, summaries) were saved as transcripts in ~/.claude/projects (≈25 in 45 min) and
+// listed in `claude --resume`. A one-shot start (`persistSession: false`) keeps nothing:
+// the SDK's own option, and no policy sidecar either; a chat's start persists as before (D2).
+test("a one-shot start keeps nothing: persistSession false and no sidecar; a chat's start persists", async () => {
+  const configDir = join(scratch, "one-shot-cc");
+  const oneShot = harness();
+  await oneShot.driver.handle({ type: "start", config: { cwd: "/w", configDir, persistSession: false } });
+  assert.equal(oneShot.sdk.state.options.persistSession, false);
+  await oneShot.driver.handle({ type: "send", uuid: "u-1", text: "Reply with ONLY a title" });
+  oneShot.sdk.state.feed(init({ session_id: "one-shot-sess" }));
+  await tick();
+  oneShot.driver.chatHost.appendEntry("cypher-test", { x: 1 });
+  assert.equal(existsSync(join(transcriptDir("/w", configDir), "one-shot-sess.cypher.jsonl")), false, "no sidecar");
+  oneShot.driver.close();
+
+  for (const persistSession of [undefined, true]) {
+    const chat = harness();
+    await chat.driver.handle({ type: "start", config: { cwd: "/w", configDir, ...(persistSession === undefined ? {} : { persistSession }) } });
+    assert.equal(chat.sdk.state.options.persistSession, undefined, "the SDK's default: persisted");
+    await chat.driver.handle({ type: "send", uuid: "u-2", text: "hi" });
+    chat.sdk.state.feed(init({ session_id: `chat-sess-${persistSession}` }));
+    await tick();
+    chat.driver.chatHost.appendEntry("cypher-test", { x: 1 });
+    assert.equal(existsSync(join(transcriptDir("/w", configDir), `chat-sess-${persistSession}.cypher.jsonl`)), true, "the chat's sidecar");
+    chat.driver.close();
+  }
 });

@@ -233,6 +233,7 @@ impl ClaudeHarness {
             resume_session_at: fork.and_then(|fork| fork.resume_session_at.clone()),
             tools,
             resume,
+            persist_session: !host.one_shot,
             append_system_prompt: host.appended_prompt().map(|(_, prompt)| prompt),
             mcp_servers: owner_mcp_servers(self.agent_dir.as_deref()),
             bot_tools_module: bot_tools_module.map(|p| p.display().to_string()),

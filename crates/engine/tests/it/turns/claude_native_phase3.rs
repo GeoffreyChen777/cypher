@@ -29,9 +29,12 @@ struct Run {
     request: RunRequest,
     fork: Option<NativeFork>,
     child_tools: Option<Vec<String>>,
+    one_shot: bool,
 }
 
 type Log = Arc<Mutex<Vec<Run>>>;
+/// Every one-shot run (`RunHostContext::one_shot`): harness and prompt.
+type OneShots = Arc<Mutex<Vec<(HarnessId, String)>>>;
 /// Open streams of parked runs, by chat.
 type OpenStreams = Arc<Mutex<Vec<(String, mpsc::UnboundedSender<AgentEvent>)>>>;
 
@@ -42,6 +45,7 @@ struct Rig {
     fast: support::FastModes,
     /// Open streams of the steerable Claude recorder (a parked driver).
     open: OpenStreams,
+    one_shots: OneShots,
     cc_root: PathBuf,
     dir: tempfile::TempDir,
 }
@@ -62,14 +66,19 @@ fn rig_with(claude_parks: bool) -> Rig {
     let runs: Log = Arc::default();
     let fast: support::FastModes = Arc::default();
     let open: OpenStreams = Arc::default();
+    let one_shots: OneShots = Arc::default();
     let pi_dir = dir.path().join("pi-sessions");
     std::fs::create_dir_all(&pi_dir).unwrap();
     let record = |id: HarnessId| {
         let log = runs.clone();
         let pi_dir = pi_dir.clone();
         let open = open.clone();
+        let one_shots = one_shots.clone();
         move |request: RunRequest, controls: cypher_harness::RunControls| {
             let chat = controls.host.chat_id.clone().unwrap_or_default();
+            if controls.host.one_shot {
+                one_shots.lock().unwrap().push((id, request.prompt.clone()));
+            }
             if request.prompt.contains("concise 3-5 word title") {
                 return support::reply(id, &request, "title", "Title");
             }
@@ -84,6 +93,7 @@ fn rig_with(claude_parks: bool) -> Rig {
                 request: request.clone(),
                 fork: fork.clone(),
                 child_tools,
+                one_shot: controls.host.one_shot,
             });
             let session = if id == HarnessId::ClaudeCode {
                 claude_session(&chat, &request, &fork)
@@ -147,6 +157,7 @@ fn rig_with(claude_parks: bool) -> Rig {
         runs,
         fast,
         open,
+        one_shots,
         cc_root,
         dir,
     }
@@ -780,4 +791,39 @@ async fn modes(rig: &Rig) -> serde_json::Value {
 fn write(path: &Path, text: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, text).unwrap();
+}
+
+/// §15.12: a native chat's one-shot runs (its title here; progress readings,
+/// handoff and context-recovery summaries go through the same
+/// `titles::collect_text`) reach the Claude runtime marked one-shot, which it
+/// starts with `persistSession: false` (crates/harness/tests/claude.rs), so
+/// none of them is saved as a CC transcript; the chat's own runs persist
+/// (D2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_native_chats_one_shot_runs_are_marked_so_nothing_of_them_is_kept() {
+    let rig = rig();
+    rig.set_flag(true).await;
+    rig.create_chat("titled-later", "pi", "claude-bridge/claude-haiku-5-5", None)
+        .await;
+    // Untitled, so the first exchange asks the chat's runtime for a title.
+    rig.core.workspace.rename_chat("titled-later", "").unwrap();
+    rig.send(
+        "titled-later",
+        "titled-later-m1",
+        HarnessId::Pi,
+        "claude-bridge/claude-haiku-5-5",
+    );
+    let run = rig.nth_run(0).await;
+    assert_eq!(run.harness, HarnessId::ClaudeCode);
+    assert!(!run.one_shot, "the chat's own run persists");
+    support::wait_for_within(
+        || !rig.one_shots.lock().unwrap().is_empty(),
+        "the title run",
+        Duration::from_secs(20),
+    )
+    .await;
+    let one_shots = rig.one_shots.lock().unwrap().clone();
+    assert_eq!(one_shots.len(), 1, "{one_shots:?}");
+    assert_eq!(one_shots[0].0, HarnessId::ClaudeCode);
+    assert!(one_shots[0].1.contains("concise 3-5 word title"));
 }

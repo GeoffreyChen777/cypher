@@ -923,3 +923,28 @@ async fn fast_mode_goes_to_a_live_driver_as_a_level_frame_else_to_the_next_start
     assert_eq!(second["config"]["fastMode"], Value::Null, "taken once");
     assert_eq!(rig.harness.pending_fast_mode("parked-chat"), None);
 }
+
+// ---- Refactor step 1: one-shot runs keep nothing (runtimes.md §15.12) ----
+
+/// A one-shot run (a title, a progress reading, a summary: the engine's
+/// `collect_text`) starts the driver with `persistSession: false`, so it is
+/// never saved as a CC transcript in `~/.claude/projects`; a chat's run
+/// persists (D2).
+#[test]
+fn a_one_shot_run_starts_without_persisting_its_session() {
+    let rig = Rig::new();
+    let one_shot = RunHostContext {
+        one_shot: true,
+        ..Default::default()
+    };
+    let frame = rig
+        .harness
+        .start_frame(&request("Reply with ONLY a title", None), &one_shot)
+        .unwrap();
+    assert_eq!(frame["config"]["persistSession"], false);
+    let frame = rig
+        .harness
+        .start_frame(&request("hi", None), &host("a-chat"))
+        .unwrap();
+    assert_eq!(frame["config"]["persistSession"], true);
+}

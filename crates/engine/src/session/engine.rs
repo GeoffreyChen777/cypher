@@ -2177,6 +2177,7 @@ impl Inner {
             task_id: task,
             message_id: None,
             native_fork: None,
+            one_shot: false,
         }
     }
 

@@ -146,6 +146,9 @@ pub struct StartConfig {
     /// A child's profile tools as the names the driver offers (§4, §6.4;
     /// [`claude_tool_names`]); `None`: the chat's whole set.
     pub tools: Option<Vec<String>>,
+    /// `false` for a one-shot run ([`crate::RunHostContext::one_shot`]): the
+    /// driver passes the SDK's `persistSession: false` and writes no sidecar.
+    pub persist_session: bool,
     pub append_system_prompt: Option<String>,
     pub mcp_servers: Map<String, Value>,
     pub bot_tools_module: Option<String>,
@@ -166,6 +169,7 @@ impl StartConfig {
                 "resumeSessionAt": self.resume_session_at,
                 "forkSession": self.fork_session,
                 "tools": self.tools,
+                "persistSession": self.persist_session,
                 // D2's fallback (probe d): CC's own ~/.claude.
                 "configDir": null,
                 "appendSystemPrompt": self.append_system_prompt,

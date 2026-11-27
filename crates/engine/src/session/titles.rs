@@ -296,7 +296,12 @@ pub(crate) async fn collect_text(
         }),
         steering: steer_rx,
         interrupt: CancellationToken::new(),
-        host: cypher_harness::RunHostContext::default(),
+        // Nothing of a one-shot run is kept (the Claude runtime would
+        // otherwise save each one as a CC transcript in ~/.claude/projects).
+        host: cypher_harness::RunHostContext {
+            one_shot: true,
+            ..Default::default()
+        },
     };
     let mut stream = harness.run(request, controls).await?;
     let mut text = String::new();
