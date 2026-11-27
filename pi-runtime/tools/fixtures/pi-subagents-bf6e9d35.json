@@ -1,0 +1,230 @@
+{
+ "parent": {
+  "tools": [
+   {
+    "description": "Reply to a message from a subagent. message_id comes from the received message (like message_id=xxx). After receiving a subagent message, use this tool; the content is sent back to the waiting subagent.",
+    "execute": "[function]",
+    "label": "Reply Message",
+    "name": "reply_message",
+    "parameters": {
+     "type": "object",
+     "required": [
+      "message_id",
+      "content"
+     ],
+     "properties": {
+      "message_id": {
+       "type": "string",
+       "description": "The message id to reply to"
+      },
+      "content": {
+       "type": "string",
+       "description": "Reply content"
+      }
+     }
+    },
+    "parameters#json": "{\"type\":\"object\",\"required\":[\"message_id\",\"content\"],\"properties\":{\"message_id\":{\"type\":\"string\",\"description\":\"The message id to reply to\"},\"content\":{\"type\":\"string\",\"description\":\"Reply content\"}}}"
+   },
+   {
+    "description": "Send a message to a subagent: to=<logical name> or an exact runtime address such as actor#01ab23cd. wait=true waits for its reply. The subagent processes the message and replies via reply_message. During a synchronous task, use wait=false when contacting main.",
+    "execute": "[function]",
+    "label": "Send Message",
+    "name": "send_message",
+    "parameters": {
+     "type": "object",
+     "required": [
+      "to",
+      "content"
+     ],
+     "properties": {
+      "to": {
+       "type": "string",
+       "description": "Subagent name"
+      },
+      "content": {
+       "type": "string",
+       "description": "Message content"
+      },
+      "wait": {
+       "type": "boolean",
+       "description": "true=wait for a reply (default true)"
+      },
+      "timeoutSeconds": {
+       "type": "integer",
+       "minimum": 10,
+       "maximum": 259200,
+       "description": "Task timeout in seconds. Omit unless the user explicitly requested a time; default 21600s (6 hours)."
+      }
+     }
+    },
+    "parameters#json": "{\"type\":\"object\",\"required\":[\"to\",\"content\"],\"properties\":{\"to\":{\"type\":\"string\",\"description\":\"Subagent name\"},\"content\":{\"type\":\"string\",\"description\":\"Message content\"},\"wait\":{\"type\":\"boolean\",\"description\":\"true=wait for a reply (default true)\"},\"timeoutSeconds\":{\"type\":\"integer\",\"minimum\":10,\"maximum\":259200,\"description\":\"Task timeout in seconds. Omit unless the user explicitly requested a time; default 21600s (6 hours).\"}}}"
+   },
+   {
+    "description": "Delegate a task to a subagent (isolated context, separate process). agent: logical subagent identity (defined in the agents directory, e.g. planner/reviewer/actor); task: task description; cwd: optional; as: optional unique runtime address for this process; async=true: run in background, return a runId immediately, inject the result into the conversation when done (non-blocking); async=false (default): wait synchronously for the result. timeoutSeconds: optional; omit unless the user explicitly requested a time. Default 21600s (6 hours), range 10-259200; model / thinking: optional, for this run only; they replace the agent's configured model (provider/model) and thinking level. Omit to keep the agent's own; While running, a subagent may send_message (to=main) to reach you, or contact other subagents — reply promptly with reply_message. Synchronous tasks must use wait=false when contacting main.",
+    "execute": "[function]",
+    "label": "Subagent",
+    "name": "subagent",
+    "parameters": {
+     "type": "object",
+     "required": [
+      "agent",
+      "task"
+     ],
+     "properties": {
+      "agent": {
+       "type": "string",
+       "maxLength": 128,
+       "description": "Subagent name"
+      },
+      "task": {
+       "type": "string",
+       "maxLength": 65536,
+       "description": "Task description for the subagent"
+      },
+      "cwd": {
+       "type": "string",
+       "maxLength": 4096,
+       "description": "Working directory for the subagent"
+      },
+      "as": {
+       "type": "string",
+       "maxLength": 256,
+       "description": "Optional unique runtime address for this run (for example actor-a); identity still comes from agent"
+      },
+      "readonly": {
+       "type": "boolean",
+       "description": "Declare whether this run is read-only; used as orchestration metadata, not as a write sandbox"
+      },
+      "async": {
+       "type": "boolean",
+       "description": "true=run in background without blocking (default false)"
+      },
+      "timeoutSeconds": {
+       "type": "integer",
+       "minimum": 10,
+       "maximum": 259200,
+       "description": "Task timeout in seconds. Omit unless the user explicitly requested a time; default 21600s (6 hours)."
+      },
+      "model": {
+       "type": "string",
+       "maxLength": 200,
+       "description": "Model for this run as provider/model (for example anthropic/claude-sonnet-5-5); a bare model id works when one provider offers it. Omit to use the agent's configured model."
+      },
+      "thinking": {
+       "type": "string",
+       "enum": [
+        "off",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+       ],
+       "description": "Thinking level for this run. Omit to use the agent's configured level."
+      }
+     }
+    },
+    "parameters#json": "{\"type\":\"object\",\"required\":[\"agent\",\"task\"],\"properties\":{\"agent\":{\"type\":\"string\",\"maxLength\":128,\"description\":\"Subagent name\"},\"task\":{\"type\":\"string\",\"maxLength\":65536,\"description\":\"Task description for the subagent\"},\"cwd\":{\"type\":\"string\",\"maxLength\":4096,\"description\":\"Working directory for the subagent\"},\"as\":{\"type\":\"string\",\"maxLength\":256,\"description\":\"Optional unique runtime address for this run (for example actor-a); identity still comes from agent\"},\"readonly\":{\"type\":\"boolean\",\"description\":\"Declare whether this run is read-only; used as orchestration metadata, not as a write sandbox\"},\"async\":{\"type\":\"boolean\",\"description\":\"true=run in background without blocking (default false)\"},\"timeoutSeconds\":{\"type\":\"integer\",\"minimum\":10,\"maximum\":259200,\"description\":\"Task timeout in seconds. Omit unless the user explicitly requested a time; default 21600s (6 hours).\"},\"model\":{\"type\":\"string\",\"maxLength\":200,\"description\":\"Model for this run as provider/model (for example anthropic/claude-sonnet-5-5); a bare model id works when one provider offers it. Omit to use the agent's configured model.\"},\"thinking\":{\"type\":\"string\",\"enum\":[\"off\",\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\",\"max\"],\"description\":\"Thinking level for this run. Omit to use the agent's configured level.\"}}}"
+   }
+  ],
+  "commands": [
+   {
+    "name": "orchestrate",
+    "description": "Enable/disable adaptive subagent delegation (on|off|status, default off)"
+   },
+   {
+    "name": "subagent-config",
+    "description": "Configure a subagent (model / thinking) via interactive menu"
+   },
+   {
+    "name": "subagent-retry",
+    "description": "Retry an interrupted, failed, or cancelled background task"
+   },
+   {
+    "name": "subagent-status",
+    "description": "Show live subagent tasks and current-branch task history"
+   },
+   {
+    "name": "subagents",
+    "description": "List available subagents"
+   }
+  ],
+  "appended": "# Subagent Usage Policy: Automatic Delegation Disabled\n\nAutomatic subagent delegation has been explicitly disabled for this session.\nDo not use subagents unless the user's current request explicitly asks you to use, call, spawn, delegate to, or communicate with one.\n\nWhen the user has not explicitly requested subagent involvement:\n- Do not call the `subagent` tool.\n- Do not call `send_message` to contact or assign work to a subagent.\n- Do not initiate or continue a planner/actor/reviewer workflow.\n- Perform the task yourself using the normal tools available to the main agent.\n\nThe user can still explicitly request any combination of planner, actor, or reviewer while automatic delegation is disabled."
+ },
+ "child": {
+  "tools": [
+   {
+    "description": "Read messages that others sent you.",
+    "execute": "[function]",
+    "label": "Read Inbox",
+    "name": "read_inbox",
+    "parameters": {
+     "type": "object",
+     "properties": {}
+    },
+    "parameters#json": "{\"type\":\"object\",\"properties\":{}}"
+   },
+   {
+    "description": "Reply to a received message (message_id comes from the received message).",
+    "execute": "[function]",
+    "label": "Reply Message",
+    "name": "reply_message",
+    "parameters": {
+     "type": "object",
+     "required": [
+      "message_id",
+      "content"
+     ],
+     "properties": {
+      "message_id": {
+       "type": "string",
+       "description": "The message id to reply to"
+      },
+      "content": {
+       "type": "string",
+       "description": "Reply content"
+      }
+     }
+    },
+    "parameters#json": "{\"type\":\"object\",\"required\":[\"message_id\",\"content\"],\"properties\":{\"message_id\":{\"type\":\"string\",\"description\":\"The message id to reply to\"},\"content\":{\"type\":\"string\",\"description\":\"Reply content\"}}}"
+   },
+   {
+    "description": "Send a message to any target: to='main' reaches the main agent; use a logical agent name or an exact runtime address such as actor#01ab23cd for a subagent. wait=true (ask): block until the other party replies before continuing; wait=false (send): fire and forget. When running as a synchronous task, contact main with wait=false because main is waiting for the task to finish. Use it to ask/confirm with the main agent or another subagent instead of leaving notes in normal output.",
+    "execute": "[function]",
+    "label": "Send Message",
+    "name": "send_message",
+    "parameters": {
+     "type": "object",
+     "required": [
+      "to",
+      "content"
+     ],
+     "properties": {
+      "to": {
+       "type": "string",
+       "description": "Target: main or a subagent name"
+      },
+      "content": {
+       "type": "string",
+       "description": "Message content"
+      },
+      "wait": {
+       "type": "boolean",
+       "description": "true=wait for a reply (default true)"
+      },
+      "timeoutSeconds": {
+       "type": "integer",
+       "minimum": 10,
+       "maximum": 259200,
+       "description": "Reply timeout in seconds. Omit unless the user explicitly requested a time; default 21600s (6 hours)."
+      }
+     }
+    },
+    "parameters#json": "{\"type\":\"object\",\"required\":[\"to\",\"content\"],\"properties\":{\"to\":{\"type\":\"string\",\"description\":\"Target: main or a subagent name\"},\"content\":{\"type\":\"string\",\"description\":\"Message content\"},\"wait\":{\"type\":\"boolean\",\"description\":\"true=wait for a reply (default true)\"},\"timeoutSeconds\":{\"type\":\"integer\",\"minimum\":10,\"maximum\":259200,\"description\":\"Reply timeout in seconds. Omit unless the user explicitly requested a time; default 21600s (6 hours).\"}}}"
+   }
+  ],
+  "commands": [],
+  "appended": null
+ }
+}
