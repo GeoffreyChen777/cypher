@@ -413,3 +413,22 @@ test("the judge's model: a claude-bridge id names a Claude Code model; another p
   assert.equal(judgeModel("claude-opus-5-5"), "claude-opus-5-5");
   assert.equal(judgeModel(undefined), undefined);
 });
+
+test("a child's profile tools (start config `tools`) restrict built-ins and Cypher tools; a fork resumes with forkSession + resumeSessionAt", async () => {
+  const other = { ...progressTool, name: "write" };
+  const { driver, sdk } = harness({ tools: async () => [progressTool, other] });
+  await driver.handle({ type: "start", config: { cwd: "/w", tools: ["Read", "mcp__cypher__bash"], resume: "parent-sess", forkSession: true, resumeSessionAt: "a-7" } });
+  const options = sdk.state.options;
+  assert.deepEqual(options.tools, ["Read"]);
+  assert.deepEqual([...sdk.state.tools.keys()], ["bash"]);
+  assert.equal(options.resume, "parent-sess");
+  assert.equal(options.forkSession, true);
+  assert.equal(options.resumeSessionAt, "a-7");
+  driver.close();
+  const all = harness({ tools: async () => [progressTool, other] });
+  await all.driver.handle({ type: "start", config: { cwd: "/w", tools: null } });
+  assert.deepEqual(all.sdk.state.options.tools, ["Read", "Glob", "WebSearch", "WebFetch", "TodoWrite", "Artifact"]);
+  assert.deepEqual([...all.sdk.state.tools.keys()].sort(), ["bash", "write"]);
+  assert.equal(all.sdk.state.options.forkSession, undefined);
+  all.driver.close();
+});

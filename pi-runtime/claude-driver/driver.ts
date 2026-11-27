@@ -46,6 +46,8 @@ export type StartConfig = {
   resume?: string | null;
   resumeSessionAt?: string | null;
   forkSession?: boolean;
+  /** A child's profile tools (§6.4) as CC names (`mcp__cypher__<name>` for Cypher's); absent: all. */
+  tools?: string[] | null;
   configDir?: string | null;
   appendSystemPrompt?: string | null;
   mcpServers?: Record<string, unknown> | null;
@@ -350,9 +352,14 @@ export class Driver {
     });
     const fastMode = this.fast.start(config.fastMode);
 
+    // A child's profile (§6.4): only the tools Rust named, built-ins and Cypher tools alike.
+    const only = Array.isArray(config.tools) ? new Set(config.tools) : undefined;
+    const builtins = only ? BUILTIN_TOOLS.filter((name) => only.has(name)) : BUILTIN_TOOLS;
     let server;
     try {
-      const tools = (await this.deps.tools(config, this)).map((tool) => (tool.name === "ask_user" && this.translation ? this.translation.wrapAsk(tool) : tool));
+      const tools = (await this.deps.tools(config, this))
+        .filter((tool) => !only || only.has(`${CYPHER_PREFIX}${tool.name}`))
+        .map((tool) => (tool.name === "ask_user" && this.translation ? this.translation.wrapAsk(tool) : tool));
       server = sdkServer(this.deps.sdk, tools, {
         chatFor: () => this.checkedChat(),
         progress: (id, output) => {
@@ -369,14 +376,14 @@ export class Driver {
       this.emit(this.mapper.fail(`Cypher's tools could not be set up: ${error instanceof Error ? error.message : String(error)}`));
       return;
     }
-    for (const name of [...BUILTIN_TOOLS, ...server.names]) this.allowed.add(name);
+    for (const name of [...builtins, ...server.names]) this.allowed.add(name);
 
     const effort = effortOf(config.reasoning);
     const append = [config.appendSystemPrompt ?? "", server.addendum].filter(Boolean).join("\n\n");
     const options: Record<string, any> = {
       cwd,
       ...(config.model ? { model: config.model } : {}),
-      tools: BUILTIN_TOOLS,
+      tools: builtins,
       disallowedTools: DISALLOWED_TOOLS,
       mcpServers: { ...owner, cypher: server.server },
       settingSources: [],
