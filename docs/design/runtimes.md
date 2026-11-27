@@ -773,9 +773,12 @@ On `cypher/runtime-redesign-phase2b` (commit only), per D8 and §7.1:
   answer mapped back), as `tool_call` / `tool_result` on Pi. Notices are `Notice` events.
 - **The translation model.** Verified against fakes and the staged Pi (not against a real
   provider): a `models.json` provider with its key in `auth.json` streams through Pi's model
-  runtime with that key (local OpenAI-compatible server); a NewAPI gateway saved through the
-  Runtime's provider helper is registered from its bundled extension and its stored catalogue
-  (`refresh({allowNetwork:false})`, as a Pi session does); `claude-bridge/<id>` goes through a
+  runtime with that key (local OpenAI-compatible server). A NewAPI gateway saved through the
+  Runtime's provider helper is registered from its bundled extension, but its stored
+  catalogue is restored (`refresh({allowNetwork:false})`, as a Pi session does) only on a
+  1.5.2.5 stage: on this branch's 1.5.2.6 stage `find` returns nothing (cause not found; the
+  staged test is a `todo`), so **a NewAPI translation model is not reachable from a Claude
+  chat yet**. `claude-bridge/<id>` goes through a
   one-off `query()` (fake query: options, streamed partials, error result). The model runtime
   is built once per driver and waited for at most 10 s at start. Providers that only a
   non-bundled Pi package registers are not reachable from a Claude chat.
