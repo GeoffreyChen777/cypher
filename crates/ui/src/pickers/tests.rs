@@ -852,6 +852,15 @@ fn native_claude_model_vectors(cx: &mut gpui::TestAppContext) {
                     vec![expect["provider"].as_str().unwrap().to_string()],
                     "{name}: one group"
                 );
+                // The plain list is headed by the group's name, as iOS's
+                // single-provider card is.
+                let heading =
+                    model_list_heading(false, false, pickers.viewed_provider(cx).as_deref());
+                assert_eq!(
+                    heading.as_deref(),
+                    vectors["providerNames"][expect["provider"].as_str().unwrap()].as_str(),
+                    "{name}: heading"
+                );
             }
         });
     }
@@ -938,4 +947,22 @@ fn native_claude_chat_picks_round_trip_into_the_run(cx: &mut gpui::TestAppContex
         assert_eq!(config.model.as_deref(), Some("claude-fable-5-2"));
         assert_eq!(config.reasoning, Some(ReasoningLevel::Max));
     });
+}
+
+/// The model list names its group only where the rows don't: over a
+/// provider's plain list, never over search hits or the favorites (their
+/// sublines name each row's provider).
+#[test]
+fn the_plain_model_list_is_headed_by_its_provider() {
+    assert_eq!(
+        model_list_heading(false, false, Some("claude-bridge")).as_deref(),
+        Some("Claude subscription")
+    );
+    assert_eq!(
+        model_list_heading(false, false, Some("openai-codex")).as_deref(),
+        Some("ChatGPT")
+    );
+    assert_eq!(model_list_heading(true, false, Some("claude-bridge")), None);
+    assert_eq!(model_list_heading(false, true, Some("claude-bridge")), None);
+    assert_eq!(model_list_heading(false, false, None), None);
 }

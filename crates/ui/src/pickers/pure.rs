@@ -497,3 +497,19 @@ pub(super) fn offered_harnesses_impl(
         .collect();
     if offered.is_empty() { visible } else { offered }
 }
+
+/// The model list's heading: the viewed provider's name over its plain list
+/// (the rail shows marks only), so a native Claude chat's one group reads
+/// "Claude subscription" as on iOS, whose single-provider card is headed by
+/// the group's name. A search or the favorites mixes providers and names
+/// each row's in its subline instead.
+pub fn model_list_heading(
+    searching: bool,
+    favorites_view: bool,
+    viewed_provider: Option<&str>,
+) -> Option<SharedString> {
+    if searching || favorites_view {
+        return None;
+    }
+    viewed_provider.map(provider_display_name)
+}
