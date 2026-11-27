@@ -10,7 +10,65 @@ const BOT_REFUSED_COMMANDS: [&str; 3] = ["scripts", "orchestrate", "goal"];
 /// (`cypher_engine::bots::OWNER_CHAT_COMMANDS`).
 const OWNER_CHAT_COMMANDS: [&str; 1] = ["scripts"];
 
+/// Whether a composer offers its own `/fast` (`Action::FastMode`): the main
+/// composer of a native Claude chat, whose host switches Fast mode with
+/// `SetChatFastMode`; a Pi chat's `/fast` is its plugin's command.
+pub(crate) fn offers_native_fast_mode(main: bool, chat: Option<&cypher_proto::Chat>) -> bool {
+    main && chat.is_some_and(cypher_proto::Chat::is_claude_native)
+}
+
+/// `SetChatFastMode`'s params (crates/rpc `SET_CHAT_FAST_MODE`), relayed to
+/// the chat's host like `PiSessionModes`.
+pub(crate) fn fast_mode_params(
+    chat_id: &str,
+    enabled: bool,
+    target: Option<&str>,
+) -> serde_json::Value {
+    let mut params = serde_json::json!({ "chatId": chat_id, "enabled": enabled });
+    if let (Some(target), Some(object)) = (target, params.as_object_mut()) {
+        object.insert("targetDeviceId".into(), target.into());
+    }
+    params
+}
+
 impl Composer {
+    /// [`offers_native_fast_mode`] for this composer.
+    fn offers_fast_mode(&self, cx: &App) -> bool {
+        offers_native_fast_mode(
+            matches!(self.transport, ComposerTransport::Main),
+            self.state.read(cx).selected_chat_row(),
+        )
+    }
+
+    /// Switch the native chat's Fast mode to `enabled` on its host. The
+    /// menu's badge shows the value at once and is read back from the host
+    /// the next time the menu opens.
+    fn set_native_fast_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let Some(chat) = self.state.read(cx).selected_chat.clone() else {
+            return;
+        };
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        let params = fast_mode_params(&chat, enabled, self.command_target(cx).as_deref());
+        if let Some((Some(id), modes)) = &mut self.slash_modes
+            && *id == chat
+        {
+            modes.fast = enabled;
+        }
+        cx.spawn(async move |_, _| {
+            if let Err(err) = engine
+                .client()
+                .call(methods::SET_CHAT_FAST_MODE, params)
+                .await
+            {
+                tracing::warn!(%err, "SetChatFastMode failed");
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn command_target(&self, cx: &App) -> Option<String> {
         if let ComposerTransport::SideChat(side) = &self.transport {
             return Some(side.target_device_id.clone());
@@ -123,6 +181,10 @@ impl Composer {
                 Action::Attach => true,
                 Action::Permissions => self.offers_permissions(harness),
                 Action::Memory => matches!(self.transport, ComposerTransport::Main),
+                Action::FastMode => {
+                    self.offers_fast_mode(cx)
+                        && crate::prefs::slash_commands::shows_in_app(cx, "fast")
+                }
             })
             .collect()
     }
@@ -254,6 +316,8 @@ impl Composer {
         let relevant = ["fast", "scripts", "orchestrate", "goal", "explain"]
             .iter()
             .any(|name| crate::prefs::slash_commands::shows_in_app(cx, name));
+        // A native Claude chat's host answers with its Fast mode.
+        let pi = pi || self.offers_fast_mode(cx);
         if !pi || !relevant || !matches!(self.transport, ComposerTransport::Main) {
             return;
         }
@@ -513,6 +577,21 @@ impl Composer {
                 let scope = self.memory_scope(cx);
                 cx.emit(ComposerEvent::OpenMemory { scope });
                 cx.notify();
+                return;
+            }
+            Row::Action(crate::composer::slash_menu::Action::FastMode) => {
+                // Switches at once, to the opposite of the host's reading
+                // (on when it hasn't answered); types nothing.
+                self.input
+                    .update(cx, |input, cx| input.remove_plain_token(token.range, cx));
+                self.reset_slash(None, cx);
+                let chat = self.state.read(cx).selected_chat.clone();
+                let on = self
+                    .slash_modes
+                    .as_ref()
+                    .filter(|(id, _)| *id == chat)
+                    .is_some_and(|(_, modes)| modes.fast);
+                self.set_native_fast_mode(!on, cx);
                 return;
             }
             Row::Action(crate::composer::slash_menu::Action::Attach) => {
@@ -954,4 +1033,38 @@ fn slash_choice_line(
             .text_color(theme.text_muted.opacity(0.65))
             .child(SharedString::from(choice.description)),
     )
+}
+
+#[cfg(test)]
+mod native_fast_mode_tests {
+    use super::*;
+
+    /// Only a native Claude chat's own composer offers `/fast` as an action;
+    /// a Pi chat keeps its plugin's command, a side chat neither.
+    #[test]
+    fn only_a_native_chats_main_composer_offers_its_fast_mode() {
+        let native = cypher_proto::Chat {
+            runtime: Some(cypher_proto::CLAUDE_SDK_RUNTIME.into()),
+            ..crate::test_fixtures::chat()
+        };
+        let pi = crate::test_fixtures::chat();
+        assert!(offers_native_fast_mode(true, Some(&native)));
+        assert!(!offers_native_fast_mode(false, Some(&native)));
+        assert!(!offers_native_fast_mode(true, Some(&pi)));
+        assert!(!offers_native_fast_mode(true, None));
+    }
+
+    /// The RPC's shape (`SetChatFastMode {chatId, enabled}`), relayed to the
+    /// chat's host.
+    #[test]
+    fn fast_mode_params_name_the_chat_value_and_host() {
+        assert_eq!(
+            fast_mode_params("c-1", true, Some("mac-1")),
+            serde_json::json!({ "chatId": "c-1", "enabled": true, "targetDeviceId": "mac-1" })
+        );
+        assert_eq!(
+            fast_mode_params("c-1", false, None),
+            serde_json::json!({ "chatId": "c-1", "enabled": false })
+        );
+    }
 }

@@ -135,18 +135,29 @@ pub enum Action {
     /// Open what agents remember for this session (`/memory`): its
     /// project's memory in Settings, or yours without a project.
     Memory,
+    /// Switch a native Claude chat's Fast mode (`/fast`): the host's
+    /// `SetChatFastMode`, set to the opposite of what is in effect. A Pi
+    /// chat's `/fast` is its plugin's command, sent as a prompt.
+    FastMode,
 }
 
 impl Action {
     /// Every action, in menu order. A composer offers the ones that apply
-    /// to it (`/permissions` only for a Pi chat's own composer).
-    pub const ALL: [Self; 3] = [Self::Attach, Self::Permissions, Self::Memory];
+    /// to it (`/permissions` only for a Pi chat's own composer, `/fast` only
+    /// for a native Claude chat's).
+    pub const ALL: [Self; 4] = [
+        Self::Attach,
+        Self::Permissions,
+        Self::Memory,
+        Self::FastMode,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Attach => "Attach files",
             Self::Permissions => "/permissions",
             Self::Memory => "/memory",
+            Self::FastMode => "/fast",
         }
     }
 
@@ -155,6 +166,7 @@ impl Action {
             Self::Attach => "Add files or images to this message",
             Self::Permissions => "What the agent may do without asking in this chat",
             Self::Memory => "What agents remember for this session's project",
+            Self::FastMode => "Faster output on this chat's model",
         }
     }
 
@@ -163,13 +175,14 @@ impl Action {
             Self::Attach => crate::kit::icons::PAPERCLIP,
             Self::Permissions => crate::kit::icons::SHIELD_CHECK,
             Self::Memory => crate::kit::icons::BOOK,
+            Self::FastMode => crate::kit::icons::BOLT,
         }
     }
 
     /// The command whose choices the action opens.
     pub fn choices_command(self) -> Option<&'static str> {
         match self {
-            Self::Attach | Self::Memory => None,
+            Self::Attach | Self::Memory | Self::FastMode => None,
             Self::Permissions => Some(PERMISSIONS),
         }
     }
@@ -178,7 +191,7 @@ impl Action {
     pub fn group(self) -> Option<CommandGroup> {
         match self {
             Self::Attach => None,
-            Self::Permissions => Some(CommandGroup::AgentModes),
+            Self::Permissions | Self::FastMode => Some(CommandGroup::AgentModes),
             Self::Memory => Some(CommandGroup::Conversation),
         }
     }
@@ -190,6 +203,7 @@ impl Action {
             Self::Attach => "attach files images upload",
             Self::Permissions => "permissions access sandbox",
             Self::Memory => "memory remember notes",
+            Self::FastMode => "fast mode speed",
         }
     }
 }
@@ -444,6 +458,8 @@ pub fn command_badge(command: &str, facts: &Facts) -> Option<Badge> {
 pub fn action_badge(action: Action, facts: &Facts) -> Option<Badge> {
     match action {
         Action::Attach | Action::Memory => None,
+        // What the host reported for the chat (`PiSessionModes.fast`).
+        Action::FastMode => facts.modes.map(|modes| on_off(modes.fast)),
         Action::Permissions => facts.permission.map(|level| {
             let tone = if level == SandboxLevel::DangerFullAccess {
                 Tone::Warning
@@ -516,6 +532,60 @@ mod tests {
     use super::*;
     use cypher_engine::pi::session_modes::PiGoal;
 
+    /// A Pi chat's own composer: every action but a native chat's `/fast`.
+    const PI_ACTIONS: [Action; 3] = [Action::Attach, Action::Permissions, Action::Memory];
+
+    /// A native Claude chat's composer lists its own `/fast` under Agent
+    /// modes, badged with the host's reading, found by what one would type.
+    #[test]
+    fn a_native_chats_fast_mode_is_an_agent_mode_with_its_state() {
+        let commands = catalog();
+        let actions = [Action::Attach, Action::Memory, Action::FastMode];
+        let menu = command_level(&actions, &commands, |_| false, "");
+        assert_eq!(
+            names(&menu, &commands),
+            [
+                "# Message",
+                "Attach files",
+                "# Conversation",
+                "/memory",
+                "# Agent modes",
+                "/fast"
+            ]
+        );
+        for query in ["fast", "speed"] {
+            let menu = command_level(&actions, &commands, |_| false, query);
+            assert_eq!(
+                menu.rows,
+                [
+                    Row::Header(CommandGroup::AgentModes.title()),
+                    Row::Action(Action::FastMode)
+                ],
+                "{query}"
+            );
+        }
+        let on = PiSessionModes {
+            fast: true,
+            ..PiSessionModes::default()
+        };
+        let off = PiSessionModes::default();
+        let facts = |modes| Facts {
+            modes,
+            context: None,
+            running_subagents: 0,
+            permission: None,
+        };
+        assert_eq!(
+            action_badge(Action::FastMode, &facts(Some(&on))),
+            Some(badge("On", Tone::On))
+        );
+        assert_eq!(
+            action_badge(Action::FastMode, &facts(Some(&off))),
+            Some(badge("Off", Tone::Off))
+        );
+        assert_eq!(action_badge(Action::FastMode, &facts(None)), None);
+    }
+
     fn command(name: &str) -> SlashCommand {
         SlashCommand {
             name: name.into(),
@@ -555,7 +625,7 @@ mod tests {
     #[test]
     fn commands_group_under_headers_in_page_order() {
         let commands = catalog();
-        let menu = command_level(&Action::ALL, &commands, |name| name != "mcp", "");
+        let menu = command_level(&PI_ACTIONS, &commands, |name| name != "mcp", "");
         assert_eq!(
             names(&menu, &commands),
             [
@@ -716,7 +786,7 @@ mod tests {
     #[test]
     fn permissions_lead_agent_modes_without_any_command_turned_on() {
         let commands = catalog();
-        let menu = command_level(&Action::ALL, &commands, |_| false, "");
+        let menu = command_level(&PI_ACTIONS, &commands, |_| false, "");
         assert_eq!(
             names(&menu, &commands),
             [
@@ -728,7 +798,7 @@ mod tests {
                 "/permissions"
             ]
         );
-        let menu = command_level(&Action::ALL, &commands, |_| false, "memory");
+        let menu = command_level(&PI_ACTIONS, &commands, |_| false, "memory");
         assert_eq!(
             menu.rows,
             [
@@ -737,7 +807,7 @@ mod tests {
             ]
         );
         for query in ["perm", "access", "sandbox"] {
-            let menu = command_level(&Action::ALL, &commands, |_| false, query);
+            let menu = command_level(&PI_ACTIONS, &commands, |_| false, query);
             assert_eq!(
                 menu.rows,
                 [
