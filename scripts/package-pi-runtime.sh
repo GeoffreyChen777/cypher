@@ -70,11 +70,13 @@ cp "$SPEC"/tools/*.ts "$STAGE/tools/"
 # §7.1): the Pi extensions and the Claude driver import them from `../features/`.
 mkdir -p "$STAGE/features"
 cp "$SPEC"/features/*.ts "$STAGE/features/"
-# tools/subagent.ts drives the engine's child chats through the same module the
-# pi-agent-squad cypher-host patch installs (node builtins only), at the same
-# relative path as in the source tree.
-mkdir -p "$STAGE/patches/pi-agent-squad-cypher-host"
-cp "$SPEC/patches/pi-agent-squad-cypher-host/cypher-host.ts" "$STAGE/patches/pi-agent-squad-cypher-host/"
+# The shared `subagent` tool (tools/subagent.ts and its siblings, docs/design/runtimes.md
+# §6.4) reads the orchestrator prompt beside it, and the built-in subagent profiles
+# (planner, actor, reviewer) from `agents/`, beside `tools/`; the engine lists them from
+# there too (crates/engine/src/pi/subagents.rs).
+cp "$SPEC"/tools/*.md "$STAGE/tools/"
+mkdir -p "$STAGE/agents"
+cp "$SPEC"/agents/*.md "$STAGE/agents/"
 # The Claude runtime's driver (docs/design/runtimes.md §2, §3): the engine spawns
 # `node <runtime>/claude-driver/main.mjs`; the bundle's Node strips the types of
 # its TypeScript modules (and of policy/ and tools/) as they are, and its bare

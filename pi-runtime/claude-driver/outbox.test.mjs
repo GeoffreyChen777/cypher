@@ -4,12 +4,12 @@
 // delivers what the chat is still owed, or watches the child chat again, and records the
 // hand-over so that a later driver does not deliver it twice.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { subagentTool, taskStates, TASK_STATE_ENTRY } from "../tools/subagent.ts";
+import { subagents, taskStates, TASK_STATE_ENTRY } from "../tools/subagent.ts";
 import { Driver, transcriptDir } from "./driver.ts";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -119,7 +119,7 @@ function agentsDir() {
 /** One driver of the chat, with the subagent tool wired as runtime.ts wires it. */
 function parent({ engine, dir, configDir, dead }) {
   const sdk = fakeSdk();
-  let tool;
+  let feature;
   let recovered = Promise.resolve();
   const driver = new Driver({
     query: sdk.query,
@@ -127,8 +127,9 @@ function parent({ engine, dir, configDir, dead }) {
     write: () => {},
     versions: { sdk: "0.3.321", cli: "2.1.321" },
     tools: async (_config, self) => {
-      tool = subagentTool({
+      feature = subagents({
         agentDirs: () => [dir],
+        cwd: () => self.config.cwd,
         deliver: (text) => self.deliver(text),
         store: { entries: () => self.chatHost?.transcript() ?? [], append: (type, data) => self.chatHost.appendEntry(type, data) },
         connect: engine.connect({ dead }),
@@ -136,13 +137,13 @@ function parent({ engine, dir, configDir, dead }) {
         messageRoot: join(scratch, "root"),
         mint: () => "0123456789abcdef",
       });
-      return [tool];
+      return [feature.tool];
     },
     permissions: () => ({ async syncLevel() {}, enforcing: false, floorOnly: false, config: { judge: {} }, useHost() {}, reload() {}, setTurn() {}, async stopProxy() {} }),
     pidFile: join(scratch, `pids-${Math.random()}.jsonl`),
     exit: () => {},
     started: () => {
-      recovered = tool.recover();
+      recovered = feature.recover();
     },
   });
   const start = async (resume) => {
@@ -161,7 +162,7 @@ const sidecarStates = (configDir) =>
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line))
-      .map((entry) => ({ customType: entry.type, data: entry.data })),
+      .map((entry) => ({ type: "custom", customType: entry.type, data: entry.data })),
   );
 
 test("the parent's driver closes, the child finishes, the next driver (resume) delivers the result once, and a later one does not", async () => {
@@ -178,8 +179,7 @@ test("the parent's driver closes, the child finishes, the next driver (resume) d
   await until(() => engine.started.length === 1 && sidecarStates(configDir).get("0123456789abcdef")?.status === "running", "the run recorded as running");
   const recorded = sidecarStates(configDir).get("0123456789abcdef");
   assert.equal(recorded.childChatId, "child-1");
-  assert.equal(recorded.deliveryId, "agent-squad-result:0123456789abcdef");
-  assert.equal(recorded.resultInjected, false);
+  assert.equal(recorded.cwd, realpathSync(scratch), "the chat's cwd, as pi-agent-squad records it");
   gone = true;
   await first.driver.close();
 
@@ -199,6 +199,8 @@ test("the parent's driver closes, the child finishes, the next driver (resume) d
   assert.deepEqual(engine.watches, ["child-1", "child-1"], "watched again from the child's journal, not taken from a record of driver 1");
   const after = sidecarStates(configDir).get("0123456789abcdef");
   assert.equal(after.status, "completed");
+  assert.equal(after.deliveryId, "agent-squad-result:0123456789abcdef");
+  assert.equal(after.resultSummary, "all done", "the result itself, as pi-agent-squad records it");
   assert.equal(after.resultInjected, true);
   await second.driver.close();
 
@@ -221,7 +223,7 @@ test("a result that finished while the parent was closing is owed, and delivered
   const store = { entries: () => entries, append: (type, data) => entries.push({ type: "custom", customType: type, data }) };
   let accepting = true;
   const handed = [];
-  const tool = subagentTool({ agentDirs: () => [dir], deliver: (text) => (accepting ? (handed.push(text), true) : false), store, connect: engine.connect(), env: { CYPHER_CHAT_ID: "parent-1" }, messageRoot: join(scratch, "root"), mint: () => "fedcba9876543210" });
+  const tool = subagents({ agentDirs: () => [dir], cwd: () => scratch, deliver: (text) => (accepting ? (handed.push(text), true) : false), store, connect: engine.connect(), env: { CYPHER_CHAT_ID: "parent-1" }, messageRoot: join(scratch, "root"), mint: () => "fedcba9876543210" }).tool;
   await tool.handler({ agent: "actor", task: "job", async: true }, { toolUseId: "toolu_x" });
   await until(() => taskStates(entries).get("fedcba9876543210")?.status === "running", "running");
   accepting = false;
@@ -231,7 +233,7 @@ test("a result that finished while the parent was closing is owed, and delivered
   assert.deepEqual(handed, []);
 
   const next = [];
-  const again = subagentTool({ agentDirs: () => [dir], deliver: (text) => (next.push(text), true), store, connect: engine.connect(), env: { CYPHER_CHAT_ID: "parent-1" } });
+  const again = subagents({ agentDirs: () => [dir], deliver: (text) => (next.push(text), true), store, connect: engine.connect(), env: { CYPHER_CHAT_ID: "parent-1" } });
   await again.recover();
   await again.recover();
   assert.deepEqual(next, ["[background subagent error] actor (run fedcba98): boom"]);
@@ -241,10 +243,10 @@ test("a result that finished while the parent was closing is owed, and delivered
 
 test("a run whose child chat was never made is marked interrupted, not watched or delivered", async () => {
   const engine = fakeEngine();
-  const entries = [{ type: "custom", customType: TASK_STATE_ENTRY, data: { version: 1, runId: "r1", address: "actor#r1", agent: "actor", task: "x", cwd: "", readOnly: false, mode: "async", status: "starting", startedAt: 1, updatedAt: 1, deliveryId: "agent-squad-result:r1", resultInjected: false, ownerRuntimeId: "gone" } }];
+  const entries = [{ type: "custom", customType: TASK_STATE_ENTRY, data: { version: 1, runId: "r1", address: "actor#r1", agent: "actor", task: "x", cwd: "/x", readOnly: false, mode: "async", status: "starting", startedAt: 1, updatedAt: 1, ownerRuntimeId: "gone" } }];
   const store = { entries: () => entries, append: (type, data) => entries.push({ type: "custom", customType: type, data }) };
   const handed = [];
-  const tool = subagentTool({ agentDirs: () => [], deliver: (text) => handed.push(text), store, connect: engine.connect() });
+  const tool = subagents({ agentDirs: () => [], deliver: (text) => handed.push(text), store, connect: engine.connect() });
   await tool.recover();
   assert.deepEqual(handed, []);
   assert.equal(taskStates(entries).get("r1").status, "interrupted");

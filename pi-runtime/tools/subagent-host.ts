@@ -1,23 +1,18 @@
 /**
- * CYPHER-RUNTIME-PATCH: cypher-host
+ * Run one subagent as a Cypher child chat (docs/design/runtimes.md §6.4).
  *
- * Host a pi-agent-squad subagent run as a Cypher child chat.
+ * The engine hosts child chats: `StartSubagent` creates a hidden, navigable
+ * child chat and queues its first run through the normal session engine (the
+ * child's runtime follows its model), `WatchAgentEvents` streams that chat's
+ * agent events, and `QueueCommand` steers or interrupts it. This module drives
+ * that bridge and answers with a run result (the final text, an exit code, a
+ * stop reason) and a session handle the messaging router steers.
  *
- * Upstream, every `subagent` call spawns its own RPC child Pi process. Under
- * Cypher that child is invisible: the Subagents inspector gets a status row
- * but no session behind it, so there is nothing to open while it runs (or
- * after). The engine already hosts child chats — `StartSubagent` creates a
- * hidden, navigable child chat and queues its first run through the normal
- * session engine, `WatchAgentEvents` streams that chat's agent events, and
- * `QueueCommand` steers or interrupts it. This module drives that bridge and
- * answers with the same `SingleResult` / session-handle shapes the
- * extension's own spawn path produces, so the rest of the extension is
- * untouched.
- *
- * Installed by pi-runtime/patches/pi-agent-squad-cypher-host.mjs, which
- * also routes `spawnInteractiveSubagent` here and adds `childChatId` to the
- * `cypher.subagents.v1` snapshot. Self-contained on purpose (node builtins
- * only) so it can be tested without a Pi install.
+ * Used by the shared `subagent` tool (`subagent.ts`) on both runtimes. It
+ * began as pi-agent-squad's `cypher-host` patch (its `SingleResult` and
+ * session-handle shapes are kept) and moved here when Pi's subagents moved onto
+ * the shared tool (D5). Self-contained on purpose (node builtins only) so it
+ * can be tested without a Pi install.
  */
 
 import { pathToFileURL } from "node:url";
@@ -55,7 +50,7 @@ export interface EngineClient {
 	close(): void;
 }
 
-/** Just the fields of the extension's spawn options this path reads. */
+/** What one run is started with. */
 export interface HostedSpawnOptions {
 	agent: { name: string; systemPrompt: string; tools?: string[]; model?: string; thinking?: string };
 	task: string;
@@ -97,8 +92,8 @@ export interface HostDependencies {
 }
 
 /**
- * Nothing was created on the engine: the caller may run the subagent the
- * extension's own way instead. Only thrown before a child chat exists (or
+ * Nothing was created on the engine (the call fails with the reason, nothing
+ * ran twice). Only thrown before a child chat exists (or
  * after the engine explicitly refused one), never once a run may be live.
  */
 export class CypherHostUnavailable extends Error {
@@ -172,9 +167,10 @@ function withCap<T>(promise: Promise<T>, capMs: number): Promise<T | undefined> 
 }
 
 /**
- * Run one subagent as a Cypher child chat. Resolves with the extension's
+ * Run one subagent as a Cypher child chat. Resolves with pi-agent-squad's
  * `SingleResult` shape; rejects with `CypherHostUnavailable` when nothing was
- * started (fall back), or a plain Error for an aborted/lost run.
+ * started (nothing to clean up, safe to start again), or a plain Error for an
+ * aborted/lost run.
  */
 export async function spawnCypherHostedSubagent(
 	opts: HostedSpawnOptions,
@@ -230,9 +226,9 @@ export async function spawnCypherHostedSubagent(
 		childChatId = reply.childChatId;
 	} catch (error) {
 		const message = errorText(error);
-		// A lost reply may still have queued the child: running it again
-		// locally would do the work twice. Only an explicit refusal (the engine
-		// rolls a failed start back) is safe to fall back from.
+		// A lost reply may still have queued the child: starting it again
+		// would do the work twice. Only an explicit refusal (the engine rolls a
+		// failed start back) means nothing was started.
 		if (TRANSPORT_ERRORS.has(message)) {
 			client.close();
 			throw new Error(`Cypher could not confirm the subagent start: ${message}`);

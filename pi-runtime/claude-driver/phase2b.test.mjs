@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { FREEFORM_SENTINEL } from "../tools/ask-user.ts";
-import { subagentTool } from "../tools/subagent.ts";
+import { chatDelegationSection, ORCHESTRATOR_PROMPT_MARKER, SUBAGENT_USAGE_DISABLED_GUARD, subagents } from "../tools/subagent.ts";
 import { askUserTool } from "./ask-user.ts";
 import { chatPermissions } from "./claude-host.ts";
 import { Driver, transcriptDir } from "./driver.ts";
@@ -129,7 +129,7 @@ function agentsDir() {
 test("subagent: two calls in flight at once (readOnlyHint), both results returned; the profile and model go to StartSubagent as given", async () => {
   const engine = fakeEngine();
   const dir = agentsDir();
-  const { driver, sdk } = harness({ tools: async (_config, self) => [subagentTool({ agentDirs: () => [dir], deliver: (text) => self.deliver(text), connect: engine.connect, env: { CYPHER_CHAT_ID: "parent-1" }, messageRoot: join(scratch, "root"), parentModel: () => "claude-bridge/claude-haiku-5-5" })] });
+  const { driver, sdk } = harness({ tools: async (_config, self) => [subagents({ agentDirs: () => [dir], deliver: (text) => self.deliver(text), connect: engine.connect, env: { CYPHER_CHAT_ID: "parent-1" }, messageRoot: join(scratch, "root"), parentModel: () => "claude-bridge/claude-haiku-5-5" }).tool] });
   await driver.handle({ type: "start", config: { cwd: scratch } });
   assert.deepEqual(sdk.state.tools.get("subagent").extras, { annotations: { readOnlyHint: true } });
   const first = call(sdk, "subagent", { agent: "reviewer", task: "review A" }, "toolu_a");
@@ -162,7 +162,7 @@ test("subagent: two calls in flight at once (readOnlyHint), both results returne
 test("subagent async: the call returns at once; the result reaches the parent chat later, not as the owner's words", async () => {
   const engine = fakeEngine();
   const dir = agentsDir();
-  const { driver, sdk } = harness({ tools: async (_config, self) => [subagentTool({ agentDirs: () => [dir], deliver: (text) => self.deliver(text), connect: engine.connect, env: { CYPHER_CHAT_ID: "parent-1" }, messageRoot: join(scratch, "root"), mint: () => "0123456789abcdef" })] });
+  const { driver, sdk } = harness({ tools: async (_config, self) => [subagents({ agentDirs: () => [dir], deliver: (text) => self.deliver(text), connect: engine.connect, env: { CYPHER_CHAT_ID: "parent-1" }, messageRoot: join(scratch, "root"), mint: () => "0123456789abcdef" }).tool] });
   await driver.handle({ type: "start", config: { cwd: scratch } });
   const reply = await call(sdk, "subagent", { agent: "actor", task: "long job", async: true }, "toolu_bg");
   assert.deepEqual(reply, {
@@ -179,6 +179,34 @@ test("subagent async: the call returns at once; the result reaches the parent ch
   assert.equal(sdk.state.pushed[0].priority, undefined);
   assert.deepEqual(driver.conversation, []);
   await driver.close();
+});
+
+test("the delegation section ends a Claude parent's prompt, as on Pi: the guard, the orchestrator prompt once the sidecar says /orchestrate on; a child's has none", async () => {
+  const section = (configDir, env) => {
+    const { driver, sdk } = harness({ promptSection: (self) => chatDelegationSection(self.chatHost?.transcript() ?? [], self.config?.appendSystemPrompt ?? "", env) });
+    return { driver, sdk, start: () => driver.handle({ type: "start", config: { cwd: scratch, configDir, appendSystemPrompt: "PROFILE" } }) };
+  };
+  const parent = section(join(scratch, `cc-${Math.random()}`), {});
+  await parent.start();
+  assert.ok(parent.sdk.state.options.systemPrompt.append.startsWith("PROFILE"));
+  assert.ok(parent.sdk.state.options.systemPrompt.append.endsWith(SUBAGENT_USAGE_DISABLED_GUARD));
+  await parent.driver.close();
+
+  // A resumed chat whose sidecar holds `/orchestrate on` (the entry Pi's command writes).
+  const configDir = join(scratch, `cc-${Math.random()}`);
+  const dir = transcriptDir(scratch, configDir);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "sess-o.cypher.jsonl"), `${JSON.stringify({ type: "orchestrator-mode", data: { enabled: true } })}\n`);
+  const orchestrating = harness({ promptSection: (self) => chatDelegationSection(self.chatHost?.transcript() ?? [], "", {}) });
+  await orchestrating.driver.handle({ type: "start", config: { cwd: scratch, configDir, resume: "sess-o" } });
+  assert.match(orchestrating.sdk.state.options.systemPrompt.append, new RegExp(`^${ORCHESTRATOR_PROMPT_MARKER}`));
+  assert.ok(!orchestrating.sdk.state.options.systemPrompt.append.includes(SUBAGENT_USAGE_DISABLED_GUARD));
+  await orchestrating.driver.close();
+
+  const child = section(join(scratch, `cc-${Math.random()}`), { PI_SUBAGENT_ROLE: "child" });
+  await child.start();
+  assert.equal(child.sdk.state.options.systemPrompt.append, "PROFILE", "a child never delegates further");
+  await child.driver.close();
 });
 
 test("ask_user: a batch with comments asks each stage as the Pi harness's question; the model reads pi-ask-user's text", async () => {

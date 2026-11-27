@@ -1,0 +1,408 @@
+{
+ "about": "The Subagents inspector's live board, `cypher.subagents.v1` (docs/design/runtimes.md §6.4, §15.15). `board`: what the shared publisher (pi-runtime/tools/subagent-status.ts) publishes for each step of one scripted parent, at a fixed clock (`at`, epoch ms; `published` null: nothing new is sent); pi-runtime/tools/subagent-status.test.mjs replays it. `snapshots`: status texts and the runs each must read as (null: the whole snapshot is dropped), run by the Pi harness's parser (cypher-harness `subagent_status_vectors`), the Claude driver's event decode (the driver writes `{type:\"event\", event:{type:\"subagentStatus\", runs}}`), the shipped desktop decoder (crates/doc/tests/old_client_decode.rs) and iOS's `SubagentProjection` (SubagentsTests). The run shape is the one desktop 0.4.10 and iOS 51 read.",
+ "board": [
+  {
+   "op": "start",
+   "at": 1700000001000,
+   "run": {
+    "runId": "run-sync",
+    "toolCallId": "call-1",
+    "agent": "planner",
+    "task": "Plan the panel",
+    "mode": "sync",
+    "model": "anthropic/claude-sonnet-5-5"
+   },
+   "published": "{\"version\":1,\"runs\":[{\"runId\":\"run-sync\",\"toolCallId\":\"call-1\",\"agent\":\"planner\",\"model\":\"anthropic/claude-sonnet-5-5\",\"task\":\"Plan the panel\",\"mode\":\"sync\",\"status\":\"running\",\"startedAt\":1700000001000,\"updatedAt\":1700000001000}]}"
+  },
+  {
+   "op": "linkChild",
+   "at": 1700000002000,
+   "runId": "run-sync",
+   "childChatId": "child-chat-1",
+   "published": "{\"version\":1,\"runs\":[{\"runId\":\"run-sync\",\"toolCallId\":\"call-1\",\"agent\":\"planner\",\"model\":\"anthropic/claude-sonnet-5-5\",\"task\":\"Plan the panel\",\"mode\":\"sync\",\"status\":\"running\",\"startedAt\":1700000001000,\"updatedAt\":1700000002000,\"childChatId\":\"child-chat-1\"}]}"
+  },
+  {
+   "op": "observe",
+   "at": 1700000003000,
+   "runId": "run-sync",
+   "event": {
+    "type": "tool_execution_start",
+    "toolName": "bash",
+    "args": {
+     "command": "cargo test -p cypher-harness"
+    }
+   },
+   "published": "{\"version\":1,\"runs\":[{\"runId\":\"run-sync\",\"toolCallId\":\"call-1\",\"agent\":\"planner\",\"model\":\"anthropic/claude-sonnet-5-5\",\"task\":\"Plan the panel\",\"mode\":\"sync\",\"status\":\"running\",\"startedAt\":1700000001000,\"updatedAt\":1700000003000,\"childChatId\":\"child-chat-1\",\"progress\":\"bash: cargo test -p cypher-harness\"}]}"
+  },
+  {
+   "op": "start",
+   "at": 1700000004000,
+   "run": {
+    "runId": "run-bg",
+    "toolCallId": "call-2",
+    "agent": "actor",
+    "task": "Implement\n  the   brief",
+    "mode": "async",
+    "startedAt": 1699999999000
+   },
+   "published": "{\"version\":1,\"runs\":[{\"runId\":\"run-bg\",\"toolCallId\":\"call-2\",\"agent\":\"actor\",\"task\":\"Implement the brief\",\"mode\":\"async\",\"status\":\"running\",\"startedAt\":1699999999000,\"updatedAt\":1700000004000},{\"runId\":\"run-sync\",\"toolCallId\":\"call-1\",\"agent\":\"planner\",\"model\":\"anthropic/claude-sonnet-5-5\",\"task\":\"Plan the panel\",\"mode\":\"sync\",\"status\":\"running\",\"startedAt\":1700000001000,\"updatedAt\":1700000003000,\"childChatId\":\"child-chat-1\",\"progress\":\"bash: cargo test -p cypher-harness\"}]}"
+  },
+  {
+   "op": "linkChild",
+   "at": 1700000005000,
+   "runId": "run-bg",
+   "childChatId": "child-chat-2",
+   "published": "{\"version\":1,\"runs\":[{\"runId\":\"run-bg\",\"toolCallId\":\"call-2\",\"agent\":\"actor\",\"task\":\"Implement the brief\",\"mode\":\"async\",\"status\":\"running\",\"startedAt\":1699999999000,\"updatedAt\":1700000005000,\"childChatId\":\"child-chat-2\"},{\"runId\":\"run-sync\",\"toolCallId\":\"call-1\",\"agent\":\"planner\",\"model\":\"anthropic/claude-sonnet-5-5\",\"task\":\"Plan the panel\",\"mode\":\"sync\",\"status\":\"running\",\"startedAt\":1700000001000,\"updatedAt\":1700000003000,\"childChatId\":\"child-chat-1\",\"progress\":\"bash: cargo test -p cypher-harness\"}]}"
+  },
+  {
+   "op": "observe",
+   "at": 1700000006000,
+   "runId": "run-bg",
+   "event": {
+    "type": "message_end",
+    "message": {
+     "role": "assistant",
+     "model": "openai/gpt-6",
+     "content": [
+      {
+       "type": "text",
+       "text": "\nAll tests pass.\nmore"
+      }
+     ]
+    }
+   },
+   "published": "{\"version\":1,\"runs\":[{\"runId\":\"run-bg\",\"toolCallId\":\"call-2\",\"agent\":\"actor\",\"task\":\"Implement the brief\",\"mode\":\"async\",\"status\":\"running\",\"startedAt\":1699999999000,\"updatedAt\":1700000006000,\"childChatId\":\"child-chat-2\",\"model\":\"openai/gpt-6\",\"progress\":\"All tests pass.\"},{\"runId\":\"run-sync\",\"toolCallId\":\"call-1\",\"agent\":\"planner\",\"model\":\"anthropic/claude-sonnet-5-5\",\"task\":\"Plan the panel\",\"mode\":\"sync\",\"status\":\"running\",\"startedAt\":1700000001000,\"updatedAt\":1700000003000,\"childChatId\":\"child-chat-1\",\"progress\":\"bash: cargo test -p cypher-harness\"}]}"
+  },
+  {
+   "op": "finish",
+   "at": 1700000007000,
+   "runId": "run-sync",
+   "status": "done",
+   "published": "{\"version\":1,\"runs\":[{\"runId\":\"run-bg\",\"toolCallId\":\"call-2\",\"agent\":\"actor\",\"task\":\"Implement the brief\",\"mode\":\"async\",\"status\":\"running\",\"startedAt\":1699999999000,\"updatedAt\":1700000006000,\"childChatId\":\"child-chat-2\",\"model\":\"openai/gpt-6\",\"progress\":\"All tests pass.\"},{\"runId\":\"run-sync\",\"toolCallId\":\"call-1\",\"agent\":\"planner\",\"model\":\"anthropic/claude-sonnet-5-5\",\"task\":\"Plan the panel\",\"mode\":\"sync\",\"status\":\"done\",\"startedAt\":1700000001000,\"updatedAt\":1700000007000,\"childChatId\":\"child-chat-1\",\"endedAt\":1700000007000,\"progress\":\"bash: cargo test -p cypher-harness\"}]}"
+  },
+  {
+   "op": "start",
+   "at": 1700000008000,
+   "run": {
+    "runId": "message:m1",
+    "agent": "actor#01234567",
+    "task": "How far along?",
+    "mode": "message"
+   },
+   "published": "{\"version\":1,\"runs\":[{\"runId\":\"run-bg\",\"toolCallId\":\"call-2\",\"agent\":\"actor\",\"task\":\"Implement the brief\",\"mode\":\"async\",\"status\":\"running\",\"startedAt\":1699999999000,\"updatedAt\":1700000006000,\"childChatId\":\"child-chat-2\",\"model\":\"openai/gpt-6\",\"progress\":\"All tests pass.\"},{\"runId\":\"message:m1\",\"agent\":\"actor#01234567\",\"task\":\"How far along?\",\"mode\":\"message\",\"status\":\"running\",\"startedAt\":1700000008000,\"updatedAt\":1700000008000},{\"runId\":\"run-sync\",\"toolCallId\":\"call-1\",\"agent\":\"planner\",\"model\":\"anthropic/claude-sonnet-5-5\",\"task\":\"Plan the panel\",\"mode\":\"sync\",\"status\":\"done\",\"startedAt\":1700000001000,\"updatedAt\":1700000007000,\"childChatId\":\"child-chat-1\",\"endedAt\":1700000007000,\"progress\":\"bash: cargo test -p cypher-harness\"}]}"
+  },
+  {
+   "op": "finish",
+   "at": 1700000009000,
+   "runId": "message:m1",
+   "status": "error",
+   "detail": "Target subagent actor#01234567 failed to process the message: gone",
+   "published": "{\"version\":1,\"runs\":[{\"runId\":\"run-bg\",\"toolCallId\":\"call-2\",\"agent\":\"actor\",\"task\":\"Implement the brief\",\"mode\":\"async\",\"status\":\"running\",\"startedAt\":1699999999000,\"updatedAt\":1700000006000,\"childChatId\":\"child-chat-2\",\"model\":\"openai/gpt-6\",\"progress\":\"All tests pass.\"},{\"runId\":\"message:m1\",\"agent\":\"actor#01234567\",\"task\":\"How far along?\",\"mode\":\"message\",\"status\":\"error\",\"startedAt\":1700000008000,\"updatedAt\":1700000009000,\"endedAt\":1700000009000,\"progress\":\"Target subagent actor#01234567 failed to process the message: gone\"},{\"runId\":\"run-sync\",\"toolCallId\":\"call-1\",\"agent\":\"planner\",\"model\":\"anthropic/claude-sonnet-5-5\",\"task\":\"Plan the panel\",\"mode\":\"sync\",\"status\":\"done\",\"startedAt\":1700000001000,\"updatedAt\":1700000007000,\"childChatId\":\"child-chat-1\",\"endedAt\":1700000007000,\"progress\":\"bash: cargo test -p cypher-harness\"}]}"
+  },
+  {
+   "op": "shutdown",
+   "published": null
+  }
+ ],
+ "snapshots": [
+  {
+   "name": "board step 1 (start)",
+   "text": "{\"version\":1,\"runs\":[{\"runId\":\"run-sync\",\"toolCallId\":\"call-1\",\"agent\":\"planner\",\"model\":\"anthropic/claude-sonnet-5-5\",\"task\":\"Plan the panel\",\"mode\":\"sync\",\"status\":\"running\",\"startedAt\":1700000001000,\"updatedAt\":1700000001000}]}",
+   "runs": [
+    {
+     "runId": "run-sync",
+     "toolCallId": "call-1",
+     "agent": "planner",
+     "model": "anthropic/claude-sonnet-5-5",
+     "task": "Plan the panel",
+     "mode": "sync",
+     "status": "running",
+     "startedAt": 1700000001000,
+     "updatedAt": 1700000001000
+    }
+   ]
+  },
+  {
+   "name": "board step 2 (linkChild)",
+   "text": "{\"version\":1,\"runs\":[{\"runId\":\"run-sync\",\"toolCallId\":\"call-1\",\"agent\":\"planner\",\"model\":\"anthropic/claude-sonnet-5-5\",\"task\":\"Plan the panel\",\"mode\":\"sync\",\"status\":\"running\",\"startedAt\":1700000001000,\"updatedAt\":1700000002000,\"childChatId\":\"child-chat-1\"}]}",
+   "runs": [
+    {
+     "runId": "run-sync",
+     "toolCallId": "call-1",
+     "agent": "planner",
+     "model": "anthropic/claude-sonnet-5-5",
+     "task": "Plan the panel",
+     "mode": "sync",
+     "status": "running",
+     "startedAt": 1700000001000,
+     "updatedAt": 1700000002000,
+     "childChatId": "child-chat-1"
+    }
+   ]
+  },
+  {
+   "name": "board step 3 (observe)",
+   "text": "{\"version\":1,\"runs\":[{\"runId\":\"run-sync\",\"toolCallId\":\"call-1\",\"agent\":\"planner\",\"model\":\"anthropic/claude-sonnet-5-5\",\"task\":\"Plan the panel\",\"mode\":\"sync\",\"status\":\"running\",\"startedAt\":1700000001000,\"updatedAt\":1700000003000,\"childChatId\":\"child-chat-1\",\"progress\":\"bash: cargo test -p cypher-harness\"}]}",
+   "runs": [
+    {
+     "runId": "run-sync",
+     "toolCallId": "call-1",
+     "agent": "planner",
+     "model": "anthropic/claude-sonnet-5-5",
+     "task": "Plan the panel",
+     "mode": "sync",
+     "status": "running",
+     "startedAt": 1700000001000,
+     "updatedAt": 1700000003000,
+     "childChatId": "child-chat-1",
+     "progress": "bash: cargo test -p cypher-harness"
+    }
+   ]
+  },
+  {
+   "name": "board step 4 (start)",
+   "text": "{\"version\":1,\"runs\":[{\"runId\":\"run-bg\",\"toolCallId\":\"call-2\",\"agent\":\"actor\",\"task\":\"Implement the brief\",\"mode\":\"async\",\"status\":\"running\",\"startedAt\":1699999999000,\"updatedAt\":1700000004000},{\"runId\":\"run-sync\",\"toolCallId\":\"call-1\",\"agent\":\"planner\",\"model\":\"anthropic/claude-sonnet-5-5\",\"task\":\"Plan the panel\",\"mode\":\"sync\",\"status\":\"running\",\"startedAt\":1700000001000,\"updatedAt\":1700000003000,\"childChatId\":\"child-chat-1\",\"progress\":\"bash: cargo test -p cypher-harness\"}]}",
+   "runs": [
+    {
+     "runId": "run-bg",
+     "toolCallId": "call-2",
+     "agent": "actor",
+     "task": "Implement the brief",
+     "mode": "async",
+     "status": "running",
+     "startedAt": 1699999999000,
+     "updatedAt": 1700000004000
+    },
+    {
+     "runId": "run-sync",
+     "toolCallId": "call-1",
+     "agent": "planner",
+     "model": "anthropic/claude-sonnet-5-5",
+     "task": "Plan the panel",
+     "mode": "sync",
+     "status": "running",
+     "startedAt": 1700000001000,
+     "updatedAt": 1700000003000,
+     "childChatId": "child-chat-1",
+     "progress": "bash: cargo test -p cypher-harness"
+    }
+   ]
+  },
+  {
+   "name": "board step 5 (linkChild)",
+   "text": "{\"version\":1,\"runs\":[{\"runId\":\"run-bg\",\"toolCallId\":\"call-2\",\"agent\":\"actor\",\"task\":\"Implement the brief\",\"mode\":\"async\",\"status\":\"running\",\"startedAt\":1699999999000,\"updatedAt\":1700000005000,\"childChatId\":\"child-chat-2\"},{\"runId\":\"run-sync\",\"toolCallId\":\"call-1\",\"agent\":\"planner\",\"model\":\"anthropic/claude-sonnet-5-5\",\"task\":\"Plan the panel\",\"mode\":\"sync\",\"status\":\"running\",\"startedAt\":1700000001000,\"updatedAt\":1700000003000,\"childChatId\":\"child-chat-1\",\"progress\":\"bash: cargo test -p cypher-harness\"}]}",
+   "runs": [
+    {
+     "runId": "run-bg",
+     "toolCallId": "call-2",
+     "agent": "actor",
+     "task": "Implement the brief",
+     "mode": "async",
+     "status": "running",
+     "startedAt": 1699999999000,
+     "updatedAt": 1700000005000,
+     "childChatId": "child-chat-2"
+    },
+    {
+     "runId": "run-sync",
+     "toolCallId": "call-1",
+     "agent": "planner",
+     "model": "anthropic/claude-sonnet-5-5",
+     "task": "Plan the panel",
+     "mode": "sync",
+     "status": "running",
+     "startedAt": 1700000001000,
+     "updatedAt": 1700000003000,
+     "childChatId": "child-chat-1",
+     "progress": "bash: cargo test -p cypher-harness"
+    }
+   ]
+  },
+  {
+   "name": "board step 6 (observe)",
+   "text": "{\"version\":1,\"runs\":[{\"runId\":\"run-bg\",\"toolCallId\":\"call-2\",\"agent\":\"actor\",\"task\":\"Implement the brief\",\"mode\":\"async\",\"status\":\"running\",\"startedAt\":1699999999000,\"updatedAt\":1700000006000,\"childChatId\":\"child-chat-2\",\"model\":\"openai/gpt-6\",\"progress\":\"All tests pass.\"},{\"runId\":\"run-sync\",\"toolCallId\":\"call-1\",\"agent\":\"planner\",\"model\":\"anthropic/claude-sonnet-5-5\",\"task\":\"Plan the panel\",\"mode\":\"sync\",\"status\":\"running\",\"startedAt\":1700000001000,\"updatedAt\":1700000003000,\"childChatId\":\"child-chat-1\",\"progress\":\"bash: cargo test -p cypher-harness\"}]}",
+   "runs": [
+    {
+     "runId": "run-bg",
+     "toolCallId": "call-2",
+     "agent": "actor",
+     "task": "Implement the brief",
+     "mode": "async",
+     "status": "running",
+     "startedAt": 1699999999000,
+     "updatedAt": 1700000006000,
+     "childChatId": "child-chat-2",
+     "model": "openai/gpt-6",
+     "progress": "All tests pass."
+    },
+    {
+     "runId": "run-sync",
+     "toolCallId": "call-1",
+     "agent": "planner",
+     "model": "anthropic/claude-sonnet-5-5",
+     "task": "Plan the panel",
+     "mode": "sync",
+     "status": "running",
+     "startedAt": 1700000001000,
+     "updatedAt": 1700000003000,
+     "childChatId": "child-chat-1",
+     "progress": "bash: cargo test -p cypher-harness"
+    }
+   ]
+  },
+  {
+   "name": "board step 7 (finish)",
+   "text": "{\"version\":1,\"runs\":[{\"runId\":\"run-bg\",\"toolCallId\":\"call-2\",\"agent\":\"actor\",\"task\":\"Implement the brief\",\"mode\":\"async\",\"status\":\"running\",\"startedAt\":1699999999000,\"updatedAt\":1700000006000,\"childChatId\":\"child-chat-2\",\"model\":\"openai/gpt-6\",\"progress\":\"All tests pass.\"},{\"runId\":\"run-sync\",\"toolCallId\":\"call-1\",\"agent\":\"planner\",\"model\":\"anthropic/claude-sonnet-5-5\",\"task\":\"Plan the panel\",\"mode\":\"sync\",\"status\":\"done\",\"startedAt\":1700000001000,\"updatedAt\":1700000007000,\"childChatId\":\"child-chat-1\",\"endedAt\":1700000007000,\"progress\":\"bash: cargo test -p cypher-harness\"}]}",
+   "runs": [
+    {
+     "runId": "run-bg",
+     "toolCallId": "call-2",
+     "agent": "actor",
+     "task": "Implement the brief",
+     "mode": "async",
+     "status": "running",
+     "startedAt": 1699999999000,
+     "updatedAt": 1700000006000,
+     "childChatId": "child-chat-2",
+     "model": "openai/gpt-6",
+     "progress": "All tests pass."
+    },
+    {
+     "runId": "run-sync",
+     "toolCallId": "call-1",
+     "agent": "planner",
+     "model": "anthropic/claude-sonnet-5-5",
+     "task": "Plan the panel",
+     "mode": "sync",
+     "status": "done",
+     "startedAt": 1700000001000,
+     "updatedAt": 1700000007000,
+     "childChatId": "child-chat-1",
+     "endedAt": 1700000007000,
+     "progress": "bash: cargo test -p cypher-harness"
+    }
+   ]
+  },
+  {
+   "name": "board step 8 (start)",
+   "text": "{\"version\":1,\"runs\":[{\"runId\":\"run-bg\",\"toolCallId\":\"call-2\",\"agent\":\"actor\",\"task\":\"Implement the brief\",\"mode\":\"async\",\"status\":\"running\",\"startedAt\":1699999999000,\"updatedAt\":1700000006000,\"childChatId\":\"child-chat-2\",\"model\":\"openai/gpt-6\",\"progress\":\"All tests pass.\"},{\"runId\":\"message:m1\",\"agent\":\"actor#01234567\",\"task\":\"How far along?\",\"mode\":\"message\",\"status\":\"running\",\"startedAt\":1700000008000,\"updatedAt\":1700000008000},{\"runId\":\"run-sync\",\"toolCallId\":\"call-1\",\"agent\":\"planner\",\"model\":\"anthropic/claude-sonnet-5-5\",\"task\":\"Plan the panel\",\"mode\":\"sync\",\"status\":\"done\",\"startedAt\":1700000001000,\"updatedAt\":1700000007000,\"childChatId\":\"child-chat-1\",\"endedAt\":1700000007000,\"progress\":\"bash: cargo test -p cypher-harness\"}]}",
+   "runs": [
+    {
+     "runId": "run-bg",
+     "toolCallId": "call-2",
+     "agent": "actor",
+     "task": "Implement the brief",
+     "mode": "async",
+     "status": "running",
+     "startedAt": 1699999999000,
+     "updatedAt": 1700000006000,
+     "childChatId": "child-chat-2",
+     "model": "openai/gpt-6",
+     "progress": "All tests pass."
+    },
+    {
+     "runId": "message:m1",
+     "agent": "actor#01234567",
+     "task": "How far along?",
+     "mode": "message",
+     "status": "running",
+     "startedAt": 1700000008000,
+     "updatedAt": 1700000008000
+    },
+    {
+     "runId": "run-sync",
+     "toolCallId": "call-1",
+     "agent": "planner",
+     "model": "anthropic/claude-sonnet-5-5",
+     "task": "Plan the panel",
+     "mode": "sync",
+     "status": "done",
+     "startedAt": 1700000001000,
+     "updatedAt": 1700000007000,
+     "childChatId": "child-chat-1",
+     "endedAt": 1700000007000,
+     "progress": "bash: cargo test -p cypher-harness"
+    }
+   ]
+  },
+  {
+   "name": "board step 9 (finish)",
+   "text": "{\"version\":1,\"runs\":[{\"runId\":\"run-bg\",\"toolCallId\":\"call-2\",\"agent\":\"actor\",\"task\":\"Implement the brief\",\"mode\":\"async\",\"status\":\"running\",\"startedAt\":1699999999000,\"updatedAt\":1700000006000,\"childChatId\":\"child-chat-2\",\"model\":\"openai/gpt-6\",\"progress\":\"All tests pass.\"},{\"runId\":\"message:m1\",\"agent\":\"actor#01234567\",\"task\":\"How far along?\",\"mode\":\"message\",\"status\":\"error\",\"startedAt\":1700000008000,\"updatedAt\":1700000009000,\"endedAt\":1700000009000,\"progress\":\"Target subagent actor#01234567 failed to process the message: gone\"},{\"runId\":\"run-sync\",\"toolCallId\":\"call-1\",\"agent\":\"planner\",\"model\":\"anthropic/claude-sonnet-5-5\",\"task\":\"Plan the panel\",\"mode\":\"sync\",\"status\":\"done\",\"startedAt\":1700000001000,\"updatedAt\":1700000007000,\"childChatId\":\"child-chat-1\",\"endedAt\":1700000007000,\"progress\":\"bash: cargo test -p cypher-harness\"}]}",
+   "runs": [
+    {
+     "runId": "run-bg",
+     "toolCallId": "call-2",
+     "agent": "actor",
+     "task": "Implement the brief",
+     "mode": "async",
+     "status": "running",
+     "startedAt": 1699999999000,
+     "updatedAt": 1700000006000,
+     "childChatId": "child-chat-2",
+     "model": "openai/gpt-6",
+     "progress": "All tests pass."
+    },
+    {
+     "runId": "message:m1",
+     "agent": "actor#01234567",
+     "task": "How far along?",
+     "mode": "message",
+     "status": "error",
+     "startedAt": 1700000008000,
+     "updatedAt": 1700000009000,
+     "endedAt": 1700000009000,
+     "progress": "Target subagent actor#01234567 failed to process the message: gone"
+    },
+    {
+     "runId": "run-sync",
+     "toolCallId": "call-1",
+     "agent": "planner",
+     "model": "anthropic/claude-sonnet-5-5",
+     "task": "Plan the panel",
+     "mode": "sync",
+     "status": "done",
+     "startedAt": 1700000001000,
+     "updatedAt": 1700000007000,
+     "childChatId": "child-chat-1",
+     "endedAt": 1700000007000,
+     "progress": "bash: cargo test -p cypher-harness"
+    }
+   ]
+  },
+  {
+   "name": "blank text clears the board",
+   "text": "  \n ",
+   "runs": []
+  },
+  {
+   "name": "another version is dropped whole",
+   "text": "{\"version\":2,\"runs\":[{\"runId\":\"run-sync\",\"toolCallId\":\"call-1\",\"agent\":\"planner\",\"model\":\"anthropic/claude-sonnet-5-5\",\"task\":\"Plan the panel\",\"mode\":\"sync\",\"status\":\"running\",\"startedAt\":1700000001000,\"updatedAt\":1700000003000,\"childChatId\":\"child-chat-1\",\"progress\":\"bash: cargo test -p cypher-harness\"}]}",
+   "runs": null
+  },
+  {
+   "name": "an over-long childChatId is dropped whole",
+   "text": "{\"version\":1,\"runs\":[{\"runId\":\"run-sync\",\"toolCallId\":\"call-1\",\"agent\":\"planner\",\"model\":\"anthropic/claude-sonnet-5-5\",\"task\":\"Plan the panel\",\"mode\":\"sync\",\"status\":\"running\",\"startedAt\":1700000001000,\"updatedAt\":1700000003000,\"childChatId\":\"ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"progress\":\"bash: cargo test -p cypher-harness\"}]}",
+   "runs": null
+  },
+  {
+   "name": "an unknown mode is dropped whole",
+   "text": "{\"version\":1,\"runs\":[{\"runId\":\"run-sync\",\"toolCallId\":\"call-1\",\"agent\":\"planner\",\"model\":\"anthropic/claude-sonnet-5-5\",\"task\":\"Plan the panel\",\"mode\":\"blocking\",\"status\":\"running\",\"startedAt\":1700000001000,\"updatedAt\":1700000003000,\"childChatId\":\"child-chat-1\",\"progress\":\"bash: cargo test -p cypher-harness\"}]}",
+   "runs": null
+  },
+  {
+   "name": "an unknown status is dropped whole",
+   "text": "{\"version\":1,\"runs\":[{\"runId\":\"run-sync\",\"toolCallId\":\"call-1\",\"agent\":\"planner\",\"model\":\"anthropic/claude-sonnet-5-5\",\"task\":\"Plan the panel\",\"mode\":\"sync\",\"status\":\"pending\",\"startedAt\":1700000001000,\"updatedAt\":1700000003000,\"childChatId\":\"child-chat-1\",\"progress\":\"bash: cargo test -p cypher-harness\"}]}",
+   "runs": null
+  },
+  {
+   "name": "a task over 500 characters is dropped whole",
+   "text": "{\"version\":1,\"runs\":[{\"runId\":\"run-sync\",\"toolCallId\":\"call-1\",\"agent\":\"planner\",\"model\":\"anthropic/claude-sonnet-5-5\",\"task\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\",\"mode\":\"sync\",\"status\":\"running\",\"startedAt\":1700000001000,\"updatedAt\":1700000003000,\"childChatId\":\"child-chat-1\",\"progress\":\"bash: cargo test -p cypher-harness\"}]}",
+   "runs": null
+  },
+  {
+   "name": "a run without startedAt is dropped whole",
+   "text": "{\"version\":1,\"runs\":[{\"runId\":\"run-sync\",\"toolCallId\":\"call-1\",\"agent\":\"planner\",\"model\":\"anthropic/claude-sonnet-5-5\",\"task\":\"Plan the panel\",\"mode\":\"sync\",\"status\":\"running\",\"updatedAt\":1700000003000,\"childChatId\":\"child-chat-1\",\"progress\":\"bash: cargo test -p cypher-harness\"}]}",
+   "runs": null
+  }
+ ]
+}

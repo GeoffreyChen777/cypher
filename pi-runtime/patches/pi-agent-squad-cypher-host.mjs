@@ -39,7 +39,7 @@ const packageDir = packageDirArg("pi-agent-squad-cypher-host.mjs <pi-agent-squad
 
 const MARKER = "CYPHER-RUNTIME-PATCH: cypher-host";
 const EXPECTED_VERSION = "0.9.0";
-const HOST_SOURCE = join(dirname(fileURLToPath(import.meta.url)), "pi-agent-squad-cypher-host", "cypher-host.ts");
+const HOST_SOURCE = join(dirname(fileURLToPath(import.meta.url)), "..", "tools", "subagent-host.ts");
 requireVersion(packageDir, { name: "pi-agent-squad", expected: EXPECTED_VERSION, script: "pi-agent-squad-cypher-host.mjs" });
 
 const FILES = {

@@ -12,7 +12,8 @@ import { z } from "zod";
 import { permissionControlEnabled } from "../policy/config.ts";
 import { checkedTools } from "../tools/checked-tools.ts";
 import type { CypherTool } from "../tools/tool.ts";
-import { subagentTool } from "../tools/subagent.ts";
+import { bundledAgentsDir, chatDelegationSection, isChildRun, subagents as subagentFeature } from "../tools/subagent.ts";
+import { subagentStatusEvent } from "../tools/subagent-status.ts";
 import { askUserTool } from "./ask-user.ts";
 import { chatPermissions } from "./claude-host.ts";
 import { Driver, judgeModel } from "./driver.ts";
@@ -85,7 +86,9 @@ export async function runDriver({ runtime }: { runtime: string }): Promise<void>
   let driver: Driver;
   const write = (frame: object) => process.stdout.write(`${JSON.stringify(frame)}\n`);
   let model: string | undefined;
-  let subagents: ReturnType<typeof subagentTool> | undefined;
+  let subagents: ReturnType<typeof subagentFeature> | undefined;
+  // A subagent's own chat delegates no further (tools/subagent.ts `isChildRun`, as on Pi).
+  const child = isChildRun();
   const shell = existsSync("/bin/bash") ? "/bin/bash" : "bash";
   driver = new Driver({
     query: query as never,
@@ -95,22 +98,27 @@ export async function runDriver({ runtime }: { runtime: string }): Promise<void>
     async tools(config: StartConfig, self: Driver) {
       model = config.model ?? undefined;
       const agentDir = getAgentDir();
-      subagents = subagentTool({
-        // pi-agent-squad's built-in profiles, then the owner's (crates/engine/src/pi/subagents.rs).
-        agentDirs: () => [join(runtime, "npm", "node_modules", "pi-agent-squad", "agents"), join(agentDir, "agents")],
-        // This runtime's model as Pi names it (a thinking-only call keeps the parent's model, as on Pi).
-        parentModel: () => {
-          const model = self.mapper?.initModel ?? config.model;
-          return model ? `claude-bridge/${model}` : undefined;
-        },
-        deliver: (text) => self.deliver(text),
-        // The background runs' outbox: the chat's sidecar, read back on resume.
-        store: { entries: () => self.chatHost?.transcript() ?? [], append: (type, data) => self.chatHost!.appendEntry(type, data) },
-      });
+      subagents = child
+        ? undefined
+        : subagentFeature({
+            // The Runtime's built-in profiles, then the owner's (crates/engine/src/pi/subagents.rs).
+            agentDirs: () => [bundledAgentsDir(), join(agentDir, "agents")],
+            // This runtime's model as Pi names it (a thinking-only call keeps the parent's model, as on Pi).
+            parentModel: () => {
+              const model = self.mapper?.initModel ?? config.model;
+              return model ? `claude-bridge/${model}` : undefined;
+            },
+            cwd: () => config.cwd,
+            deliver: (text) => self.deliver(text),
+            // The background runs' outbox: the chat's sidecar, read back on resume.
+            store: { entries: () => self.chatHost?.transcript() ?? [], append: (type, data) => self.chatHost!.appendEntry(type, data) },
+            // The inspector's board: the very event the Pi harness makes of Pi's `cypher.subagents.v1` status.
+            status: (text) => write({ type: "event", event: subagentStatusEvent(text) }),
+          });
       return [
         ...checkedTools(),
         askUserTool(self.ask, { agentDir }),
-        subagents,
+        ...(subagents ? [subagents.tool] : []),
         ...(await descriptorsFrom(config.botToolsModule, "BOT_TOOL_DESCRIPTORS")),
         ...(await descriptorsFrom(config.memoryToolsModule, "MEMORY_TOOL_DESCRIPTORS")),
       ];
@@ -143,6 +151,8 @@ export async function runDriver({ runtime }: { runtime: string }): Promise<void>
     // A resumed chat's background subagents that finished (or kept running) after its last driver closed,
     // delivered after the first prompt.
     started: () => void subagents?.recover(),
+    // The delegation section (the guard, or the orchestrator prompt after `/orchestrate on`), as on Pi; none in a child.
+    promptSection: (self: Driver) => chatDelegationSection(self.chatHost?.transcript() ?? [], self.config?.appendSystemPrompt ?? ""),
     complete: (system, prompt, signal) => judge(() => judgeModel(driver.permissions().config.judge.model) ?? model)(system, prompt, signal),
     shell: () => ({ shell }),
     history: (sessionId) => getSessionMessages(sessionId, {}),

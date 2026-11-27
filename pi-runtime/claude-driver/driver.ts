@@ -105,6 +105,8 @@ export interface DriverDeps {
    *  `recover`), so what the chat is owed follows the owner's prompt as a steer would, never a
    *  turn of its own ahead of it. */
   started?(driver: Driver): void;
+  /** A section the chat's prompt ends with (the subagents' delegation section, tools/subagent.ts), read once at start. */
+  promptSection?(driver: Driver): string | undefined;
 }
 
 /** CC's input: pushed messages, never ending until closed. */
@@ -388,7 +390,7 @@ export class Driver {
     for (const name of [...builtins, ...server.names]) this.allowed.add(name);
 
     const effort = effortOf(config.reasoning);
-    const append = [config.appendSystemPrompt ?? "", server.addendum].filter(Boolean).join("\n\n");
+    const append = [config.appendSystemPrompt ?? "", server.addendum, this.deps.promptSection?.(this) ?? ""].filter(Boolean).join("\n\n");
     const options: Record<string, any> = {
       cwd,
       ...(config.model ? { model: config.model } : {}),

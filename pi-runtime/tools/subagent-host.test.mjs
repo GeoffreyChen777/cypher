@@ -1,4 +1,4 @@
-// Unit tests for the Cypher host patch (`cypher-host.ts`), against a fake
+// Unit tests for the subagent host (`subagent-host.ts`), against a fake
 // engine client — no engine, Pi, or network. Run: node --test <this file>.
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -8,7 +8,7 @@ import {
   cypherHostAvailable,
   spawnCypherHostedSubagent,
   taskLabel,
-} from "./cypher-host.ts";
+} from "./subagent-host.ts";
 
 const ENV = {
   CYPHER_SUBAGENT_BRIDGE: "2",
