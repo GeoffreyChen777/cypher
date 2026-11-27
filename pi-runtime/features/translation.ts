@@ -358,6 +358,57 @@ let warnedError: string | undefined;
 /** The language the user actually writes in, learned from their own messages so
  *  an `auto` source still knows where to translate answers back to. */
 let lastUserLanguage: string | undefined;
+/** The user's last request, kept while its language is still unknown: an answer
+ *  asks again (the detector may answer by then) before it gives up. */
+let undetectedUserText: string | undefined;
+
+/** A Han ideograph, or a run of other letters (a word of any other script). */
+const HAN = /\p{Script=Han}/u;
+const TOKENS = /\p{Script=Han}|[^\P{L}\p{Script=Han}]+/gu;
+
+/** The local half of the detector's own rule for Chinese, for when the engine's
+ *  detector gives no reliable answer (unreachable, timed out, or unsure): text
+ *  whose words are mostly Han ideographs (each one counts as a word, as the
+ *  detector counts them) is Chinese, whatever English terms it carries. Text in
+ *  any other script gets no verdict here: it could be any Latin-script language,
+ *  which only the detector can tell apart. Exported for tests. */
+export function scriptLanguage(text: string): string | undefined {
+  const tokens = text.match(TOKENS) ?? [];
+  const han = tokens.filter((token) => HAN.test(token)).length;
+  return han * 2 > tokens.length ? "cmn" : undefined;
+}
+
+/** Learn the user's language from one of their requests: the detector's
+ *  reliable verdict, else the script rule. */
+function learnUserLanguage(text: string, detected: LanguageDetection | undefined): void {
+  if (detected?.reliable && typeof detected.language === "string") {
+    lastUserLanguage = detected.language;
+    undetectedUserText = undefined;
+    return;
+  }
+  const local = scriptLanguage(text);
+  if (local) {
+    lastUserLanguage = local;
+    undetectedUserText = undefined;
+  } else {
+    undetectedUserText = text;
+  }
+}
+
+/** The language answers go back into (`auto` source): learned from the user's
+ *  requests. A request whose language was not learned when it was sent — the
+ *  detector did not answer in time, as on a driver's first turn — is asked
+ *  about once more here; without this, a prompt that was translated (an
+ *  undetected prompt always is) drew an answer that silently was not. */
+async function userLanguage(): Promise<string | undefined> {
+  const pending = undetectedUserText;
+  if (pending !== undefined) {
+    undetectedUserText = undefined;
+    const detected = await detectLanguage(pending);
+    if (detected?.reliable && typeof detected.language === "string") lastUserLanguage = detected.language;
+  }
+  return lastUserLanguage;
+}
 
 /** One side of an earlier turn, in both languages once it has been translated.
  *  Keeping both is what makes the block a translation memory rather than mere
@@ -1234,10 +1285,9 @@ export async function transformInput(
     // it is what the answer has to be translated back into. Judged on their
     // own words only — a wrapped prompt's reference material is in the
     // agent's.
-    const detected = await detectLanguage(request.trim() ? request : words.join("\n"));
-    if (detected?.reliable && typeof detected.language === "string") {
-      lastUserLanguage = detected.language;
-    }
+    const own = request.trim() ? request : words.join("\n");
+    const detected = await detectLanguage(own);
+    learnUserLanguage(own, detected);
     const pair = inputPair(config);
     const wanted = config.translateUserMessages && Boolean(config.translationModel.trim());
     if (wanted) {
@@ -1284,7 +1334,7 @@ export async function transformFinalMessage(
   const assistant = message as AssistantMessage;
   const original = responseText(assistant);
   if (!original.trim()) return undefined;
-  const pair = outputPair(config, lastUserLanguage);
+  const pair = outputPair(config, await userLanguage());
   const wanted = config.translateFinalResponses && Boolean(config.translationModel.trim());
   if (!wanted || !translationDecision(await detectLanguage(original), pair)) {
     // Recorded even when nothing was translated: an untranslated turn still
@@ -1360,9 +1410,9 @@ function translateStep(
   if (!live || !config.translateIntermediateResponses || !config.translationModel.trim()) return;
   const original = responseText(message);
   if (!original.trim()) return;
-  const pair = outputPair(config, lastUserLanguage);
   const controller = new AbortController();
   const work = (async () => {
+    const pair = outputPair(config, await userLanguage());
     if (!translationDecision(await detectLanguage(original), pair)) return;
     if (controller.signal.aborted) return;
     const pump = new FramePump((text) => publishStepTranslation(ctx, original, text));
@@ -1682,7 +1732,7 @@ export async function translateAsk(
   if (event.toolName !== ASK_TOOL || !isJson(input) || !ctx.hasUI) return undefined;
   if (!enabledForSession(ctx, config) || !config.translateFinalResponses) return undefined;
   const model = configuredModel(ctx, config.translationModel.trim());
-  const pair = outputPair(config, lastUserLanguage);
+  const pair = outputPair(config, await userLanguage());
   if (!model || !pair.toName) return undefined;
   const original = askQuestions(input);
   const texts = askTexts(original);
