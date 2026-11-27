@@ -263,6 +263,31 @@ impl Chat {
         self.runtime.as_deref() == Some(CLAUDE_SDK_RUNTIME)
     }
 
+    /// True for a chat a runtime of this release drives: a Pi chat or a
+    /// native Claude chat (`claude-code` marked [`CLAUDE_SDK_RUNTIME`]).
+    /// Every client may send to it, steer and stop it, answer its questions,
+    /// pick its model and effort and comment on it. A legacy chat (an
+    /// unmarked `claude-code` one, codex, mock) is read-only on the phone;
+    /// the desktop hands it off on its next send (docs/design/runtimes.md
+    /// §8). The rule is `protocol/vectors/chat-controls-v1.json`, run by
+    /// both clients.
+    pub fn is_controllable(&self) -> bool {
+        match self.config.as_ref().map(|config| config.harness) {
+            Some(HarnessId::Pi) => true,
+            Some(HarnessId::ClaudeCode) => self.is_claude_native(),
+            _ => false,
+        }
+    }
+
+    /// True for a chat whose host can fork it or restart it from a message
+    /// (`ForkSession` / `RewindSession`): Pi chats only, until the engine
+    /// forks native Claude chats too (same vector, `fork`).
+    pub fn is_forkable(&self) -> bool {
+        self.config
+            .as_ref()
+            .is_some_and(|config| config.harness == HarnessId::Pi)
+    }
+
     /// True for a bot's own conversation (see [`crate::BotChat`]).
     pub fn is_bot(&self) -> bool {
         self.bot.is_some()
