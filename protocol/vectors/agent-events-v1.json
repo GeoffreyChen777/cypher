@@ -935,11 +935,11 @@
      "event": {
       "type": "notice",
       "level": "warning",
-      "text": "Claude usage is at 88% of the 7-day limit."
+      "text": "Claude rate limit warning: 88% used (seven_day)"
      }
     }
    ],
-   "notes": "Seen on every turn of e7-steer (seven_day 0.88, 2026-11-26). Only `allowed_warning`/`rejected` become a Notice, once per (rateLimitType, surpassedThreshold) per driver; `allowed` is dropped. Wording is the driver's (the bridge's notify text is the model)."
+   "notes": "Seen on every turn of e7-steer (seven_day 0.88, 2026-11-26). The text is Pi's claude-bridge notify text, so clients compact it as on a Pi chat (notice-text-v1.json: \"Claude: 88% of weekly limit\"). `allowed_warning` becomes a Notice again only past a new 5% step or a changed threshold; `allowed` re-arms and is dropped; `rejected` is the bridge's \"Claude subscription rate limit reached (…)\" text."
   }
  ],
  "sideBand": [

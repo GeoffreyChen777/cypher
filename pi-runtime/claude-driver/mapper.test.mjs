@@ -89,6 +89,41 @@ test("agent-events-v1: a rate-limit warning is one Notice per window and thresho
   assert.equal(mapper.map({ type: "rate_limit_event", rate_limit_info: { status: "allowed" } }).length, 0);
 });
 
+test("the usage notice reads as on a Pi chat: the bridge's text, which both clients compact through notice-text-v1.json", () => {
+  // Every compact row of the bridge's warning shape: the driver writes exactly its text, so the
+  // phone and the desktop show exactly its `expect` ("Claude: 93% of weekly limit").
+  const notices = JSON.parse(readFileSync(join(vectors, "notice-text-v1.json"), "utf8"));
+  const rows = notices.compact.filter((row) => /^Claude rate limit warning: \d+% used \(\w*\)$/.test(row.text));
+  assert.ok(rows.length >= 4);
+  for (const row of rows) {
+    const [, percent, window] = row.text.match(/(\d+)% used \((\w*)\)/);
+    const mapper = new Mapper({ mint: () => "a" });
+    const lines = mapper.map({ type: "rate_limit_event", rate_limit_info: { status: "allowed_warning", utilization: Number(percent) / 100, surpassedThreshold: 0.5, ...(window ? { rateLimitType: window } : {}) } });
+    assert.deepEqual(lines.map((line) => line.event), [{ type: "notice", level: "warning", text: row.text }], row.name);
+  }
+  // The phase 2b live case.
+  const mapper = new Mapper({ mint: () => "a" });
+  const [line] = mapper.map({ type: "rate_limit_event", rate_limit_info: { status: "allowed_warning", rateLimitType: "seven_day", utilization: 0.93, surpassedThreshold: 0.75 } });
+  assert.equal(line.event.text, "Claude rate limit warning: 93% used (seven_day)");
+  assert.ok(notices.compact.some((row) => row.text === "Claude rate limit warning: 58% used (seven_day)" && row.expect === "Claude: 58% of weekly limit"));
+});
+
+test("usage warnings come as the bridge's do: again past a new 5% step or threshold, re-armed by allowed; a rejection once", () => {
+  const mapper = new Mapper({ mint: () => "a" });
+  const warn = (utilization, surpassedThreshold = 0.75) => mapper.map({ type: "rate_limit_event", rate_limit_info: { status: "allowed_warning", rateLimitType: "seven_day", utilization, surpassedThreshold } }).map((line) => line.event.text);
+  assert.deepEqual(warn(0.93), ["Claude rate limit warning: 93% used (seven_day)"]);
+  assert.deepEqual(warn(0.94), [], "same 5% step");
+  assert.deepEqual(warn(0.95), ["Claude rate limit warning: 95% used (seven_day)"], "a new step");
+  assert.deepEqual(warn(0.95, 0.9), ["Claude rate limit warning: 95% used (seven_day)"], "a new threshold");
+  assert.deepEqual(mapper.map({ type: "rate_limit_event", rate_limit_info: { status: "allowed" } }), []);
+  assert.deepEqual(warn(0.95, 0.9), ["Claude rate limit warning: 95% used (seven_day)"], "re-armed by the window's reset");
+  const rejected = { type: "rate_limit_event", rate_limit_info: { status: "rejected", rateLimitType: "five_hour" } };
+  assert.deepEqual(mapper.map(rejected).map((line) => line.event), [{ type: "notice", level: "warning", text: "Claude subscription rate limit reached (five_hour) — resets at unknown" }]);
+  assert.deepEqual(mapper.map(rejected), [], "once per rejection");
+  const overage = mapper.map({ type: "rate_limit_event", rate_limit_info: { status: "rejected", rateLimitType: "seven_day", isUsingOverage: true } });
+  assert.equal(overage[0].event.text, "Claude subscription rate limit reached (seven_day) — requests are now billed to Extra Usage");
+});
+
 test("agent-events-v1: TodoWrite's tool_result is dropped; subagent frames are not the main thread's", () => {
   const row = wire.events.find((item) => item.name.startsWith("ToolCall: TodoWrite"));
   const mapper = new Mapper({ mint: () => "a" });

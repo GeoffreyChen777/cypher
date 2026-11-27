@@ -48,8 +48,6 @@ function withoutPermissionNotes(output: string): string {
   return at < 0 ? output : output.slice(0, at).trimEnd();
 }
 
-const LIMIT_WINDOWS: Record<string, string> = { five_hour: "5-hour", seven_day: "7-day", seven_day_opus: "7-day Opus", seven_day_sonnet: "7-day Sonnet" };
-
 export class Mapper {
   /** The current assistant message id (minted by the driver). */
   current: string;
@@ -69,6 +67,9 @@ export class Mapper {
   private messageOpen = false;
   private lastCall: { input: number; output: number } | undefined;
   private notices = new Set<string>();
+  /** The last rate-limit warning's 5% step and threshold (null: none since the last re-arm). */
+  private warnStep: number | null = null;
+  private warnThreshold: unknown = undefined;
 
   private readonly options: MapperOptions;
 
@@ -273,16 +274,41 @@ export class Mapper {
     return lines;
   }
 
+  /**
+   * Claude Code's `rate_limit_event`, told as Pi's claude-bridge tells it (pi-claude-bridge
+   * src/index.ts, the `rate_limit_event` branch): the same texts, so both clients compact a native
+   * chat's notice exactly as a Pi chat's (`compact_notice`, protocol/vectors/notice-text-v1.json:
+   * "Claude rate limit warning: 93% used (seven_day)" shows as "Claude: 93% of weekly limit"),
+   * and the same rhythm: a warning again only once usage rises past a new 5% step or the
+   * threshold changes; `allowed` (the window reset) and a rejection re-arm it.
+   */
   private rateLimit(info: Json): Line[] {
-    if (info.status !== "allowed_warning" && info.status !== "rejected") return [];
-    const key = `${info.rateLimitType}/${info.surpassedThreshold}/${info.status}`;
-    if (this.notices.has(key)) return [];
-    this.notices.add(key);
-    const window = LIMIT_WINDOWS[info.rateLimitType] ?? String(info.rateLimitType ?? "usage").replace(/_/g, " ");
-    const text =
-      info.status === "rejected"
-        ? `Claude usage reached the ${window} limit${typeof info.resetsAt === "number" ? `; it resets at ${new Date(info.resetsAt * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC` : ""}.`
-        : `Claude usage is at ${Math.round((info.utilization ?? info.surpassedThreshold ?? 0) * 100)}% of the ${window} limit.`;
-    return [event({ type: "notice", level: "warning", text })];
+    if (info.status === "allowed") {
+      this.warnStep = null;
+      this.warnThreshold = undefined;
+      return [];
+    }
+    if (info.status === "rejected") {
+      this.warnStep = null;
+      this.warnThreshold = undefined;
+      // resetsAt is Unix seconds.
+      const resetsAt = info.resetsAt ? new Date(info.resetsAt * 1000).toLocaleTimeString() : undefined;
+      const text = info.isUsingOverage
+        ? `Claude subscription rate limit reached (${info.rateLimitType ?? "unknown"}) — requests are now billed to Extra Usage${resetsAt ? ` until ${resetsAt}` : ""}`
+        : `Claude subscription rate limit reached (${info.rateLimitType ?? "unknown"}) — resets at ${resetsAt ?? "unknown"}`;
+      // One per rejection, not one per request of it.
+      if (this.notices.has(text)) return [];
+      this.notices.add(text);
+      return [event({ type: "notice", level: "warning", text })];
+    }
+    if (info.status !== "allowed_warning") return [];
+    // utilization is a fraction (0..1).
+    const percent = Math.round((info.utilization ?? 0) * 100);
+    const step = Math.floor(percent / 5);
+    const rose = this.warnStep === null || step > this.warnStep;
+    if (!rose && info.surpassedThreshold === this.warnThreshold) return [];
+    this.warnStep = step;
+    this.warnThreshold = info.surpassedThreshold;
+    return [event({ type: "notice", level: "warning", text: `Claude rate limit warning: ${percent}% used (${info.rateLimitType ?? ""})` })];
   }
 }
