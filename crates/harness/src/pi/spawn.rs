@@ -3,9 +3,10 @@
 
 use super::*;
 
-/// Env vars the subagents extension keys on (mirrors
-/// `extensions/subagents/message.ts`): a child pi process loads the extension
-/// in child mode and registers the generic messaging tools.
+/// Env vars the subagents extension keys on (mirrors the Runtime's
+/// `tools/subagent-messages.ts`, as pi-agent-squad's `message.ts` before it):
+/// a child pi process loads `extensions/cypher-subagents.ts` in child mode and
+/// registers only the generic messaging tools (a child never delegates).
 const ENV_ROLE: &str = "PI_SUBAGENT_ROLE";
 const ROLE_CHILD: &str = "child";
 const ENV_CHANNEL_ROOT: &str = "PI_SUBAGENT_CHANNEL_ROOT";
@@ -24,12 +25,14 @@ const ENV_CYPHER_TASK_ID: &str = "CYPHER_TASK_ID";
 /// Local engine IPC socket path the extension's Cypher bridge helper dials
 /// (`StartSubagent` / `WatchAgentEvents`).
 const ENV_CYPHER_ENGINE_SOCKET: &str = "CYPHER_ENGINE_SOCKET";
-/// Bridge protocol the engine speaks, set with the socket: the runtime's
-/// subagents patch hosts child runs as Cypher child chats only when it reads a
-/// version it knows, so an older engine (which truncates the task to the
-/// 500-char label) keeps the extension's own child processes. `2` = the
-/// `StartSubagent` `prompt` + `address` fields and a lag-tolerant,
-/// de-duplicated `WatchAgentEvents`.
+/// Bridge protocol the engine speaks, set with the socket. Runtimes up to
+/// 1.5.2.6 (pi-agent-squad's cypher-host patch) host child runs as Cypher
+/// child chats only when they read a version they know, so an older engine
+/// (which truncates the task to the 500-char label) keeps the squad's own
+/// child processes. `2` = the `StartSubagent` `prompt` + `address` fields and
+/// a lag-tolerant, de-duplicated `WatchAgentEvents`. The shared `subagent`
+/// tool of later Runtimes always hosts its runs here (their
+/// `minimumCypherVersion` excludes engines without the bridge).
 const ENV_CYPHER_SUBAGENT_BRIDGE: &str = "CYPHER_SUBAGENT_BRIDGE";
 const SUBAGENT_BRIDGE_VERSION: &str = "2";
 const ENV_AGENT_DIR: &str = "PI_CODING_AGENT_DIR";

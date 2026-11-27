@@ -862,3 +862,40 @@ async fn racing_status_writes_leave_the_registry_row_current() {
 
     rig.core.sessions.shutdown().await;
 }
+
+/// D5 (docs/design/runtimes.md §15.15): both runtimes publish the shared
+/// board's snapshots (`protocol/vectors/subagent-status-v1.json`), the Pi
+/// harness from Pi's status frame and the Claude driver as the event itself.
+/// Each one, `childChatId` included, lands on the chat's session row exactly,
+/// and a clear empties it.
+#[tokio::test]
+async fn the_shared_boards_snapshots_mirror_onto_the_session_row() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../protocol/vectors/subagent-status-v1.json"
+    ))
+    .unwrap();
+    let rig = assemble("delegate");
+    rig.core
+        .sessions
+        .dispatch(CHAT, HarnessId::Mock, run_request("delegate"), None)
+        .await
+        .expect("dispatch");
+    rig.feed.send(session_started()).unwrap();
+    let mut mirrored = 0;
+    for row in vectors["snapshots"].as_array().unwrap() {
+        if row["runs"].is_null() {
+            continue;
+        }
+        let name = row["name"].as_str().unwrap();
+        let runs: Vec<SubagentRun> = serde_json::from_value(row["runs"].clone()).unwrap();
+        let expected = runs.clone();
+        rig.feed.send(AgentEvent::SubagentStatus { runs }).unwrap();
+        wait_for(|| subagents(&rig.core) == expected, name).await;
+        mirrored += 1;
+    }
+    assert!(mirrored >= 8, "{mirrored}");
+    assert!(
+        subagents(&rig.core).is_empty(),
+        "the vector ends with a clear"
+    );
+}

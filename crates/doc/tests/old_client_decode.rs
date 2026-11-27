@@ -103,3 +103,32 @@ fn every_tool_kind_of_a_native_chat_decodes_and_unknown_ones_are_generic_rows() 
             .is_err()
     );
 }
+
+/// The Subagents inspector's rows: every snapshot of
+/// `protocol/vectors/subagent-status-v1.json` (what the shared board
+/// publishes on both runtimes since D5, docs/design/runtimes.md §15.15)
+/// decodes with the shipped `SubagentRun` (`agent.rs` is the 0.4.10/iOS 51
+/// decoder, see the header), `childChatId` included, and round-trips to the
+/// same row; the board is session-row state, never a transcript part.
+#[test]
+fn every_board_snapshot_decodes_with_the_shipped_subagent_run() {
+    let root = vectors("subagent-status-v1.json");
+    let mut linked = 0;
+    for row in root["snapshots"].as_array().unwrap() {
+        if row["runs"].is_null() {
+            continue;
+        }
+        let name = row["name"].as_str().unwrap();
+        let runs: Vec<cypher_proto::SubagentRun> =
+            serde_json::from_value(row["runs"].clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(serde_json::to_value(&runs).unwrap(), row["runs"], "{name}");
+        linked += runs
+            .iter()
+            .filter(|run| run.child_chat_id.is_some())
+            .count();
+        let mut parts = Vec::new();
+        fold_event_into_parts(&mut parts, &AgentEvent::SubagentStatus { runs });
+        assert!(parts.is_empty(), "{name}: {parts:?}");
+    }
+    assert!(linked > 0, "the vector links runs to their child chats");
+}

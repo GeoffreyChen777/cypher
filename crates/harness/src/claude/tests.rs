@@ -247,3 +247,36 @@ async fn a_native_chat_lists_the_vectors_commands() {
     assert_eq!(listed, expected);
     assert!(listed.iter().any(|command| command.name == "compact"));
 }
+
+/// The Claude driver's board (`subagentStatusEvent` in
+/// pi-runtime/tools/subagent-status.ts): each snapshot of
+/// `protocol/vectors/subagent-status-v1.json`, as the driver's event line,
+/// decodes to the `SubagentStatus` the Pi harness makes of the same
+/// snapshot, so the engine mirrors both runtimes' boards alike.
+#[test]
+fn a_subagent_status_line_decodes_as_the_pi_harness_reads_it() {
+    let vectors: Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/subagent-status-v1.json"
+    ))
+    .unwrap();
+    let mut checked = 0;
+    for row in vectors["snapshots"].as_array().unwrap() {
+        if row["runs"].is_null() {
+            continue;
+        }
+        let name = row["name"].as_str().unwrap();
+        let line = serde_json::json!({
+            "type": "event",
+            "event": { "type": "subagentStatus", "runs": row["runs"] },
+        });
+        let DriverFrame::Event(event) = wire::decode_line(&line.to_string()).unwrap() else {
+            panic!("{name}: not an event");
+        };
+        let AgentEvent::SubagentStatus { runs } = *event else {
+            panic!("{name}: not a subagentStatus");
+        };
+        assert_eq!(serde_json::to_value(&runs).unwrap(), row["runs"], "{name}");
+        checked += 1;
+    }
+    assert!(checked >= 8, "{checked}");
+}

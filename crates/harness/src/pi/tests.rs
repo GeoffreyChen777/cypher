@@ -511,6 +511,31 @@ fn subagent_status_key_is_cypher() {
     assert_eq!(SUBAGENTS_STATUS_KEY, "cypher.subagents.v1");
 }
 
+/// `protocol/vectors/subagent-status-v1.json` `snapshots`: what the shared
+/// board (pi-runtime/tools/subagent-status.ts) publishes reads as the vector
+/// says; `null` rows are dropped whole (docs/design/runtimes.md §15.15).
+#[test]
+fn subagent_status_vectors() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/subagent-status-v1.json"
+    ))
+    .unwrap();
+    let rows = vectors["snapshots"].as_array().unwrap();
+    assert!(rows.len() >= 10, "{}", rows.len());
+    for row in rows {
+        let name = row["name"].as_str().unwrap();
+        let parsed = parse_subagent_status(row["text"].as_str().unwrap());
+        match &row["runs"] {
+            serde_json::Value::Null => assert!(parsed.is_none(), "{name}"),
+            runs => assert_eq!(
+                serde_json::to_value(parsed.unwrap_or_else(|| panic!("{name}"))).unwrap(),
+                *runs,
+                "{name}"
+            ),
+        }
+    }
+}
+
 #[test]
 fn parse_subagent_status_validates_the_v1_snapshot() {
     // Normal snapshot with both a running async run and a settled one.
