@@ -10,10 +10,13 @@
 //! ```
 //!
 //! When the driver exits (any cause) and at engine boot, Rust kills every
-//! group that was spawned and never recorded as exited, whose leader still
-//! runs and started within [`START_SLACK`] of `startMs` (a reused pid has
-//! another start time), with SIGTERM to `-pgid`, then SIGKILL after a grace,
-//! and then empties the file.
+//! group that was spawned and never recorded as exited, with SIGTERM to
+//! `-pgid`, then SIGKILL after a grace, and then empties the file. A group
+//! counts as the driver's while its leader still runs and started within
+//! [`START_SLACK`] of `startMs` (a reused pid has another start time), and
+//! also once its leader is gone while the group still has members: those are
+//! the call's background jobs (`cmd &` survives the call, as on Pi, §6.3),
+//! and no process can be given the group's id while the group exists.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -156,6 +159,21 @@ fn group_alive(pgid: i32) -> bool {
     signal_group(pgid, 0)
 }
 
+/// Whether the sweep may kill a recorded group, and whether its leader is
+/// still the recorded process: the leader runs with its start time, or it is
+/// gone (no process, or a zombie) and the group lives on in its background
+/// jobs. A leader pid now held by another process means the group is gone
+/// and the pid reused.
+#[cfg(unix)]
+fn ours(pgid: i32, recorded: &Recorded) -> Option<bool> {
+    match process_start_ms(recorded.pid) {
+        Some(started) => {
+            (started.abs_diff(recorded.start_ms) <= START_SLACK.as_millis() as u64).then_some(true)
+        }
+        None => group_alive(pgid).then_some(false),
+    }
+}
+
 /// Sweep one pid file: kill the live groups it recorded, then empty it.
 /// Blocking (it waits up to `grace` for SIGTERM to work); call from a
 /// blocking context.
@@ -164,39 +182,43 @@ pub fn sweep_file(path: &Path, grace: Duration) -> Vec<ReapedGroup> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
-    let targets: Vec<(i32, Recorded)> = open_groups(&text)
+    let targets: Vec<(i32, Recorded, bool)> = open_groups(&text)
         .into_iter()
-        .filter(|(_, recorded)| same_process(recorded))
+        .filter_map(|(pgid, recorded)| ours(pgid, &recorded).map(|leader| (pgid, recorded, leader)))
         .collect();
-    // The leader is signalled as well as the group: a group whose leader
-    // has not entered it yet (setpgid racing the record) does not exist
-    // under that id.
-    let signal = |pgid: i32, recorded: &Recorded, signal: libc::c_int| {
+    // A running leader is signalled as well as the group: a group whose
+    // leader has not entered it yet (setpgid racing the record) does not
+    // exist under that id. A gone leader's pid is never signalled.
+    let signal = |pgid: i32, recorded: &Recorded, leader: bool, signal: libc::c_int| {
         signal_group(pgid, signal);
-        // SAFETY: kill(2) on the recorded leader, its start time checked.
-        unsafe { libc::kill(recorded.pid, signal) };
+        if leader {
+            // SAFETY: kill(2) on the recorded leader, its start time checked.
+            unsafe { libc::kill(recorded.pid, signal) };
+        }
     };
     let mut reaped = Vec::new();
-    for (pgid, recorded) in &targets {
-        signal(*pgid, recorded, libc::SIGTERM);
+    for (pgid, recorded, leader) in &targets {
+        signal(*pgid, recorded, *leader, libc::SIGTERM);
         reaped.push(ReapedGroup {
             pgid: *pgid,
             tool_use_id: recorded.tool_use_id.clone(),
             signal: "SIGTERM",
         });
     }
-    let alive = |pgid: i32, recorded: &Recorded| group_alive(pgid) || same_process(recorded);
+    let alive = |pgid: i32, recorded: &Recorded, leader: bool| {
+        group_alive(pgid) || (leader && same_process(recorded))
+    };
     let deadline = std::time::Instant::now() + grace;
     while targets
         .iter()
-        .any(|(pgid, recorded)| alive(*pgid, recorded))
+        .any(|(pgid, recorded, leader)| alive(*pgid, recorded, *leader))
         && std::time::Instant::now() < deadline
     {
         std::thread::sleep(Duration::from_millis(50));
     }
-    for (group, (pgid, recorded)) in reaped.iter_mut().zip(&targets) {
-        if alive(*pgid, recorded) {
-            signal(*pgid, recorded, libc::SIGKILL);
+    for (group, (pgid, recorded, leader)) in reaped.iter_mut().zip(&targets) {
+        if alive(*pgid, recorded, *leader) {
+            signal(*pgid, recorded, *leader, libc::SIGKILL);
             group.signal = "SIGKILL";
         }
     }
@@ -250,6 +272,54 @@ mod tests {
         );
         let open = open_groups(text);
         assert_eq!(open.keys().copied().collect::<Vec<_>>(), vec![11]);
+    }
+
+    /// A call's leader exited and left `sleep 30 &` in its group (it
+    /// survives the call, §6.3): the sweep still kills the group.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_gone_leaders_background_job_is_swept() {
+        use std::os::unix::process::CommandExt;
+        let dir = std::env::temp_dir().join(format!("cypher-reap-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pids = dir.join("pids.jsonl");
+        let marker = dir.join("bg.pid");
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let mut leader = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("sleep 30 & echo $! > {}", marker.display()))
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = leader.id() as i32;
+        leader.wait().unwrap();
+        let background: i32 = std::fs::read_to_string(&marker)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(group_alive(pgid), "the background sleep keeps the group");
+        std::fs::write(
+            &pids,
+            format!("{{\"op\":\"spawn\",\"pgid\":{pgid},\"pid\":{pgid},\"startMs\":{started},\"toolUseId\":\"t\"}}\n"),
+        )
+        .unwrap();
+        let reaped = sweep_file(&pids, Duration::from_secs(2));
+        assert_eq!(reaped.len(), 1);
+        assert_eq!(reaped[0].pgid, pgid);
+        // The sleep was its parent's; once killed it is reaped by init.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while group_alive(pgid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!group_alive(pgid));
+        // SAFETY: probing a pid with signal 0.
+        assert_ne!(unsafe { libc::kill(background, 0) }, 0);
+        assert_eq!(std::fs::read_to_string(&pids).unwrap(), "");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
