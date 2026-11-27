@@ -432,7 +432,9 @@ everything pi-agent-squad and its patches gave (profiles, model options, backgro
 their outbox, the inspector's board, the messaging channel, the delegation section, the
 commands' text); Pi registers it through `extensions/cypher-subagents.ts`, the Claude driver
 through `tools/sdk.ts`. The squad and its patches are deleted. The differences listed above for
-the Claude runtime, where they remain, are in §15.15's open items.
+the Claude runtime, where they remain, are in §15.15's open items. Since §15.16 a Claude parent
+has the messaging channel and the commands too (`claude-driver/subagents.ts`, the driver's
+adapter), and a Claude child the child's messaging tools.
 
 ## 7. The prompt addendum
 
@@ -444,7 +446,8 @@ engine in the same order Pi's addendum uses, and kept byte-stable across turns (
 2. tool notes: the shell is `bash` (Cypher's), files are written with Cypher's tools,
    delegation goes through `subagent`; the delegation section (`tools/subagent.ts`
    `delegationSection`: the guard, or the orchestrator prompt; since §15.15, placed after the
-   tools' addendum, none in a child chat);
+   tools' addendum, none in a child chat; a later `/orchestrate on|off` reaches the model as a
+   note ahead of its next message, §15.16);
 3. context files: the cwd's `AGENTS.md` / `CLAUDE.md` and the agent dir's, never an
    ancestor's, never `CLAUDE.local.md` — CC loads none itself under `settingSources: []`,
    so Cypher passes Pi's list (the rule of `pi-coding-agent-cwd-context-files.mjs`);
@@ -1557,8 +1560,8 @@ from step 3's bundle before it was deleted (`tools/subagent-registrations.mjs`).
 | `request_permission` beside a child's file tools (`permission-tool` patch) | the patch only covered the squad's own local processes (its fallback and resident pool), which are gone; every child is a child chat whose allowlist the engine builds with `with_permission_tool` (`crates/harness/src/pi/spawn.rs`, Pi and Claude children), unchanged | harness `tests/pi.rs` `subagents_with_file_tools_can_request_permission` |
 | Background runs (`async: true`) and the outbox: `agent-squad-task-state` v1 records (validated as the squad validates them), the result owed until handed over, delivered as a `pi_subagent_background_event` steer (`triggerTurn`), recorded `resultInjected` once Pi's branch holds the message (the squad's dedupe barrier) | `launchBackground`, `recover`, `handOver` in `tools/subagent.ts`; records, delivery ids, messages in `tools/subagent-tasks.ts` (plus an optional `childChatId`); Pi's store = the session branch, Claude's = the sidecar | `subagent.test.mjs` (background on an idle parent; the parent's process ends and the next one delivers once; squad-written records; a failure owed; retry); `claude-driver/outbox.test.mjs`; staged parent (the result after the turn ended; across two Pi processes of one session, once) |
 | The inspector's board `cypher.subagents.v1` with `childChatId` (sync/async/message rows, progress tail, model, 10 s heartbeat, bounds) | `tools/subagent-status.ts` (the squad's `cypher-status.ts`, sink per runtime): Pi `ctx.ui.setStatus` in RPC mode; Claude the `subagentStatus` event (new: Claude parents had no board) | vector `protocol/vectors/subagent-status-v1.json`: JS publisher (`tools/subagent-status.test.mjs`), Pi parse (`subagent_status_vectors`), Claude decode (`a_subagent_status_line_decodes_as_the_pi_harness_reads_it`), shipped decoder (`old_client_decode` `every_board_snapshot_decodes_with_the_shipped_subagent_run`), engine `it` `the_shared_boards_snapshots_mirror_onto_the_session_row`, iOS `testTheSharedBoardsSnapshotsProjectRunForRun`; staged parent (the board over RPC) |
-| Messaging between a parent and its running children: a child's `send_message` / `read_inbox` / `reply_message`, the parent's `send_message` / `reply_message`, the file channel and its hardening, the router (retries, expiry, deadlock prevention), routed messages as steers into the child chat | `tools/subagent-messages.ts` (the squad's `message.ts`, `wait-graph.ts`, `active-runs.ts`); Pi only (`inject` = `sendMessage` of `pi_message_request`) | `subagent.test.mjs` (a child asks the parent and gets the reply; the parent steers a running child; unknown / no live run; a sync child's wait refused as a deadlock); fixture (both sides' tools) |
-| Commands `/orchestrate`, `/subagents`, `/subagent-config`, `/subagent-retry` (completions), `/subagent-status` | registered by the Pi extension; their text and logic in `tools/subagent.ts` | fixture (names, descriptions); staged (`/subagents`, `/orchestrate on`, `/subagent-status` over RPC); `subagent.test.mjs` (retry, status, list, config write) |
+| Messaging between a parent and its running children: a child's `send_message` / `read_inbox` / `reply_message`, the parent's `send_message` / `reply_message`, the file channel and its hardening, the router (retries, expiry, deadlock prevention), routed messages as steers into the child chat | `tools/subagent-messages.ts` (the squad's `message.ts`, `wait-graph.ts`, `active-runs.ts`); Pi (`inject` = `sendMessage` of `pi_message_request`); Claude parents and children since §15.16 (`inject` = `Driver.deliver`) | `subagent.test.mjs` (a child asks the parent and gets the reply; the parent steers a running child; unknown / no live run; a sync child's wait refused as a deadlock); fixture (both sides' tools) |
+| Commands `/orchestrate`, `/subagents`, `/subagent-config`, `/subagent-retry` (completions), `/subagent-status` | registered by the Pi extension; their text and logic in `tools/subagent.ts` (since §15.16 one table, `SUBAGENT_COMMANDS`, and `feature.command`, which the Claude driver answers too, all but `/subagent-config`) | fixture (names, descriptions); staged (`/subagents`, `/orchestrate on`, `/subagent-status` over RPC); `subagent.test.mjs` (retry, status, list, config write) |
 
 **Not kept**, with the reason: the squad's terminal UI (running widget, session overlay,
 shift+arrow navigation, the renderers of its two custom messages; Cypher runs Pi in RPC mode
@@ -1627,16 +1630,18 @@ unit trio and `extensions/cypher-subagents.staged.test.mjs` came); `check-doc-li
   the parent's idle close in a real instance, the inspector rows opening their child chats on
   desktop and iPhone, `/orchestrate` on a Pi chat, a Pi chat recorded by pi-agent-squad before
   the update recovering its owed result, and a Claude parent's board.
-- Claude parents: no messaging channel (a Pi child of a Claude parent still gets the messaging
+- ~~Claude parents: no messaging channel (a Pi child of a Claude parent still gets the messaging
   tools, whose messages nobody routes: a `send_message` with `wait` waits out its timeout; read in
   the code, not run), and
   no `/orchestrate`, `/subagents`, `/subagent-status`, `/subagent-retry` (the host lists only
   `compact` for native chats); a bridge chat whose Pi session had `/orchestrate on` moves to the
-  native runtime with the guard. Both are a step back from 0.4.10's bridge chats, which ran the
-  squad; neither is new in this step. The shared module has both halves ready
-  (`messagingTools`, `orchestrateCommand`); the driver would need to route `inject` through
-  `deliver` and answer the commands as it answers `/fast`, and `/orchestrate` would change the
-  prompt only from the chat's next start (the append is fixed per Claude Code session).
+  native runtime with the guard.~~ **Closed in §15.16**: the driver's adapter
+  (`claude-driver/subagents.ts`) starts the shared router and routes `inject` through
+  `Driver.deliver`; a Claude child gets the child's messaging tools; the host lists the four
+  commands and the driver answers them through the shared `feature.command`; `/orchestrate`
+  takes effect from the next message (a note), not only from the next start. A bridge chat's
+  Pi-session `/orchestrate on` is still not carried over (the native chat's sidecar starts
+  without it; the owner turns it on again).
 - (Inferred from the code, not run.) Downgrading to Runtime 1.5.2.6 after this step leaves `cypher-subagents.ts` in the agent
   settings (a path the old Runtime lacks) and the squad already marked offered, so it is not
   re-enabled.
@@ -1650,3 +1655,116 @@ unit trio and `extensions/cypher-subagents.staged.test.mjs` came); `check-doc-li
   out the Claude driver's libraries (`@anthropic-ai/claude-agent-sdk`, `zod`, since phase 2a), so
   `release.py` would refuse this Runtime ("Runtime does not match the pinned package spec").
   Read in the code; `release.py` was not run.
+
+### 15.16 Refactor step 4b: subagents on Claude parents, as on Pi (2026-11-27)
+
+On `cypher/runtime-refactor-work` (commit only, on top of §15.15's `d2a7b168`): `acf67448`,
+`b1bd4979`, `25ad242a`, `d7cf1e85`, `27049f74`, and this text. It closes §15.15's two Claude
+gaps, through the shared module: one implementation, two adapters.
+
+**The driver's adapter.** `pi-runtime/claude-driver/subagents.ts` (`claudeSubagents`) is to the
+driver what `extensions/cypher-subagents.ts` is to Pi; `runtime.ts` wires it, and the tests wire
+the same function. A parent gets `subagent` plus the parent's `send_message` / `reply_message`
+(`feature.messagingTools()`, so the tool's description carries pi-agent-squad's messaging
+sentence again); a child chat (`PI_SUBAGENT_ROLE=child`) gets only the child's
+`send_message` / `read_inbox` / `reply_message` (`childMessagingTools()`, the very descriptors
+Pi registers in child mode). The driver gained four generic hooks (`DriverDeps.note`,
+`command`, `closed`, beside `started` / `promptSection`); nothing in `driver.ts` knows about
+subagents.
+
+**Messaging.** The adapter starts the shared router with the tools (Pi's `session_start`:
+`feature.start`, root per chat) and stops it when the driver closes (`closed` →
+`feature.shutdown`). A running child's message to `main` is `inject`ed through
+`Driver.deliver`, as a background result is: folded into a running turn, a turn of its own
+when the chat is parked, never the owner's words (the judge's conversation does not get it);
+the text is pi-agent-squad's (`[message from <address>] message_id=…`, with the
+`reply_message` instruction), and the model's `reply_message` writes the reply the waiting
+child reads. The parent's `send_message` steers a running child through the engine
+(`QueueCommand`), as on Pi; a sync child asking main and waiting is refused as a deadlock, as
+on Pi. A delivery the driver refuses (closing) throws, so the router retries and finally
+answers the child with its delivery error (read in the code, not tested). Rust: a Claude child's start config `tools` (a
+profile with a tool list) now adds the messaging trio as Pi's `--tools` does
+(`crate::pi::MESSAGING_TOOLS`, `claude/spawn.rs`); the child-mode env (`PI_SUBAGENT_*`)
+already reached the driver through `apply_profile_env`.
+
+**Commands.** `tools/subagent.ts` now holds the commands' table (`SUBAGENT_COMMANDS`: names,
+Pi's descriptions, which ones every runtime answers) and their logic (`feature.command`); the
+Pi extension registers and answers through both (what Pi receives is byte-identical, the
+registrations fixture). The Claude host lists `/orchestrate`, `/subagents`, `/subagent-retry`,
+`/subagent-status` beside `/compact` (`ClaudeHarness::commands`, `NATIVE_COMMANDS`, now with
+an optional hint: Pi's `get_commands` gives extension commands none), and the vector's
+`nativeCommands` carries the same rows, so shipped clients list them through `ListCommands`
+with no client change (they already group and badge these names for Pi chats). The driver
+answers them as it answers `/fast`: the reply text and `Done` when no turn runs, a notice while
+one does, an `Error` event for an error (`/subagent-retry` of an unknown run), and nothing
+reaches Claude Code. `/orchestrate on|off` records Pi's `orchestrator-mode` entry in the
+sidecar, and the engine's `PiSessionModes` for a native chat reads it from there
+(`read_claude`, `transcript::sidecar_switch`), so the `/` menu's on/off badge shows it.
+`/subagent-config` is not offered on native chats: it is Pi's interactive menu (dialogs
+through `ctx.ui.select`); its result, a user copy of the profile, applies to every chat.
+
+**When `/orchestrate` takes effect.** On Pi from the next prompt (the section is appended per
+turn in `before_agent_start`). Claude Code's prompt is fixed for a session, and the SDK
+documents more (`Options.systemPrompt.snapshot`, `sdk.d.ts` of 0.3.321): where system-prompt
+recording is rolled out, the prompt is recorded at the conversation's first request and a
+different `append` on a later resume is ignored until compaction. So "from the next start"
+would not reliably apply it either, and restarting or resuming the Claude Code session would
+not help; it would also end the chat's background jobs (D10) and its live subagent watches.
+Not done. Instead the driver tells the model in-band: once the mode differs from the one the
+model was last given, the next message the driver puts into Claude Code's input (the owner's
+prompt, a background result, a child's message) carries a first text block,
+`<system-reminder>` + "The owner turned adaptive orchestration on|off … replaces … in your
+system prompt" + the section now in force (the orchestrator prompt or the guard)
+(`delegationNote`). The prompt's own section still follows the sidecar at each start. Which
+mode the model was given last is recorded in the sidecar (`cypher-delegation.given`, at the
+chat's first message and at each note), so a later driver of the chat sends the note when a
+toggle was not followed by a message before the driver closed, whether or not Claude Code
+recorded the prompt; at worst (no recording, toggle before a restart) the note repeats what the
+new prompt already says. A profile prompt that carries the orchestrator's (`--append` of the
+section) gets no notes, as `delegationSection` gives it no section.
+
+**Tests.** `claude-driver/subagents.test.mjs` (6, in `npm test` and the package run): the
+vector's `nativeCommands` equal `SUBAGENT_COMMANDS`' answered rows; each command on a Claude
+parent (texts equal the shared functions' and pi-agent-squad's, reply vs notice vs Error, the
+sidecar entry, nothing pushed to Claude Code, `/compact` still passed through);
+`/subagent-retry` starting a failed background run again; `/orchestrate` on → note at the next
+prompt only, off before a close → the next driver's first message carries the guard's note,
+the sidecar's record sequence, a resumed "on" chat starting with the orchestrator prompt and no
+note; a Claude parent with a Pi child (the child's `send_message` with `wait` answered by the
+parent model's `reply_message`, the parent steering the child, an unknown/idle target, the
+sync deadlock refusal, the channel ending with the driver); a Claude parent with a Claude child
+(a second driver in child mode: only the three messaging tools, Pi's descriptors, no section;
+`send_message` with `wait` gets the parent's reply; the child passes `/subagents` to Claude
+Code as Pi's child, which registers no commands). Rust: harness
+`a_native_chat_lists_the_vectors_commands` (the four hint-less rows),
+`a_child_run_carries_its_profile_prompt_and_tools` (the messaging trio, the `PI_SUBAGENT_*`
+env); engine `a_native_chats_switches_come_from_its_sidecar` and the `it` test
+`the_slash_menu_reads_and_sets_a_native_chats_fast_mode` (orchestrate from the sidecar);
+cypher-ui `a_native_chats_menu_offers_its_hosts_compact` and iOS
+`testANativeChatsMenuOffersItsHostsCompact` (the vector's rows grouped as a Pi chat's).
+
+**Gates** (lean builds, one at a time): `cargo fmt --check` and workspace `clippy --all-targets
+-D warnings` clean; cypher-harness lib 110 + claude 19 + mock 6 + pi 66 + shell_env 1;
+cypher-proto 128 + 9; cypher-rpc 19 + 26 (2 ignored); cypher-doc 135 + 2 + 3; cypher-engine lib
+455 (2 ignored), `it` 360 + the 6 sandbox-only tests of §15.15 (failed in the sandbox as
+expected, not re-run outside it this step); cypher-ui 1278 (1 ignored); `npm --prefix pi-runtime
+test` 536/0 and `scripts/check.sh runtime` green; `swift-format lint --strict` clean; CypherTests
+748 on simulator C7911523; `scripts/package-pi-runtime.sh`, every staged suite: 26 test
+invocations, 363 tests, all pass (`~/.cypher-development/runtime-refactor/package-step4b/`);
+`check-doc-links.py` clean.
+
+**Not done here / open.**
+
+- Nothing ran live (step 5): a real Claude parent answering a child's message, the commands in
+  both clients' `/` menus of a native chat, the note's effect on a real model.
+- Whether Claude Code records the system prompt on the owner's account (the `snapshot`
+  rollout) was read in the SDK's documentation, not observed; the note works either way. The
+  same recording would also keep any other start-time change of the append (the owner's
+  system prompt, memory) from reaching a resumed native chat; not this step's.
+- A bridge chat's `/orchestrate on` (an entry in its Pi session) is not carried over when it
+  moves to the native runtime: the chat starts with the guard, and the owner turns it on again.
+- `/subagent-config` stays Pi-only (see above). `/subagent-retry`'s argument completions are
+  Pi's alone (Pi's `get_commands` does not expose them either).
+- Mid-turn, a command's text is a notice on Claude (the driver's `/fast` rule since §15.5); the
+  Pi harness folds a command's notify during a run into the turn's text
+  (`session/ui.rs`, `steer_call.is_command()`). Left as `/fast` has it.

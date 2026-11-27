@@ -1,6 +1,6 @@
 <!--
 Draft for the release after 0.4.10 (branch cypher/runtime-refactor, docs/design/runtimes.md
-§13 phase 4, §15.13, §15.14, and refactor step 4's subagents, §15.15). Rename to <version>.md when it is cut, and fill in the versions.
+§13 phase 4, §15.13, §15.14, and refactor step 4's subagents, §15.15, §15.16). Rename to <version>.md when it is cut, and fill in the versions.
 Before it is cut: step 5's live run (docs/design/runtimes.md §15.11, §15.12's and §15.14's
 lists), and whether the Claude runtime works on Linux (not tried; every live run so far was
 on macOS).
@@ -56,17 +56,18 @@ the Runtime update and checks for it every 30 minutes.
 - **Subagents are part of Cypher on every chat.** Pi chats and Claude chats
   start them with the same tool, as child chats you can open from the
   Subagents panel, with the same profiles (planner, actor, reviewer and
-  your own), the same per-run model and effort, and the same commands on
-  Pi chats (`/subagents`, `/subagent-status`, `/subagent-retry`,
-  `/orchestrate`).
+  your own), the same per-run model and effort, the same messages between a
+  running subagent and its chat, and the same commands (`/subagents`,
+  `/subagent-status`, `/subagent-retry`, `/orchestrate`) in the `/` menu of
+  both. `/subagent-config` stays on Pi chats.
 - **A background subagent's result is no longer lost** when a Pi chat's
   agent closes while it runs (after a while idle, or a restart): the next
   time the chat runs, the result arrives right after your message. A failed
   background run is reported the same way.
 - **Claude chats use subagents only when you ask**, as Pi chats do (and as
-  Claude chats did before they moved to Claude's agent), and a subagent
-  never starts subagents of its own. `/orchestrate` is not available in
-  Claude chats yet.
+  Claude chats did before they moved to Claude's agent), unless you turn on
+  `/orchestrate`, which applies from your next message; a subagent never
+  starts subagents of its own.
 - **Settings → Agents no longer lists pi-agent-squad**: subagents are no
   longer a package you can switch off.
 
