@@ -42,13 +42,20 @@ struct ComposerView: View {
 
     private var harness: String { chat.config?.harness ?? "" }
 
+    /// A native Claude chat's are the Pi catalog's Claude-subscription rows
+    /// (HarnessCatalog.chatModels), so its chip names its Pi twin's model.
     private var models: [ModelInfo] {
-        catalog.models(for: chat.deviceId)
+        HarnessCatalog.chatModels(catalog.models(for: chat.deviceId), harness: harness)
     }
 
     private var currentModel: ModelInfo? {
-        models.first { $0.id == chat.config?.model }
+        let id = HarnessCatalog.catalogModelId(chat.config?.model, harness: harness)
+        return models.first { $0.id == id }
     }
+
+    /// Whose model list this composer loads: Pi's, which also names a
+    /// native Claude chat's models.
+    private var showsCatalog: Bool { harness == "pi" || chat.isClaudeNative }
 
     private var canControl: Bool {
         harness == "pi" && (model.demo != nil || (model.connected && model.deviceOnline(chat.deviceId)))
@@ -158,10 +165,7 @@ struct ComposerView: View {
     }
 
     private var currentReasoning: String? {
-        guard let currentModel else { return nil }
-        guard !currentModel.reasoningLevels.isEmpty else { return nil }
-        if let r = chat.config?.reasoning, currentModel.reasoningLevels.contains(r) { return r }
-        return HarnessCatalog.defaultReasoning(for: currentModel)
+        HarnessCatalog.chipReasoning(for: currentModel, chosen: chat.config?.reasoning)
     }
 
     var body: some View {
@@ -285,7 +289,7 @@ struct ComposerView: View {
             id:
                 "\(chat.id)/\(chat.deviceId)/\(harness)/\(canControl)/\(scenePhase)/\(catalogRevision)/\(connectionRetry)"
         ) {
-            guard harness == "pi" else { return }
+            guard showsCatalog else { return }
             // Prefetch, so the first `/` opens a filled menu.
             async let commandList: Void = canControl ? loadCommands() : ()
             await catalog.load(deviceId: chat.deviceId, fetch: model.listPiModels)
@@ -341,7 +345,7 @@ struct ComposerView: View {
             ?? ChatConfig(
                 harness: harness, model: nil,
                 reasoning: nil, sandbox: "workspace-write")
-        config.model = newModel
+        config.model = newModel.map { HarnessCatalog.configModelId($0, harness: harness) }
         config.reasoning = newReasoning.flatMap { selected.reasoningLevels.contains($0) ? $0 : nil }
         model.setChatConfig(chatId: chat.id, config: config)
     }

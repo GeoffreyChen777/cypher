@@ -69,8 +69,16 @@ struct Chat: Identifiable, Hashable {
     /// (entities.rs `started_by`): an ordinary coding session that belongs
     /// to that workspace and is listed there, not among the sessions.
     var startedBy: ChatStartedBy? = nil
+    /// Which runtime the chat's harness id runs on, when that is not the
+    /// id's only one (entities.rs `runtime`): `claude-sdk` marks a
+    /// `claude-code` chat of the native Claude runtime.
+    var runtime: String? = nil
 
     var isChild: Bool { child != nil }
+
+    /// entities.rs `is_claude_native`: a `claude-code` chat of the native
+    /// Claude runtime (a legacy `claude-code` chat is not).
+    var isClaudeNative: Bool { runtime == "claude-sdk" }
 
     /// entities.rs `is_bot`: any workspace marker.
     var isBotChat: Bool { bot != nil }

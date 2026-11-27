@@ -273,7 +273,8 @@ final class WorkspaceStore: WorkspaceData {
                 createdAt: f["createdAt"]?.int64Value ?? 0,
                 spaceId: f["spaceId"]?.stringValue,
                 lastSeenAt: f["lastSeenAt"]?.int64Value,
-                child: child, bot: bot, memory: memory, startedBy: startedBy)
+                child: child, bot: bot, memory: memory, startedBy: startedBy,
+                runtime: f["runtime"]?.stringValue)
         }
 
         var rows: [String: SessionRow] = [:]

@@ -140,7 +140,7 @@ final class PiCatalogTests: XCTestCase {
         ]
         let groups = HarnessCatalog.providerGroups(catalog)
         XCTAssertEqual(groups.map(\.id), ["mvp-lab", "claude-bridge", "openai-codex", "other"])
-        XCTAssertEqual(groups.map(\.name), ["mvp-lab", "Claude", "ChatGPT", "Other"])
+        XCTAssertEqual(groups.map(\.name), ["mvp-lab", "Claude subscription", "ChatGPT", "Other"])
         XCTAssertEqual(groups[0].models.map(\.id), ["mvp-lab/grok-4.6", "mvp-lab/kimi"])
         XCTAssertEqual(groups[3].models.count, 2, "unknown and bare ids both file under Other")
         XCTAssertEqual(HarnessCatalog.contextLabel(catalog[0]), "128k context")
