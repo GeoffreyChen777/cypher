@@ -1,0 +1,105 @@
+//! What a shipped client (desktop 0.4.10 and iOS build 51, both built from
+//! main `ff27ee87`) reads of a native Claude chat (docs/design/runtimes.md
+//! §9, §15.10). A client never sees the driver's events: the host folds each
+//! `AgentEvent` into the chat's doc parts, and the client decodes the parts.
+//! `crates/proto/src/agent.rs` (`AgentEvent`, `ToolCall`),
+//! `crates/proto/src/view/tool_chips.rs` and `crates/doc/src/parts.rs` are
+//! byte-identical to `ff27ee87` on this branch (`git diff --quiet ff27ee87 --
+//! <those paths>`), so these types ARE the shipped decoders. If one of them
+//! changes, this test still pins the property shipped clients rely on: every
+//! event and tool kind a native chat emits decodes, and a tool they do not
+//! know is a generic "Tool" row naming the tool.
+
+use cypher_doc::{MessagePart, fold_event_into_parts};
+use cypher_proto::{AgentEvent, ToolCall, view::tool_chip_content};
+use serde_json::Value;
+
+fn vectors(name: &str) -> Value {
+    let path = format!(
+        "{}/../../protocol/vectors/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap()
+}
+
+/// Every `AgentEvent` the driver's frames become (agent-events-v1.json:
+/// `events[].lines` and `sideBand[].line`).
+fn native_events() -> Vec<(String, AgentEvent)> {
+    let root = vectors("agent-events-v1.json");
+    let mut out = Vec::new();
+    let mut take = |name: &str, line: &Value| {
+        if line["type"] == "event" {
+            let event = serde_json::from_value(line["event"].clone())
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            out.push((name.to_string(), event));
+        }
+    };
+    for case in root["events"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        for line in case["lines"].as_array().unwrap() {
+            take(name, line);
+        }
+    }
+    for case in root["sideBand"].as_array().unwrap() {
+        take(case["name"].as_str().unwrap(), &case["line"]);
+    }
+    out
+}
+
+#[test]
+fn every_native_event_folds_into_parts_a_shipped_client_decodes() {
+    let events = native_events();
+    assert!(events.len() >= 18, "{}", events.len());
+    let mut parts = Vec::new();
+    let mut tools = 0;
+    for (name, event) in &events {
+        fold_event_into_parts(&mut parts, event);
+        // The doc carries the parts' serde form (a steer starts a new
+        // segment, so check after every event); a client decodes it back.
+        for part in &parts {
+            let wire = serde_json::to_value(part).unwrap();
+            let decoded: MessagePart = serde_json::from_value(wire.clone())
+                .unwrap_or_else(|e| panic!("{name}: {wire}: {e}"));
+            assert_eq!(&decoded, part, "{name}");
+            if matches!(part, MessagePart::Tool { .. }) {
+                tools += 1;
+            }
+        }
+    }
+    assert!(tools > 0);
+}
+
+#[test]
+fn every_tool_kind_of_a_native_chat_decodes_and_unknown_ones_are_generic_rows() {
+    let root = vectors("tool-kinds-v1.json");
+    let claude: Vec<&Value> = root["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|case| case["runtime"] == "claude")
+        .collect();
+    assert!(claude.len() >= 27, "{}", claude.len());
+    let mut unknown = 0;
+    for case in claude {
+        let name = case["name"].as_str().unwrap();
+        let call: ToolCall = serde_json::from_value(case["expect"].clone())
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let (label, detail) = tool_chip_content(&call);
+        assert!(!label.is_empty(), "{name}");
+        if let ToolCall::Unknown { name: tool, .. } = &call {
+            unknown += 1;
+            // Cypher's own tools (bot tools, codemode, tool search) have their
+            // own chips; any other unknown name is the generic row.
+            if label == "Tool" {
+                assert_eq!(&detail, tool, "{name}");
+            }
+        }
+    }
+    assert!(unknown > 0);
+    // A kind a later release might add is not one a shipped client knows,
+    // so new tools must keep riding `unknown` (§9: no new ToolCall variant).
+    assert!(
+        serde_json::from_value::<ToolCall>(serde_json::json!({"kind": "artifact", "name": "x"}))
+            .is_err()
+    );
+}
