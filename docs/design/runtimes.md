@@ -1005,8 +1005,21 @@ On `cypher/runtime-redesign-phase3` (commit only):
     raw CC id, no question panel (questions and Needs you cards cannot be answered), no
     comments or fork; transcript, tool rows and notices render as on desktop. A phone on build
     51 needs this build to drive native chats.
-- Tests: cypher-ui 1273 passed / 1 ignored; cypher-proto + cypher-doc 276 passed; CypherTests
-  743 passed on a dedicated iPhone 17 Pro (iOS 27.2) simulator.
+- **Fast mode in the `/` menu (both clients).** A native chat's own composer lists its own
+  `/fast` under Agent modes (desktop `Action::FastMode`, offered by
+  `offers_native_fast_mode`; iOS `SlashMenu.fastCommand`, `offersFastMode`), badged On/Off from
+  `PiSessionModes.fast`, which both now ask a native chat's host for. Picking it types nothing
+  and calls `SetChatFastMode {chatId, enabled: !current}` on the chat's host (on while the host
+  hasn't answered); the badge shows the new value at once and is read back on the next opening.
+  A Pi chat's `/fast` is still its plugin's command, sent as a prompt; `/fast` typed and sent on
+  a native chat still reaches the driver as a prompt. Tests: cypher-ui
+  `a_native_chats_fast_mode_is_an_agent_mode_with_its_state`,
+  `only_a_native_chats_main_composer_offers_its_fast_mode`,
+  `fast_mode_params_name_the_chat_value_and_host`; iOS `NativeFastModeTests`. No test sends the RPC to a
+  host; step 5 sees it live.
+- Tests: cypher-ui 1276 passed / 1 ignored; cypher-proto + cypher-doc 276 passed; CypherTests
+  745 passed on a dedicated iPhone 17 Pro (iOS 27.2) simulator (final full run after the fork
+  flip and Fast mode).
 - Not done: no live run on a simulator against a host (step 5); `/permissions` for native chats
   (neither client offers it, though the policy reads the chat's level); side chats of native
   chats.
