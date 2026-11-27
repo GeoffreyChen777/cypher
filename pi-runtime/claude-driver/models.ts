@@ -131,6 +131,20 @@ export async function piModelRegistry(runtime: string, agentDir: string, cwd: st
     modelsStorePath: join(agentDir, "models-store.json"),
     refreshOnCreate: false,
   });
+  // Every registration below starts a refresh of its own and does not wait for it
+  // (`void this.refresh({allowNetwork:false})` in Pi 1.5.2.6's ModelRuntime). A refresh first
+  // rebuilds every provider with an empty catalogue (`rebuildProviders`, which publishes that
+  // snapshot) and restores the stored catalogues only once its read of models-store.json
+  // resolves, so one still running after ours had finished left a just-registered NewAPI
+  // gateway without models: `find` came back empty in about half the runs. They are collected
+  // here and waited for before the last refresh, which then runs alone.
+  const running = new Set<Promise<unknown>>();
+  const refresh = modelRuntime.refresh;
+  modelRuntime.refresh = function (this: unknown, ...args: unknown[]) {
+    const pending = refresh.apply(this, args);
+    running.add(Promise.resolve(pending).catch(() => undefined));
+    return pending;
+  };
   let loader: any;
   try {
     loader = await load("extensions/loader.js");
@@ -157,6 +171,8 @@ export async function piModelRegistry(runtime: string, agentDir: string, cwd: st
   }
   // As a Pi session's services do once its extensions have registered: the stored catalogues
   // (models-store.json) of the providers registered above, without the network.
+  delete modelRuntime.refresh;
+  await Promise.all(running);
   try {
     await modelRuntime.refresh({ allowNetwork: false });
   } catch (error) {

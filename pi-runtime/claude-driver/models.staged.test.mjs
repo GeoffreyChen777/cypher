@@ -95,10 +95,12 @@ test("a Pi provider from models.json + auth.json translates a Claude chat's answ
   }
 });
 
-// TODO (phase 2b step 2, open): passes against a 1.5.2.5 stage, but on this branch's 1.5.2.6
-// stage the gateway is registered and its catalogue stored, yet `find` returns nothing after
-// `refresh({allowNetwork:false})`. Kept as a todo so it reports without failing the package.
-test("a NewAPI gateway saved through the Runtime's provider helper is reachable", { skip: !stage, todo: "NewAPI catalogue not restored on the 1.5.2.6 stage" }, async () => {
+// Phase 2b left this a todo: on the 1.5.2.6 stage `find` came back empty in about half the runs.
+// The cause was a race (claude-driver/models.ts): each registration starts a refresh of its own
+// that rebuilds every provider with an empty catalogue first, and one still running after the
+// driver's refresh had finished left the gateway without models. Built several times, since a
+// race shows only in some runs.
+test("a NewAPI gateway saved through the Runtime's provider helper is reachable from a Claude chat", { skip: !stage }, async () => {
   const { server, url } = await gateway("x");
   const agent = mkdtempSync(join(tmpdir(), "cypher-claude-newapi-"));
   try {
@@ -111,10 +113,14 @@ test("a NewAPI gateway saved through the Runtime's provider helper is reachable"
     child.stdin.end(JSON.stringify({ action: "save", id: "gate", baseUrl: url, apiKey: SECRET }));
     assert.equal(await new Promise((resolve) => child.on("close", resolve)), 0, output);
     process.env.PI_CODING_AGENT_DIR = agent;
-    const registry = await piModelRegistry(stage, agent, agent);
-    const model = registry.find("gate", "translator");
-    assert.ok(model, "the NewAPI extension registered the gateway and its catalogue");
-    assert.equal(model.provider, "gate");
+    for (let run = 0; run < 4; run++) {
+      const registry = await piModelRegistry(stage, agent, agent);
+      // At once, as the driver uses it: no refresh may still be emptying the catalogue.
+      const model = translationModels({ query: () => assert.fail("no SDK call"), registry: () => registry }).find("gate", "translator");
+      assert.ok(model, `run ${run}: the NewAPI extension registered the gateway and its stored catalogue is restored`);
+      assert.equal(model.provider, "gate");
+      assert.equal(model.baseUrl, url);
+    }
   } finally {
     server.close();
   }
