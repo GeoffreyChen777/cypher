@@ -18,6 +18,7 @@
 //! it. Only chats the engine marked as native-runtime chats are dispatched
 //! here; legacy `claude-code` chats stay retired (crates/engine registry).
 
+pub mod models;
 pub mod reap;
 mod session;
 mod spawn;
@@ -193,10 +194,14 @@ impl Harness for ClaudeHarness {
     fn installed(&self) -> bool {
         self.program().is_ok()
     }
-    /// Phase 2a: Claude chats keep the model picked from the Pi catalog's
-    /// `claude-bridge/*` rows; the picker group of their own is phase 2b.
+    /// The Runtime's list beside the driver ([`models`]), under the Claude
+    /// Code ids a native chat's row names. The host also lists it in Pi's
+    /// catalogue under the Claude subscription's wire name.
     async fn models(&self) -> Result<Vec<Model>, HarnessError> {
-        Ok(Vec::new())
+        Ok(self
+            .models_file()
+            .map(|file| models::native_models(&file))
+            .unwrap_or_default())
     }
     async fn commands(&self) -> Result<Vec<SlashCommand>, HarnessError> {
         Ok(NATIVE_COMMANDS

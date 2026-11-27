@@ -50,6 +50,10 @@ mod client;
 mod discovery;
 pub mod fork;
 mod models;
+
+/// A Pi model directory entry as a picker row (the Claude runtime's list uses
+/// the same mapping, `claude/models.rs`).
+pub(crate) use models::model_from_wire as model_row;
 mod session;
 mod slash;
 mod spawn;

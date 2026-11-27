@@ -79,8 +79,10 @@ cp "$SPEC/patches/pi-agent-squad-cypher-host/cypher-host.ts" "$STAGE/patches/pi-
 # `node <runtime>/claude-driver/main.mjs`; the bundle's Node strips the types of
 # its TypeScript modules (and of policy/ and tools/) as they are, and its bare
 # imports (the Agent SDK, zod, Pi's tool factories) resolve from `npm/`.
+# `models.json` is the runtime's model list, which the engine reads (§15.14).
 mkdir -p "$STAGE/claude-driver"
-cp "$SPEC"/claude-driver/*.ts "$SPEC/claude-driver/main.mjs" "$SPEC/claude-driver/package.json" "$STAGE/claude-driver/"
+cp "$SPEC"/claude-driver/*.ts "$SPEC/claude-driver/main.mjs" "$SPEC/claude-driver/package.json" \
+  "$SPEC/claude-driver/models.json" "$STAGE/claude-driver/"
 # Desktops up to 0.4.10 write a chat's live permission level only when the
 # Runtime has `extensions/cypher-permissions/level.ts` (harness spawn.rs
 # `follows_live_levels`), the library's old place. Keep that file, as a

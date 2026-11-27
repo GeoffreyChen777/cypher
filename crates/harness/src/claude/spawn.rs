@@ -55,11 +55,12 @@ pub fn pid_file(state_dir: &Path, chat_id: Option<&str>) -> PathBuf {
         .join("pids.jsonl")
 }
 
-/// The model id CC is asked for: a picker id `claude-bridge/<model>` is the
-/// same model on the subscription, so the provider prefix goes.
+/// The model id CC is asked for: a Claude-subscription pick
+/// (`claude-bridge/<model>`, [`cypher_proto::CLAUDE_SUBSCRIPTION_PROVIDER`])
+/// names it by its CC id, so the provider prefix goes.
 pub fn cc_model(model: Option<&str>) -> Option<String> {
     let model = model?.trim();
-    let model = model.strip_prefix("claude-bridge/").unwrap_or(model);
+    let model = cypher_proto::claude_subscription_model(model).unwrap_or(model);
     (!model.is_empty()).then(|| model.to_owned())
 }
 
@@ -119,6 +120,16 @@ impl ClaudeHarness {
         }
         let dir = self.runtime_dir.as_ref()?;
         Some(dir.join(DRIVER_ENTRY[0]).join(DRIVER_ENTRY[1]))
+    }
+
+    /// The model list beside the driver entry point
+    /// (`claude-driver/models.json`), when there is a driver.
+    pub(super) fn models_file(&self) -> Option<PathBuf> {
+        Some(
+            self.driver_path()?
+                .parent()?
+                .join(super::models::MODELS_FILE),
+        )
     }
 
     /// Test seam: the command a run spawns, without spawning it.

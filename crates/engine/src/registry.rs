@@ -476,6 +476,39 @@ impl HarnessRegistry {
         }
     }
 
+    /// The models `ListModels` answers for `id`. Pi's catalogue also lists
+    /// the Claude runtime's own models under the Claude subscription's wire
+    /// name (`claude-bridge/<cc id>`, [`cypher_proto::CLAUDE_SUBSCRIPTION_PROVIDER`],
+    /// docs/design/runtimes.md §15.14), the rows every shipped client lists,
+    /// picks and names Claude models by; they replace any Pi rows of that
+    /// provider. Only while the Runtime carries the driver: with none, there
+    /// is nothing to run them on.
+    pub async fn list_models(
+        &self,
+        id: HarnessId,
+    ) -> Result<Vec<cypher_proto::Model>, HarnessError> {
+        let mut models = self.resolve(id)?.models().await?;
+        if id == HarnessId::Pi && self.installed_for(HarnessId::ClaudeCode) {
+            // The Claude list never fails Pi's: no rows are no Claude models.
+            let claude = match self.resolve(HarnessId::ClaudeCode) {
+                Ok(harness) => harness.models().await.unwrap_or_default(),
+                Err(_) => Vec::new(),
+            };
+            if !claude.is_empty() {
+                models.retain(|model| cypher_proto::claude_subscription_model(&model.id).is_none());
+                models.extend(claude.into_iter().map(|model| cypher_proto::Model {
+                    id: format!(
+                        "{}/{}",
+                        cypher_proto::CLAUDE_SUBSCRIPTION_PROVIDER,
+                        model.id
+                    ),
+                    ..model
+                }));
+            }
+        }
+        Ok(models)
+    }
+
     /// Catalog for `ListHarnesses` — never forces a lazy resolve.
     pub fn descriptors(&self) -> Vec<HarnessDescriptor> {
         let enabled = self.enabled_set();
@@ -1215,6 +1248,127 @@ mod tests {
         assert!(!registry.claude_native());
         let bare = default_registry(dir.path().join("s2"));
         assert!(bare.resolve(HarnessId::ClaudeCode).is_err());
+    }
+
+    /// A harness that only lists models (the Pi slot of the test below).
+    struct Listing(Vec<cypher_proto::Model>);
+
+    #[async_trait::async_trait]
+    impl Harness for Listing {
+        fn id(&self) -> HarnessId {
+            HarnessId::Pi
+        }
+        fn display_name(&self) -> &str {
+            "Pi"
+        }
+        fn supports_steering(&self) -> bool {
+            true
+        }
+        fn steering_mode(&self) -> SteeringMode {
+            SteeringMode::StepBoundary
+        }
+        fn reasoning_levels(&self) -> &[ReasoningLevel] {
+            &[]
+        }
+        async fn models(&self) -> Result<Vec<cypher_proto::Model>, HarnessError> {
+            Ok(self.0.clone())
+        }
+        async fn run(
+            &self,
+            _request: cypher_proto::RunRequest,
+            _controls: cypher_harness::RunControls,
+        ) -> Result<
+            futures::stream::BoxStream<'static, Result<AgentEvent, HarnessError>>,
+            HarnessError,
+        > {
+            Err(HarnessError::NotInstalled("listing only".into()))
+        }
+    }
+
+    fn row(id: &str, label: &str) -> cypher_proto::Model {
+        cypher_proto::Model {
+            id: id.into(),
+            label: label.into(),
+            description: None,
+            reasoning_levels: Vec::new(),
+            options: Vec::new(),
+        }
+    }
+
+    /// Pi's catalogue lists the Claude runtime's own models under the
+    /// subscription's wire name (§15.14), in place of any Pi rows of that
+    /// provider, and only while the Runtime has the driver; the
+    /// `claude-code` harness lists them under their CC ids.
+    #[tokio::test]
+    async fn pis_catalogue_lists_the_claude_runtimes_own_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = dir.path().join("claude-driver");
+        std::fs::create_dir_all(&driver).unwrap();
+        std::fs::write(driver.join("main.mjs"), "").unwrap();
+        std::fs::write(
+            driver.join("models.json"),
+            r#"{"models":[{"id":"claude-opus-5-5","name":"Claude Opus 5.5 1M","reasoning":true,"contextWindow":1000000,"thinkingLevelMap":{"minimal":null,"xhigh":"xhigh","max":"max"}},{"id":"claude-haiku-5-5","name":"Claude Haiku 5.5 1M","reasoning":false,"contextWindow":1000000}]}"#,
+        )
+        .unwrap();
+        let installed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let registry = HarnessRegistry::new();
+        registry.register(Arc::new(Listing(vec![
+            row("openai-codex/gpt-5.5", "GPT-5.5"),
+            row(
+                "claude-bridge/claude-opus-5-5",
+                "Claude Opus 5.5 (a Pi row)",
+            ),
+        ])));
+        let probe = installed.clone();
+        let entry = driver.join("main.mjs");
+        registry.register_hidden_lazy(
+            HarnessId::ClaudeCode,
+            Box::new(move || probe.load(std::sync::atomic::Ordering::SeqCst)),
+            Box::new(move || {
+                Ok(Arc::new(
+                    cypher_harness::claude::ClaudeHarness::new(std::env::temp_dir())
+                        .with_driver(Some(entry.clone())),
+                ) as Arc<dyn Harness>)
+            }),
+        );
+        let ids = |models: Vec<cypher_proto::Model>| -> Vec<String> {
+            models.into_iter().map(|m| m.id).collect()
+        };
+        // No driver: Pi's own rows, as they are.
+        assert_eq!(
+            ids(registry.list_models(HarnessId::Pi).await.unwrap()),
+            ["openai-codex/gpt-5.5", "claude-bridge/claude-opus-5-5"]
+        );
+        installed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let pi = registry.list_models(HarnessId::Pi).await.unwrap();
+        assert_eq!(
+            ids(pi.clone()),
+            [
+                "openai-codex/gpt-5.5",
+                "claude-bridge/claude-opus-5-5",
+                "claude-bridge/claude-haiku-5-5"
+            ]
+        );
+        assert_eq!(
+            pi[1].label, "Claude Opus 5.5 1M",
+            "the Claude runtime's row"
+        );
+        assert_eq!(
+            pi[1].description.as_deref(),
+            Some("claude-bridge · 1M context")
+        );
+        assert_eq!(
+            pi[1].reasoning_levels,
+            [
+                ReasoningLevel::Low,
+                ReasoningLevel::Medium,
+                ReasoningLevel::High,
+                ReasoningLevel::XHigh,
+                ReasoningLevel::Max
+            ]
+        );
+        let native = registry.list_models(HarnessId::ClaudeCode).await.unwrap();
+        assert_eq!(ids(native), ["claude-opus-5-5", "claude-haiku-5-5"]);
     }
 
     /// A missing CLI can't be enabled (the settings gate).

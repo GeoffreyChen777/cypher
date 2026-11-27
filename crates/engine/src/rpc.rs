@@ -780,8 +780,7 @@ impl RpcService for EngineRpc {
             }
             methods::LIST_MODELS => {
                 let p: ListModelsParams = parse_params(params)?;
-                let harness = self.registry.resolve(p.harness).map_err(failed)?;
-                let models = harness.models().await.map_err(failed)?;
+                let models = self.registry.list_models(p.harness).await.map_err(failed)?;
                 RpcReply::value(&models)
             }
             methods::LIST_COMMANDS => Box::pin(harnesses::list_commands(self, params)).await,

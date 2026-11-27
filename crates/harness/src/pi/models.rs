@@ -31,7 +31,7 @@ pub(super) fn context_window_tag(w: u64) -> String {
 /// distinguishes the same vendor model served by several providers (deepseek
 /// vs opencode-go vs … all offering "DeepSeek V4 Flash"). The reasoning
 /// ladder is the model's own ([`model_ladder`]).
-fn model_from_wire(m: &Value) -> Option<Model> {
+pub(crate) fn model_from_wire(m: &Value) -> Option<Model> {
     let model_id = m.get("id").and_then(Value::as_str)?;
     let provider = m.get("provider").and_then(Value::as_str).unwrap_or("pi");
     let name = m.get("name").and_then(Value::as_str).unwrap_or(model_id);

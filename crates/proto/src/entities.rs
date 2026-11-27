@@ -227,6 +227,24 @@ pub struct Chat {
 /// [`Chat::runtime`] of a native Claude runtime chat.
 pub const CLAUDE_SDK_RUNTIME: &str = "claude-sdk";
 
+/// The provider id of the Claude subscription's models on the wire: a
+/// catalogue row or a chat's pick `claude-bridge/<Claude Code model id>`.
+/// The name is the retired pi-claude-bridge's (Pi's provider of the
+/// subscription until phase 4b, docs/design/runtimes.md §15.14), kept
+/// because every shipped client lists, picks and names Claude models by it:
+/// the host lists the Claude runtime's models under it in Pi's catalogue and
+/// runs any pick of it on the Claude runtime.
+pub const CLAUDE_SUBSCRIPTION_PROVIDER: &str = "claude-bridge";
+
+/// The Claude Code model a Claude-subscription pick names: `claude-bridge/<id>`
+/// → `<id>`. `None` for any other provider's model (or a bare id).
+pub fn claude_subscription_model(model: &str) -> Option<&str> {
+    model
+        .strip_prefix(CLAUDE_SUBSCRIPTION_PROVIDER)?
+        .strip_prefix('/')
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+}
+
 /// Who started a session when a workspace did ([`Chat::started_by`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
