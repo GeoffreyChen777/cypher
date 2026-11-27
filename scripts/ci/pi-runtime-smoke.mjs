@@ -60,6 +60,9 @@ export async function verifyRuntime(directory, { brokenExtension = false } = {})
     // The shared tool module the extension imports from ../tools/ (docs/design/runtimes.md §6.1).
     await access(join(runtime, "tools/checked-tools.ts"));
     await access(join(runtime, "tools/pi.ts"));
+    // Translation and Fast mode, one module for both runtimes (§7.1), imported from ../features/.
+    await access(join(runtime, "features/translation.ts"));
+    await access(join(runtime, "features/fast-mode.ts"));
     await access(join(runtime, "extensions/cypher-permissions/level.ts"));
     const extensions = [
       join(runtime, "extensions/cypher-provider-auth.ts"),

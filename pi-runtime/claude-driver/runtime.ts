@@ -18,6 +18,8 @@ import { subagentTool } from "../tools/subagent.ts";
 import { askUserTool } from "./ask-user.ts";
 import { chatPermissions } from "./claude-host.ts";
 import { Driver, judgeModel } from "./driver.ts";
+import { piModelRegistry, translationModels } from "./models.ts";
+import { ChatTranslation } from "./translation.ts";
 import type { StartConfig } from "./driver.ts";
 
 /** What claude-bridge strips from a Claude Code child's env: a parent session's markers (eval/models.mjs). */
@@ -42,13 +44,28 @@ async function descriptorsFrom(module: string | null | undefined, name: string):
   return list;
 }
 
+/** The env of a one-off query() (the judge's, translation's): no parent-session markers, no connectors. */
+function oneOffEnv(): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...process.env, ENABLE_CLAUDEAI_MCP_SERVERS: "false", DISABLE_AUTO_COMPACT: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" };
+  for (const name of PARENT_SESSION_VARS) delete env[name];
+  return env;
+}
+
+/** The working dir of a one-off query(): empty, private, never the chat's. */
+function oneOffDir(): string {
+  const work = join(tmpdir(), "cypher-claude-judge");
+  mkdirSync(work, { recursive: true, mode: 0o700 });
+  return work;
+}
+
+/** How long a start waits for Pi's model runtime (translation through a Pi provider). */
+const REGISTRY_WAIT_MS = 10_000;
+
 /** The judge's completion: a one-off tool-less query() (eval/models.mjs `liveModel`). */
 function judge(model: () => string | undefined) {
   return async (system: string, prompt: string, signal: AbortSignal): Promise<string | undefined> => {
-    const env: Record<string, string | undefined> = { ...process.env, ENABLE_CLAUDEAI_MCP_SERVERS: "false", DISABLE_AUTO_COMPACT: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" };
-    for (const name of PARENT_SESSION_VARS) delete env[name];
-    const work = join(tmpdir(), "cypher-claude-judge");
-    mkdirSync(work, { recursive: true, mode: 0o700 });
+    const env = oneOffEnv();
+    const work = oneOffDir();
     const run = query({
       prompt,
       options: { cwd: work, env, tools: [], strictMcpConfig: true, settingSources: [], persistSession: false, systemPrompt: system, maxTurns: 1, thinking: { type: "disabled" }, settings: { disableClaudeAiConnectors: true }, ...(model() ? { model: model() } : {}) } as never,
@@ -115,6 +132,27 @@ export async function runDriver({ runtime }: { runtime: string }): Promise<void>
     permissions(config: StartConfig) {
       const agentDir = getAgentDir();
       return chatPermissions({ agentDir, cwd: config.cwd, enabled: permissionControlEnabled(agentDir) });
+    },
+    agentDir: getAgentDir(),
+    // Translation (§7.1): settings from the agent dir's translation.json, as on Pi; the
+    // translation model through the SDK (claude-bridge) or Pi's model runtime (models.ts).
+    async translation(self: Driver) {
+      const cwd = self.config!.cwd;
+      // Built once per driver; a slow build does not hold the start past REGISTRY_WAIT_MS (the
+      // registry is used as soon as it is there).
+      let registry: Awaited<ReturnType<typeof piModelRegistry>>;
+      const built = piModelRegistry(runtime, getAgentDir(), cwd).then(
+        (made) => void (registry = made),
+        (error) => void process.stderr.write(`claude-driver: Pi's model runtime is unavailable for translation: ${String(error)}\n`),
+      );
+      await Promise.race([built, new Promise((resolve) => setTimeout(resolve, REGISTRY_WAIT_MS).unref())]);
+      return new ChatTranslation({
+        model: () => self.config?.model ?? undefined,
+        sessionId: () => self.mapper?.sessionId ?? self.config?.resume ?? undefined,
+        event: (event) => write({ type: "event", event }),
+        appendEntry: (type, data) => self.chatHost!.appendEntry(type, data),
+        models: translationModels({ query: query as never, registry: () => registry, env: oneOffEnv, cwd: oneOffDir }),
+      });
     },
     complete: (system, prompt, signal) => judge(() => judgeModel(driver.permissions().config.judge.model) ?? model)(system, prompt, signal),
     shell: () => ({ shell }),

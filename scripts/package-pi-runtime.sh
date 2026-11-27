@@ -66,6 +66,10 @@ cp "$SPEC"/policy/*.ts "$STAGE/policy/"
 # from `../tools/`. Only the modules ship (not the snapshot helper or tests).
 mkdir -p "$STAGE/tools"
 cp "$SPEC"/tools/*.ts "$STAGE/tools/"
+# Translation and Fast mode, one module for both runtimes (docs/design/runtimes.md
+# §7.1): the Pi extensions and the Claude driver import them from `../features/`.
+mkdir -p "$STAGE/features"
+cp "$SPEC"/features/*.ts "$STAGE/features/"
 # tools/subagent.ts drives the engine's child chats through the same module the
 # pi-agent-squad cypher-host patch installs (node builtins only), at the same
 # relative path as in the source tree.
@@ -325,6 +329,12 @@ CYPHER_PI_RUNTIME_STAGE="$STAGE" \
 "$STAGE/bin/node" --test "$SPEC/claude-driver/mapper.test.mjs" "$SPEC/claude-driver/driver.test.mjs"
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/claude-driver/driver.staged.test.mjs"
+# Translation and Fast mode on a Claude chat (§7.1): the driver against a fake query(),
+# then the translation model through the staged Pi's model runtime (models.json + auth.json
+# against a local gateway; a NewAPI gateway saved through the provider helper).
+"$STAGE/bin/node" --test "$SPEC/claude-driver/modes.test.mjs"
+CYPHER_PI_RUNTIME_STAGE="$STAGE" \
+  "$STAGE/bin/node" --test "$SPEC/claude-driver/models.staged.test.mjs"
 # Settings → MCP signs in through Pi's built-in `/mcp login`: the RPC dialog
 # shapes and the credential key the engine reads, against a local OAuth fixture.
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \

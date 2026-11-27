@@ -34,6 +34,8 @@ import extension, {
   unwrapPartialTranslation,
   unwrapTranslation,
 } from "./cypher-translation.ts";
+import { ChatTranslation, statusEvent } from "../claude-driver/translation.ts";
+import { sdkStream, translationModels } from "../claude-driver/models.ts";
 
 const reliable = (language) => ({ language, confidence: 1, reliable: true });
 
@@ -575,7 +577,7 @@ test("a prompt translation is reported as the request pair", () => {
 /** The extension wired to fakes: settings on disk, a translation model that
  *  answers translations from `dictionary` and alignments through `align`,
  *  and a record of every request it received. */
-function harness(dictionary, { align, enabledModels = ["p/coder"], intermediate = false } = {}) {
+function piHarness(dictionary, { align, enabledModels = ["p/coder"], intermediate = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "cypher-translation-"));
   writeFileSync(
     join(dir, "translation.json"),
@@ -671,10 +673,171 @@ function harness(dictionary, { align, enabledModels = ["p/coder"], intermediate 
   };
 }
 
+/** The translation model `piHarness` fakes, as Pi's model registry: answers translations
+ *  from `dictionary` and alignments through `align`, recording what it was asked. */
+function fakeRegistry(dictionary, align, requested, aligned) {
+  return {
+    find: () => ({ api: "openai-completions", reasoning: false }),
+    stream: (_model, { systemPrompt, messages }) => {
+      const source = messages[0].content;
+      let text;
+      if (systemPrompt.startsWith("You align")) {
+        aligned.push(JSON.parse(source));
+        text = align ? align(JSON.parse(source)) : "";
+      } else if (systemPrompt.includes("JSON array of strings")) {
+        const texts = JSON.parse(source);
+        requested.push(...texts);
+        text = JSON.stringify(texts.map((t) => dictionary[t] ?? t));
+      } else {
+        requested.push(source);
+        text = dictionary[source] ?? source;
+      }
+      return {
+        async *[Symbol.asyncIterator]() {},
+        result: async () =>
+          text === undefined
+            ? { stopReason: "error", errorMessage: "down", content: [] }
+            : { stopReason: "stop", content: [{ type: "text", text }] },
+      };
+    },
+  };
+}
+
+/** The frame the Pi harness's `status_event` makes of an AgentEvent's Pi status, reversed:
+ *  so the same assertions read both adapters' output. */
+function asStatus(event) {
+  if (event.type === "translation") {
+    return { key: "cypher.translation.v1", value: event.source ? { version: 2, source: event.source, text: event.text } : { version: 1, text: event.text } };
+  }
+  if (event.type === "inputTranslation") {
+    return { key: "cypher.translation.input.v1", value: { version: 1, source: event.source, text: event.text } };
+  }
+  return undefined;
+}
+
+/** A Pi message (text + toolCall parts) as the SDK's top-level assistant message. */
+function sdkAssistant(message) {
+  return {
+    type: "assistant",
+    parent_tool_use_id: null,
+    message: {
+      id: "msg-1",
+      content: message.content.map((part) =>
+        part.type === "toolCall" ? { type: "tool_use", id: part.id, name: part.name, input: part.arguments } : part,
+      ),
+    },
+  };
+}
+
+/** The Claude driver's adapter (claude-driver/translation.ts) wired to the same fakes and
+ *  driven at the driver's points: `input` before a prompt is pushed, the whole assistant
+ *  message, `settle` before Done, and `ask_user`'s handler wrapped. The translation model
+ *  `p/translator` goes through `translationModels`' Pi-registry route. */
+function claudeHarness(dictionary, { align, enabledModels = ["p/coder"], intermediate = false } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "cypher-translation-claude-"));
+  writeFileSync(
+    join(dir, "translation.json"),
+    JSON.stringify({
+      sourceLanguage: "Chinese",
+      targetLanguage: "English",
+      translationModel: "p/translator",
+      // The session model as Pi names a Claude chat's: claude-bridge/<id>.
+      enabledModels: enabledModels.map((id) => (id === "p/coder" ? "claude-bridge/coder" : id)),
+      translateUserMessages: true,
+      translateFinalResponses: true,
+      translateIntermediateResponses: intermediate,
+    }),
+  );
+  const entries = [];
+  const statuses = [];
+  const events = [];
+  const requested = [];
+  const aligned = [];
+  const notices = [];
+  const registry = fakeRegistry(dictionary, align, requested, aligned);
+  const translation = new ChatTranslation({
+    model: () => "coder",
+    sessionId: () => "session-1",
+    event: (event) => {
+      events.push(event);
+      if (event.type === "notice") notices.push(event.text);
+      const status = asStatus(event);
+      if (status) statuses.push(status);
+    },
+    appendEntry: (type, data) => entries.push({ type, data }),
+    models: translationModels({ query: () => assert.fail("no SDK call for p/translator"), registry: () => registry }),
+  });
+  // As piHarness: a detector socket that never answers, never a real engine's.
+  const env = { PI_CODING_AGENT_DIR: dir, CYPHER_ENGINE_SOCKET: "/nonexistent.sock", CYPHER_CHAT_ID: "chat-1" };
+  const withEnv = async (run) => {
+    const saved = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
+    Object.assign(process.env, env);
+    try {
+      return await run();
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  };
+  const input = (text) =>
+    withEnv(async () => {
+      const agent = await translation.input(text);
+      return agent === text ? undefined : { action: "transform", text: agent, images: [] };
+    });
+  // ask_user as the driver runs it: its handler wrapped; the inner handler is the dialog,
+  // answered by `toolResult`.
+  const asks = new Map();
+  const toolCall = (event) =>
+    withEnv(async () => {
+      if (event.toolName !== "ask_user") return undefined;
+      let called;
+      const shown = new Promise((resolve) => (called = resolve));
+      let answer;
+      const answered = new Promise((resolve) => (answer = resolve));
+      const tool = translation.wrapAsk({
+        name: "ask_user",
+        async handler(args) {
+          called(args);
+          return answered;
+        },
+      });
+      const done = tool.handler(event.input, { toolUseId: event.toolCallId });
+      asks.set(event.toolCallId, { answer, done });
+      await shown;
+      return undefined;
+    });
+  const toolResult = (event) =>
+    withEnv(async () => {
+      const ask = asks.get(event.toolCallId);
+      if (!ask) return undefined;
+      const inner = { content: event.content, details: event.details };
+      ask.answer(inner);
+      const result = await ask.done;
+      return result === inner ? undefined : { content: result.content };
+    });
+  const messageEnd = (message) =>
+    withEnv(async () => {
+      const work = translation.assistant(sdkAssistant(message));
+      // Pi holds message_end for an answer (not for a statement beside a tool call).
+      if (!message.content.some((part) => part.type === "toolCall")) await work;
+      return undefined;
+    });
+  const agentEnd = (messages) => withEnv(() => translation.settle(messages.at(-1)?.stopReason === "aborted"));
+  return { input, toolCall, toolResult, messageEnd, agentEnd, entries, statuses, events, notices, requested, aligned };
+}
+
+/** A harness test, once through each adapter. */
+function both(name, run) {
+  test(`${name} (pi)`, () => run(piHarness));
+  test(`${name} (claude)`, () => run(claudeHarness));
+}
+
 const alignedReply = () =>
   JSON.stringify({ marked: "Second paragraph, ⟦long⟧.", backTranslation: "very long" });
 
-test("a translated quote reaches the agent as the exact original words", async () => {
+both("a translated quote reaches the agent as the exact original words", async (harness) => {
   const { input, entries, statuses, requested, aligned } = harness(
     { "为什么这样写？": "Why is it written this way?", "请解释": "Please explain" },
     { align: alignedReply },
@@ -706,7 +869,7 @@ test("a translated quote reaches the agent as the exact original words", async (
   ]);
 });
 
-test("an alignment that fails its check falls back to the back-translation", async () => {
+both("an alignment that fails its check falls back to the back-translation", async (harness) => {
   const { input } = harness(
     { "?": "?" },
     { align: () => JSON.stringify({ marked: "Something else ⟦entirely⟧.", backTranslation: "very long" }) },
@@ -719,7 +882,7 @@ test("an alignment that fails its check falls back to the back-translation", asy
   assert.match(head, /approximateText is a back-translation/);
 });
 
-test("an unreachable model leaves the original passage and no translation", async () => {
+both("an unreachable model leaves the original passage and no translation", async (harness) => {
   const { input } = harness({}, { align: () => undefined });
   const result = await input(`${commentsLine([translatedComment("ok")])}\n\nUser request:\nok`);
   const head = result.text.split("\n\nUser request:\n")[0];
@@ -728,7 +891,7 @@ test("an unreachable model leaves the original passage and no translation", asyn
   ]);
 });
 
-test("alignment input is resolved even where the session is not translated", async () => {
+both("alignment input is resolved even where the session is not translated", async (harness) => {
   const { input, requested } = harness({}, { align: alignedReply, enabledModels: [] });
   const result = await input(`${commentsLine([translatedComment("为什么？")])}\n\nUser request:\n请解释`);
   // No translation of the user's words — the session model is not enabled —
@@ -739,7 +902,7 @@ test("alignment input is resolved even where the session is not translated", asy
   assert.doesNotMatch(result.text, /cypherAlign|很长/);
 });
 
-test("a side chat's first send resolves its selection and translates only the request", async () => {
+both("a side chat's first send resolves its selection and translates only the request", async (harness) => {
   const { input, requested } = harness(
     { "这是什么意思？": "What does this mean?" },
     { align: alignedReply },
@@ -763,7 +926,7 @@ test("a side chat's first send resolves its selection and translates only the re
   });
 });
 
-test("a plain prompt is still translated whole and reported", async () => {
+both("a plain prompt is still translated whole and reported", async (harness) => {
   const { input, statuses } = harness({ "发布新版本": "Release a new version" });
   const result = await input("发布新版本");
   assert.equal(result.text, "Release a new version");
@@ -866,7 +1029,7 @@ test("the result text matches pi-ask-user's own", () => {
   );
 });
 
-test("a question is shown translated and answered in the agent's words", async () => {
+both("a question is shown translated and answered in the agent's words", async (harness) => {
   const { toolCall, toolResult, requested } = harness({
     "Which database should the service use?": "服务应该用哪个数据库？",
     "It runs on one machine.": "它运行在一台机器上。",
@@ -897,7 +1060,7 @@ test("a question is shown translated and answered in the agent's words", async (
   ]);
 });
 
-test("a cancelled question and other tools are left alone", async () => {
+both("a cancelled question and other tools are left alone", async (harness) => {
   const { toolCall, toolResult, requested } = harness({ "Q?": "问？" });
   const bash = { command: "ls" };
   await toolCall({ toolName: "bash", toolCallId: "b", input: bash });
@@ -917,7 +1080,7 @@ test("a cancelled question and other tools are left alone", async () => {
   assert.equal(result, undefined);
 });
 
-test("a question is not translated where the session is not", async () => {
+both("a question is not translated where the session is not", async (harness) => {
   const { toolCall, requested } = harness({ "Q?": "问？" }, { enabledModels: [] });
   const input = { question: "Q?" };
   await toolCall({ toolName: "ask_user", toolCallId: "d", input });
@@ -942,7 +1105,7 @@ test("a step frame names the statement it replaces", () => {
   });
 });
 
-test("a step is translated in the background and settled before the run ends", async () => {
+both("a step is translated in the background and settled before the run ends", async (harness) => {
   const { messageEnd, agentEnd, statuses, requested } = harness(
     { "Let me look.": "我看看。" },
     { intermediate: true },
@@ -960,7 +1123,7 @@ test("a step is translated in the background and settled before the run ends", a
   assert.ok(frames.every(({ value }) => value.version === 2 && value.source === "Let me look."));
 });
 
-test("steps stay as written unless the settings ask for them", async () => {
+both("steps stay as written unless the settings ask for them", async (harness) => {
   const { messageEnd, agentEnd, statuses, requested } = harness({ "Let me look.": "我看看。" });
   await messageEnd(step("Let me look."));
   await agentEnd([step("Let me look.")]);
@@ -968,7 +1131,7 @@ test("steps stay as written unless the settings ask for them", async () => {
   assert.deepEqual(statuses, []);
 });
 
-test("a failed step translation puts the statement back without a notice", async () => {
+both("a failed step translation puts the statement back without a notice", async (harness) => {
   // `undefined` in the dictionary makes the fake model fail the request.
   const { messageEnd, agentEnd, statuses, notices } = harness(
     { "Let me look.": undefined },

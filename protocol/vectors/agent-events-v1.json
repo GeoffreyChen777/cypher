@@ -24,7 +24,8 @@
  ],
  "additive": [
   "Driver frame `askWithdrawn {requestId}` is new to this wire (no proto change): Rust drops the request_input receiver, which makes the engine emit InputResolved, as Pi's dialog timeout does in session/ui.rs.",
-  "No AgentEvent/ToolCall change is needed for phase 2a. SessionStarted.harness is `claude-code` (D1, decodes on every shipped client). The new/legacy marker on the chat row (D1) and the runtime-neutral fork request (§9) are proto additions of later phase-2 steps, outside this wire."
+  "No AgentEvent/ToolCall change is needed for phase 2a. SessionStarted.harness is `claude-code` (D1, decodes on every shipped client). The new/legacy marker on the chat row (D1) and the runtime-neutral fork request (§9) are proto additions of later phase-2 steps, outside this wire.",
+  "Phase 2b (§7.1): translation's side-band frames leave the driver as the `translation` / `inputTranslation` AgentEvents the Pi harness makes of Pi's `setStatus` (`status_event`, crates/harness/src/pi/session/ui.rs, with its rules: version, trimmed non-empty text and source, 256 KiB cap); `sideBand` pins status frame → driver line. Existing AgentEvent variants, no proto change. The start config's `translation` stays null: the driver reads `translation.json` from the agent dir, as Pi's extension does. Its `fastMode` is the run's request (`modelOptions.fast`): true/false applied once, null none."
  ],
  "control": [
   {
@@ -938,6 +939,63 @@
     }
    ],
    "notes": "Seen on every turn of e7-steer (seven_day 0.88, 2026-11-26). Only `allowed_warning`/`rejected` become a Notice, once per (rateLimitType, surpassedThreshold) per driver; `allowed` is dropped. Wording is the driver's (the bridge's notify text is the model)."
+  }
+ ],
+ "sideBand": [
+  {
+   "name": "final answer frame (version 1): rewrites the turn's last text part",
+   "status": {
+    "key": "cypher.translation.v1",
+    "value": {
+     "version": 1,
+     "text": "All done.\n\n---\n\n全部完成。"
+    }
+   },
+   "line": {
+    "type": "event",
+    "event": {
+     "type": "translation",
+     "text": "All done.\n\n---\n\n全部完成。"
+    }
+   }
+  },
+  {
+   "name": "step frame (version 2): names the statement made beside a tool call",
+   "status": {
+    "key": "cypher.translation.v1",
+    "value": {
+     "version": 2,
+     "source": "Let me look.",
+     "text": "Let me look.\n\n---\n\n我看看。"
+    }
+   },
+   "line": {
+    "type": "event",
+    "event": {
+     "type": "translation",
+     "text": "Let me look.\n\n---\n\n我看看。",
+     "source": "Let me look."
+    }
+   }
+  },
+  {
+   "name": "translated prompt: the user's words and what the agent read",
+   "status": {
+    "key": "cypher.translation.input.v1",
+    "value": {
+     "version": 1,
+     "source": "请解释",
+     "text": "Please explain"
+    }
+   },
+   "line": {
+    "type": "event",
+    "event": {
+     "type": "inputTranslation",
+     "source": "请解释",
+     "text": "Please explain"
+    }
+   }
   }
  ]
 }

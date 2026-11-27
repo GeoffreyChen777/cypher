@@ -16,6 +16,7 @@ import extension, {
   supportsFastMode,
   versionAtLeast,
 } from "./cypher-fast-mode.ts";
+import { ChatFastMode } from "../claude-driver/fast-mode.ts";
 
 test("GPT 5.4 and every later version qualify, whatever the provider", () => {
   for (const [provider, id] of [
@@ -195,3 +196,93 @@ test("only on and off are requests", () => {
   assert.equal(requestedState({ CYPHER_FAST_MODE: "off" }), false);
   assert.equal(requestedState({ CYPHER_FAST_MODE: "1" }), undefined);
 });
+
+// ---------------------------------------------------------------------------
+// The switch's state rules through both adapters (docs/design/runtimes.md §7.1): Pi's
+// extension (session entries, CYPHER_FAST_MODE, before_provider_request) and the Claude
+// driver's (claude-driver/fast-mode.ts: the chat's sidecar, the start config's fastMode,
+// applyFlagSettings). Which models qualify differs by runtime and is tested above (Pi) and
+// in claude-driver/modes.test.mjs (Claude); the state formats and start rules are one module.
+
+const GPT = { provider: "openai", id: "gpt-6-sol" };
+
+/** One session start on Pi: `requested` through CYPHER_FAST_MODE, as the engine sets it. */
+function piSession(settings, branch, requested) {
+  const previous = process.env.CYPHER_FAST_MODE;
+  if (requested === undefined) delete process.env.CYPHER_FAST_MODE;
+  else process.env.CYPHER_FAST_MODE = requested ? "on" : "off";
+  try {
+    const run = load(settings);
+    const ctx = context(GPT, branch);
+    run.handlers.get("session_start")({}, ctx);
+    return {
+      entries: run.entries,
+      enabled: () => Boolean(run.handlers.get("before_provider_request")({ payload: { model: GPT.id } }, ctx)),
+      toggle: () => run.commands.get("fast").handler("", ctx),
+    };
+  } finally {
+    if (previous === undefined) delete process.env.CYPHER_FAST_MODE;
+    else process.env.CYPHER_FAST_MODE = previous;
+  }
+}
+
+/** One driver start on a Claude chat: `requested` through the start config's `fastMode`. */
+function claudeSession(settings, branch, requested) {
+  const agentDir = mkdtempSync(join(tmpdir(), "cypher-fast-mode-claude-"));
+  if (settings) writeFileSync(join(agentDir, "settings.json"), JSON.stringify(settings));
+  const entries = [];
+  const applied = [];
+  const chat = new ChatFastMode({
+    agentDir,
+    entries: () => [...branch, ...entries],
+    appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }),
+    apply: async (flags) => void applied.push(flags),
+    supports: async () => true,
+    model: () => "claude-opus-5-5",
+  });
+  const atStart = chat.start(requested ?? null);
+  return {
+    entries,
+    applied,
+    atStart,
+    enabled: () => chat.enabled,
+    toggle: () => chat.toggle(),
+  };
+}
+
+for (const [label, session] of [["pi", piSession], ["claude", claudeSession]]) {
+  test(`a session restores its own toggle, else the settings default (${label})`, () => {
+    const toggledOff = [{ type: "custom", customType: STATE_ENTRY_TYPE, data: { version: 1, enabled: false } }];
+    assert.ok(session({ "pi-gpt-fast-mode": { enabled: true } }, []).enabled());
+    assert.ok(!session({ "pi-gpt-fast-mode": { enabled: true } }, toggledOff).enabled());
+    assert.ok(!session({}, []).enabled());
+  });
+
+  test(`a run's request applies once and then leaves the owner's toggle alone (${label})`, () => {
+    const branch = [];
+    const first = session({}, branch, true);
+    assert.ok(first.enabled(), "the first run asks for it");
+    assert.deepEqual(first.entries.map((e) => [e.customType, e.data.enabled]), [
+      [REQUESTED_ENTRY_TYPE, true],
+      [STATE_ENTRY_TYPE, true],
+    ]);
+    branch.push(...first.entries, { type: "custom", customType: STATE_ENTRY_TYPE, data: { version: 1, enabled: false } });
+    const again = session({}, branch, true);
+    assert.ok(!again.enabled(), "the owner's off stays");
+    assert.deepEqual(again.entries, [], "nothing new to record");
+    const none = session({}, branch, undefined);
+    assert.ok(!none.enabled(), "no request: the last toggle");
+  });
+
+  test(`/fast toggles the switch and records each toggle (${label})`, async () => {
+    const run = session({}, []);
+    assert.ok(!run.enabled());
+    await run.toggle();
+    assert.ok(run.enabled());
+    assert.deepEqual(run.entries.at(-1), { type: "custom", customType: STATE_ENTRY_TYPE, data: { version: 1, enabled: true } });
+    await run.toggle();
+    assert.ok(!run.enabled());
+    assert.deepEqual(run.entries.at(-1).data, { version: 1, enabled: false });
+    if (run.applied) assert.deepEqual(run.applied, [{ fastMode: true }, { fastMode: false }], "Claude Code's switch follows");
+  });
+}

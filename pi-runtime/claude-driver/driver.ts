@@ -21,6 +21,8 @@ import { sdkServer } from "../tools/sdk.ts";
 import type { SdkApi } from "../tools/sdk.ts";
 import type { CypherTool, ToolResult } from "../tools/tool.ts";
 import { ClaudeChatHost, ClaudePolicy } from "./claude-host.ts";
+import { ChatFastMode } from "./fast-mode.ts";
+import type { ChatTranslation } from "./translation.ts";
 import type { Question } from "./claude-host.ts";
 import { Mapper } from "./mapper.ts";
 import type { Line } from "./mapper.ts";
@@ -59,6 +61,7 @@ export interface QueryLike extends AsyncIterable<any> {
   applyFlagSettings?(settings: Record<string, unknown>): Promise<void>;
   setMaxThinkingTokens?(tokens: number | null): Promise<void>;
   supportedCommands?(): Promise<{ name: string; description?: string }[]>;
+  supportedModels?(): Promise<{ value: string; supportsFastMode?: boolean }[]>;
 }
 
 export interface DriverDeps {
@@ -87,6 +90,10 @@ export interface DriverDeps {
   history?(sessionId: string, cwd: string): Promise<any[]>;
   /** Extra query options (tests, the CC executable). */
   extraOptions?: Record<string, unknown>;
+  /** The chat's translation (§7.1, claude-driver/translation.ts); undefined: none. */
+  translation?(driver: Driver): ChatTranslation | undefined | Promise<ChatTranslation | undefined>;
+  /** The agent dir (Fast mode's default in settings.json); else PI_CODING_AGENT_DIR. */
+  agentDir?: string;
 }
 
 /** CC's input: pushed messages, never ending until closed. */
@@ -161,6 +168,14 @@ export class Driver {
   private closing = false;
   private pump: Promise<void> | undefined;
   private progressText = new Map<string, string>();
+  translation: ChatTranslation | undefined;
+  fast: ChatFastMode | undefined;
+  /** The top-level API message being received (CC sends one SDK message per content block). */
+  private openAssistant: { id: string; blocks: any[]; message: any; step: boolean } | undefined;
+  /** Prompts waiting for their translation, in order (`send` returns at once, §7.1). */
+  private sends: Promise<void> = Promise.resolve();
+  /** Interrupts so far (a prompt still being translated when one comes is dropped). */
+  private stops = 0;
 
   constructor(deps: DriverDeps) {
     this.deps = deps;
@@ -312,9 +327,32 @@ export class Driver {
       }
     }
 
+    try {
+      this.translation = await this.deps.translation?.(this);
+    } catch (error) {
+      process.stderr.write(`claude-driver: translation is off for this chat: ${String(error)}\n`);
+    }
+    this.fast = new ChatFastMode({
+      agentDir: this.deps.agentDir,
+      entries: () => this.chatHost!.transcript().filter((entry) => entry.type === "custom") as never,
+      appendEntry: (type, data) => this.chatHost!.appendEntry(type, data),
+      apply: async (settings) => {
+        await this.query?.applyFlagSettings?.(settings);
+      },
+      supports: async () => {
+        const models = await this.query?.supportedModels?.();
+        if (!Array.isArray(models)) return undefined;
+        const id = this.mapper?.initModel ?? config.model ?? undefined;
+        const model = models.find((entry: any) => entry?.value === id || entry?.value === config.model);
+        return model ? model.supportsFastMode === true : undefined;
+      },
+      model: () => this.mapper?.initModel ?? config.model ?? undefined,
+    });
+    const fastMode = this.fast.start(config.fastMode);
+
     let server;
     try {
-      const tools = await this.deps.tools(config, this);
+      const tools = (await this.deps.tools(config, this)).map((tool) => (tool.name === "ask_user" && this.translation ? this.translation.wrapAsk(tool) : tool));
       server = sdkServer(this.deps.sdk, tools, {
         chatFor: () => this.checkedChat(),
         progress: (id, output) => {
@@ -342,7 +380,8 @@ export class Driver {
       disallowedTools: DISALLOWED_TOOLS,
       mcpServers: { ...owner, cypher: server.server },
       settingSources: [],
-      settings: { disableClaudeAiConnectors: true, ...(config.fastMode !== undefined ? { fastMode: config.fastMode === true } : {}) },
+      // Fast mode's switch at start (§7.1): the run's request, else the chat's last toggle, else the default.
+      settings: { disableClaudeAiConnectors: true, fastMode },
       includePartialMessages: true,
       systemPrompt: { type: "preset", preset: "claude_code", ...(append ? { append } : {}) },
       canUseTool: this.policy.canUseTool,
@@ -379,7 +418,10 @@ export class Driver {
 
   private async run(): Promise<void> {
     try {
-      for await (const message of this.query!) this.onMessage(message);
+      for await (const message of this.query!) {
+        const held = this.onMessage(message);
+        if (held) await held;
+      }
       if (this.turnOpen && !this.closing) this.emit(this.mapper!.fail("Claude Code ended the session unexpectedly."));
     } catch (error) {
       if (!this.closing) this.emit(this.mapper!.fail(error instanceof Error ? error.message : String(error)));
@@ -388,8 +430,14 @@ export class Driver {
     }
   }
 
-  onMessage(message: any): void {
+  /** One SDK message. A promise when its lines wait for translation frames (a turn's result, §7.1). */
+  onMessage(message: any): void | Promise<void> {
     const mapper = this.mapper!;
+    if (this.translation) this.noteForTranslation(message);
+    if ((message?.type === "system" && message.subtype === "init") || message?.type === "result") {
+      const notice = this.fast?.observe(message);
+      if (notice) this.deps.write({ type: "event", event: { type: "notice", level: "warning", text: notice } });
+    }
     if (message?.type === "system" && message.subtype === "init" && message.session_id) {
       const dir = transcriptDir(this.config!.cwd, this.config!.configDir);
       const sidecar = join(dir, `${message.session_id}.cypher.jsonl`);
@@ -420,6 +468,7 @@ export class Driver {
         return;
       }
     }
+    const aborted = mapper.interrupting;
     const lines = mapper.map(message);
     // The first init: a stray tool fails the start (the mapper emitted Error + Done).
     if (lines.some((line) => line.event.type === "done") && message?.type === "system") {
@@ -427,7 +476,48 @@ export class Driver {
       void this.close(1);
       return;
     }
+    // A turn's Done waits for its translation frames (Pi's agent_end waits for the step
+    // translations, and its message_end for the answer's): a frame after Done is dropped.
+    if (this.translation && message?.type === "result") {
+      return this.translation.settle(aborted).then(
+        () => this.emit(lines),
+        () => this.emit(lines),
+      );
+    }
     this.emit(lines);
+  }
+
+  /**
+   * Pi's `message_end` for translation: CC sends a top-level API message as one SDK message per
+   * content block, so the message is taken whole — at its first tool call (a statement beside a
+   * tool call, translated in the background while the tool runs), or once the turn moves past it
+   * (a final answer: at the turn's result).
+   */
+  private noteForTranslation(message: any): void {
+    // A subagent's messages (Task) are not this chat's turn.
+    if (message?.parent_tool_use_id) return;
+    if (message?.type === "assistant") {
+      const id = message.message?.id ?? message.uuid ?? "";
+      if (this.openAssistant && this.openAssistant.id !== id) this.flushAssistant();
+      const open = (this.openAssistant ??= { id, blocks: [], message, step: false });
+      if (open.step) return;
+      const blocks = Array.isArray(message.message?.content) ? message.message.content : [];
+      open.blocks.push(...blocks);
+      if (blocks.some((block: any) => block?.type === "tool_use")) {
+        open.step = true;
+        this.translation!.assistant({ ...open.message, message: { ...open.message.message, content: open.blocks } });
+      }
+      return;
+    }
+    // The API message has ended once the turn moves on: a tool result, a folded steer, the result.
+    if (message?.type === "user" || message?.type === "result") this.flushAssistant();
+  }
+
+  private flushAssistant(): void {
+    const open = this.openAssistant;
+    this.openAssistant = undefined;
+    if (!open || open.step) return;
+    this.translation!.assistant({ ...open.message, message: { ...open.message.message, content: open.blocks } });
   }
 
   /** One earlier message of a resumed session, into the judge's conversation (the owner's texts, the assistant's words and calls). */
@@ -459,9 +549,44 @@ export class Driver {
     if (!this.query) return;
     const uuid = frame.uuid || randomUUID();
     if (this.pending.has(uuid)) return; // idempotent: CC still holds it
+    if (this.fast && /^\/fast(\s|$)/.test((frame.text ?? "").trim())) {
+      void this.fastCommand();
+      return;
+    }
     this.pending.add(uuid);
     this.mapper!.noteSend(uuid);
-    const text = frame.text ?? "";
+    this.turnOpen = true;
+    if (!this.translation) return this.push(uuid, frame.text ?? "", frame);
+    // The prompt as the agent reads it (§7.1): translated before CC gets it, the uuid Cypher's.
+    // Later frames (interrupt, answer) do not wait; prompts keep their order.
+    const translation = this.translation;
+    const stops = this.stops;
+    this.sends = this.sends.then(async () => {
+      const text = await translation.input(frame.text ?? "");
+      // Stopped while it was being translated: the prompt belonged to the stopped turn.
+      if (this.closing || this.stops !== stops) {
+        this.pending.delete(uuid);
+        return;
+      }
+      this.push(uuid, text, frame);
+    });
+  }
+
+  /**
+   * `/fast` typed as a prompt: the chat's toggle, as Pi's command. Its text is the turn's reply
+   * when no turn runs (as a Pi command's notify), a notice while one does.
+   */
+  private async fastCommand(): Promise<void> {
+    const { text, level } = await this.fast!.toggle();
+    if (this.turnOpen) {
+      this.deps.write({ type: "event", event: { type: "notice", level, text } });
+      return;
+    }
+    this.deps.write({ type: "event", event: { type: "textDelta", text } });
+    this.deps.write({ type: "event", event: { type: "done", status: "completed", result: text, error: null, sessionId: this.mapper!.sessionId } });
+  }
+
+  private push(uuid: string, text: string, frame: { attachments?: string[] }): void {
     const images = (frame.attachments ?? []).flatMap((path) => {
       const type = IMAGE_TYPES[extname(path).toLowerCase()];
       if (!type) return [];
@@ -473,7 +598,6 @@ export class Driver {
     });
     const content = images.length ? [{ type: "text", text }, ...images] : text;
     this.conversation.push({ type: "message", message: { role: "user", content: text } });
-    this.turnOpen = true;
     this.input.push({ type: "user", message: { role: "user", content }, parent_tool_use_id: null, uuid });
   }
 
@@ -495,12 +619,14 @@ export class Driver {
   private async interrupt(): Promise<void> {
     if (!this.query || !this.turnOpen || this.mapper!.interrupting) return;
     this.mapper!.interrupting = true;
+    this.stops++;
     this.withdrawAll();
     this.interruptTimer = setTimeout(() => {
       this.interruptTimer = undefined;
       if (!this.mapper!.interrupting) return;
       this.swallowResult = true;
       this.turnOpen = false;
+      void this.translation?.settle(true);
       this.emit(this.mapper!.interruptedWithoutResult());
     }, this.deps.interruptFallbackMs ?? 5000);
     try {
@@ -517,7 +643,10 @@ export class Driver {
     if (!query) return;
     try {
       if (frame.sandbox !== undefined) await this.permissionsMade?.syncLevel();
-      if (frame.fastMode !== undefined) await query.applyFlagSettings?.({ fastMode: frame.fastMode === true });
+      if (frame.fastMode !== undefined) {
+        const said = await this.fast!.set(frame.fastMode === true);
+        if (said) this.deps.write({ type: "event", event: { type: "notice", level: said.level, text: said.text } });
+      }
       if (frame.reasoning !== undefined) {
         const effort = effortOf(frame.reasoning);
         if (effort === null) await query.setMaxThinkingTokens?.(0);

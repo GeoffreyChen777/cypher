@@ -28,6 +28,9 @@ is `protocol/vectors/agent-events-v1.json`.
 | `claude-host.ts` | the policy library's Claude host: `ChatHost` (sidecar JSONL), `RequestHost` (dialogs → `policyAsk`), PreToolUse + canUseTool |
 | `ask-user.ts` | `ask_user` as a `policyAsk` |
 | `pgroups.ts` | `bash` in its own process group, the pid file, `reaped` |
+| `translation.ts` | translation's Claude adapter (`../features/translation.ts`, §7.1): the host, side-band frames as the Pi harness's AgentEvents, `ask_user` wrapped |
+| `fast-mode.ts` | Fast mode's Claude adapter (`../features/fast-mode.ts`): sidecar state, `settings.fastMode`, `applyFlagSettings`, `fast_mode_state` notices |
+| `models.ts` | the translation model: `claude-bridge/*` as a one-off `query()`, the rest through Pi's model runtime over the agent dir's files |
 
 ## The pid file (for the engine's sweep, §6.3)
 
@@ -55,4 +58,6 @@ transcript; held in memory until the first `system/init` names the session, read
 - `mapper.test.mjs`, `driver.test.mjs` (fake `query()`): `npm --prefix pi-runtime test`.
 - `driver.staged.test.mjs`: the staged driver boots from the bundle alone; the real SDK adapter
   converts every Claude tool's schema.
+- `modes.test.mjs` (fake `query()`): translation and Fast mode through the driver;
+  `models.staged.test.mjs`: the translation model through the staged Pi's model runtime.
 - `../tools/policy-calls.staged.test.mjs`: the parity suite's fake-SDK half.
