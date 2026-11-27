@@ -160,7 +160,7 @@ fn control_frames_are_the_vectors() {
         cwd: "/Users/owner/src/app".into(),
         model: Some("claude-opus-5-5".into()),
         reasoning: Some(cypher_proto::ReasoningLevel::High),
-        fast_mode: false,
+        fast_mode: Some(false),
         sandbox: SandboxLevel::WorkspaceWrite,
         resume: None,
         append_system_prompt: Some("x".into()),
@@ -182,6 +182,34 @@ fn control_frames_are_the_vectors() {
             continue;
         }
         assert_eq!(got, value, "start.config.{key}");
+    }
+}
+
+/// Translation's side-band lines (`sideBand`): the driver's form of the Pi
+/// harness's `status_event`, decoded to exactly the vector's AgentEvent.
+#[test]
+fn side_band_lines_decode_to_the_vectors_event() {
+    let vectors = vectors();
+    let rows = vectors["sideBand"].as_array().unwrap();
+    assert!(rows.len() >= 3);
+    for row in rows {
+        let name = row["name"].as_str().unwrap();
+        let line = &row["line"];
+        let DriverFrame::Event(event) = wire::decode_frame(line.clone()).unwrap() else {
+            panic!("{name}: not an event frame");
+        };
+        assert!(
+            matches!(
+                *event,
+                AgentEvent::Translation { .. } | AgentEvent::InputTranslation { .. }
+            ),
+            "{name}"
+        );
+        assert_eq!(
+            serde_json::to_value(&*event).unwrap(),
+            line["event"],
+            "{name}"
+        );
     }
 }
 

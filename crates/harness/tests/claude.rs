@@ -189,6 +189,83 @@ async fn streams_text_and_thinking_and_closes_when_the_mailbox_closes() {
 }
 
 #[tokio::test]
+async fn a_turn_the_driver_answers_itself_needs_no_session_start() {
+    let mut rig = Rig::new();
+    rig.harness = rig
+        .harness
+        .with_handshake_timeout(Duration::from_millis(400));
+    let (controls, steer, _token) = with_host(controls_answering("x"), "chat-cmd");
+    let mut stream = rig
+        .harness
+        .run(
+            request("scenario:command", Some("claude-bridge/claude-opus-5-5")),
+            controls,
+        )
+        .await
+        .unwrap();
+    let first = until_done(&mut stream).await;
+    assert!(matches!(&first[0], AgentEvent::TextDelta { text } if text == "Fast mode disabled."));
+    assert!(matches!(
+        first.last(),
+        Some(AgentEvent::Done {
+            status: DoneStatus::Completed,
+            ..
+        })
+    ));
+    // Parked past the handshake timeout: the answered turn counts as started.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    drop(steer);
+    let after = rest(&mut stream).await;
+    assert!(
+        !after.iter().any(|e| matches!(e, AgentEvent::Error { .. })),
+        "{after:?}"
+    );
+}
+
+#[tokio::test]
+async fn translation_side_band_events_pass_through() {
+    let rig = Rig::new();
+    let (controls, steer, _token) = with_host(controls_answering("x"), "chat-tr");
+    drop(steer);
+    let mut stream = rig
+        .harness
+        .run(
+            request("scenario:translate", Some("claude-bridge/claude-opus-5-5")),
+            controls,
+        )
+        .await
+        .unwrap();
+    let events = rest(&mut stream).await;
+    let side: Vec<&AgentEvent> = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                AgentEvent::Translation { .. } | AgentEvent::InputTranslation { .. }
+            )
+        })
+        .collect();
+    assert_eq!(
+        side,
+        [
+            &AgentEvent::InputTranslation {
+                source: "请解释".into(),
+                text: "Please explain".into()
+            },
+            &AgentEvent::Translation {
+                text: "All done.\n\n---\n\n全部完成。".into(),
+                source: None
+            },
+            &AgentEvent::Translation {
+                text: "Let me look.\n\n---\n\n我看看。".into(),
+                source: Some("Let me look.".into())
+            },
+        ]
+    );
+    assert!(matches!(events.last(), Some(AgentEvent::Done { .. })));
+}
+
+#[tokio::test]
 async fn tool_call_progress_and_capped_result() {
     let rig = Rig::new();
     let (controls, steer, _token) = with_host(controls_answering("x"), "chat-2");

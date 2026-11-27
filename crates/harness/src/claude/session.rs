@@ -229,6 +229,9 @@ impl Run {
                 error,
                 session_id,
             } => {
+                // A turn the driver answers itself (`/fast` before Claude Code
+                // has started a session) is answered: no handshake to wait for.
+                self.started = true;
                 if let Some(id) = session_id.as_ref().filter(|id| !id.is_empty()) {
                     self.session_id = Some(id.clone());
                 }

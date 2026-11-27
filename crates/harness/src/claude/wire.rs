@@ -133,7 +133,10 @@ pub struct StartConfig {
     pub cwd: String,
     pub model: Option<String>,
     pub reasoning: Option<cypher_proto::ReasoningLevel>,
-    pub fast_mode: bool,
+    /// The run's Fast mode request (`modelOptions.fast`); `None` asks for
+    /// nothing, so the chat's own toggle stands (the driver's fast-mode.ts,
+    /// as `CYPHER_FAST_MODE` unset on Pi).
+    pub fast_mode: Option<bool>,
     pub sandbox: cypher_proto::SandboxLevel,
     pub resume: Option<String>,
     pub append_system_prompt: Option<String>,

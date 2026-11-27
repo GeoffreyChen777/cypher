@@ -108,6 +108,21 @@ case "$LINE" in
     ev '{"type":"textDelta","text":"partial"}'
     echo "driver: something broke" >&2
     exit 3 ;;
+  *scenario:command*)
+    # A turn the driver answers itself (`/fast` before Claude Code started a
+    # session): no sessionStarted, a Done without a session id.
+    ev '{"type":"textDelta","text":"Fast mode disabled."}'
+    ev '{"type":"done","status":"completed","result":"Fast mode disabled.","error":null,"sessionId":null}'
+    park ;;
+  *scenario:translate*)
+    # Translation's side-band events (agent-events-v1.json `sideBand`).
+    started "$SID"
+    ev '{"type":"inputTranslation","source":"请解释","text":"Please explain"}'
+    ev '{"type":"textDelta","text":"All done."}'
+    ev '{"type":"translation","text":"All done.\n\n---\n\n全部完成。"}'
+    ev '{"type":"translation","text":"Let me look.\n\n---\n\n我看看。","source":"Let me look."}'
+    done_ok "All done."
+    park ;;
   *scenario:resume*)
     started "$SID"
     done_ok "resumed"

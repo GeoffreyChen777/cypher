@@ -200,8 +200,7 @@ impl ClaudeHarness {
             fast_mode: request
                 .model_options
                 .get(cypher_proto::FAST_MODEL_OPTION)
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+                .and_then(Value::as_bool),
             sandbox: request.sandbox,
             resume: request.resume.clone().filter(|id| !id.is_empty()),
             append_system_prompt: host.appended_prompt().map(|(_, prompt)| prompt),
