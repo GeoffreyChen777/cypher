@@ -51,16 +51,38 @@ use cypher_proto::{
 use crate::{Harness, HarnessError, RunControls};
 
 /// The slash commands a native chat's host lists (`ListCommands` for
-/// `claude-code`, docs/design/runtimes.md §15.12): Claude Code built-ins the
-/// driver passes through as a prompt, which CC runs itself. Both clients'
-/// `/` menus show what the host lists, so this table is all that offers them
-/// (`/fast` is each client's own action for a native chat, not listed here).
-/// `protocol/vectors/chat-controls-v1.json` `nativeCommands`.
-pub const NATIVE_COMMANDS: [(&str, &str, &str); 1] = [(
-    "compact",
-    "Compact the conversation context (Claude Code built-in)",
-    "custom instructions",
-)];
+/// `claude-code`), each with its description and argument hint: Claude
+/// Code's `/compact`, which the driver passes through as a prompt and CC runs
+/// itself (docs/design/runtimes.md §15.12), and the subagents' commands, which
+/// the driver answers itself through the shared module, with Pi's names,
+/// descriptions (no hint, as Pi's `get_commands` gives none) and text
+/// (`SUBAGENT_COMMANDS` in pi-runtime/tools/subagent.ts, §15.16). Both
+/// clients' `/` menus show what the host lists, so this table is all that
+/// offers them (`/fast` is each client's own action for a native chat, not
+/// listed here). `protocol/vectors/chat-controls-v1.json` `nativeCommands`.
+pub const NATIVE_COMMANDS: [(&str, &str, Option<&str>); 5] = [
+    (
+        "compact",
+        "Compact the conversation context (Claude Code built-in)",
+        Some("custom instructions"),
+    ),
+    (
+        "orchestrate",
+        "Enable/disable adaptive subagent delegation (on|off|status, default off)",
+        None,
+    ),
+    ("subagents", "List available subagents", None),
+    (
+        "subagent-retry",
+        "Retry an interrupted, failed, or cancelled background task",
+        None,
+    ),
+    (
+        "subagent-status",
+        "Show live subagent tasks and current-branch task history",
+        None,
+    ),
+];
 
 /// The reasoning levels the driver maps onto CC's effort/thinking budget.
 const LEVELS: [ReasoningLevel; 5] = [
@@ -213,7 +235,7 @@ impl Harness for ClaudeHarness {
             .map(|(name, description, hint)| SlashCommand {
                 name: (*name).to_owned(),
                 description: (*description).to_owned(),
-                input_hint: Some((*hint).to_owned()),
+                input_hint: hint.map(str::to_owned),
             })
             .collect())
     }

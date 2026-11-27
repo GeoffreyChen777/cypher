@@ -62,19 +62,29 @@ final class ChatControlsTests: XCTestCase {
     /// Code's `/compact` (the vector's `nativeCommands`, cypher-harness
     /// `ClaudeHarness::commands`), and the phone's `/` menu shows it under
     /// Conversation beside the chat's own `/fast`, as cypher-ui's
-    /// `a_native_chats_menu_offers_its_hosts_compact` does.
+    /// `a_native_chats_menu_offers_its_hosts_compact` does. Since §15.16 the
+    /// host lists the subagents' commands too (the driver answers them), shown
+    /// as a Pi chat's: `orchestrate` among the modes, `subagent-status` under
+    /// Subagents, the others found by name.
     func testANativeChatsMenuOffersItsHostsCompact() throws {
         let root = try vectors()
         let rows = try XCTUnwrap(root["nativeCommands"] as? [[String: Any]])
         let host = try JSONDecoder().decode(
             [SlashCommand].self, from: JSONSerialization.data(withJSONObject: rows))
-        XCTAssertEqual(host.map(\.name), ["compact"])
+        XCTAssertEqual(host.map(\.name), ["compact", "orchestrate", "subagents", "subagent-retry", "subagent-status"])
         let listed = SlashMenu.withComposerCommands(host, permissions: false, fastMode: true)
-        XCTAssertEqual(listed.map(\.name), ["fast", "compact"])
+        XCTAssertEqual(
+            listed.map(\.name), ["fast", "compact", "orchestrate", "subagents", "subagent-retry", "subagent-status"])
         let sections = SlashMenu.sections(listed, query: "")
         let conversation = try XCTUnwrap(sections.first { $0.group == .conversation })
         XCTAssertEqual(conversation.commands.map(\.name), ["compact"])
+        XCTAssertEqual(sections.first { $0.group == .agentModes }?.commands.map(\.name), ["fast", "orchestrate"])
+        XCTAssertEqual(sections.first { $0.group == .subagents }?.commands.map(\.name), ["subagent-status"])
         XCTAssertEqual(SlashMenu.sections(listed, query: "comp").first?.commands.map(\.name), ["compact"])
+        XCTAssertEqual(
+            SlashMenu.sections(listed, query: "subagent").first?.commands.map(\.name),
+            ["subagents", "subagent-retry", "subagent-status"])
+        XCTAssertEqual(SlashMenu.choiceRows(command: "orchestrate", query: "").map(\.value), ["on", "off", "status"])
     }
 
     /// A native chat's status row checks its model under the chat's own id:

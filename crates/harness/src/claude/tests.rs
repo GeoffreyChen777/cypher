@@ -233,7 +233,10 @@ fn picker_ids_become_cc_model_ids() {
 
 /// A native chat's host lists Claude Code's pass-through built-ins
 /// (`ListCommands` for `claude-code`), the vector's `nativeCommands`, which
-/// both clients' `/` menus show (docs/design/runtimes.md §15.12).
+/// both clients' `/` menus show (docs/design/runtimes.md §15.12), and the
+/// subagents' commands the driver answers, with Pi's descriptions and no
+/// hint (§15.16; claude-driver/subagents.test.mjs checks the same rows
+/// against the shared module's `SUBAGENT_COMMANDS`).
 #[tokio::test]
 async fn a_native_chat_lists_the_vectors_commands() {
     let vectors: Value = serde_json::from_str(include_str!(
@@ -246,6 +249,20 @@ async fn a_native_chat_lists_the_vectors_commands() {
     let listed = crate::Harness::commands(&harness).await.unwrap();
     assert_eq!(listed, expected);
     assert!(listed.iter().any(|command| command.name == "compact"));
+    let subagents: Vec<_> = listed
+        .iter()
+        .filter(|command| command.input_hint.is_none())
+        .map(|command| command.name.as_str())
+        .collect();
+    assert_eq!(
+        subagents,
+        [
+            "orchestrate",
+            "subagents",
+            "subagent-retry",
+            "subagent-status"
+        ]
+    );
 }
 
 /// The Claude driver's board (`subagentStatusEvent` in

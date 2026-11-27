@@ -589,7 +589,10 @@ mod tests {
     /// docs/design/runtimes.md §15.12: a native chat's `/` menu lists its
     /// host's commands as a Pi chat's does: `/compact` (Claude Code's own,
     /// the host's `nativeCommands` in chat-controls-v1.json) under
-    /// Conversation, beside the chat's own `/fast`.
+    /// Conversation, beside the chat's own `/fast`; since §15.16 the
+    /// subagents' commands too, grouped and shown by default as on Pi
+    /// (`orchestrate` among the modes, `subagent-status` under Subagents;
+    /// `subagents` and `subagent-retry` turned on in Settings → Commands).
     #[test]
     fn a_native_chats_menu_offers_its_hosts_compact() {
         let vectors: serde_json::Value = serde_json::from_str(include_str!(
@@ -610,7 +613,22 @@ mod tests {
                 "/memory",
                 "compact",
                 "# Agent modes",
-                "/fast"
+                "/fast",
+                "orchestrate",
+                "# Subagents",
+                "subagent-status"
+            ]
+        );
+        let all = command_level(&actions, &commands, |_| true, "");
+        assert_eq!(
+            names(&all, &commands)[6..],
+            [
+                "/fast",
+                "orchestrate",
+                "# Subagents",
+                "subagents",
+                "subagent-retry",
+                "subagent-status"
             ]
         );
         let menu = command_level(&actions, &commands, shown, "comp");
