@@ -1,9 +1,22 @@
 <!--
 Draft for the release after 0.4.10 (branch cypher/runtime-refactor, docs/design/runtimes.md
-§13 phase 4, §15.13). Rename to <version>.md when it is cut, and fill in the versions.
-Before it is cut: step 5's live run (docs/design/runtimes.md §15.11, §15.12's list), the
-§11 deletions and what they mean for the switch (§15.13 "Not done here"), and whether the
-Claude runtime works on Linux (not tried; every live run so far was on macOS).
+§13 phase 4, §15.13, §15.14). Rename to <version>.md when it is cut, and fill in the versions.
+Before it is cut: step 5's live run (docs/design/runtimes.md §15.11, §15.12's and §15.14's
+lists), and whether the Claude runtime works on Linux (not tried; every live run so far was
+on macOS).
+
+Two ways to ship (§15.14): this text is for phase 4b (the bridge deleted, no switch), the
+integration branch's head. The owner may instead ship the 4a point first (integration sha
+522e81d4: native by default, the bridge and the "Run Claude models natively" switch kept);
+then that release's notes are this text with "You can turn it off for now" back in and the
+Runtime/web-search paragraphs left out, and 4b follows in the next release.
+
+Release checklist for 4b: pi-runtime/release.json minimumCypherVersion must be the version of
+the first desktop release that carries 4b (0.4.11 if 4b ships now; raise it if 4a ships as
+0.4.11 first), and the Runtime's version must be bumped. Publish order: iOS (build after 51),
+then the desktop on every channel, then the Runtime (release.py refuses the Runtime before
+the desktop). Between the desktop and the Runtime, an updated desktop says Claude chats need
+the Runtime update and checks for it every 30 minutes.
 -->
 
 # Cypher <version> — Claude chats run on Claude's own agent
@@ -28,10 +41,14 @@ Claude runtime works on Linux (not tried; every live run so far was on macOS).
   agent closes.
 - **They also show in `claude --resume`** on the same Mac: their
   transcripts are kept where Claude Code keeps its own.
-- **You can turn it off for now.** Settings → Agents → "Run Claude models
-  natively". Off, new Claude chats and those that have not moved yet run on
-  Pi again; chats that already moved stay on Claude's agent. The switch
-  goes away in a later release.
+- **Web search in Claude chats is Claude's own.** Settings → Providers →
+  Claude no longer has a web search fallback: it only served Claude chats on
+  Pi's bridge, which is gone. Chats on other models search with their own
+  model, as before.
+- **Your Settings → Agents → System prompt now reaches Claude chats** too.
+- **Translation and permission review on a Claude model keep working** in
+  chats on other models: they run as a short separate request on your
+  Claude subscription.
 
 ## Phone
 
@@ -39,10 +56,13 @@ Claude runtime works on Linux (not tried; every live run so far was on macOS).
   questions and Needs you cards, comment, fork and restart. The model chip
   shows the Claude model and its effort.
 
-Ships as one set: Pi Runtime <runtime version> brings Claude's agent, Cypher
-<version> on macOS and Linux turns it on, and iOS <version> (<build>) drives
-these chats from the phone. **The iPhone build must be out first**: build 51
-and older show a chat that moved to Claude's agent as read-only, with no way
-to send, stop or answer, and nothing holds a desktop back while a phone is on
-an old build. A desktop still on Pi Runtime 1.5.2.6 keeps Claude chats on Pi
-until the new Runtime installs.
+Ships as one set: Cypher <version> on macOS and Linux runs Claude chats on
+Claude's agent, Pi Runtime <runtime version> brings that agent and drops Pi's
+Claude bridge, and iOS <version> (<build>) drives these chats from the phone.
+**The iPhone build must be out first**: build 51 and older show a chat that
+moved to Claude's agent as read-only, with no way to send, stop or answer,
+and nothing holds a desktop back while a phone is on an old build. **Then
+the desktop, then the Runtime:** the new Runtime needs Cypher <version>
+(older desktops keep Pi Runtime 1.5.2.6 and its bridge). Until it installs,
+an updated desktop says Claude chats need the Runtime update, and installs
+it by itself as soon as it is out.

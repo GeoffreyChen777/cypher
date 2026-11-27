@@ -170,7 +170,7 @@ than in `pi-runtime/`.
 Modules follow the `foo.rs` + `foo/` layout; a folder groups one feature.
 
 - **`cypher-engine`**: `pi/` (Pi runtime install and updates, packages, providers,
-  session modes, subagents, translation, web-search fallback), `session/` (the sessions
+  session modes, subagents, translation), `session/` (the sessions
   engine and its run loop, forks, side chats, context recovery, session migration, run
   journal, titles, scratch chats), `host/`
   (doc host and its chat2 sync, workspace registry host, local import, spaces, viewport

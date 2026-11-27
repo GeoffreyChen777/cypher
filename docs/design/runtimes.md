@@ -582,6 +582,22 @@ handoff**, never a live translation of transcripts:
 Pi itself, its file-tool patches (`grep-spawn-hook`, `codex-tools-permissions`,
 `cwd-context-files`), `pi-ai-response-model` and every model provider stay.
 
+**Done in phase 4b (2026-11-27, refactor step 3, §15.14):** the two packages (and
+`cc-session-io`, which only the bridge pulled in), the five patches, the staged suites
+`session-cleanup` and `web-search` (the `response-model`, `context-files` and squad
+`prompt-options` suites keep their Pi halves), their packaging steps, and the Rust/Swift
+special cases: the curated-package rows, the `claude-bridge.json` CLI sync, the
+web-search fallback (`crates/engine/src/pi/web_search.rs`, the desktop control,
+`WebSearchFallbackSettings`; its two RPCs answer older desktops with the reason), Pi
+discovery waiting for a `claude-bridge` provider, and the "Run Claude models natively"
+switch. What replaced what: the Claude runtime's own model list
+(`pi-runtime/claude-driver/models.json`) for the bridge's catalogue rows; Claude Code's
+WebSearch on Claude chats and Pi's own `pi-web-search` on Pi chats for the fallback; one-off
+Agent SDK queries (`features/claude-one-off.ts`) for Pi helpers set to a Claude model; the
+Claude runtime for every `claude-bridge/<id>` pick. The provider id `claude-bridge` stays as
+the wire name of the Claude subscription's models, which every shipped client knows.
+`pi-agent-squad` and its patches are the next step's.
+
 ## 12. What step 1 changed in the design
 
 | Step-1 result | Assumed before | Design now |
@@ -624,6 +640,12 @@ between the two. Left for phase 2: the SDK adapter, the fake-SDK half of the par
 **Phase 4a delivered (2026-11-27, refactor step 2, unreleased):** the flag defaults on, the
 switch stays as the escape hatch, and Claude chats move on their next send; shipping needs
 Runtime, desktop and iOS in a set order (§15.13). The §11 deletions are phase 4b.
+
+**Phase 4b delivered (2026-11-27, refactor step 3, unreleased):** the §11 deletions, and the
+switch with them: §13's "keep the switch for one release" and "delete the bridge in phase 4"
+cannot both hold in one release, so they are two release points. Integration sha `522e81d4`
+(end of 4a) keeps the bridge and the switch; 4b removes both, for the release after it (or
+the owner ships 4b directly). Version gates and the rest: §15.14.
 
 ## 14. Owner decisions
 
@@ -1349,3 +1371,151 @@ stay (phase 4b, the next step).
     native turn on the next ordinary send. After phase 4b those Pi-side paths have no bridge.
   - Nothing ran live; step 5 sees the move of a real bridge chat on a fresh instance with no
     `harness-prefs.json` key.
+
+### 15.14 Refactor step 3: phase 4b, the bridge deleted (2026-11-27)
+
+On `cypher/runtime-refactor-work` (commit only, on top of §15.13's `522e81d4`). §11's
+deletions, after making sure nothing still needed the bridge.
+
+- **The Claude runtime's own model list.** The bridge built its picker rows from pi-ai's
+  `anthropic` catalogue; native chats borrowed them (§15.6). The list now ships with the
+  driver, `pi-runtime/claude-driver/models.json` (rows as Pi reports a model: id, name,
+  `contextWindow`, `reasoning` + `thinkingLevelMap`; seeded from exactly what
+  pi-claude-bridge registered on Runtime 1.5.2.6, its default Pro plan, 17 models in its
+  order). `ClaudeHarness::models` reads it beside the driver entry (so a dev
+  `CYPHER_CLAUDE_DRIVER` brings its own) and maps each row with the Pi harness's own row
+  mapping, so names ("Claude Opus 5.5 1M"), sublines ("claude-bridge · 1M context") and
+  effort ladders read as the bridge's did. The host lists it twice
+  (`HarnessRegistry::list_models`): as the `claude-code` harness's models under the CC ids,
+  and in Pi's catalogue under `claude-bridge/<id>`, in place of any Pi rows of that provider
+  (an older Runtime's bridge still lists them; this host never runs them), only while the
+  Runtime has the driver. **Why the rows keep the `claude-bridge/` name:** it is the only name
+  shipped clients (0.4.10, iOS 51) know for the subscription's models; without it they
+  could not start a Claude chat on an updated host. So `claude-bridge` is now a wire id
+  (`cypher_proto::CLAUDE_SUBSCRIPTION_PROVIDER`), not a package, and both clients' rules are
+  unchanged (`native_claude_models`, `HarnessCatalog.chatModels`). The vector
+  `native-claude-models-v1.json` gained `hostCatalog`: rows the host must list exactly, checked
+  against the shipped file (`the_shipped_list_reads_as_the_vectors_host_catalog`); its client
+  cases are as before. Helper-model settings validate against this listed catalogue.
+- **Web search: Pi's own.** The premise that non-Claude Pi chats used Claude-backed search
+  through the bridge does not hold in the code: `pi-web-search-claude-bridge` set
+  `PI_WEB_SEARCH_CONFIG` only while the conversation model was a `claude-bridge/*` one (it
+  deletes it otherwise), and only such a conversation could pin a `claude-bridge/*` search
+  model. Pi chats on other models always searched with `pi-web-search` on their own model
+  (or got its "unsupported model" answer), which is unchanged; the conversations the fallback
+  served are Claude chats, which now run on the Claude runtime and use Claude Code's own
+  `WebSearch` (in the driver's built-ins since phase 2a). So nothing replaces the fallback;
+  Settings → Providers → Claude loses its web-search control, and `GetWebSearchFallback` /
+  `SetWebSearchFallback` answer a 0.4.10 desktop with the reason, which it shows in that
+  control. Offering Claude Code search to Pi chats whose model has none would be new
+  behaviour on the subscription (the mechanism below could carry it); not built. The new
+  staged suite `pi-runtime/web-search.staged.test.mjs` pins it: no bridge or fallback package
+  in the bundle, `pi-web-search` unpatched, a GPT conversation searches with itself, a model
+  without native search (a gateway's, or a `claude-bridge/*` id if one ever reached Pi) gets
+  `unsupported_model`, never another model.
+- **Helper models on Pi chats.** A Pi chat's translation model or permission judge set to a
+  `claude-bridge/*` model went through the bridge. Both now resolve it through
+  `features/claude-one-off.ts` (the Claude driver's one-off route, moved there: a tool-less,
+  non-persisted `query()` on the owner's login, no parent-session env, a private cwd), which
+  loads the bundle's Agent SDK lazily from beside `PI_PACKAGE_DIR` (Pi's extension loader does
+  not resolve the bundle's packages). Every other model stays Pi's registry's. Engine one-shots
+  on a configured model (title model, Context recovery's model, the handoff summary) go through
+  `registry::one_shot_route`: a Claude-subscription model runs on the Claude runtime as its CC
+  id. Automatic titles and progress readings of a native chat already ran on its runtime; they
+  now pick Claude Haiku from the runtime's list (before: the chat's model for progress,
+  Claude Code's default for titles).
+- **Every path routed.** The answer to a question whose run is gone, a crashed run's
+  auto-resume and Context recovery's resend now dispatch through `route_run` (they used the
+  row's or the remembered request's harness, so a bridge chat would have run on Pi). A
+  temporary Side Chat is routed by its pick on every send (it has no row to mark; dispatch
+  lets an ephemeral chat run on `claude-code`), and promoting one that ran natively marks the
+  new row native with the run's config. A child chat still never switches runtime, except a
+  Claude-subscription child with Pi history (a pre-4a host's): Pi cannot run it any more, so
+  it hands off like any chat.
+- **Old picks.** A 0.4.10 desktop or iOS 51 creates and sends Claude chats as `pi` +
+  `claude-bridge/<id>`; the host routes such a pick to the native runtime on the first send
+  and keeps a moved chat native whatever pick a client sends (unchanged rules, now with no
+  flag). Tests: `a_new_claude_chat_is_native_from_its_first_run`,
+  `a_new_claude_chat_runs_natively_and_is_marked`, the legacy tests below.
+- **Settings → Agents → System prompt on Claude chats.** `APPEND_SYSTEM.md` reached Claude
+  chats through Pi's prompt on the bridge; the native runtime never read it (a gap since
+  phase 2a, found here). The start config's `appendSystemPrompt` is now the file when the run
+  appends nothing of its own (a profile's or the memory prompt replaces it, as Pi's
+  `--append-system-prompt` does).
+- **The switch (decision).** Removed with the bridge, in its own commit (revertable alone):
+  the `claudeNative` flag and its default, `CYPHER_CLAUDE_NATIVE`, `GetClaudeNative` /
+  `SetClaudeNative`, the Settings → Agents row. An old `harness-prefs.json` key is ignored
+  and dropped on the next write; a 4a desktop asking a 4b host gets an error and hides the
+  row. Keeping it would have meant keeping Pi's bridge for "off" to mean anything. Release
+  sequencing instead: `522e81d4` is the 4a point (switch + bridge); this is the next one. A
+  device whose owner switched 4a off moves its Claude chats on their next send all the same.
+- **Version gates.** *Old desktop, new Runtime:* desktops up to 0.4.10 run Claude chats only
+  on the bridge, so `pi-runtime/release.json` `minimumCypherVersion` is now **0.4.11** (from
+  0.4.9): their engines refuse the install and stay on 1.5.2.6, and `release.py
+  publish-runtime` refuses it until 0.4.11 is out on every desktop channel. It must equal the
+  first desktop release carrying this step: if `522e81d4` ships as 0.4.11 first, raise it to
+  that release (0.4.12). The Runtime's own `version` (1.5.2.6) is not bumped here. *New
+  desktop, old Runtime:* that order is forced (desktop first), so a 4b desktop meets 1.5.2.6
+  (no driver) until the Runtime is published. Read how it updates: the engine checks the
+  manifest 20 s after start and every 6 h, and installs a newer compatible Runtime by itself
+  (`PiRuntimeManager::check_loop`). Minimal safe behaviour, built: no fallback to the bridge
+  (that would keep bridge code in the desktop); Pi's catalogue lists no Claude models while
+  the driver is missing; a Claude chat's run fails with `NEEDS_RUNTIME_UPDATE` ("Claude chats
+  need a newer Pi Runtime on this device … Cypher installs it automatically …") instead of
+  "harness binary not found"; and the update check runs every 30 minutes while the installed
+  Runtime lacks the driver. With `522e81d4` shipped first, its Runtime already carries the
+  driver and this window does not open. The iOS order of §15.13 still holds.
+- **Deleted:** packages `pi-claude-bridge`, `pi-web-search-claude-bridge` (+ `cc-session-io`);
+  patches `pi-claude-bridge-{context-files,response-model,session-cleanup,web-search}.mjs`,
+  `pi-web-search-claude-code.mjs`; staged suites `patches/session-cleanup.staged.test.mjs`,
+  `patches/web-search.staged.test.mjs` (1,558 lines with the patches); Rust
+  `crates/engine/src/pi/web_search.rs` (385), `crates/ui/src/settings/web_search.rs` (635),
+  `sync_claude_bridge_executable`, the bridge rows of the curated packages, the
+  `claude-bridge` expected provider, `WebSearchFallbackSettings`, the switch (registry flag,
+  RPCs, UI row).
+- **What stays named `claude-bridge` (final grep):** the wire id and its rules (proto
+  `CLAUDE_SUBSCRIPTION_PROVIDER`, engine routing/listing, both clients' picker rules, the
+  driver's and Pi helpers' `claude-bridge/<id>` route); model ids in tests, fixtures and tool
+  descriptions (`bot-tools.ts` examples); old-client vectors and the audit replay data
+  (`native-claude-models-v1`, `policy-calls-v1`, `agent-events-v1`, `audit-2026-11.json`, the
+  eval scripts that replay it); history in comments (the rate-limit text's origin, the retired
+  RPCs, the prune test); `pi-agent-squad-prompt-options.mjs`'s header (the squad's patch,
+  next step's).
+- **Tests.** Engine `turns/claude_subscription_routes.rs` (answer to a dead run, Side Chat +
+  promotion, title model, legacy child; each fails without its fix), registry
+  `pis_catalogue_lists_the_claude_runtimes_own_models`, `the_claude_slot_is_hidden_and_follows_the_driver`
+  (old `claudeNative` key ignored), `claude_native_routing` and `which_sends_switch_runtimes`
+  without the flag, runtime `the_bridge_packages_leave_settings_when_a_runtime_without_them_activates`,
+  `a_runtime_without_the_claude_driver_is_checked_for_its_update_sooner`; the flag tests
+  rewritten to make Pi history as a pre-4a host did (a turn past the routing) or removed
+  (`the_native_switch_is_gone` checks the RPCs are gone); device routing checks the retired
+  web-search RPCs' answer locally and remotely. Harness: `claude/models.rs` (vector + bad
+  files), the start frame's `appendSystemPrompt` from `APPEND_SYSTEM.md`, the
+  no-driver message. Runtime: `features/claude-one-off.test.mjs` (5) and its staged half (the
+  bundle's SDK found and loaded by Node and by Pi's jiti loader), the new web-search staged
+  suite.
+- **Gates** (lean builds, one at a time): `cargo fmt --check` and workspace `clippy
+  --all-targets -D warnings` clean; cypher-harness lib 108 + claude 19 + mock 6 + pi 66 +
+  shell_env 1; cypher-proto 128 + 9 vector/decode tests; cypher-rpc 19 + 26 (2 ignored);
+  cypher-doc 135 + 2 + `old_client_decode` 2; cypher-engine lib 451 (2 ignored), `it` 359 +
+  the 6 sandbox-only tests (terminals, diff sync, relay terminal stream), which pass outside
+  it; cypher-ui 1278 (1 ignored); `npm --prefix pi-runtime test` 514/0 and
+  `scripts/check.sh runtime` green; `swift-format lint --strict` clean; CypherTests
+  747 on the plan's iPhone 17 Pro (iOS 27.2) simulator; `scripts/package-pi-runtime.sh`, every staged
+  suite: 27 suites, 347 tests, all pass (no skip: the one skipped live Claude search test went
+  with its suite); `check-doc-links.py` clean.
+- **Not done here / open.**
+  - Nothing ran live (step 5): a fresh instance's picker shows the 17 Claude models from
+    `models.json`; an old (0.4.10) desktop or iOS 51 against an updated host still starts a
+    Claude chat that runs natively; a Pi GPT chat with a Claude translation model translates
+    through the one-off query; `APPEND_SYSTEM.md` reaches a Claude chat.
+  - The list's "1M" labels are the bridge's, which asked CC for `<id>[1m]`; the driver passes
+    the bare id (since phase 2a). Whether CC serves 1M for bare ids on the owner's plan is
+    unverified (the context ring shows what CC reports).
+  - The list is static (seeded from pi-ai 1.5.2); a new Claude model needs a row (and a
+    Runtime release). The Agent SDK's `supportedModels()` could feed it later.
+  - Picker order: Pi's catalogue now lists the Claude rows after Pi's own providers (the
+    bridge's were where Pi registered them); not looked at on screen.
+  - A Side Chat that ran natively and is disposed leaves its CC transcript in
+    `~/.claude/projects` (Pi side chats leave theirs in Cypher's session dir).
+  - Pi subagents still use pi-agent-squad (next step).
