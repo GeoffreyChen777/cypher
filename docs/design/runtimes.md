@@ -621,6 +621,10 @@ changed only in shape and go out with the next desktop release, with no version 
 between the two. Left for phase 2: the SDK adapter, the fake-SDK half of the parity suite, the
 `runtime: "claude"` rows of `tool-kinds-v1.json` and the iOS chip test that runs it.
 
+**Phase 4a delivered (2026-11-27, refactor step 2, unreleased):** the flag defaults on, the
+switch stays as the escape hatch, and Claude chats move on their next send; shipping needs
+Runtime, desktop and iOS in a set order (§15.13). The §11 deletions are phase 4b.
+
 ## 14. Owner decisions
 
 D1–D9 were DECIDED by the owner on 2026-11-26; D10 and the D2/D4 follow-ups on 2026-11-27. "Reverses" marks where the decision is
@@ -1232,3 +1236,116 @@ Claude Code: step 5's live run should see the translation of a short Chinese que
 native chat's title/progress readings leaving no new `.jsonl` in `~/.claude/projects/<key>/`,
 the parent's driver alive after a Fork, a no-model subagent on its parent's model, `/compact`
 in both clients' `/` menus, and VoiceOver reading "Stop".
+
+### 15.13 Refactor step 2: phase 4a, the native runtime on by default (2026-11-27)
+
+On `cypher/runtime-refactor-work` (commit only, on top of §15.12's `8d1bca1c`). §13 phase 4's
+first half: the flag defaults on and every Claude chat moves; the bridge and the §11 deletions
+stay (phase 4b, the next step).
+
+- **The default.** Settings → Agents → "Run Claude models natively" (`claudeNative` in
+  `harness-prefs.json`) reads as on when the device never touched it (`CLAUDE_NATIVE_DEFAULT`,
+  `crates/engine/src/registry.rs`), which is every install that comes from 0.4.10 (its prefs
+  file has no such key). The default is not written to the file; the owner's off is, and stays.
+  `CYPHER_CLAUDE_NATIVE=0/1` still overrides. The switch is the escape hatch for one release:
+  the row lost "(beta)", and its note no longer says "Existing chats keep their runtime" (false
+  since phase 3's handoff) but what it does and what off does. iOS has no such switch; nothing
+  else read the default (the desktop row shows what the host reports).
+- **Only with a driver to run.** Until now the hidden `claude-code` slot counted as available
+  whenever the engine had a Runtime directory. With the default on, a new desktop on any
+  released Runtime (1.5.2.6 and older carry no `claude-driver/`) would have routed every
+  Claude chat, and moved every bridge chat, onto a runtime that cannot start ("the Claude
+  runtime driver … is not in this Runtime"). The slot now has a real presence probe
+  (`ClaudeHarness::installed`: `claude-driver/main.mjs`, or `CYPHER_CLAUDE_DRIVER`, plus Node),
+  and `claude_native()` and `available` hold only while it passes. Routing asks per send (a
+  stat or two), so the Runtime update that brings the driver turns the flag on without a
+  restart, and until then Claude chats stay on Pi's bridge. This is the desktop's
+  min-Runtime gate (no version number is compared; the capability is checked).
+- **Every Claude chat moves on its next send, through phase 3's path** (`native::runtime_switch`,
+  §15.8), now without the owner doing anything: a `claude-bridge/*` chat with history gets a
+  fresh CC session briefed with its turns and the notice "Continued on Claude Code from the
+  earlier conversation"; later sends resume that session with no brief, even when the client
+  still sends the old `claude-bridge/*` pick. An unmarked `claude-code`
+  chat (the retired CLI harness) is briefed the same way; its CLI session id is not resumed.
+  A Pi chat on any other model is untouched.
+- **New Claude chats are native from their first run.** A client creates the row as `pi` +
+  `claude-bridge/<model>` (shipped clients can write nothing else); the host stamps the marker
+  and the row's config (`claude-code`, the CC id) when it first dispatches the chat, before any
+  harness session exists (`route_claude_native`, `fresh`). A row created without a config (a
+  client whose catalogue had not loaded) gets the same from its first send's pick. A no-model
+  child of a native parent is stamped at row creation (`child_launch`, §15.12), a child naming
+  a `claude-bridge/*` model at its first run like any chat. So the marker is set at the first send, not
+  when the row is written; between the two the chat is an unsent Pi row, which every client
+  shows and drives as before.
+- **Switched off** (unchanged from §15.8, now tested as the escape hatch): a new Claude chat and
+  a bridge chat that has not moved run on Pi without a handoff; an unmarked `claude-code` chat
+  goes to Pi's `claude-bridge/<id>` with its history briefed; a chat that already moved stays
+  native (picking a non-subscription Pi model is still the way it hands off to Pi). Switched on
+  again, a bridge chat that stayed on Pi moves on its next send.
+- **Old clients.** No wire shape changed in this step: `ClaudeNativeSetting` keeps its four
+  fields (old clients never ask for it), the chat row and the events are phase 3's.
+  `crates/proto/src/agent.rs`, `view/tool_chips.rs`, `crates/doc/src/parts.rs` and iOS's
+  `Transcript/` and `Sync/SessionStore.swift` are still byte-identical to `ff27ee87` (desktop
+  0.4.10, iOS 51), so `crates/doc/tests/old_client_decode.rs` (2) and
+  `crates/proto/tests/native_chat_decode.rs` (2) still run the shipped decoders; both pass. What
+  changes for old clients is how often they see a native chat: from now on every Claude chat of
+  an updated host. §15.10 lists what each shows; for iOS 51 it is read-only.
+- **Shipping: Runtime, desktop and iOS together, in this order.**
+  - *iOS first.* Build 51 treats every non-Pi chat as read-only ("Read-only session · iOS
+    supports Pi"): no send, steer, Stop, answers to questions or Needs you cards, comments or
+    fork on a native chat. With the default on, a host turns every Claude chat native on its
+    next send, including a chat started from the phone. **No gate covers this**: hosts do not
+    know a phone's build, and nothing forces an iOS update. So an iOS build with
+    `Chat.isControllable` (§15.10; the next build after 51) must be out on TestFlight and the App
+    Store, and installed, before a desktop with this default reaches users. If that order cannot
+    be kept, the default must ship off (one constant) and flip in the following desktop release.
+  - *Runtime with or before the desktop.* The desktop's gate is the driver check above: a new
+    desktop on Runtime 1.5.2.6 keeps Claude chats on Pi until the Runtime that carries
+    `claude-driver/` installs. The Runtime's own gate is `pi-runtime/release.json`
+    `minimumCypherVersion` (0.4.9 today; the engine refuses a Runtime that needs a newer Cypher,
+    and `release.py publish-runtime` refuses one that needs more than the oldest published
+    desktop). Older desktops never start the driver (their engine has no `claude-code` slot), so
+    the driver itself does not need it raised; whether other Runtime changes on this branch do
+    was not checked here (release checklist).
+  - The release notes draft says the same (`docs/releases/next.md`).
+- **Tests.** Engine lib (registry units): `the_claude_slot_is_hidden_and_the_flag_persists`
+  (default on, off persists, on again), `an_older_prefs_file_reads_as_the_default`,
+  `the_flag_is_off_while_the_runtime_has_no_driver` (and on, without a restart, once the probe
+  passes); the production-registry test asserts an empty Runtime is not available. Engine `it`
+  `turns/claude_native_default.rs` on phase 3's rig: `a_new_claude_chat_is_native_by_default`,
+  `legacy_claude_chats_move_to_native_on_their_next_send_after_the_upgrade` (two Pi turns with
+  the flag off as on 0.4.10, the prefs key removed and re-read as at boot, then the bridge chat
+  and an unmarked `claude-code` chat move with their history; a GPT chat stays),
+  `switched_off_claude_chats_stay_on_or_return_to_pi`. All three fail with
+  `CLAUDE_NATIVE_DEFAULT = false` (checked). Tests that assumed the old default now turn the
+  flag off first (`flag_off_changes_nothing`,
+  `a_chat_that_already_ran_on_pi_hands_off_once_the_flag_is_on`,
+  `legacy_chats_hand_off_on_their_next_send`).
+- **A flaky test from §15.12, fixed.**
+  `a_native_chats_one_shot_runs_are_marked_so_nothing_of_them_is_kept` asserted exactly one
+  one-shot run, but the titler runs at dispatch and again at Done when the first title has not
+  landed (`titles::maybe_generate`'s retry): a full `it` run saw two (it passed 15 of 15 runs
+  alone). It now checks that each of the one or two is a marked title run.
+- **Gates** (lean builds, one at a time): `cargo fmt --check` and workspace `clippy
+  --all-targets -D warnings` clean; cypher-harness lib 106 + claude 19 + mock 6 + pi 66 +
+  shell_env 1; cypher-proto 128 + 9 vector/decode tests; cypher-rpc 19 + 26 (2 ignored);
+  cypher-doc `old_client_decode` 2; cypher-engine lib 455 (2 ignored), `it` 356 + the 6
+  sandbox-only tests (terminals, diff sync, relay terminal stream: `openpty` is refused in the
+  sandbox), which pass outside it; cypher-ui 1278 (1 ignored); `npm --prefix pi-runtime test`
+  509/0 and `scripts/check.sh runtime` green; `swift-format lint --strict` clean; CypherTests
+  747 on the plan's iPhone 17 Pro (iOS 27.2) simulator; `scripts/package-pi-runtime.sh`, every
+  staged suite: 26 suites, 355 tests, 354 pass, 1 skip (the real web search through Claude
+  Code, as before), 0 fail, 0 todo.
+- **Not done here / open.**
+  - The escape hatch only reaches chats that have not moved: a chat that moved stays native
+    with the switch off (§15.8's rule, kept). And phase 4b deletes the bridge (§11), after
+    which Pi has no Claude-subscription provider for the switch to fall back to. §13 says the
+    switch is kept for one release *and* the bridge is deleted in phase 4; both cannot hold in
+    one release. The owner decides: keep the bridge packages until the release that removes
+    the switch, or remove the switch with the bridge.
+  - Paths that dispatch without `route_run` still run a Claude chat where its row says, with no
+    handoff: a temporary Side Chat (Pi-only, §15.10), the answer to a question whose run is
+    gone, and Context recovery's resend. A bridge chat that has not moved yet gets its first
+    native turn on the next ordinary send. After phase 4b those Pi-side paths have no bridge.
+  - Nothing ran live; step 5 sees the move of a real bridge chat on a fresh instance with no
+    `harness-prefs.json` key.
