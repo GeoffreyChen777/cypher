@@ -1095,3 +1095,55 @@ On `cypher/runtime-redesign-phase3` (commit only), the four driver gaps of §15.
   child finish, send the parent anything: the `[background subagent done]` message must follow
   that prompt once, and not again on the next driver. Usage notice: visible whenever the account
   is past a warning threshold; it must read "Claude: N% of weekly limit" on both runtimes.
+
+### 15.11 Phase 3 live checklist (2026-11-27)
+
+Private dev instance `claude-native-3` in **dev** mode (data `~/.cypher-development/dev-{engine,ui}-claude-native-3`;
+dev mode because the simulator reaches the engine through a local Edge, `wrangler dev` on
+127.0.0.1:27640), real Pi harness, Runtime 1.5.2.6 staged from step 3's package of this
+branch (`…/phase3/runtime-stage/`), `RUST_LOG=cypher_harness=debug`, Haiku 5.5 at Low on the
+owner's subscription. Permission control was switched on with `SetPiPermissionSettings`
+(`enabled: true`) and the flag with `SetClaudeNative`, which writes the instance's
+`harness-prefs.json` (not `CYPHER_CLAUDE_NATIVE`), so it could be flipped mid-test. iOS: the
+`CypherDev` bundle on the simulator "Cypher Phase3 Step4", driven by `ScreenshotRigUITests` with
+the new `CYPHER_SHOT_BUNDLE` mode (taps, typing, mid-sequence shots against the live app).
+Shots: `~/.cypher-development/runtime-redesign/phase3/shots/` (`NN…` desktop, `ios-…` phone).
+
+| # | Item | Result |
+|---|------|--------|
+| 1 | iOS on a native chat | **Seen.** Controllable (composer, fork/restart buttons; `ios-01b`); model + effort chip "Claude Haiku 5.5 1M · Low" (`ios-01c`); picker headed CLAUDE SUBSCRIPTION with Thinking Low…Max (`ios-01l`); `ask_user` panel answered from the phone (`ios-01e`, `ios-01f`); a steer folded into the running turn and honoured ("Your colour is Red. KIWI", `ios-01g`, `ios-01h`); Stop during `sleep 120` (`ios-04a`, `ios-04b`: "Ran 1 command · 1 failed", no `sleep` left); `/` menu lists `/fast` (`ios-01k`) and, after the fix below, reads back the toggled value (`ios-12a`, `ios-12b`). |
+| 2 | Fork and Restart from here | **Seen.** Fork before "What is 2+2?" → "forky — Fork" answers AMBER (`02a`, `02b`), CC id `70d2063c…` ≠ parent `38096c2e…`, new `.jsonl`; the parent had no sidecar yet (it is written lazily), so none was copied. Restart from here (`02c`–`02e`): "Conversation restarted — 4 messages removed", the edited prompt is answered with AMBER and no memory of the removed turns, new CC id `3fc28864…` with its own `.jsonl` and the parent's sidecar copied (`3fc28864….cypher.jsonl`). |
+| 3 | Compact | **Seen, typed only.** Neither client offers `/compact` for a native chat (desktop: "No matching commands", `03a`; iOS lists only `/fast`). `/compact` typed and sent: a command row and the "Context compacted" notice (`03b`); later turns in that chat worked. |
+| 4 | Interrupt mid-tool | **Seen** from the phone (item 1, `ios-04b`). |
+| 5 | `kill -9` of the driver | **Seen** (`05`). Driver pid checked by env (`CYPHER_CHAT_ID`, `CYPHER_DATA_DIR`, parent = the instance's engine); after the kill nothing was left in its process group (the CC child went too); the next send started a new driver on the same CC session `58b31a57…` and remembered `LONG-DONE`. |
+| 6 | 15-minute bash | **Seen** (`06`): a 15 × `sleep 60` loop, "Worked for 15m 12s", answer `LONG-DONE`. |
+| 7 | Parallel subagents | **Seen** (`07a`). Native child (flag on, `claude-sdk`) and Pi child (flag switched off between the two calls: the §15.7 trick, `claude-bridge/claude-haiku-5-5` on Pi) ran in parallel from a native parent. A profile `smoke` (`tools: read, bash`, no `thinking`) in the instance's agent dir: the native child had `Read`, `mcp__cypher__bash` + memory tools + `request_permission`; the Pi child bash/read + memory + squad messaging; both at Low, the parent's chip. The native child's driver was alive 5 s after its answer and gone at the next poll (78 s). |
+| 8 | Background result after the parent's driver closed | **Seen** (`08a`). SIGTERM to the parent's driver only (env checked); the child finished; the next send to the parent got the result (sidecar `completed` → `resultInjected: true`; one delivery in the CC transcript); the send after that did not repeat it. A third driver was not tried. |
+| 9 | Claude → Pi → Claude | **Partly seen** (`09`). No Pi model outside the Claude subscription works on this instance, so the Pi side could not answer: switching the (now native) chat to a non-subscription id handed off ("Continued on Pi from the earlier conversation" in the status row, Pi resumed the chat's earlier Pi session) and failed "Model not found"; switching back to `claude-bridge/claude-haiku-5-5` showed "Continued on Claude Code from the earlier conversation", kept CC id `cbc45c8a…` and knew the earlier codeword. "The agent knows the earlier turns" on Pi was not seen. Stand-ins that do not work: the mock harness (handoff needs a run on `pi`), the flag switched off (a marked chat stays native), a `models.json` provider on the bridge's api ("No API provider registered for api: claude-bridge"). Pi → Claude: item 10. |
+| 10 | Legacy bridge chat → native | **Seen** (`10`): created on Pi (`claude-bridge/claude-haiku-5-5`, flag off), flag on, next send ran native (`claude-sdk`), "Continued on Claude Code from the earlier conversation", answered TULIP from the Pi turns. |
+| 11 | Translation both ways | **Failed (input side).** Settings via `SetPiTranslationSettings` (the chat's model listed, `claude-bridge/claude-haiku-5-5` as translation model, source `auto`). The answer came back translated into Chinese (`11`), but the input "translation" was an answer: sidecar `cypher-translation-input` `translated` = "Recursion is a method where a function solves …", so Claude Code received a definition instead of the question and replied to that. The input translation is not shown on the desktop transcript either. |
+| 12 | Fast mode from the `/` menu | **Seen** (`12a`–`12f`). With no live driver the toggle waited and the next start carried it (sidecar `cypher-fast-mode.requested` + state `true`, the `extra_usage_disabled` warning, `12c`); with a live driver `level {fastMode}` landed within a second (sidecar state `false`, notice "Fast mode disabled.", `12f`). Bug found and fixed: before the next start the menu read the old value back (commit `8805d8cb`). The driver's stderr logs nothing for `level`; the sidecar and the notices were the evidence. |
+| 13 | Artifact publish and delete ask | **Seen** (`13a`–`13d`): both asked, Allow once each, published then deleted. |
+| 14 | A Pi chat unchanged | **Tested only.** `pi-plain` (Pi, created with the flag off, a non-subscription model) stayed Pi with the flag on (`runtime: null`, harness `pi`), but it cannot answer on this instance (no such model works); a Pi chat on a Claude-subscription model is item 10 by design. |
+
+Commits: `8805d8cb` (engine + harness: `Harness::pending_fast_mode`; `PiSessionModes` prefers a
+toggle still waiting for the next start; harness `tests/claude.rs` and engine
+`the_slash_menu_reads_and_sets_a_native_chats_fast_mode` extended, both green; fmt + clippy clean),
+`75232f5b` (iOS rig: drive an installed bundle). Verified live after an engine restart
+(`ios-12b`).
+
+Bugs left:
+
+- **Translation input via a Claude-subscription translation model** (item 11): Haiku 5.5 through
+  the one-off `query()` answers a short Chinese request instead of translating it, even with
+  `translationSystemPrompt`. Likely the same on Pi with that model (same prompt, not tried).
+  Candidate fix: frame the payload (tagged block plus "translate, never answer") and unwrap it.
+- **A child with no model** (profile and call name none) gets `model: null` and runs on Pi with
+  Pi's default model, not its parent's model or runtime; a native parent's children are
+  native only when a `claude-bridge/*` model is named.
+- iOS Stop button has no accessibility label (only the value "N% context used").
+- One-off Claude Code queries (the progress reporter's "You are watching an AI coding agent…")
+  were saved as transcripts in the project's `~/.claude/projects/<key>/` (≈25 files of
+  ≈230 KB in 45 min), so they appear in `claude --resume`. Source not traced.
+- After Fork the parent's parked driver was gone (the next send resumed normally); not
+  investigated.
