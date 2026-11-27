@@ -276,6 +276,17 @@ impl SideChats {
         let harness = request
             .harness
             .unwrap_or_else(|| self.inner.doc_host.harness_for(side_chat_id));
+        // A Claude-subscription pick runs on the Claude runtime, as a chat's
+        // first run does (docs/design/runtimes.md §15.14): a temporary chat
+        // has no row to mark, so every send is routed by its pick.
+        let (harness, _) = crate::registry::route_claude_native(
+            false,
+            None,
+            true,
+            self.inner.sessions.claude_native(),
+            harness,
+            &mut request,
+        );
         // The harness override rides the request; clear it so the resolved
         // value is what dispatch records, exactly like the durable path.
         request.harness = Some(harness);
@@ -408,6 +419,28 @@ impl SideChats {
                 record.promoting = false;
             }
             return Err(err);
+        }
+
+        // A side chat that ran on the Claude runtime becomes a native chat
+        // (the row copied the parent's config; the marker and its run's
+        // config say what it is now).
+        if let Some(request) = self.inner.sessions.last_request(side_chat_id)
+            && request.harness == Some(cypher_proto::HarnessId::ClaudeCode)
+        {
+            let ws = &self.inner.workspace;
+            if let Err(err) = ws.set_chat_runtime(side_chat_id, cypher_proto::CLAUDE_SDK_RUNTIME) {
+                tracing::warn!(chat = %side_chat_id, error = %err, "native marker of a promoted side chat failed");
+            }
+            let config = cypher_proto::ChatConfig {
+                harness: cypher_proto::HarnessId::ClaudeCode,
+                model: request.model.clone(),
+                reasoning: request.reasoning,
+                model_options: request.model_options.clone(),
+                sandbox: request.sandbox,
+            };
+            if let Err(err) = ws.set_chat_config(side_chat_id, &config) {
+                tracing::warn!(chat = %side_chat_id, error = %err, "config of a promoted side chat failed");
+            }
         }
 
         // (5) Backfill public status + harness session, then retire the

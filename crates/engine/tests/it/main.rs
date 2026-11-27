@@ -71,6 +71,7 @@ mod turns {
     mod claude_native;
     mod claude_native_default;
     mod claude_native_phase3;
+    mod claude_subscription_routes;
     mod command_dismissal;
     mod command_signatures;
     mod context_recovery;

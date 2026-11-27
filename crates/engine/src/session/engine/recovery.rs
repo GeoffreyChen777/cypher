@@ -228,7 +228,9 @@ impl SessionsEngine {
                 request.prompt = prompt_text;
                 request.resume = None; // dispatch re-injects the remembered session
                 request.attachments = Vec::new();
-                let harness_id = host.harness_for_request(&chat_id, &request);
+                // Routed like any send (a Claude-subscription chat runs on
+                // the Claude runtime, §15.14).
+                let harness_id = host.route_run(&sessions, &chat_id, &mut request);
                 match sessions
                     .dispatch(&chat_id, harness_id, request, Some(user_id))
                     .await

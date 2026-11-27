@@ -93,9 +93,10 @@ pub trait HandoffSummarizer: Send + Sync {
     async fn summarize(&self, older: &str, cwd: &str) -> Option<String>;
 }
 
-/// The production summarizer: one bounded one-shot Pi run on the Context
+/// The production summarizer: one bounded one-shot run on the Context
 /// recovery model (Settings → Context recovery), like its own "already done"
-/// summary. No model configured: `None`.
+/// summary; a Claude-subscription model runs on the Claude runtime
+/// ([`crate::registry::one_shot_route`]). No model configured: `None`.
 pub struct RecoveryModelSummarizer {
     pub registry: Arc<crate::registry::HarnessRegistry>,
     pub settings: crate::session::context_recovery::ContextRecoverySettingsStore,
@@ -110,10 +111,11 @@ impl HandoffSummarizer for RecoveryModelSummarizer {
         if model.trim().is_empty() {
             return None;
         }
-        let harness = self.registry.resolve(HarnessId::Pi).ok()?;
+        let (harness_id, model) = self.registry.one_shot_route(&model);
+        let harness = self.registry.resolve(harness_id).ok()?;
         let request = cypher_proto::RunRequest {
             prompt: format!("{SUMMARY_INSTRUCTION}\n\n<conversation>\n{older}</conversation>"),
-            harness: Some(HarnessId::Pi),
+            harness: Some(harness_id),
             model: Some(model),
             reasoning: None,
             model_options: serde_json::Map::new(),

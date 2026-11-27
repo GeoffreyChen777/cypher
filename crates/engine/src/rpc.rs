@@ -310,8 +310,10 @@ impl EngineRpc {
         timeout: Duration,
         missing: &'static str,
     ) -> Result<(), RpcError> {
-        let harness = self.registry.resolve(HarnessId::Pi).map_err(failed)?;
-        let available = tokio::time::timeout(timeout, harness.models())
+        // The catalogue the pickers list: Pi's, with the Claude runtime's
+        // models under the Claude subscription's name (helper models run
+        // where they are served, `registry::one_shot_route`).
+        let available = tokio::time::timeout(timeout, self.registry.list_models(HarnessId::Pi))
             .await
             .map_err(|_| RpcError::Failed("Model catalog timed out".into()))?
             .map_err(failed)?

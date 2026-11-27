@@ -167,6 +167,18 @@ pub fn native_claude_model(picked: Option<&str>, chat_model: Option<&str>) -> Op
     picked.and_then(cc).or_else(|| chat_model.and_then(cc))
 }
 
+/// Where a one-shot run of a configured helper model goes (the title model,
+/// Context recovery's model, the handoff summary): a Claude-subscription
+/// pick (`claude-bridge/<id>`) runs on the Claude runtime as its CC id, any
+/// other model on Pi (docs/design/runtimes.md §15.14). `claude_runtime`:
+/// whether the Runtime has the driver.
+pub fn one_shot_route(model: &str, claude_runtime: bool) -> (HarnessId, String) {
+    match cypher_proto::claude_subscription_model(model) {
+        Some(cc) if claude_runtime => (HarnessId::ClaudeCode, cc.to_owned()),
+        _ => (HarnessId::Pi, model.to_owned()),
+    }
+}
+
 /// Phase 2a's routing rule for a run the host is about to dispatch
 /// (docs/design/runtimes.md §13; the picker group of its own is phase 2b):
 ///
@@ -341,6 +353,17 @@ impl HarnessRegistry {
         }
         env_flag(cypher_env::var(CLAUDE_NATIVE_ENV))
             .unwrap_or_else(|| self.prefs().claude_native.unwrap_or(CLAUDE_NATIVE_DEFAULT))
+    }
+
+    /// Whether the Claude runtime can run here: its slot is there and the
+    /// installed Runtime has the driver (a stat or two; never spawns).
+    pub fn claude_runtime_installed(&self) -> bool {
+        self.installed_for(HarnessId::ClaudeCode)
+    }
+
+    /// [`one_shot_route`] on this device.
+    pub fn one_shot_route(&self, model: &str) -> (HarnessId, String) {
+        one_shot_route(model, self.claude_runtime_installed())
     }
 
     /// The device's setting itself (what Settings shows), and whether a dev

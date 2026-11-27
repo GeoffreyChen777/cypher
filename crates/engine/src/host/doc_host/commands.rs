@@ -435,7 +435,10 @@ impl DocHost {
                 "orphaned input resolve failed");
         }
         sessions.input_closed(chat_id, request_id);
-        let harness = self.harness_for_request(chat_id, &request);
+        // Routed like any send: a Claude-subscription chat runs on the Claude
+        // runtime (and a legacy one hands off), whatever the remembered
+        // request or the row says (docs/design/runtimes.md §15.14).
+        let harness = self.route_run(sessions, chat_id, &mut request);
         sessions
             .dispatch_augmented(chat_id, harness, request, None, None)
             .await?;

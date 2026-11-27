@@ -33,8 +33,8 @@ pub(super) struct Run {
 }
 
 type Log = Arc<Mutex<Vec<Run>>>;
-/// Every one-shot run (`RunHostContext::one_shot`): harness and prompt.
-type OneShots = Arc<Mutex<Vec<(HarnessId, String)>>>;
+/// Every one-shot run (`RunHostContext::one_shot`): harness, prompt, model.
+type OneShots = Arc<Mutex<Vec<(HarnessId, String, Option<String>)>>>;
 /// Open streams of parked runs, by chat.
 type OpenStreams = Arc<Mutex<Vec<(String, mpsc::UnboundedSender<AgentEvent>)>>>;
 
@@ -77,7 +77,10 @@ fn rig_with(claude_parks: bool) -> Rig {
         move |request: RunRequest, controls: cypher_harness::RunControls| {
             let chat = controls.host.chat_id.clone().unwrap_or_default();
             if controls.host.one_shot {
-                one_shots.lock().unwrap().push((id, request.prompt.clone()));
+                one_shots
+                    .lock()
+                    .unwrap()
+                    .push((id, request.prompt.clone(), request.model.clone()));
             }
             if request.prompt.contains("concise 3-5 word title") {
                 return support::reply(id, &request, "title", "Title");
@@ -232,6 +235,11 @@ impl Rig {
         )
         .await;
         self.runs.lock().unwrap()[n].clone()
+    }
+
+    /// The one-shot runs so far: harness, prompt, model.
+    pub(super) fn one_shot_runs(&self) -> Vec<(HarnessId, String, Option<String>)> {
+        self.one_shots.lock().unwrap().clone()
     }
 
     pub(super) fn chat(&self, chat: &str) -> cypher_proto::Chat {
@@ -841,7 +849,7 @@ async fn a_native_chats_one_shot_runs_are_marked_so_nothing_of_them_is_kept() {
     .await;
     let one_shots = rig.one_shots.lock().unwrap().clone();
     assert!((1..=2).contains(&one_shots.len()), "{one_shots:?}");
-    for (harness, prompt) in &one_shots {
+    for (harness, prompt, _) in &one_shots {
         assert_eq!(*harness, HarnessId::ClaudeCode);
         assert!(prompt.contains("concise 3-5 word title"), "{prompt}");
     }

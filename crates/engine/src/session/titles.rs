@@ -173,11 +173,14 @@ impl TitleGenerator {
             },
             None => None,
         };
-        let harness_id = if configured.is_some() {
-            HarnessId::Pi
-        } else {
-            harness_id
+        // A configured model runs where it is served: a Claude-subscription
+        // one on the Claude runtime, any other on Pi.
+        let configured = configured.map(|model| self.inner.registry.one_shot_route(&model));
+        let harness_id = match &configured {
+            Some((harness, _)) => *harness,
+            None => harness_id,
         };
+        let configured = configured.map(|(_, model)| model);
         let harness = match self.inner.registry.resolve(harness_id) {
             Ok(harness) => harness,
             Err(err) => {

@@ -1104,8 +1104,10 @@ impl SessionsEngine {
         }
 
         // `claude-code` is the native Claude runtime only for chats marked
-        // so (D1); a legacy chat stays retired, as before.
+        // so (D1), and for a temporary Side Chat (no row; routed by its pick,
+        // §15.14); a legacy chat stays retired, as before.
         if harness_id == HarnessId::ClaudeCode
+            && !lock(&self.inner.ephemeral).contains(chat_id)
             && !self
                 .inner
                 .workspace()
