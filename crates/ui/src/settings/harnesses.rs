@@ -35,11 +35,19 @@ pub struct HarnessesPage {
     progress_task: Option<Task<()>>,
     runtime_status: Option<PiRuntimeStatus>,
     installing_runtime: bool,
-    /// "Run Claude models natively (beta)" on the selected device; `None`
-    /// until loaded, or when its engine predates the setting.
+    /// "Run Claude models natively" on the selected device (on by default
+    /// since phase 4a); `None` until loaded, or when its engine predates the
+    /// setting.
     claude_native: Option<ClaudeNativeSetting>,
     claude_native_task: Option<Task<()>>,
 }
+
+/// What Settings → Agents says under "Run Claude models natively": what it
+/// does (docs/design/runtimes.md §8, §15.13), and what switching it off
+/// does: an escape hatch kept for one release, it sends Claude chats that
+/// have not moved yet back to Pi, while a chat that already runs natively
+/// stays there.
+const CLAUDE_NATIVE_NOTE: &str = "Claude subscription chats run on Claude's own agent instead of Pi; older ones move over with their next message. When off, they run on Pi, except chats that already moved.";
 
 /// `GetClaudeNative` / `SetClaudeNative`'s reply (the engine's
 /// `registry::ClaudeNativeSetting`).
@@ -207,7 +215,7 @@ impl HarnessesPage {
                 "Off for this run of the app (CYPHER_CLAUDE_NATIVE)."
             }
         } else {
-            "New chats on a Claude subscription model run on Claude's own agent instead of Pi. Existing chats keep their runtime."
+            CLAUDE_NATIVE_NOTE
         };
         Some(
             widgets::section_card(theme)
@@ -222,10 +230,7 @@ impl HarnessesPage {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(widgets::row_title(
-                                    theme,
-                                    "Run Claude models natively (beta)",
-                                ))
+                                .child(widgets::row_title(theme, "Run Claude models natively"))
                                 .child(
                                     div()
                                         .mt(px(3.0))
