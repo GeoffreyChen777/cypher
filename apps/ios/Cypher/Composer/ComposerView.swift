@@ -301,8 +301,9 @@ struct ComposerView: View {
         }
         .task(id: "\(chat.id)/\(slashLevel != nil)") {
             // Each opening asks the host afresh: a `/fast` sent since flips
-            // the badge. Pi's switches only (composer.rs fetch_slash_modes).
-            guard slashLevel != nil, !sideChat, harness == "pi" else { return }
+            // the badge. A native Claude chat's host answers with its Fast
+            // mode; a host that can't leaves the badges off.
+            guard slashLevel != nil, !sideChat else { return }
             let deviceId = chat.deviceId
             await modes.load(chatId: chat.id) { try await model.piSessionModes(deviceId: deviceId, chatId: $0) }
         }
