@@ -1970,6 +1970,7 @@ impl Inner {
             owner_words: self.owner_words(chat_id),
             task_id: task,
             message_id: None,
+            native_fork: None,
         }
     }
 

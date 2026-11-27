@@ -139,6 +139,13 @@ pub struct StartConfig {
     pub fast_mode: Option<bool>,
     pub sandbox: cypher_proto::SandboxLevel,
     pub resume: Option<String>,
+    /// A fork (§9): resume `resume` with `forkSession: true`, cut after this
+    /// CC assistant uuid when set.
+    pub fork_session: bool,
+    pub resume_session_at: Option<String>,
+    /// A child's profile tools as the names the driver offers (§4, §6.4;
+    /// [`claude_tool_names`]); `None`: the chat's whole set.
+    pub tools: Option<Vec<String>>,
     pub append_system_prompt: Option<String>,
     pub mcp_servers: Map<String, Value>,
     pub bot_tools_module: Option<String>,
@@ -156,8 +163,9 @@ impl StartConfig {
                 "fastMode": self.fast_mode,
                 "sandbox": self.sandbox,
                 "resume": self.resume,
-                "resumeSessionAt": null,
-                "forkSession": false,
+                "resumeSessionAt": self.resume_session_at,
+                "forkSession": self.fork_session,
+                "tools": self.tools,
                 // D2's fallback (probe d): CC's own ~/.claude.
                 "configDir": null,
                 "appendSystemPrompt": self.append_system_prompt,
@@ -180,6 +188,37 @@ pub fn answer_frame(request_id: &str, answers: &[UserInputAnswer]) -> Value {
 
 pub fn level_frame(sandbox: cypher_proto::SandboxLevel) -> Value {
     json!({ "type": "level", "sandbox": sandbox })
+}
+
+/// The `/` menu's Fast mode toggle for a live driver (§7.1: `level
+/// {fastMode}` sets a value; `/fast` would be a prompt that flips it).
+pub fn fast_mode_frame(enabled: bool) -> Value {
+    json!({ "type": "level", "fastMode": enabled })
+}
+
+/// A profile's Pi tool names (`agents/<name>.md` `tools`, §6.4) as the names
+/// a Claude chat offers, through §4's table: Pi's `read`/`find`/web tools are
+/// CC's built-ins (D3), `todo` is `TodoWrite`, everything else is the Cypher
+/// tool of that name (`mcp__cypher__<name>`); an `mcp__…` name or a CC
+/// built-in name passes as written. Order kept, duplicates dropped.
+pub fn claude_tool_names(pi_tools: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in pi_tools.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
+        let mapped = match name {
+            "read" => "Read".to_owned(),
+            "find" | "glob" => "Glob".to_owned(),
+            "web_search" | "websearch" => "WebSearch".to_owned(),
+            "web_fetch" | "webfetch" => "WebFetch".to_owned(),
+            "todo" | "todo_write" => "TodoWrite".to_owned(),
+            _ if name.starts_with("mcp__") => name.to_owned(),
+            _ if name.chars().next().is_some_and(char::is_uppercase) => name.to_owned(),
+            _ => format!("{CYPHER_TOOL_PREFIX}{name}"),
+        };
+        if !out.contains(&mapped) {
+            out.push(mapped);
+        }
+    }
+    out
 }
 
 pub fn interrupt_frame() -> Value {

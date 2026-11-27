@@ -41,6 +41,7 @@
      "resume": null,
      "resumeSessionAt": null,
      "forkSession": false,
+     "tools": null,
      "configDir": null,
      "appendSystemPrompt": "…the Cypher addendum (§7), byte-stable across turns…",
      "mcpServers": {
@@ -56,7 +57,7 @@
      "translation": null
     }
    },
-   "notes": "camelCase. `model` is the model id from the picker (a Claude-subscription model); `reasoning` is a ReasoningLevel word or null; `sandbox` a SandboxLevel. `resume` = the CC session id to resume (from the last Done.sessionId); with `resumeSessionAt` (a CC assistant uuid) and `forkSession: true` this is §9's edit/fork. `configDir` = CLAUDE_CONFIG_DIR for the CC child, i.e. where CC keeps this chat's transcript (D2, §10). Phase 2a sends null (CC's default ~/.claude): probe d (2026-11-26) showed Keychain OAuth does not follow a non-default CLAUDE_CONFIG_DIR (`Not logged in`, apiKeySource none), so D2 fell back to ~/.claude; the field stays so a Cypher-owned dir can be switched on later without a wire change. `mcpServers` = the owner's servers (Settings → MCP) in the SDK's McpServerConfig shape; the driver adds its own in-process `cypher` server and refuses a user server named `cypher`. `botToolsModule`/`memoryToolsModule` = the app-shipped descriptor files the engine already writes for Pi's -e (§6.1), null when the run has none. `translation` = the translation config for §7.1 (shape fixed by the translation step; null = off). Unknown keys are ignored (additive)."
+   "notes": "camelCase. `model` is the model id from the picker (a Claude-subscription model); `reasoning` is a ReasoningLevel word or null; `sandbox` a SandboxLevel. `resume` = the CC session id to resume (from the last Done.sessionId); with `resumeSessionAt` (a CC assistant uuid) and `forkSession: true` this is §9's edit/fork. `tools` = a child chat's profile tools as CC names (`Read`, `Glob`, …, `mcp__cypher__<pi name>`; §4, §6.4), null = the chat's whole set. `configDir` = CLAUDE_CONFIG_DIR for the CC child, i.e. where CC keeps this chat's transcript (D2, §10). Phase 2a sends null (CC's default ~/.claude): probe d (2026-11-26) showed Keychain OAuth does not follow a non-default CLAUDE_CONFIG_DIR (`Not logged in`, apiKeySource none), so D2 fell back to ~/.claude; the field stays so a Cypher-owned dir can be switched on later without a wire change. `mcpServers` = the owner's servers (Settings → MCP) in the SDK's McpServerConfig shape; the driver adds its own in-process `cypher` server and refuses a user server named `cypher`. `botToolsModule`/`memoryToolsModule` = the app-shipped descriptor files the engine already writes for Pi's -e (§6.1), null when the run has none. `translation` = the translation config for §7.1 (shape fixed by the translation step; null = off). Unknown keys are ignored (additive)."
   },
   {
    "name": "send: a user message (first prompt, steer, or a parked chat's next turn)",

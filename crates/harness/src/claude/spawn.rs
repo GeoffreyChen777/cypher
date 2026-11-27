@@ -193,16 +193,46 @@ impl ClaudeHarness {
             Some(_) => Some(crate::pi::memory_tools_module().map_err(HarnessError::Io)?),
             None => None,
         };
+        let resume = request.resume.clone().filter(|id| !id.is_empty());
+        // A fork needs the parent's session; without one it is a fresh start.
+        let fork = host.native_fork.as_ref().filter(|_| resume.is_some());
+        let chat = host.chat_id.as_deref().unwrap_or_default();
+        // The run's own request wins; else a `/` menu toggle made while no
+        // driver was live (taken once).
+        let fast_mode = request
+            .model_options
+            .get(cypher_proto::FAST_MODEL_OPTION)
+            .and_then(Value::as_bool)
+            .or_else(|| crate::lock(&self.pending_fast).remove(chat));
+        let tools = match &host.profile {
+            // As a Pi child's `--tools`: the profile's list, the memory tools
+            // when the run has memory, `request_permission` beside file
+            // tools (no messaging tools: a Claude child has no channel yet).
+            RunProfile::Child(child) if !child.tools.is_empty() => {
+                let mut tools = child.tools.clone();
+                if host.memory_prompt.is_some() {
+                    for tool in cypher_proto::MEMORY_TOOLS {
+                        if !tools.iter().any(|t| t == tool) {
+                            tools.push(tool.to_string());
+                        }
+                    }
+                }
+                Some(super::wire::claude_tool_names(
+                    &crate::pi::with_permission_tool(tools),
+                ))
+            }
+            _ => None,
+        };
         Ok(StartConfig {
             cwd: request.cwd.clone(),
             model: cc_model(request.model.as_deref()),
             reasoning: request.reasoning,
-            fast_mode: request
-                .model_options
-                .get(cypher_proto::FAST_MODEL_OPTION)
-                .and_then(Value::as_bool),
+            fast_mode,
             sandbox: request.sandbox,
-            resume: request.resume.clone().filter(|id| !id.is_empty()),
+            fork_session: fork.is_some(),
+            resume_session_at: fork.and_then(|fork| fork.resume_session_at.clone()),
+            tools,
+            resume,
             append_system_prompt: host.appended_prompt().map(|(_, prompt)| prompt),
             mcp_servers: owner_mcp_servers(self.agent_dir.as_deref()),
             bot_tools_module: bot_tools_module.map(|p| p.display().to_string()),

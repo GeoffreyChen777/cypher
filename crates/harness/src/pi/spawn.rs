@@ -76,7 +76,7 @@ const FILE_TOOLS: [&str; 6] = ["read", "write", "edit", "ls", "grep", "find"];
 const PERMISSION_TOOL: &str = "request_permission";
 
 /// `tools` plus `request_permission` when it names a file tool.
-fn with_permission_tool(mut tools: Vec<String>) -> Vec<String> {
+pub(crate) fn with_permission_tool(mut tools: Vec<String>) -> Vec<String> {
     if tools.iter().any(|t| FILE_TOOLS.contains(&t.as_str()))
         && !tools.iter().any(|t| t == PERMISSION_TOOL)
     {

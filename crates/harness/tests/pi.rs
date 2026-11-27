@@ -272,6 +272,7 @@ fn run_profiles_spawn_exact_args() {
         memory_prompt: Some("<memory>…</memory>".into()),
         owner_words: None,
         task_id: None,
+        native_fork: None,
         profile: RunProfile::Child(ChildRunEnv {
             system_prompt: "You review code.".into(),
             tools: vec!["read".into()],
@@ -305,6 +306,7 @@ fn run_profiles_spawn_exact_args() {
         memory_prompt: None,
         owner_words: None,
         task_id: None,
+        native_fork: None,
         profile: RunProfile::Child(ChildRunEnv {
             system_prompt: "You review code.".into(),
             tools: vec!["read".into(), "send_message".into()],
@@ -353,6 +355,7 @@ fn run_profiles_spawn_exact_args() {
             memory_prompt: None,
             owner_words: None,
             task_id: None,
+            native_fork: None,
             profile: RunProfile::Bot(BotRunEnv {
                 bot_id: "bot-1".into(),
                 origin,
@@ -412,6 +415,7 @@ fn run_profiles_spawn_exact_args() {
                     memory_prompt: None,
                     owner_words: None,
                     task_id: None,
+                    native_fork: None,
                     profile: RunProfile::Bot(BotRunEnv {
                         bot_id: "bot-1".into(),
                         origin: BotOrigin::Owner,
@@ -450,6 +454,7 @@ fn run_profiles_spawn_exact_args() {
                         memory_prompt: None,
                         owner_words: None,
                         task_id: None,
+                        native_fork: None,
                         profile: RunProfile::Bot(BotRunEnv {
                             bot_id: "bot-1".into(),
                             origin: BotOrigin::Owner,
@@ -478,6 +483,7 @@ fn run_profiles_spawn_exact_args() {
         memory_prompt: None,
         owner_words: None,
         task_id: None,
+        native_fork: None,
         profile: RunProfile::Bot(BotRunEnv {
             bot_id: "bot-1".into(),
             origin: BotOrigin::Peer,
@@ -698,6 +704,7 @@ fn subagents_with_file_tools_can_request_permission() {
             memory_prompt: None,
             owner_words: None,
             task_id: None,
+            native_fork: None,
             profile: cypher_harness::RunProfile::Child(cypher_harness::ChildRunEnv {
                 system_prompt: String::new(),
                 tools: tools.iter().map(|tool| tool.to_string()).collect(),
@@ -2798,6 +2805,7 @@ fn a_bot_working_directly_gets_its_roots_and_level() {
         memory_prompt: None,
         owner_words: None,
         task_id: None,
+        native_fork: None,
         profile: RunProfile::Bot(BotRunEnv {
             bot_id: "bot-1".into(),
             origin: BotOrigin::Owner,

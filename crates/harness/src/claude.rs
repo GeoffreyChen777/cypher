@@ -21,6 +21,7 @@
 pub mod reap;
 mod session;
 mod spawn;
+pub mod transcript;
 pub mod wire;
 
 pub use spawn::{DRIVER_ENTRY, ENV_LEVEL_FILE, ENV_PID_FILE, cc_model, pid_file};
@@ -70,6 +71,9 @@ pub struct ClaudeHarness {
     handshake_timeout: Duration,
     /// Each live run's control channel, by chat (for `level`).
     live: session::Live,
+    /// `/` menu Fast mode toggles made while the chat had no live driver:
+    /// the next start's `fastMode`.
+    pending_fast: Arc<Mutex<HashMap<String, bool>>>,
     next_token: AtomicU64,
 }
 
@@ -89,6 +93,7 @@ impl ClaudeHarness {
             close_grace: Duration::from_secs(3),
             handshake_timeout: Duration::from_secs(120),
             live: Arc::new(Mutex::new(HashMap::new())),
+            pending_fast: Arc::default(),
             next_token: AtomicU64::new(1),
         }
     }
@@ -190,6 +195,18 @@ impl Harness for ClaudeHarness {
         }
         if let Some((_, control)) = crate::lock(&self.live).get(chat_id) {
             let _ = control.send(wire::level_frame(level));
+        }
+        true
+    }
+    /// `level {fastMode}` to a live driver (§7.1); with none, the next
+    /// start's `fastMode` (the driver records it in the sidecar then).
+    fn set_fast_mode(&self, chat_id: &str, enabled: bool) -> bool {
+        let live = crate::lock(&self.live)
+            .get(chat_id)
+            .map(|(_, control)| control.send(wire::fast_mode_frame(enabled)).is_ok())
+            .unwrap_or(false);
+        if !live {
+            crate::lock(&self.pending_fast).insert(chat_id.to_owned(), enabled);
         }
         true
     }

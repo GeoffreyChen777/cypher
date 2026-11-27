@@ -782,3 +782,137 @@ async fn the_boot_sweep_kills_a_recorded_live_group() {
     assert!(!status.success());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
 }
+
+// ---- Phase 3 step 2: forks, child profiles, Fast mode (runtimes.md §6.4, §7.1, §9) ----
+
+/// A fork of a native chat (§9): the run resumes the parent's CC session
+/// with `forkSession: true`, cut at the assistant uuid the engine read from
+/// the transcript, so the new session id is the fork's own.
+#[tokio::test]
+async fn a_fork_resumes_the_parent_session_with_fork_session_and_resume_session_at() {
+    let rig = Rig::new();
+    let (mut controls, steer, _token) = with_host(controls_answering("x"), "fork-chat");
+    controls.host.native_fork = Some(cypher_harness::NativeFork {
+        resume_session_at: Some("a-turn-1-last".into()),
+    });
+    drop(steer);
+    let mut req = request("scenario:stream", Some("claude-bridge/claude-haiku-5-5"));
+    req.resume = Some("parent-sess".into());
+    let mut stream = rig.harness.run(req, controls).await.unwrap();
+    rest(&mut stream).await;
+    let config = &rig.frames_of("start")[0]["config"];
+    assert_eq!(config["resume"], "parent-sess");
+    assert_eq!(config["forkSession"], true);
+    assert_eq!(config["resumeSessionAt"], "a-turn-1-last");
+
+    // A fork with no parent session (empty-context fork) is a fresh start.
+    let empty_fork = RunHostContext {
+        native_fork: Some(cypher_harness::NativeFork {
+            resume_session_at: Some("x".into()),
+        }),
+        ..host("fork-2")
+    };
+    let frame = rig
+        .harness
+        .start_frame(&request("hi", Some("claude-haiku-5-5")), &empty_fork)
+        .unwrap();
+    assert_eq!(frame["config"]["forkSession"], false);
+    assert_eq!(frame["config"]["resumeSessionAt"], Value::Null);
+    // An ordinary resume is no fork.
+    let mut resumed = request("hi", Some("claude-haiku-5-5"));
+    resumed.resume = Some("own".into());
+    let frame = rig.harness.start_frame(&resumed, &host("plain")).unwrap();
+    assert_eq!(frame["config"]["resume"], "own");
+    assert_eq!(frame["config"]["forkSession"], false);
+}
+
+/// A child chat (§6.4): its profile's prompt is appended and its tools go
+/// to the driver through §4's table (plus `request_permission` beside file
+/// tools, as Pi's `--tools`).
+#[tokio::test]
+async fn a_child_run_carries_its_profile_prompt_and_tools() {
+    let rig = Rig::new();
+    let (mut controls, steer, _token) = with_host(controls_answering("x"), "child-chat");
+    controls.host.profile = RunProfile::Child(cypher_harness::ChildRunEnv {
+        system_prompt: "You review code. Never edit.".into(),
+        tools: vec!["read".into(), "grep".into(), "find".into(), "bash".into()],
+        model: None,
+        thinking: None,
+        channel_root: None,
+        run_id: "run-1".into(),
+        agent: "reviewer".into(),
+        child_index: 0,
+    });
+    drop(steer);
+    let mut stream = rig
+        .harness
+        .run(
+            request("scenario:stream", Some("claude-bridge/claude-haiku-5-5")),
+            controls,
+        )
+        .await
+        .unwrap();
+    rest(&mut stream).await;
+    let config = &rig.frames_of("start")[0]["config"];
+    assert_eq!(config["appendSystemPrompt"], "You review code. Never edit.");
+    let tools: Vec<&str> = config["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        tools,
+        [
+            "Read",
+            "mcp__cypher__grep",
+            "Glob",
+            "mcp__cypher__bash",
+            "mcp__cypher__request_permission"
+        ]
+    );
+    // A root chat names no tools: the chat's whole set.
+    let frame = rig
+        .harness
+        .start_frame(&request("hi", None), &host("root"))
+        .unwrap();
+    assert_eq!(frame["config"]["tools"], Value::Null);
+}
+
+/// The `/` menu's Fast mode toggle (§7.1): `level {fastMode}` to a live
+/// driver; with none, the next start's `fastMode` (taken once).
+#[tokio::test]
+async fn fast_mode_goes_to_a_live_driver_as_a_level_frame_else_to_the_next_start() {
+    let rig = Rig::new();
+    let (controls, steer, _token) = with_host(controls_answering("x"), "fast-chat");
+    let mut stream = rig
+        .harness
+        .run(
+            request("scenario:stream", Some("claude-bridge/claude-opus-5-5")),
+            controls,
+        )
+        .await
+        .unwrap();
+    until_done(&mut stream).await;
+    assert!(rig.harness.set_fast_mode("fast-chat", true));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(steer);
+    rest(&mut stream).await;
+    let levels = rig.frames_of("level");
+    assert_eq!(levels.len(), 1, "{levels:?}");
+    assert_eq!(levels[0]["fastMode"], true);
+    assert!(levels[0].get("sandbox").is_none());
+
+    // No live driver: the toggle waits for the chat's next start.
+    assert!(rig.harness.set_fast_mode("parked-chat", false));
+    let first = rig
+        .harness
+        .start_frame(&request("hi", None), &host("parked-chat"))
+        .unwrap();
+    assert_eq!(first["config"]["fastMode"], false);
+    let second = rig
+        .harness
+        .start_frame(&request("hi", None), &host("parked-chat"))
+        .unwrap();
+    assert_eq!(second["config"]["fastMode"], Value::Null, "taken once");
+}

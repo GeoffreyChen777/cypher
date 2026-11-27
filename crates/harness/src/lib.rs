@@ -85,6 +85,18 @@ pub struct RunHostContext {
     /// becomes the CC transcript uuid (docs/design/runtimes.md §9). `None`
     /// mints one.
     pub message_id: Option<String>,
+    /// The Claude runtime only: this run starts a FORK of the CC session in
+    /// `RunRequest::resume` (docs/design/runtimes.md §9): the driver resumes
+    /// it with `forkSession: true`, cut at `resume_session_at` when set, so
+    /// the new session id is the fork's own. Other harnesses ignore it.
+    pub native_fork: Option<NativeFork>,
+}
+
+/// Where a native Claude fork starts (§9): `resume_session_at` is the CC
+/// uuid of the last assistant entry kept (`None`: the whole session).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativeFork {
+    pub resume_session_at: Option<String>,
 }
 
 impl RunHostContext {
@@ -255,6 +267,12 @@ pub trait Harness: Send + Sync {
     /// this harness applies a level live; otherwise the engine ends a
     /// parked process launched at another level before its next turn.
     fn apply_level(&self, _chat_id: &str, _level: cypher_proto::SandboxLevel) -> bool {
+        false
+    }
+    /// Set a chat's Fast mode (the `/` menu's toggle) without a turn. `true`
+    /// when this harness takes it (live now, else at the chat's next start);
+    /// `false`: the harness has no such switch (Pi's goes through `/fast`).
+    fn set_fast_mode(&self, _chat_id: &str, _enabled: bool) -> bool {
         false
     }
     /// Drop cached model/command discovery so the next probe reflects a
