@@ -729,19 +729,23 @@ async fn a_native_session_under_another_cwd_is_copied_and_resumed() {
 
 /// §7.1: the `/` menu reads a native chat's Fast mode from its sidecar and
 /// sets it through the engine (`level {fastMode}` in the driver); a Pi chat
-/// keeps `/fast`.
+/// keeps `/fast`. §15.16: its `/orchestrate` state too (the driver records
+/// the entry Pi's command writes), so the menu's on/off badge shows it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_slash_menu_reads_and_sets_a_native_chats_fast_mode() {
     let rig = rig();
     let session = native_chat_with_two_turns(&rig, "fast", 0).await;
     let cwd = rig.chat("fast").harness_session_cwd.unwrap();
     assert_eq!(modes(&rig).await["fast"], false);
+    assert_eq!(modes(&rig).await["orchestrate"], false);
     let sidecar = cypher_harness::claude::transcript::sidecar_file(&rig.cc_root, &cwd, &session);
     write(
         &sidecar,
-        "{\"type\":\"gpt-fast-pi.state\",\"data\":{\"version\":1,\"enabled\":true},\"time\":\"t\"}\n",
+        "{\"type\":\"gpt-fast-pi.state\",\"data\":{\"version\":1,\"enabled\":true},\"time\":\"t\"}\n\
+         {\"type\":\"orchestrator-mode\",\"data\":{\"enabled\":true},\"time\":\"t\"}\n",
     );
     assert_eq!(modes(&rig).await["fast"], true, "the sidecar's state");
+    assert_eq!(modes(&rig).await["orchestrate"], true, "/orchestrate on");
 
     let reply = rig
         .client

@@ -111,14 +111,19 @@ pub fn read(session_file: Option<&Path>, agent_dir: &Path) -> PiSessionModes {
     }
 }
 
-/// A native Claude chat's modes (runtimes.md §7.1): Fast mode from its
-/// policy sidecar (the driver keeps Pi's state entry there), else the agent
-/// default; the Pi-only plugins report their defaults.
+/// A native Claude chat's modes (runtimes.md §7.1, §15.16): Fast mode and
+/// `/orchestrate` from its policy sidecar (the driver keeps Pi's entries
+/// there), else the agent default and off; the Pi-only plugins report their
+/// defaults.
 pub fn read_claude(sidecar: Option<&Path>, agent_dir: Option<&Path>) -> PiSessionModes {
+    use cypher_harness::claude::transcript::{sidecar_fast_mode, sidecar_switch};
     PiSessionModes {
         fast: sidecar
-            .and_then(cypher_harness::claude::transcript::sidecar_fast_mode)
+            .and_then(sidecar_fast_mode)
             .unwrap_or_else(|| agent_dir.is_some_and(default_fast)),
+        orchestrate: sidecar
+            .and_then(|path| sidecar_switch(path, ORCHESTRATE_ENTRY))
+            .unwrap_or(false),
         ..PiSessionModes::default()
     }
 }
@@ -330,6 +335,40 @@ mod tests {
         let modes: PiSessionModes =
             serde_json::from_str(r#"{"fast": true, "orchestrate": false}"#).unwrap();
         assert!(modes.fast && modes.codemode && !modes.explain);
+    }
+
+    /// A native chat's sidecar holds the driver's `{type, data}` lines; the
+    /// last of each switch wins (§15.16: `/orchestrate` as on Pi).
+    #[test]
+    fn a_native_chats_switches_come_from_its_sidecar() {
+        let agent = tempfile::tempdir().unwrap();
+        let sidecar = agent.path().join("s.cypher.jsonl");
+        assert_eq!(read_claude(Some(&sidecar), None), PiSessionModes::default());
+        let line = |kind: &str, enabled: bool| {
+            format!(
+                "{}\n",
+                serde_json::json!({"type": kind, "data": {"enabled": enabled}, "time": "t"})
+            )
+        };
+        std::fs::write(
+            &sidecar,
+            [
+                line(ORCHESTRATE_ENTRY, true),
+                line(FAST_ENTRY, true),
+                line("cypher-delegation.given", false),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        let modes = read_claude(Some(&sidecar), None);
+        assert!(modes.orchestrate && modes.fast && modes.codemode && !modes.explain);
+        let mut text = std::fs::read_to_string(&sidecar).unwrap();
+        text.push_str(&line(ORCHESTRATE_ENTRY, false));
+        std::fs::write(&sidecar, text).unwrap();
+        assert!(
+            !read_claude(Some(&sidecar), None).orchestrate,
+            "the last toggle wins"
+        );
     }
 
     #[test]

@@ -147,10 +147,17 @@ pub fn fork_at_end(entries: &[Entry]) -> ForkPoint {
 /// The chat's Fast mode as its sidecar last recorded it (`None`: never
 /// toggled, so the agent default stands).
 pub fn sidecar_fast_mode(path: &Path) -> Option<bool> {
+    sidecar_switch(path, FAST_STATE_ENTRY)
+}
+
+/// A per-chat switch as the sidecar last recorded it: the `data.enabled` of
+/// its last `entry` (Fast mode's state, `/orchestrate`'s `orchestrator-mode`,
+/// the entries Pi's plugins keep in a Pi session). `None`: never recorded.
+pub fn sidecar_switch(path: &Path, entry: &str) -> Option<bool> {
     let text = std::fs::read_to_string(path).ok()?;
     let mut fast = None;
     for line in text.lines() {
-        if !line.contains(FAST_STATE_ENTRY) {
+        if !line.contains(entry) {
             continue;
         }
         let Ok(value) = serde_json::from_str::<Value>(line) else {
@@ -162,7 +169,7 @@ pub fn sidecar_fast_mode(path: &Path) -> Option<bool> {
             .get("customType")
             .or_else(|| value.get("type"))
             .and_then(Value::as_str);
-        if kind == Some(FAST_STATE_ENTRY)
+        if kind == Some(entry)
             && let Some(enabled) = value.pointer("/data/enabled").and_then(Value::as_bool)
         {
             fast = Some(enabled);
