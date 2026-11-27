@@ -122,6 +122,13 @@ enum HarnessCatalog {
         return catalogId.hasPrefix(prefix) ? String(catalogId.dropFirst(prefix.count)) : catalogId
     }
 
+    /// Whether the host's catalog offers the model a chat's row names (the
+    /// status row's "model unavailable" check), under the chat's own ids.
+    static func chatModelAvailable(_ piModels: [ModelInfo], model: String?, harness: String) -> Bool {
+        guard let id = catalogModelId(model, harness: harness) else { return false }
+        return chatModels(piModels, harness: harness).contains { $0.id == id }
+    }
+
     static func providerGroups(_ models: [ModelInfo]) -> [ProviderGroup] {
         var order: [String] = []
         var byProvider: [String: [ModelInfo]] = [:]

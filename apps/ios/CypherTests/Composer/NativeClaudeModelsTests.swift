@@ -56,6 +56,12 @@ final class NativeClaudeModelsTests: XCTestCase {
                 XCTAssertEqual(
                     HarnessCatalog.providerGroups(models).map(\.id), [expect["provider"] as? String ?? ""],
                     "\(name): one group")
+                // One group, so ModelPickerSheet heads its card with the
+                // group's name (cypher-ui heads the plain list the same way).
+                let names = try XCTUnwrap(root["providerNames"] as? [String: String])
+                XCTAssertEqual(
+                    HarnessCatalog.providerGroups(models).map(\.name),
+                    [names[expect["provider"] as? String ?? ""] ?? ""], "\(name): its heading")
             }
         }
     }

@@ -80,6 +80,24 @@ struct Chat: Identifiable, Hashable {
     /// Claude runtime (a legacy `claude-code` chat is not).
     var isClaudeNative: Bool { runtime == "claude-sdk" }
 
+    /// entities.rs `is_controllable`: a chat a runtime of this release
+    /// drives, a Pi chat or a native Claude chat. The phone may send to it,
+    /// steer and stop it, answer its questions, pick its model and effort
+    /// and comment on it; any other (legacy) chat is read-only here.
+    /// protocol/vectors/chat-controls-v1.json `control`.
+    var isControllable: Bool {
+        switch config?.harness {
+        case "pi": return true
+        case "claude-code": return isClaudeNative
+        default: return false
+        }
+    }
+
+    /// entities.rs `is_forkable`: a chat its host can fork or restart from a
+    /// message (Pi only, until the engine forks native chats). Same vector,
+    /// `fork`.
+    var isForkable: Bool { config?.harness == "pi" }
+
     /// entities.rs `is_bot`: any workspace marker.
     var isBotChat: Bool { bot != nil }
 

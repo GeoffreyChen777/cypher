@@ -55,10 +55,12 @@ struct ComposerView: View {
 
     /// Whose model list this composer loads: Pi's, which also names a
     /// native Claude chat's models.
-    private var showsCatalog: Bool { harness == "pi" || chat.isClaudeNative }
+    private var showsCatalog: Bool { chat.isControllable }
 
+    /// A chat this release's runtimes drive (`Chat.isControllable`: Pi or a
+    /// native Claude chat), on a reachable host.
     private var canControl: Bool {
-        harness == "pi" && (model.demo != nil || (model.connected && model.deviceOnline(chat.deviceId)))
+        chat.isControllable && (model.demo != nil || (model.connected && model.deviceOnline(chat.deviceId)))
     }
 
     /// Slash commands skip the model gate, as on the desktop: `/compact`
@@ -74,7 +76,9 @@ struct ComposerView: View {
     /// The host's command names once its list has loaded, for telling a
     /// command from a message that merely starts with `/` (a path).
     private var knownCommands: Set<String>? {
-        guard commands.deviceId == chat.deviceId, !commands.loading, commands.error == nil else { return nil }
+        guard commands.deviceId == chat.deviceId, commands.harness == harness, !commands.loading,
+            commands.error == nil
+        else { return nil }
         return SlashCommandText.names(commands.commands)
     }
 
@@ -98,7 +102,7 @@ struct ComposerView: View {
     }
 
     private func loadCommands(force: Bool = false) async {
-        await commands.load(deviceId: chat.deviceId, force: force, fetch: model.listCommands)
+        await commands.load(deviceId: chat.deviceId, harness: harness, force: force, fetch: model.listCommands)
     }
 
     /// The `/` menu's list for the draft, nil while it's closed.
@@ -170,8 +174,8 @@ struct ComposerView: View {
 
     var body: some View {
         VStack(spacing: 6) {
-            if harness != "pi" {
-                Text("Read-only session · iOS supports Pi")
+            if !chat.isControllable {
+                Text("Read-only session · retired agent")
                     .font(Theme.sans(12))
                     .foregroundStyle(Theme.textMuted)
                     .padding(.horizontal, 20)
@@ -255,7 +259,7 @@ struct ComposerView: View {
                     ) {
                         showModelPicker = true
                     }
-                    .disabled(harness != "pi" || !canControl)
+                    .disabled(!canControl)
                     // Only Full access shows: an amber shield that opens the
                     // levels (pickers/render.rs).
                     if offersPermissions, permissionLevel.sandbox == PermissionLevel.fullAccess {
@@ -297,8 +301,8 @@ struct ComposerView: View {
         }
         .task(id: "\(chat.id)/\(slashLevel != nil)") {
             // Each opening asks the host afresh: a `/fast` sent since flips
-            // the badge.
-            guard slashLevel != nil, !sideChat else { return }
+            // the badge. Pi's switches only (composer.rs fetch_slash_modes).
+            guard slashLevel != nil, !sideChat, harness == "pi" else { return }
             let deviceId = chat.deviceId
             await modes.load(chatId: chat.id) { try await model.piSessionModes(deviceId: deviceId, chatId: $0) }
         }

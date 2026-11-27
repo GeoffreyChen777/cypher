@@ -202,10 +202,10 @@ extension AppModel {
         data?.sessions[chatId]
     }
 
-    /// The Pi slash commands on the chat's host device.
-    func listCommands(deviceId: String) async throws -> [SlashCommand] {
+    /// The slash commands of a harness (the chat's) on its host device.
+    func listCommands(deviceId: String, harness: String) async throws -> [SlashCommand] {
         guard let data else { throw RelayError.hostOffline }
-        return try await data.slashCommands(deviceId: deviceId)
+        return try await data.slashCommands(deviceId: deviceId, harness: harness)
     }
 
     /// A device's permission settings (Settings → Permissions).

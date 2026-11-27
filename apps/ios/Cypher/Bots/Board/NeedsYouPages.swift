@@ -394,7 +394,7 @@ struct AskingCard: View {
     }
 
     private var canAnswer: Bool {
-        chat.config?.harness == "pi" && (model.demo != nil || (model.connected && model.deviceOnline(chat.deviceId)))
+        chat.isControllable && (model.demo != nil || (model.connected && model.deviceOnline(chat.deviceId)))
     }
 }
 

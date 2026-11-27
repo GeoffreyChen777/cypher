@@ -550,7 +550,7 @@ struct SessionView: View {
                     promotedSideChat = chatId
                 }
             }
-            .environment(\.commentDrafts, chat?.config?.harness == "pi" ? commentDrafts : nil)
+            .environment(\.commentDrafts, chat?.isControllable == true ? commentDrafts : nil)
             .sheet(
                 isPresented: Binding(
                     get: { commentDrafts.presented && commentDrafts.presenter == .session },
@@ -567,8 +567,8 @@ struct SessionView: View {
                     WorkspaceBrowserView(
                         model: model, chat: chat, destination: destination,
                         // Selections in a diff or a file comment like the
-                        // transcript's, on a Pi session.
-                        drafts: chat.config?.harness == "pi" ? commentDrafts : nil)
+                        // transcript's, on a session the phone drives.
+                        drafts: chat.isControllable ? commentDrafts : nil)
                 }
             }
     }
@@ -633,7 +633,7 @@ struct SessionView: View {
         let panel = SessionInspector(
             chat: chat, destination: $workspaceDestination, pane: $inspectorPane,
             sideChat: sideChat,
-            drafts: chat.config?.harness == "pi" ? commentDrafts : nil,
+            drafts: chat.isControllable ? commentDrafts : nil,
             close: hideInspector, closeSideChat: endSideChat
         ) { chatId in
             endSideChat()
@@ -743,18 +743,21 @@ struct SessionView: View {
     }
 
     /// Fork and Side Chat on a selection — only what this session can do
-    /// right now (transcript.rs fork_gate: Pi, a root chat, not mid-run,
-    /// host reachable; side chats need a reachable Pi host too).
+    /// right now (transcript.rs fork_gate: a forkable root chat, not mid-run,
+    /// host reachable; side chats need a reachable Pi host too: a side chat
+    /// of a native Claude chat is not something its host runs yet).
     private func selectionActions(for chat: Chat) -> TranscriptSelectionActions {
         let reachable = model.demo != nil || (model.connected && model.deviceOnline(chat.deviceId))
-        guard chat.config?.harness == "pi", reachable else { return TranscriptSelectionActions() }
+        guard chat.isForkable, reachable else { return TranscriptSelectionActions() }
         let live = liveStatus(chat: chat)
         let canFork = !chat.isChild && live != .working && live != .awaitingInput && forkingEntry == nil
-        return TranscriptSelectionActions(
-            fork: canFork ? { entry in fork(chat, at: entry) } : nil,
-            sideChat: { entry, quote in
+        let sideChat: ((TranscriptEntryContext, String) -> Void)? =
+            chat.config?.harness == "pi"
+            ? { entry, quote in
                 startSideChat(model.sideChat(parent: chat, quote: quote, anchorEntryId: entry.entryId))
-            })
+            } : nil
+        return TranscriptSelectionActions(
+            fork: canFork ? { entry in fork(chat, at: entry) } : nil, sideChat: sideChat)
     }
 
     /// The message strips' fork and restart, gated like the desktop's
@@ -764,7 +767,7 @@ struct SessionView: View {
         func blocked(_ forked: String, _ finish: String) -> String? {
             if model.demo == nil, !model.connected { return "Not connected." }
             if chat.isChild { return "Subagent chats can't be \(forked)." }
-            if chat.config?.harness != "pi" { return "Only Pi chats can be \(forked)." }
+            if !chat.isForkable { return "Only Pi chats can be \(forked)." }
             if live == .working || live == .awaitingInput {
                 return "Wait for the chat to finish before \(finish)."
             }
@@ -1003,7 +1006,7 @@ struct SessionView: View {
                         if chat.isReadOnlyThread {
                             // Only the workspace writes in its threads.
                             ThreadReadOnlyNote()
-                        } else if let request = store.openInputRequest, chat.config?.harness == "pi" {
+                        } else if let request = store.openInputRequest, chat.isControllable {
                             QuestionPanel(
                                 requestId: request.requestId, questions: request.questions,
                                 maximumHeight: min(560, max(180, viewHeight * 0.72)),
@@ -1063,8 +1066,9 @@ struct SessionView: View {
         return effectiveStatus(model.workspace?.sessions[chat.id], now: nowMs())
     }
 
+    /// `Chat.isControllable` (Pi or a native Claude chat) on a reachable host.
     private func canControl(_ chat: Chat) -> Bool {
-        chat.config?.harness == "pi"
+        chat.isControllable
             && (model.demo != nil || (model.connected && model.deviceOnline(chat.deviceId)))
     }
 
@@ -1084,11 +1088,12 @@ struct SessionView: View {
         let connection = SessionConnectionPhase.resolve(
             transportReady: transportReady,
             // A read-only thread has no composer to pick a model in.
-            needsCatalog: chat.config?.harness == "pi" && store.openInputRequest == nil && !chat.isReadOnlyThread,
+            needsCatalog: chat.isControllable && store.openInputRequest == nil && !chat.isReadOnlyThread,
             catalogMatches: catalog.deviceId == chat.deviceId,
             catalogLoading: catalog.loading,
             catalogError: catalog.error,
-            modelAvailable: catalog.models(for: chat.deviceId).contains { $0.id == chat.config?.model })
+            modelAvailable: HarnessCatalog.chatModelAvailable(
+                catalog.models(for: chat.deviceId), model: chat.config?.model, harness: chat.config?.harness ?? ""))
         return TimelineView(.periodic(from: .now, by: 1)) { _ in
             let now = nowMs()
             // The working strip wins, as the desktop's working trailer does;

@@ -4,25 +4,33 @@
 import Foundation
 import Observation
 
-/// One composer's device-scoped command list. Loaded once per host device
+/// One composer's device-scoped command list: the host's commands of the
+/// chat's harness (composer/slash.rs asks `ListCommands` with it; a native
+/// Claude chat's are not Pi's). Loaded once per host device and harness
 /// (prefetched with the model catalog, so the first `/` is instant); a
 /// later load invalidates older replies.
 @MainActor @Observable
 final class RemoteCommandCatalog {
     private(set) var deviceId: String?
+    private(set) var harness: String?
     private(set) var commands: [SlashCommand] = []
     private(set) var loading = false
     private(set) var error: String?
     private var generation = UUID()
 
     func load(
-        deviceId: String, force: Bool = false,
-        fetch: (String) async throws -> [SlashCommand]
+        deviceId: String, harness: String = "pi", force: Bool = false,
+        fetch: (String, String) async throws -> [SlashCommand]
     ) async {
-        if !force, self.deviceId == deviceId, loading || (error == nil && !commands.isEmpty) { return }
+        if !force, self.deviceId == deviceId, self.harness == harness,
+            loading || (error == nil && !commands.isEmpty)
+        {
+            return
+        }
         let ticket = UUID()
         generation = ticket
         self.deviceId = deviceId
+        self.harness = harness
         commands = []
         error = nil
         loading = true
@@ -30,7 +38,7 @@ final class RemoteCommandCatalog {
             if generation == ticket { loading = false }
         }
         do {
-            let result = try await fetch(deviceId)
+            let result = try await fetch(deviceId, harness)
             guard generation == ticket, !Task.isCancelled else { return }
             commands = result
         } catch {

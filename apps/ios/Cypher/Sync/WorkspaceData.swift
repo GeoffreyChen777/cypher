@@ -42,8 +42,8 @@ protocol WorkspaceData: AnyObject {
     /// `git checkout` in a folder; returns git's error, nil on success.
     func switchRef(deviceId: String, repoPath: String, refName: String) async -> String?
     func createWorktree(deviceId: String, repoPath: String, branch: String) async -> String?
-    /// The Pi slash commands on a device.
-    func slashCommands(deviceId: String) async throws -> [SlashCommand]
+    /// A harness's slash commands on a device.
+    func slashCommands(deviceId: String, harness: String) async throws -> [SlashCommand]
     func piSessionModes(deviceId: String, chatId: String) async throws -> PiSessionModes
     /// `@` mention candidates in a checkout.
     func searchFiles(_ scope: MentionScope.Files, query: String) async throws -> [FileSearchMatch]
