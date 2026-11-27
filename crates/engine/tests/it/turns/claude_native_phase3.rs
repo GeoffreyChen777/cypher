@@ -830,10 +830,21 @@ async fn a_native_chats_one_shot_runs_are_marked_so_nothing_of_them_is_kept() {
         Duration::from_secs(20),
     )
     .await;
+    // The titler runs at dispatch and again at Done when the first title
+    // has not landed yet (`titles::maybe_generate`, the retry), so a loaded
+    // machine sees two: each is marked.
+    support::wait_for_within(
+        || !rig.core.sessions.has_run("titled-later"),
+        "the turn to settle",
+        Duration::from_secs(20),
+    )
+    .await;
     let one_shots = rig.one_shots.lock().unwrap().clone();
-    assert_eq!(one_shots.len(), 1, "{one_shots:?}");
-    assert_eq!(one_shots[0].0, HarnessId::ClaudeCode);
-    assert!(one_shots[0].1.contains("concise 3-5 word title"));
+    assert!((1..=2).contains(&one_shots.len()), "{one_shots:?}");
+    for (harness, prompt) in &one_shots {
+        assert_eq!(*harness, HarnessId::ClaudeCode);
+        assert!(prompt.contains("concise 3-5 word title"), "{prompt}");
+    }
 }
 
 /// §15.12 (phase 3 live item 2): a Fork of a native chat left the source's
