@@ -66,6 +66,11 @@ cp "$SPEC"/policy/*.ts "$STAGE/policy/"
 # from `../tools/`. Only the modules ship (not the snapshot helper or tests).
 mkdir -p "$STAGE/tools"
 cp "$SPEC"/tools/*.ts "$STAGE/tools/"
+# tools/subagent.ts drives the engine's child chats through the same module the
+# pi-agent-squad cypher-host patch installs (node builtins only), at the same
+# relative path as in the source tree.
+mkdir -p "$STAGE/patches/pi-agent-squad-cypher-host"
+cp "$SPEC/patches/pi-agent-squad-cypher-host/cypher-host.ts" "$STAGE/patches/pi-agent-squad-cypher-host/"
 # The Claude runtime's driver (docs/design/runtimes.md §2, §3): the engine spawns
 # `node <runtime>/claude-driver/main.mjs`; the bundle's Node strips the types of
 # its TypeScript modules (and of policy/ and tools/) as they are, and its bare

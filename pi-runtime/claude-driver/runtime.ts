@@ -14,6 +14,7 @@ import { z } from "zod";
 import { permissionControlEnabled } from "../policy/config.ts";
 import { checkedTools } from "../tools/checked-tools.ts";
 import type { CypherTool } from "../tools/tool.ts";
+import { subagentTool } from "../tools/subagent.ts";
 import { askUserTool } from "./ask-user.ts";
 import { chatPermissions } from "./claude-host.ts";
 import { Driver, judgeModel } from "./driver.ts";
@@ -93,9 +94,20 @@ export async function runDriver({ runtime }: { runtime: string }): Promise<void>
     versions: sdkVersions(runtime),
     async tools(config: StartConfig, self: Driver) {
       model = config.model ?? undefined;
+      const agentDir = getAgentDir();
       return [
         ...checkedTools(),
-        askUserTool(self.ask),
+        askUserTool(self.ask, { agentDir }),
+        subagentTool({
+          // pi-agent-squad's built-in profiles, then the owner's (crates/engine/src/pi/subagents.rs).
+          agentDirs: () => [join(runtime, "npm", "node_modules", "pi-agent-squad", "agents"), join(agentDir, "agents")],
+          // This runtime's model as Pi names it (a thinking-only call keeps the parent's model, as on Pi).
+          parentModel: () => {
+            const model = self.mapper?.initModel ?? config.model;
+            return model ? `claude-bridge/${model}` : undefined;
+          },
+          deliver: (text) => self.deliver(text),
+        }),
         ...(await descriptorsFrom(config.botToolsModule, "BOT_TOOL_DESCRIPTORS")),
         ...(await descriptorsFrom(config.memoryToolsModule, "MEMORY_TOOL_DESCRIPTORS")),
       ];

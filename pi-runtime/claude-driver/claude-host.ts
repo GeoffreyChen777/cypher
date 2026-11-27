@@ -270,11 +270,16 @@ export class ClaudeChatHost implements ChatHost {
     this.conversation = conversation;
   }
 
-  /** The sidecar's path, once known: earlier entries are read back (resume) and the buffered ones written. */
-  attach(path: string): void {
+  /**
+   * The sidecar's path, once known: earlier entries are read back (resume) and the buffered ones
+   * written. `carried`: the file is a fork's copy of the sidecar already read (the driver copied
+   * it at init), so its entries are not read twice.
+   */
+  attach(path: string, options: { carried?: boolean } = {}): void {
     if (this.path === path) return;
+    const reread = !(options.carried && this.path);
     this.path = path;
-    if (existsSync(path)) {
+    if (reread && existsSync(path)) {
       for (const line of readFileSync(path, "utf8").split("\n")) {
         if (!line.trim()) continue;
         try {

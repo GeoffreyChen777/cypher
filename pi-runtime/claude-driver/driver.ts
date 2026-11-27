@@ -10,7 +10,7 @@
  * against a fake `query()`; `main.mjs` passes the real ones from the Runtime bundle.
  */
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { copyFileSync, existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { extname, join } from "node:path";
 
@@ -391,7 +391,20 @@ export class Driver {
   onMessage(message: any): void {
     const mapper = this.mapper!;
     if (message?.type === "system" && message.subtype === "init" && message.session_id) {
-      this.chatHost!.attach(join(transcriptDir(this.config!.cwd, this.config!.configDir), `${message.session_id}.cypher.jsonl`));
+      const dir = transcriptDir(this.config!.cwd, this.config!.configDir);
+      const sidecar = join(dir, `${message.session_id}.cypher.jsonl`);
+      // A fork gets a new session id: it carries the parent's policy sidecar, as Pi's session
+      // fork carries custom entries (§10). The parent's entries are already in memory (attached
+      // at start); the copy keeps them for the fork's own later resumes.
+      const from = this.config!.forkSession && this.config!.resume && this.config!.resume !== message.session_id ? join(dir, `${this.config!.resume}.cypher.jsonl`) : undefined;
+      if (from && existsSync(from) && !existsSync(sidecar)) {
+        try {
+          copyFileSync(from, sidecar);
+        } catch (error) {
+          process.stderr.write(`claude-driver: the policy sidecar could not be copied to the fork: ${String(error)}\n`);
+        }
+      }
+      this.chatHost!.attach(sidecar, { carried: Boolean(from) });
     }
     if (message?.type === "command_lifecycle" && (message.state === "completed" || message.state === "cancelled")) this.pending.delete(message.command_uuid);
     if (message?.type === "assistant" && !message.parent_tool_use_id) this.noteAssistant(message);
@@ -464,6 +477,21 @@ export class Driver {
     this.input.push({ type: "user", message: { role: "user", content }, parent_tool_use_id: null, uuid });
   }
 
+  /**
+   * A message to the chat that is not the owner's (a background subagent's result, as
+   * pi-agent-squad's `sendMessage(…, {triggerTurn: true, deliverAs: "steer"})`): folded into the
+   * running turn, or a turn of its own when parked. It is not the owner's words, so the judge's
+   * conversation does not get it as a user message.
+   */
+  deliver(text: string): void {
+    if (!this.query || this.closing) return;
+    const uuid = randomUUID();
+    this.pending.add(uuid);
+    this.mapper!.noteSend(uuid);
+    this.turnOpen = true;
+    this.input.push({ type: "user", message: { role: "user", content: text }, parent_tool_use_id: null, uuid });
+  }
+
   private async interrupt(): Promise<void> {
     if (!this.query || !this.turnOpen || this.mapper!.interrupting) return;
     this.mapper!.interrupting = true;
@@ -480,7 +508,8 @@ export class Driver {
     } catch (error) {
       process.stderr.write(`claude-driver: interrupt failed: ${String(error)}\n`);
     }
-    this.groups.reapAll();
+    // The running calls' groups; background jobs (`cmd &`) stay until the driver closes (§6.3).
+    this.groups.reapRunning();
   }
 
   private async level(frame: { sandbox?: string; reasoning?: string; fastMode?: boolean }): Promise<void> {

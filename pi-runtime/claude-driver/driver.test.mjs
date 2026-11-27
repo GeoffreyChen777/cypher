@@ -362,13 +362,13 @@ test("level: fastMode and reasoning go to applyFlagSettings", async () => {
   driver.close();
 });
 
-test("bash process groups: each command its own group, spawn/exit lines in the pid file, leftovers killed; abort reaps", async () => {
+test("bash process groups: each command its own group, spawn/exit lines in the pid file; abort and timeout reap", async () => {
   const pidFile = join(scratch, "groups.jsonl");
   const reaped = [];
   const groups = new ProcessGroups({ pidFile, chatId: "chat-1", onReaped: (list) => reaped.push(...list) });
   const chunks = [];
   const ops = groups.operations("toolu_sh", "/bin/sh");
-  const done = await ops.exec("echo out; (sleep 30 &) ; echo $$ > /dev/null", scratch, { onData: (data) => chunks.push(String(data)) });
+  const done = await ops.exec("echo out", scratch, { onData: (data) => chunks.push(String(data)) });
   assert.equal(done.exitCode, 0);
   assert.match(chunks.join(""), /out/);
   const lines = readFileSync(pidFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
@@ -377,8 +377,8 @@ test("bash process groups: each command its own group, spawn/exit lines in the p
   assert.equal(lines[0].chatId, "chat-1");
   assert.equal(lines[0].pgid, lines[0].pid);
   assert.equal(typeof lines[0].startMs, "number");
+  // Nothing was left running: the record closes with the call.
   assert.deepEqual(lines[1], { op: "exit", pgid: lines[0].pgid });
-  // The background sleep in that group is gone.
   assert.throws(() => process.kill(-lines[0].pgid, 0));
   const abort = new AbortController();
   const running = ops.exec("sleep 30", scratch, { onData() {}, signal: abort.signal });
