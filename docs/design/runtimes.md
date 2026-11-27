@@ -372,9 +372,20 @@ not extend timeouts (3a). A handler learns its `tool_use_id` from
 - the engine spawns the driver in its own process group;
 - `bash` spawns each command in a new process group and records `(pgid, chat, tool_use_id)`
   in a per-chat pid file under the runtime state dir;
+- a call returns when its command's shell exits; what the command started in the
+  background (`cmd &`) **survives the call, as on Pi** (owner decision 2026-11-27, which
+  reverses phase 2a's "bash kills `cmd &` leftovers at call end"). Its group stays recorded
+  (no `exit` line) until nothing in it runs any more; the driver closes the record when it
+  sees the group gone (checked every 2 s);
+- the driver kills a running call's group on its abort or timeout and the running calls'
+  groups on interrupt; background jobs are killed only when the chat's driver closes, for
+  any cause (`close` frame, Stop, idle close per D9, SIGTERM/SIGINT/SIGHUP), each reported
+  in a `reaped` frame;
 - on driver exit (any cause) and at engine boot, the engine kills every recorded group
-  that is still alive and was started by that driver (pid + start time, against pid reuse),
-  then emits `reaped`;
+  that is still alive and was started by that driver: its leader still runs with the
+  recorded start time (against pid reuse), or its leader is gone and the group still has
+  members, which are that call's background jobs (a pid is never handed out while a group of
+  that id exists); then emits `reaped`;
 - a resumed turn sees CC's synthetic "interrupted" tool_result, which is the truth.
 
 The same sweep is worth applying to Pi's bash; it is not required for parity.
@@ -388,6 +399,29 @@ parent can run a Pi child and the reverse. Profiles (`agents/<name>.md`,
 `crates/engine/src/pi/subagents.rs`) keep their format; their `tools` names map through the
 same table as §4. The `ChildChat` metadata (`crates/proto/src/entities.rs:44`) and the
 inspector stay as they are.
+
+**Built in phase 2b (driver side):** `pi-runtime/tools/subagent.ts`, offered on `claude`
+only, `readOnly` (so `readOnlyHint` and two calls run side by side). It runs the child
+through `spawnCypherHostedSubagent` from the cypher-host patch module itself (the Runtime now
+ships it at `patches/pi-agent-squad-cypher-host/cypher-host.ts`), with pi-agent-squad 0.9.0's
+parameters (model-options patch included) and result texts. Profiles are read from
+pi-agent-squad's `agents/` and `<agentDir>/agents` as pi-agent-squad reads them, and their
+`model`, `thinking`, `tools` and prompt go to `StartSubagent` as written; no runtime is
+named, so the child's first run is routed by its model like any run (a `claude-bridge/*`
+model becomes a native chat with the flag on, anything else stays on Pi). A requested model
+must be `provider/model` (Pi's rule when it has no registry; the driver has none); a
+thinking-only call keeps the parent's model as `claude-bridge/<id>`, as Pi keeps its own.
+`async: true` returns pi-agent-squad's "Started background subagent …" at once; the
+result comes back as `[background subagent done] …` / `[background subagent error] …`, pushed
+into CC's input at default priority (folded into a running turn, a turn of its own when
+parked; `Driver.deliver`), and kept out of the judge's conversation since it is not the
+owner's words. Differences from Pi, for now: no `send_message`/`reply_message` channel between
+parent and children (that sentence is left out of the description); no local fallback when
+the engine is unreachable (the call fails); a background run lives in the driver, so an idle
+close (D9) or Stop of the parent ends its watch and the result is not delivered (Pi keeps a
+recovery outbox); and a **Claude** child does not apply its profile yet (the Rust Claude
+harness ignores the child run env's prompt and `tools`; the mapping of profile tool names
+through §4's table belongs there).
 
 Pi moves to the same `subagent` tool after phase 4 (D5, decided 2026-11-26), so Pi
 parents also start child chats through the Cypher tool and `pi-agent-squad` with its
@@ -494,9 +528,9 @@ handoff**, never a live translation of transcripts:
 
 ## 10. Sessions on disk
 
-- CC transcripts (D2, decided 2026-11-26; settled by probe d): in CC's default
-  `~/.claude/projects/<cwd>/<id>.jsonl` (visible to `claude --resume`), the decision's
-  fallback. A Cypher-owned `CLAUDE_CONFIG_DIR` keeps the transcript there and resumes by id
+- CC transcripts (D2, decided 2026-11-26; settled by probe d; the fallback **accepted by the
+  owner 2026-11-27**): in CC's default `~/.claude/projects/<cwd>/<id>.jsonl`, so native chats
+  also show in `claude --resume` on that machine. This is the decision's fallback. A Cypher-owned `CLAUDE_CONFIG_DIR` keeps the transcript there and resumes by id
   there (and only there), but Keychain OAuth does not follow it: the session reported
   `apiKeySource: "none"` and answered "Not logged in · Please run /login" (CC keys its
   Keychain item to the config dir). `persistSession: false` writes nothing (no resume);
@@ -508,7 +542,11 @@ handoff**, never a live translation of transcripts:
 - Deleting or archiving a chat deletes its transcript with `deleteSession` — the job the
   bridge's session-cleanup patch did for mirrors, but for one file the driver owns, with no
   late-writer race: the engine deletes only after the driver and its CC child have exited.
-- Per-chat runtime state (uuid map, policy sidecar, pid file) sits next to it.
+- Per-chat runtime state (uuid map, policy sidecar, pid file) sits next to it. The policy
+  sidecar (`<id>.cypher.jsonl`, the library's custom entries, §5.1) follows a fork as Pi's
+  session fork carries custom entries: a driver started with `resume` + `forkSession`
+  copies the parent's sidecar to the fork's new session id at init (phase 2b), whole (Pi
+  copies the entries up to the fork point; the sidecar's grants and notes are chat-wide).
 
 ## 11. What gets deleted, and when
 
@@ -565,20 +603,21 @@ between the two. Left for phase 2: the SDK adapter, the fake-SDK half of the par
 
 ## 14. Owner decisions
 
-All nine were DECIDED by the owner on 2026-11-26. "Reverses" marks where the decision is
+D1–D9 were DECIDED by the owner on 2026-11-26; D10 and the D2/D4 follow-ups on 2026-11-27. "Reverses" marks where the decision is
 the opposite of the step-2 recommendation; the sections named are written to follow it.
 
 | # | Question | Decision (2026-11-26, owner) | Sections |
 |---|---|---|---|
 | D1 | Harness id for the Claude runtime: revive `claude-code` (decodes on every shipped client; `crates/engine/src/registry.rs:22` lists it as retired) or add a new id (fails to decode on 0.4.7 desktops) | **DECIDED: revive `claude-code`, plus a new/legacy marker** so newer code tells a revived native-SDK `claude-code` chat from a legacy one | §8, §9, §13 |
-| D2 | Where CC transcripts live: the owner's `~/.claude/projects` or a Cypher-owned store | **DECIDED: a Cypher-owned directory; fall back to `~/.claude` if OAuth fails there.** Phase 2a: OAuth fails there (probe d), so the fallback `~/.claude` applies | §3, §10, §13 |
+| D2 | Where CC transcripts live: the owner's `~/.claude/projects` or a Cypher-owned store | **DECIDED: a Cypher-owned directory; fall back to `~/.claude` if OAuth fails there.** Phase 2a: OAuth fails there (probe d), so the fallback `~/.claude` applies. **The owner accepted the fallback on 2026-11-27**: transcripts stay in `~/.claude`, and native chats also show in `claude --resume` | §3, §10, §13 |
 | D3 | `Grep`/`Glob`: CC built-ins (model knows them; only input-level policy, ripgrep reads every file under the path) or Cypher's `grep`/`find` (fs-checked, sensitive files excluded) | **DECIDED: Cypher's `grep`; CC's own `Read` and `Glob`** | §4, §5.3, §6.1 |
-| D4 | CC's Artifact (publishes to claude.ai, outward-facing) next to Cypher's own in-chat artifacts | **DECIDED: on. Every publish and every delete asks the owner through the permission floor** (delete amended by the owner 2026-11-26; it was "allowed"). Reverses the recommendation (off by default) | §3, §4, §12, §13 |
+| D4 | CC's Artifact (publishes to claude.ai, outward-facing) next to Cypher's own in-chat artifacts | **DECIDED: on. Every publish and every delete asks the owner through the permission floor** (delete amended by the owner 2026-11-26; it was "allowed"; reaffirmed 2026-11-27, "删除要问": the delete asks even with permission control off or at Full access). Reverses the recommendation (off by default) | §3, §4, §12, §13 |
 | D5 | Should Pi move to the Cypher `subagent` tool too, so `pi-agent-squad` and its four patches can go | **DECIDED: yes, after phase 4** | §6.4, §11 |
 | D6 | Release the bridge's boundary-race fix now, or wait for phase 4 | **Moot:** the fix shipped as PR #92 in Runtime 1.5.2.6; it goes with the session-cleanup patch in phase 4 | §1, §11 |
 | D7 | Handoff brief: verbatim doc digest only, or also a model-written summary | **DECIDED: verbatim handoff, plus a model-written summary when over budget** | §8 |
 | D8 | Translation and Fast mode on Claude chats in phase 2 | **DECIDED: port both in phase 2.** Reverses the recommendation (hide them on Claude chats until ported) | §7.1, §13 |
 | D9 | Claude-runtime cost of a parked chat (driver + CC child, a few hundred MB): close after idle like Pi, or keep warm | **DECIDED: close the SDK session after idle, like Pi**; resume is ~0.3 s | §3 |
+| D10 | (2026-11-27) A `cmd &` started by the Claude runtime's `bash`: killed when the call ends (phase 2a) or kept, as on Pi | **DECIDED by the owner 2026-11-27: it survives the call, as on Pi.** Its group stays in the per-chat pid file and is killed only when the chat's driver closes (any cause) or by the engine's boot/exit sweep. Reverses phase 2a's behaviour | §6.3 |
 
 ## 15. Not verified yet
 
@@ -665,3 +704,26 @@ branch's driver, `CYPHER_CLAUDE_NATIVE=1`, Haiku 5.5 on the owner's subscription
 - First token (QueueCommand → first TextDelta over `WatchAgentEvents`, Haiku 5.5, reasoning
   low): cold (first send after an engine restart) native 2.55–2.74 s vs bridge 2.72–3.14 s;
   warm native 0.80–0.89 s vs bridge 1.21–1.63 s.
+
+### 15.4 Phase 2b step 1: driver (2026-11-27)
+
+On `cypher/runtime-redesign-phase2b` (commit only):
+
+- Background jobs survive the call (D10, §6.3): `claude-driver/pgroups.ts` keeps a returned
+  call's group recorded while it has members, closes the record when it ends (2 s check),
+  kills running calls' groups on interrupt and every group on close / SIGTERM; the Rust sweep
+  (`crates/harness/src/claude/reap.rs`) now also kills a group whose leader is gone but which
+  still has members (before, it skipped any group whose leader had exited, so a crash would
+  have leaked the background job).
+- `subagent` (§6.4), built as described there.
+- `ask_user` (§6.1): pi-ask-user 0.17.2's whole schema (the `questions` batch, `allowComment`)
+  and its RPC dialog flow, ported to `tools/ask-user.ts` (`askUserDialogs`); each stage is one
+  `policyAsk` with exactly the question the Pi harness builds from Pi's `select` / `input`
+  (`Optional comment` / `Your answer` headers), so clients show their Pi dialog unchanged.
+  `allowComment` defaults as pi-ask-user's (call, `PI_ASK_USER_ALLOW_COMMENT`,
+  `<agentDir>/ask-user.json`).
+- Fork: a driver started with `resume` + `forkSession` copies the parent's policy sidecar to
+  the fork's session id at init (§10). The engine does not start native forks yet (Rust sends
+  `forkSession: false`; forks of a native chat start unmarked, §15.2), so this is the
+  driver's half.
+- Artifact delete asks at Full access with permission control off (D4, unit-tested).
