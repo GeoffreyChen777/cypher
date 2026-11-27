@@ -739,6 +739,23 @@ fn per_chat_env_and_start_config() {
     let cmd = harness.spawn_command(&req, &host).unwrap();
     assert_eq!(env_of(&cmd, "CYPHER_BOT_ID"), Some(Some("bot-1".into())));
 
+    // Settings → Agents → System prompt (APPEND_SYSTEM.md) reaches a chat
+    // whose run appends nothing of its own, as on Pi; a profile's or the
+    // memory prompt replaces it (Pi's --append-system-prompt).
+    std::fs::write(agent.join("APPEND_SYSTEM.md"), "Answer in haiku.\n").unwrap();
+    let start = harness.start_frame(&req, &host).unwrap();
+    let prompt = start["config"]["appendSystemPrompt"].as_str().unwrap();
+    assert!(prompt.starts_with("You are a bot."), "{prompt}");
+    assert!(!prompt.contains("haiku"), "{prompt}");
+    let mut plain = host.clone();
+    plain.profile = RunProfile::Root;
+    plain.memory_prompt = None;
+    let start = harness.start_frame(&req, &plain).unwrap();
+    assert_eq!(start["config"]["appendSystemPrompt"], "Answer in haiku.");
+    std::fs::write(agent.join("APPEND_SYSTEM.md"), "  \n").unwrap();
+    let start = harness.start_frame(&req, &plain).unwrap();
+    assert_eq!(start["config"]["appendSystemPrompt"], Value::Null);
+
     // No driver in the Runtime: not installed, and a run says so.
     let bare = ClaudeHarness::new(state).with_runtime(dir.path().join("nowhere"), agent);
     assert!(!bare.installed());

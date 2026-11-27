@@ -60,7 +60,10 @@ pub fn pid_file(state_dir: &Path, chat_id: Option<&str>) -> PathBuf {
 /// names it by its CC id, so the provider prefix goes.
 pub fn cc_model(model: Option<&str>) -> Option<String> {
     let model = model?.trim();
-    let model = cypher_proto::claude_subscription_model(model).unwrap_or(model);
+    let model = model
+        .strip_prefix(cypher_proto::CLAUDE_SUBSCRIPTION_PROVIDER)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .unwrap_or(model);
     (!model.is_empty()).then(|| model.to_owned())
 }
 
@@ -120,6 +123,24 @@ impl ClaudeHarness {
         }
         let dir = self.runtime_dir.as_ref()?;
         Some(dir.join(DRIVER_ENTRY[0]).join(DRIVER_ENTRY[1]))
+    }
+
+    /// Settings → Agents → System prompt: the agent dir's `APPEND_SYSTEM.md`,
+    /// which Pi appends to a chat whose run appends nothing of its own (a
+    /// profile's or the memory prompt replaces it, Pi's
+    /// `--append-system-prompt`). The Claude runtime follows the same rule;
+    /// on Pi's bridge it reached Claude chats through Pi's prompt (phase 4b,
+    /// docs/design/runtimes.md §15.14).
+    pub(super) fn owner_system_prompt(&self) -> Option<String> {
+        let file = self.agent_dir.as_ref()?.join("APPEND_SYSTEM.md");
+        if !std::fs::metadata(&file)
+            .is_ok_and(|meta| meta.len() <= cypher_proto::AppendSystemPrompt::MAX_BYTES as u64)
+        {
+            return None;
+        }
+        let text = std::fs::read_to_string(file).ok()?;
+        let text = text.trim_end();
+        (!text.trim().is_empty()).then(|| text.to_owned())
     }
 
     /// The model list beside the driver entry point
@@ -245,7 +266,10 @@ impl ClaudeHarness {
             tools,
             resume,
             persist_session: !host.one_shot,
-            append_system_prompt: host.appended_prompt().map(|(_, prompt)| prompt),
+            append_system_prompt: host
+                .appended_prompt()
+                .map(|(_, prompt)| prompt)
+                .or_else(|| self.owner_system_prompt()),
             mcp_servers: owner_mcp_servers(self.agent_dir.as_deref()),
             bot_tools_module: bot_tools_module.map(|p| p.display().to_string()),
             memory_tools_module: memory_tools_module.map(|p| p.display().to_string()),
