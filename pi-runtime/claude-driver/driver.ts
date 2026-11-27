@@ -96,6 +96,11 @@ export interface DriverDeps {
   translation?(driver: Driver): ChatTranslation | undefined | Promise<ChatTranslation | undefined>;
   /** The agent dir (Fast mode's default in settings.json); else PI_CODING_AGENT_DIR. */
   agentDir?: string;
+  /** Once, when the driver's first prompt has gone to CC (the sidecar's entries are read by
+   *  then): the background subagents' outbox is gone through here (tools/subagent.ts
+   *  `recover`), so what the chat is owed follows the owner's prompt as a steer would, never a
+   *  turn of its own ahead of it. */
+  started?(driver: Driver): void;
 }
 
 /** CC's input: pushed messages, never ending until closed. */
@@ -606,6 +611,14 @@ export class Driver {
     const content = images.length ? [{ type: "text", text }, ...images] : text;
     this.conversation.push({ type: "message", message: { role: "user", content: text } });
     this.input.push({ type: "user", message: { role: "user", content }, parent_tool_use_id: null, uuid });
+    if (!this.prompted) {
+      this.prompted = true;
+      try {
+        this.deps.started?.(this);
+      } catch (error) {
+        process.stderr.write(`claude-driver: ${String(error)}\n`);
+      }
+    }
   }
 
   /**
@@ -614,13 +627,17 @@ export class Driver {
    * running turn, or a turn of its own when parked. It is not the owner's words, so the judge's
    * conversation does not get it as a user message.
    */
-  deliver(text: string): void {
-    if (!this.query || this.closing) return;
+  /** Whether a prompt has gone to CC yet (`started`). */
+  private prompted = false;
+
+  deliver(text: string): boolean {
+    if (!this.query || this.closing) return false;
     const uuid = randomUUID();
     this.pending.add(uuid);
     this.mapper!.noteSend(uuid);
     this.turnOpen = true;
     this.input.push({ type: "user", message: { role: "user", content: text }, parent_tool_use_id: null, uuid });
+    return true;
   }
 
   private async interrupt(): Promise<void> {

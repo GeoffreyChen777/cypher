@@ -103,6 +103,7 @@ export async function runDriver({ runtime }: { runtime: string }): Promise<void>
   let driver: Driver;
   const write = (frame: object) => process.stdout.write(`${JSON.stringify(frame)}\n`);
   let model: string | undefined;
+  let subagents: ReturnType<typeof subagentTool> | undefined;
   const shell = existsSync("/bin/bash") ? "/bin/bash" : "bash";
   driver = new Driver({
     query: query as never,
@@ -112,19 +113,22 @@ export async function runDriver({ runtime }: { runtime: string }): Promise<void>
     async tools(config: StartConfig, self: Driver) {
       model = config.model ?? undefined;
       const agentDir = getAgentDir();
+      subagents = subagentTool({
+        // pi-agent-squad's built-in profiles, then the owner's (crates/engine/src/pi/subagents.rs).
+        agentDirs: () => [join(runtime, "npm", "node_modules", "pi-agent-squad", "agents"), join(agentDir, "agents")],
+        // This runtime's model as Pi names it (a thinking-only call keeps the parent's model, as on Pi).
+        parentModel: () => {
+          const model = self.mapper?.initModel ?? config.model;
+          return model ? `claude-bridge/${model}` : undefined;
+        },
+        deliver: (text) => self.deliver(text),
+        // The background runs' outbox: the chat's sidecar, read back on resume.
+        store: { entries: () => self.chatHost?.transcript() ?? [], append: (type, data) => self.chatHost!.appendEntry(type, data) },
+      });
       return [
         ...checkedTools(),
         askUserTool(self.ask, { agentDir }),
-        subagentTool({
-          // pi-agent-squad's built-in profiles, then the owner's (crates/engine/src/pi/subagents.rs).
-          agentDirs: () => [join(runtime, "npm", "node_modules", "pi-agent-squad", "agents"), join(agentDir, "agents")],
-          // This runtime's model as Pi names it (a thinking-only call keeps the parent's model, as on Pi).
-          parentModel: () => {
-            const model = self.mapper?.initModel ?? config.model;
-            return model ? `claude-bridge/${model}` : undefined;
-          },
-          deliver: (text) => self.deliver(text),
-        }),
+        subagents,
         ...(await descriptorsFrom(config.botToolsModule, "BOT_TOOL_DESCRIPTORS")),
         ...(await descriptorsFrom(config.memoryToolsModule, "MEMORY_TOOL_DESCRIPTORS")),
       ];
@@ -154,6 +158,9 @@ export async function runDriver({ runtime }: { runtime: string }): Promise<void>
         models: translationModels({ query: query as never, registry: () => registry, env: oneOffEnv, cwd: oneOffDir }),
       });
     },
+    // A resumed chat's background subagents that finished (or kept running) after its last driver closed,
+    // delivered after the first prompt.
+    started: () => void subagents?.recover(),
     complete: (system, prompt, signal) => judge(() => judgeModel(driver.permissions().config.judge.model) ?? model)(system, prompt, signal),
     shell: () => ({ shell }),
     history: (sessionId) => getSessionMessages(sessionId, {}),

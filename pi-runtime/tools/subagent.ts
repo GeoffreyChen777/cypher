@@ -26,6 +26,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { CypherHostUnavailable, spawnCypherHostedSubagent } from "../patches/pi-agent-squad-cypher-host/cypher-host.ts";
 import type { EngineClient, HostedResult } from "../patches/pi-agent-squad-cypher-host/cypher-host.ts";
@@ -46,8 +47,12 @@ export interface SubagentDeps {
   agentDirs(): string[];
   /** The parent's model as a Pi id (`provider/id`): a call that sets only `thinking` keeps it, as on Pi. */
   parentModel?(): string | undefined;
-  /** A background run's result, as a message to the parent chat (a steer, or a new turn when idle). */
-  deliver(text: string): void;
+  /** A background run's result, as a message to the parent chat (a steer, or a new turn when
+   *  idle). `false`: it could not be handed over (the driver is closing), so it stays owed. */
+  deliver(text: string): boolean | void;
+  /** The chat's durable entries (the Claude chat's sidecar, as a Pi session's custom entries):
+   *  where background runs are recorded so that their results outlive the driver (the outbox). */
+  store?: TaskStore;
   env?: NodeJS.ProcessEnv;
   connect?: () => Promise<EngineClient>;
   /** The messaging-channel root StartSubagent records (pi-agent-squad's `messageRoot`). */
@@ -155,6 +160,120 @@ export function finalOutput(messages: HostedResult["messages"]): string {
 const text = (value: string, details?: unknown): ToolResult => ({ content: [{ type: "text", text: value }], details });
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
+/**
+ * The background runs' outbox (docs/design/runtimes.md §6.4, §15.9), after pi-agent-squad's
+ * recovery outbox (`task-state.ts`, `task-delivery.ts`, `task-recovery.ts`): every background
+ * run is recorded in the parent chat's durable entries as pi-agent-squad's
+ * `agent-squad-task-state` entry (its `PersistedTaskState` v1, append-only, the newest entry of
+ * a run winning, `deliveryId` = `agent-squad-result:<runId>`, `resultInjected`), plus the child
+ * chat's id. When the driver closes before a result has been handed over (D9's idle close, Stop,
+ * a crash), the next driver of the chat finds it there at start: a finished run's result is
+ * delivered then, and a run still recorded as running is watched again through the engine
+ * (`WatchAgentEvents` replays the child chat's journal, so a child that finished in between is
+ * seen finished). A result is handed over once: `resultInjected` is recorded as soon as the
+ * driver took it.
+ *
+ * Unlike pi-agent-squad, a run whose owner ended is not given up as `interrupted`: the child is
+ * an engine chat and lives on after the parent's process, so it is watched again; only a run
+ * that never got its child chat is marked `interrupted` (nothing to watch).
+ */
+export const TASK_STATE_ENTRY = "agent-squad-task-state";
+export const TASK_RESULT_DELIVERY_PREFIX = "agent-squad-result:";
+/** pi-agent-squad's `TASK_STATE_LIMITS.resultSummary`. */
+const RESULT_LIMIT = 32 * 1024;
+
+export interface TaskState {
+  version: 1;
+  runId: string;
+  address: string;
+  agent: string;
+  task: string;
+  cwd: string;
+  readOnly: boolean;
+  mode: "async";
+  status: "starting" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
+  startedAt: number;
+  updatedAt: number;
+  endedAt?: number;
+  timeoutAt?: number;
+  /** The message the parent is owed (completed: the result; failed: the error). */
+  resultSummary?: string;
+  error?: string;
+  deliveryId?: string;
+  resultInjected?: boolean;
+  ownerRuntimeId: string;
+  /** Cypher's addition: the child chat to watch again. */
+  childChatId?: string;
+}
+
+export interface TaskStore {
+  entries(): readonly { type?: string; customType?: string; data?: unknown }[];
+  append(type: string, data: unknown): void;
+}
+
+/** The newest state of every run in `entries` (pi-agent-squad's `reconstructTaskStates`). */
+export function taskStates(entries: readonly { customType?: string; data?: unknown }[]): Map<string, TaskState> {
+  const states = new Map<string, TaskState>();
+  for (const entry of entries) {
+    if (entry?.customType !== TASK_STATE_ENTRY) continue;
+    const data = entry.data as TaskState | undefined;
+    if (!data || data.version !== 1 || typeof data.runId !== "string" || !data.runId || typeof data.status !== "string") continue;
+    states.set(data.runId, data);
+  }
+  return states;
+}
+
+const clip = (text: string) => (Buffer.byteLength(text) <= RESULT_LIMIT ? text : `${Buffer.from(text).subarray(0, RESULT_LIMIT - 64).toString("utf8").replace(/\uFFFD$/, "")}\n… (cut: the whole result is in the subagent's chat)`);
+
+/** pi-agent-squad's background result texts for one finished run. */
+export function backgroundMessage(agent: string, runId: string, result: Pick<HostedResult, "messages" | "exitCode" | "stopReason" | "errorMessage" | "stderr">): { ok: boolean; text: string } {
+  const short = runId.slice(0, 8);
+  const output = finalOutput(result.messages) || "(no text output)";
+  const failure = result.exitCode !== 0 ? result.errorMessage || result.stderr || `process exited with code ${result.exitCode}` : result.stopReason === "error" ? result.errorMessage || "subagent reported an error" : "";
+  const cancelled = result.exitCode === 124 || result.stopReason === "aborted" || /\b(?:timed out|cancelled|canceled|aborted)\b/i.test(result.errorMessage ?? "");
+  const completed = result.exitCode === 0 && result.stopReason !== "error" && result.stopReason !== "aborted";
+  return completed
+    ? { ok: true, text: `[background subagent done] Subagent ${agent} done (run ${short})\n\n--- result ---\n${output}` }
+    : { ok: false, text: `[background subagent error] ${agent} (run ${short}): ${failure || result.errorMessage || `Subagent ${cancelled ? "cancelled" : "failed"}.`}` };
+}
+
+/** The engine's client from the run's env, as the cypher-host module connects. */
+async function connectFromEnv(env: NodeJS.ProcessEnv): Promise<EngineClient> {
+  const module = env.CYPHER_ENGINE_CLIENT_MODULE;
+  if (!module || !env.CYPHER_ENGINE_SOCKET) throw new Error("the Cypher engine is not reachable from this run");
+  const loaded = await import(pathToFileURL(module).href);
+  return await loaded.connectEngine({ socketPath: env.CYPHER_ENGINE_SOCKET });
+}
+
+/**
+ * A child chat's first run, watched again from its journal: the result as cypher-host makes it
+ * of the terminal event. `undefined`: the stream ended without one (watched again next time).
+ */
+export async function watchChild(client: EngineClient, childChatId: string, signal?: AbortSignal): Promise<Pick<HostedResult, "messages" | "exitCode" | "stopReason" | "errorMessage" | "stderr"> | undefined> {
+  for (let attempt = 0; attempt < 3 && !signal?.aborted; attempt++) {
+    let text = "";
+    let lastError: string | undefined;
+    try {
+      for await (const event of client.subscribe("WatchAgentEvents", { chatId: childChatId }, { signal })) {
+        if (event?.type === "textDelta" && typeof event.text === "string") text += event.text;
+        else if (event?.type === "error" && typeof event.message === "string") lastError = event.message;
+        else if (event?.type === "done") {
+          const answer = typeof event.result === "string" && event.result ? event.result : text;
+          const messages = answer ? [{ role: "assistant", content: [{ type: "text", text: answer }] }] : [];
+          const status = String(event.status ?? "completed");
+          if (status === "errored") return { messages, exitCode: 0, stopReason: "error", errorMessage: (typeof event.error === "string" && event.error) || lastError || "subagent reported an error", stderr: "" };
+          if (status === "interrupted") return { messages, exitCode: 130, stopReason: "aborted", errorMessage: "Subagent was aborted from its Cypher session", stderr: "" };
+          return { messages, exitCode: 0, stopReason: "stop", stderr: "" };
+        }
+      }
+    } catch {
+      if (signal?.aborted) return undefined;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500).unref?.());
+  }
+  return undefined;
+}
+
 export const SUBAGENT_PARAMETERS = {
   type: "object",
   properties: {
@@ -194,9 +313,23 @@ export const SUBAGENT_DESCRIPTION = [
   "model / thinking: optional, for this run only; they replace the agent's configured model (provider/model) and thinking level. Omit to keep the agent's own;",
 ].join(" ");
 
-export function subagentTool(deps: SubagentDeps): CypherTool<SubagentArgs, unknown> {
+export type SubagentTool = CypherTool<SubagentArgs, unknown> & {
+  /**
+   * The outbox at a driver's start (resume): every background result the chat is still owed is
+   * delivered, and every run still recorded as running is watched again; each at most once per
+   * driver. Resolves once everything owed has been handed over (tests; the driver does not wait).
+   */
+  recover(): Promise<void>;
+};
+
+export function subagentTool(deps: SubagentDeps): SubagentTool {
   const mint = deps.mint ?? (() => randomUUID());
+  const env = deps.env ?? process.env;
+  const connect = deps.connect ?? (() => connectFromEnv(env));
   const live = new Set<string>();
+  /** This driver: a run another driver owned and left running is not being watched. */
+  const ownerRuntimeId = randomUUID();
+  const recovering = new Set<string>();
   let root: string | undefined = deps.messageRoot;
   const messageRoot = () => {
     if (!root) {
@@ -205,6 +338,23 @@ export function subagentTool(deps: SubagentDeps): CypherTool<SubagentArgs, unkno
     }
     return root;
   };
+  const record = (state: TaskState, change: Partial<TaskState>): TaskState => {
+    const next = { ...state, ...change, updatedAt: Date.now() };
+    try {
+      deps.store?.append(TASK_STATE_ENTRY, next);
+    } catch (error) {
+      process.stderr.write(`subagent: the background run could not be recorded: ${errorText(error)}\n`);
+    }
+    return next;
+  };
+  /** Hand a finished run's message over: recorded as owed first, then as injected once taken. */
+  const handOver = (state: TaskState, message: { ok: boolean; text: string }): void => {
+    const owed =
+      (state.status === "completed" || state.status === "failed") && state.resultSummary
+        ? state
+        : record(state, message.ok ? { status: "completed", resultSummary: clip(message.text), endedAt: Date.now() } : { status: "failed", resultSummary: clip(message.text), error: clip(message.text), endedAt: Date.now() });
+    if (deps.deliver(message.text) !== false) record(owed, { resultInjected: true });
+  };
   const address = (agents: AgentProfile[], agent: AgentProfile, runId: string, requested?: string): string => {
     const chosen = requested?.trim() || `${agent.name}#${runId.slice(0, 8)}`;
     if ((requested && (!/^[A-Za-z0-9_.-]+$/.test(chosen) || chosen === "." || chosen === ".." || agents.some((candidate) => candidate.name === chosen))) || chosen === "main" || live.has(chosen)) {
@@ -212,14 +362,54 @@ export function subagentTool(deps: SubagentDeps): CypherTool<SubagentArgs, unkno
     }
     return chosen;
   };
-  const run = (agent: AgentProfile, args: SubagentArgs, runId: string, at: string, mode: "sync" | "async", toolUseId: string, signal: AbortSignal | undefined, timeoutMs: number) =>
+  const run = (agent: AgentProfile, args: SubagentArgs, runId: string, at: string, mode: "sync" | "async", toolUseId: string, signal: AbortSignal | undefined, timeoutMs: number, onChildChat?: (id: string) => void) =>
     spawnCypherHostedSubagent(
       { agent, task: args.task, address: at, cwd: args.cwd, messageRoot: messageRoot(), runId, childIndex: 0, signal, timeoutMs },
-      { mode, ...(toolUseId ? { toolCallId: toolUseId } : {}) },
-      { env: deps.env ?? process.env, ...(deps.connect ? { connect: deps.connect } : {}) },
+      { mode, ...(toolUseId ? { toolCallId: toolUseId } : {}), ...(onChildChat ? { onChildChat } : {}) },
+      { env, ...(deps.connect ? { connect: deps.connect } : {}) },
     );
 
+  async function recover(): Promise<void> {
+    if (!deps.store) return;
+    const work: Promise<void>[] = [];
+    for (const state of taskStates(deps.store.entries()).values()) {
+      if (state.mode !== "async" || state.resultInjected || recovering.has(state.runId)) continue;
+      // This driver's own runs are still watched by it.
+      if (state.ownerRuntimeId === ownerRuntimeId) continue;
+      if ((state.status === "completed" || state.status === "failed") && state.resultSummary) {
+        recovering.add(state.runId);
+        handOver(state, { ok: state.status === "completed", text: state.resultSummary });
+        continue;
+      }
+      if (state.status !== "starting" && state.status !== "running") continue;
+      recovering.add(state.runId);
+      if (!state.childChatId) {
+        // The parent ended before the engine made the child: nothing ran, nothing to watch.
+        record(state, { status: "interrupted", error: "Owning runtime ended before the subagent's chat was created.", endedAt: Date.now() });
+        continue;
+      }
+      const owned = record(state, { ownerRuntimeId });
+      work.push(
+        (async () => {
+          let client: EngineClient | undefined;
+          try {
+            client = await connect();
+            const result = await watchChild(client, state.childChatId!);
+            // Not seen to finish: left as it is, watched again by the next driver.
+            if (result) handOver(owned, backgroundMessage(state.agent, state.runId, result));
+          } catch (error) {
+            process.stderr.write(`subagent: background run ${state.runId.slice(0, 8)} could not be watched again: ${errorText(error)}\n`);
+          } finally {
+            client?.close();
+          }
+        })(),
+      );
+    }
+    await Promise.all(work);
+  }
+
   return {
+    recover,
     name: "subagent",
     label: "Subagent",
     description: SUBAGENT_DESCRIPTION,
@@ -246,18 +436,17 @@ export function subagentTool(deps: SubagentDeps): CypherTool<SubagentArgs, unkno
       if (args.async) {
         live.add(at);
         const short = runId.slice(0, 8);
-        // The background run outlives the call; the driver's close ends it with the process.
-        void run(agent, args, runId, at, "async", toolUseId, undefined, timeoutMs)
-          .then((result) => {
-            const output = finalOutput(result.messages) || "(no text output)";
-            const failure =
-              result.exitCode !== 0 ? result.errorMessage || result.stderr || `process exited with code ${result.exitCode}` : result.stopReason === "error" ? result.errorMessage || "subagent reported an error" : "";
-            const cancelled = result.exitCode === 124 || result.stopReason === "aborted" || /\b(?:timed out|cancelled|canceled|aborted)\b/i.test(result.errorMessage ?? "");
-            const completed = result.exitCode === 0 && result.stopReason !== "error" && result.stopReason !== "aborted";
-            if (completed) deps.deliver(`[background subagent done] Subagent ${agent.name} done (run ${short})\n\n--- result ---\n${output}`);
-            else deps.deliver(`[background subagent error] ${agent.name} (run ${short}): ${failure || result.errorMessage || `Subagent ${cancelled ? "cancelled" : "failed"}.`}`);
-          })
-          .catch((error) => deps.deliver(`[background subagent error] ${agent.name} (run ${short}): ${errorText(error)}`))
+        const now = Date.now();
+        // Recorded before the start: a driver that closes from here on leaves the run to the next one (the outbox).
+        let state = record(
+          { version: 1, runId, address: at, agent: agent.name, task: args.task, cwd: args.cwd ?? "", readOnly: Boolean(args.readonly), mode: "async", status: "starting", startedAt: now, updatedAt: now, timeoutAt: now + timeoutMs, deliveryId: `${TASK_RESULT_DELIVERY_PREFIX}${runId}`, resultInjected: false, ownerRuntimeId },
+          {},
+        );
+        void run(agent, args, runId, at, "async", toolUseId, undefined, timeoutMs, (childChatId) => {
+          state = record(state, { status: "running", childChatId });
+        })
+          .then((result) => handOver(state, backgroundMessage(agent.name, runId, result)))
+          .catch((error) => handOver(state, { ok: false, text: `[background subagent error] ${agent.name} (run ${short}): ${errorText(error)}` }))
           .finally(() => live.delete(at));
         return text(
           `Started background subagent ${args.agent} at address ${at} (run ${short}). Send messages to that address to reach this exact process; the logical name ${args.agent} resolves to the newest active run.`,
