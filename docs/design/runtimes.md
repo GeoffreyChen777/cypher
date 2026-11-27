@@ -935,3 +935,75 @@ On `cypher/runtime-redesign-phase3` (commit only):
 - Not done: no live run on a simulator against a host (step 5); `/permissions` for native chats
   (neither client offers it, though the policy reads the chat's level); side chats of native
   chats.
+
+### 15.9 Phase 3 step 3: driver (2026-11-27)
+
+On `cypher/runtime-redesign-phase3` (commit only), the four driver gaps of §15.5 and §15.7:
+
+- **The answer of a translated Claude chat now comes back translated.** With `sourceLanguage:
+  auto` the answer's language is the one learned from the owner's prompt, and it was learned only
+  from a *reliable* verdict of the engine's detector (`DetectPiLanguage`). Without one — no
+  answer within the 2 s, a failed connect, an unsure verdict — the prompt is still translated
+  (undetected text always is), but the answer had no language to go back into and was skipped
+  without a word: exactly the 2b smoke (sidecar `cypher-translation-input`, English answer, no
+  frame). Shown three ways: the 2b setup in a driver test with no detector (fails before the
+  fix); the real staged driver against the owner's Claude login with claude-bridge Haiku as the
+  translation model and a fake engine socket (both directions translated, fresh and resumed); and
+  the same run with the real `engine-client.mjs` refused by the socket check (prompt translated,
+  no answer frame — the live symptom). Why the 2b engine's detector gave no verdict was not
+  proven (the driver's stderr is logged at `debug` only and the smoke's logs held nothing). The
+  fix is in the shared module (`features/translation.ts`, so Pi has it too): a request whose
+  language was not learned is asked about once more at the answer, and text whose words are
+  mostly Han ideographs counts as Chinese locally (`scriptLanguage`, the detector's own rule for
+  the two languages it knows; Latin text gets no local verdict). Regression:
+  `claude-driver/translation-reply.test.mjs` (2b's settings, a one-off `query()` translation
+  model, a thinking block before the answer).
+- **NewAPI translation models are reachable from a Claude chat.** Not a 1.5.2.6 regression of
+  the catalogue store: a race. Every `registerProvider` / `registerNativeProvider` in Pi
+  1.5.2.6's `ModelRuntime` starts `void this.refresh({allowNetwork:false})`, and a refresh first
+  rebuilds every provider with an empty catalogue (`rebuildProviders`, which publishes that
+  snapshot) and restores the stored one only when its read of `models-store.json` resolves. The
+  driver loads NewAPI, then Devin, then refreshes; a registration's refresh still running after
+  the driver's emptied the gateway again: `find` failed in about half the runs (6 runs: 3
+  failed; with the fix 8/8, and the staged test builds the registry 4 times). `piModelRegistry`
+  now collects those refreshes and waits for them before its own. The staged test is no longer
+  a `todo`.
+- **Background subagent results outlive the parent's driver** (§6.4's "not delivered" gap).
+  Each background run is recorded in the chat's sidecar as pi-agent-squad's
+  `agent-squad-task-state` entry (`PersistedTaskState` v1: `deliveryId`
+  `agent-squad-result:<runId>`, `resultInjected`, the newest entry of a run wins) plus the child
+  chat's id: `starting`, `running` (child chat known), `completed` / `failed` with the message
+  owed (`resultSummary`, ≤32 KiB), then `resultInjected: true` once the driver took it. The next
+  driver of the chat, after its first prompt has gone to Claude Code (so the result follows the
+  owner's words as a steer, never a turn of its own ahead of them), delivers what is owed, and
+  watches a run still recorded as running again through `WatchAgentEvents` (the engine replays
+  the child chat's journal, so a child that finished in between is seen finished). Unlike
+  pi-agent-squad, an owner's end does not make a run `interrupted`: the child is an engine chat
+  and lives on; only a run that never got its child chat is. Tests:
+  `claude-driver/outbox.test.mjs` (parent closes, child finishes, resume delivers once, a third
+  driver delivers nothing and watches nothing; a result that finished while the parent was
+  closing; a run without a child chat).
+- **The usage notice reads as on Pi.** The driver now writes claude-bridge's own texts and
+  rhythm (`Claude rate limit warning: 93% used (seven_day)`, again only past a new 5 % step or
+  threshold, re-armed by `allowed`; `Claude subscription rate limit reached (…) — …` on
+  rejection), so both clients compact it as they compact Pi's (`compact_notice`,
+  `notice-text-v1.json`): "Claude: 93% of weekly limit". The `agent-events-v1.json` row changed
+  accordingly; `mapper.test.mjs` runs the driver over every bridge-shaped row of
+  `notice-text-v1.json`.
+- **Not done / open.** A recovered run's `timeoutAt` is recorded but not enforced after the
+  parent's driver changed; a fork carries the sidecar and so its owed results (as a Pi fork
+  carries the squad's entries); the claude-bridge translation model sometimes prefixes its own
+  commentary ("The user's message is Chinese, so I translate it…", seen once live); a recovered
+  result waits for the owner's next prompt (nothing starts the parent on its own).
+- **Step 5's live run.** Translation: Settings → Translation on, the native chat's model in its
+  models, `claude-bridge/claude-haiku-5-5` (or a NewAPI model) as the translation model, source
+  `auto`; a Chinese prompt must show the input translation and then the answer with its Chinese
+  appended. To see why a detector gives no verdict, run the engine with
+  `RUST_LOG=cypher_harness=debug` (the driver's stderr). NewAPI: add a gateway in Settings →
+  Providers, pick one of its models as the translation model, same check. Outbox: the parent's
+  idle close is `SESSION_IDLE` (30 min), so close it by hand: start a background subagent with
+  a long task, then end the *parent's* driver only (SIGTERM to the `claude-driver/main.mjs`
+  whose env has the parent's `CYPHER_CHAT_ID`; a Pi child is easier to tell apart), let the
+  child finish, send the parent anything: the `[background subagent done]` message must follow
+  that prompt once, and not again on the next driver. Usage notice: visible whenever the account
+  is past a warning threshold; it must read "Claude: N% of weekly limit" on both runtimes.
