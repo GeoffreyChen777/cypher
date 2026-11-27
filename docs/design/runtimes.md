@@ -954,7 +954,7 @@ On `cypher/runtime-redesign-phase3` (commit only):
 - **One rule for "the phone may drive this chat".** `Chat::is_controllable` (cypher-proto) /
   `Chat.isControllable` (iOS): a Pi chat, or a `claude-code` chat marked `runtime:
   "claude-sdk"`. A legacy chat (unmarked `claude-code`, an unknown marker, codex, mock, no
-  config) is not. `Chat::is_forkable` / `isForkable` is the fork and restart rule: Pi only, until the engine forks native chats (phase 3 step 2); then it is the same set and one line flips on each side plus the vector's `fork` column.
+  config) is not. `Chat::is_forkable` / `isForkable` is the fork and restart rule: the same set, since the engine forks and restarts native chats through their CC session (phase 3 step 2, `forks.rs`); first committed Pi-only, flipped once step 2's engine fork landed.
   Both are `protocol/vectors/chat-controls-v1.json`, run by cypher-proto (`chat_controls`),
   cypher-ui (the `fork` column through the transcript's `fork_gate` / `rewind_gate`) and iOS
   (`ChatControlsTests`, each row projected through the live store).
@@ -973,7 +973,8 @@ On `cypher/runtime-redesign-phase3` (commit only):
   Claude-subscription model would have turned read-only on the phone right after its first
   send once the host's flag is on (the host makes it a native chat).
 - **Desktop** never gated control by harness (a legacy chat hands off on send, §8); only fork
-  and restart did (`gates.rs`), and they now read `is_forkable`.
+  and restart did (`gates.rs`), and they now read `is_forkable`. A legacy chat's tooltip (and
+  iOS's notice) reads "Chats of a retired agent can't be forked." instead of "Only Pi chats…".
 - **Picker group name.** The desktop's plain (unfiltered) provider list is headed by the
   provider's name in the menus' section heading (`popover::menu_heading`, as Reasoning is in
   the traits menu), so a native chat's one group reads "CLAUDE SUBSCRIPTION" (any provider
