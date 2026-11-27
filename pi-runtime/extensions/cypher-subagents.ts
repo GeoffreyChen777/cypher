@@ -28,8 +28,8 @@ import { registerPiTools } from "../tools/pi.ts";
 import { childMessagingTools } from "../tools/subagent-messages.ts";
 import { piStatusSink } from "../tools/subagent-status.ts";
 import { hasResultDelivery, BACKGROUND_EVENT_TYPE } from "../tools/subagent-tasks.ts";
-import { agentsText, bundledAgentsDir, delegationSection, discoverAgents, isChildRun, ORCHESTRATOR_MODE_ENTRY, orchestrateCommand, subagents, SUBAGENT_THINKING_LEVELS, updateAgentConfig } from "../tools/subagent.ts";
-import type { SubagentContext } from "../tools/subagent.ts";
+import { bundledAgentsDir, delegationSection, discoverAgents, isChildRun, SUBAGENT_COMMANDS, subagents, SUBAGENT_THINKING_LEVELS, updateAgentConfig } from "../tools/subagent.ts";
+import type { CommandReply, SubagentContext } from "../tools/subagent.ts";
 
 type ModelContext = Pick<ExtensionContext, "model" | "modelRegistry"> & { scopedModels?: ReadonlyArray<{ model?: { provider?: string; id?: string } }> };
 
@@ -110,30 +110,25 @@ export default function cypherSubagents(pi: ExtensionAPI): void {
     return appendSystemPromptSection(event as never, section);
   });
 
+  // The commands' text and logic are the shared module's (`feature.command`, the Claude driver
+  // answers the same ones); their names and descriptions too (`SUBAGENT_COMMANDS`).
+  const describe = (name: string) => SUBAGENT_COMMANDS.find((command) => command.name === name)!.description;
+  const notify = (ctx: ExtensionContext, reply: CommandReply | undefined) => {
+    if (reply) ctx.ui.notify(reply.text, reply.level);
+  };
+
   pi.registerCommand("orchestrate", {
-    description: "Enable/disable adaptive subagent delegation (on|off|status, default off)",
-    handler: async (args, ctx) => {
-      const { text, entry } = orchestrateCommand(args, ctx.sessionManager?.getEntries?.() ?? []);
-      if (entry) {
-        try {
-          pi.appendEntry(ORCHESTRATOR_MODE_ENTRY, entry);
-        } catch {
-          /* ignore */
-        }
-      }
-      ctx.ui.notify(text, "info");
-    },
+    description: describe("orchestrate"),
+    handler: async (args, ctx) => notify(ctx, feature.command("orchestrate", args, ctx, ctx.sessionManager?.getEntries?.() ?? [])),
   });
 
   pi.registerCommand("subagents", {
-    description: "List available subagents",
-    handler: async (_args, ctx) => {
-      ctx.ui.notify(agentsText(discoverAgents(agentDirs())), "info");
-    },
+    description: describe("subagents"),
+    handler: async (args, ctx) => notify(ctx, feature.command("subagents", args, ctx)),
   });
 
   pi.registerCommand("subagent-config", {
-    description: "Configure a subagent (model / thinking) via interactive menu",
+    description: describe("subagent-config"),
     handler: async (_args, ctx) => {
       const agents = discoverAgents(agentDirs());
       if (agents.length === 0) {
@@ -170,7 +165,7 @@ export default function cypherSubagents(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("subagent-retry", {
-    description: "Retry an interrupted, failed, or cancelled background task",
+    description: describe("subagent-retry"),
     getArgumentCompletions: (prefix: string) => {
       const items = feature
         .retryable()
@@ -180,17 +175,15 @@ export default function cypherSubagents(pi: ExtensionAPI): void {
     },
     handler: async (args, ctx) => {
       session = ctx;
-      const raw = Array.isArray(args) ? String(args[0] ?? "") : String(args ?? "");
-      const { text, level } = feature.retry(raw.trim().split(/\s+/)[0] ?? "", contextOf(ctx));
-      ctx.ui.notify(text, level);
+      notify(ctx, feature.command("subagent-retry", args, contextOf(ctx)));
     },
   });
 
   pi.registerCommand("subagent-status", {
-    description: "Show live subagent tasks and current-branch task history",
-    handler: async (_args, ctx) => {
+    description: describe("subagent-status"),
+    handler: async (args, ctx) => {
       session = ctx;
-      ctx.ui.notify(feature.statusText(), "info");
+      notify(ctx, feature.command("subagent-status", args, ctx));
     },
   });
 }

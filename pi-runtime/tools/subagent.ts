@@ -342,6 +342,23 @@ export function chatDelegationSection(entries: readonly unknown[], systemPrompt:
   return isChildRun(env) ? undefined : delegationSection(entries, systemPrompt);
 }
 
+/**
+ * The subagents' commands, as Pi registers them (name, description; pi-agent-squad's). `answered`:
+ * the feature's `command` answers it on every runtime (the Claude host lists these for native
+ * chats, `protocol/vectors/chat-controls-v1.json` `nativeCommands`); `/subagent-config` is Pi's
+ * alone, an interactive menu through Pi's dialogs.
+ */
+export const SUBAGENT_COMMANDS: readonly { name: string; description: string; answered: boolean }[] = [
+  { name: "orchestrate", description: "Enable/disable adaptive subagent delegation (on|off|status, default off)", answered: true },
+  { name: "subagents", description: "List available subagents", answered: true },
+  { name: "subagent-config", description: "Configure a subagent (model / thinking) via interactive menu", answered: false },
+  { name: "subagent-retry", description: "Retry an interrupted, failed, or cancelled background task", answered: true },
+  { name: "subagent-status", description: "Show live subagent tasks and current-branch task history", answered: true },
+];
+
+/** What a command tells the owner (Pi: `ctx.ui.notify(text, level)`). */
+export type CommandReply = { text: string; level: "info" | "warning" | "error" };
+
 /** `/orchestrate on|off|status`: what to tell the owner, and the entry to record (none for `status`). */
 export function orchestrateCommand(args: unknown, entries: readonly unknown[]): { text: string; entry?: { enabled: boolean } } {
   const first = Array.isArray(args) ? (args[0] ?? "on") : (String(args ?? "on").trim().split(/\s+/)[0] ?? "on");
@@ -530,7 +547,14 @@ export interface Subagents {
   /** `/subagent-status`'s text. */
   statusText(): string;
   /** `/subagent-retry <runId>`: what to tell the owner. */
-  retry(runId: string, chat?: unknown): { text: string; level: "info" | "warning" | "error" };
+  retry(runId: string, chat?: unknown): CommandReply;
+  /**
+   * One of the `answered` commands (`SUBAGENT_COMMANDS`), as a runtime receives it: its name, its
+   * arguments (the text after the name), the call context (`chat`, as the tool's) and the entries
+   * `/orchestrate` reads (default: the store's); `/orchestrate on|off` records its entry through
+   * the store. `undefined`: not one of them.
+   */
+  command(name: string, args: unknown, chat?: unknown, entries?: readonly unknown[]): CommandReply | undefined;
   /** Run ids `/subagent-retry` can take, newest first. */
   retryable(): { runId: string; address: string; status: PersistedTaskStatus }[];
   /** The inspector's board. */
@@ -984,7 +1008,7 @@ export function subagents(deps: SubagentDeps): Subagents {
     },
   };
 
-  return {
+  const api: Subagents = {
     tool,
     board,
     recover,
@@ -1045,6 +1069,32 @@ export function subagents(deps: SubagentDeps): Subagents {
         .map((state) => ({ runId: state.runId, address: state.address, status: state.status }));
     },
 
+    command(name, args, chat, entries) {
+      switch (name) {
+        case "orchestrate": {
+          const { text, entry } = orchestrateCommand(args, entries ?? deps.store?.entries() ?? []);
+          if (entry) {
+            try {
+              deps.store?.append(ORCHESTRATOR_MODE_ENTRY, entry);
+            } catch {
+              /* ignore (pi-agent-squad's) */
+            }
+          }
+          return { text, level: "info" };
+        }
+        case "subagents":
+          return { text: agentsText(discoverAgents(deps.agentDirs())), level: "info" };
+        case "subagent-status":
+          return { text: api.statusText(), level: "info" };
+        case "subagent-retry": {
+          const raw = Array.isArray(args) ? String(args[0] ?? "") : String(args ?? "");
+          return api.retry(raw.trim().split(/\s+/)[0] ?? "", chat);
+        }
+        default:
+          return undefined;
+      }
+    },
+
     retry(oldRunId, chat) {
       if (!oldRunId) return { text: "Usage: /subagent-retry <runId>", level: "warning" };
       const previous = states().get(oldRunId);
@@ -1066,6 +1116,7 @@ export function subagents(deps: SubagentDeps): Subagents {
       }
     },
   };
+  return api;
 
   async function run(args: SubagentArgs, { signal, toolUseId, progress, chat }: ToolCall<unknown>): Promise<ToolResult> {
     if (!accepting) return text("This Pi session is shutting down and cannot accept new subagent tasks.");
