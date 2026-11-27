@@ -275,6 +275,9 @@ CYPHER_PI_RUNTIME_STAGE="$STAGE" \
 # the driver against a fake query(), and the staged driver (ready from the bundle
 # alone, the real SDK adapter over every tool the Claude runtime offers).
 "$STAGE/bin/node" --test "$SPEC/claude-driver/mapper.test.mjs" "$SPEC/claude-driver/driver.test.mjs"
+# Subagents on a Claude chat (§15.16): the commands the host lists answered as Pi answers
+# them, /orchestrate from the next message, the messaging channel with a Pi and a Claude child.
+"$STAGE/bin/node" --test "$SPEC/claude-driver/subagents.test.mjs"
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/claude-driver/driver.staged.test.mjs"
 # Translation and Fast mode on a Claude chat (§7.1): the driver against a fake query(),

@@ -107,7 +107,18 @@ export interface DriverDeps {
   started?(driver: Driver): void;
   /** A section the chat's prompt ends with (the subagents' delegation section, tools/subagent.ts), read once at start. */
   promptSection?(driver: Driver): string | undefined;
+  /** Text the model must read ahead of the next message given to CC, once (a delegation change
+   *  since the prompt's start, claude-driver/subagents.ts `note`); undefined: none. */
+  note?(driver: Driver): string | undefined;
+  /** A `/name args` prompt the chat answers itself (the subagents' commands; `/fast` is the
+   *  driver's own): what to tell the owner. undefined: not one of them, so it goes to CC. */
+  command?(name: string, args: string, driver: Driver): { text: string; level: "info" | "warning" | "error" } | undefined;
+  /** The driver closes (before it exits): the subagents' channel ends. */
+  closed?(driver: Driver): void;
 }
+
+/** A prompt that is a slash command: its name and the text after it. */
+const COMMAND = /^\/([A-Za-z0-9][\w:.-]*)(?:\s+([\s\S]*))?$/;
 
 /** CC's input: pushed messages, never ending until closed. */
 class InputQueue implements AsyncIterable<any> {
@@ -574,8 +585,14 @@ export class Driver {
     if (!this.query) return;
     const uuid = frame.uuid || randomUUID();
     if (this.pending.has(uuid)) return; // idempotent: CC still holds it
-    if (this.fast && /^\/fast(\s|$)/.test((frame.text ?? "").trim())) {
+    const command = COMMAND.exec((frame.text ?? "").trim());
+    if (command && command[1] === "fast" && this.fast) {
       void this.fastCommand();
+      return;
+    }
+    const reply = command ? this.deps.command?.(command[1]!, command[2] ?? "", this) : undefined;
+    if (reply) {
+      this.commandReply(reply);
       return;
     }
     this.pending.add(uuid);
@@ -602,13 +619,38 @@ export class Driver {
    * when no turn runs (as a Pi command's notify), a notice while one does.
    */
   private async fastCommand(): Promise<void> {
-    const { text, level } = await this.fast!.toggle();
+    this.commandReply(await this.fast!.toggle());
+  }
+
+  /**
+   * A command's answer, as the Pi harness makes one of a Pi command's notify: the turn's reply
+   * when no turn runs, a notice while one does; an error is an Error event either way.
+   */
+  private commandReply({ text, level }: { text: string; level: "info" | "warning" | "error" }): void {
+    const done = (result: string | null) => this.deps.write({ type: "event", event: { type: "done", status: "completed", result, error: null, sessionId: this.mapper!.sessionId } });
+    if (level === "error") {
+      this.deps.write({ type: "event", event: { type: "error", message: text } });
+      if (!this.turnOpen) done(null);
+      return;
+    }
     if (this.turnOpen) {
       this.deps.write({ type: "event", event: { type: "notice", level, text } });
       return;
     }
     this.deps.write({ type: "event", event: { type: "textDelta", text } });
-    this.deps.write({ type: "event", event: { type: "done", status: "completed", result: text, error: null, sessionId: this.mapper!.sessionId } });
+    done(text);
+  }
+
+  /** A message's content for CC, with the note the model must read first (`DriverDeps.note`). */
+  private withNote(content: string | any[]): string | any[] {
+    let note: string | undefined;
+    try {
+      note = this.deps.note?.(this);
+    } catch (error) {
+      process.stderr.write(`claude-driver: ${String(error)}\n`);
+    }
+    if (!note) return content;
+    return [{ type: "text", text: note }, ...(typeof content === "string" ? [{ type: "text", text: content }] : content)];
   }
 
   private push(uuid: string, text: string, frame: { attachments?: string[] }): void {
@@ -621,7 +663,7 @@ export class Driver {
         return [];
       }
     });
-    const content = images.length ? [{ type: "text", text }, ...images] : text;
+    const content = this.withNote(images.length ? [{ type: "text", text }, ...images] : text);
     this.conversation.push({ type: "message", message: { role: "user", content: text } });
     this.input.push({ type: "user", message: { role: "user", content }, parent_tool_use_id: null, uuid });
     if (!this.prompted) {
@@ -649,7 +691,7 @@ export class Driver {
     this.pending.add(uuid);
     this.mapper!.noteSend(uuid);
     this.turnOpen = true;
-    this.input.push({ type: "user", message: { role: "user", content: text }, parent_tool_use_id: null, uuid });
+    this.input.push({ type: "user", message: { role: "user", content: this.withNote(text) }, parent_tool_use_id: null, uuid });
     return true;
   }
 
@@ -705,6 +747,11 @@ export class Driver {
       // Already gone.
     }
     this.groups.reapAll();
+    try {
+      this.deps.closed?.(this);
+    } catch (error) {
+      process.stderr.write(`claude-driver: ${String(error)}\n`);
+    }
     try {
       await this.permissionsMade?.stopProxy();
     } catch {
