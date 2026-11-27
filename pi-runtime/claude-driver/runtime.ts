@@ -3,8 +3,6 @@
  * the permission library) and its stdio loop. main.mjs installs the module resolution first.
  */
 import { existsSync, readFileSync } from "node:fs";
-import { mkdirSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createSdkMcpServer, getSessionMessages, query, tool } from "@anthropic-ai/claude-agent-sdk";
@@ -18,12 +16,10 @@ import { subagentTool } from "../tools/subagent.ts";
 import { askUserTool } from "./ask-user.ts";
 import { chatPermissions } from "./claude-host.ts";
 import { Driver, judgeModel } from "./driver.ts";
+import { oneOffDir, oneOffEnv } from "../features/claude-one-off.ts";
 import { piModelRegistry, translationModels } from "./models.ts";
 import { ChatTranslation } from "./translation.ts";
 import type { StartConfig } from "./driver.ts";
-
-/** What claude-bridge strips from a Claude Code child's env: a parent session's markers (eval/models.mjs). */
-const PARENT_SESSION_VARS = ["CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_PID", "CLAUDE_EFFORT", "TRACEPARENT", "CLAUDE_CODE_INVOKED_SKILLS", "CLAUDE_ENV_FILE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_AGENT_SDK_VERSION", "CLAUDE_CODE_EXECPATH", "CLAUDE_CODE_SSE_PORT", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN"];
 
 function sdkVersions(runtime: string): { sdk: string; cli: string } {
   for (const root of [join(runtime, "npm", "node_modules"), join(runtime, "node_modules")]) {
@@ -42,20 +38,6 @@ async function descriptorsFrom(module: string | null | undefined, name: string):
   const list = loaded[name];
   if (!Array.isArray(list)) throw new Error(`${module} exports no ${name}`);
   return list;
-}
-
-/** The env of a one-off query() (the judge's, translation's): no parent-session markers, no connectors. */
-function oneOffEnv(): Record<string, string | undefined> {
-  const env: Record<string, string | undefined> = { ...process.env, ENABLE_CLAUDEAI_MCP_SERVERS: "false", DISABLE_AUTO_COMPACT: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" };
-  for (const name of PARENT_SESSION_VARS) delete env[name];
-  return env;
-}
-
-/** The working dir of a one-off query(): empty, private, never the chat's. */
-function oneOffDir(): string {
-  const work = join(tmpdir(), "cypher-claude-judge");
-  mkdirSync(work, { recursive: true, mode: 0o700 });
-  return work;
 }
 
 /** How long a start waits for Pi's model runtime (translation through a Pi provider). */

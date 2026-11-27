@@ -15,6 +15,7 @@ import {
   translateAskResult,
 } from "../features/translation.ts";
 import type { TranslationHost } from "../features/translation.ts";
+import { piHelperModels } from "../features/claude-one-off.ts";
 
 export * from "../features/translation.ts";
 
@@ -35,8 +36,10 @@ export function piTranslationHost(pi: ExtensionAPI, ctx: ExtensionContext): Tran
     // (`status_event` in crates/harness/src/pi/session/ui.rs).
     status: (key, value) => ctx.ui.setStatus(key, JSON.stringify(value)),
     appendEntry: (type, data) => pi.appendEntry(type, data),
+    // Pi's registry, and a Claude-subscription translation model (`claude-bridge/<id>`) as a
+    // one-off Claude Code query: Pi has no provider of its own for it (§15.14).
     get models() {
-      return ctx.modelRegistry as unknown as TranslationHost["models"];
+      return piHelperModels(() => ctx.modelRegistry as unknown as TranslationHost["models"]);
     },
   };
 }

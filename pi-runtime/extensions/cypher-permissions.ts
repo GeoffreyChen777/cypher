@@ -39,6 +39,7 @@ import { patchOps, Permissions, toolOverride } from "../policy/core.ts";
 import type { ChatHost, RequestHost } from "../policy/host.ts";
 import { permissionControlEnabled } from "../policy/config.ts";
 import { OWNER_WORDS_ENV, parseOwnerWords } from "../policy/explicit.ts";
+import { piHelperModels } from "../features/claude-one-off.ts";
 import { checkedTools, OWN_TOOLS } from "../tools/checked-tools.ts";
 import type { CheckedChat } from "../tools/checked-tools.ts";
 import { registerPiTools } from "../tools/pi.ts";
@@ -154,20 +155,21 @@ export function installPermissions(pi: ExtensionAPI, create: (ctx: { cwd: string
     abort: () => ctx.abort(),
     complete: async (system, prompt, completionSignal) => {
       const configured = permissions?.config.judge.model;
-      let model = ctx.model;
+      // Pi's registry, and a Claude-subscription judge model (`claude-bridge/<id>`) as a
+      // one-off Claude Code query: Pi has no provider of its own for it (§15.14).
+      const models = piHelperModels(() => ctx.modelRegistry as never);
+      let model: any = ctx.model;
       if (configured) {
         const slash = configured.indexOf("/");
-        if (slash > 0) model = ctx.modelRegistry.find(configured.slice(0, slash), configured.slice(slash + 1)) ?? model;
+        if (slash > 0) model = models.find(configured.slice(0, slash), configured.slice(slash + 1)) ?? model;
       }
       if (!model) return undefined;
-      const stream = ctx.modelRegistry.stream(
+      const stream = models.stream(
         model,
-        { systemPrompt: system, messages: [{ role: "user", content: prompt, timestamp: Date.now() }] },
-        // A one-off call: claude-bridge serves it in a separate Claude Code
-        // process with this system prompt, instead of refusing a prompt the
-        // chat's session never recorded.
-        { signal: completionSignal, cacheRetention: "none" },
-      );
+        { systemPrompt: system, messages: [{ role: "user", content: prompt, timestamp: Date.now() }] } as never,
+        // A one-off call, never part of the chat's own session.
+        { signal: completionSignal, cacheRetention: "none" } as never,
+      ) as any;
       for await (const _event of stream) {
         // Drained for the result.
       }

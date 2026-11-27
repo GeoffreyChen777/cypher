@@ -337,6 +337,11 @@ CYPHER_PI_RUNTIME_STAGE="$STAGE" \
 "$STAGE/bin/node" --test "$SPEC/claude-driver/modes.test.mjs"
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/claude-driver/models.staged.test.mjs"
+# A Claude-subscription helper model on a Pi chat (its translation model, its judge) finds the
+# bundle's Agent SDK beside Pi and loads it, as Node and as Pi's extension loader load it.
+"$STAGE/bin/node" --test "$SPEC/features/claude-one-off.test.mjs"
+CYPHER_PI_RUNTIME_STAGE="$STAGE" \
+  "$STAGE/bin/node" --test "$SPEC/features/claude-one-off.staged.test.mjs"
 # Settings → MCP signs in through Pi's built-in `/mcp login`: the RPC dialog
 # shapes and the credential key the engine reads, against a local OAuth fixture.
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
