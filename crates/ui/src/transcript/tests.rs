@@ -2438,7 +2438,7 @@ fn fork_gate_enables_only_settled_local_pi_root_chats() {
     // Non-Pi config is refused.
     assert_eq!(
         fork_gate(false, Some(&pi_chat(false, true)), false, false, true),
-        ForkGate::Disabled("Only Pi chats can be forked.")
+        ForkGate::Disabled("Chats of a retired agent can't be forked.")
     );
     // Child subagent chats are refused.
     assert_eq!(
@@ -2482,9 +2482,9 @@ fn fork_tooltips_are_role_specific_and_honour_disabled_reasons() {
     assert_eq!(
         fork_tooltip(
             MessageRole::User,
-            &ForkGate::Disabled("Only Pi chats can be forked.")
+            &ForkGate::Disabled("Chats of a retired agent can't be forked.")
         ),
-        "Only Pi chats can be forked."
+        "Chats of a retired agent can't be forked."
     );
 }
 
@@ -2538,7 +2538,7 @@ fn rewind_gate_matches_the_fork_prerequisites_plus_the_tail_rule() {
             true,
             false
         ),
-        ForkGate::Disabled("Only Pi chats can be restarted from a message.")
+        ForkGate::Disabled("Chats of a retired agent can't be restarted from a message.")
     );
     assert_eq!(
         rewind_gate(
@@ -3156,7 +3156,7 @@ fn tool_kinds_chip_vectors() {
 /// `protocol/vectors/chat-controls-v1.json` `fork` on the desktop (cypher-proto
 /// `chat_controls` and iOS `ChatControlsTests` run the same file): the
 /// transcript's fork and restart affordances open exactly on the chats whose
-/// host can fork them; a native Claude chat is not one yet.
+/// host can fork them: Pi and native Claude chats.
 #[test]
 fn chat_controls_fork_vectors() {
     let vectors: serde_json::Value = serde_json::from_str(include_str!(

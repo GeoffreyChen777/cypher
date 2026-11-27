@@ -767,7 +767,7 @@ struct SessionView: View {
         func blocked(_ forked: String, _ finish: String) -> String? {
             if model.demo == nil, !model.connected { return "Not connected." }
             if chat.isChild { return "Subagent chats can't be \(forked)." }
-            if !chat.isForkable { return "Only Pi chats can be \(forked)." }
+            if !chat.isForkable { return "Chats of a retired agent can't be \(forked)." }
             if live == .working || live == .awaitingInput {
                 return "Wait for the chat to finish before \(finish)."
             }

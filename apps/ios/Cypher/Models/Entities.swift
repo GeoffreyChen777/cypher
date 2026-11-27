@@ -94,9 +94,9 @@ struct Chat: Identifiable, Hashable {
     }
 
     /// entities.rs `is_forkable`: a chat its host can fork or restart from a
-    /// message (Pi only, until the engine forks native chats). Same vector,
-    /// `fork`.
-    var isForkable: Bool { config?.harness == "pi" }
+    /// message, a Pi chat or a native Claude chat (its host forks the CC
+    /// session). Same vector, `fork`.
+    var isForkable: Bool { isControllable }
 
     /// entities.rs `is_bot`: any workspace marker.
     var isBotChat: Bool { bot != nil }

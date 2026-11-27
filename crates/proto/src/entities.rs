@@ -280,12 +280,11 @@ impl Chat {
     }
 
     /// True for a chat whose host can fork it or restart it from a message
-    /// (`ForkSession` / `RewindSession`): Pi chats only, until the engine
-    /// forks native Claude chats too (same vector, `fork`).
+    /// (`ForkSession` / `RewindSession`): a Pi chat, or a native Claude chat,
+    /// which the host forks through its CC session (docs/design/runtimes.md
+    /// §9). Same vector, `fork`.
     pub fn is_forkable(&self) -> bool {
-        self.config
-            .as_ref()
-            .is_some_and(|config| config.harness == HarnessId::Pi)
+        self.is_controllable()
     }
 
     /// True for a bot's own conversation (see [`crate::BotChat`]).
