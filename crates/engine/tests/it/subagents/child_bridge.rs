@@ -1710,3 +1710,83 @@ async fn a_second_question_moves_the_row_to_the_newest() {
     .await;
     core.shutdown().await;
 }
+
+/// docs/design/runtimes.md §15.12: a subagent started with no model (neither
+/// the call nor its profile names one) ran on Pi's default model. It inherits
+/// its Pi parent's model, as it inherits the parent's effort and level; a
+/// named model still wins.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_with_no_model_runs_its_pi_parents_model() {
+    let runs: Arc<Mutex<Vec<cypher_proto::RunRequest>>> = Arc::default();
+    let log = runs.clone();
+    let harness = support::TestHarness::new(HarnessId::Pi, "Record", move |request, _| {
+        log.lock().unwrap().push(request.clone());
+        support::script(vec![child_started(&request.cwd), done_ok()])
+    })
+    .steering();
+    let dir = tempfile::tempdir().unwrap();
+    let core = engine(dir.path(), harness);
+    core.workspace
+        .create_chat(
+            PARENT,
+            None,
+            Some(core.device_id.as_str()),
+            Some(cypher_proto::ChatConfig {
+                harness: HarnessId::Pi,
+                model: Some("openai/gpt-5.5".into()),
+                reasoning: None,
+                model_options: Default::default(),
+                sandbox: SandboxLevel::WorkspaceWrite,
+            }),
+            Some("/tmp/repo".into()),
+        )
+        .expect("parent chat");
+    let mut params = start_params("run-unnamed", PARENT);
+    params.as_object_mut().unwrap().remove("model");
+    let reply = core
+        .rpc_service()
+        .handle(methods::START_SUBAGENT, params)
+        .await
+        .expect("StartSubagent");
+    let RpcReply::Value(value) = reply else {
+        panic!("StartSubagent must be unary");
+    };
+    let child_id = value["childChatId"].as_str().unwrap().to_owned();
+    support::wait_blocking(|| !runs.lock().unwrap().is_empty(), "the child's run");
+    let run = runs.lock().unwrap()[0].clone();
+    assert_eq!(run.harness, Some(HarnessId::Pi));
+    assert_eq!(
+        run.model.as_deref(),
+        Some("openai/gpt-5.5"),
+        "the parent's model"
+    );
+    let child = core.workspace.chat(&child_id).unwrap().unwrap();
+    let config = child.config.clone().unwrap();
+    assert_eq!(
+        (config.harness, config.model.as_deref()),
+        (HarnessId::Pi, Some("openai/gpt-5.5")),
+        "the chip shows it"
+    );
+    assert!(!child.is_claude_native());
+    assert_eq!(
+        child.child.unwrap().profile.model,
+        None,
+        "the profile as asked"
+    );
+
+    // A named model still wins.
+    child_id_with_named_model(&core, &runs).await;
+    core.shutdown().await;
+}
+
+async fn child_id_with_named_model(
+    core: &EngineCore,
+    runs: &Arc<Mutex<Vec<cypher_proto::RunRequest>>>,
+) {
+    start(core, "run-named", PARENT).await.expect("start ok");
+    support::wait_blocking(|| runs.lock().unwrap().len() > 1, "the second child's run");
+    assert_eq!(
+        runs.lock().unwrap()[1].model.as_deref(),
+        Some("anthropic/claude-sonnet-4")
+    );
+}

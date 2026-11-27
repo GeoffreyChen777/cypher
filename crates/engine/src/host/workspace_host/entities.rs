@@ -425,10 +425,12 @@ impl WorkspaceHost {
             .map(|c| c.sandbox)
             .unwrap_or(SandboxLevel::WorkspaceWrite);
         // Read before `mutate` (which holds the registry lock).
+        let parent_launch = self.launch_config(&parent.id);
         let reasoning = child_reasoning(
             profile.thinking.as_deref(),
-            self.launch_config(&parent.id).and_then(|c| c.reasoning),
+            parent_launch.as_ref().and_then(|c| c.reasoning),
         );
+        let launch = child_launch(profile.model.as_deref(), parent, parent_launch.as_ref());
         self.mutate(|doc| {
             doc.upsert_chat(&Chat {
                 pinned: false,
@@ -440,8 +442,8 @@ impl WorkspaceHost {
                 branch: None,
                 checkout_id: None,
                 config: Some(ChatConfig {
-                    harness: HarnessId::Pi,
-                    model: profile.model.clone(),
+                    harness: launch.harness,
+                    model: launch.model.clone(),
                     reasoning,
                     model_options: Default::default(),
                     sandbox,
@@ -466,7 +468,9 @@ impl WorkspaceHost {
                     profile,
                 }),
                 bot: None,
-                runtime: None,
+                runtime: launch
+                    .native
+                    .then(|| cypher_proto::CLAUDE_SDK_RUNTIME.to_string()),
             })
         })?;
         Ok(ChildChatOutcome::Created(chat_id))
@@ -589,6 +593,50 @@ impl WorkspaceHost {
 /// A child chat's effort: its profile's `thinking` when that names a level,
 /// else its parent's (runtimes.md §6.4: a child starts where its parent
 /// runs, not at the harness default).
+/// What a child chat runs on (docs/design/runtimes.md §6.4, §15.12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChildLaunch {
+    pub harness: HarnessId,
+    pub model: Option<String>,
+    /// A native Claude chat from its first run (the row's runtime marker).
+    pub native: bool,
+}
+
+/// A child's runtime and model: the model the call or its profile names
+/// (`named`), routed by that model like any chat's first run (a
+/// `claude-bridge/*` model becomes a native chat with the flag on, anything
+/// else stays on Pi); with none, its parent's, as its effort and level are
+/// the parent's. A native Claude parent's child is a native chat on the
+/// parent's CC model; a Pi parent's runs the parent's Pi model, never Pi's
+/// default. A parent on another (retired) harness passes no model on.
+pub(crate) fn child_launch(
+    named: Option<&str>,
+    parent: &Chat,
+    parent_config: Option<&ChatConfig>,
+) -> ChildLaunch {
+    if let Some(model) = named.map(str::trim).filter(|model| !model.is_empty()) {
+        return ChildLaunch {
+            harness: HarnessId::Pi,
+            model: Some(model.to_owned()),
+            native: false,
+        };
+    }
+    if parent.is_claude_native() {
+        return ChildLaunch {
+            harness: HarnessId::ClaudeCode,
+            model: parent_config.and_then(|config| config.model.clone()),
+            native: true,
+        };
+    }
+    ChildLaunch {
+        harness: HarnessId::Pi,
+        model: parent_config
+            .filter(|config| config.harness == HarnessId::Pi)
+            .and_then(|config| config.model.clone()),
+        native: false,
+    }
+}
+
 pub(crate) fn child_reasoning(
     thinking: Option<&str>,
     parent: Option<cypher_proto::ReasoningLevel>,

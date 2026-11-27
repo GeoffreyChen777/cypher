@@ -910,3 +910,55 @@ async fn a_fork_of_a_native_chat_leaves_the_sources_parked_driver_running() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(rig.core.sessions.has_run("parked") && !source.is_closed());
 }
+
+/// §15.12 (phase 3 live): a child with no model (neither the call nor its
+/// profile names one) got `model: null` and ran on Pi's default model. A
+/// native parent's child is a native chat on the parent's CC model, at the
+/// parent's effort, whatever the flag says now (the parent runs natively
+/// either way: a marked chat stays native).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_with_no_model_runs_on_its_native_parents_model_and_runtime() {
+    let rig = rig();
+    rig.set_flag(false).await;
+    rig.create_chat("parent", "claude-code", "claude-opus-5-5", Some("low"))
+        .await;
+    rig.core
+        .workspace
+        .set_chat_runtime("parent", cypher_proto::CLAUDE_SDK_RUNTIME)
+        .unwrap();
+    let reply = rig
+        .client
+        .call(
+            cypher_rpc::methods::START_SUBAGENT,
+            serde_json::json!({
+                "parentChatId": "parent",
+                "runId": "run-unnamed",
+                "agent": "actor",
+                "task": "Do it",
+                "mode": "async",
+                "systemPrompt": "You act.",
+                "tools": [],
+                "messageRoot": "/tmp/pi-subagents-messages/y",
+                "childIndex": 0,
+            }),
+        )
+        .await
+        .expect("StartSubagent");
+    let child = reply["childChatId"].as_str().unwrap().to_owned();
+    let run = rig.nth_run(0).await;
+    assert_eq!(run.chat, child);
+    assert_eq!(run.harness, HarnessId::ClaudeCode, "the parent's runtime");
+    assert_eq!(
+        run.request.model.as_deref(),
+        Some("claude-opus-5-5"),
+        "the parent's model"
+    );
+    assert_eq!(run.request.reasoning, Some(ReasoningLevel::Low));
+    let row = rig.chat(&child);
+    assert!(row.is_claude_native());
+    let config = row.config.unwrap();
+    assert_eq!(
+        (config.harness, config.model.as_deref()),
+        (HarnessId::ClaudeCode, Some("claude-opus-5-5"))
+    );
+}
