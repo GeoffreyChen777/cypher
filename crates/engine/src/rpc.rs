@@ -760,12 +760,11 @@ impl RpcService for EngineRpc {
             }
             methods::START_MCP_AUTH => Box::pin(mcp::start_mcp_auth(self, params)).await,
             methods::LOGOUT_MCP_SERVER => Box::pin(mcp::logout_mcp_server(self, params)).await,
-            methods::GET_WEB_SEARCH_FALLBACK => {
-                RpcReply::value(&crate::pi::web_search::load(self.pi_runtime()?.paths()))
-            }
-            methods::SET_WEB_SEARCH_FALLBACK => {
-                Box::pin(settings::set_web_search_fallback(self, params)).await
-            }
+            // Settings → Providers → Claude of desktops up to 0.4.10 still
+            // asks; the fallback went with pi-claude-bridge (phase 4b).
+            methods::GET_WEB_SEARCH_FALLBACK | methods::SET_WEB_SEARCH_FALLBACK => Err(
+                RpcError::Failed(settings::WEB_SEARCH_FALLBACK_RETIRED.into()),
+            ),
             methods::GET_APPEND_SYSTEM_PROMPT => {
                 RpcReply::value(&crate::pi::system_prompt::load(self.pi_runtime()?.paths()))
             }

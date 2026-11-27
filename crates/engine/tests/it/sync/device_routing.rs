@@ -820,56 +820,27 @@ async fn device_settings_route_catalogs_titles_and_web_search_to_the_target() {
     assert_eq!(b.title_settings.load().unwrap().model, None);
     assert_eq!(a.title_settings.load().unwrap().model, None);
 
-    // The web-search fallback is device-local too, and its strict request
-    // parser must tolerate the routing field for local AND remote targets
-    // (a stray `targetDeviceId` once failed every save with "unknown field").
+    // The web-search fallback went with pi-claude-bridge (phase 4b): a host,
+    // local or remote, answers a desktop that still asks (0.4.10's
+    // Settings → Providers → Claude) with the reason, which it shows.
     for device in ["device-a", "device-b"] {
-        let saved = client
-            .call(
-                methods::SET_WEB_SEARCH_FALLBACK,
-                serde_json::json!({"targetDeviceId": device, "enabled": false, "model": format!("{device}/search")}),
-            )
-            .await
-            .unwrap();
-        assert_eq!(saved["model"], format!("{device}/search"));
-        assert_eq!(saved["enabled"], false);
-        assert_eq!(saved["automatic"], false);
-    }
-    assert_eq!(
-        client
-            .call(
+        for (method, params) in [
+            (
                 methods::GET_WEB_SEARCH_FALLBACK,
-                serde_json::json!({"targetDeviceId":"device-b"})
-            )
-            .await
-            .unwrap()["model"],
-        "device-b/search"
-    );
-    assert_eq!(
-        client
-            .call(methods::GET_WEB_SEARCH_FALLBACK, serde_json::json!({}))
-            .await
-            .unwrap()["model"],
-        "device-a/search"
-    );
-    // Automatic carries no model and needs no catalog (the package ranks one).
-    let auto = client
-        .call(
-            methods::SET_WEB_SEARCH_FALLBACK,
-            serde_json::json!({"targetDeviceId":"device-b","enabled": false, "model": null}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(auto["automatic"], true);
-    assert!(auto.get("model").is_none());
-    assert_eq!(
-        client
-            .call(methods::GET_WEB_SEARCH_FALLBACK, serde_json::json!({}))
-            .await
-            .unwrap()["model"],
-        "device-a/search",
-        "the other device keeps its pin"
-    );
+                serde_json::json!({"targetDeviceId": device}),
+            ),
+            (
+                methods::SET_WEB_SEARCH_FALLBACK,
+                serde_json::json!({"targetDeviceId": device, "enabled": true, "model": null}),
+            ),
+        ] {
+            let err = client.call(method, params).await.unwrap_err().to_string();
+            assert!(
+                err.contains("Claude Code's own web search"),
+                "{method} {device}: {err}"
+            );
+        }
+    }
 
     // The appended system prompt is the target device's own file.
     for device in ["device-a", "device-b"] {

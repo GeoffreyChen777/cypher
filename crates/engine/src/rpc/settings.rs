@@ -1,38 +1,15 @@
-//! Device settings that pin a Pi model (web-search fallback, titles and
-//! context recovery), and the appended system prompt.
+//! Device settings that pin a helper model (titles and context recovery),
+//! and the appended system prompt.
 
 use serde_json::Value;
 
 use super::*;
 
-pub(super) async fn set_web_search_fallback(
-    rpc: &EngineRpc,
-    params: Value,
-) -> Result<RpcReply, RpcError> {
-    // Routing is consumed by the forwarder; strip it before the
-    // strict parse (an explicit local target also carries it).
-    let body = strip_target(params);
-    let request: crate::pi::web_search::SetWebSearchFallback = parse_params(body)?;
-    // Pinning points a real tool at one model: it must exist in
-    // THIS device's catalog (the same rule as the title model).
-    // Automatic ranks the catalog itself, and a disabled save only
-    // remembers the preference.
-    if let (true, Some(pinned)) = (request.enabled, request.model.as_deref()) {
-        crate::pi::web_search::validate_model(pinned).map_err(RpcError::BadParams)?;
-        rpc.require_pi_catalog_models(
-            &[pinned],
-            Duration::from_secs(20),
-            "Model is not in this device's Pi catalog; refresh and choose again",
-        )
-        .await?;
-    }
-    let paths = rpc.pi_runtime()?.paths();
-    let settings = crate::pi::web_search::save(paths, request).map_err(RpcError::Failed)?;
-    // Enabling/disabling edits settings.json: parked Pi children
-    // and cached discovery must pick the change up.
-    rpc.reload_pi_runtime().await;
-    RpcReply::value(&settings)
-}
+/// What a desktop up to 0.4.10 gets for Settings → Providers → Claude's
+/// web-search fallback, which only routed the search of pi-claude-bridge
+/// chats (docs/design/runtimes.md §15.14). It shows it as the reason the
+/// control is unavailable.
+pub(super) const WEB_SEARCH_FALLBACK_RETIRED: &str = "Claude chats now search with Claude Code's own web search, and other models with their own; there is no fallback to set";
 
 pub(super) async fn set_append_system_prompt(
     rpc: &EngineRpc,

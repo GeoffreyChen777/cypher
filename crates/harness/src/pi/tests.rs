@@ -47,7 +47,7 @@ fn ui_response_keeps_a_blank_input_answer_distinct_from_cancel() {
 }
 
 #[test]
-fn expected_model_providers_read_newapi_and_claude_bridge() {
+fn expected_model_providers_read_newapi_and_never_the_retired_bridge() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("extension-settings")).unwrap();
     std::fs::write(
@@ -62,7 +62,10 @@ fn expected_model_providers_read_newapi_and_claude_bridge() {
     .unwrap();
     let expected = expected_model_providers(dir.path());
     assert!(expected.contains("mvp"), "{expected:?}");
-    assert!(expected.contains("claude-bridge"), "{expected:?}");
+    // An agent dir an older Runtime left still lists pi-claude-bridge: Pi has
+    // no such provider now (the host lists the Claude runtime's models), so
+    // a catalogue probe must not wait for it.
+    assert!(!expected.contains("claude-bridge"), "{expected:?}");
 }
 
 #[test]
@@ -427,7 +430,7 @@ fn model_ladder_follows_thinking_level_map() {
     let ladder = |map: Value| {
         model_ladder(&json!({ "id": "m", "reasoning": true, "thinkingLevelMap": map }))
     };
-    // Live pi shapes (claude-bridge): opt-in tiers, and `null` disabling.
+    // Live pi shapes (the Claude models' maps): opt-in tiers, and `null` disabling.
     assert_eq!(
         ladder(json!({ "off": null, "minimal": null, "xhigh": "xhigh", "max": "max" })),
         [Low, Medium, High, XHigh, Max]

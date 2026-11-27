@@ -918,7 +918,7 @@ async fn models_keep_polling_after_an_extension_only_snapshot() {
         .expect("model discovery after partial snapshot");
     let ids: Vec<_> = models.iter().map(|m| m.id.as_str()).collect();
     assert!(
-        ids.contains(&"claude-bridge/claude-opus-5")
+        ids.contains(&"devin/swe-1")
             && ids.contains(&"mvp-lab/kimi")
             && ids.contains(&"openai/gpt-4o-mini"),
         "{ids:?}"
@@ -940,7 +940,7 @@ async fn models_listed_before_pi_stops_answering_are_kept() {
         .await
         .expect("the models pi listed before it stopped answering");
     let ids: Vec<_> = models.iter().map(|m| m.id.as_str()).collect();
-    assert_eq!(ids, ["claude-bridge/claude-opus-5"]);
+    assert_eq!(ids, ["devin/swe-1"]);
     // Cached: no second probe, which would wait out the bound again.
     let started = std::time::Instant::now();
     assert_eq!(harness.models().await.expect("cached models"), models);

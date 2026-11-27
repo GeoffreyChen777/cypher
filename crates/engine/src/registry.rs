@@ -170,12 +170,12 @@ pub fn native_claude_model(picked: Option<&str>, chat_model: Option<&str>) -> Op
 /// Where a one-shot run of a configured helper model goes (the title model,
 /// Context recovery's model, the handoff summary): a Claude-subscription
 /// pick (`claude-bridge/<id>`) runs on the Claude runtime as its CC id, any
-/// other model on Pi (docs/design/runtimes.md §15.14). `claude_runtime`:
-/// whether the Runtime has the driver.
-pub fn one_shot_route(model: &str, claude_runtime: bool) -> (HarnessId, String) {
+/// other model on Pi (docs/design/runtimes.md §15.14). Pi has no Claude
+/// provider: with no driver in the Runtime the run fails there, saying so.
+pub fn one_shot_route(model: &str) -> (HarnessId, String) {
     match cypher_proto::claude_subscription_model(model) {
-        Some(cc) if claude_runtime => (HarnessId::ClaudeCode, cc.to_owned()),
-        _ => (HarnessId::Pi, model.to_owned()),
+        Some(cc) => (HarnessId::ClaudeCode, cc.to_owned()),
+        None => (HarnessId::Pi, model.to_owned()),
     }
 }
 
@@ -363,7 +363,7 @@ impl HarnessRegistry {
 
     /// [`one_shot_route`] on this device.
     pub fn one_shot_route(&self, model: &str) -> (HarnessId, String) {
-        one_shot_route(model, self.claude_runtime_installed())
+        one_shot_route(model)
     }
 
     /// The device's setting itself (what Settings shows), and whether a dev
@@ -503,31 +503,33 @@ impl HarnessRegistry {
     /// the Claude runtime's own models under the Claude subscription's wire
     /// name (`claude-bridge/<cc id>`, [`cypher_proto::CLAUDE_SUBSCRIPTION_PROVIDER`],
     /// docs/design/runtimes.md §15.14), the rows every shipped client lists,
-    /// picks and names Claude models by; they replace any Pi rows of that
-    /// provider. Only while the Runtime carries the driver: with none, there
-    /// is nothing to run them on.
+    /// picks and names Claude models by, while the Runtime carries the
+    /// driver (with none, there is nothing to run them on). Pi's own rows of
+    /// that provider never show: an older Runtime's pi-claude-bridge still
+    /// lists them, but this host runs every such pick on the Claude runtime.
     pub async fn list_models(
         &self,
         id: HarnessId,
     ) -> Result<Vec<cypher_proto::Model>, HarnessError> {
         let mut models = self.resolve(id)?.models().await?;
-        if id == HarnessId::Pi && self.installed_for(HarnessId::ClaudeCode) {
+        if id != HarnessId::Pi {
+            return Ok(models);
+        }
+        models.retain(|model| cypher_proto::claude_subscription_model(&model.id).is_none());
+        if self.installed_for(HarnessId::ClaudeCode) {
             // The Claude list never fails Pi's: no rows are no Claude models.
             let claude = match self.resolve(HarnessId::ClaudeCode) {
                 Ok(harness) => harness.models().await.unwrap_or_default(),
                 Err(_) => Vec::new(),
             };
-            if !claude.is_empty() {
-                models.retain(|model| cypher_proto::claude_subscription_model(&model.id).is_none());
-                models.extend(claude.into_iter().map(|model| cypher_proto::Model {
-                    id: format!(
-                        "{}/{}",
-                        cypher_proto::CLAUDE_SUBSCRIPTION_PROVIDER,
-                        model.id
-                    ),
-                    ..model
-                }));
-            }
+            models.extend(claude.into_iter().map(|model| cypher_proto::Model {
+                id: format!(
+                    "{}/{}",
+                    cypher_proto::CLAUDE_SUBSCRIPTION_PROVIDER,
+                    model.id
+                ),
+                ..model
+            }));
         }
         Ok(models)
     }
@@ -1357,10 +1359,11 @@ mod tests {
         let ids = |models: Vec<cypher_proto::Model>| -> Vec<String> {
             models.into_iter().map(|m| m.id).collect()
         };
-        // No driver: Pi's own rows, as they are.
+        // No driver: no Claude models, and never Pi's own rows of the
+        // subscription (an older Runtime's bridge, which this host never runs).
         assert_eq!(
             ids(registry.list_models(HarnessId::Pi).await.unwrap()),
-            ["openai-codex/gpt-5.5", "claude-bridge/claude-opus-5-5"]
+            ["openai-codex/gpt-5.5"]
         );
         installed.store(true, std::sync::atomic::Ordering::SeqCst);
         let pi = registry.list_models(HarnessId::Pi).await.unwrap();

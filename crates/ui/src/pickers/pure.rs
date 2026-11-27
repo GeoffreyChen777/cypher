@@ -395,16 +395,18 @@ pub fn normalize_model_rows(models: Vec<Model>) -> Vec<Model> {
         .collect()
 }
 
-/// The Pi catalog's provider of the Claude subscription (pi-claude-bridge):
-/// its rows are `claude-bridge/<Claude Code model id>`.
-pub const CLAUDE_SUBSCRIPTION_PROVIDER: &str = "claude-bridge";
+/// The Claude subscription's provider id in the host's Pi catalog: its rows
+/// are `claude-bridge/<Claude Code model id>`, the Claude runtime's own
+/// models under the name every shipped client knows (docs/design/runtimes.md
+/// §15.14).
+pub const CLAUDE_SUBSCRIPTION_PROVIDER: &str = cypher_proto::CLAUDE_SUBSCRIPTION_PROVIDER;
 
-/// A `claude-code` chat's models (docs/design/runtimes.md §15.6;
-/// `protocol/vectors/native-claude-models-v1.json`): the Claude runtime has
-/// no catalog of its own, so its chats offer the Pi catalog's
-/// Claude-subscription rows under the Claude Code ids their rows name, with
-/// label, description, ladder and options unchanged. A native chat thus
-/// shows the same name and effort chip as its Pi twin.
+/// A `claude-code` chat's models (docs/design/runtimes.md §15.6, §15.14;
+/// `protocol/vectors/native-claude-models-v1.json`): the Pi catalog's
+/// Claude-subscription rows (which the host lists from the Claude runtime's
+/// own list) under the Claude Code ids their rows name, with label,
+/// description, ladder and options unchanged. A native chat thus shows the
+/// same name and effort chip as a new chat's pick of that model.
 pub fn native_claude_models(pi_models: &[Model]) -> Vec<Model> {
     pi_models
         .iter()

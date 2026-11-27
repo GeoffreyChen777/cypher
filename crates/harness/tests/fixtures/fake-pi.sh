@@ -88,7 +88,7 @@ while read -r line; do
       # One snapshot, then nothing more: a pi that stops answering mid-probe
       # (or whose start left the probe no time). Discovery must keep what it
       # read instead of failing at its outer bound.
-      emit "{\"id\":$(rid "$line"),\"type\":\"response\",\"command\":\"get_available_models\",\"success\":true,\"data\":{\"models\":[{\"id\":\"claude-opus-5\",\"name\":\"Claude Opus 5\",\"provider\":\"claude-bridge\",\"reasoning\":true,\"contextWindow\":1000000}]}}"
+      emit "{\"id\":$(rid "$line"),\"type\":\"response\",\"command\":\"get_available_models\",\"success\":true,\"data\":{\"models\":[{\"id\":\"swe-1\",\"name\":\"SWE-1\",\"provider\":\"devin\",\"reasoning\":true,\"contextWindow\":1000000}]}}"
       exec sleep 30
     elif [ -f "$SESSION_DIR/.empty-models-once" ]; then
       rm -f "$SESSION_DIR/.empty-models-once"
@@ -96,9 +96,9 @@ while read -r line; do
     elif [ -f "$SESSION_DIR/.partial-models-once" ]; then
       rm -f "$SESSION_DIR/.partial-models-once"
       touch "$SESSION_DIR/.partial-models-grow"
-      emit "{\"id\":$(rid "$line"),\"type\":\"response\",\"command\":\"get_available_models\",\"success\":true,\"data\":{\"models\":[{\"id\":\"claude-opus-5\",\"name\":\"Claude Opus 5\",\"provider\":\"claude-bridge\",\"reasoning\":true,\"contextWindow\":1000000}]}}"
+      emit "{\"id\":$(rid "$line"),\"type\":\"response\",\"command\":\"get_available_models\",\"success\":true,\"data\":{\"models\":[{\"id\":\"swe-1\",\"name\":\"SWE-1\",\"provider\":\"devin\",\"reasoning\":true,\"contextWindow\":1000000}]}}"
     elif [ -f "$SESSION_DIR/.partial-models-grow" ]; then
-      emit "{\"id\":$(rid "$line"),\"type\":\"response\",\"command\":\"get_available_models\",\"success\":true,\"data\":{\"models\":[{\"id\":\"claude-opus-5\",\"name\":\"Claude Opus 5\",\"provider\":\"claude-bridge\",\"reasoning\":true,\"contextWindow\":1000000},{\"id\":\"claude-sonnet-4-20250514\",\"name\":\"Claude Sonnet 4\",\"provider\":\"anthropic\",\"reasoning\":true,\"contextWindow\":200000},{\"id\":\"gpt-4o-mini\",\"name\":\"GPT-4o Mini\",\"provider\":\"openai\",\"reasoning\":false,\"contextWindow\":128000},{\"id\":\"kimi\",\"name\":\"Kimi\",\"provider\":\"mvp-lab\",\"reasoning\":false,\"contextWindow\":128000}]}}"
+      emit "{\"id\":$(rid "$line"),\"type\":\"response\",\"command\":\"get_available_models\",\"success\":true,\"data\":{\"models\":[{\"id\":\"swe-1\",\"name\":\"SWE-1\",\"provider\":\"devin\",\"reasoning\":true,\"contextWindow\":1000000},{\"id\":\"claude-sonnet-4-20250514\",\"name\":\"Claude Sonnet 4\",\"provider\":\"anthropic\",\"reasoning\":true,\"contextWindow\":200000},{\"id\":\"gpt-4o-mini\",\"name\":\"GPT-4o Mini\",\"provider\":\"openai\",\"reasoning\":false,\"contextWindow\":128000},{\"id\":\"kimi\",\"name\":\"Kimi\",\"provider\":\"mvp-lab\",\"reasoning\":false,\"contextWindow\":128000}]}}"
     else
       emit "{\"id\":$(rid "$line"),\"type\":\"response\",\"command\":\"get_available_models\",\"success\":true,\"data\":{\"models\":[{\"id\":\"claude-sonnet-4-20250514\",\"name\":\"Claude Sonnet 4\",\"provider\":\"anthropic\",\"reasoning\":true,\"contextWindow\":200000,\"thinkingLevelMap\":{\"minimal\":null,\"xhigh\":\"xhigh\"}},{\"id\":\"gpt-4o-mini\",\"name\":\"GPT-4o Mini\",\"provider\":\"openai\",\"reasoning\":false,\"contextWindow\":128000}]}}"
     fi

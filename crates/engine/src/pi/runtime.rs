@@ -261,8 +261,8 @@ impl PiRuntimeManager {
     /// background path used to activate a new bundle (and enable its new
     /// packages in `settings.json`) while the harness kept serving the model
     /// catalog and parked children of the previous version until the engine
-    /// restarted — on a long-running Linux host that hid pi-claude-bridge's
-    /// models even though Providers reported the Claude CLI as connected.
+    /// restarted — on a long-running Linux host that hid a newly bundled
+    /// provider's models even though Providers reported it connected.
     pub fn spawn_reload_on_install<F, Fut>(&self, reload: F) -> tokio::task::JoinHandle<()>
     where
         F: FnMut() -> Fut + Send + 'static,
@@ -1304,13 +1304,13 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let paths = PiRuntimePaths::for_data_dir(temp.path());
         let search = paths.current.join("npm/node_modules/pi-web-search");
-        let bridge = paths.current.join("npm/node_modules/pi-claude-bridge");
+        let bridge = paths.current.join("npm/node_modules/pi-example-provider");
         std::fs::create_dir_all(&search).unwrap();
         std::fs::create_dir_all(&bridge).unwrap();
         std::fs::write(search.join("package.json"), r#"{"name":"pi-web-search"}"#).unwrap();
         std::fs::write(
             bridge.join("package.json"),
-            r#"{"name":"pi-claude-bridge"}"#,
+            r#"{"name":"pi-example-provider"}"#,
         )
         .unwrap();
         std::fs::create_dir_all(&paths.agent_dir).unwrap();
@@ -1332,7 +1332,7 @@ mod tests {
                 pi_version: "0.85.1".into(),
                 plugins: BTreeMap::from([
                     ("pi-web-search".into(), "1.4.0".into()),
-                    ("pi-claude-bridge".into(), "0.7.0".into()),
+                    ("pi-example-provider".into(), "0.7.0".into()),
                 ]),
             })
             .unwrap(),
@@ -1354,7 +1354,10 @@ mod tests {
         assert_eq!(listed[1].as_str(), Some(bridge.to_str().unwrap()));
         assert_eq!(
             read_offered_packages(&paths),
-            BTreeSet::from(["pi-web-search".to_string(), "pi-claude-bridge".to_string()])
+            BTreeSet::from([
+                "pi-web-search".to_string(),
+                "pi-example-provider".to_string()
+            ])
         );
 
         // The user removes the bridge afterwards: later boots respect that.
@@ -1380,7 +1383,7 @@ mod tests {
                 pi_version: "0.85.2".into(),
                 plugins: BTreeMap::from([
                     ("pi-web-search".into(), "1.4.0".into()),
-                    ("pi-claude-bridge".into(), "0.7.0".into()),
+                    ("pi-example-provider".into(), "0.7.0".into()),
                     ("pi-agent-squad".into(), "0.8.5".into()),
                 ]),
             })
@@ -1403,7 +1406,7 @@ mod tests {
                 pi_version: "0.85.2".into(),
                 plugins: BTreeMap::from([
                     ("pi-web-search".into(), "1.4.0".into()),
-                    ("pi-claude-bridge".into(), "0.7.0".into()),
+                    ("pi-example-provider".into(), "0.7.0".into()),
                     ("pi-agent-squad".into(), "0.8.5".into()),
                     ("@buyong/pi-devin".into(), "0.1.16".into()),
                 ]),
@@ -1480,6 +1483,50 @@ mod tests {
                     .display()
                     .to_string(),
             ])
+        );
+    }
+
+    /// Phase 4b (docs/design/runtimes.md §15.14): a Runtime without
+    /// pi-claude-bridge and pi-web-search-claude-bridge activating over one
+    /// that had them drops both from `settings.json` (the retired-package
+    /// rule), so no Pi process loads a bridge left on disk.
+    #[test]
+    fn the_bridge_packages_leave_settings_when_a_runtime_without_them_activates() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PiRuntimePaths::for_data_dir(temp.path());
+        let managed = paths.current.join("npm/node_modules");
+        let names = [
+            "pi-claude-bridge",
+            "pi-web-search-claude-bridge",
+            "pi-web-search",
+        ];
+        for name in names {
+            std::fs::create_dir_all(managed.join(name)).unwrap();
+            std::fs::write(managed.join(name).join("package.json"), "{}").unwrap();
+        }
+        let next = temp.path().join("next-runtime");
+        std::fs::create_dir_all(next.join("npm/node_modules/pi-web-search")).unwrap();
+        std::fs::write(
+            next.join("npm/node_modules/pi-web-search/package.json"),
+            "{}",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&paths.agent_dir).unwrap();
+        std::fs::write(
+            paths.agent_dir.join("settings.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "packages": names.map(|name| managed.join(name).display().to_string()),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        prune_stale_managed_packages(&paths, &next).unwrap();
+        let settings: Value =
+            serde_json::from_slice(&std::fs::read(paths.agent_dir.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            settings["packages"],
+            serde_json::json!([managed.join("pi-web-search").display().to_string()])
         );
     }
 }

@@ -7,8 +7,7 @@
 // front of Pi's appended system prompt (the `<addendum>` section) on every
 // turn, ahead of the user's APPEND_SYSTEM.md text, which it never writes to.
 // A custom prompt section would replay out of order once it first appeared
-// in an older session, which pi-claude-bridge refuses; the addendum keeps its
-// place and reaches every model. The text never changes, so the prompt stays
+// in an older session; the addendum keeps its place and reaches every model. The text never changes, so the prompt stays
 // cache-stable across turns.
 
 export const CHAT_RENDERING = `<cypher_rendering>

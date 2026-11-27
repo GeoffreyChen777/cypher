@@ -50,7 +50,8 @@ struct SessionNotice: Hashable {
 
 /// proto notice.rs `compact_notice` / `strip_reply_notices`.
 enum NoticeText {
-    /// pi-claude-bridge's warning: `Claude rate limit warning: 58% used (seven_day)`.
+    /// The Claude runtime's warning (worded as the retired pi-claude-bridge's):
+    /// `Claude rate limit warning: 58% used (seven_day)`.
     static let rateLimitPrefix = "Claude rate limit warning: "
 
     /// `RATE_LIMIT_WINDOWS`: the Claude SDK's window names → the strip's.

@@ -10,4 +10,3 @@ pub mod session_modes;
 pub mod subagents;
 pub(crate) mod system_prompt;
 pub mod translation;
-pub(crate) mod web_search;

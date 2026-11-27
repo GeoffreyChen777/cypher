@@ -123,6 +123,9 @@ pub mod methods {
     pub const GET_CONTEXT_RECOVERY_SETTINGS: &str = "GetContextRecoverySettings";
     /// Save them; replies with the saved settings.
     pub const SET_CONTEXT_RECOVERY_SETTINGS: &str = "SetContextRecoverySettings";
+    /// Retired with pi-claude-bridge (phase 4b): a host answers both with an
+    /// error saying why, which desktops up to 0.4.10 show in Settings →
+    /// Providers → Claude. Still forwarded, so a remote host answers.
     pub const GET_WEB_SEARCH_FALLBACK: &str = "GetWebSearchFallback";
     /// The target device's `APPEND_SYSTEM.md` (Settings → Agents).
     pub const GET_APPEND_SYSTEM_PROMPT: &str = "GetAppendSystemPrompt";

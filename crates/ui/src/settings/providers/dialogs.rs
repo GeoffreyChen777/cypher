@@ -380,9 +380,7 @@ impl ProvidersPage {
             )
     }
 
-    /// The Claude row's Manage dialog: the Claude Code CLI facts plus the
-    /// device-scoped web-search fallback (the control reloads on open so it
-    /// reflects the device's current catalog).
+    /// The Claude row's Manage dialog: the Claude Code CLI facts.
     pub(super) fn open_claude_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
@@ -391,7 +389,6 @@ impl ProvidersPage {
         self.claude_dialog = true;
         self.error = None;
         self.return_focus = Some(self.page_focus.clone());
-        self.web_search.update(cx, |control, cx| control.reload(cx));
         self.dialog_focus.focus(window, cx);
         cx.notify();
     }
@@ -460,8 +457,7 @@ impl ProvidersPage {
                         cx.open_url(CLAUDE_CODE_INSTALL);
                     })),
                 )
-            })
-            .child(self.web_search.clone());
+            });
         let footer = div().px(px(24.0)).pb(px(24.0)).flex().justify_end().child(
             button(
                 theme,

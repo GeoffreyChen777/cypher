@@ -52,7 +52,9 @@ impl SessionNotice {
     }
 }
 
-/// The prefix of pi-claude-bridge's warning (`index.ts`, `allowed_warning`):
+/// The prefix of a Claude rate-limit warning: the Claude runtime's
+/// (claude-driver/mapper.ts), worded as the retired pi-claude-bridge's
+/// (`index.ts`, `allowed_warning`) so every client compacts both alike:
 /// `Claude rate limit warning: 58% used (seven_day)`.
 const RATE_LIMIT_PREFIX: &str = "Claude rate limit warning: ";
 

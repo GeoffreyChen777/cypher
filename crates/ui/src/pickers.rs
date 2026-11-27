@@ -708,7 +708,7 @@ impl Pickers {
             self.models
                 .retain(|_, slot| !matches!(slot, Loadable::Error(_)));
             // Neither is a success: the host may have taken a background
-            // Runtime update that bundles a new provider (pi-claude-bridge)
+            // Runtime update that bundles a new provider package
             // since this list was cached — nothing on the desktop observes
             // a remote host's Runtime version, so revalidate on open.
             self.revalidate_ready_models(cx);

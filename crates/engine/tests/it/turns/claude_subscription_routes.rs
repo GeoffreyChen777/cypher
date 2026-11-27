@@ -188,7 +188,7 @@ async fn a_claude_title_model_runs_on_the_claude_runtime() {
     assert_eq!(harness, HarnessId::ClaudeCode);
     assert_eq!(model.as_deref(), Some("claude-haiku-5-5"));
     assert_eq!(
-        cypher_engine::registry::one_shot_route("openai/gpt-5-mini", true),
+        cypher_engine::registry::one_shot_route("openai/gpt-5-mini"),
         (HarnessId::Pi, "openai/gpt-5-mini".to_owned())
     );
 }

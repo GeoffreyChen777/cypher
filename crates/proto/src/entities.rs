@@ -721,41 +721,10 @@ pub struct TitleModelSettings {
     pub model: Option<String>,
 }
 
-/// Device-local web-search fallback for Claude Code sessions: while the
-/// conversation model is `claude-bridge/*`, Pi's `web_search` runs through
-/// the chosen model, since Pi cannot reach the conversation's own Claude Code
-/// search. A pinned `claude-bridge/*` model searches with Claude Code's
-/// WebSearch in a separate query (`claude_code`). Backed by the bundled
-/// `pi-web-search-claude-bridge` package; `available` is false on runtimes
-/// that do not ship it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WebSearchFallbackSettings {
-    #[serde(default)]
-    pub available: bool,
-    #[serde(default)]
-    pub enabled: bool,
-    /// The package ranks a search-capable model from this device's catalog
-    /// on every run (its `"model": "auto"` config, and the default).
-    #[serde(default)]
-    pub automatic: bool,
-    /// The pinned `provider/model` id; `None` while automatic.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    /// What automatic last resolved to on this device — display only, written
-    /// by the package as a runtime pointer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resolved: Option<String>,
-    /// This device's runtime can search through Claude Code, so a
-    /// `claude-bridge/*` model may be pinned. False from older engines and
-    /// runtimes.
-    #[serde(default)]
-    pub claude_code: bool,
-}
-
-/// Device-local instructions Pi appends to every chat's system prompt
-/// (Settings → Agents → System prompt): the agent dir's `APPEND_SYSTEM.md`.
-/// On Claude models pi-claude-bridge appends them to Claude Code's own prompt.
+/// Device-local instructions appended to every chat's system prompt
+/// (Settings → Agents → System prompt): the agent dir's `APPEND_SYSTEM.md`,
+/// which Pi reads and the Claude runtime passes as Claude Code's appended
+/// prompt (a run that appends a prompt of its own replaces it, on both).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AppendSystemPrompt {

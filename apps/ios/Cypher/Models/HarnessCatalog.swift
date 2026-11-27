@@ -95,14 +95,17 @@ enum HarnessCatalog {
 
     // MARK: Claude-runtime chats (protocol/vectors/native-claude-models-v1.json)
 
-    /// The Pi catalog's provider of the Claude subscription (pi-claude-bridge):
-    /// its rows are `claude-bridge/<Claude Code model id>`.
+    /// The Claude subscription's provider id in the host's Pi catalog
+    /// (cypher-proto `CLAUDE_SUBSCRIPTION_PROVIDER`): its rows are
+    /// `claude-bridge/<Claude Code model id>`, the Claude runtime's own models
+    /// listed under the name every shipped client knows (kept from the
+    /// retired pi-claude-bridge, docs/design/runtimes.md §15.14).
     static let claudeSubscriptionProvider = "claude-bridge"
 
     /// A chat's models (pickers/pure.rs `native_claude_models`): a
-    /// `claude-code` chat has no catalog of its own and offers the Pi
-    /// catalog's Claude-subscription rows, so it shows the same name and
-    /// effort chip as its Pi twin. Ids stay Pi's here; `catalogModelId` and
+    /// `claude-code` chat offers the Pi catalog's Claude-subscription rows,
+    /// so it shows the same name and effort chip as a pick of the same model
+    /// for a new chat. Ids stay the catalog's here; `catalogModelId` and
     /// `configModelId` translate to and from the chat row's Claude Code id.
     static func chatModels(_ piModels: [ModelInfo], harness: String) -> [ModelInfo] {
         guard harness == "claude-code" else { return piModels }
