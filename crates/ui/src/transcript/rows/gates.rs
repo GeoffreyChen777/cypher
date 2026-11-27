@@ -2,7 +2,7 @@
 //! to, and the tooltip that says why not.
 
 use cypher_doc::MessageRole;
-use cypher_proto::{Chat, HarnessId};
+use cypher_proto::Chat;
 
 /// Session Fork affordance state for the timestamp strip's git-branch icon.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,7 +38,8 @@ pub fn fork_gate(
     if chat.is_child() {
         return ForkGate::Disabled("Subagent chats can't be forked.");
     }
-    if chat.config.as_ref().map(|c| c.harness) != Some(HarnessId::Pi) {
+    // protocol/vectors/chat-controls-v1.json `fork` (Chat::is_forkable).
+    if !chat.is_forkable() {
         return ForkGate::Disabled("Only Pi chats can be forked.");
     }
     if live {
@@ -91,7 +92,7 @@ pub fn rewind_gate(
     if chat.is_child() {
         return ForkGate::Disabled("Subagent chats can't be restarted from a message.");
     }
-    if chat.config.as_ref().map(|c| c.harness) != Some(HarnessId::Pi) {
+    if !chat.is_forkable() {
         return ForkGate::Disabled("Only Pi chats can be restarted from a message.");
     }
     if live {

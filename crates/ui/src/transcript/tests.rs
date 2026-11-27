@@ -3152,3 +3152,42 @@ fn tool_kinds_chip_vectors() {
     assert!(claude >= 27, "{claude} claude rows");
     assert!(twinned >= 15, "{twinned} twinned rows");
 }
+
+/// `protocol/vectors/chat-controls-v1.json` `fork` on the desktop (cypher-proto
+/// `chat_controls` and iOS `ChatControlsTests` run the same file): the
+/// transcript's fork and restart affordances open exactly on the chats whose
+/// host can fork them; a native Claude chat is not one yet.
+#[test]
+fn chat_controls_fork_vectors() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/chat-controls-v1.json"
+    ))
+    .unwrap();
+    let cases = vectors["cases"].as_array().unwrap();
+    assert!(cases.len() >= 9);
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let mut row = vectors["baseRow"].clone();
+        match &case["harness"] {
+            serde_json::Value::Null => {
+                row.as_object_mut().unwrap().remove("config");
+            }
+            harness => row["config"]["harness"] = harness.clone(),
+        }
+        if let Some(runtime) = case.get("runtime") {
+            row["runtime"] = runtime.clone();
+        }
+        let chat: Chat = serde_json::from_value(row).unwrap();
+        let fork = case["expect"]["fork"].as_bool().unwrap();
+        assert_eq!(
+            fork_gate(false, Some(&chat), false, false, true) == ForkGate::Enabled,
+            fork,
+            "{name}: fork"
+        );
+        assert_eq!(
+            rewind_gate(false, Some(&chat), false, false, true, false) == ForkGate::Enabled,
+            fork,
+            "{name}: restart"
+        );
+    }
+}
