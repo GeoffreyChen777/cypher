@@ -834,3 +834,41 @@ On `cypher/runtime-redesign-phase2b` (commit only):
   comments check `harness == "pi"`), so on the phone a native chat shows its model and effort
   but cannot be sent to, answered or re-configured; §9's "nothing changes on clients" does not
   hold for iOS until those checks admit marked `claude-code` chats.
+
+### 15.7 Phase 2b live smoke (2026-11-27)
+
+Private dev instance `claude-native-2b` (real Pi harness, Runtime 1.5.2.6 packaged from this
+branch at `7f09c6e4` with every staged suite green, flag on through `harness-prefs.json` so it
+could be switched mid-test, permission control switched on in Settings → Permissions, Haiku 5.5
+at Low on the owner's subscription); shots in
+`~/.cypher-development/runtime-redesign/phase2b/shots/`.
+
+- Seen on screen: the picker's Claude rows (searching shows "Claude subscription ·
+  claude-bridge"; unfiltered rows only say "claude-bridge", the group name is the rail icon's
+  accessibility label) and a native chat's "Claude Haiku 5.5 1M" + "Low" chips; a `sleep … &`
+  that outlived its bash call (`ps`: re-parented to launchd, own group) and was gone, with the
+  driver and the running `sleep`, three seconds after Stop; `ask_user` with a two-question batch
+  and the comment step, answered from the UI (the answer, comment included, reached the model);
+  two parallel background subagents from a native parent, one native Claude child and one Pi
+  child (`claude-bridge/claude-haiku-5-5` on Pi: the flag was switched off between the two
+  calls, since a fresh `claude-bridge/*` child follows the flag and the instance had no other
+  provider), both openable from the subagent panel, both results delivered to the parent;
+  thinking ("Thought" rows), an edit with its diff, Artifact publish and delete each asking
+  (Allow once), a steer folded into the running turn, `/fast` toggled by the driver with the
+  `extra_usage_disabled` warning on the next turn, and after an engine + UI restart a send that
+  resumed the same CC session id and remembered the deleted artifact; a Pi chat in the same
+  instance unchanged (created with the flag off, still Pi after it was switched on).
+- Policy: a `.env` read the owner asked for was approved by the judge (audit
+  `decidedBy: judge`), and a `curl --data-binary @.env` was refused by the model, then failed
+  in the bash sandbox (exit 26): enforcement works, but no human ask other than Artifact's was
+  produced this time.
+- Translation (claude-bridge Haiku as the model): the prompt went out in English (sidecar
+  `cypher-translation-input`, English answer) but **the answer was not translated back**: no
+  translation frame on screen. Unverified lead: the answer's target language comes from
+  `detectLanguage` (`lastUserLanguage`), which is unset when the driver's engine-language
+  detector does not answer; an undetected prompt is still translated. NewAPI models were not
+  tried (none configured).
+- Smaller findings: a child chat starts with `reasoning: null` (chip "High"), not the parent's
+  level; the usage notice reads "Claude usage is at 93% of the 7-day limit." on native chats and
+  "Claude: 93% of weekly limit" on Pi; the parked drivers of the parent and of the native child
+  ended with the engine stop.
