@@ -211,7 +211,13 @@ impl SessionForks {
         }
 
         // Quiesce a parked (Idle) Pi run before the helper touches the source
-        // session — clean path (never an aborted stamp), bounded wait.
+        // session — clean path (never an aborted stamp), bounded wait. A
+        // native Claude source is left parked: its fork never touches the
+        // source's session (the fork point is read from the CC transcript and
+        // the target's own first run resumes it with `forkSession`, which
+        // writes a new session), and ending its driver would also end what
+        // the driver owns — its `cmd &` jobs (D10) and its background
+        // subagent watches (docs/design/runtimes.md §15.12).
         match self
             .inner
             .sessions
@@ -225,7 +231,7 @@ impl SessionForks {
                      turn settles.",
                 ));
             }
-            Some(SessionStatus::Idle) => {
+            Some(SessionStatus::Idle) if !source.is_claude_native() => {
                 self.inner
                     .sessions
                     .quiesce_idle_for_fork(&source.id)

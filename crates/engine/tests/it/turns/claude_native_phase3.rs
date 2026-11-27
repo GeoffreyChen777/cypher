@@ -827,3 +827,86 @@ async fn a_native_chats_one_shot_runs_are_marked_so_nothing_of_them_is_kept() {
     assert_eq!(one_shots[0].0, HarnessId::ClaudeCode);
     assert!(one_shots[0].1.contains("concise 3-5 word title"));
 }
+
+/// §15.12 (phase 3 live item 2): a Fork of a native chat left the source's
+/// parked driver gone. The fork quiesced every parked source, a Pi need (its
+/// fork helper works on the source's session file); a native fork never
+/// touches the source's session (the fork point comes from the CC
+/// transcript, the target's own first run resumes it with `forkSession`), and
+/// ending the driver also ends its `cmd &` jobs (D10) and background
+/// subagent watches. The source stays parked through the fork and the fork's
+/// first run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_of_a_native_chat_leaves_the_sources_parked_driver_running() {
+    let rig = rig_with(true);
+    rig.set_flag(true).await;
+    rig.create_chat("parked", "pi", "claude-bridge/claude-opus-5-5", None)
+        .await;
+    rig.send(
+        "parked",
+        "parked-m1",
+        HarnessId::Pi,
+        "claude-bridge/claude-opus-5-5",
+    );
+    let run = rig.nth_run(0).await;
+    assert_eq!(run.harness, HarnessId::ClaudeCode);
+    support::wait_for_within(
+        || {
+            rig.chat("parked").harness_session_id.as_deref() == Some("cc-parked")
+                && rig.core.sessions.session_status("parked").map(|s| s.status)
+                    == Some(cypher_proto::SessionStatus::Idle)
+        },
+        "the source parked after its turn",
+        Duration::from_secs(20),
+    )
+    .await;
+    assert!(rig.core.sessions.has_run("parked"), "parked, not ended");
+    let source = rig.open.lock().unwrap()[0].1.clone();
+    let cwd = rig.chat("parked").harness_session_cwd.unwrap();
+    rig.write_transcript(
+        &cwd,
+        "cc-parked",
+        &[("user", "parked-m1"), ("assistant", "a1-last")],
+    );
+    let entries = rig
+        .core
+        .doc_host
+        .open("parked")
+        .unwrap()
+        .doc()
+        .read_entries()
+        .unwrap();
+    let answer = entries
+        .iter()
+        .rev()
+        .find(|e| e.role == cypher_doc::MessageRole::Assistant)
+        .unwrap();
+    let reply = rig
+        .client
+        .call(
+            cypher_rpc::methods::FORK_SESSION,
+            serde_json::json!({ "requestId": "fork-p", "sourceChatId": "parked", "anchorMessageId": answer.id }),
+        )
+        .await
+        .expect("ForkSession");
+    assert_eq!(reply["kind"], "created", "{reply}");
+    assert!(
+        rig.core.sessions.has_run("parked") && !source.is_closed(),
+        "the fork left the source's driver parked"
+    );
+
+    // The fork's own first run resumes the source's session as a fork; the
+    // source is still parked afterwards.
+    rig.send(
+        "fork-p",
+        "fork-p-m1",
+        HarnessId::ClaudeCode,
+        "claude-opus-5-5",
+    );
+    let run = rig.nth_run(1).await;
+    assert_eq!(run.chat, "fork-p");
+    assert_eq!(run.request.resume.as_deref(), Some("cc-parked"));
+    assert!(run.fork.is_some());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(rig.core.sessions.has_run("parked") && !source.is_closed());
+}
