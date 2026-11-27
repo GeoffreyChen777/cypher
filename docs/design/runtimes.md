@@ -873,6 +873,80 @@ at Low on the owner's subscription); shots in
   "Claude: 93% of weekly limit" on Pi; the parked drivers of the parent and of the native child
   ended with the engine stop.
 
+### 15.8 Phase 3 step 2: engine (2026-11-27)
+
+On `cypher/runtime-redesign-phase3` (commit only): forks and edits, child chats, handoff, and
+Fast mode in the `/` menu, on the Rust side (`crates/harness/src/claude/`, `crates/engine/`).
+
+- **Fork map from the transcript (§9).** The driver records no per-turn map; the engine reads
+  the parent's CC transcript instead (`claude/transcript.rs`: `~/.claude/projects/<cwd key>/
+  <id>.jsonl`, key = every non-`[A-Za-z0-9]` character as `-`, the driver's `transcriptDir`).
+  Our user entry id is the transcript uuid, so "before user message *m*" resumes at the last
+  top-level assistant entry before *m*, "after the newest answer" at the last one; a message
+  the session never saw is `BoundaryUnavailable`. CC's hash suffix for cwds over 200 characters
+  is not derived.
+- **Forks and edits.** `ForkSession` of a native chat creates a marked (`claude-sdk`) target with
+  no session and a pending fork in the engine's host-local state (`<device root>/
+  native-runtime/<chat>.json`, `session/native.rs`); its first run sends `start` with `resume:
+  <parent id>`, `forkSession: true`, `resumeSessionAt: <assistant uuid>`
+  (`RunHostContext::native_fork`), and the fork's own session id replaces it from then on.
+  `RewindSession` ("Restart from here" / edit in place) does the same on the chat itself: the
+  doc is cut, the row tombstoned, the next run forks the pre-rewind session at the cut (the CC
+  transcript is kept). The driver's sidecar copy at init (§15.4) carries the policy state.
+  `Chat::is_forkable` now admits native chats (§15.10).
+- **Child chats (§6.4).** The child's profile prompt was already appended (`appended_prompt`);
+  its `tools` now reach the driver as start config `tools` (CC names through §4's table: `read`
+  → `Read`, `find` → `Glob`, web tools, `todo` → `TodoWrite`, anything else
+  `mcp__cypher__<name>`; memory tools and `request_permission` added as Pi's `--tools` does),
+  and the driver offers only those (`driver.ts`, one filter; committed separately, `857b4dcf`).
+  A child's effort is its profile's `thinking`, else its parent's level (row and first run). A
+  native child chat parks 60 s after its turn (`NATIVE_CHILD_IDLE`), not 30 min, then its driver
+  closes; a later send resumes it.
+- **Handoff (§8, D7).** `route_run` decides per send (`native::runtime_switch`): a native chat
+  sent with a Pi model → Pi; a Pi chat with history on a `claude-bridge/*` model with the flag on
+  (a legacy bridge chat, or a switch back) → native; a legacy unmarked `claude-code` chat →
+  native with the flag on, else Pi's `claude-bridge/<id>`. The session left is kept per runtime
+  with the doc length and last entry id; the target's earlier session is resumed when the doc
+  still starts with what it saw and its file is there, and only the entries since are briefed;
+  otherwise a fresh session and the whole doc. The brief (`build_brief`): user messages and
+  answers verbatim, tool calls as their chip line, the latest plan, open questions, inside
+  `<cypher-handoff>…</cypher-handoff>` ahead of the prompt the agent reads (the transcript shows
+  the prompt as typed). Over 60 000 characters the older turns go to the Context recovery model
+  (one-shot Pi run, Settings → Context recovery's model); without a model they are counted and
+  left out. The notice ("Continued on Pi from the earlier conversation", "… from a summary of
+  the earlier conversation", "Continued on Claude Code …") is the chat's session-row notice (the
+  status strip on every device): a Notice has no doc part (`parts.rs` keeps it off the
+  transcript), so it is not a transcript entry. Child chats never switch.
+- **Host change.** A native chat whose session was recorded under another cwd has its
+  transcript and sidecar copied to the new cwd's key on this host (`copy_session`, unit-tested;
+  engine test: a moved cwd resumes the same id) and resumed; when the transcript is not on this
+  host (another device's `~/.claude`) the chat hands off from its doc instead. Fetching the file
+  from the old device is not built; CC resuming a copied transcript under another cwd is
+  unverified live.
+- **Fast mode in the `/` menu (§7.1).** `PiSessionModes` answers a native chat from its sidecar
+  (`gpt-fast-pi.state`, else the agent default; no Pi Runtime needed); new RPC
+  `SetChatFastMode {chatId, enabled}` → `Harness::set_fast_mode` → `level {fastMode}` to a live
+  driver, else the next start's `fastMode`. `level` rather than `/fast`: it sets a value instead
+  of flipping one, needs no turn (works mid-turn, writes nothing to the transcript, cannot race
+  the menu's state); `/fast` as a prompt still works. The desktop's menu does not call the RPC
+  yet (crates/ui is step 4's).
+- **Tests.** harness `tests/claude.rs` (scripted driver): fork start frame, child tools +
+  prompt, Fast mode level frame and pending start; `claude/transcript.rs` units (cwd key, fork
+  map, sidecar Fast state, copy). Engine `turns/claude_native_phase3.rs` (recording harnesses,
+  temp CC store): fork before a message / after the newest answer / rewind, child profile +
+  effort + idle close, Claude → Pi → Claude → Pi handoff, legacy bridge and legacy claude-code
+  chats, cwd move copy, `/` menu read + set; `session/native.rs` units (brief, summary, switch
+  table, store). The phase 2a test "a chat that already ran on Pi stays on Pi" now expects the
+  handoff. Nothing here ran against the real driver or CC.
+- **Step 5 must see live:** fork (message menu → Fork) and Restart from here on a native chat →
+  the fork answers with the earlier context and its CC session id differs from the parent's;
+  `~/.claude/projects/<key>/` shows the new `<id>.jsonl` (+ sidecar); a Claude subagent with a
+  `tools`-limited profile uses only those tools, starts at the parent's chip level, and its
+  driver is gone ~60 s after it finished; model switch on a native chat to a Pi model and back
+  (status strip notice, the agent knows the earlier turns, switching back keeps the old CC id);
+  a pre-flag `claude-bridge` chat sent to with the flag on; a moved cwd; `/` menu Fast mode on
+  Opus 5.5 (state from the sidecar; toggle via `SetChatFastMode` once the UI calls it).
+
 ### 15.10 Phase 3 step 4: clients (2026-11-27)
 
 On `cypher/runtime-redesign-phase3` (commit only):
