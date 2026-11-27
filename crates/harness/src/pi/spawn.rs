@@ -66,8 +66,8 @@ const ENV_CYPHER_MEMORY: &str = "CYPHER_MEMORY";
 const MEMORY_EXTENSION: &str = "cypher-memory.ts";
 
 /// The messaging tools every child gets regardless of its allowlist (the
-/// extension's `spawn.ts` appends the same trio).
-const MESSAGING_TOOLS: [&str; 3] = ["send_message", "read_inbox", "reply_message"];
+/// extension's `spawn.ts` appends the same trio), on either runtime.
+pub(crate) const MESSAGING_TOOLS: [&str; 3] = ["send_message", "read_inbox", "reply_message"];
 
 /// The file tools whose approvals go through `request_permission` (the
 /// permission extension's `OWN_TOOLS`, less `bash`, which escalates instead).

@@ -847,8 +847,9 @@ async fn a_fork_resumes_the_parent_session_with_fork_session_and_resume_session_
 }
 
 /// A child chat (§6.4): its profile's prompt is appended and its tools go
-/// to the driver through §4's table (plus `request_permission` beside file
-/// tools, as Pi's `--tools`).
+/// to the driver through §4's table, with the messaging tools (§15.16) and
+/// `request_permission` beside file tools, as Pi's `--tools`; the driver runs
+/// with the child-mode env Pi's extension keys on (its messaging channel).
 #[tokio::test]
 async fn a_child_run_carries_its_profile_prompt_and_tools() {
     let rig = Rig::new();
@@ -858,11 +859,24 @@ async fn a_child_run_carries_its_profile_prompt_and_tools() {
         tools: vec!["read".into(), "grep".into(), "find".into(), "bash".into()],
         model: None,
         thinking: None,
-        channel_root: None,
+        channel_root: Some("/tmp/cypher-subagents-1/parent".into()),
         run_id: "run-1".into(),
-        agent: "reviewer".into(),
+        agent: "reviewer#run1".into(),
         child_index: 0,
     });
+    let cmd = rig
+        .harness
+        .spawn_command(&request("hi", None), &controls.host)
+        .unwrap();
+    for (key, value) in [
+        ("PI_SUBAGENT_ROLE", "child"),
+        ("PI_SUBAGENT_CHANNEL_ROOT", "/tmp/cypher-subagents-1/parent"),
+        ("PI_SUBAGENT_RUN_ID", "run-1"),
+        ("PI_SUBAGENT_AGENT", "reviewer#run1"),
+        ("PI_SUBAGENT_CHILD_INDEX", "0"),
+    ] {
+        assert_eq!(env_of(&cmd, key), Some(Some(value.into())), "{key}");
+    }
     drop(steer);
     let mut stream = rig
         .harness
@@ -888,6 +902,9 @@ async fn a_child_run_carries_its_profile_prompt_and_tools() {
             "mcp__cypher__grep",
             "Glob",
             "mcp__cypher__bash",
+            "mcp__cypher__send_message",
+            "mcp__cypher__read_inbox",
+            "mcp__cypher__reply_message",
             "mcp__cypher__request_permission"
         ]
     );

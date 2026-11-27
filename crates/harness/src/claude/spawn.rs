@@ -247,16 +247,18 @@ impl ClaudeHarness {
             .and_then(Value::as_bool)
             .or_else(|| crate::lock(&self.pending_fast).remove(chat));
         let tools = match &host.profile {
-            // As a Pi child's `--tools`: the profile's list, the memory tools
-            // when the run has memory, `request_permission` beside file
-            // tools (no messaging tools: a Claude child has no channel yet).
+            // As a Pi child's `--tools`: the profile's list, the messaging
+            // tools (the driver offers a child the same trio, §15.16), the
+            // memory tools when the run has memory, `request_permission`
+            // beside file tools.
             RunProfile::Child(child) if !child.tools.is_empty() => {
                 let mut tools = child.tools.clone();
-                if host.memory_prompt.is_some() {
-                    for tool in cypher_proto::MEMORY_TOOLS {
-                        if !tools.iter().any(|t| t == tool) {
-                            tools.push(tool.to_string());
-                        }
+                let memory = cypher_proto::MEMORY_TOOLS
+                    .iter()
+                    .filter(|_| host.memory_prompt.is_some());
+                for tool in crate::pi::MESSAGING_TOOLS.iter().chain(memory) {
+                    if !tools.iter().any(|t| t == tool) {
+                        tools.push(tool.to_string());
                     }
                 }
                 Some(super::wire::claude_tool_names(
