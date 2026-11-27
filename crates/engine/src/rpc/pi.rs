@@ -270,12 +270,22 @@ pub(super) async fn pi_session_modes(rpc: &EngineRpc, params: Value) -> Result<R
         && sessions.is_claude_native(&chat_id)
     {
         let agent_dir = rpc.pi_runtime().ok().map(|r| r.paths().agent_dir.clone());
-        let modes = crate::util::off_runtime(move || {
+        // A toggle made while no driver was live waits in the harness for the
+        // chat's next start; until then the sidecar still holds the old value.
+        let pending = rpc
+            .registry
+            .resolve(cypher_proto::HarnessId::ClaudeCode)
+            .ok()
+            .and_then(|harness| harness.pending_fast_mode(&chat_id));
+        let mut modes = crate::util::off_runtime(move || {
             let sidecar = sessions.claude_sidecar_file(&chat_id);
             crate::pi::session_modes::read_claude(sidecar.as_deref(), agent_dir.as_deref())
         })
         .await
         .map_err(RpcError::Failed)?;
+        if let Some(fast) = pending {
+            modes.fast = fast;
+        }
         return RpcReply::value(&modes);
     }
     let agent_dir = rpc.pi_runtime()?.paths().agent_dir.clone();

@@ -905,6 +905,12 @@ async fn fast_mode_goes_to_a_live_driver_as_a_level_frame_else_to_the_next_start
 
     // No live driver: the toggle waits for the chat's next start.
     assert!(rig.harness.set_fast_mode("parked-chat", false));
+    assert_eq!(rig.harness.pending_fast_mode("parked-chat"), Some(false));
+    assert_eq!(
+        rig.harness.pending_fast_mode("fast-chat"),
+        None,
+        "taken live"
+    );
     let first = rig
         .harness
         .start_frame(&request("hi", None), &host("parked-chat"))
@@ -915,4 +921,5 @@ async fn fast_mode_goes_to_a_live_driver_as_a_level_frame_else_to_the_next_start
         .start_frame(&request("hi", None), &host("parked-chat"))
         .unwrap();
     assert_eq!(second["config"]["fastMode"], Value::Null, "taken once");
+    assert_eq!(rig.harness.pending_fast_mode("parked-chat"), None);
 }

@@ -135,6 +135,15 @@ impl Harness for TestHarness {
         log.lock().unwrap().push((chat_id.to_string(), enabled));
         true
     }
+    /// The recording harness has no live driver: every toggle waits.
+    fn pending_fast_mode(&self, chat_id: &str) -> Option<bool> {
+        let log = self.fast_modes.as_ref()?;
+        let log = log.lock().unwrap();
+        log.iter()
+            .rev()
+            .find(|(chat, _)| chat == chat_id)
+            .map(|(_, on)| *on)
+    }
     async fn run(
         &self,
         request: RunRequest,

@@ -748,6 +748,11 @@ async fn the_slash_menu_reads_and_sets_a_native_chats_fast_mode() {
         rig.fast.lock().unwrap().clone(),
         vec![("fast".to_owned(), false)]
     );
+    assert_eq!(
+        modes(&rig).await["fast"],
+        false,
+        "a toggle waiting for the next start wins over the sidecar's old state"
+    );
 
     rig.create_chat("pi-chat", "pi", "openai/gpt-5", None).await;
     assert!(

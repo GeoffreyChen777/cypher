@@ -275,6 +275,13 @@ pub trait Harness: Send + Sync {
     fn set_fast_mode(&self, _chat_id: &str, _enabled: bool) -> bool {
         false
     }
+    /// A Fast mode toggle [`Harness::set_fast_mode`] is holding for the
+    /// chat's next start (no driver was live to take it). The `/` menu reads
+    /// it before the chat's own record, which only learns the value when the
+    /// next driver starts.
+    fn pending_fast_mode(&self, _chat_id: &str) -> Option<bool> {
+        None
+    }
     /// Drop cached model/command discovery so the next probe reflects a
     /// changed agent config (Pi package enablement). No-op for harnesses
     /// without a cache.

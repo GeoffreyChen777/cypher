@@ -210,6 +210,9 @@ impl Harness for ClaudeHarness {
         }
         true
     }
+    fn pending_fast_mode(&self, chat_id: &str) -> Option<bool> {
+        crate::lock(&self.pending_fast).get(chat_id).copied()
+    }
 
     async fn run(
         &self,
