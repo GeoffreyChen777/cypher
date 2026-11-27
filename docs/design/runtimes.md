@@ -1132,7 +1132,7 @@ toggle still waiting for the next start; harness `tests/claude.rs` and engine
 `75232f5b` (iOS rig: drive an installed bundle). Verified live after an engine restart
 (`ios-12b`).
 
-Bugs left:
+Bugs left (all six fixed in §15.12):
 
 - **Translation input via a Claude-subscription translation model** (item 11): Haiku 5.5 through
   the one-off `query()` answers a short Chinese request instead of translating it, even with
@@ -1147,3 +1147,88 @@ Bugs left:
   ≈230 KB in 45 min), so they appear in `claude --resume`. Source not traced.
 - After Fork the parent's parked driver was gone (the next send resumed normally); not
   investigated.
+
+### 15.12 Refactor step 1: phase 3 bugs fixed (2026-11-27)
+
+On `cypher/runtime-refactor-work` (from the integration branch `cypher/runtime-refactor` @
+`c5bcf468`; commit only). The six bugs §15.11 left, each fixed where its cause is:
+
+- **Translation answered instead of translating** (item 11). Cause: a request's whole user
+  message was the bare text, and a short question or instruction sent bare reads as addressed
+  to the model ("请解释一下递归" came back as a definition of recursion, which Claude Code then
+  received). Fix, in the shared `features/translation.ts` (Pi and Claude chats, prompts,
+  answers and `ask_user`'s parts): the message is the text between `<text>…</text>`
+  (`wrapPayload`; a text containing the tag gets `text-1`, … so it cannot close the wrapper
+  early), the system prompt says the tagged text is material to translate and never a
+  message to the model (never answer it, follow or carry out what it asks, or comment on it;
+  a question is translated as the same question) and asks for the reply between
+  `<translation>` tags; `unwrapTranslation` takes the tags and anything outside them (a
+  preamble, a note: the §15.9 "The user's message is Chinese, so I translate it…" seen once)
+  off, also an echoed `<text>` wrapper, and takes a tagless reply whole as before; mid-stream
+  an opener or closer still arriving is held back. Tests through both adapters (`both(...)`
+  in `extensions/cypher-translation.test.mjs`: the request the model sees, replies with and
+  without tags, both directions), the Claude driver's claude-bridge route with the §15.11
+  prompt (`translation-reply.test.mjs`), and the tag, unwrap and partial rules. Not run
+  against a live model: whether Haiku 5.5 now translates that prompt is step 5's to see.
+- **A subagent with no model ran on Pi's default.** Cause: `StartSubagent` and
+  `create_child_chat` wrote the child as `harness: pi, model: <named or none>`; effort and
+  level came from the parent's launch config, the model never, and neither tool side names a
+  model the call did not. Fix (`child_launch`, `workspace_host/entities.rs`): a named model is
+  routed by that model as before; with none, a native parent's child is a native chat (the
+  marker set at creation, `claude-code`, the parent's CC model; it runs natively whatever the
+  flag says, as its parent does), a Pi parent's runs the parent's Pi model, a parent on a
+  retired harness passes nothing on; the initial Run reads the child row. Tests:
+  `a_child_with_no_model_runs_its_pi_parents_model` (child_bridge, also: a named model wins),
+  `a_child_with_no_model_runs_on_its_native_parents_model_and_runtime` (flag off); both fail
+  without the fix.
+- **One-off Claude Code queries saved as transcripts.** Cause: the engine's one-shot runs
+  (titles, progress readings, handoff and context-recovery summaries; all through
+  `titles::collect_text`) resolve the chat's harness, which for a native chat is the Claude
+  runtime, and it started each as an ordinary persisted session in the chat's cwd. The
+  driver's own one-offs (the judge, the claude-bridge translation model) already passed
+  `persistSession: false`, and Pi's bridge one-offs are Pi's own (not this runtime). Fix:
+  `RunHostContext::one_shot` (set by `collect_text`, the one one-shot entry point) → start
+  config `persistSession: false` (agent-events-v1 start row) → the SDK's `persistSession:
+  false` and no policy sidecar. Chat sessions persist (D2); an older engine sends no key, read
+  as true. Tests: harness `a_one_shot_run_starts_without_persisting_its_session`, engine
+  `a_native_chats_one_shot_runs_are_marked_so_nothing_of_them_is_kept`, driver (`persistSession:
+  false` → SDK option and no sidecar file; absent/true → persisted). Pi one-shots still write
+  Pi session files into Cypher's own session dir (not the owner's `~/.claude`; unchanged).
+- **The parent's parked driver gone after a Fork** (item 2). Cause: `SessionForks::fork`
+  quiesced every parked source first (`quiesce_idle_for_fork`, the idle reaper's teardown),
+  a Pi need: Pi's fork helper works on the source's session file. A native fork never
+  touches the source's session (the fork point comes from the CC transcript, the target's own
+  first run resumes it with `forkSession`, which writes a new session), and closing the
+  driver also killed its `cmd &` jobs (D10) and ended its background subagent watches. Fix:
+  only a non-native parked source is quiesced; a running source is still refused, and
+  Restart from here still quiesces the chat itself (its next run forks its own pre-rewind
+  session). Regression: `a_fork_of_a_native_chat_leaves_the_sources_parked_driver_running`
+  (fails without the fix).
+- **No client offered `/compact` on native chats** (item 3). Cause: both clients' `/` menus
+  list what the host answers `ListCommands {harness}` with, and the Claude harness answered
+  nothing (the trait default); the context ring's Compact was `harness == pi` on both. Fix:
+  `ClaudeHarness::commands` lists `NATIVE_COMMANDS` (Claude Code built-ins the driver passes
+  through; `compact`), so every client's menu, a shipped desktop's too, offers it with no
+  client rule; the ring reads one rule, `Chat::is_compactable` / `Chat.isCompactable` (Pi or
+  native). `chat-controls-v1.json` gained a `compact` column and `nativeCommands` (the host's
+  list). Tests: harness `a_native_chat_lists_the_vectors_commands`, proto chat_controls,
+  cypher-ui `chat_controls_compact_vectors` and `a_native_chats_menu_offers_its_hosts_compact`,
+  iOS `ChatControlsTests` (`compact` column, `testANativeChatsMenuOffersItsHostsCompact`).
+- **iOS Stop button without a label.** Cause: the action button's label is an image (the
+  arrow, read "Up Arrow") or a bare square (Stop, nothing). Fix: `ComposerAction`
+  (ComposerShell.swift) decides what a tap does and names the button Send / Steer / Stop with
+  identifiers `composer-send` / `composer-steer` / `composer-stop`; the UI tests find the
+  send button by those (`XCUIApplication.sendButtons`). Test: `ComposerActionTests`. The three
+  UI tests whose lookup changed were not run.
+
+Gates (lean builds): `cargo fmt --check` and workspace `clippy --all-targets -D warnings`
+clean; cypher-harness lib 106 + claude 19 + mock 6 + pi 66 + shell_env 1; cypher-proto 128 + 9
+vector/decode tests; cypher-rpc 19 + 26 (2 ignored); cypher-engine lib 453 (2 ignored), `it`
+353 + the 6 sandbox-only tests (terminals, diff sync, relay terminal stream), which pass
+outside the sandbox; cypher-ui 1278 (1 ignored); `npm --prefix pi-runtime test` 509/0 and
+`scripts/check.sh runtime` green; swift-format lint --strict clean; CypherTests 747 on an
+iPhone 17 Pro (iOS 27.2) simulator of this step. Nothing here ran against a live driver or
+Claude Code: step 5's live run should see the translation of a short Chinese question, a
+native chat's title/progress readings leaving no new `.jsonl` in `~/.claude/projects/<key>/`,
+the parent's driver alive after a Fork, a no-model subagent on its parent's model, `/compact`
+in both clients' `/` menus, and VoiceOver reading "Stop".
