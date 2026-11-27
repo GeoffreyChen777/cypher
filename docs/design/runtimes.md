@@ -727,3 +727,36 @@ On `cypher/runtime-redesign-phase2b` (commit only):
   `forkSession: false`; forks of a native chat start unmarked, §15.2), so this is the
   driver's half.
 - Artifact delete asks at Full access with permission control off (D4, unit-tested).
+
+### 15.6 Phase 2b step 3: model names and chips on Claude chats (2026-11-27)
+
+On `cypher/runtime-redesign-phase2b` (commit only):
+
+- A `claude-code` chat has no catalog of its own (`ClaudeHarness::models` is empty and the
+  slot is hidden from `ListHarnesses`). Both clients now take its models from the host's Pi
+  catalog: the Claude-subscription rows (`claude-bridge/<cc id>`) under their CC ids, with
+  label, description, ladder and options unchanged. So a native chat shows the same model
+  name and effort chip as its Pi twin, and its picker has one group, "Claude subscription"
+  (the display name of `claude-bridge`, also on the Pi path, where it was "Claude" like an
+  Anthropic API key). A model the catalog does not list is never replaced: the chip shows the
+  raw id. A pick writes the row's own shape back (`claude-code`, the CC id). Desktop:
+  `crates/ui/src/pickers/pure.rs` `native_claude_models`; iOS: `HarnessCatalog.chatModels`.
+  The rule is `protocol/vectors/native-claude-models-v1.json`, run by both. A legacy
+  (unmarked) `claude-code` chat is named the same way.
+- Effort round trip: the chip's level is the Run request's `reasoning` (cypher-ui
+  `native_claude_chat_picks_round_trip_into_the_run`, engine
+  `a_native_chat_runs_at_the_effort_its_chip_shows`), Rust puts it in `start.config.reasoning`
+  (already pinned by `agent-events-v1.json`), and the driver maps it to CC's `effort`
+  (driver.ts `effortOf`, `minimal` → `low`; driver.test.mjs covers `high` at start and `low` live). A change between turns retires the parked driver
+  (`retire_stale_run`), so the next turn starts at the new level.
+- `tool-kinds-v1.json`: every Claude row names its `piTwin` (3 Pi rows added); both clients
+  check that each Claude tool shows its twin's chip (cypher-ui `tool_kinds_chip_vectors`, iOS
+  `ToolKindsChipTests`).
+- Old clients: the native chat row in the same vector decodes with `runtime` as an unknown
+  key and `claude-code` as a known id (`crates/proto/tests/native_chat_decode.rs`, iOS
+  `NativeClaudeModelsTests`). Verified in source: 0.4.7's `Chat` has no
+  `deny_unknown_fields`; iOS 48 projects rows field by field.
+- Still open: iOS treats every non-Pi chat as read-only (`canControl`, questions, fork,
+  comments check `harness == "pi"`), so on the phone a native chat shows its model and effort
+  but cannot be sent to, answered or re-configured; §9's "nothing changes on clients" does not
+  hold for iOS until those checks admit marked `claude-code` chats.
