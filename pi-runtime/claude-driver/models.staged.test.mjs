@@ -84,7 +84,7 @@ test("a Pi provider from models.json + auth.json translates a Claude chat's answ
     assert.ok(request, JSON.stringify(seen));
     assert.equal(request.authorization, `Bearer ${SECRET}`, "the key from auth.json");
     assert.equal(request.body.model, "translator");
-    assert.equal(request.body.messages.at(-1).content, "All done.");
+    assert.equal(request.body.messages.at(-1).content, "<text>\nAll done.\n</text>", "the text between its tags");
     assert.match(JSON.stringify(request.body.messages[0]), /translation engine/);
     const frames = events.filter((event) => event.type === "translation");
     assert.ok(frames.length >= 2, JSON.stringify(events));

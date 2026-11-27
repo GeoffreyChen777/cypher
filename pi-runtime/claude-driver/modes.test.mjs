@@ -15,6 +15,7 @@ import { Driver } from "./driver.ts";
 import { sdkStream, translationModels } from "./models.ts";
 import { ChatTranslation, statusEvent, TRANSLATION_STATUS_MAX_BYTES } from "./translation.ts";
 import { reasonText } from "./fast-mode.ts";
+import { translationPayload } from "../features/translation.ts";
 
 // The offline language detector is the engine's: never a real engine's socket from a test
 // (a live connection would also keep the process alive). Undetected text always translates.
@@ -90,7 +91,7 @@ function fakeRegistry(dictionary, requested) {
   return {
     find: (provider, id) => (provider === "p" ? { provider, id, api: "openai-completions", reasoning: false } : undefined),
     stream: (_model, { messages }) => {
-      const source = messages[0].content;
+      const source = translationPayload(messages[0].content);
       let text;
       if (source.startsWith("[")) {
         // An ask_user call's texts, translated together.
