@@ -872,3 +872,66 @@ at Low on the owner's subscription); shots in
   level; the usage notice reads "Claude usage is at 93% of the 7-day limit." on native chats and
   "Claude: 93% of weekly limit" on Pi; the parked drivers of the parent and of the native child
   ended with the engine stop.
+
+### 15.10 Phase 3 step 4: clients (2026-11-27)
+
+On `cypher/runtime-redesign-phase3` (commit only):
+
+- **One rule for "the phone may drive this chat".** `Chat::is_controllable` (cypher-proto) /
+  `Chat.isControllable` (iOS): a Pi chat, or a `claude-code` chat marked `runtime:
+  "claude-sdk"`. A legacy chat (unmarked `claude-code`, an unknown marker, codex, mock, no
+  config) is not. `Chat::is_forkable` / `isForkable` is the fork and restart rule: Pi only, until the engine forks native chats (phase 3 step 2); then it is the same set and one line flips on each side plus the vector's `fork` column.
+  Both are `protocol/vectors/chat-controls-v1.json`, run by cypher-proto (`chat_controls`),
+  cypher-ui (the `fork` column through the transcript's `fork_gate` / `rewind_gate`) and iOS
+  (`ChatControlsTests`, each row projected through the live store).
+- **iOS** now reads that one predicate everywhere it read `harness == "pi"` for control: the
+  composer (send, steer, Stop, model and effort chip, `@` mentions, `/` menu), the question
+  panel and its Stop, Needs you answers, comment drafts (transcript, diffs, files, inspector),
+  shortcut requests and the status row's model check, which now looks the chat's model up under
+  its own id (`HarnessCatalog.chatModelAvailable`: a native row names `claude-opus-5-5`, the
+  catalog lists `claude-bridge/claude-opus-5-5`; before, every native chat would have said its
+  model was unavailable). The `/` menu asks `ListCommands` with the chat's harness (as the
+  desktop does), so a native chat no longer lists Pi's extension commands; the switch badges
+  are asked of the host for native chats too (step 2's host answers their Fast mode). A
+  read-only chat says "Read-only session · retired agent".
+  Still Pi-only on both clients, as before: `/compact` button, `/permissions` and the
+  Full-access chip, side chats. Without this, a phone-started session on a
+  Claude-subscription model would have turned read-only on the phone right after its first
+  send once the host's flag is on (the host makes it a native chat).
+- **Desktop** never gated control by harness (a legacy chat hands off on send, §8); only fork
+  and restart did (`gates.rs`), and they now read `is_forkable`.
+- **Picker group name.** The desktop's plain (unfiltered) provider list is headed by the
+  provider's name in the menus' section heading (`popover::menu_heading`, as Reasoning is in
+  the traits menu), so a native chat's one group reads "CLAUDE SUBSCRIPTION" (any provider
+  gets its name; search and favorites keep naming the provider per row).
+  `pickers/pure.rs` `model_list_heading`, tested on the native-claude-models vector. iOS
+  already did this: with one group the model card is headed by the group's name
+  (`ModelPickerSheet.modelCard`), now asserted in `NativeClaudeModelsTests`.
+- **Old clients** (desktop 0.4.10 and iOS 0.4.0 (51), both built from main `ff27ee87`):
+  `crates/proto/src/agent.rs` (`AgentEvent`, `ToolCall`), `crates/proto/src/view/tool_chips.rs`,
+  `crates/doc/src/parts.rs` and iOS's `Transcript/` and `Sync/SessionStore.swift` are
+  byte-identical to `ff27ee87` here (`git diff --quiet ff27ee87 -- …`), and `Chat` only gained
+  `runtime`. So tests on this branch run the shipped decoders: `crates/doc/tests/old_client_decode.rs`
+  folds every event of `agent-events-v1.json` (events and side band) into doc parts and decodes
+  them back, and decodes every Claude row of `tool-kinds-v1.json` (an unknown name is the
+  generic "Tool" row naming the tool, and a new `kind` would not decode, so new tools must keep
+  riding `unknown`); iOS's `ToolKindsChipTests` already reads the same rows through
+  `SessionStore.decodeEntries`, and `native_chat_decode.rs` / `NativeClaudeModelsTests` the
+  native row. What a shipped client shows for a native chat (from source, not run):
+  - desktop 0.4.10: the chat loads as a `claude-code` chat with the Claude mark; the model chip
+    shows the raw CC id (`claude-opus-5-5`: retired harnesses load no models) and no effort
+    chip; sends, steers, Stop and answers work (the Run carries `claude-code`, the CC id and the
+    row's `reasoning` unchanged; the host routes it native by the marker); fork and restart say
+    "Only Pi chats can be forked."; tool rows are the twins' chips, Artifact & co. generic
+    "Tool" rows; thinking, notices and usage as on Pi. Not checked: what a model pick in its
+    picker writes (likely `harness: pi` + a `claude-bridge/*` id; the marker survives, since a
+    config write is an `Update` of `config` only, and the host keeps such a chat native).
+  - iOS 51: read-only ("Read-only session · iOS supports Pi"), model chip disabled showing the
+    raw CC id, no question panel (questions and Needs you cards cannot be answered), no
+    comments or fork; transcript, tool rows and notices render as on desktop. A phone on build
+    51 needs this build to drive native chats.
+- Tests: cypher-ui 1273 passed / 1 ignored; cypher-proto + cypher-doc 276 passed; CypherTests
+  743 passed on a dedicated iPhone 17 Pro (iOS 27.2) simulator.
+- Not done: no live run on a simulator against a host (step 5); `/permissions` for native chats
+  (neither client offers it, though the policy reads the chat's level); side chats of native
+  chats.
