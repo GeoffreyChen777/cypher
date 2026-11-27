@@ -476,6 +476,26 @@ chats until a later port).
   account. The driver shows that reason as a `Notice` when the owner turns it on, and the
   `/` menu offers the toggle only for models that support it.
 
+**Ported in phase 2b (2026-11-27).** Both are one module each under `pi-runtime/features/`
+(`translation.ts`, `fast-mode.ts`, shipped as `<runtime>/features/`), with two thin adapters:
+the Pi extensions (`extensions/cypher-translation.ts`, `extensions/cypher-fast-mode.ts`: the
+`ExtensionContext` as the module's host, behaviour unchanged, every earlier test passes as
+is) and the driver's (`claude-driver/translation.ts`, `claude-driver/fast-mode.ts`).
+Translation's host is `TranslationHost` (model, session id, notify, `status(key, frame)`,
+`appendEntry`, `models`); on a Claude chat `status` becomes the very `translation` /
+`inputTranslation` AgentEvent the Pi harness makes of Pi's `setStatus` (its `status_event`
+rules, pinned by `agent-events-v1.json` `sideBand`), so Rust passes it through. The driver
+takes CC's per-block `assistant` messages as one API message (at its first `tool_use`, else at
+the turn's `result`) and holds the turn's `Done` until every frame has left. The translation
+model is the settings' `provider/model`: `claude-bridge/<id>` runs as a one-off tool-less
+`query()` on the owner's login (streamed through `includePartialMessages`), any other through
+Pi's own model runtime built from the agent dir's `auth.json` / `models.json` /
+`models-store.json`, with the bundled provider packages (NewAPI, Devin) registered through Pi's
+loader (`claude-driver/models.ts`). Fast mode keeps Pi's state entries in the chat's sidecar;
+start config `fastMode` is the run's request (`null`: none, Rust sends `null` now), `/fast` and
+`level {fastMode}` toggle through `applyFlagSettings`. Details and what is not verified:
+§15.5.
+
 ## 8. Handoff: model switch and host change
 
 A chat's transcript truth lives in one runtime, so changing class is a **one-time
@@ -727,6 +747,57 @@ On `cypher/runtime-redesign-phase2b` (commit only):
   `forkSession: false`; forks of a native chat start unmarked, §15.2), so this is the
   driver's half.
 - Artifact delete asks at Full access with permission control off (D4, unit-tested).
+
+### 15.5 Phase 2b step 2: translation and Fast mode on Claude chats (2026-11-27)
+
+On `cypher/runtime-redesign-phase2b` (commit only), per D8 and §7.1:
+
+- **One module, two adapters.** `pi-runtime/features/translation.ts` holds all of
+  `cypher-translation.ts` (moved, `ExtensionContext` replaced by `TranslationHost`);
+  `features/fast-mode.ts` the model rules, state formats, start rules and a `FastModeSwitch`.
+  The Pi extensions re-export the module and wire Pi's hooks to it. The harness-level
+  translation cases and the fast-mode state cases run through both adapters (`(pi)` /
+  `(claude)` twins in `extensions/cypher-translation.test.mjs` and
+  `extensions/cypher-fast-mode.test.mjs`); `claude-driver/modes.test.mjs` drives the driver
+  with a fake `query()`; `claude-driver/models.staged.test.mjs` runs the translation model
+  through the staged Pi's model runtime.
+- **Driver points.** `input`: `send` translates before the push (prompts keep their order;
+  `interrupt` and `answer` do not wait behind it; a prompt still being translated when the
+  owner stops is dropped); the translated text is what CC and the judge read, the original
+  stays in the transcript, `cypher-translation-input` goes to the sidecar. `message_end`: CC's
+  per-block messages grouped by `message.id`; a statement beside a tool call is translated
+  in the background from its first `tool_use`, a final answer at the `result`. `agent_end`:
+  the `result`'s lines (Usage, ContextUsage, Done) wait until the answer's frames and the
+  step translations have left (an interrupted turn abandons the steps, whose last frame puts
+  the statement back). `ask_user`: the tool's handler is wrapped (question shown translated,
+  answer mapped back), as `tool_call` / `tool_result` on Pi. Notices are `Notice` events.
+- **The translation model.** Verified against fakes and the staged Pi (not against a real
+  provider): a `models.json` provider with its key in `auth.json` streams through Pi's model
+  runtime with that key (local OpenAI-compatible server); a NewAPI gateway saved through the
+  Runtime's provider helper is registered from its bundled extension and its stored catalogue
+  (`refresh({allowNetwork:false})`, as a Pi session does); `claude-bridge/<id>` goes through a
+  one-off `query()` (fake query: options, streamed partials, error result). The model runtime
+  is built once per driver and waited for at most 10 s at start. Providers that only a
+  non-bundled Pi package registers are not reachable from a Claude chat.
+- **Fast mode.** What the driver sends is tested with a fake `query()`: `settings.fastMode`
+  at start (the request, else the sidecar's last toggle, else the agent default), `/fast` as a
+  prompt toggles through `applyFlagSettings` and answers the turn itself (TextDelta + Done; a
+  notice while a turn runs), `level {fastMode}` sets it (a change is recorded and told; a model
+  whose `supportedModels()` entry lacks `supportsFastMode` is named in a warning), and
+  `fast_mode_state` / `fast_mode_disabled_reason` from init and every result become one
+  warning per reason while the switch is on. **The live switch could not be seen**: the
+  owner's account reports `off` / `extra_usage_disabled` (probe e), so whether Claude Code
+  actually serves a fast turn after these calls is unverified.
+- **Rust (additive).** `StartConfig.fast_mode` is `Option<bool>` (`null` when the run asks
+  nothing, so the chat's toggle stands, as `CYPHER_FAST_MODE` unset on Pi); a `Done` before any
+  `SessionStarted` counts as the handshake (a `/fast` turn on a fresh driver is not an error
+  120 s later); tests: `sideBand` decode, side-band pass-through, the self-answered turn.
+- **Not done.** The engine's `/` menu (`crates/engine/src/pi/session_modes.rs`) still reads
+  only Pi session files, so for a Claude chat it shows neither the sidecar's Fast mode state
+  nor the toggle; whether the engine sends `/fast` or `level {fastMode}` for a Claude chat is
+  the next UI step's. A first prompt whose translation takes longer than the handshake timeout
+  (120 s; translation gives up after 120 s plus detection) would fail the start. Translation
+  is unverified live (no dev instance in this step).
 
 ### 15.6 Phase 2b step 3: model names and chips on Claude chats (2026-11-27)
 
