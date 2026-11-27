@@ -14,6 +14,13 @@ import XCTest
 /// `@drag:<x1>,<y1>,<x2>,<y2>,<hold>` — a touch held `hold` seconds at the
 /// first point, then dragged to the second, in points from the screen's top
 /// left: a hold of 1 selects text from there, 0.1 scrolls.
+///
+/// For a live app, `CYPHER_SHOT_BUNDLE` (`TEST_RUNNER_CYPHER_SHOT_BUNDLE`) names an
+/// installed bundle to drive instead of the demo build (e.g. the CypherDev bundle
+/// on a local Edge; no `-demo`), and more gestures help: `@tapText:<label part>`
+/// and `@tapValue:<value part>` (`_` for spaces), `@type:<text>` (`_` for
+/// spaces) into the focused field, `@sleep:<seconds>`, `@shot:<name>` (a PNG
+/// mid-sequence) and `@dump:<name>` (the element tree as text).
 final class ScreenshotRigUITests: XCTestCase {
     @MainActor
     func testWritesTheRequestedScreens() throws {
@@ -26,8 +33,11 @@ final class ScreenshotRigUITests: XCTestCase {
             let parts = entry.split(separator: "=", maxSplits: 1).map(String.init)
             guard let name = parts.first, !name.isEmpty else { continue }
             let words = (parts.count > 1 ? parts[1] : "").split(separator: " ").map(String.init)
-            let app = XCUIApplication()
-            app.launchArguments = ["-demo"] + words.filter { !$0.hasPrefix("@") }
+            // CYPHER_SHOT_BUNDLE drives an installed app (e.g. the live Dev
+            // bundle) instead of the demo build under test.
+            let bundle = env["CYPHER_SHOT_BUNDLE"]
+            let app = bundle.map { XCUIApplication(bundleIdentifier: $0) } ?? XCUIApplication()
+            app.launchArguments = (bundle == nil ? ["-demo"] : []) + words.filter { !$0.hasPrefix("@") }
             app.launch()
             Thread.sleep(forTimeInterval: settle)
             for gesture in words where gesture.hasPrefix("@") {
@@ -42,6 +52,26 @@ final class ScreenshotRigUITests: XCTestCase {
                     } else if gesture.hasPrefix("@press:") {
                         let element = app.descendants(matching: .any)[String(gesture.dropFirst(7))].firstMatch
                         if element.waitForExistence(timeout: 5) { element.press(forDuration: 1.2) }
+                    } else if gesture.hasPrefix("@type:") {
+                        app.typeText(String(gesture.dropFirst(6)).replacingOccurrences(of: "_", with: " "))
+                    } else if gesture.hasPrefix("@sleep:") {
+                        Thread.sleep(forTimeInterval: Double(gesture.dropFirst(7)) ?? 1)
+                    } else if gesture.hasPrefix("@dump:") {
+                        let file = URL(fileURLWithPath: dir).appendingPathComponent("\(gesture.dropFirst(6)).txt")
+                        try app.debugDescription.write(to: file, atomically: true, encoding: .utf8)
+                    } else if gesture.hasPrefix("@tapText:") {
+                        let label = String(gesture.dropFirst(9)).replacingOccurrences(of: "_", with: " ")
+                        let element = app.descendants(matching: .any).matching(
+                            NSPredicate(format: "label CONTAINS %@", label)
+                        ).firstMatch
+                        if element.waitForExistence(timeout: 5) { element.tap() }
+                    } else if gesture.hasPrefix("@tapValue:") {
+                        let value = String(gesture.dropFirst(10)).replacingOccurrences(of: "_", with: " ")
+                        let element = app.buttons.matching(NSPredicate(format: "value CONTAINS %@", value)).firstMatch
+                        if element.waitForExistence(timeout: 5) { element.tap() }
+                    } else if gesture.hasPrefix("@shot:") {
+                        let shot = URL(fileURLWithPath: dir).appendingPathComponent("\(gesture.dropFirst(6)).png")
+                        try XCUIScreen.main.screenshot().pngRepresentation.write(to: shot)
                     } else if gesture.hasPrefix("@drag:") {
                         let v = gesture.dropFirst(6).split(separator: ",").compactMap { Double($0) }
                         guard v.count == 5 else { continue }
