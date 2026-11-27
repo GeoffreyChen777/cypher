@@ -248,13 +248,14 @@ Runtime's locked dependency tree, never from global npm.
 
 `CYPHER_SUBAGENT_BRIDGE` rides with the socket and names the bridge protocol
 (`2`: the `prompt`/`address` start fields and a lag-tolerant, de-duplicated
-event stream). The bridge's only caller is the Runtime's build-time patch of
-`pi-agent-squad` (`pi-runtime/patches/pi-agent-squad-cypher-host.mjs`,
-Runtime 0.86.0.5+): upstream spawns every subagent as its own hidden child
-process, which left the inspector row with no session to open. The patch hosts
-sync and background runs as child chats when it reads a version it knows, and
-keeps the upstream process spawn when it does not (an older engine), when the
-engine refuses the start, or when the parent is not a durable local chat.
+event stream). The bridge's caller is the shared Cypher `subagent` tool
+(`pi-runtime/tools/subagent-host.ts`), on Pi and Claude parents alike
+([Runtimes](runtimes.md) §6.4, §15.15): every sync and background run is a child
+chat, and a start the engine refuses fails the call. Runtimes up to 1.5.2.6 called
+it from a build-time patch of `pi-agent-squad` instead, which hosted runs as child
+chats only when it read a version it knew and otherwise kept the squad's own
+hidden child process; that package and its patch are gone, and the engine still
+sets the variable for those Runtimes.
 
 - **`StartSubagent`** (unary, strict bounded params): validates the parent exists
   and is hosted locally, idempotently creates the same-device child chat

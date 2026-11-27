@@ -36,9 +36,9 @@ flowchart LR
   `AwaitingInput` (`RunLoop::record`, `crates/engine/src/session/engine/run_task.rs`) and
   the fold appends an unresolved `MessagePart::Input` to the chat doc
   (`crates/doc/src/parts.rs`).
-- **Subagents are child chats.** pi-agent-squad's `subagent` tool, sync or async, runs
-  as a Cypher child chat (`pi-runtime/patches/pi-agent-squad-cypher-host/cypher-host.ts`,
-  `StartSubagent`). A child is on the parent's device and hidden. Its question is asked
+- **Subagents are child chats.** The `subagent` tool (the shared Cypher tool on Pi and
+  Claude parents), sync or async, runs as a Cypher child chat
+  (`pi-runtime/tools/subagent-host.ts`, `StartSubagent`). A child is on the parent's device and hidden. Its question is asked
   in the child, and `Inner::forward_input` (`crates/engine/src/session/engine.rs`) copies
   it into the root chat as a separate assistant entry (`asked_by: Some(agent)`) and
   *holds* the root's row at `AwaitingInput` (`hold_awaiting_input` / `held_statuses`)

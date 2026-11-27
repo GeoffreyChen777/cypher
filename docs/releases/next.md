@@ -1,6 +1,6 @@
 <!--
 Draft for the release after 0.4.10 (branch cypher/runtime-refactor, docs/design/runtimes.md
-§13 phase 4, §15.13, §15.14). Rename to <version>.md when it is cut, and fill in the versions.
+§13 phase 4, §15.13, §15.14, and refactor step 4's subagents, §15.15). Rename to <version>.md when it is cut, and fill in the versions.
 Before it is cut: step 5's live run (docs/design/runtimes.md §15.11, §15.12's and §15.14's
 lists), and whether the Claude runtime works on Linux (not tried; every live run so far was
 on macOS).
@@ -11,8 +11,9 @@ integration branch's head. The owner may instead ship the 4a point first (integr
 then that release's notes are this text with "You can turn it off for now" back in and the
 Runtime/web-search paragraphs left out, and 4b follows in the next release.
 
-Release checklist for 4b: pi-runtime/release.json minimumCypherVersion must be the version of
-the first desktop release that carries 4b (0.4.11 if 4b ships now; raise it if 4a ships as
+Release checklist for 4b (and step 4, which needs the same desktop: a Runtime without
+pi-agent-squad on an older desktop leaves Pi chats with no subagents): pi-runtime/release.json
+minimumCypherVersion must be the version of the first desktop release that carries 4b (0.4.11 if 4b ships now; raise it if 4a ships as
 0.4.11 first), and the Runtime's version must be bumped. Publish order: iOS (build after 51),
 then the desktop on every channel, then the Runtime (release.py refuses the Runtime before
 the desktop). Between the desktop and the Runtime, an updated desktop says Claude chats need
@@ -49,6 +50,25 @@ the Runtime update and checks for it every 30 minutes.
 - **Translation and permission review on a Claude model keep working** in
   chats on other models: they run as a short separate request on your
   Claude subscription.
+
+## Subagents
+
+- **Subagents are part of Cypher on every chat.** Pi chats and Claude chats
+  start them with the same tool, as child chats you can open from the
+  Subagents panel, with the same profiles (planner, actor, reviewer and
+  your own), the same per-run model and effort, and the same commands on
+  Pi chats (`/subagents`, `/subagent-status`, `/subagent-retry`,
+  `/orchestrate`).
+- **A background subagent's result is no longer lost** when a Pi chat's
+  agent closes while it runs (after a while idle, or a restart): the next
+  time the chat runs, the result arrives right after your message. A failed
+  background run is reported the same way.
+- **Claude chats use subagents only when you ask**, as Pi chats do (and as
+  Claude chats did before they moved to Claude's agent), and a subagent
+  never starts subagents of its own. `/orchestrate` is not available in
+  Claude chats yet.
+- **Settings → Agents no longer lists pi-agent-squad**: subagents are no
+  longer a package you can switch off.
 
 ## Phone
 

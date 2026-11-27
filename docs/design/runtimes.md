@@ -315,7 +315,7 @@ identical on both runtimes.
 |---|---|---|
 | `bash` (exec) | `cypher-permissions.ts` + Landstrip | streams stdout/stderr lines as `ToolProgress`; 15-min run verified (3a); cancel via `extra.signal` (1e) |
 | `read`, `write`, `edit`, `ls`, `find`, `grep` | `cypher-permissions.ts` | checked fs ops; the Claude adapter registers only `write`, `edit`, `ls`, `grep` (CC's `Read` and `Glob` replace `read` and `find`, D3); `apply_patch` stays Pi-only (Codex tools) |
-| `subagent` | `pi-agent-squad` + `cypher-host.ts` patch | calls `StartSubagent` / `WatchAgentEvents` / `QueueCommand` (`crates/rpc/src/lib.rs:310`) directly; `readOnlyHint: true` |
+| `subagent` | `pi-agent-squad` + `cypher-host.ts` patch (until D5; now `tools/subagent.ts` on both runtimes, §15.15) | calls `StartSubagent` / `WatchAgentEvents` / `QueueCommand` (`crates/rpc/src/lib.rs:310`) directly; `readOnlyHint: true` |
 | `ask_user` | `pi-ask-user` | `request_input` with options, as Pi's dialog |
 | `request_permission` | `cypher-permissions.ts:581` | |
 | bot tools (28) | `crates/harness/src/pi/bot-tools.ts` | engine `BotTool` RPC; bot runs only |
@@ -427,6 +427,13 @@ Pi moves to the same `subagent` tool after phase 4 (D5, decided 2026-11-26), so 
 parents also start child chats through the Cypher tool and `pi-agent-squad` with its
 four patches can be deleted (§11). Until then Pi parents keep `pi-agent-squad`.
 
+**Done (D5, refactor step 4, §15.15):** one tool, two adapters. `tools/subagent.ts` carries
+everything pi-agent-squad and its patches gave (profiles, model options, background runs and
+their outbox, the inspector's board, the messaging channel, the delegation section, the
+commands' text); Pi registers it through `extensions/cypher-subagents.ts`, the Claude driver
+through `tools/sdk.ts`. The squad and its patches are deleted. The differences listed above for
+the Claude runtime, where they remain, are in §15.15's open items.
+
 ## 7. The prompt addendum
 
 `systemPrompt: {type: "preset", preset: "claude_code", append}`. `append` is built by the
@@ -435,8 +442,9 @@ engine in the same order Pi's addendum uses, and kept byte-stable across turns (
 1. what the chat renders (`crates/harness/src/pi/chat-rendering.ts`) and file-reference
    rules (`pi-runtime/extensions/cypher-file-references.ts`);
 2. tool notes: the shell is `bash` (Cypher's), files are written with Cypher's tools,
-   delegation goes through `subagent`; the squad's delegation guard
-   (`pi-agent-squad-prompt-options` today);
+   delegation goes through `subagent`; the delegation section (`tools/subagent.ts`
+   `delegationSection`: the guard, or the orchestrator prompt; since §15.15, placed after the
+   tools' addendum, none in a child chat);
 3. context files: the cwd's `AGENTS.md` / `CLAUDE.md` and the agent dir's, never an
    ancestor's, never `CLAUDE.local.md` — CC loads none itself under `settingSources: []`,
    so Cypher passes Pi's list (the rule of `pi-coding-agent-cwd-context-files.mjs`);
@@ -576,7 +584,7 @@ handoff**, never a live translation of transcripts:
 | patches `pi-claude-bridge-context-files`, `-response-model`, `-session-cleanup`, `-web-search`, `pi-web-search-claude-code` (+ staged tests) | phase 4 | with the packages |
 | the boundary-race fix (PR #92, shipped in Runtime 1.5.2.6) | phase 4 | it lives in `pi-claude-bridge-session-cleanup.mjs` and its staged test, so it goes with that patch (D6 moot) |
 | `claude-bridge` special cases in Rust/Swift (`crates/engine/src/pi/providers.rs`, `web_search.rs`, `crates/harness/src/pi/models.rs`, `apps/ios/Cypher/Models/HarnessCatalog.swift`, …) | phase 4 | |
-| `pi-agent-squad` + its four patches (`cypher-host`, `model-options`, `permission-tool`, `prompt-options`) | after phase 4 | once Pi also uses the Cypher `subagent` tool (D5, decided: Pi moves after phase 4, §6.4) |
+| `pi-agent-squad` + its four patches (`cypher-host`, `model-options`, `permission-tool`, `prompt-options`) | after phase 4 (**done**, refactor step 4, §15.15) | once Pi also uses the Cypher `subagent` tool (D5, decided: Pi moves after phase 4, §6.4) |
 | `crates/harness/src/pi/bot-tools.ts`, `memory.ts` as separate extensions | phase 1 | folded into the shared tool module |
 
 Pi itself, its file-tool patches (`grep-spawn-hook`, `codex-tools-permissions`,
@@ -597,6 +605,10 @@ Agent SDK queries (`features/claude-one-off.ts`) for Pi helpers set to a Claude 
 Claude runtime for every `claude-bridge/<id>` pick. The provider id `claude-bridge` stays as
 the wire name of the Claude subscription's models, which every shipped client knows.
 `pi-agent-squad` and its patches are the next step's.
+
+**Done in refactor step 4 (2026-11-27, §15.15):** `pi-agent-squad` 0.9.0 (and `pi-compact-ui`,
+which only it pulled in), its four patches and their staged suites, and its curated-package row
+in the engine; Pi's subagents are the shared tool (`extensions/cypher-subagents.ts`).
 
 ## 12. What step 1 changed in the design
 
@@ -658,7 +670,7 @@ the opposite of the step-2 recommendation; the sections named are written to fol
 | D2 | Where CC transcripts live: the owner's `~/.claude/projects` or a Cypher-owned store | **DECIDED: a Cypher-owned directory; fall back to `~/.claude` if OAuth fails there.** Phase 2a: OAuth fails there (probe d), so the fallback `~/.claude` applies. **The owner accepted the fallback on 2026-11-27**: transcripts stay in `~/.claude`, and native chats also show in `claude --resume` | §3, §10, §13 |
 | D3 | `Grep`/`Glob`: CC built-ins (model knows them; only input-level policy, ripgrep reads every file under the path) or Cypher's `grep`/`find` (fs-checked, sensitive files excluded) | **DECIDED: Cypher's `grep`; CC's own `Read` and `Glob`** | §4, §5.3, §6.1 |
 | D4 | CC's Artifact (publishes to claude.ai, outward-facing) next to Cypher's own in-chat artifacts | **DECIDED: on. Every publish and every delete asks the owner through the permission floor** (delete amended by the owner 2026-11-26; it was "allowed"; reaffirmed 2026-11-27, "删除要问": the delete asks even with permission control off or at Full access). Reverses the recommendation (off by default) | §3, §4, §12, §13 |
-| D5 | Should Pi move to the Cypher `subagent` tool too, so `pi-agent-squad` and its four patches can go | **DECIDED: yes, after phase 4** | §6.4, §11 |
+| D5 | Should Pi move to the Cypher `subagent` tool too, so `pi-agent-squad` and its four patches can go | **DECIDED: yes, after phase 4.** **Done** in refactor step 4 (2026-11-27): Pi registers the shared tool, the squad and its patches are deleted | §6.4, §11, §15.15 |
 | D6 | Release the bridge's boundary-race fix now, or wait for phase 4 | **Moot:** the fix shipped as PR #92 in Runtime 1.5.2.6; it goes with the session-cleanup patch in phase 4 | §1, §11 |
 | D7 | Handoff brief: verbatim doc digest only, or also a model-written summary | **DECIDED: verbatim handoff, plus a model-written summary when over budget** | §8 |
 | D8 | Translation and Fast mode on Claude chats in phase 2 | **DECIDED: port both in phase 2.** Reverses the recommendation (hide them on Claude chats until ported) | §7.1, §13 |
@@ -1518,4 +1530,123 @@ deletions, after making sure nothing still needed the bridge.
     bridge's were where Pi registered them); not looked at on screen.
   - A Side Chat that ran natively and is disposed leaves its CC transcript in
     `~/.claude/projects` (Pi side chats leave theirs in Cypher's session dir).
-  - Pi subagents still use pi-agent-squad (next step).
+  - Pi subagents still use pi-agent-squad (next step; done in §15.15).
+
+### 15.15 Refactor step 4: D5, Pi subagents on the Cypher tool (2026-11-27)
+
+On `cypher/runtime-refactor-work` (commit only, on top of §15.14's `bf6e9d35`). One `subagent`
+tool, two adapters: Pi registers the shared descriptor through `registerPiTools`
+(`pi-runtime/extensions/cypher-subagents.ts`), the Claude driver through `tools/sdk.ts`, as
+before. Ported first (`d3b9d006`, `bd237706`, `0564fe61`, `d18072af`), deleted after (`eb6f2acf`).
+
+**What pi-agent-squad 0.9.0 and its four patches gave, and where each lives now.** What Pi
+receives is byte-identical: every tool (name, label, description, the parameters' JSON bytes),
+every command and the appended prompt section, in a parent and in a child chat, equal
+`pi-runtime/tools/fixtures/pi-subagents-bf6e9d35.json`, a snapshot of the patched squad taken
+from step 3's bundle before it was deleted (`tools/subagent-registrations.mjs`).
+
+| Feature | Lives now | Tests |
+|---|---|---|
+| The `subagent` tool, sync: the squad's schema, description and result texts | `tools/subagent.ts` (`subagents(deps).tool`, both runtimes) | registrations staged test (fixture); `tools/subagent.test.mjs`; `claude-driver/phase2b.test.mjs` |
+| Runs as Cypher child chats (the `cypher-host` patch) | `tools/subagent-host.ts` (moved from `patches/pi-agent-squad-cypher-host/cypher-host.ts`, its 11 tests with it) | `tools/subagent-host.test.mjs`; the staged Pi parent |
+| Profiles: `agents/<name>.md`, the Runtime's built-ins then `<agentDir>/agents` (a user file wins); frontmatter `name`, `description` (both required), `readonly` / `access: read-only`, `tools`, `model`, `thinking`, body = prompt; `/subagent-config`'s user copy | built-ins moved to `pi-runtime/agents/` (shipped `<runtime>/agents/`); loader `discoverAgents`, `updateAgentConfig` in `tools/subagent.ts`; engine `crates/engine/src/pi/subagents.rs` lists `<runtime>/agents` (pi-agent-squad's own on a Runtime up to 1.5.2.6) | `subagent.test.mjs` (profiles); engine `builtins_come_from_the_runtimes_agents_dir_or_an_older_runtimes_squad`, `the_shipped_builtins_parse`; staged (the planner's prompt, tools and thinking reach `StartSubagent`) |
+| §15.4's gap, a Claude child ignoring its profile | closed since phase 3 step 2 (§15.8): both runtimes send the profile through `StartSubagent`, the engine persists it (`ChildAgentProfile`) and each child's runtime applies prompt and tools (Pi `--append-system-prompt` / `--tools`, Claude `appendSystemPrompt` / start config `tools`); unchanged here | harness `tests/claude.rs` child tools + prompt, engine `a_native_child_runs_its_profile_at_its_parents_effort_and_closes_when_idle` |
+| Model options (`model-options` patch): `model` / `thinking` for one run; a model resolved against the parent's launchable models (scoped, then the authenticated registry; a bare id when one provider offers it; ambiguous or unknown refused with the list, at most 40); a thinking-only call keeps the parent's model | `resolveLaunchAgent` / `resolveRequestedModel` in `tools/subagent.ts`; Pi passes its models through the call context (`contextOf` in the extension); the Claude runtime has no registry, so `provider/model` as given (as before) | `subagent.test.mjs` (model options); staged parent (`script/m` resolved, `thinking: low`) |
+| Delegation section (`prompt-options` patch): the guard by default, the orchestrator prompt after `/orchestrate on` (entry `orchestrator-mode`), once; appended through Pi's prompt options, or the forced prompt when an earlier handler forced one | `delegationSection` / `orchestratorMode` / `orchestrateCommand` in `tools/subagent.ts`, the prompt in `tools/subagent-orchestrator.md`; Pi: `before_agent_start` → `appendSystemPromptSection`; Claude: the driver's `promptSection`, after the tools' addendum (new: 0.4.10 had it through the bridge, the native runtime had none since phase 2a) | staged (the prompt-options cases through Pi's own runner; a real Pi turn "guarded" / "orchestrating"); `subagent.test.mjs`; `phase2b.test.mjs` (Claude: guard, orchestrator from the sidecar, none in a child) |
+| A child never delegates further (the squad's child mode registered only the messaging tools) | `isChildRun` (`PI_SUBAGENT_ROLE=child`): the Pi extension registers only the child's messaging tools; `claude-driver/runtime.ts` offers no `subagent` and no section to a child (new on Claude: a child with an empty profile tool list could delegate) | fixture's child (no `subagent`, no section); `subagent.test.mjs`; `phase2b.test.mjs` |
+| `request_permission` beside a child's file tools (`permission-tool` patch) | the patch only covered the squad's own local processes (its fallback and resident pool), which are gone; every child is a child chat whose allowlist the engine builds with `with_permission_tool` (`crates/harness/src/pi/spawn.rs`, Pi and Claude children), unchanged | harness `tests/pi.rs` `subagents_with_file_tools_can_request_permission` |
+| Background runs (`async: true`) and the outbox: `agent-squad-task-state` v1 records (validated as the squad validates them), the result owed until handed over, delivered as a `pi_subagent_background_event` steer (`triggerTurn`), recorded `resultInjected` once Pi's branch holds the message (the squad's dedupe barrier) | `launchBackground`, `recover`, `handOver` in `tools/subagent.ts`; records, delivery ids, messages in `tools/subagent-tasks.ts` (plus an optional `childChatId`); Pi's store = the session branch, Claude's = the sidecar | `subagent.test.mjs` (background on an idle parent; the parent's process ends and the next one delivers once; squad-written records; a failure owed; retry); `claude-driver/outbox.test.mjs`; staged parent (the result after the turn ended; across two Pi processes of one session, once) |
+| The inspector's board `cypher.subagents.v1` with `childChatId` (sync/async/message rows, progress tail, model, 10 s heartbeat, bounds) | `tools/subagent-status.ts` (the squad's `cypher-status.ts`, sink per runtime): Pi `ctx.ui.setStatus` in RPC mode; Claude the `subagentStatus` event (new: Claude parents had no board) | vector `protocol/vectors/subagent-status-v1.json`: JS publisher (`tools/subagent-status.test.mjs`), Pi parse (`subagent_status_vectors`), Claude decode (`a_subagent_status_line_decodes_as_the_pi_harness_reads_it`), shipped decoder (`old_client_decode` `every_board_snapshot_decodes_with_the_shipped_subagent_run`), engine `it` `the_shared_boards_snapshots_mirror_onto_the_session_row`, iOS `testTheSharedBoardsSnapshotsProjectRunForRun`; staged parent (the board over RPC) |
+| Messaging between a parent and its running children: a child's `send_message` / `read_inbox` / `reply_message`, the parent's `send_message` / `reply_message`, the file channel and its hardening, the router (retries, expiry, deadlock prevention), routed messages as steers into the child chat | `tools/subagent-messages.ts` (the squad's `message.ts`, `wait-graph.ts`, `active-runs.ts`); Pi only (`inject` = `sendMessage` of `pi_message_request`) | `subagent.test.mjs` (a child asks the parent and gets the reply; the parent steers a running child; unknown / no live run; a sync child's wait refused as a deadlock); fixture (both sides' tools) |
+| Commands `/orchestrate`, `/subagents`, `/subagent-config`, `/subagent-retry` (completions), `/subagent-status` | registered by the Pi extension; their text and logic in `tools/subagent.ts` | fixture (names, descriptions); staged (`/subagents`, `/orchestrate on`, `/subagent-status` over RPC); `subagent.test.mjs` (retry, status, list, config write) |
+
+**Not kept**, with the reason: the squad's terminal UI (running widget, session overlay,
+shift+arrow navigation, the renderers of its two custom messages; Cypher runs Pi in RPC mode
+and renders its own); its local child processes, both the fallback when the engine could not
+host a run (the call now fails with the reason, as on the Claude runtime since phase 2b) and
+the resident pool that answered messages to an agent with no live run (now "Subagent "x" has no
+active process."); the `CYPHER_SUBAGENT_BRIDGE` version check in the Runtime (a Runtime with
+this tool needs Cypher 0.4.11, whose engine has the bridge; the engine still sets it for older
+Runtimes). Names kept on disk and on the wire, so earlier chats read as before: the entries
+`agent-squad-task-state` and `orchestrator-mode`, the messages `pi_subagent_background_event`
+and `pi_message_request`, the env `PI_SUBAGENT_*`.
+
+**Behaviour that changed** (all tested above):
+
+- *Pi:* a background run whose parent's Pi process ends (idle close, restart) is watched
+  again by the next process of the chat, from the child chat's journal; pi-agent-squad marked
+  it `interrupted` and its result was lost. What is owed is handed over once the first turn of
+  that process starts (`agent_start`), so it follows the owner's prompt as a steer; the squad
+  delivered at `session_start`, ahead of the prompt. A failed background run is recorded as owed
+  too (the squad sent the error at once and recorded nothing to re-deliver).
+- *Claude:* the delegation section and a child's "no further delegation" now hold on native
+  chats as on Pi; a Claude parent publishes the inspector's board.
+- *Settings → Agents* no longer lists pi-agent-squad among the curated packages, so subagents
+  can no longer be switched off on Pi: the engine registers its own extensions again at every
+  start, as it does the permission and translation extensions.
+
+**Deleted:** the `pi-agent-squad` 0.9.0 package and `pi-compact-ui` 0.1.3 (only it pulled it
+in) from `pi-runtime/package.json` and the lockfile; `patches/pi-agent-squad-cypher-host.mjs`
+(+ `pi-agent-squad-cypher-host/package.json`), `-model-options.mjs`, `-permission-tool.mjs`,
+`-prompt-options.mjs`; the staged suites `pi-agent-squad-model-options`, `-permission-tool`,
+`-prompt-options` (898 lines with the patches); their four packaging steps and four test runs;
+the engine's curated-package row. No Rust or Swift code was squad-specific beyond the
+built-in profiles' path (now with the older Runtime's as fallback) and comments.
+
+**Engine.** `cypher-subagents.ts` is one of the Cypher extensions registered once the active
+Runtime carries it (`CYPHER_EXTENSIONS`); activating such a Runtime over one with the squad
+drops the squad's `settings.json` entry by the retired-package rule
+(`the_squad_gives_way_to_the_subagents_extension`), so no Pi process loads both (they register
+the same tool and command names).
+
+**Version gates.** A Runtime from this step must not reach a desktop without step 4's engine:
+such a desktop prunes the squad (gone from the Runtime) and does not register the new
+extension, so Pi chats would have no subagents. `minimumCypherVersion` is already 0.4.11 (§15.14)
+and must equal the first desktop release carrying this step (the same rule as 4b's; raise it if
+an earlier release point ships as 0.4.11 first). A step-4 desktop on Runtime 1.5.2.6 keeps the
+squad (its built-ins listed from the squad's directory).
+
+**Gates** (lean builds, one at a time): `cargo fmt --check` and workspace `clippy --all-targets
+-D warnings` clean; cypher-harness lib 110 + claude 19 + mock 6 + pi 66 + shell_env 1;
+cypher-proto 128 + 9 vector/decode tests; cypher-rpc 19 + 26 (2 ignored); cypher-doc 135 + 2 +
+`old_client_decode` 3; cypher-engine lib 454 (2 ignored), `it` 360 + the 6 sandbox-only tests
+(`repos_diffs_terminals`: `open_terminal_expands_a_project_less_chats_tilde_cwd`,
+`rpc_terminals_open_in_the_chat_checkout`, `terminal_e2e_replay_live_resize_exit`,
+`terminal_guards_input_size_and_cwd`, `diff_sync_publishes_and_updates_chat_branch`;
+`device_routing::terminal_stream_proxies_over_the_relay`: `openpty` and the file watcher are
+refused in the sandbox), which pass outside it (26 of 26 in those two modules); cypher-ui 1278
+(1 ignored); `npm --prefix pi-runtime test` 530/0 and `scripts/check.sh runtime` green;
+`swift-format lint --strict` clean; CypherTests 748 on the plan's iPhone 17 Pro (iOS 27.2)
+simulator; `scripts/package-pi-runtime.sh`, every staged suite: 25 test invocations, 357 tests,
+all pass (step 3: 27 and 347; the three squad suites and the cypher-host run went, the subagent
+unit trio and `extensions/cypher-subagents.staged.test.mjs` came); `check-doc-links.py` clean.
+
+**Not done here / open.**
+
+- Nothing ran live (step 5): a Pi parent's two parallel subagents and a background result after
+  the parent's idle close in a real instance, the inspector rows opening their child chats on
+  desktop and iPhone, `/orchestrate` on a Pi chat, a Pi chat recorded by pi-agent-squad before
+  the update recovering its owed result, and a Claude parent's board.
+- Claude parents: no messaging channel (a Pi child of a Claude parent still gets the messaging
+  tools, whose messages nobody routes: a `send_message` with `wait` waits out its timeout; read in
+  the code, not run), and
+  no `/orchestrate`, `/subagents`, `/subagent-status`, `/subagent-retry` (the host lists only
+  `compact` for native chats); a bridge chat whose Pi session had `/orchestrate on` moves to the
+  native runtime with the guard. Both are a step back from 0.4.10's bridge chats, which ran the
+  squad; neither is new in this step. The shared module has both halves ready
+  (`messagingTools`, `orchestrateCommand`); the driver would need to route `inject` through
+  `deliver` and answer the commands as it answers `/fast`, and `/orchestrate` would change the
+  prompt only from the chat's next start (the append is fixed per Claude Code session).
+- (Inferred from the code, not run.) Downgrading to Runtime 1.5.2.6 after this step leaves `cypher-subagents.ts` in the agent
+  settings (a path the old Runtime lacks) and the squad already marked offered, so it is not
+  re-enabled.
+- A user-installed copy of pi-agent-squad (an `npm:` source added by hand) would load beside the
+  extension; nothing refuses it.
+- pi-agent-squad declares no licence; its prompts (`agents/*.md`, the orchestrator prompt) and
+  the ported code (the router, the board, the task records) now live in this repository. Its
+  README names Cypher's protocol, so it appears to be the team's own; confirm before release.
+- Found, not this step's: `scripts/ci/release.py` compares the Runtime's `plugins` with every
+  dependency but `@earendil-works/*` and `@landstrip/*`, while the package script also leaves
+  out the Claude driver's libraries (`@anthropic-ai/claude-agent-sdk`, `zod`, since phase 2a), so
+  `release.py` would refuse this Runtime ("Runtime does not match the pinned package spec").
+  Read in the code; `release.py` was not run.
