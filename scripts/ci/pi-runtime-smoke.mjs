@@ -46,12 +46,13 @@ export async function verifyRuntime(directory, { brokenExtension = false } = {})
       packages.push(source);
     }
     assert.ok(packages.length > 0, "Runtime must register its curated packages");
-    // Guards pi-runtime/patches/pi-agent-squad-cypher-host.mjs: an
-    // unpatched squad still loads fine, it just hides every subagent session.
-    const squad = join(runtime, "npm/node_modules/pi-agent-squad");
-    await access(join(squad, "cypher-host.ts"));
-    assert.ok((await readFile(join(squad, "spawn.ts"), "utf8")).includes("CYPHER-RUNTIME-PATCH: cypher-host"),
-      "pi-agent-squad must host subagents as Cypher child chats");
+    // Subagents are the shared Cypher tool (docs/design/runtimes.md §6.4, D5): its
+    // Pi adapter, its modules and the built-in profiles; pi-agent-squad is gone.
+    await access(join(runtime, "tools/subagent.ts"));
+    await access(join(runtime, "tools/subagent-host.ts"));
+    await access(join(runtime, "tools/subagent-orchestrator.md"));
+    for (const name of ["actor", "planner", "reviewer"]) await access(join(runtime, `agents/${name}.md`));
+    assert.ok(!("pi-agent-squad" in manifest.plugins), "pi-agent-squad must not be bundled");
     // The permission library the extension imports from ../policy/, and the old
     // path shipped desktops look for before they write a chat's live level
     // (harness spawn.rs `follows_live_levels`).
@@ -71,6 +72,7 @@ export async function verifyRuntime(directory, { brokenExtension = false } = {})
       join(runtime, "extensions/cypher-codemode.ts"),
       join(runtime, "extensions/cypher-permissions.ts"),
       join(runtime, "extensions/cypher-file-references.ts"),
+      join(runtime, "extensions/cypher-subagents.ts"),
     ];
     if (brokenExtension) {
       const path = join(root, "broken.ts");
@@ -150,8 +152,9 @@ export async function verifyRuntime(directory, { brokenExtension = false } = {})
               const names = new Set(responses.get("commands").commands.map(command => command.name));
               // `mcp` is Pi's built-in MCP, which Settings → MCP drives; `fast`
               // and `scripts` are Cypher's extensions, which the composer's /
-              // menu drives; `devin` proves the bundled Devin provider loaded.
-              for (const name of ["provider", "login", "logout", "newapi-provider-add", "mcp", "fast", "scripts", "devin"]) {
+              // menu drives; `devin` proves the bundled Devin provider loaded;
+              // `orchestrate` and `subagent-status` are the subagents extension's.
+              for (const name of ["provider", "login", "logout", "newapi-provider-add", "mcp", "fast", "scripts", "devin", "orchestrate", "subagents", "subagent-status"]) {
                 assert.ok(names.has(name), `Required command missing: ${name}`);
               }
               finish();

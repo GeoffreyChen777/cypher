@@ -37,7 +37,8 @@ builds the archive from it.
 | `policy/` | The runtime-neutral permission library behind `extensions/cypher-permissions.ts`, copied to the stage's `policy/` (see [Permission control](../docs/design/permission-control.md) and [Runtimes](../docs/design/runtimes.md) §5); the stage also keeps `extensions/cypher-permissions/level.ts` as a re-export for desktops that look for it there |
 | `patches/*.mjs` | Run by the package script against the staged `node_modules`; a missing anchor fails the build |
 | `patches/lib/apply-anchors.mjs` | Shared anchor-patch mechanics for the patch scripts |
-| `patches/pi-agent-squad-cypher-host/` | `cypher-host.ts` and its manifest, installed into pi-agent-squad by `patches/pi-agent-squad-cypher-host.mjs` |
+| `tools/` | The shared Cypher tool module, one definition per tool for both runtimes (checked file and shell tools, `ask_user`, `subagent` with its child-chat host, board, outbox and messaging channel, the orchestrator prompt), copied to the stage's `tools/` (see [Runtimes](../docs/design/runtimes.md) §6) |
+| `agents/*.md` | The built-in subagent profiles (planner, actor, reviewer), copied to the stage's `agents/`; the `subagent` tool and the engine's profile list (`crates/engine/src/pi/subagents.rs`) read them there, a profile of the same name in `<agent dir>/agents` winning |
 
 ## Tests
 

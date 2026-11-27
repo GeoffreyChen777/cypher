@@ -57,6 +57,7 @@ cp "$SPEC/extensions/cypher-fast-mode.ts" "$STAGE/extensions/"
 cp "$SPEC/extensions/cypher-codemode.ts" "$STAGE/extensions/"
 cp "$SPEC/extensions/cypher-permissions.ts" "$STAGE/extensions/"
 cp "$SPEC/extensions/cypher-file-references.ts" "$STAGE/extensions/"
+cp "$SPEC/extensions/cypher-subagents.ts" "$STAGE/extensions/"
 # The permission library, runtime-neutral: the Pi extension imports it from
 # `../policy/`, beside `extensions/` as in the source tree.
 mkdir -p "$STAGE/policy"
@@ -101,34 +102,6 @@ cp "$SPEC/provider-service.mjs" "$STAGE/"
 # are exact-version locked. npm runs only at build time, never on first launch.
 cp "$SPEC/package.json" "$SPEC/package-lock.json" "$SPEC/.npmrc" "$STAGE/npm/"
 npm ci --prefix "$STAGE/npm" --omit=dev --ignore-scripts
-
-# pi-agent-squad runs each subagent as its own hidden child process, so the
-# Subagents inspector had nothing to open. Route its runs through the engine's
-# child-chat bridge instead (see the patch header). Missing anchors fail the
-# build on purpose.
-node "$SPEC/patches/pi-agent-squad-cypher-host.mjs" \
-  "$STAGE/npm/node_modules/pi-agent-squad"
-
-# pi-agent-squad replaced the whole system prompt to add its orchestrator
-# prompt (or the delegation guard), which dropped the rest of it. Append
-# through Pi's prompt options instead (see the patch header). Missing anchors
-# fail the build on purpose.
-node "$SPEC/patches/pi-agent-squad-prompt-options.mjs" \
-  "$STAGE/npm/node_modules/pi-agent-squad"
-
-# A subagent's `--tools` allowlist dropped the permission extension's
-# request_permission, which every file-tool denial tells the agent to call. Add
-# it beside the file tools (see the patch header). Missing anchors fail the
-# build on purpose.
-node "$SPEC/patches/pi-agent-squad-permission-tool.mjs" \
-  "$STAGE/npm/node_modules/pi-agent-squad"
-
-# A subagent's model and thinking level came only from its agent file, so the
-# orchestrating model could not choose either for one task. The `subagent`
-# tool now takes per-run `model` and `thinking` (see the patch header).
-# Missing anchors fail the build on purpose.
-node "$SPEC/patches/pi-agent-squad-model-options.mjs" \
-  "$STAGE/npm/node_modules/pi-agent-squad"
 
 # Cypher labels each answer with the model that wrote it. pi-ai's Responses
 # stream never recorded the model the provider says answered
@@ -256,16 +229,14 @@ PI_PACKAGE_DIR="$STAGE/pi" CYPHER_PROVIDER_HELPER="$STAGE/provider-service.mjs" 
   "$STAGE/bin/node" --test "$SPEC/provider-service.test.mjs"
 PI_PACKAGE_DIR="$STAGE/pi" \
   "$STAGE/bin/node" --test "$ROOT/crates/harness/src/pi/engine-client.test.mjs"
-"$STAGE/bin/node" --test "$SPEC/patches/pi-agent-squad-cypher-host/cypher-host.test.mjs"
-# Loads the real squad through Pi's loader: the prompt Pi renders from it.
+# Subagents on the shared Cypher tool (docs/design/runtimes.md §6.4, §15.15): the
+# tool, its host, the board, the outbox and the messaging channel against a fake
+# engine, then the bundled extension in a real Pi parent (what Pi receives is the
+# deleted pi-agent-squad's, two subagents in parallel, a background result after
+# the parent went idle, the outbox across two Pi processes, the commands).
+"$STAGE/bin/node" --test "$SPEC/tools/subagent-host.test.mjs" "$SPEC/tools/subagent.test.mjs" "$SPEC/tools/subagent-status.test.mjs"
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
-  "$STAGE/bin/node" --test "$SPEC/patches/pi-agent-squad-prompt-options.staged.test.mjs"
-# Runs each subagent allowlist the squad builds.
-CYPHER_PI_RUNTIME_STAGE="$STAGE" \
-  "$STAGE/bin/node" --test "$SPEC/patches/pi-agent-squad-permission-tool.staged.test.mjs"
-# Calls the real `subagent` tool with a stub spawner: what each run launches with.
-CYPHER_PI_RUNTIME_STAGE="$STAGE" \
-  "$STAGE/bin/node" --test "$SPEC/patches/pi-agent-squad-model-options.staged.test.mjs"
+  "$STAGE/bin/node" --test "$SPEC/extensions/cypher-subagents.staged.test.mjs"
 # Feeds the patched Responses stream.
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/patches/response-model.staged.test.mjs"
