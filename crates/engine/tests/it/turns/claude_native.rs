@@ -229,8 +229,10 @@ async fn flag_on_routes_a_new_claude_chat_natively_and_marks_it() {
     assert_eq!(harness, HarnessId::Pi);
 }
 
+/// Phase 3 (§8): such a chat is a legacy `claude-bridge` chat and hands off
+/// to the native runtime on its next send once the flag is on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_chat_that_already_ran_on_pi_stays_on_pi() {
+async fn a_chat_that_already_ran_on_pi_hands_off_once_the_flag_is_on() {
     let rig = rig();
     rig.create_chat("c-old", "pi", "claude-bridge/claude-opus-5-5")
         .await;
@@ -254,9 +256,10 @@ async fn a_chat_that_already_ran_on_pi_stays_on_pi() {
         HarnessId::Pi,
         "claude-bridge/claude-opus-5-5",
     );
-    let (harness, _) = rig.nth_run(1).await;
-    assert_eq!(harness, HarnessId::Pi);
-    assert_eq!(rig.chat("c-old").runtime, None);
+    let (harness, request) = rig.nth_run(1).await;
+    assert_eq!(harness, HarnessId::ClaudeCode);
+    assert_eq!(request.model.as_deref(), Some("claude-opus-5-5"));
+    assert!(rig.chat("c-old").is_claude_native());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

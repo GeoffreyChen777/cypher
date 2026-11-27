@@ -6,6 +6,7 @@ pub(crate) mod engine;
 pub mod forks;
 pub mod journal;
 pub mod migrations;
+pub mod native;
 pub(crate) mod progress;
 pub(crate) mod scratch;
 pub(crate) mod side_chats;

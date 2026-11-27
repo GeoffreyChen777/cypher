@@ -786,6 +786,7 @@ impl RpcService for EngineRpc {
             }
             methods::LIST_COMMANDS => Box::pin(harnesses::list_commands(self, params)).await,
             methods::PI_SESSION_MODES => Box::pin(pi::pi_session_modes(self, params)).await,
+            methods::SET_CHAT_FAST_MODE => Box::pin(pi::set_chat_fast_mode(self, params)).await,
             methods::QUEUE_COMMAND => docs::queue_command(self, params),
             methods::RETRY_COMMAND => docs::retry_command(self, params),
             methods::DISMISS_COMMAND => docs::dismiss_command(self, params),

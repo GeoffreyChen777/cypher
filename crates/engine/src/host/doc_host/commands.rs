@@ -250,7 +250,7 @@ impl DocHost {
                 }
             }
         }
-        let harness = self.route_run(sessions.claude_native(), chat_id, &mut request);
+        let harness = self.route_run(sessions, chat_id, &mut request);
         // A row with no config renders no harness glyph (and every
         // later dispatch falls back to the engine default), so stamp
         // what this run actually executes with. Claimed rows and
@@ -343,7 +343,7 @@ impl DocHost {
                 // This steer's own attachments — never the PREVIOUS turn's
                 // a reused config carries.
                 request.attachments = attachments;
-                let harness = self.route_run(sessions.claude_native(), chat_id, &mut request);
+                let harness = self.route_run(sessions, chat_id, &mut request);
                 sessions
                     .dispatch_augmented(
                         chat_id,

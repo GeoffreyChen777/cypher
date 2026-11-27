@@ -147,6 +147,14 @@ impl EngineCore {
         let store_for_import = store.clone();
         let journal = Arc::new(RunJournal::open(profile.store_root().join("journals"))?);
         let sessions = SessionsEngine::new(device_id.clone(), journal.clone(), registry.clone());
+        {
+            let native = session::native::NativeStore::new(data_dir.join("native-runtime"));
+            native.set_summarizer(Arc::new(session::native::RecoveryModelSummarizer {
+                registry: registry.clone(),
+                settings: session::context_recovery::ContextRecoverySettingsStore::new(data_dir),
+            }));
+            sessions.set_native_store(Arc::new(native));
+        }
         let doc_host = DocHost::new(
             store.clone(),
             DocHostConfig {

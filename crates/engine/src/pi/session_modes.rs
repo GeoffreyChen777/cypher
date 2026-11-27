@@ -110,6 +110,18 @@ pub fn read(session_file: Option<&Path>, agent_dir: &Path) -> PiSessionModes {
     }
 }
 
+/// A native Claude chat's modes (runtimes.md §7.1): Fast mode from its
+/// policy sidecar (the driver keeps Pi's state entry there), else the agent
+/// default; the Pi-only plugins report their defaults.
+pub fn read_claude(sidecar: Option<&Path>, agent_dir: Option<&Path>) -> PiSessionModes {
+    PiSessionModes {
+        fast: sidecar
+            .and_then(cypher_harness::claude::transcript::sidecar_fast_mode)
+            .unwrap_or_else(|| agent_dir.is_some_and(default_fast)),
+        ..PiSessionModes::default()
+    }
+}
+
 fn scan_file(path: &Path) -> Scan {
     let Ok(len) = std::fs::metadata(path).map(|meta| meta.len()) else {
         return Scan::default();

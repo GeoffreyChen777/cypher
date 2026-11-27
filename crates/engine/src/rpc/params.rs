@@ -37,6 +37,13 @@ pub(super) struct PiSessionModesParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(super) struct SetChatFastModeParams {
+    pub(super) chat_id: String,
+    pub(super) enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct DetectPiLanguageParams {
     pub(super) text: String,
 }

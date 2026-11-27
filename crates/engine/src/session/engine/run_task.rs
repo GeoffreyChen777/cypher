@@ -265,6 +265,9 @@ struct RunLoop<'r> {
     saw_session_started: bool,
     /// `Some(when)` = parked idle since then (see [`SESSION_IDLE`]).
     idle_since: Option<tokio::time::Instant>,
+    /// How long this run may stay parked: [`SESSION_IDLE`], shorter for a
+    /// native Claude child chat (`NATIVE_CHILD_IDLE`).
+    idle_limit: std::time::Duration,
     /// TURN-QUIESCE WATCHDOG: a harness that loses a turn's Done — the agent
     /// finished but its turn-end never arrives — strands Working forever: the
     /// live heartbeat keeps the row fresh, and there is no per-turn timeout by
@@ -425,7 +428,11 @@ impl<'r> RunLoop<'r> {
         resume_state: RunResumeState,
     ) -> Self {
         let quiesce = scope.inner.quiesce_windows();
+        let idle_limit = scope
+            .inner
+            .idle_limit(scope.chat_id, scope.harness_id, SESSION_IDLE);
         Self {
+            idle_limit,
             scope,
             doc,
             seg: Segment::new(doc, device_id),
@@ -477,7 +484,7 @@ impl<'r> RunLoop<'r> {
             // 30 minutes releases its child. The turn was finalized at Done,
             // so this end is clean — no aborted stamp.
             _ = tokio::time::sleep_until(
-                self.idle_since.map(|at| at + SESSION_IDLE).unwrap_or_else(tokio::time::Instant::now)
+                self.idle_since.map(|at| at + self.idle_limit).unwrap_or_else(tokio::time::Instant::now)
             ), if self.idle_since.is_some() => Step::End(self.reap_idle()),
             Some(event) = io.engine_rx.recv() => Step::Event(event),
             next = io.stream.next() => self.on_stream_item(next),

@@ -37,6 +37,7 @@ use crate::util::now_ms;
 mod bot_records;
 pub use bot_records::Fields;
 mod entities;
+pub(crate) use entities::child_reasoning;
 mod persist;
 mod presence;
 mod sync;

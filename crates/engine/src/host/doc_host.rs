@@ -913,15 +913,31 @@ impl DocHost {
     /// the marker and the row's config (`claude-code`, the CC model).
     pub(crate) fn route_run(
         &self,
-        flag: bool,
+        sessions: &SessionsEngine,
         chat_id: &str,
         request: &mut cypher_proto::RunRequest,
     ) -> HarnessId {
-        let harness = self.harness_for_request(chat_id, request);
+        let flag = sessions.claude_native();
+        let mut harness = self.harness_for_request(chat_id, request);
         let Some(ws) = self.workspace() else {
             return harness;
         };
-        let chat = ws.chat(chat_id).ok().flatten();
+        let mut chat = ws.chat(chat_id).ok().flatten();
+        // A send that changes runtime class hands the chat off (§8).
+        if let Some(row) = chat.as_ref()
+            && !row.is_child()
+            && let Some(switch) = crate::session::native::runtime_switch(
+                row.is_claude_native(),
+                row.config.as_ref().map(|config| config.harness),
+                row.harness_session_id.is_none(),
+                flag,
+                harness,
+                request.model.as_deref().unwrap_or(""),
+            )
+        {
+            harness = self.switch_runtime(sessions, row, switch, request);
+            chat = ws.chat(chat_id).ok().flatten();
+        }
         let native = chat
             .as_ref()
             .is_some_and(cypher_proto::Chat::is_claude_native);
@@ -963,6 +979,132 @@ impl DocHost {
             tracing::info!(chat = %chat_id, model = ?request.model, "chat runs on the native Claude runtime");
         }
         harness
+    }
+
+    /// Hand a chat off to the other runtime class (§8, D7): keep the session
+    /// it leaves under its runtime, resume the target's earlier session when
+    /// the doc still starts with what that session saw (else start fresh),
+    /// and leave a pending handoff of the doc entries the target has not
+    /// seen. Rewrites the row (marker, config, session) and the request.
+    fn switch_runtime(
+        &self,
+        sessions: &SessionsEngine,
+        chat: &cypher_proto::Chat,
+        switch: crate::session::native::RuntimeSwitch,
+        request: &mut cypher_proto::RunRequest,
+    ) -> HarnessId {
+        use crate::session::native::{
+            PendingHandoff, RUNTIME_CLAUDE, RUNTIME_PI, RuntimeSession, RuntimeSwitch,
+        };
+        let chat_id = chat.id.as_str();
+        let (to, target) = match switch {
+            RuntimeSwitch::ToPi => (RUNTIME_PI, HarnessId::Pi),
+            RuntimeSwitch::ToClaude => (RUNTIME_CLAUDE, HarnessId::ClaudeCode),
+        };
+        // The runtime the chat leaves; a legacy chat's old CLI session is not
+        // one either runtime resumes, so it is not kept.
+        let from = if chat.is_claude_native() {
+            Some(RUNTIME_CLAUDE)
+        } else if chat.config.as_ref().map(|c| c.harness) == Some(HarnessId::Pi) {
+            Some(RUNTIME_PI)
+        } else {
+            None
+        };
+        let entries = self
+            .open(chat_id)
+            .ok()
+            .and_then(|handle| handle.doc().read_entries().ok())
+            .map(cypher_doc::join_continuation_entries)
+            .unwrap_or_default();
+        let now = entries.len();
+        let last_id = entries.last().map(|e| e.id.clone());
+        let model = match switch {
+            RuntimeSwitch::ToClaude => crate::registry::native_claude_model(
+                request.model.as_deref(),
+                chat.config.as_ref().and_then(|c| c.model.as_deref()),
+            ),
+            // Pi names a Claude-subscription model `claude-bridge/<id>`.
+            RuntimeSwitch::ToPi => request.model.clone().map(|model| {
+                if from.is_none() && !model.contains('/') {
+                    format!("{}{model}", crate::registry::CLAUDE_SUBSCRIPTION_PREFIX)
+                } else {
+                    model
+                }
+            }),
+        };
+        let mut resume: Option<RuntimeSession> = None;
+        if let Some(store) = sessions.native_store() {
+            let current = chat
+                .harness_session_id
+                .clone()
+                .filter(|id| !id.is_empty())
+                .map(|id| RuntimeSession {
+                    session_id: id,
+                    cwd: chat.harness_session_cwd.clone().unwrap_or_default(),
+                    doc_entries: now,
+                    last_entry_id: last_id.clone(),
+                });
+            resume = store.update(chat_id, |state| {
+                if let (Some(from), Some(current)) = (from, current) {
+                    state.sessions.insert(from.to_owned(), current);
+                }
+                state.pending_fork = None;
+                // Resume the target's earlier session only when the doc still
+                // starts with what it saw (no edit or rewind since).
+                let earlier = state.sessions.get(to).cloned().filter(|earlier| {
+                    earlier.doc_entries <= now
+                        && (earlier.doc_entries == 0
+                            || entries.get(earlier.doc_entries - 1).map(|e| &e.id)
+                                == earlier.last_entry_id.as_ref())
+                        && store.session_alive(to, earlier)
+                });
+                let since = earlier.as_ref().map_or(0, |earlier| earlier.doc_entries);
+                state.pending_handoff = (since < now).then(|| PendingHandoff {
+                    to: to.to_owned(),
+                    since,
+                });
+                earlier
+            });
+        }
+        match &resume {
+            Some(earlier) => {
+                sessions.rebind_harness_session(chat_id, Some(&earlier.session_id), &earlier.cwd)
+            }
+            None => sessions.rebind_harness_session(
+                chat_id,
+                None,
+                chat.harness_session_cwd.as_deref().unwrap_or_default(),
+            ),
+        }
+        if let Some(ws) = self.workspace() {
+            let marker = if target == HarnessId::ClaudeCode {
+                cypher_proto::CLAUDE_SDK_RUNTIME
+            } else {
+                RUNTIME_PI
+            };
+            if let Err(err) = ws.set_chat_runtime(chat_id, marker) {
+                tracing::warn!(chat = %chat_id, error = %err, "runtime marker write failed");
+            }
+            let config = cypher_proto::ChatConfig {
+                harness: target,
+                model: model.clone(),
+                ..chat.config.clone().unwrap_or(cypher_proto::ChatConfig {
+                    harness: target,
+                    model: None,
+                    reasoning: request.reasoning,
+                    model_options: request.model_options.clone(),
+                    sandbox: request.sandbox,
+                })
+            };
+            if let Err(err) = ws.set_chat_config(chat_id, &config) {
+                tracing::warn!(chat = %chat_id, error = %err, "handoff config write failed");
+            }
+        }
+        request.harness = Some(target);
+        request.model = model;
+        request.resume = None;
+        tracing::info!(chat = %chat_id, to, resumed = resume.is_some(), "chat changes runtime");
+        target
     }
 
     fn save_snapshot(&self, handle: &ChatDocHandle) {

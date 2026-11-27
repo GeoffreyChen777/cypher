@@ -424,6 +424,11 @@ impl WorkspaceHost {
             .launch_config(&parent.id)
             .map(|c| c.sandbox)
             .unwrap_or(SandboxLevel::WorkspaceWrite);
+        // Read before `mutate` (which holds the registry lock).
+        let reasoning = child_reasoning(
+            profile.thinking.as_deref(),
+            self.launch_config(&parent.id).and_then(|c| c.reasoning),
+        );
         self.mutate(|doc| {
             doc.upsert_chat(&Chat {
                 pinned: false,
@@ -437,7 +442,7 @@ impl WorkspaceHost {
                 config: Some(ChatConfig {
                     harness: HarnessId::Pi,
                     model: profile.model.clone(),
-                    reasoning: None,
+                    reasoning,
                     model_options: Default::default(),
                     sandbox,
                 }),
@@ -579,4 +584,17 @@ impl WorkspaceHost {
     pub fn set_chat_checkout(&self, chat_id: &str, checkout_id: &str) -> Result<bool, EngineError> {
         Ok(self.mutate(|doc| doc.set_chat_checkout(chat_id, checkout_id))?)
     }
+}
+
+/// A child chat's effort: its profile's `thinking` when that names a level,
+/// else its parent's (runtimes.md §6.4: a child starts where its parent
+/// runs, not at the harness default).
+pub(crate) fn child_reasoning(
+    thinking: Option<&str>,
+    parent: Option<cypher_proto::ReasoningLevel>,
+) -> Option<cypher_proto::ReasoningLevel> {
+    thinking
+        .map(|t| t.trim().to_ascii_lowercase())
+        .and_then(|t| serde_json::from_value(serde_json::Value::String(t)).ok())
+        .or(parent)
 }

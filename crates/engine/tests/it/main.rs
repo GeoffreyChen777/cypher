@@ -69,6 +69,7 @@ mod turns {
     mod born_chat2_race;
     mod chat_permission_level;
     mod claude_native;
+    mod claude_native_phase3;
     mod command_dismissal;
     mod command_signatures;
     mod context_recovery;

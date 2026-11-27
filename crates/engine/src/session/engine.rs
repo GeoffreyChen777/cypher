@@ -230,7 +230,18 @@ struct Inner {
     plugin_epoch: AtomicU64,
     /// Fixed watchdog windows; unset reads [`QuiesceWindows::from_env`] per run.
     quiesce: OnceLock<QuiesceWindows>,
+    /// The native Claude runtime's per-chat fork/handoff state (§8, §9).
+    native: OnceLock<Arc<crate::session::native::NativeStore>>,
+    /// How long a finished native Claude CHILD chat stays parked before its
+    /// driver closes; unset: [`NATIVE_CHILD_IDLE`].
+    native_child_idle: OnceLock<std::time::Duration>,
 }
+
+/// A native Claude child chat's idle grace: its parent already has the
+/// result and a Claude child has no messaging channel, so its driver (Node +
+/// a CC child, ~250 MB) closes this long after its last turn instead of
+/// the 30 minutes of an ordinary parked session. A later send resumes it.
+pub(crate) const NATIVE_CHILD_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The turn-quiesce watchdog's silence windows (see the run task).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -393,6 +404,8 @@ impl SessionsEngine {
                 ephemeral_tx: Mutex::new(HashMap::new()),
                 plugin_epoch: AtomicU64::new(0),
                 quiesce: OnceLock::new(),
+                native: OnceLock::new(),
+                native_child_idle: OnceLock::new(),
             }),
         }
     }
@@ -423,6 +436,120 @@ impl SessionsEngine {
     /// Test seam: fix the watchdog windows instead of reading the env per run.
     pub fn set_quiesce_windows(&self, windows: QuiesceWindows) {
         let _ = self.inner.quiesce.set(windows);
+    }
+
+    /// Wire the native runtime's state store (called once at assembly).
+    pub fn set_native_store(&self, store: Arc<crate::session::native::NativeStore>) {
+        let _ = self.inner.native.set(store);
+    }
+
+    pub fn native_store(&self) -> Option<Arc<crate::session::native::NativeStore>> {
+        self.inner.native.get().cloned()
+    }
+
+    /// A native Claude run's start (§9, §8 host change): the chat's
+    /// pending fork makes this run resume the parent's session with
+    /// `forkSession` (dropped once the fork has a session of its own); a
+    /// session recorded under another cwd is copied to this cwd's key and
+    /// resumed, or, when its transcript is not on this host, the chat hands
+    /// off from its doc instead.
+    fn prepare_native_run(
+        &self,
+        chat_id: &str,
+        harness_id: HarnessId,
+        request: &mut RunRequest,
+    ) -> Option<cypher_harness::NativeFork> {
+        use crate::session::native::{PendingHandoff, RUNTIME_CLAUDE};
+        if harness_id != HarnessId::ClaudeCode {
+            return None;
+        }
+        let store = self.inner.native.get()?.clone();
+        let known = self.inner.known_harness_session(chat_id);
+        if let Some(fork) = store.load(chat_id).pending_fork {
+            let own = known
+                .as_ref()
+                .map(|(id, _)| id.as_str())
+                .filter(|id| !id.is_empty());
+            if own.is_none_or(|own| own == fork.parent_session) {
+                request.resume = Some(fork.parent_session);
+                return Some(cypher_harness::NativeFork {
+                    resume_session_at: fork.resume_session_at,
+                });
+            }
+            store.update(chat_id, |state| state.pending_fork = None);
+        }
+        let (session_id, session_cwd) = known?;
+        if session_id.is_empty() || session_cwd.is_empty() || session_cwd == request.cwd {
+            return None;
+        }
+        let root = store.cc_root()?;
+        match cypher_harness::claude::transcript::copy_session(
+            &root,
+            &session_id,
+            &session_cwd,
+            &request.cwd,
+        ) {
+            Ok(_) => {
+                tracing::info!(chat = %chat_id, from = %session_cwd, to = %request.cwd, "native Claude session copied to the new cwd");
+                self.rebind_harness_session(chat_id, Some(&session_id), &request.cwd);
+                request.resume = Some(session_id);
+            }
+            Err(err) => {
+                tracing::info!(chat = %chat_id, error = %err, "native Claude session not on this host; handing off from the doc");
+                self.rebind_harness_session(chat_id, None, &request.cwd);
+                store.update(chat_id, |state| {
+                    state.pending_handoff = Some(PendingHandoff {
+                        to: RUNTIME_CLAUDE.into(),
+                        since: 0,
+                    })
+                });
+            }
+        }
+        None
+    }
+
+    /// The pending handoff to `harness_id`'s runtime, if any: the brief of
+    /// the doc entries that runtime has not seen, and the chat's notice.
+    async fn take_handoff(
+        &self,
+        chat_id: &str,
+        harness_id: HarnessId,
+        cwd: &str,
+    ) -> Option<(String, String)> {
+        use crate::session::native::{RUNTIME_CLAUDE, RUNTIME_PI};
+        let store = self.inner.native.get()?.clone();
+        let (to, from) = if harness_id == HarnessId::ClaudeCode {
+            (RUNTIME_CLAUDE, RUNTIME_PI)
+        } else {
+            (RUNTIME_PI, RUNTIME_CLAUDE)
+        };
+        let pending = store.load(chat_id).pending_handoff.filter(|h| h.to == to)?;
+        let entries = self
+            .doc_handle(chat_id)
+            .ok()
+            .and_then(|handle| handle.doc().read_entries().ok())
+            .map(cypher_doc::join_continuation_entries)
+            .unwrap_or_default();
+        let since = pending.since.min(entries.len());
+        let summarizer = store.summarizer();
+        let brief = crate::session::native::build_brief(
+            &entries[since..],
+            crate::session::native::BRIEF_BUDGET,
+            from,
+            summarizer.as_deref(),
+            cwd,
+        )
+        .await;
+        store.update(chat_id, |state| state.pending_handoff = None);
+        let brief = brief?;
+        let notice = crate::session::native::handoff_notice(to, brief.summarized);
+        tracing::info!(chat = %chat_id, to, summarized = brief.summarized, chars = brief.text.len(), "handing the chat off");
+        Some((brief.text, notice))
+    }
+
+    /// Test seam: a native Claude child's idle grace ([`NATIVE_CHILD_IDLE`]).
+    pub fn set_native_child_idle(&self, idle: std::time::Duration) {
+        let _ = self.inner.native_child_idle.set(idle);
     }
 
     /// Wire the memory service (called once at engine assembly).
@@ -680,6 +807,42 @@ impl SessionsEngine {
         (path.is_absolute() && path.extension().is_some_and(|ext| ext == "jsonl")).then_some(path)
     }
 
+    /// A native Claude chat's policy sidecar (`<id>.cypher.jsonl` next to
+    /// its CC transcript, §10), where its Fast mode state lives (§7.1).
+    /// `None` for any other chat, or before its first session. Blocking.
+    pub fn claude_sidecar_file(&self, chat_id: &str) -> Option<std::path::PathBuf> {
+        let chat = self.inner.workspace()?.chat(chat_id).ok().flatten()?;
+        if !chat.is_claude_native() {
+            return None;
+        }
+        let (session_id, cwd) = self.inner.known_harness_session(chat_id)?;
+        if session_id.is_empty() {
+            return None;
+        }
+        let cwd = if cwd.is_empty() {
+            chat.cwd
+                .as_deref()
+                .map(crate::git::repos::expand_home)
+                .unwrap_or_default()
+        } else {
+            cwd
+        };
+        let root = self.native_store()?.cc_root()?;
+        Some(cypher_harness::claude::transcript::sidecar_file(
+            &root,
+            &cwd,
+            &session_id,
+        ))
+    }
+
+    /// Whether `chat_id` is a native Claude chat.
+    pub fn is_claude_native(&self, chat_id: &str) -> bool {
+        self.inner
+            .workspace()
+            .and_then(|ws| ws.chat(chat_id).ok().flatten())
+            .is_some_and(|chat| chat.is_claude_native())
+    }
+
     /// Any run currently working or blocked on input — the auto-updater's
     /// "don't restart from under a session" gate.
     pub fn any_active(&self) -> bool {
@@ -817,6 +980,22 @@ impl SessionsEngine {
         // A quick chat's scratch folder lives under the host's temp dir,
         // which a reboot may have emptied: recreate it so the run spawns.
         crate::session::scratch::ensure_for_run(chat_id, &request.cwd);
+        // The native Claude runtime (§8, §9): a pending fork resumes its
+        // parent's session as a fork; a session under another cwd key is
+        // copied there (host change); a pending handoff prefixes the brief.
+        let native_fork = self.prepare_native_run(chat_id, harness_id, &mut request);
+        let mut handoff_notice = None;
+        if !request.prompt.trim_start().starts_with('/')
+            && let Some((brief, notice)) =
+                self.take_handoff(chat_id, harness_id, &request.cwd).await
+        {
+            let base = agent_prompt
+                .as_deref()
+                .unwrap_or(&request.prompt)
+                .to_owned();
+            agent_prompt = Some(crate::session::native::with_brief(&brief, &base));
+            handoff_notice = Some(notice);
+        }
         // A bot's folder lives under the profile store; recreate it the same
         // way. A bot also refuses the Runtime commands that would widen its
         // tools (`/scripts` turns codemode back on under `--tools`).
@@ -1035,6 +1214,7 @@ impl SessionsEngine {
                 // The first user message's entry id: the Claude runtime
                 // sends it as the CC transcript uuid (runtimes.md §9).
                 message_id: Some(user_id.clone()),
+                native_fork,
                 ..self.inner.host_context(chat_id)
             },
         };
@@ -1054,6 +1234,10 @@ impl SessionsEngine {
             },
         );
         self.set_status(chat_id, SessionStatus::Working, true);
+        if let Some(notice) = handoff_notice {
+            self.inner
+                .set_notice(chat_id, cypher_proto::NoticeLevel::Info, &notice);
+        }
         // AFTER Working (same causal-order guarantee as the steer path): the
         // lastMessageAt bump must never be observable ahead of the live run.
         self.inner.note_message(chat_id, &visible_prompt);
@@ -1359,6 +1543,28 @@ impl Inner {
                 chat.is_memory_pass() || crate::bots::profile::is_unattended(&ws, &chat)
             })
         })
+    }
+
+    /// How long a run of `chat_id` on `harness` may stay parked: `default`,
+    /// or [`NATIVE_CHILD_IDLE`] for a native Claude child chat.
+    pub(crate) fn idle_limit(
+        &self,
+        chat_id: &str,
+        harness: HarnessId,
+        default: std::time::Duration,
+    ) -> std::time::Duration {
+        let native_child = harness == HarnessId::ClaudeCode
+            && self
+                .workspace()
+                .and_then(|ws| ws.chat(chat_id).ok().flatten())
+                .is_some_and(|chat| chat.is_child() && chat.is_claude_native());
+        if !native_child {
+            return default;
+        }
+        self.native_child_idle
+            .get()
+            .copied()
+            .unwrap_or(NATIVE_CHILD_IDLE)
     }
 
     fn quiesce_windows(&self) -> QuiesceWindows {

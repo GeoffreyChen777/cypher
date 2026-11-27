@@ -143,7 +143,7 @@ pub fn legacy_claude_error() -> HarnessError {
 }
 
 /// The picker's provider for Claude-subscription models.
-const CLAUDE_SUBSCRIPTION_PREFIX: &str = "claude-bridge/";
+pub(crate) const CLAUDE_SUBSCRIPTION_PREFIX: &str = "claude-bridge/";
 
 /// The CC model a native Claude chat runs: the pick with `claude-bridge/`
 /// stripped, a bare CC id as is, else (a pick of another provider, or

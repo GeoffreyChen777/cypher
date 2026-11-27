@@ -134,6 +134,10 @@ pub mod methods {
     /// session on its host device. Params `{chatId?}`; without a chat (or a
     /// session yet) the reply carries the plugins' defaults.
     pub const PI_SESSION_MODES: &str = "PiSessionModes";
+    /// Set a native Claude chat's Fast mode (the `/` menu's toggle; the
+    /// engine sends the driver `level {fastMode}`). Params `{chatId,
+    /// enabled}`; reply `{applied, enabled}`. Pi chats keep `/fast`.
+    pub const SET_CHAT_FAST_MODE: &str = "SetChatFastMode";
     pub const QUEUE_COMMAND: &str = "QueueCommand";
     /// Re-issue a failed/expired durable message command with a fresh command
     /// id while preserving its logical message identity.
@@ -552,6 +556,8 @@ pub mod methods {
         MethodSpec::unary(LIST_COMMANDS).forwardable(),
         // Read from the chat's Pi session, which lives on its host.
         MethodSpec::unary(PI_SESSION_MODES).forwardable(),
+        // The chat's driver lives on its host.
+        MethodSpec::unary(SET_CHAT_FAST_MODE).forwardable(),
         MethodSpec::unary(QUEUE_COMMAND).forwardable(),
         MethodSpec::unary(RETRY_COMMAND).forwardable(),
         MethodSpec::unary(DISMISS_COMMAND).forwardable(),

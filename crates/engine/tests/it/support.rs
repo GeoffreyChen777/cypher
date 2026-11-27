@@ -38,7 +38,11 @@ pub struct TestHarness {
     reasoning: &'static [ReasoningLevel],
     run: Box<RunFn>,
     live_levels: Option<LiveLevels>,
+    fast_modes: Option<FastModes>,
 }
+
+/// The `/` menu Fast mode toggles a harness was given: (chat id, enabled).
+pub type FastModes = Arc<Mutex<Vec<(String, bool)>>>;
 
 /// The levels a harness was told to apply to live runs, in order:
 /// (chat id, level).
@@ -60,6 +64,7 @@ impl TestHarness {
             reasoning: &[ReasoningLevel::Medium],
             run: Box::new(run),
             live_levels: None,
+            fast_modes: None,
         }
     }
 
@@ -72,6 +77,12 @@ impl TestHarness {
     /// Replays `events` on every run.
     pub fn scripted(id: HarnessId, name: &'static str, events: Vec<AgentEvent>) -> Self {
         Self::new(id, name, move |_, _| script(events.clone()))
+    }
+
+    /// Take `/` menu Fast mode toggles (as the Claude runtime), into `log`.
+    pub fn fast_modes(mut self, log: FastModes) -> Self {
+        self.fast_modes = Some(log);
+        self
     }
 
     /// Accept steering at step boundaries.
@@ -115,6 +126,13 @@ impl Harness for TestHarness {
             return false;
         };
         log.lock().unwrap().push((chat_id.to_string(), level));
+        true
+    }
+    fn set_fast_mode(&self, chat_id: &str, enabled: bool) -> bool {
+        let Some(log) = &self.fast_modes else {
+            return false;
+        };
+        log.lock().unwrap().push((chat_id.to_string(), enabled));
         true
     }
     async fn run(

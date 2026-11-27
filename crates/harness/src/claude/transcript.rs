@@ -19,6 +19,11 @@ use serde_json::Value;
 /// `STATE_ENTRY_TYPE`, Pi's own entry name).
 pub const FAST_STATE_ENTRY: &str = "gpt-fast-pi.state";
 
+/// A chat id as one file name (the harness's per-chat state rule).
+pub fn safe_name(id: &str) -> String {
+    super::spawn::safe_component(id)
+}
+
 /// CC's default store (`~/.claude`).
 pub fn default_root() -> Option<PathBuf> {
     std::env::var_os("HOME")
@@ -83,14 +88,12 @@ pub fn entries(path: &Path) -> std::io::Result<Vec<Entry>> {
             Some("assistant") => EntryKind::Assistant,
             Some("user") => {
                 let content = value.pointer("/message/content");
-                let only_results = content
-                    .and_then(Value::as_array)
-                    .is_some_and(|parts| {
-                        !parts.is_empty()
-                            && parts
-                                .iter()
-                                .all(|p| p.get("type").and_then(Value::as_str) == Some("tool_result"))
-                    });
+                let only_results = content.and_then(Value::as_array).is_some_and(|parts| {
+                    !parts.is_empty()
+                        && parts
+                            .iter()
+                            .all(|p| p.get("type").and_then(Value::as_str) == Some("tool_result"))
+                });
                 if only_results {
                     EntryKind::ToolResult
                 } else {
@@ -190,10 +193,7 @@ pub fn copy_session_between(
     from_cwd: &str,
     to_cwd: &str,
 ) -> std::io::Result<Vec<PathBuf>> {
-    if session_id.is_empty()
-        || session_id.contains(['/', '\\'])
-        || session_id.starts_with('.')
-    {
+    if session_id.is_empty() || session_id.contains(['/', '\\']) || session_id.starts_with('.') {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "not a CC session id",
@@ -278,7 +278,11 @@ mod tests {
             "editing turn 2 resumes at turn 1's last assistant entry"
         );
         assert_eq!(fork_before_user(&entries, "u1"), Some(ForkPoint::Empty));
-        assert_eq!(fork_before_user(&entries, "r1"), None, "a tool result is no prompt");
+        assert_eq!(
+            fork_before_user(&entries, "r1"),
+            None,
+            "a tool result is no prompt"
+        );
         assert_eq!(fork_before_user(&entries, "nope"), None);
         assert_eq!(fork_at_end(&entries), ForkPoint::At("a3".into()));
     }
@@ -322,13 +326,18 @@ mod tests {
         assert_eq!(copied.len(), 2);
         let to = root.join("projects/-home-b-work-proj/sid-1.jsonl");
         assert_eq!(std::fs::read_to_string(&to).unwrap(), transcript());
-        assert!(root.join("projects/-home-b-work-proj/sid-1.cypher.jsonl").is_file());
+        assert!(
+            root.join("projects/-home-b-work-proj/sid-1.cypher.jsonl")
+                .is_file()
+        );
         assert!(from.is_file(), "the source stays");
         // Idempotent; an existing target is never overwritten.
         std::fs::write(&to, "resumed there\n").unwrap();
-        assert!(copy_session(&root, "sid-1", "/Users/a/proj", "/home/b/work/proj")
-            .unwrap()
-            .is_empty());
+        assert!(
+            copy_session(&root, "sid-1", "/Users/a/proj", "/home/b/work/proj")
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(std::fs::read_to_string(&to).unwrap(), "resumed there\n");
         // Across stores, and refusals.
         let other = dir.path().join("other/.claude");

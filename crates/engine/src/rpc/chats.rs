@@ -284,7 +284,12 @@ impl EngineRpc {
                 },
                 harness: Some(HarnessId::Pi),
                 model: params.model.clone(),
-                reasoning: None,
+                reasoning: crate::host::workspace_host::child_reasoning(
+                    params.thinking.as_deref(),
+                    self.workspace
+                        .launch_config(&parent.id)
+                        .and_then(|c| c.reasoning),
+                ),
                 model_options: Default::default(),
                 cwd: child_cwd.unwrap_or_else(|| "~".into()),
                 // The parent's launch level, not its row's (see
