@@ -306,7 +306,8 @@ impl PiRuntimeManager {
                 tokio::time::sleep(INITIAL_CHECK_DELAY).await;
                 loop {
                     let ok = self.check_updates().await;
-                    tokio::time::sleep(if ok { CHECK_INTERVAL } else { CHECK_RETRY }).await;
+                    let soon = !ok || lacks_claude_driver(&self.inner.paths);
+                    tokio::time::sleep(if soon { CHECK_RETRY } else { CHECK_INTERVAL }).await;
                 }
             } => {}
         }
@@ -976,6 +977,21 @@ fn prune_stale_managed_packages(paths: &PiRuntimePaths, runtime: &Path) -> Resul
     std::fs::rename(temporary, settings).map_err(|err| err.to_string())
 }
 
+/// An installed Runtime this desktop cannot run Claude chats on: it predates
+/// the Claude runtime's driver (1.5.2.6 and older). Since phase 4b nothing
+/// else runs them (docs/design/runtimes.md §15.14), so the update check runs
+/// every [`CHECK_RETRY`] instead of every [`CHECK_INTERVAL`] until one with
+/// the driver installs (the 4b desktop must be published before that Runtime,
+/// whose `minimumCypherVersion` excludes the bridge's desktops).
+fn lacks_claude_driver(paths: &PiRuntimePaths) -> bool {
+    paths.installed()
+        && !paths
+            .current
+            .join(cypher_harness::claude::DRIVER_ENTRY[0])
+            .join(cypher_harness::claude::DRIVER_ENTRY[1])
+            .is_file()
+}
+
 /// True when a status transition means a different Runtime bundle is now
 /// `current`. Progress ticks and errors keep the version and are ignored.
 fn runtime_replaced(previous: Option<&str>, next: Option<&str>) -> bool {
@@ -1528,5 +1544,27 @@ mod tests {
             settings["packages"],
             serde_json::json!([managed.join("pi-web-search").display().to_string()])
         );
+    }
+
+    /// A Runtime without the Claude runtime's driver is checked for its
+    /// update every 30 minutes, one with it at the usual 6 hours.
+    #[test]
+    fn a_runtime_without_the_claude_driver_is_checked_for_its_update_sooner() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PiRuntimePaths::for_data_dir(temp.path());
+        assert!(!lacks_claude_driver(&paths), "nothing installed yet");
+        for file in [
+            paths.executable.clone(),
+            paths.package_dir.join("package.json"),
+            paths.current.join("runtime.json"),
+        ] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "{}").unwrap();
+        }
+        assert!(paths.installed());
+        assert!(lacks_claude_driver(&paths), "1.5.2.6 and older");
+        std::fs::create_dir_all(paths.current.join("claude-driver")).unwrap();
+        std::fs::write(paths.current.join("claude-driver/main.mjs"), "").unwrap();
+        assert!(!lacks_claude_driver(&paths));
     }
 }

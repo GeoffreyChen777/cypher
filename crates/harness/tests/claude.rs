@@ -756,13 +756,16 @@ fn per_chat_env_and_start_config() {
     let start = harness.start_frame(&req, &plain).unwrap();
     assert_eq!(start["config"]["appendSystemPrompt"], Value::Null);
 
-    // No driver in the Runtime: not installed, and a run says so.
+    // No driver in the Runtime (1.5.2.6 and older): not installed, and a
+    // run says the Runtime needs its update, which comes by itself.
     let bare = ClaudeHarness::new(state).with_runtime(dir.path().join("nowhere"), agent);
     assert!(!bare.installed());
-    assert!(matches!(
-        bare.spawn_command(&req, &host),
-        Err(HarnessError::NotInstalled(_))
-    ));
+    match bare.spawn_command(&req, &host) {
+        Err(HarnessError::Unsupported(message)) => {
+            assert_eq!(message, cypher_harness::claude::NEEDS_RUNTIME_UPDATE)
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[cfg(unix)]

@@ -89,22 +89,32 @@ pub fn owner_mcp_servers(agent_dir: Option<&Path>) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
+/// What a Claude chat's run says on a Runtime without the driver (1.5.2.6
+/// and older; since phase 4b no other runtime runs Claude models,
+/// docs/design/runtimes.md §15.14). The engine checks for a Runtime update
+/// every 30 minutes while it lasts and installs it by itself.
+pub const NEEDS_RUNTIME_UPDATE: &str = "Claude chats need a newer Pi Runtime on this device (one with Claude's own agent). Cypher installs it automatically when it is available; Settings → Agents → Pi Runtime shows the update.";
+
 impl ClaudeHarness {
     /// The program and arguments a run spawns: `node <driver>`.
     pub(super) fn program(&self) -> Result<(PathBuf, Vec<String>), HarnessError> {
         if let Some((program, args)) = &self.command {
             return Ok((program.clone(), args.clone()));
         }
-        let driver = self.driver_path().ok_or_else(|| {
-            HarnessError::NotInstalled(
-                "the Claude runtime driver (claude-driver/main.mjs) is not in this Runtime".into(),
-            )
-        })?;
+        let driver = self
+            .driver_path()
+            .ok_or_else(|| HarnessError::Unsupported(NEEDS_RUNTIME_UPDATE.into()))?;
         if !driver.is_file() {
-            return Err(HarnessError::NotInstalled(format!(
-                "the Claude runtime driver is missing ({})",
-                driver.display()
-            )));
+            // A dev override that points nowhere is a setup error; the
+            // Runtime's own driver missing is a Runtime that predates it.
+            return Err(if self.driver_override.is_some() {
+                HarnessError::NotInstalled(format!(
+                    "the Claude runtime driver is missing ({})",
+                    driver.display()
+                ))
+            } else {
+                HarnessError::Unsupported(NEEDS_RUNTIME_UPDATE.into())
+            });
         }
         let node = self
             .runtime_dir

@@ -15,8 +15,10 @@
 //! [`reap`]).
 //!
 //! The chat's harness id is `claude-code` (D1): every shipped client decodes
-//! it. Only chats the engine marked as native-runtime chats are dispatched
-//! here; legacy `claude-code` chats stay retired (crates/engine registry).
+//! it. Only chats the engine marked as native-runtime chats (and temporary
+//! Side Chats on a Claude-subscription pick) are dispatched here; legacy
+//! `claude-code` chats hand off first (crates/engine registry). Since phase
+//! 4b it is the only runtime of Claude-subscription models.
 
 pub mod models;
 pub mod reap;
@@ -25,7 +27,9 @@ mod spawn;
 pub mod transcript;
 pub mod wire;
 
-pub use spawn::{DRIVER_ENTRY, ENV_LEVEL_FILE, ENV_PID_FILE, cc_model, pid_file};
+pub use spawn::{
+    DRIVER_ENTRY, ENV_LEVEL_FILE, ENV_PID_FILE, NEEDS_RUNTIME_UPDATE, cc_model, pid_file,
+};
 pub use wire::{WIRE_MAJOR, claude_typed_call};
 
 use std::collections::HashMap;
