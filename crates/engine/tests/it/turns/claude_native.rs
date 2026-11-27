@@ -1,9 +1,9 @@
-//! Phase 2a's native-Claude routing (docs/design/runtimes.md §13, D1): with
-//! Settings → Agents → "Run Claude models natively" on (the default since
-//! phase 4a), a new chat whose pick is a Claude-subscription model
-//! (`claude-bridge/<model>`) runs on `claude-code` with the CC model id and
-//! gets the native marker; with it off nothing changes; a legacy (unmarked)
-//! `claude-code` chat is not dispatched as is (it hands off, §8).
+//! The native-Claude routing (docs/design/runtimes.md §13, D1, §15.14): a new
+//! chat whose pick is a Claude-subscription model (`claude-bridge/<model>`)
+//! runs on `claude-code` with the CC model id and gets the native marker;
+//! since phase 4b there is no switch (and no Pi bridge) to say otherwise; a
+//! legacy (unmarked) `claude-code` chat is not dispatched as is (it hands
+//! off, §8).
 
 use crate::support;
 
@@ -57,16 +57,6 @@ fn rig() -> Rig {
 }
 
 impl Rig {
-    async fn set_flag(&self, on: bool) -> serde_json::Value {
-        self.client
-            .call(
-                cypher_rpc::methods::SET_CLAUDE_NATIVE,
-                serde_json::json!({ "enabled": on }),
-            )
-            .await
-            .expect("SetClaudeNative")
-    }
-
     async fn create_chat(&self, chat: &str, harness: &str, model: &str) {
         self.client
             .call(
@@ -135,47 +125,27 @@ impl Rig {
     }
 }
 
+/// Phase 4b removed Settings → Agents → "Run Claude models natively":
+/// its RPCs are gone (a 4a desktop that asks a 4b host gets an error and
+/// hides the row).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn flag_off_changes_nothing() {
+async fn the_native_switch_is_gone() {
     let rig = rig();
-    assert_eq!(
-        rig.client
-            .call(
-                cypher_rpc::methods::GET_CLAUDE_NATIVE,
-                serde_json::json!({})
-            )
-            .await
-            .unwrap()["enabled"],
-        true,
-        "on by default (phase 4a)"
-    );
-    assert_eq!(rig.set_flag(false).await["enabled"], false);
-    rig.create_chat("c-off", "pi", "claude-bridge/claude-opus-5-5")
-        .await;
-    rig.send(
-        "c-off",
-        "m-off-1",
-        HarnessId::Pi,
-        "claude-bridge/claude-opus-5-5",
-    );
-    let (harness, request) = rig.nth_run(0).await;
-    assert_eq!(harness, HarnessId::Pi);
-    assert_eq!(
-        request.model.as_deref(),
-        Some("claude-bridge/claude-opus-5-5")
-    );
-    let chat = rig.chat("c-off");
-    assert_eq!(chat.runtime, None);
-    assert_eq!(chat.config.unwrap().harness, HarnessId::Pi);
+    for method in ["GetClaudeNative", "SetClaudeNative"] {
+        assert!(
+            rig.client
+                .call(method, serde_json::json!({ "enabled": false }))
+                .await
+                .is_err(),
+            "{method}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn flag_on_routes_a_new_claude_chat_natively_and_marks_it() {
+async fn a_new_claude_chat_runs_natively_and_is_marked() {
     let rig = rig();
-    let setting = rig.set_flag(true).await;
-    assert_eq!(setting["enabled"], true);
-    assert_eq!(setting["available"], true);
-    // A Pi model's chat is untouched by the flag.
+    // A Pi model's chat is untouched.
     rig.create_chat("c-pi", "pi", "openai/gpt-5").await;
     rig.send("c-pi", "m-pi-1", HarnessId::Pi, "openai/gpt-5");
     let (harness, request) = rig.nth_run(0).await;
@@ -217,43 +187,37 @@ async fn flag_on_routes_a_new_claude_chat_natively_and_marks_it() {
     let (harness, request) = rig.nth_run(2).await;
     assert_eq!(harness, HarnessId::ClaudeCode);
     assert_eq!(request.model.as_deref(), Some("claude-opus-5-5"));
-
-    // Turning the flag off leaves the marked chat native and new chats on Pi.
-    rig.set_flag(false).await;
-    rig.create_chat("c-after", "pi", "claude-bridge/claude-haiku-5-5")
-        .await;
-    rig.send(
-        "c-after",
-        "m-after-1",
-        HarnessId::Pi,
-        "claude-bridge/claude-haiku-5-5",
-    );
-    let (harness, _) = rig.nth_run(3).await;
-    assert_eq!(harness, HarnessId::Pi);
 }
 
-/// Phase 3 (§8): such a chat is a legacy `claude-bridge` chat and hands off
-/// to the native runtime on its next send once the flag is on.
+/// Phase 3 (§8): a chat that ran on Pi's bridge (a host before phase 4a; the
+/// turn here bypasses routing as that host did) hands off to the native
+/// runtime on its next send.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_chat_that_already_ran_on_pi_hands_off_once_the_flag_is_on() {
+async fn a_chat_that_already_ran_on_pi_hands_off_on_its_next_send() {
     let rig = rig();
-    rig.set_flag(false).await;
     rig.create_chat("c-old", "pi", "claude-bridge/claude-opus-5-5")
         .await;
-    rig.send(
-        "c-old",
-        "m-old-1",
-        HarnessId::Pi,
-        "claude-bridge/claude-opus-5-5",
-    );
-    rig.nth_run(0).await;
+    rig.core
+        .sessions
+        .dispatch(
+            "c-old",
+            HarnessId::Pi,
+            RunRequest {
+                harness: Some(HarnessId::Pi),
+                model: Some("claude-bridge/claude-opus-5-5".into()),
+                ..run_request("m-old-1")
+            },
+            Some("m-old-1".into()),
+        )
+        .await
+        .expect("a Pi turn");
+    assert_eq!(rig.nth_run(0).await.0, HarnessId::Pi);
     support::wait_for_within(
         || rig.chat("c-old").harness_session_id.is_some(),
         "the session id",
         Duration::from_secs(20),
     )
     .await;
-    rig.set_flag(true).await;
     rig.send(
         "c-old",
         "m-old-2",
@@ -269,7 +233,6 @@ async fn a_chat_that_already_ran_on_pi_hands_off_once_the_flag_is_on() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_legacy_claude_code_chat_is_not_dispatched() {
     let rig = rig();
-    rig.set_flag(true).await;
     rig.create_chat("c-legacy", "claude-code", "claude-opus-4-6")
         .await;
     let err = rig
@@ -297,7 +260,6 @@ async fn a_legacy_claude_code_chat_is_not_dispatched() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_native_chat_runs_at_the_effort_its_chip_shows() {
     let rig = rig();
-    rig.set_flag(true).await;
     rig.create_chat("c-effort", "pi", "claude-bridge/claude-opus-5-5")
         .await;
     rig.send_at(

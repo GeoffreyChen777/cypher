@@ -171,14 +171,23 @@ pub(super) fn rig() -> Rig {
 }
 
 impl Rig {
-    pub(super) async fn set_flag(&self, on: bool) {
-        self.client
-            .call(
-                cypher_rpc::methods::SET_CLAUDE_NATIVE,
-                serde_json::json!({ "enabled": on }),
+    /// A turn on Pi with `model` that bypasses the host's routing: what a
+    /// host before phase 4a (0.4.10, no native runtime) ran a Claude chat on.
+    pub(super) async fn pi_turn(&self, chat: &str, message: &str, model: &str) {
+        self.core
+            .sessions
+            .dispatch(
+                chat,
+                HarnessId::Pi,
+                RunRequest {
+                    harness: Some(HarnessId::Pi),
+                    model: Some(model.into()),
+                    ..run_request(message)
+                },
+                Some(message.into()),
             )
             .await
-            .expect("SetClaudeNative");
+            .expect("a Pi turn");
     }
 
     pub(super) async fn create_chat(
@@ -336,7 +345,6 @@ async fn native_chat_with_two_turns(rig: &Rig, chat: &str, first_run: usize) -> 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forks_and_edits_of_a_native_chat_continue_its_cc_session() {
     let rig = rig();
-    rig.set_flag(true).await;
     let parent = native_chat_with_two_turns(&rig, "src", 0).await;
 
     // Edit turn 2 in a new chat: fork before `src-m2`.
@@ -464,7 +472,6 @@ async fn a_native_child_runs_its_profile_at_its_parents_effort_and_closes_when_i
     rig.core
         .sessions
         .set_native_child_idle(Duration::from_millis(400));
-    rig.set_flag(true).await;
     rig.create_chat("parent", "claude-code", "claude-opus-5-5", Some("low"))
         .await;
     rig.core
@@ -532,7 +539,6 @@ async fn a_native_child_runs_its_profile_at_its_parents_effort_and_closes_when_i
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_model_switch_hands_off_to_pi_and_back() {
     let rig = rig();
-    rig.set_flag(true).await;
     let claude = native_chat_with_two_turns(&rig, "h", 0).await;
 
     rig.send("h", "h-m3 on pi", HarnessId::Pi, "openai/gpt-5");
@@ -625,21 +631,16 @@ async fn a_model_switch_hands_off_to_pi_and_back() {
 }
 
 /// §8: a legacy `claude-bridge` chat (Pi on a Claude-subscription model)
-/// moves to the native runtime on its next send once the flag is on, and a
-/// legacy (unmarked) `claude-code` chat hands off on its next send (D1).
+/// moves to the native runtime on its next send, and a legacy (unmarked)
+/// `claude-code` chat hands off on its next send (D1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_chats_hand_off_on_their_next_send() {
     let rig = rig();
-    // The bridge chat's first turn ran before the flag (as off).
-    rig.set_flag(false).await;
+    // The bridge chat's first turn ran on a host that had only Pi's bridge.
     rig.create_chat("bridge", "pi", "claude-bridge/claude-opus-5-5", None)
         .await;
-    rig.send(
-        "bridge",
-        "bridge-m1",
-        HarnessId::Pi,
-        "claude-bridge/claude-opus-5-5",
-    );
+    rig.pi_turn("bridge", "bridge-m1", "claude-bridge/claude-opus-5-5")
+        .await;
     assert_eq!(rig.nth_run(0).await.harness, HarnessId::Pi);
     let pi_session = rig
         .dir
@@ -648,7 +649,6 @@ async fn legacy_chats_hand_off_on_their_next_send() {
         .display()
         .to_string();
     rig.settled_with_session("bridge", &pi_session).await;
-    rig.set_flag(true).await;
     rig.send(
         "bridge",
         "bridge-m2",
@@ -686,23 +686,6 @@ async fn legacy_chats_hand_off_on_their_next_send() {
         run.request.prompt
     );
     assert!(rig.chat("legacy").is_claude_native());
-
-    // Flag off: a legacy chat goes to Pi's bridge instead.
-    rig.set_flag(false).await;
-    rig.create_chat("legacy2", "claude-code", "claude-opus-4-6", None)
-        .await;
-    rig.send(
-        "legacy2",
-        "legacy2-m1",
-        HarnessId::ClaudeCode,
-        "claude-opus-4-6",
-    );
-    let run = rig.nth_run(3).await;
-    assert_eq!(run.harness, HarnessId::Pi);
-    assert_eq!(
-        run.request.model.as_deref(),
-        Some("claude-bridge/claude-opus-4-6")
-    );
 }
 
 /// §8 host change: a native chat whose CC session was recorded under
@@ -710,7 +693,6 @@ async fn legacy_chats_hand_off_on_their_next_send() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_native_session_under_another_cwd_is_copied_and_resumed() {
     let rig = rig();
-    rig.set_flag(true).await;
     let session = native_chat_with_two_turns(&rig, "mv", 0).await;
     let old_cwd = rig.chat("mv").harness_session_cwd.unwrap();
     let new_cwd = rig.dir.path().join("moved-checkout");
@@ -751,7 +733,6 @@ async fn a_native_session_under_another_cwd_is_copied_and_resumed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_slash_menu_reads_and_sets_a_native_chats_fast_mode() {
     let rig = rig();
-    rig.set_flag(true).await;
     let session = native_chat_with_two_turns(&rig, "fast", 0).await;
     let cwd = rig.chat("fast").harness_session_cwd.unwrap();
     assert_eq!(modes(&rig).await["fast"], false);
@@ -818,7 +799,6 @@ fn write(path: &Path, text: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_native_chats_one_shot_runs_are_marked_so_nothing_of_them_is_kept() {
     let rig = rig();
-    rig.set_flag(true).await;
     rig.create_chat("titled-later", "pi", "claude-bridge/claude-haiku-5-5", None)
         .await;
     // Untitled, so the first exchange asks the chat's runtime for a title.
@@ -866,7 +846,6 @@ async fn a_native_chats_one_shot_runs_are_marked_so_nothing_of_them_is_kept() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fork_of_a_native_chat_leaves_the_sources_parked_driver_running() {
     let rig = rig_with(true);
-    rig.set_flag(true).await;
     rig.create_chat("parked", "pi", "claude-bridge/claude-opus-5-5", None)
         .await;
     rig.send(
@@ -941,12 +920,10 @@ async fn a_fork_of_a_native_chat_leaves_the_sources_parked_driver_running() {
 /// §15.12 (phase 3 live): a child with no model (neither the call nor its
 /// profile names one) got `model: null` and ran on Pi's default model. A
 /// native parent's child is a native chat on the parent's CC model, at the
-/// parent's effort, whatever the flag says now (the parent runs natively
-/// either way: a marked chat stays native).
+/// parent's effort.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_child_with_no_model_runs_on_its_native_parents_model_and_runtime() {
     let rig = rig();
-    rig.set_flag(false).await;
     rig.create_chat("parent", "claude-code", "claude-opus-5-5", Some("low"))
         .await;
     rig.core

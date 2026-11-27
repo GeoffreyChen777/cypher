@@ -908,32 +908,34 @@ impl DocHost {
 
     /// The harness a run dispatches on, after the native-Claude routing
     /// ([`crate::registry::route_claude_native`]): a marked chat runs on
-    /// `claude-code` with its CC model id; with the flag on, a chat's first
-    /// run of a `claude-bridge/*` pick becomes such a chat, and this stamps
-    /// the marker and the row's config (`claude-code`, the CC model).
+    /// `claude-code` with its CC model id; a chat's first run of a
+    /// `claude-bridge/*` pick becomes such a chat, and this stamps the marker
+    /// and the row's config (`claude-code`, the CC model). Every dispatch of
+    /// a chat goes through here (§15.14).
     pub(crate) fn route_run(
         &self,
         sessions: &SessionsEngine,
         chat_id: &str,
         request: &mut cypher_proto::RunRequest,
     ) -> HarnessId {
-        let flag = sessions.claude_native();
+        use crate::session::native::RuntimeSwitch;
         let mut harness = self.harness_for_request(chat_id, request);
         let Some(ws) = self.workspace() else {
             return harness;
         };
         let mut chat = ws.chat(chat_id).ok().flatten();
-        // A send that changes runtime class hands the chat off (§8).
+        // A send that changes runtime class hands the chat off (§8). A child
+        // chat stays where it runs, except a Claude-subscription one with
+        // history on Pi: no runtime but Claude's can run it since phase 4b.
         if let Some(row) = chat.as_ref()
-            && !row.is_child()
             && let Some(switch) = crate::session::native::runtime_switch(
                 row.is_claude_native(),
                 row.config.as_ref().map(|config| config.harness),
                 row.harness_session_id.is_none(),
-                flag,
                 harness,
                 request.model.as_deref().unwrap_or(""),
             )
+            && (!row.is_child() || switch == RuntimeSwitch::ToClaude)
         {
             harness = self.switch_runtime(sessions, row, switch, request);
             chat = ws.chat(chat_id).ok().flatten();
@@ -952,7 +954,6 @@ impl DocHost {
             native,
             chat_model.as_deref(),
             fresh,
-            flag,
             harness,
             request,
         );
@@ -1023,14 +1024,8 @@ impl DocHost {
                 request.model.as_deref(),
                 chat.config.as_ref().and_then(|c| c.model.as_deref()),
             ),
-            // Pi names a Claude-subscription model `claude-bridge/<id>`.
-            RuntimeSwitch::ToPi => request.model.clone().map(|model| {
-                if from.is_none() && !model.contains('/') {
-                    format!("{}{model}", crate::registry::CLAUDE_SUBSCRIPTION_PREFIX)
-                } else {
-                    model
-                }
-            }),
+            // Only a native chat moves to Pi, on a Pi model it picked.
+            RuntimeSwitch::ToPi => request.model.clone(),
         };
         let mut resume: Option<RuntimeSession> = None;
         if let Some(store) = sessions.native_store() {

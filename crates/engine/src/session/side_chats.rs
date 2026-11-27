@@ -279,14 +279,8 @@ impl SideChats {
         // A Claude-subscription pick runs on the Claude runtime, as a chat's
         // first run does (docs/design/runtimes.md §15.14): a temporary chat
         // has no row to mark, so every send is routed by its pick.
-        let (harness, _) = crate::registry::route_claude_native(
-            false,
-            None,
-            true,
-            self.inner.sessions.claude_native(),
-            harness,
-            &mut request,
-        );
+        let (harness, _) =
+            crate::registry::route_claude_native(false, None, true, harness, &mut request);
         // The harness override rides the request; clear it so the resolved
         // value is what dispatch records, exactly like the durable path.
         request.harness = Some(harness);

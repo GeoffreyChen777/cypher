@@ -604,7 +604,7 @@ pub(crate) struct ChildLaunch {
 
 /// A child's runtime and model: the model the call or its profile names
 /// (`named`), routed by that model like any chat's first run (a
-/// `claude-bridge/*` model becomes a native chat with the flag on, anything
+/// `claude-bridge/*` model becomes a native chat, anything
 /// else stays on Pi); with none, its parent's, as its effort and level are
 /// the parent's. A native Claude parent's child is a native chat on the
 /// parent's CC model; a Pi parent's runs the parent's Pi model, never Pi's

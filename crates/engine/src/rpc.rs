@@ -710,8 +710,6 @@ impl RpcService for EngineRpc {
             methods::ENGINE_READY => RpcReply::value(&serde_json::json!({ "ready": true })),
             methods::LIST_HARNESSES => RpcReply::value(&self.registry.descriptors()),
             methods::SET_HARNESS_ENABLED => harnesses::set_harness_enabled(self, params),
-            methods::GET_CLAUDE_NATIVE => RpcReply::value(&self.registry.claude_native_setting()),
-            methods::SET_CLAUDE_NATIVE => harnesses::set_claude_native(self, params),
             methods::LIST_PI_PACKAGES => {
                 RpcReply::value(&crate::pi::packages::list(self.pi_runtime()?.paths()))
             }

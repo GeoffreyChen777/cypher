@@ -14,11 +14,6 @@ pub(super) fn set_harness_enabled(rpc: &EngineRpc, params: Value) -> Result<RpcR
     RpcReply::value(&rpc.registry.descriptors())
 }
 
-pub(super) fn set_claude_native(rpc: &EngineRpc, params: Value) -> Result<RpcReply, RpcError> {
-    let p: SetClaudeNativeParams = parse_params(params)?;
-    RpcReply::value(&rpc.registry.set_claude_native(p.enabled))
-}
-
 pub(super) async fn list_commands(rpc: &EngineRpc, params: Value) -> Result<RpcReply, RpcError> {
     // Same shape as ListModels: forces a lazy resolve, then the
     // harness's own (cached) discovery. A harness without slash commands

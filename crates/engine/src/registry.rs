@@ -9,13 +9,15 @@
 //!
 //! The native Claude runtime (docs/design/runtimes.md, D1) revives the
 //! `claude-code` id. Its slot is HIDDEN: never listed by `ListHarnesses`,
-//! never in the enabled set, so no picker offers it as a harness. New chats
-//! reach it only through [`HarnessRegistry::claude_native`] (Settings → Agents
-//! → "Run Claude models natively", on by default since phase 4a, persisted
-//! beside the enabled set, and only while the installed Runtime carries the
-//! driver) and the host's routing ([`route_claude_native`]); a `claude-code`
-//! chat without the native marker hands off on its next send
-//! (`session::native::runtime_switch`).
+//! never in the enabled set, so no picker offers it as a harness. Chats reach
+//! it through the host's routing ([`route_claude_native`]): every
+//! Claude-subscription pick (`claude-bridge/<id>`) runs on it, since phase 4b
+//! deleted Pi's bridge and Settings → Agents' "Run Claude models natively"
+//! with it (docs/design/runtimes.md §15.14); a `claude-code` chat without the
+//! native marker, or a Pi chat with history on such a pick, hands off on its
+//! next send (`session::native::runtime_switch`). With no driver in the
+//! installed Runtime (1.5.2.6 and older) such a chat's run fails saying the
+//! Runtime needs its update, which Cypher installs by itself.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -38,26 +40,6 @@ fn retired_harness_name(id: HarnessId) -> Option<&'static str> {
         HarnessId::Hermes => Some("Hermes"),
         HarnessId::Pi | HarnessId::Mock => None,
     }
-}
-
-/// Settings → Agents → "Run Claude models natively" as the RPCs report it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClaudeNativeSetting {
-    /// The device's setting.
-    pub enabled: bool,
-    /// What new chats get: the setting, or the dev override; off while the
-    /// runtime is not [`Self::available`].
-    #[serde(default)]
-    pub effective: bool,
-    /// Whether this engine can run the native runtime: a Runtime bundle
-    /// whose `claude-driver/main.mjs` (and Node) is there. A Runtime that
-    /// predates the driver keeps every Claude chat on Pi.
-    #[serde(default)]
-    pub available: bool,
-    /// `CYPHER_CLAUDE_NATIVE` decides instead of the setting.
-    #[serde(default)]
-    pub overridden: bool,
 }
 
 /// What `ListHarnesses` reports per harness.
@@ -115,32 +97,14 @@ fn describe(harness: &dyn Harness) -> HarnessDescriptor {
 #[serde(default, rename_all = "camelCase")]
 struct HarnessPrefsFile {
     /// `None` = the user never touched the setting → the default set.
+    /// (A `claudeNative` key that Settings → Agents' "Run Claude models
+    /// natively" wrote before phase 4b is ignored.)
     enabled: Option<Vec<HarnessId>>,
-    /// Settings → Agents → "Run Claude models natively". `None` = never
-    /// touched = [`CLAUDE_NATIVE_DEFAULT`].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    claude_native: Option<bool>,
 }
 
-/// The native-Claude flag on a device that never touched it: on since phase
-/// 4a (docs/design/runtimes.md §13, §15.13). Settings → Agents keeps the
-/// switch for one release as the way back to Pi.
-pub const CLAUDE_NATIVE_DEFAULT: bool = true;
-
-/// Dev override of the native-Claude flag: `CYPHER_CLAUDE_NATIVE=1` turns it
-/// on, `=0` off, whatever the device's setting says.
-const CLAUDE_NATIVE_ENV: &str = "CLAUDE_NATIVE";
 /// Dev override of the driver entry point (a worktree's
 /// `pi-runtime/claude-driver/main.mjs` instead of the installed Runtime's).
 const CLAUDE_DRIVER_ENV: &str = "CLAUDE_DRIVER";
-
-fn env_flag(value: Option<String>) -> Option<bool> {
-    match value?.to_ascii_lowercase().as_str() {
-        "1" | "true" | "on" | "yes" => Some(true),
-        "0" | "false" | "off" | "no" => Some(false),
-        _ => None,
-    }
-}
 
 /// The error a legacy (unmarked) `claude-code` chat's send gets: what every
 /// retired harness answers.
@@ -151,17 +115,12 @@ pub fn legacy_claude_error() -> HarnessError {
     ))
 }
 
-/// The picker's provider for Claude-subscription models.
-pub(crate) const CLAUDE_SUBSCRIPTION_PREFIX: &str = "claude-bridge/";
-
 /// The CC model a native Claude chat runs: the pick with `claude-bridge/`
 /// stripped, a bare CC id as is, else (a pick of another provider, or
 /// none) the chat's own model, stripped the same way.
 pub fn native_claude_model(picked: Option<&str>, chat_model: Option<&str>) -> Option<String> {
     let cc = |model: &str| -> Option<String> {
-        let model = model
-            .strip_prefix(CLAUDE_SUBSCRIPTION_PREFIX)
-            .unwrap_or(model);
+        let model = cypher_proto::claude_subscription_model(model).unwrap_or(model);
         (!model.is_empty() && !model.contains('/')).then(|| model.to_string())
     };
     picked.and_then(cc).or_else(|| chat_model.and_then(cc))
@@ -179,25 +138,24 @@ pub fn one_shot_route(model: &str) -> (HarnessId, String) {
     }
 }
 
-/// Phase 2a's routing rule for a run the host is about to dispatch
-/// (docs/design/runtimes.md §13; the picker group of its own is phase 2b):
+/// The routing rule for a run the host is about to dispatch
+/// (docs/design/runtimes.md §13, §15.14), after any handoff:
 ///
 /// - a chat marked native ([`cypher_proto::Chat::is_claude_native`]) runs on
 ///   `claude-code` whatever the request says, its model the CC id (a
 ///   `claude-bridge/` pick is stripped; a pick of another provider keeps the
-///   chat's own model — switching class is phase 3's handoff);
-/// - with the flag on, a chat's FIRST run (`fresh`: no harness session yet)
-///   on Pi with a `claude-bridge/<model>` pick becomes a native chat:
-///   `claude-code`, model `<model>`, and the caller stamps the marker;
-/// - anything else is unchanged (flag off = today's behaviour; a legacy
-///   `claude-code` chat stays retired).
+///   chat's own model — switching class is the handoff's);
+/// - a chat's FIRST run (`fresh`: no harness session yet) on Pi with a
+///   `claude-bridge/<model>` pick (the Claude subscription's wire name, which
+///   shipped clients send) becomes a native chat: `claude-code`, model
+///   `<model>`, and the caller stamps the marker;
+/// - anything else is unchanged (a legacy `claude-code` chat stays retired).
 ///
 /// Returns the harness to dispatch on and whether to stamp the marker.
 pub fn route_claude_native(
     native_chat: bool,
     chat_model: Option<&str>,
     fresh: bool,
-    flag: bool,
     harness: HarnessId,
     request: &mut cypher_proto::RunRequest,
 ) -> (HarnessId, bool) {
@@ -207,12 +165,9 @@ pub fn route_claude_native(
         request.harness = Some(HarnessId::ClaudeCode);
         return (HarnessId::ClaudeCode, false);
     }
-    if flag
-        && fresh
+    if fresh
         && harness == HarnessId::Pi
-        && let Some(model) = picked
-            .strip_prefix(CLAUDE_SUBSCRIPTION_PREFIX)
-            .filter(|model| !model.is_empty())
+        && let Some(model) = cypher_proto::claude_subscription_model(picked)
     {
         request.model = Some(model.to_string());
         request.harness = Some(HarnessId::ClaudeCode);
@@ -341,20 +296,6 @@ impl HarnessRegistry {
         Ok(())
     }
 
-    /// Whether Claude-subscription chats run on the native Claude runtime:
-    /// the dev override, else this device's setting
-    /// ([`CLAUDE_NATIVE_DEFAULT`] until touched). Only while the runtime's
-    /// slot is there and its probe passes (the installed Runtime has the
-    /// driver): with the default on, a Runtime that predates the driver must
-    /// keep Claude chats on Pi rather than fail every send.
-    pub fn claude_native(&self) -> bool {
-        if !self.installed_for(HarnessId::ClaudeCode) {
-            return false;
-        }
-        env_flag(cypher_env::var(CLAUDE_NATIVE_ENV))
-            .unwrap_or_else(|| self.prefs().claude_native.unwrap_or(CLAUDE_NATIVE_DEFAULT))
-    }
-
     /// Whether the Claude runtime can run here: its slot is there and the
     /// installed Runtime has the driver (a stat or two; never spawns).
     pub fn claude_runtime_installed(&self) -> bool {
@@ -364,27 +305,6 @@ impl HarnessRegistry {
     /// [`one_shot_route`] on this device.
     pub fn one_shot_route(&self, model: &str) -> (HarnessId, String) {
         one_shot_route(model)
-    }
-
-    /// The device's setting itself (what Settings shows), and whether a dev
-    /// override is in force.
-    pub fn claude_native_setting(&self) -> ClaudeNativeSetting {
-        // One lock at a time: a guard held across `claude_native` deadlocks.
-        let enabled = self.prefs().claude_native.unwrap_or(CLAUDE_NATIVE_DEFAULT);
-        let available = self.installed_for(HarnessId::ClaudeCode);
-        ClaudeNativeSetting {
-            enabled,
-            effective: self.claude_native(),
-            available,
-            overridden: env_flag(cypher_env::var(CLAUDE_NATIVE_ENV)).is_some(),
-        }
-    }
-
-    /// Flip the setting and persist it. Existing chats keep their runtime.
-    pub fn set_claude_native(&self, on: bool) -> ClaudeNativeSetting {
-        self.prefs().claude_native = Some(on);
-        self.persist_prefs();
-        self.claude_native_setting()
     }
 
     /// Best-effort atomic write (temp + rename, the ui-settings pattern).
@@ -1024,8 +944,8 @@ mod tests {
         .unwrap()
     }
 
-    /// Phase 2a's routing table: (native chat, chat model, fresh, flag,
-    /// harness, picked model) -> (harness, stamp, model).
+    /// The routing table: (native chat, chat model, fresh, harness, picked
+    /// model) -> (harness, stamp, model).
     #[test]
     fn claude_native_routing() {
         use HarnessId::{ClaudeCode, Pi};
@@ -1034,21 +954,17 @@ mod tests {
             bool,
             Option<&'a str>,
             bool,
-            bool,
             HarnessId,
             &'a str,
             HarnessId,
             bool,
             &'a str,
         );
-        let cases: [Case; 9] = [
-            // Flag off: nothing changes, fresh or not.
-            (false, None, true, false, Pi, bridge, Pi, false, bridge),
-            // Flag on, a new chat's first run of a Claude pick: native.
+        let cases: [Case; 8] = [
+            // A new chat's first run of a Claude pick: native.
             (
                 false,
                 None,
-                true,
                 true,
                 Pi,
                 bridge,
@@ -1056,23 +972,13 @@ mod tests {
                 true,
                 "claude-opus-5-5",
             ),
-            // Flag on but the chat already ran on Pi: stays.
-            (
-                false,
-                Some(bridge),
-                false,
-                true,
-                Pi,
-                bridge,
-                Pi,
-                false,
-                bridge,
-            ),
-            // Flag on, a Pi model: stays.
+            // A chat that already ran on Pi: the handoff's to move
+            // (session::native::runtime_switch), not this rule's.
+            (false, Some(bridge), false, Pi, bridge, Pi, false, bridge),
+            // A Pi model: stays.
             (
                 false,
                 None,
-                true,
                 true,
                 Pi,
                 "openai/gpt-5",
@@ -1085,18 +991,16 @@ mod tests {
                 false,
                 None,
                 true,
-                true,
                 ClaudeCode,
                 "claude-opus-4-6",
                 ClaudeCode,
                 false,
                 "claude-opus-4-6",
             ),
-            // A native chat, flag on or off, whatever the client sends.
+            // A native chat, whatever the client sends.
             (
                 true,
                 Some("claude-opus-5-5"),
-                false,
                 false,
                 Pi,
                 bridge,
@@ -1108,20 +1012,18 @@ mod tests {
                 true,
                 Some("claude-opus-5-5"),
                 false,
-                true,
                 ClaudeCode,
                 "claude-haiku-5-5",
                 ClaudeCode,
                 false,
                 "claude-haiku-5-5",
             ),
-            // ...a pick of another provider keeps the chat's model (handoff
-            // is phase 3).
+            // ...a pick of another provider keeps the chat's model (the
+            // handoff moves it first).
             (
                 true,
                 Some("claude-opus-5-5"),
                 false,
-                true,
                 Pi,
                 "openai/gpt-5",
                 ClaudeCode,
@@ -1132,7 +1034,6 @@ mod tests {
                 true,
                 Some(bridge),
                 false,
-                true,
                 Pi,
                 "",
                 ClaudeCode,
@@ -1140,116 +1041,54 @@ mod tests {
                 "claude-opus-5-5",
             ),
         ];
-        for (i, (native, chat_model, fresh, flag, harness, picked, want, stamp, model)) in
+        for (i, (native, chat_model, fresh, harness, picked, want, stamp, model)) in
             cases.into_iter().enumerate()
         {
             let mut request = native_request(picked);
             if picked.is_empty() {
                 request.model = None;
             }
-            let got = route_claude_native(native, chat_model, fresh, flag, harness, &mut request);
+            let got = route_claude_native(native, chat_model, fresh, harness, &mut request);
             assert_eq!(got, (want, stamp), "case {i}");
             assert_eq!(request.model.as_deref(), Some(model), "case {i}");
         }
     }
 
     /// The `claude-code` slot is hidden: never listed, never enabled, never
-    /// toggled; the flag persists beside the enabled set and needs the slot.
-    /// Untouched, it is on (phase 4a); the owner's off persists.
+    /// toggled. Whether it can run is the Runtime's driver, re-probed per
+    /// call (a Runtime update brings it without a restart). A prefs file with
+    /// the retired switch's `claudeNative` key still loads, and the key goes
+    /// with the next write.
     #[test]
-    fn the_claude_slot_is_hidden_and_the_flag_persists() {
-        let dir = tempfile::tempdir().unwrap();
-        let registry = HarnessRegistry::new();
-        registry.load_prefs(dir.path());
-        test_slot(&registry, HarnessId::Pi, true);
-        assert!(!registry.claude_native(), "no slot, no native runtime");
-        assert!(!registry.claude_native_setting().available);
-        registry.register_hidden_lazy(
-            HarnessId::ClaudeCode,
-            Box::new(|| true),
-            Box::new(|| Err(HarnessError::NotInstalled("test".into()))),
-        );
-        let ids: Vec<HarnessId> = registry.descriptors().iter().map(|d| d.id).collect();
-        assert_eq!(ids, vec![HarnessId::Pi]);
-        assert!(registry.set_enabled(HarnessId::ClaudeCode, true).is_err());
-        assert_eq!(registry.enabled_set(), vec![HarnessId::Pi]);
-        let setting = registry.claude_native_setting();
-        assert!(setting.enabled && setting.available, "on by default");
-        if !setting.overridden {
-            assert!(setting.effective && registry.claude_native());
-        }
-        let setting = registry.set_claude_native(false);
-        assert!(!setting.enabled);
-        if !setting.overridden {
-            assert!(!setting.effective && !registry.claude_native());
-        }
-        let text = std::fs::read_to_string(dir.path().join("harness-prefs.json")).unwrap();
-        assert!(text.contains("\"claudeNative\": false"), "{text}");
-        let reloaded = HarnessRegistry::new();
-        reloaded.load_prefs(dir.path());
-        assert!(
-            !reloaded.claude_native_setting().enabled,
-            "the off persists"
-        );
-        let setting = registry.set_claude_native(true);
-        assert!(setting.enabled);
-        let reloaded = HarnessRegistry::new();
-        reloaded.load_prefs(dir.path());
-        assert!(reloaded.claude_native_setting().enabled);
-        let text = std::fs::read_to_string(dir.path().join("harness-prefs.json")).unwrap();
-        assert!(text.contains("\"claudeNative\": true"), "{text}");
-        assert_eq!(env_flag(Some("1".into())), Some(true));
-        assert_eq!(env_flag(Some("off".into())), Some(false));
-        assert_eq!(env_flag(Some("maybe".into())), None);
-        assert_eq!(env_flag(None), None);
-    }
-
-    /// A prefs file written before the flag existed (or by a device that
-    /// only ever edited the enabled set) reads as the default: on.
-    #[test]
-    fn an_older_prefs_file_reads_as_the_default() {
+    fn the_claude_slot_is_hidden_and_follows_the_driver() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("harness-prefs.json"),
-            r#"{ "enabled": ["pi"] }"#,
+            r#"{ "enabled": ["pi"], "claudeNative": false }"#,
         )
         .unwrap();
-        let registry = HarnessRegistry::new();
-        registry.load_prefs(dir.path());
-        assert_eq!(
-            registry.claude_native_setting().enabled,
-            CLAUDE_NATIVE_DEFAULT
-        );
-        const { assert!(CLAUDE_NATIVE_DEFAULT, "phase 4a: native by default") };
-    }
-
-    /// With the default on, a Runtime without the driver (every Runtime up
-    /// to 1.5.2.6) must keep Claude chats on Pi: the slot's probe is the
-    /// driver's presence, and the flag is effective only while it passes.
-    #[test]
-    fn the_flag_is_off_while_the_runtime_has_no_driver() {
-        let dir = tempfile::tempdir().unwrap();
         let installed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let registry = HarnessRegistry::new();
         registry.load_prefs(dir.path());
         test_slot(&registry, HarnessId::Pi, true);
+        test_slot(&registry, HarnessId::Mock, true);
+        assert!(!registry.claude_runtime_installed(), "no slot");
         let probe = installed.clone();
         registry.register_hidden_lazy(
             HarnessId::ClaudeCode,
             Box::new(move || probe.load(std::sync::atomic::Ordering::SeqCst)),
             Box::new(|| Err(HarnessError::NotInstalled("test".into()))),
         );
-        let setting = registry.claude_native_setting();
-        assert!(setting.enabled, "the owner's setting is untouched");
-        assert!(!setting.available && !setting.effective);
-        assert!(!registry.claude_native());
-        // A Runtime update that brings the driver turns it on, no restart.
+        let ids: Vec<HarnessId> = registry.descriptors().iter().map(|d| d.id).collect();
+        assert_eq!(ids, vec![HarnessId::Pi, HarnessId::Mock]);
+        assert!(registry.set_enabled(HarnessId::ClaudeCode, true).is_err());
+        assert_eq!(registry.enabled_set(), vec![HarnessId::Pi]);
+        assert!(!registry.claude_runtime_installed());
         installed.store(true, std::sync::atomic::Ordering::SeqCst);
-        let setting = registry.claude_native_setting();
-        assert!(setting.available);
-        if !setting.overridden {
-            assert!(setting.effective && registry.claude_native());
-        }
+        assert!(registry.claude_runtime_installed());
+        registry.set_enabled(HarnessId::Mock, true).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("harness-prefs.json")).unwrap();
+        assert!(!text.contains("claudeNative"), "{text}");
     }
 
     /// With a Runtime, the production registry has the hidden slot; without
@@ -1267,10 +1106,9 @@ mod tests {
         assert_eq!(ids, vec![HarnessId::Mock, HarnessId::Pi]);
         let claude = registry.resolve(HarnessId::ClaudeCode).unwrap();
         assert_eq!(claude.id(), HarnessId::ClaudeCode);
-        // No driver in this (empty) Runtime: the flag is not effective.
+        // No driver in this (empty) Runtime.
         assert!(!claude.installed());
-        assert!(!registry.claude_native_setting().available);
-        assert!(!registry.claude_native());
+        assert!(!registry.claude_runtime_installed());
         let bare = default_registry(dir.path().join("s2"));
         assert!(bare.resolve(HarnessId::ClaudeCode).is_err());
     }

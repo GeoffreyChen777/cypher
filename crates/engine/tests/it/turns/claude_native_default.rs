@@ -1,21 +1,16 @@
-//! Phase 4a (docs/design/runtimes.md §13, §15.13): the native Claude runtime
-//! is on by default. A device that never touched Settings → Agents → "Run
-//! Claude models natively" runs Claude-subscription chats natively: a new
-//! one from its first run, a `claude-bridge/*` chat that ran on Pi before
-//! the upgrade and an unmarked `claude-code` chat on their next send, each
-//! with its history briefed (the phase 3 handoff, §8). The switch stays as
-//! the escape hatch: off, new and unmoved Claude chats run on Pi, an unmarked
-//! `claude-code` chat goes to Pi's bridge, and a chat that already moved
-//! stays native (§15.8, §15.11 item 9).
+//! Phase 4b (docs/design/runtimes.md §15.14): every Claude-subscription chat
+//! runs natively, with no switch (phase 4a's "Run Claude models natively"
+//! went with Pi's bridge). A new one from its first run; a `claude-bridge/*`
+//! chat that ran on Pi before the upgrade and an unmarked `claude-code` chat
+//! on their next send, each with its history briefed (the phase 3 handoff,
+//! §8), even on a device whose owner had switched 4a's flag off (its prefs
+//! key is ignored).
 //!
 //! The rig is phase 3's (recording harnesses, a temp CC store).
-
-use std::time::Duration;
 
 use cypher_proto::HarnessId;
 
 use super::claude_native_phase3::{Rig, rig};
-use crate::support;
 
 const OPUS: &str = "claude-bridge/claude-opus-5-5";
 
@@ -24,27 +19,16 @@ impl Rig {
         self.dir.path().join("data")
     }
 
-    /// What an upgrade from a release without the flag (0.4.10) leaves: a
-    /// `harness-prefs.json` with no `claudeNative` key, read at boot.
-    fn upgrade_to_the_default(&self) {
-        let prefs = self.data_dir().join("harness-prefs.json");
-        if prefs.exists() {
-            let mut file: serde_json::Value =
-                serde_json::from_str(&std::fs::read_to_string(&prefs).unwrap()).unwrap();
-            file.as_object_mut().unwrap().remove("claudeNative");
-            std::fs::write(&prefs, file.to_string()).unwrap();
-        }
+    /// What an upgrade from a 4a desktop whose owner had switched the native
+    /// runtime off leaves: a `harness-prefs.json` saying so, read at boot.
+    fn upgrade_from_a_switched_off_4a(&self) {
+        std::fs::create_dir_all(self.data_dir()).unwrap();
+        std::fs::write(
+            self.data_dir().join("harness-prefs.json"),
+            r#"{ "claudeNative": false }"#,
+        )
+        .unwrap();
         self.core.registry.load_prefs(&self.data_dir());
-    }
-
-    async fn setting(&self) -> serde_json::Value {
-        self.client
-            .call(
-                cypher_rpc::methods::GET_CLAUDE_NATIVE,
-                serde_json::json!({}),
-            )
-            .await
-            .expect("GetClaudeNative")
     }
 
     fn pi_session(&self, chat: &str) -> String {
@@ -56,25 +40,14 @@ impl Rig {
     }
 }
 
-/// A device that never touched the switch reports it on, and a new
-/// Claude-subscription chat runs natively from its first run: the host
-/// stamps the marker and the row's config (`claude-code`, the CC id) when it
-/// first dispatches the chat, before any harness session exists. A chat
-/// created with no config (a client whose catalog had not loaded) gets the
-/// same from its first send's pick. A Pi model's chat stays on Pi.
+/// A new Claude-subscription chat runs natively from its first run: the
+/// host stamps the marker and the row's config (`claude-code`, the CC id)
+/// when it first dispatches the chat, before any harness session exists. A
+/// chat created with no config (a client whose catalog had not loaded) gets
+/// the same from its first send's pick. A Pi model's chat stays on Pi.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_new_claude_chat_is_native_by_default() {
+async fn a_new_claude_chat_is_native_from_its_first_run() {
     let rig = rig();
-    let setting = rig.setting().await;
-    assert_eq!(setting["overridden"], false, "no CYPHER_CLAUDE_NATIVE here");
-    assert_eq!(setting["enabled"], true, "never touched = on");
-    assert_eq!(setting["effective"], true);
-    assert_eq!(setting["available"], true);
-    assert!(
-        !rig.data_dir().join("harness-prefs.json").exists(),
-        "the default is not written"
-    );
-
     rig.create_chat("new", "pi", OPUS, Some("high")).await;
     let row = rig.chat("new");
     assert_eq!(row.runtime, None, "a client writes no marker");
@@ -116,22 +89,21 @@ async fn a_new_claude_chat_is_native_by_default() {
     assert_eq!(rig.chat("plain").runtime, None);
 }
 
-/// The upgrade: a `claude-bridge` chat that ran on Pi before (0.4.10 had no
-/// flag, i.e. off) and an unmarked `claude-code` chat both run natively on
-/// their next send once the engine reads the default, each with a fresh CC
-/// session briefed with its history and the handoff notice; later sends
-/// resume that session without a brief. A Pi chat on another model is not
-/// touched.
+/// The upgrade: a `claude-bridge` chat that ran on Pi before (its two turns
+/// bypass routing, as 0.4.10's host ran them on Pi's bridge) and an unmarked
+/// `claude-code` chat both run natively on their next send, each with a
+/// fresh CC session briefed with its history and the handoff notice; later
+/// sends resume that session without a brief. A Pi chat on another model is
+/// not touched. The owner had switched 4a's flag off: that is ignored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_claude_chats_move_to_native_on_their_next_send_after_the_upgrade() {
     let rig = rig();
-    rig.set_flag(false).await; // what 0.4.10 does
     rig.create_chat("bridge", "pi", OPUS, None).await;
-    rig.send("bridge", "bridge-m1", HarnessId::Pi, OPUS);
+    rig.pi_turn("bridge", "bridge-m1", OPUS).await;
     assert_eq!(rig.nth_run(0).await.harness, HarnessId::Pi);
     rig.settled_with_session("bridge", &rig.pi_session("bridge"))
         .await;
-    rig.send("bridge", "bridge-m2", HarnessId::Pi, OPUS);
+    rig.pi_turn("bridge", "bridge-m2", OPUS).await;
     assert_eq!(rig.nth_run(1).await.harness, HarnessId::Pi);
     rig.settled_with_session("bridge", &rig.pi_session("bridge"))
         .await;
@@ -154,8 +126,7 @@ async fn legacy_claude_chats_move_to_native_on_their_next_send_after_the_upgrade
         .sessions
         .rebind_harness_session("legacy", Some("cli-session-1"), "/tmp");
 
-    rig.upgrade_to_the_default();
-    assert_eq!(rig.setting().await["enabled"], true);
+    rig.upgrade_from_a_switched_off_4a();
 
     rig.send("bridge", "bridge-m3", HarnessId::Pi, OPUS);
     let run = rig.nth_run(3).await;
@@ -214,97 +185,4 @@ async fn legacy_claude_chats_move_to_native_on_their_next_send_after_the_upgrade
     assert_eq!(run.harness, HarnessId::Pi);
     assert_eq!(run.request.prompt, "gpt-m2");
     assert_eq!(rig.chat("gpt").runtime, None);
-}
-
-/// The escape hatch: with the switch off, a new Claude chat and a bridge
-/// chat that has not moved run on Pi (no handoff), an unmarked `claude-code`
-/// chat goes to Pi's bridge with its history, and a chat that already moved
-/// stays native. Switched on again, the unmoved bridge chat moves.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn switched_off_claude_chats_stay_on_or_return_to_pi() {
-    let rig = rig();
-    // Moved while the default was on.
-    rig.create_chat("moved", "pi", OPUS, None).await;
-    rig.send("moved", "moved-m1", HarnessId::Pi, OPUS);
-    assert_eq!(rig.nth_run(0).await.harness, HarnessId::ClaudeCode);
-    rig.settled_with_session("moved", "cc-moved").await;
-
-    let setting = rig
-        .client
-        .call(
-            cypher_rpc::methods::SET_CLAUDE_NATIVE,
-            serde_json::json!({ "enabled": false }),
-        )
-        .await
-        .unwrap();
-    assert_eq!(setting["enabled"], false);
-    assert_eq!(setting["effective"], false);
-    let prefs = std::fs::read_to_string(rig.data_dir().join("harness-prefs.json")).unwrap();
-    assert!(prefs.contains("\"claudeNative\": false"), "{prefs}");
-
-    rig.create_chat("new", "pi", OPUS, None).await;
-    rig.send("new", "new-m1", HarnessId::Pi, OPUS);
-    let run = rig.nth_run(1).await;
-    assert_eq!(run.harness, HarnessId::Pi);
-    assert_eq!(run.request.model.as_deref(), Some(OPUS));
-    assert_eq!(rig.chat("new").runtime, None);
-    rig.settled_with_session("new", &rig.pi_session("new"))
-        .await;
-    rig.send("new", "new-m2", HarnessId::Pi, OPUS);
-    let run = rig.nth_run(2).await;
-    assert_eq!(run.harness, HarnessId::Pi, "it stays on Pi");
-    assert_eq!(run.request.prompt, "new-m2", "no handoff");
-    rig.settled_with_session("new", &rig.pi_session("new"))
-        .await;
-
-    rig.create_chat("legacy", "claude-code", "claude-opus-4-6", None)
-        .await;
-    rig.core
-        .doc_host
-        .open("legacy")
-        .unwrap()
-        .write_user_prompt("legacy-m0", "what the old CLI chat said", &[], 1)
-        .unwrap();
-    rig.send(
-        "legacy",
-        "legacy-m1",
-        HarnessId::ClaudeCode,
-        "claude-opus-4-6",
-    );
-    let run = rig.nth_run(3).await;
-    assert_eq!(run.harness, HarnessId::Pi, "returns to Pi");
-    assert_eq!(
-        run.request.model.as_deref(),
-        Some("claude-bridge/claude-opus-4-6")
-    );
-    assert!(
-        run.request
-            .prompt
-            .contains("User:\nwhat the old CLI chat said")
-    );
-    let row = rig.chat("legacy");
-    assert!(!row.is_claude_native());
-    assert_eq!(row.config.unwrap().harness, HarnessId::Pi);
-
-    rig.send("moved", "moved-m2", HarnessId::Pi, OPUS);
-    let run = rig.nth_run(4).await;
-    assert_eq!(run.chat, "moved");
-    assert_eq!(run.harness, HarnessId::ClaudeCode, "a moved chat stays");
-    assert_eq!(run.request.resume.as_deref(), Some("cc-moved"));
-    rig.settled_with_session("moved", "cc-moved").await;
-
-    // On again: the bridge chat that stayed on Pi moves on its next send.
-    rig.set_flag(true).await;
-    rig.send("new", "new-m3", HarnessId::Pi, OPUS);
-    let run = rig.nth_run(5).await;
-    assert_eq!(run.chat, "new");
-    assert_eq!(run.harness, HarnessId::ClaudeCode);
-    assert!(run.request.prompt.contains("User:\nnew-m2"));
-    assert!(rig.chat("new").is_claude_native());
-    support::wait_for_within(
-        || !rig.core.sessions.has_run("new"),
-        "the run to settle",
-        Duration::from_secs(20),
-    )
-    .await;
 }

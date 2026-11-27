@@ -192,3 +192,58 @@ async fn a_claude_title_model_runs_on_the_claude_runtime() {
         (HarnessId::Pi, "openai/gpt-5-mini".to_owned())
     );
 }
+
+/// A child chat stays on its runtime (§6.4), except a Claude-subscription
+/// one with history on Pi (a pre-4a host's): Pi cannot run it any more, so
+/// its next turn hands it off to the Claude runtime like any chat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_legacy_child_on_a_claude_model_moves_to_the_claude_runtime() {
+    let rig = rig();
+    rig.create_chat("parent", "pi", "openai/gpt-5", None).await;
+    let reply = rig
+        .client
+        .call(
+            methods::START_SUBAGENT,
+            serde_json::json!({
+                "parentChatId": "parent",
+                "runId": "run-1",
+                "agent": "actor",
+                "task": "child-m1",
+                "mode": "async",
+                "model": "openai/gpt-5",
+                "systemPrompt": "You act.",
+                "tools": [],
+                "messageRoot": "/tmp/pi-subagents-messages/z",
+                "childIndex": 0,
+            }),
+        )
+        .await
+        .expect("StartSubagent");
+    let child = reply["childChatId"].as_str().unwrap().to_owned();
+    let first = rig.nth_run(0).await;
+    assert_eq!(
+        (first.chat.as_str(), first.harness),
+        (child.as_str(), HarnessId::Pi)
+    );
+    support::wait_for_within(
+        || rig.chat(&child).harness_session_id.is_some() && !rig.core.sessions.has_run(&child),
+        "the child's Pi turn to settle",
+        Duration::from_secs(20),
+    )
+    .await;
+    // As 0.4.10 left such a child: Pi, on the Claude subscription.
+    let mut config = rig.chat(&child).config.unwrap();
+    config.model = Some(HAIKU.into());
+    rig.core.workspace.set_chat_config(&child, &config).unwrap();
+    rig.send(&child, "child-m2", HarnessId::Pi, HAIKU);
+    let run = rig.nth_run(1).await;
+    assert_eq!(run.chat, child);
+    assert_eq!(run.harness, HarnessId::ClaudeCode);
+    assert_eq!(run.request.model.as_deref(), Some("claude-haiku-5-5"));
+    assert!(
+        run.request.prompt.contains("<cypher-handoff>"),
+        "{}",
+        run.request.prompt
+    );
+    assert!(rig.chat(&child).is_claude_native());
+}

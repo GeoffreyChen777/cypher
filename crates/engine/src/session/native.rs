@@ -243,35 +243,29 @@ pub enum RuntimeSwitch {
 
 /// Which switch a send makes. `native`: the row is a native Claude chat;
 /// `row_harness`: the row's harness; `fresh`: the chat has no session yet
-/// (a first run is routed, never handed off); `flag`: Settings → Agents →
-/// "Run Claude models natively"; the request's harness and model.
+/// (a first run is routed, never handed off); the request's harness and
+/// model. Since phase 4b a Claude-subscription chat has only the Claude
+/// runtime to run on (§15.14).
 pub fn runtime_switch(
     native: bool,
     row_harness: Option<HarnessId>,
     fresh: bool,
-    flag: bool,
     request_harness: HarnessId,
     picked: &str,
 ) -> Option<RuntimeSwitch> {
-    let subscription = picked.starts_with(crate::registry::CLAUDE_SUBSCRIPTION_PREFIX);
+    let subscription = cypher_proto::claude_subscription_model(picked).is_some();
     if native {
         // A model of the other class: any Pi model but a Claude-subscription one.
         return (request_harness == HarnessId::Pi && !picked.is_empty() && !subscription)
             .then_some(RuntimeSwitch::ToPi);
     }
-    // A legacy (unmarked) `claude-code` chat hands off on its next send (D1):
-    // to the native runtime with the flag on, else to Pi's bridge.
+    // A legacy (unmarked) `claude-code` chat hands off on its next send (D1).
     if row_harness == Some(HarnessId::ClaudeCode) || request_harness == HarnessId::ClaudeCode {
-        return Some(if flag {
-            RuntimeSwitch::ToClaude
-        } else {
-            RuntimeSwitch::ToPi
-        });
+        return Some(RuntimeSwitch::ToClaude);
     }
-    // A Pi chat on a Claude-subscription model (a legacy `claude-bridge`
-    // chat, or a Pi chat switched to one) moves once the flag is on.
-    (flag && !fresh && request_harness == HarnessId::Pi && subscription)
-        .then_some(RuntimeSwitch::ToClaude)
+    // A Pi chat with history on a Claude-subscription model (a chat of the
+    // retired bridge, or a Pi chat switched to one) moves.
+    (!fresh && request_harness == HarnessId::Pi && subscription).then_some(RuntimeSwitch::ToClaude)
 }
 
 /// The notice a handoff leaves on the chat.
@@ -678,96 +672,39 @@ mod tests {
         use HarnessId::{ClaudeCode, Pi};
         use RuntimeSwitch::{ToClaude, ToPi};
         let s = runtime_switch;
+        let opus = "claude-bridge/claude-opus-5-5";
         // A native chat switched to a Pi model; a Claude pick stays.
         assert_eq!(
-            s(true, Some(ClaudeCode), false, true, Pi, "openai/gpt-5"),
+            s(true, Some(ClaudeCode), false, Pi, "openai/gpt-5"),
             Some(ToPi)
         );
         assert_eq!(
-            s(true, Some(ClaudeCode), false, false, Pi, "openai/gpt-5"),
-            Some(ToPi)
-        );
-        assert_eq!(
-            s(
-                true,
-                Some(ClaudeCode),
-                false,
-                true,
-                ClaudeCode,
-                "claude-opus-5-5"
-            ),
+            s(true, Some(ClaudeCode), false, ClaudeCode, "claude-opus-5-5"),
             None
         );
+        assert_eq!(s(true, Some(ClaudeCode), false, Pi, opus), None);
+        // A Pi chat with history on a Claude-subscription model moves (Pi
+        // has no Claude provider since phase 4b).
+        assert_eq!(s(false, Some(Pi), false, Pi, opus), Some(ToClaude));
         assert_eq!(
-            s(
-                true,
-                Some(ClaudeCode),
-                false,
-                true,
-                Pi,
-                "claude-bridge/claude-opus-5-5"
-            ),
-            None
-        );
-        // A Pi chat with history on a Claude-subscription model, flag on.
-        assert_eq!(
-            s(
-                false,
-                Some(Pi),
-                false,
-                true,
-                Pi,
-                "claude-bridge/claude-opus-5-5"
-            ),
-            Some(ToClaude)
-        );
-        assert_eq!(
-            s(
-                false,
-                Some(Pi),
-                false,
-                false,
-                Pi,
-                "claude-bridge/claude-opus-5-5"
-            ),
-            None
-        );
-        assert_eq!(
-            s(
-                false,
-                Some(Pi),
-                true,
-                true,
-                Pi,
-                "claude-bridge/claude-opus-5-5"
-            ),
+            s(false, Some(Pi), true, Pi, opus),
             None,
             "a first run is routed, not handed off"
         );
-        assert_eq!(s(false, Some(Pi), false, true, Pi, "openai/gpt-5"), None);
-        // A legacy (unmarked) claude-code chat.
+        assert_eq!(s(false, Some(Pi), false, Pi, "openai/gpt-5"), None);
+        assert_eq!(s(false, Some(Pi), false, Pi, "claude-bridge/"), None);
+        // A legacy (unmarked) claude-code chat, whatever it is sent with.
         assert_eq!(
             s(
                 false,
                 Some(ClaudeCode),
                 false,
-                true,
                 ClaudeCode,
                 "claude-opus-5-5"
             ),
             Some(ToClaude)
         );
-        assert_eq!(
-            s(
-                false,
-                Some(ClaudeCode),
-                false,
-                false,
-                ClaudeCode,
-                "claude-opus-5-5"
-            ),
-            Some(ToPi)
-        );
+        assert_eq!(s(false, Some(ClaudeCode), false, Pi, opus), Some(ToClaude));
     }
 
     #[test]

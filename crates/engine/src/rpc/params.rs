@@ -57,12 +57,6 @@ pub(super) struct SetHarnessEnabledParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct SetClaudeNativeParams {
-    pub(super) enabled: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub(super) struct PiPackageParams {
     pub(super) source: String,
 }
