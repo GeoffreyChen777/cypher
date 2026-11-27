@@ -30,7 +30,8 @@ is `protocol/vectors/agent-events-v1.json`.
 | `pgroups.ts` | `bash` in its own process group, the pid file, `reaped` |
 | `translation.ts` | translation's Claude adapter (`../features/translation.ts`, §7.1): the host, side-band frames as the Pi harness's AgentEvents, `ask_user` wrapped |
 | `fast-mode.ts` | Fast mode's Claude adapter (`../features/fast-mode.ts`): sidecar state, `settings.fastMode`, `applyFlagSettings`, `fast_mode_state` notices |
-| `models.ts` | the translation model: `claude-bridge/*` as a one-off `query()`, the rest through Pi's model runtime over the agent dir's files |
+| `models.ts` | the translation model: `claude-bridge/*` as a one-off `query()` (`../features/claude-one-off.ts`, shared with Pi's helpers), the rest through Pi's model runtime over the agent dir's files |
+| `models.json` | the runtime's model list (ids, names, context sizes, effort ladders), which the host lists (§15.14) |
 
 ## The pid file (for the engine's sweep, §6.3)
 

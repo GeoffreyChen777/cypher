@@ -108,10 +108,9 @@ node "$SPEC/patches/pi-agent-squad-cypher-host.mjs" \
   "$STAGE/npm/node_modules/pi-agent-squad"
 
 # pi-agent-squad replaced the whole system prompt to add its orchestrator
-# prompt (or the delegation guard), and pi-claude-bridge forwards none of a
-# replaced prompt, so /orchestrate did nothing on Claude. Append through Pi's
-# prompt options instead (see the patch header). Missing anchors fail the build
-# on purpose.
+# prompt (or the delegation guard), which dropped the rest of it. Append
+# through Pi's prompt options instead (see the patch header). Missing anchors
+# fail the build on purpose.
 node "$SPEC/patches/pi-agent-squad-prompt-options.mjs" \
   "$STAGE/npm/node_modules/pi-agent-squad"
 
@@ -130,39 +129,17 @@ node "$SPEC/patches/pi-agent-squad-model-options.mjs" \
   "$STAGE/npm/node_modules/pi-agent-squad"
 
 # Cypher labels each answer with the model that wrote it. pi-ai's Responses
-# stream and pi-claude-bridge never recorded the model the provider says
-# answered (`responseModel`), so a substituted model was invisible there (see
-# the patch headers). Missing anchors fail the build on purpose.
+# stream never recorded the model the provider says answered
+# (`responseModel`), so a substituted model was invisible there (see the patch
+# header). Missing anchors fail the build on purpose.
 node "$SPEC/patches/pi-ai-response-model.mjs" \
   "$STAGE/npm/node_modules/@earendil-works/pi-ai"
-node "$SPEC/patches/pi-claude-bridge-response-model.mjs" \
-  "$STAGE/npm/node_modules/pi-claude-bridge"
 
 # Pi walked from the cwd up to `/`, loading every ancestor's AGENTS.md /
-# CLAUDE.md, and Claude Code still read every ancestor's CLAUDE.local.md. Load
-# the cwd's only, on both routes (see the patch headers). Missing anchors fail
+# CLAUDE.md. Load the cwd's only (see the patch header). Missing anchors fail
 # the build on purpose.
 node "$SPEC/patches/pi-coding-agent-cwd-context-files.mjs" \
   "$STAGE/npm/node_modules/@earendil-works/pi-coding-agent"
-node "$SPEC/patches/pi-claude-bridge-context-files.mjs" \
-  "$STAGE/npm/node_modules/pi-claude-bridge"
-
-# pi-claude-bridge tracked its Claude Code sessions in memory only, so every pi
-# restart left the previous session JSONL in ~/.claude/projects. It now deletes
-# the ones it created at exit and sweeps a killed process's (see the patch
-# header). Missing anchors fail the build on purpose.
-node "$SPEC/patches/pi-claude-bridge-session-cleanup.mjs" \
-  "$STAGE/npm/node_modules/pi-claude-bridge"
-
-# A Claude model could not use Claude Code's own WebSearch: the bridge runs
-# Claude Code without builtin tools and pi-web-search has no claude-bridge API.
-# The bridge now runs a WebSearch-only one-off query, and pi-web-search uses it
-# when the pinned search model is a Claude Code one (see the patch headers).
-# Missing anchors fail the build on purpose.
-node "$SPEC/patches/pi-claude-bridge-web-search.mjs" \
-  "$STAGE/npm/node_modules/pi-claude-bridge"
-node "$SPEC/patches/pi-web-search-claude-code.mjs" \
-  "$STAGE/npm/node_modules/pi-web-search"
 
 # The permission extension runs ripgrep (behind `grep`) inside Landstrip and
 # checks apply_patch's file access at the operation (see the patch headers).
@@ -278,7 +255,7 @@ PI_PACKAGE_DIR="$STAGE/pi" CYPHER_PROVIDER_HELPER="$STAGE/provider-service.mjs" 
 PI_PACKAGE_DIR="$STAGE/pi" \
   "$STAGE/bin/node" --test "$ROOT/crates/harness/src/pi/engine-client.test.mjs"
 "$STAGE/bin/node" --test "$SPEC/patches/pi-agent-squad-cypher-host/cypher-host.test.mjs"
-# Loads the real squad and bridge in both orders: what reaches Claude Code.
+# Loads the real squad through Pi's loader: the prompt Pi renders from it.
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/patches/pi-agent-squad-prompt-options.staged.test.mjs"
 # Runs each subagent allowlist the squad builds.
@@ -287,20 +264,16 @@ CYPHER_PI_RUNTIME_STAGE="$STAGE" \
 # Calls the real `subagent` tool with a stub spawner: what each run launches with.
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/patches/pi-agent-squad-model-options.staged.test.mjs"
-# Feeds the patched Responses stream; loads the patched bridge.
+# Feeds the patched Responses stream.
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/patches/response-model.staged.test.mjs"
-# Both copies of Pi's loader skip ancestors; loads the patched bridge.
+# Both copies of Pi's loader skip ancestors.
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/patches/context-files.staged.test.mjs"
-# Real bridge processes: exit deletes their sessions, the next one sweeps a
-# killed one's, and nothing the bridge did not record is touched.
+# Web search on a Pi chat is pi-web-search's own, unpatched, with no Claude
+# fallback (Claude chats search with Claude Code's WebSearch, §15.14).
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
-  "$STAGE/bin/node" --test "$SPEC/patches/session-cleanup.staged.test.mjs"
-# The pinned search model decides whether web_search runs through Claude Code;
-# a stand-in replaces Claude Code itself.
-CYPHER_PI_RUNTIME_STAGE="$STAGE" \
-  "$STAGE/bin/node" --test "$SPEC/patches/web-search.staged.test.mjs"
+  "$STAGE/bin/node" --test "$SPEC/web-search.staged.test.mjs"
 # Language gating decides whether a message costs a translation request at all,
 # so it is covered here rather than only through a live session.
 "$STAGE/bin/node" --test "$SPEC/extensions/cypher-translation.test.mjs"

@@ -12,12 +12,10 @@
  * `APPEND_SYSTEM.md` text, which it never writes to. Of the places an
  * extension can reach, the addendum is the one every model gets:
  * - it keeps its place in the prompt, where a custom section would not —
- *   a transcript replays sections in the order they first appeared, and
- *   pi-claude-bridge refuses a prompt whose custom sections replay out of
- *   the builder's order, which a section first added to an older session
- *   could cause;
- * - it is rendered when a subagent replaces the base prompt, and the bridge
- *   forwards it to Claude Code (Pi's own rules section is not).
+ *   a transcript replays sections in the order they first appeared, which a
+ *   section first added to an older session could disturb;
+ * - it is rendered when a subagent replaces the base prompt (Pi's own rules
+ *   section is not).
  * The text never changes, so the prompt stays cache-stable across turns.
  */
 

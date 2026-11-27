@@ -275,9 +275,9 @@ export class Mapper {
   }
 
   /**
-   * Claude Code's `rate_limit_event`, told as Pi's claude-bridge tells it (pi-claude-bridge
-   * src/index.ts, the `rate_limit_event` branch): the same texts, so both clients compact a native
-   * chat's notice exactly as a Pi chat's (`compact_notice`, protocol/vectors/notice-text-v1.json:
+   * Claude Code's `rate_limit_event`, told as the retired pi-claude-bridge told it (its
+   * src/index.ts `rate_limit_event` branch, Runtime 1.5.2.6): the same texts, so every client
+   * compacts a native chat's notice exactly as it compacted a bridge chat's (`compact_notice`, protocol/vectors/notice-text-v1.json:
    * "Claude rate limit warning: 93% used (seven_day)" shows as "Claude: 93% of weekly limit"),
    * and the same rhythm: a warning again only once usage rises past a new 5% step or the
    * threshold changes; `allowed` (the window reset) and a rejection re-arm it.

@@ -63,13 +63,9 @@ Tests sit beside the file they cover and come in two tiers:
 Pi loads `AGENTS.md` / `CLAUDE.md` from the chat's working directory only (one
 file per directory, `AGENTS.md` first), after the Runtime's own
 `agent/AGENTS.md` if there is one. Upstream Pi also walks every ancestor up to
-`/`; `patches/pi-coding-agent-cwd-context-files.mjs` removes that walk. On
-Claude, pi-claude-bridge tells Claude Code to load none of its own memory files
-(`CLAUDE.md`, `AGENTS.md`, `.claude/rules`, and `CLAUDE.local.md` via
-`patches/pi-claude-bridge-context-files.mjs`) and the provider path forwards
-Pi's list, so the same rule holds there.
-Only Claude Code's managed policy memory, which cannot be excluded, still
-loads.
+`/`; `patches/pi-coding-agent-cwd-context-files.mjs` removes that walk.
+Claude chats run on the Claude runtime (`claude-driver/`), whose sessions load
+no settings or memory files of Claude Code's own (`settingSources: []`).
 
 ## Provider management
 
@@ -101,73 +97,19 @@ own commands, so the first successful Devin sign-in enables it in
 and display settings) and `/devin-fusion` (lead/sidekick pair) are the
 package's own commands.
 
-**Claude** in Settings → Providers is the Claude Code CLI, via the bundled
-**pi-claude-bridge** plugin (pinned from GitHub, not npm). Cypher does not ship
-`claude` and no longer uses Pi's built-in Anthropic OAuth. If the host has
-Claude Code installed, Runtime points the bridge at that executable; otherwise
-Providers prompts to install it.
-
-The bridge mirrors each Pi session onto a Claude Code session file in
-`~/.claude/projects/<cwd>/`, but only in memory: a restarted Pi process
-rebuilds the conversation under a new session id. So the bridge deletes the
-session files it created when its process exits, and lists them in
-`agent/claude-bridge-sessions/<pid>.json` so the next bridge to load sweeps
-those of a process that was killed first
-(`patches/pi-claude-bridge-session-cleanup.mjs`). It deletes only what it
-recorded; your own Claude Code sessions in the same directory are untouched,
-and files left by Runtimes before this change stay.
-
-The deletion must not race the `claude` child. After an interrupt, Claude Code
-still appends its interrupt records while it stops; when pi exited first, that
-write recreated the deleted file as a small stub, the bridge's pointer then
-named boundaries the stub lacks, and every later turn of that chat failed with
-"Session boundary … is absent from the transcript" (seen 2026-11-25). So the
-bridge now tracks each query's Claude Code child until it exits and lists the
-live ones in the manifest. pi's shutdown waits up to 1.5 s (inside the engine's
-3 s kill grace) for the children being stopped to exit. A child still running
-at exit keeps the manifest in place, and the next bridge's sweep deletes the
-files again once no listed child is alive (60 s at most, in case a pid was
-reused). Separately, a pointer whose transcript exists but lacks an anchor the
-turn relies on (a stub, a truncated or edited file, a line that no longer
-parses) is handled like a missing file: the bridge drops the pointer, imports
-Pi's history and logs `stale-transcript` to `agent/claude-bridge-diag.log`.
-That turn runs without the prompt cache. Upstream's own unit test that expects
-a malformed line to throw fails under this patch on purpose; every other
-upstream unit test passes.
-
-Claude Code stores a session's system prompt in its file on the first query
-and keeps it on every resume, whatever prompt it is given. So when Pi's prompt
-changes mid-chat (`/explain` or `/orchestrate on` in a running chat), the
-bridge (since 0.10) rebuilds the session from Pi's history instead of
-resuming it, and Claude reads the new prompt; that turn runs without the
-prompt cache.
-
-The conversation's Claude Code session cannot search: `pi-claude-bridge`
-runs it without Claude Code's builtin tools, and `pi-web-search` cannot call a
-`claude-bridge` API. The bundled **pi-web-search-claude-bridge** package
-routes that tool through a fallback model only while a `claude-bridge/*` model
-is selected (other models keep their own search). Claude → **Manage** carries
-the toggle and the search model; they write
-`agent/web-search-claude-bridge.json` and enable/disable the package in
-`settings.json` on the selected device. Both are device-local.
-
-The fallback may itself be a `claude-bridge/*` model: the bridge then runs a
-separate one-off Claude Code query whose only tool is WebSearch (nothing from
-`~/.claude` loaded, no session kept), on the Claude subscription, and
-`pi-web-search` reports its answer and cited links like any native search
-(`patches/pi-claude-bridge-web-search.mjs`,
-`patches/pi-web-search-claude-code.mjs`). A small model such as Haiku answers
-in about 20 seconds. Settings offers Claude models only when the device's
-Runtime carries these patches.
-
-The default is **Automatic** (`{"model":"auto"}`, also the shape of a missing
-file): the package ranks a search-capable model from that device's own
-catalog per search and mirrors its choice into
-`web-search-claude-bridge.resolved.json`, which Cypher reads for display only.
-Pinning one writes `{"provider","model"}`; the host refuses to enable a pin
-that is not in its catalog. Cypher lists every non-Claude model, but only
-models whose API supports native search can serve as the fallback — prefer
-Automatic when unsure.
+**Claude** in Settings → Providers is the owner's Claude Code login: Claude
+chats run on the Claude runtime (`claude-driver/`, the bundled Claude Agent
+SDK, docs/design/runtimes.md), not on Pi. The row reports the host's `claude`
+CLI, whose sign-in the SDK uses. Its models are `claude-driver/models.json`,
+which the host lists in Pi's catalogue under `claude-bridge/<id>` (the
+provider id shipped clients know, kept from the retired pi-claude-bridge
+plugin that Runtime 1.5.2.6 and older bundled). A Pi chat's translation model
+or permission judge may be one of them: it runs as a one-off, tool-less query
+on that login (`features/claude-one-off.ts`). Claude chats search with Claude
+Code's own WebSearch; Pi chats with `pi-web-search` on their own model, as
+before. The bridge, its web-search fallback package and their patches went in
+phase 4b (§15.14); a Runtime that drops them prunes them from `settings.json`
+when it activates (the retired-package rule in `crates/engine/src/pi/runtime.rs`).
 
 - Connect-and-add verifies an authenticated `/v1/models` response before saving.
 - The engine sends keys through stdin, never process arguments or chat commands.
@@ -221,10 +163,8 @@ shape into a chip that previews and opens the file (see
 The block is put in front of Pi's appended system prompt (the `<addendum>`
 section) before every turn, ahead of the user's `APPEND_SYSTEM.md` text, which
 it never writes. That section keeps its place when it first appears in an
-older session and survives a subagent's replacement prompt, and
-pi-claude-bridge forwards it to Claude Code; a custom prompt section could
-replay out of order, which the bridge refuses. The text is fixed, so prompt
-caching is unaffected.
+older session and survives a subagent's replacement prompt. The text is
+fixed, so prompt caching is unaffected.
 
 ## GPT Fast mode
 

@@ -13,10 +13,6 @@
 // user-level file, not an ancestor, and still loads first. `--no-context-files`
 // is unchanged.
 //
-// pi-claude-bridge forwards exactly this list to Claude Code (its own discovery
-// is excluded, see pi-claude-bridge-context-files.mjs), so the Claude provider
-// follows the same rule.
-//
 // Two copies are patched: `dist/core/resource-loader.js`, which the Runtime's
 // `bin/pi` (`dist/cli.js`) and the SDK entry run, and the minified copy in
 // `dist/bundle/chunks/`, which Pi's own `bin` entry runs.

@@ -7,8 +7,8 @@
  * same result texts for a sync run, a background start and a background result.
  *
  * - The child's runtime follows its model, decided engine-side (the child's first run goes
- *   through the host's routing: a `claude-bridge/*` model becomes a native Claude chat when
- *   the flag is on, anything else runs on Pi). This tool passes the profile's or the call's
+ *   through the host's routing: a `claude-bridge/*` model, the Claude subscription's, becomes
+ *   a native Claude chat, anything else runs on Pi). This tool passes the profile's or the call's
  *   model through as given and never names a runtime.
  * - Profiles are `agents/<name>.md` in pi-agent-squad's own `agents/` and the agent dir's
  *   `agents/` (a user file wins), parsed as pi-agent-squad parses them

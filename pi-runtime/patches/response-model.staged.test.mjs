@@ -1,12 +1,12 @@
-// Tests for the response-model patches: the patched pi-ai Responses stream
-// records the model the provider says answered, and the patched
-// pi-claude-bridge still loads. No network, provider or session.
+// Tests for the response-model patch: the patched pi-ai Responses stream
+// records the model the provider says answered. No network, provider or
+// session. (Its pi-claude-bridge twin went with the bridge in phase 4b; the
+// Claude runtime reports the served model itself, claude-driver/mapper.ts.)
 //
-// Run against a staged runtime whose pi-ai and bridge are already patched:
+// Run against a staged runtime whose pi-ai is already patched:
 //   CYPHER_PI_RUNTIME_STAGE=<stage> <stage>/bin/node --test <this file>
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { createRequire } from "node:module";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -15,9 +15,8 @@ import { pathToFileURL } from "node:url";
 const stage = process.env.CYPHER_PI_RUNTIME_STAGE;
 assert.ok(stage, "CYPHER_PI_RUNTIME_STAGE must point at a staged Pi runtime");
 const modules = join(stage, "npm", "node_modules");
-const MARKER = "CYPHER-RUNTIME-PATCH: response-model";
 
-// Keep the bridge off the real agent directory.
+// Keep Pi off the real agent directory.
 const scratch = mkdtempSync(join(tmpdir(), "pi-response-model-"));
 process.env.PI_CODING_AGENT_DIR = join(scratch, "agent");
 after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -71,15 +70,4 @@ test("the requested model leaves responseModel unset", async () => {
   assert.equal("responseModel" in output, false);
   const unnamed = await respond({ created: undefined, completed: undefined });
   assert.equal("responseModel" in unnamed, false);
-});
-
-test("the patched bridge still loads", async () => {
-  const entry = join(modules, "pi-claude-bridge", "src", "index.ts");
-  const source = readFileSync(entry, "utf-8");
-  // The helper and both call sites (streamed and non-streaming messages).
-  assert.equal(source.split(MARKER).length - 1, 3);
-  const piRequire = createRequire(join(modules, "@earendil-works/pi-coding-agent", "package.json"));
-  const { createJiti } = await import(pathToFileURL(piRequire.resolve("jiti")).href);
-  const bridge = await createJiti(import.meta.url).import(entry);
-  assert.equal(typeof bridge.default, "function");
 });
