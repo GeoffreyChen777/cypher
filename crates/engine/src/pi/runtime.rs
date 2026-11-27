@@ -755,6 +755,9 @@ const CYPHER_EXTENSIONS: &[&str] = &[
     "cypher-codemode.ts",
     "cypher-permissions.ts",
     "cypher-file-references.ts",
+    // Subagents on the shared Cypher tool (docs/design/runtimes.md §15.15), in
+    // place of the pi-agent-squad package of Runtimes up to 1.5.2.6.
+    "cypher-subagents.ts",
 ];
 
 fn initialize_agent(paths: &PiRuntimePaths, runtime: &Path) -> Result<(), String> {
@@ -1389,9 +1392,9 @@ mod tests {
         assert_eq!(packages(&paths).len(), 1);
 
         // A newer bundle with one more package offers only that package.
-        let squad = paths.current.join("npm/node_modules/pi-agent-squad");
-        std::fs::create_dir_all(&squad).unwrap();
-        std::fs::write(squad.join("package.json"), r#"{"name":"pi-agent-squad"}"#).unwrap();
+        let codex = paths.current.join("npm/node_modules/pi-codex-tools");
+        std::fs::create_dir_all(&codex).unwrap();
+        std::fs::write(codex.join("package.json"), r#"{"name":"pi-codex-tools"}"#).unwrap();
         std::fs::write(
             paths.current.join("runtime.json"),
             serde_json::to_vec(&InstalledRuntime {
@@ -1400,7 +1403,7 @@ mod tests {
                 plugins: BTreeMap::from([
                     ("pi-web-search".into(), "1.4.0".into()),
                     ("pi-example-provider".into(), "0.7.0".into()),
-                    ("pi-agent-squad".into(), "0.8.5".into()),
+                    ("pi-codex-tools".into(), "0.4.1".into()),
                 ]),
             })
             .unwrap(),
@@ -1409,7 +1412,7 @@ mod tests {
         reconcile_bundled_packages(&paths, &paths.current).unwrap();
         let listed = packages(&paths);
         assert_eq!(listed.len(), 2);
-        assert_eq!(listed[1].as_str(), Some(squad.to_str().unwrap()));
+        assert_eq!(listed[1].as_str(), Some(codex.to_str().unwrap()));
 
         // Devin's package waits for a Devin sign-in instead.
         let devin = paths.current.join("npm/node_modules/@buyong/pi-devin");
@@ -1423,7 +1426,7 @@ mod tests {
                 plugins: BTreeMap::from([
                     ("pi-web-search".into(), "1.4.0".into()),
                     ("pi-example-provider".into(), "0.7.0".into()),
-                    ("pi-agent-squad".into(), "0.8.5".into()),
+                    ("pi-codex-tools".into(), "0.4.1".into()),
                     ("@buyong/pi-devin".into(), "0.1.16".into()),
                 ]),
             })
@@ -1499,6 +1502,62 @@ mod tests {
                     .display()
                     .to_string(),
             ])
+        );
+    }
+
+    /// D5 (docs/design/runtimes.md §15.15): a Runtime that carries
+    /// `cypher-subagents.ts` instead of pi-agent-squad, activating over one
+    /// with the squad, drops the squad from `settings.json` and registers the
+    /// extension, so a Pi process never loads both (they register the same
+    /// tools and commands).
+    #[test]
+    fn the_squad_gives_way_to_the_subagents_extension() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PiRuntimePaths::for_data_dir(temp.path());
+        let managed = paths.current.join("npm/node_modules");
+        for name in ["pi-agent-squad", "pi-ask-user"] {
+            std::fs::create_dir_all(managed.join(name)).unwrap();
+            std::fs::write(managed.join(name).join("package.json"), "{}").unwrap();
+        }
+        let next = temp.path().join("next-runtime");
+        std::fs::create_dir_all(next.join("npm/node_modules/pi-ask-user")).unwrap();
+        std::fs::write(next.join("npm/node_modules/pi-ask-user/package.json"), "{}").unwrap();
+        std::fs::create_dir_all(next.join("extensions")).unwrap();
+        std::fs::write(
+            next.join("extensions/cypher-subagents.ts"),
+            "export default () => {};",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&paths.agent_dir).unwrap();
+        let packages =
+            ["pi-agent-squad", "pi-ask-user"].map(|name| managed.join(name).display().to_string());
+        std::fs::write(
+            paths.agent_dir.join("settings.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "packages": packages,
+                "extensions": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        prune_stale_managed_packages(&paths, &next).unwrap();
+        initialize_agent(&paths, &next).unwrap();
+
+        let settings: Value =
+            serde_json::from_slice(&std::fs::read(paths.agent_dir.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            settings["packages"],
+            serde_json::json!([managed.join("pi-ask-user").display().to_string()])
+        );
+        assert_eq!(
+            settings["extensions"],
+            serde_json::json!([paths
+                .current
+                .join("extensions/cypher-subagents.ts")
+                .display()
+                .to_string()])
         );
     }
 

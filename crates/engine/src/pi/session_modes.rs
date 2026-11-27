@@ -1,7 +1,8 @@
 //! What the Pi plugins' per-chat switches are set to, for the composer's `/`
 //! menu: GPT Fast mode and codemode (the runtime's cypher-fast-mode.ts and
-//! cypher-codemode.ts), adaptive orchestration (pi-agent-squad
-//! `/orchestrate`), the current goal (pi-goal) and the live session
+//! cypher-codemode.ts), adaptive orchestration (the subagents extension's
+//! `/orchestrate`, cypher-subagents.ts; pi-agent-squad's before it, same
+//! entry), the current goal (pi-goal) and the live session
 //! explainer (the app's `/explain`, crates/harness/src/pi/explain.ts).
 //!
 //! The plugins keep this state only as custom entries in the chat's Pi

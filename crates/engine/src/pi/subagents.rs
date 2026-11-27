@@ -1,12 +1,14 @@
-//! Device-scoped subagent profiles — the `agents/<name>.md` files the Pi
-//! subagents extension (`pi-agent-squad`) discovers when a chat spawns a child.
+//! Device-scoped subagent profiles — the `agents/<name>.md` files the shared
+//! Cypher `subagent` tool (`pi-runtime/tools/subagent.ts`, both runtimes)
+//! discovers when a chat spawns a child.
 //!
-//! The extension owns this format, so the module below is a deliberate mirror
-//! of its loader (`pi-agent-squad/agents.ts`) rather than a general Markdown or
-//! YAML facility. The details that constrain every function here:
+//! The format is pi-agent-squad's, which the tool's loader keeps
+//! (`discoverAgents`), so the module below is a deliberate mirror of that
+//! loader rather than a general Markdown or YAML facility. The details that
+//! constrain every function here:
 //!
 //! - frontmatter is a flat block between `---` lines, parsed line by line — the
-//!   extension splits on the FIRST colon and strips one layer of surrounding
+//!   loader splits on the FIRST colon and strips one layer of surrounding
 //!   quotes. It is **not** YAML, so a value is always single-line and nothing
 //!   may carry a newline into it.
 //! - `name` and `description` are **required**: a file missing either is
@@ -14,16 +16,17 @@
 //!   fail loudly. [`PiSubagent::validate`] rejects that before it reaches disk.
 //! - `tools` is one comma-separated scalar, not a list.
 //! - read-only is spelled `readonly: true` *or* `access: read-only` and the
-//!   extension ORs the two. This module therefore owns BOTH keys: clearing the
+//!   loader ORs the two. This module therefore owns BOTH keys: clearing the
 //!   flag has to erase a stale `access` line, or the file would keep asserting
 //!   the opposite of what the UI shows.
 //! - the body after the closing `---` is the system prompt, trimmed.
 //!
-//! Discovery mirrors the extension as well: its own `agents/` ships the
-//! built-ins, `<agent_dir>/agents` holds the user's, and a user file WINS over
-//! a built-in of the same name. So editing a built-in writes a user-level
-//! override, and deleting that override restores the built-in — which is why
-//! [`delete`] never touches the built-in directory.
+//! Discovery mirrors the tool as well: the Runtime's `agents/` ships the
+//! built-ins (pi-agent-squad's own `agents/` on a Runtime from before the
+//! shared tool, docs/design/runtimes.md §15.15), `<agent_dir>/agents` holds the
+//! user's, and a user file WINS over a built-in of the same name. So editing a
+//! built-in writes a user-level override, and deleting that override restores
+//! the built-in — which is why [`delete`] never touches the built-in directory.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -32,8 +35,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::pi::runtime::PiRuntimePaths;
 
-/// The npm package that implements subagents and ships the built-in profiles.
-const EXTENSION_PACKAGE: &str = "pi-agent-squad";
+/// The npm package that shipped the built-in profiles until Pi's subagents
+/// moved onto the shared Cypher tool (D5); Runtimes up to 1.5.2.6 carry it.
+const LEGACY_PACKAGE: &str = "pi-agent-squad";
 
 /// Frontmatter keys this module renders itself. Every other key in an existing
 /// file is preserved verbatim so hand-authored extras survive a UI save.
@@ -197,13 +201,18 @@ pub fn user_dir(paths: &PiRuntimePaths) -> PathBuf {
     paths.agent_dir.join("agents")
 }
 
-/// The profiles shipped inside the installed extension package.
+/// The profiles the active Runtime ships: its `agents/` (beside the shared
+/// `subagent` tool), or, on a Runtime from before it, the legacy package's.
 pub fn builtin_dir(paths: &PiRuntimePaths) -> PathBuf {
+    let bundled = paths.current.join("agents");
+    if bundled.is_dir() {
+        return bundled;
+    }
     paths
         .current
         .join("npm")
         .join("node_modules")
-        .join(EXTENSION_PACKAGE)
+        .join(LEGACY_PACKAGE)
         .join("agents")
 }
 

@@ -106,7 +106,6 @@ const RECOMMENDED: &[(&str, &str)] = &[
         "npm:@buyong/pi-devin",
         "Use a Devin account as a Pi provider (unofficial). Sign in under Providers.",
     ),
-    ("npm:pi-agent-squad", "Coordinate multiple Pi agents."),
     ("npm:pi-provider-newapi", "Additional provider integration."),
 ];
 
