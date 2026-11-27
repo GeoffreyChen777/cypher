@@ -23,10 +23,10 @@ use tokio::sync::mpsc;
 use support::run_request;
 
 #[derive(Debug, Clone)]
-struct Run {
-    harness: HarnessId,
-    chat: String,
-    request: RunRequest,
+pub(super) struct Run {
+    pub(super) harness: HarnessId,
+    pub(super) chat: String,
+    pub(super) request: RunRequest,
     fork: Option<NativeFork>,
     child_tools: Option<Vec<String>>,
     one_shot: bool,
@@ -38,16 +38,16 @@ type OneShots = Arc<Mutex<Vec<(HarnessId, String)>>>;
 /// Open streams of parked runs, by chat.
 type OpenStreams = Arc<Mutex<Vec<(String, mpsc::UnboundedSender<AgentEvent>)>>>;
 
-struct Rig {
-    core: EngineCore,
-    client: cypher_rpc::RpcClient,
+pub(super) struct Rig {
+    pub(super) core: EngineCore,
+    pub(super) client: cypher_rpc::RpcClient,
     runs: Log,
     fast: support::FastModes,
     /// Open streams of the steerable Claude recorder (a parked driver).
     open: OpenStreams,
     one_shots: OneShots,
     cc_root: PathBuf,
-    dir: tempfile::TempDir,
+    pub(super) dir: tempfile::TempDir,
 }
 
 /// A Claude session id: a fork's own, else the resumed one, else the chat's.
@@ -163,12 +163,12 @@ fn rig_with(claude_parks: bool) -> Rig {
     }
 }
 
-fn rig() -> Rig {
+pub(super) fn rig() -> Rig {
     rig_with(false)
 }
 
 impl Rig {
-    async fn set_flag(&self, on: bool) {
+    pub(super) async fn set_flag(&self, on: bool) {
         self.client
             .call(
                 cypher_rpc::methods::SET_CLAUDE_NATIVE,
@@ -178,7 +178,13 @@ impl Rig {
             .expect("SetClaudeNative");
     }
 
-    async fn create_chat(&self, chat: &str, harness: &str, model: &str, reasoning: Option<&str>) {
+    pub(super) async fn create_chat(
+        &self,
+        chat: &str,
+        harness: &str,
+        model: &str,
+        reasoning: Option<&str>,
+    ) {
         self.client
             .call(
                 cypher_rpc::methods::MUTATE,
@@ -200,7 +206,7 @@ impl Rig {
             .expect("setChatConfig");
     }
 
-    fn send(&self, chat: &str, message: &str, harness: HarnessId, model: &str) {
+    pub(super) fn send(&self, chat: &str, message: &str, harness: HarnessId, model: &str) {
         self.core
             .doc_host
             .queue_command(
@@ -218,7 +224,7 @@ impl Rig {
             .expect("queue run");
     }
 
-    async fn nth_run(&self, n: usize) -> Run {
+    pub(super) async fn nth_run(&self, n: usize) -> Run {
         support::wait_for_within(
             || self.runs.lock().unwrap().len() > n,
             "the run",
@@ -228,11 +234,11 @@ impl Rig {
         self.runs.lock().unwrap()[n].clone()
     }
 
-    fn chat(&self, chat: &str) -> cypher_proto::Chat {
+    pub(super) fn chat(&self, chat: &str) -> cypher_proto::Chat {
         self.core.workspace.chat(chat).unwrap().unwrap()
     }
 
-    async fn settled_with_session(&self, chat: &str, session: &str) {
+    pub(super) async fn settled_with_session(&self, chat: &str, session: &str) {
         support::wait_for_within(
             || {
                 self.chat(chat).harness_session_id.as_deref() == Some(session)
@@ -266,7 +272,7 @@ impl Rig {
         path
     }
 
-    fn notice(&self, chat: &str) -> Option<String> {
+    pub(super) fn notice(&self, chat: &str) -> Option<String> {
         self.core
             .sessions
             .session_status(chat)
@@ -616,6 +622,8 @@ async fn a_model_switch_hands_off_to_pi_and_back() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_chats_hand_off_on_their_next_send() {
     let rig = rig();
+    // The bridge chat's first turn ran before the flag (as off).
+    rig.set_flag(false).await;
     rig.create_chat("bridge", "pi", "claude-bridge/claude-opus-5-5", None)
         .await;
     rig.send(

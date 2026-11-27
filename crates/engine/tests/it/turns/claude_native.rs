@@ -1,8 +1,9 @@
 //! Phase 2a's native-Claude routing (docs/design/runtimes.md §13, D1): with
-//! Settings → Agents → "Run Claude models natively (beta)" on, a new chat
-//! whose pick is a Claude-subscription model (`claude-bridge/<model>`) runs
-//! on `claude-code` with the CC model id and gets the native marker; with it
-//! off nothing changes; a legacy (unmarked) `claude-code` chat stays retired.
+//! Settings → Agents → "Run Claude models natively" on (the default since
+//! phase 4a), a new chat whose pick is a Claude-subscription model
+//! (`claude-bridge/<model>`) runs on `claude-code` with the CC model id and
+//! gets the native marker; with it off nothing changes; a legacy (unmarked)
+//! `claude-code` chat is not dispatched as is (it hands off, §8).
 
 use crate::support;
 
@@ -145,8 +146,10 @@ async fn flag_off_changes_nothing() {
             )
             .await
             .unwrap()["enabled"],
-        false
+        true,
+        "on by default (phase 4a)"
     );
+    assert_eq!(rig.set_flag(false).await["enabled"], false);
     rig.create_chat("c-off", "pi", "claude-bridge/claude-opus-5-5")
         .await;
     rig.send(
@@ -234,6 +237,7 @@ async fn flag_on_routes_a_new_claude_chat_natively_and_marks_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_chat_that_already_ran_on_pi_hands_off_once_the_flag_is_on() {
     let rig = rig();
+    rig.set_flag(false).await;
     rig.create_chat("c-old", "pi", "claude-bridge/claude-opus-5-5")
         .await;
     rig.send(
