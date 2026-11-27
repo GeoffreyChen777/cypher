@@ -10,6 +10,35 @@
 
 import SwiftUI
 
+/// What the composer's action button does now, and how VoiceOver reads it
+/// and the UI tests find it: Stop on a live run with nothing to send, Steer
+/// with something to send into it, else Send (the desktop's
+/// Send→Steer→Stop morph). Before, only the arrow's image named it ("Up
+/// Arrow") and Stop, a bare square, had no label at all.
+enum ComposerAction: Equatable {
+    case send, steer, stop
+
+    init(showStop: Bool, hasContent: Bool) {
+        self = showStop ? (hasContent ? .steer : .stop) : .send
+    }
+
+    var accessibilityLabel: String {
+        switch self {
+        case .send: return "Send"
+        case .steer: return "Steer"
+        case .stop: return "Stop"
+        }
+    }
+
+    var accessibilityIdentifier: String {
+        switch self {
+        case .send: return "composer-send"
+        case .steer: return "composer-steer"
+        case .stop: return "composer-stop"
+        }
+    }
+}
+
 struct ChipOverflow: Equatable {
     var leading = false
     var trailing = false
@@ -313,9 +342,13 @@ struct ComposerShell<Chips: View>: View {
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(action.accessibilityLabel)
+        .accessibilityIdentifier(action.accessibilityIdentifier)
         .disabled(!buttonActive)
         .motionAnimation(Motion.fadeQuick, value: showStop)
     }
+
+    private var action: ComposerAction { ComposerAction(showStop: showStop, hasContent: hasContent) }
 
     private var buttonActive: Bool {
         if showStop, !hasContent { return true }

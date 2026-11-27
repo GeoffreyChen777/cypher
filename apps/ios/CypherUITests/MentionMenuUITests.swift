@@ -46,8 +46,7 @@ final class MentionMenuUITests: XCTestCase {
         XCTAssertTrue(session.waitForHittable(timeout: 5))
         session.tap()
 
-        let send = app.buttons.matching(NSPredicate(format: "label == 'Up Arrow' OR identifier == 'arrow.up'"))
-            .firstMatch
+        let send = app.sendButtons.firstMatch
         XCTAssertTrue(send.waitForHittable(timeout: 5))
         send.tap()
         let bubble = app.descendants(matching: .any)

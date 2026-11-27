@@ -52,8 +52,7 @@ final class DesktopParityUITests: XCTestCase {
     func testContextArcShowsUsageAndALongPressOffersCompact() {
         let app = launch(["-route", "chat:chat-tabs"])
         // The collapsed pill carries the reading: no need to open the composer.
-        let send = app.buttons.matching(NSPredicate(format: "label == 'Up Arrow' OR identifier == 'arrow.up'"))
-            .firstMatch
+        let send = app.sendButtons.firstMatch
         XCTAssertTrue(send.waitForExistence(timeout: 10))
         XCTAssertEqual(send.value as? String, "81% context used · 162k / 200k")
         capture(app, "context-arc-collapsed")
@@ -151,7 +150,7 @@ final class DesktopParityUITests: XCTestCase {
         XCTAssertTrue(input.waitForHittable(timeout: 5))
         input.tap()
         input.typeText("What's using port 8787?")
-        app.buttons.matching(NSPredicate(format: "label == 'Up Arrow' OR identifier == 'arrow.up'")).firstMatch.tap()
+        app.sendButtons.firstMatch.tap()
         XCTAssertTrue(
             app.staticTexts["Quick chat @ MacBook Pro"].waitForExistence(timeout: 10),
             "sending opens the new session")
@@ -176,7 +175,7 @@ final class DesktopParityUITests: XCTestCase {
         XCTAssertTrue(input.waitForHittable(timeout: 5))
         input.tap()
         input.typeText("Why this order?")
-        app.buttons.matching(NSPredicate(format: "label == 'Up Arrow' OR identifier == 'arrow.up'")).firstMatch.tap()
+        app.sendButtons.firstMatch.tap()
         XCTAssertTrue(text(app, containing: "Why this order?").waitForExistence(timeout: 5))
         XCTAssertTrue(promote.waitForEnabled(timeout: 10))
         promote.tap()
