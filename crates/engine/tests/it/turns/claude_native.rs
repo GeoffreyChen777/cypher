@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use cypher_doc::SessionCommandPayload;
 use cypher_engine::EngineCore;
-use cypher_proto::{HarnessId, RunRequest};
+use cypher_proto::{HarnessId, ReasoningLevel, RunRequest};
 
 use support::run_request;
 
@@ -89,6 +89,18 @@ impl Rig {
     }
 
     fn send(&self, chat: &str, message: &str, harness: HarnessId, model: &str) {
+        self.send_at(chat, message, harness, model, None);
+    }
+
+    /// A send at the reasoning level the composer's effort chip shows.
+    fn send_at(
+        &self,
+        chat: &str,
+        message: &str,
+        harness: HarnessId,
+        model: &str,
+        reasoning: Option<ReasoningLevel>,
+    ) {
         self.core
             .doc_host
             .queue_command(
@@ -97,6 +109,7 @@ impl Rig {
                     request: RunRequest {
                         harness: Some(harness),
                         model: Some(model.into()),
+                        reasoning,
                         ..run_request(message)
                     },
                     message_id: message.into(),
@@ -269,4 +282,58 @@ async fn a_legacy_claude_code_chat_is_not_dispatched() {
     );
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(rig.runs.lock().unwrap().is_empty());
+}
+
+/// Phase 2b step 3: the effort a native chat's chip shows reaches its run,
+/// on its first send (a Pi pick) and after a pick in the chat (the row
+/// rewritten as the desktop picker writes it: `claude-code`, the CC id).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_native_chat_runs_at_the_effort_its_chip_shows() {
+    let rig = rig();
+    rig.set_flag(true).await;
+    rig.create_chat("c-effort", "pi", "claude-bridge/claude-opus-5-5")
+        .await;
+    rig.send_at(
+        "c-effort",
+        "m-effort-1",
+        HarnessId::Pi,
+        "claude-bridge/claude-opus-5-5",
+        Some(ReasoningLevel::XHigh),
+    );
+    let (harness, request) = rig.nth_run(0).await;
+    assert_eq!(harness, HarnessId::ClaudeCode);
+    assert_eq!(request.reasoning, Some(ReasoningLevel::XHigh));
+    support::wait_for_within(
+        || rig.chat("c-effort").harness_session_id.is_some(),
+        "the session id",
+        Duration::from_secs(20),
+    )
+    .await;
+    rig.client
+        .call(
+            cypher_rpc::methods::MUTATE,
+            serde_json::json!({
+                "op": "setChatConfig",
+                "chatId": "c-effort",
+                "config": { "harness": "claude-code", "model": "claude-fable-5-2", "reasoning": "max", "sandbox": "workspace-write" },
+            }),
+        )
+        .await
+        .expect("setChatConfig");
+    rig.send_at(
+        "c-effort",
+        "m-effort-2",
+        HarnessId::ClaudeCode,
+        "claude-fable-5-2",
+        Some(ReasoningLevel::Max),
+    );
+    let (harness, request) = rig.nth_run(1).await;
+    assert_eq!(harness, HarnessId::ClaudeCode);
+    assert_eq!(request.model.as_deref(), Some("claude-fable-5-2"));
+    assert_eq!(request.reasoning, Some(ReasoningLevel::Max));
+    let chat = rig.chat("c-effort");
+    assert!(chat.is_claude_native());
+    let config = chat.config.unwrap();
+    assert_eq!(config.harness, HarnessId::ClaudeCode);
+    assert_eq!(config.reasoning, Some(ReasoningLevel::Max));
 }

@@ -144,6 +144,11 @@ impl Pickers {
     pub(super) fn pick_provider(&mut self, provider: String, cx: &mut Context<Self>) {
         let harness = if provider == "mock" {
             HarnessId::Mock
+        } else if provider == CLAUDE_SUBSCRIPTION_PROVIDER
+            && self.effective_harness(cx) == Some(HarnessId::ClaudeCode)
+        {
+            // A Claude chat's own group ([`native_claude_models`]).
+            HarnessId::ClaudeCode
         } else {
             HarnessId::Pi
         };

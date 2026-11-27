@@ -1,0 +1,118 @@
+{
+ "about": "What a Claude-runtime chat's model picker and chips offer (docs/design/runtimes.md §13, §15.6). A chat whose harness is `claude-code` (a native Agent SDK chat, `Chat.runtime: \"claude-sdk\"`, or a legacy one) names its model by the Claude Code id (`claude-opus-5-5`). It has no catalog of its own: its models are the host's Pi catalog rows of the Claude subscription (provider `claude-bridge`, ids `claude-bridge/<cc id>`) under their CC ids, with the row's label, description, reasoning ladder and options unchanged, so the chat shows the same name and effort chip as its Pi twin would. Their group is the provider `claude-bridge`, shown as \"Claude subscription\" (the same group the Pi path lists them under). A model the catalog does not list is not replaced by another: the chip shows the raw id and no effort chip. Checked by cypher-ui (`native_claude_model_vectors`, crates/ui/src/pickers/tests.rs) and iOS (`NativeClaudeModelsTests`, apps/ios/CypherTests/Composer/NativeClaudeModelsTests.swift). `nativeChatRow` is such a chat's row as its host writes it: clients that predate `runtime` (desktop 0.4.7, iOS build 48) decode it, ignoring the key, and `claude-code` is a harness id every shipped client knows (crates/proto/tests/native_chat_decode.rs; iOS `NativeClaudeModelsTests`). `chat.reasoning` is the row's; `expect.effort` the level the effort chip shows (null: no effort chip), which a run of a listed model sends.",
+ "piModels": [
+  {
+   "id": "anthropic/claude-opus-5-5",
+   "label": "Claude Opus 5.5",
+   "description": "anthropic · 1M context",
+   "reasoningLevels": ["low", "medium", "high", "xhigh", "max"]
+  },
+  {
+   "id": "claude-bridge/claude-opus-5-5",
+   "label": "Claude Opus 5.5",
+   "description": "claude-bridge · 1M context",
+   "reasoningLevels": ["low", "medium", "high", "xhigh", "max"]
+  },
+  {
+   "id": "claude-bridge/claude-fable-5-2",
+   "label": "Claude Fable 5.2",
+   "description": "claude-bridge · 1M context",
+   "reasoningLevels": ["low", "medium", "high", "xhigh", "max"]
+  },
+  {
+   "id": "claude-bridge/claude-haiku-5-5",
+   "label": "Claude Haiku 5.5",
+   "description": "claude-bridge · 200k context",
+   "reasoningLevels": []
+  },
+  {
+   "id": "openai-codex/gpt-5.5",
+   "label": "GPT-5.5",
+   "description": "openai-codex · 400k context",
+   "reasoningLevels": ["low", "medium", "high", "xhigh"]
+  }
+ ],
+ "nativeChatRow": {
+  "id": "c-native",
+  "deviceId": "mac-1",
+  "title": "Native chat",
+  "archived": false,
+  "cwd": "/Users/owner/src/app",
+  "branch": null,
+  "checkoutId": null,
+  "config": {"harness": "claude-code", "model": "claude-opus-5-5", "reasoning": "xhigh", "modelOptions": {}, "sandbox": "workspace-write"},
+  "lastMessagePreview": null,
+  "lastMessageAt": null,
+  "createdAt": "2026-11-27T10:00:00Z",
+  "harnessSessionId": "4b6f3a1e-0c2d-4e8f-9a7b-1c2d3e4f5a6b",
+  "runtime": "claude-sdk"
+ },
+ "providerNames": {
+  "claude-bridge": "Claude subscription",
+  "anthropic": "Claude"
+ },
+ "cases": [
+  {
+   "name": "a native chat: its Pi twin's name and ladder, the subscription models only",
+   "chat": {"harness": "claude-code", "runtime": "claude-sdk", "model": "claude-opus-5-5", "reasoning": "xhigh"},
+   "expect": {
+    "offered": ["claude-opus-5-5", "claude-fable-5-2", "claude-haiku-5-5"],
+    "provider": "claude-bridge",
+    "label": "Claude Opus 5.5",
+    "reasoningLevels": ["low", "medium", "high", "xhigh", "max"],
+    "effort": "xhigh"
+   }
+  },
+  {
+   "name": "its Pi twin shows the same name and effort",
+   "chat": {"harness": "pi", "model": "claude-bridge/claude-opus-5-5", "reasoning": "xhigh"},
+   "expect": {
+    "provider": "claude-bridge",
+    "label": "Claude Opus 5.5",
+    "reasoningLevels": ["low", "medium", "high", "xhigh", "max"],
+    "effort": "xhigh"
+   }
+  },
+  {
+   "name": "a native chat at Max effort",
+   "chat": {"harness": "claude-code", "runtime": "claude-sdk", "model": "claude-fable-5-2", "reasoning": "max"},
+   "expect": {
+    "provider": "claude-bridge",
+    "label": "Claude Fable 5.2",
+    "reasoningLevels": ["low", "medium", "high", "xhigh", "max"],
+    "effort": "max"
+   }
+  },
+  {
+   "name": "a model without a ladder: no effort chip",
+   "chat": {"harness": "claude-code", "runtime": "claude-sdk", "model": "claude-haiku-5-5", "reasoning": null},
+   "expect": {
+    "provider": "claude-bridge",
+    "label": "Claude Haiku 5.5",
+    "reasoningLevels": [],
+    "effort": null
+   }
+  },
+  {
+   "name": "a model the catalog does not list keeps its raw id",
+   "chat": {"harness": "claude-code", "runtime": "claude-sdk", "model": "claude-sonnet-4-6", "reasoning": "high"},
+   "expect": {
+    "provider": "claude-bridge",
+    "label": "claude-sonnet-4-6",
+    "reasoningLevels": [],
+    "effort": null
+   }
+  },
+  {
+   "name": "a legacy claude-code chat (no marker) is named the same way",
+   "chat": {"harness": "claude-code", "model": "claude-opus-5-5", "reasoning": "high"},
+   "expect": {
+    "offered": ["claude-opus-5-5", "claude-fable-5-2", "claude-haiku-5-5"],
+    "provider": "claude-bridge",
+    "label": "Claude Opus 5.5",
+    "reasoningLevels": ["low", "medium", "high", "xhigh", "max"],
+    "effort": "high"
+   }
+  }
+ ]
+}

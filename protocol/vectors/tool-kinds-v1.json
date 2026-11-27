@@ -1,5 +1,5 @@
 {
- "about": "What each tool call a runtime reports becomes in Cypher's transcript: (runtime, tool name, input) -> ToolCall (crates/proto/src/agent.rs, serde form, `kind`-tagged). docs/design/runtimes.md §4. `runtime: \"pi\"` rows are checked against `pi_typed_call` (crates/harness/src/pi/wire.rs) by cypher-harness (`tool_kinds_vectors` in crates/harness/src/pi/tests.rs). `runtime: \"claude\"` rows (phase 2a) pin the Claude runtime's decoding: CC built-ins `Read` (file_path), `Glob`, `WebSearch`, `WebFetch`, `TodoWrite` (todos -> items, done = status \"completed\"; emitted under LIVE_PLAN_TOOL_ID, given as `toolCallId`), and `Artifact`/`ArtifactComments`/`ArtifactData` or any other CC name -> Unknown with the input minus keys starting `__`; a name starting `mcp__cypher__` is stripped and then decodes exactly as the Pi row of the bare name (`pi_typed_call`); any other `mcp__` name decodes against the run's `mcpServers` as on Pi. The Rust check of the claude rows comes with crates/harness/src/claude/ (phase 2a step 3), the iOS chip test with phase 2. `mcpServers` are the owner's configured MCP servers (default none).",
+ "about": "What each tool call a runtime reports becomes in Cypher's transcript: (runtime, tool name, input) -> ToolCall (crates/proto/src/agent.rs, serde form, `kind`-tagged). docs/design/runtimes.md §4. `runtime: \"pi\"` rows are checked against `pi_typed_call` (crates/harness/src/pi/wire.rs) by cypher-harness (`tool_kinds_vectors` in crates/harness/src/pi/tests.rs). `runtime: \"claude\"` rows (phase 2a) pin the Claude runtime's decoding: CC built-ins `Read` (file_path), `Glob`, `WebSearch`, `WebFetch`, `TodoWrite` (todos -> items, done = status \"completed\"; emitted under LIVE_PLAN_TOOL_ID, given as `toolCallId`), and `Artifact`/`ArtifactComments`/`ArtifactData` or any other CC name -> Unknown with the input minus keys starting `__`; a name starting `mcp__cypher__` is stripped and then decodes exactly as the Pi row of the bare name (`pi_typed_call`); any other `mcp__` name decodes against the run's `mcpServers` as on Pi. Every `runtime: \"claude\"` row names its `piTwin`: the Pi row whose `expect` is the same ToolCall, so the Claude tool shows the same chip as on Pi; `null` for a CC-only tool (WebFetch, TodoWrite, Artifact*, a CC built-in outside the allowlist, a WebSearch without a query), which shows its own kind's chip (an `unknown` one the generic tool chip with its name). The chip checks run on both clients: cypher-ui `tool_kinds_chip_vectors` (crates/ui/src/transcript/tests.rs) and iOS `ToolKindsChipTests` (apps/ios/CypherTests/Transcript/ToolKindsChipTests.swift). `mcpServers` are the owner's configured MCP servers (default none).",
  "cases": [
   {
    "name": "bash: the command",
@@ -430,6 +430,43 @@
    }
   },
   {
+   "name": "read: an absolute path",
+   "runtime": "pi",
+   "tool": "read",
+   "input": {
+    "path": "/repo/src/main.rs"
+   },
+   "expect": {
+    "kind": "readFile",
+    "path": "/repo/src/main.rs"
+   }
+  },
+  {
+   "name": "read: a relative path",
+   "runtime": "pi",
+   "tool": "read",
+   "input": {
+    "path": "a.txt"
+   },
+   "expect": {
+    "kind": "readFile",
+    "path": "a.txt"
+   }
+  },
+  {
+   "name": "find: a recursive glob (path dropped)",
+   "runtime": "pi",
+   "tool": "find",
+   "input": {
+    "pattern": "**/*.rs",
+    "path": "crates"
+   },
+   "expect": {
+    "kind": "glob",
+    "pattern": "**/*.rs"
+   }
+  },
+  {
    "name": "Read: file_path is the path",
    "runtime": "claude",
    "tool": "Read",
@@ -441,7 +478,8 @@
    "expect": {
     "kind": "readFile",
     "path": "/repo/src/main.rs"
-   }
+   },
+   "piTwin": "read: an absolute path"
   },
   {
    "name": "Read without a path",
@@ -451,7 +489,8 @@
    "expect": {
     "kind": "readFile",
     "path": ""
-   }
+   },
+   "piTwin": "read: an empty path is no path"
   },
   {
    "name": "Glob: the pattern (path dropped, as Pi find)",
@@ -464,7 +503,8 @@
    "expect": {
     "kind": "glob",
     "pattern": "**/*.rs"
-   }
+   },
+   "piTwin": "find: a recursive glob (path dropped)"
   },
   {
    "name": "WebSearch: the query",
@@ -477,7 +517,8 @@
    "expect": {
     "kind": "webSearch",
     "query": "rust serde"
-   }
+   },
+   "piTwin": "web_search with a query"
   },
   {
    "name": "WebSearch without a query is an unknown tool, input kept",
@@ -496,7 +537,8 @@
       "a"
      ]
     }
-   }
+   },
+   "piTwin": null
   },
   {
    "name": "WebFetch: url and prompt",
@@ -510,7 +552,8 @@
     "kind": "webFetch",
     "url": "https://example.com",
     "prompt": "title?"
-   }
+   },
+   "piTwin": null
   },
   {
    "name": "WebFetch without a prompt",
@@ -522,7 +565,8 @@
    "expect": {
     "kind": "webFetch",
     "url": "https://example.com"
-   }
+   },
+   "piTwin": null
   },
   {
    "name": "TodoWrite: items, done = completed (the call's id is LIVE_PLAN_TOOL_ID acp-plan)",
@@ -564,7 +608,8 @@
       "done": false
      }
     ]
-   }
+   },
+   "piTwin": null
   },
   {
    "name": "Artifact publish: an unknown tool, input kept",
@@ -579,7 +624,8 @@
     "input": {
      "file_path": "report.html"
     }
-   }
+   },
+   "piTwin": null
   },
   {
    "name": "Artifact delete: an unknown tool, input kept",
@@ -596,7 +642,8 @@
      "action": "delete",
      "url": "https://claude.ai/artifact/JB2mKy8iZW4LiUzE3c3dXK"
     }
-   }
+   },
+   "piTwin": null
   },
   {
    "name": "Artifact: CC's internal __artifact* keys are dropped from the input",
@@ -613,7 +660,8 @@
     "input": {
      "file_path": "report.html"
     }
-   }
+   },
+   "piTwin": null
   },
   {
    "name": "ArtifactComments (disallowed, if ever seen): an unknown tool",
@@ -628,7 +676,8 @@
     "input": {
      "url": "https://claude.ai/artifact/x"
     }
-   }
+   },
+   "piTwin": null
   },
   {
    "name": "ArtifactData (disallowed, if ever seen): an unknown tool",
@@ -643,7 +692,8 @@
     "input": {
      "url": "https://claude.ai/artifact/x"
     }
-   }
+   },
+   "piTwin": null
   },
   {
    "name": "a CC built-in outside the allowlist (Bash): an unknown tool, never exec",
@@ -658,7 +708,8 @@
     "input": {
      "command": "ls"
     }
-   }
+   },
+   "piTwin": null
   },
   {
    "name": "mcp__cypher__bash: stripped, decodes as Pi bash",
@@ -671,7 +722,8 @@
    "expect": {
     "kind": "exec",
     "command": "ls -la"
-   }
+   },
+   "piTwin": "bash: the command"
   },
   {
    "name": "mcp__cypher__write: content stripped",
@@ -684,7 +736,8 @@
    "expect": {
     "kind": "writeFile",
     "path": "a.txt"
-   }
+   },
+   "piTwin": "write: the path, content stripped"
   },
   {
    "name": "mcp__cypher__edit: edits stripped",
@@ -702,7 +755,8 @@
    "expect": {
     "kind": "editFile",
     "path": "a.txt"
-   }
+   },
+   "piTwin": "edit: the path, edits stripped"
   },
   {
    "name": "mcp__cypher__ls: a search with no pattern",
@@ -715,7 +769,8 @@
     "kind": "search",
     "pattern": "",
     "path": "."
-   }
+   },
+   "piTwin": "ls: a search with no pattern"
   },
   {
    "name": "mcp__cypher__grep: pattern and path (D3)",
@@ -730,7 +785,8 @@
     "kind": "search",
     "pattern": "foo",
     "path": "src"
-   }
+   },
+   "piTwin": "grep: pattern and path"
   },
   {
    "name": "mcp__cypher__subagent: unknown subagent, input kept",
@@ -747,7 +803,8 @@
      "task": "review",
      "agent": "reviewer"
     }
-   }
+   },
+   "piTwin": "subagent: an extension tool"
   },
   {
    "name": "mcp__cypher__ask_user: unknown ask_user",
@@ -772,7 +829,8 @@
       }
      ]
     }
-   }
+   },
+   "piTwin": "ask_user: an extension tool"
   },
   {
    "name": "mcp__cypher__request_permission: unknown request_permission",
@@ -795,7 +853,8 @@
      ],
      "reason": "r"
     }
-   }
+   },
+   "piTwin": "request_permission: an extension tool, input kept"
   },
   {
    "name": "a bot tool (mcp__cypher__propose_plan): unknown propose_plan",
@@ -820,7 +879,8 @@
       }
      ]
     }
-   }
+   },
+   "piTwin": "a bot tool: an extension tool"
   },
   {
    "name": "a memory tool (mcp__cypher__memory): unknown memory",
@@ -837,7 +897,8 @@
      "command": "view",
      "path": "/project/MEMORY.md"
     }
-   }
+   },
+   "piTwin": "memory: an extension tool"
   },
   {
    "name": "mcp__cypher__read (Pi-only, D3; if ever seen): decodes as Pi read",
@@ -849,7 +910,8 @@
    "expect": {
     "kind": "readFile",
     "path": "a.txt"
-   }
+   },
+   "piTwin": "read: a relative path"
   },
   {
    "name": "an owner's MCP server's tool (not cypher): Mcp",
@@ -868,7 +930,8 @@
     "input": {
      "title": "bug"
     }
-   }
+   },
+   "piTwin": "an owner's MCP server's tool"
   },
   {
    "name": "an owner's server whose name is sanitized",
@@ -887,7 +950,8 @@
     "input": {
      "q": "x"
     }
-   }
+   },
+   "piTwin": "an MCP server whose name is sanitized"
   }
  ]
 }

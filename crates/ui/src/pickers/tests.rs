@@ -761,3 +761,181 @@ fn checkout_kind_icon_pinned_current_reads_bare_folder() {
         crate::kit::icons::FOLDER_WITH_FILES
     );
 }
+
+/// `protocol/vectors/native-claude-models-v1.json` (the iOS twin is
+/// `NativeClaudeModelsTests`): a `claude-code` chat's picker offers the Pi
+/// catalog's Claude-subscription rows under their Claude Code ids, grouped
+/// as "Claude subscription", and its chips show its Pi twin's name and
+/// effort.
+#[gpui::test]
+fn native_claude_model_vectors(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext;
+
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/native-claude-models-v1.json"
+    ))
+    .unwrap();
+    let pi_models: Vec<Model> = serde_json::from_value(vectors["piModels"].clone()).unwrap();
+    for (provider, name) in vectors["providerNames"].as_object().unwrap() {
+        assert_eq!(provider_display_name(provider).as_ref(), name, "{provider}");
+    }
+    cx.update(crate::widgets::text_input::init);
+    let cases = vectors["cases"].as_array().unwrap();
+    assert!(cases.len() >= 6);
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let chat = &case["chat"];
+        let expect = &case["expect"];
+        let pickers = cx.update(|cx| {
+            let state = cx.new(|_| {
+                let mut state = AppState::new();
+                state.local_device_id = Some("local-mac".into());
+                let mut row = serde_json::json!({
+                    "id": "chat-1", "deviceId": "local-mac", "archived": false,
+                    "createdAt": chrono::Utc::now(),
+                    "config": {
+                        "harness": chat["harness"], "model": chat["model"],
+                        "reasoning": chat["reasoning"], "sandbox": "workspace-write",
+                    },
+                });
+                if let Some(runtime) = chat.get("runtime") {
+                    row["runtime"] = runtime.clone();
+                }
+                state.chats.push(serde_json::from_value(row).unwrap());
+                state.selected_chat = Some("chat-1".into());
+                state
+            });
+            cx.new(|cx| Pickers::new(state, cx))
+        });
+        pickers.update(cx, |pickers, cx| {
+            pickers.harnesses = Loadable::Ready(vec![HarnessDescriptor {
+                id: HarnessId::Pi,
+                name: "Pi".into(),
+                supports_steering: true,
+                steering_mode: cypher_proto::SteeringMode::StepBoundary,
+                reasoning_levels: Vec::new(),
+                installed: true,
+                enabled: Some(true),
+            }]);
+            pickers.store_models(HarnessId::Pi, Loadable::Ready(pi_models.clone()));
+            let harness = pickers.effective_harness(cx).unwrap();
+            let id = pickers.effective_model_id(cx).unwrap().to_string();
+            let label = pickers
+                .selected_model(cx)
+                .map(|m| m.label.clone())
+                .unwrap_or(id.clone());
+            assert_eq!(label, expect["label"].as_str().unwrap(), "{name}: label");
+            assert_eq!(
+                model_provider_id(harness, &id),
+                expect["provider"].as_str().unwrap(),
+                "{name}: provider"
+            );
+            let ladder: Vec<ReasoningLevel> =
+                serde_json::from_value(expect["reasoningLevels"].clone()).unwrap();
+            assert_eq!(pickers.trait_ladder(cx), ladder, "{name}: ladder");
+            let effort: Option<ReasoningLevel> =
+                serde_json::from_value(expect["effort"].clone()).unwrap();
+            let shown = (!pickers.trait_ladder(cx).is_empty())
+                .then(|| pickers.effective_reasoning(cx))
+                .flatten();
+            assert_eq!(shown, effort, "{name}: effort chip");
+            if let Some(offered) = expect.get("offered") {
+                let rows: Vec<String> = pickers
+                    .visible_model_rows(cx)
+                    .into_iter()
+                    .map(|row| row.model.id)
+                    .collect();
+                let offered: Vec<String> = serde_json::from_value(offered.clone()).unwrap();
+                assert_eq!(rows, offered, "{name}: offered");
+                assert_eq!(
+                    pickers.provider_tabs(cx),
+                    vec![expect["provider"].as_str().unwrap().to_string()],
+                    "{name}: one group"
+                );
+            }
+        });
+    }
+}
+
+/// A native chat's picks keep its row's shape (`claude-code`, the Claude
+/// Code id) and the effort reaches the run request unchanged.
+#[gpui::test]
+fn native_claude_chat_picks_round_trip_into_the_run(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext;
+
+    cx.update(crate::widgets::text_input::init);
+    let (state, pickers) = cx.update(|cx| {
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.local_device_id = Some("local-mac".into());
+            state.chats.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": "native-1", "deviceId": "local-mac", "archived": false,
+                    "createdAt": chrono::Utc::now(), "runtime": "claude-sdk",
+                    "config": {
+                        "harness": "claude-code", "model": "claude-opus-5-5",
+                        "reasoning": "high", "sandbox": "workspace-write",
+                    },
+                }))
+                .unwrap(),
+            );
+            state.selected_chat = Some("native-1".into());
+            state
+        });
+        let pickers = cx.new(|cx| {
+            let mut pickers = Pickers::new(state.clone(), cx);
+            // No engine: `update_chat_config` stamps the row only.
+            pickers.set_side_chat();
+            pickers
+        });
+        (state, pickers)
+    });
+    let ladder = vec![
+        ReasoningLevel::Low,
+        ReasoningLevel::Medium,
+        ReasoningLevel::High,
+        ReasoningLevel::XHigh,
+        ReasoningLevel::Max,
+    ];
+    let row = |id: &str, label: &str, levels: Vec<ReasoningLevel>| Model {
+        reasoning_levels: levels,
+        ..bare_model(id, label)
+    };
+    pickers.update(cx, |pickers, cx| {
+        pickers.store_models(
+            HarnessId::Pi,
+            Loadable::Ready(vec![
+                row("openai/gpt-5", "GPT-5", ladder.clone()),
+                row(
+                    "claude-bridge/claude-opus-5-5",
+                    "Claude Opus 5.5",
+                    ladder.clone(),
+                ),
+                row(
+                    "claude-bridge/claude-fable-5-2",
+                    "Claude Fable 5.2",
+                    ladder.clone(),
+                ),
+            ]),
+        );
+        pickers.pick_reasoning(ReasoningLevel::Max, cx);
+        let run = pickers.resolved(cx);
+        assert_eq!(run.harness, Some(HarnessId::ClaudeCode));
+        assert_eq!(run.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(run.reasoning, Some(ReasoningLevel::Max));
+        pickers.pick_model("claude-fable-5-2".into(), cx);
+        let run = pickers.resolved(cx);
+        assert_eq!(run.model.as_deref(), Some("claude-fable-5-2"));
+        assert_eq!(run.reasoning, Some(ReasoningLevel::Max));
+    });
+    cx.update(|cx| {
+        let config = state
+            .read(cx)
+            .selected_chat_row()
+            .and_then(|c| c.config.clone())
+            .unwrap();
+        assert_eq!(config.harness, HarnessId::ClaudeCode);
+        assert_eq!(config.model.as_deref(), Some("claude-fable-5-2"));
+        assert_eq!(config.reasoning, Some(ReasoningLevel::Max));
+    });
+}

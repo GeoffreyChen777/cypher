@@ -3102,3 +3102,53 @@ fn reply_notice_parts_render_nothing_and_glued_ones_are_stripped() {
     );
     assert!(without_reply_notices(&quoted).is_none());
 }
+
+/// `protocol/vectors/tool-kinds-v1.json` on the desktop (the iOS twin is
+/// `ToolKindsChipTests`): every Claude runtime tool shows the chip of its
+/// Pi twin, once the doc has sanitized the call as it stores it; a CC-only
+/// tool (no twin) shows its own kind's chip, an unknown one its name.
+#[test]
+fn tool_kinds_chip_vectors() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/tool-kinds-v1.json"
+    ))
+    .unwrap();
+    let cases = vectors["cases"].as_array().unwrap();
+    let call = |case: &serde_json::Value| -> ToolCall {
+        let call: ToolCall = serde_json::from_value(case["expect"].clone())
+            .unwrap_or_else(|err| panic!("{}: {err}", case["name"]));
+        cypher_doc::sanitize_tool_call(&call)
+    };
+    let mut claude = 0;
+    let mut twinned = 0;
+    for case in cases.iter().filter(|case| case["runtime"] == "claude") {
+        claude += 1;
+        let name = case["name"].as_str().unwrap();
+        assert!(case.get("piTwin").is_some(), "{name}: names its piTwin");
+        let chip = tool_chip_content(&call(case));
+        match case["piTwin"].as_str() {
+            Some(twin_name) => {
+                twinned += 1;
+                let twin = cases
+                    .iter()
+                    .find(|other| other["name"] == twin_name)
+                    .unwrap_or_else(|| panic!("{name}: no row {twin_name}"));
+                assert_eq!(twin["runtime"], "pi", "{name}: the twin is a Pi row");
+                assert_eq!(case["expect"], twin["expect"], "{name}: same ToolCall");
+                assert_eq!(chip, tool_chip_content(&call(twin)), "{name}");
+            }
+            None => {
+                if let ToolCall::Unknown { name: tool, .. } = call(case) {
+                    assert_eq!(chip, ("Tool", tool), "{name}: the generic chip, named");
+                } else {
+                    assert!(
+                        !matches!(chip.0, "Tool" | ""),
+                        "{name}: its own kind's chip"
+                    );
+                }
+            }
+        }
+    }
+    assert!(claude >= 27, "{claude} claude rows");
+    assert!(twinned >= 15, "{twinned} twinned rows");
+}

@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// The harness whose `ListModels` answers for `harness`: a `claude-code`
+/// chat's models are Pi's Claude-subscription rows ([`native_claude_models`]).
+pub(super) fn catalog_harness(harness: HarnessId) -> HarnessId {
+    match harness {
+        HarnessId::ClaudeCode => HarnessId::Pi,
+        other => other,
+    }
+}
+
 impl Pickers {
     pub(super) fn ensure_harnesses(&mut self, force: bool, cx: &mut Context<Self>) {
         self.sync_catalog_owner(cx);
@@ -71,8 +80,9 @@ impl Pickers {
         };
         // The committed chat's harness may be outside the offered set (e.g.
         // disabled after the chat was created) — its models still matter.
-        // Retired harnesses have no driver to list models from.
-        if let Some(effective) = self.effective_harness(cx)
+        // Retired harnesses have no driver to list models from. A Claude
+        // chat's models come from Pi's catalog ([`native_claude_models`]).
+        if let Some(effective) = self.effective_harness(cx).map(catalog_harness)
             && matches!(effective, HarnessId::Pi | HarnessId::Mock)
             && !targets.contains(&effective)
         {
@@ -84,6 +94,8 @@ impl Pickers {
     }
 
     pub(super) fn ensure_models(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
+        // The `claude-code` slot is filled from Pi's list (`load_models`).
+        let harness = catalog_harness(harness);
         // Absent or Idle only — same render-loop hazard as `ensure_harnesses`;
         // the retry row clears the map to re-arm.
         if self
@@ -111,10 +123,28 @@ impl Pickers {
             .iter()
             .filter(|(_, slot)| matches!(slot, Loadable::Ready(_)))
             .map(|(harness, _)| *harness)
+            .filter(|harness| catalog_harness(*harness) == *harness)
             .collect();
         for harness in ready {
             self.load_models(harness, cx);
         }
+    }
+
+    /// Store a loaded list; Pi's also names a Claude chat's models
+    /// ([`native_claude_models`]). Returns the slot's previous value.
+    pub(super) fn store_models(
+        &mut self,
+        harness: HarnessId,
+        loaded: Loadable<Vec<Model>>,
+    ) -> Option<Loadable<Vec<Model>>> {
+        if harness == HarnessId::Pi {
+            let native = match &loaded {
+                Loadable::Ready(models) => Loadable::Ready(native_claude_models(models)),
+                other => other.clone(),
+            };
+            self.models.insert(HarnessId::ClaudeCode, native);
+        }
+        self.models.insert(harness, loaded)
     }
 
     /// A refresh that failed must not replace rows the user can still pick
@@ -180,13 +210,13 @@ impl Pickers {
                         });
                     }
                 }
-                let previous = pickers.models.insert(harness, loaded);
+                let previous = pickers.store_models(harness, loaded);
                 // A list that landed while its popover is open re-anchors the
                 // keyboard highlight onto the selected row (it sat at 0 while
                 // loading). A revalidation that confirmed the same rows leaves
                 // the user's arrow-key position alone.
                 if pickers.open_kind() == Some(PickerKind::HarnessModel)
-                    && pickers.effective_harness(cx) == Some(harness)
+                    && pickers.effective_harness(cx).map(catalog_harness) == Some(harness)
                     && Self::rows_changed(previous.as_ref(), pickers.models.get(&harness))
                 {
                     pickers.active = pickers.selected_model_index(cx);

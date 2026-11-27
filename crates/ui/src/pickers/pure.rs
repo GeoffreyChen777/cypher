@@ -395,6 +395,49 @@ pub fn normalize_model_rows(models: Vec<Model>) -> Vec<Model> {
         .collect()
 }
 
+/// The Pi catalog's provider of the Claude subscription (pi-claude-bridge):
+/// its rows are `claude-bridge/<Claude Code model id>`.
+pub const CLAUDE_SUBSCRIPTION_PROVIDER: &str = "claude-bridge";
+
+/// A `claude-code` chat's models (docs/design/runtimes.md §15.6;
+/// `protocol/vectors/native-claude-models-v1.json`): the Claude runtime has
+/// no catalog of its own, so its chats offer the Pi catalog's
+/// Claude-subscription rows under the Claude Code ids their rows name, with
+/// label, description, ladder and options unchanged. A native chat thus
+/// shows the same name and effort chip as its Pi twin.
+pub fn native_claude_models(pi_models: &[Model]) -> Vec<Model> {
+    pi_models
+        .iter()
+        .filter_map(|model| {
+            let id = model
+                .id
+                .strip_prefix(CLAUDE_SUBSCRIPTION_PROVIDER)?
+                .strip_prefix('/')
+                .filter(|id| !id.is_empty() && !id.contains('/'))?;
+            Some(Model {
+                id: id.to_string(),
+                ..model.clone()
+            })
+        })
+        .collect()
+}
+
+/// The rail's entry for a `claude-code` chat: the engine never lists that
+/// harness (its slot is hidden), but its chats have models
+/// ([`native_claude_models`]). No ladder of its own: each model row carries
+/// its Pi twin's, so a ladder-less model gets no effort chip, as on Pi.
+pub fn claude_chat_descriptor() -> HarnessDescriptor {
+    HarnessDescriptor {
+        id: HarnessId::ClaudeCode,
+        name: "Claude".into(),
+        supports_steering: true,
+        steering_mode: cypher_proto::SteeringMode::StepBoundary,
+        reasoning_levels: Vec::new(),
+        installed: true,
+        enabled: Some(true),
+    }
+}
+
 pub fn harness_brand_icon(harness: HarnessId) -> (&'static str, Option<gpui::Hsla>) {
     match harness {
         HarnessId::ClaudeCode | HarnessId::Mock => (

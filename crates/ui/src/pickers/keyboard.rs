@@ -32,9 +32,12 @@ impl Pickers {
         let mut descriptors = offered_harnesses(list);
         if let Some(effective) = self.effective_harness(cx)
             && !descriptors.iter().any(|d| d.id == effective)
-            && let Some(descriptor) = list.iter().find(|d| d.id == effective)
         {
-            descriptors.insert(0, descriptor.clone());
+            if let Some(descriptor) = list.iter().find(|d| d.id == effective) {
+                descriptors.insert(0, descriptor.clone());
+            } else if effective == HarnessId::ClaudeCode {
+                descriptors.insert(0, claude_chat_descriptor());
+            }
         }
         descriptors
     }

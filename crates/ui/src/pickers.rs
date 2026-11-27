@@ -107,10 +107,15 @@ fn concrete_pi_model(id: &str) -> bool {
     })
 }
 
-/// Pi catalogs use `provider/model`. Mock has no prefix.
+/// Pi catalogs use `provider/model`. Mock has no prefix; a `claude-code`
+/// chat's bare Claude Code ids are the Claude subscription's
+/// ([`native_claude_models`]).
 fn model_provider_id(harness: HarnessId, model_id: &str) -> String {
     if harness == HarnessId::Mock {
         return "mock".into();
+    }
+    if harness == HarnessId::ClaudeCode {
+        return CLAUDE_SUBSCRIPTION_PROVIDER.into();
     }
     model_id
         .split_once('/')
@@ -122,7 +127,10 @@ fn model_provider_id(harness: HarnessId, model_id: &str) -> String {
 
 fn provider_display_name(id: &str) -> SharedString {
     SharedString::from(match id {
-        "anthropic" | "claude-code" | "claude-bridge" => "Claude",
+        "anthropic" | "claude-code" => "Claude",
+        // Told apart from an Anthropic API key's "Claude": the same models,
+        // billed to the owner's subscription (and, natively, run on it).
+        "claude-bridge" => "Claude subscription",
         "openai-codex" | "openai" => "ChatGPT",
         "devin" => "Devin",
         "mock" => "Mock",
@@ -553,6 +561,9 @@ impl Pickers {
             Some(id) if harness == HarnessId::Pi && concrete_pi_model(id) => {
                 models.iter().find(|m| m.id == id)
             }
+            // A Claude chat runs the model its row names whatever the
+            // catalog lists: never show another one in its place.
+            Some(id) if harness == HarnessId::ClaudeCode => models.iter().find(|m| m.id == id),
             Some(id) => models
                 .iter()
                 .find(|m| m.id == id)
