@@ -68,4 +68,14 @@ final class SlashModesCatalog {
         guard let result = try? await fetch(chatId), generation == ticket, !Task.isCancelled else { return }
         modes = result
     }
+
+    /// The `/fast` a native chat's menu just switched, shown at once (a load
+    /// still in flight is dropped; the next opening reads the host again).
+    func noteFast(_ enabled: Bool, chatId: String) {
+        guard self.chatId == chatId else { return }
+        generation = UUID()
+        var modes = self.modes ?? PiSessionModes()
+        modes.fast = enabled
+        self.modes = modes
+    }
 }

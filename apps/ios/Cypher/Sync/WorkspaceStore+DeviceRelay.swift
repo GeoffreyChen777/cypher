@@ -175,6 +175,15 @@ extension WorkspaceStore {
         return try await relayClient(for: deviceId).call(method: "PiSessionModes", params: ["chatId": chatId])
     }
 
+    /// SetChatFastMode — a native Claude chat's Fast mode, set on its host
+    /// (the driver gets `level {fastMode}`, or the next start carries it).
+    func setChatFastMode(deviceId: String, chatId: String, enabled: Bool) async throws {
+        struct Reply: Decodable, Sendable { var applied: Bool? }
+        guard deviceOnline(deviceId) else { throw RelayError.hostOffline }
+        let _: Reply = try await relayClient(for: deviceId).call(
+            method: "SetChatFastMode", params: ["chatId": chatId, "enabled": enabled])
+    }
+
     /// SwitchRef — `git checkout` in the given folder on the target device.
     /// Returns git's error message on failure (dirty tree, held ref, …).
     func switchRef(deviceId: String, repoPath: String, refName: String) async -> String? {

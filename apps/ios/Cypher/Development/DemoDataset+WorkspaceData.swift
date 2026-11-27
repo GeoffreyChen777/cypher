@@ -155,6 +155,8 @@ extension DemoDataset: WorkspaceData {
         Self.piSessionModes
     }
 
+    func setChatFastMode(deviceId: String, chatId: String, enabled: Bool) async throws {}
+
     func searchFiles(_ scope: MentionScope.Files, query: String) async throws -> [FileSearchMatch] {
         try? await Task.sleep(nanoseconds: 120_000_000)
         return fileMatches(query)

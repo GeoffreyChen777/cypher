@@ -199,11 +199,25 @@ enum SlashMenu {
     static let permissionsCommand = SlashCommand(
         name: permissions, description: "What the agent may do without asking in this chat")
 
+    /// slash_menu.rs `Action::FastMode`: a native Claude chat's own `/fast`.
+    /// Picking it switches the chat's Fast mode on its host
+    /// (`SetChatFastMode`) and types nothing; a Pi chat's `/fast` is its
+    /// plugin's command, sent as a prompt.
+    static let fast = "fast"
+
+    static let fastCommand = SlashCommand(name: fast, description: "Faster output on this chat's model")
+
     /// The commands the menu lists: the composer's own `/permissions` first
-    /// (it leads Agent modes), then the host's.
-    static func withComposerCommands(_ commands: [SlashCommand], permissions: Bool) -> [SlashCommand] {
-        guard permissions else { return commands }
-        return [permissionsCommand] + commands.filter { $0.name != Self.permissions }
+    /// (it leads Agent modes) and a native chat's own `/fast`, then the
+    /// host's.
+    static func withComposerCommands(
+        _ commands: [SlashCommand], permissions: Bool, fastMode: Bool = false
+    ) -> [SlashCommand] {
+        var own: [SlashCommand] = []
+        if permissions { own.append(permissionsCommand) }
+        if fastMode { own.append(fastCommand) }
+        let names = Set(own.map(\.name))
+        return own + commands.filter { !names.contains($0.name) }
     }
 
     /// `/permissions <level>` typed whole: the level, nil for a word that

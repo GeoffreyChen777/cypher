@@ -45,6 +45,8 @@ protocol WorkspaceData: AnyObject {
     /// A harness's slash commands on a device.
     func slashCommands(deviceId: String, harness: String) async throws -> [SlashCommand]
     func piSessionModes(deviceId: String, chatId: String) async throws -> PiSessionModes
+    /// `SetChatFastMode`: a native Claude chat's Fast mode, set on its host.
+    func setChatFastMode(deviceId: String, chatId: String, enabled: Bool) async throws
     /// `@` mention candidates in a checkout.
     func searchFiles(_ scope: MentionScope.Files, query: String) async throws -> [FileSearchMatch]
     /// The models a device's installed, enabled Pi offers.

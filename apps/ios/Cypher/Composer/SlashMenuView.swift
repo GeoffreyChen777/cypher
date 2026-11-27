@@ -16,6 +16,8 @@ struct SlashMenuView: View {
     /// The composer's own `/permissions` leads the list (a Pi chat's own
     /// composer; a side chat runs at its parent's level).
     var offersPermissions = false
+    /// A native Claude chat's own `/fast` (ComposerView `offersFastMode`).
+    var offersFastMode = false
     /// The tallest the list may grow before it scrolls; the session passes
     /// what's left above the composer (the keyboard takes the rest).
     var maxHeight: CGFloat = SlashMenuView.defaultMaxHeight
@@ -44,7 +46,9 @@ struct SlashMenuView: View {
     @ViewBuilder
     private func commandList(query: String) -> some View {
         let sections = SlashMenu.sections(
-            SlashMenu.withComposerCommands(catalog.commands, permissions: offersPermissions), query: query)
+            SlashMenu.withComposerCommands(
+                catalog.commands, permissions: offersPermissions, fastMode: offersFastMode),
+            query: query)
         if catalog.loading {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)

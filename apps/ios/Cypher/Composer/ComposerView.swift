@@ -110,13 +110,35 @@ struct ComposerView: View {
         canControl
             ? SlashMenu.level(
                 in: text,
-                commands: SlashMenu.withComposerCommands(commands.commands, permissions: offersPermissions))
+                commands: SlashMenu.withComposerCommands(
+                    commands.commands, permissions: offersPermissions, fastMode: offersFastMode))
             : nil
     }
 
     /// composer/slash.rs `offers_permissions`: a Pi chat's own composer. A
     /// side chat runs at its parent's level.
     private var offersPermissions: Bool { !sideChat && harness == "pi" }
+
+    /// composer/slash.rs `offers_native_fast_mode`: a native Claude chat's own
+    /// composer lists its own `/fast`, which switches the chat's Fast mode on
+    /// its host.
+    private var offersFastMode: Bool { !sideChat && chat.isClaudeNative }
+
+    /// Switch the native chat's Fast mode to the opposite of the host's
+    /// reading (on while it hasn't answered), shown at once.
+    private func toggleFastMode() {
+        let enabled = !(modes.chatId == chat.id ? modes.modes?.fast ?? false : false)
+        modes.noteFast(enabled, chatId: chat.id)
+        let deviceId = chat.deviceId
+        let chatId = chat.id
+        Task {
+            do {
+                try await model.setChatFastMode(deviceId: deviceId, chatId: chatId, enabled: enabled)
+            } catch {
+                uploadError = "Couldn't switch Fast mode. Please retry."
+            }
+        }
+    }
 
     /// The chat's permission level (its config's sandbox).
     private var permissionLevel: PermissionLevel { PermissionLevel.of(sandbox: chat.config?.sandbox) }
@@ -195,7 +217,14 @@ struct ComposerView: View {
             if let slashLevel {
                 SlashMenuView(
                     catalog: commands, level: slashLevel, facts: slashFacts,
-                    onPickCommand: { draftState.replace(with: SlashMenu.accept($0)) },
+                    onPickCommand: { command in
+                        if offersFastMode, command.name == SlashMenu.fast {
+                            toggleFastMode()
+                            draftState.replace(with: "")
+                        } else {
+                            draftState.replace(with: SlashMenu.accept(command))
+                        }
+                    },
                     onPickChoice: { choice in
                         // A `/permissions` choice sets the level here and
                         // types nothing: the whole `/permissions …` goes.
@@ -210,6 +239,7 @@ struct ComposerView: View {
                     },
                     onRetry: { Task { await loadCommands(force: true) } },
                     offersPermissions: offersPermissions,
+                    offersFastMode: offersFastMode,
                     maxHeight: slashMenuMaxHeight
                 )
                 .padding(.horizontal, 16)

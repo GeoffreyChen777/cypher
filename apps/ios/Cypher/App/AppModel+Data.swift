@@ -225,6 +225,12 @@ extension AppModel {
         return try await data.piSessionModes(deviceId: deviceId, chatId: chatId)
     }
 
+    /// Switch a native Claude chat's Fast mode on its host.
+    func setChatFastMode(deviceId: String, chatId: String, enabled: Bool) async throws {
+        guard let data else { throw RelayError.hostOffline }
+        try await data.setChatFastMode(deviceId: deviceId, chatId: chatId, enabled: enabled)
+    }
+
     /// SearchFiles on the device that owns the checkout, for `@` mentions.
     func searchFiles(_ scope: MentionScope.Files, query: String) async throws -> [FileSearchMatch] {
         guard let data else { throw RelayError.hostOffline }
