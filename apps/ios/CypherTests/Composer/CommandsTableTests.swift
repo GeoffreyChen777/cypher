@@ -85,8 +85,14 @@ final class CommandsTableTests: XCTestCase {
             SlashMenu.choices(for: "permissions", in: rows).map { $0.title ?? $0.value },
             ["Ask before edits", "Edit project", "Full access"])
         XCTAssertEqual(SlashMenu.level(in: "/fast ", commands: rows), .choices(command: "fast", query: ""))
+        // `/explain` runs in Claude chats since commands step 5 (docs/design/commands.md
+        // §1.2), so its choices open there.
+        XCTAssertEqual(SlashMenu.level(in: "/explain ", commands: rows), .choices(command: "explain", query: ""))
         // A greyed row's choices never open.
-        XCTAssertNil(SlashMenu.level(in: "/explain ", commands: rows))
+        var greyed = rows
+        let explain = try XCTUnwrap(greyed.firstIndex { $0.name == "explain" })
+        greyed[explain].unavailable = "Not in this chat"
+        XCTAssertNil(SlashMenu.level(in: "/explain ", commands: greyed))
         // An older host's list keeps the phone's copies (Pi's old `/fast`
         // takes no argument).
         XCTAssertEqual(SlashMenu.choices(for: "fast", in: [SlashCommand(name: "fast")]), [])
