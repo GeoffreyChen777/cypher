@@ -23,6 +23,7 @@ import { pathToFileURL } from "node:url";
 import { Permissions, toolOverride } from "../policy/core.ts";
 import type { PermissionRecord } from "../policy/core.ts";
 import type { FloorHit } from "../policy/floor.ts";
+import type { PermissionCard } from "../policy/card.ts";
 import type { ChatHost, HostEntry, RequestHost } from "../policy/host.ts";
 import { parseOwnerWords } from "../policy/explicit.ts";
 import type { DialogUi } from "../tools/ask-user.ts";
@@ -31,8 +32,12 @@ import type { ToolPermission } from "./mapper.ts";
 
 const PROMPT_MARK = "cypher-permission: ";
 
-/** One owner question (proto UserInputQuestion, serde form). */
-export type Question = { id: string; header: string; question: string; options: string[]; multiSelect: boolean; permission?: { kind: string; toolCallId?: string } };
+/**
+ * One owner question (proto UserInputQuestion, serde form). `permission` is the mark line's JSON as the policy
+ * wrote it (core.ts `promptLine`): its kind, the call it gates and the permission card (proto `PermissionPrompt.card`,
+ * docs/design/permission-card.md §2), carried whole.
+ */
+export type Question = { id: string; header: string; question: string; options: string[]; multiSelect: boolean; permission?: { kind: string; toolCallId?: string; card?: PermissionCard } };
 
 /** Ask the owner (a `policyAsk` frame): the chosen labels, or undefined when cancelled/withdrawn. */
 export type Ask = (question: Question, toolUseId: string | null, signal: AbortSignal | undefined) => Promise<string[] | undefined>;
@@ -271,7 +276,7 @@ export class ClaudePolicy {
       detail: target || "Artifact",
     };
     const shown = Object.fromEntries(Object.entries(input).filter(([key]) => !key.startsWith("__artifact")));
-    const outcome = await st.requestToolUse("Artifact", shown, host, { held });
+    const outcome = await st.requestToolUse("Artifact", shown, host, { held, asksEveryCall: true });
     return outcome.ok ? { ok: true, permission: { outcome: "allowed", scope: "once" } } : { ok: false, reason: outcome.reason, permission: { outcome: "denied" } };
   }
 
