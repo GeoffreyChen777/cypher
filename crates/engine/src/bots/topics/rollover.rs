@@ -955,6 +955,81 @@ mod tests {
         );
     }
 
+    /// What a new topic's chat row carries over (§3.6): every chat setting
+    /// (harness, model, thinking, model options with Fast mode, permission
+    /// level, the runtime), its folder and project; never run state (the
+    /// harness session, a branch or checkout, the last message, unread).
+    #[test]
+    fn a_new_topic_carries_the_settings_and_not_the_session() {
+        let at = chrono::DateTime::from_timestamp_millis(1_000).unwrap();
+        let mut options = serde_json::Map::new();
+        options.insert(p::FAST_MODEL_OPTION.to_string(), serde_json::json!(true));
+        let from = Chat {
+            id: "x".into(),
+            device_id: "host".into(),
+            title: Some("Summarized title".into()),
+            archived: true,
+            pinned: true,
+            cwd: Some("/bots/b".into()),
+            branch: Some("main".into()),
+            checkout_id: Some("co".into()),
+            config: Some(p::ChatConfig {
+                harness: p::HarnessId::ClaudeCode,
+                model: Some("claude-opus-5-5".into()),
+                reasoning: Some(p::ReasoningLevel::High),
+                model_options: options,
+                sandbox: p::SandboxLevel::WorkspaceWrite,
+            }),
+            last_message_preview: Some("bye".into()),
+            last_message_at: Some(at),
+            created_at: at,
+            harness_session_id: Some("/s/x.jsonl".into()),
+            harness_session_cwd: Some("/bots/b".into()),
+            space_id: None,
+            last_seen_at: Some(at),
+            room_gen: Some(2),
+            child: None,
+            bot: Some(BotChat::owner("b")),
+            memory: None,
+            started_by: None,
+            runtime: Some(p::CLAUDE_SDK_RUNTIME.into()),
+        };
+        let bot = Bot {
+            id: "b".into(),
+            name: "Release desk".into(),
+            icon: None,
+            color: None,
+            host_device_id: "host".into(),
+            chat_id: "x".into(),
+            instructions: None,
+            scope: Default::default(),
+            capabilities: Default::default(),
+            paused: false,
+            created_at: at,
+            plans: Default::default(),
+            session_choice: Default::default(),
+            topics: Default::default(),
+        };
+        let new = new_topic_chat(&bot, &from, "y", 5_000);
+        assert_eq!(new.config, from.config);
+        assert_eq!(new.runtime, from.runtime);
+        assert_eq!(
+            (new.cwd, new.space_id, new.pinned),
+            (from.cwd, from.space_id, true)
+        );
+        assert_eq!(new.title.as_deref(), Some("Release desk"));
+        assert_eq!(new.harness_session_id, None);
+        assert_eq!(new.harness_session_cwd, None);
+        assert_eq!((new.branch, new.checkout_id), (None, None));
+        assert_eq!(
+            (new.last_message_preview, new.last_message_at),
+            (None, None)
+        );
+        assert!(!new.archived);
+        assert_eq!(new.last_seen_at, Some(new.created_at), "seen at birth");
+        assert!(new.bot.unwrap().is_owner_chat());
+    }
+
     #[test]
     fn a_chats_live_grants_carry_over() {
         let line = |kind: &str, data: serde_json::Value| {

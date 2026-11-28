@@ -15,6 +15,8 @@ pub const TOPIC_CLOSED: &str = "This topic is closed.";
 /// An answer to a question in a closed topic (a topic never closes with
 /// one open).
 pub const QUESTION_SETTLED: &str = "This question was already settled.";
+/// `/topic` sent to a topic that closed meanwhile: the new one is there.
+pub const TOPIC_STARTED: &str = "A new topic started already.";
 
 /// A doc's version as hex: its Loro frontiers (as the memory store's
 /// `version_hex` writes them).
@@ -119,6 +121,18 @@ impl DocHost {
                 outcome(SessionCommandStatus::Rejected, QUESTION_SETTLED)
             }
             ForwardAction::RejectClosed => outcome(SessionCommandStatus::Rejected, TOPIC_CLOSED),
+            // A `/topic` that raced the rollover asked for what happened.
+            ForwardAction::Forward
+                if match &entry.payload {
+                    SessionCommandPayload::Run { request, .. } => Some(request.prompt.as_str()),
+                    SessionCommandPayload::Steer { prompt, .. } => Some(prompt.as_str()),
+                    _ => None,
+                }
+                .and_then(crate::commands::engine_command_name)
+                    == Some("topic") =>
+            {
+                outcome(SessionCommandStatus::Applied, TOPIC_STARTED)
+            }
             ForwardAction::Forward => {
                 Some(self.forward_to_current_topic(handle, entry).map(|target| {
                     tracing::info!(from = %handle.chat_id, to = %target, command = %entry.id,

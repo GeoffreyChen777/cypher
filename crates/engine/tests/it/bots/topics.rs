@@ -843,6 +843,8 @@ async fn sends_to_a_closed_topic_are_forwarded() {
         .doc_host
         .queue_command(&old, SessionCommandPayload::Interrupt {})
         .unwrap();
+    // A `/topic` that raced the rollover: the new topic is there already.
+    let again = rig.send(&old, "/topic", "m-again");
     let status = |id: &str| {
         support::command_statuses(&rig.core, &old)
             .into_iter()
@@ -881,6 +883,19 @@ async fn sends_to_a_closed_topic_are_forwarded() {
         ))
     );
     assert_eq!(status(&stop).unwrap().0, SessionCommandStatus::Applied);
+    wait_for(
+        || status(&again).is_some_and(|(s, _)| s != SessionCommandStatus::Pending),
+        "the late /topic settles",
+    )
+    .await;
+    assert_eq!(
+        status(&again),
+        Some((
+            SessionCommandStatus::Applied,
+            Some("A new topic started already.".into())
+        ))
+    );
+    assert_eq!(rig.bot(&bot.id).chat_id, new, "no second rollover");
     wait_for(
         || {
             let seen = rig.seen_in(&new);
