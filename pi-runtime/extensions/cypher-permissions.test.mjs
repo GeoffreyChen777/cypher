@@ -1748,7 +1748,12 @@ test("~/.ssh: config, known hosts and public keys are readable; private keys are
 
 test("every permission dialog ends with a line naming its kind and the call it gates", async () => {
   const { permissions } = engine();
-  const last = (title) => JSON.parse(title.split("\n").at(-1).replace(/^cypher-permission: /, ""));
+  // The line's kind and call, and the permission card beside them (card.ts; its contents: permission-card-sites.test.mjs).
+  const last = (title) => {
+    const { card, ...rest } = JSON.parse(title.split("\n").at(-1).replace(/^cypher-permission: /, ""));
+    assert.equal(card?.version, 1, "the card rides the line");
+    return rest;
+  };
   const escalate = { ...ctx({ choice: "Once" }), toolCallId: "call-1" };
   await permissions.requestEscalation("git merge x", { label: "x" }, escalate);
   assert.deepEqual(last(escalate.asked[0].title), { kind: "escalate", toolCallId: "call-1" });

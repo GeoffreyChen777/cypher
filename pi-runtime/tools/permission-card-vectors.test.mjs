@@ -1,13 +1,17 @@
 // The shape of protocol/vectors/permission-card-v1.json (docs/design/permission-card.md §9): every
 // row is well formed, its rendered lines are its card's text flattened by the one render rule, and the
 // card rides the existing `cypher-permission:` line without changing the question a client reads.
-// The producer test (pi-runtime/policy/card.ts builds each row's card from its facts) and the
-// consumer tests (desktop, iOS) come with steps 2 and 3.
+// The producer (pi-runtime/policy/card.ts) builds each row's card from its facts, and both hosts
+// carry it beside today's question; the consumer tests (desktop, iOS) come with step 3.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
-import { permissionPrompt } from "../claude-driver/claude-host.ts";
+import { ClaudePolicy, permissionPrompt } from "../claude-driver/claude-host.ts";
+import { cardLanguage, CATEGORIES as CARD_CATEGORIES, permissionCard, toolCardRow, toolTargets, urlHosts } from "../policy/card.ts";
+import { promptLine } from "../policy/core.ts";
+import { DANGER } from "../policy/packs.ts";
+import { categoryOf } from "../policy/risk.ts";
 
 const vectors = JSON.parse(readFileSync(new URL("../../protocol/vectors/permission-card-v1.json", import.meta.url), "utf8"));
 
@@ -120,4 +124,103 @@ test("permission-card vectors: the card rides the mark line and leaves the quest
     assert.equal(text, row.question, `${row.name}: byte-identical question`);
     assert.deepEqual(permission, row.permission, `${row.name}: the card arrives whole`);
   }
+});
+
+test("permission-card vectors: the policy's card.ts builds every row's card from its facts", () => {
+  let built = 0;
+  for (const row of vectors.cases) {
+    if (!row.facts) continue;
+    assert.deepEqual(permissionCard(row.facts), row.permission.card, row.name);
+    // A tool request's row is the tool table's, filled from the input; its targets the table's host.
+    if (row.facts.toolRow) {
+      assert.deepEqual(toolCardRow(row.facts.tool, row.facts.toolInput), row.facts.toolRow, `${row.name}: tool row`);
+      assert.deepEqual(toolTargets(row.facts.tool, row.facts.toolInput), row.facts.targets, `${row.name}: tool targets`);
+    }
+    built++;
+  }
+  assert.equal(built, vectors.cases.filter((row) => row.permission.card).length);
+});
+
+// The title each ask site hands its host: today's question, then the mark line `promptLine` writes.
+const titleOf = (row) => `${row.question}${promptLine(row.permission.kind, row.permission.toolCallId, row.facts ? permissionCard(row.facts) : undefined)}`;
+
+test("permission-card vectors: on Pi the title passes as written; the harness strips the line and keeps the card (wire.rs permission_prompt)", () => {
+  for (const row of vectors.cases) {
+    const title = titleOf(row);
+    assert.equal(title.split("\n").filter((line) => line.startsWith("cypher-permission: ")).length, 1, `${row.name}: one mark line`);
+    // Pi's adapter hands `ctx.ui.select` the title unchanged (extensions/cypher-permissions.ts `piRequestHost`);
+    // what the harness reads of it is this module's twin of wire.rs (crates/harness/src/pi/tests.rs reads the same rows).
+    const { text, permission } = permissionPrompt(title);
+    assert.equal(text, row.question, `${row.name}: byte-identical question`);
+    assert.deepEqual(permission, row.permission, `${row.name}: kind, call and card`);
+  }
+});
+
+test("permission-card vectors: on Claude the policyAsk question is today's, with the card on its permission", async () => {
+  for (const row of vectors.cases) {
+    const asked = [];
+    const policy = new ClaudePolicy({
+      cwd: "/tmp",
+      permissions: () => ({ setTurn() {} }),
+      ask: async (question, toolUseId) => {
+        asked.push({ question, toolUseId });
+        return [row.options[0]];
+      },
+      branch: () => [],
+    });
+    const host = policy.request(undefined, "toolu_1");
+    const picked = await host.ui.select(titleOf(row), row.options, {});
+    assert.equal(picked, row.options[0]);
+    const [{ question, toolUseId }] = asked;
+    assert.equal(toolUseId, "toolu_1");
+    assert.equal(question.question, row.question, `${row.name}: byte-identical question`);
+    assert.equal(question.header, row.question.split("\n")[0]);
+    assert.deepEqual(question.options, row.options, `${row.name}: byte-identical options`);
+    assert.deepEqual(question.permission, row.permission, `${row.name}: kind, call and card`);
+    // The frame the driver writes is JSON: the card survives it whole.
+    assert.deepEqual(JSON.parse(JSON.stringify(question)).permission, row.permission);
+  }
+});
+
+test("permission card: the language follows the owner's latest words (design §5.6)", () => {
+  assert.equal(cardLanguage([{ text: "pr 给main 没问题合并" }]), "zh");
+  assert.equal(cardLanguage([{ text: "Publish the HTML page as an artifact, then delete it again" }]), "en");
+  assert.equal(cardLanguage(undefined), "en");
+  assert.equal(cardLanguage([]), "en");
+  assert.equal(cardLanguage([{ text: "好" }]), "en", "one Han character is not enough");
+  assert.equal(cardLanguage([{ text: "修好同步问题" }, { text: "ok ship it" }]), "en", "the latest words decide");
+  assert.equal(cardLanguage([{ text: "跑一遍 step 5 的 live checklist" }]), "zh", "more Han characters than Latin words");
+});
+
+test("permission card: every danger the packs name reads as a category (risk.ts KIND_CATEGORIES)", () => {
+  const missing = [...new Set(DANGER.map((entry) => entry.kind))].filter((kind) => !(categoryOf(kind) in CARD_CATEGORIES));
+  assert.deepEqual(missing, []);
+  // The design's seed phrasings (§4.2 rule 2).
+  for (const [kind, category] of [
+    ["deletes files outside the project folders (/x)", "deletes-outside"],
+    ["moves files outside the project folders (/x)", "deletes-outside"],
+    ["force-pushes or deletes a remote branch", "deletes-remote"],
+    ["sends data to a server", "leaves-machine"],
+    ["changes a pull request other people see", "leaves-machine"],
+    ["publishes to main", "leaves-machine"],
+    ["reads a secret (~/.ssh/id_ed25519)", "sensitive-read"],
+    ["writes a secret (.env)", "sensitive-write"],
+    ["changes the installed Cypher app or its data (~/.cypher/x)", "cypher-data"],
+    ["changes how this machine runs", "machine-setup"],
+    ["downloads code and runs it", "machine-setup"],
+    ["a command line rules can't read", "unreadable"],
+    ["runs code known only when it runs (from its input)", "unreadable"],
+    ["stops processes this chat did not start", "other-task"],
+    ["removes a worktree outside this chat's workspace (/x)", "other-task"],
+    ["sends a secret off this machine (@.env) through curl", "leaves-machine"],
+    ["changes the permission system itself (/x/permissions.json)", "permission-system"],
+  ]) assert.equal(categoryOf(kind), category, kind);
+});
+
+test("permission card: a tool's hosts come from its row, else the URLs in its input", () => {
+  assert.deepEqual(urlHosts(["curl", "-fsS", "https://Edge.Example.app:8443/x?y", "git@github.com:a/b", "s3://bucket/key", "https://user@host.test/p"]), ["edge.example.app", "bucket", "host.test"]);
+  assert.deepEqual(toolTargets("mcp__x__fetch", { url: "https://a.test/x", other: 3 }), [{ kind: "host", value: "a.test", action: "use", mark: "outside-host" }]);
+  assert.deepEqual(toolTargets("Artifact", { file_path: "/tmp/a.html" }), [{ kind: "host", value: "claude.ai", action: "publish", mark: "outside-host" }]);
+  assert.deepEqual(toolCardRow("Artifact", { file_path: "/tmp/a.html" }).en, "Publish `/tmp/a.html` on claude.ai");
+  assert.deepEqual(toolCardRow("mcp__github__create_issue", {}), { category: "uses-tool", en: "Use `mcp__github__create_issue`", zh: "使用 `mcp__github__create_issue`" });
 });
