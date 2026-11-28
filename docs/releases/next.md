@@ -77,7 +77,7 @@ the Runtime update and checks for it every 30 minutes.
 
 - **One `/` menu for every chat.** Pi chats and Claude chats list the same
   commands, in the same groups. A command the chat's agent can't run yet
-  (`/explain`, `/scripts` and `/goal` in Claude chats, `/export-html`)
+  (`/explain` and `/scripts` in Claude chats, `/export-html`)
   is shown greyed with the reason, and choosing it sends nothing.
 - **`/permissions` and `/fast` work in every chat:** pick a level or type
   `/permissions full`; `/fast on` and `/fast off` set Fast mode (`/fast`
@@ -87,6 +87,27 @@ the Runtime update and checks for it every 30 minutes.
   `/compact` does. A message that starts with a path is still sent as text.
 - Settings → Commands lists your Pi Runtime's own commands (extensions,
   prompt templates, skills) under "Pi only".
+
+## Goals
+
+- **`/goal` works in every chat, Pi and Claude alike.** Give the chat one
+  objective (`/goal Ship the importer`, optionally `--tokens 200k` or
+  `--time 2h`) and its agent keeps working on it, turn after turn, until it
+  reports the goal done or blocked. The words, limits and prompts are the
+  goal extension's you used on Pi.
+- **A strip above the composer shows the goal** on the Mac and the iPhone:
+  its objective, its state (working, waiting for something, paused at the
+  automatic-work limit, blocked, done) and Pause, Resume, Edit and Clear.
+- **It never runs over you:** no next step goes while you are typing in the
+  chat or while it is asking you something, Stop pauses the goal, and it
+  pauses by itself after 25 automatic responses (Settings keep pi-goal's
+  limits if you had changed them). It carries on by itself after Cypher
+  restarts.
+- **A goal you had on Pi's goal extension comes over paused**, with its
+  objective and token budget; resume it to continue. The extension itself
+  is no longer part of the Pi Runtime.
+- Plans can start a session with a goal, which keeps it going until its
+  work is done.
 
 ## Phone
 

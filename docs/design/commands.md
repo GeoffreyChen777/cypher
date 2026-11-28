@@ -2,8 +2,9 @@
 
 Status: design (2026-11-28, step 1 of the plan "Cypher-level commands"), on
 `cypher/runtime-refactor-commands` from `cypher/runtime-refactor` @ `6a03a72f`. Step 2 (§2, the
-command table and both clients) is built: see [§8](#8-step-2-notes-2026-11-28); §3–§5 are not
-yet. Companion to [runtimes.md](runtimes.md) (the native Claude runtime, §6 Cypher tools,
+command table and both clients) is built: see [§8](#8-step-2-notes-2026-11-28). Step 3 (§3,
+`/goal` in the engine, pi-goal dropped) is built: see [§9](#9-step-3-notes-2026-11-28); §4–§5
+are not yet. Companion to [runtimes.md](runtimes.md) (the native Claude runtime, §6 Cypher tools,
 §7 prompt addendum, §15.x delivery notes).
 
 Owner's words: "斜线命令列表，比如 /compact，应该对任何运行时都统一吧。不然我用不同的模型，会需要记住不同的命令。"
@@ -158,7 +159,7 @@ Names, descriptions and hints are today's exact strings unless marked *new*.
 
 | Command | Args / choices | Class on Pi | Class on Claude | Run |
 | --- | --- | --- | --- | --- |
-| `/goal` | `status`, `pause`, `resume`, `clear` (alias `stop`), `edit <objective>`; else `[--tokens N] [--time D] <objective>` | 1 | 1 | engine (step 3; until then Pi → pi-goal, Claude class 3 "Goals arrive with the next update") |
+| `/goal` | `status`, `pause`, `resume`, `clear` (alias `stop`), `edit <objective>`; else `[--tokens N] [--time D] [--replace] <objective>` | 1 | 1 | engine (built in step 3; on a host whose Runtime has no `extensions/cypher-goal.ts`, Pi → pi-goal and Claude "Needs a newer Pi Runtime") |
 | `/fast` | `on`, `off` (*new*; bare toggles) | 1 | 1 | engine → `Harness::set_fast_mode` (Pi gains it) |
 | `/permissions` | `ask`, `project`, `full` | 1 | 1 | engine sets the chat's level (today client-only, Pi-only) |
 | `/orchestrate` | `on`, `off`, `status` | 1 | 1 | shared (`SUBAGENT_COMMANDS`) |
@@ -504,6 +505,21 @@ an unfinished goal is **carried over as `paused`** with its objective and token 
 reset, a new id), and a notice "Goal carried over; resume to continue". Complete or cleared
 goals and pi-goal's inert legacy queues are not carried. Nothing resumes on its own.
 
+**What happens to such a chat (as built, §9.4).** Once per host — on the first engine start
+whose Runtime has the goal tools, or when such a Runtime installs — the engine looks at every
+chat it hosts that has no Cypher goal: Pi chats through their Pi session file, chats moved to
+the native Claude runtime through the Pi session they left. If that session's last pi-goal
+`goal-state` entry holds an unfinished goal (`active`, `paused`, `blocked`, `usage_limited`,
+`budget_limited`), the chat gets a Cypher goal with the same objective and token budget,
+status **paused**, a new goal id, its counters (iterations, automatic responses, tokens, time)
+at zero, and the notice "Goal carried over; resume to continue". The goal strip shows it on
+both clients. Nothing runs until the owner resumes it (`/goal resume` or the strip's Resume),
+which sends pi-goal's resume prompt. The chat's next message tells its agent that goal mode is
+inactive (pi-goal's own active contract is still in the Pi session). A complete or cleared
+goal, a legacy `pi-goals` queue, and a chat that already has a Cypher goal are left alone. The
+scan writes `goal-carry-over.done` in the data dir and does not run again; pi-goal's entries
+stay in the Pi session files, unread.
+
 Old-Runtime compatibility: the engine runs goals only when the active Runtime carries
 `extensions/cypher-goal.ts`; on an older Runtime `/goal` stays pi-goal's on Pi (today) and is
 class 3 on Claude ("Needs a newer Pi Runtime"). The new Runtime drops `@narumitw/pi-goal`;
@@ -512,36 +528,64 @@ class 3 on Claude ("Needs a newer Pi Runtime"). The new Runtime drops `@narumitw
 
 ### 3.10 Differences from pi-goal
 
-For the owner to confirm:
+For the owner to confirm (kept accurate to what step 3 built, §9):
 
-1. State lives in the chat doc (`meta.goal`, synced, visible everywhere, survives a Pi ↔ Claude
-   switch) instead of Pi session entries `goal-state`.
-2. A continuation is a queued Cypher message (author `goal`, short visible line, full prompt to
-   the agent) dispatched by the engine after `Done`, instead of `sendUserMessage(followUp)` on
-   `agent_settled` (`src/runtime.ts:539`).
-3. Continuation also waits while the owner is typing (8 s lease) and while any question is open,
-   dead ones included; pi-goal checks only `isIdle` and pending messages (`src/runtime.ts:533`).
-4. The contract is a prefix of the next message, not a hidden custom message; it is resent in
-   full after compaction.
-5. After an engine restart an active goal continues by itself; pi-goal restores the state and
-   waits for the next settled turn.
-6. No replacement dialog: a typed `/goal <x>` over an unfinished goal is refused; the new
-   clients confirm and send `--replace`.
-7. New wall-time limit `--time` (status `time_limited`), default off; pi-goal has none.
-8. On Claude a goal tool cannot end the turn (MCP has no `terminate`); the result text tells the
-   model to stop. Pi keeps `terminate: true`.
-9. Token usage is the sum of per-message usage since the goal started; no branch baseline or
-   rewind clamp. Forks and rewinds do not copy the goal (pi-goal keeps it in "compatible forks").
-10. No managed-run RPC (`pi-goal:start`/`cancel`/`event`) and no Workflow Mutex; plans set goals
-    through `SetChatGoal`.
-11. No TUI menu or statusline strings; limits are edited in desktop Settings → Agents → Goals
-    (seeded from `pi-goal.json`).
-12. The usage-limit classifier is ported to Rust and extended with CC's rate-limit result.
+1. **State** lives in the chat doc (`meta.goal`, synced, visible on every device, survives a
+   Pi ↔ Claude switch and an engine restart) instead of Pi session entries `goal-state`.
+2. **Goal messages** are queued Cypher messages (author `goal`, a Steer command: it steers a
+   parked session or starts the next turn from the chat's config) dispatched by the engine
+   after `Done`, instead of `sendUserMessage(followUp)` on `agent_settled`
+   (`src/runtime.ts:539`). The transcript shows a short line ("Goal: start", "Goal: continue
+   (#3)", "Goal: resume"); the agent gets pi-goal's prompt verbatim. The continuation marker is
+   `<!-- cypher-goal-continuation:<id> -->`.
+3. **Holds:** a continuation also waits while the owner is typing (an 8 s lease the clients
+   renew at most every 3 s while they edit a non-empty draft), while any question is open
+   (dead ones included), while a message is queued, and while the chat is archived or hosted
+   elsewhere; pi-goal checks only `isIdle` and pending messages (`src/runtime.ts:533`).
+4. **Contract:** a `<goal_contract>…</goal_contract>` block ahead of the next manual message
+   (pi-goal's text) instead of a hidden custom message; sent when the agent lacks the current
+   one, again in full after a compaction, and the inactive contract once after the goal stops,
+   completes or is cleared. Goal messages carry the full context themselves and no block.
+5. **Restart:** an active goal continues by itself about 3 s after the engine starts (one
+   continuation, counted); pi-goal restores the state and waits for the next settled turn. A
+   turn the shutdown cut off is not a stop.
+6. **Replacing:** a typed `/goal <x>` over an unfinished goal is refused ("A goal is
+   unfinished: … Use /goal edit <objective>, /goal clear, or /goal --replace <objective>")
+   instead of pi-goal's confirm dialog; `SetChatGoal {replace: true}` does the same. The
+   clients have no confirm sheet yet (§9.3).
+7. **Wall-time limit** `--time D` (status `time_limited`), off by default; pi-goal has none.
+8. **On Claude** a goal tool cannot end the turn (MCP has no `terminate`): an accepted call's
+   result ends with "Stop working on this goal now: end your turn without further tool calls."
+   The tools are named `mcp__cypher__goal_complete` etc. there; the prompts say `goal_complete`.
+   Pi keeps `terminate: true` and the bare names.
+9. **Tokens** are the sum of each assistant message's usage while the goal is active, counted
+   at each turn's end; the turn that completes or blocks the goal is not added (pi-goal records
+   usage at completion). No branch baseline or rewind clamp. Forks and rewinds do not copy the
+   goal (pi-goal keeps it in "compatible forks").
+10. No managed-run RPC (`pi-goal:start`/`cancel`/`event`) and no Workflow Mutex; plans set
+    goals through `start_session {goal: true}` (§9.5).
+11. No TUI menu or statusline strings; the limits (automatic responses, no-progress turns,
+    usage-limit retry) are edited in desktop Settings → Agents → Goals, per host, seeded from
+    `pi-goal.json`. pi-goal's `rpc.enabled` has no equivalent.
+12. The usage-limit classifier is ported to Rust and extended with Claude Code's wording ("hit
+    your limit", "rate limit … reached"); with retry on, a usage limit waits 15 minutes — there
+    is no reset-hint query (pi-goal's `readUsageReset`).
 13. Legacy `pi-goals` queue states are not carried; an unfinished pi-goal goal is carried as
-    paused, never active.
+    paused, never active (§3.9).
 14. Goals are refused in child chats, bot threads, memory passes and side chats.
-15. Wake sources include any non-goal message Cypher writes (plan, subagent result, peer), all
-    of which pi-goal also counts as non-goal input on Pi.
+15. Wake sources include any non-goal message Cypher writes (plan, subagent result, peer, an
+    answer delivered as a turn), all of which pi-goal also counts as non-goal input on Pi; only
+    a person's message resets the safety epoch. A table command (`/goal pause`, `/compact`) is
+    neither.
+16. The no-progress fingerprint lowercases and collapses whitespace like pi-goal but has no
+    NFKC normalization (no Unicode normalization crate in the engine).
+17. **Stops:** a person's Stop, `/goal pause` and any interrupted turn that streamed pause the
+    goal; an engine shutdown, the idle reaper and a model switch (which end only parked
+    sessions) do not.
+18. The goal tools skip pi-goal's "current run does not own the active goal" check: any turn of
+    the chat may complete, block or park its goal, the owner's own turns included.
+19. A token budget ends the goal (`budget_limited`) at the turn end that passes it; no wrap-up
+    turn is sent.
 
 ## 4. `ask_user` as one Cypher tool
 
@@ -877,10 +921,155 @@ Built on `cypher/runtime-refactor-commands` from `757ad196`, commit only.
 
 ### 8.5 Left for later steps
 
-- Step 3 flips `/goal` to `engine` on both runtimes (Claude's row is class 3 "Goals arrive with
-  the next update" until then; on Pi it is still pi-goal's).
+- ~~Step 3 flips `/goal` to `engine` on both runtimes~~ — done in step 3 (§9).
 - Step 4: the `yours` group (custom commands) — clients map an unknown group key to Other until
   then; Settings → Commands' editor.
 - Step 5: `/explain` and `/scripts` class 1 on Claude (vector flips).
 - `subagent-config`'s `tuning` glyph has no iOS twin (the phone falls back to the command glyph).
+
+## 9. Step 3 notes (2026-11-28)
+
+Built on `cypher/runtime-refactor-commands` from `fb67fad0`, commit only.
+
+### 9.1 What was built
+
+- **Proto** (`crates/proto/src/goal.rs`): `ChatGoal` (§3.1's fields, camelCase), `GoalWait`
+  `{reason, resumeAt?, cause: tool|provider_error|usage_limit}`, `GoalOrigin` (`owner` |
+  `plan {botId, workId}`), `goal_status` words, `GOAL_OBJECTIVE_MAX`. `AgentEvent::
+  AssistantMessageCompleted` gains `usage: Option<MessageUsage {totalTokens}>`; new
+  `AgentEvent::Compacted {auto}` (a projection: never journaled, never folded). All additive.
+- **Doc** (`crates/doc/src/schema.rs`): `SessionDoc::goal()/set_goal()` under `meta.goal`, and
+  `goal_contract()/set_goal_contract()` under `meta.goalContract` (`active:<hash>`, `inactive`,
+  `stale`); `command_author::GOAL = "goal"`.
+- **Engine, pure** (`crates/engine/src/goal.rs`, `goal/prompts.rs`): the command parser
+  (pi-goal's `parseCommand` plus `--time`, `--replace`), every transition (`apply_command`),
+  the turn-end rules (`on_turn_end`: counters, the no-progress fingerprint, limits, errors →
+  quiet wait / usage stop / blocker, interrupt → pause), `on_input` (wake, supersede, epoch
+  reset), the tools' checks (`apply_tool`, pi-goal's order and words), the usage-limit and
+  context-overflow classifiers, `format_status`/`goal_summary` (pi-goal's wording), the
+  contract rule (`contract_for_message`), `GoalSettings` (`<data dir>/goal-settings.json`,
+  seeded from `<agent dir>/pi-goal.json`), and the pi-goal carry-over reader. Prompts are
+  pi-goal's verbatim, pinned by `crates/engine/tests/fixtures/pi-goal-prompts-0.55.0.json`
+  (generated with node from pi-goal 0.55.0's own `src/prompts.ts` and `src/goal-contract.ts`).
+- **Engine, wiring** (`crates/engine/src/session/engine/goal.rs`): per chat at most one intent
+  (`ChatGoal.pending = "<kind>:<id>[:<detail>]"`, kinds start/edit/resume/wake/continue) held
+  until the chat settles (no turn, no queued message, no open question, no typing lease, not
+  archived, hosted here; re-checked every 0.5 s), then queued as a Steer command with author
+  `goal`, visible line + pi-goal's prompt as the agent prompt; wait deadlines as tokio timers
+  on the absolute `resumeAt`; a failed send retries once after 1 s, then the goal waits
+  visibly. Hooks: the run task's `Done` (and a run that ends with its turn open) →
+  `goal_turn_end` with the turn's tally (assistant messages, tokens, tool called, text);
+  `Compacted` → contract stale; `DocHost::execute` → `goal_note_message` for every Run/Steer
+  (goal-owned turn or wake/supersede/epoch reset) and the contract block for manual messages,
+  and a person's Interrupt → `goal_on_stop` (paused). `/goal` is an engine-run row on both
+  runtimes (`EngineCommand::Goal`). Boot: `recover_goals` (active goals get a continuation
+  after 3 s; offline time never counts); `carry_over_pi_goals` once per host (§3.9).
+- **RPCs** (`crates/engine/src/rpc/goal.rs`): `SetChatGoal`, `NoteComposing`, `WatchChatGoal`
+  (stream `{goal, status, automaticLimit}` on every `meta` change), `Get/SetGoalSettings` (all
+  forwardable), and `GoalTool` on the agent socket (local chat only). `PiSessionModes.goal` is
+  filled from the engine's goal (Pi and Claude chats) wherever the host runs goals.
+- **Tools**: `pi-runtime/tools/goal.ts` (the three definitions, pi-goal's verbatim, pinned by
+  `tools/fixtures/pi-goal-tools-0.55.0.json` dumped from pi-goal's own `registerGoalTools`);
+  Pi adapter `pi-runtime/extensions/cypher-goal.ts` (in `CYPHER_EXTENSIONS`, `terminate` on an
+  accepted call); the driver registers them in `claude-driver/runtime.ts`. The driver's mapper
+  fills `usage` from the message's stream usage and emits `compacted` at `compact_boundary`;
+  Pi's harness fills `usage` from `message_end` and emits `Compacted` at a successful
+  `compaction_end`.
+- **Plans**: `start_session` gains `goal: true` (bot-tools.ts): the session's first message is
+  the goal's kickoff (`set_by: plan`), the objective is the prompt.
+- **Clients**: desktop `crates/ui/src/composer/goal.rs` (the strip over `WatchChatGoal`, its
+  buttons, the typing lease) and Settings → Agents → Goals (`crates/ui/src/settings/goals.rs`:
+  automatic responses 10/25/50/100/Unlimited, no-progress 2/3/5/Unlimited, usage-limit retry);
+  iOS `Composer/GoalStrip.swift` (the strip from the doc's `meta.goal`, Pause/Resume/Clear
+  through `SetChatGoal`, Edit types `/goal edit …`) and `NoteComposing` from the composer.
+  The rule is `protocol/vectors/goal-strip-v1.json`, run by both.
+- **pi-goal removed**: `pi-runtime/package.json` and `package-lock.json` (pi-goal and the four
+  packages only it pulled in: `@narumitw/pi-tui-kit`, `grok-mermaid`, top-level `diff` 9.0.0
+  and `highlight.js` 11.12.0), the engine's `RECOMMENDED` list
+  (`crates/engine/src/pi/packages.rs`). It was in no pin list of `scripts/ci/release.py` and in
+  no line of `scripts/package-pi-runtime.sh` (npm installed it from the lock); the script now
+  copies `extensions/cypher-goal.ts` and runs `tools/goal.test.mjs`, and
+  `scripts/ci/pi-runtime-smoke.mjs` loads the extension in a real Pi and asserts pi-goal is not
+  bundled. The Runtime prune drops it from a host's `settings.json`
+  (`pi_goal_gives_way_to_the_goal_extension`).
+
+### 9.2 Deviations from §3
+
+1. **`pending` holds the intent's kind** (`<kind>:<id>[:<detail>]`), not only its id: an intent
+   that survives a restart must still know which prompt it sends (a resume's stopped status, a
+   wake's former reason ride in `detail`).
+2. **Goal messages are Steer commands**, not Runs: a Steer steers the parked session (Pi and
+   the driver both park after a turn) or, with none, starts the next turn from the chat's
+   config, which is exactly the continuation; a Run needs a full request the engine would have
+   to rebuild.
+3. **The contract marker is its own `meta` key** (`goalContract`) instead of `ChatGoal.contract`:
+   it must outlive a cleared goal (the inactive contract goes after a clear). Goal messages set
+   it to the active marker (they carry the full context).
+4. **`WatchChatGoal` is new**: the desktop reads chats through its engine, not the doc; the
+   phone reads `meta.goal` from the doc and has no status line (it shows the status word).
+5. **Typing lease on edits**: both clients renew it when the draft changes (at most every 3 s,
+   only non-empty), not on a timer while focused; a draft left untouched for 8 s no longer holds.
+6. **No confirm sheet** for replacing an unfinished goal: the refusal names `/goal --replace`,
+   and `SetChatGoal {replace: true}` exists for a later sheet.
+7. **Interrupts**: only a turn that streamed (or a person's Stop) pauses; the engine's own
+   interrupts of parked sessions and every interrupt during shutdown are ignored.
+8. **Plans** set a goal through the `start_session` tool's `goal: true`, not a plan-step field,
+   and only for a session on the workspace's own device (the goal's intents run on its host;
+   the tool refuses otherwise), with the prompt as objective (≤ 4,000 characters).
+9. **Old Runtime** (`extensions/cypher-goal.ts` missing): typed `/goal` on Pi passes to pi-goal
+   and on Claude is answered "Needs a newer Pi Runtime" (routing), but the `ListCommands` table
+   still shows `/goal` as the engine's row on Claude (the table does not know the Runtime).
+10. **Boot continuation** waits 3 s for boot recovery; if recovery revives the cut-off turn, the
+    continuation follows that turn instead (held while it runs). A revived goal turn re-sends
+    the visible line ("Goal: continue (#3)"), not the prompt, as boot recovery re-sends every
+    revived turn's visible text.
+11. **No NFKC** in the no-progress fingerprint (§3.10 item 16).
+
+### 9.3 What shipped clients see
+
+- **Desktop 0.4.10**: typed `/goal …` works on both runtimes (the engine answers it); its `/`
+  menu badge and `/goal` choices read `PiSessionModes.goal`, now the engine's goal. Goal
+  messages show as their short lines. No strip, no Settings → Goals, no typing hold from it.
+- **iOS build 51**: the same on Pi chats; native chats stay read-only on it (§2.4). It never
+  reads `meta.goal` (`crates/doc/tests/old_client_decode.rs`
+  `a_goal_in_meta_leaves_what_shipped_clients_read_unchanged`).
+
+### 9.4 Chats that had a pi-goal goal
+
+As §3.9 now states: carried over once per host as **paused** (objective and token budget, new
+id, counters zero, notice), nothing resumes on its own, the next message tells the agent goal
+mode is inactive, `/goal resume` continues it. Tested end to end in
+`crates/engine/tests/it/turns/goals.rs` `a_pi_goal_goal_is_carried_over_paused`.
+
+### 9.5 Verification
+
+- Engine unit `goal::tests` (20) + `goal::prompts::tests` (1: pi-goal's own prompt texts), engine
+  it `turns/goals.rs` (9, Pi and native Claude for each of continue → `goal_complete`,
+  `goal_blocked`, `goal_wait` quiet / woken / deadline, `/goal pause` + `/goal resume`, the
+  automatic limit, a restart mid-goal; plus `SetChatGoal`, the carry-over, the typing hold),
+  `commands::tests` (the `/goal` routes), `pi::runtime` `pi_goal_gives_way_to_the_goal_extension`,
+  doc `old_client_decode` (the `meta` keys), proto `goal::tests`.
+- `pi-runtime/tools/goal.test.mjs` (6: pi-goal's definitions, the engine call, Pi `terminate`,
+  the Claude adapter's names and stop note), `claude-driver/mapper.test.mjs` (`usage`,
+  `compacted`; vector agent-events-v1 row "Notice: context compacted").
+- ui `composer::goal` (`goal_strip_vectors`), `settings::goals`; CypherTests `GoalStripTests`.
+- Gates: `cargo fmt --check` and workspace `clippy --all-targets -D warnings` clean; harness
+  110 + 19 + 6 + 66 + 1, proto 129 + 12, rpc 19 + 26, doc 135 + 2 + 4, engine lib 479, engine it
+  375 + the 6 pty/file-watcher/relay tests that fail only in the sandbox (all 6 pass outside
+  it), ui 1283; `npm --prefix pi-runtime test` 547, `scripts/check.sh runtime` green; the full
+  `scripts/package-pi-runtime.sh` 27 test invocations, 374 pass, 0 fail/skip/todo
+  (`~/.cypher-development/runtime-commands/package-step3/`, no `@narumitw` in the archive);
+  CypherTests 753 on "Cypher Commands Step2" (`981ACE10-B03C-49F7-A13E-D4617F4BB79E`);
+  swift-format `--strict` clean; doc links verified.
+- Not done: a live goal on a real Pi or a real Claude Code (the engine tests use recording
+  harnesses; the tools' adapters are tested against a fake engine and the staged SDK); the
+  open-question hold has no test of its own (it reuses `open_questions`); the plan path
+  (`start_session {goal: true}`) has no test.
+
+### 9.6 Left for later steps
+
+- A confirm sheet for `/goal --replace` on both clients; the typing lease while focused.
+- `ListCommands` greying `/goal` on Claude when the host's Runtime lacks the goal tools.
+- Step 4: `ask_user` (the goal tools already follow the shared module's shape); step 5's live
+  checklist includes "a goal across an engine restart".
 
