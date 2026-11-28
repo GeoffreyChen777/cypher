@@ -288,6 +288,37 @@ fn run_profiles_spawn_exact_args() {
     };
     let (_, both) = remembering_child.appended_prompt().unwrap();
     assert_eq!(both, "You review code.\n\n<memory>…</memory>");
+    // Settings → Agents → System prompt: appending anything makes Pi skip
+    // APPEND_SYSTEM.md, so the owner's prompt rides in the same file, beside
+    // the memory section; only a profile's own prompt replaces it.
+    let owner = Some("Answer in haiku.");
+    assert_eq!(
+        remembering.appended_prompt_with_owner(owner),
+        Some((
+            "memory".to_string(),
+            "Answer in haiku.\n\n<memory>…</memory>".to_string()
+        ))
+    );
+    assert_eq!(
+        remembering_child
+            .appended_prompt_with_owner(owner)
+            .unwrap()
+            .1,
+        "You review code.\n\n<memory>…</memory>"
+    );
+    let plain = RunHostContext::default();
+    assert_eq!(
+        plain.appended_prompt_with_owner(owner),
+        Some(("memory".to_string(), "Answer in haiku.".to_string()))
+    );
+    assert_eq!(plain.appended_prompt_with_owner(Some("  \n")), None);
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(cypher_harness::owner_system_prompt(dir.path()), None);
+    std::fs::write(dir.path().join("APPEND_SYSTEM.md"), "Answer in haiku.\n").unwrap();
+    assert_eq!(
+        cypher_harness::owner_system_prompt(dir.path()).as_deref(),
+        owner
+    );
     let cmd = harness
         .spawn_command(None, &remembering_child, Some(&prompt))
         .expect("command builds");

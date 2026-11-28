@@ -135,22 +135,13 @@ impl ClaudeHarness {
         Some(dir.join(DRIVER_ENTRY[0]).join(DRIVER_ENTRY[1]))
     }
 
-    /// Settings → Agents → System prompt: the agent dir's `APPEND_SYSTEM.md`,
-    /// which Pi appends to a chat whose run appends nothing of its own (a
-    /// profile's or the memory prompt replaces it, Pi's
-    /// `--append-system-prompt`). The Claude runtime follows the same rule;
-    /// on Pi's bridge it reached Claude chats through Pi's prompt (phase 4b,
-    /// docs/design/runtimes.md §15.14).
+    /// Settings → Agents → System prompt (`APPEND_SYSTEM.md`), placed by the
+    /// shared rule ([`crate::RunHostContext::appended_prompt_with_owner`]):
+    /// beside the memory section, replaced only by a profile's prompt. On
+    /// Pi's bridge it reached Claude chats through Pi's prompt (phase 4b,
+    /// docs/design/runtimes.md §15.14, §15.17).
     pub(super) fn owner_system_prompt(&self) -> Option<String> {
-        let file = self.agent_dir.as_ref()?.join("APPEND_SYSTEM.md");
-        if !std::fs::metadata(&file)
-            .is_ok_and(|meta| meta.len() <= cypher_proto::AppendSystemPrompt::MAX_BYTES as u64)
-        {
-            return None;
-        }
-        let text = std::fs::read_to_string(file).ok()?;
-        let text = text.trim_end();
-        (!text.trim().is_empty()).then(|| text.to_owned())
+        crate::owner_system_prompt(self.agent_dir.as_ref()?)
     }
 
     /// The model list beside the driver entry point
@@ -279,9 +270,8 @@ impl ClaudeHarness {
             resume,
             persist_session: !host.one_shot,
             append_system_prompt: host
-                .appended_prompt()
-                .map(|(_, prompt)| prompt)
-                .or_else(|| self.owner_system_prompt()),
+                .appended_prompt_with_owner(self.owner_system_prompt().as_deref())
+                .map(|(_, prompt)| prompt),
             mcp_servers: owner_mcp_servers(self.agent_dir.as_deref()),
             bot_tools_module: bot_tools_module.map(|p| p.display().to_string()),
             memory_tools_module: memory_tools_module.map(|p| p.display().to_string()),

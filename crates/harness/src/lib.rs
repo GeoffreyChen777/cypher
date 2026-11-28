@@ -111,13 +111,28 @@ impl RunHostContext {
     /// Everything the run appends to its system prompt, with a name for the
     /// temp file: the profile's prompt, then the memory section.
     pub fn appended_prompt(&self) -> Option<(String, String)> {
+        self.appended_prompt_with_owner(None)
+    }
+
+    /// [`Self::appended_prompt`] with the owner's own instructions
+    /// (Settings → Agents → System prompt, [`owner_system_prompt`]) in place
+    /// of a profile prompt when the run has none: a profile's prompt (a
+    /// subagent's, a bot's, a memory pass's) still replaces them, the memory
+    /// section never does. Appending anything replaces the file on Pi
+    /// (`--append-system-prompt`), so a chat with memory lost the owner's
+    /// prompt on both runtimes until this put it beside the memory section.
+    pub fn appended_prompt_with_owner(&self, owner: Option<&str>) -> Option<(String, String)> {
         let profile = self.profile.appended_prompt();
         let memory = self
             .memory_prompt
             .as_deref()
             .filter(|prompt| !prompt.trim().is_empty());
+        let own = match profile {
+            Some((_, prompt)) => Some(prompt),
+            None => owner.filter(|prompt| !prompt.trim().is_empty()),
+        };
         let name = profile.map_or("memory", |(name, _)| name).to_string();
-        let prompt = match (profile.map(|(_, prompt)| prompt), memory) {
+        let prompt = match (own, memory) {
             (None, None) => return None,
             (Some(profile), None) => profile.to_string(),
             (None, Some(memory)) => memory.to_string(),
@@ -125,6 +140,21 @@ impl RunHostContext {
         };
         Some((name, prompt))
     }
+}
+
+/// Settings → Agents → System prompt: the agent dir's `APPEND_SYSTEM.md`
+/// (blank or over the size cap: none). Both runtimes read it per run and pass
+/// it to [`RunHostContext::appended_prompt_with_owner`].
+pub fn owner_system_prompt(agent_dir: &std::path::Path) -> Option<String> {
+    let file = agent_dir.join("APPEND_SYSTEM.md");
+    if !std::fs::metadata(&file)
+        .is_ok_and(|meta| meta.len() <= cypher_proto::AppendSystemPrompt::MAX_BYTES as u64)
+    {
+        return None;
+    }
+    let text = std::fs::read_to_string(file).ok()?;
+    let text = text.trim_end();
+    (!text.trim().is_empty()).then(|| text.to_owned())
 }
 
 /// The role a run spawns in, which fixes its tool allowlist, extensions,

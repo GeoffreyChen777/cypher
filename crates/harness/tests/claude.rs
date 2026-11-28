@@ -739,14 +739,21 @@ fn per_chat_env_and_start_config() {
     let cmd = harness.spawn_command(&req, &host).unwrap();
     assert_eq!(env_of(&cmd, "CYPHER_BOT_ID"), Some(Some("bot-1".into())));
 
-    // Settings → Agents → System prompt (APPEND_SYSTEM.md) reaches a chat
-    // whose run appends nothing of its own, as on Pi; a profile's or the
-    // memory prompt replaces it (Pi's --append-system-prompt).
+    // Settings → Agents → System prompt (APPEND_SYSTEM.md) reaches every
+    // ordinary chat, beside its memory section (step 5 found the memory
+    // section replacing it, on Pi too); a profile's prompt replaces it.
     std::fs::write(agent.join("APPEND_SYSTEM.md"), "Answer in haiku.\n").unwrap();
     let start = harness.start_frame(&req, &host).unwrap();
     let prompt = start["config"]["appendSystemPrompt"].as_str().unwrap();
     assert!(prompt.starts_with("You are a bot."), "{prompt}");
     assert!(!prompt.contains("haiku"), "{prompt}");
+    let mut remembering = host.clone();
+    remembering.profile = RunProfile::Root;
+    let start = harness.start_frame(&req, &remembering).unwrap();
+    assert_eq!(
+        start["config"]["appendSystemPrompt"],
+        "Answer in haiku.\n\n## Memory"
+    );
     let mut plain = host.clone();
     plain.profile = RunProfile::Root;
     plain.memory_prompt = None;

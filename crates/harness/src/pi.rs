@@ -449,7 +449,13 @@ impl Harness for PiHarness {
         // the run task so it is cleaned up when the run ends (even on early
         // error).
         let mut temp_prompt: Option<PathBuf> = None;
-        if let Some((name, prompt)) = controls.host.appended_prompt() {
+        // The owner's Settings → Agents → System prompt goes into the same
+        // file: appending anything makes Pi skip `APPEND_SYSTEM.md`.
+        let owner = self
+            .agent_dir
+            .as_deref()
+            .and_then(crate::owner_system_prompt);
+        if let Some((name, prompt)) = controls.host.appended_prompt_with_owner(owner.as_deref()) {
             temp_prompt = Some(match write_temp_prompt(&name, &prompt) {
                 Ok(path) => path,
                 Err(err) => {
