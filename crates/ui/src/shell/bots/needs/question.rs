@@ -16,9 +16,7 @@
 //! answered elsewhere leaves with its request.
 
 use super::*;
-use crate::composer::{
-    ASK_USER_CUSTOM_OPTION, Wizard, WizardStep, optional_comment_copy, split_question_context,
-};
+use crate::composer::{Wizard, WizardStep, optional_comment_copy, split_question_context};
 
 /// The custom-response row as the card labels it (the composer's words).
 pub(super) const CUSTOM_LABEL: &str = "Write a different answer…";
@@ -98,7 +96,7 @@ pub(super) fn card_shape(wizard: &Wizard, typed: &str) -> Option<CardShape> {
             label: label.clone(),
             // Typed text replaces the ticked options (`Wizard::answers`).
             picked: wizard.is_picked(ix) && typed_empty,
-            custom: view.custom_ix == Some(ix) || label == ASK_USER_CUSTOM_OPTION,
+            custom: view.custom_ix == Some(ix),
         })
         .collect();
     let takes_typed = wizard.takes_typed();
@@ -504,6 +502,7 @@ fn option_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::composer::ASK_USER_CUSTOM_OPTION;
     use cypher_proto::{UserInputAnswer, UserInputQuestion};
 
     fn question(

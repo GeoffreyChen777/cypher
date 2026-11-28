@@ -1592,6 +1592,29 @@ fn custom_response_sentinel_is_marked_but_still_answers_verbatim() {
     assert_eq!(w.view().custom_ix, None);
 }
 
+/// `protocol/vectors/ask-user-options-v1.json`: the composer's card (and
+/// the Needs you card, which runs the same wizard) marks exactly the
+/// sentinel as its own way to write an answer — never another label, however
+/// it starts.
+#[test]
+fn the_freeform_sentinel_follows_the_shared_rule() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/ask-user-options-v1.json"
+    ))
+    .unwrap();
+    assert_eq!(vectors["sentinel"].as_str(), Some(ASK_USER_CUSTOM_OPTION));
+    for case in vectors["labels"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let label = case["label"].as_str().unwrap();
+        if label.trim().is_empty() {
+            continue;
+        }
+        let w = Wizard::new("req".into(), vec![question("q", &["a", label], false)]);
+        let freeform = case["freeform"].as_bool().unwrap();
+        assert_eq!(w.view().custom_ix, freeform.then_some(1), "{name}");
+    }
+}
+
 /// Regression (user report): picking an option and then submitting or
 /// skipping pi-ask-user's optional comment came back to the model as
 /// "cancelled". A blank comment must answer `""`, never empty labels.

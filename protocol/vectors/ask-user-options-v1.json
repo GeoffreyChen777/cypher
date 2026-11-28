@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "about": "ask_user's freeform sentinel (docs/design/commands.md §14.1). Both runtimes' ask_user (pi-runtime/tools/ask-user.ts FREEFORM_SENTINEL) put `sentinel` last among a single-choice question's options; picking it makes the next stage ask for typed text. Every reader recognises it by this one rule: a label is the sentinel exactly when, trimmed, it equals `sentinel` (no other label is, however it starts). Clients show it as their own way to write an answer (desktop composer and Needs you card: \"Write a different answer…\"; iPhone: \"Write a custom answer\"), never as a button with the sentinel's text; the engine never counts it as the owner's words (owner_words.rs) and never lists it to a plan's coordinator as a choice (coordinate.rs, which says the question also takes text). `questions`: a question's choices (its options without the sentinel) and whether it takes text. Run by crates/proto/tests/ask_user_options_vectors.rs, cypher-ui (composer wizard), the iPhone (QuestionPresentationTests) and pi-runtime/tools/ask-user.test.mjs.",
+  "sentinel": "✏️ Type custom response...",
+  "labels": [
+    { "name": "the sentinel", "label": "✏️ Type custom response...", "freeform": true },
+    { "name": "padded", "label": "  ✏️ Type custom response...\n", "freeform": true },
+    { "name": "an option of the model's own", "label": "Blue", "freeform": false },
+    { "name": "an option that merely starts with the pencil", "label": "✏️ Edit the draft", "freeform": false },
+    { "name": "the words without the pencil", "label": "Type custom response...", "freeform": false },
+    { "name": "the pencil without its variation selector", "label": "✏ Type custom response...", "freeform": false },
+    { "name": "empty", "label": "", "freeform": false }
+  ],
+  "questions": [
+    { "name": "options and the sentinel", "options": ["Blue", "Red", "✏️ Type custom response..."], "choices": ["Blue", "Red"], "freeform": true },
+    { "name": "no freeform (allowFreeform false)", "options": ["Blue", "Red"], "choices": ["Blue", "Red"], "freeform": false },
+    { "name": "a typed answer only", "options": [], "choices": [], "freeform": false }
+  ]
+}

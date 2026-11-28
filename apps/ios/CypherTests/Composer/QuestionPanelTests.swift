@@ -91,6 +91,23 @@ final class QuestionPanelTests: XCTestCase {
         XCTAssertEqual(draft.answers(for: [q]).first?.labels, ["Local"])
     }
 
+    /// protocol/vectors/ask-user-options-v1.json: exactly the sentinel is the
+    /// panel's (and the Needs you card's) "Write a custom answer", never a
+    /// label that merely starts like it (cypher-proto runs the same file).
+    func testFreeformSentinelFollowsTheSharedRule() throws {
+        let url = try TestSupport.repoRoot().appendingPathComponent("protocol/vectors/ask-user-options-v1.json")
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        XCTAssertEqual(root["sentinel"] as? String, QuestionPresentation.customAnswerOption)
+        let labels = try XCTUnwrap(root["labels"] as? [[String: Any]])
+        XCTAssertGreaterThanOrEqual(labels.count, 6)
+        for row in labels {
+            let name = row["name"] as? String ?? ""
+            XCTAssertEqual(
+                QuestionPresentation.isFreeformOption(row["label"] as? String ?? ""), row["freeform"] as? Bool,
+                name)
+        }
+    }
+
     func testDialogSentinelAndOptionLabelsAreNeverRewrittenInAnswers() {
         let sentinel = QuestionPresentation.customAnswerOption
         let q = question(options: ["Remote (Recommended)", sentinel])

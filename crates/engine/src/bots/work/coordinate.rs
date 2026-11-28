@@ -496,15 +496,23 @@ pub(super) fn render_wait(
                     index + 1,
                     p::clip(&question.question, 1_000)
                 ));
-                if !question.options.is_empty() {
+                // `ask_user`'s freeform sentinel is not a choice: the
+                // question then also takes a typed answer (`text`).
+                let choices: Vec<&str> = question.choices().collect();
+                if !choices.is_empty() {
                     out.push(format!(
-                        "   options{}: {}",
+                        "   options{}: {}{}",
                         if question.multi_select {
                             " (pick one or more)"
                         } else {
                             ""
                         },
-                        question.options.join(" | ")
+                        choices.join(" | "),
+                        if question.offers_freeform() {
+                            " (or answer with text)"
+                        } else {
+                            ""
+                        }
                     ));
                 }
             }
@@ -2494,6 +2502,30 @@ mod state_tests {
             "{out}"
         );
         assert!(out.contains("options: invoices | credits"), "{out}");
+        // `ask_user`'s freeform sentinel is no choice: the question takes text.
+        let SessionState::Asking { questions, .. } = &state else {
+            unreachable!()
+        };
+        let mut with_text = questions.clone();
+        with_text[0]
+            .options
+            .push(cypher_proto::ASK_USER_FREEFORM_OPTION.into());
+        let typed = render_wait(
+            "s1",
+            "Fix X",
+            &SessionState::Asking {
+                request_id: "req-1".into(),
+                questions: with_text,
+            },
+            None,
+            true,
+            false,
+        );
+        assert!(
+            typed.contains("options: invoices | credits (or answer with text)"),
+            "{typed}"
+        );
+        assert!(!typed.contains("Type custom response"), "{typed}");
         assert!(out.contains("\"\"\"\nWhich table?\n\"\"\""), "{out}");
 
         let entries = asking(true);

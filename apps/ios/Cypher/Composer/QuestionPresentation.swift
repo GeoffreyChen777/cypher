@@ -60,7 +60,16 @@ struct QuestionPresentation {
         listedOptions = listed
     }
 
+    /// `ask_user`'s freeform sentinel (cypher-proto `ASK_USER_FREEFORM_OPTION`):
+    /// picking it asks the next stage for typed text.
     static let customAnswerOption = "✏️ Type custom response..."
+
+    /// Whether `label` is the sentinel: exactly it, trimmed, never another
+    /// label however it starts (protocol/vectors/ask-user-options-v1.json,
+    /// the rule every client and the engine run).
+    static func isFreeformOption(_ label: String) -> Bool {
+        label.trimmingCharacters(in: .whitespacesAndNewlines) == customAnswerOption
+    }
     static let listedOptionsMarker = "\n\nOptions (select one or more):\n"
 
     /// `1. title — description` rows; lines that don't start the next number
@@ -220,7 +229,7 @@ struct QuestionFlow {
     /// A way to write an answer beside the options. The dialog's own
     /// custom-response sentinel is already one, so it gets no second.
     func offersWriteAnswer(_ page: Page) -> Bool {
-        !showsField(page) && !page.question.options.contains(QuestionPresentation.customAnswerOption)
+        !showsField(page) && !page.question.options.contains(where: QuestionPresentation.isFreeformOption)
     }
 
     func isPicked(_ option: String, on page: Page) -> Bool {

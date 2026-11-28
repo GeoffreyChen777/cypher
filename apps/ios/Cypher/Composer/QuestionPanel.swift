@@ -217,7 +217,7 @@ struct QuestionPanel: View {
         _ option: String, index: Int, question: UserInputQuestion, description: String? = nil
     ) -> some View {
         let selected = flow.draft.picked[question.id, default: []].contains(option)
-        let isCustom = option == QuestionPresentation.customAnswerOption
+        let isCustom = QuestionPresentation.isFreeformOption(option)
         return Button {
             answerFocused = false
             if let current = flow.current(questions) { flow.select(option, on: current) }

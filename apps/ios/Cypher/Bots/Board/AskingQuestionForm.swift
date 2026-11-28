@@ -49,7 +49,7 @@ struct AskingCardShape: Equatable {
         picks = shown.selection.map(Self.picksLine)
         let typed = flow.draft.text(for: page.question)
         options = page.question.options.map { label in
-            let custom = label == QuestionPresentation.customAnswerOption
+            let custom = QuestionPresentation.isFreeformOption(label)
             return Option(
                 label: label, title: custom ? "Write a custom answer" : label,
                 picked: flow.isPicked(label, on: page) && typed.isEmpty, custom: custom)

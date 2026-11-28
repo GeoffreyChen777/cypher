@@ -286,8 +286,10 @@ pub(crate) fn wizard_pick_only(question: &UserInputQuestion) -> bool {
     !question.options.is_empty() && !question.multi_select
 }
 
-/// pi-ask-user's freeform sentinel (`FREEFORM_SENTINEL` in its index.ts).
-pub(crate) const ASK_USER_CUSTOM_OPTION: &str = "\u{270f}\u{fe0f} Type custom response...";
+/// `ask_user`'s freeform sentinel ([`cypher_proto::ASK_USER_FREEFORM_OPTION`];
+/// recognised only by [`cypher_proto::is_freeform_option`], the rule of
+/// `protocol/vectors/ask-user-options-v1.json`).
+pub(crate) const ASK_USER_CUSTOM_OPTION: &str = cypher_proto::ASK_USER_FREEFORM_OPTION;
 
 /// The heading pi-ask-user's RPC fallback puts over a multi-select option
 /// list it asks the user to TYPE their picks against.
@@ -309,9 +311,10 @@ fn read_page(mut question: UserInputQuestion) -> (UserInputQuestion, PageView) {
         view.descriptions = descriptions;
         view.joined = true;
     }
-    view.custom_ix = question.options.iter().position(|label| {
-        label == ASK_USER_CUSTOM_OPTION || label.trim_start().starts_with('\u{270f}')
-    });
+    view.custom_ix = question
+        .options
+        .iter()
+        .position(|label| cypher_proto::is_freeform_option(label));
     (question, view)
 }
 
