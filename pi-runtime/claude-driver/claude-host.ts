@@ -16,7 +16,7 @@
  * - canUseTool answers from the record PreToolUse left for its tool_use_id; with none, denies.
  * - Every owner dialog leaves as a `policyAsk` (the `ask` callback) and comes back as `answer`.
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -283,18 +283,60 @@ export class ClaudePolicy {
   }
 }
 
+/** The staged sidecar of a chat with no Claude Code session yet, in CC's project folder (Rust's `transcript::staged_sidecar_file`). */
+export function stagedSidecarName(chatId: string): string | undefined {
+  return /^[A-Za-z0-9_-]+$/.test(chatId) ? `cypher-chat-${chatId}.cypher.jsonl` : undefined;
+}
+
+function readSidecar(path: string): { type: string; data: unknown }[] {
+  if (!existsSync(path)) return [];
+  const entries: { type: string; data: unknown }[] = [];
+  for (const line of readFileSync(path, "utf8").split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const entry = JSON.parse(line);
+      entries.push({ type: entry.type, data: entry.data });
+    } catch {
+      // A torn last line: the rest stands.
+    }
+  }
+  return entries;
+}
+
+function writeSidecar(path: string, entry: { type: string; data: unknown }): void {
+  mkdirSync(dirname(path), { recursive: true });
+  appendFileSync(path, `${JSON.stringify({ ...entry, time: new Date().toISOString() })}\n`);
+}
+
 /**
  * The chat's host (policy/host.ts `ChatHost`): custom entries go to a per-chat sidecar JSONL
  * next to CC's transcript (§5.1), held in memory until the session id (and so the file) is known.
+ * A chat with no session yet stages them in its own file meanwhile (`stage`).
  */
 export class ClaudeChatHost implements ChatHost {
   private path: string | undefined;
+  private staged: string | undefined;
   private buffered: { type: string; data: unknown }[] = [];
   private entries: HostEntry[] = [];
   private readonly conversation: () => readonly HostEntry[];
 
   constructor(conversation: () => readonly HostEntry[]) {
     this.conversation = conversation;
+  }
+
+  /**
+   * A chat with no Claude Code session yet (a `/scripts off` or `/orchestrate on` before its
+   * first prompt): its entries also go to `path`, the chat's staged sidecar
+   * (`stagedSidecarName`), so the engine's `/` menu reads them and the chat's next driver gets them
+   * back; `attach` moves them into the session's sidecar and removes the file.
+   */
+  stage(path: string): void {
+    if (this.path || this.staged) return;
+    this.staged = path;
+    for (const entry of readSidecar(path)) {
+      this.entries.push({ type: "custom", customType: entry.type, data: entry.data });
+      this.buffered.push(entry);
+    }
   }
 
   /**
@@ -306,31 +348,25 @@ export class ClaudeChatHost implements ChatHost {
     if (this.path === path) return;
     const reread = !(options.carried && this.path);
     this.path = path;
-    if (reread && existsSync(path)) {
-      for (const line of readFileSync(path, "utf8").split("\n")) {
-        if (!line.trim()) continue;
-        try {
-          const entry = JSON.parse(line);
-          this.entries.push({ type: "custom", customType: entry.type, data: entry.data });
-        } catch {
-          // A torn last line: the rest stands.
-        }
-      }
-    }
+    if (reread) for (const entry of readSidecar(path)) this.entries.push({ type: "custom", customType: entry.type, data: entry.data });
     const pending = this.buffered;
     this.buffered = [];
-    for (const entry of pending) this.write(entry);
+    for (const entry of pending) writeSidecar(path, entry);
+    if (this.staged) {
+      try {
+        rmSync(this.staged, { force: true });
+      } catch (error) {
+        process.stderr.write(`claude-driver: the staged sidecar could not be removed: ${String(error)}\n`);
+      }
+      this.staged = undefined;
+    }
   }
 
   appendEntry(type: string, data: unknown): void {
     this.entries.push({ type: "custom", customType: type, data });
-    if (this.path) this.write({ type, data });
-    else this.buffered.push({ type, data });
-  }
-
-  private write(entry: { type: string; data: unknown }): void {
-    mkdirSync(dirname(this.path!), { recursive: true });
-    appendFileSync(this.path!, `${JSON.stringify({ ...entry, time: new Date().toISOString() })}\n`);
+    if (this.path) return writeSidecar(this.path, { type, data });
+    this.buffered.push({ type, data });
+    if (this.staged) writeSidecar(this.staged, { type, data });
   }
 
   transcript(): readonly HostEntry[] {

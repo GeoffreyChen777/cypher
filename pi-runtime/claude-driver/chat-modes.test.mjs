@@ -5,7 +5,7 @@
 // direct calls' permission path (an owner question under the script's call). The sandbox here is
 // a stand-in; driver.staged.test.mjs runs the real @earendil-works/pi-codemode.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -13,6 +13,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { Driver, transcriptDir } from "./driver.ts";
 import { chatModes, EXPLAIN_GIVEN_ENTRY, SCRIPTS_GIVEN_ENTRY } from "./chat-modes.ts";
+import { stagedSidecarName } from "./claude-host.ts";
 import { withoutCodemodeHeader } from "./mapper.ts";
 import { claudeAppend, FILE_REFERENCES, projectContext } from "../features/prompt-blocks.ts";
 import { codemodeTool, SCRIPTS_OFF_TEXT } from "../tools/codemode.ts";
@@ -302,6 +303,41 @@ test("/scripts on a Claude chat: Pi's replies, a call refused while off, the mod
   assert.deepEqual(sidecar.filter((entry) => entry.type === "cypher-codemode.state").map((entry) => entry.data), [{ version: 1, enabled: false }, { version: 1, enabled: true }]);
   assert.deepEqual(sidecar.filter((entry) => entry.type === SCRIPTS_GIVEN_ENTRY).map((entry) => entry.data.enabled), [false, true], "the first message tells it off, the next on");
   driver.close();
+});
+
+test("/scripts off before the chat's first prompt: kept in its staged sidecar (the engine's / menu reads it, the next driver gets it back), moved into the session's sidecar at init", async () => {
+  const chatId = "chat-staged-1";
+  const dir = transcriptDir(scratch, claudeDir);
+  assert.equal(stagedSidecarName(chatId), `cypher-chat-${chatId}.cypher.jsonl`, "Rust's transcript::staged_sidecar_file names the same file");
+  assert.equal(stagedSidecarName("../x"), undefined, "a chat id that is not one file name stages nothing");
+  const staged = join(dir, stagedSidecarName(chatId));
+  const first = harness({ chatId });
+  await first.driver.handle({ type: "start", config: { cwd: scratch, configDir: claudeDir } });
+  await first.driver.handle({ type: "send", uuid: "p-1", text: "/scripts off" });
+  await settle();
+  assert.equal(first.events("done").at(-1).result, "Scripts off.");
+  const lines = () => readFileSync(staged, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(lines().map((entry) => [entry.type, entry.data]), [["cypher-codemode.state", { version: 1, enabled: false }]]);
+  first.driver.close();
+  // The engine restarted the driver before any prompt: the switch is still off.
+  const { driver, sdk, modes } = harness({ chatId });
+  await driver.handle({ type: "start", config: { cwd: scratch, configDir: claudeDir } });
+  assert.equal(modes.scriptsEnabled(driver), false);
+  sdk.state.feed(init("sess-staged"));
+  await driver.handle({ type: "send", uuid: "p-2", text: "go" });
+  await settle();
+  assert.match(sdk.state.pushed.at(-1).message.content[0].text, /turned scripts off/);
+  assert.equal(existsSync(staged), false, "moved into the session's sidecar");
+  const sidecar = readFileSync(join(dir, "sess-staged.cypher.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(sidecar.filter((entry) => entry.type === "cypher-codemode.state").map((entry) => entry.data), [{ version: 1, enabled: false }]);
+  // A resumed chat never stages.
+  const resumed = harness({ chatId: "chat-staged-2" });
+  await resumed.driver.handle({ type: "start", config: { cwd: scratch, configDir: claudeDir, resume: "sess-staged" } });
+  await resumed.driver.handle({ type: "send", uuid: "p-3", text: "/scripts on" });
+  await settle();
+  assert.equal(existsSync(join(dir, stagedSidecarName("chat-staged-2"))), false);
+  driver.close();
+  resumed.driver.close();
 });
 
 test("codemode: a nested bash that needs approval asks the owner under the script's call; the script goes on with its answer", async () => {

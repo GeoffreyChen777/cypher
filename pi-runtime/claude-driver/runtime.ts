@@ -120,6 +120,8 @@ export async function runDriver({ runtime }: { runtime: string }): Promise<void>
       return chatPermissions({ agentDir, cwd: config.cwd, enabled: permissionControlEnabled(agentDir) });
     },
     agentDir: getAgentDir(),
+    // The engine names the chat (spawn.rs `CYPHER_CHAT_ID`): its staged sidecar before a session exists.
+    chatId: process.env.CYPHER_CHAT_ID || undefined,
     // Translation (§7.1): settings from the agent dir's translation.json, as on Pi; the
     // translation model through the SDK (claude-bridge) or Pi's model runtime (models.ts).
     async translation(self: Driver) {

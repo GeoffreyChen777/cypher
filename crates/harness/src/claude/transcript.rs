@@ -52,6 +52,19 @@ pub fn sidecar_file(root: &Path, cwd: &str, session_id: &str) -> PathBuf {
     project_dir(root, cwd).join(format!("{session_id}.cypher.jsonl"))
 }
 
+/// A chat's staged sidecar before its first session: what its switches were
+/// set to before any prompt (a `/scripts off` first) waits there until CC
+/// names the session, then the driver moves it into `<id>.cypher.jsonl`
+/// (`claude-host.ts` `stagedSidecarName`, the same name). `None` for an id
+/// that is not one plain file name: the driver stages nothing for it.
+pub fn staged_sidecar_file(root: &Path, cwd: &str, chat_id: &str) -> Option<PathBuf> {
+    let plain = !chat_id.is_empty()
+        && chat_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    plain.then(|| project_dir(root, cwd).join(format!("cypher-chat-{chat_id}.cypher.jsonl")))
+}
+
 /// One top-level entry of a CC transcript (sidechains and bookkeeping
 /// lines skipped).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,6 +271,19 @@ mod tests {
         .into_iter()
         .map(line)
         .collect()
+    }
+
+    #[test]
+    fn a_chat_with_no_session_stages_its_sidecar_under_the_driver_s_name() {
+        let root = Path::new("/r/.claude");
+        assert_eq!(
+            staged_sidecar_file(root, "/home/b/work/proj", "chat-1_A"),
+            Some(PathBuf::from(
+                "/r/.claude/projects/-home-b-work-proj/cypher-chat-chat-1_A.cypher.jsonl"
+            ))
+        );
+        assert_eq!(staged_sidecar_file(root, "/w", "../x"), None);
+        assert_eq!(staged_sidecar_file(root, "/w", ""), None);
     }
 
     #[test]

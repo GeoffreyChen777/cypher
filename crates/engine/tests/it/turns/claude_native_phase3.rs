@@ -779,6 +779,50 @@ async fn the_slash_menu_reads_and_sets_a_native_chats_fast_mode() {
     );
 }
 
+/// commands.md §11.1: a `/scripts off` sent before a native chat's first
+/// prompt has no session sidecar to land in; the driver stages it in the
+/// chat's own file and the `/` menu reads that one until CC names a session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_slash_menu_reads_a_switch_set_before_the_first_prompt() {
+    let rig = rig();
+    rig.create_chat("fresh", "claude-code", "claude-haiku-5-5", None)
+        .await;
+    rig.core
+        .workspace
+        .set_chat_runtime("fresh", cypher_proto::CLAUDE_SDK_RUNTIME)
+        .unwrap();
+    let call = || {
+        rig.client.call(
+            cypher_rpc::methods::PI_SESSION_MODES,
+            serde_json::json!({ "chatId": "fresh" }),
+        )
+    };
+    assert_eq!(call().await.expect("PiSessionModes")["codemode"], true);
+    // The chat's cwd as the driver gets it (`~` expanded).
+    let cwd = rig.chat("fresh").cwd.unwrap_or_default();
+    let cwd = match cwd.strip_prefix('~') {
+        Some(rest) => format!("{}{rest}", std::env::var("HOME").unwrap()),
+        None => cwd,
+    };
+    let staged =
+        cypher_harness::claude::transcript::staged_sidecar_file(&rig.cc_root, &cwd, "fresh")
+            .unwrap();
+    assert_eq!(
+        rig.core.sessions.claude_sidecar_file("fresh"),
+        Some(staged.clone()),
+        "no session yet: the staged sidecar"
+    );
+    write(
+        &staged,
+        "{\"type\":\"cypher-codemode.state\",\"data\":{\"version\":1,\"enabled\":false},\"time\":\"t\"}\n",
+    );
+    assert_eq!(
+        call().await.expect("PiSessionModes")["codemode"],
+        false,
+        "the staged sidecar's switch"
+    );
+}
+
 async fn modes(rig: &Rig) -> serde_json::Value {
     rig.client
         .call(

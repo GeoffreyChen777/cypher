@@ -813,31 +813,39 @@ impl SessionsEngine {
     }
 
     /// A native Claude chat's policy sidecar (`<id>.cypher.jsonl` next to
-    /// its CC transcript, §10), where its Fast mode state lives (§7.1).
-    /// `None` for any other chat, or before its first session. Blocking.
+    /// its CC transcript, §10), where its Fast mode state and its `/`
+    /// switches live (§7.1, commands.md §11.1); before its first session,
+    /// the chat's staged sidecar, where the driver keeps a switch set before
+    /// any prompt. `None` for any other chat. Blocking.
     pub fn claude_sidecar_file(&self, chat_id: &str) -> Option<std::path::PathBuf> {
         let chat = self.inner.workspace()?.chat(chat_id).ok().flatten()?;
         if !chat.is_claude_native() {
             return None;
         }
-        let (session_id, cwd) = self.inner.known_harness_session(chat_id)?;
-        if session_id.is_empty() {
-            return None;
-        }
-        let cwd = if cwd.is_empty() {
+        let chat_cwd = || {
             chat.cwd
                 .as_deref()
                 .map(crate::git::repos::expand_home)
                 .unwrap_or_default()
-        } else {
-            cwd
         };
         let root = self.native_store()?.cc_root()?;
-        Some(cypher_harness::claude::transcript::sidecar_file(
-            &root,
-            &cwd,
-            &session_id,
-        ))
+        match self
+            .inner
+            .known_harness_session(chat_id)
+            .filter(|(session_id, _)| !session_id.is_empty())
+        {
+            Some((session_id, cwd)) => {
+                let cwd = if cwd.is_empty() { chat_cwd() } else { cwd };
+                Some(cypher_harness::claude::transcript::sidecar_file(
+                    &root,
+                    &cwd,
+                    &session_id,
+                ))
+            }
+            None => {
+                cypher_harness::claude::transcript::staged_sidecar_file(&root, &chat_cwd(), chat_id)
+            }
+        }
     }
 
     /// Whether `chat_id` is a native Claude chat.

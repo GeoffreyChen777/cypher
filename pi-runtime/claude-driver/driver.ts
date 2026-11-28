@@ -24,7 +24,7 @@ import type { CodemodeApi } from "../tools/codemode.ts";
 import { sdkServer } from "../tools/sdk.ts";
 import type { SdkApi } from "../tools/sdk.ts";
 import type { CypherTool, ToolResult } from "../tools/tool.ts";
-import { ClaudeChatHost, ClaudePolicy, dialogUi } from "./claude-host.ts";
+import { ClaudeChatHost, ClaudePolicy, dialogUi, stagedSidecarName } from "./claude-host.ts";
 import type { ChatModes, ModeReply } from "./chat-modes.ts";
 import { ChatFastMode } from "./fast-mode.ts";
 import type { ChatTranslation } from "./translation.ts";
@@ -154,6 +154,8 @@ export interface DriverDeps {
   codemode?: CodemodeApi;
   /** The driver closes (before it exits): the subagents' channel ends. */
   closed?(driver: Driver): void;
+  /** The chat's id (runtime.ts passes CYPHER_CHAT_ID, which the engine sets): names its staged sidecar. */
+  chatId?: string;
 }
 
 /** A prompt that is a slash command: its name and the text after it. */
@@ -393,6 +395,9 @@ export class Driver {
       allowedTool: (name) => this.allowedTool(name),
       permissionOf: (id) => this.policy!.permissionOf(id),
     });
+    // A chat with no session yet keeps its entries in its staged sidecar until CC names one.
+    const staged = config.resume ? undefined : stagedSidecarName(this.deps.chatId ?? "");
+    if (staged && this.persists) this.chatHost.stage(join(transcriptDir(cwd, config.configDir), staged));
     if (config.resume && this.persists) {
       this.chatHost.attach(join(transcriptDir(cwd, config.configDir), `${config.resume}.cypher.jsonl`));
       try {
