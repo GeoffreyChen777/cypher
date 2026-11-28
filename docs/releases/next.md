@@ -73,6 +73,21 @@ the Runtime update and checks for it every 30 minutes.
 - **Settings → Agents no longer lists pi-agent-squad**: subagents are no
   longer a package you can switch off.
 
+## The `/` menu
+
+- **One `/` menu for every chat.** Pi chats and Claude chats list the same
+  commands, in the same groups. A command the chat's agent can't run yet
+  (`/explain`, `/scripts` and `/goal` in Claude chats, `/export-html`)
+  is shown greyed with the reason, and choosing it sends nothing.
+- **`/permissions` and `/fast` work in every chat:** pick a level or type
+  `/permissions full`; `/fast on` and `/fast off` set Fast mode (`/fast`
+  alone still switches it).
+- **Claude Code's own commands don't run in Claude chats** (`/clear`,
+  `/model`, `/context` and the rest change things behind Cypher's back);
+  `/compact` does. A message that starts with a path is still sent as text.
+- Settings → Commands lists your Pi Runtime's own commands (extensions,
+  prompt templates, skills) under "Pi only".
+
 ## Phone
 
 - **Claude chats work fully on the iPhone:** send, steer, Stop, answer

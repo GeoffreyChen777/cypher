@@ -1,8 +1,9 @@
 # Cypher-level commands: one command table for every runtime
 
 Status: design (2026-11-28, step 1 of the plan "Cypher-level commands"), on
-`cypher/runtime-refactor-commands` from `cypher/runtime-refactor` @ `6a03a72f`. Nothing here is
-built yet. Companion to [runtimes.md](runtimes.md) (the native Claude runtime, §6 Cypher tools,
+`cypher/runtime-refactor-commands` from `cypher/runtime-refactor` @ `6a03a72f`. Step 2 (§2, the
+command table and both clients) is built: see [§8](#8-step-2-notes-2026-11-28); §3–§5 are not
+yet. Companion to [runtimes.md](runtimes.md) (the native Claude runtime, §6 Cypher tools,
 §7 prompt addendum, §15.x delivery notes).
 
 Owner's words: "斜线命令列表，比如 /compact，应该对任何运行时都统一吧。不然我用不同的模型，会需要记住不同的命令。"
@@ -745,3 +746,141 @@ Decided by default; please confirm or overrule.
   (`crates/proto/src/agent.rs:683-686`); nothing in the engine reads it.
 - Web search is two implementations with two names per runtime (four tools), not one name
   today.
+
+## 8. Step 2 notes (2026-11-28)
+
+Built on `cypher/runtime-refactor-commands` from `757ad196`, commit only.
+
+### 8.1 What was built
+
+- **Proto** (`crates/proto/src/agent.rs`): `SlashCommand` gains `kind`, `unavailable`, `choices`,
+  `group`, `icon`, `badge`, `shownByDefault`, `run`, all optional and skipped when empty;
+  `CommandKind` (`cypher`, `runtime`, `custom`, `private`, and `unknown` for a later host's kind,
+  `#[serde(other)]`); `CommandChoice`. `SlashCommand` derives `Default`.
+- **Engine**: `crates/engine/src/commands.rs` (`table_listing`, `route`, `engine_command_name`) and
+  `crates/engine/src/commands/table.rs` (`TABLE`, one `CommandDef` per §2.2 row with a `Run` per
+  runtime: `Engine`, `Shared`, `Client {pass}`, `Runtime(how)`, `Unavailable(reason)`).
+  `ListCommands` takes `chatId?` and `table?` (`ListCommandsParams`,
+  `crates/engine/src/rpc/harnesses.rs`). `SessionsEngine::engine_route`/`answer_command`
+  (`crates/engine/src/session/engine/commands.rs`) run at the top of `dispatch_inner` and in
+  `steer_augmented`: the user entry as typed, then an assistant entry (idle) or the session
+  row's notice (a turn running). Engine-run in this step: `/permissions [ask|project|full]`
+  (writes the row's config and the signed launch record, as the picker's `setChatConfig`; a
+  live run picks the level up through the existing watcher, `live_level.rs`).
+- **Pi adapter**: unchanged harness; its column of the table plus Pi's discovered list.
+  `cypher-fast-mode.ts` takes `on|off` through the shared `features/fast-mode.ts`
+  (`fastArgument`, `FastModeSwitch.command`).
+- **Claude adapter**: `crates/harness/src/claude.rs` `CC_COMMANDS = ["compact"]`, sent as the
+  start config's `nativeCommands` (vector agent-events-v1 `start`). The driver
+  (`pi-runtime/claude-driver/driver.ts`) refuses `/x` when `x` is in `CLAUDE_CODE_COMMANDS` (the
+  probe's list of §2.3) or in the init's `slash_commands`, and not in `nativeCommands` (absent:
+  `["compact"]`): "`/context is a Claude Code command Cypher doesn't run.`" as the turn's reply.
+  `/fast on|off` through `claude-driver/fast-mode.ts` `command`.
+- **Vector** `protocol/vectors/commands-v1.json`: `table`, `piListed` (a Pi host's list),
+  `listings` (two legacy, two table replies), `render` (5 desktop, 6 iOS cases).
+- **Desktop** (`crates/ui`): `slash_menu::table_level` (the desktop rule), `is_table`,
+  `command_group`, `row_enabled`, `row_detail`, `command_icon`; `Choice` is owned and read from
+  the row (`choices(name, commands)`; an older host's list keeps the copies). With a table host
+  the composer's only action is Attach files; `/permissions`, `/memory`, `/fast` are rows
+  (choosing `/memory` opens memory, `/permissions` choices set the level here, `/fast` opens
+  `on`/`off`). A greyed row shows its reason in place of the description, no badge, no
+  chevron. `offers_permissions` covers native chats. `SHOWN_BY_DEFAULT` gains `permissions`
+  and `memory` (offered once per device; equal to the table's `shownByDefault`, tested).
+  `prefs::slash_commands::icon_for_key`, `CommandGroup::from_key`, `CommandGroup::PiOnly`
+  (Settings → Commands only: the table's `private` rows, "Pi only"). Every ListCommands the
+  desktop sends carries `table: 1`.
+- **iOS**: `SlashCommand` gains the fields; `SlashMenu.isTable`, `enabled`, `detail`,
+  `group(of:)`, `icon(for: SlashCommand)`, `icon(key:)`, `choices(for:in:)`, the table branch of
+  `sections`; `withComposerCommands` adds nothing to a table. `ListCommands` carries `table: 1`.
+  Picking a greyed row puts "`/name: reason`" in the composer's error line and types nothing.
+  `offersPermissions` covers native chats; the native-chat `/fast` toggle stays only for an
+  older host.
+
+### 8.2 Deviations from §2
+
+1. **`/fast` runs `shared`, not `engine`.** Both runtimes already answer a typed `/fast` through
+   the one shared module (the Pi extension; the driver's own intercept), and Pi has no live
+   `set_fast_mode` path to call from the engine. So the text goes to the runtime, and the
+   module gained `on|off`; one behaviour, no new Pi RPC. `SetChatFastMode` stays for the
+   older clients' action.
+2. **The legacy reply is the harness's list unchanged**, not "runnable table rows plus private
+   rows": byte for byte what a shipped client has always read (Pi: discovery + synthesized
+   built-ins; Claude: `NATIVE_COMMANDS`, the same five rows). The table's rows the legacy list
+   lacks (`permissions`, `memory`) are the shipped clients' own actions anyway.
+3. **A Pi row this device's Pi doesn't list is greyed** "Not in this device's Pi Runtime" in the
+   table reply (pi-goal turned off, an older Runtime). Routing still passes such text to Pi: it
+   must not spawn Pi's discovery per message.
+4. **Pi-private names typed in a Claude chat are not answered by the engine** (the engine has no
+   Pi list at routing time without discovery); they reach Claude Code as text. Only Claude
+   Code's own commands are refused, by the driver.
+5. **The driver's list is static plus the init's**: the first prompt goes to Claude Code before
+   its `system/init` arrives, so the probe's list (§2.3) stands in until then; the live run
+   showed the init adding names this build doesn't know (`slides`, `artifact-diagramming`),
+   which are refused from then on.
+6. **Only a person runs an engine command** (not in §2): a queued command written by the
+   engine's own agents (`author` set: plan, routine, peer, memory, subagent) that names an
+   engine-run command is rejected "`/permissions runs only when a person sends it`"
+   (`DocHost::execute`), and `/permissions` answers without changing anything in a child chat
+   (its prompts are its parent agent's words), a workspace thread (its bot's level) and a side
+   chat (its parent's level). Otherwise a model writing `/permissions full` into a plan step
+   or a subagent task would raise a level.
+7. **Choosing a greyed row**: the desktop does nothing (its reason is on the row already); the
+   phone shows the reason in the composer's error line.
+8. **iOS lists private rows when typed** (as build 51 does), not only "when turned on": the phone
+   has no Settings → Commands. The desktop lists them only when turned on.
+9. **Clients send `table: 1` without `chatId`.** Both cache the list per host and harness, so a
+   chat-specific reply would leak into other chats; the bot-thread filter stays the desktop's
+   own (`BOT_REFUSED_COMMANDS`). The engine takes `chatId` and greys what the chat refuses.
+10. **Typed `/memory` that reaches a host** (from the phone, or an older desktop) is answered
+    "`/memory: Opens on the desktop`" on both runtimes, where Pi used to get it as text.
+    `/provider`, `/login`, `/logout` still go to Pi on Pi chats (its provider-auth extension),
+    and are answered "Opens Settings on the desktop" on Claude chats.
+11. **Strings**: one description per row (Pi's where it had one; `compact` is "Compact the
+    conversation context", `fast` "Faster output on this chat's model", `goal` "Work toward one
+    objective until it is done"); new choices `fast on|off`, `scripts on|off` (Pi's `/scripts`
+    already took them).
+12. **Old-client decode** is `crates/proto/tests/commands_table.rs` (a copy of `ff27ee87`'s
+    three-field struct) and `CommandsTableTests.testShippedDecoderReadsEveryTableRow` on iOS,
+    not a row in `crates/doc/tests/old_client_decode.rs`: a ListCommands reply never goes
+    through the chat doc.
+
+### 8.3 What shipped clients see now
+
+- **Desktop 0.4.10** asks `ListCommands {harness}` and gets the harness's list exactly as before:
+  the same menu in Pi chats. Typed text reaches the new engine's routing: `/permissions full`
+  (0.4.10 applies it itself in a Pi chat and sends it as text from any other) now sets the
+  level; `/explain`, `/scripts`, `/goal` typed in a native chat get their reason instead of
+  reaching Claude Code; `/clear` and Claude Code's other commands are refused by the driver.
+- **iOS build 51** asks `ListCommands {"harness": "pi"}` and gets Pi's list as before; native chats
+  stay read-only on it (§2.4). A typed `/memory` in a Pi chat is now answered by the host
+  instead of going to the model. Nothing it decodes changed shape.
+
+### 8.4 Verification
+
+- Engine it `turns/commands_table.rs` (6): `table_matches_the_vector`,
+  `listings_match_the_vector`, `an_ordinary_chats_table_is_the_plain_one`, `routes_each_class`
+  (Pi and native Claude recorders: `/permissions` set/ask/bad word answered and applied,
+  `/explain` and `/memory` on Claude answered, `/compact`, `/fast on`, `/explain on` on Pi, a
+  private `/perm` and a path-led message reach the harness unchanged),
+  `a_command_during_a_turn_is_answered_beside_it` (Steer → notice, the running turn never gets
+  it), `only_a_persons_message_runs_an_engine_command`. Engine unit `commands::tests` (2).
+- Proto `tests/commands_table.rs` (3), ui `slash_menu` (`commands_table_render_vectors`,
+  `the_table_supplies_choices_glyphs_and_defaults`, `a_table_host_lists_the_composers_commands_as_rows`),
+  CypherTests `CommandsTableTests` (3), driver `modes.test.mjs` (3: `/fast on|off`, the guard,
+  an engine without `nativeCommands`), `cypher-fast-mode.test.mjs` (1).
+- Live, the source tree's driver against real Claude Code (CLI 2.1.321, SDK 0.3.321, haiku,
+  `persistSession: false`, script `target/step2/live/run.mjs`): `/context` answered "`/context is
+  a Claude Code command Cypher doesn't run.`" in 0.9 s with no Claude Code session started;
+  "`/tmp/step2-not-a-file.txt — reply with just the word PATH…`" answered `PATH`.
+- Not done: driving the desktop or iOS UI by hand (only the menu rules are tested); a live Pi
+  chat (the Pi side is the recording harness plus Pi's unchanged extension tests).
+
+### 8.5 Left for later steps
+
+- Step 3 flips `/goal` to `engine` on both runtimes (Claude's row is class 3 "Goals arrive with
+  the next update" until then; on Pi it is still pi-goal's).
+- Step 4: the `yours` group (custom commands) — clients map an unknown group key to Other until
+  then; Settings → Commands' editor.
+- Step 5: `/explain` and `/scripts` class 1 on Claude (vector flips).
+- `subagent-config`'s `tuning` glyph has no iOS twin (the phone falls back to the command glyph).
+
