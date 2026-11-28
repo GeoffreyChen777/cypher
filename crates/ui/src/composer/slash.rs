@@ -248,6 +248,17 @@ impl Composer {
     }
 
     /// Whether this composer writes into a bot's conversation.
+    /// The project of the chat this composer sends to (the selected chat's,
+    /// or the new-session canvas's pick): its custom commands are offered
+    /// (docs/design/commands.md §5.3).
+    pub(super) fn chat_space(&self, cx: &App) -> Option<String> {
+        let state = self.state.read(cx);
+        match state.selected_chat_row() {
+            Some(chat) => chat.space_id.clone(),
+            None => state.selected_space_row().map(|space| space.id.clone()),
+        }
+    }
+
     pub(super) fn in_bot_chat(&self, cx: &App) -> bool {
         matches!(self.transport, ComposerTransport::Main)
             && self
@@ -422,20 +433,25 @@ impl Composer {
             self.refilter_slash(cx);
             return;
         };
-        if self.slash_cache.contains_key(&harness) {
+        let cached = self.slash_cache.contains_key(&harness);
+        // A kept list serves the menu at once; each time the menu opens it is
+        // asked for again in the background, so commands the owner made on
+        // another device (docs/design/commands.md §5) show up.
+        if cached && !opened {
             self.slash.loading = false;
             self.refilter_slash(cx);
             return;
         }
-        if self.slash_prefetch.is_some() {
+        if !cached && self.slash_prefetch.is_some() {
             self.slash.loading = true;
             self.refilter_slash(cx);
             return;
         }
-        // First open for this harness: one ListCommands, targeted like file
-        // search (the chat/space host device owns the agent binary).
+        // First open for this harness (or a refresh of the kept list): one
+        // ListCommands, targeted like file search (the chat/space host
+        // device owns the agent binary).
         self.slash.request = self.slash.request.wrapping_add(1);
-        self.slash.loading = true;
+        self.slash.loading = !cached;
         self.refilter_slash(cx);
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             self.slash.loading = false;
@@ -468,7 +484,10 @@ impl Composer {
                     },
                     Err(err) => {
                         tracing::debug!(%err, "slash command discovery failed");
-                        composer.slash.error = Some(slash_error_message(&err));
+                        // A refresh that fails keeps the list it had.
+                        if !composer.slash_cache.contains_key(&harness) {
+                            composer.slash.error = Some(slash_error_message(&err));
+                        }
                     }
                 }
                 composer.refilter_slash(cx);
@@ -502,7 +521,14 @@ impl Composer {
                 };
                 let actions = self.slash_actions(self.slash.harness, cx);
                 if crate::composer::slash_menu::is_table(commands) {
-                    crate::composer::slash_menu::table_level(&actions, commands, shown, &query)
+                    let space = self.chat_space(cx);
+                    crate::composer::slash_menu::table_level(
+                        &actions,
+                        commands,
+                        shown,
+                        &query,
+                        space.as_deref(),
+                    )
                 } else {
                     crate::composer::slash_menu::command_level(&actions, commands, shown, &query)
                 }

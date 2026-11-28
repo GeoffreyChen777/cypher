@@ -329,11 +329,15 @@ pub fn table_level(
     commands: &[SlashCommand],
     shown: impl Fn(&str) -> bool,
     query: &str,
+    space: Option<&str>,
 ) -> Menu {
     let typed = !query.trim().is_empty();
     let visible: Vec<usize> = (0..commands.len())
         .filter(|&ix| {
             let command = &commands[ix];
+            if command.kind == Some(CommandKind::Custom) {
+                return custom_offered(commands, ix, space);
+            }
             shown(&command.name) || (typed && command.kind != Some(CommandKind::Private))
         })
         .collect();
@@ -371,6 +375,23 @@ pub fn table_level(
     }
     menu.preferred = preferred(&menu, query, ranked.first().copied());
     menu
+}
+
+/// Whether the custom command row `ix` is offered in a chat of `space`
+/// (docs/design/commands.md §5.3): always listed, the owner's own; a
+/// project's only in that project's chats, where it hides the owner's row
+/// of the same name.
+pub fn custom_offered(commands: &[SlashCommand], ix: usize, space: Option<&str>) -> bool {
+    let command = &commands[ix];
+    match command.space_id.as_deref() {
+        Some(own) => space == Some(own),
+        None => !commands.iter().any(|other| {
+            other.kind == Some(CommandKind::Custom)
+                && other.name == command.name
+                && other.space_id.is_some()
+                && other.space_id.as_deref() == space
+        }),
+    }
 }
 
 /// A command row's group: the table's, else (an older host) by its name.
@@ -810,6 +831,7 @@ mod tests {
                 &commands,
                 |name| shown.iter().any(|s| s == name),
                 case["query"].as_str().unwrap(),
+                case["spaceId"].as_str(),
             );
             let mut groups: Vec<serde_json::Value> = Vec::new();
             for row in &menu.rows {
@@ -905,12 +927,18 @@ mod tests {
     fn a_table_host_lists_the_composers_commands_as_rows() {
         let vector = commands_vector();
         let commands = listing(&vector, "table, Claude");
-        let menu = table_level(&[Action::Attach], &commands, |name| name == "memory", "");
+        let menu = table_level(
+            &[Action::Attach],
+            &commands,
+            |name| name == "memory",
+            "",
+            None,
+        );
         assert_eq!(
             names(&menu, &commands),
             ["# Message", "Attach files", "# Conversation", "memory"]
         );
-        let menu = table_level(&[Action::Attach], &commands, |_| false, "perm");
+        let menu = table_level(&[Action::Attach], &commands, |_| false, "perm", None);
         assert_eq!(names(&menu, &commands), ["# Agent modes", "permissions"]);
         let facts = Facts {
             permission: Some(SandboxLevel::DangerFullAccess),

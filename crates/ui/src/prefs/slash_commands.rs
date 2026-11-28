@@ -95,6 +95,8 @@ pub enum CommandGroup {
     AgentModes,
     Subagents,
     Skills,
+    /// The owner's custom commands (docs/design/commands.md §5).
+    Yours,
     Other,
     SettingsShortcuts,
     /// This page only: a host's Pi commands outside the command table
@@ -104,11 +106,12 @@ pub enum CommandGroup {
 
 impl CommandGroup {
     /// The `/` menu's groups, in order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Conversation,
         Self::AgentModes,
         Self::Subagents,
         Self::Skills,
+        Self::Yours,
         Self::Other,
         Self::SettingsShortcuts,
     ];
@@ -121,6 +124,7 @@ impl CommandGroup {
             "agentModes" => Self::AgentModes,
             "subagents" => Self::Subagents,
             "skills" => Self::Skills,
+            "yours" => Self::Yours,
             "other" => Self::Other,
             "settingsShortcuts" => Self::SettingsShortcuts,
             _ => return None,
@@ -134,6 +138,7 @@ impl CommandGroup {
             Self::AgentModes => "Agent modes",
             Self::Subagents => "Subagents",
             Self::Skills => "Skills",
+            Self::Yours => "Your commands",
             Self::Other => "Other",
             Self::SettingsShortcuts => "Settings shortcuts",
             Self::PiOnly => "Pi only",
@@ -146,6 +151,7 @@ impl CommandGroup {
             Self::AgentModes => "Change how the agent works.",
             Self::Subagents => "Inspect and manage subagent runs.",
             Self::Skills => "Send a message with one skill's instructions loaded.",
+            Self::Yours => "Your own prompts, in every chat on every runtime and device.",
             Self::Other => "From other extensions and prompt templates.",
             Self::SettingsShortcuts => "Open or repeat what a Settings page already does.",
             Self::PiOnly => {
