@@ -157,3 +157,97 @@ struct QuestionAnswerDraft {
         }
     }
 }
+
+/// A question card's state across its pages: the page it is on, the draft
+/// and which pages write their own answer. The composer's QuestionPanel and
+/// the Needs you card (`AskingQuestionForm`) both run this one model, so a
+/// question answered either way goes back the same (`answers`).
+struct QuestionFlow {
+    private(set) var page = 0
+    var draft = QuestionAnswerDraft()
+    /// Pages whose "Write an answer" was chosen: their field shows.
+    private(set) var customAnswers: Set<String> = []
+
+    /// One page as a card draws it.
+    struct Page {
+        /// The question as it came (answers are keyed on it).
+        let wire: UserInputQuestion
+        let presentation: QuestionPresentation
+        /// Its display form: listed options become a real multi-select.
+        let question: UserInputQuestion
+        let index: Int
+        let count: Int
+
+        var isLast: Bool { index >= count - 1 }
+    }
+
+    /// What Next/Send did.
+    enum Step: Equatable {
+        /// Not ready: nothing picked or typed.
+        case stay
+        /// On to the next page.
+        case next
+        /// Every page is answered: send these.
+        case send([UserInputAnswer])
+    }
+
+    func current(_ questions: [UserInputQuestion]) -> Page? {
+        guard !questions.isEmpty else { return nil }
+        let index = min(max(page, 0), questions.count - 1)
+        let wire = questions[index]
+        let presentation = QuestionPresentation(wire)
+        return Page(
+            wire: wire, presentation: presentation, question: presentation.displayQuestion(wire), index: index,
+            count: questions.count)
+    }
+
+    func answered(_ page: Page) -> Bool { draft.hasAnswer(for: page.question) }
+
+    /// A blank optional comment may go on (it sends the pick as is).
+    func canContinue(_ page: Page) -> Bool { answered(page) || page.presentation.isOptionalComment }
+
+    func primaryTitle(_ page: Page) -> String {
+        if !page.isLast { return "Next" }
+        return page.presentation.isOptionalComment && !answered(page) ? "Skip" : "Send answer"
+    }
+
+    /// The page takes typed text: it has no options, or its own answer was
+    /// asked for.
+    func showsField(_ page: Page) -> Bool {
+        page.question.options.isEmpty || customAnswers.contains(page.question.id)
+    }
+
+    /// A way to write an answer beside the options. The dialog's own
+    /// custom-response sentinel is already one, so it gets no second.
+    func offersWriteAnswer(_ page: Page) -> Bool {
+        !showsField(page) && !page.question.options.contains(QuestionPresentation.customAnswerOption)
+    }
+
+    func isPicked(_ option: String, on page: Page) -> Bool {
+        draft.picked[page.question.id, default: []].contains(option)
+    }
+
+    mutating func select(_ option: String, on page: Page) {
+        customAnswers.remove(page.question.id)
+        draft.select(option, for: page.question)
+    }
+
+    mutating func writeAnswer(on page: Page) {
+        draft.picked[page.question.id] = []
+        customAnswers.insert(page.question.id)
+    }
+
+    mutating func back() {
+        if page > 0 { page -= 1 }
+    }
+
+    /// Next or Send on the current page.
+    mutating func advance(_ questions: [UserInputQuestion]) -> Step {
+        guard let current = current(questions), canContinue(current) else { return .stay }
+        if !current.isLast {
+            page = current.index + 1
+            return .next
+        }
+        return .send(draft.answers(for: questions))
+    }
+}
