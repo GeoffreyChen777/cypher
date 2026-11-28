@@ -46,7 +46,9 @@ the Runtime update and checks for it every 30 minutes.
   Claude no longer has a web search fallback: it only served Claude chats on
   Pi's bridge, which is gone. Chats on other models search with their own
   model, as before.
-- **Your Settings → Agents → System prompt now reaches Claude chats** too.
+- **Your Settings → Agents → System prompt now reaches every chat:** Claude
+  chats too, and chats with memory on, where it was left out before (on Pi
+  as well). Only a subagent's or a bot's own prompt replaces it.
 - **Translation and permission review on a Claude model keep working** in
   chats on other models: they run as a short separate request on your
   Claude subscription.

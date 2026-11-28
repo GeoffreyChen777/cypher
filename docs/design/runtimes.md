@@ -1768,3 +1768,124 @@ invocations, 363 tests, all pass (`~/.cypher-development/runtime-refactor/packag
 - Mid-turn, a command's text is a notice on Claude (the driver's `/fast` rule since §15.5); the
   Pi harness folds a command's notify during a run into the turn's text
   (`session/ui.rs`, `steer_call.is_command()`). Left as `/fast` has it.
+
+### 15.17 Refactor step 5: final verification (2026-11-28)
+
+On `cypher/runtime-refactor-work` from `209712b6` (equal to `cypher/runtime-refactor`), commit
+only. Every gate from a clean target, then the live checklist in a private dev instance. Two
+live items failed on real bugs; both are fixed in their own commits (below), with tests, and the
+affected gates and live items were run again.
+
+**Gates** (`cargo clean` first; lean builds, one cargo and one xcodebuild at a time):
+
+| Gate | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --workspace --all-targets -- -D warnings` | clean (again after both fixes) |
+| `cargo test --workspace --no-fail-fast` | 47 test binaries: 2,839 passed, 6 failed, 11 ignored. The 6 are the sandbox-only tests (`repos_diffs_terminals`: `open_terminal_expands_a_project_less_chats_tilde_cwd`, `rpc_terminals_open_in_the_chat_checkout`, `terminal_e2e_replay_live_resize_exit`, `terminal_guards_input_size_and_cwd`, `diff_sync_publishes_and_updates_chat_branch`; `device_routing::terminal_stream_proxies_over_the_relay`); outside the sandbox all 26 tests of those two modules pass. Per crate: cypher-harness 110 + claude 19 + mock 6 + pi 66 + shell_env 1; cypher-proto 128 + 9; cypher-rpc 19 + 26 (2 ignored); cypher-doc 135 + 2 + 3; cypher-engine lib 455 (2 ignored), `it` 360 + 6; cypher-ui 1,278 (1 ignored) |
+| after the fixes | cypher-harness 110 + 19 + 6 + 66 + 1; cypher-engine lib 455, `it` 366 (all, run outside the sandbox) |
+| `npm --prefix pi-runtime test` | 536 / 0 fail; 537 / 0 after the fix |
+| `scripts/check.sh runtime` | green (536 + `bot-tools.test.mjs` 7); again after the fix (537 + 7) |
+| `scripts/package-pi-runtime.sh`, every staged suite | 26 test invocations, 363 tests, all pass; after the fix 364, all pass (`~/.cypher-development/runtime-refactor/package-final/`, the post-fix package) |
+| `swift-format lint --strict` (as `scripts/check.sh ios`, 331 files) | clean |
+| CypherTests, one full run, simulator C7911523 (iPhone 17 Pro, iOS 27.2) | 748 tests, 0 failures |
+| `python3 scripts/tests/check-doc-links.py` | clean |
+
+**Setup.** Instance `runtime-refactor` in dev mode (`~/.cypher-development/dev-{engine,ui}-runtime-refactor`),
+local Edge (`apps/edge`, `wrangler dev` on 27640), Claude Haiku 5.5 at Low on the owner's
+subscription, permission control switched on (`SetPiPermissionSettings`, `enabled: true`). The
+Runtime reached the instance through the engine's own update path, not `CYPHER_PI_RUNTIME_DIR`:
+`CYPHER_PI_RUNTIME_BASE_URL` named a local manifest server. First the phase 3 engine binary
+(`c5bcf468`, Claude chats on Pi's bridge by default, as on 0.4.10) on a fresh data dir installed
+phase 3's Runtime package (1.5.2.6 with the bridge and pi-agent-squad) and made the legacy
+chats; then this HEAD's engine found `package-final` (relabelled 1.5.2.7 in `runtime.json` and
+the manifest, no `minimumCypherVersion` because HEAD still reports 0.4.10), installed it by itself
+20 s after boot, and its activation removed the bridge, its web-search package and the squad
+from Pi's `settings.json` and added `cypher-subagents.ts`. (A first attempt with
+`CYPHER_PI_RUNTIME_DIR` switched between the two stage directories left the old paths in
+`settings.json`, so Pi loaded the squad next to the new extension: `Tool "subagent" conflicts`.
+That is a dev-override artefact: only an install prunes, as `prune_stale_managed_packages`
+says.) No provider outside the Claude subscription exists on a fresh instance, so the Pi side ran
+on a **mock provider**: a `models.json` provider `mocklm` (`openai-completions`) pointing at a
+scripted local server that answers, issues tool calls written in the prompt, and logs every
+request it gets. iOS: the `CypherDev` bundle on C7911523, driven by `ScreenshotRigUITests` in
+`CYPHER_SHOT_BUNDLE` mode. Shots: `~/.cypher-development/runtime-refactor/shots/`; helpers, logs
+and the mock: `…/runtime-refactor/step5/`.
+
+**Live items.** *Seen* = observed live (screen, or the engine's/mock's/CC's records where named);
+*tested only* = not observed live, covered by tests.
+
+| # | Item | Result |
+|---|---|---|
+| §15.11-1 | iOS on a native chat | **Seen** (`ios-10a`–`ios-10e`): sent from the phone, the chat turned native on its first run; chip "Claude Haiku 5.5 1M · Low"; `ask_user` panel (Red/Blue) answered from the phone; a steer during `sleep 25` honoured ("Your colour is Blue." + "KIWI"); Stop during `sleep 120` ("Ran 1 command · 1 failed", no `sleep 120` left on the Mac). |
+| §15.11-2 | Fork and Restart from here | **Seen.** Fork from the desktop (`b6-fork-1`, `b6-fork-2`): "legacy-bridge — Fork" answered TULIP-42 on its own CC session (`aeed8484…`). Restart from here from the phone (`ios-02-restart-b`): the message came back to the composer, resent, new CC session `6940c95e…` instead of `742a5c33…`. On the desktop two clicks on the hover icon only showed its tooltip through the dev driver (not pursued). |
+| §15.11-3 | Compact | **Seen** (`s11-03-*`): `/compact` offered in the desktop `/` menu ("3% used") and on the phone (`ios-06-slash`); sent from the menu → "Context compacted". |
+| §15.11-4 | Interrupt mid-tool | **Seen** from the phone (item 1). |
+| §15.11-5 | `kill -9` of the driver | **Seen** (RPC + `s11-05-09-…`): driver found by `CYPHER_CHAT_ID`, its group (driver + CC child) gone after the kill; the next send resumed the same CC session `e6ee61c8…` and answered TULIP-42. |
+| §15.11-6 | 15-minute bash | **Seen** (`s11-06-long-bash`): "Worked for 15m 10s", LONG-DONE. |
+| §15.11-7 | Parallel subagents from a native parent | **Seen** (`s11-07-cc-parent*`): a Claude child with no model (ran `claude-code` / `claude-haiku-5-5` / Low, `claude-sdk`) and a Pi child on `mocklm/mock-1`, started in one message; the Claude parent's board lists both and opens them. |
+| §15.11-8 | Background result after the parent's driver closed | **Failed, then fixed and seen** (Pi and Claude). Pi parent, Pi process SIGTERMed while its background child ran: the child chat got an `interrupt` and the next process delivered "[background subagent error] … aborted from its Cypher session". Fix `151b69c7`. After it: Pi (`b3-pi-background-after-fix`; mock log: "[background subagent done] …" right after the next prompt) and Claude (`s11-08-…`: driver SIGTERMed, child finished, the next send got "the background subagent (run 04ec501d) finished", quoted). |
+| §15.11-9 | Claude → Pi → Claude | **Seen** (`s11-05-09-…`, mock log): pick `mocklm/mock-1` → "Continued on Pi from the earlier conversation"; the mock received the chat's bridge-era Pi session plus a `<cypher-handoff>` brief of the Claude turns (TULIP-42 in it); back on Haiku → "Continued on Claude Code from the earlier conversation", same CC session `e6ee61c8…`, answered KIWI-31 (given on the Pi side). |
+| §15.11-10, B1 | Legacy bridge chat → native | **Seen** (`b1-legacy-handoff`): made by the phase 3 engine on Pi's bridge (one Haiku turn, "remember TULIP-42"), engine replaced, Runtime upgraded, no `harness-prefs.json`; the next send with the old client's pick (`pi` + `claude-bridge/claude-haiku-5-5`) ran natively (`claude-sdk`), "Continued on Claude Code from the earlier conversation", answered TULIP-42. |
+| §15.11-11, B4 | Translation both ways, "请解释一下递归" | **Seen.** Claude chat (`b4-translation-claude`): sidecar `cypher-translation-input` `translated: "Please explain recursion."`, the answer shown in Chinese. Pi chat on the mock with Claude Haiku as the translation model (`b4-translation-pi`): the mock received "Please explain recursion.", its English answer came back in Chinese (`append` mode). |
+| §15.11-12 | Fast mode from the `/` menu | **Seen** (`s11-12-*`): `/fast` toggled from the desktop menu → "Fast mode enabled."; the menu then reads `/fast` On (and `/orchestrate` On). The `extra_usage_disabled` warning was not looked for. |
+| §15.11-13, B5 | Artifact publish and delete ask | **Seen** (`b5-artifact-*`): publish asked (Allow once), delete asked (Allow once); `https://claude.ai/artifact/UeHAHTdTnAmLVRvdDsqWXa` deleted ("the link no longer works"). |
+| §15.11-14 | A Pi chat unchanged | **Seen**: `pi-plain` (made by the phase 3 engine on the mock) still `pi` / no runtime marker after the upgrade, and answers. |
+| B2 | Pi web search on a non-Claude model | **Partly seen, mock only.** No non-Claude provider: `web_search` from the mock chat answered "The current model mock-1 (mocklm/openai-completions) does not support native web search … will not switch to another configured model" (the §15.14 rule). A model that searches with itself (GPT) was not available: **tested only** (`web-search.staged.test.mjs`). A first attempt read `PI_WEB_SEARCH_CONFIG` leaked from the agent session's own environment into the dev engine (see the pitfall below), not a product path. |
+| B3 | Pi subagents on the new tool | **Seen** (mock Pi parent, `b3-*`, `ios-03-*`): two parallel sync children (no model → the parent's Mock LM 1, the B3 no-model case on Pi), a background child, the desktop inspector rows and the phone's (`subagent-open-<run>`) opening the child chats. Commands: `/subagents` and `/subagent-status` answered on the Pi chat and on a native chat (sent as typed text); `/orchestrate on`: on Pi the next request's system prompt carried the orchestrator prompt (mock log); on Claude the model answered "ON" quoting the note ("The owner turned adaptive orchestration on (/orchestrate on) for this chat."); the menus' On badge (`s11-12-slash-after`). A Claude parent answering a child's `send_message` (§15.16): **seen**, Haiku replied TEAL with `reply_message`, the child's result "Reply from main: TEAL". |
+| B6 | Fork keeps the parent's parked driver; `/compact` in both `/` menus | **Seen**: driver pid of the parent alive before and after the fork (and after the fork's first run); `/compact` in both menus (items 3, `b6-slash-native-desktop`, `ios-06-slash`). |
+| B7 | One-shots leave no `.jsonl` | **Seen**: the smoke project's `~/.claude/projects/<key>/` had 0 transcripts before; at the end 10 transcripts for 9 native chat sessions plus the session Restart from here replaced, none from titles, progress readings (the 15-minute run), handoff summaries or translation. An untitled chat got its title ("Tea Poem Verses") and the count went 10 → 11, its own session only. |
+| B8 | Picker: 17 Claude models with names and effort chips | **Seen.** Host lists exactly `claude-driver/models.json` (17, same order) for `claude-code` and as `claude-bridge/*` in Pi's list; iPhone picker: 17 rows in the element tree, "CLAUDE SUBSCRIPTION", Thinking Low…Max (`ios-08-picker`); desktop: 15 of the 17 on screen across three scroll positions (`b8-picker-desktop*`, Opus 4.8/4.7 fell between captures), effort Low…Max, Default High (`b8-effort-desktop`). |
+| B9 | `APPEND_SYSTEM.md` reaches a Claude chat | **Failed, then fixed and seen.** Set in Settings → Agents → System prompt (`b9-system-prompt-saved`); a new Claude chat said NONE, and a new Pi chat's system prompt (mock log) lacked it too. Fix `fb61ae87`. After it (engine restarted): the Claude chat quoted it (`b9-system-prompt-claude`), the Pi chat's system prompt carries it ahead of the memory section. |
+| B10 | iOS: send, steer, answer, Stop; VoiceOver "Stop" | **Seen** (item 1); the button reads `identifier: 'composer-stop', label: 'Stop'` in the XCUI element tree (`ios-10d-running-tree.txt`), so VoiceOver gets "Stop"; not listened to with VoiceOver. |
+| §15.13 | A real bridge chat moves on a fresh instance with no `harness-prefs.json` key | **Seen** (B1). |
+| §15.14 | An old (0.4.10) desktop / iOS 51 starts a Claude chat that runs natively | **Wire shape only**: every Claude chat here was created and sent with the old clients' shape (`pi` + `claude-bridge/<id>`, by RPC) and ran natively; no 0.4.10 or build 51 binary was run. |
+| §15.14 | A Pi chat with a Claude translation model translates through the one-off query | **Seen** with the mock in place of GPT (B4). |
+| §15.15 | Pi parent: parallel + background after idle close; inspector rows on both clients; `/orchestrate` on Pi; a Claude parent's board | **Seen** (B3, §15.11-8; "idle close" stood in by SIGTERM, which runs the same `session_shutdown`). A Pi chat whose owed result pi-agent-squad recorded before the update: **tested only** (`subagent.test.mjs`, the squad-written records). |
+| §15.16 | A real Claude parent answering a child's message; the commands in both menus; the note's effect | **Seen** (B3). Both clients list `/compact`, `/fast`, `/orchestrate`, `/subagent-status` by default; `/subagents` and `/subagent-retry` are listed by the host (`ListCommands`) but hidden by both clients' default command visibility (Settings → Commands), as on Pi chats. |
+
+**Fixes (commit only):**
+
+- `151b69c7` runtime: a background subagent's child chat outlives its parent's process. Cause:
+  the shared feature's `shutdown()` (Pi's `session_shutdown`, and since §15.16 the Claude driver's
+  `closed`) aborted every run's controller, and an aborted watch interrupts its child. Now a
+  background run's watch is aborted with `SUBAGENT_DETACHED` (stop watching, no interrupt); a sync
+  run, whose call dies with the process, is still interrupted. The outbox tests passed before
+  because their fake engines ignored the interrupt: the Pi and Claude outbox tests now assert none
+  was queued (the Claude one wires `closed` as the adapter does), plus a host detach test; all
+  three fail without the fix. Gates re-run: npm 537, `check.sh runtime`, package 364.
+- `fb61ae87` harness: the owner's system prompt rides beside the memory section on both runtimes.
+  Cause: appending anything makes Pi skip `APPEND_SYSTEM.md`, and every ordinary run appends its
+  memory section (memory is on by default), so Settings → Agents → System prompt never reached a
+  chat with memory, on Pi since before this refactor and on the Claude runtime since §15.14 copied
+  the rule. One rule now (`RunHostContext::appended_prompt_with_owner`): the owner's prompt stands
+  in for a profile prompt the run lacks, then the memory section; a subagent's, bot's or memory
+  pass's own prompt still replaces it (as Settings says). Pi writes it into the same temp file.
+  Tests: the rule's cases (`tests/pi.rs`), the Claude start frame with memory (fails without the
+  fix). Gates re-run: fmt, clippy, cypher-harness, cypher-engine. The release notes draft says it.
+
+**Seen, not fixed:**
+
+- The desktop composer's model chip showed the raw id (`claude-bridge/claude-haik…`, later
+  `claude-haiku-5-5`, no effort) until the model picker was opened once; then "Claude Haiku 5.5 1M
+  · Low". Cosmetic; the catalogue loads lazily. Not investigated.
+- The desktop picker of a native chat showed only the Claude subscription group (no rail entry
+  for the mock provider); the Claude → Pi switch of item 9 was made with an RPC pick. Not
+  investigated whether the picker offers non-Claude models to a native chat.
+- Dev pitfall: an agent session's own `PI_*` variables (here `PI_WEB_SEARCH_CONFIG` naming the
+  installed app's file) reach a dev engine started from it unless scrubbed; the step's helper
+  scripts scrub `CYPHER_*` and `PI_*`.
+
+**Not done / not seen:** a real 0.4.10 desktop or iOS build 51 against this host; a Pi model that
+searches with itself; VoiceOver speech; Fast mode's `extra_usage_disabled` warning; Restart from
+here on the desktop (seen on the phone); the squad-recorded owed result.
+
+**Leftovers:** instance data `~/.cypher-development/dev-{engine,ui}-runtime-refactor` (stopped;
+the engine dir holds the installed Runtime, relabelled 1.5.2.8), `~/.cypher-development/runtime-refactor/`
+(`package-final/`, `shots/` with 69 files, `step5/` scripts, mock, logs, gate logs,
+`smoke-project/`), simulator "Cypher Refactor Step1" C7911523 (shut down). Deleted: the smoke
+project's `~/.claude/projects/-Users-administrator--cypher-development-runtime-refactor-smoke-project/`
+(21 files: 11 transcripts, 10 sidecars), Claude Code's scratch dir for it under
+`/private/tmp/claude-501/`, the published Artifact (deleted by the chat, asked), the local Edge's
+state (`apps/edge/.wrangler`) and its `node_modules` symlink, the earlier steps' `package-step*`,
+and this step's intermediate Runtime stages and copies.
