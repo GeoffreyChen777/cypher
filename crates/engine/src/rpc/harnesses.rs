@@ -31,10 +31,14 @@ pub(super) async fn list_commands(rpc: &EngineRpc, params: Value) -> Result<RpcR
                 .chat_id
                 .as_deref()
                 .and_then(|id| rpc.workspace.chat(id).ok().flatten());
+            let customs = rpc
+                .workspace
+                .records::<cypher_proto::CustomCommand>(cypher_proto::KIND_CUSTOM_COMMANDS);
             RpcReply::value(&crate::commands::table_listing(
                 runtime,
                 &commands,
                 chat.as_ref(),
+                &customs,
             ))
         }
         _ => RpcReply::value(&commands),

@@ -159,6 +159,7 @@ impl CommandDef {
             badge: self.badge.map(str::to_owned),
             shown_by_default: self.shown_by_default,
             run: run.label(runtime),
+            space_id: None,
         }
     }
 }

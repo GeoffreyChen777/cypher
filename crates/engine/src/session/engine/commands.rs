@@ -33,6 +33,28 @@ impl SessionsEngine {
         }
     }
 
+    /// The expansion of the custom command `prompt` runs in `chat_id`
+    /// (docs/design/commands.md §5.2), if it names one the chat is offered:
+    /// the owner's, or its project's (which shadows the owner's).
+    pub(super) fn custom_expansion(&self, chat_id: &str, prompt: &str) -> Option<String> {
+        if !prompt.trim_start().starts_with('/') {
+            return None;
+        }
+        let ws = self.inner.workspace()?;
+        let commands =
+            ws.records::<cypher_proto::CustomCommand>(cypher_proto::KIND_CUSTOM_COMMANDS);
+        if commands.is_empty() {
+            return None;
+        }
+        let space = ws
+            .chat(chat_id)
+            .ok()
+            .flatten()
+            .and_then(|chat| chat.space_id);
+        crate::commands::custom::route(&commands, space.as_deref(), prompt)
+            .map(|(_, expanded)| expanded)
+    }
+
     /// Answer `route` for `prompt` in `chat_id`: the user entry as typed,
     /// then the reply. Returns the user entry's id.
     pub(super) fn answer_command(

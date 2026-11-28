@@ -94,6 +94,11 @@ impl WorkspaceHost {
             .and_then(|value| serde_json::from_value(value).ok())
     }
 
+    /// Every live record of `kind` decoded as `T` (malformed rows skipped).
+    pub fn records<T: serde::de::DeserializeOwned>(&self, kind: &str) -> Vec<T> {
+        self.read(|doc| doc.read_records(kind))
+    }
+
     pub fn read_bot_records(&self) -> cypher_proto::BotRecords {
         self.read(|doc| doc.read_bot_records())
     }

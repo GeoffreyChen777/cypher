@@ -45,6 +45,7 @@ use crate::uploads::Uploads;
 mod agent;
 mod bots;
 mod chats;
+mod commands;
 mod diffs;
 mod docs;
 mod files;
@@ -791,6 +792,10 @@ impl RpcService for EngineRpc {
             methods::WATCH_CHAT_GOAL => goal::watch_chat_goal(self, params),
             methods::GET_GOAL_SETTINGS => goal::get_goal_settings(self),
             methods::SET_GOAL_SETTINGS => goal::set_goal_settings(self, params),
+            methods::LIST_CUSTOM_COMMANDS => commands::list_custom_commands(self),
+            methods::SAVE_CUSTOM_COMMAND => commands::save_custom_command(self, params),
+            methods::DELETE_CUSTOM_COMMAND => commands::delete_custom_command(self, params),
+            methods::LIST_COMMAND_FILES => commands::list_command_files(self),
             methods::QUEUE_COMMAND => docs::queue_command(self, params),
             methods::RETRY_COMMAND => docs::retry_command(self, params),
             methods::DISMISS_COMMAND => docs::dismiss_command(self, params),

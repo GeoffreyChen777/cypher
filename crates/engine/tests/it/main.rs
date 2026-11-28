@@ -77,6 +77,7 @@ mod turns {
     mod commands_table;
     mod context_recovery;
     mod crash_outbox_recovery;
+    mod custom_commands;
     mod e2e;
     mod extension_notices;
     mod follow_up_attachments;

@@ -960,10 +960,17 @@ impl SessionsEngine {
         mut message_id: Option<String>,
         startup_retry: bool,
     ) -> Result<String, EngineError> {
+        // A custom command (docs/design/commands.md §5.2): the user entry
+        // keeps `/name args`, the runtime gets the expanded template as
+        // plain text, like any message.
+        let custom = self.custom_expansion(chat_id, &request.prompt);
+        let is_command = custom.is_none() && request.prompt.trim_start().starts_with('/');
         // A table command the engine answers itself (docs/design/commands.md
         // §2.6): class 1 engine-run and class 3 rows never start a turn. A
         // workspace thread's refusal comes first, as for any command.
-        if let Some(route) = self.engine_route(harness_id, &request.prompt) {
+        if custom.is_none()
+            && let Some(route) = self.engine_route(harness_id, &request.prompt)
+        {
             if let Some(chat) = self
                 .inner
                 .workspace()
@@ -982,12 +989,19 @@ impl SessionsEngine {
         // Read before stripping: the transcript shows the quote the user saw.
         let comments = MessageComment::from_agent_prompt(agent_prompt.as_deref().unwrap_or(""));
         let mut agent_prompt = agent_prompt_for(harness_id, agent_prompt);
+        if let Some(expanded) = custom {
+            agent_prompt = Some(crate::commands::custom::with_expansion(
+                agent_prompt,
+                &request.prompt,
+                expanded,
+            ));
+        }
         // A bot chat's owner turn learns where its plans stand (approval,
         // progress and results happen outside the conversation).
         if let Some(ws) = self.inner.workspace()
             && let Ok(Some(chat)) = ws.chat(chat_id)
             && let Some(note) = crate::bots::turn_note(&ws, &chat)
-            && !request.prompt.trim_start().starts_with('/')
+            && !is_command
         {
             let base = agent_prompt.as_deref().unwrap_or(&request.prompt);
             agent_prompt = Some(crate::bots::with_turn_note(&note, base));
@@ -1003,7 +1017,7 @@ impl SessionsEngine {
         // copied there (host change); a pending handoff prefixes the brief.
         let native_fork = self.prepare_native_run(chat_id, harness_id, &mut request);
         let mut handoff_notice = None;
-        if !request.prompt.trim_start().starts_with('/')
+        if !is_command
             && let Some((brief, notice)) =
                 self.take_handoff(chat_id, harness_id, &request.cwd).await
         {

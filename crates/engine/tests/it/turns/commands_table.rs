@@ -278,6 +278,28 @@ async fn listings_match_the_vector() {
     let rig = rig();
     for case in vector()["listings"].as_array().unwrap() {
         let name = case["name"].as_str().unwrap();
+        // The owner's custom commands (§5) for this listing (the vector's
+        // last cases), saved as the editor saves them.
+        for space in case["spaces"].as_array().into_iter().flatten() {
+            let path = rig._dir.path().join(space.as_str().unwrap());
+            std::fs::create_dir_all(&path).unwrap();
+            rig.client
+                .call(
+                    cypher_rpc::methods::MUTATE,
+                    json!({ "op": "createSpace", "spaceId": space, "deviceId": rig.core.device_id, "path": path }),
+                )
+                .await
+                .expect("createSpace");
+        }
+        for command in case["customs"].as_array().into_iter().flatten() {
+            rig.client
+                .call(
+                    cypher_rpc::methods::SAVE_CUSTOM_COMMAND,
+                    json!({ "command": command }),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{name}: save {command}: {e}"));
+        }
         let reply = rig
             .client
             .call(cypher_rpc::methods::LIST_COMMANDS, case["params"].clone())

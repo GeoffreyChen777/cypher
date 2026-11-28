@@ -7,9 +7,11 @@
 //! built-ins, the Claude host's `NATIVE_COMMANDS`). Everything a runtime
 //! lists outside the table is a private row (§2.3).
 
+pub mod custom;
 pub mod table;
+pub mod templates;
 
-use cypher_proto::{Chat, SandboxLevel, SlashCommand};
+use cypher_proto::{Chat, CustomCommand, SandboxLevel, SlashCommand};
 
 pub use table::{Run, Runtime, TABLE};
 
@@ -18,13 +20,18 @@ pub use table::{Run, Runtime, TABLE};
 pub const NOT_IN_RUNTIME: &str = "Not in this device's Pi Runtime";
 
 /// The `ListCommands {table: 1}` reply for `runtime`: every table row (a
-/// class-3 one with its reason), then the runtime's own commands outside the
-/// table as `private` rows. `listed` is what the chat's harness lists;
-/// `chat`, when known, refuses what its chat refuses (a workspace thread).
+/// class-3 one with its reason), the owner's custom commands (§5, group
+/// `yours`), then the runtime's own commands outside the table as `private`
+/// rows (a custom command of the same name wins). `listed` is what the
+/// chat's harness lists; `chat`, when known, refuses what its chat refuses
+/// (a workspace thread) and keeps the custom commands its project is
+/// offered; without one every custom row comes, a project's with its
+/// `spaceId`, for the client to pick per chat.
 pub fn table_listing(
     runtime: Runtime,
     listed: &[SlashCommand],
     chat: Option<&Chat>,
+    customs: &[CustomCommand],
 ) -> Vec<SlashCommand> {
     let mut rows: Vec<SlashCommand> = TABLE
         .iter()
@@ -47,10 +54,22 @@ pub fn table_listing(
             row
         })
         .collect();
+    let mut customs: Vec<&CustomCommand> = match chat {
+        Some(chat) => cypher_proto::custom_commands_for(customs, chat.space_id.as_deref()),
+        None => customs.iter().collect(),
+    };
+    customs.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+    rows.extend(
+        customs
+            .iter()
+            .filter(|command| table::find(&command.name).is_none())
+            .map(|command| custom::wire_row(command)),
+    );
     rows.extend(
         listed
             .iter()
             .filter(|command| table::find(&command.name).is_none())
+            .filter(|command| !customs.iter().any(|custom| custom.name == command.name))
             .map(table::private_row),
     );
     rows
@@ -181,7 +200,7 @@ mod tests {
             name: "compact".into(),
             ..SlashCommand::default()
         }];
-        let rows = table_listing(Runtime::Pi, &listed, None);
+        let rows = table_listing(Runtime::Pi, &listed, None, &[]);
         let row = |name: &str| rows.iter().find(|row| row.name == name).unwrap();
         assert_eq!(row("compact").unavailable, None);
         assert_eq!(row("explain").unavailable.as_deref(), Some(NOT_IN_RUNTIME));

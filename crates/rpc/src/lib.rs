@@ -150,6 +150,18 @@ pub mod methods {
     /// retryUsageLimits}` (`null` limit: unlimited); Set replies with them.
     pub const GET_GOAL_SETTINGS: &str = "GetGoalSettings";
     pub const SET_GOAL_SETTINGS: &str = "SetGoalSettings";
+    /// The owner's custom commands (docs/design/commands.md §5): every
+    /// `customCommands` row, by name.
+    pub const LIST_CUSTOM_COMMANDS: &str = "ListCustomCommands";
+    /// Create or edit a custom command: params `{command: {name,
+    /// description, argumentHint?, body, scope: "you" | {project}},
+    /// previousId?}`; reply the saved row (a rename or a new scope moves it).
+    pub const SAVE_CUSTOM_COMMAND: &str = "SaveCustomCommand";
+    /// Delete a custom command: params `{id}`; reply `{deleted}`.
+    pub const DELETE_CUSTOM_COMMAND: &str = "DeleteCustomCommand";
+    /// The command files on a device (Claude Code's and Pi's, §5.5), shown
+    /// read-only for import: reply `[CommandFile]`.
+    pub const LIST_COMMAND_FILES: &str = "ListCommandFiles";
     pub const QUEUE_COMMAND: &str = "QueueCommand";
     /// Re-issue a failed/expired durable message command with a fresh command
     /// id while preserving its logical message identity.
@@ -578,6 +590,12 @@ pub mod methods {
         MethodSpec::stream(WATCH_CHAT_GOAL).forwardable(),
         MethodSpec::unary(GET_GOAL_SETTINGS).forwardable(),
         MethodSpec::unary(SET_GOAL_SETTINGS).forwardable(),
+        // Custom commands are registry rows (any device writes them); the
+        // files are a device's own.
+        MethodSpec::unary(LIST_CUSTOM_COMMANDS).forwardable(),
+        MethodSpec::unary(SAVE_CUSTOM_COMMAND).forwardable(),
+        MethodSpec::unary(DELETE_CUSTOM_COMMAND).forwardable(),
+        MethodSpec::unary(LIST_COMMAND_FILES).forwardable(),
         MethodSpec::unary(QUEUE_COMMAND).forwardable(),
         MethodSpec::unary(RETRY_COMMAND).forwardable(),
         MethodSpec::unary(DISMISS_COMMAND).forwardable(),
