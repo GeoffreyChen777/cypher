@@ -431,7 +431,7 @@ impl Bots {
             .iter()
             .filter(|w| w.bot_id == row.bot_id)
             .filter(|w| w.ended_at.is_some_and(|at| at >= from && at <= to))
-            .map(|w| format!("\"{}\" {:?}", w.title, w.state).to_lowercase())
+            .map(|w| ended_phrase(&w.title, w.state))
             .collect();
         let mut summary = format!(
             "{} messages, {} – {} UTC.",
@@ -509,5 +509,24 @@ impl Bots {
             tracing::debug!(chat = %chat_id, error = %err, "pass chat not deleted");
         }
         self.inner.doc_host.purge_chat(chat_id);
+    }
+}
+
+/// A plan that ended in a topic, as its fallback summary names it: the
+/// title as written, the state in lower case (`"Quarterly cleanup" done`).
+fn ended_phrase(title: &str, state: cypher_proto::WorkState) -> String {
+    format!("\"{title}\" {}", format!("{state:?}").to_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_ended_plan_keeps_its_title_as_written() {
+        assert_eq!(
+            ended_phrase("Quarterly cleanup", cypher_proto::WorkState::Done),
+            "\"Quarterly cleanup\" done"
+        );
     }
 }
