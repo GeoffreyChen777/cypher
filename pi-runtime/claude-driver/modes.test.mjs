@@ -295,6 +295,71 @@ test("Fast mode: the run's request at start, then the chat's toggle; /fast is th
   driver.close();
 });
 
+test("/fast on and /fast off set the chat's switch (bare /fast toggles); other words get the usage", async () => {
+  const { driver, sdk, events } = harness({ sdkOptions: { fastModels: { "claude-opus-5-5": true } } });
+  await driver.handle({ type: "start", config: { cwd: "/w", configDir: join(scratch, "cc-fast-args"), model: "claude-opus-5-5", fastMode: null } });
+  sdk.state.feed(init({ model: "claude-opus-5-5" }));
+  await settle();
+  await driver.handle({ type: "send", uuid: "u-on", text: "/fast on" });
+  await settle();
+  assert.deepEqual(sdk.state.flags.at(-1), { fastMode: true });
+  assert.equal(events("textDelta").at(-1).text, "Fast mode enabled.");
+  await driver.handle({ type: "send", uuid: "u-on-again", text: "/fast on" });
+  await settle();
+  assert.equal(events("textDelta").at(-1).text, "Fast mode is already on.");
+  await driver.handle({ type: "send", uuid: "u-off", text: "/fast off" });
+  await settle();
+  assert.deepEqual(sdk.state.flags.at(-1), { fastMode: false });
+  assert.equal(events("textDelta").at(-1).text, "Fast mode disabled.");
+  await driver.handle({ type: "send", uuid: "u-what", text: "/fast faster" });
+  await settle();
+  assert.equal(events("textDelta").at(-1).text, "Use /fast to switch Fast mode, or /fast on, /fast off.");
+  assert.equal(sdk.state.pushed.length, 0, "Claude Code never sees /fast");
+  driver.close();
+});
+
+test("Claude Code's own commands are refused, /compact and path-led text pass (docs/design/commands.md §2.3)", async () => {
+  const { driver, sdk, events } = harness();
+  await driver.handle({ type: "start", config: { cwd: "/w", configDir: join(scratch, "cc-guard"), model: "claude-haiku-5-5", nativeCommands: ["compact"] } });
+  // Before Claude Code's init: the known list stands in.
+  await driver.handle({ type: "send", uuid: "u-context", text: "/context" });
+  await settle();
+  assert.equal(sdk.state.pushed.length, 0, "never reaches Claude Code");
+  assert.equal(events("textDelta").at(-1).text, "/context is a Claude Code command Cypher doesn't run.");
+  assert.equal(events("done").at(-1).status, "completed");
+  // The init's list is added: a command this build doesn't know is refused once CC lists it.
+  sdk.state.feed(init({ slash_commands: ["compact", "clear", "brand-new-cc-command"] }));
+  await settle();
+  await driver.handle({ type: "send", uuid: "u-new", text: "/brand-new-cc-command x" });
+  await driver.handle({ type: "send", uuid: "u-goal", text: "/goal ship it" });
+  await settle();
+  assert.equal(sdk.state.pushed.length, 0);
+  assert.deepEqual(
+    events("textDelta").slice(-2).map((event) => event.text),
+    ["/brand-new-cc-command is a Claude Code command Cypher doesn't run.", "/goal is a Claude Code command Cypher doesn't run."],
+  );
+  await driver.handle({ type: "send", uuid: "u-compact", text: "/compact keep the API notes" });
+  await driver.handle({ type: "send", uuid: "u-path", text: "/tmp/x.png what is this" });
+  await driver.handle({ type: "send", uuid: "u-perm", text: "/perm" });
+  await settle();
+  assert.deepEqual(
+    sdk.state.pushed.map((message) => message.message.content),
+    ["/compact keep the API notes", "/tmp/x.png what is this", "/perm"],
+  );
+  driver.close();
+});
+
+test("an engine without nativeCommands still gets /compact through, and nothing else of Claude Code's", async () => {
+  const { driver, sdk, events } = harness();
+  await driver.handle({ type: "start", config: { cwd: "/w", configDir: join(scratch, "cc-guard-old"), model: "claude-haiku-5-5" } });
+  await driver.handle({ type: "send", uuid: "u-clear", text: "/clear" });
+  await driver.handle({ type: "send", uuid: "u-compact", text: "/compact" });
+  await settle();
+  assert.equal(events("textDelta").at(-1).text, "/clear is a Claude Code command Cypher doesn't run.");
+  assert.deepEqual(sdk.state.pushed.map((message) => message.message.content), ["/compact"]);
+  driver.close();
+});
+
 test("Fast mode: a model without it is named; Claude Code's off state is told once per reason", async () => {
   const { driver, sdk, events } = harness({ sdkOptions: { fastModels: { "claude-haiku-5-5": false } } });
   await driver.handle({ type: "start", config: { cwd: "/w", configDir: join(scratch, "cc"), model: "claude-haiku-5-5", fastMode: null } });

@@ -142,6 +142,20 @@ export function startState(
   return { enabled: requested, append };
 }
 
+/**
+ * What `/fast <args>` asks for (docs/design/commands.md §2.2, one command on both runtimes):
+ * `on` or `off` sets the switch, nothing toggles it; `null` for anything else (the usage text).
+ */
+export function fastArgument(args: unknown): boolean | undefined | null {
+  const word = String(Array.isArray(args) ? args.join(" ") : (args ?? "")).trim().toLowerCase();
+  if (word === "") return undefined;
+  if (word === "on") return true;
+  if (word === "off") return false;
+  return null;
+}
+
+export const FAST_USAGE = "Use /fast to switch Fast mode, or /fast on, /fast off.";
+
 /** What the switch needs from its runtime: the session's entries and a way to add one. */
 export interface FastModeHost {
   /** The session's branch (Pi: `sessionManager.getBranch()`; Claude: the chat's sidecar). */
@@ -173,6 +187,12 @@ export class FastModeSwitch {
   toggle(host: FastModeHost): boolean {
     this.enabled = !this.enabled;
     host.appendEntry(STATE_ENTRY_TYPE, { version: STATE_VERSION, enabled: this.enabled });
+    return this.enabled;
+  }
+
+  /** `/fast [on|off]`: `wanted` set (recorded only when it changes), else a toggle. */
+  command(host: FastModeHost, wanted: boolean | undefined): boolean {
+    if (wanted === undefined || wanted !== this.enabled) return this.toggle(host);
     return this.enabled;
   }
 }

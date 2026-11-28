@@ -14,7 +14,7 @@
  * The start config's `fastMode` is the run's request (`modelOptions.fast`), as `CYPHER_FAST_MODE`
  * is on Pi: `true`/`false` applied once, `null`/absent no request.
  */
-import { defaultEnabled, FastModeSwitch } from "../features/fast-mode.ts";
+import { defaultEnabled, FAST_USAGE, FastModeSwitch, fastArgument } from "../features/fast-mode.ts";
 import type { FastModeHost } from "../features/fast-mode.ts";
 
 /** Why Claude Code does not serve fast mode (`fast_mode_disabled_reason`, sdk.d.ts), in words. */
@@ -68,6 +68,14 @@ export class ChatFastMode {
   async toggle(): Promise<{ text: string; level: "info" | "warning" }> {
     const enabled = this.fast.toggle(this.chat);
     return this.applied(enabled);
+  }
+
+  /** `/fast [on|off]` typed as a prompt (docs/design/commands.md §2.2): set, or toggled when bare. */
+  async command(args: string): Promise<{ text: string; level: "info" | "warning" }> {
+    const wanted = fastArgument(args);
+    if (wanted === null) return { text: FAST_USAGE, level: "warning" };
+    if (wanted === undefined) return this.toggle();
+    return (await this.set(wanted)) ?? { text: wanted ? "Fast mode is already on." : "Fast mode is already off.", level: "info" };
   }
 
   /** The engine's `level {fastMode}`: the chat's toggle set to a value (recorded only when it changes). */

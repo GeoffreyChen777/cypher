@@ -132,6 +132,22 @@ test("/fast toggles the tier and records the toggle", async () => {
   assert.equal(handlers.get("before_provider_request")(request, ctx), undefined);
 });
 
+test("/fast on and /fast off set the switch, recorded only when it changes (docs/design/commands.md §2.2)", async () => {
+  const { commands, entries } = load();
+  const ctx = context({ provider: "openai-codex", id: "gpt-6.1-sol" });
+  await commands.get("fast").handler("on", ctx);
+  assert.deepEqual(entries.at(-1).data, { version: 1, enabled: true });
+  const recorded = entries.length;
+  await commands.get("fast").handler(" ON ", ctx);
+  assert.equal(entries.length, recorded, "already on: nothing recorded");
+  assert.deepEqual(ctx.notes.at(-1), ["GPT Fast mode enabled (service_tier: priority).", "info"]);
+  await commands.get("fast").handler("off", ctx);
+  assert.deepEqual(entries.at(-1).data, { version: 1, enabled: false });
+  await commands.get("fast").handler("faster", ctx);
+  assert.deepEqual(ctx.notes.at(-1), ["Use /fast to switch Fast mode, or /fast on, /fast off.", "warning"]);
+  assert.equal(entries.at(-1).data.enabled, false);
+});
+
 test("/fast warns when the selected model cannot use it", async () => {
   const { commands } = load();
   const ctx = context({ provider: "claude-bridge", id: "claude-opus-5-5" });

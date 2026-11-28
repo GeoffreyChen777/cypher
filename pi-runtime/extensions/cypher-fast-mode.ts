@@ -7,7 +7,7 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { FAST_SERVICE_TIER, FastModeSwitch, shouldApplyFastMode, supportsFastMode } from "../features/fast-mode.ts";
+import { FAST_SERVICE_TIER, FAST_USAGE, FastModeSwitch, fastArgument, shouldApplyFastMode, supportsFastMode } from "../features/fast-mode.ts";
 import type { FastModeHost, ModelRef, SessionEntry } from "../features/fast-mode.ts";
 
 export * from "../features/fast-mode.ts";
@@ -25,8 +25,13 @@ export default function cypherFastMode(pi: ExtensionAPI): void {
 
   pi.registerCommand("fast", {
     description: "Toggle GPT Fast mode (service_tier: priority)",
-    handler: async (_args, ctx: ExtensionContext) => {
-      const enabled = fast.toggle(host(ctx));
+    handler: async (args, ctx: ExtensionContext) => {
+      const wanted = fastArgument(args);
+      if (wanted === null) {
+        ctx.ui.notify(FAST_USAGE, "warning");
+        return;
+      }
+      const enabled = fast.command(host(ctx), wanted);
       if (!enabled) {
         ctx.ui.notify("GPT Fast mode disabled.", "info");
       } else if (supportsFastMode(ctx.model)) {

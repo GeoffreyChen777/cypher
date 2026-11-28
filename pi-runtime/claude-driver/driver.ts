@@ -58,7 +58,33 @@ export type StartConfig = {
   botToolsModule?: string | null;
   memoryToolsModule?: string | null;
   translation?: unknown;
+  /** The Claude Code commands passed through as a prompt (docs/design/commands.md §2.3); every
+   *  other command CC lists is refused. Absent (an older engine): `["compact"]`. */
+  nativeCommands?: string[] | null;
 };
+
+/**
+ * Claude Code's own commands (`system/init.slash_commands` under `settingSources: []`, SDK
+ * 0.3.321, docs/design/commands.md §2.3), known before the first init arrives: a prompt naming one
+ * of them is refused unless the start config's `nativeCommands` passes it, because each changes
+ * state behind Cypher's back (`/clear` drops CC's conversation while Cypher's transcript keeps
+ * it; `/model`, `/effort`, `/fast` bypass the chat's config; `/goal` would shadow Cypher's). The
+ * init's own list is added to this one when it comes.
+ */
+export const CLAUDE_CODE_COMMANDS = [
+  "compact", "clear", "context", "model", "effort", "fast", "goal", "config", "init", "mcp", "agents", "rename", "color",
+  "output-style", "autocompact", "focus", "heapdump", "import", "reload-plugins", "reload-skills", "usage",
+  "usage-credits", "extra-usage", "insights", "recap", "doctor", "security-review", "ultrareview", "code-review",
+  "simplify", "verify", "debug", "batch", "loop", "schedule", "advisor", "deep-research", "design", "design-sync",
+  "design-consent", "design-revoke", "dataviz", "update-config", "fewer-permission-prompts", "auto-mode-setup",
+  "send-to-project", "claude-api", "workflow-authoring", "workflow-launch-exec", "__remote-workflow", "run",
+  "run-skill-generator", "plugin-authoring", "skill-doctor", "list-agents", "team-onboarding",
+] as const;
+
+/** What the owner reads when a Claude Code command is refused. */
+export function refusedCommandText(name: string): string {
+  return `/${name} is a Claude Code command Cypher doesn't run.`;
+}
 
 /** What the driver needs from Query (a subset; optional methods are probed). */
 export interface QueryLike extends AsyncIterable<any> {
@@ -470,6 +496,9 @@ export class Driver {
   onMessage(message: any): void | Promise<void> {
     const mapper = this.mapper!;
     if (this.translation) this.noteForTranslation(message);
+    if (message?.type === "system" && message.subtype === "init" && Array.isArray(message.slash_commands)) {
+      for (const name of message.slash_commands) if (typeof name === "string") this.ccCommands.add(name);
+    }
     if ((message?.type === "system" && message.subtype === "init") || message?.type === "result") {
       const notice = this.fast?.observe(message);
       if (notice) this.deps.write({ type: "event", event: { type: "notice", level: "warning", text: notice } });
@@ -587,12 +616,16 @@ export class Driver {
     if (this.pending.has(uuid)) return; // idempotent: CC still holds it
     const command = COMMAND.exec((frame.text ?? "").trim());
     if (command && command[1] === "fast" && this.fast) {
-      void this.fastCommand();
+      void this.fastCommand(command[2] ?? "");
       return;
     }
     const reply = command ? this.deps.command?.(command[1]!, command[2] ?? "", this) : undefined;
     if (reply) {
       this.commandReply(reply);
+      return;
+    }
+    if (command && this.refuses(command[1]!)) {
+      this.commandReply({ text: refusedCommandText(command[1]!), level: "warning" });
       return;
     }
     this.pending.add(uuid);
@@ -618,8 +651,18 @@ export class Driver {
    * `/fast` typed as a prompt: the chat's toggle, as Pi's command. Its text is the turn's reply
    * when no turn runs (as a Pi command's notify), a notice while one does.
    */
-  private async fastCommand(): Promise<void> {
-    this.commandReply(await this.fast!.toggle());
+  private async fastCommand(args: string): Promise<void> {
+    this.commandReply(await this.fast!.command(args));
+  }
+
+  /** Claude Code's own commands seen in its init (added to `CLAUDE_CODE_COMMANDS`). */
+  private ccCommands = new Set<string>(CLAUDE_CODE_COMMANDS);
+
+  /** A `/name` prompt the driver refuses: one of Claude Code's commands the chat doesn't pass. */
+  private refuses(name: string): boolean {
+    if (!this.ccCommands.has(name)) return false;
+    const passed = this.config?.nativeCommands ?? ["compact"];
+    return !passed.includes(name);
   }
 
   /**
