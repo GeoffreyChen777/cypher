@@ -38,6 +38,7 @@ builds the archive from it.
 | `patches/*.mjs` | Run by the package script against the staged `node_modules`; a missing anchor fails the build |
 | `patches/lib/apply-anchors.mjs` | Shared anchor-patch mechanics for the patch scripts |
 | `tools/` | The shared Cypher tool module, one definition per tool for both runtimes (checked file and shell tools, `ask_user`, `subagent` with its child-chat host, board, outbox and messaging channel, the orchestrator prompt), copied to the stage's `tools/` (see [Runtimes](../docs/design/runtimes.md) §6) |
+| `skills/ask-user/` | The `ask-user` skill pi-ask-user 0.17.2 shipped (MIT, its `LICENSE` beside it), copied to the stage's `skills/`; `extensions/cypher-ask-user.ts` offers it to Pi through `resources_discover` (see [Commands](../docs/design/commands.md) §4) |
 | `agents/*.md` | The built-in subagent profiles (planner, actor, reviewer), copied to the stage's `agents/`; the `subagent` tool and the engine's profile list (`crates/engine/src/pi/subagents.rs`) read them there, a profile of the same name in `<agent dir>/agents` winning |
 
 ## Tests

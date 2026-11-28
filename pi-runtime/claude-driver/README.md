@@ -25,8 +25,7 @@ is `protocol/vectors/agent-events-v1.json`.
 | `driver.ts` | `Driver`: control frames, the input queue, options (§3), interrupt (own flag, 5 s fallback), resume, close |
 | `mapper.ts` | SDK message → driver lines (pure; held to every `events[]` row of the vector) |
 | `tool-kinds.ts` | tool name + input → `ToolCall` (held to `tool-kinds-v1.json`) |
-| `claude-host.ts` | the policy library's Claude host: `ChatHost` (sidecar JSONL), `RequestHost` (dialogs → `policyAsk`), PreToolUse + canUseTool |
-| `ask-user.ts` | `ask_user` as a `policyAsk` |
+| `claude-host.ts` | the policy library's Claude host: `ChatHost` (sidecar JSONL), `RequestHost` (dialogs → `policyAsk`), PreToolUse + canUseTool; `dialogUi`, the dialogs of `ask_user` (`../tools/ask-user.ts`) as `policyAsk`s |
 | `pgroups.ts` | `bash` in its own process group, the pid file, `reaped` |
 | `translation.ts` | translation's Claude adapter (`../features/translation.ts`, §7.1): the host, side-band frames as the Pi harness's AgentEvents, `ask_user` wrapped |
 | `fast-mode.ts` | Fast mode's Claude adapter (`../features/fast-mode.ts`): sidecar state, `settings.fastMode`, `applyFlagSettings`, `fast_mode_state` notices |

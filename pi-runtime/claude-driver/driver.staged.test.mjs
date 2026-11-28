@@ -63,10 +63,10 @@ test("staged SDK adapter: every Claude tool converts to zod and registers with c
   const { z } = await import("zod");
   const { sdkServer, shapeOf } = await import("../tools/sdk.ts");
   const { checkedTools } = await import("../tools/checked-tools.ts");
-  const { askUserTool } = await import("./ask-user.ts");
+  const { askUserTool } = await import("../tools/ask-user.ts");
   const bot = await import(pathToFileURL(join(repo, "crates", "harness", "src", "pi", "bot-tools.ts")).href);
   const memory = await import(pathToFileURL(join(repo, "crates", "harness", "src", "pi", "memory.ts")).href);
-  const tools = [...checkedTools(), askUserTool(async () => undefined), ...bot.BOT_TOOL_DESCRIPTORS, ...memory.MEMORY_TOOL_DESCRIPTORS];
+  const tools = [...checkedTools(), askUserTool(), ...bot.BOT_TOOL_DESCRIPTORS, ...memory.MEMORY_TOOL_DESCRIPTORS];
   const built = sdkServer({ createSdkMcpServer, tool, z }, tools, { chatFor: () => ({}) });
   assert.equal(built.server.type, "sdk");
   assert.equal(built.server.name, "cypher");
@@ -81,4 +81,15 @@ test("staged SDK adapter: every Claude tool converts to zod and registers with c
   const permission = z.object(shapeOf(z, tools.find((item) => item.name === "request_permission").parameters));
   assert.ok(permission.safeParse({ capability: "write", paths: ["/x"], reason: "r" }).success);
   assert.ok(!permission.safeParse({ capability: "delete", paths: ["/x"], reason: "r" }).success);
+});
+
+test("staged SDK adapter: ask_user's schema reaches Claude Code exactly as the driver's own port sent it", async () => {
+  // fixtures/claude-ask-user-mcp-schema.json is `z.toJSONSchema` of the step-3 driver's
+  // `claude-driver/ask-user.ts` schema (anyOf-const enums); the shared definition writes Pi's
+  // TypeBox bytes (`type: string` + `enum`), which zod turns into the same schema.
+  const { z } = await import("zod");
+  const { shapeOf } = await import("../tools/sdk.ts");
+  const { ASK_USER_PARAMETERS } = await import("../tools/ask-user.ts");
+  const before = readFileSync(join(repo, "pi-runtime", "tools", "fixtures", "claude-ask-user-mcp-schema.json"), "utf8").trim();
+  assert.equal(JSON.stringify(z.toJSONSchema(z.object(shapeOf(z, ASK_USER_PARAMETERS)))), before);
 });

@@ -16,11 +16,12 @@ import { extname, join } from "node:path";
 
 import type { Permissions } from "../policy/core.ts";
 import type { HostEntry } from "../policy/host.ts";
+import type { AskUserChat } from "../tools/ask-user.ts";
 import type { CheckedChat } from "../tools/checked-tools.ts";
 import { sdkServer } from "../tools/sdk.ts";
 import type { SdkApi } from "../tools/sdk.ts";
 import type { CypherTool, ToolResult } from "../tools/tool.ts";
-import { ClaudeChatHost, ClaudePolicy } from "./claude-host.ts";
+import { ClaudeChatHost, ClaudePolicy, dialogUi } from "./claude-host.ts";
 import { ChatFastMode } from "./fast-mode.ts";
 import type { ChatTranslation } from "./translation.ts";
 import type { Question } from "./claude-host.ts";
@@ -269,8 +270,8 @@ export class Driver {
     return this.permissionsMade;
   }
 
-  /** The chat as Cypher's checked tools see it on this runtime (tools/checked-tools.ts `CheckedChat`). */
-  checkedChat(): CheckedChat {
+  /** The chat every Cypher tool's handler gets: the checked tools' `CheckedChat` and ask_user's dialogs. */
+  checkedChat(): CheckedChat & AskUserChat {
     const cwd = this.config!.cwd;
     return {
       cwd,
@@ -280,6 +281,9 @@ export class Driver {
       shell: () => this.deps.shell?.() ?? { shell: "/bin/bash" },
       factoryContext: this.deps.factoryContext?.(cwd) ?? this.factoryContext(),
       bashOperations: (toolUseId) => this.groups.operations(toolUseId, this.deps.shell?.().shell ?? "/bin/bash"),
+      // ask_user's dialogs (tools/ask-user.ts `AskUserChat`): each stage one `policyAsk`.
+      dialogs: (toolUseId: string) => dialogUi(this.ask, toolUseId || null),
+      agentDir: this.deps.agentDir,
     };
   }
 

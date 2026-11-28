@@ -61,6 +61,12 @@ cp "$SPEC/extensions/cypher-subagents.ts" "$STAGE/extensions/"
 # The goal tools of the engine's `/goal` (docs/design/commands.md §3.4), in place of
 # the pi-goal package of Runtimes up to 1.5.2.6.
 cp "$SPEC/extensions/cypher-goal.ts" "$STAGE/extensions/"
+# `ask_user`, one definition for both runtimes (docs/design/commands.md §4), in place of
+# the pi-ask-user package of Runtimes up to 1.5.2.6; the extension offers the package's
+# `ask-user` skill from `skills/`, beside `extensions/`.
+cp "$SPEC/extensions/cypher-ask-user.ts" "$STAGE/extensions/"
+mkdir -p "$STAGE/skills"
+cp -R "$SPEC/skills/ask-user" "$STAGE/skills/"
 # The permission library, runtime-neutral: the Pi extension imports it from
 # `../policy/`, beside `extensions/` as in the source tree.
 mkdir -p "$STAGE/policy"
@@ -241,6 +247,9 @@ PI_PACKAGE_DIR="$STAGE/pi" \
 # The goal tools (docs/design/commands.md §3.4): pi-goal 0.55.0's definitions, both
 # adapters, the engine's GoalTool call (the smoke test above loads the extension in Pi).
 "$STAGE/bin/node" --test "$SPEC/tools/goal.test.mjs"
+# ask_user (docs/design/commands.md §4): pi-ask-user 0.17.2's own run on a Cypher-hosted Pi
+# (fixtures/pi-ask-user-0.17.2.json) on the Pi adapter and the Claude driver.
+"$STAGE/bin/node" --test "$SPEC/tools/ask-user.test.mjs"
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/extensions/cypher-subagents.staged.test.mjs"
 # Feeds the patched Responses stream.

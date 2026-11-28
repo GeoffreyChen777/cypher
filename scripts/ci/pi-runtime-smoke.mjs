@@ -56,6 +56,10 @@ export async function verifyRuntime(directory, { brokenExtension = false } = {})
     // The goal tools of the engine's `/goal` (docs/design/commands.md §3.4); pi-goal is gone.
     await access(join(runtime, "tools/goal.ts"));
     assert.ok(!("@narumitw/pi-goal" in manifest.plugins), "pi-goal must not be bundled");
+    // ask_user, one Cypher definition (docs/design/commands.md §4), and the skill pi-ask-user shipped.
+    await access(join(runtime, "tools/ask-user.ts"));
+    await access(join(runtime, "skills/ask-user/SKILL.md"));
+    assert.ok(!("pi-ask-user" in manifest.plugins), "pi-ask-user must not be bundled");
     // The permission library the extension imports from ../policy/, and the old
     // path shipped desktops look for before they write a chat's live level
     // (harness spawn.rs `follows_live_levels`).
@@ -77,6 +81,7 @@ export async function verifyRuntime(directory, { brokenExtension = false } = {})
       join(runtime, "extensions/cypher-file-references.ts"),
       join(runtime, "extensions/cypher-subagents.ts"),
       join(runtime, "extensions/cypher-goal.ts"),
+      join(runtime, "extensions/cypher-ask-user.ts"),
     ];
     if (brokenExtension) {
       const path = join(root, "broken.ts");
@@ -157,8 +162,10 @@ export async function verifyRuntime(directory, { brokenExtension = false } = {})
               // `mcp` is Pi's built-in MCP, which Settings → MCP drives; `fast`
               // and `scripts` are Cypher's extensions, which the composer's /
               // menu drives; `devin` proves the bundled Devin provider loaded;
-              // `orchestrate` and `subagent-status` are the subagents extension's.
-              for (const name of ["provider", "login", "logout", "newapi-provider-add", "mcp", "fast", "scripts", "devin", "orchestrate", "subagents", "subagent-status"]) {
+              // `orchestrate` and `subagent-status` are the subagents extension's;
+              // `skill:ask-user` is the skill pi-ask-user shipped, now offered by
+              // cypher-ask-user.ts (docs/design/commands.md §4).
+              for (const name of ["provider", "login", "logout", "newapi-provider-add", "mcp", "fast", "scripts", "devin", "orchestrate", "subagents", "subagent-status", "skill:ask-user"]) {
                 assert.ok(names.has(name), `Required command missing: ${name}`);
               }
               finish();

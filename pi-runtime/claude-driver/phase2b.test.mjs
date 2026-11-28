@@ -9,9 +9,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { FREEFORM_SENTINEL } from "../tools/ask-user.ts";
+import { askUserTool, FREEFORM_SENTINEL } from "../tools/ask-user.ts";
 import { chatDelegationSection, ORCHESTRATOR_PROMPT_MARKER, SUBAGENT_USAGE_DISABLED_GUARD, subagents } from "../tools/subagent.ts";
-import { askUserTool } from "./ask-user.ts";
 import { chatPermissions } from "./claude-host.ts";
 import { Driver, transcriptDir } from "./driver.ts";
 
@@ -210,7 +209,7 @@ test("the delegation section ends a Claude parent's prompt, as on Pi: the guard,
 });
 
 test("ask_user: a batch with comments asks each stage as the Pi harness's question; the model reads pi-ask-user's text", async () => {
-  const { driver, sdk, out } = harness({ tools: async (_config, self) => [askUserTool(self.ask)] });
+  const { driver, sdk, out } = harness({ tools: async () => [askUserTool()] });
   await driver.handle({ type: "start", config: { cwd: scratch } });
   const pending = call(sdk, "ask_user", { question: "Two things", allowComment: true, questions: [{ question: "Colour?", context: "for the logo", options: ["red", { title: "blue", description: "calm" }] }, { question: "Size?", options: [{ title: "S" }, { title: "L" }], allowMultiple: true }] }, "toolu_ask");
   const answers = ["blue", "looks calm", "S, L", ""];

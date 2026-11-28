@@ -25,6 +25,7 @@ import type { PermissionRecord } from "../policy/core.ts";
 import type { FloorHit } from "../policy/floor.ts";
 import type { ChatHost, HostEntry, RequestHost } from "../policy/host.ts";
 import { parseOwnerWords } from "../policy/explicit.ts";
+import type { DialogUi } from "../tools/ask-user.ts";
 import { CYPHER_PREFIX } from "./tool-kinds.ts";
 import type { ToolPermission } from "./mapper.ts";
 
@@ -56,6 +57,32 @@ export function permissionPrompt(title: string): { text: string; permission?: Qu
 type Decision = { ok: true; permission?: ToolPermission; updatedInput?: Record<string, unknown> } | { ok: false; reason: string; permission?: ToolPermission; abort?: boolean };
 type HookOutput = { hookSpecificOutput: { hookEventName: "PreToolUse"; permissionDecision: "allow" | "deny" | "ask"; permissionDecisionReason?: string; updatedInput?: Record<string, unknown> } };
 type Record_ = { decision: "allow" | "deny" | "ask"; reason?: string; permission?: ToolPermission; pending?: Promise<Decision>; controller: AbortController };
+
+/**
+ * Pi's two dialog methods (`ctx.ui.select` / `ctx.ui.input`) for a Cypher tool on this runtime
+ * (`ask_user`, tools/ask-user.ts): each leaves as one `policyAsk` carrying exactly the question
+ * the Pi harness builds from Pi's `extension_ui_request` (crates/harness/src/pi/session/ui.rs
+ * `bridge_ui_request`): `select` → header = the title, options; `input` → no options, header
+ * "Optional comment" when the title lists the selected option(s), else "Your answer". So the
+ * clients' dialog (and its comment stage) is the one they show for Pi.
+ */
+export function dialogUi(ask: Ask, toolUseId: string | null): DialogUi {
+  const one = async (method: "select" | "input", title: string, options: string[], signal: AbortSignal | undefined, timeout: number | undefined): Promise<string | undefined> => {
+    const { text, permission } = permissionPrompt(title);
+    const header = method === "select" ? text : text.includes("Selected option:") || text.includes("Selected options:") ? "Optional comment" : "Your answer";
+    // Pi resolves a dialog with a timeout to its default (cancelled) and the harness withdraws the question then.
+    const signals = [signal, timeout && timeout > 0 ? AbortSignal.timeout(timeout) : undefined].filter((item): item is AbortSignal => Boolean(item));
+    const labels = await ask({ id: "", header, question: text, options, multiSelect: false, ...(permission ? { permission } : {}) }, toolUseId, signals.length > 1 ? AbortSignal.any(signals) : signals[0]);
+    const picked = labels?.[0];
+    if (picked === undefined) return undefined;
+    // A select has no empty option: an empty label cancels it; an input's empty text is a real answer (a skipped comment).
+    return method === "select" && picked === "" ? undefined : picked;
+  };
+  return {
+    select: (title, options, opts) => one("select", title, options, opts?.signal, opts?.timeout),
+    input: (title, _placeholder, opts) => one("input", title, [], opts?.signal, opts?.timeout),
+  };
+}
 
 export interface ClaudeHostInit {
   cwd: string;

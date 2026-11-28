@@ -10,11 +10,11 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
 
 import { permissionControlEnabled } from "../policy/config.ts";
+import { askUserTool } from "../tools/ask-user.ts";
 import { checkedTools } from "../tools/checked-tools.ts";
 import { goalTools } from "../tools/goal.ts";
 import type { CypherTool } from "../tools/tool.ts";
 import { bundledAgentsDir } from "../tools/subagent.ts";
-import { askUserTool } from "./ask-user.ts";
 import { chatPermissions } from "./claude-host.ts";
 import { Driver, judgeModel } from "./driver.ts";
 import { oneOffDir, oneOffEnv } from "../features/claude-one-off.ts";
@@ -99,10 +99,10 @@ export async function runDriver({ runtime }: { runtime: string }): Promise<void>
     versions: sdkVersions(runtime),
     async tools(config: StartConfig, self: Driver) {
       model = config.model ?? undefined;
-      const agentDir = getAgentDir();
       return [
         ...checkedTools(),
-        askUserTool(self.ask, { agentDir }),
+        // ask_user (commands.md §4): the one definition; its dialogs come from the chat (claude-host.ts `dialogUi`).
+        askUserTool(),
         // The goal tools of Cypher's `/goal` (commands.md §3.4); MCP cannot end the turn.
         ...goalTools({ terminate: false }),
         ...subagents.tools(config, self),

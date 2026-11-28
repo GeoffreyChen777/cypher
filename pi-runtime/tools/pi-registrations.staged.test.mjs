@@ -9,7 +9,7 @@
 //
 //   CYPHER_PI_RUNTIME_STAGE=<stage> <stage>/bin/node --test <this file>
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -59,16 +59,25 @@ test("registrations: what Pi receives is byte-identical to before the shared too
   }
 });
 
-test("registrations: the ask_user descriptor is pi-ask-user's own definition", async () => {
+test("registrations: ask_user through Pi's loader is pi-ask-user 0.17.2's registration (commands.md §4)", async () => {
+  // fixtures/pi-ask-user-0.17.2.json was recorded from the package itself (ask-user-fixture.mjs)
+  // before step 4 dropped it; the extension that replaces it must register the same tool.
+  const fixture = JSON.parse(readFileSync(join(here, "fixtures", "pi-ask-user-0.17.2.json"), "utf8"));
   const loader = await import(pathToFileURL(join(stage, "pi", "dist", "core", "extensions", "loader.js")).href);
-  const loaded = await loader.loadExtensions([join(stage, "npm", "node_modules", "pi-ask-user", "index.ts")], here);
+  const loaded = await loader.loadExtensions([join(piRuntime, "extensions", "cypher-ask-user.ts")], here);
   assert.deepEqual(loaded.errors, []);
-  const registered = loaded.extensions[0].tools.get("ask_user").definition;
-  const { askUserTool } = await import(pathToFileURL(join(here, "ask-user.ts")).href);
-  const { modelFacing } = await import(pathToFileURL(join(here, "tool.ts")).href);
-  const descriptor = askUserTool(registered);
-  const facing = modelFacing(descriptor);
-  for (const key of ["name", "label", "description", "promptSnippet", "promptGuidelines", "exposure"]) assert.deepEqual(facing[key], registered[key], key);
-  assert.equal(JSON.stringify(facing.parameters), JSON.stringify(registered.parameters));
-  assert.equal(descriptor.exposure, "model-only");
+  const [extension] = loaded.extensions;
+  assert.deepEqual([...extension.tools.keys()], ["ask_user"]);
+  const registered = extension.tools.get("ask_user").definition;
+  for (const key of Object.keys(fixture.registration)) {
+    if (key === "parameters#json") continue;
+    assert.deepEqual(registered[key], fixture.registration[key], key);
+  }
+  assert.equal(JSON.stringify(registered.parameters), fixture.registration["parameters#json"], "the schema's bytes");
+  assert.deepEqual([...extension.commands.keys()], [], "no commands, as pi-ask-user");
+  assert.deepEqual([...extension.handlers.keys()], ["resources_discover"], "the skill's path");
+  // The staged Runtime carries the skill the package shipped.
+  const skill = join(stage, "skills", "ask-user", "SKILL.md");
+  assert.match(readFileSync(skill, "utf8"), /^---\nname: ask-user\n/);
+  assert.ok(!existsSync(join(stage, "npm", "node_modules", "pi-ask-user")), "pi-ask-user is not bundled");
 });
