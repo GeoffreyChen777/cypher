@@ -199,12 +199,19 @@ extension WorkspaceStore {
 
     /// SetChatGoal — the goal strip's Pause / Resume / Clear on the chat's
     /// host (docs/design/commands.md §3.8).
-    func setChatGoal(deviceId: String, chatId: String, action: String) async throws -> String {
-        struct Reply: Decodable, Sendable { var reply: String? }
+    func setChatGoal(
+        deviceId: String, chatId: String, action: String, objective: String?, answer: String?
+    ) async throws -> GoalReply {
+        struct Reply: Decodable, Sendable {
+            var reply: String?
+            var warning: Bool?
+        }
         guard deviceOnline(deviceId) else { throw RelayError.hostOffline }
-        let reply: Reply = try await relayClient(for: deviceId).call(
-            method: "SetChatGoal", params: ["chatId": chatId, "action": action])
-        return reply.reply ?? ""
+        var params = ["chatId": chatId, "action": action]
+        if let objective { params["objective"] = objective }
+        if let answer { params["answer"] = answer }
+        let reply: Reply = try await relayClient(for: deviceId).call(method: "SetChatGoal", params: params)
+        return GoalReply(reply: reply.reply ?? "", warning: reply.warning ?? false)
     }
 
     /// SearchWorkspaceHistory — a search over every topic of a workspace

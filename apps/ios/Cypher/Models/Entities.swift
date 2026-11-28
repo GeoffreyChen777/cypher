@@ -238,6 +238,9 @@ struct SessionAsk: Hashable {
     var askedBy: String? = nil
     /// The child chat the question was asked in, when this row mirrors it.
     var fromChatId: String? = nil
+    /// Set when what waits is the chat's blocked goal, not a question
+    /// (entities.rs `SessionAsk::for_goal`, docs/design/commands.md §14.5).
+    var goal: GoalAsk? = nil
 
     /// Lenient like `contextUsage`: a malformed value reads as no question,
     /// never drops the row.
@@ -250,17 +253,43 @@ struct SessionAsk: Hashable {
         permission = object["permission"]?.stringValue
         askedBy = object["askedBy"]?.stringValue
         fromChatId = object["fromChatId"]?.stringValue
+        goal = GoalAsk(object["goal"])
     }
 
     init(
         requestId: String, askedAt: Int64, permission: String? = nil, askedBy: String? = nil,
-        fromChatId: String? = nil
+        fromChatId: String? = nil, goal: GoalAsk? = nil
     ) {
         self.requestId = requestId
         self.askedAt = askedAt
         self.permission = permission
         self.askedBy = askedBy
         self.fromChatId = fromChatId
+        self.goal = goal
+    }
+}
+
+/// A blocked goal on a session row (entities.rs `GoalAsk`): what Needs you
+/// shows and settles with the goal strip's actions.
+struct GoalAsk: Hashable {
+    var goalId: String
+    var objective: String
+    /// The blocker's reason.
+    var reason: String? = nil
+
+    init?(_ value: JSONValue?) {
+        guard let object = value?.objectValue,
+            let goalId = object["goalId"]?.stringValue, !goalId.isEmpty
+        else { return nil }
+        self.goalId = goalId
+        objective = object["objective"]?.stringValue ?? ""
+        reason = object["reason"]?.stringValue
+    }
+
+    init(goalId: String, objective: String, reason: String? = nil) {
+        self.goalId = goalId
+        self.objective = objective
+        self.reason = reason
     }
 }
 

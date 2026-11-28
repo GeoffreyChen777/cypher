@@ -170,6 +170,11 @@ while read -r line; do
       emit "{\"id\":$(rid "$line"),\"type\":\"response\",\"command\":\"compact\",\"success\":true,\"data\":{\"tokensBefore\":150000,\"estimatedTokensAfter\":32000}}"
       exit 0
       ;;
+    *'"customInstructions":"too small"'*)
+      # Pi's own refusal when the session has nothing to compact yet.
+      emit "{\"id\":$(rid "$line"),\"type\":\"response\",\"command\":\"compact\",\"success\":false,\"error\":\"Nothing to compact (session too small)\"}"
+      exit 0
+      ;;
     *)
       emit "{\"id\":$(rid "$line"),\"type\":\"response\",\"command\":\"compact\",\"success\":false,\"error\":\"missing custom instructions\"}"
       exit 1
@@ -542,6 +547,23 @@ while read -r line; do
       ;;
 
 
+    *scenario:parked-compact-refused*)
+      # A parked `/compact` right after a compaction: Pi refuses ("Already
+      # compacted"); the harness reports a notice, not a failed turn.
+      emit "{\"id\":$pid,\"type\":\"response\",\"command\":\"prompt\",\"success\":true}"
+      emit '{"type":"message_start","message":{"role":"assistant","id":"m1","content":[]}}'
+      emit '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"first"}}'
+      emit '{"type":"message_end","message":{"role":"assistant","id":"m1","content":[{"type":"text","text":"first"}],"stopReason":"stop"}}'
+      emit '{"type":"agent_settled"}'
+      next_cmd second || exit 1
+      if has "$second" '"type":"compact"'; then
+        emit "{\"id\":$(rid "$second"),\"type\":\"response\",\"command\":\"compact\",\"success\":false,\"error\":\"Already compacted\"}"
+        while next_cmd line; do :; done
+        exit 0
+      fi
+      emit "{\"id\":$(rid "$second"),\"type\":\"response\",\"command\":\"prompt\",\"success\":false,\"error\":\"parked /compact must run the compact RPC\"}"
+      exit 1
+      ;;
     *scenario:parked-compact*)
       # A `/compact` sent to a PARKED child must run pi's `compact` RPC (pi's
       # `prompt` never executes TUI built-ins), stream its summary, settle,

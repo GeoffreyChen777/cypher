@@ -339,11 +339,13 @@ fn answers(
             if question.permission.is_some() {
                 return None;
             }
+            // `ask_user`'s freeform sentinel only asks for the typed
+            // answer that follows: it is not the owner's word.
             let picked: Vec<&str> = answer
                 .labels
                 .iter()
                 .map(|label| label.trim())
-                .filter(|label| !label.is_empty())
+                .filter(|label| !label.is_empty() && !cypher_proto::is_freeform_option(label))
                 .collect();
             if picked.is_empty() {
                 return None;
@@ -353,9 +355,10 @@ fn answers(
                 .filter(|t| !t.is_empty())
                 .collect::<Vec<_>>()
                 .join("\n");
-            if !question.options.is_empty() {
+            let choices: Vec<&str> = question.choices().collect();
+            if !choices.is_empty() {
                 shown.push_str("\nOptions: ");
-                shown.push_str(&question.options.join(" | "));
+                shown.push_str(&choices.join(" | "));
             }
             Some(OwnerWord {
                 question: Some(clip_tail(&shown, OWNER_CONTEXT_MAX)),
@@ -882,6 +885,49 @@ mod tests {
         assert!(
             json.contains(r#""source":"answer""#) && json.contains(r#""question":"#),
             "{json}"
+        );
+    }
+
+    /// `ask_user`'s freeform sentinel (protocol/vectors/ask-user-options-v1.json)
+    /// only asks for the typed answer that follows: the owner's word is that
+    /// text, and the question's options never list the sentinel.
+    #[test]
+    fn the_freeform_sentinel_is_not_the_owners_word() {
+        let asked = |id: &str, request: &str, options: &[&str]| {
+            said(
+                id,
+                MessageRole::Assistant,
+                vec![MessagePart::Input {
+                    id: format!("i-{id}"),
+                    request_id: request.into(),
+                    questions: vec![question("q1", options, false)],
+                    resolved: true,
+                }],
+            )
+        };
+        let sentinel = cypher_proto::ASK_USER_FREEFORM_OPTION;
+        let entries = [
+            asked("a1", "r1", &["Create a private repo", sentinel]),
+            asked("a2", "r2", &[]),
+            asked("a3", "r3", &["Create a private repo", sentinel]),
+        ];
+        let commands = [
+            respond("1", "r1", &[("q1", sentinel)]),
+            respond("2", "r2", &[("q1", "Mirror the old one")]),
+            respond("3", "r3", &[("q1", "Create a private repo")]),
+        ];
+        let words = owner_words(&commands, &entries, |_| true, &ChatOrigin::default());
+        assert_eq!(
+            texts(&words),
+            [
+                ("answer", "Mirror the old one"),
+                ("answer", "Create a private repo")
+            ]
+        );
+        let question = words.messages[1].question.as_deref().unwrap();
+        assert!(
+            question.ends_with("Options: Create a private repo"),
+            "{question}"
         );
     }
 

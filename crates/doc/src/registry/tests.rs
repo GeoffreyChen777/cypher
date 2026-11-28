@@ -762,6 +762,7 @@ fn session_asking_syncs_and_clears() {
         permission: Some(cypher_proto::PermissionPromptKind::Escalate),
         asked_by: Some("reviewer".into()),
         from_chat_id: Some("child-1".into()),
+        goal: None,
     };
     let mut a = RegistryDoc::new("dev-a");
     let mut b = RegistryDoc::new("dev-b");

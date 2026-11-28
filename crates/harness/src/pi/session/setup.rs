@@ -83,6 +83,26 @@ pub(super) fn compact_summary(data: &Value) -> String {
 /// through the `idle_prompt` slot (a real `prompt` ACK never carries it).
 pub(super) const BUILTIN_TEXT_KEY: &str = "cypherBuiltinText";
 
+/// Response key a parked `/compact` uses to hand back a notice instead of a
+/// transcript line: Pi found nothing to compact ([`compact_refused`]).
+pub(super) const BUILTIN_NOTICE_KEY: &str = "cypherBuiltinNotice";
+
+/// Pi's `compact` RPC refused because there is nothing to compact yet (a
+/// session too small, or one that was just compacted): the owner gets the
+/// quiet notice [`cypher_proto::NOTHING_TO_COMPACT`], as on the Claude
+/// runtime, not a failed run (docs/design/commands.md §14.2).
+pub(super) fn compact_refused(err: &HarnessError) -> bool {
+    matches!(err, HarnessError::Protocol(message) if cypher_proto::is_compact_refusal(message))
+}
+
+/// The notice a refused `/compact` leaves.
+pub(super) fn nothing_to_compact() -> AgentEvent {
+    AgentEvent::Notice {
+        level: cypher_proto::NoticeLevel::Info,
+        text: cypher_proto::NOTHING_TO_COMPACT.to_owned(),
+    }
+}
+
 /// Pi's context gauge from a `get_session_stats` response. `tokens` is null
 /// right after a compaction (pi cannot know until the next LLM response), so
 /// the compaction's own estimate stands in when the caller has one.
@@ -183,7 +203,8 @@ async fn finish_builtin(
 
 /// Dispatch a `/compact` or `/export-html` prompt over RPC (pi's built-in TUI
 /// commands have RPC equivalents; the harness synthesizes and intercepts
-/// them). On success one TextDelta + Done{Completed} end the run; a rejected
+/// them). On success one TextDelta + Done{Completed} end the run; a `/compact`
+/// with nothing to compact is a Notice + Done{Completed}; any other rejected
 /// command is Done{Errored} whose error names the command and failure. Any
 /// other prompt — or a same-name discovered command (extension wins) — is a
 /// Passthrough.
@@ -215,6 +236,19 @@ pub(super) async fn intercept_builtin(
                     session_file,
                     compact_summary(&data),
                     last_assistant_text,
+                )
+                .await;
+            }
+            Err(e) if compact_refused(&e) => {
+                let _ = send(event_tx, nothing_to_compact()).await;
+                let _ = send(
+                    event_tx,
+                    AgentEvent::Done {
+                        status: DoneStatus::Completed,
+                        result: None,
+                        error: None,
+                        session_id: Some(session_file.to_owned()),
+                    },
                 )
                 .await;
             }

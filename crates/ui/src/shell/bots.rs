@@ -95,6 +95,20 @@ pub(super) struct BoardUi {
     /// the queue call answers): their cards show that command's outcome
     /// (`command_outcome::answer_outcome`).
     answered: std::collections::HashMap<String, needs::SentAnswer>,
+    /// The question cards of the Needs you page by asking chat: the page
+    /// a batch is on, what is picked and the typed answer's field, for the
+    /// request each was made for (`needs::CardQuestion`).
+    questions: std::collections::HashMap<String, needs::CardQuestion>,
+    /// The blocked-goal cards of the Needs you page by chat: the answer or
+    /// objective being typed and what came of the last action
+    /// (`needs::CardGoal`).
+    goals: std::collections::HashMap<String, needs::CardGoal>,
+    /// What the cards answered, for tests (no engine takes it there).
+    #[cfg(test)]
+    sent_answers: Vec<(String, String, Vec<cypher_proto::UserInputAnswer>)>,
+    /// What the goal cards sent, for tests: (chat, `SetChatGoal` params).
+    #[cfg(test)]
+    sent_goal_actions: Vec<(String, serde_json::Value)>,
     /// The work item whose Stop is armed (a second click stops it), and the
     /// task that disarms it.
     stop_armed: Option<String>,

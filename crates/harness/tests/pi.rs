@@ -1041,6 +1041,80 @@ async fn compact_builtin_is_intercepted_and_dones_immediately() {
 }
 
 #[tokio::test]
+async fn a_compact_with_nothing_to_compact_is_a_notice_not_a_failed_run() {
+    // Pi refuses `compact` on a session too small to compact (it throws):
+    // the owner gets the quiet notice both runtimes use, the run completes,
+    // and no error or reply text is written (docs/design/commands.md §14.2).
+    let harness = harness();
+    let (controls, _steer, _token) = controls();
+    let events = run_to_end(&harness, request("/compact too small"), controls).await;
+    assert!(
+        events.contains(&AgentEvent::Notice {
+            level: cypher_proto::NoticeLevel::Info,
+            text: cypher_proto::NOTHING_TO_COMPACT.into(),
+        }),
+        "{events:?}"
+    );
+    assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Error { .. } | AgentEvent::TextDelta { .. })),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_parked_compact_with_nothing_to_compact_is_a_notice_and_stays_parked() {
+    let (controls, steer, _token) = controls();
+    let harness = harness();
+    let stream = harness
+        .run(request("scenario:parked-compact-refused"), controls)
+        .await
+        .expect("run starts");
+    let notice = AgentEvent::Notice {
+        level: cypher_proto::NoticeLevel::Info,
+        text: cypher_proto::NOTHING_TO_COMPACT.into(),
+    };
+    let events = tokio::time::timeout(Duration::from_secs(10), async move {
+        let mut events = Vec::new();
+        let mut steer = Some(steer);
+        let mut stream = stream;
+        while let Some(ev) = stream.next().await {
+            let ev = ev.expect("stream event");
+            let first_done = matches!(ev, AgentEvent::Done { .. }) && dones_so_far(&events) == 0;
+            events.push(ev);
+            if first_done && let Some(steer) = &steer {
+                steer
+                    .send(SteerMessage {
+                        prompt: "/compact".into(),
+                        message_id: None,
+                        attachments: Vec::new(),
+                    })
+                    .await
+                    .expect("compact mailbox send");
+            }
+            if dones_so_far(&events) == 2 {
+                steer = None;
+            }
+        }
+        events
+    })
+    .await
+    .expect("run finished in time");
+    assert_eq!(
+        dones(&events),
+        vec![(DoneStatus::Completed, None), (DoneStatus::Completed, None)],
+        "{events:?}"
+    );
+    assert!(events.contains(&notice), "{events:?}");
+    assert!(
+        !events.iter().any(|e| matches!(e, AgentEvent::Error { .. })),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
 async fn export_html_builtin_is_intercepted_and_dones_completed() {
     // /export-html is synthesized and dispatched over RPC; the fixture refused
     // unless outputPath reached it, so the success response proves the relay.

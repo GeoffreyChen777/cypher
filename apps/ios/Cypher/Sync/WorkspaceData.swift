@@ -48,9 +48,12 @@ protocol WorkspaceData: AnyObject {
     func piSessionModes(deviceId: String, chatId: String) async throws -> PiSessionModes
     /// `SetChatFastMode`: a native Claude chat's Fast mode, set on its host.
     func setChatFastMode(deviceId: String, chatId: String, enabled: Bool) async throws
-    /// `SetChatGoal`: pause, resume or clear a chat's goal on its host;
-    /// returns the host's reply line.
-    func setChatGoal(deviceId: String, chatId: String, action: String) async throws -> String
+    /// `SetChatGoal`: pause, resume, edit (`objective`), answer (`answer`,
+    /// a blocked goal's Needs you card) or clear a chat's goal on its host;
+    /// returns the host's reply line and whether it is a refusal.
+    func setChatGoal(
+        deviceId: String, chatId: String, action: String, objective: String?, answer: String?
+    ) async throws -> GoalReply
     /// `NoteComposing`: the owner is typing in the chat (the goal's hold).
     func noteComposing(deviceId: String, chatId: String) async throws
     /// `@` mention candidates in a checkout.
@@ -152,6 +155,12 @@ extension Chat {
     var isListedSession: Bool { !isChild && !isHiddenFromSessions }
 }
 
+/// `SetChatGoal`'s answer: the host's reply line, and whether it refused.
+struct GoalReply: Equatable, Sendable {
+    var reply: String
+    var warning = false
+}
+
 extension WorkspaceData {
     func editDecision(decisionId: String, text: String) async throws { throw BotActionError.topicsUnavailable }
     func undoDecision(decisionId: String, undone: Bool) async throws { throw BotActionError.topicsUnavailable }
@@ -163,6 +172,10 @@ extension WorkspaceData {
         throw BotActionError.topicsUnavailable
     }
     func topicDigest(bot: Bot, chatId: String) async throws -> String? { nil }
+    /// Pause, resume or clear (the goal strip's buttons).
+    func setChatGoal(deviceId: String, chatId: String, action: String) async throws -> String {
+        try await setChatGoal(deviceId: deviceId, chatId: chatId, action: action, objective: nil, answer: nil).reply
+    }
 
     func runRoutine(routineId: String) async throws {
         try await runRoutine(routineId: routineId, note: nil)

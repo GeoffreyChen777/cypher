@@ -1,5 +1,18 @@
 {
-  "about": "Extension notices (crates/proto/src/notice.rs): `compact` is the status strip's reading of a notice (compact_notice); `strip` is what a transcript text part reads as once notices an older harness streamed into the reply are dropped (strip_reply_notices; expect null = the part is untouched, \"\" = the whole part goes). The iPhone twin (apps/ios/Cypher/Session/NoticeText.swift, NoticeTextTests) runs these too.",
+  "about": "Extension notices (crates/proto/src/notice.rs): `compact` is the status strip's reading of a notice (compact_notice); `strip` is what a transcript text part reads as once notices an older harness streamed into the reply are dropped (strip_reply_notices; expect null = the part is untouched, \"\" = the whole part goes). The iPhone twin (apps/ios/Cypher/Session/NoticeText.swift, NoticeTextTests) runs these too. `compactRefusal`: whether a runtime's answer to `/compact` says there is nothing to compact (Pi's `compact` RPC error, possibly named `compact: `; Claude Code's failed local command, led by `Error: `), which both runtimes report as the info notice `nothingToCompact` instead of a failed run or an error reply (docs/design/commands.md §14.2); run by crates/proto/tests/notice_text_vectors.rs (the Pi harness) and pi-runtime/claude-driver/mapper.test.mjs (the Claude driver).",
+  "nothingToCompact": "Nothing to compact yet",
+  "compactRefusal": [
+    { "name": "Pi: session too small", "text": "Nothing to compact (session too small)", "refusal": true },
+    { "name": "Pi: named by its RPC", "text": "compact: Nothing to compact (session too small)", "refusal": true },
+    { "name": "Pi: already compacted", "text": "Already compacted", "refusal": true },
+    { "name": "Claude Code: empty session", "text": "Error: No messages to compact", "refusal": true },
+    { "name": "Claude Code: too few messages", "text": "Error: Not enough messages to compact.", "refusal": true },
+    { "name": "surrounding whitespace", "text": "  No messages to compact\n", "refusal": true },
+    { "name": "Pi: cancelled is a failure", "text": "compact: Compaction cancelled", "refusal": false },
+    { "name": "Claude Code: a failed compaction", "text": "Error: Error during compaction: Conversation too long.", "refusal": false },
+    { "name": "no model", "text": "compact: No model selected", "refusal": false },
+    { "name": "the phrase inside other text", "text": "Nothing to compact (session too small) because of x", "refusal": false }
+  ],
   "compact": [
     { "name": "weekly", "text": "Claude rate limit warning: 58% used (seven_day)", "expect": "Claude: 58% of weekly limit" },
     { "name": "five hour", "text": "Claude rate limit warning: 80% used (five_hour)", "expect": "Claude: 80% of 5-hour limit" },

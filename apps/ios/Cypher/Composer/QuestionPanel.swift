@@ -14,10 +14,10 @@ struct QuestionPanel: View {
     var stop: (() -> Void)?
     let respond: (String, [UserInputAnswer]) -> Void
 
-    @State private var page = 0
-    @State private var draft = QuestionAnswerDraft()
+    /// The pages, the draft and the written answers (QuestionFlow, shared
+    /// with the Needs you card).
+    @State private var flow = QuestionFlow()
     @State private var expandedContext: Set<String> = []
-    @State private var customAnswers: Set<String> = []
     @State private var contentHeight: CGFloat = 320
     @FocusState private var answerFocused: Bool
 
@@ -28,12 +28,11 @@ struct QuestionPanel: View {
                 requestId: requestId, question: questions[0], request: request,
                 maximumHeight: maximumHeight, canRespond: canRespond, notice: notice,
                 respond: respond)
-        } else if !questions.isEmpty {
-            let wire = questions[min(max(page, 0), questions.count - 1)]
-            let presentation = QuestionPresentation(wire)
-            let question = presentation.displayQuestion(wire)
+        } else if let current = flow.current(questions) {
+            let presentation = current.presentation
+            let question = current.question
             VStack(spacing: 0) {
-                header(presentation, askedBy: wire.askedBy)
+                header(presentation, askedBy: current.wire.askedBy)
                 Rectangle().fill(Theme.border).frame(height: 1)
                 ScrollView {
                     content(question, presentation: presentation)
@@ -52,7 +51,7 @@ struct QuestionPanel: View {
                 .id(question.id)
                 .accessibilityIdentifier("question-content")
                 Rectangle().fill(Theme.border).frame(height: 1)
-                footer(question, presentation: presentation)
+                footer(current)
             }
             .background(Theme.sheetPanel, in: RoundedRectangle(cornerRadius: 24))
             .overlay(RoundedRectangle(cornerRadius: 24).strokeBorder(Theme.border, lineWidth: 1))
@@ -72,7 +71,7 @@ struct QuestionPanel: View {
                 .lineLimit(1)
             Spacer(minLength: 8)
             if questions.count > 1 {
-                Text("\(page + 1) of \(questions.count)")
+                Text("\(flow.page + 1) of \(questions.count)")
                     .font(Theme.mono(11))
                     .padding(.horizontal, 8)
                     .frame(height: 22)
@@ -177,12 +176,12 @@ struct QuestionPanel: View {
                 }
             }
 
-            if question.options.isEmpty || customAnswers.contains(question.id) {
+            if let current = flow.current(questions), flow.showsField(current) {
                 TextField(
                     presentation.isOptionalComment ? "Add a comment (optional)" : "Your answer",
                     text: Binding(
-                        get: { draft.typed[question.id] ?? "" },
-                        set: { draft.typed[question.id] = $0 }),
+                        get: { flow.draft.typed[question.id] ?? "" },
+                        set: { flow.draft.typed[question.id] = $0 }),
                     axis: .vertical
                 )
                 .font(Theme.sans(13))
@@ -196,12 +195,11 @@ struct QuestionPanel: View {
                 )
                 .focused($answerFocused)
                 .accessibilityIdentifier("question-answer")
-            } else if !question.options.contains(QuestionPresentation.customAnswerOption) {
+            } else if let current = flow.current(questions), flow.offersWriteAnswer(current) {
                 // The dialog's custom-response sentinel is already an option;
                 // don't show a second, competing freeform control beside it.
                 Button {
-                    draft.picked[question.id] = []
-                    customAnswers.insert(question.id)
+                    flow.writeAnswer(on: current)
                     answerFocused = true
                 } label: {
                     Label("Write an answer", systemImage: "square.and.pencil")
@@ -218,12 +216,11 @@ struct QuestionPanel: View {
     private func optionRow(
         _ option: String, index: Int, question: UserInputQuestion, description: String? = nil
     ) -> some View {
-        let selected = draft.picked[question.id, default: []].contains(option)
-        let isCustom = option == QuestionPresentation.customAnswerOption
+        let selected = flow.draft.picked[question.id, default: []].contains(option)
+        let isCustom = QuestionPresentation.isFreeformOption(option)
         return Button {
             answerFocused = false
-            customAnswers.remove(question.id)
-            draft.select(option, for: question)
+            if let current = flow.current(questions) { flow.select(option, on: current) }
         } label: {
             HStack(alignment: .center, spacing: 10) {
                 Image(
@@ -263,17 +260,14 @@ struct QuestionPanel: View {
         .accessibilityIdentifier("question-option-\(index)")
     }
 
-    private func footer(
-        _ question: UserInputQuestion,
-        presentation: QuestionPresentation
-    ) -> some View {
-        let answered = draft.hasAnswer(for: question)
-        let canContinue = answered || presentation.isOptionalComment
+    private func footer(_ current: QuestionFlow.Page) -> some View {
+        let presentation = current.presentation
+        let canContinue = flow.canContinue(current)
         return HStack(spacing: 12) {
-            if page > 0 {
+            if current.index > 0 {
                 Button("Back") {
                     answerFocused = false
-                    page -= 1
+                    flow.back()
                 }
                 .font(Theme.sans(13, weight: .medium))
                 .foregroundStyle(Theme.textMuted)
@@ -293,16 +287,11 @@ struct QuestionPanel: View {
                 .foregroundStyle(Theme.textFaint)
             }
             Spacer(minLength: 0)
-            Button(
-                page < questions.count - 1
-                    ? "Next" : (presentation.isOptionalComment && !answered ? "Skip" : "Send answer")
-            ) {
-                guard canContinue, canRespond else { return }
+            Button(flow.primaryTitle(current)) {
+                guard canRespond else { return }
                 answerFocused = false
-                if page < questions.count - 1 {
-                    page += 1
-                } else {
-                    respond(requestId, draft.answers(for: questions))
+                if case .send(let answers) = flow.advance(questions) {
+                    respond(requestId, answers)
                 }
             }
             .font(Theme.sans(13, weight: .semibold))

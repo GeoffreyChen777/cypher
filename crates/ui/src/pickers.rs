@@ -237,6 +237,8 @@ pub struct Pickers {
     selected_provider: Option<String>,
     harnesses: Loadable<Vec<HarnessDescriptor>>,
     models: HashMap<HarnessId, Loadable<Vec<Model>>>,
+    /// Failed catalog loads and when each may run again on its own.
+    retries: loads::CatalogRetries,
     model_generation: u64,
     catalog_owner: Option<String>,
     refs: Loadable<Vec<RepoRef>>,
@@ -338,6 +340,7 @@ impl Pickers {
         let catalog_observe = cx.observe_global::<HarnessCatalogChanged>(|this: &mut Self, cx| {
             this.model_generation = this.model_generation.wrapping_add(1);
             this.models.clear();
+            this.retries.clear();
             // Cancel an older in-flight catalog request as well. Otherwise its
             // generation is stale, but Loading prevents the fresh request.
             this.load_task = None;
@@ -385,6 +388,7 @@ impl Pickers {
             selected_provider: None,
             harnesses: Loadable::Idle,
             models: HashMap::new(),
+            retries: loads::CatalogRetries::default(),
             model_generation: 0,
             catalog_owner: None,
             refs: Loadable::Idle,
@@ -457,6 +461,7 @@ impl Pickers {
             self.catalog_owner = owner;
             self.model_generation = self.model_generation.wrapping_add(1);
             self.models.clear();
+            self.retries.clear();
             self.harnesses = Loadable::Idle;
             self.load_task = None;
         }

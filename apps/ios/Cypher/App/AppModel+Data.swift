@@ -238,6 +238,16 @@ extension AppModel {
         return try await data.setChatGoal(deviceId: deviceId, chatId: chatId, action: action)
     }
 
+    /// `SetChatGoal` with an objective (edit) or an answer (a blocked goal's
+    /// Needs you card).
+    func setChatGoal(
+        deviceId: String, chatId: String, action: String, objective: String?, answer: String?
+    ) async throws -> GoalReply {
+        guard let data else { throw RelayError.hostOffline }
+        return try await data.setChatGoal(
+            deviceId: deviceId, chatId: chatId, action: action, objective: objective, answer: answer)
+    }
+
     /// The owner is typing in a chat: its goal holds its next message.
     func noteComposing(deviceId: String, chatId: String) async throws {
         guard let data else { throw RelayError.hostOffline }
