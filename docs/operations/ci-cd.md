@@ -286,6 +286,11 @@ Before **any remote write**, it verifies:
   platform: macOS ARM64, Linux x86_64, Linux ARM64.
 - Numeric versions, the pinned Runtime spec/release definition, and minimum app
   compatibility.
+- The Runtime's pins: every `pi-runtime/package.json` dependency is an exact version
+  its lockfile installs; each archive was built from that `package.json` and lockfile
+  and installs every pinned version; its `plugins` are exactly the dependencies that
+  are Pi packages (a `pi` object in the installed `package.json`). Nothing is listed
+  by hand except `@earendil-works/pi-coding-agent`, whose version is `piVersion`.
 - Actual file sizes and SHA-256 values, safe archive entries/links, and agreement
   between `runtime.json` inside each archive and its external metadata.
 - Existing R2 application/Runtime channel versions and GitHub latest release;

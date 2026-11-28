@@ -1661,7 +1661,9 @@ unit trio and `extensions/cypher-subagents.staged.test.mjs` came); `check-doc-li
   dependency but `@earendil-works/*` and `@landstrip/*`, while the package script also leaves
   out the Claude driver's libraries (`@anthropic-ai/claude-agent-sdk`, `zod`, since phase 2a), so
   `release.py` would refuse this Runtime ("Runtime does not match the pinned package spec").
-  Read in the code; `release.py` was not run.
+  Read in the code; `release.py` was not run. Fixed on `cypher/runtime-refactor-polish`
+  (2026-11-28): both now take the plugins to be the dependencies that are Pi packages (a `pi`
+  object in the installed `package.json`), and `release.py` derives them from the archive.
 
 ### 15.16 Refactor step 4b: subagents on Claude parents, as on Pi (2026-11-27)
 
