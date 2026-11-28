@@ -23,6 +23,10 @@ impl Global for ShownSlashCommands {}
 /// row says what is in effect (a badge). Each is turned on once per device
 /// ([`offer_defaults`]), so turning one off sticks and a name added here
 /// later still reaches existing installs.
+///
+/// The engine's command table marks the same rows `shownByDefault`
+/// (`protocol/vectors/commands-v1.json`), with `/permissions` and `/memory`,
+/// which an older host's menu always offers as the composer's own actions.
 pub const SHOWN_BY_DEFAULT: &[&str] = &[
     "compact",
     "goal",
@@ -31,6 +35,8 @@ pub const SHOWN_BY_DEFAULT: &[&str] = &[
     "orchestrate",
     "subagent-status",
     "explain",
+    "permissions",
+    "memory",
 ];
 
 /// Turn on each [`SHOWN_BY_DEFAULT`] command not yet in `offered`, and record
@@ -91,9 +97,13 @@ pub enum CommandGroup {
     Skills,
     Other,
     SettingsShortcuts,
+    /// This page only: a host's Pi commands outside the command table
+    /// (docs/design/commands.md §2.3), which run in Pi chats only.
+    PiOnly,
 }
 
 impl CommandGroup {
+    /// The `/` menu's groups, in order.
     pub const ALL: [Self; 6] = [
         Self::Conversation,
         Self::AgentModes,
@@ -102,6 +112,20 @@ impl CommandGroup {
         Self::Other,
         Self::SettingsShortcuts,
     ];
+
+    /// The command table's group key (`SlashCommand::group`); `None` for a
+    /// key this build doesn't know.
+    pub fn from_key(key: &str) -> Option<Self> {
+        Some(match key {
+            "conversation" => Self::Conversation,
+            "agentModes" => Self::AgentModes,
+            "subagents" => Self::Subagents,
+            "skills" => Self::Skills,
+            "other" => Self::Other,
+            "settingsShortcuts" => Self::SettingsShortcuts,
+            _ => return None,
+        })
+    }
 
     /// The group's name, on this page and in the composer's `/` menu.
     pub fn title(self) -> &'static str {
@@ -112,6 +136,7 @@ impl CommandGroup {
             Self::Skills => "Skills",
             Self::Other => "Other",
             Self::SettingsShortcuts => "Settings shortcuts",
+            Self::PiOnly => "Pi only",
         }
     }
 
@@ -123,6 +148,9 @@ impl CommandGroup {
             Self::Skills => "Send a message with one skill's instructions loaded.",
             Self::Other => "From other extensions and prompt templates.",
             Self::SettingsShortcuts => "Open or repeat what a Settings page already does.",
+            Self::PiOnly => {
+                "Your Pi extensions, prompt templates and skills. Shown and run in Pi chats only."
+            }
         }
     }
 }
@@ -144,8 +172,8 @@ pub fn placement(name: &str) -> Placement {
     let name = name.to_ascii_lowercase();
     let at = |group, advanced| Placement { group, advanced };
     match name.as_str() {
-        "compact" | "export-html" | "explain" => at(Conversation, false),
-        "goal" | "fast" | "scripts" | "orchestrate" => at(AgentModes, false),
+        "compact" | "export-html" | "explain" | "memory" => at(Conversation, false),
+        "permissions" | "goal" | "fast" | "scripts" | "orchestrate" => at(AgentModes, false),
         "subagent-config" => at(Subagents, true),
         "subagents" => at(Subagents, false),
         n if n.starts_with("subagent-") => at(Subagents, false),
@@ -172,6 +200,8 @@ pub fn icon(name: &str) -> &'static str {
     match name.as_str() {
         "compact" => icons::FOLD_VERTICAL,
         "export-html" => icons::ARCHIVE_UP_MINIMALISTIC,
+        "permissions" => icons::SHIELD_CHECK,
+        "memory" => icons::BOOK,
         "explain" => icons::DOCUMENT,
         "goal" => icons::FLAG,
         "fast" => icons::BOLT,
@@ -191,6 +221,35 @@ pub fn icon(name: &str) -> &'static str {
         n if n.ends_with("-config") => icons::TUNING,
         _ => icons::COMMAND,
     }
+}
+
+/// The glyph for a command table icon key (`SlashCommand::icon`,
+/// `protocol/vectors/commands-v1.json`); `None` for a key this build
+/// doesn't know.
+pub fn icon_for_key(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "foldVertical" => icons::FOLD_VERTICAL,
+        "archiveUp" => icons::ARCHIVE_UP_MINIMALISTIC,
+        "document" => icons::DOCUMENT,
+        "book" => icons::BOOK,
+        "shieldCheck" => icons::SHIELD_CHECK,
+        "flag" => icons::FLAG,
+        "bolt" => icons::BOLT,
+        "code" => icons::CODE,
+        "hierarchy" => icons::HIERARCHY,
+        "users" => icons::USERS,
+        "pulse" => icons::PULSE,
+        "restart" => icons::RESTART,
+        "tuning" => icons::TUNING,
+        "key" => icons::KEY_MINIMALISTIC,
+        "logout" => icons::LOGOUT_2,
+        "magnifier" => icons::MAGNIFER,
+        "global" => icons::GLOBAL,
+        "cloud" => icons::CLOUD,
+        "laptop" => icons::LAPTOP,
+        "command" => icons::COMMAND,
+        _ => return None,
+    })
 }
 
 /// Which Providers page view a `/provider`, `/login` or `/logout` command
@@ -264,7 +323,9 @@ mod tests {
                 "scripts",
                 "orchestrate",
                 "subagent-status",
-                "explain"
+                "explain",
+                "permissions",
+                "memory"
             ])
         );
         assert_eq!(offered, names(SHOWN_BY_DEFAULT));
@@ -288,7 +349,9 @@ mod tests {
                 "fast",
                 "orchestrate",
                 "subagent-status",
-                "explain"
+                "explain",
+                "permissions",
+                "memory"
             ])
         );
     }

@@ -8,6 +8,11 @@
 //! configure what a Settings page already covers behind each group's
 //! collapsed "Advanced" row. The shown names are a device-local preference in
 //! `ui-settings.json`; a hidden command still runs if typed.
+//!
+//! A host with the engine's command table (docs/design/commands.md §2.7)
+//! lists Cypher's commands under the table's groups and its Pi Runtime's own
+//! commands outside the table under "Pi only": turned on, they show in Pi
+//! chats' menus.
 
 use std::collections::HashSet;
 
@@ -103,7 +108,7 @@ impl CommandsPage {
                 .client()
                 .call(
                     methods::LIST_COMMANDS,
-                    ticket.params(serde_json::json!({ "harness": HarnessId::Pi })),
+                    ticket.params(serde_json::json!({ "harness": HarnessId::Pi, "table": 1 })),
                 )
                 .await;
             this.update(cx, |page, cx| {
@@ -330,6 +335,16 @@ impl CommandsPage {
     }
 }
 
+/// Where a command sits on this page: a Pi command outside the command
+/// table under "Pi only", a table row under its group, an older host's
+/// command by its name.
+fn page_group(command: &SlashCommand) -> CommandGroup {
+    if command.kind == Some(cypher_proto::CommandKind::Private) {
+        return CommandGroup::PiOnly;
+    }
+    crate::composer::slash_menu::command_group(command)
+}
+
 impl Render for CommandsPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
@@ -370,13 +385,19 @@ impl Render for CommandsPage {
             Loadable::Ready(commands) => div()
                 .flex()
                 .flex_col()
-                .children(CommandGroup::ALL.into_iter().filter_map(|group| {
-                    let members: Vec<&SlashCommand> = commands
-                        .iter()
-                        .filter(|command| placement(&command.name).group == group)
-                        .collect();
-                    (!members.is_empty()).then(|| self.group_card(group, &members, &theme, cx))
-                }))
+                .children(
+                    CommandGroup::ALL
+                        .into_iter()
+                        .chain([CommandGroup::PiOnly])
+                        .filter_map(|group| {
+                            let members: Vec<&SlashCommand> = commands
+                                .iter()
+                                .filter(|command| page_group(command) == group)
+                                .collect();
+                            (!members.is_empty())
+                                .then(|| self.group_card(group, &members, &theme, cx))
+                        }),
+                )
                 .into_any_element(),
         };
 
