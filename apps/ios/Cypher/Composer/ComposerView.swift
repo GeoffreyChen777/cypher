@@ -45,8 +45,9 @@ struct ComposerView: View {
 
     private var harness: String { chat.config?.harness ?? "" }
 
-    /// A native Claude chat's are the Pi catalog's Claude-subscription rows
-    /// (HarnessCatalog.chatModels), so its chip names its Pi twin's model.
+    /// The host's whole Pi catalog, on a native Claude chat too: its
+    /// Claude-subscription rows name its model (HarnessCatalog.chatModels),
+    /// and any other row moves it to Pi when picked (`configPick`).
     private var models: [ModelInfo] {
         HarnessCatalog.chatModels(catalog.models(for: chat.deviceId), harness: harness)
     }
@@ -432,7 +433,15 @@ struct ComposerView: View {
             ?? ChatConfig(
                 harness: harness, model: nil,
                 reasoning: nil, sandbox: "workspace-write")
-        config.model = newModel.map { HarnessCatalog.configModelId($0, harness: harness) }
+        if let newModel {
+            // A native chat's pick of a Pi model moves it to Pi (its next
+            // send hands it off; docs/design/runtimes.md §8).
+            let pick = HarnessCatalog.configPick(newModel, harness: harness)
+            config.harness = pick.harness
+            config.model = pick.model
+        } else {
+            config.model = nil
+        }
         config.reasoning = newReasoning.flatMap { selected.reasoningLevels.contains($0) ? $0 : nil }
         model.setChatConfig(chatId: chat.id, config: config)
     }
