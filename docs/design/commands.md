@@ -168,8 +168,8 @@ Names, descriptions and hints are today's exact strings unless marked *new*.
 | `/subagent-status` | — | 1 | 1 | shared |
 | `/subagent-retry` | task id | 1 | 1 | shared |
 | `/subagent-config` | — | 1 | 3: "Subagent settings open from a Pi chat or Settings → Agents" | Pi extension picker |
-| `/explain` | `on`, `off`, `status`, else focus text | 1 | 3 until step 5: "The session explainer isn't in Claude chats yet" | engine state + prompt blocks (step 5) |
-| `/scripts` | `on`, `off` | 1 | 3 until step 5: "Scripts aren't in Claude chats yet" | engine state; Pi codemode / Claude `codemode` tool |
+| `/explain` | `on`, `off`, `status`, else focus text | 1 | 1 (step 5; class 3 before it) | the app's explain.ts on both: Pi `-e`, the Claude driver's adapter (§11) |
+| `/scripts` | `on`, `off` | 1 | 1 (step 5; class 3 before it) | Pi codemode / Cypher's `codemode` tool on Claude (§11) |
 | `/memory` | — | 1 (client) | 1 (client) | desktop opens memory; iOS greyed "Opens on the desktop" |
 | `/compact` | custom instructions | 2: Pi `compact` RPC | 2: CC `/compact <instructions>` via streamInput | runtime |
 | `/export-html` | output path | 2: Pi built-in | 3: "Export runs in Pi chats only" | runtime |
@@ -177,10 +177,10 @@ Names, descriptions and hints are today's exact strings unless marked *new*.
 | custom `/name` (§5) | template args | custom | custom | engine expands |
 
 **Final lists.** Class 1: `goal`, `fast`, `permissions`, `orchestrate`, `subagents`,
-`subagent-status`, `subagent-retry`, `subagent-config` (Pi), `explain` (Pi; Claude after step
-5), `scripts` (Pi; Claude after step 5), `memory`, `provider`, `login`, `logout`. Class 2:
-`compact`, `export-html` (Pi). Class 3 on Claude: `subagent-config`, `export-html`, and until
-step 5 `explain`, `scripts`. Class 3 on Pi: none. Not commands today: **translation** is a
+`subagent-status`, `subagent-retry`, `subagent-config` (Pi), `explain` (Claude since step
+5), `scripts` (Claude since step 5), `memory`, `provider`, `login`, `logout`. Class 2:
+`compact`, `export-html` (Pi). Class 3 on Claude: `subagent-config`, `export-html` (and
+`explain`, `scripts` until step 5). Class 3 on Pi: none. Not commands today: **translation** is a
 chat/agent setting (`GetPiTranslationSettings`/`SetPiTranslationSettings`, translation
 chips) and **model** is the composer's picker; no `/translate` or `/model` is added (open
 question 9).
@@ -1248,3 +1248,199 @@ Built on `cypher/runtime-refactor-commands` from `b04a86c2`, commit only.
   runtimes, a custom command made on the Mac and run from the phone on Pi and Claude, Import
   of a real `~/.claude/commands` file.
 - The editor has no unsaved-changes guard and no reorder; the phone has no editor (§5.4).
+
+## 11. Step 5 notes (2026-11-28)
+
+Built on `cypher/runtime-refactor-commands` from `37cc32f5`, commit only. Part A of step 5: the
+§1.2 parity fixes and every gate from a clean build; part B (a separate session) runs the live
+checklist of §6 "Step 5" in a dev instance with the package below.
+
+### 11.1 What Claude chats get now
+
+Before this step a native Claude chat's `systemPrompt.append` was the owner's (or a profile's)
+prompt with the memory section, the Cypher tools' notes and the delegation section (§1.2). Now it
+is, in Pi's order (`pi-runtime/features/prompt-blocks.ts` `claudeAppend`):
+
+1. `FILE_REFERENCES` (moved from `extensions/cypher-file-references.ts`, which re-exports it);
+2. the chat-rendering block (`CHAT_RENDERING` of the app's `crates/harness/src/pi/chat-rendering.ts`);
+3. the owner's (or a profile's) prompt and the memory section, as before;
+4. the Cypher tools' notes, then the delegation section, as before;
+5. the `/explain` tracking block (`trackingBlock` of the app's `explain.ts`) when the chat's
+   explainer is on at the start;
+6. the project's context files as Pi's `<project_context>` section: Pi's own
+   `loadProjectContextFiles` (the Runtime's copy, patched to the cwd; the agent dir's
+   `AGENTS.md`/`CLAUDE.md` first, never an ancestor's), rendered as Pi renders it.
+
+Pi's addendum is `FILE_REFERENCES`, the chat-rendering block, the owner's prompt and memory, then
+the explain block, and its `<project_context>` follows the addendum; the tool notes and the
+delegation section have no addendum slot on Pi (they are Pi's tool and rules sections), so they
+sit where they were. Every part is fixed at the driver's start: the prompt is byte-stable across
+turns and resumes (driver test). A change after the start reaches the model as a
+`<system-reminder>` note ahead of its next message, as `/orchestrate` does (§15.16): `/explain`
+on (the tracking block), `/explain off`, `/scripts off`, `/scripts on`. What the model was told
+last is recorded in the sidecar (`cypher-explain.given`, `cypher-codemode.given`), so a later
+driver of the chat knows it.
+
+Commands:
+
+- **`/explain`** (class 1 on Claude, `claude:explain`): `claude-driver/chat-modes.ts` runs the
+  app's `explain.ts` (`parseArgs`, `firstPrompt`, `statusText`, `STOPPED_TEXT`, newly exported
+  so both use one text); its state is Pi's `cypher-explain.state` entry in the chat's sidecar.
+  `/explain [focus]` saves the state and sends `firstPrompt` as the turn's prompt (the note with
+  the tracking block ahead of it), as Pi's `sendUserMessage`; `status` and `off` answer as Pi's
+  notify does (the turn's reply when idle, a notice during a turn).
+- **`/scripts`** (class 1 on Claude, `claude:codemode`): Pi's replies ("Scripts on.", "Scripts
+  off.", "Scripts are not available in this chat." where a child's profile leaves `codemode`
+  out); Pi's `cypher-codemode.state` entry in the sidecar; on by default as on Pi.
+- **`codemode`** (`pi-runtime/tools/codemode.ts`, offered on `runtimes: ["claude"]`, so Pi
+  keeps its built-in): Pi's name, schema, intro, guidelines, script globals and result format
+  (`Script completed`/`Script failed`, `Wall time`, `Output:`, `==> text N/M <==`,
+  `<console_output>`, the token budget with the whole output in a temp file, `Script error:`
+  with the calls made), run in `@earendil-works/pi-codemode`'s `CodemodeSandbox` (QuickJS worker,
+  256 MiB heap, the `// @options:` line). Scripts call the chat's Cypher tools (the checked
+  tools, Pi's `read` and `find` too, bot/memory/goal/subagent tools), not `model-only` ones
+  (`ask_user`) and not CC's built-ins or the owner's MCP servers (open question 16). Each nested
+  call first takes the PreToolUse decision its direct call gets (`ClaudePolicy.decide` for
+  `mcp__cypher__<name>`), then runs the tool's handler with the chat, which decides as for a
+  direct call (`guarded`); an owner question or a `bash` process group belongs to the script's
+  call id. `store()`/`load()` use Pi's `codemode-store` entries in the sidecar. The transcript
+  drops the status block as the Pi harness does (`mapper.ts` `withoutCodemodeHeader`).
+- The Claude host lists `/explain` and `/scripts` (`NATIVE_COMMANDS`, vector `nativeCommands`),
+  so shipped clients' legacy menus offer them on native chats; `read_claude` reads both
+  switches from the sidecar for the `/` menu's badges.
+
+### 11.2 Deviations from §1.2
+
+- **No `.txt` files, no `cypherPrompt` field.** §1.2 planned to move the chat-rendering and
+  explain texts into `prompt/*.txt` and have Rust send their text. Instead the start config names
+  the very files the engine already writes for Pi's `-e` (`chatRenderingModule`, `explainModule`,
+  beside `botToolsModule`/`memoryToolsModule`; the agent-events vector's start config gained the
+  two keys), and the driver imports them. Each text still exists once, `/explain`'s rules run
+  from the same file on both runtimes, and the Rust side carries no prompt text. An engine that
+  names neither (older) gives Claude chats the file references and context files only, and
+  `/explain` answers "needs a newer Cypher" rather than reaching Claude Code.
+- **Pi's order, not §1.2's.** §1.2 said cypherPrompt, file references, context files, then the
+  rest; the driver follows Pi's prompt instead (§11.1) so the same blocks sit in the same order
+  on both runtimes.
+- **Context files through Pi's loader, not a port.** The driver calls the Runtime's own
+  (patched) `loadProjectContextFiles`; the staged file-references suite checks that the driver's
+  section equals the `project_context` section Pi builds from the same files and that an
+  ancestor's `AGENTS.md` stays out. Pi's loader also reads `AGENTS.override.md` and uppercase
+  `.MD` names first, which §1.2 did not mention; `CLAUDE.local.md` is not read (as §1.2 said).
+- **`codemode` is registered for the session, the switch enforced in its handler.** §1.2 said
+  the driver adds or removes `mcp__cypher__codemode` at the next start. A session's MCP tools are
+  fixed when Claude Code starts, so a `/scripts on` after an off start would have waited for the
+  next driver; instead the tool is always offered (unless a child's profile leaves it out), a
+  call while scripts are off is refused ("Scripts are off in this chat …"), and the model is told
+  by note. The prompt and tool list stay byte-stable across toggles.
+- **Scripts may call `read` and `find`.** D3 keeps them off Claude chats' direct tool list (CC's
+  Read and Glob serve them), but a script cannot reach CC's built-ins; the Pi descriptors are
+  in the chat's list already, so scripts call them, decided by the same policy library.
+- **`@earendil-works/pi-codemode` is now a direct dependency** of `pi-runtime/package.json` (it
+  was installed only as Pi's dependency, same version 1.5.2); the lock's root list gained the one
+  line by hand (the package entry was already there).
+- **Script description is shorter than Pi's in one line.** Pi's globals list `searchTools()` and
+  `describeNamespace()` for unlisted MCP tools; on Claude every callable tool is listed, so the
+  tool offers `ALL_TOOLS` and `describeTool()` only, and no `models.*` (Pi's model registry is
+  not the Claude chat's). Images from `image()` pass through as image parts (Pi also saves them
+  to a temp file and names the path).
+- **Pinned things changed on purpose:** `NATIVE_COMMANDS` and the vector's `nativeCommands`
+  (two rows added, so the ui and iOS legacy-menu tests and `subagents.test.mjs`'s filter
+  changed), `commands-v1.json` (the two Claude columns, the legacy Claude listing, the Claude
+  table reply, four render rows), `tool-kinds-v1.json` (an `mcp__cypher__codemode` row with its
+  Pi twin), the agent-events start config. Pi's registrations are untouched:
+  `pi-registrations.staged.test.mjs` passes against the same fixtures, the Pi extensions only
+  import the moved constants.
+- Driver tests that asserted the prompt *starts with* the owner's text now strip the leading
+  file-references block (every Claude chat's prompt opens with it, children included, as on Pi).
+
+### 11.3 What shipped clients see
+
+Desktop 0.4.10 and iOS 51 ask `ListCommands` without `table` and get the harness list: a native
+chat's now has `explain` and `scripts` between `compact` and `orchestrate` (their legacy menus
+place them as on a Pi chat). Typed `/explain` and `/scripts` reach the driver, which runs them.
+New clients get the table with both rows enabled on Claude.
+
+### 11.4 Verification
+
+- New tests: `claude-driver/chat-modes.test.mjs` (7, fake SDK): the exact `systemPrompt.append`
+  (every block's bytes and order, the explain block after a resume, the same bytes on a second
+  resume), an engine that names no app files, `/explain` (the first prompt with the tracking
+  note ahead of it, status, off told once, the sidecar's Pi entries), `/scripts` (Pi's replies, a
+  call refused while off, the note each way), `codemode`'s nested `bash` that needs approval
+  (the `policyAsk` carries the script's call id; Allow → the script goes on, Deny → `Script
+  failed` naming the call; a PreToolUse refusal never reaches the handler; `store`/`load`), a
+  child without `codemode`, the transcript without the status block, the host's two rows equal
+  to Pi's registered descriptions. `driver.staged.test.mjs`: the tool in pi-codemode's real
+  QuickJS sandbox (parallel nested calls, an `outputSchema` tool's structured value, store,
+  `ALL_TOOLS`, a refused call, a bad options line). `cypher-file-references.staged.test.mjs`:
+  the driver's `<project_context>` equals Pi's section from Pi's patched loader (agent dir +
+  cwd, no ancestor). Rust: harness `a_native_chat_lists_the_vectors_commands` (descriptions from
+  the table vector), `tests/claude.rs` (the start frame names both app files), engine
+  `routes_by_class_and_runtime`, `session_modes` (both switches from a sidecar),
+  `commands_table::routes_each_class` (cc `/explain on`, `/scripts off` reach the harness; class
+  3 now shown with `/export-html`); ui and iOS legacy-menu tests and CommandsTableTests.
+- Gates, from `cargo clean` (8.7 GiB removed; the sandbox could not delete Xcode's derived data
+  under `target/`, so the clean ran outside it): `cargo fmt --all -- --check` clean; `cargo
+  clippy --workspace --all-targets -- -D warnings` clean; `cargo test --workspace
+  --no-fail-fast` in the sandbox 2903 passed, 11 ignored, 6 failed — the pty/file-watcher/relay
+  tests of engine it `repos::repos_diffs_terminals` and
+  `sync::device_routing::terminal_stream_proxies_over_the_relay` ("could not open a pty …
+  Operation not permitted"); outside the sandbox that filter runs 26, all pass (the 6 included).
+  Among them: engine lib 484, engine it 377 + 6, harness 110 + 19 + 6 + 66 + 1, proto 134 + 12,
+  doc 136 + 2 + 4, rpc 19 + 26, ui 1285, sync 72 + 23.
+- `npm --prefix pi-runtime test` 616 (609 + 7), `scripts/check.sh runtime` green (616 + the 7
+  bot-tools tests); `python3 scripts/tests/check-doc-links.py` verified; swift-format `--strict`
+  over `apps/ios/Cypher`, `CypherTests`, `CypherUITests` (the `ios` stage's whole-tree lint)
+  clean.
+- The full `scripts/package-pi-runtime.sh` (Node 24.19.0, outside the sandbox): exit 0, 30
+  `node --test` invocations, 448 pass, 0 fail/skip/todo/cancelled, plus the RPC smoke.
+  `~/.cypher-development/runtime-commands/package-final/cypher-pi-runtime-1.5.2.6-macos-arm64.tar.gz`
+  (215 889 843 bytes, sha256 `4ff34fac…a972`, `minimumCypherVersion` 0.4.11): no path names
+  pi-goal or pi-ask-user, `runtime.json` plugins are pi-devin, pi-better-compaction,
+  pi-codex-tools, pi-provider-newapi, pi-web-search; it has `features/prompt-blocks.ts`,
+  `tools/codemode.ts`, `claude-driver/chat-modes.ts` and `npm/node_modules/@earendil-works/pi-codemode`.
+- CypherTests 755, 0 failures, on "Cypher Commands Step2" (`981ACE10-B03C-49F7-A13E-D4617F4BB79E`),
+  from empty derived data (the first run, before the clean, failed one test,
+  `testChoicesComeFromTheRowAndGreyedRowsOpenNone`, which used `/explain` as Claude's greyed row;
+  fixed in `f018c11f`).
+- Live probe (outside the sandbox): the final package's own `claude-driver/main.mjs` against
+  real Claude Code (Haiku 5.5, low effort, `persistSession: false`, the app's two files from the
+  worktree, a cwd inside this worktree with its own `AGENTS.md`): the model read the cwd's
+  codeword, saw `<file_references>` and `<cypher_rendering>`, and did not see the worktree root's
+  `AGENTS.md` (an ancestor); `mcp__cypher__codemode` ran `tools.ls` and the transcript's result
+  was `AGENTS.md\nnotes.txt` (no status block); `/scripts off` answered "Scripts off." and the
+  next turn the model said scripts are off without calling the tool (so the refusal itself was
+  only seen in tests); `/explain status` answered "The session explainer is off."
+- Not done: `/explain` writing a page live (its prompt and note are the app's texts, tested);
+  a nested call asking the owner live (tested on the fake SDK); anything through the engine or
+  the clients live — part B.
+
+### 11.5 For part B to look at live
+
+- On a native chat from the desktop and the phone: `/explain` (the page appears, later replies
+  patch it, `/explain off` stops it), `/scripts off`/`on` and the `/` menu's badges for both
+  (read from the sidecar now), a script whose nested `bash` needs approval (the question should
+  sit on the Scripts row; Allow/Deny from the phone).
+- A reply's file paths as chips and a Mermaid block in a Claude chat (the new blocks); a project
+  with an `AGENTS.md` (read) inside a folder with its own (not read).
+- Shipped desktop 0.4.10 and iOS 51 against this host: a native chat's legacy `/` menu now lists
+  `/explain` and `/scripts`; check they run and that 0.4.10's own handling of the two (Pi-only
+  badges, choices) does nothing odd on a Claude chat.
+- An old chat resumed: Claude Code may keep its first prompt (`systemPrompt.snapshot`), so an
+  older native chat might not show the new blocks until a new chat; check one.
+- The first turn of the live probe took ~46 s (Claude Code's start plus the translation setup's
+  wait); compare with a Pi chat's first turn on the same instance.
+
+### 11.6 Facts in the brief that did not hold
+
+- "Script calls through the same permission check as direct calls": for Cypher's own tools the
+  direct call's PreToolUse step is an unconditional allow (`ClaudePolicy.decide`: their
+  handlers decide); the nested calls take that step too, and the real check is the handler's,
+  as for a direct call. Nothing extra was invented for scripts.
+- "Keep Pi's registrations byte-identical where the staged pi-registrations test pins them":
+  nothing pinned had to change; Pi's codemode and every Pi registration are untouched.
+- `cargo clean` does not run in the sandbox here: it stops at `target/ios-unit-tests`
+  ("Operation not permitted"); it was run outside.
+- §1.2's context-file rule left out that Pi's loader reads `AGENTS.override.md` (and `AGENTS.MD`,
+  `CLAUDE.MD`) too; the driver uses Pi's loader, so it follows Pi exactly.

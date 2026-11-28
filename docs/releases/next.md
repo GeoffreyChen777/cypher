@@ -46,6 +46,10 @@ the Runtime update and checks for it every 30 minutes.
   Claude no longer has a web search fallback: it only served Claude chats on
   Pi's bridge, which is gone. Chats on other models search with their own
   model, as before.
+- **Claude chats now get what Pi chats are told about Cypher:** file paths
+  in replies become links, diagrams and artifacts render as on Pi, and the
+  project's `AGENTS.md` or `CLAUDE.md` (and your agent folder's) is read, but
+  never a parent folder's.
 - **Your Settings → Agents → System prompt now reaches every chat:** Claude
   chats too, and chats with memory on, where it was left out before (on Pi
   as well). Only a subagent's or a bot's own prompt replaces it.
@@ -76,9 +80,13 @@ the Runtime update and checks for it every 30 minutes.
 ## The `/` menu
 
 - **One `/` menu for every chat.** Pi chats and Claude chats list the same
-  commands, in the same groups. A command the chat's agent can't run yet
-  (`/explain` and `/scripts` in Claude chats, `/export-html`)
-  is shown greyed with the reason, and choosing it sends nothing.
+  commands, in the same groups. A command the chat's agent can't run
+  (`/export-html` and `/subagent-config` in Claude chats) is shown greyed
+  with the reason, and choosing it sends nothing.
+- **`/explain` and `/scripts` work in Claude chats:** the session explainer
+  page keeps up with the chat as on Pi, and with Scripts on (the default)
+  the agent can run several of Cypher's tools in one script; each tool in a
+  script asks for permission exactly as it would on its own.
 - **`/permissions` and `/fast` work in every chat:** pick a level or type
   `/permissions full`; `/fast on` and `/fast off` set Fast mode (`/fast`
   alone still switches it).

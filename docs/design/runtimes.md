@@ -456,6 +456,13 @@ engine in the same order Pi's addendum uses, and kept byte-stable across turns (
    bot, memory pass) then the memory section;
 6. `/explain` and other per-chat modes, when on.
 
+Built in the commands plan's step 5 ([commands.md](commands.md) §11), by the driver rather
+than the engine, and in Pi's order rather than this list's: `FILE_REFERENCES`, the chat-rendering
+block, the owner's (or a profile's) prompt with the memory section, the tool notes, the
+delegation section, the `/explain` block, then the context files as Pi's `<project_context>`
+section (`pi-runtime/features/prompt-blocks.ts` `claudeAppend`). Until then items 1, 3 and 6
+were missing on Claude chats (commands.md §1.2).
+
 ### 7.1 Translation and Fast mode (ported in phase 2, D8)
 
 Both are ported in phase 2, so a Claude chat offers them from the first flagged build
