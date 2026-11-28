@@ -50,7 +50,45 @@ pub fn tools_summary(tools: &[ToolItem], thoughts: usize) -> String {
 // surface, and the one-line collapse is needed for the same reason in both (a
 // literal newline breaks gpui's ellipsis logic and would be a cursor move in a
 // cell grid).
-pub use cypher_proto::view::{single_line, tool_chip_content};
+pub use cypher_proto::view::single_line;
+
+/// The decision tools a workspace's own chat calls
+/// (docs/design/workspace-segments.md §6.4, `BOT_DECISION_TOOLS`).
+pub const RECORD_DECISION_TOOL: &str = "record_decision";
+pub const LIST_DECISIONS_TOOL: &str = "list_decisions";
+
+/// [`cypher_proto::view::tool_chip_content`], plus the decision tools'
+/// quiet chips: "Decision recorded · <the decision>" and "Decisions ·
+/// <what it looked for>" (the proto's bot tool table doesn't name them yet;
+/// every other call reads as there).
+pub fn tool_chip_content(call: &ToolCall) -> (&'static str, String) {
+    if let ToolCall::Unknown { name, input } = call {
+        let field = |key: &str| {
+            input
+                .as_ref()
+                .and_then(|input| input.get(key))
+                .and_then(serde_json::Value::as_str)
+                .map(single_line)
+                .unwrap_or_default()
+        };
+        match name.as_str() {
+            RECORD_DECISION_TOOL => return ("Decision recorded", field("decision")),
+            LIST_DECISIONS_TOOL => {
+                let query = field("query");
+                return (
+                    "Decisions",
+                    if query.is_empty() {
+                        "all".into()
+                    } else {
+                        query
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+    cypher_proto::view::tool_chip_content(call)
+}
 
 /// Analytic expanded-chips height — no measurement needed for the fold tween.
 pub fn chips_height(count: usize) -> f32 {

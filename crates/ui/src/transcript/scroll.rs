@@ -737,7 +737,6 @@ impl Transcript {
     }
 
     /// Whether the transcript is currently pinned to the bottom.
-    #[cfg(test)]
     pub fn is_pinned(&self) -> bool {
         self.pinned
     }
@@ -863,8 +862,9 @@ impl Transcript {
     pub(super) fn sync(&mut self, cx: &mut Context<Self>) {
         // Cheap gate first: every tile's context notifies on unrelated list
         // frames too; the rows only depend on what the revision covers.
-        let (revision, memory_cards, plan_calls, known_commands) = {
+        let (revision, memory_cards, plan_calls, known_commands, lead) = {
             let s = self.state.read(cx);
+            let lead = Self::topic_lead_of(s);
             let memory_cards = super::memory_card::MemoryCards::of(&s.bot_records);
             let plan_calls = super::bot_plan::PlanCalls::of(&s.bot_records);
             let known_commands = s
@@ -885,8 +885,15 @@ impl Transcript {
                 known_commands
                     .as_ref()
                     .map_or(0, |known| Arc::as_ptr(known) as usize),
+                if lead.is_empty() {
+                    0
+                } else {
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    std::hash::Hash::hash(&lead, &mut hasher);
+                    std::hash::Hasher::finish(&hasher)
+                },
             );
-            (revision, memory_cards, plan_calls, known_commands)
+            (revision, memory_cards, plan_calls, known_commands, lead)
         };
         if self.synced_revision.as_ref() == Some(&revision) {
             return;
@@ -904,9 +911,14 @@ impl Transcript {
                 .iter()
                 .map(|echo| (echo.clone(), s.echo_pending(&echo.id)))
                 .collect();
+            // A legacy range of an old chat shows only its own entries.
+            let entries = match &self.topics.range {
+                Some((from, to)) => super::topic_card::range_entries(&s.transcript, from, to),
+                None => s.transcript.clone(),
+            };
             (
                 s.selected_chat.clone(),
-                s.transcript.clone(),
+                entries,
                 echoes,
                 s.steer_message_ids(),
             )
@@ -923,13 +935,15 @@ impl Transcript {
             self.reset_for_attach(selected, cx);
         }
 
-        let mut new_rows = self.build_rows(
+        // A workspace's current topic: its earlier topics lead.
+        let mut new_rows = super::topic_card::lead_rows(&lead, &self.topics);
+        new_rows.extend(self.build_rows(
             &entries,
             &echoes,
             &steers,
             pending_request_id.as_deref(),
             tool_call_limit,
-        );
+        ));
         // A plan card's height follows its record, not its entry, and a
         // memory card's its store's row.
         for row in &mut new_rows {
@@ -951,6 +965,7 @@ impl Transcript {
             // already indexed (the memo is keyed on exactly that pair).
             self.rows = new_rows;
             self.refresh_protected_attachments(cx);
+            self.try_reveal(cx);
             return;
         };
         self.splice_changed_rows(old_range, count, cx);
@@ -960,6 +975,14 @@ impl Transcript {
         // a streaming commit only rescans its own tail) and hold the active
         // match inside the new total.
         self.reindex_find();
+        // A search hit's entry just arrived: land on it instead of the pin.
+        if self.topics.reveal.is_some() {
+            self.try_reveal(cx);
+            if self.topics.reveal.is_none() {
+                cx.notify();
+                return;
+            }
+        }
         if self.own_turn.is_some() {
             // Appending a reply moves the runway from the previous last row to
             // the new one. Both measurements must be invalidated because the

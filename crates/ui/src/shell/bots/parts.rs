@@ -356,6 +356,8 @@ impl Shell {
         done: impl FnOnce(&mut Shell, Result<serde_json::Value, CallError>, &mut Context<Shell>)
         + 'static,
     ) {
+        #[cfg(test)]
+        self.board.calls.push((method.to_string(), params.clone()));
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             return done(
                 self,

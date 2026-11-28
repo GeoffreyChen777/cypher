@@ -640,6 +640,7 @@ impl Transcript {
             RowKind::MemoryWrite { .. } => self.render_memory_card(&row.id, &row.kind, theme, cx),
             RowKind::BotPost { .. } => self.render_bot_post(&row.id, &row.kind, theme, cx),
             RowKind::BotRoutine { .. } => self.render_bot_routine(&row.id, &row.kind, theme, cx),
+            RowKind::Topic(lead) => self.render_topic(&row.id, lead, theme, cx),
             RowKind::PeerAnswer { header } => peer_answer_header(header, theme),
             RowKind::Worked { label } => worked_rule(label.clone(), theme),
             RowKind::TurnChanges { changes } => {
@@ -1604,6 +1605,11 @@ fn tool_icon_path(call: &ToolCall) -> &'static str {
         }
         ToolCall::Unknown { name, .. } if name == cypher_proto::view::TOOL_SEARCH_TOOL => {
             crate::kit::icons::MAGNIFER
+        }
+        ToolCall::Unknown { name, .. }
+            if name == RECORD_DECISION_TOOL || name == LIST_DECISIONS_TOOL =>
+        {
+            crate::kit::icons::FLAG
         }
         ToolCall::Mcp { .. } | ToolCall::Unknown { .. } => crate::kit::icons::WIDGET,
     }
