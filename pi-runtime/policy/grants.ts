@@ -68,6 +68,36 @@ export function grantCovers(grant: Grant, capability: GrantCapability, path: str
 
 type Entry = { type?: string; customType?: string; data?: unknown };
 
+/**
+ * The env var a workspace chat's new topic carries the topic before it's
+ * chat grants in (docs/design/workspace-segments.md §3.6): a JSON array of
+ * grants as the session entries hold them.
+ */
+export const SEED_ENV = "CYPHER_PERMISSION_SEED";
+
+/**
+ * The chat grants to import from `seed` into a session that has none yet,
+ * re-tagged with `chatId`. Nothing when the session already has a grant or
+ * a revoke entry (imported before, or given here), without a chat id, or
+ * when the seed doesn't read; only valid `chat` grants pass.
+ */
+export function seedGrants(entries: readonly Entry[], seed: string | undefined, chatId: string | undefined): Grant[] {
+  if (!seed?.trim() || !chatId) return [];
+  const has = entries.some((entry) => entry.type === "custom" && (entry.customType === GRANT_ENTRY || entry.customType === REVOKE_ENTRY));
+  if (has) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(seed);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+  return parsed
+    .filter((value): value is Partial<Grant> => !!value && typeof value === "object")
+    .map((value) => ({ ...value, chatId }))
+    .filter((grant): grant is Grant => isGrant(grant) && grant.scope === "chat");
+}
+
 export class GrantStore {
   private grants: Grant[] = [];
   private readonly chatId: string | undefined;
