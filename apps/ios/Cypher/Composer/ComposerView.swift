@@ -104,8 +104,9 @@ struct ComposerView: View {
             ? nil : "Couldn't queue Compact. Please retry."
     }
 
-    private func loadCommands(force: Bool = false) async {
-        await commands.load(deviceId: chat.deviceId, harness: harness, force: force, fetch: model.listCommands)
+    private func loadCommands(force: Bool = false, refresh: Bool = false) async {
+        await commands.load(
+            deviceId: chat.deviceId, harness: harness, force: force, refresh: refresh, fetch: model.listCommands)
     }
 
     /// The `/` menu's list for the draft, nil while it's closed.
@@ -283,6 +284,7 @@ struct ComposerView: View {
                     onRetry: { Task { await loadCommands(force: true) } },
                     offersPermissions: offersPermissions,
                     offersFastMode: offersFastMode,
+                    spaceId: chat.spaceId,
                     maxHeight: slashMenuMaxHeight
                 )
                 .padding(.horizontal, 16)
@@ -377,9 +379,15 @@ struct ComposerView: View {
             // Each opening asks the host afresh: a `/fast` sent since flips
             // the badge. A native Claude chat's host answers with its Fast
             // mode; a host that can't leaves the badges off.
-            guard slashLevel != nil, !sideChat else { return }
-            let deviceId = chat.deviceId
-            await modes.load(chatId: chat.id) { try await model.piSessionModes(deviceId: deviceId, chatId: $0) }
+            guard slashLevel != nil else { return }
+            // The list too, kept on screen meanwhile: custom commands made on
+            // another device show up (docs/design/commands.md §5).
+            async let refreshed: Void = canControl ? loadCommands(refresh: true) : ()
+            if !sideChat {
+                let deviceId = chat.deviceId
+                await modes.load(chatId: chat.id) { try await model.piSessionModes(deviceId: deviceId, chatId: $0) }
+            }
+            await refreshed
         }
         .task(id: mentionToken.map { "\(chat.id)/\($0.query)" }) {
             guard let mentionToken else { return }

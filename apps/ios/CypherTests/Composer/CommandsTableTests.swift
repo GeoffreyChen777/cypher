@@ -40,7 +40,8 @@ final class CommandsTableTests: XCTestCase {
             let name = try XCTUnwrap(vector["name"] as? String)
             let rows = try commands(try XCTUnwrap(vector["listing"] as? String), in: root)
             XCTAssertTrue(SlashMenu.isTable(rows), name)
-            let sections = SlashMenu.sections(rows, query: try XCTUnwrap(vector["query"] as? String))
+            let sections = SlashMenu.sections(
+                rows, query: try XCTUnwrap(vector["query"] as? String), spaceId: vector["spaceId"] as? String)
             let got: [[String: Any]] = sections.map { section in
                 [
                     "group": section.group.title,
@@ -64,7 +65,7 @@ final class CommandsTableTests: XCTestCase {
     /// decoder reads.
     func testShippedDecoderReadsEveryTableRow() throws {
         let root = try vector()
-        for listing in ["table, Pi", "table, Claude"] {
+        for listing in ["table, Pi", "table, Claude", "table, Pi, your commands"] {
             let data = try reply(listing, in: root)
             let shipped = try JSONDecoder().decode([ShippedSlashCommand].self, from: data)
             let current = try JSONDecoder().decode([SlashCommand].self, from: data)
@@ -98,5 +99,44 @@ final class CommandsTableTests: XCTestCase {
                 XCTAssertNotNil(row.icon.flatMap(SlashMenu.icon(key:)), row.name)
             }
         }
+    }
+
+    /// Custom commands (docs/design/commands.md §5): the phone lists them
+    /// under "Your commands" for the chat's project and picking one types
+    /// `/name ` for its arguments (the host expands it when it is sent).
+    func testCustomCommandsAreListedForTheChatsProjectAndTyped() throws {
+        let rows = try commands("table, Pi, your commands", in: try vector())
+        let mine = { (space: String?) in
+            SlashMenu.sections(rows, query: "", spaceId: space)
+                .first { $0.group == .yours }?.commands.map { "\($0.name)|\($0.spaceId ?? "")" }
+        }
+        XCTAssertEqual(mine(nil), ["perm|", "review|"])
+        XCTAssertEqual(mine("space-1"), ["perm|", "review|space-1"])
+        XCTAssertEqual(mine("space-2"), ["perm|", "review|", "ship|space-2"])
+        // Typed: still only the chat's own.
+        XCTAssertEqual(
+            SlashMenu.sections(rows, query: "sh", spaceId: nil).flatMap(\.commands).filter(\.isCustom), [])
+        let ship = try XCTUnwrap(rows.first { $0.name == "ship" })
+        XCTAssertEqual(SlashMenu.accept(ship), "/ship ")
+        XCTAssertNotNil(ship.icon.flatMap(SlashMenu.icon(key:)))
+    }
+
+    /// Opening the menu asks the host again with the kept list on screen; a
+    /// failed ask keeps it.
+    func testOpeningTheMenuRefreshesTheKeptList() async {
+        let catalog = RemoteCommandCatalog()
+        await catalog.load(deviceId: "d", harness: "pi") { _, _ in [SlashCommand(name: "goal")] }
+        XCTAssertEqual(catalog.commands.map(\.name), ["goal"])
+        await catalog.load(deviceId: "d", harness: "pi") { _, _ in [SlashCommand(name: "never")] }
+        XCTAssertEqual(catalog.commands.map(\.name), ["goal"], "a plain load keeps the list")
+        await catalog.load(deviceId: "d", harness: "pi", refresh: true) { _, _ in
+            [SlashCommand(name: "goal"), SlashCommand(name: "review", kind: "custom")]
+        }
+        XCTAssertEqual(catalog.commands.map(\.name), ["goal", "review"])
+        XCTAssertFalse(catalog.loading)
+        struct Down: Error {}
+        await catalog.load(deviceId: "d", harness: "pi", refresh: true) { _, _ in throw Down() }
+        XCTAssertEqual(catalog.commands.map(\.name), ["goal", "review"])
+        XCTAssertNil(catalog.error)
     }
 }

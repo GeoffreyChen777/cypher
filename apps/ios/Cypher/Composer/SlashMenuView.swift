@@ -18,6 +18,8 @@ struct SlashMenuView: View {
     var offersPermissions = false
     /// A native Claude chat's own `/fast` (ComposerView `offersFastMode`).
     var offersFastMode = false
+    /// The chat's project: its custom commands are offered (commands.md §5.3).
+    var spaceId: String? = nil
     /// The tallest the list may grow before it scrolls; the session passes
     /// what's left above the composer (the keyboard takes the rest).
     var maxHeight: CGFloat = SlashMenuView.defaultMaxHeight
@@ -48,7 +50,7 @@ struct SlashMenuView: View {
         let sections = SlashMenu.sections(
             SlashMenu.withComposerCommands(
                 catalog.commands, permissions: offersPermissions, fastMode: offersFastMode),
-            query: query)
+            query: query, spaceId: spaceId)
         if catalog.loading {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)

@@ -18,10 +18,21 @@ final class RemoteCommandCatalog {
     private(set) var error: String?
     private var generation = UUID()
 
+    /// `refresh`: ask again with the kept list still shown (the menu opening),
+    /// replacing it only with an answer; a failure keeps it.
     func load(
-        deviceId: String, harness: String = "pi", force: Bool = false,
+        deviceId: String, harness: String = "pi", force: Bool = false, refresh: Bool = false,
         fetch: (String, String) async throws -> [SlashCommand]
     ) async {
+        if refresh, self.deviceId == deviceId, self.harness == harness, !loading, error == nil, !commands.isEmpty {
+            let ticket = UUID()
+            generation = ticket
+            guard let result = try? await fetch(deviceId, harness), generation == ticket, !Task.isCancelled else {
+                return
+            }
+            commands = result
+            return
+        }
         if !force, self.deviceId == deviceId, self.harness == harness,
             loading || (error == nil && !commands.isEmpty)
         {

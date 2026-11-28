@@ -35,6 +35,9 @@ struct SlashCommand: Hashable, Decodable {
     var shownByDefault: Bool? = nil
     /// Where it runs (`engine`, `shared`, `client`, `pi:…`, `claude:…`).
     var run: String? = nil
+    /// A custom command of one project (docs/design/commands.md §5.3): only in
+    /// that project's chats, where it hides the owner's row of the same name.
+    var spaceId: String? = nil
 
     /// What the command does, "description · <hint>" or whichever exists
     /// (composer.rs render_slash_popup) — the menu row's VoiceOver hint.
@@ -46,6 +49,8 @@ struct SlashCommand: Hashable, Decodable {
     }
 
     var isPrivate: Bool { kind == "private" }
+    /// The owner's own command (§5): always listed where it is offered.
+    var isCustom: Bool { kind == "custom" }
 }
 
 /// proto agent.rs `CommandChoice`.
@@ -58,7 +63,7 @@ struct SlashCommandChoice: Hashable, Decodable {
 
 /// settings/commands.rs `CommandGroup`: what a command is for, in menu order.
 enum SlashCommandGroup: CaseIterable {
-    case conversation, agentModes, subagents, skills, other, settingsShortcuts
+    case conversation, agentModes, subagents, skills, yours, other, settingsShortcuts
 
     /// The command table's group key; nil for one this build doesn't know.
     init?(key: String) {
@@ -67,6 +72,7 @@ enum SlashCommandGroup: CaseIterable {
         case "agentModes": self = .agentModes
         case "subagents": self = .subagents
         case "skills": self = .skills
+        case "yours": self = .yours
         case "other": self = .other
         case "settingsShortcuts": self = .settingsShortcuts
         default: return nil
@@ -79,6 +85,7 @@ enum SlashCommandGroup: CaseIterable {
         case .agentModes: return "Agent modes"
         case .subagents: return "Subagents"
         case .skills: return "Skills"
+        case .yours: return "Your commands"
         case .other: return "Other"
         case .settingsShortcuts: return "Settings shortcuts"
         }
@@ -460,9 +467,9 @@ enum SlashMenu {
     /// group (the host's order with nothing typed). With nothing typed only
     /// `shownByDefault` is listed; a typed name also finds the host's other
     /// commands, except the ones that configure desktop Settings.
-    static func sections(_ commands: [SlashCommand], query: String) -> [SlashSection] {
+    static func sections(_ commands: [SlashCommand], query: String, spaceId: String? = nil) -> [SlashSection] {
         let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
-        if isTable(commands) { return tableSections(commands, needle: needle) }
+        if isTable(commands) { return tableSections(commands, needle: needle, spaceId: spaceId) }
         let ranked = commands.enumerated().compactMap { ix, command -> (rank: Int, ix: Int, command: SlashCommand)? in
             guard !placement(command.name).advanced,
                 !needle.isEmpty || shownByDefault.contains(command.name)
@@ -485,11 +492,13 @@ enum SlashMenu {
     /// default; a typed name finds every row it matches, the runtime's own
     /// (`private`) ones included; Settings shortcuts never. Grouped by the
     /// table's groups, prefix matches first, then table order.
-    private static func tableSections(_ commands: [SlashCommand], needle: String) -> [SlashSection] {
+    private static func tableSections(_ commands: [SlashCommand], needle: String, spaceId: String?) -> [SlashSection] {
         let ranked = commands.enumerated().compactMap { ix, command -> (rank: Int, ix: Int, command: SlashCommand)? in
             guard group(of: command) != .settingsShortcuts else { return nil }
+            if command.isCustom, !customOffered(command, in: commands, spaceId: spaceId) { return nil }
             if needle.isEmpty {
-                return command.shownByDefault == true && !command.isPrivate ? (1, ix, command) : nil
+                return (command.shownByDefault == true || command.isCustom) && !command.isPrivate
+                    ? (1, ix, command) : nil
             }
             let name = command.name.lowercased()
             if name.hasPrefix(needle) { return (0, ix, command) }
@@ -500,6 +509,15 @@ enum SlashMenu {
         return SlashCommandGroup.allCases.compactMap { group in
             let members = ranked.filter { Self.group(of: $0) == group }
             return members.isEmpty ? nil : SlashSection(group: group, commands: members)
+        }
+    }
+
+    /// slash_menu.rs `custom_offered`: a project's custom command only in that
+    /// project's chats, where it hides the owner's own row of the same name.
+    static func customOffered(_ command: SlashCommand, in commands: [SlashCommand], spaceId: String?) -> Bool {
+        if let own = command.spaceId { return own == spaceId }
+        return !commands.contains {
+            $0.isCustom && $0.name == command.name && $0.spaceId != nil && $0.spaceId == spaceId
         }
     }
 
