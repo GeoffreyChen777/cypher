@@ -5,7 +5,9 @@ Status: design (2026-11-28, step 1 of the plan "Cypher-level commands"), on
 command table and both clients) is built: see [§8](#8-step-2-notes-2026-11-28). Step 3 (§3,
 `/goal` in the engine, pi-goal dropped) is built: see [§9](#9-step-3-notes-2026-11-28). Step 4
 (§4 `ask_user` as one Cypher tool, pi-ask-user dropped; §5 custom commands) is built: see
-[§10](#10-step-4-notes-2026-11-28). Companion to [runtimes.md](runtimes.md) (the native Claude runtime, §6 Cypher tools,
+[§10](#10-step-4-notes-2026-11-28). Step 5 (prompt blocks, codemode and `/explain` on Claude,
+every gate from clean; then the live checklist) is done: see [§11](#11-step-5-notes-2026-11-28)
+and [§12](#12-step-5-part-b-notes-2026-11-28). Companion to [runtimes.md](runtimes.md) (the native Claude runtime, §6 Cypher tools,
 §7 prompt addendum, §15.x delivery notes).
 
 Owner's words: "斜线命令列表，比如 /compact，应该对任何运行时都统一吧。不然我用不同的模型，会需要记住不同的命令。"
@@ -1444,3 +1446,126 @@ New clients get the table with both rows enabled on Claude.
   ("Operation not permitted"); it was run outside.
 - §1.2's context-file rule left out that Pi's loader reads `AGENTS.override.md` (and `AGENTS.MD`,
   `CLAUDE.MD`) too; the driver uses Pi's loader, so it follows Pi exactly.
+
+## 12. Step 5 part B notes (2026-11-28)
+
+The live checklist of §6 "Step 5" and §11.5, on `cypher/runtime-refactor-commands` from
+`41ee9dae`, commit only. Three things failed or misbehaved live; each is fixed in its own commit
+with a test (§12.3), and the affected gates and live items were run again.
+
+### 12.1 Setup
+
+- Private instance `runtime-commands` in **dev** mode (the phone needs the local Edge; the local
+  mode of the earlier try-out has none): `~/.cypher-development/dev-{engine,ui}-runtime-commands`,
+  built from this branch with `development,dev-capture`; local Edge (`apps/edge`, `wrangler dev`
+  on 27640, `node_modules` symlinked from the main checkout and removed after); permission control
+  on, with "ask" for writes outside the project, protected and sensitive paths and escalations.
+- Runtime: part A's `package-final` tarball, byte-identical, served by `python3 -m http.server`
+  with a manifest copy whose `minimumCypherVersion` is 0.4.10 (the engine reads the minimum from
+  the manifest only, `pi/runtime.rs` `install_inner`), installed by `InstallPi`.
+- Claude chats: the owner's subscription, Claude Haiku 5.5 at Low. **Pi chats ran on a mock
+  provider** (no API-key provider on the instance): a `models.json` provider `mocklm`
+  (`openai-completions`) pointing at a scripted local server (the refactor step's mock, plus a
+  `/goal` script: an objective containing MOCKGOAL works one turn, then calls `goal_complete`
+  with the prompt's goal id on the first continuation).
+- Phone: the CypherDev bundle on "Cypher Commands Step2" (`981ACE10-…`, iOS 27.2), driven by
+  `ScreenshotRigUITests`. Shots and element dumps: `~/.cypher-development/runtime-commands/shots/`
+  (`b*` desktop, `ios-*` phone); helpers, mock and logs: `…/runtime-commands/partB/`.
+
+### 12.2 Checklist
+
+*Seen* = observed live (screen, or the files/logs named); *tested only* = covered by tests, not
+observed.
+
+| # | Item | Result |
+| --- | --- | --- |
+| 1 | The same `/` list on a Claude and a Pi chat, greyed rows included | **Seen**, desktop and phone. Both list Attach files, `/compact`, `/explain`, `/memory`, `/permissions`, `/goal`, `/fast`, `/scripts`, `/orchestrate`, `/subagent-status` (`b07-slash-claude-full*`, `b09-slash-pi-top`/`-last`); typed `/ex` and `/subagent` show `/export-html` ("Export runs in Pi chats only") and `/subagent-config` greyed on Claude, enabled on Pi (`b08-slash-claude-ex`/`-subagent`, `b09-slash-pi-ex`/`-subagent`). Phone: the same rows by identifier on both chats, `/memory` greyed "Opens on the desktop" (`ios-03-slash-claude-top`, `ios-03-slash-pi-top`, dumps `ios-03-slash-*.txt`), `/export-html` greyed on Claude (`ios-09-slash-ex-claude`). |
+| 2 | `/compact` on both runtimes | **Seen.** Claude: "Context compacted" (`b12-compact-claude`). Pi (mock): "Context compacted: 120 → 37797 tokens" after two long messages (`b11-compact-pi-big2`; the "before" figure is the mock's fake usage). A Pi session too small to compact is refused by Pi itself (`b10-compact-pi`, §12.4). |
+| 3 | `/goal` on Claude: complete, blocked, paused and resumed; once on Pi; the strip on both clients | **Seen.** `goal_complete` (`b14-goal-claude-active`/`-done`); the automatic-response safety pause at 26/25 (`b15-goal-blocked-2`); `/goal edit` + `/goal resume`, then `goal_blocked` after three checks (`b16-goal-edited`, `b16-goal-resumed-1`); a running goal paused by `/goal pause` (`b17-goal-running`, `b17-goal-paused`), then resumed **from the phone's strip** (`ios-04-goal-paused`, `ios-04-goal-resumed`); `/goal clear` (`b48-goal-cleared2`). Pi (mock): kickoff, one continuation, `goal_complete` accepted, strip "complete" (`b18-goal-pi-done`). |
+| 4 | `ask_user` batch answered on desktop, another on the phone; Needs you shows it | **Seen.** Desktop, Claude: three questions — single choice + comment, multi-select (Apple, Cherry), free text — answered; the model reported "Blue (like the sky), Apple and Cherry, Lisbon" (`b19-ask-desktop-2`, `b21-ask-*`). Phone, Pi (mock): a three-question batch with a comment, a multi-select and free text; the tool result reached the model (`ios-05-ask-*`, mock log). Needs you: a workspace routine on Claude asked; listed on the desktop sidebar card and page (`b22-workspace`, `b22-needs-page`) and on the phone's Needs you sheet, first answer given **from the phone** (`ios-06-needs-you`, `ios-06-needs-you-q2`). The routine's multi-select follow-up could not be answered on either client (§12.4, pre-existing). |
+| 5 | A custom command: made on desktop, on the phone, run with args on both runtimes; one imported from a command file | **Seen.** Settings → Commands → New command `/shout word [tag]` with the preview (`b26-*`, `b27-saved`); import of a scratch `<project>/.claude/commands/count-lines.md` with the "Import leaves out allowed-tools" warning (`b28-command-files`, `b29-imported`). "Your commands" in the Claude menu (`b31-slash-yours-claude`); `/shout hello CUSTOM-9` on Claude → "HELLO CUSTOM-9" (`b32-shout-claude`); `/count-lines notes.txt` → "3 IMPORTED-OK" (`b33-countlines-claude`); `/shout pi 'TAG two'` on Pi — the mock got the expansion with the quoted argument whole (`b34-shout-pi`, mock log). Phone: "YOUR COMMANDS" with `/shout` (`ios-07-slash-shout.txt`), `/shout phone PHONE-1` sent from the phone → "PHONE PHONE-1" (`ios-07-shout-phone`). |
+| 6 | Codemode, file references and `/explain` on Claude | **Failed, then fixed and seen.** `/scripts off`/`on` replies (`b35-scripts-off`, `b37-scripts-on`) — but the menu kept "On" after `/scripts off` sent as a new chat's first message (`b35-scripts-off-badge`, fixed: §12.3 b); a script's nested `read` failed (`b38-script-asking`, fixed: §12.3 a). After the fixes: a script calling `read` and a `bash` with `escalate` → the owner's permission request (`b39-script-approval`, phone `ios-08-script-perm`), **allowed once from the phone**, the script went on (`ios-08-script-allowed`, `b40-script-done-desktop`); `/scripts off` before the first prompt shows Off at once (`b46-staged-badge`) and the model answered "No" (`b47-staged-after-prompt`); `/scripts off` from the phone → its menu reads Off (`ios-09-scripts-off-badge.txt`). File references and Mermaid: `notes.txt:2` as a chip, the flowchart drawn (`b41-filerefs-mermaid`; a bare `AGENTS.md` stays code by the desktop's rule, `markdown/code_ref.rs`). Context files: the project's `AGENTS.md` codeword read, the inner folder's not (`b04-cc-codeword`). `/explain`: the page written, patched by the next reply ("Updated · 2 edits"), the badge On, `/explain off` → no update after the next edit (`b42-explain-on`, `b43-explain-patched`, `b44-*`). |
+| §11.5 | First turn of a new Claude chat vs a Pi chat | **Seen:** 3.4 s to "READY" on a fresh Claude chat (translation off), 1.8 s on a fresh Pi chat with the mock. Part A's 46 s included the translation setup's wait. |
+| §11.5 | Shipped desktop 0.4.10 / iOS 51 against this host; an older native chat resumed | **Not done** (no 0.4.10 or build-51 binary was run; every chat here was made at this build). Tested only: the legacy listing tests of §11.4. |
+
+### 12.3 Fixes (commit only)
+
+- **a. `7b9313e6` runtime: a script's nested `read` on a Claude chat.** `tools.read` failed with
+  "Cannot read properties of undefined (reading 'includes')": Pi's read checks
+  `ctx.model.input.includes("image")` on every call, and the driver's factory context named the
+  model as `{provider, id}` only. `piToolModel` adds `input: ["text", "image"]`. The fake-SDK tests
+  never ran Pi's real read; `driver.staged.test.mjs` now does, with the driver's shape (and shows
+  the old shape throwing).
+- **b. `849aa05b` runtime + engine: a switch set before a Claude chat's first prompt.** The sidecar
+  is named by the CC session id, so a `/scripts off` (or `/orchestrate on`, `/explain off`) before
+  any prompt lived only in the driver's memory: the `/` menu showed the old value, and a driver
+  closed before the first prompt lost it. The driver now stages such entries in
+  `cypher-chat-<chatId>.cypher.jsonl` in CC's project folder (read back by the chat's next driver,
+  moved into `<session>.cypher.jsonl` at init); the engine's `claude_sidecar_file` reads the staged
+  file while the chat has no session. Tests: `chat-modes.test.mjs` (staged, survives a new driver,
+  moved at init, a resume never stages; fails without the fix), harness
+  `a_chat_with_no_session_stages_its_sidecar_under_the_driver_s_name`, engine it
+  `the_slash_menu_reads_a_switch_set_before_the_first_prompt`.
+- **c. `2d2b0393` engine: goal replies quote the objective as one sentence.** "/goal … verify it."
+  replied "Goal started: … verify it.. Automatic work …"; start, replace, unfinished and resumed
+  replies add a period only when the objective has no closing `.`, `!`, `?` or `…`
+  (`a_reply_quotes_the_objective_as_one_sentence`).
+
+Live re-check after the fixes: the instance's installed driver files were replaced by the new
+package's (byte-identical to it) and the engine rebuilt and restarted; items 3 (sentence) and 6
+were run again (shots above).
+
+### 12.4 Seen, not fixed
+
+- **A routine's question that takes more than a pick can't be answered (pre-existing, both
+  clients, also on `main`).** Needs you answers a single-choice question in place; for a
+  multi-select, free-text or batch question it offers "Answer in the session", which opens the
+  routine's hidden thread read-only: the desktop panel's thread view (`PanelItem::Thread`) and
+  the phone's `SessionView` (`isReadOnlyThread` shows "Only the workspace writes here." before it
+  checks for an open question) never show the question card (`b23-answer-in-session-desktop`,
+  `ios-06-session-q2`). The routine run in this instance was left waiting. Two ways out for the
+  owner to pick: answer every question kind in the Needs you card, or show the question card
+  (only) in a read-only thread while it asks.
+- Needs you cards show ask_user's freeform sentinel literally ("✏️ Type custom response…") as a
+  third answer button on both clients (`b22-needs-page`, `ios-06-needs-you`), where the session's
+  own question card turns it into "Write a different answer…". Pre-existing.
+- A Pi `/compact` on a session too small to compact shows Pi's refusal as "Error: harness protocol
+  error: compact: Nothing to compact (session too small)" and "Run failed" (`b10-compact-pi`).
+  Pre-existing (Pi's `compact` RPC throws; `pi/session/setup.rs` reports it as an error).
+- The transcript's rows for a batch's later stages read "Your answer" / "Optional comment" rather
+  than the question (both clients, both runtimes; `b21-ask-answered`, `ios-05-ask-q3b`). Pre-existing.
+- Goal messages show as "↳ Steer" bubbles ("Goal: start", "Goal: continue (#3)"): as built (§9.2:
+  goal messages are Steer commands), but the label reads oddly for an engine message.
+- Escape on an open question dismisses it, which stops the turn; with a goal running the strip
+  then reads "paused · Stopped by you" (`b48-goal-cleared`). As designed, noted.
+- Once, the desktop transcript of a brand-new chat was blank while its first permission request
+  was open (`b39-script-approval`); the same transcript rendered normally afterwards. Not
+  reproduced, not investigated.
+- `cargo test` engine it `bots::network::an_engine_start_pulls_every_room` failed once in the full
+  parallel run (the Mac was loaded: this instance, the simulator) and passed alone.
+
+### 12.5 Verification
+
+- `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets -- -D warnings`
+  clean.
+- `cargo test -p cypher-harness -p cypher-engine --no-fail-fast`: harness 111 + 19 + 6 + 66 + 1;
+  engine lib 485; engine it 377 passed, 7 failed in the sandbox — the 6 pty/watcher/relay tests
+  of §11.4 (outside the sandbox `repos_diffs_terminals` + `device_routing`: 33 passed) and the
+  flaky network test above (passed alone).
+- `npm --prefix pi-runtime test` 617; `scripts/check.sh runtime` green (617 + 7).
+- `scripts/package-pi-runtime.sh` (Node 24.19.0, outside the sandbox): exit 0, 30 `node --test`
+  invocations, 450 pass, 0 fail/skip/todo; package at
+  `~/.cypher-development/runtime-commands/package-partB/`.
+- Not rerun: cypher-ui and CypherTests (no client code changed), the other crates.
+- `python3 scripts/tests/check-doc-links.py` clean.
+
+### 12.6 Facts in the brief that did not hold
+
+- "Needs you shows it": Needs you lists only questions from sessions a workspace runs (a plan's
+  workers, a routine's run), not an ordinary chat's; the item was shown with a workspace routine.
+- "A ~/.claude/commands-style file": `ListCommandFiles` also reads `<project>/.claude/commands`, so
+  the scratch file went into the smoke project, not the owner's `~/.claude/commands`.
+- The try-out recipe (`refactor-try/di.sh`) runs the instance in local mode; the phone needs dev
+  mode (local Edge), so this run used dev mode.
+- "Lower `minimumCypherVersion` only in the served copy": the engine reads it from the manifest
+  only, so only the manifest copy changed; the tarball stayed part A's, byte for byte.
