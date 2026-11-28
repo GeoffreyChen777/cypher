@@ -32,6 +32,28 @@ const ADDED_SINCE = {
   "bot-tools start_session": { property: "goal", schema: { type: "boolean" } },
 };
 
+/**
+ * Tools added on purpose since the snapshot, by `<extension> <tool>`: each is checked (its label
+ * and its parameters), then left out so the rest still compares with the snapshot in order.
+ */
+const TOOLS_ADDED_SINCE = {
+  // A workspace chat in topics (docs/design/workspace-segments.md §6, §7.4); the labels are the
+  // chips' (cypher_proto::view::bot_chip_content).
+  "bot-tools record_decision": { label: "Decision recorded", parameters: ["decision", "quote", "supersedes"] },
+  "bot-tools list_decisions": { label: "Checked decisions", parameters: ["query", "includeInactive"] },
+  "bot-tools finish_topic": { label: "Summarized topic", parameters: ["title", "summary"] },
+};
+
+function notAddedSince(extension, tools) {
+  return tools.filter((tool) => {
+    const added = TOOLS_ADDED_SINCE[`${extension} ${tool.name}`];
+    if (!added) return true;
+    assert.equal(tool.label, added.label, `${extension} ${tool.name}: label`);
+    assert.deepEqual(Object.keys(JSON.parse(tool["parameters#json"]).properties), added.parameters, `${extension} ${tool.name}: parameters`);
+    return false;
+  });
+}
+
 function withoutAdded(extension, tool) {
   const added = ADDED_SINCE[`${extension} ${tool.name}`];
   if (!added) return tool;
@@ -46,7 +68,12 @@ function withoutAdded(extension, tool) {
 
 test("registrations: what Pi receives is byte-identical to before the shared tool module", async () => {
   const now = await snapshot(stage, piRuntime, harnessPi);
-  for (const extension of Object.keys(now)) now[extension].tools = now[extension].tools.map((tool) => withoutAdded(extension, tool));
+  const added = new Set();
+  for (const extension of Object.keys(now)) {
+    for (const tool of now[extension].tools) if (TOOLS_ADDED_SINCE[`${extension} ${tool.name}`]) added.add(`${extension} ${tool.name}`);
+    now[extension].tools = notAddedSince(extension, now[extension].tools).map((tool) => withoutAdded(extension, tool));
+  }
+  assert.deepEqual([...added].sort(), Object.keys(TOOLS_ADDED_SINCE).sort(), "every tool added since is registered");
   assert.deepEqual(Object.keys(now), Object.keys(before));
   for (const extension of Object.keys(before)) {
     assert.deepEqual(now[extension].tools.map((tool) => tool.name), before[extension].tools.map((tool) => tool.name), `${extension}: the same tools, in the same order`);
