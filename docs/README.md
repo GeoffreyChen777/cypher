@@ -45,6 +45,7 @@ how it works. Everything else is grouped here by who reads it.
 - [CI/CD operations](operations/ci-cd.md) — workflows, independent platform releases, credentials and recovery.
 - [iOS release](operations/ios-release.md) — TestFlight preparation and the publication boundary.
 - [Cloudflare billing and measurement](operations/cloudflare-billing.md) — measuring Edge cost, watching the bill, release retention.
+- [Orphan sweep](operations/orphan-sweep.md) — finding and deleting cloud data of chats nobody has: dry run, report, delete, verify.
 
 ## Releases
 

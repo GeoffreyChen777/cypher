@@ -214,10 +214,26 @@ cancels its wipe like any revive.
   children and grandchildren cascade; backfill; the kill switch.
 - `apps/edge/src/index.test.ts`: `/chat2/:id/internal/wipe` is not routed.
 
+- Orphan sweep: `apps/edge/test/workerd/orphan-sweep.workerd.test.ts` and
+  `apps/edge/src/ops/orphan-sweep-core.test.ts`
+  ([runbook §Tests](../operations/orphan-sweep.md#tests)). `wipeChatRoom` gained an optional
+  quiet check (`x-cypher-wipe-quiet-since`, 409 `active`), which the deferred wipe does not
+  send.
+
 Not covered by a test: a push that arrives while the ChatRoom call is in flight (the
 `blockConcurrencyWhile` re-check); the production subrequest budget.
 
 ## 5. For the orphan sweep
+
+**Built** (same branch, after step 1): [orphan-sweep runbook](../operations/orphan-sweep.md),
+`apps/edge/src/ops/`. It verifies each candidate through its own owner instead of comparing
+against a global set: ChatRoom `meta.owner` (new Worker-internal `GET /internal/probe`) or the
+`blob/` key's user → WorkOS memberships of any status ∪ the owner's TrustRoom subscribers
+(`GET /internal/subscribers`) → each `reg1/{org}/{owner}` (`GET /internal/chats`). Only
+`orphan` (owner's registries all read, chat neither live nor waiting for its wipe, idle 30
+days) is ever deleted. The trigger is an operator endpoint behind the `ORPHAN_SWEEP_SECRET`
+Worker secret. It is not a `workflow_dispatch`, because dry run → read → delete is interactive
+and pages through cursors. The facts below are what it was built from.
 
 The follow-up sweep finds garbage this path cannot reach: chats deleted before their
 tombstones were purged, rooms of users who never connect again, rooms re-created by
