@@ -735,6 +735,20 @@ async fn owner_topic_command() {
         replies.iter().any(|t| t == "Started a new topic."),
         "{replies:?}"
     );
+    // In a topic where nothing has been said yet: nothing to close.
+    rig.send(&new, "/topic", "m-topic-0");
+    wait_for(
+        || {
+            support::entries(&rig.core, &new).iter().any(|e| {
+                e.parts.iter().any(|p| matches!(p, MessagePart::Text { text, .. } if text == "This topic is new: just write here."))
+            })
+        },
+        "the reply",
+    )
+    .await;
+    rig.tick(now()).await;
+    assert_eq!(rig.bot(&bot.id).chat_id, new, "an empty topic stays open");
+    assert_eq!(rig.rows(&bot.id).len(), 2, "no empty card");
     // During a question: refused.
     let handle = rig.core.doc_host.open(&new).unwrap();
     handle

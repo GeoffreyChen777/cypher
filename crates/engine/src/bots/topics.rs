@@ -264,6 +264,11 @@ impl Bots {
                 NoticeLevel::Warning,
             );
         }
+        // Nothing said here yet: a new topic would close an empty one (an
+        // empty card, and a close pass over nothing).
+        if !running && self.facts(chat_id, None).is_ok_and(|f| f.owner_said == 0) {
+            return info("This topic is new: just write here.");
+        }
         let first = Some(args.trim().to_string()).filter(|t| !t.is_empty());
         lock(&self.inner.topics.requests).insert(
             bot.id.clone(),

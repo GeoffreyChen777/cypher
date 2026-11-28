@@ -37,6 +37,9 @@ pub(super) struct Facts {
     pub bytes: u64,
     pub entries: u32,
     pub owner_messages: u32,
+    /// Owner messages that are not slash commands (`/topic` itself, a
+    /// `/compact`): what the owner has said in the topic.
+    pub owner_said: u32,
     pub first_at: Option<i64>,
     pub last_at: Option<i64>,
     pub last_owner_at: Option<i64>,
@@ -279,6 +282,10 @@ impl Bots {
             bytes,
             entries: entries.len() as u32,
             owner_messages: owners.len() as u32,
+            owner_said: owners
+                .iter()
+                .filter(|e| !entry_text(e).trim_start().starts_with('/'))
+                .count() as u32,
             first_at: entries.iter().map(|e| e.created_at).min(),
             last_at: entries.iter().map(activity).max(),
             last_owner_at: owners.iter().map(|e| e.created_at).max(),
