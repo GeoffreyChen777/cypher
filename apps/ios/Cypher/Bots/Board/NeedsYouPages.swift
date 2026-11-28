@@ -247,8 +247,7 @@ struct NeedsYouItemCard: View {
 /// The open question of a session the workspace runs, as its card, answered
 /// where it stands (needs.rs `asking_content`): a permission prompt titled
 /// by its question, with what it asks about and the extension's own
-/// options; one question with answers to pick, each a button; anything
-/// else as the question and the way into the session.
+/// options; any other question in AskingQuestionForm, whatever it takes.
 struct AskingCard: View {
     typealias Request = (entryId: String, requestId: String, questions: [UserInputQuestion])
 
@@ -283,7 +282,7 @@ struct AskingCard: View {
                         }
                     }
                 } else {
-                    questionCard(request, question)
+                    questionCard(request)
                 }
             } else {
                 card(title: singleLine(chat.displayTitle)) {
@@ -301,61 +300,17 @@ struct AskingCard: View {
         }
     }
 
-    /// A question: its headline as the title, its context under it, and
-    /// its answers to pick, or the way into the session.
-    @ViewBuilder
-    private func questionCard(_ request: Request, _ question: UserInputQuestion) -> some View {
-        let shown = QuestionPresentation(question)
-        let prompt = shown.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        let title = prompt.isEmpty ? question.header : prompt
-        let context = shown.context?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if Self.simple(request.questions) {
-            NeedsYouCard(
-                symbol: "questionmark.circle", source: source, at: at, title: title, titleLines: titleLines,
-                link: link, linkId: linkId
-            ) {
-                if let context, !context.isEmpty { NeedsCardCopy(text: context) }
-            } actions: {
-                options(request, question)
-            }
-        } else if onPage {
-            card(title: title) {
-                VStack(alignment: .leading, spacing: 8) {
-                    if let context, !context.isEmpty { NeedsCardCopy(text: context) }
-                    NeedsCardNote(text: note(request))
-                }
-            }
-        } else {
-            NeedsYouCard(
-                symbol: "questionmark.circle", source: source, at: at, title: title, titleLines: titleLines,
-                link: link, linkId: linkId
-            ) {
-                VStack(alignment: .leading, spacing: 8) {
-                    if let context, !context.isEmpty { NeedsCardCopy(text: context) }
-                    NeedsCardNote(text: note(request))
-                }
-            } actions: {
-                NeedsCardButton(title: "Answer in the session", identifier: "asking-open") { openChat?(chat.id) }
-            }
+    /// Any other question, answered here whatever it takes
+    /// (AskingQuestionForm): one pick, several, a typed answer, a comment,
+    /// a batch. Made again for each request.
+    private func questionCard(_ request: Request) -> some View {
+        AskingQuestionForm(
+            request: request, source: source, at: at, titleLines: titleLines, link: link, linkId: linkId,
+            canAnswer: canAnswer
+        ) { requestId, answers in
+            respond(requestId, answers)
         }
-    }
-
-    /// A question's answers as glass buttons, none weightier than another:
-    /// on one line of equal buttons when they fit, else one under another.
-    private func options(_ request: Request, _ question: UserInputQuestion) -> some View {
-        let options = Array(question.options.enumerated())
-        return NeedsCardButtonRow {
-            ForEach(options, id: \.offset) { ix, option in
-                NeedsCardButton(title: option, identifier: "asking-option-\(ix)") {
-                    respond(request.requestId, [UserInputAnswer(questionId: question.id, labels: [option])])
-                }
-            }
-        }
-        .disabled(!canAnswer)
-    }
-
-    private func note(_ request: Request) -> String {
-        request.questions.count == 1 ? "This one takes more than a pick." : "It asks several things at once."
+        .id(request.requestId)
     }
 
     private var titleLines: Int? { onPage ? nil : 3 }
@@ -364,12 +319,17 @@ struct AskingCard: View {
     /// answer sent from this device (CommandOutcome.answer: "Sending…", or
     /// the host's reason for turning it down).
     private var status: String {
-        if let line = store.sentAnswerOutcome?.text { return line }
+        Self.status(
+            sent: store.sentAnswerOutcome, waiting: waiting, loaded: !store.entries.isEmpty,
+            asking: model.data?.sessionAsking(chat.id) ?? (model.indicator(for: chat) == .awaitingInput))
+    }
+
+    /// The line with no question open: what came of the answer sent from
+    /// here, else why there is nothing to answer. Pure.
+    static func status(sent: AnswerOutcome?, waiting: Bool, loaded: Bool, asking: Bool) -> String {
+        if let line = sent?.text { return line }
         if waiting { return "\(BoardNeedRow.waitingForDevice)." }
-        let asking = model.data?.sessionAsking(chat.id) ?? (model.indicator(for: chat) == .awaitingInput)
-        if !store.entries.isEmpty || !asking {
-            return "Nothing to answer right now."
-        }
+        if loaded || !asking { return "Nothing to answer right now." }
         return "Loading the question…"
     }
 
@@ -383,14 +343,6 @@ struct AskingCard: View {
         if !store.respondInput(requestId: requestId, answers: answers) {
             answerError = "Couldn't queue your answer. Please retry."
         }
-    }
-
-    /// One question answered by one pick here: a permission prompt, or a
-    /// question with options to choose one of.
-    static func simple(_ questions: [UserInputQuestion]) -> Bool {
-        guard questions.count == 1, let question = questions.first else { return false }
-        if PermissionRequest(question) != nil { return true }
-        return question.multiSelect != true && !question.options.isEmpty
     }
 
     private var canAnswer: Bool {
