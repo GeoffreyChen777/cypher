@@ -394,6 +394,159 @@ async fn goal_blocked_stops_the_goal() {
     }
 }
 
+/// §14.5: a blocked goal waits on the owner like a question. The chat's
+/// session row names it as its `asking` (what Needs you, the Worker's push
+/// and the phone read), the owner's answer (`SetChatGoal answer`) resumes
+/// it as their own message carrying the goal's contract — no pi-goal resume
+/// prompt — and the goal goes on; once it runs again the row asks nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blocked_goal_asks_the_owner_and_an_answer_resumes_it() {
+    for harness in RUNTIMES {
+        let (rig, _dir) = rig(&[Act::Block, Act::Complete]);
+        rig.create_chat("asks", harness).await;
+        rig.send("asks", "/goal Call the API");
+        let blocked = rig
+            .wait_goal("asks", "blocked", |g| g.status == "blocked")
+            .await;
+        let asking = || {
+            rig.core
+                .workspace
+                .read_sessions()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.chat_id == "asks")
+                .and_then(|s| s.asking)
+        };
+        support::wait_for_within(
+            || asking().is_some(),
+            "the row asks",
+            Duration::from_secs(20),
+        )
+        .await;
+        rig.settle().await;
+        let ask = asking().expect("the blocked goal asks");
+        assert_eq!(ask.request_id, format!("goal:{}", blocked.id), "{harness}");
+        let goal = ask.goal.expect("a goal ask");
+        assert_eq!(goal.objective, "Call the API");
+        assert_eq!(goal.reason.as_deref(), Some("Needs an API key"));
+
+        let reply = rig
+            .client
+            .call(
+                cypher_rpc::methods::SET_CHAT_GOAL,
+                json!({"chatId": "asks", "action": "answer", "answer": " The key is in ~/.env "}),
+            )
+            .await
+            .unwrap();
+        assert!(
+            reply["reply"]
+                .as_str()
+                .unwrap()
+                .starts_with("Goal resumed from blocked:"),
+            "{reply}"
+        );
+        let done = rig
+            .wait_goal("asks", "complete after the answer", |g| {
+                g.status == "complete"
+            })
+            .await;
+        assert_ne!(done.id, blocked.id, "{harness}: resumed under a new id");
+        rig.settle().await;
+        assert_eq!(asking(), None, "{harness}: nothing asks any more");
+        // The answer reached the agent as the owner's message, with the
+        // resumed goal's contract; no resume prompt was sent.
+        let answered: Vec<String> = rig
+            .prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, prompt)| prompt.clone())
+            .filter(|prompt| prompt.contains("The key is in ~/.env"))
+            .collect();
+        assert_eq!(answered.len(), 1, "{harness}: {answered:#?}");
+        assert!(
+            answered[0].starts_with("<goal_contract>"),
+            "{}",
+            answered[0]
+        );
+        let prompts = rig.goal_prompts();
+        assert!(
+            !prompts
+                .iter()
+                .any(|p| p.starts_with("The user explicitly resumed")),
+            "{harness}: {prompts:#?}"
+        );
+        assert_eq!(
+            rig.user_lines("asks"),
+            vec![
+                "/goal Call the API".to_owned(),
+                "Goal: start".to_owned(),
+                "The key is in ~/.env".to_owned(),
+                "Goal: continue (#1)".to_owned(),
+            ],
+            "{harness}"
+        );
+    }
+}
+
+/// A goal still blocked after an engine restart still asks (boot recovery
+/// rebuilds the row's `asking` from the doc's goal, §14.5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blocked_goal_still_asks_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let asking = |rig: &Rig| {
+        rig.core
+            .workspace
+            .read_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.chat_id == "kept")
+            .and_then(|s| s.asking)
+    };
+    let id = {
+        let rig = rig_at(&data, Arc::new(Mutex::new(vec![Act::Block])));
+        rig.create_chat("kept", "pi").await;
+        rig.send("kept", "/goal Call the API");
+        let goal = rig
+            .wait_goal("kept", "blocked", |g| g.status == "blocked")
+            .await;
+        support::wait_for_within(
+            || asking(&rig).is_some(),
+            "the row asks",
+            Duration::from_secs(20),
+        )
+        .await;
+        rig.settle().await;
+        rig.core.shutdown().await;
+        goal.id
+    };
+    let rig = rig_at(&data, Arc::new(Mutex::new(Vec::new())));
+    support::wait_for_within(
+        || asking(&rig).is_some_and(|a| a.goal.is_some()),
+        "the row asks after the restart",
+        Duration::from_secs(20),
+    )
+    .await;
+    rig.settle().await;
+    let ask = asking(&rig).expect("still asks");
+    assert_eq!(ask.request_id, format!("goal:{id}"));
+    // Clearing it from the strip (or the card) ends the ask.
+    rig.client
+        .call(
+            cypher_rpc::methods::SET_CHAT_GOAL,
+            json!({"chatId": "kept", "action": "clear"}),
+        )
+        .await
+        .unwrap();
+    support::wait_for_within(
+        || asking(&rig).is_none(),
+        "cleared: nothing asks",
+        Duration::from_secs(20),
+    )
+    .await;
+}
+
 /// `goal_wait` without a deadline keeps the goal quiet; a person's message
 /// wakes it and the turn after it continues. With a deadline, one
 /// continuation comes when it passes.

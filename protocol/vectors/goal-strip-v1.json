@@ -1,14 +1,14 @@
 {
   "version": 1,
-  "about": "The goal strip above the composer (docs/design/commands.md §3.8): what a client shows for one WatchChatGoal frame. Rule (one per client, same inputs): no goal → no strip; objective = the goal's objective on one line (whitespace collapsed); status = the frame's status line (the host's pi-goal wording), else the goal's status; detail = the wait reason while waiting, the summary once complete, else the stopped reason when not active; actions: complete → [clear]; active and waiting → [resume, pause, edit, clear]; active → [pause, edit, clear]; any other status → [resume, edit, clear]. Pause/Resume/Clear send SetChatGoal {action}; Edit puts '/goal edit <objective>' in the composer. Run by crates/ui/src/composer/goal.rs and apps/ios/CypherTests/Composer/GoalStripTests.swift.",
+  "about": "The goal strip above the composer (docs/design/commands.md §3.8): what a client shows for one WatchChatGoal frame. Rule (one per client, same inputs): no goal → no strip; objective = the goal's objective on one line (whitespace collapsed); status = the frame's status line (the host's pi-goal wording), else the goal's status; detail = the wait reason while waiting, the summary once complete, else the stopped reason when not active; actions: complete → [clear]; active and waiting → [resume, pause, edit, clear]; active → [pause, edit, clear]; any other status → [resume, edit, clear]. Pause/Resume/Clear send SetChatGoal {action}; Edit puts '/goal edit <objective>' in the composer. Run by crates/ui/src/composer/goal.rs and apps/ios/CypherTests/Composer/GoalStripTests.swift. `needsYou` (docs/design/commands.md §14.5): whether the goal waits on the owner, so its host writes it as the session row's `asking` (`SessionAsk::for_goal`, request id `goal:<goal id>`, run by crates/proto/tests/goal_ask_vectors.rs): only a blocked goal; Needs you then settles it with this rule's actions for its status.",
   "cases": [
     {
-      "name": "no goal",
+      "name": "no goal", "needsYou": false,
       "frame": { "goal": null, "status": null, "automaticLimit": 25 },
       "expect": null
     },
     {
-      "name": "active",
+      "name": "active", "needsYou": false,
       "frame": {
         "goal": { "id": "goal-1", "objective": "Ship the\n  importer", "status": "active", "startedAt": 1, "updatedAt": 2, "iteration": 3, "automaticResponses": 3, "activeSecs": 120, "activeSince": 1 },
         "status": "active 2m · automatic 3/25",
@@ -17,7 +17,7 @@
       "expect": { "objective": "Ship the importer", "status": "active 2m · automatic 3/25", "detail": null, "actions": ["pause", "edit", "clear"] }
     },
     {
-      "name": "waiting",
+      "name": "waiting", "needsYou": false,
       "frame": {
         "goal": { "id": "goal-1", "objective": "Deploy", "status": "active", "startedAt": 1, "updatedAt": 2, "waiting": { "reason": "Waiting for CI", "resumeAt": 600000, "cause": "tool" } },
         "status": "waiting Waiting for CI · automatic 1/25",
@@ -26,7 +26,7 @@
       "expect": { "objective": "Deploy", "status": "waiting Waiting for CI · automatic 1/25", "detail": "Waiting for CI", "actions": ["resume", "pause", "edit", "clear"] }
     },
     {
-      "name": "paused at the automatic limit",
+      "name": "paused at the automatic limit", "needsYou": false,
       "frame": {
         "goal": { "id": "goal-1", "objective": "Keep going", "status": "paused", "startedAt": 1, "updatedAt": 2, "automaticResponses": 25, "safetyPause": "continuation_limit", "stoppedReason": "continuation_limit (25 of 25 automatic model responses; 40k tokens)" },
         "status": "paused · automatic limit 25/25",
@@ -35,7 +35,7 @@
       "expect": { "objective": "Keep going", "status": "paused · automatic limit 25/25", "detail": "continuation_limit (25 of 25 automatic model responses; 40k tokens)", "actions": ["resume", "edit", "clear"] }
     },
     {
-      "name": "blocked",
+      "name": "blocked", "needsYou": true,
       "frame": {
         "goal": { "id": "goal-2", "objective": "Call the API", "status": "blocked", "startedAt": 1, "updatedAt": 2, "stoppedReason": "Needs an API key" },
         "status": "blocked · automatic 3/25",
@@ -44,7 +44,7 @@
       "expect": { "objective": "Call the API", "status": "blocked · automatic 3/25", "detail": "Needs an API key", "actions": ["resume", "edit", "clear"] }
     },
     {
-      "name": "complete",
+      "name": "complete", "needsYou": false,
       "frame": {
         "goal": { "id": "goal-3", "objective": "Write docs", "status": "complete", "startedAt": 1, "updatedAt": 2, "summary": "Docs written and linked" },
         "status": "complete",
@@ -53,7 +53,7 @@
       "expect": { "objective": "Write docs", "status": "complete", "detail": "Docs written and linked", "actions": ["clear"] }
     },
     {
-      "name": "an older host's frame without a status line",
+      "name": "an older host's frame without a status line", "needsYou": false,
       "frame": {
         "goal": { "id": "goal-4", "objective": "Tidy", "status": "time_limited", "startedAt": 1, "updatedAt": 2 },
         "automaticLimit": null

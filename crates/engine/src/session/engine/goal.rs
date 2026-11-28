@@ -157,6 +157,48 @@ impl SessionsEngine {
         command: GoalCommand,
         origin: GoalOrigin,
     ) -> Result<CommandOutcome, EngineError> {
+        self.apply_goal_command(chat_id, command, origin, true)
+    }
+
+    /// The owner answers a blocked goal (its Needs you card, §14.5): it
+    /// resumes as `/goal resume` would (the same checks and reply), but its
+    /// next message is the owner's answer instead of pi-goal's resume
+    /// prompt. The answer is the owner's own message, so it carries the
+    /// resumed goal's contract (§3.3), and the goal continues after its
+    /// turn. A blank answer is a plain resume.
+    pub fn answer_goal(&self, chat_id: &str, answer: &str) -> Result<CommandOutcome, EngineError> {
+        let answer = answer.trim();
+        if answer.is_empty() {
+            return self.run_goal_command(chat_id, GoalCommand::Resume, GoalOrigin::Owner);
+        }
+        let host = self
+            .inner
+            .doc_host()
+            .ok_or_else(|| EngineError::Other("no doc host".into()))?;
+        let out =
+            self.apply_goal_command(chat_id, GoalCommand::Resume, GoalOrigin::Owner, false)?;
+        if out.changed && out.goal.as_ref().is_some_and(ChatGoal::is_active) {
+            host.queue_command(
+                chat_id,
+                SessionCommandPayload::Steer {
+                    prompt: answer.to_owned(),
+                    message_id: Some(new_id()),
+                    agent_prompt: None,
+                },
+            )?;
+        }
+        Ok(out)
+    }
+
+    /// [`Self::run_goal_command`]; `send_intent: false` leaves the command's
+    /// own goal message unsent (the caller sends the next message).
+    fn apply_goal_command(
+        &self,
+        chat_id: &str,
+        command: GoalCommand,
+        origin: GoalOrigin,
+        send_intent: bool,
+    ) -> Result<CommandOutcome, EngineError> {
         if let Some(refusal) = self.goal_refusal(chat_id) {
             return Err(EngineError::Other(refusal.into()));
         }
@@ -166,6 +208,9 @@ impl SessionsEngine {
             let _write = lock(&self.inner.goals.write);
             let current = handle.doc().goal();
             let mut out = goal::apply_command(current, command, &settings, origin, now_ms());
+            if !send_intent {
+                out.intent = None;
+            }
             if let (Some(goal), Some((kind, detail))) = (out.goal.as_mut(), out.intent.as_ref()) {
                 goal.pending = Some(goal::intent_marker(*kind, &new_id(), detail.as_deref()));
             }
@@ -631,9 +676,23 @@ impl SessionsEngine {
     }
 
     fn flush_goal(&self, chat_id: &str) {
+        self.sync_goal_ask(chat_id);
         if let Some(host) = self.inner.doc_host() {
             host.flush_chat_sync(chat_id);
         }
+    }
+
+    /// The chat's session row says whether its goal waits on the owner
+    /// (a blocked goal is an ask, §14.5): Needs you on every client and the
+    /// phone's push read it there, as they read a question.
+    pub(crate) fn sync_goal_ask(&self, chat_id: &str) {
+        let ask = self
+            .doc_handle(chat_id)
+            .ok()
+            .and_then(|handle| handle.doc().goal())
+            .as_ref()
+            .and_then(cypher_proto::SessionAsk::for_goal);
+        self.inner.set_goal_ask(chat_id, ask);
     }
 
     // ----- restart ------------------------------------------------------
@@ -660,6 +719,9 @@ impl SessionsEngine {
             let Some(mut current) = handle.doc().goal() else {
                 continue;
             };
+            // A goal still blocked waits on the owner again (§14.5).
+            self.inner
+                .set_goal_ask(&chat.id, cypher_proto::SessionAsk::for_goal(&current));
             let now = now_ms();
             let mut changed = false;
             if current.is_running() {

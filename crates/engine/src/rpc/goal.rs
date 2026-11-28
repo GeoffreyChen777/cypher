@@ -27,6 +27,9 @@ struct SetChatGoalParams {
     /// Replace an unfinished goal (the clients' confirm sheet).
     #[serde(default)]
     replace: bool,
+    /// `answer`: the owner's answer to a blocked goal (§14.5).
+    #[serde(default)]
+    answer: Option<String>,
 }
 
 /// A command from `SetChatGoal`'s fields; `Err`: the reply.
@@ -74,15 +77,22 @@ fn command_of(p: &SetChatGoalParams) -> Result<GoalCommand, String> {
     })
 }
 
-/// `SetChatGoal {chatId, action, objective?, tokens?, time?, replace?}` →
-/// `{reply, warning, goal}` (the goal after it, `null` once cleared).
+/// `SetChatGoal {chatId, action, objective?, tokens?, time?, replace?,
+/// answer?}` → `{reply, warning, goal}` (the goal after it, `null` once
+/// cleared). `answer` (a blocked goal's Needs you card, §14.5) resumes the
+/// goal with the owner's `answer` as its next message.
 pub(super) fn set_chat_goal(rpc: &EngineRpc, params: Value) -> Result<RpcReply, RpcError> {
     let p: SetChatGoalParams = parse_params(params)?;
-    let command = command_of(&p).map_err(RpcError::BadParams)?;
-    let out = rpc
-        .sessions
-        .run_goal_command(&p.chat_id, command, cypher_proto::GoalOrigin::Owner)
-        .map_err(failed)?;
+    let out = if p.action == "answer" {
+        rpc.sessions
+            .answer_goal(&p.chat_id, p.answer.as_deref().unwrap_or_default())
+            .map_err(failed)?
+    } else {
+        let command = command_of(&p).map_err(RpcError::BadParams)?;
+        rpc.sessions
+            .run_goal_command(&p.chat_id, command, cypher_proto::GoalOrigin::Owner)
+            .map_err(failed)?
+    };
     RpcReply::value(&serde_json::json!({
         "reply": out.reply,
         "warning": out.warning,

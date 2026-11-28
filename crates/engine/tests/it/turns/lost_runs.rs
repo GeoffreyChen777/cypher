@@ -198,6 +198,7 @@ fn asking_row() -> cypher_proto::Session {
             permission: Some(PermissionPromptKind::Escalate),
             asked_by: None,
             from_chat_id: None,
+            goal: None,
         }),
     }
 }

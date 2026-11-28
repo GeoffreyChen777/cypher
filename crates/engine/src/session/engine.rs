@@ -190,6 +190,11 @@ struct Inner {
     /// memory; boot recovery rebuilds it from the docs
     /// ([`SessionsEngine::recover_open_questions`]).
     open_asks: Mutex<HashMap<String, Vec<SessionAsk>>>,
+    /// Each chat whose goal waits on the owner: its ask
+    /// ([`SessionAsk::for_goal`]), the row's `asking` while no question is
+    /// open (docs/design/commands.md §14.5). Derived from the doc's goal on
+    /// every goal write and at boot ([`SessionsEngine::sync_goal_ask`]).
+    goal_asks: Mutex<HashMap<String, SessionAsk>>,
     /// chat_id → journal seq of the newest terminal `Done` published —
     /// context recovery keys its verdict on a round by it.
     done_seqs: Mutex<HashMap<String, u64>>,
@@ -397,6 +402,7 @@ impl SessionsEngine {
                 forwarded: Mutex::new(HashMap::new()),
                 held_statuses: Mutex::new(HashMap::new()),
                 open_asks: Mutex::new(HashMap::new()),
+                goal_asks: Mutex::new(HashMap::new()),
                 done_seqs: Mutex::new(HashMap::new()),
                 last_requests: Mutex::new(HashMap::new()),
                 harness_sessions: Mutex::new(HashMap::new()),
@@ -2002,11 +2008,37 @@ impl Inner {
         self.write_status(chat_id, run, run, Some(is_active(run)), false);
     }
 
-    /// The newest question open in `chat_id` (its row's `asking`).
+    /// The newest question open in `chat_id` (its row's `asking`), else
+    /// its blocked goal: a question can be answered right away, the goal
+    /// waits behind it.
     fn newest_ask(&self, chat_id: &str) -> Option<SessionAsk> {
         lock(&self.open_asks)
             .get(chat_id)
             .and_then(|asks| asks.last().cloned())
+            .or_else(|| lock(&self.goal_asks).get(chat_id).cloned())
+    }
+
+    /// Record what `chat_id`'s goal asks of the owner (`None`: nothing) and
+    /// write the row when that changed. A goal blocked under the same id
+    /// keeps its ask, so an edit's rewrite is no new question.
+    pub(crate) fn set_goal_ask(&self, chat_id: &str, ask: Option<SessionAsk>) {
+        let changed = {
+            let mut asks = lock(&self.goal_asks);
+            match ask {
+                Some(ask) => {
+                    if asks.get(chat_id) == Some(&ask) {
+                        false
+                    } else {
+                        asks.insert(chat_id.to_string(), ask);
+                        true
+                    }
+                }
+                None => asks.remove(chat_id).is_some(),
+            }
+        };
+        if changed {
+            self.sync_asking(chat_id);
+        }
     }
 
     /// Note a question open in `chat_id` (idempotent by request id). The
@@ -2397,6 +2429,7 @@ impl Inner {
                 permission,
                 asked_by: Some(agent.clone()),
                 from_chat_id: Some(chat_id.to_string()),
+                goal: None,
             },
         );
         self.hold_awaiting_input(&root);

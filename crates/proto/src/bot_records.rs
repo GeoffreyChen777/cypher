@@ -2601,6 +2601,7 @@ mod tests {
                 permission: None,
                 asked_by: None,
                 from_chat_id: None,
+                goal: None,
             }),
         };
         let tree = ChatTree::new([

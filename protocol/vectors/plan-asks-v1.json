@@ -1,5 +1,5 @@
 {
-  "about": "Plan questions and Needs you (docs/design/plan-asks.md, crates/proto/src/view/plan_asks.rs). Each case is one workspace snapshot: `now` (epoch ms), `online` (device ids whose host is reachable; any other device is offline), `chats` (registry chat rows, only the fields the rule reads: id, deviceId, archived, child.parentChatId), `sessions` (registry session rows exactly as the host writes them, times in epoch ms; `asking` = the open question, absent on old hosts) and `work` (one bot_work row of bot `b`, with `steered`). Expected: `needsYou` = BotRecords::needs_you(\"b\") with the plan-question rule, each item with the chat that asks (`askingChatId`: the plan chat itself or a child under it), that chat's `asking.requestId` (null on old rows) and `offline` (its host is not in `online`: shown as \"Waiting for its device\"); `steps` = BotWork::settled_steps on the same rule; `indicators` = effective_indicator per session row (an open question never ages out). The Rust runner is crates/proto/tests/plan_asks_vectors.rs; the iPhone twin and the Worker run these too.",
+  "about": "Plan questions and Needs you (docs/design/plan-asks.md, crates/proto/src/view/plan_asks.rs). Each case is one workspace snapshot: `now` (epoch ms), `online` (device ids whose host is reachable; any other device is offline), `chats` (registry chat rows, only the fields the rule reads: id, deviceId, archived, child.parentChatId), `sessions` (registry session rows exactly as the host writes them, times in epoch ms; `asking` = the open question, or a blocked goal with its `goal`, absent on old hosts) and `work` (one bot_work row of bot `b`, with `steered`). Expected: `needsYou` = BotRecords::needs_you(\"b\") with the plan-question rule, each item with the chat that asks (`askingChatId`: the plan chat itself or a child under it), that chat's `asking.requestId` (null on old rows) and `offline` (its host is not in `online`: shown as \"Waiting for its device\"); `steps` = BotWork::settled_steps on the same rule; `indicators` = effective_indicator per session row (an open question never ages out). The Rust runner is crates/proto/tests/plan_asks_vectors.rs; the iPhone twin and the Worker run these too.",
   "now": 1795600000000,
   "cases": [
     {
@@ -262,6 +262,16 @@
       ],
       "work": {"id": "w1", "botId": "b", "title": "Plan", "chatId": "workspace-chat", "state": "running", "createdAt": 1795592800000, "steps": [{"id": "1", "title": "Step 1", "state": "running", "sessions": ["s1"]}]},
       "expect": {"needsYou": [], "steps": ["running"], "indicators": {"s1": "working", "k9": "awaitingInput"}}
+    },
+    {
+      "name": "a blocked goal in the step session asks like a question (commands.md §14.5)", "case": "goal",
+      "online": ["mac"],
+      "chats": [{"id": "s1", "deviceId": "mac", "archived": false}],
+      "sessions": [
+        {"chatId": "s1", "deviceId": "mac", "status": "idle", "startedAt": 1795596400000, "updatedAt": 1795599995000, "asking": {"requestId": "goal:g1", "askedAt": 1795599980000, "goal": {"goalId": "g1", "objective": "Import the CSVs", "reason": "Needs an API key"}}}
+      ],
+      "work": {"id": "w1", "botId": "b", "title": "Plan", "chatId": "workspace-chat", "state": "running", "createdAt": 1795592800000, "steps": [{"id": "1", "title": "Step 1", "state": "running", "sessions": ["s1"]}]},
+      "expect": {"needsYou": [{"chatId": "s1", "workId": "w1", "askingChatId": "s1", "requestId": "goal:g1", "offline": false}], "steps": ["asking"], "indicators": {"s1": "awaitingInput"}}
     }
   ]
 }
