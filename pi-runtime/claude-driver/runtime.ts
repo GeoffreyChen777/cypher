@@ -11,6 +11,7 @@ import { z } from "zod";
 
 import { permissionControlEnabled } from "../policy/config.ts";
 import { checkedTools } from "../tools/checked-tools.ts";
+import { goalTools } from "../tools/goal.ts";
 import type { CypherTool } from "../tools/tool.ts";
 import { bundledAgentsDir } from "../tools/subagent.ts";
 import { askUserTool } from "./ask-user.ts";
@@ -102,6 +103,8 @@ export async function runDriver({ runtime }: { runtime: string }): Promise<void>
       return [
         ...checkedTools(),
         askUserTool(self.ask, { agentDir }),
+        // The goal tools of Cypher's `/goal` (commands.md §3.4); MCP cannot end the turn.
+        ...goalTools({ terminate: false }),
         ...subagents.tools(config, self),
         ...(await descriptorsFrom(config.botToolsModule, "BOT_TOOL_DESCRIPTORS")),
         ...(await descriptorsFrom(config.memoryToolsModule, "MEMORY_TOOL_DESCRIPTORS")),

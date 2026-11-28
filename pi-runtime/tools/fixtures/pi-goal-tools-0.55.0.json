@@ -1,0 +1,102 @@
+{
+  "about": "pi-goal 0.55.0 registerGoalTools output (dist/index.ts, the 1.5.2.6 Runtime's package); read by pi-runtime/tools/goal.test.mjs",
+  "tools": [
+    {
+      "name": "goal_complete",
+      "label": "Goal Complete",
+      "description": "Mark an active /goal complete only when the latest effective Goal contract explicitly says Goal mode is active, supplies the matching current goal_id, and every requirement is verified. Tool visibility alone does not activate Goal mode. Never call for ordinary work, partial progress, blockers, failures, or unverified work.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "goal_id",
+          "summary"
+        ],
+        "properties": {
+          "goal_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "The exact goal_id shown in the current active /goal prompt. Used only to reject stale completion calls from older turns."
+          },
+          "summary": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000,
+            "description": "State what was completed and what evidence verified it. Do not use this tool to report partial progress, blockers, failures, or remaining work."
+          }
+        }
+      }
+    },
+    {
+      "name": "goal_blocked",
+      "label": "Goal Blocked",
+      "description": "Stop an active /goal only when the latest effective Goal contract explicitly says Goal mode is active, supplies the matching current goal_id, and the same evidenced external blocker recurred for at least three consecutive Goal turns. Tool visibility alone does not activate Goal mode. Never call for ordinary clarification, uncertainty, incomplete work, or recoverable failures.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "goal_id",
+          "reason",
+          "evidence",
+          "repeated_turns"
+        ],
+        "properties": {
+          "goal_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "The exact goal_id shown in the current active /goal prompt."
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000,
+            "description": "The specific user or external action required to unblock the goal."
+          },
+          "evidence": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000,
+            "description": "Concrete evidence from the repeated attempts that proves the impasse."
+          },
+          "repeated_turns": {
+            "type": "integer",
+            "minimum": 3,
+            "description": "Number of separate turns spent trying to resolve this same blocker."
+          }
+        }
+      }
+    },
+    {
+      "name": "goal_wait",
+      "label": "Goal Wait",
+      "description": "Keep an active /goal quiet only when the latest effective Goal contract explicitly says Goal mode is active, supplies the matching current goal_id, and progress depends on an arranged external wake event or one safety deadline. Tool visibility alone does not activate Goal mode. Call goal_wait alone. Requests below 10000ms are clamped to 10000ms. Never call for ordinary unfinished work.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "goal_id",
+          "reason"
+        ],
+        "properties": {
+          "goal_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "The exact goal_id shown in the current active /goal prompt."
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000,
+            "description": "Why the goal is waiting and which external event should wake it."
+          },
+          "resume_after_ms": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647,
+            "description": "Optional safety deadline in milliseconds that requests one continuation if no wake message arrives. Values below 10000 are accepted but clamped to 10000."
+          }
+        }
+      }
+    }
+  ]
+}

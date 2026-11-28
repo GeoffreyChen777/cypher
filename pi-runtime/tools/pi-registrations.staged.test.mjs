@@ -23,8 +23,30 @@ const piRuntime = join(here, "..");
 const harnessPi = join(here, "..", "..", "crates", "harness", "src", "pi");
 const before = JSON.parse(readFileSync(join(here, "fixtures", "pi-registrations-4e75fcf9.json"), "utf8"));
 
+/**
+ * Fields added on purpose since the snapshot, by `<extension> <tool>`: each is checked, then
+ * taken out so the rest still compares byte for byte with the snapshot.
+ */
+const ADDED_SINCE = {
+  // A plan step's session started as a goal (docs/design/commands.md §3.2, §9.5).
+  "bot-tools start_session": { property: "goal", schema: { type: "boolean" } },
+};
+
+function withoutAdded(extension, tool) {
+  const added = ADDED_SINCE[`${extension} ${tool.name}`];
+  if (!added) return tool;
+  const parameters = JSON.parse(tool["parameters#json"]);
+  const field = parameters.properties[added.property];
+  assert.ok(field, `${extension} ${tool.name}: ${added.property} is there`);
+  for (const [key, value] of Object.entries(added.schema)) assert.equal(field[key], value, `${extension} ${tool.name}: ${added.property}.${key}`);
+  delete parameters.properties[added.property];
+  const { [added.property]: _parsed, ...properties } = tool.parameters.properties;
+  return { ...tool, parameters: { ...tool.parameters, properties }, "parameters#json": JSON.stringify(parameters) };
+}
+
 test("registrations: what Pi receives is byte-identical to before the shared tool module", async () => {
   const now = await snapshot(stage, piRuntime, harnessPi);
+  for (const extension of Object.keys(now)) now[extension].tools = now[extension].tools.map((tool) => withoutAdded(extension, tool));
   assert.deepEqual(Object.keys(now), Object.keys(before));
   for (const extension of Object.keys(before)) {
     assert.deepEqual(now[extension].tools.map((tool) => tool.name), before[extension].tools.map((tool) => tool.name), `${extension}: the same tools, in the same order`);

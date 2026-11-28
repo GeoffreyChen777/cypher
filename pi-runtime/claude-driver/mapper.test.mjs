@@ -76,6 +76,12 @@ test("agent-events-v1: ContextUsage is the turn's last API call; requested only 
   mapper.map({ type: "stream_event", event: { type: "message_delta", usage: { output_tokens: 7 } } });
   const [completed] = mapper.map({ type: "stream_event", event: { type: "message_stop" } });
   assert.deepEqual(completed.event.model, { model: "claude-sonnet-5-5", requested: "claude-opus-5-5" });
+  // The message's own tokens (input + cache + its last delta's output), for a goal's budget (commands.md §3.1).
+  assert.deepEqual(completed.event.usage, { totalTokens: 1017 });
+  // A message whose start reported no usage carries none (never the previous message's).
+  mapper.map({ type: "stream_event", event: { type: "message_start", message: { model: "claude-sonnet-5-5" } } });
+  const [bare] = mapper.map({ type: "stream_event", event: { type: "message_stop" } });
+  assert.equal(bare.event.usage, undefined);
   const lines = mapper.map({ type: "result", subtype: "success", result: "x", session_id: "s", usage: { input_tokens: 50, output_tokens: 20, cache_read_input_tokens: 2000 }, modelUsage: { "claude-opus-5-5": { contextWindow: 200000 } } });
   assert.deepEqual(lines[0].event, { type: "usage", inputTokens: 2050, outputTokens: 20 });
   assert.deepEqual(lines[1].event, { type: "contextUsage", used: 1017, size: 200000 });

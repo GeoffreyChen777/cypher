@@ -58,6 +58,9 @@ cp "$SPEC/extensions/cypher-codemode.ts" "$STAGE/extensions/"
 cp "$SPEC/extensions/cypher-permissions.ts" "$STAGE/extensions/"
 cp "$SPEC/extensions/cypher-file-references.ts" "$STAGE/extensions/"
 cp "$SPEC/extensions/cypher-subagents.ts" "$STAGE/extensions/"
+# The goal tools of the engine's `/goal` (docs/design/commands.md §3.4), in place of
+# the pi-goal package of Runtimes up to 1.5.2.6.
+cp "$SPEC/extensions/cypher-goal.ts" "$STAGE/extensions/"
 # The permission library, runtime-neutral: the Pi extension imports it from
 # `../policy/`, beside `extensions/` as in the source tree.
 mkdir -p "$STAGE/policy"
@@ -235,6 +238,9 @@ PI_PACKAGE_DIR="$STAGE/pi" \
 # deleted pi-agent-squad's, two subagents in parallel, a background result after
 # the parent went idle, the outbox across two Pi processes, the commands).
 "$STAGE/bin/node" --test "$SPEC/tools/subagent-host.test.mjs" "$SPEC/tools/subagent.test.mjs" "$SPEC/tools/subagent-status.test.mjs"
+# The goal tools (docs/design/commands.md §3.4): pi-goal 0.55.0's definitions, both
+# adapters, the engine's GoalTool call (the smoke test above loads the extension in Pi).
+"$STAGE/bin/node" --test "$SPEC/tools/goal.test.mjs"
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/extensions/cypher-subagents.staged.test.mjs"
 # Feeds the patched Responses stream.

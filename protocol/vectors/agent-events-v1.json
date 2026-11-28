@@ -913,9 +913,16 @@
       "level": "info",
       "text": "Context compacted"
      }
+    },
+    {
+     "type": "event",
+     "event": {
+      "type": "compacted",
+      "auto": true
+     }
     }
    ],
-   "notes": "A ContextUsage refresh follows at the next API call's message_start."
+   "notes": "A ContextUsage refresh follows at the next API call's message_start. Compacted marks a goal's contract stale (docs/design/commands.md §3.7)."
   },
   {
    "name": "Notice: rate-limit warning",

@@ -53,6 +53,9 @@ export async function verifyRuntime(directory, { brokenExtension = false } = {})
     await access(join(runtime, "tools/subagent-orchestrator.md"));
     for (const name of ["actor", "planner", "reviewer"]) await access(join(runtime, `agents/${name}.md`));
     assert.ok(!("pi-agent-squad" in manifest.plugins), "pi-agent-squad must not be bundled");
+    // The goal tools of the engine's `/goal` (docs/design/commands.md §3.4); pi-goal is gone.
+    await access(join(runtime, "tools/goal.ts"));
+    assert.ok(!("@narumitw/pi-goal" in manifest.plugins), "pi-goal must not be bundled");
     // The permission library the extension imports from ../policy/, and the old
     // path shipped desktops look for before they write a chat's live level
     // (harness spawn.rs `follows_live_levels`).
@@ -73,6 +76,7 @@ export async function verifyRuntime(directory, { brokenExtension = false } = {})
       join(runtime, "extensions/cypher-permissions.ts"),
       join(runtime, "extensions/cypher-file-references.ts"),
       join(runtime, "extensions/cypher-subagents.ts"),
+      join(runtime, "extensions/cypher-goal.ts"),
     ];
     if (brokenExtension) {
       const path = join(root, "broken.ts");

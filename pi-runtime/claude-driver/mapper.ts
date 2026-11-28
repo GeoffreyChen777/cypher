@@ -66,6 +66,8 @@ export class Mapper {
   private messageModel: string | undefined;
   private messageOpen = false;
   private lastCall: { input: number; output: number } | undefined;
+  /** The open message's token use (its `message_start` usage, its last `message_delta` output). */
+  private messageUsage: { input: number; output: number } | undefined;
   private notices = new Set<string>();
   /** The last rate-limit warning's 5% step and threshold (null: none since the last re-arm). */
   private warnStep: number | null = null;
@@ -131,7 +133,9 @@ export class Mapper {
   }
 
   private system(message: Json): Line[] {
-    if (message.subtype === "compact_boundary") return [event({ type: "notice", level: "info", text: "Context compacted" })];
+    // A compaction also marks the goal contract stale (docs/design/commands.md §3.7).
+    if (message.subtype === "compact_boundary")
+      return [event({ type: "notice", level: "info", text: "Context compacted" }), event({ type: "compacted", auto: message.compact_metadata?.trigger !== "manual" })];
     if (message.subtype !== "init") return [];
     if (typeof message.model === "string") this.initModel = message.model;
     if (typeof message.session_id === "string") this.sessionId = message.session_id;
@@ -171,11 +175,15 @@ export class Mapper {
         if (usage) {
           const input = (usage.input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0);
           this.lastCall = { input, output: usage.output_tokens ?? 0 };
+          this.messageUsage = { ...this.lastCall };
+        } else {
+          this.messageUsage = undefined;
         }
         return [];
       }
       case "message_delta":
         if (this.lastCall && typeof ev.usage?.output_tokens === "number") this.lastCall.output = ev.usage.output_tokens;
+        if (this.messageUsage && typeof ev.usage?.output_tokens === "number") this.messageUsage.output = ev.usage.output_tokens;
         return [];
       case "content_block_delta": {
         const delta = ev.delta ?? {};
@@ -187,12 +195,16 @@ export class Mapper {
         if (!this.messageOpen) return [];
         this.messageOpen = false;
         const model = this.messageModel;
+        const usage = this.messageUsage;
         const line = event({
           type: "assistantMessageCompleted",
           assistantMessageId: this.current,
           ...(model ? { model: { model, ...(this.initModel && model !== this.initModel ? { requested: this.initModel } : {}) } } : {}),
+          // The message's tokens, for a goal's token budget (docs/design/commands.md §3.1).
+          ...(usage ? { usage: { totalTokens: usage.input + usage.output } } : {}),
         });
         this.messageModel = undefined;
+        this.messageUsage = undefined;
         this.rotate();
         return [line];
       }
