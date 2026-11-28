@@ -1200,3 +1200,158 @@ seeds one through the engine's migration on a copy, not on a live instance).
   (`PreviewTopicCut`, §9.5) is where to check it before anything is written.
 - Not verified: the bytes-to-tokens estimate in §2, and that a shipped desktop loses a
   draft on a rollover (read from `sync_board`, not run).
+
+## 17. Step 2 notes (engine)
+
+Branch `cypher/runtime-refactor-segments`, commit only, 2026-11-28.
+
+### 17.1 Commits
+
+| Commit | What |
+|---|---|
+| `74278142` | `proto: workspace topics interface`: §12.1–12.5 as written (`bot_topics.rs`, the vector, the `/topic` row, RPC constants, Mutate variants, stubs) |
+| `1fdfd143` | the engine: §13.2 items 2–10 (`crates/engine/src/bots/topics.rs` + `topics/{rollover,forward,digest,decisions,summary,search,migrate}.rs`, `host/doc_host/topics.rs`) and its tests |
+| `13f196ad` | Runtime: the chat grants seed (`pi-runtime/policy/grants.ts` `seedGrants`, `core.ts`, `grants-seed.test.mjs`) |
+| `f919e038` | a `/topic` that raced the rollover into a closed topic is answered there; the carry-over test |
+
+No interface change after `74278142`: `bot_topics.rs` and `workspace-topics-v1.json` are as
+committed there. The RPC replies are the shapes of §12.3 (`DigestReply`, `PreviewReply`,
+`SearchReply` in `bots/topics{,/search}.rs`); `GetTopicDigest` answers `{"text": null}` for a
+topic without a digest, never an error.
+
+### 17.2 Built, and where it differs from the design
+
+All of §3–§9 is built on the host, with these differences (each the smallest change that
+kept §12):
+
+- **The per-turn block skips notice turns.** A `bot-event-` turn (a job ended) and a
+  `bot-answer-` turn (a late answer) are themselves the news; the owner's next turn carries
+  the block. §5.1 listed them. Twelve existing tests matched those turns' prompts by their
+  start, and the block would mostly have repeated the notice.
+- **A first turn with nothing to say gets no block** (unless it carries the end of the
+  previous topic). §5.1 said "always on the topic's first turn"; an empty block ("nothing
+  running") only cost tokens.
+- **"Changed" is about state.** The block is resent when its state lines (plans running,
+  waiting for approval, Needs you, decisions changed) differ from the last one sent, or
+  when it has news (something ended since the last block, the previous topic's summary
+  arrived). Hashing the whole text resent an unchanged block as soon as a one-shot line
+  dropped out. A decision a block named new and the owner then undid is reported as undone
+  (`DigestFile.announced`).
+- **The per-turn block replaces the turn note** (`bots::turn_note`, "[Cypher: where your
+  plans stand now …]") in a workspace's current topic: it says the same and more. Without
+  the topics host (bare tests) the turn note stays. `bots/agents.rs`
+  `owner_turns_learn_where_their_plans_stand` asserts the new block.
+- **Quiet is counted from the topic's opening at the earliest** (`due(…, opened_at, now)`):
+  idle uses `max(last owner message, openedAt)`, the soft size `max(last entry, openedAt)`.
+  Engine fixtures (and a device with a wrong clock) write owner messages dated 1970; without
+  this every such workspace rolled over at once.
+- **Retries:** after the first failed close pass 15 min, after the second 1 h, the third
+  failure writes the fallback. §7.4's "6 h" would be a fourth attempt; "after the third
+  failure" wins.
+- **The close pass runs on the bot tools profile**, not the memory-pass one:
+  `RunProfile::Bot` with exactly `read_history`, `record_decision`, `finish_topic`, its chat
+  marked `Chat.memory.topic` (hidden on shipped clients as planned). A memory pass's profile
+  only loads the memory tools; `read_history` comes from the memory extension, which the
+  pass gets with an empty memory section (`History::Topics`: its topic and the one before,
+  nothing else). `Memory::run_env` ignores topic passes.
+- **After `revertTopicMigration` the workspace rolls over only on `/topic`** (host-local
+  marker `<store>/topics/<botId>.reverted`): otherwise the long legacy doc closed again by
+  size at the next quiet quarter hour. `revertTopicMigration` runs on the host only (Mutate
+  is not forwarded; another device gets "Only the workspace's host can undo its topics.").
+- **`/topic` that lands in a closed topic** is applied there ("A new topic started
+  already.") instead of forwarded, which would have closed the topic that just opened.
+- **`retryBotTopicSummary`** writes `summaryState: pending` (and clears `pass`) from any
+  device, like other owner edits of host rows: the host may overwrite it with its own state
+  a moment later, which only means one more pass. There is no `failed` state; a `done` row
+  may be summarized again.
+- **Decisions:** ids `d-<10 hex>`; a quote needs two non-space characters after
+  normalisation; normalisation also reads curly quotes as straight ones.
+- **Fallback summary:** title = the first owner message (≤ 80), summary "N messages,
+  27 Nov 08:40 – 22:05 UTC. Plans: …. Ended: …." from rows.
+- **Sizes are snapshot bytes** (`DocHost::doc_bytes`: the exported snapshot, cached per
+  doc version), which Loro compresses: repeated text weighs far less than its length.
+- Files beyond §13.1: `crates/engine/src/host/doc_host/topics.rs` (forwarding, seal
+  checkpoint, promote-or-open), `crates/engine/src/memory/tool.rs` (range-aware
+  `read_history`, labelled `search_history`), `crates/engine/src/host/workspace_host.rs`
+  (`batch`), `crates/engine/src/session/engine.rs` (`TopicsHook`: `/topic`, the blocks, the
+  pass env, the seed), `crates/harness/src/{lib.rs,pi/spawn.rs}` (`permission_seed` →
+  `CYPHER_PERMISSION_SEED`), and in the interface commit one-line struct-literal and
+  match-arm additions in `crates/ui` (no behaviour).
+
+### 17.3 Settings a new topic carries (§3.6 audit)
+
+| Per-chat setting | Where it lives | Carried |
+|---|---|---|
+| Harness, model, thinking, model options (Fast mode), permission level | `ChatConfig` on the chat row | yes, the whole config (test `a_new_topic_carries_the_settings_and_not_the_session`) |
+| Runtime (native Claude) | `Chat.runtime` | yes |
+| Folder, project | `cwd`, `spaceId` | yes |
+| Permission level file | `<agent dir>/…/level` per chat, written from the config at spawn and on live changes | follows the config |
+| "Allow for this chat" grants, Pi | Pi session entries `cypher-permissions.grant`/`.revoke` | yes: `<store>/topics/<chat>.grants.json` → `CYPHER_PERMISSION_SEED`, imported once by the next Runtime |
+| "Allow for this chat" grants, native Claude | the policy sidecar | **no** (not read; a topic may ask again once) |
+| `/scripts` on/off | Pi session entry `cypher-codemode.state` | **no**: a new topic starts at the default |
+| `/explain` on/off | the explain extension's session state | **no**: starts off |
+| Translation | device-wide `translation.json` | nothing per chat |
+| `/goal`, `/orchestrate` | refused in workspace chats | — |
+| Run state (session id, branch, checkout, last message, unread) | chat row | never |
+
+### 17.4 `bot.chat_id` audit (§13.2 item 11)
+
+Every engine use means "the current topic", which is right for each:
+`bots/notice.rs` (posts and notice turns land in the current topic), `bots/network/host.rs`
+(late answers), `bots/work/{host,coordinate}.rs` (a plan's settings from the workspace
+chat), `bots/work/bodies.rs` (plan-body pruning writes only the current doc, so closed docs
+stay at their seal), `bots/memory/host.rs` (routine threads copy the workspace chat's
+config), `bots/{tools,memory,activity}.rs` (`bot.chat_id == chat.id || !marker.is_main()`:
+a closed topic is `Segment`, never main, and never runs), `bots/shortcuts.rs` (shortcut
+tools in the current topic only), `rpc/files.rs` (the workspace's file roots for its current
+chat; a closed topic is read-only history), `workspace_host/entities.rs` (a rename retitles
+the current topic; closed ones keep their summary title). What needs "this workspace's
+chats" already uses the marker: `RegistryDoc::delete_bot`, `History::Workspace`, the index,
+`topic_chats` (search).
+
+### 17.5 Tests
+
+| Suite | Passed / failed / ignored |
+|---|---|
+| `cargo test -p cypher-proto -p cypher-doc` | 304 / 0 / 0 (incl. `topics_vectors` 10, the forwarded-command signing test) |
+| `cargo test -p cypher-harness` | 203 / 0 / 0 |
+| `cargo test -p cypher-engine --lib` | 498 / 0 / 2 |
+| `cargo test -p cypher-engine --test it` | 403 / 1 / 2 in each of two full runs, a different test each time (§17.6); `bots::topics` 20 / 0 / 0 in five runs |
+| `node --test crates/harness/src/pi/bot-tools.test.mjs` | 8 / 0 |
+| `npm test` in `pi-runtime/` | 620 / 0 / 0 (incl. `policy/grants-seed.test.mjs` 3) |
+| `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all --check`, `check-doc-links.py` | clean |
+
+`bots::topics` covers §13.3's rows: idle on Pi and native Claude (fresh session: no resume
+id, the grants seed), waiting for a run / a question / a pending command, a short day, soft
+and hard size (with the verbatim tail), `/topic` (idle, during a run with the notice and
+the first message as the owner's words, refused during a question), forwarding (Run and
+Steer forwarded with `forwardedFrom`, agent-authored and RespondInput rejected, Stop a
+no-op, a raced `/topic`, the closed transcript untouched), live plans moving (row and body),
+the seal's version, resume after a kill at each step 2–7, the digest from rows (Pi and
+Claude, `GetTopicDigest`), the changed-only block, decisions (CJK quote, refusals, supersede,
+edit and undo reaching the next frozen block, retention), the close pass (finish_topic and a
+caught decision, three silent passes → fallback, retry), search (`SearchWorkspaceHistory`
+with UTF-16 matches, labelled `search_history`, `read_history`), migration (14 days, 2,100
+entries: every entry once and in order, a range read alone, undo), idempotence, resume after
+a kill at each step 2–8, deletion, `/topic` offered only in a workspace chat.
+
+### 17.6 Not built, not checked
+
+- The seal's checkpoint POST (`DocHost::seal_checkpoint`) has no test: the engine tests have
+  no fake chat2 Edge; `a_closed_topic_is_sealed` checks the version only (`checkpointSeq`
+  stays `None` without an Edge). Closed topics whose checkpoint failed retry once per engine
+  run.
+- `PreviewTopicCut` was not run on the owner's real chats (that needs reading the
+  production store, an escalation this step didn't have).
+- Step 3's asks (workspace-segments-clients.md §4): the decision tools are not in
+  `cypher_proto::view::bot_tool_kind` and `tool-kinds-v1.json` (adding a `BotToolKind`
+  variant breaks the desktop's exhaustive icon match, step 3's file), and there is no
+  `labels` section in the vector; both clients keep their own mapping and wording.
+- Native Claude topics don't carry chat grants; `/scripts` and `/explain` states don't
+  carry (§17.3).
+- Two tests failed once each in a full parallel `--test it` run and passed twice alone;
+  neither touches topics, neither was rerun against `017999a1`:
+  `bots::work::approvals_gate_tainted_threads_and_others_sessions` (asserts the activity
+  row right after the approval row, which the host writes second) and
+  `sync::local_profiles::signing_in_does_not_activate_sync_for_the_running_local_profile`
+  ("the edge is unreachable" from its own local stub server, under load in the sandbox).
