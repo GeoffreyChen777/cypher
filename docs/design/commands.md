@@ -1518,7 +1518,7 @@ were run again (shots above).
 ### 12.4 Seen, not fixed
 
 - **A routine's question that takes more than a pick can't be answered (pre-existing, both
-  clients, also on `main`).** Needs you answers a single-choice question in place; for a
+  clients, also on `main`; fixed by answering it in the card, §13).** Needs you answers a single-choice question in place; for a
   multi-select, free-text or batch question it offers "Answer in the session", which opens the
   routine's hidden thread read-only: the desktop panel's thread view (`PanelItem::Thread`) and
   the phone's `SessionView` (`isReadOnlyThread` shows "Only the workspace writes here." before it
@@ -1527,8 +1527,9 @@ were run again (shots above).
   owner to pick: answer every question kind in the Needs you card, or show the question card
   (only) in a read-only thread while it asks.
 - Needs you cards show ask_user's freeform sentinel literally ("✏️ Type custom response…") as a
-  third answer button on both clients (`b22-needs-page`, `ios-06-needs-you`), where the session's
-  own question card turns it into "Write a different answer…". Pre-existing.
+  third answer button on both clients (`b22-needs-page`, `ios-06-needs-you`), where the
+  session's own question card turns it into "Write a different answer…". Pre-existing; fixed
+  in §13 (the card uses the composer's words on each client).
 - A Pi `/compact` on a session too small to compact shows Pi's refusal as "Error: harness protocol
   error: compact: Nothing to compact (session too small)" and "Run failed" (`b10-compact-pi`).
   Pre-existing (Pi's `compact` RPC throws; `pi/session/setup.rs` reports it as an error).
@@ -1569,3 +1570,75 @@ were run again (shots above).
   mode (local Edge), so this run used dev mode.
 - "Lower `minimumCypherVersion` only in the served copy": the engine reads it from the manifest
   only, so only the manifest copy changed; the tarball stayed part A's, byte for byte.
+
+## 13. Polish step 2: every question answered in its Needs you card (2026-11-28)
+
+The owner picked the first way out of §12.4: the Needs you card answers every kind of question
+itself, and "Answer in the session" (which opened the routine's hidden thread read-only, without
+the question card) is gone for questions.
+
+### 13.1 What the card does
+
+Both clients run the composer question card's own model in the card, so the pages, picks, typed
+answers and the comment rule are the composer's, and the answer is the same `RespondInput` the
+composer sends:
+
+| Question | Desktop card (`crates/ui/src/shell/bots/needs/question.rs`) | Phone card (`apps/ios/Cypher/Bots/Board/AskingQuestionForm.swift`) |
+| --- | --- | --- |
+| One question, one answer to pick | Each answer a button; a click answers | Each answer a glass button; a tap answers |
+| ask_user's custom-response sentinel | "Write a different answer…" (pen, dashed): it answers with the sentinel, and the next stage asks for the text | "Write a custom answer": the same |
+| Several answers to pick (incl. pi-ask-user's listed multi-select) | Toggle buttons with a checkbox, a check once picked; "Or write your own" field; Submit | Choices as glass capsules with a checkbox; "Write an answer"; Send answer |
+| A typed answer | A field (Enter sends) and Submit, enabled once something is typed | A field and Send answer |
+| The optional comment after a pick | "Your pick: …", the field, Skip and Send (blank is an answer, never a cancel) | "Your pick: …", the field, Skip / Send answer |
+| A batch | "2 of 3", Back, Next; a single-choice page goes on at the click; one `RespondInput` with every answer | "2 of 3", Back, Next / Send answer |
+| A permission prompt | Unchanged (its options weighed as before) | Unchanged (`PermissionPanel` embedded) |
+
+- **Shared code.** Desktop: `composer::Wizard` gained `takes_typed`, `ready`, `submit` and
+  `dismissed`, and `composer::respond_input_params` builds the `QueueCommand` params; the composer
+  and the card both use them (`composer/wizard.rs`). iOS: the panel's page state moved out of
+  `QuestionPanel`'s view into `QuestionFlow` (`Composer/QuestionPresentation.swift`), which
+  `QuestionPanel` and `AskingQuestionForm` both run; both answer through
+  `SessionStore.respondInput`.
+- **Fix on the way.** `Wizard::ready` counted the chat draft on a pick-only page, so a batch's
+  Next could go on with nothing picked while the composer held a draft; now only a page that owns
+  the field counts its text (both surfaces).
+- **State.** The desktop keeps one card state per asking chat and request
+  (`BoardUi::questions`, pruned with the page's peeks); the phone makes its form per request
+  (`.id(requestId)`). A question answered on another device leaves the card ("Nothing to answer
+  right now", then the item leaves the page); the next stage of the same question is a new
+  request and starts on its first page. An answer the host turned down shows "No longer waiting:
+  …" from the ledger, as before (`command_outcome::answer_outcome`, `CommandOutcome.answer`).
+- **Visual rules kept.** Desktop buttons are the card's own (`outline_button`, `quiet_button`,
+  `primary_button`, one height); the phone's choices are `decisionControl(.capsule)` glass
+  buttons (pinned at the one decision height by `DecisionButtonHeightTests`); marks are in ink,
+  no accent.
+- **Engine: no change.** The card reads the full question from the asking chat's transcript (the
+  `Input` part carries the whole schema) and the engine's `RespondInput` has no rule about bot or
+  routine threads (`host/doc_host/commands.rs` `execute_respond_input`); §12.2 item 4 already saw
+  a routine's single-choice answer from the phone applied. What was missing was only the
+  clients' card.
+- **Demo.** `-demo-needs` adds a "Stand-up notes" routine run asking a batch (a multi-select, then
+  a typed answer).
+
+### 13.2 Verification
+
+- cypher-ui 1293 passed, 1 ignored (1285 before): `needs::question` (6: single choice and the
+  sentinel, multi-select, listed multi-select, free text, the comment step, a batch), the window
+  test `a_routine_question_of_every_kind_is_answered_in_its_needs_you_card` (a workspace routine's
+  thread asking: one pick, the comment sent and skipped, free text sent by Enter, two ticks then
+  Submit, a batch with Back, answered elsewhere midway, the item leaving, "No longer waiting: …"
+  from a rejected command), and `submit_reads_the_field_only_on_pages_that_own_it` in the composer.
+- CypherTests: `AskingCardTests` (9: the same kinds, answered elsewhere, turned down),
+  `DecisionButtonHeightTests` (the card's choice is the one height), `BoardModelTests` (the demo's
+  batch). One full run (781 tests) failed only on a wrong fixture argument in the new test; the
+  changed classes were rerun green (AskingCard, QuestionPanel, DecisionButtonHeight, BoardModel,
+  BotDemo).
+- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` clean;
+  `cargo test -p cypher-engine` lib 486, it 383 + 1 failure under load
+  (`sync::local_first::headless_sign_out_closes_joined_edge_rooms_and_stops_daemon`, "headless
+  IPC did not start" while an xcodebuild ran; passed alone; no engine code changed).
+- swift-format lint `--strict` clean on the changed Swift files.
+- Seen on the phone (demo, iPhone Air): the routine's batch card with its checkboxes and a
+  disabled Next, two ticked with Next enabled, page 2 with the field, Back and a disabled Send
+  answer; the standard demo's single-choice card unchanged. Not seen: the desktop card on screen
+  (only the window test drove it), the phone's comment step, dark mode, large text.
