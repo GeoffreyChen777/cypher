@@ -219,6 +219,7 @@ impl Render for Composer {
         );
         let wizard_active = self.wizard.is_some();
         self.close_unfocused_popups(wizard_active, window, cx);
+        self.sync_goal_watch(cx);
         let mode = self.button_mode(cx);
         let layout = self.update_layout_mode(cx);
         let container = self.render_notices(mode, wide, &theme, cx);
@@ -505,6 +506,11 @@ impl Composer {
             .when_some(failure, |el, message| {
                 el.child(failure_notice(message, theme, cx))
             });
+        // The chat's goal, above everything that belongs to this message.
+        let container = match self.render_goal_strip(theme, cx) {
+            Some(strip) => container.child(strip),
+            None => container,
+        };
         let container = container.when_some(failed_delivery, |el, failed| {
             el.child(delivery_failure_notice(failed, theme, cx))
         });

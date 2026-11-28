@@ -69,7 +69,7 @@ impl Composer {
         cx.notify();
     }
 
-    fn command_target(&self, cx: &App) -> Option<String> {
+    pub(super) fn command_target(&self, cx: &App) -> Option<String> {
         if let ComposerTransport::SideChat(side) = &self.transport {
             return Some(side.target_device_id.clone());
         }

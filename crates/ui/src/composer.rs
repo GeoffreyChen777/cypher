@@ -45,6 +45,7 @@ pub use wizard::*;
 mod mentions;
 pub use mentions::*;
 mod comments;
+pub(crate) mod goal;
 pub mod permission_card;
 pub(crate) mod question_card;
 mod render;
@@ -661,6 +662,8 @@ pub struct Composer {
     slash_modes: Option<(Option<String>, PiSessionModes)>,
     slash_modes_task: Option<Task<()>>,
     slash_modes_request: u64,
+    /// The selected chat's goal strip (docs/design/commands.md §3.8).
+    goal: goal::GoalState,
     current_key: String,
     /// The resting placeholder last put in the input ([`Self::idle_placeholder`]).
     shown_placeholder: SharedString,
@@ -1045,6 +1048,7 @@ impl Composer {
             slash_modes: None,
             slash_modes_task: None,
             slash_modes_request: 0,
+            goal: Default::default(),
             slash_generation: 0,
             current_key,
             shown_placeholder: "Do anything…".into(),

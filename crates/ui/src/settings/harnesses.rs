@@ -11,6 +11,7 @@ use cypher_rpc::methods;
 
 use super::context_recovery::ContextRecoveryControl;
 use super::device_target::DeviceTarget;
+use super::goals::GoalsControl;
 use super::system_prompt::SystemPromptControl;
 use super::titles::TitlesPage;
 use super::translation::TranslationControl;
@@ -25,6 +26,7 @@ pub struct HarnessesPage {
     translation: Entity<TranslationControl>,
     recovery: Entity<ContextRecoveryControl>,
     system_prompt: Entity<SystemPromptControl>,
+    goals: Entity<GoalsControl>,
     packages: Loadable<PiPackagesSnapshot>,
     target: Entity<DeviceTarget>,
     generation: u64,
@@ -64,12 +66,14 @@ impl HarnessesPage {
         let recovery = cx.new(|cx| ContextRecoveryControl::new(state.clone(), target.clone(), cx));
         let system_prompt =
             cx.new(|cx| SystemPromptControl::new(state.clone(), target.clone(), cx));
+        let goals = cx.new(|cx| GoalsControl::new(state.clone(), target.clone(), cx));
         let mut page = Self {
             state,
             titles,
             translation,
             recovery,
             system_prompt,
+            goals,
             packages: Loadable::Idle,
             target,
             generation,
@@ -361,6 +365,7 @@ impl Render for HarnessesPage {
                     })
                     .child(body)
                     .child(self.system_prompt.clone())
+                    .child(self.goals.clone())
                     .child(self.translation.clone())
                     .child(self.recovery.clone())
                     .child(div().mt(px(24.0)).child(self.titles.clone())),

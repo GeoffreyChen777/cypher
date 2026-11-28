@@ -10,6 +10,7 @@ pub mod device_pairing;
 pub mod device_target;
 pub mod devices;
 pub mod github;
+pub mod goals;
 pub mod harnesses;
 pub mod mcp;
 pub mod memory;
