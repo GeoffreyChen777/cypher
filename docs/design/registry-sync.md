@@ -114,3 +114,5 @@ The vectors are in `protocol/vectors/registry-core-v1.json`; see
 - The daily alarm takes a nightly R2 backup of the row table (seq-monotonic guard) and GCs
   tombstones. `/registry/:orgId/rows` is a repair read, and `POST /registry/:orgId/reset`
   is an operator wipe; the devices re-seed it automatically.
+- A `chats` row that stays a tombstone for 24 h has its cloud data (ChatRoom, R2 objects,
+  notification state) wiped by the same alarm: [Deleting a chat's cloud data](cloud-delete.md).

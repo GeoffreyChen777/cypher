@@ -22,6 +22,7 @@ how it works. Everything else is grouped here by who reads it.
 
 - [chat2 sync](design/chat2-sync.md) — session docs over the append-only chat2 row protocol.
 - [Registry sync](design/registry-sync.md) — the workspace index as LWW rows instead of a CRDT.
+- [Deleting a chat's cloud data](design/cloud-delete.md) — every per-chat object on the Edge, and the registry's deferred wipe of a deleted chat's room and R2 objects.
 - [Unix IPC](design/unix-ipc.md) — the private local engine transport, sockets and data directories.
 - [Workspace layout](design/workspace-layout.md) — the desktop's sidebar plus tiled session workspace.
 - [Syntax highlighting](design/syntax-highlighting.md) — the tree-sitter highlighter in `cypher-syntax`.
