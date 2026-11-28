@@ -88,6 +88,35 @@ fn parses_pi_goals_syntax_and_cyphers_flags() {
 }
 
 #[test]
+fn a_reply_quotes_the_objective_as_one_sentence() {
+    let reply = |objective: &str| {
+        apply_command(
+            None,
+            parse_command(objective).unwrap(),
+            &settings(),
+            GoalOrigin::Owner,
+            NOW,
+        )
+        .reply
+    };
+    assert!(reply("Write docs").starts_with("Goal started: Write docs. Automatic"));
+    assert!(reply("Write docs.").starts_with("Goal started: Write docs. Automatic"));
+    assert!(reply("Is it done?").starts_with("Goal started: Is it done? Automatic"));
+    let unfinished = apply_command(
+        Some(start("first.")),
+        parse_command("second").unwrap(),
+        &settings(),
+        GoalOrigin::Owner,
+        NOW,
+    );
+    assert!(
+        unfinished
+            .reply
+            .starts_with("A goal is unfinished: first. Use")
+    );
+}
+
+#[test]
 fn start_refuses_an_unfinished_goal_unless_replaced() {
     let goal = start("first");
     let refused = apply_command(

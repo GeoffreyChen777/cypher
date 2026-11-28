@@ -673,6 +673,18 @@ impl CommandOutcome {
     }
 }
 
+/// An objective as the sentence a reply quotes: its own closing `.`, `!`,
+/// `?` or `…` kept, else a `.` added (no "verify it.." when the owner ended
+/// the objective with a period).
+fn sentence(objective: &str) -> String {
+    let objective = objective.trim_end();
+    if objective.ends_with(['.', '!', '?', '…']) {
+        objective.to_owned()
+    } else {
+        format!("{objective}.")
+    }
+}
+
 /// Apply a `/goal` command to the chat's goal at `now`.
 pub fn apply_command(
     current: Option<ChatGoal>,
@@ -776,9 +788,9 @@ pub fn apply_command(
                 reset_safety_epoch(&mut goal);
                 settle_clock(&mut goal, now);
                 let reply = format!(
-                    "Goal resumed from {}: {}. {}",
+                    "Goal resumed from {}: {} {}",
                     prompts::stopped_status_label(&stopped),
-                    goal.objective,
+                    sentence(&goal.objective),
                     match settings.automatic_turns {
                         None => "Automatic work remains Unlimited; goal progress and cumulative usage are preserved.".to_owned(),
                         Some(limit) => format!("The automatic-work counter resets to 0 of {limit}; goal progress and cumulative usage are preserved."),
@@ -861,8 +873,8 @@ pub fn apply_command(
                 && !replace
             {
                 let text = format!(
-                    "A goal is unfinished: {}. Use /goal edit <objective>, /goal clear, or /goal --replace <objective>.",
-                    existing.objective
+                    "A goal is unfinished: {} Use /goal edit <objective>, /goal clear, or /goal --replace <objective>.",
+                    sentence(&existing.objective)
                 );
                 return CommandOutcome::reply(current, text, true);
             }
@@ -878,13 +890,13 @@ pub fn apply_command(
                 })
                 .unwrap_or_default();
             let reply = format!(
-                "{}: {}. {budget}{}",
+                "{}: {} {budget}{}",
                 if replaced {
                     "Goal replaced"
                 } else {
                     "Goal started"
                 },
-                goal.objective,
+                sentence(&goal.objective),
                 limit_note("the goal strip shows its progress.")
             );
             CommandOutcome {
