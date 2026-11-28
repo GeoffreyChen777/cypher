@@ -73,7 +73,7 @@ function fakeSdk() {
  * answer a watch: the process that held them is gone.
  */
 function fakeEngine() {
-  const engine = { started: [], journals: new Map(), watches: [] };
+  const engine = { started: [], queued: [], journals: new Map(), watches: [] };
   engine.finish = (childChatId, events) => {
     const journal = engine.journals.get(childChatId);
     journal.events.push(...events);
@@ -87,6 +87,7 @@ function fakeEngine() {
         engine.journals.set(childChatId, { events: [], wakers: [] });
         return { childChatId };
       }
+      if (method === "QueueCommand") engine.queued.push(params);
       return {};
     },
     async *subscribe(method, params, options) {
@@ -145,6 +146,8 @@ function parent({ engine, dir, configDir, dead }) {
     started: () => {
       recovered = feature.recover();
     },
+    // As `claude-driver/subagents.ts` wires it: the driver closing ends the feature.
+    closed: () => feature?.shutdown(),
   });
   const start = async (resume) => {
     await driver.handle({ type: "start", config: { cwd: scratch, configDir, ...(resume ? { resume } : {}) } });
@@ -182,6 +185,8 @@ test("the parent's driver closes, the child finishes, the next driver (resume) d
   assert.equal(recorded.cwd, realpathSync(scratch), "the chat's cwd, as pi-agent-squad records it");
   gone = true;
   await first.driver.close();
+  await sleep(20);
+  assert.deepEqual(engine.queued, [], "the closed driver did not interrupt the child chat");
 
   // The child finishes with nobody watching.
   engine.finish("child-1", [{ type: "textDelta", text: "partial " }, { type: "done", status: "completed", result: "all done" }]);

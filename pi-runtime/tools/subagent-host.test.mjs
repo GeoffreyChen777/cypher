@@ -5,6 +5,7 @@ import { test } from "node:test";
 
 import {
   CypherHostUnavailable,
+  SUBAGENT_DETACHED,
   cypherHostAvailable,
   spawnCypherHostedSubagent,
   taskLabel,
@@ -241,6 +242,18 @@ test("cancelling the parent interrupts the child chat", async () => {
   engine.emit({ type: "done", status: "interrupted", result: null, error: null, sessionId: "s" });
   await assert.rejects(run, /Subagent was aborted/);
   assert.deepEqual(engine.commands, [{ kind: "interrupt" }]);
+});
+
+test("a detached watch (the parent's process ends under a background run) leaves the child chat running", async () => {
+  const engine = fakeEngine();
+  const controller = new AbortController();
+  const run = spawnCypherHostedSubagent(options({ signal: controller.signal }), { mode: "async" }, { env: ENV, connect: async () => engine.client });
+  await tick();
+  engine.emit({ type: "sessionStarted", harness: "pi", model: "m", tools: [], cwd: "/", sessionId: "s", assistantMessageId: "a" });
+  await tick();
+  controller.abort(SUBAGENT_DETACHED);
+  await assert.rejects(run, /detached; the child chat runs on/);
+  assert.deepEqual(engine.commands, [], "nothing interrupted");
 });
 
 test("a timeout interrupts the child and reports exit 124", async () => {

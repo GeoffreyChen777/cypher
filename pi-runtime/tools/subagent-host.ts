@@ -20,6 +20,15 @@ import { pathToFileURL } from "node:url";
 /** The bridge protocol this module speaks (`CYPHER_SUBAGENT_BRIDGE`). */
 export const CYPHER_SUBAGENT_BRIDGE_VERSION = 2;
 
+/**
+ * The abort reason that stops watching a child without stopping the child:
+ * a background run whose parent's process ends (Pi's `session_shutdown`, the
+ * Claude driver closing) lives on in its child chat, and the parent's next
+ * process watches it again from the chat's journal. Any other abort is a
+ * cancellation and interrupts the child.
+ */
+export const SUBAGENT_DETACHED = "cypher-subagent-detached";
+
 /** Engine-side bounds (`StartSubagent`); a larger value is refused, not cut. */
 const TASK_LABEL_MAX_CHARS = 500;
 const PROMPT_MAX_BYTES = 64 * 1024;
@@ -452,15 +461,17 @@ export async function spawnCypherHostedSubagent(
 		opts.onStarted?.(undefined);
 		opts.onSession?.(session);
 
-		type Stop = { kind: "timeout" } | { kind: "aborted" };
+		type Stop = { kind: "timeout" } | { kind: "aborted" } | { kind: "detached" };
 		const stopped = new Promise<Stop>((resolve) => {
 			timeoutTimer = setTimeout(() => resolve({ kind: "timeout" }), timeoutMs);
 			timeoutTimer.unref?.();
-			onAbort = () => resolve({ kind: "aborted" });
+			onAbort = () => resolve({ kind: signal?.reason === SUBAGENT_DETACHED ? "detached" : "aborted" });
 			if (signal?.aborted) onAbort();
 			else signal?.addEventListener("abort", onAbort, { once: true });
 		});
 		const first = await Promise.race([terminalPromise, stopped]);
+		// Only the watch ends: the child chat keeps running, nothing is interrupted.
+		if (first.kind === "detached") throw new Error("Subagent watch detached; the child chat runs on");
 		if (first.kind === "timeout" || first.kind === "aborted") {
 			// The child chat outlives this call; stop its turn so a cancelled
 			// task does not keep spending, then give it a moment to settle.

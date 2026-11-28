@@ -42,7 +42,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { CypherHostUnavailable, spawnCypherHostedSubagent } from "./subagent-host.ts";
+import { CypherHostUnavailable, SUBAGENT_DETACHED, spawnCypherHostedSubagent } from "./subagent-host.ts";
 import type { EngineClient, HostedResult } from "./subagent-host.ts";
 import {
   ActiveRunRegistry,
@@ -586,6 +586,8 @@ export function subagents(deps: SubagentDeps): Subagents {
   const known = new Map<string, PersistedTaskState>();
   const live = new Map<string, { runId: string; address: string; agent: string; task: string; startedAt: number; updatedAt: number }>();
   const controllers = new Map<string, AbortController>();
+  /** The runs in `controllers` started with `async: true`. */
+  const backgroundRuns = new Set<string>();
   const activeRuns = new ActiveRunRegistry();
   const waitGraph = new MessageWaitGraph();
   const board = new CypherStatusPublisher();
@@ -809,6 +811,7 @@ export function subagents(deps: SubagentDeps): Subagents {
     }
     const controller = new AbortController();
     controllers.set(runId, controller);
+    backgroundRuns.add(runId);
     live.set(runId, { runId, address, agent: agent.name, task: taskText, startedAt, updatedAt: startedAt });
     // The call returns a launch ack at once, so the board is the only thing that keeps the inspector's row alive.
     board.start({ runId, toolCallId, agent: agent.name, task: taskText, mode: "async", model: agent.model, startedAt });
@@ -832,6 +835,7 @@ export function subagents(deps: SubagentDeps): Subagents {
       })
       .finally(() => {
         controllers.delete(runId);
+        backgroundRuns.delete(runId);
         live.delete(runId);
         activeRuns.remove(runId);
         // An early return above (a stale session) must never leave a runner on the board.
@@ -1030,8 +1034,11 @@ export function subagents(deps: SubagentDeps): Subagents {
     shutdown() {
       accepting = false;
       generation++;
-      for (const controller of controllers.values()) controller.abort();
+      // A sync run's call dies with this process, so its child is stopped; a background run's
+      // child lives on and the next process of the chat watches it again (`recover`).
+      for (const [runId, controller] of controllers) controller.abort(backgroundRuns.has(runId) ? SUBAGENT_DETACHED : undefined);
       controllers.clear();
+      backgroundRuns.clear();
       for (const pending of pendingMainReplyEdges.values()) {
         if (pending.timer) clearTimeout(pending.timer);
         pending.release();

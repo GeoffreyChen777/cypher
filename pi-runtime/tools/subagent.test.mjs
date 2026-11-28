@@ -241,6 +241,8 @@ test("the outbox on Pi: the parent's process ends while the child works; the nex
   await call(first.feature, { agent: "actor", task: "job", async: true });
   await until(() => taskStates(session.branch).get("fedcba9876543210")?.status === "running", "running");
   first.feature.shutdown(); // Pi's session_shutdown: the parked parent closed (idle), the child lives on
+  await sleep(20);
+  assert.deepEqual(engine.queued, [], "the child chat is not interrupted: only the watch ends");
   engine.emit("child-1", started(), ...answer("finished while nobody watched"));
   await sleep(20);
   assert.deepEqual(session.sent, [], "nobody watching, nothing delivered");
