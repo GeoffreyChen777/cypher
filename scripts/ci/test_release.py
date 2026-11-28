@@ -21,6 +21,20 @@ import release
 import workflow_policy
 
 
+# This Runtime's dependencies that are not Pi packages (their package.json has no
+# `pi` object), as `npm ci` installs them: Pi and its libraries, the Landstrip
+# sandbox runner, the Claude driver's Agent SDK and zod. The fixture archives
+# install every other dependency with a `pi` manifest.
+NOT_PI_PACKAGES = {
+    "@anthropic-ai/claude-agent-sdk", "zod", "@earendil-works/pi-ai",
+    "@earendil-works/pi-codemode", "@earendil-works/pi-coding-agent",
+    "@earendil-works/pi-tui", "@landstrip/landstrip",
+}
+# Packages Runtimes up to 1.5.2.6 bundled, deleted by the runtime refactor.
+REMOVED_PACKAGES = ("pi-claude-bridge", "pi-web-search-claude-bridge", "pi-agent-squad",
+                    "@narumitw/pi-goal", "pi-ask-user")
+
+
 class Fixture(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="cypher-release-tests-")
@@ -30,26 +44,65 @@ class Fixture(unittest.TestCase):
         self.dist.mkdir()
         self.out = self.root / "plan"
         self.v = "1.2.3"
-        self.spec = release.ROOT / "pi-runtime/package.json"
+        # A copy of pi-runtime's spec, so a test may change it.
+        (self.root / "spec").mkdir()
+        for file in ("package.json", "package-lock.json", "release.json"):
+            (self.root / "spec" / file).write_bytes((release.ROOT / "pi-runtime" / file).read_bytes())
+        self.spec = self.root / "spec/package.json"
         definition = json.loads(self.spec.with_name("release.json").read_text())
         self.rv = definition["version"]
         self.minimum = definition["minimumCypherVersion"]
-        dependencies = json.loads(self.spec.read_text())["dependencies"]
-        self.plugins = {k: v for k, v in dependencies.items() if not k.startswith(("@earendil-works/", "@landstrip/"))}
+        self.pi_packages = set(json.loads(self.spec.read_text())["dependencies"]) - NOT_PI_PACKAGES
+        self.build_runtime()
+
+    def build_runtime(self, plugins=None, installed=None, members=None):
+        """Every platform's Runtime archive and metadata, as package-pi-runtime.sh
+        writes them from the spec. `plugins` replaces what runtime.json and the
+        metadata list; `installed(name, package_json)` and `members(dict)` change
+        what the archive holds."""
+        spec_bytes = self.spec.read_bytes()
+        lock_bytes = self.spec.with_name("package-lock.json").read_bytes()
+        dependencies = json.loads(spec_bytes)["dependencies"]
+        self.plugins = {k: v for k, v in dependencies.items() if k in self.pi_packages}
         self.inner = {"version": self.rv, "piVersion": dependencies["@earendil-works/pi-coding-agent"],
-                      "plugins": self.plugins}
+                      "plugins": self.plugins if plugins is None else plugins}
         for platform in release.PLATFORMS:
             name = "cypher-pi-runtime-{}-{}".format(self.rv, platform)
-            members = {name + "/" + p: b"fixture" for p in [
+            files = {name + "/" + p: b"fixture" for p in [
                 "bin/node", "bin/pi", "bin/npm", "provider-service.mjs",
                 "extensions/cypher-provider-auth.ts"]}
-            members[name + "/runtime.json"] = release.json_bytes(self.inner)
-            self.tar(name + ".tar.gz", members)
+            files[name + "/runtime.json"] = release.json_bytes(self.inner)
+            files[name + "/npm/package.json"] = spec_bytes
+            files[name + "/npm/package-lock.json"] = lock_bytes
+            for dep, pin in dependencies.items():
+                package = {"name": dep, "version": pin}
+                if dep in self.pi_packages:
+                    package["pi"] = {"extensions": ["./index.ts"]}
+                if installed:
+                    installed(dep, package)
+                files["{}/npm/node_modules/{}/package.json".format(name, dep)] = release.json_bytes(package)
+            if members:
+                members(files)
+            self.tar(name + ".tar.gz", files)
             h, size = release.digest(self.dist / (name + ".tar.gz"))
             meta = dict(self.inner, minimumCypherVersion=self.minimum, files={
                 platform: {"url": name + ".tar.gz", "size": size, "sha256": h},
             })
             (self.dist / (name + ".json")).write_bytes(release.json_bytes(meta))
+
+    def edit_spec(self, modify, lock=None):
+        """Change the spec copy's dependencies (and its lockfile, to match or not)."""
+        spec = json.loads(self.spec.read_text())
+        modify(spec["dependencies"])
+        self.spec.write_text(json.dumps(spec))
+        path = self.spec.with_name("package-lock.json")
+        value = json.loads(path.read_text())
+        value["packages"][""]["dependencies"] = dict(spec["dependencies"])
+        for name, pin in spec["dependencies"].items():
+            value["packages"].setdefault("node_modules/" + name, {})["version"] = pin
+        if lock:
+            lock(value)
+        path.write_text(json.dumps(value))
 
     def tar(self, name, members, into=None):
         with tarfile.open((into or self.dist) / name, "w:gz") as archive:
@@ -189,12 +242,95 @@ class Validation(Fixture):
         original = release.archive_metadata
         def read(*args, **kwargs):
             value = original(*args, **kwargs)
-            if value is not None:
-                value["version"] = "0.1.0"
+            if "runtime.json" in value:
+                value["runtime.json"]["version"] = "0.1.0"
             return value
         with patch.object(release, "archive_metadata", side_effect=read):
             with self.assertRaisesRegex(release.ReleaseError, "disagrees"):
                 self.plan()
+
+    def test_plugins_are_the_bundled_pi_packages(self):
+        # The Claude driver's libraries and Pi's own packages ship in the bundle
+        # but are not plugins; every Pi package is.
+        plugins = self.plan()["runtime"]["plugins"]
+        dependencies = json.loads(self.spec.read_text())["dependencies"]
+        for library in ("@anthropic-ai/claude-agent-sdk", "zod", "@earendil-works/pi-codemode"):
+            self.assertIn(library, dependencies)
+            self.assertNotIn(library, plugins)
+        self.assertEqual(plugins, {k: v for k, v in dependencies.items() if k not in NOT_PI_PACKAGES})
+        self.assertIn("pi-web-search", plugins)
+
+    def test_this_runtime_does_not_expect_the_removed_packages(self):
+        dependencies = json.loads((release.ROOT / "pi-runtime/package.json").read_text())["dependencies"]
+        plugins = self.plan()["runtime"]["plugins"]
+        for removed in REMOVED_PACKAGES:
+            self.assertNotIn(removed, dependencies)
+            self.assertNotIn(removed, plugins)
+        # A Runtime that still lists one is refused.
+        for removed in REMOVED_PACKAGES:
+            self.build_runtime(plugins=dict(self.plugins, **{removed: "1.0.0"}))
+            with self.assertRaisesRegex(release.ReleaseError, "pinned package spec"):
+                self.plan()
+
+    def test_a_library_listed_as_a_plugin_or_a_missing_plugin_is_refused(self):
+        dependencies = json.loads(self.spec.read_text())["dependencies"]
+        for plugins in (dict(self.plugins, zod=dependencies["zod"]),
+                        dict(self.plugins, **{"@anthropic-ai/claude-agent-sdk": "0.3.321"}),
+                        {k: v for k, v in self.plugins.items() if k != "pi-web-search"}):
+            self.build_runtime(plugins=plugins)
+            with self.assertRaisesRegex(release.ReleaseError, "pinned package spec"):
+                self.plan()
+
+    def test_the_rule_follows_the_spec_not_a_list(self):
+        # A new Pi package becomes a plugin and a new library does not, with no
+        # change to release.py.
+        def add(dependencies):
+            dependencies.update({"pi-new-tools": "2.0.0", "some-library": "1.0.0"})
+        self.edit_spec(add)
+        self.pi_packages.add("pi-new-tools")
+        self.build_runtime()
+        plugins = self.plan()["runtime"]["plugins"]
+        self.assertEqual(plugins["pi-new-tools"], "2.0.0")
+        self.assertNotIn("some-library", plugins)
+
+    def test_archive_must_install_every_pinned_dependency(self):
+        def older(name, package):
+            if name == "zod":
+                package["version"] = "3.0.0"
+        self.build_runtime(installed=older)
+        with self.assertRaisesRegex(release.ReleaseError, "does not install zod"):
+            self.plan()
+        def drop(files):
+            for key in [k for k in files if k.endswith("/node_modules/@anthropic-ai/claude-agent-sdk/package.json")]:
+                del files[key]
+        self.build_runtime(members=drop)
+        with self.assertRaisesRegex(release.ReleaseError, "missing npm/node_modules/@anthropic-ai/claude-agent-sdk"):
+            self.plan()
+
+    def test_archive_must_be_built_from_this_spec(self):
+        def other(files):
+            for key in [k for k in files if k.endswith("/npm/package-lock.json")]:
+                files[key] = release.json_bytes({"packages": {}})
+        self.build_runtime(members=other)
+        with self.assertRaisesRegex(release.ReleaseError, "not built from"):
+            self.plan()
+
+    def test_spec_pins_are_exact_and_match_the_lockfile(self):
+        for pin in ("^4.5.4", "latest", "github:colinhacks/zod", "file:../zod", "npm:zod@4.5.4", "4.5"):
+            self.edit_spec(lambda dependencies: dependencies.update(zod=pin))
+            with self.assertRaisesRegex(release.ReleaseError, "zod must be pinned to an exact version"):
+                release.runtime_spec(self.spec)
+        self.edit_spec(lambda dependencies: dependencies.update(zod="4.5.4"),
+                       lock=lambda value: value["packages"]["node_modules/zod"].update(version="4.5.5"))
+        with self.assertRaisesRegex(release.ReleaseError, "lockfile does not install zod"):
+            release.runtime_spec(self.spec)
+        self.edit_spec(lambda dependencies: dependencies.update(zod="4.5.4"),
+                       lock=lambda value: value["packages"][""]["dependencies"].pop("zod"))
+        with self.assertRaisesRegex(release.ReleaseError, "lockfile does not match package.json"):
+            release.runtime_spec(self.spec)
+        self.edit_spec(lambda dependencies: dependencies.pop("@earendil-works/pi-coding-agent"))
+        with self.assertRaisesRegex(release.ReleaseError, "must depend on"):
+            release.runtime_spec(self.spec)
 
     def test_archive_links_cannot_escape_root(self):
         path = self.dist / "links.tar.gz"
