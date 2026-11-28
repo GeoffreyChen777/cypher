@@ -9,6 +9,7 @@
  *   public-routes.ts             /health, /install.sh, /releases/*
  *   auth-routes.ts               /auth/* (pre-bearer: exchange, refresh, callbacks, orgs)
  *   revoke-route.ts              POST /notifications/revoke (revocation-only capability)
+ *   ops/ops-route.ts             /ops/orphan-sweep* (own secret; 404 while unset)
  *   ── bearer verified below; 401 otherwise ──
  *   room-routes.ts               /chat2/*, /registry/*, /device/*, /bots/* → Durable Objects
  *   trust/trust-route.ts         /trust/* → the caller's TrustRoom
@@ -24,6 +25,7 @@ import { handleBlobRoute } from "./blob-route";
 import { json, type Env } from "./env";
 import { handleRetiredAttachments } from "./legacy/attachments-route";
 import { handlePublicRoute } from "./public-routes";
+import { handleOpsRoute } from "./ops/ops-route";
 import { handleRevokeRoute } from "./revoke-route";
 import { handleRoomRoute } from "./room-routes";
 import { routeContext } from "./router";
@@ -44,7 +46,8 @@ export default {
     const open =
       (await handlePublicRoute(context)) ??
       (await handleAuthRoute(request, env, context.url)) ??
-      (await handleRevokeRoute(context));
+      (await handleRevokeRoute(context)) ??
+      (await handleOpsRoute(context));
     if (open) return open;
 
     const auth = await authenticate(env, request);

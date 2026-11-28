@@ -72,6 +72,8 @@ base64 so payloads cost their own size on slow links):
   skipped by client imports and disappears with the next checkpoint.
 - Operations: `GET /stats` (headSeq, seqFloor, row bytes and count, checkpoint age) and a
   nightly R2 backup from the daily alarm.
+- Deletion: a room whose registry row stays deleted for 24 h is emptied by the owner's
+  RegistryRoom, with its R2 backup ([Deleting a chat's cloud data](cloud-delete.md)).
 
 ## C. Clients and host duties
 
