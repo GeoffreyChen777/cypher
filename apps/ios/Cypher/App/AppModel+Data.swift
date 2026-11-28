@@ -231,6 +231,18 @@ extension AppModel {
         try await data.setChatFastMode(deviceId: deviceId, chatId: chatId, enabled: enabled)
     }
 
+    /// The goal strip's Pause / Resume / Clear on the chat's host.
+    func setChatGoal(deviceId: String, chatId: String, action: String) async throws -> String {
+        guard let data else { throw RelayError.hostOffline }
+        return try await data.setChatGoal(deviceId: deviceId, chatId: chatId, action: action)
+    }
+
+    /// The owner is typing in a chat: its goal holds its next message.
+    func noteComposing(deviceId: String, chatId: String) async throws {
+        guard let data else { throw RelayError.hostOffline }
+        try await data.noteComposing(deviceId: deviceId, chatId: chatId)
+    }
+
     /// SearchFiles on the device that owns the checkout, for `@` mentions.
     func searchFiles(_ scope: MentionScope.Files, query: String) async throws -> [FileSearchMatch] {
         guard let data else { throw RelayError.hostOffline }

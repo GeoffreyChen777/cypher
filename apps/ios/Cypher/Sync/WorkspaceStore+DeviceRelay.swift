@@ -186,6 +186,24 @@ extension WorkspaceStore {
             method: "SetChatFastMode", params: ["chatId": chatId, "enabled": enabled])
     }
 
+    /// SetChatGoal — the goal strip's Pause / Resume / Clear on the chat's
+    /// host (docs/design/commands.md §3.8).
+    func setChatGoal(deviceId: String, chatId: String, action: String) async throws -> String {
+        struct Reply: Decodable, Sendable { var reply: String? }
+        guard deviceOnline(deviceId) else { throw RelayError.hostOffline }
+        let reply: Reply = try await relayClient(for: deviceId).call(
+            method: "SetChatGoal", params: ["chatId": chatId, "action": action])
+        return reply.reply ?? ""
+    }
+
+    /// NoteComposing — the owner is typing in the chat's composer.
+    func noteComposing(deviceId: String, chatId: String) async throws {
+        struct Reply: Decodable, Sendable {}
+        guard deviceOnline(deviceId) else { throw RelayError.hostOffline }
+        let _: Reply = try await relayClient(for: deviceId).call(
+            method: "NoteComposing", params: ["chatId": chatId])
+    }
+
     /// SwitchRef — `git checkout` in the given folder on the target device.
     /// Returns git's error message on failure (dirty tree, held ref, …).
     func switchRef(deviceId: String, repoPath: String, refName: String) async -> String? {

@@ -39,6 +39,9 @@ struct ComposerView: View {
     @State private var modes = SlashModesCatalog()
     @State private var mentionEditor = MentionEditor()
     @State private var mentionSearch = MentionSearch()
+    /// When the typing lease was last renewed (`NoteComposing`, every 3 s
+    /// while the draft is non-empty; docs/design/commands.md §3.5).
+    @State private var composingNotedAt: Date?
 
     private var harness: String { chat.config?.harness ?? "" }
 
@@ -141,6 +144,36 @@ struct ComposerView: View {
         }
     }
 
+    /// The owner is typing: the chat's goal holds its next message
+    /// (desktop composer/goal.rs `note_composing`).
+    private func noteComposing(_ draft: String) {
+        guard !sideChat, canControl, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        if let at = composingNotedAt, Date().timeIntervalSince(at) < 3 { return }
+        composingNotedAt = Date()
+        let deviceId = chat.deviceId
+        let chatId = chat.id
+        Task { try? await model.noteComposing(deviceId: deviceId, chatId: chatId) }
+    }
+
+    /// The goal strip's buttons (docs/design/commands.md §3.8): Edit types
+    /// `/goal edit <objective>`; the others go to the chat's host.
+    private func goalAction(_ action: GoalAction) {
+        if action == .edit {
+            draftState.replace(with: "/goal edit \(store.goal?.objective ?? "")")
+            return
+        }
+        guard canControl else { return }
+        let deviceId = chat.deviceId
+        let chatId = chat.id
+        Task {
+            do {
+                _ = try await model.setChatGoal(deviceId: deviceId, chatId: chatId, action: action.rawValue)
+            } catch {
+                uploadError = "Couldn't change the goal. Please retry."
+            }
+        }
+    }
+
     /// The chat's permission level (its config's sandbox).
     private var permissionLevel: PermissionLevel { PermissionLevel.of(sandbox: chat.config?.sandbox) }
 
@@ -214,6 +247,9 @@ struct ComposerView: View {
             }
             if let commentDrafts {
                 PendingCommentsBar(drafts: commentDrafts)
+            }
+            if !sideChat, let goal = store.goal {
+                GoalStripView(strip: goal, onAction: goalAction)
             }
             if let slashLevel {
                 SlashMenuView(
@@ -310,6 +346,7 @@ struct ComposerView: View {
             isPresented: $showPicker, selection: $pickerItems,
             maxSelectionCount: 8, matching: .images
         )
+        .onChange(of: text) { _, draft in noteComposing(draft) }
         .onChange(of: pickerItems) { _, items in
             guard !items.isEmpty else { return }
             stage(items)

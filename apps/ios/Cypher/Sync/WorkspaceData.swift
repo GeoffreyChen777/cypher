@@ -47,6 +47,11 @@ protocol WorkspaceData: AnyObject {
     func piSessionModes(deviceId: String, chatId: String) async throws -> PiSessionModes
     /// `SetChatFastMode`: a native Claude chat's Fast mode, set on its host.
     func setChatFastMode(deviceId: String, chatId: String, enabled: Bool) async throws
+    /// `SetChatGoal`: pause, resume or clear a chat's goal on its host;
+    /// returns the host's reply line.
+    func setChatGoal(deviceId: String, chatId: String, action: String) async throws -> String
+    /// `NoteComposing`: the owner is typing in the chat (the goal's hold).
+    func noteComposing(deviceId: String, chatId: String) async throws
     /// `@` mention candidates in a checkout.
     func searchFiles(_ scope: MentionScope.Files, query: String) async throws -> [FileSearchMatch]
     /// The models a device's installed, enabled Pi offers.

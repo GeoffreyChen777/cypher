@@ -156,6 +156,8 @@ extension DemoDataset: WorkspaceData {
     }
 
     func setChatFastMode(deviceId: String, chatId: String, enabled: Bool) async throws {}
+    func setChatGoal(deviceId: String, chatId: String, action: String) async throws -> String { "" }
+    func noteComposing(deviceId: String, chatId: String) async throws {}
 
     func searchFiles(_ scope: MentionScope.Files, query: String) async throws -> [FileSearchMatch] {
         try? await Task.sleep(nanoseconds: 120_000_000)
