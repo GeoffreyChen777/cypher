@@ -1,0 +1,747 @@
+# Cypher-level commands: one command table for every runtime
+
+Status: design (2026-11-28, step 1 of the plan "Cypher-level commands"), on
+`cypher/runtime-refactor-commands` from `cypher/runtime-refactor` @ `6a03a72f`. Nothing here is
+built yet. Companion to [runtimes.md](runtimes.md) (the native Claude runtime, §6 Cypher tools,
+§7 prompt addendum, §15.x delivery notes).
+
+Owner's words: "斜线命令列表，比如 /compact，应该对任何运行时都统一吧。不然我用不同的模型，会需要记住不同的命令。"
+and "像 goal 应该是cypher通用的命令".
+
+**Governing principle.** A feature lives in the layer that owns its state and its trigger.
+Cypher features — commands, UI, anything synced or visible on iOS — live in the engine, or in
+the shared capability layer (`pi-runtime/tools/`, `pi-runtime/features/`, `pi-runtime/policy/`)
+registered by both adapters. How a model or provider talks and manages its context stays in
+runtime plugins (Pi packages, the Claude driver).
+
+Source read for this doc: the repository at `6a03a72f`, and — because the worktree has no
+`pi-runtime/node_modules` — the packaged Runtime of refactor step 5
+(`~/.cypher-development/runtime-refactor/package-final/cypher-pi-runtime-1.5.2.6-macos-arm64.tar.gz`,
+unpacked under `target/commands-scratch/`). Citations into a package read
+`<package>/src/<file>:<line>`, e.g. `pi-goal src/lifecycle.ts:519`.
+
+## 1. Ownership
+
+### 1.1 Every remaining feature
+
+| Feature | Today's home | Target layer | Why | Step |
+| --- | --- | --- | --- | --- |
+| `/goal` + `goal_complete`/`goal_blocked`/`goal_wait` | `@narumitw/pi-goal` 0.55.0 (Pi only; state in Pi session entries `goal-state`) | engine (`crates/engine/src/goal/`), tools in `pi-runtime/tools/goal.ts` | Cypher command; state must sync, show on iOS, survive a runtime switch; a plan sets it | 3 |
+| `ask_user` | `pi-ask-user` 0.17.2 on Pi; the driver's port (`pi-runtime/claude-driver/ask-user.ts` + flow in `pi-runtime/tools/ask-user.ts`) on Claude | one tool in `pi-runtime/tools/ask-user.ts`, both adapters; UI/answers stay engine-owned (`InputRequested`/`InputResolved`) | one definition, two registrations today | 4 |
+| Command list (`ListCommands`) | per harness: Pi's `get_commands` + synthesized built-ins (`crates/harness/src/pi/discovery.rs:13`), `NATIVE_COMMANDS` (`crates/harness/src/claude.rs:63`); clients hard-code choices/groups/icons (`crates/ui/src/composer/slash_menu.rs:116`, `crates/ui/src/prefs/slash_commands.rs:142`, `apps/ios/Cypher/Composer/SlashCommands.swift:314`) | engine table `crates/engine/src/commands/table.rs`, vector `protocol/vectors/commands-v1.json` | one list for every runtime | 2 |
+| Custom commands | none (Pi prompt templates and skills are per-device Pi files) | engine + registry kind `customCommands` | Cypher feature, syncs | 4 |
+| File references block | `pi-runtime/extensions/cypher-file-references.ts` (Pi only, §1.2) | shared prompt blocks, both runtimes | Cypher renders the chips | 5 |
+| Chat-rendering block | `crates/harness/src/pi/chat-rendering.ts` (Pi only, §1.2) | same | same | 5 |
+| Context files (`AGENTS.md`/`CLAUDE.md`) | Pi + `pi-runtime/patches/pi-coding-agent-cwd-context-files.mjs`; **none on Claude** (§1.2) | driver passes Pi's rule | runtimes.md §7 item 3 promises it | 5 |
+| `/explain` | `crates/harness/src/pi/explain.ts` (Pi only, state in Pi entry `cypher-explain.state`) | class 1: state in the engine, block via shared prompt blocks | Cypher command; Claude chats lack it | 5 |
+| `/scripts` + `codemode` | Pi's built-in codemode (`@earendil-works/pi-coding-agent dist/extensions/codemode/`) + `pi-runtime/extensions/cypher-codemode.ts`; **none on Claude** | `codemode` as a Cypher tool on Claude over `@earendil-works/pi-codemode` (no Pi dependency); `/scripts` class 1 | the switch is a Cypher command | 5 |
+| `/fast` | Pi: `cypher-fast-mode.ts` command; Claude: client action → `SetChatFastMode` (`crates/ui/src/composer/slash_menu.rs:141`) | class 1: engine → `Harness::set_fast_mode` on both | one command, shared module already | 2 |
+| `/orchestrate`, `/subagents`, `/subagent-status`, `/subagent-retry` | shared `SUBAGENT_COMMANDS` (`pi-runtime/tools/subagent.ts`), both adapters answer (§15.16) | stays shared; listed by the engine table | already uniform | 2 (listing) |
+| `/subagent-config` | Pi only (`pi-runtime/extensions/cypher-subagents.ts:130`, opens a picker) | class 1, Pi; class 3 on Claude | settings picker on Pi's `ctx.ui` | 2 |
+| `/permissions` | client action, Pi chats only (`crates/ui/src/composer/slash.rs:162`) | class 1 (engine applies `/permissions <level>`), both runtimes | the policy is shared; native chats have levels | 2 |
+| `/memory` | desktop client action | class 1, client-run (desktop); greyed on iOS | opens a desktop page | 2 |
+| `/provider`, `/login`, `/logout` | `pi-runtime/extensions/cypher-provider-auth.ts:69-103`; desktop intercepts (`crates/ui/src/prefs/slash_commands.rs:206`) | class 1, client-run, desktop only (as today, Settings shortcuts) | they open Settings | 2 |
+| `/perm`, `/perm-grants`, `/perm-root`, `/perm-log` | `pi-runtime/extensions/cypher-permissions.ts:300-350` | stay Pi-private (hidden) | diagnostics; Settings → Permissions covers grants | — |
+| `/compact` | Pi `compact` RPC (`crates/harness/src/pi/session/setup.rs:60`); CC's `/compact` via streamInput (§15.12) | class 2 | each runtime compacts its own context | 2 (listing) |
+| `/export-html` | Pi built-in, synthesized (`discovery.rs:20`) | class 2 on Pi, class 3 on Claude | Pi's session HTML | 2 |
+| Web search | Pi: `pi-web-search` 1.7.0 tools `web_search`, `url_context`; Claude: CC built-ins `WebSearch`, `WebFetch` (`pi-runtime/claude-driver/driver.ts:36`) | stays per runtime; one Cypher name (§1.3) | provider-side implementations | — |
+| `@lll9p/pi-better-compaction` | Pi package (hooks `session_before_compact`, `before_provider_request`) | stays in Pi | Pi's context management | — |
+| `pi-provider-newapi` (+ `/newapi-*`) | Pi package | stays in Pi (commands Pi-private, Settings shortcuts) | provider | — |
+| `@buyong/pi-devin` (+ `/devin`, `/devin-fusion`) | Pi package, on at sign-in | stays in Pi (commands Pi-private) | provider | — |
+| `pi-codex-tools` (`apply_patch`, `codex_files`) + patch `pi-codex-tools-permissions.mjs` | Pi package | stays in Pi | GPT models' own edit tool | — |
+| Pi built-in `mcp` / `llama` commands | `@earendil-works/pi-coding-agent` built-in extensions | stay Pi-private (Settings shortcuts) | Settings → MCP covers them | — |
+| `cypher-translation.ts`, `cypher-fast-mode.ts` | Pi adapters of `pi-runtime/features/{translation,fast-mode}.ts`; driver adapters `claude-driver/{translation,fast-mode}.ts` | already shared | — | — |
+| `cypher-permissions.ts` + `pi-runtime/policy/` + `@landstrip/landstrip` | shared policy, Pi adapter + driver host (`policy/host.ts`) | already shared | — | — |
+| `cypher-subagents.ts` | Pi adapter of `pi-runtime/tools/subagent*.ts` | already shared | — | — |
+| `cypher-provider-auth.ts` | Pi extension (Pi's auth store) | stays in Pi (auth is Pi's provider store) | provider credentials | — |
+| App-shipped `bot-tools.ts`, `memory.ts`, `engine-client.mjs` | `crates/harness/src/pi/`, loaded by both runtimes (bot/memory descriptors via `botToolsModule`/`memoryToolsModule`) | already shared | — | — |
+| Patches `pi-ai-response-model.mjs`, `pi-coding-agent-grep-spawn-hook.mjs` | Pi | stay in Pi | Pi internals | — |
+
+### 1.2 Audit: do native Claude chats get codemode and file references?
+
+**No, neither — and three more §7 blocks are missing too.** Proof:
+
+- The Pi side loads them as Pi extensions only. `CYPHER_EXTENSIONS` (`crates/engine/src/pi/runtime.rs:751-760`)
+  lists `cypher-codemode.ts` and `cypher-file-references.ts`; it is written into Pi's
+  `settings.json` by `initialize_agent` (`runtime.rs:763`), which only Pi reads. The file
+  references block is injected in Pi's `before_agent_start`
+  (`pi-runtime/extensions/cypher-file-references.ts:40-45`). Chat rendering and `/explain` are
+  app files loaded into Pi with `-e` (`crates/harness/src/pi/spawn.rs:232-236`, `:253-255`, `:490-491`).
+- The Claude system prompt is built in one line, `driver.ts:404`:
+  `append = [config.appendSystemPrompt, server.addendum, promptSection]` → `systemPrompt: {preset:
+  "claude_code", append}` (`driver.ts:415`). `config.appendSystemPrompt` comes from Rust
+  `start_config` (`crates/harness/src/claude/spawn.rs:272-274`) =
+  `RunHostContext::appended_prompt_with_owner` (`crates/harness/src/lib.rs:124-142`): profile
+  prompt or `APPEND_SYSTEM.md`, then the memory section — nothing else. `server.addendum` is
+  only the Cypher tools' prompt notes (`pi-runtime/tools/sdk.ts:136-147`); `promptSection` is
+  only the subagent delegation section (`claude-driver/runtime.ts:139`). No
+  `<file_references>`, no `<cypher_rendering>`, no `<cypher_explain>`.
+- Context files: the driver runs CC with `settingSources: []` (`driver.ts:411`), under which CC
+  loads no `CLAUDE.md`/`AGENTS.md`, and nothing in `claude-driver/*.ts` or `crates/harness/src/claude*`
+  reads them (`grep -i 'AGENTS.md\|context.files'` finds nothing). [runtimes.md](runtimes.md)
+  §7 items 1, 3 and 6 describe an `append` that was never built.
+- Codemode: the Claude tool list is `BUILTIN_TOOLS` (`driver.ts:36`: Read, Glob, WebSearch,
+  WebFetch, TodoWrite, Artifact) plus the Cypher tools of `runtime.ts:99-108` (checked tools,
+  ask_user, subagents, bot and memory tools). No `codemode`; no `/scripts` (not in
+  `NATIVE_COMMANDS`, `claude.rs:63`). Owner MCP servers reach CC directly
+  (`owner_mcp_servers`, `spawn.rs:74`), so the "MCP tools only codemode reaches" problem of
+  `cypher-codemode.ts:12-15` does not arise there; what is missing is the batching itself.
+
+Plan (step 5 implements):
+
+1. **Prompt blocks, one builder.** New `pi-runtime/features/prompt-blocks.ts` exports the
+   ordered Cypher blocks (`FILE_REFERENCES` moved from `cypher-file-references.ts`, which
+   re-exports it). The app-shipped texts (chat rendering, explain tracking) move to plain files
+   `crates/harness/src/pi/prompt/chat-rendering.txt` and `…/explain-tracking.txt`, `include_str!`'d
+   by Rust and written beside the Pi extensions that read them (`spawn.rs` private support dir),
+   so each text exists once. Rust's Claude `start_config` gains `cypherPrompt` (additive
+   StartConfig field: chat rendering + explain block when on); the driver prepends
+   `cypherPrompt`, then `FILE_REFERENCES`, then context files (Pi's rule: the cwd's
+   `AGENTS.md`/`CLAUDE.md` and the agent dir's, never an ancestor's, never `CLAUDE.local.md`,
+   ported from `pi-coding-agent-cwd-context-files.mjs`), then today's `append`. Order and bytes
+   are fixed per chat (cache). A change after the start (`/explain on|off`) reaches the model
+   as a note ahead of the next message (`DriverDeps.note`, as `/orchestrate`, §15.16), because
+   SDK 0.3.321's `systemPrompt.snapshot` ignores a changed append on resume.
+2. **Codemode on Claude.** `pi-runtime/tools/codemode.ts`: a Cypher tool `codemode` (Pi's
+   name, description and schema taken from Pi's `extensions/codemode/tool.js`) whose handler
+   runs `CodemodeSandbox` from `@earendil-works/pi-codemode` (README: "It has no pi
+   dependencies") over the chat's own Cypher tool descriptors (bash, write, edit, grep, find,
+   ls, bot/memory tools; `exposure: "model-only"` tools such as `ask_user` excluded, as on Pi).
+   Offered on `runtimes: ["claude"]` only (Pi keeps its built-in). Every nested call goes
+   through the same policy decision as a direct call: the checked tools already guard inside
+   their handler (`tools/checked-tools.ts:137` `guarded(...)`), and the driver supplies the
+   PreToolUse-equivalent decision for nested calls (they never pass CC's hook). CC built-ins
+   (Read, Glob, WebSearch) and owner MCP tools are not script-callable on Claude (the driver
+   does not run them). `/scripts on|off` becomes class 1: state in the chat's sidecar
+   (`cypher-codemode.state`, Pi's entry name), read by `session_modes::read_claude`; the driver
+   adds/removes `mcp__cypher__codemode` from the allowed set at the next start and tells the
+   model by note.
+
+### 1.3 Web search: two implementations, one Cypher name
+
+- Today the model sees **`web_search` + `url_context`** on Pi (pi-web-search
+  `src/index.ts:67,97`) and **`WebSearch` + `WebFetch`** on Claude (CC built-ins,
+  `driver.ts:36`). Cypher already treats them as one capability: both decode to
+  `ToolCall::WebSearch`/`WebFetch` (`crates/harness/src/pi/wire.rs:331`,
+  `crates/harness/src/claude/wire.rs:259-262`, vector `tool-kinds-v1.json` `piTwin`), and a
+  profile's `web_search`/`web_fetch` maps to CC names in one place (`claude/wire.rs:214-215`).
+- Target: the **Cypher name is `web_search`** (and `web_fetch`) everywhere Cypher names tools
+  — profiles (`crates/engine/src/bots/profile.rs:139`), policy, tool kinds, prompt text — and
+  each runtime keeps its own implementation under its native model-facing name. Making the
+  model-facing name identical would mean disabling CC's server-side `WebSearch` and serving
+  `mcp__cypher__web_search` through a Claude one-off query per search (a CC process each,
+  `features/claude-one-off.ts`): slower, and still not byte-identical (`mcp__cypher__` prefix).
+  Open question 1.
+- `url_context` (Gemini URL context, up to 20 URLs) and `WebFetch` (one URL + prompt) differ in
+  shape; both stay, chip parity is already pinned by `tool-kinds-v1.json`.
+
+## 2. The command table
+
+### 2.1 Classes
+
+- **Class 1 — Cypher command.** One definition and one behaviour on every runtime. Run by the
+  engine (`run: "engine"`), by the shared capability layer on the engine's routing
+  (`run: "shared"`, e.g. the subagent commands both adapters answer with `SUBAGENT_COMMANDS`),
+  or by the client (`run: "client"`, a page it opens).
+- **Class 2 — runtime command under one Cypher name.** Same name and argument everywhere; each
+  runtime implements it its own way (`run: "pi:<how>"`, `run: "claude:<how>"`).
+- **Class 3 — unsupported on a runtime.** Shown greyed with its reason, never hidden; choosing
+  it explains, sends nothing. The engine fills the gap where it can (that turns the row into
+  class 1 or 2 for that runtime).
+
+Class is per (command, runtime): `/explain` is class 1 on Pi and class 3 on Claude until step 5.
+
+### 2.2 The table
+
+Names, descriptions and hints are today's exact strings unless marked *new*.
+
+| Command | Args / choices | Class on Pi | Class on Claude | Run |
+| --- | --- | --- | --- | --- |
+| `/goal` | `status`, `pause`, `resume`, `clear` (alias `stop`), `edit <objective>`; else `[--tokens N] [--time D] <objective>` | 1 | 1 | engine (step 3; until then Pi → pi-goal, Claude class 3 "Goals arrive with the next update") |
+| `/fast` | `on`, `off` (*new*; bare toggles) | 1 | 1 | engine → `Harness::set_fast_mode` (Pi gains it) |
+| `/permissions` | `ask`, `project`, `full` | 1 | 1 | engine sets the chat's level (today client-only, Pi-only) |
+| `/orchestrate` | `on`, `off`, `status` | 1 | 1 | shared (`SUBAGENT_COMMANDS`) |
+| `/subagents` | — | 1 | 1 | shared |
+| `/subagent-status` | — | 1 | 1 | shared |
+| `/subagent-retry` | task id | 1 | 1 | shared |
+| `/subagent-config` | — | 1 | 3: "Subagent settings open from a Pi chat or Settings → Agents" | Pi extension picker |
+| `/explain` | `on`, `off`, `status`, else focus text | 1 | 3 until step 5: "The session explainer isn't in Claude chats yet" | engine state + prompt blocks (step 5) |
+| `/scripts` | `on`, `off` | 1 | 3 until step 5: "Scripts aren't in Claude chats yet" | engine state; Pi codemode / Claude `codemode` tool |
+| `/memory` | — | 1 (client) | 1 (client) | desktop opens memory; iOS greyed "Opens on the desktop" |
+| `/compact` | custom instructions | 2: Pi `compact` RPC | 2: CC `/compact <instructions>` via streamInput | runtime |
+| `/export-html` | output path | 2: Pi built-in | 3: "Export runs in Pi chats only" | runtime |
+| `/provider`, `/login`, `/logout` | `add` / provider id | 1 (client, desktop) | 1 (client, desktop) | desktop opens Settings; iOS hidden (advanced, as today) |
+| custom `/name` (§5) | template args | custom | custom | engine expands |
+
+**Final lists.** Class 1: `goal`, `fast`, `permissions`, `orchestrate`, `subagents`,
+`subagent-status`, `subagent-retry`, `subagent-config` (Pi), `explain` (Pi; Claude after step
+5), `scripts` (Pi; Claude after step 5), `memory`, `provider`, `login`, `logout`. Class 2:
+`compact`, `export-html` (Pi). Class 3 on Claude: `subagent-config`, `export-html`, and until
+step 5 `explain`, `scripts`. Class 3 on Pi: none. Not commands today: **translation** is a
+chat/agent setting (`GetPiTranslationSettings`/`SetPiTranslationSettings`, translation
+chips) and **model** is the composer's picker; no `/translate` or `/model` is added (open
+question 9).
+
+### 2.3 Runtime-private commands
+
+Everything a runtime offers that is not in the table. Default: **hidden** from every `/` menu.
+
+Pi (from `get_commands` of the 1.5.2.6 Runtime): `perm`, `perm-grants`, `perm-root`,
+`perm-log` (cypher-permissions), `newapi-provider-add`, `newapi-provider-list`,
+`newapi-provider-remove`, `newapi-generate-models-json` (pi-provider-newapi), `devin`,
+`devin-fusion` (pi-devin), `mcp`, `llama` (Pi built-ins), the owner's prompt templates and
+`skill:<name>` skills. Decision: hidden from the `/` menu; desktop Settings → Commands lists
+them in a "Pi only" group whose toggles show them in Pi chats' menus (today's opt-in); typed
+on a Pi chat they still run (today's behaviour). On Claude chats they are class 3 if typed
+("`/perm` runs in Pi chats only"). Prompt templates and skills can be imported as custom
+commands (§5.5).
+
+Claude Code (`system/init.slash_commands` under the driver's `settingSources: []`, SDK
+0.3.321, probe `~/.cypher-development/runtime-redesign/phase2/e7-fast/2026-11-26T15-50-25-388Z.jsonl`):
+`compact` (→ class 2) and, all hidden and **never run**: `clear`, `context`, `model`, `effort`,
+`fast`, `goal`, `config`, `init`, `mcp`, `agents`, `rename`, `color`, `output-style`,
+`autocompact`, `focus`, `heapdump`, `import`, `reload-plugins`, `reload-skills`, `usage`,
+`usage-credits`, `extra-usage`, `insights`, `recap`, `doctor`, `security-review`,
+`ultrareview`, `code-review`, `simplify`, `verify`, `debug`, `batch`, `loop`, `schedule`,
+`advisor`, `deep-research`, `design`, `design-sync`, `design-consent`, `design-revoke`,
+`dataviz`, `update-config`, `fewer-permission-prompts`, `auto-mode-setup`, `send-to-project`,
+`claude-api`, `workflow-authoring`, `workflow-launch-exec`, `__remote-workflow`, `run`,
+`run-skill-generator`, `plugin-authoring`, `skill-doctor`, `list-agents`, `team-onboarding`
+(`/cost` is not in this SDK's list). Why never run: they change state behind Cypher's back
+(`clear` drops CC's conversation while Cypher's transcript keeps it; `model`, `effort`, `fast`
+bypass the chat's config; `goal` is CC's own, which would shadow Cypher's). The guard: Rust's
+start config gains `nativeCommands: ["compact"]` (additive); the driver refuses a prompt whose
+first token is `/x` with `x` in `init.slash_commands` and not in `nativeCommands`, answering
+"`/context` is a Claude Code command Cypher doesn't run" (`commandReply` level warning). Step 2
+verifies live that ordinary text starting with `/` (a path) still reaches CC as text.
+
+### 2.4 Wire
+
+Additive only.
+
+- `cypher_proto::SlashCommand` (`crates/proto/src/agent.rs:320`) gains optional fields, all
+  `#[serde(default, skip_serializing_if = …)]`:
+  `kind: Option<CommandKind>` (`cypher` | `runtime` | `custom` | `private`),
+  `unavailable: Option<String>` (the class-3 reason), `choices: Vec<CommandChoice>`
+  (`{value, label?, description, takesText}`), `group: Option<String>` (`conversation`,
+  `agentModes`, `subagents`, `skills`, `yours`, `other`, `settingsShortcuts`),
+  `icon: Option<String>` (a glyph key both clients map), `badge: Option<String>` (which fact
+  the row shows: `goal`, `fast`, `scripts`, `orchestrate`, `explain`, `context`,
+  `subagents`, `permission`), `shown_by_default: bool`, `run: Option<String>` (informational).
+- `ListCommands` params (`ListModelsParams`, `crates/engine/src/rpc/params.rs:27`) gain
+  `chatId?: String` and `table?: u32`. With `table: 1` the reply is the whole table for the
+  chat's runtime (or `harness`'s): every row, class-3 rows with `unavailable`, private rows
+  with `kind: "private"`. Without `table` (every shipped client) the reply is the **legacy
+  list**: runnable rows only (no `unavailable` rows), private rows included as today, extra
+  fields present but ignored (serde ignores unknown keys; Swift `Decodable` too).
+- `PiSessionModes` (method name and struct kept) gains nothing required; its `goal` is filled
+  from the engine's goal state for both runtimes (step 3), so shipped badges keep working.
+- Engine-run command replies: idle → an assistant entry with the reply text, as a Pi command's
+  notify reads today; during a turn → `Session::notice` (as the driver's `commandReply`,
+  `driver.ts:629`).
+
+What shipped clients show and can't do:
+
+- **Desktop 0.4.10** (asks `ListCommands {harness}` with the chat's resolved harness,
+  `crates/ui/src/composer/slash.rs:54-70` at `ff27ee87`): Pi chats show the same menu as
+  today (plus `/goal` engine-run, custom commands once toggled in its Settings → Commands,
+  which asks `harness: pi`); native chats show today's five rows plus `/goal`. Typed `/goal …`,
+  `/permissions full`, `/fast` all work on both runtimes because the engine intercepts the text.
+  Can't: greyed rows and reasons (class-3 rows are absent), the goal strip, editing custom
+  commands, `/permissions` in the native chat's menu (its `offers_permissions` is Pi-only;
+  typing it works).
+- **iOS build 51** (asks `ListCommands {"harness": "pi"}` always,
+  `WorkspaceStore+DeviceRelay.swift:140` at `ff27ee87`; treats every non-Pi chat read-only):
+  Pi chats show today's rows (shown-by-default + typed matches), typed `/goal` works, the goal
+  badge reads `PiSessionModes.goal`, `ask_user` answers work (wire unchanged, §4). Can't: drive
+  native chats at all, greyed rows, goal strip, custom-command group heading.
+
+### 2.5 Vector `protocol/vectors/commands-v1.json`
+
+```json
+{
+  "version": 1,
+  "about": "The engine's command table (docs/design/commands.md §2) and the one menu rule per platform.",
+  "table": [
+    {
+      "name": "goal", "description": "Work toward one objective until it is done", "hint": "objective",
+      "choices": [{"value": "status", "description": "Show the current goal"},
+                  {"value": "edit", "description": "Edit the current goal objective", "takesText": true}],
+      "group": "agentModes", "icon": "flag", "badge": "goal", "shownByDefault": true,
+      "runtimes": {"pi": {"class": 1, "run": "engine"}, "claude": {"class": 1, "run": "engine"}}
+    },
+    {
+      "name": "explain", "description": "Explain this session's work in a page that keeps up with the chat",
+      "group": "conversation", "icon": "document", "badge": "explain", "shownByDefault": true,
+      "runtimes": {"pi": {"class": 1, "run": "engine"},
+                   "claude": {"class": 3, "unavailable": "The session explainer isn't in Claude chats yet"}}
+    }
+  ],
+  "listings": [
+    {"name": "legacy Pi", "params": {"harness": "pi"}, "private": ["perm"], "expect": ["goal", "fast", "…", "perm"]},
+    {"name": "table, Claude", "params": {"harness": "claude-code", "table": 1}, "expect": ["goal", "…", "explain"]}
+  ],
+  "render": [
+    {"name": "Claude chat, nothing typed", "platform": "desktop", "runtime": "claude", "query": "", "shown": [],
+     "expect": [{"group": "Agent modes", "rows": [{"label": "/goal", "enabled": true}]},
+                {"group": "Conversation", "rows": [{"label": "/explain", "enabled": false,
+                  "detail": "The session explainer isn't in Claude chats yet"}]}]}
+  ]
+}
+```
+
+The rendering rule (one per platform, same inputs: table, runtime, query, the device's shown
+list): a row is listed when `shownByDefault` or turned on, or when the query matches it;
+`private` rows only when turned on; grouped in group order; `enabled = runtimes[rt].class != 3`;
+`detail` = the reason when disabled, else `description · <hint>`; choosing a disabled row
+shows the reason and sends nothing. iOS differs only where the vector says so (`platform:
+"ios"` cases: `client` rows that open desktop pages are greyed "Opens on the desktop";
+`settingsShortcuts` rows hidden).
+
+Tests (each loads the file):
+
+- `crates/engine/tests/it/commands/table.rs` `table_matches_the_vector` — the engine's static
+  table equals `table`; `listings` — `ListCommands` for each `params` (fake Pi discovery
+  supplies the private rows) equals `expect`.
+- `crates/proto/tests/commands_table.rs` — every row decodes into a copy of the shipped
+  three-field `SlashCommand` (the old decoder) and round-trips in the new one.
+- `crates/ui/src/composer/slash_menu.rs` `commands_table_render_vectors` (desktop rule) —
+  `command_level` over the vector rows.
+- `apps/ios/CypherTests/Composer/CommandsTableTests.swift` (iOS rule) — `SlashMenu.sections`.
+- `slash-commands-v1.json` stays as is (the "is this text a command" rule); the new table
+  only supplies its `commands` names.
+
+### 2.6 Execution routing
+
+Every command goes through the engine, for both runtimes. Clients keep sending the text as
+`QueueCommand` Run/Steer (or the existing RPCs for actions that have them). In
+`SessionEngine::dispatch_inner` (`crates/engine/src/session/engine.rs:949`), before the turn
+note and handoff brief (which already skip `/` prompts), `crate::commands::route(chat,
+runtime, &request.prompt)` reads the first token with the `slash_command` rule against the
+table and returns:
+
+- `Engine(handler)` — class 1 engine-run: the handler runs (goal, fast, permissions, explain,
+  scripts), writes the user entry as typed and the reply; no runtime turn unless the handler
+  starts one (a goal kickoff, `/explain on`'s first prompt as an `agent_prompt`).
+- `Runtime(prompt)` — class 1 shared and class 2: the prompt goes to the harness unchanged.
+  Pi: `builtin_match` RPCs (`compact`, `export-html`) or Pi's command; Claude: the driver's
+  `deps.command` (subagents), `/compact` passed to CC.
+- `Unavailable(reason)` — class 3: user entry + reply with the reason, nothing sent.
+- `Custom(expanded)` — §5: user entry shows `/name args`, the runtime gets the expansion as
+  `agent_prompt`.
+- `Text` — not a command: unchanged (the Claude guard of §2.3 still applies in the driver).
+
+A command sent while a turn runs (Steer) routes the same way; its reply is a notice.
+
+### 2.7 Clients
+
+- Desktop: `slash_menu.rs` reads choices, group, icon, badge, `enabled` from the table rows;
+  today's `choices()`, `placement()`, `icon()` and `SHOWN_BY_DEFAULT` remain only as the
+  fallback for a host without `table` (an older engine). `Action::FastMode` and
+  `Action::Permissions` become ordinary rows (`/fast`, `/permissions`) for both runtimes;
+  `Attach files` stays the composer's own action. Settings → Commands groups the table plus a
+  "Pi only" group (private rows) and the custom-commands editor (§5.4).
+- iOS: `RemoteCommandCatalog.load` asks `{harness, chatId, table: 1}`; `SlashMenu.sections`
+  follows the vector; `withComposerCommands` goes away when the host sends a table.
+
+## 3. `/goal` in the engine
+
+### 3.1 State
+
+`crates/proto/src/goal.rs` (new):
+
+```rust
+pub struct ChatGoal {
+    pub id: String,                       // rotates on start, replace, edit, resume from stopped
+    pub objective: String,                // ≤ 4,000 chars (pi-goal src/tools.ts:56)
+    pub status: String,                   // pi-goal's words: active, paused, blocked, usage_limited,
+                                          // budget_limited, complete; new: time_limited
+    pub started_at: i64, pub updated_at: i64,
+    pub iteration: u32,                   // continuations sent
+    pub automatic_responses: u32,         // model responses in goal-owned work this safety epoch
+    pub tool_free_repeats: u32, pub last_tool_free_fingerprint: Option<String>,
+    pub safety_pause: Option<String>,     // continuation_limit | no_progress
+    pub token_budget: Option<u64>, pub tokens_used: u64,
+    pub time_budget_secs: Option<u64>, pub active_secs: u64, pub active_since: Option<i64>,
+    pub waiting: Option<GoalWait>,        // {reason, resume_at?, cause: tool|provider_error|usage_limit}
+    pub stopped_reason: Option<String>,   // blocked reason+evidence, pause cause, error
+    pub summary: Option<String>,          // goal_complete's summary
+    pub pending: Option<String>,          // continuation intent id: single flight
+    pub contract: Option<String>,         // hash of the last contract the model received
+    pub set_by: GoalOrigin,               // owner | plan {bot_id, work_id}
+}
+```
+
+Stored as JSON under the chat doc's `meta` map key `goal` (`SessionDoc::set_goal` /
+`goal()`, like `previewCoverage`, `crates/doc/src/schema.rs:369`), host-written, synced to
+every device; older clients never read the key. The host also mirrors
+`{status, text}` into `PiSessionModes.goal` for shipped badges. Settings (limits, usage-limit
+retry) are per host in the engine prefs, seeded once from `<agent dir>/pi-goal.json` when
+present (defaults as pi-goal `src/settings.ts:21-25`: `automaticTurns 25`, `noProgressTurns 3`,
+`retryUsageLimits false`).
+
+Additive events: `AgentEvent::AssistantMessageCompleted` gains `usage: Option<MessageUsage>`
+(`totalTokens`, else `input+output+cacheRead+cacheWrite`, pi-goal `README` "Token budgets");
+Pi harness and driver fill it. New `AgentEvent::Compacted {auto: bool}` (never journaled,
+never folded, like `ContextUsage`; clients don't decode `AgentEvent`): Pi
+`compaction_end`/auto-compaction end, CC `compact_boundary`.
+
+### 3.2 Commands (pi-goal's syntax, `README` "Commands")
+
+`/goal` and `/goal status` reply with the summary; `/goal [--tokens 100k] [--time 2h]
+<objective>` starts; `/goal edit [--tokens N] <objective>` updates without resetting usage;
+`/goal pause` pauses and interrupts the current turn; `/goal resume` resumes a stopped goal or
+wakes a waiting one; `/goal clear` (alias `stop`) clears without interrupting unrelated work.
+Status/pause/resume/clear reject trailing text. Starting while a goal is unfinished is refused
+with "A goal is unfinished: … Use `/goal edit` or `/goal clear`" unless sent as `/goal
+--replace …`, which the new clients' confirm sheet sends. RPC `SetChatGoal {chatId, action,
+objective?, tokens?, time?}` (forwardable) does the same for buttons and plans.
+
+Refused in child chats, hidden bot threads, memory passes and side chats ("Goals run in
+top-level chats"). A plan step may carry `goal: true`: the workspace host calls `SetChatGoal`
+for the session it starts, with `set_by: plan`, instead of a plain first prompt
+(`crates/engine/src/bots/work/coordinate.rs`).
+
+### 3.3 Prompts and contract
+
+The kickoff, resume, waiting-resume, edited-objective and continuation prompts are pi-goal's
+verbatim (`src/prompts.ts:20-53`, rules `:71-88`, trust boundary and `<goal_objective>`/`<goal_id>`
+blocks `:55-69`, continuation marker → Cypher's own `<!-- cypher-goal-continuation:<intent> -->`).
+Engine-authored goal messages are queued with `DocHost::queue_agent_command` with a new
+`command_author::GOAL = "goal"` (`crates/doc/src/commands.rs:150`); the doc entry shows a
+short line ("Goal: continue (#3)") and the runtime gets the prompt as `agent_prompt`
+(the Comment feature's split, `commands.rs:60-66`), so transcripts stay readable on every
+client, shipped ones included. They are not the owner's words for the permission check
+(author set).
+
+The contract (pi-goal `src/goal-contract.ts:27-51`, a hidden custom message) becomes a prefix
+of the next message's `agent_prompt`: every goal prompt already carries the full context; a
+manual turn while a goal is active carries the active contract when `contract` differs from
+what the model last got, or after a `Compacted` event; the first turn after completion,
+clear or a stop carries the inactive contract once. Same text, same supersede rule.
+
+### 3.4 Tools
+
+`pi-runtime/tools/goal.ts` defines `goal_complete`, `goal_blocked`, `goal_wait` once, with
+pi-goal's names, descriptions, schemas and limits verbatim (`src/tools.ts:56-80`, `:184-209`,
+`:260-282`; `src/wait.ts:13-15`). Handlers call the engine over the agent socket
+(`engine-client.mjs`): new method `GoalTool {chatId, tool, toolUseId, args}` on the agent
+allowlist (`crates/engine/src/rpc/agent.rs:94`, local chat only). The engine validates exactly
+as pi-goal: stale/missing id (`src/runtime.ts:1715`), empty/long/contradictory summary
+(`:214-218`, `:1711`), blocker needs `repeated_turns ≥ 3`, wait clamps `resume_after_ms` to
+≥ 10,000 and reports requested and effective values; it returns the result text. Pi adapter
+`pi-runtime/extensions/cypher-goal.ts` (in `CYPHER_EXTENSIONS`) registers them through
+`tools/pi.ts` and passes `terminate: true` for accepted complete/blocked/wait; the driver
+registers them through `tools/sdk.ts` (MCP has no terminate: the result says "Stop working on
+this goal now"). Tools are registered always (cache-stable schemas), as pi-goal keeps "Goal
+helper names, definitions, and active prompt metadata stable".
+
+### 3.5 Continuation
+
+On `Done {Completed}` of a run in a chat whose goal is `active` and not waiting, the engine
+counts the run's assistant messages (`automatic_responses`, only for goal-owned runs), updates
+`tokens_used`, the tool-free fingerprint (pi-goal `src/safety.ts:24-74`, ported) and
+`active_secs`, then checks limits (§3.6) and creates one intent (`pending`). It dispatches
+the intent when the chat is settled: no run live or starting, no Pending/queued command in the
+doc, no open question (`open_questions`, `crates/engine/src/session/engine/questions.rs:60`,
+dead ones included), no fresh typing lease, chat not archived and hosted here. Typing lease:
+new forwardable RPC `NoteComposing {chatId}`; clients send it every 3 s while that chat's
+composer has focus and a non-empty draft; the engine holds the intent while the last one is
+under 8 s old. The intent is re-checked at dispatch (stale goal id, status, waiting → dropped)
+and dispatched once (`pending` cleared in the same doc write that queues the message).
+
+Any non-goal Run or Steer in the chat (owner, plan, subagent result, peer) wakes a waiting
+goal, supersedes a pending intent, and — when written by a person — resets the safety epoch
+(pi-goal `src/lifecycle.ts:253-290`). The waking turn then ends normally and continuation
+rules apply again.
+
+### 3.6 Limits, retries, waits
+
+- `automaticTurns` (25) and `noProgressTurns` (3) pause with `safety_pause`; resume resets the
+  epoch. Token budget → `budget_limited` once usage passes it (no wrap-up turn). `--time` →
+  `time_limited` once `active_secs` passes it (new; default none).
+- `Done {Interrupted}` (Stop, `/goal pause`) → `paused`.
+- `Done {Errored}`: a usage-limit error (pi-goal's classifier, `src/usage-limit-recovery.ts`,
+  ported to `crates/engine/src/goal/errors.rs`, plus CC's rate-limit result) → `usage_limited`,
+  or with `retryUsageLimits` a scheduled wait (reset hint, else 15 min,
+  `usage-limit-recovery.ts:7`); context overflow that compaction could not fix → `blocked`;
+  any other error → active quiet wait without deadline (`waiting.cause = provider_error`),
+  woken by the next non-goal message or `/goal resume` (pi-goal `src/lifecycle.ts:553-590`).
+  The runtime's own retries happen inside its run (Pi emits `Done` at `agent_settled`,
+  `crates/harness/src/pi/session/run.rs:312`), so the engine never adds a retry.
+- `goal_wait` deadline: an absolute `resume_at`; a timer per chat; when due and settled, one
+  continuation; a failed dispatch retries once after 1 s, then stays visibly waiting (pi-goal
+  `README` "External waiting").
+- No continuation while an `ask_user` or permission question is open.
+
+### 3.7 Compaction and restart
+
+Compaction (engine-routed `/compact` or a `Compacted` event) marks the contract stale; the
+next goal or manual message carries the full contract. A goal's counters live in the doc, so
+nothing is lost. After an engine restart, boot reads every hosted chat's `meta.goal`: waiting
+goals rearm their absolute deadline (never extended); active goals whose turn was cut off
+continue once boot recovery has settled that turn (one continuation, counted); `active_since`
+restarts only for active, non-waiting goals, so offline time never counts.
+
+### 3.8 Visible on desktop and iOS
+
+A goal strip above the composer on both clients, from `meta.goal`: objective (one line,
+expands), status in pi-goal's words (`goalStatus`, `crates/ui/src/composer/slash_menu.rs:518`), `automatic 12/25`,
+active time, tokens when budgeted, the wait reason, and Pause / Resume / Edit / Clear (→
+`SetChatGoal`). The `/goal` badge and choice summary read the same state. A goal's
+`goal_complete` summary shows as the tool result (Markdown). No new notification type: the
+chat's normal "finished" notification fires when the goal stops.
+
+### 3.9 Chats that had a pi-goal goal
+
+Pi chats only (native Claude chats never ran pi-goal; bridge chats moved to native in phase
+4b keep their old Pi session recorded in `<device root>/native-runtime/<chat>.json`). On the
+first engine start with the new Runtime, for each hosted chat without `meta.goal`, the engine
+reads the last `goal-state` entry of its Pi session (the reader exists:
+`crates/engine/src/pi/session_modes.rs:194-211`; full shape pi-goal `src/persistence.ts:14-32`):
+an unfinished goal is **carried over as `paused`** with its objective and token budget (counters
+reset, a new id), and a notice "Goal carried over; resume to continue". Complete or cleared
+goals and pi-goal's inert legacy queues are not carried. Nothing resumes on its own.
+
+Old-Runtime compatibility: the engine runs goals only when the active Runtime carries
+`extensions/cypher-goal.ts`; on an older Runtime `/goal` stays pi-goal's on Pi (today) and is
+class 3 on Claude ("Needs a newer Pi Runtime"). The new Runtime drops `@narumitw/pi-goal`;
+`prune_stale_managed_packages` removes it from `settings.json` (as the squad,
+`crates/engine/src/pi/runtime.rs:1514`), so no Pi loads both.
+
+### 3.10 Differences from pi-goal
+
+For the owner to confirm:
+
+1. State lives in the chat doc (`meta.goal`, synced, visible everywhere, survives a Pi ↔ Claude
+   switch) instead of Pi session entries `goal-state`.
+2. A continuation is a queued Cypher message (author `goal`, short visible line, full prompt to
+   the agent) dispatched by the engine after `Done`, instead of `sendUserMessage(followUp)` on
+   `agent_settled` (`src/runtime.ts:539`).
+3. Continuation also waits while the owner is typing (8 s lease) and while any question is open,
+   dead ones included; pi-goal checks only `isIdle` and pending messages (`src/runtime.ts:533`).
+4. The contract is a prefix of the next message, not a hidden custom message; it is resent in
+   full after compaction.
+5. After an engine restart an active goal continues by itself; pi-goal restores the state and
+   waits for the next settled turn.
+6. No replacement dialog: a typed `/goal <x>` over an unfinished goal is refused; the new
+   clients confirm and send `--replace`.
+7. New wall-time limit `--time` (status `time_limited`), default off; pi-goal has none.
+8. On Claude a goal tool cannot end the turn (MCP has no `terminate`); the result text tells the
+   model to stop. Pi keeps `terminate: true`.
+9. Token usage is the sum of per-message usage since the goal started; no branch baseline or
+   rewind clamp. Forks and rewinds do not copy the goal (pi-goal keeps it in "compatible forks").
+10. No managed-run RPC (`pi-goal:start`/`cancel`/`event`) and no Workflow Mutex; plans set goals
+    through `SetChatGoal`.
+11. No TUI menu or statusline strings; limits are edited in desktop Settings → Agents → Goals
+    (seeded from `pi-goal.json`).
+12. The usage-limit classifier is ported to Rust and extended with CC's rate-limit result.
+13. Legacy `pi-goals` queue states are not carried; an unfinished pi-goal goal is carried as
+    paused, never active.
+14. Goals are refused in child chats, bot threads, memory passes and side chats.
+15. Wake sources include any non-goal message Cypher writes (plan, subagent result, peer), all
+    of which pi-goal also counts as non-goal input on Pi.
+
+## 4. `ask_user` as one Cypher tool
+
+- **One definition** in `pi-runtime/tools/ask-user.ts`: name `ask_user`, label `Ask User`,
+  the whole parameter schema of `claude-driver/ask-user.ts:34-81` (pi-ask-user 0.17.2's,
+  verbatim, including the TUI-only `displayMode`, `singleSelectLayout`, `contextExpanded`,
+  `overlayToggleKey`, `commentToggleKey`, kept so the model-facing schema does not change),
+  `exposure: "model-only"`, and the handler `askUserDialogs` (already there, `pi-runtime/tools/ask-user.ts:238-283`) with
+  `allowCommentPreference` (moved from `pi-runtime/claude-driver/ask-user.ts:88-103`: the call's value,
+  else `PI_ASK_USER_ALLOW_COMMENT`, else `<agent dir>/ask-user.json`, else off). The handler
+  asks through `call.chat.dialogs()`, a `DialogUi`.
+- Model-facing text, kept verbatim:
+  - description: "Ask the user a question with optional multiple-choice answers. Use this to
+    gather information interactively. Ask one focused question per call, or 2-4 independent
+    questions together through questions. Before calling, gather context with tools
+    (read/web/ref) and pass a short summary via the context field."
+  - promptSnippet: "Ask the user one focused question (or 2-4 independent ones together) with
+    optional multiple-choice answers to gather information interactively"
+  - promptGuidelines: "Before calling ask_user, gather context with tools (read/web/ref) and
+    pass a short summary via the context field." / "Use ask_user when the user's intent is
+    ambiguous, when a decision requires explicit user input, or when multiple valid options
+    exist." / "Ask one focused question per ask_user call by default." / "Use questions (2-4
+    entries) only for independent decisions whose prerequisites are already settled; ask
+    anything that depends on another answer in a later ask_user call." / "With questions, put
+    every question inside questions. A top-level question is only shown as the batch heading
+    and is never asked or answered." / "Do not combine multiple numbered, multipart, or
+    unrelated questions into one question's text."
+- **Two registrations.** Pi: `pi-runtime/extensions/cypher-ask-user.ts` (in
+  `CYPHER_EXTENSIONS`) registers it through `tools/pi.ts` with `dialogs = ctx.ui`
+  (`select`/`input`) — exactly the RPC path pi-ask-user takes in a Cypher-hosted Pi
+  (`ctx.ui.custom()` is undefined over RPC), so the Pi harness's `extension_ui_request` →
+  `InputRequested` bridge (`crates/harness/src/pi/session/ui.rs`) sees the same requests.
+  Claude: `runtime.ts` registers the same descriptor with `dialogs = dialogUi(self.ask,
+  toolUseId)` (the policyAsk mapping moves into `claude-driver/claude-host.ts`), still wrapped
+  by `translation.wrapAsk` (`driver.ts:384`).
+- **UI and answers unchanged.** Each stage is one `InputRequested` with one
+  `UserInputQuestion` as today: select = options + the freeform sentinel `✏️ Type custom
+  response...`; multi-select = a text prompt listing options under "Options (select one or
+  more):", which the clients turn into checkboxes (`crates/ui/src/composer/wizard.rs:228-262`);
+  the optional comment = a second input stage; a batch = `(i/n) question` in turn. So several
+  questions, options, multi-select, free text and the comment step work as now; answers from
+  another device go through `RespondInput`, Needs you reads `Session::asking`, dead questions
+  stay answerable (`questions.rs`). Shipped clients need nothing.
+- **Delete** `pi-ask-user` (package.json, `RECOMMENDED` in `crates/engine/src/pi/packages.rs:102`,
+  pruned from `settings.json` by `prune_stale_managed_packages`), `claude-driver/ask-user.ts`
+  and the `askUserTool(registered)` stub (`pi-runtime/tools/ask-user.ts:27-35`). `cypher-translation`
+  keeps finding the tool by name (`features/translation.ts:1558`).
+- Tests: `tools/fixtures/pi-ask-user-0.17.2.json` snapshot of pi-ask-user's model-facing
+  registration, asserted byte-identical to the new Pi registration
+  (`pi-registrations.staged.test.mjs`) and to the Claude descriptor's name/description/schema;
+  `askUserDialogs` cases on both adapters (single, batch, multi-select, freeform, comment
+  skipped/blank, cancel, timeout); harness `ui.rs` tests unchanged; the step 5 live checklist
+  answers a batch from iOS on both runtimes.
+
+## 5. Custom commands
+
+### 5.1 Storage and sync
+
+Registry kind `customCommands` (`KIND_CUSTOM_COMMANDS`, `crates/proto/src/commands.rs` new),
+one row per command, written and read with the registry's generic records
+(`put_record`/`read_records`, `crates/doc/src/registry.rs`, as `memoryStores` and
+`botShortcuts`), so every device of the account has them. Row:
+`{name, description, argumentHint?, body, scope: "you" | {"project": spaceId}, createdAt,
+updatedAt}`; `body` ≤ 8 KiB (the registry refuses rows over 14 Ki). Older clients never read
+the kind.
+
+### 5.2 Expansion
+
+In the engine, on the host that runs the chat (§2.6 `Custom`): the user entry keeps
+`/name args`; the runtime gets the expanded body as `agent_prompt`, so every runtime — Claude
+included — sees plain text. Args follow Pi's prompt templates exactly (Pi
+`dist/core/prompt-templates.js:11-100`, `parseCommandArgs` and `substituteArgs`): quoted argument splitting; `$1…$9`, `$@` and
+`$ARGUMENTS` for all, `${N:-default}`, `${@:-default}`, `${@:N}`, `${@:N:L}`; no recursive
+substitution. Ported to `crates/engine/src/commands/templates.rs`, pinned by
+`protocol/vectors/command-templates-v1.json`, also run against Pi's `substituteArgs` in a
+staged test so the two never differ. No shell (`!cmd`) or `@file` expansion.
+
+### 5.3 Names
+
+`^[a-z][a-z0-9-]{0,31}$`. Built-in table names and their aliases are reserved (save refused:
+"`/goal` is a Cypher command"). A project command shadows a "you" command of the same name in
+that project's chats. A runtime-private name (e.g. `perm`) may be reused; the custom one wins
+in the menu and in routing.
+
+### 5.4 UI
+
+Desktop Settings → Commands gains "Your commands": list, editor (name, description, argument
+hint, scope, body with the placeholder help and a preview for sample arguments), delete. RPCs
+`SaveCustomCommand`/`DeleteCustomCommand` (forwardable; registry write). The `/` menu lists
+them under the group `yours` ("Your commands") on both clients, both runtimes; iOS lists and
+runs them, no editor.
+
+### 5.5 Existing command files
+
+`~/.claude/commands/*.md`, `<project>/.claude/commands/*.md`, Pi's `<agent dir>/prompts/*.md`
+and `<cwd>/.pi/prompts/*.md` (and Pi skills) are per-device files. Settings → Commands shows
+them read-only under "Files on <device>" (host RPC `ListCommandFiles`), each with Import: a
+one-time copy into a synced custom command (frontmatter `description` and `argument-hint`
+kept; CC's `allowed-tools`, `model`, `!` and `@` lines dropped with a warning naming them).
+Pi templates and skills keep running on Pi chats as private rows (§2.3) until imported.
+
+## 6. Implementation plan
+
+### Step 2 — command table + clients
+
+- Proto: `SlashCommand` fields, `CommandChoice`, `CommandKind` (§2.4); `ListModelsParams`
+  `chatId`, `table`.
+- Engine: `crates/engine/src/commands/{table,route}.rs`; `dispatch_inner` routing; engine-run
+  `/permissions`, `/fast` (Pi `Harness::set_fast_mode`: `/fast on|off` to a live Pi, else the
+  next start; `cypher-fast-mode.ts` accepts `on|off`); class-3 replies; legacy vs table replies.
+- Driver: `nativeCommands` guard (§2.3). Rust start config field.
+- Desktop and iOS: rows from the table, greyed rows, actions folded into rows, Settings →
+  Commands "Pi only" group.
+- Tests: §2.5 vectors on engine, proto, ui, iOS; engine it `routes_each_class` (Pi + fake
+  driver: class 1 never reaches the harness, class 2 does, class 3 replies, Steer route);
+  driver test: `/context` refused, `/compact` and `/tmp/x` passed; old-client decode
+  (`crates/doc/tests/old_client_decode.rs` gains a table row); live: `/context` on a real CC
+  session is refused, a path-led message is answered.
+
+### Step 3 — `/goal` in the engine, drop pi-goal
+
+- `crates/proto/src/goal.rs`, `SessionDoc::{goal,set_goal}`, `command_author::GOAL`,
+  `AssistantMessageCompleted.usage`, `AgentEvent::Compacted`, RPCs `SetChatGoal`,
+  `NoteComposing`, agent method `GoalTool`.
+- Engine `crates/engine/src/goal/` (state machine, prompts ported verbatim, limits, errors,
+  timers, boot rearm, carry-over); `pi-runtime/tools/goal.ts`, `extensions/cypher-goal.ts`,
+  driver registration; clients' goal strip and confirm sheet; Settings → Agents → Goals.
+- Delete `@narumitw/pi-goal` (package.json, `RECOMMENDED`, prune).
+- Tests: engine unit tests per transition (start/edit/pause/resume/clear/replace, stale ids,
+  contradictory summary, blocker < 3 turns, wait clamp, deadline rearm after restart, provider
+  error → quiet wait, usage limit, overflow → blocked, limits, no-progress fingerprint,
+  typing lease hold, open-question hold, single flight under duplicate `Done`); engine it on
+  both runtimes (fake Pi, fake driver) running a goal to `goal_complete`; carry-over from a
+  Pi session fixture with a pi-goal `goal-state`; prompt texts equal pi-goal's (fixture
+  generated from the 0.55.0 sources); tool schema fixture vs pi-goal 0.55.0; ui + iOS goal
+  strip tests; live: a three-continuation goal on Pi (mock provider) and on Claude.
+
+### Step 4 — `ask_user` and custom commands, drop pi-ask-user
+
+- §4 and §5. Tests listed there, plus: template vector on Rust and Pi; registry round trip of
+  `customCommands`; engine it expansion on both runtimes; name clash refusal; import of a CC
+  and a Pi file; iOS lists and runs a custom command.
+
+### Step 5 — parity fixes + full verification
+
+- §1.2 plan: prompt blocks (file references, chat rendering, context files, explain) on
+  Claude; `/explain` and `/scripts` class 1 on Claude; `codemode` tool on Claude with nested
+  policy.
+- Tests: driver test asserting the exact `systemPrompt.append` (order, bytes, stable across
+  resumes); `/explain on` on Claude reaches the model as a note; codemode nested `bash` that
+  needs approval asks; vector flips (`explain`, `scripts` class 1 on Claude).
+- Full gates (workspace tests, npm, package staged suites, CypherTests) and a live checklist:
+  every table row on both runtimes from desktop and iOS, a goal across an engine restart,
+  `ask_user` batch answered from the phone, a custom command on both runtimes, shipped
+  desktop 0.4.10 and iOS 51 against the new host.
+
+## 7. Open questions for the owner
+
+Decided by default; please confirm or overrule.
+
+1. **Web search names**: each runtime keeps its native model-facing names (`web_search`/
+   `url_context` on Pi, `WebSearch`/`WebFetch` on Claude); `web_search` is the one Cypher name
+   in profiles, policy and tool kinds. Identical model-facing names would cost a Claude process
+   per search.
+2. **Claude Code's own commands never run** (blocked, not just hidden), `/compact` excepted.
+3. **Pi-private commands** stay hidden but can be turned on for Pi chats in Settings →
+   Commands, and still run when typed on Pi.
+4. **Goal after an engine restart** continues by itself (pi-goal would wait).
+5. **Goal replacement** needs the client's confirm (`--replace`); typed `/goal x` over an
+   unfinished goal is refused.
+6. **Wall-time limit** `--time`, off by default.
+7. **Typing hold**: an 8 s lease, renewed every 3 s while the draft is non-empty and focused.
+8. **Old pi-goal goals** are carried over as paused, never resumed automatically.
+9. **No `/translate` or `/model`** commands (the chips and the picker already do it).
+10. **`/export-html` on Claude** stays class 3 (an engine-side export of the chat doc is
+    possible later).
+11. **Skills on Claude chats** are class 3 until imported as custom commands; the engine does not
+    expand Pi skills itself.
+12. **Custom commands**: a project command shadows a "you" command; no `!cmd` or `@file`.
+13. **Blocked goals** surface in the goal strip and the chat's normal notification, not in Needs
+    you.
+14. **`ask_user` keeps the staged wire** (one question per `InputRequested`) rather than one
+    structured card; a structured card would change every client.
+15. **Goals only in top-level chats** (not child chats, bot threads, memory passes, side chats).
+16. **Codemode on Claude** scripts Cypher's own tools only, not CC built-ins or owner MCP tools.
+17. **`/permissions` on native chats** becomes a normal command (today Pi-only on both clients).
+18. **Forks and rewinds** don't copy a goal.
+
+## Facts in the brief that did not hold
+
+- `pi-runtime/node_modules` does not exist in the worktree (nor at `6a03a72f`); pi-goal,
+  pi-ask-user, pi-web-search and Pi were read from the step 5 Runtime tarball.
+- "translation" and "model" are not commands; there is no `/translate` or `/model` anywhere.
+- `/fast` is not a listed command on native chats: it is each client's own action
+  (`Action::FastMode`, `SlashMenu.fastCommand`) calling `SetChatFastMode`.
+- The driver's `ask_user` port is two files (`claude-driver/ask-user.ts` and the dialog flow in
+  `tools/ask-user.ts`); Pi uses pi-ask-user's own registration.
+- Native chats get neither codemode nor file references — and also no chat-rendering block, no
+  context files and no `/explain`, although [runtimes.md](runtimes.md) §7 lists them in the
+  Claude `append`.
+- `AgentEvent::AvailableCommands`'s comment says the engine caches the list per harness
+  (`crates/proto/src/agent.rs:683-686`); nothing in the engine reads it.
+- Web search is two implementations with two names per runtime (four tools), not one name
+  today.
