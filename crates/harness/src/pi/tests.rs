@@ -94,11 +94,13 @@ fn synthesized_commands_dedup_against_the_probe() {
             name: "compact".into(), // extension wins: no synthesized twin
             description: "Compact the session".into(),
             input_hint: None,
+            ..Default::default()
         },
         SlashCommand {
             name: "skill:brave-search".into(),
             description: "Web search via Brave".into(),
             input_hint: None,
+            ..Default::default()
         },
     ];
     let commands = synthesize_commands(&probe);
@@ -124,6 +126,7 @@ fn discovered_extension_commands_are_advertised() {
         name: "compact-ui-config".into(),
         description: "Interactive compact-ui settings".into(),
         input_hint: None,
+        ..Default::default()
     }];
     let commands = synthesize_commands(&probe);
     let names: Vec<&str> = commands.iter().map(|c| c.name.as_str()).collect();

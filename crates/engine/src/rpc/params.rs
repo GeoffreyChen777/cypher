@@ -28,6 +28,19 @@ pub(super) struct ListModelsParams {
     pub(super) harness: HarnessId,
 }
 
+/// `ListCommands` (docs/design/commands.md §2.4): `table: 1` asks for the
+/// whole command table of the chat's runtime; without it (every shipped
+/// client) the reply is the harness's own list, as before.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ListCommandsParams {
+    pub(super) harness: HarnessId,
+    #[serde(default)]
+    pub(super) chat_id: Option<String>,
+    #[serde(default)]
+    pub(super) table: Option<u32>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct PiSessionModesParams {

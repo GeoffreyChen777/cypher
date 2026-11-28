@@ -485,6 +485,7 @@ impl Harness for DeviceCatalog {
             name: format!("{}-command", self.0),
             description: String::new(),
             input_hint: None,
+            ..Default::default()
         }])
     }
     async fn run(

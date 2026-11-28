@@ -403,6 +403,7 @@ pub(crate) fn parse_commands(value: Option<&serde_json::Value>) -> Vec<SlashComm
                     .and_then(|i| i.get("hint"))
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                ..Default::default()
             })
         })
         .collect()
@@ -426,11 +427,13 @@ mod tests {
                     name: "compact".into(),
                     description: "Compact the session".into(),
                     input_hint: None,
+                    ..Default::default()
                 },
                 SlashCommand {
                     name: "goal".into(),
                     description: "Set a goal".into(),
                     input_hint: Some("the goal".into()),
+                    ..Default::default()
                 },
             ]
         );

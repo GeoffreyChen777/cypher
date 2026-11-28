@@ -84,6 +84,13 @@ pub const NATIVE_COMMANDS: [(&str, &str, Option<&str>); 5] = [
     ),
 ];
 
+/// The Claude Code commands a native chat runs (class 2 in the command
+/// table, docs/design/commands.md §2.2): the driver passes these to CC as a
+/// prompt and refuses every other command CC lists (`/clear`, `/model`,
+/// `/goal`, …, §2.3), which would change state behind Cypher's back. Sent
+/// in the start config as `nativeCommands`.
+pub const CC_COMMANDS: [&str; 1] = ["compact"];
+
 /// The reasoning levels the driver maps onto CC's effort/thinking budget.
 const LEVELS: [ReasoningLevel; 5] = [
     ReasoningLevel::Low,
@@ -236,6 +243,7 @@ impl Harness for ClaudeHarness {
                 name: (*name).to_owned(),
                 description: (*description).to_owned(),
                 input_hint: hint.map(str::to_owned),
+                ..Default::default()
             })
             .collect())
     }

@@ -94,6 +94,23 @@ impl DocHost {
         entry: &SessionCommandEntry,
     ) -> Result<(SessionCommandStatus, Option<String>), EngineError> {
         let chat_id = &handle.chat_id;
+        // An engine-run command changes the chat (its permission level):
+        // only a person's message runs one, never words the engine's own
+        // agents wrote (a plan's prompt, a routine's, a peer's;
+        // docs/design/commands.md, Step 2 notes).
+        let prompt = match &entry.payload {
+            SessionCommandPayload::Run { request, .. } => Some(request.prompt.as_str()),
+            SessionCommandPayload::Steer { prompt, .. } => Some(prompt.as_str()),
+            _ => None,
+        };
+        if entry.author.is_some()
+            && let Some(name) = prompt.and_then(crate::commands::engine_command_name)
+        {
+            return Ok((
+                SessionCommandStatus::Rejected,
+                Some(format!("/{name} runs only when a person sends it")),
+            ));
+        }
         match &entry.payload {
             SessionCommandPayload::Run {
                 request,

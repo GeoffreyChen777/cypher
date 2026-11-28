@@ -10,6 +10,7 @@
 
 mod auth;
 pub mod bots;
+pub mod commands;
 mod core;
 mod device_identity;
 pub mod device_trust;

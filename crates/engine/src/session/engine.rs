@@ -47,6 +47,7 @@ use crate::util::{new_id, now_ms};
 
 use crate::util::lock;
 
+mod commands;
 mod live_level;
 pub(crate) mod questions;
 mod recovery;
@@ -955,6 +956,25 @@ impl SessionsEngine {
         mut message_id: Option<String>,
         startup_retry: bool,
     ) -> Result<String, EngineError> {
+        // A table command the engine answers itself (docs/design/commands.md
+        // §2.6): class 1 engine-run and class 3 rows never start a turn. A
+        // workspace thread's refusal comes first, as for any command.
+        if let Some(route) = self.engine_route(harness_id, &request.prompt) {
+            if let Some(chat) = self
+                .inner
+                .workspace()
+                .and_then(|ws| ws.chat(chat_id).ok().flatten())
+            {
+                crate::bots::refuse_widening_command(&chat, &request.prompt)?;
+            }
+            return self.answer_command(
+                chat_id,
+                &request.prompt,
+                agent_prompt.as_deref(),
+                message_id,
+                route,
+            );
+        }
         // Read before stripping: the transcript shows the quote the user saw.
         let comments = MessageComment::from_agent_prompt(agent_prompt.as_deref().unwrap_or(""));
         let mut agent_prompt = agent_prompt_for(harness_id, agent_prompt);

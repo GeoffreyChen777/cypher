@@ -177,6 +177,9 @@ impl StartConfig {
                 "botToolsModule": self.bot_tools_module,
                 "memoryToolsModule": self.memory_tools_module,
                 "translation": null,
+                // docs/design/commands.md §2.3: the only Claude Code commands
+                // the driver passes through; it refuses CC's others.
+                "nativeCommands": super::CC_COMMANDS,
             }
         })
     }

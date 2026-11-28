@@ -39,6 +39,7 @@ pub struct TestHarness {
     run: Box<RunFn>,
     live_levels: Option<LiveLevels>,
     fast_modes: Option<FastModes>,
+    commands: Vec<cypher_proto::SlashCommand>,
 }
 
 /// The `/` menu Fast mode toggles a harness was given: (chat id, enabled).
@@ -65,7 +66,14 @@ impl TestHarness {
             run: Box::new(run),
             live_levels: None,
             fast_modes: None,
+            commands: Vec::new(),
         }
+    }
+
+    /// What the harness lists for `ListCommands` (a Pi's discovery).
+    pub fn commands(mut self, commands: Vec<cypher_proto::SlashCommand>) -> Self {
+        self.commands = commands;
+        self
     }
 
     /// Apply levels to live runs (as Pi does), recording each into `log`.
@@ -120,6 +128,9 @@ impl Harness for TestHarness {
     }
     async fn models(&self) -> Result<Vec<Model>, HarnessError> {
         Ok(vec![])
+    }
+    async fn commands(&self) -> Result<Vec<cypher_proto::SlashCommand>, HarnessError> {
+        Ok(self.commands.clone())
     }
     fn apply_level(&self, chat_id: &str, level: SandboxLevel) -> bool {
         let Some(log) = &self.live_levels else {

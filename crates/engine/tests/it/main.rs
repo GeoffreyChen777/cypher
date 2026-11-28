@@ -74,6 +74,7 @@ mod turns {
     mod claude_subscription_routes;
     mod command_dismissal;
     mod command_signatures;
+    mod commands_table;
     mod context_recovery;
     mod crash_outbox_recovery;
     mod e2e;

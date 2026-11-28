@@ -315,7 +315,14 @@ pub struct TodoItem {
 
 /// A slash command advertised by the agent: typed as
 /// `/name` at the start of the composer, sent to the agent as prompt text.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// The fields after `input_hint` come from the engine's command table
+/// (docs/design/commands.md §2.4, `protocol/vectors/commands-v1.json`) and
+/// are only filled in a `ListCommands {table: 1}` reply. Every one is
+/// optional and skipped when empty, so a shipped client (desktop 0.4.10,
+/// iOS build 51), which decodes the first three fields only, reads the same
+/// row it always did.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SlashCommand {
     pub name: String,
@@ -324,6 +331,68 @@ pub struct SlashCommand {
     /// Placeholder hint for the command's argument, when it takes one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_hint: Option<String>,
+    /// Whose command it is; `None` in a legacy (harness-only) list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<CommandKind>,
+    /// Why the chat's runtime can't run it (class 3): shown greyed with this
+    /// reason; choosing it sends nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
+    /// The named choices typed after the command (`on`, `off`, …).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<CommandChoice>,
+    /// The menu group it is listed under (`conversation`, `agentModes`,
+    /// `subagents`, `skills`, `yours`, `other`, `settingsShortcuts`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// A glyph key both clients map (`flag`, `bolt`, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Which fact of the chat the row's badge shows (`goal`, `fast`,
+    /// `scripts`, `orchestrate`, `explain`, `context`, `subagents`,
+    /// `permission`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    /// Listed with nothing typed until the owner turns it off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shown_by_default: bool,
+    /// Where it runs (`engine`, `shared`, `client`, `pi:…`, `claude:…`);
+    /// informational.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+}
+
+/// Whose command a [`SlashCommand`] row is (docs/design/commands.md §2.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CommandKind {
+    /// Class 1: Cypher's own, one behaviour on every runtime.
+    Cypher,
+    /// Class 2: one Cypher name, each runtime's own implementation.
+    Runtime,
+    /// The owner's custom command (§5).
+    Custom,
+    /// A runtime's own command outside the table (§2.3): hidden unless the
+    /// owner turns it on.
+    Private,
+    /// A kind a later host sends.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One named choice of a command (`/orchestrate on`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandChoice {
+    pub value: String,
+    /// Shown instead of `value` when set (a permission level's name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub description: String,
+    /// More text follows the choice (`/goal edit <objective>`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub takes_text: bool,
 }
 
 /// How a subagent run was launched (pi `cypher.subagents.v1` status protocol,

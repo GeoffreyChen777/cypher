@@ -37,6 +37,7 @@ pub(super) fn synthesize_commands(discovered: &[SlashCommand]) -> Vec<SlashComma
             name: name.to_owned(),
             description: description.to_owned(),
             input_hint: Some(hint.to_owned()),
+            ..Default::default()
         });
     }
     commands

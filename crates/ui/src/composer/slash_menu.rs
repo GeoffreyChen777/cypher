@@ -644,6 +644,7 @@ mod tests {
             name: name.into(),
             description: String::new(),
             input_hint: None,
+            ..Default::default()
         }
     }
 
