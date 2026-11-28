@@ -212,20 +212,27 @@ chmod 755 "$STAGE/bin/node" "$STAGE/bin/pi" "$STAGE/bin/npm"
 # forward-compatible repair tooling.
 printf '{\n  "packages": []\n}\n' >"$STAGE/defaults/settings.json"
 
-node - "$SPEC/package.json" "$STAGE/runtime.json" "$RUNTIME_VERSION" <<'NODE'
+node - "$SPEC/package.json" "$STAGE/npm/node_modules" "$STAGE/runtime.json" "$RUNTIME_VERSION" <<'NODE'
 const fs = require("fs");
+const path = require("path");
 const spec = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
 const dependencies = { ...spec.dependencies };
 const piVersion = dependencies["@earendil-works/pi-coding-agent"];
-// Pi itself and the Landstrip sandbox runner ship in the bundle but are not
-// Pi packages: only the rest are registered as plugins. So are the Claude
-// driver's own libraries (the Agent SDK and zod, imported by claude-driver/).
-const DRIVER_LIBRARIES = new Set(["@anthropic-ai/claude-agent-sdk", "zod"]);
+// The plugins are the bundled dependencies that are Pi packages, by Pi's own
+// test: a `pi` object in their package.json (pi-coding-agent's readPiManifest).
+// Pi itself and its libraries, the Landstrip sandbox runner and the Claude
+// driver's libraries (the Agent SDK, zod) ship in the bundle but carry none.
+// scripts/ci/release.py applies the same rule to the archive.
 for (const name of Object.keys(dependencies)) {
-  if (name.startsWith("@earendil-works/") || name.startsWith("@landstrip/") || DRIVER_LIBRARIES.has(name)) delete dependencies[name];
+  const installed = JSON.parse(fs.readFileSync(path.join(process.argv[3], name, "package.json"), "utf8"));
+  if (installed.version !== dependencies[name]) {
+    throw new Error(`${name}: installed ${installed.version}, pinned ${dependencies[name]}`);
+  }
+  const pi = installed.pi;
+  if (!(pi && typeof pi === "object" && !Array.isArray(pi))) delete dependencies[name];
 }
-fs.writeFileSync(process.argv[3], JSON.stringify({
-  version: process.argv[4],
+fs.writeFileSync(process.argv[4], JSON.stringify({
+  version: process.argv[5],
   piVersion,
   plugins: dependencies,
 }, null, 2) + "\n");
