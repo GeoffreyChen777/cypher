@@ -1470,3 +1470,97 @@ Serve the archive with a `manifest.json`. Seed the dev instance from the copy, o
 `migrate_a_copy_of_real_data` into a fresh dir. A dev instance with a real model will run up
 to nine close passes over the owner's text (Q6). Look at the cards, dividers, History and
 Decisions on both clients. The seal checkpoint POST (no fake Edge) is still untested.
+
+## 19. Step 4 part B notes (live on the desktop and the iOS simulator)
+
+Branch `cypher/runtime-refactor-segments`, commit only, 2026-11-28 (20:00–22:10 UTC). Screenshots:
+`~/.cypher-development/runtime-segments/shots/` (`s*` desktop, `ios-*` phone; `*.txt` are the
+phone's element dumps); helper scripts and logs: `~/.cypher-development/runtime-segments/partB/`.
+
+### 19.1 Setup
+
+- Private instance `runtime-segments` in **dev** mode (`~/.cypher-development/dev-{engine,ui}-runtime-segments`),
+  real Pi harness, built from this branch with `development,dev-capture`; a local Edge (`apps/edge`,
+  `wrangler dev` on 127.0.0.1:27640, `node_modules` symlinked from the main checkout and removed
+  after, with its `.wrangler` state); nothing dialled a remote Edge.
+- Runtime: part A's archive, byte for byte, served by `python3 -m http.server` on 127.0.0.1:27721
+  with the package's `cypher-pi-runtime-1.5.2.6-macos-arm64.json` as `manifest.json`
+  (`minimumCypherVersion` lowered to 0.4.10 in that copy only: this build is 0.4.10). A fresh
+  engine data dir installed it through `InstallPi`; the installed `policy/grants.ts` is
+  byte-identical to the archive's (the grants seed).
+- Two workspaces: **Haiku desk** (the owner's Claude subscription, Claude Haiku 5.5 at Low, native
+  runtime) and **Mock desk** (mock harness; replies from `CYPHER_MOCK_RULES`). Synthetic content
+  only; the real-data copy of part A was not opened. Short idle: the per-workspace setting itself
+  (`updateBot` `topics.idleMinutes` 2 and 1 over RPC; the clients offer 2 h–24 h), so no env
+  override was added. About 15 short Haiku turns and 7 close passes in all.
+- Phone: the CypherDev bundle built from this branch on the iPhone 18 Pro Max simulator
+  (`8271FE85-…`), driven by `ScreenshotRigUITests` (scheme `CypherUI`); shots by the rig or
+  `simctl io screenshot`.
+
+### 19.2 Checklist
+
+*Seen* = observed live (screen, or the engine rows/logs named); *tested only* = covered by tests.
+
+| # | Item | Result |
+| --- | --- | --- |
+| 1 | Rollover by idle and by `/topic` / New topic; folded card; divider | **Seen, both clients.** Idle: Mock desk after 1 min (`s04-mock-rollover-idle`: card "Topic 1 · 28 Nov 20:09–20:10 · 11 messages · Summarizing… · Show conversation · 1 decision", divider "New topic · Sat 28 Nov, 20:11 after 1 min quiet"), Haiku desk after 2 min (`s08-haiku-topic2-answers`). `/topic` typed on the desktop (greyed at first, `s10-slash-topic-menu`, §19.3 d′; after the fix `s13-slash-topic-enabled`, `s14-desktop-topic-command-rolled`), the header's New topic (`s15-new-topic-button-hover`, `s17-summarized-card`), New Topic from the phone's workspace menu (`ios-06b-workspace-menu`, `ios-08-new-topic-from-phone`, also seen on the desktop as "you started it"). Phone timeline: `ios-04-haiku-topic3`. The seal's checkpoint POST (untested in part A) ran against the local Edge on every rollover ("topic sealed with a checkpoint … seq_covered=…"). |
+| 2 | The new topic's digest: a running plan and a recorded decision | **Seen.** Haiku recorded the owner's decision live with `record_decision` ("Recorded: Atlas ships on Friday, not Monday (decision d-b67c203e18)", `s07-haiku-topic1`); the divider's "What the agent started with" shows the frozen block with it (`s06-mock-digest-open`). A running plan is, by design, in the per-turn block, not the frozen one (§5.1): the mock's rule matched `[Workspace now,` + `Plans running: "Cache sweep" (step 2 of 2` in the turn's prompt and answered "BLOCK SEEN" (`s05-mock-topic2`); Haiku answered "Waiting for approval: Launch checklist" from the block. Fixes found here: §19.3 a, b. |
+| 3 | The model answers from the digest and from search | **Seen** (Haiku, native). "Without looking anything up": the ship day with the decision's id and words, and the plan waiting for approval, no tool calls. "Quote my exact words" about something only said in topic 1: `search_history` then `read_history`, the exact sentence (`s08-haiku-topic2-answers`, chips "Read 1 session · searched 1 time"). |
+| 4 | A folded topic opened, loaded lazily | **Seen.** Desktop: the panel opens the topic's transcript (`s09-desktop-folded-topic-panel`; the engine joined the closed topic's room on open). Phone: the board page pulled the doc over HTTPS (`GET /chat2/<id>/rows` + `/checkpoint`) — and then hung for most topics (§19.3 f); after the fix `ios-18-mock-topic1-page-fixed`, `ios-11-topic1-page`. |
+| 5 | History search jumping to an old message | **Seen.** Desktop: History panel, hits grouped by topic, words in bold (`s18-desktop-history-search`); a hit in topic 1 opens its panel at the message with the find highlight (`s19-desktop-history-jump`). Phone: `.searchable` list (`ios-22-history-search`), a tap opens topic 1's page at the message (`ios-23-history-jump`). |
+| 6 | Decisions page: edit and undo on each platform | **Seen.** Desktop: Edit (`s21d`, `s21f`, failed first: §19.3 e), Undo, "Undone (1)" (`s22-desktop-decision-undone`). Phone: context menu → Edit alert → Save (`ios-26a`, `ios-26b`), Undo (`ios-27b`), "Undone (2)" (`ios-27c-undone-list`); each edit and undo reached the engine's row (`edit`, `undo` fields read back over RPC). |
+| — | The close pass on a native Claude workspace | **Failed, then fixed and seen** (§19.3 c, d): all four Haiku topics got titles and summaries; one caught a decision from the topic (source "from the topic's summary"). The mock workspace's passes ended in the engine's fallback after three tries, as designed (`ios-18`). |
+
+### 19.3 Fixes (commit only)
+
+| Commit | What |
+| --- | --- |
+| `24cef283` | **a.** An untitled topic is named once in what the model reads: the digest line, `search_history`'s labels and the close pass's request said `Topic 9 · … · "Topic 9"`. Tests: digest units (untitled, titled), `search_reaches_every_topic`. |
+| `8c84c16a` | **b.** The new topic's digest named the topic just closed by a bare day (`Topic 1 · 28 Nov`): the digest is written (step 3) before the closed row's dates are published (step 4). It now reads them from the doc. Test: `idle_gap_starts_a_new_topic` (fails without). |
+| `d23c0a31` | **c.** A close pass (and a memory pass, same code) ran on Pi with the closed chat's model id; a native Claude chat's id is Claude Code's, so every pass failed "No API key found for the selected model". `memory::passes::pass_launch` carries the source chat's runtime (harness + `claude-sdk` marker). The ended pass's reason is now logged. Tests: `a_pass_runs_on_its_sources_runtime`, `idle_gap_starts_a_new_topic` asserts the pass ran on Claude Code for a native workspace (fails without). |
+| `076a3af6` | **d.** The agent socket answered `BotTool` only for a workspace's own chats, so a close pass's `record_decision` / `finish_topic` were refused ("Workspace tools answer only a workspace's own runs on this device") on every runtime: no topic had ever been summarized outside the test rig, whose harnesses called the full RPC. A close pass's chat (`memory.topic`) is now let through (its handler allows only its tools). The topics rig now reaches its tools through `agent_rpc_service()` (four tests failed that way before the fix). |
+| `82b28127` | **e.** Desktop Decisions: Edit did not focus its field (typing went nowhere) and Enter did nothing; now focused, Enter saves. Test: `the_decisions_page_edits_undoes_and_restores` (focus asserted, saves by Enter). |
+| `b87653d0` | **d′.** `/topic` was greyed in every `/` menu, the workspace's own chat included: neither client named its chat in `ListCommands`, and without a chat the host greys `/topic`; a typed `/topic` + Enter then did nothing on the desktop. Both clients now send `chatId` (desktop `list_commands_params`, the cache keyed by host and chat; iOS `WorkspaceStore.listCommandsParams`). Tests: `list_commands_params_name_the_chat`, `testTheListingNamesTheChat`; seen enabled on both (`s13-slash-topic-enabled`, `ios-05-slash-topic`). |
+| `912b48e3` | **f.** iOS: an earlier topic's page hung the app at "Opening the topic…" (main thread at 100 %, `TranscriptView: __scrollPosition changed` every ~3 ms in SwiftUI's change log). The page had no composer to report the transcript's bottom line, so every geometry change re-jumped to the last row. The page reports its bottom edge as `SessionView` and `SideChatSheet` do. Seen fixed on three topics; no automated test (a SwiftUI layout loop; the demo data has no topics). |
+| `586cfde2` | A fallback summary lower-cased the ended plan's title (`"quarterly cleanup" done`). Unit test. |
+| `47e8a055` | `/topic` in a topic where nothing has been said closed an empty topic (an empty card and a close pass over nothing); it now answers "This topic is new: just write here." Test: `owner_topic_command`; seen (`s23-empty-topic-command`). |
+
+### 19.4 Seen, not fixed
+
+- The desktop's History jump highlights only the query's first word ("teal" of "teal banner").
+- A card's "N decisions" counts undone ones too.
+- A card waiting for a retry after a failed pass still says "Summarizing…", and "Summarize again"
+  is refused while it waits ("already on its way").
+- A close pass may record a fact as a decision ("The venue … is the Harbor Room", from the
+  topic's summary); the model's call.
+- iOS: the Haiku workspace's composer first showed "Couldn't load models · Retry" (Pi's cold
+  `ListModels` took 9.8 s); Retry worked. Pre-existing; the polish branch's catalog retries cover it.
+- `BotThreadPage` (a hidden thread, read-only) hosts the transcript the same way the topic page
+  did; it was not seen hanging and was left alone.
+- Deleting a native Claude workspace leaves its Claude Code transcripts in `~/.claude/projects`
+  (decision D2); this run's were removed by hand.
+- One full `--test it` run failed `sync::local_first::online_runtime_shutdown_stops_edge_workers_and_retires_the_graph`
+  (passed twice alone; nothing in `sync` changed), another the two known flaky ones of §18.3
+  (both passed alone).
+
+### 19.5 Verification
+
+- `cargo fmt --all --check` clean; `cargo clippy -p cypher-engine -p cypher-ui --all-targets -- -D warnings` clean.
+- `cargo test -p cypher-engine --lib` 501 / 0 / 2; `--test it` 403 / 1 / 3 (the flaky test above),
+  `bots::topics` 20 / 0 / 1 after every engine fix; `cypher-ui` lib 1308 / 0 / 1.
+- CypherTests on `8271FE85` 797 / 0 / 0; `swift-format lint --strict` clean on every Swift file changed.
+- Not rerun: `npm test` in `pi-runtime/` and the package (no Runtime file changed), the other crates.
+- The memory-pass half of `d23c0a31` is tested only (no memory pass ran live).
+
+### 19.6 Facts in the brief that did not hold
+
+- "Local mode": the phone needs the dev profile's Edge; the instance ran in dev mode against a
+  loopback Edge (as in commands.md §12.6).
+- "Add a debug-only env override if no short idle setting exists": the workspace's own setting
+  takes any number of minutes over `updateBot`; none was needed.
+- "The digest at the new topic's start shows a running plan": running plans are in the per-turn
+  block, not in the frozen block the divider shows (§5.1); checked through the turn's prompt.
+- The `Topic 9 … "Topic 9"` repetition was in three places, not only the digest (§19.3 a).
+- Cleanup: both workspaces were deleted through the engine (`deleteBot`; 0 chats left), the
+  instance, the file server and the local Edge stopped, the CypherDev app closed; the simulator
+  was already booted and stays booted.
