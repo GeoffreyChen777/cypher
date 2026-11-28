@@ -168,6 +168,9 @@ impl Rig {
         let held: Held = Arc::default();
         let pass: Arc<Mutex<PassMode>> = Arc::default();
         let client: Arc<OnceLock<RpcClient>> = Arc::default();
+        // The runs reach their tools as a Runtime does: through the agent
+        // socket's service, which answers only what an agent may ask.
+        let agent: Arc<OnceLock<RpcClient>> = Arc::default();
         let core = support::assemble_with(
             data,
             HarnessId::Pi,
@@ -177,18 +180,19 @@ impl Rig {
                     seen.clone(),
                     held.clone(),
                     pass.clone(),
-                    client.clone(),
+                    agent.clone(),
                 )) as Arc<dyn cypher_harness::Harness>,
                 Arc::new(harness(
                     HarnessId::ClaudeCode,
                     seen.clone(),
                     held.clone(),
                     pass.clone(),
-                    client.clone(),
+                    agent.clone(),
                 )),
             ],
         );
         let _ = client.set(cypher_rpc::memory_client(core.rpc_service()));
+        let _ = agent.set(cypher_rpc::memory_client(core.agent_rpc_service()));
         Self {
             core,
             client,
