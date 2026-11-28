@@ -137,7 +137,7 @@ pub fn tools_for(marker: &cypher_proto::BotChat, bot: Option<&Bot>) -> Vec<Strin
 ///   is `direct`), and a run whose allowlist names neither starts without
 ///   MCP at all (the pi harness passes `--no-mcp`).
 /// - `web_search` and `url_context` (pi-web-search) read the web.
-/// - `ask_user` (pi-ask-user) asks the owner, who is watching this chat.
+/// - `ask_user` (Cypher's, docs/design/commands.md §4) asks the owner, who is watching this chat.
 ///
 /// What they read is untrusted: memory's taint rule holds the run's writes
 /// for review after a web or MCP call, scripts' nested calls included.

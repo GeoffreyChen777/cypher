@@ -95,10 +95,6 @@ const RECOMMENDED: &[(&str, &str)] = &[
         "Codex-compatible coding and review tools.",
     ),
     (
-        "npm:pi-ask-user",
-        "Let the model ask you questions with a choice picker.",
-    ),
-    (
         "npm:@buyong/pi-devin",
         "Use a Devin account as a Pi provider (unofficial). Sign in under Providers.",
     ),
