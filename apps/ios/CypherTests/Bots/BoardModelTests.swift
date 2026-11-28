@@ -192,6 +192,10 @@ final class BoardModelTests: XCTestCase {
         let permission = try XCTUnwrap(PermissionRequest(question), "the session asks a permission prompt")
         XCTAssertEqual(permission.rows.map(\.kind), [.purpose, .command, .pattern, .reason])
         XCTAssertTrue(rows.contains { $0.item == .approval("approval-long") && $0.title.count > 120 })
+        // A routine's run asks two things at once: answered in its card.
+        XCTAssertTrue(rows.contains { $0.item == .asking(chatId: "chat-atlas-routine-standup", workId: nil) })
+        let batch = try XCTUnwrap(demo.sessionStore(for: "chat-atlas-routine-standup").openInputRequest)
+        XCTAssertEqual(batch.questions.map(\.multiSelect), [true, false])
 
         let many = DemoDataset.standard()
         many.addNeedsYouStates(many: true)

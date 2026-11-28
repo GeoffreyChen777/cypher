@@ -2,7 +2,9 @@
 // approval, question with options, plan and answer to review, Atlas gains a
 // session of its own work stopped on a permission prompt (a command to run
 // outside the sandbox, the extension's five options) and an approval with a
-// long action. `-demo-needs-many` adds six more approvals, so the page
+// long action, and its "Stand-up notes" routine asks two things at once (a
+// multi-select, then a typed answer), answered in the card. `-demo-needs-many`
+// adds six more approvals, so the page
 // scrolls. Open with `-route bot:bot-atlas -sheet board:needs`; the
 // permission's own page is `board:asking:work-deps:chat-atlas-w6`.
 
@@ -95,6 +97,7 @@ extension DemoDataset {
                     instructions say never to push without asking first.
                     """,
                 createdAt: now - 3 * minute))
+        addRoutineQuestion(now: now)
         guard many else { return }
         let actions = [
             (
@@ -114,5 +117,51 @@ extension DemoDataset {
                     workId: "work-flaky", action: action, reason: reason,
                     createdAt: now - Int64(30 + ix * 7) * minute))
         }
+    }
+
+    /// A workspace routine's run asking a batch: which projects (several
+    /// may be picked), then anything to add (typed).
+    private func addRoutineQuestion(now: Int64) {
+        let minute: Int64 = 60_000
+        let chatId = "chat-atlas-routine-standup"
+        chats.append(
+            Chat(
+                id: chatId, deviceId: "dev-mac", title: "Stand-up notes", archived: false,
+                cwd: "/Users/dev/.cypher/bots/\(Self.atlasId)", branch: nil, checkoutId: nil,
+                config: ChatConfig(harness: "pi", model: "demo/pi", reasoning: "high", sandbox: "workspace-write"),
+                lastMessagePreview: "Which projects go in today's notes?", lastMessageAt: now - 2 * minute,
+                createdAt: now - 4 * minute, spaceId: nil, lastSeenAt: now - 2 * minute,
+                bot: BotChatMarker(
+                    botId: Self.atlasId, origin: .routine, thread: .routine(routineId: "routine-standup"))
+            ))
+        sessions[chatId] = SessionRow(
+            chatId: chatId, deviceId: "dev-mac", status: .awaitingInput, startedAt: now - 4 * minute,
+            updatedAt: now + 365 * 86_400_000)
+        botRecords.routines.append(
+            BotRoutine(
+                id: "routine-standup", botId: Self.atlasId, name: "Stand-up notes",
+                prompt: "Write today's stand-up notes from yesterday's sessions.",
+                schedule: .daily(time: "09:30", days: [1, 2, 3, 4, 5]), createdAt: now - 3 * 86_400_000,
+                updatedAt: now - 3 * 86_400_000, threadChatId: chatId,
+                lastRun: RunRecord(at: now - 4 * minute, outcome: .running, chatId: chatId)))
+        sessionStore(for: chatId).setEntries([
+            MessageEntry(
+                id: "standup-a", role: .assistant,
+                parts: [
+                    .text(id: "t1", text: "Three projects moved yesterday. Before I write the notes:"),
+                    .input(
+                        id: "standup-ask", requestId: "standup-ask",
+                        questions: [
+                            UserInputQuestion(
+                                id: "projects", header: "Projects",
+                                question:
+                                    "Which projects go in today's notes?\n\nContext:\nEach had commits yesterday.",
+                                options: ["cypher", "webapp", "edge"], multiSelect: true),
+                            UserInputQuestion(
+                                id: "extra", header: "Anything else", question: "Anything to add for the team?",
+                                options: [], multiSelect: false),
+                        ], resolved: false),
+                ], createdAt: now - 2 * minute, deviceId: "dev-mac", status: .complete)
+        ])
     }
 }
