@@ -1596,7 +1596,11 @@
         "toolRow": {
           "category": "deletes-remote",
           "zh": "删除 claude.ai 上已发布的 Artifact",
-          "en": "Delete a published artifact on claude.ai"
+          "en": "Delete a published artifact on claude.ai",
+          "why": {
+            "en": "Once deleted, the link stops working.",
+            "zh": "删除后这个链接就失效了。"
+          }
         },
         "targets": [
           {

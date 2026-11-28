@@ -72,6 +72,35 @@ export interface Assessment {
   concern?: "secret" | "installed-app";
   /** For an installed-app read: the data's path, whose names a consent must say (explicit.ts `checkDataConsent`). */
   data?: string;
+  /** What kind of risk its `kind` is, for the permission card (`categoryOf`, card.ts `CATEGORIES`). Read by nothing that decides. */
+  category?: string;
+}
+
+/**
+ * What kind of risk a finding is, by the words of its `kind` (docs/design/permission-card.md §4.2 rule 2, data): the
+ * first row whose pattern the kind matches. Every danger the classifier names is one of these phrasings (packs.ts
+ * `DANGER`, the constructors here and in core.ts); a kind no row reads gets no category, and the card falls back to
+ * the judge's concern or the request's kind. The card's only reader: no decision reads it.
+ */
+export const KIND_CATEGORIES: readonly { kind: RegExp; category: string }[] = [
+  { kind: /send a secret off this machine|sends a secret off this machine/, category: "leaves-machine" },
+  { kind: /changes the permission system/, category: "permission-system" },
+  { kind: /(deletes|moves) files outside the (project folders|workspace)/, category: "deletes-outside" },
+  { kind: /force-pushes or deletes a remote branch|deletes a remote branch|deletes files on /, category: "deletes-remote" },
+  { kind: /this chat (didn't|did not) (create|start|make)|outside this chat's workspace|whose owner Cypher can't tell|it cannot tell are this chat's/, category: "other-task" },
+  { kind: /installed Cypher app|Cypher's own data/, category: "cypher-data" },
+  { kind: /writes a secret/, category: "sensitive-write" },
+  { kind: /reads or writes a secret|reads a secret|prints the environment/, category: "sensitive-read" },
+  { kind: /known only when it runs|a command line rules can't read|code Cypher can't read/, category: "unreadable" },
+  { kind: /sends (data|files|a message)|publishes|pushes|uploads|releases|deploys|opens a link|gist|other people see|through the GitHub API|repository on GitHub|project on GitLab|repository's (secrets|remotes)/, category: "leaves-machine" },
+  { kind: /download(s)? (code|and runs?)|runs a package|installs|runs as the administrator|how this machine runs|controls apps on this machine|scheduled jobs|system's Python|disk|container with access|Kubernetes cluster|connected device|account's keys|changes permissions of|runs? code later/, category: "machine-setup" },
+  { kind: /deletes|erases|drops|removes|destroys|overwrites|discards|raw data|rewrites|stops/, category: "deletes" },
+];
+
+/** The category of a finding's kind (`KIND_CATEGORIES`), if a row reads it. */
+export function categoryOf(kind: string | undefined): string | undefined {
+  if (!kind) return undefined;
+  return KIND_CATEGORIES.find((row) => row.kind.test(kind))?.category;
 }
 
 /**

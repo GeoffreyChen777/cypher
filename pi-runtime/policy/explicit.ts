@@ -671,7 +671,7 @@ function readLineTargets(commands: readonly TargetCommand[], facts: TargetFacts)
 }
 
 /** A target from an entity the table read, with what the command does to it. */
-function targetOf(entity: Entity, action: string, dir: string | undefined): Target {
+export function targetOf(entity: Entity, action: string, dir: string | undefined): Target {
   const kind: TargetKind = entity.kind === "release" ? "tag" : entity.kind;
   const base = { entity, action, ...(dir !== undefined ? { dir } : {}), ...(entity.repo ? { repo: repoName(entity.repo) ?? entity.repo.toLowerCase() } : {}) };
   switch (entity.kind) {
