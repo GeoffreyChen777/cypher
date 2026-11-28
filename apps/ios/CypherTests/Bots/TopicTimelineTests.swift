@@ -76,12 +76,6 @@ final class TopicTimelineTests: XCTestCase {
         XCTAssertTrue(card.fallback)
         XCTAssertFalse(card.summarizing)
         XCTAssertEqual(card.decisions, 1)
-        let day: Int64 = 86_400_000
-        XCTAssertEqual(TopicDates.span(first: 1_764_230_400_000, last: 1_764_230_400_000 + day, zone: utc), "27–28 Nov")
-        XCTAssertEqual(
-            TopicDates.span(first: 1_764_230_400_000, last: 1_764_230_400_000 + 5 * day, zone: utc), "27 Nov – 2 Dec")
-        XCTAssertEqual(topicQuietWords(30 * 60_000), "30 min")
-        XCTAssertEqual(topicQuietWords(72 * 3_600_000), "3 days")
     }
 
     func testALegacyRangeShowsOnlyItsEntries() {
@@ -139,14 +133,22 @@ final class TopicTimelineTests: XCTestCase {
         XCTAssertNil(records.plan(forCall: "call-9", chatId: "c1", title: "Ship"))
     }
 
-    /// The decision tools read as quiet chips, the decision as the detail.
+    /// The decision tools read as quiet chips, the decision as the detail
+    /// (the proto's tool table; tool-kinds-v1.json names the chips).
     func testTheDecisionToolsAreQuietChips() {
         let record = RenderToolCall(tag: "unknown", fields: ["name": "record_decision", "decision": "Ship via PR"])
         XCTAssertEqual(record.chipLabel, "Decision recorded")
         XCTAssertEqual(record.chipDetail, "Ship via PR")
         XCTAssertEqual(record.chipSymbol, "flag")
         let list = RenderToolCall(tag: "unknown", fields: ["name": "list_decisions"])
-        XCTAssertEqual(list.chipLabel, "Decisions")
-        XCTAssertEqual(list.chipDetail, "all")
+        XCTAssertEqual(list.chipLabel, "Checked decisions")
+        XCTAssertEqual(list.chipDetail, "")
+        XCTAssertEqual(list.chipSymbol, "flag")
+        XCTAssertEqual(
+            toolGroupSummary([
+                ToolItem(id: "a", call: record, isError: false, resolved: true),
+                ToolItem(id: "b", call: list, isError: false, resolved: true),
+            ]),
+            "Recorded a decision · looked over your work")
     }
 }

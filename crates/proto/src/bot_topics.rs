@@ -343,6 +343,104 @@ pub fn card_title(segment: &BotSegment) -> String {
     }
 }
 
+// ── Card and divider wording (vector section `labels`; iOS BotTopics.swift) ──
+
+/// A quiet stretch in its largest unit: "N min", "N h", "N days".
+pub fn topic_quiet_words(ms: i64) -> String {
+    let minutes = (ms / 60_000).max(1);
+    if minutes < 60 {
+        format!("{minutes} min")
+    } else if minutes < 48 * 60 {
+        format!("{} h", minutes / 60)
+    } else {
+        format!("{} days", minutes / (24 * 60))
+    }
+}
+
+/// Why a topic started, in a few words, for the divider before it: "after
+/// 7 h quiet", "the last one grew long", "you started it". `prev` is the
+/// topic before it; an idle start's gap is measured from its last entry
+/// (else its close). A legacy range says its gap only.
+pub fn topic_divider_reason(segment: &BotSegment, prev: Option<&BotSegment>) -> Option<String> {
+    let gap = || {
+        prev.and_then(|p| p.last_at.or(p.closed_at))
+            .filter(|last| segment.opened_at > *last)
+            .map(|last| {
+                format!(
+                    "after {} quiet",
+                    topic_quiet_words(segment.opened_at - last)
+                )
+            })
+    };
+    match segment.reason {
+        SegmentReason::Idle => Some(gap().unwrap_or_else(|| "after a quiet stretch".into())),
+        SegmentReason::Size => Some("the last one grew long".into()),
+        SegmentReason::Owner => Some("you started it".into()),
+        // Ranges of the old chat are cut at its quiet stretches.
+        SegmentReason::Migration => gap(),
+        SegmentReason::First | SegmentReason::Unknown => None,
+    }
+}
+
+fn local_time<Tz: chrono::TimeZone>(ms: i64, tz: &Tz) -> Option<chrono::DateTime<Tz>> {
+    chrono::DateTime::from_timestamp_millis(ms).map(|at| at.with_timezone(tz))
+}
+
+/// A topic's span on its card, in `tz`: "27 Nov 08:40–22:05" within a day,
+/// "26–27 Nov" within a month, "30 Nov – 2 Dec" across months, "27 Nov
+/// 08:40" for one time (or a `last` not after `first`).
+pub fn topic_span<Tz: chrono::TimeZone>(first: i64, last: Option<i64>, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let Some(from) = local_time(first, tz) else {
+        return String::new();
+    };
+    let to = last
+        .filter(|last| *last > first)
+        .and_then(|ms| local_time(ms, tz));
+    let Some(to) = to else {
+        return from.format("%-d %b %H:%M").to_string();
+    };
+    if from.date_naive() == to.date_naive() {
+        format!("{}–{}", from.format("%-d %b %H:%M"), to.format("%H:%M"))
+    } else if from.format("%Y-%m").to_string() == to.format("%Y-%m").to_string() {
+        format!("{}–{}", from.format("%-d"), to.format("%-d %b"))
+    } else {
+        format!("{} – {}", from.format("%-d %b"), to.format("%-d %b"))
+    }
+}
+
+/// The divider's label, in `tz`: "New topic · Thu 28 Nov, 09:12"; "New
+/// topic" with no time (`at` ≤ 0).
+pub fn topic_divider_label<Tz: chrono::TimeZone>(at: i64, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    match local_time(at, tz).filter(|_| at > 0) {
+        Some(at) => format!("New topic · {}", at.format("%a %-d %b, %H:%M")),
+        None => "New topic".into(),
+    }
+}
+
+/// A card's size: "120 messages", "1 message"; none when the row counts none.
+pub fn topic_messages_label(entries: u32) -> Option<String> {
+    match entries {
+        0 => None,
+        1 => Some("1 message".into()),
+        n => Some(format!("{n} messages")),
+    }
+}
+
+/// A card's link to its decisions: "1 decision", "3 decisions".
+pub fn topic_decisions_label(n: usize) -> String {
+    if n == 1 {
+        "1 decision".into()
+    } else {
+        format!("{n} decisions")
+    }
+}
+
 /// `bot_id`'s topics, by `seq`.
 pub fn segments_of<'a>(segments: &'a [BotSegment], bot_id: &str) -> Vec<&'a BotSegment> {
     let mut mine: Vec<&BotSegment> = segments.iter().filter(|s| s.bot_id == bot_id).collect();

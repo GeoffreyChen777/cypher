@@ -261,6 +261,9 @@ enum Topics {
 
 // MARK: - Cards and dividers
 
+// The words below are cypher_proto's `topic_*` labels (crates/proto/src/
+// bot_topics.rs), pinned by workspace-topics-v1.json `labels`.
+
 /// "N min", "N h", "N days": a quiet stretch in its largest unit.
 func topicQuietWords(_ ms: Int64) -> String {
     let minutes = max(ms / 60_000, 1)
@@ -282,6 +285,16 @@ func topicDividerReason(_ segment: BotSegment, previous: BotSegment?) -> String?
     case .migration: return gap
     case .first, .unknown: return nil
     }
+}
+
+/// A card's size: "120 messages", "1 message"; nil when the row counts none.
+func topicMessagesLabel(_ entries: Int) -> String? {
+    entries > 0 ? (entries == 1 ? "1 message" : "\(entries) messages") : nil
+}
+
+/// A card's link to its decisions: "1 decision", "3 decisions".
+func topicDecisionsLabel(_ count: Int) -> String {
+    count == 1 ? "1 decision" : "\(count) decisions"
 }
 
 enum TopicDates {
@@ -341,7 +354,7 @@ struct TopicCardModel: Hashable, Identifiable, Sendable {
         self.segment = segment
         when = TopicDates.span(
             first: segment.firstAt ?? segment.openedAt, last: segment.lastAt ?? segment.closedAt, zone: zone)
-        size = segment.entries > 0 ? (segment.entries == 1 ? "1 message" : "\(segment.entries) messages") : nil
+        size = topicMessagesLabel(segment.entries)
         self.decisions = decisions.filter { $0.botId == segment.botId && $0.segmentId == segment.id }.count
     }
 }

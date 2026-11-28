@@ -132,4 +132,50 @@ final class TopicsVectorTests: XCTestCase {
             XCTAssertFalse(jump.current, name)
         }
     }
+    /// The words a card and a divider say (`labels`), in the owner's offset
+    /// (cypher-proto `labels_match`, cypher-ui `labels_vectors`).
+    func testLabels() throws {
+        let labels = try XCTUnwrap(try vector()["labels"] as? [String: Any])
+        func list(_ key: String) throws -> [[String: Any]] { try XCTUnwrap(labels[key] as? [[String: Any]], key) }
+        func zone(_ vector: [String: Any]) throws -> TimeZone {
+            try XCTUnwrap(TimeZone(secondsFromGMT: try XCTUnwrap(vector["utcOffsetMinutes"] as? Int) * 60))
+        }
+        func ms(_ value: Any?) -> Int64? { (value as? NSNumber)?.int64Value }
+        for vector in try list("quiet") {
+            let value = try XCTUnwrap(ms(vector["ms"]))
+            XCTAssertEqual(topicQuietWords(value), vector["expect"] as? String, "\(value)")
+        }
+        for vector in try list("spans") {
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let got = TopicDates.span(
+                first: try XCTUnwrap(ms(vector["first"])), last: ms(vector["last"]), zone: try zone(vector))
+            XCTAssertEqual(got, vector["expect"] as? String, name)
+            // The card shows it so.
+            var row = BotSegment(id: "c1", botId: "b", chatId: "c1", seq: 1, state: .closed, reason: .idle, openedAt: 0)
+            row.firstAt = ms(vector["first"])
+            row.lastAt = ms(vector["last"])
+            XCTAssertEqual(TopicCardModel(row, decisions: [], zone: try zone(vector)).when, got, name)
+        }
+        for vector in try list("dividers") {
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let got = TopicDates.divider(at: try XCTUnwrap(ms(vector["at"])), zone: try zone(vector))
+            XCTAssertEqual(got, vector["expect"] as? String, name)
+        }
+        for vector in try list("reasons") {
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let segment = try decode(BotSegment.self, try XCTUnwrap(vector["segment"]))
+            let previous = try (vector["prev"] as? [String: Any]).map { try decode(BotSegment.self, $0) }
+            XCTAssertEqual(topicDividerReason(segment, previous: previous), vector["expect"] as? String, name)
+        }
+        let counts = try list("counts")
+        for vector in counts {
+            if let n = vector["messages"] as? Int {
+                XCTAssertEqual(topicMessagesLabel(n), vector["expect"] as? String, "\(n) messages")
+            }
+            if let n = vector["decisions"] as? Int {
+                XCTAssertEqual(topicDecisionsLabel(n), vector["expect"] as? String, "\(n) decisions")
+            }
+        }
+        XCTAssertGreaterThanOrEqual(counts.count, 4)
+    }
 }

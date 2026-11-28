@@ -108,7 +108,7 @@ struct TopicCardView: View {
                 Button("Show conversation") { lead.open(card.segment) }
                     .accessibilityIdentifier("topic-show-\(card.id)")
                 if card.decisions > 0 {
-                    Button(card.decisions == 1 ? "1 decision" : "\(card.decisions) decisions") {
+                    Button(topicDecisionsLabel(card.decisions)) {
                         lead.decisions(card.id)
                     }
                 }

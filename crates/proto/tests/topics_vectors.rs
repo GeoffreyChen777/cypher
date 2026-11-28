@@ -303,6 +303,63 @@ enum ShippedBotThread {
     Unknown,
 }
 
+/// The words a card and a divider say (`labels`), in the owner's offset.
+#[test]
+fn labels_match() {
+    let labels = &vector()["labels"];
+    let tz = |case: &Value| {
+        chrono::FixedOffset::east_opt(case["utcOffsetMinutes"].as_i64().unwrap() as i32 * 60)
+            .unwrap()
+    };
+    let text = |value: &Value| value.as_str().map(str::to_owned);
+    for case in labels["quiet"].as_array().unwrap() {
+        let ms = case["ms"].as_i64().unwrap();
+        assert_eq!(cypher_proto::topic_quiet_words(ms), case["expect"], "{ms}");
+    }
+    for case in labels["spans"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let got = cypher_proto::topic_span(
+            case["first"].as_i64().unwrap(),
+            case["last"].as_i64(),
+            &tz(case),
+        );
+        assert_eq!(got, case["expect"], "{name}");
+    }
+    for case in labels["dividers"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let got = cypher_proto::topic_divider_label(case["at"].as_i64().unwrap(), &tz(case));
+        assert_eq!(got, case["expect"], "{name}");
+    }
+    for case in labels["reasons"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let segment: BotSegment = serde_json::from_value(case["segment"].clone()).unwrap();
+        let prev: Option<BotSegment> = serde_json::from_value(case["prev"].clone()).unwrap();
+        assert_eq!(
+            cypher_proto::topic_divider_reason(&segment, prev.as_ref()),
+            text(&case["expect"]),
+            "{name}"
+        );
+    }
+    let counts = labels["counts"].as_array().unwrap();
+    for case in counts {
+        if let Some(n) = case["messages"].as_u64() {
+            assert_eq!(
+                cypher_proto::topic_messages_label(n as u32),
+                text(&case["expect"]),
+                "{n} messages"
+            );
+        }
+        if let Some(n) = case["decisions"].as_u64() {
+            assert_eq!(
+                cypher_proto::topic_decisions_label(n as usize),
+                case["expect"],
+                "{n} decisions"
+            );
+        }
+    }
+    assert!(counts.len() >= 4);
+}
+
 fn shipped_main() -> ShippedBotThread {
     ShippedBotThread::Main
 }

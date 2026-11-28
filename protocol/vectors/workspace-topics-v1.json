@@ -1,6 +1,6 @@
 {
  "version": 1,
- "about": "Workspace chat topics (docs/design/workspace-segments.md): rows, timeline, decisions, search hits, the migration cut, quote matching. `rows`: registry rows as written (kind + fields) and what a reader derives (`cardTitle` = cypher_proto::card_title, `state`/`reason`/`summaryState` as decoded, unknown values read `unknown`; `shownText` = BotDecision::shown_text, `active` = is_active). `threads`: a chat row's `bot` marker (`shippedReadsAs`: what desktop 0.4.10 / iOS 52 decode it as). `posts`: a `post` part whose `from` is a topic post: new clients draw a divider for `divider` and not the text. `timeline`: cypher_proto::timeline over `bot` and `segments` (`[kind, id]` items: card, divider, current). `decisionsOrder`: active_decisions ids. `searchHits`: one SearchWorkspaceHistory hit and where a client opens it (`open`: the chat to load; `range`: the legacy range's entry bounds when the topic is one, from its row in `rows`; `scrollTo`: the entry). `cut`: cut_ranges over `entries` (epoch-ms `at`, `owner`, `bytes`) with `idleMinutes`, as inclusive `[from, to]` entry indexes. `quotes`: find_quote over `messages` (oldest first): the index of the newest message holding `quote` after normalize_quote_text (whitespace collapsed, full-width ASCII and the ideographic space as ASCII, no space beside a CJK character), or null. Readers: crates/proto/tests/topics_vectors.rs (every section, plus the shipped decoders), the desktop's topics_vectors test, iOS TopicsVectorTests.",
+ "about": "Workspace chat topics (docs/design/workspace-segments.md): rows, timeline, decisions, search hits, the migration cut, quote matching. `rows`: registry rows as written (kind + fields) and what a reader derives (`cardTitle` = cypher_proto::card_title, `state`/`reason`/`summaryState` as decoded, unknown values read `unknown`; `shownText` = BotDecision::shown_text, `active` = is_active). `threads`: a chat row's `bot` marker (`shippedReadsAs`: what desktop 0.4.10 / iOS 52 decode it as). `posts`: a `post` part whose `from` is a topic post: new clients draw a divider for `divider` and not the text. `timeline`: cypher_proto::timeline over `bot` and `segments` (`[kind, id]` items: card, divider, current). `decisionsOrder`: active_decisions ids. `searchHits`: one SearchWorkspaceHistory hit and where a client opens it (`open`: the chat to load; `range`: the legacy range's entry bounds when the topic is one, from its row in `rows`; `scrollTo`: the entry). `cut`: cut_ranges over `entries` (epoch-ms `at`, `owner`, `bytes`) with `idleMinutes`, as inclusive `[from, to]` entry indexes. `quotes`: find_quote over `messages` (oldest first): the index of the newest message holding `quote` after normalize_quote_text (whitespace collapsed, full-width ASCII and the ideographic space as ASCII, no space beside a CJK character), or null. `labels`: the words a card and a divider say, in the owner's time zone (`utcOffsetMinutes`): `quiet` = topic_quiet_words, `spans` = topic_span (first, last), `dividers` = topic_divider_label, `reasons` = topic_divider_reason (the topic's row and the one before it, or null), `counts` = topic_messages_label (`messages`; null = no size shown) and topic_decisions_label (`decisions`). Readers: crates/proto/tests/topics_vectors.rs (every section, plus the shipped decoders), the desktop's topics_vectors test, iOS TopicsVectorTests.",
  "rows": [
   {
    "name": "closed topic with summary",
@@ -1192,5 +1192,288 @@
    "quote": "   ",
    "expect": null
   }
- ]
+ ],
+ "labels": {
+  "quiet": [
+   {
+    "ms": 10000,
+    "expect": "1 min"
+   },
+   {
+    "ms": 1800000,
+    "expect": "30 min"
+   },
+   {
+    "ms": 3540000,
+    "expect": "59 min"
+   },
+   {
+    "ms": 26400000,
+    "expect": "7 h"
+   },
+   {
+    "ms": 172740000,
+    "expect": "47 h"
+   },
+   {
+    "ms": 259200000,
+    "expect": "3 days"
+   }
+  ],
+  "spans": [
+   {
+    "name": "within a day",
+    "first": 1764232800000,
+    "last": 1764281100000,
+    "utcOffsetMinutes": 0,
+    "expect": "27 Nov 08:40–22:05"
+   },
+   {
+    "name": "one time",
+    "first": 1764230400000,
+    "last": null,
+    "utcOffsetMinutes": 0,
+    "expect": "27 Nov 08:00"
+   },
+   {
+    "name": "last not after first",
+    "first": 1764230400000,
+    "last": 1764230400000,
+    "utcOffsetMinutes": 0,
+    "expect": "27 Nov 08:00"
+   },
+   {
+    "name": "within a month",
+    "first": 1764230400000,
+    "last": 1764316800000,
+    "utcOffsetMinutes": 0,
+    "expect": "27–28 Nov"
+   },
+   {
+    "name": "across months",
+    "first": 1764230400000,
+    "last": 1764662400000,
+    "utcOffsetMinutes": 0,
+    "expect": "27 Nov – 2 Dec"
+   },
+   {
+    "name": "the owner's day, not UTC's",
+    "first": 1764273600000,
+    "last": 1764280800000,
+    "utcOffsetMinutes": 480,
+    "expect": "28 Nov 04:00–06:00"
+   },
+   {
+    "name": "two UTC days, one local day",
+    "first": 1764284400000,
+    "last": 1764291600000,
+    "utcOffsetMinutes": -300,
+    "expect": "27 Nov 18:00–20:00"
+   }
+  ],
+  "dividers": [
+   {
+    "name": "UTC",
+    "at": 1764230400000,
+    "utcOffsetMinutes": 0,
+    "expect": "New topic · Thu 27 Nov, 08:00"
+   },
+   {
+    "name": "local time",
+    "at": 1764230400000,
+    "utcOffsetMinutes": 480,
+    "expect": "New topic · Thu 27 Nov, 16:00"
+   },
+   {
+    "name": "across midnight",
+    "at": 1764291600000,
+    "utcOffsetMinutes": 60,
+    "expect": "New topic · Fri 28 Nov, 02:00"
+   },
+   {
+    "name": "no time",
+    "at": 0,
+    "utcOffsetMinutes": 0,
+    "expect": "New topic"
+   }
+  ],
+  "reasons": [
+   {
+    "name": "idle: the gap since the last entry",
+    "segment": {
+     "id": "c2",
+     "botId": "b",
+     "chatId": "c2",
+     "seq": 2,
+     "state": "closed",
+     "reason": "idle",
+     "openedAt": 61200000
+    },
+    "prev": {
+     "id": "c1",
+     "botId": "b",
+     "chatId": "c1",
+     "seq": 1,
+     "state": "closed",
+     "reason": "first",
+     "openedAt": 0,
+     "lastAt": 36000000,
+     "closedAt": 57600000
+    },
+    "expect": "after 7 h quiet"
+   },
+   {
+    "name": "idle: the close when no last entry",
+    "segment": {
+     "id": "c2",
+     "botId": "b",
+     "chatId": "c2",
+     "seq": 2,
+     "state": "closed",
+     "reason": "idle",
+     "openedAt": 61200000
+    },
+    "prev": {
+     "id": "c1",
+     "botId": "b",
+     "chatId": "c1",
+     "seq": 1,
+     "state": "closed",
+     "reason": "first",
+     "openedAt": 0,
+     "closedAt": 54000000
+    },
+    "expect": "after 2 h quiet"
+   },
+   {
+    "name": "idle with nothing before",
+    "segment": {
+     "id": "c2",
+     "botId": "b",
+     "chatId": "c2",
+     "seq": 2,
+     "state": "closed",
+     "reason": "idle",
+     "openedAt": 61200000
+    },
+    "prev": null,
+    "expect": "after a quiet stretch"
+   },
+   {
+    "name": "size",
+    "segment": {
+     "id": "c2",
+     "botId": "b",
+     "chatId": "c2",
+     "seq": 2,
+     "state": "closed",
+     "reason": "size",
+     "openedAt": 1
+    },
+    "prev": null,
+    "expect": "the last one grew long"
+   },
+   {
+    "name": "the owner's /topic",
+    "segment": {
+     "id": "c2",
+     "botId": "b",
+     "chatId": "c2",
+     "seq": 2,
+     "state": "closed",
+     "reason": "owner",
+     "openedAt": 1
+    },
+    "prev": null,
+    "expect": "you started it"
+   },
+   {
+    "name": "a legacy range: its gap",
+    "segment": {
+     "id": "x0:2",
+     "botId": "b",
+     "chatId": "x0",
+     "seq": 2,
+     "state": "closed",
+     "reason": "migration",
+     "openedAt": 259200000
+    },
+    "prev": {
+     "id": "x0:1",
+     "botId": "b",
+     "chatId": "x0",
+     "seq": 1,
+     "state": "closed",
+     "reason": "migration",
+     "openedAt": 0,
+     "lastAt": 86400000
+    },
+    "expect": "after 2 days quiet"
+   },
+   {
+    "name": "a legacy range with no gap",
+    "segment": {
+     "id": "x0:1",
+     "botId": "b",
+     "chatId": "x0",
+     "seq": 1,
+     "state": "closed",
+     "reason": "migration",
+     "openedAt": 0
+    },
+    "prev": null,
+    "expect": null
+   },
+   {
+    "name": "the first topic",
+    "segment": {
+     "id": "c1",
+     "botId": "b",
+     "chatId": "c1",
+     "seq": 1,
+     "state": "closed",
+     "reason": "first",
+     "openedAt": 0
+    },
+    "prev": null,
+    "expect": null
+   },
+   {
+    "name": "a reason this build doesn't know",
+    "segment": {
+     "id": "c2",
+     "botId": "b",
+     "chatId": "c2",
+     "seq": 2,
+     "state": "closed",
+     "reason": "weekly",
+     "openedAt": 61200000
+    },
+    "prev": null,
+    "expect": null
+   }
+  ],
+  "counts": [
+   {
+    "messages": 0,
+    "expect": null
+   },
+   {
+    "messages": 1,
+    "expect": "1 message"
+   },
+   {
+    "messages": 120,
+    "expect": "120 messages"
+   },
+   {
+    "decisions": 1,
+    "expect": "1 decision"
+   },
+   {
+    "decisions": 3,
+    "expect": "3 decisions"
+   }
+  ]
+ }
 }

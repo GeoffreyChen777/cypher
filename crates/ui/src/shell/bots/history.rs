@@ -127,7 +127,7 @@ pub(in crate::shell) fn group_hits(
             None => "Earlier".to_string(),
         };
         let when = row.map(|row| {
-            crate::transcript::topic_when(
+            cypher_proto::topic_span(
                 row.first_at.unwrap_or(row.opened_at),
                 row.last_at.or(row.closed_at),
                 &chrono::Local,

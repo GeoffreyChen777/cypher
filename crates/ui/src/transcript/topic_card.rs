@@ -16,7 +16,8 @@ use super::*;
 use chrono::TimeZone;
 use cypher_proto::{
     Bot, BotDecision, BotSegment, SegmentReason, SummaryState, TimelineItem, card_title,
-    segments_of, timeline,
+    segments_of, timeline, topic_divider_label, topic_divider_reason, topic_messages_label,
+    topic_span,
 };
 
 /// What leads the current topic's rows: an earlier topic's card, or the
@@ -60,76 +61,6 @@ pub struct TopicDivider {
     pub digest_chat: Option<String>,
 }
 
-/// "N min", "N h", "N days": a quiet stretch, in its largest unit.
-pub fn quiet_words(ms: i64) -> String {
-    let minutes = (ms / 60_000).max(1);
-    if minutes < 60 {
-        format!("{minutes} min")
-    } else if minutes < 48 * 60 {
-        format!("{} h", minutes / 60)
-    } else {
-        format!("{} days", minutes / (24 * 60))
-    }
-}
-
-/// Why a topic started, in a few words, for its divider. `prev` is the
-/// topic before it (the gap of an idle start is measured from its last
-/// entry).
-pub fn divider_reason(segment: &BotSegment, prev: Option<&BotSegment>) -> Option<String> {
-    let gap = || {
-        prev.and_then(|p| p.last_at.or(p.closed_at))
-            .filter(|last| segment.opened_at > *last)
-            .map(|last| format!("after {} quiet", quiet_words(segment.opened_at - last)))
-    };
-    match segment.reason {
-        SegmentReason::Idle => Some(gap().unwrap_or_else(|| "after a quiet stretch".into())),
-        SegmentReason::Size => Some("the last one grew long".into()),
-        SegmentReason::Owner => Some("you started it".into()),
-        // Ranges of the old chat are cut at its quiet stretches.
-        SegmentReason::Migration => gap(),
-        SegmentReason::First | SegmentReason::Unknown => None,
-    }
-}
-
-fn local<Tz: TimeZone>(ms: i64, tz: &Tz) -> Option<chrono::DateTime<Tz>> {
-    chrono::DateTime::from_timestamp_millis(ms).map(|at| at.with_timezone(tz))
-}
-
-/// A topic's span: "27 Nov 08:40–22:05" within a day, "26–27 Nov" within
-/// a month, "30 Nov – 2 Dec" across months, "27 Nov 08:40" for one time.
-pub fn topic_when<Tz: TimeZone>(first: i64, last: Option<i64>, tz: &Tz) -> String
-where
-    Tz::Offset: std::fmt::Display,
-{
-    let Some(from) = local(first, tz) else {
-        return String::new();
-    };
-    let to = last
-        .filter(|last| *last > first)
-        .and_then(|ms| local(ms, tz));
-    let Some(to) = to else {
-        return from.format("%-d %b %H:%M").to_string();
-    };
-    if from.date_naive() == to.date_naive() {
-        format!("{}–{}", from.format("%-d %b %H:%M"), to.format("%H:%M"))
-    } else if from.format("%Y-%m").to_string() == to.format("%Y-%m").to_string() {
-        format!("{}–{}", from.format("%-d"), to.format("%-d %b"))
-    } else {
-        format!("{} – {}", from.format("%-d %b"), to.format("%-d %b"))
-    }
-}
-
-/// "New topic · Thu 28 Nov, 09:12".
-pub fn divider_label<Tz: TimeZone>(at: i64, tz: &Tz) -> String
-where
-    Tz::Offset: std::fmt::Display,
-{
-    match local(at, tz) {
-        Some(at) => format!("New topic · {}", at.format("%a %-d %b, %H:%M")),
-        None => "New topic".into(),
-    }
-}
-
 /// A topic's card from its row.
 pub fn topic_card<Tz: TimeZone>(
     segment: &BotSegment,
@@ -141,10 +72,7 @@ where
 {
     let first = segment.first_at.unwrap_or(segment.opened_at);
     let last = segment.last_at.or(segment.closed_at);
-    let size = (segment.entries > 0).then(|| match segment.entries {
-        1 => "1 message".to_string(),
-        n => format!("{n} messages"),
-    });
+    let size = topic_messages_label(segment.entries);
     let summary = segment
         .summary
         .as_deref()
@@ -155,7 +83,7 @@ where
         segment_id: segment.id.clone(),
         chat_id: segment.chat_id.clone(),
         title: single_line(&card_title(segment)),
-        when: topic_when(first, last, tz),
+        when: topic_span(first, last, tz),
         size,
         summary,
         summarizing: matches!(
@@ -204,7 +132,7 @@ where
                 let segment = mine.iter().find(|s| s.id == id).copied();
                 let prev = prev_of(&id);
                 let (at, reason) = match (segment, current_post) {
-                    (Some(segment), _) => (segment.opened_at, divider_reason(segment, prev)),
+                    (Some(segment), _) => (segment.opened_at, topic_divider_reason(segment, prev)),
                     (None, Some((at, reason))) => {
                         let stand_in = BotSegment {
                             id: id.clone(),
@@ -229,7 +157,7 @@ where
                             prev: None,
                             next: None,
                         };
-                        (at, divider_reason(&stand_in, prev))
+                        (at, topic_divider_reason(&stand_in, prev))
                     }
                     (None, None) => (0, None),
                 };
@@ -240,11 +168,7 @@ where
                 };
                 lead.push(TopicLead::Divider(TopicDivider {
                     segment_id: id,
-                    label: if at > 0 {
-                        divider_label(at, tz)
-                    } else {
-                        "New topic".into()
-                    },
+                    label: topic_divider_label(at, tz),
                     reason,
                     digest_chat,
                 }));
@@ -599,10 +523,7 @@ impl Transcript {
             }));
         let decisions = (card.decisions > 0).then(|| {
             let segment = card.segment_id.clone();
-            let label = match card.decisions {
-                1 => "1 decision".to_string(),
-                n => format!("{n} decisions"),
-            };
+            let label = cypher_proto::topic_decisions_label(card.decisions);
             link(format!("{row_id}-decisions"), label, theme).on_click(cx.listener(
                 move |_, _, _, cx| {
                     cx.emit(TranscriptEvent::TopicDecisions {
@@ -966,42 +887,65 @@ mod tests {
         assert_eq!(card.decisions, 1);
     }
 
+    /// The vector's `labels` as the card and the divider show them: the
+    /// span and size on a card, the divider's label and reason in the lead
+    /// (the words are cypher_proto's; iOS reads the same cases).
     #[test]
-    fn spans_read_by_day_month_and_across_months() {
-        let day = 86_400_000;
-        let t = 1_764_230_400_000; // Thu 27 Nov 2025 08:00 UTC
-        assert_eq!(topic_when(t, None, &Utc), "27 Nov 08:00");
-        assert_eq!(topic_when(t, Some(t + day), &Utc), "27–28 Nov");
-        assert_eq!(topic_when(t, Some(t + 5 * day), &Utc), "27 Nov – 2 Dec");
-        assert_eq!(divider_label(t, &Utc), "New topic · Thu 27 Nov, 08:00");
-    }
-
-    #[test]
-    fn dividers_say_why_a_topic_started() {
-        let mut prev = segment("c1", 1, "closed", "first", 0);
-        prev.last_at = Some(10 * 3_600_000);
-        let idle = segment("c2", 2, "open", "idle", 17 * 3_600_000);
-        assert_eq!(
-            divider_reason(&idle, Some(&prev)).as_deref(),
-            Some("after 7 h quiet")
-        );
-        assert_eq!(
-            divider_reason(&idle, None).as_deref(),
-            Some("after a quiet stretch")
-        );
-        let owner = segment("c2", 2, "open", "owner", 1);
-        assert_eq!(
-            divider_reason(&owner, None).as_deref(),
-            Some("you started it")
-        );
-        let size = segment("c2", 2, "open", "size", 1);
-        assert_eq!(
-            divider_reason(&size, None).as_deref(),
-            Some("the last one grew long")
-        );
-        assert_eq!(divider_reason(&prev, None), None);
-        assert_eq!(quiet_words(30 * 60_000), "30 min");
-        assert_eq!(quiet_words(72 * 3_600_000), "3 days");
+    fn labels_vectors() {
+        let labels = &vector()["labels"];
+        let tz = |case: &serde_json::Value| {
+            chrono::FixedOffset::east_opt(case["utcOffsetMinutes"].as_i64().unwrap() as i32 * 60)
+                .unwrap()
+        };
+        for case in labels["spans"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let mut row = segment("c1", 1, "closed", "idle", case["first"].as_i64().unwrap());
+            row.last_at = case["last"].as_i64();
+            assert_eq!(
+                topic_card(&row, &[], &tz(case)).when,
+                case["expect"],
+                "{name}"
+            );
+        }
+        for case in labels["dividers"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let rows = [
+                segment("c1", 1, "closed", "first", 0),
+                segment("c2", 2, "open", "idle", case["at"].as_i64().unwrap()),
+            ];
+            let lead = topic_lead(&bot("b", "c2"), &rows, &[], None, &tz(case));
+            let Some(TopicLead::Divider(divider)) = lead.get(1) else {
+                panic!("{name}: no divider");
+            };
+            assert_eq!(divider.label, case["expect"], "{name}");
+        }
+        for case in labels["reasons"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let current: BotSegment = serde_json::from_value(case["segment"].clone()).unwrap();
+            let Some(prev) =
+                serde_json::from_value::<Option<BotSegment>>(case["prev"].clone()).unwrap()
+            else {
+                continue;
+            };
+            let mut open = current.clone();
+            open.state = cypher_proto::SegmentState::Open;
+            let lead = topic_lead(&bot("b", &open.id), &[prev, open], &[], None, &Utc);
+            let Some(TopicLead::Divider(divider)) = lead.get(1) else {
+                panic!("{name}: no divider");
+            };
+            assert_eq!(divider.reason.as_deref(), case["expect"].as_str(), "{name}");
+        }
+        for case in labels["counts"].as_array().unwrap() {
+            if let Some(n) = case["messages"].as_u64() {
+                let mut row = segment("c1", 1, "closed", "idle", 1);
+                row.entries = n as u32;
+                assert_eq!(
+                    topic_card(&row, &[], &Utc).size.as_deref(),
+                    case["expect"].as_str(),
+                    "{n}"
+                );
+            }
+        }
     }
 
     /// The current topic's divider follows its row, else its opening post

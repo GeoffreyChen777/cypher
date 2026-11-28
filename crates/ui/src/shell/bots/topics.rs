@@ -269,10 +269,7 @@ impl Shell {
                 super::items::icon_button(
                     "topic-panel-decisions",
                     icons::FLAG,
-                    match decisions {
-                        1 => "1 decision".to_string(),
-                        n => format!("{n} decisions"),
-                    },
+                    cypher_proto::topic_decisions_label(decisions),
                     theme,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
