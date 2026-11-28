@@ -14,11 +14,16 @@
  * - `rows` — the state. Written synchronously inside the message event (write
  *   rate is index-scale: renames, status flips — never transcript traffic).
  * - `meta` — seq counter, gcFloor, per-device push attribution, backup marks.
+ * - `chat_wipes` — deleted chats whose cloud data is (to be) wiped
+ *   (chat-wipes.ts). Survives tombstone GC and `/reset`.
  * - presence — memory-only by construction (15s client beats, rebroadcast).
  *
  * Hibernation discipline: ZERO wall-clock timers; ping/pong rides the
- * auto-response pair; the daily alarm does tombstone GC + the R2 backup.
+ * auto-response pair; the daily alarm does tombstone GC + the R2 backup, and
+ * wipes deleted chats' cloud data once their grace period has passed
+ * (chat-wipes.ts, docs/design/cloud-delete.md).
  */
+import { ChatWipes } from "./chat-wipes";
 import { applyOp, validateOp, type Op, type Row } from "./registry-core";
 import { AUTH_USER_HEADER, type Env } from "../env";
 import { Notifications } from "../notifications/notifications";
@@ -44,6 +49,10 @@ interface SocketState {
   trust?: boolean;
 }
 
+/** Orphan-sweep reads (ops/orphan-sweep.ts); never forwarded by the Worker. */
+export const SWEEP_CHATS_PATH = "/internal/chats";
+export const SWEEP_BACKFILL_PATH = "/internal/backfill";
+
 /** Hello capability: chain-head pushes (T1, docs/design/do-cost.md). */
 const CAP_TRUST = "trust";
 
@@ -61,6 +70,7 @@ export class RegistryRoom implements DurableObject {
   /** device → last presence beat (epoch ms). Memory-only. */
   private readonly presence = new Map<string, number>();
   private readonly notifications: Notifications;
+  private readonly wipes: ChatWipes;
   private alarmScheduling: Promise<void> = Promise.resolve();
   /** device → push attribution. Rebuilt from `meta:pushOutcomes` on first use,
    * accumulated in memory, flushed on socket close and on the alarm. No client
@@ -90,6 +100,13 @@ export class RegistryRoom implements DurableObject {
       "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
     );
     this.notifications = new Notifications(ctx, env, (kind, id) => this.loadRow(kind, id), () => this.scheduleAlarm());
+    this.wipes = new ChatWipes(ctx, env, {
+      loadRow: (kind, id) => this.loadRow(kind, id),
+      applyServerOps: (ops, userId) => this.applyServerOps(ops, userId),
+      forgetChat: (chatId) => this.notifications.forgetChat(chatId),
+      getMeta: (key) => this.getMeta(key),
+      setMeta: (key, value) => this.setMeta(key, value)
+    });
     // Same protocol-level keepalive as SessionRoom — and the same caveat: a
     // pong is runtime-answered and proves nothing about this DO's health.
     // Clients judge liveness by probe frames (crates/sync/src/registry.rs).
@@ -180,8 +197,11 @@ export class RegistryRoom implements DurableObject {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/trust-head") return this.trustHead(request);
+    if (url.pathname === SWEEP_CHATS_PATH || url.pathname === SWEEP_BACKFILL_PATH) return this.sweepRead(request, url);
     const userId = request.headers.get(AUTH_USER_HEADER);
     if (!userId) return json({ error: "unauthenticated" }, 401);
+    // Chats deleted before deferred wipes shipped: queue them once.
+    if (this.wipes.backfill(userId)) this.scheduleAlarm();
     if (url.pathname.startsWith("/notifications/")) {
       return this.notifications.fetch(request, url.pathname.slice("/notifications/".length));
     }
@@ -218,7 +238,8 @@ export class RegistryRoom implements DurableObject {
         // memory: flushed table state plus this instance's unflushed delta.
         pushOutcomes: Object.fromEntries(this.loadOutcomes()) as Record<string, PushOutcome>,
         lastBackupSeq: Number(this.getMeta("backupSeq") ?? "0"),
-        lastGcAt: Number(this.getMeta("lastGcAt") ?? "0")
+        lastGcAt: Number(this.getMeta("lastGcAt") ?? "0"),
+        chatWipes: this.wipes.stats()
       });
     }
 
@@ -262,7 +283,7 @@ export class RegistryRoom implements DurableObject {
       } catch {
         return json({ error: "bad_push", message: "malformed body" }, 400);
       }
-      const outcome = this.applyPushBatch(device, frame);
+      const outcome = this.applyPushBatch(device, frame, userId);
       if (!outcome.ok) return json({ error: outcome.code, message: outcome.message }, 400);
       return json({ batch: outcome.batch, seq: outcome.seq, applied: outcome.applied });
     }
@@ -271,7 +292,8 @@ export class RegistryRoom implements DurableObject {
       // Operator wipe. Recovery is automatic and lossless: every client
       // detects `state.seq < cursor` on its next hello and re-seeds the table
       // from its local rows with their ORIGINAL clocks (registry-core
-      // rowToSeedOp) — the ws4 repair recipe, built in.
+      // rowToSeedOp) — the ws4 repair recipe, built in. `chat_wipes` stays:
+      // re-seeded tombstones find their entries, so no wipe repeats.
       this.notifications.clearPending();
       this.ctx.storage.sql.exec("DELETE FROM rows");
       this.ctx.storage.sql.exec("DELETE FROM meta");
@@ -434,6 +456,44 @@ export class RegistryRoom implements DurableObject {
     return json({ ok: true });
   }
 
+  /** The orphan sweep's view of this room (ops/orphan-sweep.ts). Worker-
+   * internal like `/trust-head`: a request with the user header came from a
+   * client and is refused.
+   *
+   * - `GET /internal/chats`: live and tombstoned `chats` ids and every
+   *   `chat_wipes` state. Read-only.
+   * - `POST /internal/backfill {userId}`: queue the deferred wipe of every
+   *   tombstone that has no entry yet — what this room's next authed request
+   *   would do anyway (`ChatWipes.backfill`), for users who never return. */
+  private async sweepRead(request: Request, url: URL): Promise<Response> {
+    if (request.headers.get(AUTH_USER_HEADER)) return json({ error: "not found" }, 404);
+    if (url.pathname === SWEEP_CHATS_PATH) {
+      if (request.method !== "GET") return json({ error: "method not allowed" }, 405);
+      const live: string[] = [];
+      const deleted: string[] = [];
+      for (const raw of this.ctx.storage.sql.exec("SELECT id, deleted FROM rows WHERE kind = 'chats'")) {
+        ((raw.deleted as number) === 1 ? deleted : live).push(raw.id as string);
+      }
+      const rowCount = [...this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM rows")][0]?.n as number;
+      return json({
+        seq: this.seq(), rowCount, live, deleted, wipes: this.wipes.states(),
+        backfilled: this.getMeta("chatWipeBackfill") === "1"
+      });
+    }
+    if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
+    let userId: unknown;
+    try {
+      userId = ((await request.json()) as { userId?: unknown }).userId;
+    } catch {
+      userId = undefined;
+    }
+    if (typeof userId !== "string" || userId === "") return json({ error: "bad_user" }, 400);
+    const queued = this.wipes.backfill(userId);
+    if (queued) this.scheduleAlarm();
+    await this.alarmScheduling;
+    return json({ queued });
+  }
+
   private handlePush(ws: WebSocket, state: SocketState, frame: Record<string, unknown>): void {
     const batch = typeof frame.batch === "string" ? frame.batch : "";
     if (!state.ready || batch === "" || !Array.isArray(frame.ops)) {
@@ -441,7 +501,7 @@ export class RegistryRoom implements DurableObject {
       send(ws, { t: "error", code: "bad_push", message: "hello first / malformed push" });
       return;
     }
-    const outcome = this.applyPushBatch(state.device, frame);
+    const outcome = this.applyPushBatch(state.device, frame, state.userId);
     if (!outcome.ok) {
       send(ws, { t: "error", code: outcome.code, message: outcome.message });
       return;
@@ -452,7 +512,8 @@ export class RegistryRoom implements DurableObject {
   /** Validate, apply, broadcast, and return the result for either WS or HTTP. */
   private applyPushBatch(
     device: string,
-    frame: Record<string, unknown>
+    frame: Record<string, unknown>,
+    userId: string
   ):
     | { ok: false; code: string; message: string }
     | { ok: true; batch: string; seq: number; applied: number } {
@@ -477,6 +538,21 @@ export class RegistryRoom implements DurableObject {
       }
     }
 
+    const { seq, applied } = this.applyOps(device, ops, userId);
+    this.recordPush(device, true);
+    return { ok: true, batch, seq, applied };
+  }
+
+  /** Ops the Edge writes itself (the deleted-parent child cascade,
+   * chat-wipes.ts): the same apply path as a client batch, attributed to the
+   * `edge` device. Invalid ops are dropped, never partially trusted. */
+  private applyServerOps(ops: Op[], userId: string): void {
+    const valid = ops.filter((op) => validateOp(op) === null);
+    if (valid.length > 0) this.applyOps("edge", valid, userId);
+  }
+
+  /** Apply validated ops as one batch, broadcast, and return the seq. */
+  private applyOps(device: string, ops: Op[], userId: string): { seq: number; applied: number } {
     // Apply atomically: DO events are single-threaded and SQLite writes in an
     // event commit together, so a mid-batch crash never persists half a batch.
     const nextSeq = this.seq() + 1;
@@ -495,11 +571,12 @@ export class RegistryRoom implements DurableObject {
     }
     if (applied > 0) {
       for (const row of touched.values()) this.saveRow(row);
-      this.notifications.observe([...touched].map(([key, after]) => ({ before: originals.get(key), after })), device);
+      const changes = [...touched].map(([key, after]) => ({ before: originals.get(key), after }));
+      this.notifications.observe(changes, device);
+      this.wipes.observe(changes, userId);
       this.setMeta("seq", String(nextSeq));
       this.markBackupDirty();
     }
-    this.recordPush(device, true);
     const seq = applied > 0 ? nextSeq : this.seq();
     if (applied > 0) {
       // Merged full rows to EVERY ready socket (sender included — its op may
@@ -514,7 +591,7 @@ export class RegistryRoom implements DurableObject {
         send(socket, { t: "rows", seq, rows });
       }
     }
-    return { ok: true, batch, seq, applied };
+    return { seq, applied };
   }
 
   private handlePresence(ws: WebSocket, state: SocketState, frame: Record<string, unknown>): void {
@@ -595,7 +672,8 @@ export class RegistryRoom implements DurableObject {
       const notificationDue = this.notifications.nextDue() ?? Infinity;
       const backupDue = this.getMeta("backupDirty") === "1"
         ? Number(this.getMeta("backupDue") ?? "0") : Infinity;
-      const due = Math.min(notificationDue, backupDue);
+      const wipeDue = this.wipes.nextDue() ?? Infinity;
+      const due = Math.min(notificationDue, backupDue, wipeDue);
       // Skip the write when the instant we want is already the one scheduled.
       // `getAlarm` is a read; `setAlarm`/`deleteAlarm` each bill a row written.
       if (this.scheduledAlarm === undefined) this.scheduledAlarm = await this.ctx.storage.getAlarm();
@@ -616,7 +694,8 @@ export class RegistryRoom implements DurableObject {
     this.ctx.waitUntil(this.alarmScheduling);
   }
 
-  /** Daily alarm: tombstone GC + nightly R2 backup of the full table. */
+  /** Daily alarm: tombstone GC + nightly R2 backup of the full table, and
+   * any deleted-chat wipes that have come due. */
   async alarm(): Promise<void> {
     // The runtime clears a delivered alarm before invoking this, but a direct
     // call (tests, the tail of a previous alarm) does not — so drop to
@@ -624,6 +703,13 @@ export class RegistryRoom implements DurableObject {
     this.scheduledAlarm = undefined;
     this.flushOutcomes();
     await this.notifications.flush();
+    try {
+      await this.wipes.run();
+    } catch (err) {
+      // Entries record their own failures; this only keeps an unexpected
+      // throw from skipping the GC and backup below.
+      console.error("registry: chat wipes failed", String(err));
+    }
     if (this.getMeta("backupDirty") !== "1" || Number(this.getMeta("backupDue") ?? "0") > Date.now()) {
       this.scheduleAlarm();
       await this.alarmScheduling;
@@ -646,6 +732,9 @@ export class RegistryRoom implements DurableObject {
       this.setMeta("gcFloor", String(Math.max(this.gcFloor(), purgedMaxSeq)));
       this.setMeta("lastGcAt", String(Date.now()));
     }
+    // Pending wipes live in their own table: purging a tombstone leaves its
+    // entry, and an absent row counts as deleted when the wipe runs.
+    this.wipes.gc(Date.now());
 
     // 2. Nightly R2 backup — monotonic by seq, so a wiped-and-reseeding room
     //    can never replace the last good copy with a hollow one.

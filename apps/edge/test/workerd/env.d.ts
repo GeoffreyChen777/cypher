@@ -10,6 +10,8 @@ declare global {
       TRUST: DurableObjectNamespace;
       TRUST_ROOMS: DurableObjectNamespace;
       REGISTRY_ROOMS: DurableObjectNamespace;
+      CHAT_ROOMS: DurableObjectNamespace;
+      BLOBS: R2Bucket;
     }
   }
 }
