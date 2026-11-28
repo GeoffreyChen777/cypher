@@ -119,6 +119,16 @@ pub fn tools_for(marker: &cypher_proto::BotChat, bot: Option<&Bot>) -> Vec<Strin
             .chain(activity::activity_tools(marker))
             .chain(network::network_tools(marker, bot))
             .chain(owner_chat.into_iter().flatten().copied())
+            // Decisions (docs/design/workspace-segments.md §6): the
+            // workspace's own chat only.
+            .chain(
+                marker
+                    .is_owner_chat()
+                    .then_some(cypher_proto::BOT_DECISION_TOOLS.as_slice())
+                    .into_iter()
+                    .flatten()
+                    .copied(),
+            )
         {
             if !tools.iter().any(|t| t == tool) {
                 tools.push(tool.to_string());

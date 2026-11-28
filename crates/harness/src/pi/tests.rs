@@ -895,6 +895,10 @@ fn bot_tools_plan_limits_match_the_engines() {
         ),
         ("PROMPT_MAX", p::PROMPT_MAX),
         ("LEVEL_QUOTE_MAX", p::LEVEL_QUOTE_MAX),
+        ("DECISION_TEXT_MAX", p::DECISION_TEXT_MAX),
+        ("DECISION_WORDS_MAX", p::DECISION_WORDS_MAX),
+        ("TOPIC_TITLE_MAX", p::TOPIC_TITLE_MAX),
+        ("TOPIC_SUMMARY_MAX", p::TOPIC_SUMMARY_MAX),
     ]
     .into_iter()
     .collect();

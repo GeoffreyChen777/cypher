@@ -97,6 +97,10 @@ export const PLAN_LIMITS = {
   PLAN_TIME_LIMIT_MAX_MINUTES: 4_320,
   PROMPT_MAX: 4_000,
   LEVEL_QUOTE_MAX: 300,
+  DECISION_TEXT_MAX: 300,
+  DECISION_WORDS_MAX: 200,
+  TOPIC_TITLE_MAX: 120,
+  TOPIC_SUMMARY_MAX: 1_500,
 } as const;
 const L = PLAN_LIMITS;
 /** A cap as the descriptions write it: 30,000. */
@@ -489,6 +493,38 @@ const TOOLS: ToolDef[] = [
   },
   // ── end shortcuts ──
 
+  // ── decisions and topics (docs/design/workspace-segments.md §6, §7.4) ──
+  {
+    name: "record_decision",
+    label: "Decision recorded",
+    description:
+      "Record something your owner decided that should hold later: an option they picked, a go-ahead, a correction (\"not like that, do X\"), a standing rule. Quote their own words: `quote` is checked against what they wrote in this topic, and anything else (your words, a plan's brief, a notice, a tool result, another workspace's answer) is refused. When it replaces an earlier decision of theirs, name it in `supersedes` (list_decisions shows the ids). Decisions are shown to you in every later topic and on your owner's Decisions page.",
+    parameters: Type.Object({
+      decision: Type.String({ maxLength: L.DECISION_TEXT_MAX, description: `The decision in one sentence, at most ${n(L.DECISION_TEXT_MAX)} characters` }),
+      quote: Type.String({ maxLength: L.DECISION_WORDS_MAX, description: `Your owner's own words it rests on, copied from their message, at most ${n(L.DECISION_WORDS_MAX)} characters` }),
+      supersedes: Type.Optional(Type.Array(Type.String(), { description: "Ids of earlier decisions this one replaces" })),
+    }),
+  },
+  {
+    name: "list_decisions",
+    label: "Checked decisions",
+    description: "List your owner's decisions with their ids, newest first: all of them, not only the ones shown to you under \"Where things stand\".",
+    parameters: Type.Object({
+      query: Type.Optional(Type.String({ description: "Only decisions whose text or words contain this" })),
+      includeInactive: Type.Optional(Type.Boolean({ description: "Also the ones undone or replaced" })),
+    }),
+  },
+  {
+    name: "finish_topic",
+    label: "Summarized topic",
+    description: "End this close pass with the topic's title and summary, which its card in the chat shows.",
+    parameters: Type.Object({
+      title: Type.String({ maxLength: L.TOPIC_TITLE_MAX, description: `A short title, at most ${n(L.TOPIC_TITLE_MAX)} characters` }),
+      summary: Type.String({ maxLength: L.TOPIC_SUMMARY_MAX, description: `What was discussed and decided, what got done, what was left open; at most ${n(L.TOPIC_SUMMARY_MAX)} characters` }),
+    }),
+  },
+  // ── end decisions and topics ──
+
   // ── network (P4): connections, ask_bot ──
   {
     name: "list_connections",
@@ -608,6 +644,7 @@ const READ_ONLY = new Set([
   "list_routines",
   "list_activity",
   "list_shortcuts",
+  "list_decisions",
   "list_connections",
 ]);
 

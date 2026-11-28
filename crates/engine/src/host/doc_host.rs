@@ -48,9 +48,13 @@ mod migration;
 mod open;
 mod owner_words;
 mod persist;
+mod topics;
 
 pub(crate) use owner_words::{ChatOrigin, plan_card};
 pub(crate) use persist::DocPersister;
+pub(crate) use topics::version_hex;
+#[allow(unused_imports)]
+pub use topics::{FORWARDED, QUESTION_SETTLED, TOPIC_CLOSED};
 
 use cache::{DOC_RESIDENT_FLOOR_BYTES, RESIDENT_BYTES_PER_SNAPSHOT_BYTE};
 

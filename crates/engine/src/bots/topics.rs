@@ -1,52 +1,54 @@
 //! A workspace chat in topics (docs/design/workspace-segments.md): the host
 //! side. Each topic is a chat of its own; the index is `botSegments` rows,
-//! the owner's decisions `botDecisions` rows, both written here only.
+//! the owner's decisions `botDecisions` rows, both written here only (a
+//! decision's `edit`/`undo` are the owner's).
+//!
+//! The topics host (one loop per engine, [`Bots::start_topics_host`]) looks
+//! at every workspace this device hosts once a minute and whenever its rows
+//! or session rows change: it finishes a rollover a killed engine left
+//! half-done (the progress file `<store>/topics/<botId>.json` and the rows
+//! say where), gives an existing chat its first row or cuts it into topics
+//! ([`migrate`]), rolls the current topic over when a trigger is due
+//! ([`rollover`]), runs the close passes ([`summary`]) and retires old
+//! decisions ([`decisions`]). Every step takes an explicit `now`
+//! ([`Bots::topics_tick_at`]), so tests drive the clock.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 
-use cypher_proto as p;
-
-use crate::EngineError;
-use crate::host::workspace_host::WorkspaceHost;
+use cypher_proto::{self as p, Bot, BotSegment, Chat, NoticeLevel};
 
 use super::Bots;
+use crate::EngineError;
+use crate::host::workspace_host::WorkspaceHost;
+use crate::util::lock;
 
-/// `SearchWorkspaceHistory` params.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SearchParams {
-    pub bot_id: String,
-    pub query: String,
-    #[serde(default)]
-    pub limit: Option<usize>,
-}
+mod decisions;
+mod digest;
+mod forward;
+mod migrate;
+mod rollover;
+mod search;
+mod summary;
 
-/// One hit of `SearchWorkspaceHistory`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SearchHit {
-    pub segment_id: String,
-    pub chat_id: String,
-    pub seq: u32,
-    pub entry_id: String,
-    pub at: i64,
-    pub role: String,
-    pub excerpt: String,
-    /// `[start, len]` in UTF-16 units of `excerpt`.
-    pub matches: Vec<[usize; 2]>,
-    pub score: f64,
-}
+pub use search::{SearchHit, SearchParams, SearchReply};
+pub use summary::FINISH_TOPIC_TOOL;
 
-/// `SearchWorkspaceHistory`'s reply.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SearchReply {
-    pub hits: Vec<SearchHit>,
-    /// Topics whose transcripts the index doesn't hold (not stored here).
-    pub unstored: usize,
-    /// Topics not indexed yet.
-    pub not_indexed: usize,
-}
+pub(crate) use digest::turn_block_head;
+pub(crate) use forward::{ForwardAction, forward_action};
+
+/// How often the host looks without being woken.
+const TICK: Duration = Duration::from_secs(60);
+
+/// The text of the post that opens a topic, for shipped clients only (new
+/// ones draw a divider instead).
+pub const TOPIC_POST_TEXT: &str = "New topic. The earlier conversation is in this workspace's \
+                                   history; the latest Cypher shows it here.";
 
 /// `GetTopicDigest`'s reply.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -77,34 +79,427 @@ pub struct PreviewReply {
     pub ranges: Vec<PreviewRange>,
 }
 
-const NOT_BUILT: &str = "Topics aren't built in this engine yet.";
+/// Where a test stops a rollover or a migration, as if the engine were
+/// killed right after that step (§3.4 steps 2–7, §9.3 steps 2–4).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopicFault {
+    RolloverAfter(u8),
+    MigrationAfter(u8),
+}
 
-/// `Mutate retryBotTopicSummary`: a summarized (or fallback) topic back to
-/// `pending`, so its host runs the close pass again.
-pub fn retry_summary(
-    _workspace: &WorkspaceHost,
-    _segment: &p::BotSegment,
-) -> Result<(), EngineError> {
-    Err(EngineError::Other(NOT_BUILT.into()))
+/// The owner's `/topic`, waiting for the chat to be quiet.
+#[derive(Debug, Clone)]
+pub(super) struct OwnerRequest {
+    pub chat_id: String,
+    /// The text after `/topic`: the new topic's first message.
+    pub first: Option<String>,
+    /// The `/topic` message's id (it doesn't count as pending).
+    pub message_id: Option<String>,
+}
+
+/// The host's in-memory topic state.
+#[derive(Default)]
+pub(super) struct TopicsState {
+    /// One tick (rollover, migration, pass) at a time.
+    pub run: tokio::sync::Mutex<()>,
+    pub wake: Notify,
+    /// `/topic` requests by workspace.
+    pub requests: Mutex<HashMap<String, OwnerRequest>>,
+    pub fault: Mutex<Option<TopicFault>>,
+    /// A doc's size by its version (chat id → (version, bytes)).
+    pub sizes: Mutex<HashMap<String, (String, u64)>>,
+    /// Closed topics whose seal checkpoint was retried in this run.
+    pub seal_tried: Mutex<HashSet<String>>,
+    /// One digest file update at a time.
+    pub digest_lock: Mutex<()>,
+    /// Tests: the host loop looks only when asked ([`Bots::topics_tick_at`]).
+    pub held: std::sync::atomic::AtomicBool,
 }
 
 impl Bots {
-    pub async fn search_workspace_history(
+    /// `<store>/topics`: progress files, digests, grants seeds.
+    pub(super) fn topics_dir(&self) -> PathBuf {
+        self.inner.root.with_file_name("topics")
+    }
+
+    /// Start the topics host (needs a tokio runtime).
+    pub(super) fn start_topics_host(&self) {
+        let bots = self.clone();
+        let cancel = self.hosts_cancelled();
+        self.keep_host_task(tokio::spawn(async move {
+            bots.run_topics_host(cancel).await;
+        }));
+    }
+
+    async fn run_topics_host(&self, cancel: tokio_util::sync::CancellationToken) {
+        let workspace = self.inner.workspace.clone();
+        let mut records = workspace.watch_bot_records();
+        let mut sessions = workspace.watch_session_rows();
+        let mut tick = tokio::time::interval(TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            if !self
+                .inner
+                .topics
+                .held
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                self.topics_tick_at(p::now_ms()).await;
+            }
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                _ = tick.tick() => {}
+                changed = records.changed() => if changed.is_err() { return },
+                changed = sessions.changed() => if changed.is_err() { return },
+                () = self.inner.topics.wake.notified() => {}
+            }
+            // Let a burst of writes land first.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            records.borrow_and_update();
+            sessions.borrow_and_update();
+        }
+    }
+
+    /// One look at every workspace this device hosts, at `now` (epoch ms).
+    pub async fn topics_tick_at(&self, now: i64) {
+        let _one = self.inner.topics.run.lock().await;
+        let workspace = &self.inner.workspace;
+        let bots: Vec<Bot> = workspace
+            .read_bots()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|bot| bot.host_device_id == workspace.device_id())
+            .collect();
+        for bot in &bots {
+            if let Err(err) = self.tend_topics(bot, now).await {
+                if err.to_string() == rollover::FAULT {
+                    return;
+                }
+                tracing::warn!(bot = %bot.id, error = %err, "topics: tending failed");
+            }
+            self.retire_decisions(&bot.id, now);
+        }
+        if let Err(err) = self.tend_passes(now).await {
+            tracing::warn!(error = %err, "topics: close pass failed");
+        }
+        self.sweep_topic_orphans();
+    }
+
+    /// Tests: stop the next rollover or migration after a step.
+    #[doc(hidden)]
+    pub fn set_topic_fault(&self, fault: Option<TopicFault>) {
+        *lock(&self.inner.topics.fault) = fault;
+    }
+
+    /// Tests: keep the host loop from looking by itself (explicit ticks
+    /// still run).
+    #[doc(hidden)]
+    pub fn hold_topics_host(&self, held: bool) {
+        self.inner
+            .topics
+            .held
+            .store(held, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Wake the topics host now.
+    pub(super) fn wake_topics(&self) {
+        self.inner.topics.wake.notify_one();
+    }
+
+    /// One workspace: finish what a killed engine left, give the chat its
+    /// first row (or cut it into topics), then roll over when due.
+    async fn tend_topics(&self, bot: &Bot, now: i64) -> Result<(), EngineError> {
+        if let Some(progress) = self.read_progress(&bot.id) {
+            return self.resume(bot, progress, now).await;
+        }
+        let rows = segments(&self.inner.workspace, &bot.id);
+        if let Some(closing) = rows.iter().find(|s| s.state == p::SegmentState::Closing) {
+            return self.resume_from_rows(bot, closing.clone(), now).await;
+        }
+        let Some(chat) = self.inner.workspace.chat(&bot.chat_id)? else {
+            return Ok(());
+        };
+        if chat.device_id != self.device_id() {
+            return Ok(());
+        }
+        if !rows.iter().any(|s| s.id == bot.chat_id) {
+            return self.first_topic(bot, &chat, &rows, now).await;
+        }
+        self.retry_seals(&rows).await;
+        self.roll_if_due(bot, &rows, now).await
+    }
+
+    /// The `/topic` command in `chat_id` (docs/design/workspace-segments.md
+    /// §3.2): the one-line reply. `running`: a turn is in flight there.
+    pub(crate) fn topic_command(
         &self,
-        _params: &SearchParams,
-    ) -> Result<SearchReply, EngineError> {
-        Err(EngineError::Other(NOT_BUILT.into()))
+        chat_id: &str,
+        args: &str,
+        message_id: Option<&str>,
+        running: bool,
+    ) -> (String, NoticeLevel) {
+        let info = |text: &str| (text.to_string(), NoticeLevel::Info);
+        let ws = &self.inner.workspace;
+        let chat = ws.chat(chat_id).ok().flatten();
+        let Some(marker) = chat
+            .as_ref()
+            .and_then(|c| c.bot.as_ref())
+            .filter(|m| m.is_owner_chat())
+        else {
+            return info(&format!(
+                "/topic: {}",
+                crate::commands::table::TOPIC_OUTSIDE_WORKSPACE
+            ));
+        };
+        let Some(bot) = ws.bot(&marker.bot_id).ok().flatten() else {
+            return info("This workspace has been deleted.");
+        };
+        if bot.chat_id != chat_id {
+            return info(crate::host::doc_host::TOPIC_CLOSED);
+        }
+        if rollover::has_open_question(&self.inner.doc_host, chat_id) {
+            return (
+                "Answer or stop the open question first.".into(),
+                NoticeLevel::Warning,
+            );
+        }
+        let first = Some(args.trim().to_string()).filter(|t| !t.is_empty());
+        lock(&self.inner.topics.requests).insert(
+            bot.id.clone(),
+            OwnerRequest {
+                chat_id: chat_id.to_string(),
+                first,
+                message_id: message_id.map(str::to_owned),
+            },
+        );
+        self.wake_topics();
+        if running {
+            info("New topic after this turn.")
+        } else {
+            info("Started a new topic.")
+        }
     }
 
-    pub fn topic_digest(&self, _chat_id: &str) -> Result<DigestReply, EngineError> {
-        Err(EngineError::Other(NOT_BUILT.into()))
+    /// The new bot's first row (`seq: 1`, open), written with it.
+    pub(super) fn first_row(bot: &Bot) -> BotSegment {
+        BotSegment {
+            id: bot.chat_id.clone(),
+            bot_id: bot.id.clone(),
+            chat_id: bot.chat_id.clone(),
+            seq: 1,
+            state: p::SegmentState::Open,
+            reason: p::SegmentReason::First,
+            opened_at: bot.created_at.timestamp_millis(),
+            closed_at: None,
+            range: None,
+            first_at: None,
+            last_at: None,
+            entries: 0,
+            owner_messages: 0,
+            bytes: 0,
+            title: None,
+            summary: None,
+            summary_state: p::SummaryState::None,
+            pass: None,
+            seal: None,
+            prev: None,
+            next: None,
+        }
     }
 
-    pub fn preview_topic_cut(&self, _bot_id: &str) -> Result<PreviewReply, EngineError> {
-        Err(EngineError::Other(NOT_BUILT.into()))
+    /// `GetTopicDigest`: the frozen block a topic's agent started with.
+    pub fn topic_digest(&self, chat_id: &str) -> Result<DigestReply, EngineError> {
+        Ok(match self.read_digest(chat_id) {
+            Some(file) => DigestReply {
+                text: Some(file.frozen),
+                built_at: Some(file.built_at),
+            },
+            None => DigestReply::default(),
+        })
+    }
+}
+
+/// `bot_id`'s topics, by `seq`.
+pub(super) fn segments(workspace: &WorkspaceHost, bot_id: &str) -> Vec<BotSegment> {
+    let mut rows: Vec<BotSegment> = workspace
+        .records::<BotSegment>(p::KIND_BOT_SEGMENTS)
+        .into_iter()
+        .filter(|s| s.bot_id == bot_id)
+        .collect();
+    rows.sort_by(|a, b| a.seq.cmp(&b.seq).then(a.id.cmp(&b.id)));
+    rows
+}
+
+/// The topic row `id` (for the bot track's history tools).
+pub(crate) fn segment_row(workspace: &WorkspaceHost, id: &str) -> Option<BotSegment> {
+    segment(workspace, id)
+}
+
+/// The topic row `id`.
+pub(super) fn segment(workspace: &WorkspaceHost, id: &str) -> Option<BotSegment> {
+    workspace.record(p::KIND_BOT_SEGMENTS, id)
+}
+
+/// The workspace a topic chat belongs to: its owner marker (a current or a
+/// closed topic).
+pub(super) fn topic_bot(workspace: &WorkspaceHost, chat: &Chat) -> Option<Bot> {
+    let marker = chat.bot.as_ref()?;
+    if marker.origin != p::BotOrigin::Owner
+        || !matches!(marker.thread, p::BotThread::Main | p::BotThread::Segment)
+    {
+        return None;
+    }
+    workspace.bot(&marker.bot_id).ok().flatten()
+}
+
+/// `Mutate retryBotTopicSummary`: a summarized (or fallback) topic back to
+/// `pending`, so its host runs the close pass again.
+pub fn retry_summary(workspace: &WorkspaceHost, segment: &BotSegment) -> Result<(), EngineError> {
+    if !matches!(
+        segment.summary_state,
+        p::SummaryState::Fallback | p::SummaryState::Done | p::SummaryState::Unknown
+    ) {
+        return Err(EngineError::Other(
+            "This topic's summary is already on its way.".into(),
+        ));
+    }
+    let mut fields = serde_json::Map::new();
+    fields.insert("summaryState".into(), serde_json::json!("pending"));
+    fields.insert("pass".into(), serde_json::Value::Null);
+    workspace.update_record(p::KIND_BOT_SEGMENTS, &segment.id, fields)?;
+    Ok(())
+}
+
+/// When `ms` was, as the digest and the cards say it: `27 Nov 08:40`.
+pub(super) fn day_time(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|d| d.format("%-d %b %H:%M").to_string())
+        .unwrap_or_default()
+}
+
+/// `27 Nov`.
+pub(super) fn day(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|d| d.format("%-d %b").to_string())
+        .unwrap_or_default()
+}
+
+/// `2026-11-28 10:42 UTC`.
+pub(super) fn stamp(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|d| d.format("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_default()
+}
+
+/// Write `value` as JSON at `path` (atomically: a temp file renamed over).
+pub(super) fn write_json<T: Serialize>(path: &std::path::Path, value: &T) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
+    std::fs::rename(&tmp, path)
+}
+
+pub(super) fn read_json<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Option<T> {
+    let bytes = std::fs::read(path).ok()?;
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => Some(value),
+        Err(err) => {
+            tracing::warn!(path = %path.display(), error = %err, "topics: unreadable file");
+            None
+        }
+    }
+}
+
+/// A file name for an id (a range id holds a `:`).
+pub(super) fn file_name(id: &str) -> String {
+    id.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// The sessions engine's way to the topics host: weak, so the two engines
+/// referencing each other never keep each other alive.
+struct TopicsLink(std::sync::Weak<super::Inner>);
+
+impl TopicsLink {
+    fn bots(&self) -> Option<Bots> {
+        self.0.upgrade().map(|inner| Bots { inner })
+    }
+}
+
+impl crate::session::engine::TopicsHook for TopicsLink {
+    fn topic_command(
+        &self,
+        chat_id: &str,
+        args: &str,
+        message_id: Option<&str>,
+        running: bool,
+    ) -> (String, NoticeLevel) {
+        match self.bots() {
+            Some(bots) => bots.topic_command(chat_id, args, message_id, running),
+            None => (
+                format!(
+                    "/topic: {}",
+                    crate::commands::table::TOPIC_OUTSIDE_WORKSPACE
+                ),
+                NoticeLevel::Info,
+            ),
+        }
     }
 
-    pub fn revert_topic_migration(&self, _bot_id: &str) -> Result<(), EngineError> {
-        Err(EngineError::Other(NOT_BUILT.into()))
+    fn turn_block(&self, chat_id: &str, message_id: Option<&str>) -> Option<String> {
+        let bots = self.bots()?;
+        match bots.turn_block(chat_id, message_id) {
+            Some(block) => Some(block),
+            // A thread other than the current topic: where its plans stand,
+            // as before.
+            None if bots.read_digest(chat_id).is_none() => {
+                let ws = &bots.inner.workspace;
+                let chat = ws.chat(chat_id).ok().flatten()?;
+                if bots.is_current_topic(&chat) {
+                    return None;
+                }
+                super::turn_note(ws, &chat)
+            }
+            None => None,
+        }
+    }
+
+    fn frozen_block(&self, chat_id: &str) -> Option<String> {
+        self.bots()?.frozen_block(chat_id)
+    }
+
+    fn pass_env(&self, chat: &Chat) -> Option<cypher_harness::BotRunEnv> {
+        self.bots()?.topic_pass_env(chat)
+    }
+
+    fn permission_seed(&self, chat_id: &str) -> Option<String> {
+        self.bots()?.permission_seed(chat_id)
+    }
+}
+
+impl Bots {
+    /// The link the sessions engine asks the topics host through.
+    pub fn topics_link(&self) -> std::sync::Arc<dyn crate::session::engine::TopicsHook> {
+        std::sync::Arc::new(TopicsLink(std::sync::Arc::downgrade(&self.inner)))
+    }
+
+    /// `chat` is a workspace's current topic hosted here.
+    pub(super) fn is_current_topic(&self, chat: &Chat) -> bool {
+        let ws = &self.inner.workspace;
+        chat.bot
+            .as_ref()
+            .filter(|m| m.is_owner_chat())
+            .and_then(|m| ws.bot(&m.bot_id).ok().flatten())
+            .is_some_and(|bot| bot.chat_id == chat.id && bot.host_device_id == ws.device_id())
     }
 }

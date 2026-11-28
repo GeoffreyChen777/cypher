@@ -1400,6 +1400,26 @@ impl RegistryDoc {
         Ok(())
     }
 
+    /// A chat's bot marker, rewritten by the workspace's host (a topic's
+    /// marker becomes `thread: segment` when it closes, and back to `main`
+    /// when a migration is undone). `false` when no such row.
+    pub fn set_chat_bot_marker(
+        &mut self,
+        chat_id: &str,
+        marker: &cypher_proto::BotChat,
+    ) -> Result<bool, DocError> {
+        if !self.row_exists(KIND_CHATS, chat_id) {
+            return Ok(false);
+        }
+        self.write(
+            KIND_CHATS,
+            chat_id,
+            OpKind::Update,
+            fields([("bot", serde_json::to_value(marker)?)]),
+        );
+        Ok(true)
+    }
+
     /// Move the workspace's chat to its current topic
     /// (docs/design/workspace-segments.md §3.4). The host's alone: no client
     /// operation writes `chatId`. `false` when no such row.

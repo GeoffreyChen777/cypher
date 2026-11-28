@@ -167,6 +167,8 @@ struct Inner {
     schedule: memory::ScheduleState,
     /// Result notices already in their chats.
     notices: notice::NoticeState,
+    /// The workspace chats' topics (docs/design/workspace-segments.md).
+    topics: topics::TopicsState,
 }
 
 struct Indexer {
@@ -193,6 +195,7 @@ impl Bots {
                 hosts: Default::default(),
                 schedule: Default::default(),
                 notices: Default::default(),
+                topics: Default::default(),
             }),
         }
     }
@@ -221,6 +224,7 @@ impl Bots {
         self.start_work_host();
         self.start_schedule_host();
         self.start_network_host();
+        self.start_topics_host();
     }
 
     /// Keep a host loop's task so shutdown can wait for it.
@@ -337,7 +341,18 @@ impl Bots {
             started_by: None,
             runtime: None,
         };
-        self.inner.workspace.create_bot(&bot, &chat)?;
+        // Its chat is its first topic (docs/design/workspace-segments.md §4.2).
+        let first = crate::host::workspace_host::record_fields(
+            &Bots::first_row(&bot),
+            crate::host::workspace_host::Fields::All,
+        )?;
+        self.inner
+            .workspace
+            .batch(|doc| -> Result<(), cypher_doc::DocError> {
+                doc.upsert_chat(&chat)?;
+                doc.upsert_bot(&bot)?;
+                doc.put_record(cypher_proto::KIND_BOT_SEGMENTS, &bot.chat_id, first)
+            })?;
         tracing::info!(bot = %bot.id, chat = %bot.chat_id, "bot created");
         Ok(bot)
     }
@@ -435,7 +450,7 @@ pub fn turn_note(workspace: &WorkspaceHost, chat: &Chat) -> Option<String> {
 
 /// `prompt` with [`turn_note`] ahead of it, unless it already has one.
 pub fn with_turn_note(note: &str, prompt: &str) -> String {
-    if prompt.starts_with(TURN_NOTE_HEAD) {
+    if prompt.starts_with(TURN_NOTE_HEAD) || prompt.starts_with(topics::turn_block_head()) {
         return prompt.to_string();
     }
     format!("{note}\n\n{prompt}")

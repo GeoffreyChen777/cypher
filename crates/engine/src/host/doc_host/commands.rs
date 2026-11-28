@@ -25,7 +25,7 @@ impl DocHost {
 
     /// Append `entry` to `handle`'s ledger, signed when this device can and
     /// `sign` says it may.
-    fn append_command(
+    pub(super) fn append_command(
         &self,
         handle: &ChatDocHandle,
         entry: &SessionCommandEntry,
@@ -94,6 +94,11 @@ impl DocHost {
         entry: &SessionCommandEntry,
     ) -> Result<(SessionCommandStatus, Option<String>), EngineError> {
         let chat_id = &handle.chat_id;
+        // A closed topic of a workspace chat runs nothing: a person's send
+        // moves to the current topic (docs/design/workspace-segments.md §3.5).
+        if let Some(outcome) = self.closed_topic_outcome(handle, entry) {
+            return outcome;
+        }
         // An engine-run command changes the chat (its permission level):
         // only a person's message runs one, never words the engine's own
         // agents wrote (a plan's prompt, a routine's, a peer's;

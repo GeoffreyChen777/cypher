@@ -1,0 +1,1727 @@
+//! A workspace chat in topics (docs/design/workspace-segments.md) against a
+//! real engine, on recording Pi and native Claude harnesses: when a topic
+//! closes (idle, size, `/topic`) and when it waits; the rollover's rows,
+//! marker, post, moved plans and resume after a kill; sends forwarded from a
+//! closed topic; the digest (frozen and per-turn); decisions; the close pass;
+//! search across topics; the migration of a long chat; deletion.
+
+use crate::support;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use futures::StreamExt;
+use tokio::sync::mpsc;
+
+use cypher_doc::{
+    MessagePart, MessageRole, MessageStatus, SessionCommandPayload, SessionCommandStatus,
+    SessionMessageEntry,
+};
+use cypher_engine::EngineCore;
+use cypher_engine::bots::topics::TopicFault;
+use cypher_harness::RunProfile;
+use cypher_proto::{
+    self as p, AgentEvent, Bot, BotSegment, BotThread, HarnessId, RunRequest, SegmentReason,
+    SegmentState, SummaryState,
+};
+use cypher_rpc::RpcClient;
+
+use support::{run_request, wait_for};
+
+const H: i64 = 3_600_000;
+
+/// What one run reached the harness with.
+#[derive(Debug, Clone)]
+struct Seen {
+    chat: String,
+    harness: HarnessId,
+    prompt: String,
+    system: Option<String>,
+    tools: Vec<String>,
+    resume: Option<String>,
+    seed: Option<String>,
+}
+
+/// How a close pass's run behaves.
+#[derive(Debug, Clone, Default)]
+enum PassMode {
+    /// Ends without finish_topic.
+    #[default]
+    Silent,
+    /// Records a decision quoting `quote`, then finishes.
+    Finish {
+        title: String,
+        summary: String,
+        quote: Option<String>,
+    },
+}
+
+type Held = Arc<Mutex<Vec<mpsc::UnboundedSender<AgentEvent>>>>;
+
+struct Rig {
+    core: EngineCore,
+    client: Arc<OnceLock<RpcClient>>,
+    seen: Arc<Mutex<Vec<Seen>>>,
+    held: Held,
+    pass: Arc<Mutex<PassMode>>,
+    data: PathBuf,
+    _dir: Option<tempfile::TempDir>,
+}
+
+fn harness(
+    id: HarnessId,
+    seen: Arc<Mutex<Vec<Seen>>>,
+    held: Held,
+    pass: Arc<Mutex<PassMode>>,
+    client: Arc<OnceLock<RpcClient>>,
+) -> support::TestHarness {
+    support::TestHarness::new(id, "Topics", move |request: RunRequest, controls| {
+        if controls.host.one_shot || request.prompt.contains("concise 3-5 word title") {
+            return support::reply(id, &request, "title", "Title");
+        }
+        let chat = controls.host.chat_id.clone().unwrap_or_default();
+        let (system, tools) = match &controls.host.profile {
+            RunProfile::Bot(bot) => (Some(bot.system_prompt.clone()), bot.tools.clone()),
+            _ => (None, Vec::new()),
+        };
+        seen.lock().unwrap().push(Seen {
+            chat: chat.clone(),
+            harness: id,
+            prompt: request.prompt.clone(),
+            system,
+            tools: tools.clone(),
+            resume: request.resume.clone(),
+            seed: controls.host.permission_seed.clone(),
+        });
+        let session = format!("s-{chat}");
+        let started = support::session_started(id, "m", &request.cwd, &session, "a-1");
+        if tools.iter().any(|t| t == "finish_topic") {
+            let mode = pass.lock().unwrap().clone();
+            let rpc = client.clone();
+            let session2 = session.clone();
+            let calls = futures::stream::once(async move {
+                if let PassMode::Finish {
+                    title,
+                    summary,
+                    quote,
+                } = mode
+                {
+                    let client = rpc.get().expect("client");
+                    if let Some(quote) = quote {
+                        bot_tool(
+                            client,
+                            &chat,
+                            "record_decision",
+                            serde_json::json!({ "decision": "Merge when green", "quote": quote }),
+                        )
+                        .await;
+                    }
+                    bot_tool(
+                        client,
+                        &chat,
+                        "finish_topic",
+                        serde_json::json!({ "title": title, "summary": summary }),
+                    )
+                    .await;
+                }
+                futures::stream::iter([support::text("Done."), support::done(&session2)].map(Ok))
+            })
+            .flatten();
+            return Ok(futures::stream::iter([Ok(started)]).chain(calls).boxed());
+        }
+        if request.prompt.ends_with("[hold]") {
+            let (tx, rx) = mpsc::unbounded_channel();
+            tx.send(started).unwrap();
+            tx.send(support::text("working")).unwrap();
+            held.lock().unwrap().push(tx);
+            return Ok(support::channel_stream(rx));
+        }
+        support::script(vec![started, support::text("ok"), support::done(&session)])
+    })
+    .steering()
+}
+
+async fn bot_tool(client: &RpcClient, chat: &str, tool: &str, args: serde_json::Value) -> String {
+    let reply = client
+        .call(
+            cypher_rpc::methods::BOT_TOOL,
+            serde_json::json!({ "chatId": chat, "tool": tool, "args": args }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{tool}: {e}"));
+    reply["text"].as_str().unwrap_or_default().to_string()
+}
+
+impl Rig {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().canonicalize().unwrap().join("data");
+        let mut rig = Self::at(&data);
+        rig._dir = Some(dir);
+        rig
+    }
+
+    fn at(data: &Path) -> Self {
+        std::fs::create_dir_all(data).unwrap();
+        let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
+        let held: Held = Arc::default();
+        let pass: Arc<Mutex<PassMode>> = Arc::default();
+        let client: Arc<OnceLock<RpcClient>> = Arc::default();
+        let core = support::assemble_with(
+            data,
+            HarnessId::Pi,
+            vec![
+                Arc::new(harness(
+                    HarnessId::Pi,
+                    seen.clone(),
+                    held.clone(),
+                    pass.clone(),
+                    client.clone(),
+                )) as Arc<dyn cypher_harness::Harness>,
+                Arc::new(harness(
+                    HarnessId::ClaudeCode,
+                    seen.clone(),
+                    held.clone(),
+                    pass.clone(),
+                    client.clone(),
+                )),
+            ],
+        );
+        let _ = client.set(cypher_rpc::memory_client(core.rpc_service()));
+        Self {
+            core,
+            client,
+            seen,
+            held,
+            pass,
+            data: data.to_path_buf(),
+            _dir: None,
+        }
+    }
+
+    fn client(&self) -> &RpcClient {
+        self.client.get().unwrap()
+    }
+
+    /// Restart the engine on the same data dir.
+    async fn restart(self) -> Self {
+        let Rig {
+            core, data, _dir, ..
+        } = self;
+        core.shutdown().await;
+        drop(core);
+        let mut rig = Self::at(&data);
+        rig._dir = _dir;
+        rig
+    }
+
+    async fn create_bot(&self, claude: bool) -> Bot {
+        let value = self
+            .client()
+            .call(
+                cypher_rpc::methods::CREATE_BOT,
+                serde_json::json!({
+                    "targetDeviceId": self.core.device_id,
+                    "name": "Release desk",
+                    "model": if claude { "claude-opus-5-5" } else { "openai/gpt-5" },
+                }),
+            )
+            .await
+            .expect("CreateBot");
+        let bot: Bot = serde_json::from_value(value).unwrap();
+        if claude {
+            let mut config = self
+                .core
+                .workspace
+                .chat(&bot.chat_id)
+                .unwrap()
+                .unwrap()
+                .config
+                .unwrap();
+            config.harness = HarnessId::ClaudeCode;
+            self.core
+                .workspace
+                .set_chat_config(&bot.chat_id, &config)
+                .unwrap();
+            self.core
+                .workspace
+                .set_chat_runtime(&bot.chat_id, p::CLAUDE_SDK_RUNTIME)
+                .unwrap();
+        }
+        bot
+    }
+
+    fn bot(&self, id: &str) -> Bot {
+        self.core.workspace.bot(id).unwrap().unwrap()
+    }
+
+    fn rows(&self, bot: &str) -> Vec<BotSegment> {
+        let mut rows: Vec<BotSegment> = self
+            .core
+            .workspace
+            .read_bot_records()
+            .segments
+            .into_iter()
+            .filter(|s| s.bot_id == bot)
+            .collect();
+        rows.sort_by_key(|s| s.seq);
+        rows
+    }
+
+    fn request(&self, chat: &str, prompt: &str) -> RunRequest {
+        let row = self.core.workspace.chat(chat).unwrap().unwrap();
+        let config = row.config.unwrap();
+        RunRequest {
+            harness: Some(config.harness),
+            model: config.model,
+            cwd: row.cwd.unwrap(),
+            ..run_request(prompt)
+        }
+    }
+
+    /// Send a person's message to `chat` and wait for its answer.
+    async fn say(&self, chat: &str, prompt: &str) {
+        let before = self.answers(chat);
+        self.send(chat, prompt, &format!("m-{}", uuid()));
+        wait_for(|| self.answers(chat) > before, "the answer").await;
+        // The turn settled (its status flips after the answer lands), and
+        // its command too.
+        wait_for(
+            || {
+                support::status(&self.core, chat) != Some(cypher_proto::SessionStatus::Working)
+                    && support::command_statuses(&self.core, chat)
+                        .iter()
+                        .all(|(_, s, _)| *s != SessionCommandStatus::Pending)
+            },
+            "the turn settles",
+        )
+        .await;
+    }
+
+    fn send(&self, chat: &str, prompt: &str, id: &str) -> String {
+        self.core
+            .doc_host
+            .queue_command(
+                chat,
+                SessionCommandPayload::Run {
+                    request: self.request(chat, prompt),
+                    message_id: id.into(),
+                    agent_prompt: None,
+                },
+            )
+            .expect("queue")
+    }
+
+    /// Complete answers (posts aside).
+    fn answers(&self, chat: &str) -> usize {
+        support::entries(&self.core, chat)
+            .iter()
+            .filter(|e| {
+                e.role == MessageRole::Assistant
+                    && e.status == Some(MessageStatus::Complete)
+                    && !e
+                        .parts
+                        .iter()
+                        .any(|p| matches!(p, MessagePart::Post { .. }))
+            })
+            .count()
+    }
+
+    fn seen_in(&self, chat: &str) -> Vec<Seen> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.chat == chat)
+            .cloned()
+            .collect()
+    }
+
+    async fn tick(&self, now: i64) {
+        self.core.bots.topics_tick_at(now).await;
+    }
+
+    /// Four owner messages: a day worth its own topic.
+    async fn a_day(&self, chat: &str) {
+        for n in 0..4 {
+            self.say(chat, &format!("question {n}")).await;
+        }
+    }
+
+    fn release_held(&self) {
+        for tx in self.held.lock().unwrap().drain(..) {
+            let _ = tx.send(support::done("s-held"));
+        }
+    }
+
+    async fn mutate(&self, op: serde_json::Value) -> Result<serde_json::Value, String> {
+        self.client()
+            .call(cypher_rpc::methods::MUTATE, op)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn uuid() -> String {
+    format!(
+        "{:x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )
+}
+
+fn now() -> i64 {
+    p::now_ms()
+}
+
+/// A complete one-text entry, written now.
+fn entry(id: &str, role: MessageRole, text: &str) -> SessionMessageEntry {
+    SessionMessageEntry {
+        created_at: now(),
+        completed_at: Some(now()),
+        ..support::message_entry(id, role, text, "dev", Some(MessageStatus::Complete))
+    }
+}
+
+fn assert_rolled(rig: &Rig, bot: &Bot, reason: SegmentReason) -> (String, String) {
+    let moved = rig.bot(&bot.id);
+    assert_ne!(moved.chat_id, bot.chat_id, "Bot.chatId moved");
+    let rows = rig.rows(&bot.id);
+    let old = rows.iter().find(|s| s.id == bot.chat_id).expect("old row");
+    let new = rows
+        .iter()
+        .find(|s| s.id == moved.chat_id)
+        .expect("new row");
+    assert_eq!(old.state, SegmentState::Closed);
+    assert_eq!(old.next.as_deref(), Some(moved.chat_id.as_str()));
+    assert!(old.seal.is_some(), "sealed");
+    assert!(old.owner_messages >= 1);
+    assert_eq!(new.state, SegmentState::Open);
+    assert_eq!(new.seq, old.seq + 1);
+    assert_eq!(new.reason, reason);
+    assert_eq!(new.prev.as_deref(), Some(bot.chat_id.as_str()));
+    let old_chat = rig.core.workspace.chat(&bot.chat_id).unwrap().unwrap();
+    assert_eq!(old_chat.bot.unwrap().thread, BotThread::Segment);
+    let new_chat = rig.core.workspace.chat(&moved.chat_id).unwrap().unwrap();
+    let marker = new_chat.bot.clone().unwrap();
+    assert!(marker.is_owner_chat());
+    assert_eq!(new_chat.harness_session_id, None, "a fresh session");
+    let posts: Vec<SessionMessageEntry> = support::entries(&rig.core, &moved.chat_id)
+        .into_iter()
+        .filter(|e| e.id == p::topic_post_id(&moved.chat_id))
+        .collect();
+    assert_eq!(posts.len(), 1, "one topic post");
+    assert!(matches!(
+        &posts[0].parts[..],
+        [MessagePart::Post { from: p::BotPost::Topic { segment_id, .. }, .. }] if *segment_id == moved.chat_id
+    ));
+    (bot.chat_id.clone(), moved.chat_id)
+}
+
+// ── when a topic closes ─────────────────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_gap_starts_a_new_topic() {
+    for claude in [false, true] {
+        let rig = Rig::new().await;
+        let bot = rig.create_bot(claude).await;
+        assert_eq!(
+            rig.rows(&bot.id).len(),
+            1,
+            "a new workspace has its first topic"
+        );
+        rig.a_day(&bot.chat_id).await;
+        // An "allow for this chat" grant in the topic's Pi session.
+        let session = rig.data.join(format!("{}.jsonl", bot.chat_id));
+        std::fs::write(
+            &session,
+            serde_json::json!({"type": "custom", "customType": "cypher-permissions.grant",
+                "data": {"id": "g1", "scope": "chat", "chatId": bot.chat_id, "capability": "read",
+                    "paths": ["/tmp"], "approvedBy": "user", "createdAt": "2026-11-28T00:00:00Z"}})
+            .to_string(),
+        )
+        .unwrap();
+        rig.core.workspace.set_chat_harness_session(
+            &bot.chat_id,
+            session.to_str().unwrap(),
+            rig.data.to_str().unwrap(),
+        );
+        rig.tick(now() + 5 * H).await;
+        assert_eq!(rig.bot(&bot.id).chat_id, bot.chat_id, "5 h: not yet");
+        rig.tick(now() + 7 * H).await;
+        let (old, new) = assert_rolled(&rig, &bot, SegmentReason::Idle);
+        // A close pass picks the closed topic up.
+        wait_for(
+            || {
+                rig.rows(&bot.id)
+                    .iter()
+                    .any(|s| s.id == old && s.summary_state != SummaryState::Pending)
+            },
+            "the close pass",
+        )
+        .await;
+        // The next message runs in the new topic on a fresh session.
+        rig.say(&new, "back again").await;
+        let runs = rig.seen_in(&new);
+        let first = runs.last().unwrap();
+        assert_eq!(
+            first.harness,
+            if claude {
+                HarnessId::ClaudeCode
+            } else {
+                HarnessId::Pi
+            }
+        );
+        assert_eq!(first.resume, None, "no resume id");
+        let seed: serde_json::Value =
+            serde_json::from_str(first.seed.as_deref().expect("the grants seed")).unwrap();
+        assert_eq!(seed[0]["id"], "g1", "the chat's grants carried");
+        let old_resumed = rig
+            .seen_in(&old)
+            .iter()
+            .skip(1)
+            .all(|s| s.resume.as_deref() == Some(format!("s-{old}").as_str()));
+        assert!(old_resumed, "the old topic resumed its own session");
+        let system = first.system.clone().unwrap();
+        assert!(
+            system.contains("This chat is split into topics."),
+            "{system}"
+        );
+        assert!(first.tools.iter().any(|t| t == "record_decision"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_short_day_is_not_its_own_topic() {
+    let rig = Rig::new().await;
+    let bot = rig.create_bot(false).await;
+    for n in 0..3 {
+        rig.say(&bot.chat_id, &format!("status {n}")).await;
+    }
+    rig.tick(now() + 7 * H).await;
+    assert_eq!(rig.bot(&bot.id).chat_id, bot.chat_id);
+    assert_eq!(rig.rows(&bot.id).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_waits_for_runs_commands_and_questions() {
+    let rig = Rig::new().await;
+    let bot = rig.create_bot(false).await;
+    rig.a_day(&bot.chat_id).await;
+    // A running turn.
+    rig.send(&bot.chat_id, "this one [hold]", "m-hold");
+    wait_for(
+        || support::status(&rig.core, &bot.chat_id) == Some(cypher_proto::SessionStatus::Working),
+        "the turn runs",
+    )
+    .await;
+    wait_for(
+        || !rig.held.lock().unwrap().is_empty(),
+        "the harness holds it",
+    )
+    .await;
+    rig.tick(now() + 7 * H).await;
+    assert_eq!(rig.bot(&bot.id).chat_id, bot.chat_id, "a run holds it");
+    rig.release_held();
+    wait_for(
+        || support::status(&rig.core, &bot.chat_id) != Some(cypher_proto::SessionStatus::Working),
+        "the turn ends",
+    )
+    .await;
+    // An open question.
+    let handle = rig.core.doc_host.open(&bot.chat_id).unwrap();
+    handle
+        .doc()
+        .push_message(&SessionMessageEntry {
+            parts: vec![MessagePart::Input {
+                id: "i1".into(),
+                request_id: "q1".into(),
+                questions: vec![],
+                resolved: false,
+            }],
+            ..entry("ask-1", MessageRole::Assistant, "Which one?")
+        })
+        .unwrap();
+    rig.tick(now() + 7 * H).await;
+    assert_eq!(rig.bot(&bot.id).chat_id, bot.chat_id, "a question holds it");
+    handle.doc().resolve_input("q1").unwrap();
+    // A pending command (a Run waiting for its upload).
+    let mut request = rig.request(&bot.chat_id, "with a picture");
+    request.pending_attachments = vec![cypher_proto::PendingAttachment {
+        upload_id: "up-1".into(),
+        file_name: "a.png".into(),
+    }];
+    rig.core
+        .doc_host
+        .queue_command(
+            &bot.chat_id,
+            SessionCommandPayload::Run {
+                request,
+                message_id: "m-pic".into(),
+                agent_prompt: None,
+            },
+        )
+        .unwrap();
+    rig.tick(now() + 7 * H).await;
+    assert_eq!(
+        rig.bot(&bot.id).chat_id,
+        bot.chat_id,
+        "a pending command holds it"
+    );
+    rig.core
+        .doc_host
+        .fail_uploads(&bot.chat_id, &["up-1".into()], None)
+        .unwrap();
+    wait_for(
+        || {
+            support::command_statuses(&rig.core, &bot.chat_id)
+                .iter()
+                .all(|(_, s, _)| *s != SessionCommandStatus::Pending)
+        },
+        "the command settles",
+    )
+    .await;
+    rig.tick(now() + 7 * H).await;
+    assert_rolled(&rig, &bot, SegmentReason::Idle);
+}
+
+/// `len` characters that don't compress (a doc's size is its snapshot's).
+fn noise(len: usize, seed: u64) -> String {
+    let mut x = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    (0..len)
+        .map(|_| {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let n = (x >> 33) % 62;
+            (match n {
+                0..=9 => b'0' + n as u8,
+                10..=35 => b'a' + (n - 10) as u8,
+                _ => b'A' + (n - 36) as u8,
+            }) as char
+        })
+        .collect()
+}
+
+fn grow(rig: &Rig, chat: &str, bytes: usize) {
+    let handle = rig.core.doc_host.open(chat).unwrap();
+    let chunk = noise(256 * 1024, 7);
+    for i in 0..bytes.div_ceil(chunk.len()) {
+        handle
+            .doc()
+            .push_message(&SessionMessageEntry {
+                created_at: 1,
+                ..entry(
+                    &format!("big-{i}-{}", uuid()),
+                    MessageRole::Assistant,
+                    &chunk,
+                )
+            })
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn soft_size_waits_for_a_quiet_quarter_hour() {
+    let rig = Rig::new().await;
+    let bot = rig.create_bot(false).await;
+    rig.say(&bot.chat_id, "one").await;
+    grow(&rig, &bot.chat_id, (p::SOFT_BYTES + 64 * 1024) as usize);
+    rig.tick(now() + 10 * 60_000).await;
+    assert_eq!(
+        rig.bot(&bot.id).chat_id,
+        bot.chat_id,
+        "10 min quiet: not yet"
+    );
+    rig.tick(now() + 16 * 60_000).await;
+    assert_rolled(&rig, &bot, SegmentReason::Size);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hard_size_rolls_at_turn_end() {
+    let rig = Rig::new().await;
+    let bot = rig.create_bot(false).await;
+    rig.say(&bot.chat_id, "the plan for today").await;
+    rig.say(&bot.chat_id, "and the next step").await;
+    grow(&rig, &bot.chat_id, (p::HARD_BYTES + 64 * 1024) as usize);
+    rig.send(&bot.chat_id, "the last one [hold]", "m-last");
+    wait_for(
+        || support::status(&rig.core, &bot.chat_id) == Some(cypher_proto::SessionStatus::Working),
+        "the turn runs",
+    )
+    .await;
+    wait_for(
+        || !rig.held.lock().unwrap().is_empty(),
+        "the harness holds it",
+    )
+    .await;
+    rig.tick(now()).await;
+    assert_eq!(rig.bot(&bot.id).chat_id, bot.chat_id, "never mid-turn");
+    rig.release_held();
+    wait_for(
+        || support::status(&rig.core, &bot.chat_id) != Some(cypher_proto::SessionStatus::Working),
+        "the turn ends",
+    )
+    .await;
+    rig.tick(now()).await;
+    let (_, new) = assert_rolled(&rig, &bot, SegmentReason::Size);
+    rig.say(&new, "where were we?").await;
+    let first = rig.seen_in(&new).last().unwrap().prompt.clone();
+    assert!(first.contains("The end of the previous topic:"), "{first}");
+    assert!(first.contains("and the next step"), "{first}");
+    assert!(first.contains("the last one"), "{first}");
+    assert!(first.ends_with("where were we?"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owner_topic_command() {
+    let rig = Rig::new().await;
+    let bot = rig.create_bot(false).await;
+    // Idle: at once, with its own one-line reply left in the old topic.
+    rig.say(&bot.chat_id, "hello").await;
+    rig.send(&bot.chat_id, "/topic", "m-topic-1");
+    wait_for(|| rig.bot(&bot.id).chat_id != bot.chat_id, "the new topic").await;
+    let (old, new) = assert_rolled(&rig, &bot, SegmentReason::Owner);
+    let replies: Vec<String> = support::entries(&rig.core, &old)
+        .iter()
+        .flat_map(|e| e.parts.clone())
+        .filter_map(|p| match p {
+            MessagePart::Text { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        replies.iter().any(|t| t == "Started a new topic."),
+        "{replies:?}"
+    );
+    // During a question: refused.
+    let handle = rig.core.doc_host.open(&new).unwrap();
+    handle
+        .doc()
+        .push_message(&SessionMessageEntry {
+            parts: vec![MessagePart::Input {
+                id: "i1".into(),
+                request_id: "q1".into(),
+                questions: vec![],
+                resolved: false,
+            }],
+            ..entry("ask-1", MessageRole::Assistant, "Which?")
+        })
+        .unwrap();
+    rig.send(&new, "/topic", "m-topic-2");
+    wait_for(
+        || {
+            support::entries(&rig.core, &new).iter().any(|e| {
+                e.parts.iter().any(|p| matches!(p, MessagePart::Text { text, .. } if text == "Answer or stop the open question first."))
+            })
+        },
+        "the refusal",
+    )
+    .await;
+    handle.doc().resolve_input("q1").unwrap();
+    rig.tick(now()).await;
+    assert_eq!(rig.bot(&bot.id).chat_id, new, "refused: nothing rolled");
+    // During a run: after the turn, with the notice; the text after it is
+    // the new topic's first message, the owner's words.
+    rig.send(&new, "one more [hold]", "m-hold");
+    wait_for(
+        || support::status(&rig.core, &new) == Some(cypher_proto::SessionStatus::Working),
+        "the turn runs",
+    )
+    .await;
+    wait_for(
+        || !rig.held.lock().unwrap().is_empty(),
+        "the harness holds it",
+    )
+    .await;
+    rig.core
+        .doc_host
+        .queue_command(
+            &new,
+            SessionCommandPayload::Steer {
+                prompt: "/topic ship the release notes".into(),
+                message_id: Some("m-topic-3".into()),
+                agent_prompt: None,
+            },
+        )
+        .unwrap();
+    wait_for(
+        || {
+            rig.core
+                .sessions
+                .session_status(&new)
+                .and_then(|s| s.notice)
+                .is_some_and(|n| n.text == "New topic after this turn.")
+        },
+        "the notice",
+    )
+    .await;
+    rig.tick(now()).await;
+    assert_eq!(rig.bot(&bot.id).chat_id, new, "the run holds it");
+    rig.release_held();
+    wait_for(|| rig.bot(&bot.id).chat_id != new, "the next topic").await;
+    let third = rig.bot(&bot.id).chat_id;
+    wait_for(|| !rig.seen_in(&third).is_empty(), "the first message runs").await;
+    let run = rig.seen_in(&third).last().unwrap().clone();
+    assert!(
+        run.prompt.ends_with("ship the release notes"),
+        "{}",
+        run.prompt
+    );
+    let commands = rig
+        .core
+        .doc_host
+        .open(&third)
+        .unwrap()
+        .doc()
+        .read_commands()
+        .unwrap();
+    let first = commands
+        .iter()
+        .find(|c| c.forwarded_from.is_some())
+        .expect("forwarded");
+    assert_eq!(first.author, None, "the owner's words");
+    assert_eq!(first.forwarded_from.as_ref().unwrap().chat_id, new);
+}
+
+// ── a closed topic ──────────────────────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sends_to_a_closed_topic_are_forwarded() {
+    let rig = Rig::new().await;
+    let bot = rig.create_bot(false).await;
+    rig.a_day(&bot.chat_id).await;
+    rig.tick(now() + 7 * H).await;
+    let (old, new) = assert_rolled(&rig, &bot, SegmentReason::Idle);
+    let sealed = support::entries(&rig.core, &old).len();
+    // A person's Run and Steer move; they run in the current topic.
+    let run = rig.send(&old, "late from the phone", "m-late");
+    let steer_id = rig
+        .core
+        .doc_host
+        .queue_command(
+            &old,
+            SessionCommandPayload::Steer {
+                prompt: "and one more".into(),
+                message_id: Some("m-steer".into()),
+                agent_prompt: None,
+            },
+        )
+        .unwrap();
+    // An agent's is refused; an answer too; a Stop has nothing to stop.
+    let agent = rig
+        .core
+        .doc_host
+        .queue_agent_command(
+            &old,
+            SessionCommandPayload::Run {
+                request: rig.request(&old, "from a plan"),
+                message_id: "m-agent".into(),
+                agent_prompt: None,
+            },
+            cypher_doc::command_author::PLAN,
+        )
+        .unwrap();
+    let answer = rig
+        .core
+        .doc_host
+        .queue_command(
+            &old,
+            SessionCommandPayload::RespondInput {
+                request_id: "q-old".into(),
+                answers: vec![],
+            },
+        )
+        .unwrap();
+    let stop = rig
+        .core
+        .doc_host
+        .queue_command(&old, SessionCommandPayload::Interrupt {})
+        .unwrap();
+    let status = |id: &str| {
+        support::command_statuses(&rig.core, &old)
+            .into_iter()
+            .find(|(c, _, _)| c == id)
+            .map(|(_, s, r)| (s, r))
+    };
+    wait_for(
+        || {
+            [&run, &steer_id, &agent, &answer, &stop]
+                .iter()
+                .all(|id| status(id).is_some_and(|(s, _)| s != SessionCommandStatus::Pending))
+        },
+        "every command settles",
+    )
+    .await;
+    assert_eq!(
+        status(&run),
+        Some((
+            SessionCommandStatus::Applied,
+            Some("Sent in the current topic".into())
+        ))
+    );
+    assert_eq!(status(&steer_id).unwrap().0, SessionCommandStatus::Applied);
+    assert_eq!(
+        status(&agent),
+        Some((
+            SessionCommandStatus::Rejected,
+            Some("This topic is closed.".into())
+        ))
+    );
+    assert_eq!(
+        status(&answer),
+        Some((
+            SessionCommandStatus::Rejected,
+            Some("This question was already settled.".into())
+        ))
+    );
+    assert_eq!(status(&stop).unwrap().0, SessionCommandStatus::Applied);
+    wait_for(
+        || {
+            let seen = rig.seen_in(&new);
+            seen.iter()
+                .any(|s| s.prompt.ends_with("late from the phone"))
+                && seen.iter().any(|s| s.prompt.ends_with("and one more"))
+        },
+        "both run in the current topic",
+    )
+    .await;
+    let forwarded: Vec<_> = rig
+        .core
+        .doc_host
+        .open(&new)
+        .unwrap()
+        .doc()
+        .read_commands()
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.forwarded_from.as_ref().is_some_and(|f| f.chat_id == old))
+        .collect();
+    assert_eq!(forwarded.len(), 2);
+    assert!(forwarded.iter().all(|c| c.author.is_none()));
+    assert!(forwarded.iter().any(|c| matches!(&c.payload, SessionCommandPayload::Run { message_id, .. } if message_id == "m-late")));
+    // The closed topic's transcript didn't change: only its ledger did.
+    assert_eq!(support::entries(&rig.core, &old).len(), sealed);
+    assert!(
+        rig.seen_in(&old)
+            .iter()
+            .all(|s| !s.prompt.contains("late from the phone"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_topic_is_sealed() {
+    let rig = Rig::new().await;
+    let bot = rig.create_bot(false).await;
+    rig.a_day(&bot.chat_id).await;
+    rig.tick(now() + 7 * H).await;
+    let (old, _) = assert_rolled(&rig, &bot, SegmentReason::Idle);
+    let row = rig.rows(&bot.id).into_iter().find(|s| s.id == old).unwrap();
+    let seal = row.seal.unwrap();
+    assert_eq!(
+        seal.version,
+        rig.core.doc_host.doc_version(&old).unwrap(),
+        "nothing since"
+    );
+    assert_eq!(seal.checkpoint_seq, None, "no Edge here: no checkpoint");
+    assert!(seal.bytes > 0 && row.entries > 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_plans_move_with_the_current_topic() {
+    let rig = Rig::new().await;
+    let bot = rig.create_bot(false).await;
+    let mut capabilities = bot.capabilities;
+    capabilities.coordinate = true;
+    rig.core
+        .workspace
+        .update_bot(
+            &bot.id,
+            &cypher_doc::BotUpdate {
+                capabilities: Some(capabilities),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    rig.a_day(&bot.chat_id).await;
+    let long = "y".repeat(5_000);
+    let proposed = bot_tool(
+        rig.client(),
+        &bot.chat_id,
+        "propose_plan",
+        serde_json::json!({ "title": "Ship 0.4.11", "steps": [{ "title": "Notes", "detail": long }] }),
+    )
+    .await;
+    assert!(
+        proposed.contains("waiting for your owner's approval"),
+        "{proposed}"
+    );
+    let work = rig.core.workspace.read_bot_records().work[0].clone();
+    rig.tick(now() + 7 * H).await;
+    let (old, new) = assert_rolled(&rig, &bot, SegmentReason::Idle);
+    let moved: p::BotWork = rig
+        .core
+        .workspace
+        .record(p::KIND_BOT_WORK, &work.id)
+        .unwrap();
+    assert_eq!(moved.chat_id, new, "the plan's chat moved");
+    let bodies = rig
+        .core
+        .doc_host
+        .open(&new)
+        .unwrap()
+        .doc()
+        .plan_body(&work.id);
+    assert!(bodies.and_then(|b| b.plan).is_some(), "its body copied");
+    let version = rig.core.doc_host.doc_version(&old).unwrap();
+    let seal = rig
+        .rows(&bot.id)
+        .into_iter()
+        .find(|s| s.id == old)
+        .unwrap()
+        .seal
+        .unwrap();
+    assert_eq!(version, seal.version, "the closed doc stays at its seal");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rollover_resumes_after_a_kill() {
+    for step in 2..=7u8 {
+        let rig = Rig::new().await;
+        let bot = rig.create_bot(false).await;
+        rig.a_day(&bot.chat_id).await;
+        rig.core
+            .bots
+            .set_topic_fault(Some(TopicFault::RolloverAfter(step)));
+        rig.tick(now() + 7 * H).await;
+        let rig = rig.restart().await;
+        rig.tick(now() + 7 * H).await;
+        let (_, new) = assert_rolled(&rig, &bot, SegmentReason::Idle);
+        let rows = rig.rows(&bot.id);
+        assert_eq!(rows.len(), 2, "step {step}: {rows:?}");
+        let topics: Vec<_> = rig
+            .core
+            .workspace
+            .read_chats()
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.memory.is_none() && c.bot.as_ref().is_some_and(|m| m.bot_id == bot.id))
+            .collect();
+        assert_eq!(topics.len(), 2, "step {step}: one new chat");
+        // The new topic takes messages.
+        rig.say(&new, "after the restart").await;
+        rig.core.shutdown().await;
+    }
+}
+
+// ── the digest and decisions ────────────────────────────────────────────────
+
+/// Close `bot`'s current topic after a day, the close pass summarizing it.
+async fn close_a_topic(rig: &Rig, bot: &Bot, title: &str, quote: Option<&str>) -> String {
+    let chat = rig.bot(&bot.id).chat_id;
+    rig.a_day(&chat).await;
+    if let Some(quote) = quote {
+        rig.say(&chat, quote).await;
+    }
+    *rig.pass.lock().unwrap() = PassMode::Finish {
+        title: title.into(),
+        summary: format!("{title}: what was done and what is open."),
+        quote: quote.map(str::to_owned),
+    };
+    rig.tick(now() + 7 * H).await;
+    let new = rig.bot(&bot.id).chat_id;
+    assert_ne!(new, chat);
+    wait_for(
+        || {
+            rig.rows(&bot.id)
+                .iter()
+                .any(|s| s.id == chat && s.summary_state == SummaryState::Done)
+        },
+        "the close pass's summary",
+    )
+    .await;
+    new
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_digest_is_built_from_rows() {
+    for claude in [false, true] {
+        let rig = Rig::new().await;
+        let bot = rig.create_bot(claude).await;
+        let second =
+            close_a_topic(&rig, &bot, "Release prep", Some("merge when checks pass")).await;
+        // Summarized after the second topic opened: its first block says so.
+        let third = {
+            rig.a_day(&second).await;
+            rig.tick(now() + 14 * H).await;
+            rig.bot(&bot.id).chat_id
+        };
+        assert_ne!(third, second);
+        rig.say(&third, "what's left?").await;
+        let run = rig.seen_in(&third).last().unwrap().clone();
+        let system = run.system.unwrap();
+        assert!(system.contains("## Where things stand"), "{system}");
+        assert!(system.contains("This is topic 3."), "{system}");
+        assert!(system.contains("\"Release prep\""), "{system}");
+        assert!(system.contains("Decisions your owner made"), "{system}");
+        assert!(
+            system.contains("Their words: \"merge when checks pass\""),
+            "{system}"
+        );
+        assert_eq!(
+            run.harness,
+            if claude {
+                HarnessId::ClaudeCode
+            } else {
+                HarnessId::Pi
+            }
+        );
+        // GetTopicDigest answers what the agent started with.
+        let digest = rig
+            .client()
+            .call(
+                cypher_rpc::methods::GET_TOPIC_DIGEST,
+                serde_json::json!({ "chatId": third }),
+            )
+            .await
+            .unwrap();
+        assert!(digest["text"].as_str().unwrap().contains("Release prep"));
+        assert!(digest["builtAt"].is_i64());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_turn_block_is_sent_only_when_it_changed() {
+    let rig = Rig::new().await;
+    let bot = rig.create_bot(false).await;
+    let second = close_a_topic(&rig, &bot, "Week one", Some("ship through a PR")).await;
+    let decision = rig.core.workspace.read_bot_records().decisions[0].clone();
+    // The first turn: the previous summary, ready since it opened.
+    rig.say(&second, "first").await;
+    let first = rig.seen_in(&second).last().unwrap().prompt.clone();
+    assert!(first.starts_with("[Workspace now, "), "{first}");
+    assert!(
+        first.contains("Summary of the previous topic is ready: Week one"),
+        "{first}"
+    );
+    // Nothing changed: no block.
+    rig.say(&second, "second").await;
+    assert_eq!(rig.seen_in(&second).last().unwrap().prompt, "second");
+    // The owner undoes a decision: the next block says so.
+    rig.mutate(
+        serde_json::json!({ "op": "undoBotDecision", "decisionId": decision.id, "undone": true }),
+    )
+    .await
+    .unwrap();
+    rig.say(&second, "third").await;
+    let third = rig.seen_in(&second).last().unwrap().prompt.clone();
+    assert!(
+        third.contains(&format!("[{}] undone by your owner", decision.id)),
+        "{third}"
+    );
+    rig.say(&second, "fourth").await;
+    assert_eq!(rig.seen_in(&second).last().unwrap().prompt, "fourth");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn decisions_carry_across_topics() {
+    let rig = Rig::new().await;
+    let bot = rig.create_bot(false).await;
+    let chat = bot.chat_id.clone();
+    rig.say(&chat, "Option B, and pr 给 main 没问题合并").await;
+    // The owner's words, spacing aside.
+    let ok = bot_tool(
+        rig.client(),
+        &chat,
+        "record_decision",
+        serde_json::json!({ "decision": "Ship through a PR, merge when green", "quote": "pr给main没问题合并" }),
+    )
+    .await;
+    assert!(ok.starts_with("Recorded decision d-"), "{ok}");
+    let first = rig.core.workspace.read_bot_records().decisions[0].clone();
+    assert_eq!(first.words, "pr给main没问题合并");
+    assert!(
+        first
+            .entry_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("m-"))
+    );
+    // Words the owner didn't write: refused (the agent's, a notice's).
+    let handle = rig.core.doc_host.open(&chat).unwrap();
+    handle
+        .doc()
+        .push_message(&entry(
+            "bot-event-x",
+            MessageRole::User,
+            "[Plan done] merge it all",
+        ))
+        .unwrap();
+    for quote in ["ok", "merge it all", "Option C"] {
+        let refused = bot_tool(
+            rig.client(),
+            &chat,
+            "record_decision",
+            serde_json::json!({ "decision": "x", "quote": quote }),
+        )
+        .await;
+        assert!(
+            refused.contains("isn't something your owner wrote"),
+            "{quote}: {refused}"
+        );
+    }
+    // Supersede.
+    let second = bot_tool(
+        rig.client(),
+        &chat,
+        "record_decision",
+        serde_json::json!({ "decision": "Take option B", "quote": "Option B", "supersedes": [first.id] }),
+    )
+    .await;
+    assert!(
+        second.contains(&format!("It replaces {}", first.id)),
+        "{second}"
+    );
+    let records = rig.core.workspace.read_bot_records();
+    let old: &p::BotDecision = records.decisions.iter().find(|d| d.id == first.id).unwrap();
+    assert!(!old.is_active());
+    let listed = bot_tool(rig.client(), &chat, "list_decisions", serde_json::json!({})).await;
+    assert!(
+        listed.contains("Take option B") && !listed.contains("merge when green"),
+        "{listed}"
+    );
+    // Owner edit: refused empty, then reaches the next topic's frozen block.
+    let new = p::active_decisions(&records.decisions, &bot.id)[0]
+        .id
+        .clone();
+    assert!(
+        rig.mutate(serde_json::json!({ "op": "editBotDecision", "decisionId": new, "text": " " }))
+            .await
+            .is_err()
+    );
+    rig.mutate(serde_json::json!({ "op": "editBotDecision", "decisionId": new, "text": "Option B, always" }))
+        .await
+        .unwrap();
+    rig.a_day(&chat).await;
+    rig.tick(now() + 7 * H).await;
+    let next = rig.bot(&bot.id).chat_id;
+    assert_ne!(next, chat);
+    rig.say(&next, "hi").await;
+    let system = rig.seen_in(&next).last().unwrap().system.clone().unwrap();
+    let digest = rig
+        .client()
+        .call(
+            cypher_rpc::methods::GET_TOPIC_DIGEST,
+            serde_json::json!({ "chatId": next }),
+        )
+        .await
+        .unwrap();
+    assert!(system.contains("Option B, always"), "{digest}\n{system}");
+    assert!(!system.contains("merge when green"));
+    // Only the workspace chat records.
+    let none = bot_tool(
+        rig.client(),
+        &chat,
+        "record_decision",
+        serde_json::json!({ "decision": "x", "quote": "Option B" }),
+    )
+    .await;
+    assert!(none.contains("workspace's own chat"), "{none}");
+    // Retention: 30 days after it stopped being active, a decision goes.
+    rig.tick(now() + 31 * 24 * H).await;
+    let left = rig.core.workspace.read_bot_records().decisions;
+    assert!(left.iter().all(|d| d.id != first.id), "retired");
+    assert!(left.iter().any(|d| d.id == new));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_close_pass_summarizes_and_catches_missed_decisions() {
+    let rig = Rig::new().await;
+    let bot = rig.create_bot(false).await;
+    let chat = bot.chat_id.clone();
+    close_a_topic(
+        &rig,
+        &bot,
+        "Phone sends stuck grey",
+        Some("use the room ledger"),
+    )
+    .await;
+    let row = rig
+        .rows(&bot.id)
+        .into_iter()
+        .find(|s| s.id == chat)
+        .unwrap();
+    assert_eq!(row.title.as_deref(), Some("Phone sends stuck grey"));
+    assert!(row.summary.unwrap().contains("what is open"));
+    assert_eq!(
+        rig.core
+            .workspace
+            .chat(&chat)
+            .unwrap()
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("Phone sends stuck grey")
+    );
+    let decision = rig.core.workspace.read_bot_records().decisions[0].clone();
+    assert_eq!(decision.source, p::DecisionSource::Summary);
+    assert_eq!(decision.segment_id, chat);
+    // The pass's own request named the topic; its tools were three.
+    let pass = rig
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|s| s.tools.iter().any(|t| t == "finish_topic"))
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        pass.tools,
+        ["read_history", "record_decision", "finish_topic"]
+    );
+    assert!(
+        pass.prompt.contains(&format!("session_id {chat}")),
+        "{}",
+        pass.prompt
+    );
+    // Three silent passes: the engine's fallback.
+    let second = rig.bot(&bot.id).chat_id;
+    *rig.pass.lock().unwrap() = PassMode::Silent;
+    rig.a_day(&second).await;
+    // The second topic opened at the first tick's (injected) time.
+    rig.tick(now() + 14 * H).await;
+    assert_ne!(rig.bot(&bot.id).chat_id, second);
+    let state = |rig: &Rig| {
+        rig.rows(&bot.id)
+            .into_iter()
+            .find(|s| s.id == second)
+            .unwrap()
+    };
+    for attempt in 1..=3u32 {
+        wait_for(
+            || {
+                let row = state(&rig);
+                row.summary_state == SummaryState::Fallback
+                    || (row.summary_state == SummaryState::Pending
+                        && row.pass.as_ref().is_some_and(|p| p.attempts == attempt))
+            },
+            "a failed pass",
+        )
+        .await;
+        rig.tick(now() + (14 + i64::from(attempt)) * H).await;
+    }
+    wait_for(
+        || state(&rig).summary_state == SummaryState::Fallback,
+        "the fallback",
+    )
+    .await;
+    let row = state(&rig);
+    assert_eq!(row.title.as_deref(), Some("question 0"));
+    assert!(row.summary.unwrap().contains("messages,"));
+    // "Summarize again".
+    rig.mutate(serde_json::json!({ "op": "retryBotTopicSummary", "segmentId": second }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        state(&rig).summary_state,
+        SummaryState::Pending | SummaryState::Running
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn search_reaches_every_topic() {
+    let rig = Rig::new().await;
+    let bot = rig.create_bot(false).await;
+    let first = bot.chat_id.clone();
+    rig.say(&first, "the invoice rounding bug again").await;
+    rig.a_day(&first).await;
+    rig.tick(now() + 7 * H).await;
+    let second = rig.bot(&bot.id).chat_id;
+    rig.say(&second, "is the rounding fixed now?").await;
+    rig.core.bots.index_now().await.unwrap();
+    let reply = rig
+        .client()
+        .call(
+            cypher_rpc::methods::SEARCH_WORKSPACE_HISTORY,
+            serde_json::json!({ "botId": bot.id, "query": "rounding" }),
+        )
+        .await
+        .unwrap();
+    let hits = reply["hits"].as_array().unwrap();
+    let segments: Vec<&str> = hits
+        .iter()
+        .map(|h| h["segmentId"].as_str().unwrap())
+        .collect();
+    assert!(
+        segments.contains(&first.as_str()) && segments.contains(&second.as_str()),
+        "{reply}"
+    );
+    let hit = hits.iter().find(|h| h["segmentId"] == first).unwrap();
+    assert_eq!(hit["chatId"], first);
+    assert_eq!(hit["seq"], 1);
+    assert_eq!(hit["role"], "user");
+    let excerpt = hit["excerpt"].as_str().unwrap();
+    let [start, len] = [
+        hit["matches"][0][0].as_u64().unwrap(),
+        hit["matches"][0][1].as_u64().unwrap(),
+    ];
+    let units: Vec<u16> = excerpt.encode_utf16().collect();
+    assert_eq!(
+        String::from_utf16(&units[start as usize..(start + len) as usize]).unwrap(),
+        "rounding"
+    );
+    // The agent's search_history labels the topics.
+    let found = rig
+        .client()
+        .call(
+            cypher_rpc::methods::MEMORY_TOOL,
+            serde_json::json!({ "chatId": second, "tool": "search_history", "args": { "query": "rounding" } }),
+        )
+        .await
+        .unwrap();
+    let text = found["text"].as_str().unwrap();
+    assert!(text.contains("Topic 1 · "), "{text}");
+    assert!(text.contains(&format!("(session_id {first})")), "{text}");
+    assert!(text.contains("this topic"), "{text}");
+    let read = rig
+        .client()
+        .call(
+            cypher_rpc::methods::MEMORY_TOOL,
+            serde_json::json!({ "chatId": second, "tool": "read_history", "args": { "session_id": first } }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        read["text"].as_str().unwrap().contains("invoice rounding"),
+        "{read}"
+    );
+}
+
+// ── migration ───────────────────────────────────────────────────────────────
+
+/// Seed a legacy workspace chat over 14 days: daytime owner messages and
+/// answers, posts at night, `per_day` owner messages a day; ≥ 1 MiB.
+fn seed_legacy(rig: &Rig, chat: &str, days: i64, per_day: i64) -> Vec<String> {
+    // About 1.3 MiB of answers in all, whatever the count.
+    let filler_len = (1_400_000 / (days * per_day)) as usize;
+    let handle = rig.core.doc_host.open(chat).unwrap();
+    let start = now() - (days + 1) * 24 * H;
+    let mut ids = Vec::new();
+    for day in 0..days {
+        for n in 0..per_day {
+            let at = start + day * 24 * H + 8 * H + n * 6 * 60_000;
+            let mut owner = entry(
+                &format!("m-{day}-{n}"),
+                MessageRole::User,
+                &format!("day {day} question {n}"),
+            );
+            owner.created_at = at;
+            owner.completed_at = None;
+            let filler = noise(filler_len, (day * 1_000 + n) as u64);
+            let mut answer = entry(&format!("a-{day}-{n}"), MessageRole::Assistant, &filler);
+            answer.created_at = at + 1_000;
+            answer.completed_at = Some(at + 2_000);
+            handle.doc().push_message(&owner).unwrap();
+            handle.doc().push_message(&answer).unwrap();
+            ids.push(owner.id);
+            ids.push(answer.id);
+        }
+        let mut post = entry(
+            &format!("p-{day}"),
+            MessageRole::Assistant,
+            "nightly result",
+        );
+        post.created_at = start + day * 24 * H + 23 * H;
+        post.completed_at = Some(post.created_at);
+        handle.doc().push_message(&post).unwrap();
+        ids.push(post.id);
+    }
+    ids
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn migration_keeps_every_message() {
+    let rig = Rig::new().await;
+    let bot = rig.create_bot(false).await;
+    let x0 = bot.chat_id.clone();
+    // A workspace from before topics: no row.
+    rig.core.bots.hold_topics_host(true);
+    rig.core
+        .workspace
+        .delete_records(p::KIND_BOT_SEGMENTS, std::slice::from_ref(&x0));
+    let ids = seed_legacy(&rig, &x0, 14, 75);
+    assert!(ids.len() >= 2_000);
+    assert!(rig.core.doc_host.doc_bytes(&x0).unwrap() >= p::SOFT_BYTES);
+    // The dry run writes nothing.
+    let preview = rig
+        .client()
+        .call(
+            cypher_rpc::methods::PREVIEW_TOPIC_CUT,
+            serde_json::json!({ "botId": bot.id }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview["ranges"].as_array().unwrap().len(), 14, "{preview}");
+    assert!(rig.rows(&bot.id).is_empty());
+    // A live plan proposed in it moves; a settled one stays.
+    rig.tick(now()).await;
+    let moved = rig.bot(&bot.id);
+    assert_ne!(moved.chat_id, x0);
+    let rows = rig.rows(&bot.id);
+    let ranges: Vec<&BotSegment> = rows.iter().filter(|s| s.range.is_some()).collect();
+    assert_eq!(ranges.len(), 14);
+    assert!(ranges.iter().all(|r| r.chat_id == x0
+        && r.state == SegmentState::Closed
+        && r.reason == SegmentReason::Migration));
+    assert_eq!(ranges[0].id, format!("{x0}:1"));
+    let current = rows.iter().find(|s| s.id == moved.chat_id).unwrap();
+    assert_eq!(current.seq, 15);
+    assert_eq!(current.prev.as_deref(), Some(format!("{x0}:14").as_str()));
+    // Their union is every entry, in order, once.
+    let entries: Vec<String> = support::entries(&rig.core, &x0)
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    let mut covered = Vec::new();
+    for range in &ranges {
+        let r = range.range.as_ref().unwrap();
+        let from = entries.iter().position(|id| *id == r.from).unwrap();
+        let to = entries.iter().position(|id| *id == r.to).unwrap();
+        covered.extend(entries[from..=to].iter().cloned());
+    }
+    assert_eq!(covered, entries);
+    assert_eq!(
+        rig.core
+            .workspace
+            .chat(&x0)
+            .unwrap()
+            .unwrap()
+            .bot
+            .unwrap()
+            .thread,
+        BotThread::Segment
+    );
+    // A range reads alone, counted inside it.
+    let read = rig
+        .client()
+        .call(
+            cypher_rpc::methods::MEMORY_TOOL,
+            serde_json::json!({ "chatId": moved.chat_id, "tool": "read_history",
+                "args": { "session_id": format!("{x0}:3"), "from": 0, "limit": 2 } }),
+        )
+        .await
+        .unwrap();
+    let text = read["text"].as_str().unwrap();
+    assert!(text.contains("day 2 question 0"), "{text}");
+    assert!(!text.contains("day 3 question"), "{text}");
+    // Undo.
+    rig.mutate(serde_json::json!({ "op": "revertTopicMigration", "botId": bot.id }))
+        .await
+        .unwrap();
+    assert_eq!(rig.bot(&bot.id).chat_id, x0);
+    assert!(rig.rows(&bot.id).iter().all(|s| s.range.is_none()));
+    assert!(
+        rig.core
+            .workspace
+            .chat(&x0)
+            .unwrap()
+            .unwrap()
+            .bot
+            .unwrap()
+            .is_owner_chat()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn migration_is_idempotent() {
+    let rig = Rig::new().await;
+    let bot = rig.create_bot(false).await;
+    rig.core.bots.hold_topics_host(true);
+    rig.core
+        .workspace
+        .delete_records(p::KIND_BOT_SEGMENTS, std::slice::from_ref(&bot.chat_id));
+    seed_legacy(&rig, &bot.chat_id, 4, 120);
+    rig.tick(now()).await;
+    assert!(
+        rig.rows(&bot.id).iter().any(|s| s.range.is_some()),
+        "migrated"
+    );
+    // The rows as the migration wrote them (close passes change their
+    // summary state, nothing else).
+    let cut = |rig: &Rig| -> Vec<String> {
+        rig.rows(&bot.id)
+            .into_iter()
+            .map(|s| {
+                format!(
+                    "{} {} {:?} {:?} {:?}",
+                    s.id, s.seq, s.state, s.range, s.seal
+                )
+            })
+            .collect()
+    };
+    let rows = cut(&rig);
+    let chats = rig
+        .core
+        .workspace
+        .read_chats()
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.memory.is_none())
+        .count();
+    rig.tick(now()).await;
+    rig.tick(now() + 60_000).await;
+    assert_eq!(cut(&rig), rows, "nothing rewritten");
+    let now_chats = rig
+        .core
+        .workspace
+        .read_chats()
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.memory.is_none())
+        .count();
+    assert_eq!(now_chats, chats, "no chat made");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn migration_resumes_after_a_kill() {
+    let mut expected: Option<(usize, usize)> = None;
+    for step in 2..=8u8 {
+        let rig = Rig::new().await;
+        let bot = rig.create_bot(false).await;
+        rig.core.bots.hold_topics_host(true);
+        rig.core
+            .workspace
+            .delete_records(p::KIND_BOT_SEGMENTS, std::slice::from_ref(&bot.chat_id));
+        seed_legacy(&rig, &bot.chat_id, 4, 120);
+        rig.core
+            .bots
+            .set_topic_fault(Some(TopicFault::MigrationAfter(step)));
+        rig.tick(now()).await;
+        if step <= 4 {
+            assert_eq!(
+                rig.bot(&bot.id).chat_id,
+                bot.chat_id,
+                "step {step}: stopped"
+            );
+        }
+        let rig = rig.restart().await;
+        rig.tick(now()).await;
+        let moved = rig.bot(&bot.id);
+        assert_ne!(moved.chat_id, bot.chat_id, "step {step}");
+        let rows = rig.rows(&bot.id);
+        let ranges = rows.iter().filter(|s| s.range.is_some()).count();
+        let posts = support::entries(&rig.core, &moved.chat_id)
+            .iter()
+            .filter(|e| e.id.starts_with(p::TOPIC_POST_PREFIX))
+            .count();
+        assert_eq!(posts, 1, "step {step}");
+        let shape = (ranges, rows.len());
+        match expected {
+            None => expected = Some(shape),
+            Some(want) => assert_eq!(shape, want, "step {step}"),
+        }
+        rig.core.shutdown().await;
+    }
+}
+
+// ── deletion and the command ────────────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_the_workspace_takes_every_topic() {
+    let rig = Rig::new().await;
+    let bot = rig.create_bot(false).await;
+    close_a_topic(&rig, &bot, "One", Some("keep it short")).await;
+    let topics: Vec<String> = rig
+        .core
+        .workspace
+        .read_chats()
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.bot.as_ref().is_some_and(|m| m.bot_id == bot.id))
+        .map(|c| c.id)
+        .collect();
+    assert!(topics.len() >= 2);
+    rig.mutate(serde_json::json!({ "op": "deleteBot", "botId": bot.id }))
+        .await
+        .unwrap();
+    let chats = rig.core.workspace.read_chats().unwrap();
+    assert!(topics.iter().all(|id| !chats.iter().any(|c| &c.id == id)));
+    let records = rig.core.workspace.read_bot_records();
+    assert!(records.segments.iter().all(|s| s.bot_id != bot.id));
+    assert!(records.decisions.iter().all(|d| d.bot_id != bot.id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn topic_is_offered_only_in_a_workspace_chat() {
+    let rig = Rig::new().await;
+    let bot = rig.create_bot(false).await;
+    async fn listing(rig: &Rig, chat: &str) -> serde_json::Value {
+        rig.client()
+            .call(
+                cypher_rpc::methods::LIST_COMMANDS,
+                serde_json::json!({ "harness": "pi", "table": 1, "chatId": chat }),
+            )
+            .await
+            .unwrap()
+    }
+    let rows = listing(&rig, &bot.chat_id).await;
+    let topic = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "topic")
+        .unwrap();
+    assert!(topic.get("unavailable").is_none(), "{topic}");
+    assert_eq!(topic["run"], "engine");
+    rig.mutate(serde_json::json!({ "op": "createChat", "chatId": "plain", "deviceId": rig.core.device_id }))
+        .await
+        .unwrap();
+    let rows = listing(&rig, "plain").await;
+    let topic = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "topic")
+        .unwrap();
+    assert_eq!(
+        topic["unavailable"],
+        "Starts a new topic in a workspace's own chat"
+    );
+    // Typed in a coding session anyway: the reason, nothing else.
+    rig.core
+        .workspace
+        .set_chat_config(
+            "plain",
+            &cypher_proto::ChatConfig {
+                harness: HarnessId::Pi,
+                model: Some("m".into()),
+                reasoning: None,
+                model_options: Default::default(),
+                sandbox: cypher_proto::SandboxLevel::WorkspaceWrite,
+            },
+        )
+        .unwrap();
+    rig.core
+        .workspace
+        .set_chat_cwd("plain", rig.data.to_str().unwrap())
+        .unwrap();
+    rig.send("plain", "/topic", "m-plain");
+    wait_for(
+        || {
+            support::entries(&rig.core, "plain").iter().any(|e| {
+                e.parts.iter().any(|p| {
+                    matches!(p, MessagePart::Text { text, .. }
+                    if text == "/topic: Starts a new topic in a workspace's own chat")
+                })
+            })
+        },
+        "the reason",
+    )
+    .await;
+    assert!(rig.seen_in("plain").is_empty());
+    tokio::time::sleep(Duration::from_millis(10)).await;
+}

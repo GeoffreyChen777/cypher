@@ -121,7 +121,9 @@ impl Memory {
     /// The env of a pass's run: only the memory tools, and its prompt.
     pub fn run_env(&self, chat_id: &str) -> Option<cypher_harness::MemoryRunEnv> {
         let chat = self.inner.workspace.chat(chat_id).ok().flatten()?;
-        chat.memory.as_ref()?;
+        // A topic's close pass runs on the bot tools instead
+        // (crate::bots::topics).
+        chat.memory.as_ref().filter(|m| m.topic.is_none())?;
         let reader = self.reader(chat_id)?;
         let root = reader.roots.first()?;
         Some(cypher_harness::MemoryRunEnv {

@@ -221,6 +221,8 @@ impl EngineCore {
             profile.store_root().join("memory"),
         );
         sessions.set_memory(memory.clone());
+        // A workspace chat in topics: `/topic`, its digest, close passes.
+        sessions.set_topics(bots.topics_link());
         // The bot network needs the Edge: a signed-in (or dev-bearer)
         // profile. Without one its tools and RPCs say so.
         if let Some(edge) = bots_edge {
