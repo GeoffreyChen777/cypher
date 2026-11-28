@@ -107,7 +107,20 @@ impl Bots {
         now: i64,
     ) -> Result<DigestFile, EngineError> {
         let records = self.inner.workspace.read_bot_records();
-        let rows = segments(&self.inner.workspace, &bot.id);
+        let mut rows = segments(&self.inner.workspace, &bot.id);
+        // A rollover writes the new topic's digest before it publishes the
+        // closed row's dates: read the closing topic's from its doc, so its
+        // line spans its messages ("28 Nov 20:09–20:10 UTC"), not a bare day.
+        for row in rows
+            .iter_mut()
+            .filter(|s| s.id != chat_id && s.range.is_none() && s.last_at.is_none())
+            .filter(|s| s.state == p::SegmentState::Closing)
+        {
+            if let Ok(facts) = self.facts(&row.chat_id, None) {
+                row.first_at = facts.first_at;
+                row.last_at = facts.last_at;
+            }
+        }
         let seq = rows
             .iter()
             .find(|s| s.id == chat_id)

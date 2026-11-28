@@ -490,6 +490,12 @@ async fn idle_gap_starts_a_new_topic() {
             system.contains("This chat is split into topics."),
             "{system}"
         );
+        // The closed topic's line spans its messages (its row's dates were
+        // published after the digest was written).
+        assert!(
+            system.contains(&format!(" UTC (read_history session_id {old})")),
+            "{system}"
+        );
         assert!(first.tools.iter().any(|t| t == "record_decision"));
     }
 }
