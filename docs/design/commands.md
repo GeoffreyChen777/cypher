@@ -495,7 +495,9 @@ expands), status in pi-goal's words (`goalStatus`, `crates/ui/src/composer/slash
 active time, tokens when budgeted, the wait reason, and Pause / Resume / Edit / Clear (→
 `SetChatGoal`). The `/goal` badge and choice summary read the same state. A goal's
 `goal_complete` summary shows as the tool result (Markdown). No new notification type: the
-chat's normal "finished" notification fires when the goal stops.
+chat's normal "finished" notification fires when the goal stops. A **blocked** goal also waits on
+the owner like a question (§14.5): its chat's session row carries it as its `asking`, so Needs you
+(desktop, iOS) lists it with the strip's actions and the phone gets the usual "input" push.
 
 ### 3.9 Chats that had a pi-goal goal
 
@@ -589,6 +591,10 @@ For the owner to confirm (kept accurate to what step 3 built, §9):
     the chat may complete, block or park its goal, the owner's own turns included.
 19. A token budget ends the goal (`budget_limited`) at the turn end that passes it; no wrap-up
     turn is sent.
+20. **A blocked goal goes to Needs you** (§14.5), pi-goal only shows it in its status line: the
+    session row's `asking` names it (`goal:<goal id>`), Needs you settles it with the strip's
+    actions, and an answer typed there resumes the goal as the owner's own message instead of
+    pi-goal's resume prompt (`SetChatGoal {action: "answer"}`).
 
 ## 4. `ask_user` as one Cypher tool
 
@@ -768,8 +774,10 @@ Decided by default; please confirm or overrule.
 11. **Skills on Claude chats** are class 3 until imported as custom commands; the engine does not
     expand Pi skills itself.
 12. **Custom commands**: a project command shadows a "you" command; no `!cmd` or `@file`.
-13. **Blocked goals** surface in the goal strip and the chat's normal notification, not in Needs
-    you.
+13. **Blocked goals** surface in the goal strip and, since polish step 3 (§14.5), as a Needs you
+    item through the existing rule (the session row's `asking`): desktop and iOS cards with the
+    strip's actions (answer and resume, edit, clear) and the phone's "input" push. Pauses, limits
+    and usage stops stay in the strip.
 14. **`ask_user` keeps the staged wire** (one question per `InputRequested`) rather than one
     structured card; a structured card would change every client.
 15. **Goals only in top-level chats** (not child chats, bot threads, memory passes, side chats).
@@ -1529,10 +1537,12 @@ were run again (shots above).
 - Needs you cards show ask_user's freeform sentinel literally ("✏️ Type custom response…") as a
   third answer button on both clients (`b22-needs-page`, `ios-06-needs-you`), where the
   session's own question card turns it into "Write a different answer…". Pre-existing; fixed
-  in §13 (the card uses the composer's words on each client).
+  in §13 (the card uses the composer's words on each client); **done, §14.1**: one shared rule
+  for the sentinel everywhere it is read (the engine counted it as the owner's word).
 - A Pi `/compact` on a session too small to compact shows Pi's refusal as "Error: harness protocol
   error: compact: Nothing to compact (session too small)" and "Run failed" (`b10-compact-pi`).
   Pre-existing (Pi's `compact` RPC throws; `pi/session/setup.rs` reports it as an error).
+  **Fixed, §14.2**: the notice "Nothing to compact yet" on both runtimes.
 - The transcript's rows for a batch's later stages read "Your answer" / "Optional comment" rather
   than the question (both clients, both runtimes; `b21-ask-answered`, `ios-05-ask-q3b`). Pre-existing.
 - Goal messages show as "↳ Steer" bubbles ("Goal: start", "Goal: continue (#3)"): as built (§9.2:
@@ -1642,3 +1652,136 @@ composer sends:
   disabled Next, two ticked with Next enabled, page 2 with the field, Back and a disabled Send
   answer; the standard demo's single-choice card unchanged. Not seen: the desktop card on screen
   (only the window test drove it), the phone's comment step, dark mode, large text.
+
+## 14. Polish step 3: five fixes by their cause (2026-11-28)
+
+On `cypher/runtime-refactor-polish` from `2849120f`, commit only. Each item names its cause, the
+general mechanism that fixes it and its tests.
+
+### 14.1 ask_user's freeform sentinel: one rule everywhere (§12.4)
+
+- **Cause.** The sentinel (`✏️ Type custom response...`, `FREEFORM_SENTINEL` of
+  `pi-runtime/tools/ask-user.ts`, the same on both runtimes) was recognised three ways: the
+  desktop wizard by equality *or any label starting with the pencil*, the Needs you card and the
+  phone by equality, the engine not at all. §13 had already fixed the cards' buttons. What still
+  leaked was the engine: a picked sentinel counted as the owner's word for the permission check
+  (`owner_words.rs`), and owner words and a plan's coordinator (`coordinate.rs`) listed it among
+  the options. Transcripts (header-only chips) and pushes (no text) never show options.
+- **Fix.** `cypher_proto::is_freeform_option` (exact, trimmed) and
+  `UserInputQuestion::choices`/`offers_freeform`, pinned by
+  `protocol/vectors/ask-user-options-v1.json` (a label that merely starts with the pencil is a
+  real option). Every reader runs it: proto, the desktop wizard (so the composer card and the
+  Needs you card), iOS `QuestionPresentation.isFreeformOption` (panel and card), the runtime's
+  `ask_user` test (its sentinel is the vector's). Owner words drop the sentinel; the coordinator
+  reads `options: a | b (or answer with text)`.
+- **Tests.** `ask_user_options_vectors` (3), `the_freeform_sentinel_follows_the_shared_rule`
+  (cypher-ui), `the_freeform_sentinel_is_not_the_owners_word`, the coordinator's
+  `waits_quote_the_session_and_its_question`, `QuestionPanelTests` (vector), `ask-user.test.mjs`.
+
+### 14.2 `/compact` with nothing to compact: a notice on both runtimes (§12.4)
+
+- **Cause.** Pi's `compact` RPC throws `Nothing to compact (session too small)` (or `Already
+  compacted`); the harness turned any error into `Done {errored}` (fresh run,
+  `pi/session/setup.rs`) or a rejected prompt (parked run, `run.rs`), hence "harness protocol
+  error … Run failed". Claude Code (probed live, SDK 0.3.321, `persistSession: false`): `/compact`
+  on a chat with no messages answers with a never-streamed synthetic assistant message
+  (`model: "<synthetic>"`, `local_command_run {command: "compact"}`, `local_command_outcome
+  {kind: "failed"}`, text `Error: No messages to compact`) and a `result` success; the driver's
+  mapper only read streamed text, so the chat showed nothing at all. A chat with one exchange
+  compacts normally on Claude.
+- **Fix.** One table-driven rule, `cypher_proto::is_compact_refusal` (Pi's two phrases and Claude
+  Code's two, with their `compact: ` / `Error: ` prefixes), pinned by `notice-text-v1.json`
+  `compactRefusal` and run by the proto test and the driver's mapper test. Both paths of the Pi
+  harness emit the info notice `NOTHING_TO_COMPACT` ("Nothing to compact yet") and a completed
+  turn with no text; the driver does the same for the synthetic refusal and says any other failed
+  Claude Code local command as a warning notice (it was silent). Clients show it through the
+  session row's notice, as "Context compacted".
+- **Tests.** Harness `a_compact_with_nothing_to_compact_is_a_notice_not_a_failed_run`,
+  `a_parked_compact_with_nothing_to_compact_is_a_notice_and_stays_parked` (fake Pi refuses);
+  `notice_text_vectors::compact_refusal_vectors`; `agent-events-v1.json` row "Notice: /compact
+  with nothing to compact" (driver mapper and the Rust decoder); mapper `compactRefusal` test.
+
+### 14.3 The desktop model chip names its model without the picker
+
+- **Cause.** The chip reads the harness list and model lists the picker loads eagerly on every
+  render, but a load that failed stayed `Error` until the picker opened (the open drops error
+  slots); the render loop never retried, to avoid an RPC storm. A load fails while the host is
+  starting (its Runtime installing, Pi slow to list models), which is when step 5 saw it. A native
+  chat had a second gap: the labels the chip falls back to are remembered by catalog id
+  (`claude-bridge/<id>`), never by the Claude Code id its row names.
+- **Fix.** `pickers/loads.rs` `CatalogRetries`: a failed list is tried again on its own after
+  2 s, doubling to a minute, with a timer that wakes the render (cleared with the catalog on an
+  owner or catalog change). A Pi load also remembers its labels under the native ids.
+- **Tests.** `failed_catalog_loads_retry_on_their_own_with_a_growing_wait` (the wait and the
+  per-slot bookkeeping). Not tested: the timer end to end (no engine in the picker tests).
+
+### 14.4 A native Claude chat's picker lists every model
+
+- **Cause.** Both clients restricted a committed chat to its own harness's rows
+  (`harness_locked` → `descriptors.retain(effective)`; iOS `HarnessCatalog.chatModels` filtered
+  to the subscription), and a `claude-code` chat's own rows are only the Claude group. The
+  handoff itself already existed (`route_run` → `runtime_switch` hands a native chat to Pi when
+  its row names a Pi model).
+- **Fix.** A committed Claude chat lists the host's whole Pi catalog, like a Pi chat; its Claude
+  rows keep their Claude Code ids (it stays native) and every other row is Pi's, whose pick writes
+  `harness: pi` and the model to the chat row, so the next send hands off (runtimes.md §8). One
+  rule on both clients: desktop `pickers::chat_pick` (with `listed_descriptors`, a provider tab
+  of the catalog may be viewed, `pick_chat_model` writes both fields), iOS
+  `HarnessCatalog.configPick`. `native-claude-models-v1.json` gains `picks`, `offered` (every
+  row, as its pick writes it) and `groups`.
+- **Tests.** cypher-ui `native_claude_model_vectors` (groups and every row of every group),
+  `chat_pick_vectors`, `a_native_chat_picks_a_pi_model_from_its_picker` (tab, pick, the row and
+  the run request say Pi); iOS `NativeClaudeModelsTests` (`testSharedVectors`, `testPickVectors`).
+  Not tested: an end-to-end handoff after a picker pick (the engine's own handoff tests cover a
+  run request naming a Pi model).
+
+### 14.5 A blocked goal goes to Needs you (§7 item 13, §3.10 item 20)
+
+- **Cause.** Needs you, the Worker's pushes and the attention counts all read one fact, the
+  session row's `asking`; a blocked goal lived only in the doc's `meta.goal`, so only the goal
+  strip showed it.
+- **Fix.** The goal rides that same rule. `SessionAsk::for_goal`: a goal that `needs_owner()`
+  (status `blocked`, whether `goal_blocked` or the engine's context-overflow stop; pauses, limits
+  and usage stops stay in the strip) is an ask with request id `goal:<goal id>` and a `goal`
+  (`GoalAsk {goalId, objective, reason}`). The engine derives it from the doc on every goal write
+  (`flush_goal` → `sync_goal_ask`) and at boot (`recover_goals`); an open question comes first.
+  So with no reader changed, a plan session's blocked goal is a Needs you item on both clients,
+  the Worker pushes "input" for it (keyed on the request id), and the row reads awaiting input.
+  The cards settle it with the goal strip's actions for a blocked goal (the `goal-strip-v1.json`
+  rule): Clear (quiet), Edit (the field takes the objective; Save sends `edit`), Resume — or, with
+  a typed answer, "Send and resume", the new `SetChatGoal {action: "answer", answer}`: the goal
+  resumes and the answer is the owner's own next message (it carries the resumed goal's contract;
+  no pi-goal resume prompt), after which the goal continues. Desktop `needs/goal.rs`, iOS
+  `GoalNeedsCard` (in `AskingCard`, so the item card and the Asking page); rows read "Goal
+  blocked" with a flag; buttons at the card's one height, neutral ink. A plan's coordinator reads
+  such a session as `GoalBlocked` (the owner's to settle), not as a finished run, and
+  `answer_session` says so.
+- **Old clients and hosts.** Shipped clients see an open question whose card has nothing to
+  answer ("Nothing to answer right now") and still get the push; an older host never writes it.
+  An ordinary chat (not run by a workspace) has no Needs you page: its blocked goal reads as
+  awaiting input in the sidebar and on the phone and pushes "input"; the strip settles it.
+- **Tests.** `goal_ask_vectors` (goal-strip `needsYou`), plan-asks-v1 case "a blocked goal in the
+  step session" (Rust, iOS, Worker); engine it `a_blocked_goal_asks_the_owner_and_an_answer_resumes_it`
+  (both runtimes: the row's ask, the answer as the owner's message with the contract, no resume
+  prompt, the ask gone), `a_blocked_goal_still_asks_after_a_restart`, coordinator
+  `a_blocked_goal_waits_on_the_owner`; cypher-ui `needs::goal` (3) and the window test
+  `a_blocked_goal_is_settled_in_its_needs_you_card`; iOS `GoalNeedsCardTests` (4),
+  `BoardModelTests` (the demo's row). `-demo-needs` adds a plan session with a blocked goal.
+
+### 14.6 Verification
+
+- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` clean.
+- `cargo test -p cypher-ui -p cypher-engine -p cypher-harness -p cypher-proto -p cypher-doc
+  --no-fail-fast`, all green in one run: cypher-ui 1301 (1 ignored); engine lib 488, it 386 (2
+  ignored each; no sandbox-only failures this time); harness 111 + 19 + 6 + 68 + 1; proto 134
+  plus its vector files; doc 136 + 2 + 4.
+- `npm --prefix pi-runtime test` 619; `scripts/check.sh runtime` green.
+- apps/edge unit tests (vitest) 367 on a scratch copy with the main checkout's `node_modules`
+  (the Worker runs the changed plan-asks vector; no Worker code changed).
+- CypherTests 787, 0 failures (one full run, iPhone Air `331FA3F3…`); swift-format lint
+  `--strict` clean on the changed Swift files; `check-doc-links.py` clean.
+- Seen on screen (demo, iPhone Air, `ScreenshotRigUITests`): the blocked goal's card on its page
+  (flag, objective, "Blocked: …", the field, Clear goal / Edit goal / Resume at one height) and
+  the Needs you count including it. Not seen: the desktop card (window test only), a live goal
+  blocked by a real model, the phone's push, the picker and chip on a running desktop.
+- Left open: the iOS page of a goal item is still titled "Asking".
