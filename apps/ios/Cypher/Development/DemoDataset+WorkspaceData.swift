@@ -156,7 +156,9 @@ extension DemoDataset: WorkspaceData {
     }
 
     func setChatFastMode(deviceId: String, chatId: String, enabled: Bool) async throws {}
-    func setChatGoal(deviceId: String, chatId: String, action: String) async throws -> String { "" }
+    func setChatGoal(
+        deviceId: String, chatId: String, action: String, objective: String?, answer: String?
+    ) async throws -> GoalReply { GoalReply(reply: "") }
     func noteComposing(deviceId: String, chatId: String) async throws {}
 
     func searchFiles(_ scope: MentionScope.Files, query: String) async throws -> [FileSearchMatch] {

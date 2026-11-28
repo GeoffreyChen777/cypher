@@ -3,7 +3,9 @@
 // session of its own work stopped on a permission prompt (a command to run
 // outside the sandbox, the extension's five options) and an approval with a
 // long action, and its "Stand-up notes" routine asks two things at once (a
-// multi-select, then a typed answer), answered in the card. `-demo-needs-many`
+// multi-select, then a typed answer), answered in the card; a plan's session
+// stopped on a blocked goal (§14.5 of docs/design/commands.md), settled in its
+// card with the goal strip's actions. `-demo-needs-many`
 // adds six more approvals, so the page
 // scrolls. Open with `-route bot:bot-atlas -sheet board:needs`; the
 // permission's own page is `board:asking:work-deps:chat-atlas-w6`.
@@ -98,6 +100,7 @@ extension DemoDataset {
                     """,
                 createdAt: now - 3 * minute))
         addRoutineQuestion(now: now)
+        addBlockedGoal(now: now)
         guard many else { return }
         let actions = [
             (
@@ -117,6 +120,44 @@ extension DemoDataset {
                     workId: "work-flaky", action: action, reason: reason,
                     createdAt: now - Int64(30 + ix * 7) * minute))
         }
+    }
+
+    static let needsGoalWorkId = "work-import"
+    static let needsGoalChatId = "chat-atlas-w7"
+
+    /// A plan's session whose goal is blocked: its row's ask names the goal.
+    private func addBlockedGoal(now: Int64) {
+        let minute: Int64 = 60_000
+        let chatId = Self.needsGoalChatId
+        chats.append(
+            Chat(
+                id: chatId, deviceId: "dev-mac", title: "Import the billing CSVs", archived: false,
+                cwd: "/Users/dev/webapp", branch: "atlas/import", checkoutId: nil,
+                config: ChatConfig(harness: "pi", model: "demo/pi", reasoning: "high", sandbox: "workspace-write"),
+                lastMessagePreview: "Goal blocked: the billing API needs a key", lastMessageAt: now - 5 * minute,
+                createdAt: now - 20 * minute, spaceId: "space-webapp", lastSeenAt: now - 5 * minute,
+                startedBy: ChatStartedBy(botId: Self.atlasId, workId: Self.needsGoalWorkId)))
+        sessions[chatId] = SessionRow(
+            chatId: chatId, deviceId: "dev-mac", status: .idle, startedAt: now - 20 * minute,
+            updatedAt: now - 5 * minute,
+            asking: SessionAsk(
+                requestId: "goal:goal-import", askedAt: now - 5 * minute,
+                goal: GoalAsk(
+                    goalId: "goal-import", objective: "Import every billing CSV into the ledger",
+                    reason: "The billing API answers 401: it needs an API key")))
+        botRecords.work.append(
+            BotWork(
+                id: Self.needsGoalWorkId, botId: Self.atlasId, title: "Import last quarter's billing",
+                instruction: "Import the billing exports into the ledger and reconcile the totals.",
+                summary: "Import the CSVs, then reconcile.",
+                steps: [
+                    WorkStep(
+                        id: "1", title: "Import the CSVs", project: "space-webapp", state: .asking,
+                        sessions: [chatId], note: "Goal blocked", startedAt: now - 20 * minute)
+                ],
+                state: .running, chatId: "chat-atlas", toolCallId: "call-plan-import",
+                createdAt: now - 22 * minute, startedAt: now - 20 * minute,
+                decision: PlanDecision(approve: true, at: now - 21 * minute)))
     }
 
     /// A workspace routine's run asking a batch: which projects (several

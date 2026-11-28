@@ -25,7 +25,9 @@ use crate::composer::permission_card::{self, FactKind, OptionRole};
 use crate::kit::theme::MonoStyled;
 use cypher_proto::{NeedsYou, UserInputQuestion};
 
+mod goal;
 mod question;
+pub(in crate::shell) use goal::CardGoal;
 pub(in crate::shell) use question::CardQuestion;
 
 /// Rows the card shows before "N more". More than the other cards' short
@@ -72,6 +74,14 @@ enum NeedKind {
     /// reads and answers its question there.
     Asking {
         chat_id: String,
+    },
+    /// A session the workspace runs has a blocked goal (its row's ask,
+    /// [`cypher_proto::SessionAsk::for_goal`]): the card settles it with the
+    /// goal strip's actions.
+    Goal {
+        chat_id: String,
+        request_id: String,
+        ask: cypher_proto::GoalAsk,
     },
     Review {
         id: String,
@@ -230,14 +240,30 @@ fn need_items(state: &crate::state::AppState, bot: &Bot, needs: Vec<Need>) -> Ve
                     (None, Some(project)) => format!("{title} · {project}"),
                     (None, None) => title.clone(),
                 };
+                // What the asker waits on: a question, or its blocked goal.
+                let goal = state
+                    .session_for(&asker)
+                    .and_then(|session| session.asking.as_ref())
+                    .and_then(|ask| Some((ask.request_id.clone(), ask.goal.clone()?)));
+                let (glyph, kind) = match goal {
+                    Some((request_id, ask)) => (
+                        icons::FLAG,
+                        NeedKind::Goal {
+                            chat_id: asker,
+                            request_id,
+                            ask,
+                        },
+                    ),
+                    None => (icons::QUESTION_CIRCLE, NeedKind::Asking { chat_id: asker }),
+                };
                 Some(NeedItem {
                     key: format!("ask-{chat_id}"),
-                    glyph: icons::QUESTION_CIRCLE,
+                    glyph,
                     title,
                     source,
                     at: chat.last_message_at,
                     waiting,
-                    kind: NeedKind::Asking { chat_id: asker },
+                    kind,
                 })
             }
             Need::Record(NeedsYou::Review(id)) => {
@@ -686,12 +712,22 @@ impl Shell {
                 _ => None,
             })
             .collect();
+        let goals: Vec<&str> = items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                NeedKind::Goal { chat_id, .. } => Some(chat_id.as_str()),
+                _ => None,
+            })
+            .collect();
         self.board
             .peeks
             .retain(|chat_id, _| asking.contains(&chat_id.as_str()));
         self.board
             .questions
             .retain(|chat_id, _| asking.contains(&chat_id.as_str()));
+        self.board
+            .goals
+            .retain(|chat_id, _| goals.contains(&chat_id.as_str()));
         if items.is_empty() {
             self.board.needs_focus = None;
             return div().size_full().child(
@@ -735,8 +771,11 @@ impl Shell {
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme.text)
                             .child(SharedString::from(match &item.kind {
-                                // A session's card is titled by its question.
-                                NeedKind::Asking { .. } => content.title.clone(),
+                                // A session's card is titled by its question,
+                                // or by its blocked goal.
+                                NeedKind::Asking { .. } | NeedKind::Goal { .. } => {
+                                    content.title.clone()
+                                }
                                 _ => item.title.clone(),
                             })),
                     )
@@ -776,7 +815,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let open = match &item.kind {
-            NeedKind::Asking { chat_id } => {
+            NeedKind::Asking { chat_id } | NeedKind::Goal { chat_id, .. } => {
                 let chat_id = chat_id.clone();
                 Some(
                     super::items::icon_button(
@@ -985,6 +1024,11 @@ impl Shell {
             NeedKind::Asking { chat_id } => {
                 self.asking_content(key, chat_id, room, theme, window, cx)
             }
+            NeedKind::Goal {
+                chat_id,
+                request_id,
+                ask,
+            } => self.goal_content(key, chat_id, request_id, ask, theme, cx),
         }
     }
 

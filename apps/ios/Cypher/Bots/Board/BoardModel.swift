@@ -535,10 +535,12 @@ extension WorkspaceData {
             // it), and whether it waits for its device.
             let question = planQuestion(chatId)
             let waiting = question?.offline == true
-            let state = waiting ? BoardNeedRow.waitingForDevice : "Asking"
+            // What the asker waits on: a question, or its blocked goal.
+            let goal = sessions[question?.chatId ?? chatId]?.asking?.goal != nil
+            let state = waiting ? BoardNeedRow.waitingForDevice : goal ? "Goal blocked" : "Asking"
             let title = singleLine(chat.displayTitle)
             return BoardNeedRow(
-                item: item, symbol: "questionmark.circle", title: title,
+                item: item, symbol: goal ? "flag" : "questionmark.circle", title: title,
                 sub: project.map { "\(state) · in \($0)" } ?? state, at: chat.lastMessageAt,
                 source: askingSource(chat, title: title, project: project),
                 askingChatId: question?.chatId ?? chatId, waiting: waiting)

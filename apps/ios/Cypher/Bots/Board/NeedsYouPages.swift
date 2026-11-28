@@ -271,7 +271,14 @@ struct AskingCard: View {
         // of the answer instead (`status`).
         let request = store.openInputRequest
         Group {
-            if let request, let question = request.questions.first {
+            if request == nil, let ask = model.sessionRow(chatId: chat.id)?.asking, let goal = ask.goal {
+                // Its blocked goal waits on the owner (§14.5).
+                GoalNeedsCard(
+                    chat: chat, requestId: ask.requestId, ask: goal, source: source, at: at,
+                    titleLines: titleLines, link: link, linkId: linkId, canAnswer: canAnswer
+                )
+                .id(ask.requestId)
+            } else if let request, let question = request.questions.first {
                 if request.questions.count == 1, let permission = PermissionRequest(question) {
                     card(title: permission.question) {
                         PermissionPanel(

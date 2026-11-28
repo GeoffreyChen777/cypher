@@ -2665,6 +2665,7 @@ fn plan_questions_reach_needs_you_on_the_shared_rule() {
         permission: None,
         asked_by: None,
         from_chat_id: None,
+        goal: None,
     };
     let row =
         |chat: &str, device: &str, status, age_min: i64, asking: bool| cypher_proto::Session {
@@ -3242,6 +3243,181 @@ fn saved_dock_tabs_come_back_after_a_restart(cx: &mut gpui::TestAppContext) {
 /// it takes (docs/design/commands.md §13): one pick, the comment after it, a
 /// typed answer, several picks, a batch stepped through page by page; a
 /// question answered elsewhere and one the host stopped waiting on.
+/// A plan's session whose goal is blocked waits on the owner like a
+/// question (docs/design/commands.md §14.5): Needs you lists it with the
+/// blocker, and its card settles it with the goal strip's actions —
+/// Resume, an answer that resumes, Edit (saved in place) and Clear — each a
+/// `SetChatGoal` to the session's host. A goal the host resumed leaves.
+#[gpui::test]
+fn a_blocked_goal_is_settled_in_its_needs_you_card(cx: &mut gpui::TestAppContext) {
+    use cypher_proto::{SessionStatus, StepState, WorkState};
+    let ui = tempfile::tempdir().unwrap().keep();
+    cx.update(|cx| {
+        gpui_tokio::init(cx);
+        cx.set_global(Theme::for_appearance(crate::kit::theme::Appearance::Dark));
+        crate::widgets::text_input::init(cx);
+        crate::terminal::panel::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    UiSettings {
+        window_mode: crate::prefs::WindowMode::Botboard,
+        botboard_bot: Some("bob".into()),
+        ..Default::default()
+    }
+    .save(&ui)
+    .unwrap();
+    let state = cx.new(|_| AppState::new());
+    let boot = EngineBootConfig {
+        data_dir: ui.clone(),
+        ipc_socket: cypher_env::ipc_socket(&ui).unwrap(),
+        edge_url: "http://127.0.0.1:1".into(),
+        edge_token: None,
+        org_id: None,
+        workos_client_id: None,
+        default_harness: cypher_proto::HarnessId::Mock,
+    };
+    let (shell, vcx) = cx.add_window_view({
+        let state = state.clone();
+        move |_, cx| Shell::new(state, boot, ui, cx)
+    });
+
+    // A plan's worker session, its goal blocked.
+    let mut worker = test_chat("s1", false);
+    worker.title = Some("Wire the importer".into());
+    let mut work = crate::test_fixtures::bot_work("w1", "bob");
+    work.state = WorkState::Running;
+    work.steps[0].state = StepState::Running;
+    work.steps[0].sessions = vec!["s1".into()];
+    let goal = |id: &str, objective: &str| cypher_proto::ChatGoal {
+        id: id.into(),
+        objective: objective.into(),
+        status: cypher_proto::goal_status::BLOCKED.into(),
+        started_at: 1,
+        updated_at: 2,
+        iteration: 3,
+        automatic_responses: 3,
+        tool_free_repeats: 0,
+        last_tool_free_fingerprint: None,
+        safety_pause: None,
+        token_budget: None,
+        tokens_used: 0,
+        time_budget_secs: None,
+        active_secs: 0,
+        active_since: None,
+        waiting: None,
+        stopped_reason: Some("Needs an API key".into()),
+        summary: None,
+        pending: None,
+        set_by: Default::default(),
+    };
+    let row = |goal: Option<cypher_proto::ChatGoal>| cypher_proto::Session {
+        chat_id: "s1".into(),
+        device_id: "dev".into(),
+        status: SessionStatus::Idle,
+        updated_at: Utc::now(),
+        asking: goal.as_ref().and_then(cypher_proto::SessionAsk::for_goal),
+        ..crate::test_fixtures::session()
+    };
+    state.update(vcx, |s, cx| {
+        s.connection = ConnectionStatus::Ready;
+        s.workspace_scope = Some(WorkspaceScope::Local);
+        s.auth = Some(AuthState::SignedOut);
+        s.local_device_id = Some("dev".into());
+        s.apply_bots(vec![test_bot("bob")]);
+        s.apply_chats(vec![test_chat("a", false), test_bot_chat("bob"), worker]);
+        s.apply_sessions(vec![row(Some(goal("g1", "Import the CSVs")))]);
+        s.apply_bot_records(cypher_proto::BotRecords {
+            work: vec![work],
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    let draw = |vcx: &mut gpui::VisualTestContext| {
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+    };
+    shell.update(vcx, |shell, cx| {
+        shell.pages.setup_dismissed = true;
+        shell.open_bot("bob", cx);
+        shell.open_panel(PanelItem::NeedsYou, cx);
+    });
+    draw(vcx);
+    let click = |vcx: &mut gpui::VisualTestContext, id: &'static str| {
+        draw(vcx);
+        let bounds = vcx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("{id} is on the card"));
+        vcx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        draw(vcx);
+    };
+    let shown = |vcx: &mut gpui::VisualTestContext, id: &'static str| {
+        draw(vcx);
+        vcx.debug_bounds(id).is_some()
+    };
+    let sent = |vcx: &mut gpui::VisualTestContext| {
+        shell.read_with(vcx, |shell, _| {
+            shell.sent_goal_actions().last().map(|(_, p)| p.clone())
+        })
+    };
+
+    // The strip's actions for a blocked goal, and the field for an answer.
+    assert!(shown(vcx, "ask-s1-goal-resume"), "Resume");
+    assert!(shown(vcx, "ask-s1-goal-edit"), "Edit");
+    assert!(shown(vcx, "ask-s1-goal-clear"), "Clear");
+    assert!(shown(vcx, "ask-s1-goal-field"), "the answer's field");
+    assert!(
+        !shown(vcx, "ask-s1-goal-pause"),
+        "a blocked goal has no Pause"
+    );
+
+    click(vcx, "ask-s1-goal-resume");
+    let resume = sent(vcx).expect("Resume sent");
+    assert_eq!(resume["action"], "resume");
+    assert_eq!(resume["chatId"], "s1");
+    assert_eq!(resume["targetDeviceId"], "dev");
+
+    // An answer: the primary turns into Send and resume.
+    shell.update(vcx, |shell, cx| {
+        shell.type_in_goal_card("s1", "The key is in .env", cx)
+    });
+    assert!(!shown(vcx, "ask-s1-goal-resume"));
+    click(vcx, "ask-s1-goal-answer");
+    assert_eq!(
+        sent(vcx).unwrap(),
+        serde_json::json!({
+            "action": "answer", "answer": "The key is in .env",
+            "chatId": "s1", "targetDeviceId": "dev",
+        })
+    );
+
+    // Edit: the field takes the objective, Save sends it, Cancel leaves.
+    shell.update(vcx, |shell, cx| shell.type_in_goal_card("s1", "", cx));
+    click(vcx, "ask-s1-goal-edit");
+    assert!(shown(vcx, "ask-s1-goal-cancel"));
+    shell.update(vcx, |shell, cx| {
+        shell.type_in_goal_card("s1", "Import the CSVs and the XLSX", cx)
+    });
+    click(vcx, "ask-s1-goal-save");
+    let edit = sent(vcx).unwrap();
+    assert_eq!(edit["action"], "edit");
+    assert_eq!(edit["objective"], "Import the CSVs and the XLSX");
+    click(vcx, "ask-s1-goal-cancel");
+    assert!(shown(vcx, "ask-s1-goal-edit"));
+
+    click(vcx, "ask-s1-goal-clear");
+    assert_eq!(sent(vcx).unwrap()["action"], "clear");
+    let count = shell.read_with(vcx, |shell, _| shell.sent_goal_actions().len());
+    assert_eq!(count, 4, "Edit and Cancel send nothing");
+
+    // The host resumed the goal: the row no longer asks, the item leaves.
+    state.update(vcx, |s, cx| {
+        s.apply_sessions(vec![row(None)]);
+        cx.notify();
+    });
+    assert!(!shown(vcx, "ask-s1-goal-resume"));
+}
+
 #[gpui::test]
 fn a_routine_question_of_every_kind_is_answered_in_its_needs_you_card(
     cx: &mut gpui::TestAppContext,
@@ -3313,6 +3489,7 @@ fn a_routine_question_of_every_kind_is_answered_in_its_needs_you_card(
             permission: None,
             asked_by: None,
             from_chat_id: None,
+            goal: None,
         }),
         ..crate::test_fixtures::session()
     };

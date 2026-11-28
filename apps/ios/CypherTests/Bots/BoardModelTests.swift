@@ -196,6 +196,13 @@ final class BoardModelTests: XCTestCase {
         XCTAssertTrue(rows.contains { $0.item == .asking(chatId: "chat-atlas-routine-standup", workId: nil) })
         let batch = try XCTUnwrap(demo.sessionStore(for: "chat-atlas-routine-standup").openInputRequest)
         XCTAssertEqual(batch.questions.map(\.multiSelect), [true, false])
+        // A plan's session stopped on a blocked goal: listed like a question.
+        let goal = try XCTUnwrap(
+            rows.first {
+                $0.item == .asking(chatId: DemoDataset.needsGoalChatId, workId: DemoDataset.needsGoalWorkId)
+            })
+        XCTAssertEqual(goal.symbol, "flag")
+        XCTAssertTrue(goal.sub.hasPrefix("Goal blocked"), goal.sub)
 
         let many = DemoDataset.standard()
         many.addNeedsYouStates(many: true)
