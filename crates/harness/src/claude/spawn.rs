@@ -275,6 +275,19 @@ impl ClaudeHarness {
             mcp_servers: owner_mcp_servers(self.agent_dir.as_deref()),
             bot_tools_module: bot_tools_module.map(|p| p.display().to_string()),
             memory_tools_module: memory_tools_module.map(|p| p.display().to_string()),
+            // Every chat, as every Pi loads them (docs/design/commands.md §1.2).
+            chat_rendering_module: Some(
+                crate::pi::chat_rendering_module()
+                    .map_err(HarnessError::Io)?
+                    .display()
+                    .to_string(),
+            ),
+            explain_module: Some(
+                crate::pi::explain_module()
+                    .map_err(HarnessError::Io)?
+                    .display()
+                    .to_string(),
+            ),
         })
     }
 

@@ -380,10 +380,10 @@ async fn routes_each_class() {
         );
     }
     // Class 3 on Claude: the reason, nothing sent.
-    rig.send("cc", "/explain on", "cc-explain");
+    rig.send("cc", "/export-html out.html", "cc-export");
     assert_eq!(
-        rig.reply_to("cc", "cc-explain").await,
-        "/explain: The session explainer isn't in Claude chats yet"
+        rig.reply_to("cc", "cc-export").await,
+        "/export-html: Export runs in Pi chats only"
     );
     rig.send("cc", "/memory", "cc-memory");
     assert_eq!(
@@ -398,6 +398,11 @@ async fn routes_each_class() {
     rig.reply_to("cc", "cc-compact").await;
     rig.send("cc", "/fast on", "cc-fast");
     rig.reply_to("cc", "cc-fast").await;
+    // `/explain` and `/scripts` run on the Claude driver (commands.md §1.2).
+    rig.send("cc", "/explain on", "cc-explain");
+    rig.reply_to("cc", "cc-explain").await;
+    rig.send("cc", "/scripts off", "cc-scripts");
+    rig.reply_to("cc", "cc-scripts").await;
     rig.send("pi", "/explain on", "pi-explain");
     rig.reply_to("pi", "pi-explain").await;
     rig.send("pi", "/perm", "pi-private");
@@ -412,6 +417,8 @@ async fn routes_each_class() {
                 "/compact keep the API notes".to_owned()
             ),
             (HarnessId::ClaudeCode, "/fast on".to_owned()),
+            (HarnessId::ClaudeCode, "/explain on".to_owned()),
+            (HarnessId::ClaudeCode, "/scripts off".to_owned()),
             (HarnessId::Pi, "/explain on".to_owned()),
             (HarnessId::Pi, "/perm".to_owned()),
             (HarnessId::Pi, "/tmp/x.png what is this".to_owned()),

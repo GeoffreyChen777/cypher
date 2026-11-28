@@ -718,6 +718,22 @@ fn per_chat_env_and_start_config() {
     assert_eq!(config["botToolsModule"], Value::Null);
     let memory = config["memoryToolsModule"].as_str().unwrap();
     assert!(Path::new(memory).is_file(), "{memory}");
+    // The app's prompt files every Pi loads with `-e`, for the driver's
+    // prompt blocks and `/explain` (docs/design/commands.md §1.2).
+    let rendering = config["chatRenderingModule"].as_str().unwrap();
+    assert!(
+        std::fs::read_to_string(rendering)
+            .unwrap()
+            .contains("export const CHAT_RENDERING"),
+        "{rendering}"
+    );
+    let explain = config["explainModule"].as_str().unwrap();
+    assert!(
+        std::fs::read_to_string(explain)
+            .unwrap()
+            .contains("export function statusText"),
+        "{explain}"
+    );
     assert_eq!(
         config["mcpServers"],
         serde_json::json!({"github": {"command": "github-mcp"}})

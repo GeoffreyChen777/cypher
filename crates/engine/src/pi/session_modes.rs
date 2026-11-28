@@ -111,10 +111,10 @@ pub fn read(session_file: Option<&Path>, agent_dir: &Path) -> PiSessionModes {
     }
 }
 
-/// A native Claude chat's modes (runtimes.md §7.1, §15.16): Fast mode and
-/// `/orchestrate` from its policy sidecar (the driver keeps Pi's entries
-/// there), else the agent default and off; the Pi-only plugins report their
-/// defaults.
+/// A native Claude chat's modes (runtimes.md §7.1, §15.16): Fast mode,
+/// `/orchestrate`, `/scripts` and `/explain` from its policy sidecar (the
+/// driver keeps Pi's entries there; commands.md §1.2), else the agent
+/// default, off, on and off; the goal is the engine's own.
 pub fn read_claude(sidecar: Option<&Path>, agent_dir: Option<&Path>) -> PiSessionModes {
     use cypher_harness::claude::transcript::{sidecar_fast_mode, sidecar_switch};
     PiSessionModes {
@@ -123,6 +123,12 @@ pub fn read_claude(sidecar: Option<&Path>, agent_dir: Option<&Path>) -> PiSessio
             .unwrap_or_else(|| agent_dir.is_some_and(default_fast)),
         orchestrate: sidecar
             .and_then(|path| sidecar_switch(path, ORCHESTRATE_ENTRY))
+            .unwrap_or(false),
+        codemode: sidecar
+            .and_then(|path| sidecar_switch(path, CODEMODE_ENTRY))
+            .unwrap_or(true),
+        explain: sidecar
+            .and_then(|path| sidecar_switch(path, EXPLAIN_ENTRY))
             .unwrap_or(false),
         ..PiSessionModes::default()
     }
@@ -364,11 +370,13 @@ mod tests {
         assert!(modes.orchestrate && modes.fast && modes.codemode && !modes.explain);
         let mut text = std::fs::read_to_string(&sidecar).unwrap();
         text.push_str(&line(ORCHESTRATE_ENTRY, false));
+        // `/scripts` and `/explain` on a Claude chat (commands.md §1.2).
+        text.push_str(&line(CODEMODE_ENTRY, false));
+        text.push_str(&line(EXPLAIN_ENTRY, true));
         std::fs::write(&sidecar, text).unwrap();
-        assert!(
-            !read_claude(Some(&sidecar), None).orchestrate,
-            "the last toggle wins"
-        );
+        let modes = read_claude(Some(&sidecar), None);
+        assert!(!modes.orchestrate, "the last toggle wins");
+        assert!(!modes.codemode && modes.explain);
     }
 
     #[test]

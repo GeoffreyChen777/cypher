@@ -60,11 +60,24 @@ use crate::{Harness, HarnessError, RunControls};
 /// clients' `/` menus show what the host lists, so this table is all that
 /// offers them (`/fast` is each client's own action for a native chat, not
 /// listed here). `protocol/vectors/chat-controls-v1.json` `nativeCommands`.
-pub const NATIVE_COMMANDS: [(&str, &str, Option<&str>); 5] = [
+pub const NATIVE_COMMANDS: [(&str, &str, Option<&str>); 7] = [
     (
         "compact",
         "Compact the conversation context (Claude Code built-in)",
         Some("custom instructions"),
+    ),
+    // The driver runs these as Pi does (docs/design/commands.md §1.2):
+    // `/explain` from the app's explain.ts, `/scripts` for Cypher's
+    // `codemode` tool.
+    (
+        "explain",
+        "Explain this session's work in a page that keeps up with the chat",
+        None,
+    ),
+    (
+        "scripts",
+        "Let the agent run several tools in one script. Faster, and uses less context.",
+        None,
     ),
     (
         "orchestrate",

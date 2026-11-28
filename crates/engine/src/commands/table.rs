@@ -272,7 +272,8 @@ pub const TABLE: &[CommandDef] = &[
         runtime_command: false,
         client_note: None,
         pi: Run::Runtime("explain"),
-        claude: Run::Unavailable("The session explainer isn't in Claude chats yet"),
+        // The Claude driver runs the app's explain.ts (commands.md §1.2).
+        claude: Run::Runtime("explain"),
     },
     CommandDef {
         name: "memory",
@@ -344,7 +345,8 @@ pub const TABLE: &[CommandDef] = &[
         runtime_command: false,
         client_note: None,
         pi: Run::Runtime("codemode"),
-        claude: Run::Unavailable("Scripts aren't in Claude chats yet"),
+        // Cypher's `codemode` tool on the Claude driver (tools/codemode.ts).
+        claude: Run::Runtime("codemode"),
     },
     CommandDef {
         name: "orchestrate",

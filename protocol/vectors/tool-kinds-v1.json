@@ -901,6 +901,22 @@
    "piTwin": "memory: an extension tool"
   },
   {
+   "name": "mcp__cypher__codemode (Cypher's scripts on Claude, commands.md §1.2): unknown codemode, code as is",
+   "runtime": "claude",
+   "tool": "mcp__cypher__codemode",
+   "input": {
+    "code": "return 1"
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "codemode",
+    "input": {
+     "code": "return 1"
+    }
+   },
+   "piTwin": "codemode: an extension tool, code as is"
+  },
+  {
    "name": "mcp__cypher__read (Pi-only, D3; if ever seen): decodes as Pi read",
    "runtime": "claude",
    "tool": "mcp__cypher__read",

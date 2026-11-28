@@ -171,6 +171,8 @@ fn control_frames_are_the_vectors() {
         mcp_servers: start["config"]["mcpServers"].as_object().unwrap().clone(),
         bot_tools_module: None,
         memory_tools_module: Some("/tmp/cypher-pi-ext-123/memory.ts".into()),
+        chat_rendering_module: Some("/tmp/cypher-pi-ext-123/cypher-chat-rendering.ts".into()),
+        explain_module: Some("/tmp/cypher-pi-ext-123/cypher-explain.ts".into()),
     };
     let ours = config.frame();
     assert_eq!(ours["type"], "start");
@@ -249,9 +251,27 @@ async fn a_native_chat_lists_the_vectors_commands() {
     let listed = crate::Harness::commands(&harness).await.unwrap();
     assert_eq!(listed, expected);
     assert!(listed.iter().any(|command| command.name == "compact"));
+    // `/explain` and `/scripts`, which the driver runs as Pi does, with the
+    // table's descriptions (docs/design/commands.md §1.2).
+    let table: Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/commands-v1.json"
+    ))
+    .unwrap();
+    for name in ["explain", "scripts"] {
+        let row = listed.iter().find(|command| command.name == name).unwrap();
+        let def = table["table"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|def| def["name"] == name)
+            .unwrap();
+        assert_eq!(row.description, def["description"], "{name}");
+        assert_eq!(def["runtimes"]["claude"]["class"], 1, "{name}");
+    }
     let subagents: Vec<_> = listed
         .iter()
         .filter(|command| command.input_hint.is_none())
+        .filter(|command| !["explain", "scripts"].contains(&command.name.as_str()))
         .map(|command| command.name.as_str())
         .collect();
     assert_eq!(

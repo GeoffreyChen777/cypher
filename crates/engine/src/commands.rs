@@ -158,10 +158,9 @@ mod tests {
         assert_eq!(route(Runtime::Pi, "/tmp/x what is this"), Route::Runtime);
         assert_eq!(route(Runtime::Claude, "/compact focus"), Route::Runtime);
         assert_eq!(route(Runtime::Pi, "/explain on"), Route::Runtime);
-        assert_eq!(
-            route(Runtime::Claude, "/explain on"),
-            Route::Unavailable("/explain: The session explainer isn't in Claude chats yet".into())
-        );
+        // The Claude driver runs `/explain` and `/scripts` (commands.md §1.2).
+        assert_eq!(route(Runtime::Claude, "/explain on"), Route::Runtime);
+        assert_eq!(route(Runtime::Claude, "/scripts off"), Route::Runtime);
         assert_eq!(route(Runtime::Pi, "/login x"), Route::Runtime);
         assert_eq!(
             route(Runtime::Claude, "/login"),

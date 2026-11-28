@@ -9,6 +9,10 @@
 // A custom prompt section would replay out of order once it first appeared
 // in an older session; the addendum keeps its place and reaches every model. The text never changes, so the prompt stays
 // cache-stable across turns.
+//
+// Claude chats get the same block: the engine names this file to the Claude driver (start
+// config `chatRenderingModule`), which puts `CHAT_RENDERING` into the chat's appended prompt
+// (pi-runtime/features/prompt-blocks.ts `claudeAppend`, docs/design/commands.md §1.2).
 
 export const CHAT_RENDERING = `<cypher_rendering>
 Your replies are shown in Cypher, which renders GitHub-flavored Markdown, LaTeX math ($…$ inline, $$…$$ display), Mermaid diagrams, images and artifacts.

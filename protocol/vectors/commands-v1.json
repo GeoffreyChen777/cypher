@@ -69,8 +69,8 @@
      "run": "pi:explain"
     },
     "claude": {
-     "class": 3,
-     "unavailable": "The session explainer isn't in Claude chats yet"
+     "class": 1,
+     "run": "claude:explain"
     }
    }
   },
@@ -225,8 +225,8 @@
      "run": "pi:codemode"
     },
     "claude": {
-     "class": 3,
-     "unavailable": "Scripts aren't in Claude chats yet"
+     "class": 1,
+     "run": "claude:codemode"
     }
    }
   },
@@ -506,6 +506,8 @@
    },
    "expectNames": [
     "compact",
+    "explain",
+    "scripts",
     "orchestrate",
     "subagents",
     "subagent-retry",
@@ -833,8 +835,8 @@
      "icon": "document",
      "kind": "cypher",
      "name": "explain",
-     "shownByDefault": true,
-     "unavailable": "The session explainer isn't in Claude chats yet"
+     "run": "claude:explain",
+     "shownByDefault": true
     },
     {
      "description": "What agents remember for this session's project",
@@ -943,8 +945,8 @@
      "icon": "code",
      "kind": "cypher",
      "name": "scripts",
-     "shownByDefault": true,
-     "unavailable": "Scripts aren't in Claude chats yet"
+     "run": "claude:codemode",
+     "shownByDefault": true
     },
     {
      "badge": "orchestrate",
@@ -1406,8 +1408,8 @@
       },
       {
        "label": "/explain",
-       "enabled": false,
-       "detail": "The session explainer isn't in Claude chats yet"
+       "enabled": true,
+       "detail": "Explain this session's work in a page that keeps up with the chat"
       },
       {
        "label": "/memory",
@@ -1436,8 +1438,8 @@
       },
       {
        "label": "/scripts",
-       "enabled": false,
-       "detail": "Scripts aren't in Claude chats yet"
+       "enabled": true,
+       "detail": "Let the agent run several tools in one script. Faster, and uses less context."
       },
       {
        "label": "/orchestrate",
@@ -1641,8 +1643,8 @@
       },
       {
        "label": "/explain",
-       "enabled": false,
-       "detail": "The session explainer isn't in Claude chats yet"
+       "enabled": true,
+       "detail": "Explain this session's work in a page that keeps up with the chat"
       },
       {
        "label": "/memory",
@@ -1671,8 +1673,8 @@
       },
       {
        "label": "/scripts",
-       "enabled": false,
-       "detail": "Scripts aren't in Claude chats yet"
+       "enabled": true,
+       "detail": "Let the agent run several tools in one script. Faster, and uses less context."
       },
       {
        "label": "/orchestrate",

@@ -300,6 +300,19 @@ pub(crate) fn bot_tools_module() -> std::io::Result<PathBuf> {
     Ok(private_support_dir()?.join(BOT_TOOLS_EXTENSION))
 }
 
+/// The chat-rendering block's file (`chat-rendering.ts`) as written for Pi's
+/// `--extension`; the Claude driver reads `CHAT_RENDERING` from it
+/// (docs/design/commands.md §1.2).
+pub(crate) fn chat_rendering_module() -> std::io::Result<PathBuf> {
+    Ok(private_support_dir()?.join(CHAT_RENDERING_EXTENSION))
+}
+
+/// The `/explain` file (`explain.ts`) as written for Pi's `--extension`;
+/// the Claude driver runs `/explain` from it (docs/design/commands.md §1.2).
+pub(crate) fn explain_module() -> std::io::Result<PathBuf> {
+    Ok(private_support_dir()?.join(EXPLAIN_EXTENSION))
+}
+
 /// The memory tools file (`memory.ts`) as written for Pi's `--extension`.
 pub(crate) fn memory_tools_module() -> std::io::Result<PathBuf> {
     Ok(private_support_dir()?.join(MEMORY_EXTENSION))
