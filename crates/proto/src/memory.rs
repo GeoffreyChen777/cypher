@@ -532,6 +532,10 @@ pub struct MemoryChat {
     pub store_id: String,
     pub scope: MemoryScope,
     pub pass_id: String,
+    /// A topic's close pass (docs/design/workspace-segments.md §7.4): the
+    /// topic it summarizes. `None`: a memory consolidation pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
 }
 
 /// A subagent profile's memory (`memory:` in its frontmatter).

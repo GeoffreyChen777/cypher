@@ -1896,6 +1896,7 @@ pub(super) fn test_bot(id: &str) -> cypher_proto::Bot {
         created_at: Utc::now(),
         plans: Default::default(),
         session_choice: Default::default(),
+        topics: Default::default(),
     }
 }
 

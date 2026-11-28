@@ -288,7 +288,7 @@ pub(super) fn post_card(entry_id: &str, from: &cypher_proto::BotPost) -> Option<
             at: *ended_at,
             took_ms: started_at.map(|start| ended_at.saturating_sub(start)),
         }),
-        cypher_proto::BotPost::Unknown => None,
+        cypher_proto::BotPost::Topic { .. } | cypher_proto::BotPost::Unknown => None,
     }
 }
 

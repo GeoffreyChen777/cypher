@@ -47,6 +47,7 @@ mod taint;
 #[cfg(test)]
 mod tests;
 mod tools;
+pub mod topics;
 mod work;
 
 /// The argument the `BotTool` RPC sets to the calling Pi tool call's id
@@ -300,6 +301,7 @@ impl Bots {
                 choice.clamp();
                 choice
             },
+            topics: Default::default(),
         };
         bot.validate().map_err(EngineError::Other)?;
         let folder = self.inner.root.join(&bot.id);

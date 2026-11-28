@@ -717,6 +717,7 @@ impl DocHost {
                 sent_at: Some(now),
                 dismissed: false,
                 author: author.map(str::to_string),
+                forwarded_from: None,
             },
             true,
         )?;
@@ -835,6 +836,7 @@ impl DocHost {
             dismissed: false,
             // An agent's message stays the agent's when it is sent again.
             author: old.author,
+            forwarded_from: None,
         };
         let retry_id = retry.id.clone();
         // A command this device didn't sign — another device's, or one

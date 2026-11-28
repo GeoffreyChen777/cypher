@@ -1581,7 +1581,9 @@ impl Shell {
                         false,
                     )
                 }
-                cypher_proto::BotThread::Main | cypher_proto::BotThread::Unknown => return None,
+                cypher_proto::BotThread::Main
+                | cypher_proto::BotThread::Segment
+                | cypher_proto::BotThread::Unknown => return None,
             }
         };
         self.peek(thread, true, cx);

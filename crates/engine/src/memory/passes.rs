@@ -365,6 +365,7 @@ impl Memory {
                 store_id: store_id.clone(),
                 scope: scope.clone(),
                 pass_id: pass_id.clone(),
+                topic: None,
             }),
             runtime: None,
         };

@@ -271,7 +271,7 @@ impl Shell {
                         None,
                     )
                 }
-                BotPost::Unknown => return None,
+                BotPost::Topic { .. } | BotPost::Unknown => return None,
             };
         let mut buttons = Vec::new();
         if let Some((key, glyph, tip, item)) = owner {

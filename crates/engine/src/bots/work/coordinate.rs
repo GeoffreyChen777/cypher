@@ -2160,6 +2160,7 @@ mod tests {
             sent_at: None,
             dismissed: false,
             author: None,
+            forwarded_from: None,
         };
         let run = || SessionCommandPayload::Steer {
             prompt: "go".into(),
@@ -2252,6 +2253,7 @@ mod state_tests {
             sent_at: None,
             dismissed: false,
             author: author.map(str::to_string),
+            forwarded_from: None,
         };
         let entries = vec![
             said("m1", "Fix the invoice rounding"),

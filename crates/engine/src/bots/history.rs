@@ -42,6 +42,7 @@ impl Bots {
             created_at: Utc::now(),
             plans: Default::default(),
             session_choice: Default::default(),
+            topics: Default::default(),
         };
         let sessions = workspace.read_sessions()?;
         Ok(View {

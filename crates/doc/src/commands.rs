@@ -143,6 +143,22 @@ pub struct SessionCommandEntry {
     /// readers keep it in the map they verify.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
+    /// A person's send the host moved here from a closed topic
+    /// (docs/design/workspace-segments.md §3.5): where it was sent. Written
+    /// only by the host, whose signature covers it, and only for a command
+    /// whose own signature verified there and that no agent wrote, so the
+    /// permission check counts it as the owner's words. Additive +
+    /// serde-defaulted like `author`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarded_from: Option<ForwardedFrom>,
+}
+
+/// Where a forwarded command was first sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardedFrom {
+    pub chat_id: String,
+    pub command_id: String,
 }
 
 /// The values of [`SessionCommandEntry::author`]: which of the engine's own
@@ -311,6 +327,7 @@ mod tests {
             sent_at: None,
             dismissed: false,
             author: None,
+            forwarded_from: None,
         }
     }
 

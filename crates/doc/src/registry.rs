@@ -54,6 +54,9 @@ pub struct BotUpdate {
     pub plans: Option<cypher_proto::PlanSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_choice: Option<cypher_proto::SessionChoice>,
+    /// When the workspace chat starts a new topic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topics: Option<cypher_proto::TopicSettings>,
 }
 
 /// Row kinds — the four sidebar tables, plus agent-bot definitions.
@@ -1389,8 +1392,28 @@ impl RegistryDoc {
             ("plans", serde_json::to_value(bot.plans)?),
             ("sessionChoice", serde_json::to_value(&bot.session_choice)?),
         ]);
+        let mut set = set;
+        if !bot.topics.is_default() {
+            set.insert("topics".into(), serde_json::to_value(bot.topics)?);
+        }
         self.write(KIND_BOTS, &bot.id.clone(), OpKind::Upsert, set);
         Ok(())
+    }
+
+    /// Move the workspace's chat to its current topic
+    /// (docs/design/workspace-segments.md §3.4). The host's alone: no client
+    /// operation writes `chatId`. `false` when no such row.
+    pub fn set_bot_chat_id(&mut self, bot_id: &str, chat_id: &str) -> Result<bool, DocError> {
+        if !self.row_exists(KIND_BOTS, bot_id) {
+            return Ok(false);
+        }
+        self.write(
+            KIND_BOTS,
+            bot_id,
+            OpKind::Update,
+            fields([("chatId", json!(chat_id))]),
+        );
+        Ok(true)
     }
 
     /// LWW edit from any device: each `Some` field is written, `None` fields
@@ -1426,6 +1449,9 @@ impl RegistryDoc {
         }
         if let Some(choice) = &update.session_choice {
             set.insert("sessionChoice".into(), serde_json::to_value(choice)?);
+        }
+        if let Some(topics) = &update.topics {
+            set.insert("topics".into(), serde_json::to_value(topics)?);
         }
         if set.is_empty() {
             return Ok(true);
@@ -1530,6 +1556,23 @@ impl RegistryDoc {
                 .filter(|r| r.bot_id == bot_id)
                 .map(|r| (p::KIND_BOT_EXCHANGES, r.id.clone())),
         );
+        // Its chat's topics and its owner's decisions
+        // (docs/design/workspace-segments.md §4.1); the topics' chats are
+        // marked with the bot and went above.
+        records_of.extend(
+            records
+                .segments
+                .iter()
+                .filter(|r| r.bot_id == bot_id)
+                .map(|r| (p::KIND_BOT_SEGMENTS, r.id.clone())),
+        );
+        records_of.extend(
+            records
+                .decisions
+                .iter()
+                .filter(|r| r.bot_id == bot_id)
+                .map(|r| (p::KIND_BOT_DECISIONS, r.id.clone())),
+        );
         // The sessions its plans started are ordinary sessions and stay.
         // With their workspace gone nothing would list them, so they go
         // back to being the owner's own.
@@ -1626,6 +1669,8 @@ impl RegistryDoc {
             exchanges: self.read_records(p::KIND_BOT_EXCHANGES),
             memory_stores: self.read_records(p::KIND_MEMORY_STORES),
             shortcuts: self.read_records(p::KIND_BOT_SHORTCUTS),
+            segments: self.read_records(p::KIND_BOT_SEGMENTS),
+            decisions: self.read_records(p::KIND_BOT_DECISIONS),
         };
         records.memory_stores.sort_by(|a, b| a.id.cmp(&b.id));
         // Stable orders: newest first for logs, oldest first for the rest.
@@ -1653,6 +1698,15 @@ impl RegistryDoc {
         records
             .exchanges
             .sort_by(|a, b| b.asked_at.cmp(&a.asked_at).then(a.id.cmp(&b.id)));
+        records.segments.sort_by(|a, b| {
+            a.bot_id
+                .cmp(&b.bot_id)
+                .then(a.seq.cmp(&b.seq))
+                .then(a.id.cmp(&b.id))
+        });
+        records
+            .decisions
+            .sort_by(|a, b| b.at.cmp(&a.at).then(a.id.cmp(&b.id)));
         records
     }
 

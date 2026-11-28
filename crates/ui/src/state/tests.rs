@@ -1892,6 +1892,7 @@ fn session_context_mirrors_main_lists(cx: &mut gpui::TestAppContext) {
             created_at: Utc::now(),
             plans: Default::default(),
             session_choice: Default::default(),
+            topics: Default::default(),
         }]);
         cx.notify();
     });
@@ -2554,6 +2555,7 @@ fn run_command(
         sent_at: Some(issued_at),
         dismissed: false,
         author: None,
+        forwarded_from: None,
     }
 }
 

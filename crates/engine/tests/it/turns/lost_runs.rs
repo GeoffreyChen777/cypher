@@ -269,6 +269,7 @@ fn queue(core: &EngineCore, id: &str, payload: SessionCommandPayload) {
             sent_at: None,
             dismissed: false,
             author: None,
+            forwarded_from: None,
         })
         .expect("queue command");
 }

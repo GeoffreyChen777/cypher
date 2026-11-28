@@ -537,6 +537,7 @@ mod tests {
             sent_at: None,
             dismissed: false,
             author: author.map(str::to_string),
+            forwarded_from: None,
         }
     }
 

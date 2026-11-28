@@ -34,6 +34,7 @@ fn bot(coordinate: bool) -> Bot {
         created_at: Utc::now(),
         plans: Default::default(),
         session_choice: Default::default(),
+        topics: Default::default(),
     }
 }
 

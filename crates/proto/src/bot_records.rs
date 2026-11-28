@@ -34,7 +34,7 @@ pub const KIND_BOT_EXCHANGES: &str = "botExchanges";
 pub const KIND_BOT_SHORTCUTS: &str = "botShortcuts";
 
 /// Every record kind, in [`BotRecords`] order.
-pub const BOT_RECORD_KINDS: [&str; 10] = [
+pub const BOT_RECORD_KINDS: [&str; 12] = [
     KIND_BOT_WORK,
     KIND_BOT_NOTES,
     KIND_BOT_ROUTINES,
@@ -45,6 +45,8 @@ pub const BOT_RECORD_KINDS: [&str; 10] = [
     KIND_BOT_EXCHANGES,
     crate::KIND_MEMORY_STORES,
     KIND_BOT_SHORTCUTS,
+    crate::KIND_BOT_SEGMENTS,
+    crate::KIND_BOT_DECISIONS,
 ];
 
 // ── caps ────────────────────────────────────────────────────────────────────
@@ -424,6 +426,10 @@ pub enum BotThread {
     /// Where one connection's questions run.
     #[serde(rename_all = "camelCase")]
     Peer { connection_id: String },
+    /// A closed topic of the workspace's own chat
+    /// (docs/design/workspace-segments.md): read-only history, opened from
+    /// its card. Shipped clients read it as `Unknown`.
+    Segment,
     /// A thread kind from a newer engine: shown nowhere, does nothing.
     #[serde(other)]
     Unknown,
@@ -1076,6 +1082,17 @@ pub enum BotPost {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         started_at: Option<i64>,
         ended_at: i64,
+    },
+    /// The post that opens a topic (docs/design/workspace-segments.md §3.4):
+    /// new clients draw a divider instead of its text, which is for shipped
+    /// clients only.
+    #[serde(rename_all = "camelCase")]
+    Topic {
+        segment_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prev_segment_id: Option<String>,
+        #[serde(default)]
+        reason: crate::SegmentReason,
     },
     /// A source from a newer engine: shown as plain text.
     #[serde(other)]
@@ -1732,6 +1749,10 @@ pub struct BotRecords {
     /// workspaces' — the app lists all of them from this frame.
     pub memory_stores: Vec<crate::MemoryStore>,
     pub shortcuts: Vec<BotShortcut>,
+    /// Workspace chats' topics (docs/design/workspace-segments.md §4.2).
+    pub segments: Vec<crate::BotSegment>,
+    /// The owners' decisions (§6).
+    pub decisions: Vec<crate::BotDecision>,
 }
 
 /// One item on a bot's **Needs you** card.
