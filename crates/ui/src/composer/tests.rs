@@ -1500,6 +1500,45 @@ fn freeform_page_owns_the_typed_input_and_answers_with_it() {
     assert_eq!(answers[0].labels, vec!["a different answer"]);
 }
 
+/// The answer rules the composer's card and the Needs you cards share
+/// (`Wizard::submit`/`ready`, `respond_input_params`): a pick-only page never
+/// reads the field (it holds the chat's draft there), every other page does,
+/// and the command is the one `RespondInput` either surface sends.
+#[test]
+fn submit_reads_the_field_only_on_pages_that_own_it() {
+    let mut pick_only = Wizard::new("req".into(), vec![question("q", &["a", "b"], false)]);
+    assert!(!pick_only.takes_typed());
+    assert!(!pick_only.ready("my chat draft"));
+    pick_only.select(1);
+    let WizardStep::Done(answers) = pick_only.submit("my chat draft") else {
+        panic!()
+    };
+    assert_eq!(answers[0].labels, vec!["b"]);
+
+    let mut free = Wizard::new("req".into(), vec![question("q", &[], false)]);
+    assert!(free.takes_typed());
+    assert!(!free.ready(""));
+    assert!(free.ready("x"));
+    let WizardStep::Done(answers) = free.submit("  typed  ") else {
+        panic!()
+    };
+    assert_eq!(answers[0].labels, vec!["typed"]);
+
+    let two = Wizard::new(
+        "req".into(),
+        vec![question("a", &["x"], false), question("b", &[], false)],
+    );
+    let dismissed = two.dismissed();
+    assert_eq!(dismissed.len(), 2);
+    assert!(dismissed.iter().all(|a| a.labels.is_empty()));
+
+    let params = respond_input_params("chat", "req", answers).unwrap();
+    assert_eq!(params["chatId"], "chat");
+    assert_eq!(params["command"]["kind"], "respondInput");
+    assert_eq!(params["command"]["requestId"], "req");
+    assert_eq!(params["command"]["answers"][0]["labels"][0], "typed");
+}
+
 /// pi-ask-user's RPC multi-select arrives as a text prompt listing the
 /// options; the card turns it into checkboxes and answers with the one
 /// comma-separated string that prompt asks for.

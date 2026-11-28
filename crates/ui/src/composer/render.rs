@@ -7,12 +7,9 @@ impl Composer {
     /// are the cancel signal on the wire, so Enter and the primary button
     /// both wait for a pick or typed text (an optional comment may be blank).
     pub(super) fn wizard_ready(&self, cx: &App) -> bool {
-        self.wizard.as_ref().is_some_and(|wizard| {
-            let optional = wizard
-                .current()
-                .is_some_and(|q| optional_comment_copy(&q.header, &q.question).is_some());
-            optional || wizard.page_has_pick() || !self.input.read(cx).is_empty()
-        })
+        self.wizard
+            .as_ref()
+            .is_some_and(|wizard| wizard.ready(self.input.read(cx).text()))
     }
 
     /// What the context gauge shows: the selected session's latest

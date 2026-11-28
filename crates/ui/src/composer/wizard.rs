@@ -134,6 +134,53 @@ impl Wizard {
         }
     }
 
+    /// Whether the current page takes the typed answer: every page but a
+    /// single-select list ([`wizard_pick_only`]). On a pick-only page the
+    /// shared text field is not part of the card, so whatever it holds is
+    /// never an answer.
+    pub fn takes_typed(&self) -> bool {
+        self.current().is_some_and(|q| !wizard_pick_only(q))
+    }
+
+    /// The current page is pi-ask-user's optional comment: a blank one is an
+    /// answer (Skip), not a missing one.
+    pub fn is_comment_page(&self) -> bool {
+        self.current()
+            .is_some_and(|q| optional_comment_copy(&q.header, &q.question).is_some())
+    }
+
+    /// Whether Next/Submit may go on with `typed` in the field: an optional
+    /// comment always may, any other page once something is picked or (on a
+    /// page that owns the field) typed. A pick-only page's field is the
+    /// chat's draft, which never answers it.
+    pub fn ready(&self, typed: &str) -> bool {
+        self.is_comment_page() || self.page_has_pick() || (self.takes_typed() && !typed.is_empty())
+    }
+
+    /// Next/Submit (and Enter, and an auto-advance landing) with `typed` in
+    /// the field: the typed answer is taken HERE, for pages that own the
+    /// field, so no route into an answer can advance without reading it (a
+    /// button that only checked the field was non-empty sent empty labels,
+    /// which pi-ask-user's freeform stage reads as a cancel).
+    pub fn submit(&mut self, typed: &str) -> WizardStep {
+        if self.takes_typed() {
+            self.set_typed(typed.trim().to_string());
+        }
+        self.advance()
+    }
+
+    /// Every question dismissed: empty labels, which Pi reads as
+    /// `cancelled: true`.
+    pub fn dismissed(&self) -> Vec<UserInputAnswer> {
+        self.questions
+            .iter()
+            .map(|q| UserInputAnswer {
+                question_id: q.id.clone(),
+                labels: Vec::new(),
+            })
+            .collect()
+    }
+
     /// Page back; false when already on the first page.
     pub fn back(&mut self) -> bool {
         if self.page > 0 {
@@ -204,11 +251,28 @@ impl Wizard {
 /// string so the desktop app can do the same instead of showing one flat
 /// paragraph.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct OptionalCommentCopy {
-    pub(super) question: String,
-    pub(super) context: Option<String>,
-    pub(super) selected_label: &'static str,
-    pub(super) selected: String,
+pub(crate) struct OptionalCommentCopy {
+    pub(crate) question: String,
+    pub(crate) context: Option<String>,
+    pub(crate) selected_label: &'static str,
+    pub(crate) selected: String,
+}
+
+/// The `QueueCommand` params that answer `request_id` on `chat_id`: the
+/// `RespondInput` command every surface that answers a question sends (the
+/// composer's question card, the Needs you cards), so the host sees one
+/// command shape whoever answered.
+pub(crate) fn respond_input_params(
+    chat_id: &str,
+    request_id: &str,
+    answers: Vec<UserInputAnswer>,
+) -> Option<serde_json::Value> {
+    let command = SessionCommandPayload::RespondInput {
+        request_id: request_id.to_string(),
+        answers,
+    };
+    let command = serde_json::to_value(&command).ok()?;
+    Some(serde_json::json!({ "chatId": chat_id, "command": command }))
 }
 
 /// A page whose options ARE the whole answer: a single-select list. Such a page
@@ -218,12 +282,12 @@ pub(super) struct OptionalCommentCopy {
 /// Every other shape owns the input: a question with no options (free text —
 /// pi-ask-user's freeform stage and its optional-comment stage both land here)
 /// and multi-select, where typed text overrides the ticked boxes.
-pub(super) fn wizard_pick_only(question: &UserInputQuestion) -> bool {
+pub(crate) fn wizard_pick_only(question: &UserInputQuestion) -> bool {
     !question.options.is_empty() && !question.multi_select
 }
 
 /// pi-ask-user's freeform sentinel (`FREEFORM_SENTINEL` in its index.ts).
-pub(super) const ASK_USER_CUSTOM_OPTION: &str = "\u{270f}\u{fe0f} Type custom response...";
+pub(crate) const ASK_USER_CUSTOM_OPTION: &str = "\u{270f}\u{fe0f} Type custom response...";
 
 /// The heading pi-ask-user's RPC fallback puts over a multi-select option
 /// list it asks the user to TYPE their picks against.
@@ -368,7 +432,7 @@ pub fn split_question_context(prompt: &str) -> (String, Option<String>) {
     }
 }
 
-pub(super) fn optional_comment_copy(header: &str, prompt: &str) -> Option<OptionalCommentCopy> {
+pub(crate) fn optional_comment_copy(header: &str, prompt: &str) -> Option<OptionalCommentCopy> {
     if header != "Optional comment" {
         return None;
     }
@@ -446,36 +510,18 @@ impl Composer {
     /// [`Self::render_wizard`]): on a pick-only page the composer input is not
     /// part of the card at all and still holds the user's chat draft, which
     /// must never be mistaken for an answer.
-    fn wizard_capture_typed(&mut self, cx: &mut Context<Self>) {
-        let takes_typed = self
-            .wizard
-            .as_ref()
-            .and_then(Wizard::current)
-            .is_some_and(|q| !wizard_pick_only(q));
-        if !takes_typed {
-            return;
-        }
-        let typed = self.input.read(cx).text().trim().to_string();
-        if let Some(wizard) = self.wizard.as_mut() {
-            wizard.set_typed(typed);
-        }
-    }
-
     pub(super) fn wizard_advance(&mut self, cx: &mut Context<Self>) {
         // Every route into an answer lands here — the panel's Submit/Next
         // button, Enter (in the input or on the card), and the auto-advance
-        // timer — so the typed answer is collected HERE rather than at each
-        // call site. A button that only checked the input was non-empty to
-        // decide it could advance, then advanced without reading it, sent
-        // empty labels: pi-ask-user's freeform stage reads that as cancelled
-        // and throws the answer away.
-        self.wizard_capture_typed(cx);
+        // timer — and `Wizard::submit` reads the typed answer for the pages
+        // that own the input (see `Wizard::takes_typed`).
+        let typed = self.input.read(cx).text().to_string();
         // A late auto-advance timer can land after its card is gone (the
         // answer already went out); there is nothing left to advance.
         let Some(wizard) = self.wizard.as_mut() else {
             return;
         };
-        match wizard.advance() {
+        match wizard.submit(&typed) {
             WizardStep::Done(answers) => self.wizard_finish(answers, cx),
             _ => {
                 // Moving on: clear the shared free-text input for the next page.
@@ -505,14 +551,7 @@ impl Composer {
         let Some(wizard) = self.wizard.as_ref() else {
             return;
         };
-        let answers = wizard
-            .questions
-            .iter()
-            .map(|q| UserInputAnswer {
-                question_id: q.id.clone(),
-                labels: Vec::new(),
-            })
-            .collect();
+        let answers = wizard.dismissed();
         self.wizard_finish(answers, cx);
     }
 
@@ -571,16 +610,10 @@ impl Composer {
         // `RespondInput`; a temporary side chat through `RespondSideChatInput`.
         let transport = self.transport.clone();
         let params = match &transport {
-            ComposerTransport::Main => {
-                let command = SessionCommandPayload::RespondInput {
-                    request_id: request_id.clone(),
-                    answers,
-                };
-                match serde_json::to_value(&command) {
-                    Ok(value) => serde_json::json!({ "chatId": chat_id, "command": value }),
-                    Err(_) => return,
-                }
-            }
+            ComposerTransport::Main => match respond_input_params(&chat_id, &request_id, answers) {
+                Some(params) => params,
+                None => return,
+            },
             ComposerTransport::SideChat(side) => {
                 let mut params = serde_json::Map::new();
                 params.insert(
