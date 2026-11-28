@@ -49,6 +49,10 @@ interface SocketState {
   trust?: boolean;
 }
 
+/** Orphan-sweep reads (ops/orphan-sweep.ts); never forwarded by the Worker. */
+export const SWEEP_CHATS_PATH = "/internal/chats";
+export const SWEEP_BACKFILL_PATH = "/internal/backfill";
+
 /** Hello capability: chain-head pushes (T1, docs/design/do-cost.md). */
 const CAP_TRUST = "trust";
 
@@ -193,6 +197,7 @@ export class RegistryRoom implements DurableObject {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/trust-head") return this.trustHead(request);
+    if (url.pathname === SWEEP_CHATS_PATH || url.pathname === SWEEP_BACKFILL_PATH) return this.sweepRead(request, url);
     const userId = request.headers.get(AUTH_USER_HEADER);
     if (!userId) return json({ error: "unauthenticated" }, 401);
     // Chats deleted before deferred wipes shipped: queue them once.
@@ -449,6 +454,44 @@ export class RegistryRoom implements DurableObject {
     }
     this.applyTrustLength(length);
     return json({ ok: true });
+  }
+
+  /** The orphan sweep's view of this room (ops/orphan-sweep.ts). Worker-
+   * internal like `/trust-head`: a request with the user header came from a
+   * client and is refused.
+   *
+   * - `GET /internal/chats`: live and tombstoned `chats` ids and every
+   *   `chat_wipes` state. Read-only.
+   * - `POST /internal/backfill {userId}`: queue the deferred wipe of every
+   *   tombstone that has no entry yet — what this room's next authed request
+   *   would do anyway (`ChatWipes.backfill`), for users who never return. */
+  private async sweepRead(request: Request, url: URL): Promise<Response> {
+    if (request.headers.get(AUTH_USER_HEADER)) return json({ error: "not found" }, 404);
+    if (url.pathname === SWEEP_CHATS_PATH) {
+      if (request.method !== "GET") return json({ error: "method not allowed" }, 405);
+      const live: string[] = [];
+      const deleted: string[] = [];
+      for (const raw of this.ctx.storage.sql.exec("SELECT id, deleted FROM rows WHERE kind = 'chats'")) {
+        ((raw.deleted as number) === 1 ? deleted : live).push(raw.id as string);
+      }
+      const rowCount = [...this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM rows")][0]?.n as number;
+      return json({
+        seq: this.seq(), rowCount, live, deleted, wipes: this.wipes.states(),
+        backfilled: this.getMeta("chatWipeBackfill") === "1"
+      });
+    }
+    if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
+    let userId: unknown;
+    try {
+      userId = ((await request.json()) as { userId?: unknown }).userId;
+    } catch {
+      userId = undefined;
+    }
+    if (typeof userId !== "string" || userId === "") return json({ error: "bad_user" }, 400);
+    const queued = this.wipes.backfill(userId);
+    if (queued) this.scheduleAlarm();
+    await this.alarmScheduling;
+    return json({ queued });
   }
 
   private handlePush(ws: WebSocket, state: SocketState, frame: Record<string, unknown>): void {

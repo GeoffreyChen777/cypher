@@ -102,6 +102,8 @@
     // its issuer/JWKS. Set AUTH_MODE=dev locally to accept bearer==userId.
     // WORKOS_API_KEY is a wrangler secret
     // (`wrangler secret put WORKOS_API_KEY`) powering the /auth/* routes.
+    // ORPHAN_SWEEP_SECRET (optional wrangler secret) turns on the operator
+    // route /ops/orphan-sweep; unset ⇒ 404 (docs/operations/orphan-sweep.md).
     "WORKOS_CLIENT_ID": "client_01M0JTKFKB6QZWHZDGYW7AN8QH",
     "AUTH_MODE": "workos",
     "APNS_KEY_ID": "8WP4N48QXB",

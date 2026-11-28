@@ -144,6 +144,8 @@ const ROUTES: Route[] = [
   // The deleted-chat wipe is Worker-internal (chat/chat-wipe.ts): never forwarded.
   ["POST", "/chat2/c1/internal/wipe", "alice", false, 404],
   ["POST", "/chat2/c1/internal", "alice", false, 404],
+  // The orphan sweep's probe is Worker-internal too (ops/orphan-sweep.ts).
+  ["GET", "/chat2/c1/internal/probe", "alice", false, 404],
   ["GET", "/chat2/c1/stats/extra", "alice", false, 404],
   ["GET", "/chat2/c1", "alice", false, 404],
   ["GET", "/chat2/bad!id/stats", "alice", false, 404],
@@ -164,6 +166,9 @@ const ROUTES: Route[] = [
     { ns: "REGISTRY_ROOMS", room: "reg1/org/alice", path: "/ws", search: "?org=org" }],
   // Room-to-room only (T1): no client route reaches /trust-head.
   ["POST", "/registry/org/trust-head", "alice@org", false, 404],
+  // The orphan sweep's registry reads are Worker-internal: never routed.
+  ["GET", "/registry/org/internal/chats", "alice@org", false, 404],
+  ["POST", "/registry/org/internal/backfill", "alice@org", false, 404],
   ["GET", "/registry/org/rows?after=3", "alice@org", false, 200,
     { ns: "REGISTRY_ROOMS", room: "reg1/org/alice", path: "/rows", search: "?after=3" }],
   ["POST", "/registry/org/rows", "alice@org", false, 404],
@@ -266,11 +271,59 @@ const ROUTES: Route[] = [
   ["PUT", "/trust/pairing/0123456789abcdef0123456789abcdef/join", "alice", false, 200,
     { ns: "TRUST_ROOMS", room: "t1/alice", path: "/pairing/0123456789abcdef0123456789abcdef/join", search: "" }],
   ["GET", "/trust", "alice", false, 404],
+  // Forwarded like every /trust/* path, but carrying the user header, which
+  // the room's internal subscriber read refuses (orphan-sweep.workerd.test.ts).
+  ["GET", "/trust/internal/subscribers", "alice", false, 200,
+    { ns: "TRUST_ROOMS", room: "t1/alice", path: "/internal/subscribers", search: "" }],
+
+  // Operator sweep: 404 while ORPHAN_SWEEP_SECRET is unset, never reaching
+  // bearer auth or a room, whatever the caller presents.
+  ["POST", "/ops/orphan-sweep", undefined, false, 404],
+  ["POST", "/ops/orphan-sweep", "alice", false, 404],
+  ["GET", "/ops/orphan-sweep/report?runId=2026-11-28-00000000", "alice", false, 404],
+  ["GET", "/ops/other", undefined, false, 401],
 
   ["PUT", "/attachments/a1", "alice", false, 200],
   ["GET", "/attachments/a1", "alice", false, 404],
   ["PUT", "/attachments", "alice", false, 404]
 ];
+
+describe("orphan sweep operator route", () => {
+  const SECRET = "s".repeat(40);
+  const call = (env: Env, auth?: string, path = "/ops/orphan-sweep", init: RequestInit = { method: "POST", body: "{}" }) =>
+    worker.fetch(new Request(`https://edge.test${path}`, {
+      ...init, headers: { ...(auth === undefined ? {} : { authorization: auth }), [AUTH_USER_HEADER]: "victim" }
+    }), env);
+  it("is 404 while the secret is unset or too short, 401 without or with a wrong secret", async () => {
+    const { env, forwarded } = routingEnv();
+    expect((await call(env, `Bearer ${SECRET}`)).status).toBe(404);
+    const short = { ...env, ORPHAN_SWEEP_SECRET: "short" } as Env;
+    expect((await call(short, "Bearer short")).status).toBe(404);
+    const on = { ...env, ORPHAN_SWEEP_SECRET: SECRET } as Env;
+    expect((await call(on)).status).toBe(401);
+    expect((await call(on, "Bearer wrong")).status).toBe(401);
+    expect((await call(on, `Bearer ${SECRET}x`)).status).toBe(401);
+    expect((await call(on, SECRET)).status).toBe(401);
+    // A user's JWT bearer is not the secret either.
+    expect((await call(on, "Bearer alice")).status).toBe(401);
+    expect(forwarded).toEqual([]);
+  });
+  it("with the secret: needs a family, refuses other methods", async () => {
+    const { env, forwarded } = routingEnv();
+    const on = { ...env, ORPHAN_SWEEP_SECRET: SECRET } as Env;
+    const noFamily = await call(on, `Bearer ${SECRET}`);
+    expect(noFamily.status).toBe(400);
+    expect(await noFamily.json()).toMatchObject({ error: "bad_family" });
+    expect((await call(on, `Bearer ${SECRET}`, "/ops/orphan-sweep", { method: "GET" })).status).toBe(405);
+    expect((await call(on, `Bearer ${SECRET}`, "/ops/orphan-sweep/report", { method: "POST" })).status).toBe(405);
+    expect((await call(on, `Bearer ${SECRET}`, "/ops/orphan-sweep/report?runId=bad", { method: "GET" })).status).toBe(400);
+    // Delete without a dry run's report does nothing.
+    const bare = await call(on, `Bearer ${SECRET}`, "/ops/orphan-sweep", { method: "POST", body: JSON.stringify({ mode: "delete", family: "chat2" }) });
+    expect(bare.status).toBe(400);
+    expect(await bare.json()).toMatchObject({ error: "run_id_required" });
+    expect(forwarded).toEqual([]);
+  });
+});
 
 describe("route table", () => {
   it.each(ROUTES)("%s %s (token %s, upgrade %s) → %i", async (method, path, token, upgrade, status, forward) => {

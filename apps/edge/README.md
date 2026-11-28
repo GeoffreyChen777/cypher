@@ -27,6 +27,7 @@ src/
   bots/                 BotRoom DO (the bot network) and its frame codec
   notifications/        the registry-side state machine, PushDevice DO, APNs sender
   legacy/               SessionRoom (410 stub, still bound) and the retired attachments PUT
+  ops/                  /ops/orphan-sweep operator route (own secret) and the sweep (docs/operations/orphan-sweep.md)
 test/
   workerd/              *.workerd.test.ts against real Durable Object SQLite
   support/              helpers shared by both test tiers
@@ -35,7 +36,8 @@ scripts/
   chat2-crosscheck.mjs  JS ↔ Rust chat2 convergence against a running Edge
 ```
 
-The fetch handler is a chain: public routes, `/auth/*`, the revoke route, then
+The fetch handler is a chain: public routes, `/auth/*`, the revoke route, the
+operator route (`/ops/orphan-sweep*`, 404 unless its secret is set), then
 bearer verification (401 without it), then room routes, the blob route and the
 retired attachments PUT, then 404. Each handler answers `Response | undefined`;
 `undefined` passes the request to the next one. A new room sub-route is one

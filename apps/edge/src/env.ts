@@ -36,6 +36,9 @@ export interface Env {
   CHAT_WIPE_GRACE_MS?: string;
   /** `"true"` queues deleted-chat wipes but never runs them (kill switch). */
   CHAT_WIPE_DISABLED?: string;
+  /** Operator secret for `/ops/orphan-sweep` (ops/ops-route.ts). Unset or
+   * shorter than 32 characters ⇒ the route answers 404. Worker secret. */
+  ORPHAN_SWEEP_SECRET?: string;
 }
 
 /** Header the Worker stamps on requests it forwards into DOs after verifying

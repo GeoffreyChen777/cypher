@@ -31,7 +31,7 @@ import {
   setMeta
 } from "./chat-log";
 import { decodeFrame, encodeFrame, FRAME } from "./chat-frames";
-import { CHAT_WIPE_OWNER_HEADER, CHAT_WIPE_PATH } from "./chat-wipe";
+import { CHAT_PROBE_PATH, CHAT_WIPE_OWNER_HEADER, CHAT_WIPE_PATH, CHAT_WIPE_QUIET_HEADER, type ChatRoomProbe } from "./chat-wipe";
 import { AUTH_USER_HEADER, json, type Env } from "../env";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -106,6 +106,7 @@ export class ChatRoom implements DurableObject {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === CHAT_WIPE_PATH) return this.internalWipe(request);
+    if (url.pathname === CHAT_PROBE_PATH) return this.internalProbe(request);
     this.reopen();
     const userId = request.headers.get(AUTH_USER_HEADER);
     if (!userId) return json({ error: "unauthenticated" }, 401);
@@ -364,6 +365,16 @@ export class ChatRoom implements DurableObject {
     if (expected !== null && owner !== null && owner !== expected) {
       return json({ error: "foreign" }, 409);
     }
+    const quietRaw = request.headers.get(CHAT_WIPE_QUIET_HEADER);
+    if (quietRaw !== null) {
+      // The sweep's idle guard: any socket or any write since `quietSince`
+      // means somebody still uses this room. Unparseable = refuse.
+      const quietSince = Number(quietRaw);
+      const probe = this.probe();
+      if (!Number.isFinite(quietSince) || probe.sockets > 0 || probe.lastActivityAt >= quietSince) {
+        return json({ error: "active" }, 409);
+      }
+    }
     for (const ws of this.ctx.getWebSockets()) {
       try {
         ws.close(4410, "chat deleted");
@@ -381,6 +392,38 @@ export class ChatRoom implements DurableObject {
     this.quotas.clear();
     this.wiped = true;
     return json({ ok: true, owner });
+  }
+
+  /** `GET /internal/probe` from the orphan sweep (ops/orphan-sweep.ts):
+   * owner, activity and size, read-only. Worker-internal like the wipe. */
+  private async internalProbe(request: Request): Promise<Response> {
+    if (request.headers.get(AUTH_USER_HEADER)) return json({ error: "not found" }, 404);
+    if (request.method !== "GET") return json({ error: "method not allowed" }, 405);
+    return json({ ...this.probe(), alarm: this.wiped ? null : await this.ctx.storage.getAlarm() });
+  }
+
+  private probe(): ChatRoomProbe {
+    const sql = this.ctx.storage.sql;
+    if (this.wiped) {
+      // Tables are gone on this instance; reading them would recreate nothing
+      // but would throw. An empty answer is the truth.
+      return { owner: null, headSeq: 0, rowCount: 0, rowBytes: 0, blobBytes: 0, lastActivityAt: 0,
+        sockets: this.ctx.getWebSockets().length, alarm: null, databaseSize: sql.databaseSize };
+    }
+    const stats = logStats(sql);
+    const newest = [...sql.exec("SELECT COALESCE(MAX(received_at), 0) AS t FROM rows")][0]?.t as number;
+    const blobBytes = [...sql.exec("SELECT COALESCE(SUM(LENGTH(bytes)), 0) AS b FROM blobs")][0]?.b as number;
+    return {
+      owner: getMeta(sql, "owner") ?? null,
+      headSeq: stats.headSeq,
+      rowCount: stats.rowCount,
+      rowBytes: stats.rowBytes,
+      blobBytes,
+      lastActivityAt: Math.max(newest, stats.checkpointAt),
+      sockets: this.ctx.getWebSockets().length,
+      alarm: null,
+      databaseSize: sql.databaseSize
+    };
   }
 
   /** After a wipe, a later event on the same instance (a straggler dialing

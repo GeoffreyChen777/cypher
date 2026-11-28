@@ -31,6 +31,9 @@ const MAILBOX_TTL_MS = 15 * 60_000;
 const MAX_MAILBOXES = 64;
 const MAILBOX_RE = /^[0-9a-f]{32}$/;
 const SLOTS = new Set(["join", "welcome"]);
+/** Internal read of the subscriber list; the Worker forwards `/trust/*`
+ * with the user header, which this path refuses. */
+export const TRUST_SUBSCRIBERS_PATH = "/internal/subscribers";
 /** A subscriber is a RegistryRoom name (room-routes.ts). */
 const SUBSCRIBER_RE = /^reg1\/[^/]{1,200}\/[^/]{1,200}$/;
 const MAX_SUBSCRIBERS = 64;
@@ -85,6 +88,13 @@ export class TrustRoom implements DurableObject {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/head") return this.subscribe(request, url);
+    if (url.pathname === TRUST_SUBSCRIBERS_PATH) {
+      // Orphan sweep (ops/orphan-sweep.ts): which registry rooms of this user
+      // ever subscribed. Room-to-room only, like `/head`.
+      if (request.headers.get(AUTH_USER_HEADER)) return json({ error: "not_found" }, 404);
+      const rooms = [...this.ctx.storage.sql.exec("SELECT room FROM subscribers ORDER BY room")].map((raw) => raw.room as string);
+      return json({ rooms });
+    }
     if (!request.headers.get(AUTH_USER_HEADER)) return json({ error: "unauthenticated" }, 401);
     const parts = url.pathname.split("/").filter(Boolean);
 

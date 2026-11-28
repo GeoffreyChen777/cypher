@@ -305,6 +305,15 @@ export class ChatWipes {
     );
   }
 
+  /** Every entry's state by chat id (the orphan sweep's view). */
+  states(): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const raw of this.ctx.storage.sql.exec("SELECT chat_id, state FROM chat_wipes")) {
+      out[raw.chat_id as string] = raw.state as string;
+    }
+    return out;
+  }
+
   stats(): WipeStats {
     const counts: Record<string, number> = {};
     for (const raw of this.ctx.storage.sql.exec("SELECT state, COUNT(*) AS n FROM chat_wipes GROUP BY state")) {

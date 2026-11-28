@@ -26,6 +26,28 @@ export const CHAT_WIPE_PATH = "/internal/wipe";
 /** The user the caller believes owns the room. Absent = operator sweep (no
  * owner check). */
 export const CHAT_WIPE_OWNER_HEADER = "x-cypher-wipe-owner";
+/** Epoch ms: refuse the wipe (409 `active`) when the room has a live socket
+ * or any log row / checkpoint at or after this instant. The orphan sweep's
+ * idle guard, checked inside the room so it cannot race a straggler. */
+export const CHAT_WIPE_QUIET_HEADER = "x-cypher-wipe-quiet-since";
+/** Internal read-only probe on ChatRoom (owner, activity, size). Never
+ * forwarded by the Worker; used by the orphan sweep (ops/orphan-sweep.ts). */
+export const CHAT_PROBE_PATH = "/internal/probe";
+
+/** What `CHAT_PROBE_PATH` answers. */
+export interface ChatRoomProbe {
+  owner: string | null;
+  headSeq: number;
+  rowCount: number;
+  rowBytes: number;
+  blobBytes: number;
+  /** Newest log row or checkpoint commit (epoch ms), 0 = none. */
+  lastActivityAt: number;
+  sockets: number;
+  alarm: number | null;
+  /** SQLite database size in bytes: what the room bills as stored data. */
+  databaseSize: number;
+}
 
 /** Per-chat R2 key families (docs/design/cloud-delete.md §1). */
 export const chatR2Keys = {
@@ -44,6 +66,8 @@ export type RoomWipeOutcome =
   | { ok: true; owner: string | null }
   /** Owned by somebody else: left untouched. Not retryable. */
   | { ok: false; foreign: true }
+  /** Active since the caller's `quietSince`: left untouched. */
+  | { ok: false; foreign: false; active: true; error: "active" }
   /** Transport/runtime failure: retry later. */
   | { ok: false; foreign: false; error: string };
 
@@ -53,20 +77,33 @@ export type RoomWipeOutcome =
 export const wipeChatRoom = async (
   ns: DurableObjectNamespace,
   id: DurableObjectId,
-  owner?: string
+  owner?: string,
+  options: { quietSince?: number } = {}
 ): Promise<RoomWipeOutcome> => {
   const headers = new Headers();
   if (owner !== undefined) headers.set(CHAT_WIPE_OWNER_HEADER, owner);
+  if (options.quietSince !== undefined) headers.set(CHAT_WIPE_QUIET_HEADER, String(options.quietSince));
   let response: Response;
   try {
     response = await ns.get(id).fetch(`https://chat${CHAT_WIPE_PATH}`, { method: "POST", headers });
   } catch (err) {
     return { ok: false, foreign: false, error: String(err) };
   }
-  if (response.status === 409) return { ok: false, foreign: true };
+  if (response.status === 409) {
+    const body = (await response.json().catch(() => ({}))) as { error?: unknown };
+    return body.error === "active" ? { ok: false, foreign: false, active: true, error: "active" } : { ok: false, foreign: true };
+  }
   if (!response.ok) return { ok: false, foreign: false, error: `status ${response.status}` };
   const body = (await response.json().catch(() => ({}))) as { owner?: unknown };
   return { ok: true, owner: typeof body.owner === "string" ? body.owner : null };
+};
+
+/** Read one ChatRoom's probe by DO id. Throws on a transport or status
+ * failure (the caller reports the candidate as unverified). */
+export const probeChatRoom = async (ns: DurableObjectNamespace, id: DurableObjectId): Promise<ChatRoomProbe> => {
+  const response = await ns.get(id).fetch(`https://chat${CHAT_PROBE_PATH}`);
+  if (!response.ok) throw new Error(`probe status ${response.status}`);
+  return (await response.json()) as ChatRoomProbe;
 };
 
 export interface ChatR2Target {
