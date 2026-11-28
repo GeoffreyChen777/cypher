@@ -747,7 +747,9 @@ mod tests {
     /// Conversation, beside the chat's own `/fast`; since §15.16 the
     /// subagents' commands too, grouped and shown by default as on Pi
     /// (`orchestrate` among the modes, `subagent-status` under Subagents;
-    /// `subagents` and `subagent-retry` turned on in Settings → Commands).
+    /// `subagents` and `subagent-retry` turned on in Settings → Commands);
+    /// since commands step 5 `/explain` and `/scripts` (the driver runs them,
+    /// docs/design/commands.md §1.2), where a Pi chat's menu has them.
     #[test]
     fn a_native_chats_menu_offers_its_hosts_compact() {
         let vectors: serde_json::Value = serde_json::from_str(include_str!(
@@ -767,8 +769,10 @@ mod tests {
                 "# Conversation",
                 "/memory",
                 "compact",
+                "explain",
                 "# Agent modes",
                 "/fast",
+                "scripts",
                 "orchestrate",
                 "# Subagents",
                 "subagent-status"
@@ -776,9 +780,10 @@ mod tests {
         );
         let all = command_level(&actions, &commands, |_| true, "");
         assert_eq!(
-            names(&all, &commands)[6..],
+            names(&all, &commands)[7..],
             [
                 "/fast",
+                "scripts",
                 "orchestrate",
                 "# Subagents",
                 "subagents",

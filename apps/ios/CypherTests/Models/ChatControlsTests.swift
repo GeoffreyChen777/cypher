@@ -65,20 +65,26 @@ final class ChatControlsTests: XCTestCase {
     /// `a_native_chats_menu_offers_its_hosts_compact` does. Since §15.16 the
     /// host lists the subagents' commands too (the driver answers them), shown
     /// as a Pi chat's: `orchestrate` among the modes, `subagent-status` under
-    /// Subagents, the others found by name.
+    /// Subagents, the others found by name. Since commands step 5 it lists
+    /// `/explain` and `/scripts` (the driver runs them, docs/design/commands.md
+    /// §1.2), placed as a Pi chat's.
     func testANativeChatsMenuOffersItsHostsCompact() throws {
         let root = try vectors()
         let rows = try XCTUnwrap(root["nativeCommands"] as? [[String: Any]])
         let host = try JSONDecoder().decode(
             [SlashCommand].self, from: JSONSerialization.data(withJSONObject: rows))
-        XCTAssertEqual(host.map(\.name), ["compact", "orchestrate", "subagents", "subagent-retry", "subagent-status"])
+        XCTAssertEqual(
+            host.map(\.name),
+            ["compact", "explain", "scripts", "orchestrate", "subagents", "subagent-retry", "subagent-status"])
         let listed = SlashMenu.withComposerCommands(host, permissions: false, fastMode: true)
         XCTAssertEqual(
-            listed.map(\.name), ["fast", "compact", "orchestrate", "subagents", "subagent-retry", "subagent-status"])
+            listed.map(\.name),
+            ["fast", "compact", "explain", "scripts", "orchestrate", "subagents", "subagent-retry", "subagent-status"])
         let sections = SlashMenu.sections(listed, query: "")
         let conversation = try XCTUnwrap(sections.first { $0.group == .conversation })
-        XCTAssertEqual(conversation.commands.map(\.name), ["compact"])
-        XCTAssertEqual(sections.first { $0.group == .agentModes }?.commands.map(\.name), ["fast", "orchestrate"])
+        XCTAssertEqual(conversation.commands.map(\.name), ["compact", "explain"])
+        XCTAssertEqual(
+            sections.first { $0.group == .agentModes }?.commands.map(\.name), ["fast", "scripts", "orchestrate"])
         XCTAssertEqual(sections.first { $0.group == .subagents }?.commands.map(\.name), ["subagent-status"])
         XCTAssertEqual(SlashMenu.sections(listed, query: "comp").first?.commands.map(\.name), ["compact"])
         XCTAssertEqual(
