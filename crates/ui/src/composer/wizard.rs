@@ -288,7 +288,8 @@ pub(crate) fn wizard_pick_only(question: &UserInputQuestion) -> bool {
 
 /// `ask_user`'s freeform sentinel ([`cypher_proto::ASK_USER_FREEFORM_OPTION`];
 /// recognised only by [`cypher_proto::is_freeform_option`], the rule of
-/// `protocol/vectors/ask-user-options-v1.json`).
+/// `protocol/vectors/ask-user-options-v1.json`). Tests build questions with it.
+#[cfg(test)]
 pub(crate) const ASK_USER_CUSTOM_OPTION: &str = cypher_proto::ASK_USER_FREEFORM_OPTION;
 
 /// The heading pi-ask-user's RPC fallback puts over a multi-select option
