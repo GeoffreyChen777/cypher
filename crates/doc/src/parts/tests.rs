@@ -257,6 +257,47 @@ fn sanitize_keeps_codemode_script_and_tool_search_query() {
     );
 }
 
+/// The workspace tools whose chip names what they were about keep that
+/// one field: a decision's text (not the owner's quote), a decisions query,
+/// a closed topic's title (not its summary).
+#[test]
+fn sanitize_keeps_the_field_a_decision_or_topic_chip_names() {
+    let kept = |name: &str, input: serde_json::Value| match sanitize_tool_call(&ToolCall::Unknown {
+        name: name.into(),
+        input: Some(input),
+    }) {
+        ToolCall::Unknown { input, .. } => input,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        kept(
+            "record_decision",
+            serde_json::json!({"decision": "Merge when green", "quote": "pr 给 main", "supersedes": ["d-1"]})
+        ),
+        Some(serde_json::json!({"decision": "Merge when green"}))
+    );
+    assert_eq!(
+        kept(
+            "list_decisions",
+            serde_json::json!({"query": "merge", "includeInactive": true})
+        ),
+        Some(serde_json::json!({"query": "merge"}))
+    );
+    assert_eq!(
+        kept(
+            "finish_topic",
+            serde_json::json!({"title": "Release prep", "summary": "long"})
+        ),
+        Some(serde_json::json!({"title": "Release prep"}))
+    );
+    let long = "é".repeat(cypher_proto::DECISION_TEXT_MAX + 5);
+    let decision = kept("record_decision", serde_json::json!({ "decision": long })).unwrap();
+    assert_eq!(
+        decision["decision"].as_str().unwrap().chars().count(),
+        cypher_proto::DECISION_TEXT_MAX
+    );
+}
+
 /// Ordinary Unknown tools still clear their input wholesale.
 #[test]
 fn sanitize_other_unknown_still_clears_input() {

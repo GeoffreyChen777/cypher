@@ -909,8 +909,9 @@ final class SessionStore {
                     fields[k] = list.map { "\($0.jsonObject)" }
                 }
             }
-            // Pi's codemode script and tool_search query: the one input field
-            // the doc keeps for each (parts.rs sanitize_tool_call).
+            // The one input field the doc keeps for some tools: Pi's codemode
+            // script and tool_search query, a decision's text, a decisions
+            // query, a topic's title (parts.rs `KEPT_INPUT`).
             if tag == "unknown", let name = callMap["name"]?.stringValue,
                 let key = RenderToolCall.keptInputField(name),
                 let value = callMap["input"]?.mapValue?[key]?.stringValue
