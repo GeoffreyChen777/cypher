@@ -49,9 +49,12 @@ struct BotSettingsDraft: Equatable {
     var plans = PlanSettings()
     /// The model, thinking and Fast mode of the sessions it starts.
     var sessionChoice = SessionChoice()
+    /// When its chat starts a new topic (an existing workspace's only).
+    var topics = TopicSettings()
 
     /// An existing workspace, as saved.
     init(bot: Bot) {
+        topics = bot.topics
         name = bot.name
         icon = bot.icon
         color = bot.color

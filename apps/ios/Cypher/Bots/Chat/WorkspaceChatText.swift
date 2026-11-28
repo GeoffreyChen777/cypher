@@ -153,6 +153,13 @@ struct ThreadOrigin: Equatable {
             let peer = data.connection(id: connectionId)?.peer.name ?? "a connection"
             return ThreadOrigin(
                 symbol: "person.2", text: "Question from \(peer)", botId: marker.botId, page: .connection(connectionId))
+        case .segment:
+            // An earlier topic of the workspace's chat: its page reads it
+            // (a legacy chat is several topics; the first one names it).
+            let topic = data.botRecords.segments.first { $0.chatId == chat.id }
+            return ThreadOrigin(
+                symbol: "text.bubble", text: "Earlier topic · \(oneLine(topic?.cardTitle ?? "of the workspace chat"))",
+                botId: marker.botId, page: topic.map { .topic($0.id) } ?? .overview)
         case .unknown:
             return ThreadOrigin(symbol: "square.grid.2x2", text: bot.map { "Workspace · \($0.name)" } ?? "Workspace")
         }

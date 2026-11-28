@@ -127,6 +127,22 @@ protocol WorkspaceData: AnyObject {
     func watchMemory(scope: MemoryScope) -> AsyncThrowingStream<MemoryView, Error>
     /// One edit; returns the engine's one-line result.
     func editMemory(scope: MemoryScope, edit: MemoryEdit) async throws -> String
+
+    // Topics (docs/design/workspace-segments.md; live: WorkspaceStore+Bots.swift
+    // and +DeviceRelay.swift). The demo has none: the defaults below refuse.
+
+    /// The owner's rewording of a decision (its `edit` field).
+    func editDecision(decisionId: String, text: String) async throws
+    /// Undo a decision, or restore it (its `undo` field).
+    func undoDecision(decisionId: String, undone: Bool) async throws
+    /// "New topic after" (`Bot.topics`).
+    func setTopicSettings(botId: String, settings: TopicSettings) async throws
+    /// "Summarize again" on a fallback summary (the host's close pass).
+    func retryTopicSummary(botId: String, segmentId: String) async throws
+    /// The host's search over every topic of the workspace chat.
+    func searchWorkspaceHistory(bot: Bot, query: String, limit: Int) async throws -> TopicSearchReply
+    /// The frozen digest a topic's agent started with; nil for none.
+    func topicDigest(bot: Bot, chatId: String) async throws -> String?
 }
 
 extension Chat {
@@ -136,6 +152,17 @@ extension Chat {
 }
 
 extension WorkspaceData {
+    func editDecision(decisionId: String, text: String) async throws { throw BotActionError.topicsUnavailable }
+    func undoDecision(decisionId: String, undone: Bool) async throws { throw BotActionError.topicsUnavailable }
+    func setTopicSettings(botId: String, settings: TopicSettings) async throws {
+        throw BotActionError.topicsUnavailable
+    }
+    func retryTopicSummary(botId: String, segmentId: String) async throws { throw BotActionError.topicsUnavailable }
+    func searchWorkspaceHistory(bot: Bot, query: String, limit: Int) async throws -> TopicSearchReply {
+        throw BotActionError.topicsUnavailable
+    }
+    func topicDigest(bot: Bot, chatId: String) async throws -> String? { nil }
+
     func runRoutine(routineId: String) async throws {
         try await runRoutine(routineId: routineId, note: nil)
     }

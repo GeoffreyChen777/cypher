@@ -265,8 +265,27 @@ extension RenderToolCall {
         return BotToolKind(name: name, command: string("command"))
     }
 
+    /// A decision tool's call (docs/design/workspace-segments.md §6.4):
+    /// `record_decision` or `list_decisions`, which the proto's tool table
+    /// doesn't name yet (the desktop's `chips.rs` twin).
+    var decisionTool: String? {
+        guard tag == "unknown", let name = string("name"),
+            name == "record_decision" || name == "list_decisions"
+        else { return nil }
+        return name
+    }
+
     /// A workspace tool's chip label and detail.
     var botChipContent: (label: String, detail: String)? {
+        if let tool = decisionTool {
+            let field = { (key: String) -> String in
+                (string(key) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: "\n", with: " ")
+            }
+            if tool == "record_decision" { return ("Decision recorded", field("decision")) }
+            let query = field("query")
+            return ("Decisions", query.isEmpty ? "all" : query)
+        }
         guard let kind = botToolKind else { return nil }
         let hours: Double? =
             (fields["since_hours"] as? Double) ?? (fields["since_hours"] as? Int64).map(Double.init)

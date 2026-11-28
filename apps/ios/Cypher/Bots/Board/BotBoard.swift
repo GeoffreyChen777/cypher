@@ -92,6 +92,9 @@ struct BotPageView: View {
         case .memory(let scope): MemoryPage(botId: botId, scope: scope)
         case .memoryFile(let scope, let path): MemoryFilePage(botId: botId, scope: scope, path: path)
         case .post(let entryId): BotPostPage(botId: botId, entryId: entryId)
+        case .decisions(let segmentId): DecisionsPage(botId: botId, segmentId: segmentId)
+        case .topic(let segmentId, let entryId):
+            TopicConversationPage(botId: botId, segmentId: segmentId, entryId: entryId)
         }
     }
 }

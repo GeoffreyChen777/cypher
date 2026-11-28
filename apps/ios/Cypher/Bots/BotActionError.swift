@@ -16,6 +16,8 @@ struct BotActionError: LocalizedError, Equatable {
     static let alreadyDecided = BotActionError("This plan was already decided.")
     static let stillLive = BotActionError("Stop or cancel this work before deleting it.")
     static let devicesOffline = BotActionError("Your devices are offline.")
+    /// A workspace chat's topics where there are none (the demo).
+    static let topicsUnavailable = BotActionError("Topics aren't available here.")
 
     /// A record that is gone (deleted elsewhere, or never synced here).
     static func missing(_ what: String) -> BotActionError {

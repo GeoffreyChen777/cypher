@@ -114,6 +114,33 @@ extension WorkspaceStore {
         try updateRecord("bots", botId, what: "workspace", ["paused": .bool(paused)])
     }
 
+    // MARK: Topics (docs/design/workspace-segments.md §6.4, §8.4)
+
+    /// The owner's rewording of a decision: its `edit` field, 1–300
+    /// characters (an empty one is an undo, not an edit).
+    func editDecision(decisionId: String, text: String) async throws {
+        if let error = DecisionsPageModel.editError(text) { throw BotActionError(error) }
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        try updateRecord(
+            "botDecisions", decisionId, what: "decision",
+            ["edit": .object(["text": .string(text), "at": .int(nowMs())])])
+    }
+
+    /// Undo a decision, or restore it (`undone: false`): its `undo` field.
+    func undoDecision(decisionId: String, undone: Bool) async throws {
+        try updateRecord(
+            "botDecisions", decisionId, what: "decision",
+            ["undo": .object(["undone": .bool(undone), "at": .int(nowMs())])])
+    }
+
+    /// "New topic after" (`Bot.topics`), written on the row like the other
+    /// owner settings a phone changes in place.
+    func setTopicSettings(botId: String, settings: TopicSettings) async throws {
+        try updateRecord(
+            "bots", botId, what: "workspace",
+            ["topics": .object(["idleMinutes": .int(Int64(settings.idleMinutes))])])
+    }
+
     func deleteShortcut(shortcutId: String) async throws {
         doc.deleteRows([("botShortcuts", shortcutId)])
         afterLocalWrite()
@@ -185,6 +212,13 @@ extension WorkspaceStore {
         if let plans { params["plans"] = try jsonObject(plans) }
         if let sessionChoice { params["sessionChoice"] = try jsonObject(sessionChoice) }
         try await mutate(bot, params, hostOnly: false)
+    }
+
+    /// A fallback summary's "Summarize again": the host runs the topic's
+    /// close pass once more.
+    func retryTopicSummary(botId: String, segmentId: String) async throws {
+        guard let bot = bot(id: botId) else { throw BotActionError.missing("workspace") }
+        try await mutate(bot, ["op": "retryBotTopicSummary", "segmentId": segmentId], hostOnly: true)
     }
 
     func deleteBot(botId: String) async throws {

@@ -75,6 +75,7 @@ extension RenderToolCall {
     }
 
     var chipSymbol: String {
+        if decisionTool != nil { return "flag" }
         if let kind = botToolKind { return kind.symbol }
         if isScript { return "chevron.left.forwardslash.chevron.right" }
         if isToolSearch { return "magnifyingglass" }
