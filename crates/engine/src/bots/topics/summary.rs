@@ -288,8 +288,9 @@ impl Bots {
         )];
         if let Some(prev) = row.prev.as_deref().and_then(|id| segment(ws, id)) {
             out.push(format!(
-                "The topic before it: \"{}\" (session_id {}).",
-                p::card_title(&prev),
+                "The topic before it: topic {}{} (session_id {}).",
+                prev.seq,
+                super::quoted_title(&prev),
                 prev.id
             ));
         }

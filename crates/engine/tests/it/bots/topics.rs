@@ -1400,6 +1400,8 @@ async fn search_reaches_every_topic() {
         .unwrap();
     let text = found["text"].as_str().unwrap();
     assert!(text.contains("Topic 1 · "), "{text}");
+    // Untitled (no close pass yet): named once, by its number.
+    assert!(!text.contains("\"Topic 1\""), "{text}");
     assert!(text.contains(&format!("(session_id {first})")), "{text}");
     assert!(text.contains("this topic"), "{text}");
     let read = rig

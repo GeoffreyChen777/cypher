@@ -293,9 +293,9 @@ impl Bots {
         }
         let when = day(row.first_at.unwrap_or(row.opened_at));
         Some(format!(
-            "Topic {} · {when} · \"{}\" (session_id {})",
+            "Topic {} · {when}{} (session_id {})",
             row.seq,
-            p::card_title(&row),
+            super::quoted_title(&row),
             row.id
         ))
     }

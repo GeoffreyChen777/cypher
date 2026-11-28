@@ -371,6 +371,16 @@ pub fn retry_summary(workspace: &WorkspaceHost, segment: &BotSegment) -> Result<
     Ok(())
 }
 
+/// ` · "<title>"` after a topic's number in what the model reads, or nothing
+/// while the topic has no title of its own: "Topic 9 · 27 Nov · \"Topic 9\""
+/// said the name twice until a close pass wrote the title.
+pub(super) fn quoted_title(segment: &BotSegment) -> String {
+    match segment.title.as_deref().map(str::trim) {
+        Some(title) if !title.is_empty() => format!(" · \"{title}\""),
+        _ => String::new(),
+    }
+}
+
 /// When `ms` was, as the digest and the cards say it: `27 Nov 08:40`.
 pub(super) fn day_time(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms)

@@ -336,7 +336,7 @@ pub(super) fn frozen_text(
 }
 
 fn topic_line(topic: &BotSegment, newest: bool) -> String {
-    let title = p::card_title(topic);
+    let title = super::quoted_title(topic);
     let from = topic.first_at.unwrap_or(topic.opened_at);
     let when = match topic.last_at.or(topic.closed_at) {
         Some(to) if newest => span(from, to),
@@ -349,7 +349,7 @@ fn topic_line(topic: &BotSegment, newest: bool) -> String {
         .filter(|s| !s.is_empty());
     if newest {
         let mut line = format!(
-            "- Topic {} · {when} · \"{title}\" (read_history session_id {})",
+            "- Topic {} · {when}{title} (read_history session_id {})",
             topic.seq, topic.id
         );
         match summary {
@@ -361,7 +361,7 @@ fn topic_line(topic: &BotSegment, newest: bool) -> String {
         }
         line
     } else {
-        let mut line = format!("- Topic {} · {when} · \"{title}\"", topic.seq);
+        let mut line = format!("- Topic {} · {when}{title}", topic.seq);
         if let Some(summary) = summary {
             line.push_str(" · ");
             line.push_str(&p::clip(&summary.replace('\n', " "), OLDER_SUMMARY));
@@ -722,8 +722,32 @@ mod tests {
     fn a_pending_summary_says_where_to_read() {
         let row = topic("c1", 1, None);
         let text = frozen_text(0, 2, &[&row], &[], 0);
-        assert!(text.contains("\"Topic 1\" (read_history session_id c1)"));
         assert!(text.contains("isn't written yet"));
+        // An untitled topic is named once, by its number (not `· "Topic 1"`).
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("- Topic 1 · "))
+            .unwrap();
+        assert!(line.ends_with(" (read_history session_id c1)"), "{line}");
+        assert!(!line.contains('"'), "{line}");
+        let older = topic("c0", 1, None);
+        let text = frozen_text(0, 3, &[&row, &older], &[], 0);
+        let line = text
+            .lines()
+            .filter(|l| l.starts_with("- Topic 1 · "))
+            .nth(1)
+            .unwrap();
+        assert!(line.ends_with(" (c0)") && !line.contains('"'), "{line}");
+    }
+
+    #[test]
+    fn a_titled_topic_is_quoted_once() {
+        let row = topic("c1", 1, Some("did things"));
+        let text = frozen_text(0, 2, &[&row], &[], 0);
+        assert!(
+            text.contains(" · \"Title 1\" (read_history session_id c1)"),
+            "{text}"
+        );
     }
 
     #[test]
