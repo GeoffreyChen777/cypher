@@ -136,10 +136,21 @@ extension WorkspaceStore {
     /// longer deadline). Forwardable, so the host answers directly. `table:
     /// 1` asks for the engine's whole command table (docs/design/commands.md
     /// §2.4); an older host ignores it and sends its harness's list.
-    func slashCommands(deviceId: String, harness: String) async throws -> [SlashCommand] {
+    func slashCommands(deviceId: String, harness: String, chatId: String?) async throws -> [SlashCommand] {
         guard deviceOnline(deviceId) else { throw RelayError.hostOffline }
         return try await relayClient(for: deviceId)
-            .call(method: "ListCommands", params: ["harness": harness, "table": 1], timeoutSeconds: 20)
+            .call(
+                method: "ListCommands", params: Self.listCommandsParams(harness: harness, chatId: chatId),
+                timeoutSeconds: 20)
+    }
+
+    /// `ListCommands`' params, naming the composer's chat so the host greys
+    /// what that chat refuses and offers what only it allows (`/topic` in a
+    /// workspace's own chat; composer/slash.rs `list_commands_params`).
+    nonisolated static func listCommandsParams(harness: String, chatId: String?) -> [String: Any] {
+        var params: [String: Any] = ["harness": harness, "table": 1]
+        if let chatId { params["chatId"] = chatId }
+        return params
     }
 
     /// SearchFiles — `@` mention candidates in a chat's or space's checkout

@@ -42,8 +42,9 @@ protocol WorkspaceData: AnyObject {
     /// `git checkout` in a folder; returns git's error, nil on success.
     func switchRef(deviceId: String, repoPath: String, refName: String) async -> String?
     func createWorktree(deviceId: String, repoPath: String, branch: String) async -> String?
-    /// A harness's slash commands on a device.
-    func slashCommands(deviceId: String, harness: String) async throws -> [SlashCommand]
+    /// A harness's slash commands on a device, for `chatId` when the menu
+    /// belongs to a chat (the host greys what that chat refuses).
+    func slashCommands(deviceId: String, harness: String, chatId: String?) async throws -> [SlashCommand]
     func piSessionModes(deviceId: String, chatId: String) async throws -> PiSessionModes
     /// `SetChatFastMode`: a native Claude chat's Fast mode, set on its host.
     func setChatFastMode(deviceId: String, chatId: String, enabled: Bool) async throws

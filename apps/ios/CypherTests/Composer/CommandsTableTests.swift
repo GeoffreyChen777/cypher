@@ -141,6 +141,16 @@ final class CommandsTableTests: XCTestCase {
         XCTAssertNotNil(ship.icon.flatMap(SlashMenu.icon(key:)))
     }
 
+    /// The menu names its chat, so the host can grey `/topic` outside a
+    /// workspace's own chat and offer it inside one.
+    func testTheListingNamesTheChat() {
+        let params = WorkspaceStore.listCommandsParams(harness: "claude-code", chatId: "c-1")
+        XCTAssertEqual(params["harness"] as? String, "claude-code")
+        XCTAssertEqual(params["table"] as? Int, 1)
+        XCTAssertEqual(params["chatId"] as? String, "c-1")
+        XCTAssertNil(WorkspaceStore.listCommandsParams(harness: "pi", chatId: nil)["chatId"])
+    }
+
     /// Opening the menu asks the host again with the kept list on screen; a
     /// failed ask keeps it.
     func testOpeningTheMenuRefreshesTheKeptList() async {
