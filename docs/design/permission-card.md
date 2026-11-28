@@ -493,6 +493,78 @@ These fields are left out of v1, or come out empty, rather than invented:
   the buttons' existing tests unchanged; the older-client check (decode a card row with a
   struct that has no `card` field and get today's question and options).
 
+### 8.3 Step 2 notes (2026-11-28)
+
+Built (commit only, on `cypher/runtime-refactor-permcard`):
+
+- **`pi-runtime/policy/card.ts`**: `permissionCard(facts)`, pure, with the §4/§5 tables as data
+  (`CATEGORIES`, the title rows, the fact rows keyed by request kind and category, the floor and
+  review reasons, the fold scopes) and `TOOL_CARDS` (Artifact delete/publish, WebFetch, WebSearch,
+  and the MCP default `Use \`{tool}\``) with `toolCardRow` / `toolTargets` / `urlHosts`. Builds all
+  nine card rows of the vectors exactly.
+- **Ask sites** (`core.ts`): `requestEscalation` → `lineCard`, `elevate` (files, domains, tools) →
+  `elevateCard`, `askAtFullAccess` → `fullAccessCard`. There is no other ask path: `authorize`,
+  `requestPermission`, `requestToolUse` and `domainAllowed` all reach `elevate`. Each refreshes the
+  owner's words before the dialog, runs `scanConsents` against the request's path or host targets
+  (a line's targets only when it is a danger, as today), stats each path once for `isDir`, reads the
+  host from the line's URL operands, and the secret's file, pattern and sink from `lineFlow`.
+  `promptLine(kind, toolCallId, card)` writes the card into the mark line; building it is wrapped so
+  a failure only drops the card.
+- **`Assessment.category`** (`risk.ts`): one data table `KIND_CATEGORIES` read by `categoryOf(kind)`,
+  set on the line's assessment in `assess`. No decision reads it.
+- **Hosts**: the Pi adapter passes the title unchanged (`ctx.ui.select`); the Claude adapter's
+  `Question["permission"]` now types the card (`claude-host.ts`), which `permissionPrompt` already
+  carried. Artifact passes `asksEveryCall` to `requestToolUse`.
+- **Rust**: `cypher_proto::PermissionCard` (+ `CardTexts`, `CardText`, `CardSegment`, `CardTarget`,
+  `CardDetails`, `CardOwner` with `#[serde(rename = "match")] matches`, `CardLasting`), on
+  `PermissionPrompt.card` through `deserialize_with = "lenient_card"` (any decode error → `None`).
+  Helpers for step 3: `shown_text()` (`text[lang]`, else `en`) and `title_text(english)`.
+  `card: None` in the 14 literals (4 in engine/harness sources, the rest tests). The engine carries
+  the card wherever the question goes (doc Input part → Needs you, phone, a subagent's mirror via
+  `..prompt`). The coordinator says "It is asking for approval to {kind} (quoted data: \"{English
+  title}\")" (`coordinate.rs` `permission_ask`). Push text: unchanged.
+
+Decisions and deviations:
+
+- **Category data is one kind table, not a column per danger source.** Danger kinds are produced by
+  some forty functions (pack rows, `when` callbacks returning more precise kinds, interpolated
+  constructors in `risk.ts`/`core.ts`), so a per-source column would mean touching each of them in
+  the classifier. One ordered table on the kind's words is the same data, can't miss a constructor,
+  and a test checks every `packs.ts` `DANGER` kind and the design's seed phrasings get a category.
+- **The fact sentence uses the request kind's category when the judge's concern picked the shown
+  one** (rule 3), so row 7's sensitive-read sentence comes from its zone, not its concern. Fact rows
+  the design didn't word (sensitive write, outside read/write, runs-later, Cypher data, a tool
+  without a table row) are added in the same style; every escalate category without a row uses the
+  "runs as you" sentence.
+- **An escalate in the owner's "Ask me" mode** (no review runs, and no floor row read it before)
+  gets `floor: owner-rule`, as `elevate`'s "Ask me" already did.
+- **"Broadest kept option"**: always > project > chat > task, the button's own label.
+- **`purpose`** in the payload is the label alone; the agent's `reason` appears only in the
+  relation line ("{label} ({reason})").
+- **Vector fix:** row 8's `facts.toolRow` gains `why` ("Once deleted, the link stops working." /
+  "删除后这个链接就失效了。"): the fact sentence of a tool comes from its table row, and the row
+  had only the title. Its card and lines are unchanged.
+
+Tests: `tools/permission-card-vectors.test.mjs` (the producer over every row; the title through
+the Pi path (`permissionPrompt`, wire.rs's twin) and the Claude adapter's `policyAsk` question,
+question and options byte-identical; the language rule; the kind table's coverage; tool hosts),
+`extensions/cypher-permissions-card.test.mjs` (11 ask-site cases through `Permissions` and one
+through `ClaudePolicy`), the staged ssh test now reads the card off Pi's real RPC title. Rust:
+`crates/proto/tests/permission_card_vectors.rs`, `pi::tests::a_permission_prompts_card_rides_its_mark_line`,
+`claude::tests::a_policy_asks_permission_card_decodes_and_a_bad_one_costs_only_itself`, the
+coordinator's unit test, and `subagents::child_bridge` (the card arrives on the question mirrored
+into the root's doc). Replay before/after (65e29160 vs this step): 204 cases and probes, outcomes,
+audit decisions, questions and options identical; every one of the 46 dialogs carries a card. Stub
+evals (mutations-heldout + adversarial + adversarial-fresh, recorded and approve; regression-heldout):
+2383 + 2383 + 135 rows, zero outcome changes.
+
+Gates: `scripts/check.sh runtime` (npm test 636/0, bot-tools 7/0); the staged
+`cypher-permissions.staged.test.mjs` 17/17 against the step-5 package with this step's
+`policy/`, `extensions/`, `tools/`, `claude-driver/`, `features/` laid over it; `cargo fmt --check`
+and workspace `clippy --all-targets -D warnings` clean; cypher-proto 134 + 15 (vector files),
+cypher-harness 113 + 19 + 6 + 66 + 1, cypher-engine lib 487 (2 ignored) and `it` 384 (2 ignored;
+no sandbox-only failures this run); `cargo check -p cypher-ui --all-targets` clean.
+
 ## 9. Vectors: `protocol/vectors/permission-card-v1.json`
 
 Each row has `facts` (the input of `permissionCard`), `permission` (`kind`, `toolCallId`,
