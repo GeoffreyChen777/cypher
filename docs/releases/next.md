@@ -109,6 +109,28 @@ the Runtime update and checks for it every 30 minutes.
 - Plans can start a session with a goal, which keeps it going until its
   work is done.
 
+## Your own commands
+
+- **Make your own `/commands`** in Settings → Commands → Your commands: a
+  name, a description, an argument hint and a prompt with placeholders
+  (`$1`, `$@`, `${1:-default}`, as in Pi's prompt templates), for every chat
+  or for one project. They run in every chat, Pi and Claude alike, are
+  listed under "Your commands" in the `/` menu, and are synced to all your
+  devices: the iPhone lists and runs them too. The chat shows what you
+  typed; the agent gets the prompt.
+- **Import what you already have**: Settings lists the Claude Code commands
+  (`~/.claude/commands`, a project's `.claude/commands`), Pi prompt templates
+  and Pi skills on this Mac, each with Import. Claude Code's `allowed-tools`,
+  `model`, shell (`!`) and file (`@`) lines are left out, and the editor says
+  which.
+
+## Questions from the agent
+
+- **`ask_user` is now part of Cypher** on Pi and Claude chats alike, with the
+  same questions, options, multi-select, free text and optional comment as
+  before, answered here, from the phone or in Needs you. The pi-ask-user
+  package is no longer in the Pi Runtime (its `ask-user` skill still is).
+
 ## Phone
 
 - **Claude chats work fully on the iPhone:** send, steer, Stop, answer

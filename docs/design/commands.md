@@ -3,8 +3,9 @@
 Status: design (2026-11-28, step 1 of the plan "Cypher-level commands"), on
 `cypher/runtime-refactor-commands` from `cypher/runtime-refactor` @ `6a03a72f`. Step 2 (§2, the
 command table and both clients) is built: see [§8](#8-step-2-notes-2026-11-28). Step 3 (§3,
-`/goal` in the engine, pi-goal dropped) is built: see [§9](#9-step-3-notes-2026-11-28); §4–§5
-are not yet. Companion to [runtimes.md](runtimes.md) (the native Claude runtime, §6 Cypher tools,
+`/goal` in the engine, pi-goal dropped) is built: see [§9](#9-step-3-notes-2026-11-28). Step 4
+(§4 `ask_user` as one Cypher tool, pi-ask-user dropped; §5 custom commands) is built: see
+[§10](#10-step-4-notes-2026-11-28). Companion to [runtimes.md](runtimes.md) (the native Claude runtime, §6 Cypher tools,
 §7 prompt addendum, §15.x delivery notes).
 
 Owner's words: "斜线命令列表，比如 /compact，应该对任何运行时都统一吧。不然我用不同的模型，会需要记住不同的命令。"
@@ -1073,3 +1074,177 @@ mode is inactive, `/goal resume` continues it. Tested end to end in
 - Step 4: `ask_user` (the goal tools already follow the shared module's shape); step 5's live
   checklist includes "a goal across an engine restart".
 
+## 10. Step 4 notes (2026-11-28)
+
+Built on `cypher/runtime-refactor-commands` from `b04a86c2`, commit only.
+
+### 10.1 What was built: `ask_user` (§4)
+
+- **One definition**, `pi-runtime/tools/ask-user.ts` `askUserTool()`: name, label, description,
+  prompt snippet and guidelines, `exposure: "model-only"`, the whole parameter schema
+  (`ASK_USER_PARAMETERS`) and `pi: {executionMode: "sequential"}`, then pi-ask-user 0.17.2's
+  RPC dialog flow (`askUserDialogs`): single question, batch with heading, options (strings or
+  objects with any of pi-ask-user's title keys), the freeform sentinel, multi-select as a text
+  input listing the options, the optional comment stage, cancel, timeout (per stage and the
+  batch deadline), abort, every validation error, the "Ask requires interactive mode" text
+  without a UI, and the "Waiting for user input..." progress update. `allowCommentPreference`
+  (the call's, else `PI_ASK_USER_ALLOW_COMMENT`, else `<agent dir>/ask-user.json`, else off)
+  moved here with pi-ask-user's own rules (agent dir `PI_CODING_AGENT_DIR` else `~/.pi/agent`;
+  a broken file is an error naming its path). The handler asks through
+  `call.chat.dialogs(toolUseId)` (`AskUserChat`).
+- **Pi adapter** `pi-runtime/extensions/cypher-ask-user.ts` (in `CYPHER_EXTENSIONS`):
+  `registerPiTools` with `dialogs = ctx.ui`, `hasUI = ctx.hasUI`. **Claude adapter**:
+  `claude-driver/runtime.ts` registers `askUserTool()`; the driver's chat (`Driver.checkedChat`)
+  gains `dialogs` = `claude-host.ts` `dialogUi(ask, toolUseId)` (moved from the deleted
+  `claude-driver/ask-user.ts`) and `agentDir`; `translation.wrapAsk` still wraps it by name.
+- **Pinned to the package itself**: `pi-runtime/tools/fixtures/pi-ask-user-0.17.2.json`,
+  recorded by `tools/ask-user-fixture.mjs` from pi-ask-user 0.17.2 loaded through Pi 1.5.2's own
+  extension loader (step 5's Runtime): its registration (every non-function field and the
+  schema's bytes) and, for 29 scenarios, every dialog its `execute` opened on a Cypher-hosted
+  Pi, every progress update and the result or error. `tools/ask-user.test.mjs` (62 tests):
+  the Pi adapter's registration equals it field for field and byte for byte, and every
+  scenario through the Pi adapter equals pi-ask-user's run exactly; through the Claude driver
+  (fake SDK, real `Driver`) every stage is one `policyAsk` carrying the question the Pi
+  harness builds from that dialog (`bridge_ui_request`), and the model reads the same text;
+  a withdrawn question cancels and sends `askWithdrawn`; the owner's `ask-user.json` turns the
+  comment stage on in Claude chats too.
+- **Removed**: `pi-ask-user` from `pi-runtime/package.json` and `package-lock.json` (its two
+  entries only — its peers are everyone's; no `npm install`), from the engine's `RECOMMENDED`
+  (`crates/engine/src/pi/packages.rs`); the Runtime prune drops it from a host's
+  `settings.json` (`pi_ask_user_gives_way_to_the_ask_user_extension`); it was in no pin list of
+  `scripts/ci/release.py` (which reads `package.json`). `claude-driver/ask-user.ts` and the
+  `askUserTool(registered)` stub are gone. The package script copies the extension, runs
+  `tools/ask-user.test.mjs`, and `scripts/ci/pi-runtime-smoke.mjs` loads the extension in a
+  real Pi, asserts pi-ask-user is not bundled and that Pi lists `skill:ask-user`.
+
+### 10.2 What was built: custom commands (§5)
+
+- **Proto** `crates/proto/src/commands.rs`: `KIND_CUSTOM_COMMANDS = "customCommands"`,
+  `CustomCommand {id, name, description, argumentHint?, body, scope, createdAt, updatedAt}`,
+  `CommandScope` (`"you"` | `{"project": spaceId}`), caps (body 8 KiB UTF-8, description 200,
+  hint 100 characters), `valid_command_name` (`^[a-z][a-z0-9-]{0,31}$`), `custom_commands_for`
+  (the shadow rule), `CommandFile`. `SlashCommand.spaceId` (optional, additive).
+  `crates/proto/src/command_templates.rs`: Pi's `parseCommandArgs` / `substituteArgs` /
+  `expandPromptTemplate` ported, pinned by `protocol/vectors/command-templates-v1.json`
+  (generated from Pi's own functions; 20 parse, 24 substitute, 2 expand cases), which
+  `pi-runtime/tools/command-templates.staged.test.mjs` runs against the staged Pi.
+- **Storage and sync**: generic registry records (`WorkspaceHost::put_record`/`records`),
+  synced to every device; a row's id is its scope and name (`you:<name>`,
+  `project:<spaceId>:<name>`).
+- **Engine** `crates/engine/src/commands/custom.rs`: `route` (the first token names a custom
+  command the chat's project is offered; table names never), `with_expansion` (a wrapped
+  agent prompt keeps its wrapping), `wire_row` (kind `custom`, group `yours`, icon `command`,
+  `shownByDefault`, `run: engine`, `spaceId`), `command_files` (§5.5). Routing in
+  `dispatch_inner` and `steer_augmented` (`SessionsEngine::custom_expansion`): the user entry
+  keeps `/name args`, the runtime gets the expansion as the agent prompt (Pi and Claude alike),
+  and the turn note and handoff brief apply as to any message. `table_listing` appends the
+  custom rows after the table rows (filtered by the chat's project when `chatId` is given) and
+  drops a private row a custom one shares a name with.
+- **RPCs** (`crates/engine/src/rpc/commands.rs`, all forwardable): `ListCustomCommands`,
+  `SaveCustomCommand {command, previousId?}` (refuses a table name "`/goal is a Cypher
+  command`", a bad name, an empty or oversized body, a removed project, a name taken in the
+  scope; a rename or new scope moves the row), `DeleteCustomCommand {id}`, `ListCommandFiles`.
+- **Desktop**: `CommandGroup::Yours` ("Your commands", between Skills and Other);
+  `slash_menu::table_level(…, space)` with `custom_offered` (the vector's rule); the composer
+  passes its chat's project (`chat_space`) and asks the host for the list again each time the
+  `/` menu opens, the kept list shown meanwhile. Settings → Commands →
+  `crates/ui/src/settings/custom_commands.rs`: "Your commands" (list with scope, Edit,
+  Delete… then Delete), the editor (name, description, argument hint, where: every chat or a
+  project, prompt, the placeholder help, a preview with sample arguments through
+  `command_templates::expand`), and "Command files on this device" (collapsed; each file with
+  its source and path, or why it can't be imported as it is, and Import).
+- **iOS**: `SlashCommand.spaceId`/`isCustom`, `SlashCommandGroup.yours`,
+  `SlashMenu.sections(…, spaceId:)` with `customOffered`, the composer passes `chat.spaceId`;
+  `RemoteCommandCatalog.load(refresh:)` asks again when the menu opens. Picking a custom row
+  types `/name ` (the host expands it when sent). No editor.
+- **Vector** `commands-v1.json`: listing "table, Pi, your commands" (`spaces`, `customs`: a
+  owner's `/review`, a project `/review` that shadows it in space-1, a space-2 `/ship`, and a
+  `/perm` that hides Pi's private `/perm`) and three render cases (`spaceId`: desktop in a
+  project, desktop outside every project, iOS in the other project).
+
+### 10.3 Deviations
+
+1. **ask_user schema bytes.** §4 named the driver port's schema (`displayMode` as
+   `anyOf: [{const}]`) as the one to keep; it was not pi-ask-user's. The shared definition
+   writes pi-ask-user's TypeBox output exactly (`{type: "string", enum: […]}`, `required`
+   before `properties`), so **Pi's registration is byte-identical** to pi-ask-user's. On
+   Claude the schema goes through zod (`tools/sdk.ts` `zodOf`), which makes `anyOf`-const and
+   string `enum` the same `z.enum`: the JSON Schema Claude Code receives is byte-identical to
+   the step-3 driver's (`tools/fixtures/claude-ask-user-mcp-schema.json`, asserted in
+   `driver.staged.test.mjs`). **Model-facing diff: none on either runtime.**
+2. **pi-ask-user's `ask-user` skill is kept** (not in §4): it ships verbatim with its MIT
+   `LICENSE` under the Runtime's `skills/ask-user/`, offered by `cypher-ask-user.ts` through
+   Pi's `resources_discover`, so Pi chats keep `/skill:ask-user` and its prompt line. Claude
+   chats never had it (`settingSources: []`).
+3. **Not ported**: pi-ask-user's terminal UI (overlay, split pane, Tern card, `renderCall`/
+   `renderResult`, the overlay/comment toggle keys, which a Cypher-hosted Pi never used: RPC
+   mode has no `ctx.ui.custom()`), and its `ask:answered`/`ask:cancelled`/`herdr:blocked`
+   events (nothing in Cypher or the Runtime listens). The progress update is kept on both.
+4. **The template rules live in `cypher_proto::command_templates`** (the engine's
+   `commands/templates.rs` re-exports them), not in the engine only: the desktop editor's
+   preview expands exactly as the host will.
+5. **A row id is its scope and name**, and the table reply without `chatId` carries every
+   custom row with its `spaceId` for the client to pick per chat (clients send no `chatId`,
+   §8.2 item 9); with `chatId` the engine filters.
+6. **Custom rows are always listed** where offered (Settings → Commands' switches don't apply;
+   the page edits them in their own card instead), and both clients ask the host for the list
+   again each time the `/` menu opens, so a command made on another device appears without a
+   restart.
+7. **Expansion is not limited to a person's messages** (unlike engine commands, §8.2 item 6):
+   it only turns text into text, so a plan or routine may use the owner's commands.
+8. **Import opens the editor filled from the file** rather than saving at once, so a name
+   Cypher refuses (`/goal`, upper case) can be changed first. File names become command names
+   lower-cased with `_`, `:`, `.` and spaces as `-`; a Claude Code subfolder `git/push.md` is
+   `/git-push`. Whole lines starting `!` or `@` are left out (named in the editor), with the
+   frontmatter keys other than `description` and `argument-hint`.
+9. **Files on this device** cover the user dirs and every project folder this device hosts
+   (no project picker), and Pi skills (`<agent dir>/skills/*/SKILL.md`, body without
+   frontmatter) beside prompt templates.
+10. **The editor writes through this device's engine** (any device may write registry rows),
+    not the Settings device picker.
+
+### 10.4 What shipped clients see
+
+- **Desktop 0.4.10** asks `ListCommands {harness}` (legacy): unchanged, no custom rows; typed
+  `/name args` of a custom command still runs on any host with this engine (the host
+  expands it). Its Settings → Commands has no editor.
+- **iOS build 51**: the same (legacy list, typed commands work on Pi chats).
+- `ask_user`: the wire is unchanged (one `InputRequested` per stage), so every shipped client
+  answers it as before, from any device and in Needs you.
+
+### 10.5 Verification
+
+- Engine it `turns/custom_commands.rs` (2): two engines bridged through the mock registry
+  server — saved on A, synced to B, listed in B's table for both runtimes (and filtered for a
+  chat outside the project), run on a Pi chat and a native Claude chat with quoted and default
+  arguments (the harness gets the expansion, the transcript the typed text), a project
+  command in its project only, a rename that moves the row on both devices, a delete; a
+  custom command steered into a running Claude turn arrives expanded. `commands_table.rs`
+  `listings_match_the_vector` saves the vector's customs and matches its reply. Engine unit
+  `commands::custom` (4), `pi::runtime::pi_ask_user_gives_way_to_the_ask_user_extension`;
+  proto `commands` (4), `command_templates` (1); doc `custom_commands_round_trip_and_fit_a_row`.
+- `tools/ask-user.test.mjs` (62), `command-templates.staged.test.mjs` (2),
+  `pi-registrations.staged.test.mjs` (ask_user through Pi's loader is the fixture's),
+  `driver.staged.test.mjs` (the MCP schema pin); phase2b's batch test on the shared tool.
+- ui `settings::custom_commands` (2), `slash_menu` render vectors (3 more cases); CypherTests
+  `CommandsTableTests` (2 more).
+- Gates: `cargo fmt --check` and workspace `clippy --all-targets -D warnings` clean; harness
+  110 + 19 + 6 + 66 + 1, proto 134 + 12, rpc 19 + 26, doc 136 + 2 + 4, engine lib 484, engine it
+  377 + the 6 pty/file-watcher/relay tests that fail only in the sandbox (all 6 pass outside
+  it), ui 1285; `npm --prefix pi-runtime test` 609, `scripts/check.sh runtime` green; the full
+  `scripts/package-pi-runtime.sh` 29 test invocations, 439 pass, 0 fail/skip/todo
+  (`~/.cypher-development/runtime-commands/package-step4/`; nothing named pi-ask-user in the
+  archive, `runtime.json` plugins without it, the smoke's real Pi lists `skill:ask-user`);
+  CypherTests 755 on "Cypher Commands Step2" (`981ACE10-B03C-49F7-A13E-D4617F4BB79E`);
+  swift-format `--strict` clean on the changed Swift files; doc links verified.
+- Not done: a live Pi or Claude Code turn calling `ask_user` (the Claude side is the real driver
+  on a fake SDK; the Pi side is pi-ask-user's recorded run, so the Pi harness's ui.rs path is
+  unchanged and its tests stand); clicking through the desktop editor or the phone's menu by
+  hand (rules and RPCs are tested, the views only built).
+
+### 10.6 Left for step 5
+
+- The live checklist: an `ask_user` batch with a comment answered from the phone on both
+  runtimes, a custom command made on the Mac and run from the phone on Pi and Claude, Import
+  of a real `~/.claude/commands` file.
+- The editor has no unsaved-changes guard and no reorder; the phone has no editor (§5.4).
