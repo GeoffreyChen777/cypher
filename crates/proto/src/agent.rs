@@ -571,6 +571,155 @@ pub struct PermissionPrompt {
     /// The tool call waiting on the answer, when there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// What clients show above the unchanged buttons (docs/design/permission-card.md),
+    /// built by the policy (`pi-runtime/policy/card.ts`). `None` from a Runtime before
+    /// the card, and for a card that doesn't decode: it never costs the prompt its kind,
+    /// its call or the question (clients then parse the question as before).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_card"
+    )]
+    pub card: Option<PermissionCard>,
+}
+
+/// A permission card that fails to decode reads as no card (design §2, "lenient
+/// decoding"): the rest of the prompt still decodes.
+fn lenient_card<'de, D>(deserializer: D) -> Result<Option<PermissionCard>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
+/// The permission card (docs/design/permission-card.md §3; vectors
+/// `protocol/vectors/permission-card-v1.json`). `text` is all a client renders:
+/// `text[lang]`, else `text.en`. The other fields are data for tests, the plan
+/// coordinator and accessibility; no client rebuilds a sentence from them.
+/// Strings rather than enums, so an older client reads a newer category or mark.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionCard {
+    pub version: u32,
+    /// `en` or `zh`: the language the owner writes in.
+    pub lang: String,
+    /// What kind of risk it is (`leaves-machine`, `deletes-outside`, …).
+    pub category: String,
+    /// The floor row that holds it, when one does: it is never approved
+    /// automatically (the card's only warning tone).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor: Option<String>,
+    /// How the reviewing model took part: `asked`, `unavailable`, `paused`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<String>,
+    /// The concern the reviewing model asked with (its closed list).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concern: Option<String>,
+    pub text: CardTexts,
+    #[serde(default)]
+    pub targets: Vec<CardTarget>,
+    pub details: CardDetails,
+    /// What the agent said it is for, verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<CardOwner>,
+    /// The reviewing model's reason, verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lasting: Option<CardLasting>,
+}
+
+impl PermissionCard {
+    /// The text a client shows: in the card's language, else English.
+    pub fn shown_text(&self) -> &CardText {
+        match (self.lang.as_str(), &self.text.zh) {
+            ("zh", Some(zh)) => zh,
+            _ => &self.text.en,
+        }
+    }
+
+    /// The title as plain text (code spans as written, no markup).
+    pub fn title_text(&self, english: bool) -> String {
+        let text = if english {
+            &self.text.en
+        } else {
+            self.shown_text()
+        };
+        text.title
+            .iter()
+            .map(|segment| segment.text.as_str())
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardTexts {
+    pub en: CardText,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zh: Option<CardText>,
+}
+
+/// One language's sections, in the order a client shows them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardText {
+    pub risk: String,
+    pub title: Vec<CardSegment>,
+    pub why: Vec<CardSegment>,
+    #[serde(default)]
+    pub relation: Vec<Vec<CardSegment>>,
+    pub fold: Vec<CardSegment>,
+}
+
+/// A run of text: plain, code (`code`), a muted label (`label`), or a marked
+/// target in the details (`mark`: `sensitive`, `outside-host`, …).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardSegment {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub code: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub label: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardTarget {
+    pub kind: String,
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<String>,
+}
+
+/// The command, paths or input as the request has them, marked; a write's diff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardDetails {
+    pub body: Vec<CardSegment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<String>,
+}
+
+/// The owner's words the card quotes, and how they relate to the request
+/// (`covered`, `not-mentioned`, `unknown`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardOwner {
+    pub quote: String,
+    pub source: String,
+    #[serde(rename = "match")]
+    pub matches: String,
+}
+
+/// What the broadest kept option would allow: the button's label, its scope
+/// (`project`, `task`, `chat`, `always`) and the patterns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardLasting {
+    pub option: String,
+    pub scope: String,
+    #[serde(default)]
+    pub patterns: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

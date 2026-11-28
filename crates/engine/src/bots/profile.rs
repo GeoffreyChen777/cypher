@@ -450,6 +450,7 @@ mod tests {
             permission: kind.map(|kind| cypher_proto::PermissionPrompt {
                 kind,
                 tool_call_id: None,
+                card: None,
             }),
             asked_by: None,
         };

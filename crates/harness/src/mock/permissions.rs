@@ -162,6 +162,7 @@ fn prompt(
         permission: permission.map(|(kind, call)| PermissionPrompt {
             kind,
             tool_call_id: call.map(str::to_owned),
+            card: None,
         }),
         asked_by: None,
     }

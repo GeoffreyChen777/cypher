@@ -285,6 +285,7 @@ mod tests {
         marked.permission = Some(cypher_proto::PermissionPrompt {
             kind: cypher_proto::PermissionPromptKind::Network,
             tool_call_id: Some("call-1".into()),
+            card: None,
         });
         assert!(parse(&marked, prompt).is_some());
     }
@@ -375,6 +376,7 @@ mod tests {
             permission: Some(cypher_proto::PermissionPrompt {
                 kind: cypher_proto::PermissionPromptKind::Escalate,
                 tool_call_id: Some("call-1".into()),
+                card: None,
             }),
             ..question(prompt, options)
         }

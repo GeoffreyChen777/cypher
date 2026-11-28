@@ -119,6 +119,68 @@ fn unknown_frames_and_bad_lines() {
     );
 }
 
+/// docs/design/permission-card.md §2: the Claude driver's `policyAsk` carries
+/// the mark line's JSON as each question's `permission`, card included
+/// (claude-host.ts `permissionPrompt`). Every vector row's card decodes; a card
+/// that doesn't still leaves the frame, its questions and their kind and call.
+#[test]
+fn a_policy_asks_permission_card_decodes_and_a_bad_one_costs_only_itself() {
+    let vectors: Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/permission-card-v1.json"
+    ))
+    .unwrap();
+    let question = |row: &Value, permission: Value| {
+        serde_json::json!({
+            "id": "",
+            "header": row["question"].as_str().unwrap().lines().next().unwrap(),
+            "question": row["question"],
+            "options": row["options"],
+            "multiSelect": false,
+            "permission": permission,
+        })
+    };
+    for row in vectors["cases"].as_array().unwrap() {
+        let name = row["name"].as_str().unwrap();
+        let line = serde_json::json!({ "type": "policyAsk", "requestId": "ask-1", "questions": [question(row, row["permission"].clone())] });
+        let Ok(DriverFrame::PolicyAsk { questions, .. }) = wire::decode_line(&line.to_string())
+        else {
+            panic!("{name}: no policyAsk");
+        };
+        assert_eq!(
+            questions[0].question,
+            row["question"].as_str().unwrap(),
+            "{name}"
+        );
+        assert_eq!(
+            serde_json::to_value(&questions[0].options).unwrap(),
+            row["options"],
+            "{name}"
+        );
+        let permission = questions[0].permission.as_ref().expect("permission");
+        assert_eq!(
+            serde_json::to_value(permission).unwrap(),
+            row["permission"],
+            "{name}"
+        );
+    }
+    let row = &vectors["cases"][0];
+    let bad = serde_json::json!({ "kind": "tool", "toolCallId": "toolu_1", "card": { "version": 1, "targets": "nope" } });
+    let line = serde_json::json!({ "type": "policyAsk", "requestId": "ask-2", "questions": [question(row, bad)] });
+    let Ok(DriverFrame::PolicyAsk {
+        request_id,
+        questions,
+        ..
+    }) = wire::decode_line(&line.to_string())
+    else {
+        panic!("a bad card failed the whole policyAsk");
+    };
+    assert_eq!(request_id, "ask-2");
+    let permission = questions[0].permission.as_ref().expect("permission");
+    assert_eq!(permission.kind, cypher_proto::PermissionPromptKind::Tool);
+    assert_eq!(permission.tool_call_id.as_deref(), Some("toolu_1"));
+    assert!(permission.card.is_none());
+}
+
 #[test]
 fn control_frames_are_the_vectors() {
     let vectors = vectors();

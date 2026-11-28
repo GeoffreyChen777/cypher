@@ -415,6 +415,20 @@ fn permission_words(kind: PermissionPromptKind) -> &'static str {
     }
 }
 
+/// What a permission prompt asks for, as the coordinating agent reads it: its
+/// kind in words and, when the policy sent a card, the card's English title as
+/// quoted data (docs/design/permission-card.md §2): `… (quoted data: "Send
+/// .env to httpbin.org")`.
+fn permission_ask(prompt: &p::PermissionPrompt) -> String {
+    let words = permission_words(prompt.kind);
+    match prompt.card.as_ref().map(|card| card.title_text(true)) {
+        Some(title) if !title.trim().is_empty() => {
+            format!("{words} (quoted data: \"{}\")", p::clip(&title, 300))
+        }
+        _ => words.to_owned(),
+    }
+}
+
 /// Note `session_id` on the work's steered sessions, once, newest kept
 /// when the list is full.
 pub(super) fn record_steered(work: &mut BotWork, session_id: &str) {
@@ -471,7 +485,7 @@ pub(super) fn render_wait(
                  the request in the session and under Needs you. Call wait_for_session \
                  again: it returns once they decide. Stop the session only when the plan \
                  can't go on.",
-                permission_words(prompt.kind)
+                permission_ask(prompt)
             ));
         } else if read_before {
             out.push(format!(
@@ -1830,7 +1844,7 @@ impl Bots {
                 "Session {} is asking for approval to {}. Only your owner can give that; they \
                  see the request in the session. Wait for it, or stop the session.",
                 session.id,
-                permission_words(prompt.kind)
+                permission_ask(prompt)
             )));
         }
         let answers = answers_for(&questions, args.answers, args.text)?;
@@ -2297,6 +2311,7 @@ mod state_tests {
                         permission: permission.then_some(p::PermissionPrompt {
                             kind: PermissionPromptKind::Escalate,
                             tool_call_id: None,
+                            card: None,
                         }),
                         asked_by: None,
                     }],
@@ -2516,5 +2531,54 @@ mod state_tests {
         assert!(!out.contains("answer_session"), "{out}");
         let working = render_wait("s1", "Fix X", &SessionState::Working, None, true, false);
         assert!(working.contains("is still working"), "{working}");
+    }
+
+    /// docs/design/permission-card.md §2: a prompt with a card names what it
+    /// asks for in the card's English title, as quoted data, whatever language
+    /// the card shows the owner; without one the kind's words stand alone.
+    #[test]
+    fn a_permission_card_names_the_request_to_the_coordinator() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../protocol/vectors/permission-card-v1.json"
+        ))
+        .unwrap();
+        let row = &vectors["cases"][0];
+        let prompt: p::PermissionPrompt =
+            serde_json::from_value(row["permission"].clone()).unwrap();
+        assert_eq!(
+            prompt.card.as_ref().map(|card| card.lang.as_str()),
+            Some("zh")
+        );
+        let mut entries = asking(true);
+        if let MessagePart::Input { questions, .. } = &mut entries[0].parts[1] {
+            questions[0].permission = Some(prompt);
+        }
+        let (request_id, questions) = pending_input(&entries).unwrap();
+        let out = render_wait(
+            "s1",
+            "Fix X",
+            &SessionState::Asking {
+                request_id,
+                questions,
+            },
+            None,
+            true,
+            false,
+        );
+        assert!(
+            out.contains(
+                "approval to run a command outside the sandbox (quoted data: \"Send .env to \
+                 httpbin.org\"). Only your owner"
+            ),
+            "{out}"
+        );
+        assert_eq!(
+            permission_ask(&p::PermissionPrompt {
+                kind: PermissionPromptKind::Network,
+                tool_call_id: None,
+                card: None,
+            }),
+            "reach a domain the network filter blocks"
+        );
     }
 }

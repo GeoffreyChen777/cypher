@@ -739,6 +739,7 @@ mod tests {
             permission: permission.then_some(cypher_proto::PermissionPrompt {
                 kind: cypher_proto::PermissionPromptKind::Escalate,
                 tool_call_id: None,
+                card: None,
             }),
             asked_by: None,
         }

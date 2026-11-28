@@ -492,6 +492,7 @@ fn asking_harness(answers: Arc<Mutex<Vec<Vec<UserInputAnswer>>>>) -> support::Te
             permission: Some(PermissionPrompt {
                 kind: PermissionPromptKind::Escalate,
                 tool_call_id: None,
+                card: None,
             }),
             asked_by: None,
         }]);

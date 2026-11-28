@@ -2713,6 +2713,7 @@ fn permission_question(request: &str, call: Option<&str>, marked: bool) -> Messa
             permission: marked.then(|| cypher_proto::PermissionPrompt {
                 kind: cypher_proto::PermissionPromptKind::Escalate,
                 tool_call_id: call.map(str::to_owned),
+                card: None,
             }),
             asked_by: None,
         }],

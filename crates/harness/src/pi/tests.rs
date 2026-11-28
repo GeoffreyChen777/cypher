@@ -815,6 +815,7 @@ fn a_permission_prompt_names_itself_in_a_line_the_user_never_sees() {
         Some(cypher_proto::PermissionPrompt {
             kind: cypher_proto::PermissionPromptKind::Escalate,
             tool_call_id: Some("call-7".into()),
+            card: None,
         })
     );
     let question = "Which branch?\n\nContext:\nmain or dev";
@@ -822,6 +823,51 @@ fn a_permission_prompt_names_itself_in_a_line_the_user_never_sees() {
         super::wire::permission_prompt(question),
         (question.to_owned(), None),
         "an ordinary question is untouched"
+    );
+}
+
+/// docs/design/permission-card.md §2: the card rides the mark line of a Pi
+/// dialog's title. Every vector row's title (today's question, then the line the
+/// policy writes) comes back as the question byte for byte, with the card
+/// decoded; a card that doesn't decode still leaves the kind and the call.
+#[test]
+fn a_permission_prompts_card_rides_its_mark_line() {
+    let vectors: Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/permission-card-v1.json"
+    ))
+    .unwrap();
+    for row in vectors["cases"].as_array().unwrap() {
+        let name = row["name"].as_str().unwrap();
+        let question = row["question"].as_str().unwrap();
+        let title = format!("{question}\ncypher-permission: {}", row["permission"]);
+        let (shown, prompt) = super::wire::permission_prompt(&title);
+        assert_eq!(shown, question, "{name}: the question is today's");
+        let prompt = prompt.unwrap_or_else(|| panic!("{name}: prompt"));
+        assert_eq!(
+            serde_json::to_value(&prompt).unwrap(),
+            row["permission"],
+            "{name}"
+        );
+        assert_eq!(
+            prompt.card.is_some(),
+            row["permission"].get("card").is_some(),
+            "{name}"
+        );
+    }
+    let title = "Run this command outside the sandbox?\n\nContext:\nCommand: ls\ncypher-permission: {\"kind\":\"escalate\",\"toolCallId\":\"call-7\",\"card\":{\"version\":1,\"text\":7}}";
+    let (shown, prompt) = super::wire::permission_prompt(title);
+    assert_eq!(
+        shown,
+        "Run this command outside the sandbox?\n\nContext:\nCommand: ls"
+    );
+    assert_eq!(
+        prompt,
+        Some(cypher_proto::PermissionPrompt {
+            kind: cypher_proto::PermissionPromptKind::Escalate,
+            tool_call_id: Some("call-7".into()),
+            card: None,
+        }),
+        "a bad card costs only the card"
     );
 }
 
