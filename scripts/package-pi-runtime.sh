@@ -282,6 +282,10 @@ CYPHER_PI_RUNTIME_STAGE="$STAGE" \
 # shared tool module (fixtures/pi-registrations-4e75fcf9.json).
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/tools/pi-registrations.staged.test.mjs"
+# Custom commands' argument rules (docs/design/commands.md §5.2) against the staged Pi's
+# own prompt-template functions.
+CYPHER_PI_RUNTIME_STAGE="$STAGE" \
+  "$STAGE/bin/node" --test "$SPEC/tools/command-templates.staged.test.mjs"
 # The parity suite: every audit-replay case through the Pi adapter's tool path
 # ends as protocol/vectors/policy-calls-v1.json says, and as the library alone.
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \

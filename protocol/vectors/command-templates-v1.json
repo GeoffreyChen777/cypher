@@ -1,0 +1,337 @@
+{
+  "version": 1,
+  "about": "Custom commands' argument rules = Pi's prompt templates (parseCommandArgs, substituteArgs in @earendil-works/pi-coding-agent dist/core/prompt-templates.js, Pi 1.5.2). docs/design/commands.md §5.2. Generated from Pi's own functions; crates/engine/src/commands/templates.rs and pi-runtime/tools/command-templates.staged.test.mjs read it.",
+  "parse": [
+    {
+      "input": "",
+      "expect": []
+    },
+    {
+      "input": "   ",
+      "expect": []
+    },
+    {
+      "input": "a b  c",
+      "expect": [
+        "a",
+        "b",
+        "c"
+      ]
+    },
+    {
+      "input": "  lead and trail  ",
+      "expect": [
+        "lead",
+        "and",
+        "trail"
+      ]
+    },
+    {
+      "input": "say \"hello world\" now",
+      "expect": [
+        "say",
+        "hello world",
+        "now"
+      ]
+    },
+    {
+      "input": "it's fine",
+      "expect": [
+        "it's",
+        "fine"
+      ]
+    },
+    {
+      "input": "'single quoted' x",
+      "expect": [
+        "single quoted",
+        "x"
+      ]
+    },
+    {
+      "input": "\"\"",
+      "expect": [
+        ""
+      ]
+    },
+    {
+      "input": "''",
+      "expect": [
+        ""
+      ]
+    },
+    {
+      "input": "a \"\" b",
+      "expect": [
+        "a",
+        "",
+        "b"
+      ]
+    },
+    {
+      "input": "\"say \\\"hi\\\"\"",
+      "expect": [
+        "say \"hi\""
+      ]
+    },
+    {
+      "input": "'it\\'s'",
+      "expect": [
+        "it's"
+      ]
+    },
+    {
+      "input": "\"unclosed rest",
+      "expect": [
+        "\"unclosed",
+        "rest"
+      ]
+    },
+    {
+      "input": "x 'unclosed y z",
+      "expect": [
+        "x",
+        "'unclosed",
+        "y",
+        "z"
+      ]
+    },
+    {
+      "input": "mid\"quote\"word",
+      "expect": [
+        "mid\"quote\"word"
+      ]
+    },
+    {
+      "input": "tab\tsep\nnewline",
+      "expect": [
+        "tab",
+        "sep",
+        "newline"
+      ]
+    },
+    {
+      "input": "多 字节 参数",
+      "expect": [
+        "多",
+        "字节",
+        "参数"
+      ]
+    },
+    {
+      "input": "nbsp split",
+      "expect": [
+        "nbsp",
+        "split"
+      ]
+    },
+    {
+      "input": "emoji 🎉 ok",
+      "expect": [
+        "emoji",
+        "🎉",
+        "ok"
+      ]
+    },
+    {
+      "input": "\"a b\" \"c d\" e",
+      "expect": [
+        "a b",
+        "c d",
+        "e"
+      ]
+    }
+  ],
+  "substitute": [
+    {
+      "template": "Review $1 then $2",
+      "args": [
+        "a.ts",
+        "b.ts"
+      ],
+      "expect": "Review a.ts then b.ts"
+    },
+    {
+      "template": "All: $@ / $ARGUMENTS",
+      "args": [
+        "x",
+        "y z"
+      ],
+      "expect": "All: x y z / x y z"
+    },
+    {
+      "template": "Missing $3.",
+      "args": [
+        "one"
+      ],
+      "expect": "Missing ."
+    },
+    {
+      "template": "$0 and $10",
+      "args": [
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9",
+        "ten"
+      ],
+      "expect": " and ten"
+    },
+    {
+      "template": "${1:-main} branch",
+      "args": [],
+      "expect": "main branch"
+    },
+    {
+      "template": "${1:-main} branch",
+      "args": [
+        "dev"
+      ],
+      "expect": "dev branch"
+    },
+    {
+      "template": "${1:-main} branch",
+      "args": [
+        ""
+      ],
+      "expect": "main branch"
+    },
+    {
+      "template": "${@:-everything}",
+      "args": [],
+      "expect": "everything"
+    },
+    {
+      "template": "${ARGUMENTS:-none}",
+      "args": [
+        "a",
+        "b"
+      ],
+      "expect": "a b"
+    },
+    {
+      "template": "${@:2}",
+      "args": [
+        "a",
+        "b",
+        "c"
+      ],
+      "expect": "b c"
+    },
+    {
+      "template": "${@:2:1}",
+      "args": [
+        "a",
+        "b",
+        "c"
+      ],
+      "expect": "b"
+    },
+    {
+      "template": "${@:0}",
+      "args": [
+        "a",
+        "b"
+      ],
+      "expect": "a b"
+    },
+    {
+      "template": "${@:5}",
+      "args": [
+        "a"
+      ],
+      "expect": ""
+    },
+    {
+      "template": "${@:2:9}",
+      "args": [
+        "a",
+        "b",
+        "c"
+      ],
+      "expect": "b c"
+    },
+    {
+      "template": "no recursion: $1",
+      "args": [
+        "$2",
+        "boom"
+      ],
+      "expect": "no recursion: $2"
+    },
+    {
+      "template": "literal $ and ${x} and ${@:} and ${1:x}",
+      "args": [
+        "a"
+      ],
+      "expect": "literal $ and ${x} and ${@:} and ${1:x}"
+    },
+    {
+      "template": "price $5.00",
+      "args": [],
+      "expect": "price .00"
+    },
+    {
+      "template": "$@$1$@",
+      "args": [
+        "q"
+      ],
+      "expect": "qqq"
+    },
+    {
+      "template": "${2:-a}}{",
+      "args": [
+        "x"
+      ],
+      "expect": "a}{"
+    },
+    {
+      "template": "${1:-multi\nline}",
+      "args": [],
+      "expect": "multi\nline"
+    },
+    {
+      "template": "${@:1:x}",
+      "args": [
+        "a"
+      ],
+      "expect": "${@:1:x}"
+    },
+    {
+      "template": "$ARGUMENTSX",
+      "args": [
+        "v"
+      ],
+      "expect": "vX"
+    },
+    {
+      "template": "${12:-d}",
+      "args": [],
+      "expect": "d"
+    },
+    {
+      "template": "日本 $1 語",
+      "args": [
+        "テスト"
+      ],
+      "expect": "日本 テスト 語"
+    }
+  ],
+  "expand": [
+    {
+      "body": "Review $1 for ${2:-bugs}",
+      "args": "src/a.ts \"style issues\"",
+      "expect": "Review src/a.ts for style issues"
+    },
+    {
+      "body": "Summarise: $ARGUMENTS",
+      "args": "",
+      "expect": "Summarise: "
+    }
+  ]
+}

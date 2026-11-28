@@ -1701,3 +1701,58 @@ fn bot_records_write_per_field_and_refuse_oversized_rows() {
     doc.delete_records(p::KIND_BOT_WORK, &["w1".to_string()]);
     assert!(doc.read_bot_records().work.is_empty());
 }
+
+/// Custom commands (docs/design/commands.md §5.1): one `customCommands` row
+/// each, written whole and read back as `CustomCommand`; a body at the cap
+/// (8 KiB) fits a row, and the row's id is its scope and name.
+#[test]
+fn custom_commands_round_trip_and_fit_a_row() {
+    use cypher_proto as p;
+    let mut doc = RegistryDoc::new("dev-a");
+    let command = |name: &str, scope: p::CommandScope, body: String| p::CustomCommand {
+        id: p::CustomCommand::row_id(&scope, name),
+        name: name.into(),
+        description: "Review a file".into(),
+        argument_hint: Some("file".into()),
+        body,
+        scope,
+        created_at: 1,
+        updated_at: 2,
+    };
+    let fields = |c: &p::CustomCommand| match serde_json::to_value(c).unwrap() {
+        serde_json::Value::Object(map) => map,
+        _ => unreachable!(),
+    };
+    let mine = command("review", p::CommandScope::You, "Review $1".into());
+    let project = command(
+        "ship",
+        p::CommandScope::Project("space-1".into()),
+        // The cap, in a script that takes three UTF-8 bytes a character and
+        // one UTF-16 unit: well under the row's 14 Ki units.
+        "审".repeat(p::CUSTOM_COMMAND_BODY_MAX / 3),
+    );
+    assert!(project.problem().is_none());
+    doc.put_record(p::KIND_CUSTOM_COMMANDS, &mine.id, fields(&mine))
+        .unwrap();
+    doc.put_record(p::KIND_CUSTOM_COMMANDS, &project.id, fields(&project))
+        .unwrap();
+    let mut read: Vec<p::CustomCommand> = doc.read_records(p::KIND_CUSTOM_COMMANDS);
+    read.sort_by(|a, b| a.id.cmp(&b.id));
+    assert_eq!(read, vec![project.clone(), mine.clone()]);
+    // An ASCII body at the cap fits too.
+    let ascii = command(
+        "big",
+        p::CommandScope::You,
+        "x".repeat(p::CUSTOM_COMMAND_BODY_MAX),
+    );
+    doc.put_record(p::KIND_CUSTOM_COMMANDS, &ascii.id, fields(&ascii))
+        .unwrap();
+    doc.delete_records(
+        p::KIND_CUSTOM_COMMANDS,
+        &[mine.id.clone(), ascii.id.clone()],
+    );
+    let left: Vec<p::CustomCommand> = doc.read_records(p::KIND_CUSTOM_COMMANDS);
+    assert_eq!(left, vec![project]);
+    // Bot records don't read the kind.
+    assert!(doc.read_bot_records().notes.is_empty());
+}

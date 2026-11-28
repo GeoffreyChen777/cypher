@@ -360,6 +360,11 @@ pub struct SlashCommand {
     /// informational.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
+    /// A custom command of one project (docs/design/commands.md §5.3):
+    /// listed in that project's chats only, where it shadows the owner's
+    /// own row of the same name. `None` for every other row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<String>,
 }
 
 /// Whose command a [`SlashCommand`] row is (docs/design/commands.md §2.1).

@@ -16,6 +16,8 @@ pub mod attachment_refs;
 mod bot;
 mod bot_records;
 mod bot_wire;
+pub mod command_templates;
+mod commands;
 mod context_recovery;
 mod entities;
 pub mod git_refs;
@@ -36,6 +38,7 @@ pub use agent::*;
 pub use bot::*;
 pub use bot_records::*;
 pub use bot_wire::*;
+pub use commands::*;
 pub use context_recovery::*;
 pub use entities::*;
 pub use git_refs::{
