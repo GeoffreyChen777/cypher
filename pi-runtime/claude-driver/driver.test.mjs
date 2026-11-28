@@ -182,7 +182,8 @@ test("send pushes an SDKUserMessage with Cypher's uuid, once; init → SessionSt
   const context = driver.checkedChat().factoryContext;
   assert.equal(context.sessionManager.getSessionId(), "sess-1");
   assert.match(context.sessionManager.getSessionFile(), /projects\/-w\/sess-1\.jsonl$/);
-  assert.deepEqual(context.model, { provider: "claude-code", id: "claude-haiku-5-5" });
+  // Pi's read checks `model.input` on every call (a model without it made scripts' read throw).
+  assert.deepEqual(context.model, { provider: "claude-code", id: "claude-haiku-5-5", input: ["text", "image"] });
   assert.deepEqual(events("done")[0], { type: "done", status: "completed", result: "ok", error: null, sessionId: "sess-1" });
   // A parked chat's next send: a new push, and Steered when CC starts it.
   await driver.handle({ type: "send", uuid: "u-2", text: "again" });

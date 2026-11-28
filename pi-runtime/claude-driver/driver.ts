@@ -184,6 +184,15 @@ class InputQueue implements AsyncIterable<any> {
 
 const IMAGE_TYPES: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" };
 
+/**
+ * The chat's model as Pi's tool factories read it from their context (`ctx.model`): Pi's `read`
+ * checks `model.input.includes("image")` on every call and `bash` exports `PI_PROVIDER`/`PI_MODEL`.
+ * Every Claude model takes text and images.
+ */
+export function piToolModel(id: string): { provider: string; id: string; input: string[] } {
+  return { provider: "claude-code", id, input: ["text", "image"] };
+}
+
 /** CC's transcript folder for a cwd (`~/.claude/projects/<cwd with every non-alphanumeric as ->`). */
 export function transcriptDir(cwd: string, configDir?: string | null): string {
   return join(configDir || join(homedir(), ".claude"), "projects", cwd.replace(/[^A-Za-z0-9]/g, "-"));
@@ -313,7 +322,7 @@ export class Driver {
         getSessionFile: () => (mapper?.sessionId ? join(transcriptDir(config.cwd, config.configDir), `${mapper.sessionId}.jsonl`) : undefined),
         getBranch: () => this.conversation,
       },
-      model: mapper?.initModel ? { provider: "claude-code", id: mapper.initModel } : undefined,
+      model: mapper?.initModel ? piToolModel(mapper.initModel) : undefined,
       thinkingLevel: config.reasoning ?? undefined,
     };
   }

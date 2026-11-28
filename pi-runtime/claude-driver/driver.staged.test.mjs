@@ -139,6 +139,24 @@ test("staged codemode: Cypher's codemode tool runs scripts in pi-codemode's real
   assert.match(broken.content.at(-1).text, /The script did not start\./);
 });
 
+test("staged Pi read with the driver's tool context: a script's nested read gets the file (Pi checks model.input on every read)", async () => {
+  const { createReadToolDefinition } = await import("@earendil-works/pi-coding-agent");
+  const { piToolModel } = await import("./driver.ts");
+  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const dir = mkdtempSync(join(tmpdir(), "driver-read-"));
+  writeFileSync(join(dir, "notes.txt"), "alpha\nbeta\n");
+  const read = createReadToolDefinition(dir);
+  const context = { cwd: dir, model: piToolModel("claude-haiku-5-5") };
+  const result = await read.execute("toolu_read", { path: "notes.txt" }, undefined, undefined, context);
+  assert.match(result.content[0].text, /alpha\nbeta/);
+  // The shape the driver sent before (no `input`): Pi's read threw on every file.
+  await assert.rejects(
+    read.execute("toolu_old", { path: "notes.txt" }, undefined, undefined, { cwd: dir, model: { provider: "claude-code", id: "claude-haiku-5-5" } }),
+    /includes/,
+  );
+});
+
 test("staged SDK adapter: ask_user's schema reaches Claude Code exactly as the driver's own port sent it", async () => {
   // fixtures/claude-ask-user-mcp-schema.json is `z.toJSONSchema` of the step-3 driver's
   // `claude-driver/ask-user.ts` schema (anyOf-const enums); the shared definition writes Pi's
