@@ -1355,3 +1355,118 @@ a kill at each step 2–8, deletion, `/topic` offered only in a workspace chat.
   row right after the approval row, which the host writes second) and
   `sync::local_profiles::signing_in_does_not_activate_sync_for_the_running_local_profile`
   ("the edge is unreachable" from its own local stub server, under load in the sandbox).
+
+## 18. Step 4 part A notes (the halves together, gates, migration on a copy)
+
+Branch `cypher/runtime-refactor-segments`, commit only, 2026-11-28.
+
+### 18.1 Commits
+
+| Commit | What |
+|---|---|
+| `bcaaf4c4` | `record_decision`, `list_decisions`, `finish_topic` in `cypher_proto::view` (`BotToolKind`, chips, turn-summary phrases), the doc keeps the field each chip names (`cypher_doc` `KEPT_INPUT`), `tool-kinds-v1.json` rows with an optional `chip`; the clients' local mappings go |
+| `3ae2d8d1` | the card and divider wording in `cypher_proto` (`topic_span`, `topic_divider_label`, `topic_divider_reason`, `topic_quiet_words`, `topic_messages_label`, `topic_decisions_label`) and the vector's `labels` section, read by proto, desktop and iOS |
+| `a6d5275d` | `migration_keeps_every_message` checks the clients' assumptions; `bots::topics::copy::migrate_a_copy_of_real_data` (`#[ignore]`d, env-driven) |
+| `074a55a6` | the staged registrations test names the three tools added since its snapshot (the packaging failed on it) |
+
+### 18.2 Where the two halves disagreed
+
+- **Decision chips had no detail.** Step 3 mapped `record_decision` to "Decision recorded ·
+  <decision>", but `sanitize_tool_call` drops every unknown tool's input, so the doc never held
+  the decision and the chip's detail was always empty. The doc now keeps one field per tool
+  (the decision, a decisions query, a topic's title; the owner's quote and the summary still
+  drop), as it did for `codemode` and `tool_search`. `list_decisions` reads "Checked decisions"
+  (the Runtime label), not step 3's "Decisions · all"; `finish_topic` (the close pass's tool,
+  missing from both clients) reads "Summarized topic · <title>".
+- **Card wording was written twice**: now `cypher_proto` and a Swift twin, both pinned by
+  `labels` (including a local day spanning two UTC days).
+- **Checked and found to agree** (`workspace-segments-clients.md` §4 item 3), now asserted in
+  `migration_keeps_every_message`: the topic post's `segmentId` is the new chat and its
+  `prevSegmentId` the last range; every search hit in the legacy doc names the range holding
+  its entry (`entryId` inside `range`); `GetTopicDigest` answers `{"text": null}`; the closed
+  marker is `thread: segment`. `retryBotTopicSummary` is built (step 2), not a stub. Search
+  hit and reply shapes, the digest reply, the four Mutate ops and `topics` on `updateBot` / a
+  registry update match on both clients. The Edge accepts the two new kinds (it checks a kind's
+  pattern only, `registry-core.ts` `KIND_RE`).
+
+### 18.3 Gates
+
+| Suite | Passed / failed / ignored |
+|---|---|
+| `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `check-doc-links.py`, `swift-format lint --strict` (Cypher, CypherTests, CypherUITests) | clean |
+| `cargo test --workspace --all-targets` (sandbox) | all green except `--test it` 403 / 1 / 3 |
+| `cargo test -p cypher-engine --test it` (outside the sandbox) | 403 / 1 / 3 |
+| `cypher-ui` lib | 1307 / 0 / 1 |
+| `npm test` in `pi-runtime/` | 620 / 0; `bot-tools.test.mjs` 8 / 0; `scripts/check.sh runtime` the same |
+| `scripts/package-pi-runtime.sh` (every staged suite) | 450 / 0 after `074a55a6` |
+| CypherTests, simulator 8271FE85 | 796 / 0 / 0 |
+
+The one `it` failure in both full runs is
+`sync::local_profiles::signing_in_does_not_activate_sync_for_the_running_local_profile`
+("the edge is unreachable" from its own local stub). It passes alone (once in the sandbox,
+three times outside), and this branch touches nothing in `crates/engine/src/sync`, `auth.rs`
+or `tests/it/sync` except one struct-literal line in `workspace_sync.rs`: not this branch's.
+`bots::work::approvals_gate_tainted_threads_and_others_sessions` passed in both full runs and
+three times alone. `apps/edge` is unchanged since `017999a1`.
+
+Runtime archive: `~/.cypher-development/runtime-segments/package/cypher-pi-runtime-1.5.2.6-macos-arm64.tar.gz`
+(sha256 `942b79ec…0a9260`, `minimumCypherVersion` 0.4.11). The engine fetches
+`$CYPHER_PI_RUNTIME_BASE_URL/manifest.json`, but the package writes
+`cypher-pi-runtime-1.5.2.6-macos-arm64.json`, so whatever serves the directory must answer
+`manifest.json` with that file. The version is the shipped 1.5.2.6; an engine that already
+has 1.5.2.6 installed may keep it.
+
+### 18.4 The migration on a copy of the owner's cypher workspace chat
+
+A read-only `.backup` of the installed app's store, one chat imported with its workspace's
+rows into a fresh local engine (no Edge, recording harnesses):
+`~/.cypher-development/runtime-segments/migration/` (`docs-copy.sqlite3`, the engine's data
+dir `copy/data`, numbers in `copy/report.json`).
+
+The doc: 3.73 MB stored (snapshot + 944 deltas), 3.78 MB as one snapshot, 496 entries (225
+from the owner's side), 17 Nov to 28 Nov. Timings: import 7.2 s (merging the deltas), each
+`PreviewTopicCut` about 36 ms, migration up to the kill 99 ms, engine restart 0.5 s, resume
+48 ms, a further tick 79 ms writing nothing (row shapes and chat count unchanged).
+
+Ranges at the 6 h default (bytes = the cut's text estimate, about 2.1 MB in all):
+
+| n | from – to (UTC) | entries | owner msgs | bytes |
+|---|---|---|---|---|
+| 1 | 17 Nov 05:54 – 18 Nov 14:46 | 30 | 15 | 180,116 |
+| 2 | 20 Nov 03:49 – 06:03 | 19 | 8 | 43,875 |
+| 3 | 22 Nov 03:15 – 18:27 | 91 | 29 | 322,243 |
+| 4 | 23 Nov 00:45 – 23:41 | 46 | 13 | 163,365 |
+| 5 | 24 Nov 01:33 – 04:41 | 18 | 6 | 59,028 |
+| 6 | 24 Nov 10:44 – 19:31 | 48 | 15 | 165,407 |
+| 7 | 25 Nov 02:27 – 17:02 | 94 | 32 | 387,939 |
+| 8 | 26 Nov 02:12 – 18:17 | 73 | 29 | 433,991 |
+| 9 | 27 Nov 02:13 – 28 Nov 15:54 | 77 | 31 | 299,120 |
+
+The union of the ranges is every entry once and in order. The new current topic is seq 10,
+with one topic post, and the old chat's marker is `segment`. The kill after step 5 left the
+rows written and the chat moved, and the resume finished steps 6–7. 56 chat grants were
+carried.
+
+Idle choices: **2 h → 15 ranges, 6 h → 9, 12 h → 4, 24 h → 3**. At 12 h and 24 h the week of
+22–28 Nov becomes one range (385 / 447 entries, about 1.6 / 1.8 MB), because the owner never
+paused 12 h that week. 6 h gives one topic per working day (18–94 entries each). That
+supports the 6 h default (Q1).
+
+The digest the new topic's agent starts with: "this is topic 10", the five newest ranges by
+date (summaries not written yet; `read_history` reads them), "4 earlier topics:
+search_history finds them", and a pointer to memory. With no titles yet each line reads
+`Topic 9 · 27 Nov 02:13–28 Nov 15:54 UTC · "Topic 9"`, which repeats the name until the close
+passes write titles.
+
+Rig artifacts in the copy, not migration behaviour: the private engine's plan coordinator ran
+the three live plans (moved correctly to the new topic) on recording harnesses and marked
+them done. That pushed the work host's existing retention prune (`KEEP_FINISHED_WORK`) to drop
+the three oldest settled plans. The close passes fail on recording harnesses and stay
+pending. A dev instance seeded from `copy/data` therefore shows those plans as done.
+
+### 18.5 Left for part B
+
+Serve the archive with a `manifest.json`. Seed the dev instance from the copy, or rerun
+`migrate_a_copy_of_real_data` into a fresh dir. A dev instance with a real model will run up
+to nine close passes over the owner's text (Q6). Look at the cards, dividers, History and
+Decisions on both clients. The seal checkpoint POST (no fake Edge) is still untested.
