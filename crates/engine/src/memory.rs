@@ -35,7 +35,7 @@ use crate::util::{lock, new_id};
 
 mod access;
 mod doc;
-mod passes;
+pub(crate) mod passes;
 mod prompt;
 mod taint;
 #[cfg(test)]

@@ -10,8 +10,7 @@ use serde::Deserialize;
 use cypher_doc::{MessagePart, SessionCommandPayload};
 use cypher_harness::BotRunEnv;
 use cypher_proto::{
-    self as p, BotOrigin, BotSegment, Chat, ChatConfig, HarnessId, MemoryChat, MemoryScope,
-    SandboxLevel, SummaryState, TopicPass,
+    self as p, BotOrigin, BotSegment, Chat, MemoryChat, MemoryScope, SummaryState, TopicPass,
 };
 
 use super::{day_time, segment, segments};
@@ -167,10 +166,7 @@ impl Bots {
     fn start_pass(&self, row: &BotSegment, attempts: u32, now: i64) -> Result<(), EngineError> {
         let ws = &self.inner.workspace;
         let closed = ws.chat(&row.chat_id)?;
-        let model = closed
-            .as_ref()
-            .and_then(|c| c.config.as_ref())
-            .and_then(|c| c.model.clone());
+        let (config, runtime) = crate::memory::passes::pass_launch(closed.as_ref());
         let store_id = ws
             .read_bot_records()
             .memory_stores
@@ -192,13 +188,7 @@ impl Bots {
             cwd: Some(folder.to_string_lossy().into_owned()),
             branch: None,
             checkout_id: None,
-            config: Some(ChatConfig {
-                harness: HarnessId::Pi,
-                model,
-                reasoning: None,
-                model_options: Default::default(),
-                sandbox: SandboxLevel::ReadOnly,
-            }),
+            config: Some(config),
             last_message_preview: None,
             last_message_at: None,
             created_at: at,
@@ -218,7 +208,7 @@ impl Bots {
                 topic: Some(row.id.clone()),
             }),
             started_by: None,
-            runtime: None,
+            runtime,
         };
         ws.import_chat_row(&chat)?;
         let mut running = row.clone();
@@ -379,7 +369,12 @@ impl Bots {
                 self.pass_failed(row, pass.attempts, now).await
             }
             // Ended with the row still running: no finish_topic.
-            Some(_) => self.pass_failed(row, pass.attempts, now).await,
+            Some((failed, reason)) => {
+                tracing::info!(topic = %row.id, chat = %pass.chat_id, failed,
+                    reason = reason.as_deref().unwrap_or("ended without finish_topic"),
+                    "close pass ended");
+                self.pass_failed(row, pass.attempts, now).await
+            }
         }
     }
 

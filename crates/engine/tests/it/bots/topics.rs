@@ -463,6 +463,32 @@ async fn idle_gap_starts_a_new_topic() {
             "the close pass",
         )
         .await;
+        // The pass ran on the workspace's runtime: a native Claude chat's
+        // model id is Claude Code's, which Pi has no key for.
+        let pass_ran = || {
+            rig.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.tools.iter().any(|t| t == "finish_topic"))
+        };
+        wait_for(pass_ran, "the close pass's run").await;
+        let pass = rig
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|s| s.tools.iter().any(|t| t == "finish_topic"))
+            .cloned()
+            .expect("the close pass ran");
+        assert_eq!(
+            pass.harness,
+            if claude {
+                HarnessId::ClaudeCode
+            } else {
+                HarnessId::Pi
+            }
+        );
         // The next message runs in the new topic on a fresh session.
         rig.say(&new, "back again").await;
         let runs = rig.seen_in(&new);
