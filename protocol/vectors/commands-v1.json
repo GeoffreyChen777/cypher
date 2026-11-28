@@ -164,11 +164,11 @@
    "runtimes": {
     "pi": {
      "class": 1,
-     "run": "pi:pi-goal"
+     "run": "engine"
     },
     "claude": {
-     "class": 3,
-     "unavailable": "Goals arrive with the next update"
+     "class": 1,
+     "run": "engine"
     }
    }
   },
@@ -630,7 +630,7 @@
      "inputHint": "objective",
      "kind": "cypher",
      "name": "goal",
-     "run": "pi:pi-goal",
+     "run": "engine",
      "shownByDefault": true
     },
     {
@@ -903,8 +903,8 @@
      "inputHint": "objective",
      "kind": "cypher",
      "name": "goal",
-     "shownByDefault": true,
-     "unavailable": "Goals arrive with the next update"
+     "run": "engine",
+     "shownByDefault": true
     },
     {
      "badge": "fast",
@@ -1086,8 +1086,8 @@
       },
       {
        "label": "/goal",
-       "enabled": false,
-       "detail": "Goals arrive with the next update"
+       "enabled": true,
+       "detail": "Work toward one objective until it is done · <objective>"
       },
       {
        "label": "/fast",
@@ -1321,8 +1321,8 @@
       },
       {
        "label": "/goal",
-       "enabled": false,
-       "detail": "Goals arrive with the next update"
+       "enabled": true,
+       "detail": "Work toward one objective until it is done · <objective>"
       },
       {
        "label": "/fast",

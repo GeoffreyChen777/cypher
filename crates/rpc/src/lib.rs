@@ -136,6 +136,20 @@ pub mod methods {
     /// engine sends the driver `level {fastMode}`). Params `{chatId,
     /// enabled}`; reply `{applied, enabled}`. Pi chats keep `/fast`.
     pub const SET_CHAT_FAST_MODE: &str = "SetChatFastMode";
+    /// A chat's goal (docs/design/commands.md §3): params `{chatId, action:
+    /// start|edit|pause|resume|clear|status, objective?, tokens?, time?,
+    /// replace?}`; reply `{reply, warning, goal}`. On the chat's host.
+    pub const SET_CHAT_GOAL: &str = "SetChatGoal";
+    /// The owner is typing in a chat's composer (`{chatId}`, every 3 s while
+    /// the draft is non-empty): its goal holds its next message (§3.5).
+    pub const NOTE_COMPOSING: &str = "NoteComposing";
+    /// A chat's goal as `{goal, status, automaticLimit}` frames (stream,
+    /// `{chatId}`): now, then on every change (the goal strip, §3.8).
+    pub const WATCH_CHAT_GOAL: &str = "WatchChatGoal";
+    /// The host's goal limits `{automaticTurns, noProgressTurns,
+    /// retryUsageLimits}` (`null` limit: unlimited); Set replies with them.
+    pub const GET_GOAL_SETTINGS: &str = "GetGoalSettings";
+    pub const SET_GOAL_SETTINGS: &str = "SetGoalSettings";
     pub const QUEUE_COMMAND: &str = "QueueCommand";
     /// Re-issue a failed/expired durable message command with a fresh command
     /// id while preserving its logical message identity.
@@ -376,6 +390,10 @@ pub mod methods {
     /// host-local): `{chatId, tool, args}` → `{text}`. The engine resolves
     /// which stores the chat sees and whether its writes are held.
     pub const MEMORY_TOOL: &str = "MemoryTool";
+    /// One goal tool call (`goal_complete`, `goal_blocked`, `goal_wait`)
+    /// from a run on this device (agent socket): `{chatId, tool, args}` →
+    /// `{text, accepted}` (docs/design/commands.md §3.4).
+    pub const GOAL_TOOL: &str = "GoalTool";
     /// One store as `MemoryView` frames (stream): `{scope}`.
     pub const WATCH_MEMORY: &str = "WatchMemory";
     /// One edit from the app (unary): `{scope, edit: MemoryEdit}` → `{text}`.
@@ -554,6 +572,12 @@ pub mod methods {
         MethodSpec::unary(PI_SESSION_MODES).forwardable(),
         // The chat's driver lives on its host.
         MethodSpec::unary(SET_CHAT_FAST_MODE).forwardable(),
+        // A chat's goal lives on its host (its doc, its runs).
+        MethodSpec::unary(SET_CHAT_GOAL).forwardable(),
+        MethodSpec::unary(NOTE_COMPOSING).forwardable(),
+        MethodSpec::stream(WATCH_CHAT_GOAL).forwardable(),
+        MethodSpec::unary(GET_GOAL_SETTINGS).forwardable(),
+        MethodSpec::unary(SET_GOAL_SETTINGS).forwardable(),
         MethodSpec::unary(QUEUE_COMMAND).forwardable(),
         MethodSpec::unary(RETRY_COMMAND).forwardable(),
         MethodSpec::unary(DISMISS_COMMAND).forwardable(),
@@ -663,6 +687,7 @@ pub mod methods {
         MethodSpec::unary(OWNER_WORDS),
         MethodSpec::unary(PERMISSION_LEVEL),
         MethodSpec::unary(MEMORY_TOOL),
+        MethodSpec::unary(GOAL_TOOL),
         MethodSpec::stream(WATCH_MEMORY),
         MethodSpec::unary(EDIT_MEMORY),
         // A migration runs on the chats' current host; the staging calls

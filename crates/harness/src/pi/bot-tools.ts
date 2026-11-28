@@ -304,6 +304,12 @@ const TOOLS: ToolDef[] = [
       worktree: Type.Optional(Type.Boolean({ description: "Start it in a new worktree made by this call, instead of cwd (default off)" })),
       branch: Type.Optional(Type.String({ description: "worktree only: the base branch or ref (default: the checkout's current HEAD)" })),
       branch_name: Type.Optional(Type.String({ description: "worktree only: the new branch's name (default: generated)" })),
+      goal: Type.Optional(
+        Type.Boolean({
+          description:
+            "Run the prompt as the session's goal: Cypher keeps the session working on it, turn after turn, until it completes or reports a blocker (default off; the session must be on this workspace's device)",
+        }),
+      ),
       ...choiceFields("the step's, else the workspace's for sessions, else yours"),
     }),
     timeoutMs: 11 * 60_000,

@@ -80,6 +80,7 @@ mod turns {
     mod e2e;
     mod extension_notices;
     mod follow_up_attachments;
+    mod goals;
     mod input_translation;
     mod lost_runs;
     mod model_switch;

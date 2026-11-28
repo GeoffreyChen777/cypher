@@ -307,7 +307,12 @@ struct RunLoop<'r> {
     resume_state: Option<RunResumeState>,
     /// When the running turn's next progress reading is due.
     narration: crate::session::progress::NarrationClock,
+    /// What the turn did so far, for the chat's goal (§3.5); reset at its Done.
+    goal_tally: crate::goal::TurnTally,
 }
+
+/// The visible text a turn's tally keeps for the no-progress fingerprint.
+const GOAL_TALLY_TEXT_CAP: usize = 64 * 1024;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn drive_run(
@@ -450,6 +455,7 @@ impl<'r> RunLoop<'r> {
             retry_request: Some(retry_request),
             resume_state: Some(resume_state),
             narration: Default::default(),
+            goal_tally: Default::default(),
         }
     }
 
@@ -736,7 +742,8 @@ impl<'r> RunLoop<'r> {
             fold_event_into_parts(&mut self.seg.folded, &event);
         }
 
-        if let AgentEvent::Done { status, .. } = &event {
+        if let AgentEvent::Done { status, error, .. } = &event {
+            self.goal_turn_end(*status, error.clone());
             return match self.on_done(*status) {
                 DoneFlow::Park => Flow::Continue,
                 DoneFlow::End(status) => Flow::End(status),
@@ -874,6 +881,20 @@ impl<'r> RunLoop<'r> {
     /// Per-event bookkeeping before the event is published and folded.
     fn record(&mut self, event: &AgentEvent) {
         let (inner, chat_id) = (self.scope.inner, self.scope.chat_id);
+        let tally = &mut self.goal_tally;
+        match event {
+            AgentEvent::AssistantMessageCompleted { usage, .. } => {
+                tally.messages = tally.messages.saturating_add(1);
+                if let Some(usage) = usage {
+                    tally.tokens = tally.tokens.saturating_add(usage.total_tokens);
+                }
+            }
+            AgentEvent::ToolCall { .. } => tally.tool_called = true,
+            AgentEvent::TextDelta { text } if tally.text.len() < GOAL_TALLY_TEXT_CAP => {
+                tally.text.push_str(text);
+            }
+            _ => {}
+        }
         match event {
             AgentEvent::SessionStarted {
                 session_id, cwd, ..
@@ -1063,6 +1084,22 @@ impl<'r> RunLoop<'r> {
         }
     }
 
+    /// Tell the chat's goal how the turn ended (docs/design/commands.md
+    /// §3.5), then start the next turn's tally.
+    fn goal_turn_end(&mut self, status: DoneStatus, error: Option<String>) {
+        let tally = std::mem::take(&mut self.goal_tally);
+        let streamed = self.seg.streamed() || tally.messages > 0;
+        let end = match status {
+            DoneStatus::Completed => crate::goal::TurnEnd::Completed,
+            DoneStatus::Interrupted => crate::goal::TurnEnd::Interrupted,
+            DoneStatus::Errored => crate::goal::TurnEnd::Errored(error),
+        };
+        SessionsEngine {
+            inner: self.scope.inner.clone(),
+        }
+        .goal_turn_end(self.scope.chat_id, end, &tally, streamed);
+    }
+
     /// Settle a terminal Done: drain pending inputs, finalize the segment, title
     /// the chat, then park the persistent session or end the run.
     fn on_done(&mut self, status: DoneStatus) -> DoneFlow {
@@ -1149,7 +1186,7 @@ impl<'r> RunLoop<'r> {
     }
 
     /// End-of-run bookkeeping once the loop has settled on `final_status`.
-    fn finish(self, final_status: SessionStatus) {
+    fn finish(mut self, final_status: SessionStatus) {
         let (inner, chat_id, run_id) = (self.scope.inner, self.scope.chat_id, self.scope.run_id);
         // The journal ends on its turn's terminal event. A run can still end
         // with a turn open — the watchdog parked it provisionally, and the
@@ -1173,10 +1210,12 @@ impl<'r> RunLoop<'r> {
                 &AgentEvent::Done {
                     status,
                     result: None,
-                    error,
+                    error: error.clone(),
                     session_id: None,
                 },
             );
+            // The goal hears this turn's end too.
+            self.goal_turn_end(status, error);
         }
         // Claim any accepted-but-unconfirmed steers BEFORE the handle goes away:
         // a routed send that raced this exit either finds its entry gone (we own
@@ -1244,6 +1283,14 @@ fn apply_projection(scope: &RunScope<'_>, doc: &SessionDoc, event: &AgentEvent) 
         // run activity (the extension's final clear lands after agent_end).
         AgentEvent::Throughput { throughput } => {
             inner.set_throughput(chat_id, *throughput);
+        }
+        // A compaction marks the goal contract stale (commands.md §3.7):
+        // the next message carries it in full. Never run activity.
+        AgentEvent::Compacted { .. } => {
+            SessionsEngine {
+                inner: inner.clone(),
+            }
+            .goal_compacted(chat_id);
         }
         // An extension's side remark (a provider's rate-limit warning): the
         // chat's latest notice on its session row — never journaled, folded

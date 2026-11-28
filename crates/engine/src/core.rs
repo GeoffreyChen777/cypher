@@ -198,6 +198,13 @@ impl EngineCore {
         if let Err(err) = sessions.recover_orphaned_subagents() {
             tracing::error!(error = %err, "orphaned-subagent recovery failed");
         }
+        // Goals (docs/design/commands.md §3.7, §3.9): the host's limits, then
+        // every hosted chat's goal picks up where the last engine left it.
+        sessions.set_goal_settings_dir(data_dir, None);
+        match sessions.recover_goals() {
+            0 => {}
+            goals => tracing::info!(goals, "goals recovered on boot"),
+        }
         let repos = Repos::new(data_dir, &device_id);
         let bots = crate::bots::Bots::new(
             workspace.clone(),
@@ -443,10 +450,32 @@ impl EngineCore {
                 tracing::info!("pi runtime replaced; reloading pi discovery and parked sessions");
                 registry.invalidate_discovery(HarnessId::Pi);
                 sessions.recycle_idle_sessions().await;
+                // A Runtime with the goal tools arrived: §3.9's carry-over, once.
+                let carry = sessions.clone();
+                if let Ok(carried @ 1..) =
+                    tokio::task::spawn_blocking(move || carry.carry_over_pi_goals()).await
+                {
+                    tracing::info!(carried, "pi-goal goals carried over as paused");
+                }
             }
         });
         if let Some(previous) = lock(&self.pi_runtime_reload).replace(reload) {
             previous.abort();
+        }
+        // The engine runs `/goal` while the active Runtime carries the goal
+        // tools (commands.md §3.9); an older one keeps pi-goal on Pi.
+        self.sessions.seed_goal_settings(&runtime.paths().agent_dir);
+        let current = runtime.paths().current.clone();
+        self.sessions.set_goal_availability(Arc::new(move || {
+            current.join("extensions").join("cypher-goal.ts").is_file()
+        }));
+        // §3.9: the chats an older Runtime's pi-goal left a goal in, once.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let sessions = self.sessions.clone();
+            handle.spawn_blocking(move || match sessions.carry_over_pi_goals() {
+                0 => {}
+                carried => tracing::info!(carried, "pi-goal goals carried over as paused"),
+            });
         }
         *lock(&self.pi_runtime) = Some(runtime);
     }

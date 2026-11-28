@@ -146,6 +146,10 @@ struct StartSession {
     branch: Option<String>,
     #[serde(default)]
     branch_name: Option<String>,
+    /// Run the prompt as the session's goal (docs/design/commands.md §3.2):
+    /// the engine continues it until its agent completes or blocks it.
+    #[serde(default)]
+    goal: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1498,6 +1502,22 @@ impl Bots {
                 "Keep a session's prompt under {SESSION_PROMPT_MAX} characters."
             )));
         }
+        // A goal is the session's host's (its doc, its runs): a goal session
+        // starts on this device, with an objective within a goal's limit.
+        let as_goal = args.goal.unwrap_or(false);
+        if as_goal {
+            if space.device_id != self.inner.doc_host.device_id() {
+                return Err(refuse(
+                    "A goal session runs on this workspace's own device; start this one without goal.",
+                ));
+            }
+            crate::goal::validate_objective(prompt).map_err(|_| {
+                refuse(format!(
+                    "A goal's prompt is at most {} characters; put the details in a file and name it.",
+                    cypher_proto::GOAL_OBJECTIVE_MAX
+                ))
+            })?;
+        }
         let choice = ChoiceArgs {
             model: args.model.clone(),
             thinking: args.thinking.clone(),
@@ -1626,28 +1646,52 @@ impl Bots {
                 step.ended_at = None;
             }
         })?;
-        self.inner.doc_host.queue_agent_command(
-            &session_id,
-            SessionCommandPayload::Run {
-                request: RunRequest {
-                    prompt: prompt.to_string(),
-                    harness: Some(config.harness),
-                    model: config.model.clone(),
-                    reasoning: config.reasoning,
-                    model_options: config.model_options.clone(),
-                    cwd: cwd.clone(),
-                    sandbox: config.sandbox,
-                    auto_approve: false,
-                    attachments: Vec::new(),
-                    pending_attachments: Vec::new(),
-                    resume: None,
-                    worktree: None,
+        if as_goal {
+            // The goal's kickoff is the session's first message (§3.2).
+            let sessions = self
+                .inner
+                .doc_host
+                .sessions()
+                .ok_or_else(|| refuse("This device can't run goals right now."))?;
+            sessions.run_goal_command(
+                &session_id,
+                crate::goal::GoalCommand::Start {
+                    spec: crate::goal::GoalSpec {
+                        objective: prompt.to_string(),
+                        tokens: None,
+                        time_secs: None,
+                    },
+                    replace: false,
                 },
-                message_id: new_id(),
-                agent_prompt: None,
-            },
-            command_author::PLAN,
-        )?;
+                cypher_proto::GoalOrigin::Plan {
+                    bot_id: view.bot.id.clone(),
+                    work_id: work.id.clone(),
+                },
+            )?;
+        } else {
+            self.inner.doc_host.queue_agent_command(
+                &session_id,
+                SessionCommandPayload::Run {
+                    request: RunRequest {
+                        prompt: prompt.to_string(),
+                        harness: Some(config.harness),
+                        model: config.model.clone(),
+                        reasoning: config.reasoning,
+                        model_options: config.model_options.clone(),
+                        cwd: cwd.clone(),
+                        sandbox: config.sandbox,
+                        auto_approve: false,
+                        attachments: Vec::new(),
+                        pending_attachments: Vec::new(),
+                        resume: None,
+                        worktree: None,
+                    },
+                    message_id: new_id(),
+                    agent_prompt: None,
+                },
+                command_author::PLAN,
+            )?;
+        }
         self.log(
             &view.bot.id,
             ActivityKind::SessionStarted,

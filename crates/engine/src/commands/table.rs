@@ -175,6 +175,10 @@ const EXPLAIN: [ChoiceDef; 3] = [
     choice("status", "Show whether the explainer is on"),
 ];
 
+/// Why `/goal` is greyed on a Claude chat whose host's Runtime has no goal
+/// tools yet (docs/design/commands.md §3.9).
+pub const GOAL_NEEDS_RUNTIME: &str = "Needs a newer Pi Runtime";
+
 // pi-goal's own completions and wording.
 const GOAL: [ChoiceDef; 5] = [
     choice("status", "Show the current goal"),
@@ -308,9 +312,10 @@ pub const TABLE: &[CommandDef] = &[
         shown_by_default: true,
         runtime_command: false,
         client_note: None,
-        // Step 3 moves `/goal` into the engine; until then Pi's pi-goal runs it.
-        pi: Run::Runtime("pi-goal"),
-        claude: Run::Unavailable("Goals arrive with the next update"),
+        // The engine runs `/goal` on both runtimes (commands.md §3); on a
+        // host whose Runtime lacks the goal tools, Pi's pi-goal still does.
+        pi: Run::Engine,
+        claude: Run::Engine,
     },
     CommandDef {
         name: "fast",

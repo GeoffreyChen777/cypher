@@ -20,6 +20,15 @@ impl SessionsEngine {
         let runtime = Runtime::of(harness_id)?;
         match crate::commands::route(runtime, prompt) {
             Route::Runtime => None,
+            // An older Runtime has no goal tools (§3.9): pi-goal keeps `/goal`
+            // on Pi; a Claude chat is told why.
+            Route::Engine(EngineCommand::Goal(_)) if !self.goals_available() => match runtime {
+                Runtime::Pi => None,
+                Runtime::Claude => Some(Route::Unavailable(format!(
+                    "/goal: {}",
+                    crate::commands::table::GOAL_NEEDS_RUNTIME
+                ))),
+            },
             route => Some(route),
         }
     }
@@ -44,6 +53,7 @@ impl SessionsEngine {
             Route::Engine(EngineCommand::Permissions(arg)) => {
                 self.permissions_command(chat_id, arg)
             }
+            Route::Engine(EngineCommand::Goal(args)) => self.goal_command(chat_id, &args),
         };
         let comments = MessageComment::from_agent_prompt(agent_prompt.unwrap_or(""));
         let handle = self.doc_handle(chat_id)?;

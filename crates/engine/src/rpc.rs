@@ -49,6 +49,7 @@ mod diffs;
 mod docs;
 mod files;
 mod github;
+mod goal;
 mod harnesses;
 mod mcp;
 mod memory;
@@ -785,6 +786,11 @@ impl RpcService for EngineRpc {
             methods::LIST_COMMANDS => Box::pin(harnesses::list_commands(self, params)).await,
             methods::PI_SESSION_MODES => Box::pin(pi::pi_session_modes(self, params)).await,
             methods::SET_CHAT_FAST_MODE => Box::pin(pi::set_chat_fast_mode(self, params)).await,
+            methods::SET_CHAT_GOAL => goal::set_chat_goal(self, params),
+            methods::NOTE_COMPOSING => goal::note_composing(self, params),
+            methods::WATCH_CHAT_GOAL => goal::watch_chat_goal(self, params),
+            methods::GET_GOAL_SETTINGS => goal::get_goal_settings(self),
+            methods::SET_GOAL_SETTINGS => goal::set_goal_settings(self, params),
             methods::QUEUE_COMMAND => docs::queue_command(self, params),
             methods::RETRY_COMMAND => docs::retry_command(self, params),
             methods::DISMISS_COMMAND => docs::dismiss_command(self, params),
@@ -961,6 +967,7 @@ impl RpcService for EngineRpc {
             // future inlined here overflowed a default worker stack.
             methods::BOT_TOOL => Box::pin(bots::bot_tool(self, params)).await,
             methods::MEMORY_TOOL => Box::pin(memory::memory_tool(self, params)).await,
+            methods::GOAL_TOOL => goal::goal_tool(self, params),
             methods::WATCH_MEMORY => memory::watch_memory(self, params),
             methods::EDIT_MEMORY => Box::pin(memory::edit_memory(self, params)).await,
             methods::CREATE_BOT_INVITE => Box::pin(bots::create_bot_invite(self, params)).await,

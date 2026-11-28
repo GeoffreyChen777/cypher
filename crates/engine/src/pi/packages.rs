@@ -95,10 +95,6 @@ const RECOMMENDED: &[(&str, &str)] = &[
         "Codex-compatible coding and review tools.",
     ),
     (
-        "npm:@narumitw/pi-goal",
-        "Goal tracking and completion workflow.",
-    ),
-    (
         "npm:pi-ask-user",
         "Let the model ask you questions with a choice picker.",
     ),

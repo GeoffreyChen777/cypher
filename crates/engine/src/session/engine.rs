@@ -48,6 +48,7 @@ use crate::util::{new_id, now_ms};
 use crate::util::lock;
 
 mod commands;
+mod goal;
 mod live_level;
 pub(crate) mod questions;
 mod recovery;
@@ -236,6 +237,8 @@ struct Inner {
     /// How long a finished native Claude CHILD chat stays parked before its
     /// driver closes; unset: [`NATIVE_CHILD_IDLE`].
     native_child_idle: OnceLock<std::time::Duration>,
+    /// Host memory of the chats' goals (docs/design/commands.md §3).
+    goals: goal::GoalRuntime,
 }
 
 /// A native Claude child chat's idle grace: its parent already has the
@@ -407,6 +410,7 @@ impl SessionsEngine {
                 quiesce: OnceLock::new(),
                 native: OnceLock::new(),
                 native_child_idle: OnceLock::new(),
+                goals: goal::GoalRuntime::default(),
             }),
         }
     }
@@ -1410,6 +1414,9 @@ impl SessionsEngine {
 
     /// Graceful shutdown: interrupt every live run so streaming entries settle.
     pub async fn shutdown(&self) {
+        // The turns this interrupts are not the goals' stops: an active goal
+        // continues after the restart (§3.7).
+        self.goal_shutting_down();
         let chats: Vec<String> = lock(&self.inner.runs).keys().cloned().collect();
         for chat_id in chats {
             if let Err(err) = self.interrupt(&chat_id).await {

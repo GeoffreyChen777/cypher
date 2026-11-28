@@ -758,6 +758,9 @@ const CYPHER_EXTENSIONS: &[&str] = &[
     // Subagents on the shared Cypher tool (docs/design/runtimes.md §15.15), in
     // place of the pi-agent-squad package of Runtimes up to 1.5.2.6.
     "cypher-subagents.ts",
+    // The goal tools of the engine's `/goal` (docs/design/commands.md §3.4),
+    // in place of the pi-goal package of Runtimes up to 1.5.2.6.
+    "cypher-goal.ts",
 ];
 
 fn initialize_agent(paths: &PiRuntimePaths, runtime: &Path) -> Result<(), String> {
@@ -1556,6 +1559,55 @@ mod tests {
             serde_json::json!([paths
                 .current
                 .join("extensions/cypher-subagents.ts")
+                .display()
+                .to_string()])
+        );
+    }
+
+    /// `/goal` in the engine (docs/design/commands.md §3.9): a Runtime that
+    /// carries `cypher-goal.ts` instead of pi-goal, activating over one with
+    /// pi-goal, drops pi-goal from `settings.json` and registers the
+    /// extension, so no Pi process has two sets of goal tools.
+    #[test]
+    fn pi_goal_gives_way_to_the_goal_extension() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PiRuntimePaths::for_data_dir(temp.path());
+        let managed = paths.current.join("npm/node_modules/@narumitw/pi-goal");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::write(managed.join("package.json"), "{}").unwrap();
+        let next = temp.path().join("next-runtime");
+        std::fs::create_dir_all(next.join("extensions")).unwrap();
+        std::fs::write(
+            next.join("extensions/cypher-goal.ts"),
+            "export default () => {};",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&paths.agent_dir).unwrap();
+        std::fs::write(
+            paths.agent_dir.join("settings.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "packages": [managed.display().to_string(), "npm:someone-else"],
+                "extensions": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        prune_stale_managed_packages(&paths, &next).unwrap();
+        initialize_agent(&paths, &next).unwrap();
+
+        let settings: Value =
+            serde_json::from_slice(&std::fs::read(paths.agent_dir.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            settings["packages"],
+            serde_json::json!(["npm:someone-else"])
+        );
+        assert_eq!(
+            settings["extensions"],
+            serde_json::json!([paths
+                .current
+                .join("extensions/cypher-goal.ts")
                 .display()
                 .to_string()])
         );

@@ -76,6 +76,8 @@ pub enum EngineCommand {
     /// `/permissions [level]`: `Ok(None)` asks, `Ok(Some)` sets, `Err` is
     /// the word that names no level.
     Permissions(Result<Option<SandboxLevel>, String>),
+    /// `/goal …` (docs/design/commands.md §3.2): its arguments.
+    Goal(String),
 }
 
 /// The table row a prompt's first token names: `/name` exactly, after
@@ -112,6 +114,7 @@ pub fn route(runtime: Runtime, prompt: &str) -> Route {
         )),
         Run::Unavailable(reason) => Route::Unavailable(format!("/{}: {reason}", def.name)),
         Run::Engine => match def.name {
+            "goal" => Route::Engine(EngineCommand::Goal(args.to_owned())),
             "permissions" => Route::Engine(EngineCommand::Permissions(if args.is_empty() {
                 Ok(None)
             } else {
@@ -160,6 +163,14 @@ mod tests {
             Route::Engine(EngineCommand::Permissions(Err("everything".into())))
         );
         // A longer name is another command (or text), never this one.
+        assert_eq!(
+            route(Runtime::Claude, "/goal --tokens 1k ship it"),
+            Route::Engine(EngineCommand::Goal("--tokens 1k ship it".into()))
+        );
+        assert_eq!(
+            route(Runtime::Pi, "/goal"),
+            Route::Engine(EngineCommand::Goal(String::new()))
+        );
         assert_eq!(route(Runtime::Claude, "/permissionsx"), Route::Runtime);
         assert_eq!(route(Runtime::Claude, "/perm"), Route::Runtime);
     }
@@ -173,8 +184,9 @@ mod tests {
         let rows = table_listing(Runtime::Pi, &listed, None);
         let row = |name: &str| rows.iter().find(|row| row.name == name).unwrap();
         assert_eq!(row("compact").unavailable, None);
-        assert_eq!(row("goal").unavailable.as_deref(), Some(NOT_IN_RUNTIME));
+        assert_eq!(row("explain").unavailable.as_deref(), Some(NOT_IN_RUNTIME));
         // Engine and client rows don't depend on the runtime's list.
+        assert_eq!(row("goal").unavailable, None);
         assert_eq!(row("permissions").unavailable, None);
         assert_eq!(row("memory").unavailable, None);
     }

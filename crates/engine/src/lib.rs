@@ -16,6 +16,7 @@ mod device_identity;
 pub mod device_trust;
 mod error;
 pub mod git;
+pub mod goal;
 mod headless;
 pub mod host;
 mod instance_lock;

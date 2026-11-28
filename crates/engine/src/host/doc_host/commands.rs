@@ -111,13 +111,37 @@ impl DocHost {
                 Some(format!("/{name} runs only when a person sends it")),
             ));
         }
+        // The chat's goal hears every message (docs/design/commands.md §3.5):
+        // its own start a goal-owned turn, any other wakes it; a manual
+        // message carries the goal contract when the agent lacks it (§3.3).
+        if let Some(prompt) = prompt {
+            let message_id = match &entry.payload {
+                SessionCommandPayload::Run { message_id, .. } => Some(message_id.as_str()),
+                SessionCommandPayload::Steer { message_id, .. } => message_id.as_deref(),
+                _ => None,
+            };
+            sessions.goal_note_message(chat_id, prompt, message_id, entry.author.as_deref());
+        }
+        let with_contract = |prompt: &str, agent_prompt: &Option<String>| -> Option<String> {
+            if entry.author.as_deref() == Some(cypher_doc::command_author::GOAL) {
+                return agent_prompt.clone();
+            }
+            match sessions.goal_contract_for(chat_id, prompt) {
+                Some(contract) => Some(crate::goal::with_contract(
+                    &contract,
+                    agent_prompt.as_deref().unwrap_or(prompt),
+                )),
+                None => agent_prompt.clone(),
+            }
+        };
         match &entry.payload {
             SessionCommandPayload::Run {
                 request,
                 message_id,
                 agent_prompt,
             } => {
-                self.execute_run(sessions, handle, request, message_id, agent_prompt)
+                let agent_prompt = with_contract(&request.prompt, agent_prompt);
+                self.execute_run(sessions, handle, request, message_id, &agent_prompt)
                     .await
             }
             SessionCommandPayload::Steer {
@@ -125,10 +149,15 @@ impl DocHost {
                 message_id,
                 agent_prompt,
             } => {
-                self.execute_steer(sessions, chat_id, prompt, message_id, agent_prompt)
+                let agent_prompt = with_contract(prompt, agent_prompt);
+                self.execute_steer(sessions, chat_id, prompt, message_id, &agent_prompt)
                     .await
             }
             SessionCommandPayload::Interrupt {} => {
+                // A person's Stop pauses the chat's active goal (§3.6).
+                if entry.author.is_none() {
+                    sessions.goal_on_stop(chat_id);
+                }
                 let outcome = match sessions.stop(chat_id).await {
                     Ok(Stopped::Run) => Ok((SessionCommandStatus::Applied, None)),
                     Ok(Stopped::NoRun(settled)) => Ok((
