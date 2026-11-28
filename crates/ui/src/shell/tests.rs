@@ -3591,8 +3591,20 @@ fn the_decisions_page_edits_undoes_and_restores(cx: &mut gpui::TestAppContext) {
         input.read_with(vcx, |i, _| i.text().to_string()),
         "decision d1"
     );
+    // The field has the focus (typing goes there, not into the chat's
+    // composer), and Enter saves.
+    assert!(
+        vcx.update(|window, cx| input.focus_handle(cx).is_focused(window)),
+        "Edit focuses the field"
+    );
+    let enter = |vcx: &mut gpui::VisualTestContext| {
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+    };
     input.update(vcx, |i, cx| i.set_text("   ", cx));
-    click("decision-save-d1", vcx);
+    enter(vcx);
     assert!(
         shell
             .read_with(vcx, |shell, _| shell.decision_edit_for_test())
@@ -3602,7 +3614,13 @@ fn the_decisions_page_edits_undoes_and_restores(cx: &mut gpui::TestAppContext) {
     input.update(vcx, |i, cx| {
         i.set_text("Merge when green, then release", cx)
     });
-    click("decision-save-d1", vcx);
+    enter(vcx);
+    assert!(
+        shell
+            .read_with(vcx, |shell, _| shell.decision_edit_for_test())
+            .is_none(),
+        "Enter saved and closed the field"
+    );
     click("decision-undo-d1", vcx);
     // Restore lives under the folded "Undone"; the replaced one under its
     // successor.

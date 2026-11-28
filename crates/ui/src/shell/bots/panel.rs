@@ -281,7 +281,7 @@ impl Shell {
             }
             PanelItem::History => self.render_history_panel(&bot, &theme, window, cx)?,
             PanelItem::Decisions(segment) => {
-                self.render_decisions_panel(&bot, segment.as_deref(), &theme, cx)?
+                self.render_decisions_panel(&bot, segment.as_deref(), &theme, window, cx)?
             }
         };
         let card_bg = crate::appearance::chat_style::panel_background(

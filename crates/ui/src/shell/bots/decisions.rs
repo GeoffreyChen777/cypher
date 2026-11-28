@@ -97,6 +97,10 @@ pub(in crate::shell) fn decision_date(ms: i64) -> String {
 #[derive(Default)]
 pub(in crate::shell) struct DecisionsUi {
     pub editing: Option<(String, Entity<TextInput>)>,
+    /// Enter in the field saves (kept while it is open).
+    pub edit_submit: Option<gpui::Subscription>,
+    /// The field takes the focus when it is next drawn.
+    pub edit_focus_pending: bool,
     pub edit_error: Option<SharedString>,
     pub undone_open: bool,
     /// Decisions whose replaced ones are unfolded.
@@ -104,11 +108,20 @@ pub(in crate::shell) struct DecisionsUi {
 }
 
 impl Shell {
+    /// Edit opens the field with the decision's words, focused: typing
+    /// goes there (not into the chat's composer) and Enter saves.
     fn start_decision_edit(&mut self, decision: &BotDecision, cx: &mut Context<Self>) {
         let input = cx.new(|cx| TextInput::new("What was decided", cx));
         let text = decision.shown_text().to_string();
         input.update(cx, |input, cx| input.set_text(text, cx));
+        let submit = cx.subscribe(&input, |this: &mut Self, _, event: &TextInputEvent, cx| {
+            if matches!(event, TextInputEvent::Submitted) {
+                this.save_decision_edit(cx);
+            }
+        });
+        self.board.topics.decisions.edit_focus_pending = true;
         self.board.topics.decisions.editing = Some((decision.id.clone(), input));
+        self.board.topics.decisions.edit_submit = Some(submit);
         self.board.topics.decisions.edit_error = None;
         cx.notify();
     }
@@ -122,6 +135,7 @@ impl Shell {
             Ok(params) => {
                 self.board_mutate(params, cx);
                 self.board.topics.decisions.editing = None;
+                self.board.topics.decisions.edit_submit = None;
                 self.board.topics.decisions.edit_error = None;
             }
             Err(why) => self.board.topics.decisions.edit_error = Some(why.into()),
@@ -134,8 +148,14 @@ impl Shell {
         bot: &Bot,
         segment: Option<&str>,
         theme: &Theme,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<(PanelHead, gpui::Div)> {
+        if std::mem::take(&mut self.board.topics.decisions.edit_focus_pending)
+            && let Some((_, input)) = &self.board.topics.decisions.editing
+        {
+            window.focus(&input.focus_handle(cx), cx);
+        }
         let (view, topic_title) = {
             let state = self.state.read(cx);
             let records = &state.bot_records;
@@ -335,6 +355,7 @@ impl Shell {
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.board.topics.decisions.editing = None;
+                        this.board.topics.decisions.edit_submit = None;
                         this.board.topics.decisions.edit_error = None;
                         cx.notify();
                     }))
