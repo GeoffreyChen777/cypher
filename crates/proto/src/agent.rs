@@ -475,6 +475,14 @@ pub struct ToolDiff {
 /// provider reported a different spelling — a relay substituting a model, a
 /// CLI falling back, or just a dated snapshot of the same model (see
 /// [`AnsweredModel::substituted`]).
+/// One assistant message's token use (pi-goal `README` "Token budgets":
+/// `totalTokens`, else input + output + cache reads + cache writes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageUsage {
+    pub total_tokens: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnsweredModel {
@@ -658,6 +666,11 @@ pub enum AgentEvent {
         /// (pi). The engine records it on the segment's doc entry.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<AnsweredModel>,
+        /// The message's token use, when the harness reports it (a goal's
+        /// token budget, docs/design/commands.md §3.1). Additive: older
+        /// events carry none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<MessageUsage>,
     },
     ToolCall {
         id: String,
@@ -749,6 +762,15 @@ pub enum AgentEvent {
         used: u64,
         size: u64,
     },
+    /// The runtime compacted the conversation's context (Pi
+    /// `compaction_end`, Claude Code's `compact_boundary`). Run-state only,
+    /// like `ContextUsage`: the engine marks the goal contract stale (the
+    /// next message carries it in full, docs/design/commands.md §3.7) —
+    /// never journaled, never folded.
+    Compacted {
+        #[serde(default)]
+        auto: bool,
+    },
     /// The agent advertised (or changed) its slash-command set. The engine caches the latest list per
     /// harness for the composer's `/` popup; never persisted to docs.
     #[serde(rename_all = "camelCase")]
@@ -833,6 +855,7 @@ mod tests {
             AgentEvent::AssistantMessageCompleted {
                 assistant_message_id: "a1".into(),
                 model: None,
+                usage: None,
             }
         );
         let ev = AgentEvent::AssistantMessageCompleted {
@@ -841,6 +864,7 @@ mod tests {
                 model: "gpt-5.4".into(),
                 requested: Some("gpt-6-astra".into()),
             }),
+            usage: None,
         };
         let json = serde_json::to_string(&ev).unwrap();
         assert_eq!(

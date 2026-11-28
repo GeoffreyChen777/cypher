@@ -320,6 +320,13 @@ impl PiRun {
                     .and_then(|r| r.get("estimatedTokensAfter"))
                     .cloned();
                 refresh_context_usage(&self.client, &self.event_tx, estimate);
+                // The goal contract is stale now (docs/design/commands.md §3.7).
+                // A failed or aborted compaction reports no result.
+                let compacted = ev.get("result").is_some_and(|result| !result.is_null());
+                let auto = ev.get("reason").and_then(Value::as_str) != Some("manual");
+                if compacted && !send(&self.event_tx, AgentEvent::Compacted { auto }).await {
+                    return Flow::Break;
+                }
                 Flow::Continue
             }
             // agent_end/turn_*/queue_update/compaction_start/auto_retry_*/
@@ -457,6 +464,7 @@ impl PiRun {
                 AgentEvent::AssistantMessageCompleted {
                     assistant_message_id: completed,
                     model: ev.get("message").and_then(answered_model),
+                    usage: message_usage(usage),
                 },
             )
             .await
@@ -1254,4 +1262,20 @@ fn mime_for_path(path: &str) -> String {
         _ => "application/octet-stream",
     }
     .to_owned()
+}
+
+/// A Pi message's token use (pi-ai `Usage`): `totalTokens`, else its parts
+/// summed (pi-goal `assistantUsageTokens`). `None` without a usage object.
+fn message_usage(usage: Option<&Value>) -> Option<cypher_proto::MessageUsage> {
+    let usage = usage?.as_object()?;
+    let count = |key: &str| usage.get(key).and_then(Value::as_u64);
+    let total = count("totalTokens").unwrap_or_else(|| {
+        ["input", "output", "cacheRead", "cacheWrite"]
+            .iter()
+            .filter_map(|key| count(key))
+            .fold(0u64, u64::saturating_add)
+    });
+    Some(cypher_proto::MessageUsage {
+        total_tokens: total,
+    })
 }

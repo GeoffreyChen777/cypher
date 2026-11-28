@@ -1947,6 +1947,7 @@ async fn each_segment_records_the_models_that_answered_it() {
                 model: model.into(),
                 requested: requested.map(str::to_owned),
             }),
+            usage: None,
         };
     let script = vec![
         AgentEvent::SessionStarted {

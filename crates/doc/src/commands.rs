@@ -159,6 +159,9 @@ pub mod command_author {
     pub const PEER: &str = "peer";
     /// A memory pass.
     pub const MEMORY: &str = "memory";
+    /// The chat's goal: its kickoff, resume and continuation prompts
+    /// (docs/design/commands.md §3.3).
+    pub const GOAL: &str = "goal";
 }
 
 impl SessionCommandEntry {

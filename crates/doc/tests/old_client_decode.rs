@@ -132,3 +132,76 @@ fn every_board_snapshot_decodes_with_the_shipped_subagent_run() {
     }
     assert!(linked > 0, "the vector links runs to their child chats");
 }
+
+/// A chat's goal (docs/design/commands.md §3.1) is two new `meta` keys,
+/// `goal` and `goalContract`, plain strings: a shipped client reads the
+/// same transcript, commands and chat id from a doc that has them (iOS
+/// build 51 reads `meta` as a deep value and looks up only the keys it
+/// knows; the desktop reads through the engine), and the doc survives a
+/// snapshot round trip with the goal intact.
+#[test]
+fn a_goal_in_meta_leaves_what_shipped_clients_read_unchanged() {
+    use cypher_doc::{MessageRole, MessageStatus, SessionDoc, SessionMessageEntry};
+    let doc = SessionDoc::init("chat-goal").unwrap();
+    doc.push_message(&SessionMessageEntry {
+        id: "u1".into(),
+        role: MessageRole::User,
+        parts: vec![MessagePart::Text {
+            id: "t0".into(),
+            text: "/goal Ship it".into(),
+            agent_text: None,
+        }],
+        created_at: 1,
+        device_id: "d".into(),
+        status: Some(MessageStatus::Complete),
+        continuation_of: None,
+        completed_at: None,
+        comments: Vec::new(),
+        models: Vec::new(),
+        turn_changes: None,
+        recovery: None,
+    })
+    .unwrap();
+    let entries = doc.read_entries().unwrap();
+    let commands = doc.read_commands().unwrap();
+    let goal: cypher_proto::ChatGoal = serde_json::from_value(serde_json::json!({
+        "id": "goal-1", "objective": "Ship it", "status": "active",
+        "startedAt": 1, "updatedAt": 2, "pending": "continue:i1",
+        "waiting": {"reason": "CI", "cause": "tool"},
+    }))
+    .unwrap();
+    assert!(doc.set_goal(Some(&goal)).unwrap());
+    assert!(
+        !doc.set_goal(Some(&goal)).unwrap(),
+        "an equal write is skipped"
+    );
+    doc.set_goal_contract("active:0123456789abcdef").unwrap();
+
+    let snapshot = doc.export_snapshot().unwrap();
+    let loro = loro::LoroDoc::new();
+    loro.import(&snapshot).unwrap();
+    let reread = SessionDoc::from_doc(loro);
+    assert_eq!(reread.read_entries().unwrap(), entries);
+    assert_eq!(reread.read_commands().unwrap(), commands);
+    assert_eq!(reread.chat_id().as_deref(), Some("chat-goal"));
+    assert_eq!(reread.preview_coverage(), None);
+    assert_eq!(reread.goal(), Some(goal));
+    // Plain string values: the phone's `mapValue?["…"]?.stringValue` reads
+    // stay what they were, and no container appears under `meta`.
+    let meta = reread.doc().get_map("meta").get_deep_value();
+    let loro::LoroValue::Map(meta) = meta else {
+        panic!("meta is a map")
+    };
+    assert!(matches!(meta.get("goal"), Some(loro::LoroValue::String(_))));
+    assert!(matches!(
+        meta.get("goalContract"),
+        Some(loro::LoroValue::String(_))
+    ));
+    assert!(matches!(
+        meta.get("chatId"),
+        Some(loro::LoroValue::String(_))
+    ));
+    // Cleared: the key is gone.
+    assert!(reread.set_goal(None).unwrap());
+    assert_eq!(reread.goal(), None);
+}

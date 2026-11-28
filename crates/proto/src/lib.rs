@@ -20,6 +20,7 @@ mod context_recovery;
 mod entities;
 pub mod git_refs;
 mod github;
+mod goal;
 mod memory;
 pub mod motion;
 mod notice;
@@ -42,6 +43,7 @@ pub use git_refs::{
     GithubChecksSummary, GithubIssuePreview, GithubPullPreview, GithubRefState,
 };
 pub use github::*;
+pub use goal::*;
 pub use memory::*;
 pub use notice::*;
 pub use plan_body::*;
