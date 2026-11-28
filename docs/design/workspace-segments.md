@@ -1564,3 +1564,61 @@ phone's element dumps); helper scripts and logs: `~/.cypher-development/runtime-
 - Cleanup: both workspaces were deleted through the engine (`deleteBot`; 0 chats left), the
   instance, the file server and the local Edge stopped, the CypherDev app closed; the simulator
   was already booted and stays booted.
+
+## 20. Step 4 part C: merging the integration branch (2026-11-28)
+
+`cypher/runtime-refactor` (the polish plan at `2c849b88`: Needs you answers every question kind,
+blocked goals in Needs you, the model picker, the `/compact` notice, the Runtime plugin rule; see
+commands.md §13–§14) merged into this branch as `79dbd601`. It was a merge commit, not a rebase.
+
+### 20.1 Conflicts and how they were resolved
+
+- `apps/ios/Cypher/Sync/WorkspaceData.swift`: both sides added methods to the same
+  `WorkspaceData` extension (the topic RPC defaults; polish's three-argument `setChatGoal`). Both
+  were kept.
+- `crates/ui/src/shell/tests.rs`: both sides appended window tests and added a field to a
+  `SessionAsk` literal. Every test was kept. Polish's new `SessionCommandEntry` literal gets the
+  `forwarded_from: None` that topics added (it is in the merge commit, so the merge builds).
+- Checked with no change needed: the commands table and `commands-v1.json`, `tool-kinds-v1.json`,
+  `BotToolKind`, `ListCommands`' `chatId` and the staged registrations snapshot (polish touched
+  none of them). In `scripts/package-pi-runtime.sh`, polish's plugin rule applies to our policy
+  change as it is (no dependency added). The coordinator and owner words merged automatically.
+
+### 20.2 The semantic clash, fixed in `e658bbfc`
+
+Polish puts a blocked goal on the session row's `asking` while the row's status stays idle
+(commands.md §14.5). Topics read only the status. So the digest's Needs you list missed a plan
+session's blocked goal. Rollover's "nothing closes while the chat asks" (and `/topic`'s refusal)
+also missed any ask that the status did not show. A blocked goal cannot sit in the workspace chat
+itself, because goals are refused there.
+
+- **Fix.** One rule, `rollover::row_asks`: the row's `asking`, or the status from a host that
+  writes none. It feeds the rollover facts, the open-question check and the digest. The per-turn
+  block says "a plan session's goal is blocked (in …)" for a goal ask.
+- **Tests.** Unit `a_row_asks_by_its_asking_or_its_status`; the turn-block unit test's
+  blocked-goal case; it `bots::topics::a_blocked_goal_in_a_plan_session_needs_the_owner`. In that
+  test, a blocked goal is written to a plan session's doc, boot recovery derives the ask, and the
+  workspace turn lists it.
+
+### 20.3 Gates after the merge
+
+| Gate | Result |
+| --- | --- |
+| `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` | clean |
+| `cargo test --workspace --all-targets --no-fail-fast` | 3019 passed, 1 failed, 12 ignored |
+| … engine lib / `--test it` | 504 / 0 / 2 · 406 / 1 / 3 |
+| … cypher-ui lib | 1324 / 0 / 1 |
+| `npm test` (pi-runtime) · `bot-tools.test.mjs` | 622 / 0 · 8 / 0 |
+| Runtime packaging (full, macOS arm64), `package-merge/` | packaged 1.5.2.6, staged suites 452 / 0 |
+| `python3 scripts/ci/test_release.py` | 73 OK |
+| `swift-format lint --strict` (Cypher, CypherTests, CypherUITests) | clean |
+| CypherTests, simulator `8271FE85` | 812 / 0 |
+| `check-doc-links.py` | clean |
+
+- The one failure was the known flaky
+  `sync::local_profiles::signing_in_does_not_activate_sync_for_the_running_local_profile` ("the
+  edge is unreachable" under load). It passed when rerun alone.
+- No sandbox-only failure came up, so `--test it` did not need an escalated rerun.
+- Edge tests were skipped because nothing under `apps/edge` changed since `017999a1`.
+- The package's metadata derives its `plugins` from the archive, polish's rule: pi-devin,
+  better-compaction, codex-tools, provider-newapi and web-search.
