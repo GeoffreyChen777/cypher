@@ -1533,6 +1533,54 @@ async fn migration_keeps_every_message() {
     let text = read["text"].as_str().unwrap();
     assert!(text.contains("day 2 question 0"), "{text}");
     assert!(!text.contains("day 3 question"), "{text}");
+    // What the clients rely on (workspace-segments-clients.md §4 item 3):
+    // the new topic's post names the new chat and the last range before it,
+    let posts: Vec<SessionMessageEntry> = support::entries(&rig.core, &moved.chat_id)
+        .into_iter()
+        .filter(|e| e.id == p::topic_post_id(&moved.chat_id))
+        .collect();
+    let last_range = format!("{x0}:14");
+    assert!(matches!(
+        &posts[..],
+        [SessionMessageEntry { parts, .. }] if matches!(&parts[..], [MessagePart::Post {
+            from: p::BotPost::Topic { segment_id, prev_segment_id: Some(prev), reason: SegmentReason::Migration },
+            ..
+        }] if *segment_id == moved.chat_id && *prev == last_range)
+    ));
+    // a hit in the legacy doc names the range that holds its entry,
+    rig.core.bots.index_now().await.unwrap();
+    let reply = rig
+        .client()
+        .call(
+            cypher_rpc::methods::SEARCH_WORKSPACE_HISTORY,
+            serde_json::json!({ "botId": bot.id, "query": "question 7", "limit": 100 }),
+        )
+        .await
+        .unwrap();
+    let hits = reply["hits"].as_array().unwrap();
+    assert!(hits.len() >= 14, "{reply}");
+    for hit in hits {
+        assert_eq!(hit["chatId"], x0.as_str(), "{hit}");
+        let row = ranges
+            .iter()
+            .find(|r| hit["segmentId"] == r.id.as_str())
+            .unwrap_or_else(|| panic!("a range's id: {hit}"));
+        assert_eq!(hit["seq"], row.seq, "{hit}");
+        let r = row.range.as_ref().unwrap();
+        let at = |id: &str| entries.iter().position(|e| e == id).unwrap();
+        let entry = at(hit["entryId"].as_str().unwrap());
+        assert!((at(&r.from)..=at(&r.to)).contains(&entry), "{hit}");
+    }
+    // and a topic with no digest answers none, not an error.
+    let digest = rig
+        .client()
+        .call(
+            cypher_rpc::methods::GET_TOPIC_DIGEST,
+            serde_json::json!({ "chatId": x0 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(digest, serde_json::json!({ "text": null }));
     // Undo.
     rig.mutate(serde_json::json!({ "op": "revertTopicMigration", "botId": bot.id }))
         .await
@@ -1740,3 +1788,6 @@ async fn topic_is_offered_only_in_a_workspace_chat() {
     assert!(rig.seen_in("plain").is_empty());
     tokio::time::sleep(Duration::from_millis(10)).await;
 }
+
+/// The migration on a copy of a real store, by hand (`#[ignore]`d).
+mod copy;
