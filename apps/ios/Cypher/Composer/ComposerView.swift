@@ -115,9 +115,10 @@ struct ComposerView: View {
             : nil
     }
 
-    /// composer/slash.rs `offers_permissions`: a Pi chat's own composer. A
-    /// side chat runs at its parent's level.
-    private var offersPermissions: Bool { !sideChat && harness == "pi" }
+    /// composer/slash.rs `offers_permissions`: a Pi or native Claude chat's
+    /// own composer (the policy is shared, so both have levels). A side chat
+    /// runs at its parent's level.
+    private var offersPermissions: Bool { !sideChat && (harness == "pi" || chat.isClaudeNative) }
 
     /// composer/slash.rs `offers_native_fast_mode`: a native Claude chat's own
     /// composer lists its own `/fast`, which switches the chat's Fast mode on
@@ -218,7 +219,13 @@ struct ComposerView: View {
                 SlashMenuView(
                     catalog: commands, level: slashLevel, facts: slashFacts,
                     onPickCommand: { command in
-                        if offersFastMode, command.name == SlashMenu.fast {
+                        // A greyed row explains itself and types nothing
+                        // (docs/design/commands.md §2.1, class 3).
+                        if !SlashMenu.enabled(command) {
+                            uploadError = SlashMenu.detail(command).map { "/\(command.name): \($0)" }
+                        } else if offersFastMode, !SlashMenu.isTable(commands.commands),
+                            command.name == SlashMenu.fast
+                        {
                             toggleFastMode()
                             draftState.replace(with: "")
                         } else {

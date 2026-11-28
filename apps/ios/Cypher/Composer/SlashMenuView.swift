@@ -74,7 +74,7 @@ struct SlashMenuView: View {
             // The chevron has a column of its own on every row once any
             // command has choices, so the badges end at one edge.
             let chevronColumn = sections.contains { section in
-                section.commands.contains { !SlashMenu.choices(for: $0.name).isEmpty }
+                section.commands.contains { !SlashMenu.choices(for: $0.name, in: catalog.commands).isEmpty }
             }
             scrolling {
                 ForEach(sections, id: \.group) { section in
@@ -105,7 +105,9 @@ struct SlashMenuView: View {
             .padding(.bottom, 8)
             Rectangle().fill(Theme.border).frame(height: 1)
             scrolling {
-                ForEach(SlashMenu.choiceRows(command: command, query: query), id: \.value) { choice in
+                ForEach(
+                    SlashMenu.choiceRows(command: command, query: query, commands: catalog.commands), id: \.value
+                ) { choice in
                     choiceRow(choice, of: command)
                 }
             }
@@ -144,12 +146,26 @@ struct SlashMenuView: View {
             .accessibilityAddTraits(.isHeader)
     }
 
+    /// A greyed row (the chat's runtime can't run it, or it opens a desktop
+    /// page) says why where a badge would be; picking it sends nothing.
     private func commandRow(_ command: SlashCommand, chevronColumn: Bool) -> some View {
-        let badge = SlashMenu.badge(for: command.name, facts: facts)
-        let hasChoices = !SlashMenu.choices(for: command.name).isEmpty
-        return row(title: "/\(command.name)", hint: command.detail, action: { onPickCommand(command) }) {
-            LineIconView(SlashMenu.icon(for: command.name), size: 16, color: Theme.textMuted)
+        let enabled = SlashMenu.enabled(command)
+        let badge = enabled ? SlashMenu.badge(for: command.name, facts: facts) : nil
+        let hasChoices = enabled && !SlashMenu.choices(for: command.name, in: catalog.commands).isEmpty
+        return row(
+            title: "/\(command.name)", hint: SlashMenu.detail(command), enabled: enabled,
+            action: { onPickCommand(command) }
+        ) {
+            LineIconView(
+                SlashMenu.icon(for: command), size: 16, color: Theme.textMuted.opacity(enabled ? 1 : 0.5))
         } trailing: {
+            if !enabled, let reason = SlashMenu.detail(command) {
+                Text(reason)
+                    .font(Theme.sans(12))
+                    .foregroundStyle(Theme.textMuted.opacity(0.7))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
             if let badge { SlashBadgeView(badge: badge) }
             if chevronColumn {
                 Group {
@@ -188,7 +204,7 @@ struct SlashMenuView: View {
     /// A one-line row: the glyph in a fixed slot, the name, then the
     /// trailing badge and chevron. What it does is left to VoiceOver's hint.
     private func row<Leading: View, Trailing: View>(
-        title: String, hint: String?, action: @escaping () -> Void,
+        title: String, hint: String?, enabled: Bool = true, action: @escaping () -> Void,
         @ViewBuilder leading: () -> Leading, @ViewBuilder trailing: () -> Trailing
     ) -> some View {
         Button {
@@ -203,7 +219,7 @@ struct SlashMenuView: View {
                     .overlay { leading() }
                 Text(title)
                     .font(Theme.sans(15, weight: .medium, relativeTo: .body))
-                    .foregroundStyle(Theme.text)
+                    .foregroundStyle(enabled ? Theme.text : Theme.textMuted.opacity(0.6))
                     .lineLimit(1)
                 Spacer(minLength: 8)
                 trailing()

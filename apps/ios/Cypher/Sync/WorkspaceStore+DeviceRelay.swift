@@ -133,11 +133,13 @@ extension WorkspaceStore {
 
     /// A harness's slash commands on the target device (Pi discovers them
     /// by spawning itself — a cold call can take most of 10s, hence the
-    /// longer deadline). Forwardable, so the host answers directly.
+    /// longer deadline). Forwardable, so the host answers directly. `table:
+    /// 1` asks for the engine's whole command table (docs/design/commands.md
+    /// §2.4); an older host ignores it and sends its harness's list.
     func slashCommands(deviceId: String, harness: String) async throws -> [SlashCommand] {
         guard deviceOnline(deviceId) else { throw RelayError.hostOffline }
         return try await relayClient(for: deviceId)
-            .call(method: "ListCommands", params: ["harness": harness], timeoutSeconds: 20)
+            .call(method: "ListCommands", params: ["harness": harness, "table": 1], timeoutSeconds: 20)
     }
 
     /// SearchFiles — `@` mention candidates in a chat's or space's checkout

@@ -1,0 +1,102 @@
+// The engine's command table on the phone (docs/design/commands.md §2):
+// `SlashMenu.sections` over protocol/vectors/commands-v1.json `render` (the
+// iOS cases; cypher-ui runs the desktop ones), the reply rows decoded by
+// build 51's three-field `SlashCommand`, and what the composer does with a
+// table row (choices from the row, greyed rows explain themselves).
+
+import XCTest
+
+@testable import Cypher
+
+@MainActor
+final class CommandsTableTests: XCTestCase {
+    /// `SlashCommand` as iOS build 51 (main `ff27ee87`) decodes it.
+    private struct ShippedSlashCommand: Decodable {
+        var name: String
+        var description: String?
+        var inputHint: String?
+    }
+
+    private func vector() throws -> [String: Any] {
+        let url = try TestSupport.repoRoot().appendingPathComponent("protocol/vectors/commands-v1.json")
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+    }
+
+    private func reply(_ listing: String, in root: [String: Any]) throws -> Data {
+        let listings = try XCTUnwrap(root["listings"] as? [[String: Any]])
+        let found = try XCTUnwrap(listings.first { $0["name"] as? String == listing }, listing)
+        return try JSONSerialization.data(withJSONObject: try XCTUnwrap(found["reply"]))
+    }
+
+    private func commands(_ listing: String, in root: [String: Any]) throws -> [SlashCommand] {
+        try JSONDecoder().decode([SlashCommand].self, from: reply(listing, in: root))
+    }
+
+    func testRenderVectors() throws {
+        let root = try vector()
+        let cases = try XCTUnwrap(root["render"] as? [[String: Any]]).filter { $0["platform"] as? String == "ios" }
+        XCTAssertGreaterThanOrEqual(cases.count, 4)
+        for vector in cases {
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let rows = try commands(try XCTUnwrap(vector["listing"] as? String), in: root)
+            XCTAssertTrue(SlashMenu.isTable(rows), name)
+            let sections = SlashMenu.sections(rows, query: try XCTUnwrap(vector["query"] as? String))
+            let got: [[String: Any]] = sections.map { section in
+                [
+                    "group": section.group.title,
+                    "rows": section.commands.map { command -> [String: Any] in
+                        [
+                            "label": "/\(command.name)", "enabled": SlashMenu.enabled(command),
+                            "detail": SlashMenu.detail(command) ?? "",
+                        ]
+                    },
+                ]
+            }
+            let expect = try XCTUnwrap(vector["expect"] as? [[String: Any]])
+            XCTAssertEqual(
+                try JSONSerialization.data(withJSONObject: got, options: .sortedKeys),
+                try JSONSerialization.data(withJSONObject: expect, options: .sortedKeys),
+                "\(name): \(got)")
+        }
+    }
+
+    /// Build 51 decodes every table row the same three values the current
+    /// decoder reads.
+    func testShippedDecoderReadsEveryTableRow() throws {
+        let root = try vector()
+        for listing in ["table, Pi", "table, Claude"] {
+            let data = try reply(listing, in: root)
+            let shipped = try JSONDecoder().decode([ShippedSlashCommand].self, from: data)
+            let current = try JSONDecoder().decode([SlashCommand].self, from: data)
+            XCTAssertEqual(shipped.count, current.count)
+            for (old, new) in zip(shipped, current) {
+                XCTAssertEqual(old.name, new.name)
+                XCTAssertEqual(old.description, new.description)
+                XCTAssertEqual(old.inputHint, new.inputHint)
+            }
+        }
+    }
+
+    func testChoicesComeFromTheRowAndGreyedRowsOpenNone() throws {
+        let rows = try commands("table, Claude", in: try vector())
+        XCTAssertEqual(SlashMenu.choices(for: "fast", in: rows).map(\.value), ["on", "off"])
+        XCTAssertEqual(
+            SlashMenu.choices(for: "permissions", in: rows).map { $0.title ?? $0.value },
+            ["Ask before edits", "Edit project", "Full access"])
+        XCTAssertEqual(SlashMenu.level(in: "/fast ", commands: rows), .choices(command: "fast", query: ""))
+        // A greyed row's choices never open.
+        XCTAssertNil(SlashMenu.level(in: "/explain ", commands: rows))
+        // An older host's list keeps the phone's copies (Pi's old `/fast`
+        // takes no argument).
+        XCTAssertEqual(SlashMenu.choices(for: "fast", in: [SlashCommand(name: "fast")]), [])
+        // The table has its own `/permissions` and `/fast`: nothing is added.
+        XCTAssertEqual(
+            SlashMenu.withComposerCommands(rows, permissions: true, fastMode: true).map(\.name), rows.map(\.name))
+        // Every glyph key the phone lists has a glyph.
+        for row in rows where SlashMenu.group(of: row) != .settingsShortcuts {
+            if row.name != "subagent-config" {
+                XCTAssertNotNil(row.icon.flatMap(SlashMenu.icon(key:)), row.name)
+            }
+        }
+    }
+}
