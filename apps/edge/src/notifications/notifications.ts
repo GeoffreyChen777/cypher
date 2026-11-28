@@ -25,6 +25,9 @@ function asyncChildren(fields: Row["fields"] | undefined) {
   };
 }
 
+/** `notify_kv` keys written per chat as `{prefix}:{chatId}` (forgetChat). */
+const CHAT_STATE_KEYS = ["enqueued", "enqueuedAt", "eventState", "eventStatus", "resumedAt", "run", "target"] as const;
+
 /** Per-user, durable policy/outbox. Writes run inside the registry's row
  * mutation event, not a best-effort network callback after committing it. */
 export class Notifications {
@@ -735,6 +738,15 @@ export class Notifications {
       notice.id, due, JSON.stringify(notice));
   }
   private remove(id: string): void { this.ctx.storage.sql.exec("DELETE FROM notify_events WHERE id=?", id); }
+  /** Drop everything kept for one chat (its outbox events, unread marker and
+   * per-chat state keys). Called when a deleted chat's cloud data is wiped
+   * (registry/chat-wipes.ts); nothing else ever removes these keys. */
+  forgetChat(chatId: string): void {
+    const sql = this.ctx.storage.sql;
+    for (const prefix of CHAT_STATE_KEYS) sql.exec("DELETE FROM notify_kv WHERE key=?", `${prefix}:${chatId}`);
+    sql.exec("DELETE FROM notify_unread WHERE chat_id=?", chatId);
+    for (const { notice } of this.events()) if (notice.chatId === chatId) this.remove(notice.id);
+  }
   clearPending(): void {
     this.ctx.storage.sql.exec("DELETE FROM notify_events");
     this.set("badgeJob", null);

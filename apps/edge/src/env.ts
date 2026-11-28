@@ -31,6 +31,11 @@ export interface Env {
   APNS_KEY_ID?: string;
   /** APNs provider key, NOT the App Store Connect upload key. Worker secret. */
   APNS_PRIVATE_KEY?: string;
+  /** How long a deleted chat's registry row must stay deleted before its
+   * cloud data is wiped (registry/chat-wipes.ts). Milliseconds; default 24 h. */
+  CHAT_WIPE_GRACE_MS?: string;
+  /** `"true"` queues deleted-chat wipes but never runs them (kill switch). */
+  CHAT_WIPE_DISABLED?: string;
 }
 
 /** Header the Worker stamps on requests it forwards into DOs after verifying

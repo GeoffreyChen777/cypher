@@ -22,8 +22,12 @@ export default defineConfig({
           // Chain-head pushes between the two rooms (T1): the production
           // binding names, which each room reads from its env.
           TRUST_ROOMS: { className: "TrustRoom", useSQLite: true },
-          REGISTRY_ROOMS: { className: "RegistryRoom", useSQLite: true }
-        }
+          REGISTRY_ROOMS: { className: "RegistryRoom", useSQLite: true },
+          // Deleted-chat wipes (cloud-delete.workerd.test.ts): the registry
+          // calls real ChatRooms and deletes from a real R2 bucket.
+          CHAT_ROOMS: { className: "ChatRoom", useSQLite: true }
+        },
+        r2Buckets: ["BLOBS"]
       }
     })
   ],

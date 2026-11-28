@@ -21,8 +21,8 @@ src/
   install.sh            the curl | sh installer served at /install.sh
   modules.d.ts          text-module typing for install.sh
   auth/                 bearer verification (auth.ts), /auth/* routes, the WorkOS client
-  chat/                 ChatRoom DO, its SQLite log, the chat2 frame codec
-  registry/             RegistryRoom DO and the pure merge core
+  chat/                 ChatRoom DO, its SQLite log, the chat2 frame codec, the deleted-chat wipe
+  registry/             RegistryRoom DO, the pure merge core, deferred wipes of deleted chats
   device/               DeviceRoom DO and its frame codec
   bots/                 BotRoom DO (the bot network) and its frame codec
   notifications/        the registry-side state machine, PushDevice DO, APNs sender

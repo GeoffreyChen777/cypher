@@ -31,6 +31,7 @@ import {
   setMeta
 } from "./chat-log";
 import { decodeFrame, encodeFrame, FRAME } from "./chat-frames";
+import { CHAT_WIPE_OWNER_HEADER, CHAT_WIPE_PATH } from "./chat-wipe";
 import { AUTH_USER_HEADER, json, type Env } from "../env";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -71,7 +72,7 @@ interface QuotaWindow {
 export class ChatRoom implements DurableObject {
   private readonly ctx: DurableObjectState;
   private readonly env: Env;
-  private readonly blobs: BlobStore;
+  private blobs: BlobStore;
   /** device → last presence beat (epoch ms). Memory-only by construction. */
   private readonly presence = new Map<string, number>();
   /** device → rolling push quota window. Memory-only. */
@@ -86,6 +87,9 @@ export class ChatRoom implements DurableObject {
    * cleared once a day by the alarm, so an unguarded write per push was
    * "set 1 to 1" for every push after the first. */
   private backupDirty?: boolean;
+  /** This instance ran `internalWipe`: its tables are gone. The next event
+   * recreates them exactly as a fresh instance's constructor would. */
+  private wiped = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     this.ctx = ctx;
@@ -101,6 +105,8 @@ export class ChatRoom implements DurableObject {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === CHAT_WIPE_PATH) return this.internalWipe(request);
+    this.reopen();
     const userId = request.headers.get(AUTH_USER_HEADER);
     if (!userId) return json({ error: "unauthenticated" }, 401);
 
@@ -341,9 +347,55 @@ export class ChatRoom implements DurableObject {
     return json({ error: "not found" }, 404);
   }
 
+  // ── deleted-chat wipe (docs/design/cloud-delete.md) ──────────────────────
+
+  /** `POST /internal/wipe` from the owner's RegistryRoom (or an operator
+   * sweep): drop every table and the alarm. Worker-internal only — the chat2
+   * route never forwards this path, and a request carrying the Worker's user
+   * header came from a client, so it is refused. With
+   * `x-cypher-wipe-owner`, a room claimed by anybody else is left alone (409).
+   * Nothing is written afterwards: an empty room bills no storage. */
+  private async internalWipe(request: Request): Promise<Response> {
+    if (request.headers.get(AUTH_USER_HEADER)) return json({ error: "not found" }, 404);
+    if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
+    this.reopen();
+    const owner = getMeta(this.ctx.storage.sql, "owner") ?? null;
+    const expected = request.headers.get(CHAT_WIPE_OWNER_HEADER);
+    if (expected !== null && owner !== null && owner !== expected) {
+      return json({ error: "foreign" }, 409);
+    }
+    for (const ws of this.ctx.getWebSockets()) {
+      try {
+        ws.close(4410, "chat deleted");
+      } catch {
+        /* already gone */
+      }
+    }
+    await this.ctx.storage.deleteAlarm();
+    await this.ctx.storage.deleteAll();
+    // Memory mirrors of what was just dropped; nothing left to flush.
+    this.outcomes = new Map();
+    this.outcomesDirty = false;
+    this.backupDirty = false;
+    this.presence.clear();
+    this.quotas.clear();
+    this.wiped = true;
+    return json({ ok: true, owner });
+  }
+
+  /** After a wipe, a later event on the same instance (a straggler dialing
+   * the deleted chat) gets the tables back, as a fresh instance would. */
+  private reopen(): void {
+    if (!this.wiped) return;
+    this.wiped = false;
+    ensureChatLog(this.ctx.storage.sql);
+    this.blobs = createBlobStore(this.ctx.storage.sql);
+  }
+
   // ── WebSocket protocol (binary frames, chat-frames.ts) ───────────────────
 
   async webSocketMessage(ws: WebSocket, message: ArrayBuffer | string): Promise<void> {
+    this.reopen();
     if (typeof message === "string") {
       ws.close(1003, "binary frames only");
       return;
@@ -581,6 +633,7 @@ export class ChatRoom implements DurableObject {
   /** Daily alarm: nightly R2 backup, seq-monotonic so a reset-and-reseeding
    * room can never replace the last good copy with a hollow one. */
   async alarm(): Promise<void> {
+    if (this.wiped) return; // deleted: nothing to back up, and no re-arm
     const sql = this.ctx.storage.sql;
     this.flushOutcomes(); // converge attribution even on an idle-backup pass
     if (getMeta(sql, "backupDirty") !== "1") {

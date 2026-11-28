@@ -141,6 +141,9 @@ const ROUTES: Route[] = [
   ["GET", "/chat2/c1/reset", "alice", false, 404],
   ["POST", "/chat2/c1/stats", "alice", false, 404],
   ["GET", "/chat2/c1/unknown", "alice", false, 404],
+  // The deleted-chat wipe is Worker-internal (chat/chat-wipe.ts): never forwarded.
+  ["POST", "/chat2/c1/internal/wipe", "alice", false, 404],
+  ["POST", "/chat2/c1/internal", "alice", false, 404],
   ["GET", "/chat2/c1/stats/extra", "alice", false, 404],
   ["GET", "/chat2/c1", "alice", false, 404],
   ["GET", "/chat2/bad!id/stats", "alice", false, 404],
