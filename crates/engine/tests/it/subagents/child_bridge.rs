@@ -1505,8 +1505,8 @@ async fn a_question_forwarded_into_an_ended_parent_stays_asking() {
     let child_id = start(core, "run-1", PARENT).await.expect("start ok");
     let (mirror_id, mirrored) =
         support::wait_for_some("forwarded question", || open_question(core, PARENT)).await;
-    // The permission card rides the question into the child's doc and its mirror in
-    // the root's (what Needs you and the phone read, docs/design/permission-card.md §2).
+    // The permission card rides the question into its mirror in the root's doc (what
+    // Needs you and the phone read, docs/design/permission-card.md §2).
     let card = |questions: &[cypher_proto::UserInputQuestion]| {
         questions[0]
             .permission
@@ -1514,8 +1514,6 @@ async fn a_question_forwarded_into_an_ended_parent_stays_asking() {
             .and_then(|prompt| prompt.card.clone())
     };
     assert_eq!(card(&mirrored), Some(sample_card()));
-    let (_, own) = open_question(core, &child_id).expect("the child's own question");
-    assert_eq!(card(&own), Some(sample_card()));
     support::wait_for(
         || {
             core.sessions
