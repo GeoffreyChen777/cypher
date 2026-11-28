@@ -23,6 +23,10 @@ import {
 } from "../tools/subagent.ts";
 import { Driver, transcriptDir } from "./driver.ts";
 import { claudeSubagents, DELEGATION_GIVEN_ENTRY, delegationNote } from "./subagents.ts";
+import { FILE_REFERENCES } from "../features/prompt-blocks.ts";
+
+// Every Claude chat's prompt opens with Cypher's file references (features/prompt-blocks.ts, commands.md §1.2).
+const own = (append) => (append.startsWith(`${FILE_REFERENCES}\n\n`) ? append.slice(FILE_REFERENCES.length + 2) : append);
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const until = async (check, what, tries = 600) => {
@@ -174,7 +178,8 @@ const sidecarEntries = (path) =>
 
 test("the host lists the commands the driver answers, with Pi's names and descriptions (the vector's nativeCommands)", () => {
   const vectors = JSON.parse(readFileSync(new URL("../../protocol/vectors/chat-controls-v1.json", import.meta.url), "utf8"));
-  const listed = vectors.nativeCommands.filter((row) => row.name !== "compact");
+  // `/compact` is Claude Code's; `/explain` and `/scripts` are chat-modes.ts's (chat-modes.test.mjs).
+  const listed = vectors.nativeCommands.filter((row) => !["compact", "explain", "scripts"].includes(row.name));
   assert.deepEqual(
     listed,
     SUBAGENT_COMMANDS.filter((command) => command.answered).map(({ name, description }) => ({ name, description })),
@@ -322,7 +327,7 @@ test("/orchestrate on a Claude chat takes effect from its next message, as on Pi
   const third = chat();
   writeFileSync(sidecarOf(configDir, "sess-on"), `${JSON.stringify({ type: ORCHESTRATOR_MODE_ENTRY, data: { enabled: true } })}\n`);
   await third.driver.handle({ type: "start", config: { cwd: scratch, configDir, resume: "sess-on" } });
-  assert.match(third.sdk.state.options.systemPrompt.append, new RegExp(`^${ORCHESTRATOR_PROMPT_MARKER}`));
+  assert.match(own(third.sdk.state.options.systemPrompt.append), new RegExp(`^${ORCHESTRATOR_PROMPT_MARKER}`));
   await third.driver.handle({ type: "send", uuid: "u-7", text: "hi" });
   await until(() => third.sdk.state.pushed.length === 1, "the prompt");
   assert.equal(third.sdk.state.pushed[0].message.content, "hi");

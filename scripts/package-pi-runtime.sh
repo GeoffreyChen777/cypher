@@ -303,6 +303,9 @@ CYPHER_PI_RUNTIME_STAGE="$STAGE" \
 # then the translation model through the staged Pi's model runtime (models.json + auth.json
 # against a local gateway; a NewAPI gateway saved through the provider helper).
 "$STAGE/bin/node" --test "$SPEC/claude-driver/modes.test.mjs"
+# Cypher's prompt blocks, `/explain` and `/scripts` on a Claude chat and its `codemode` tool
+# (docs/design/commands.md §1.2); driver.staged.test.mjs above runs the tool in the real sandbox.
+"$STAGE/bin/node" --test "$SPEC/claude-driver/chat-modes.test.mjs"
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/claude-driver/models.staged.test.mjs"
 # A Claude-subscription helper model on a Pi chat (its translation model, its judge) finds the

@@ -41,6 +41,18 @@ export function resultText(content: unknown): string {
     .join("\n");
 }
 
+/**
+ * A codemode result without its status block (`Script completed`/`Script failed`, `Wall time …`,
+ * `Output:`), its first text part: the chip shows the status, the transcript keeps the script's
+ * own output (the Pi harness's wire.rs `without_codemode_header`).
+ */
+export function withoutCodemodeHeader(content: unknown): unknown {
+  if (!Array.isArray(content)) return content;
+  const first = content[0];
+  const text = first?.type === "text" && typeof first.text === "string" ? first.text : "";
+  return (text.startsWith("Script completed\n") || text.startsWith("Script failed\n")) && text.endsWith("Output:\n") ? content.slice(1) : content;
+}
+
 /** Without the `[permissions]` notes the policy writes for the model (wire.rs without_permission_notes). */
 function withoutPermissionNotes(output: string): string {
   let at = output.indexOf(PERMISSION_NOTE);
@@ -63,6 +75,8 @@ export class Mapper {
   private steered = new Set<string>();
   private sent = new Set<string>();
   private todoIds = new Set<string>();
+  /** Cypher `codemode` calls: their result's status block is dropped (wire.rs `without_codemode_header`). */
+  private scriptIds = new Set<string>();
   private messageModel: string | undefined;
   private messageOpen = false;
   private lastCall: { input: number; output: number } | undefined;
@@ -222,6 +236,7 @@ export class Mapper {
       if (block?.type !== "tool_use") continue;
       const { id, call } = claudeToolCall(block.id, block.name, block.input, this.options.servers ?? []);
       if (id === LIVE_PLAN_TOOL_ID) this.todoIds.add(block.id);
+      if (block.name === `${CYPHER_PREFIX}codemode`) this.scriptIds.add(block.id);
       lines.push(event({ type: "toolCall", id, call }));
     }
     return lines;
@@ -236,7 +251,7 @@ export class Mapper {
       const id = block.tool_use_id;
       if (this.todoIds.has(id)) continue;
       const isError = block.is_error === true;
-      let output = resultText(block.content);
+      let output = resultText(this.scriptIds.has(id) ? withoutCodemodeHeader(block.content) : block.content);
       let permission = this.options.permissionOf?.(id);
       const denied = isError ? HOOK_DENIED.exec(output) : null;
       if (denied) {

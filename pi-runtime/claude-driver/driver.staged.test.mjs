@@ -83,6 +83,62 @@ test("staged SDK adapter: every Claude tool converts to zod and registers with c
   assert.ok(!permission.safeParse({ capability: "delete", paths: ["/x"], reason: "r" }).success);
 });
 
+test("staged codemode: Cypher's codemode tool runs scripts in pi-codemode's real sandbox; nested calls take the host's check, then the tool", async () => {
+  const { z } = await import("zod");
+  const { shapeOf } = await import("../tools/sdk.ts");
+  const codemode = await import("@earendil-works/pi-codemode");
+  const { codemodeTool } = await import("../tools/codemode.ts");
+  const echo = {
+    name: "echo",
+    label: "echo",
+    description: "Echo the text back.",
+    parameters: { type: "object", properties: { say: { type: "string" } }, required: ["say"] },
+    async handler(args, { toolUseId }) {
+      return { content: [{ type: "text", text: `${args.say} (${toolUseId})` }] };
+    },
+  };
+  const shell = {
+    name: "bash",
+    label: "bash",
+    description: "Run a command.",
+    parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+    pi: { outputSchema: { type: "object", properties: { output: { type: "string" }, exit_code: { type: "number" } }, required: ["output", "exit_code"] } },
+    async handler(args) {
+      return { content: [{ type: "text", text: "ignored" }], structuredContent: { output: `ran ${args.command}`, exit_code: 0 } };
+    },
+  };
+  const entries = [];
+  const checked = [];
+  const tool = codemodeTool(codemode, {
+    callable: () => [echo, shell],
+    enabled: () => true,
+    check: async (name, args, call) => {
+      checked.push([name, call.toolUseId]);
+      return args?.command === "rm -rf /" ? "Permission denied: not that." : undefined;
+    },
+    entries: () => entries,
+    appendEntry: (type, data) => entries.push({ type: "custom", customType: type, data }),
+  });
+  assert.match(tool.description, /### `echo`/);
+  assert.match(tool.description, /### `bash`[\s\S]*exit_code/);
+  // The schema converts for the SDK adapter.
+  assert.ok(z.object(shapeOf(z, tool.parameters)).safeParse({ code: "return 1" }).success);
+  const reply = await tool.handler({ code: 'const [a, b] = await Promise.all([tools.echo({ say: "hi" }), tools.bash({ command: "ls" })]);\ntext(a);\nconsole.log(b.output);\nstore("k", b.exit_code);\nreturn ALL_TOOLS.map((t) => t.name).join(",");' }, { toolUseId: "toolu_s", chat: {} });
+  assert.equal(reply.isError, undefined, JSON.stringify(reply));
+  assert.match(reply.content[0].text, /^Script completed\nWall time \d+\.\d seconds\nOutput:\n$/);
+  assert.equal(reply.content[1].text, "==> text 1/2 <==\nhi (toolu_s)\n==> text 2/2 <==\necho,bash\n<console_output>\nran ls\n</console_output>");
+  assert.deepEqual(checked, [["echo", "toolu_s"], ["bash", "toolu_s"]]);
+  assert.deepEqual(entries.map((entry) => entry.data), [{ set: { k: 0 }, delete: [] }]);
+  const loaded = await tool.handler({ code: 'return load("k") + 1' }, { toolUseId: "toolu_l", chat: {} });
+  assert.equal(loaded.content[1].text, "1");
+  const refused = await tool.handler({ code: 'await tools.bash({ command: "rm -rf /" })' }, { toolUseId: "toolu_r", chat: {} });
+  assert.equal(refused.isError, true);
+  assert.match(refused.content.at(-1).text, /Permission denied: not that\.[\s\S]*bash \(error\)/);
+  const broken = await tool.handler({ code: "// @options: {nope}\nreturn 1" }, { toolUseId: "toolu_b", chat: {} });
+  assert.equal(broken.isError, true);
+  assert.match(broken.content.at(-1).text, /The script did not start\./);
+});
+
 test("staged SDK adapter: ask_user's schema reaches Claude Code exactly as the driver's own port sent it", async () => {
   // fixtures/claude-ask-user-mcp-schema.json is `z.toJSONSchema` of the step-3 driver's
   // `claude-driver/ask-user.ts` schema (anyOf-const enums); the shared definition writes Pi's

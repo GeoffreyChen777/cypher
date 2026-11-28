@@ -18,10 +18,14 @@ import type { Permissions } from "../policy/core.ts";
 import type { HostEntry } from "../policy/host.ts";
 import type { AskUserChat } from "../tools/ask-user.ts";
 import type { CheckedChat } from "../tools/checked-tools.ts";
+import { claudeAppend } from "../features/prompt-blocks.ts";
+import { CODEMODE_TOOL, codemodeTool } from "../tools/codemode.ts";
+import type { CodemodeApi } from "../tools/codemode.ts";
 import { sdkServer } from "../tools/sdk.ts";
 import type { SdkApi } from "../tools/sdk.ts";
 import type { CypherTool, ToolResult } from "../tools/tool.ts";
 import { ClaudeChatHost, ClaudePolicy, dialogUi } from "./claude-host.ts";
+import type { ChatModes, ModeReply } from "./chat-modes.ts";
 import { ChatFastMode } from "./fast-mode.ts";
 import type { ChatTranslation } from "./translation.ts";
 import type { Question } from "./claude-host.ts";
@@ -58,6 +62,10 @@ export type StartConfig = {
   mcpServers?: Record<string, unknown> | null;
   botToolsModule?: string | null;
   memoryToolsModule?: string | null;
+  /** The app-shipped prompt files the engine loads into every Pi with `-e` (crates/harness/src/pi/chat-rendering.ts,
+   *  explain.ts; docs/design/commands.md §1.2): the chat-rendering block and `/explain`. Absent (an older engine): none. */
+  chatRenderingModule?: string | null;
+  explainModule?: string | null;
   translation?: unknown;
   /** The Claude Code commands passed through as a prompt (docs/design/commands.md §2.3); every
    *  other command CC lists is refused. Absent (an older engine): `["compact"]`. */
@@ -140,6 +148,10 @@ export interface DriverDeps {
   /** A `/name args` prompt the chat answers itself (the subagents' commands; `/fast` is the
    *  driver's own): what to tell the owner. undefined: not one of them, so it goes to CC. */
   command?(name: string, args: string, driver: Driver): { text: string; level: "info" | "warning" | "error" } | undefined;
+  /** The prompt blocks and per-chat modes (`/explain`, `/scripts`; claude-driver/chat-modes.ts). */
+  modes?: ChatModes;
+  /** `@earendil-works/pi-codemode`, for the chat's `codemode` tool (tools/codemode.ts); undefined: no scripts. */
+  codemode?: CodemodeApi;
   /** The driver closes (before it exits): the subagents' channel ends. */
   closed?(driver: Driver): void;
 }
@@ -409,9 +421,19 @@ export class Driver {
     const builtins = only ? BUILTIN_TOOLS.filter((name) => only.has(name)) : BUILTIN_TOOLS;
     let server;
     try {
+      await this.deps.modes?.load(config);
+    } catch (error) {
+      process.stderr.write(`claude-driver: the app's prompt files could not be loaded: ${String(error)}\n`);
+    }
+    try {
       const tools = (await this.deps.tools(config, this))
         .filter((tool) => !only || only.has(`${CYPHER_PREFIX}${tool.name}`))
         .map((tool) => (tool.name === "ask_user" && this.translation ? this.translation.wrapAsk(tool) : tool));
+      // Scripts (docs/design/commands.md §1.2): Cypher's `codemode` over the chat's other Cypher
+      // tools, unless a child's profile leaves it out (as Pi's `--tools`).
+      const scripts = this.deps.codemode && (!only || only.has(`${CYPHER_PREFIX}${CODEMODE_TOOL}`));
+      if (scripts) tools.push(this.codemodeTool(this.deps.codemode!, tools));
+      this.deps.modes?.scriptsOffered(Boolean(scripts));
       server = sdkServer(this.deps.sdk, tools, {
         chatFor: () => this.checkedChat(),
         progress: (id, output) => {
@@ -431,7 +453,16 @@ export class Driver {
     for (const name of [...builtins, ...server.names]) this.allowed.add(name);
 
     const effort = effortOf(config.reasoning);
-    const append = [config.appendSystemPrompt ?? "", server.addendum, this.deps.promptSection?.(this) ?? ""].filter(Boolean).join("\n\n");
+    // Cypher's prompt blocks in Pi's order (features/prompt-blocks.ts), fixed for the session.
+    const parts = this.deps.modes?.promptParts(this);
+    const append = claudeAppend({
+      chatRendering: parts?.chatRendering,
+      own: config.appendSystemPrompt,
+      toolNotes: server.addendum,
+      delegation: this.deps.promptSection?.(this),
+      explain: parts?.explain,
+      contextFiles: parts?.contextFiles,
+    });
     const options: Record<string, any> = {
       cwd,
       ...(config.model ? { model: config.model } : {}),
@@ -467,6 +498,26 @@ export class Driver {
     };
     this.query = this.deps.query({ prompt: this.input, options });
     this.pump = this.run();
+  }
+
+  /**
+   * The chat's `codemode` (tools/codemode.ts): its scripts call `tools` (the chat's Cypher tools
+   * but `model-only` ones), each nested call decided as the same tool's direct call is — the
+   * PreToolUse decision for its `mcp__cypher__<name>`, then its handler's own checks — under the
+   * script's call id, so an owner question and a `bash` process group belong to the script's row.
+   */
+  private codemodeTool(api: CodemodeApi, tools: readonly CypherTool<any, any>[]): CypherTool<any, any> {
+    const callable = tools.filter((tool) => tool.exposure !== "model-only" && tool.name !== CODEMODE_TOOL);
+    return codemodeTool(api, {
+      callable: () => callable,
+      enabled: () => this.deps.modes?.scriptsEnabled(this) ?? true,
+      check: async (name, args, { signal, toolUseId }) => {
+        const decision = await this.policy!.decide(`${CYPHER_PREFIX}${name}`, (args ?? {}) as Record<string, unknown>, this.policy!.request(signal, toolUseId));
+        return decision.ok ? undefined : decision.reason;
+      },
+      entries: () => this.chatHost?.transcript() ?? [],
+      appendEntry: (type, data) => this.chatHost!.appendEntry(type, data),
+    });
   }
 
   /** Whether this session is kept: a chat's is, a one-shot run's is not (start config `persistSession`). */
@@ -623,9 +674,20 @@ export class Driver {
       void this.fastCommand(command[2] ?? "");
       return;
     }
-    const reply = command ? this.deps.command?.(command[1]!, command[2] ?? "", this) : undefined;
-    if (reply) {
+    const reply: ModeReply | undefined = command ? (this.deps.command?.(command[1]!, command[2] ?? "", this) ?? this.deps.modes?.command(command[1]!, command[2] ?? "", this)) : undefined;
+    if (reply && !("prompt" in reply)) {
       this.commandReply(reply);
+      return;
+    }
+    if (reply) {
+      // A command that asks the model for something (`/explain`): its prompt is the turn's, as
+      // Pi's `sendUserMessage` (a follow-up of a running turn folds into it here).
+      this.pending.add(uuid);
+      this.mapper!.noteSend(uuid);
+      this.turnOpen = true;
+      this.sends = this.sends.then(() => {
+        if (!this.closing) this.push(uuid, reply.prompt, {});
+      });
       return;
     }
     if (command && this.refuses(command[1]!)) {

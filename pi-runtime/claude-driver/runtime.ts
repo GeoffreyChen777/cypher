@@ -6,7 +6,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createSdkMcpServer, getSessionMessages, query, tool } from "@anthropic-ai/claude-agent-sdk";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { CodemodeSandbox, parseCodemodeSource, renderToolSample, toCodemodeIdentifier } from "@earendil-works/pi-codemode";
+import { getAgentDir, loadProjectContextFiles } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
 
 import { permissionControlEnabled } from "../policy/config.ts";
@@ -15,6 +16,7 @@ import { checkedTools } from "../tools/checked-tools.ts";
 import { goalTools } from "../tools/goal.ts";
 import type { CypherTool } from "../tools/tool.ts";
 import { bundledAgentsDir } from "../tools/subagent.ts";
+import { chatModes } from "./chat-modes.ts";
 import { chatPermissions } from "./claude-host.ts";
 import { Driver, judgeModel } from "./driver.ts";
 import { oneOffDir, oneOffEnv } from "../features/claude-one-off.ts";
@@ -92,6 +94,9 @@ export async function runDriver({ runtime }: { runtime: string }): Promise<void>
   // The Runtime's built-in profiles, then the owner's (crates/engine/src/pi/subagents.rs).
   const subagents = claudeSubagents({ agentDirs: () => [bundledAgentsDir(), join(getAgentDir(), "agents")], write });
   const shell = existsSync("/bin/bash") ? "/bin/bash" : "bash";
+  // The prompt blocks, `/explain` and `/scripts` (docs/design/commands.md §1.2); the context files by
+  // Pi's own loader, which this Runtime patches to the cwd and the agent dir (never an ancestor).
+  const modes = chatModes({ contextFiles: (cwd) => loadProjectContextFiles({ cwd, agentDir: getAgentDir() }) });
   driver = new Driver({
     query: query as never,
     sdk: { createSdkMcpServer: createSdkMcpServer as never, tool: tool as never, z },
@@ -140,8 +145,11 @@ export async function runDriver({ runtime }: { runtime: string }): Promise<void>
     started: subagents.started,
     // The delegation section (the guard, or the orchestrator prompt after `/orchestrate on`), as on Pi; none in a child.
     promptSection: subagents.promptSection,
-    // A delegation change after the start, told the model ahead of its next message.
-    note: subagents.note,
+    // A delegation, explainer or scripts change after the start, told the model ahead of its next message.
+    note: (self) => [subagents.note(self), modes.note(self)].filter(Boolean).join("\n\n") || undefined,
+    modes,
+    // Scripts: Cypher's codemode tool over pi-codemode's sandbox (tools/codemode.ts).
+    codemode: { CodemodeSandbox: CodemodeSandbox as never, parseCodemodeSource, renderToolSample: renderToolSample as never, toCodemodeIdentifier },
     // `/orchestrate`, `/subagents`, `/subagent-status`, `/subagent-retry`, as Pi answers them.
     command: subagents.command,
     closed: subagents.closed,

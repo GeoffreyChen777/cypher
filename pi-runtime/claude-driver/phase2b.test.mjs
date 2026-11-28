@@ -13,6 +13,10 @@ import { askUserTool, FREEFORM_SENTINEL } from "../tools/ask-user.ts";
 import { chatDelegationSection, ORCHESTRATOR_PROMPT_MARKER, SUBAGENT_USAGE_DISABLED_GUARD, subagents } from "../tools/subagent.ts";
 import { chatPermissions } from "./claude-host.ts";
 import { Driver, transcriptDir } from "./driver.ts";
+import { FILE_REFERENCES } from "../features/prompt-blocks.ts";
+
+// Every Claude chat's prompt opens with Cypher's file references (features/prompt-blocks.ts, commands.md §1.2).
+const own = (append) => (append.startsWith(`${FILE_REFERENCES}\n\n`) ? append.slice(FILE_REFERENCES.length + 2) : append);
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -187,7 +191,7 @@ test("the delegation section ends a Claude parent's prompt, as on Pi: the guard,
   };
   const parent = section(join(scratch, `cc-${Math.random()}`), {});
   await parent.start();
-  assert.ok(parent.sdk.state.options.systemPrompt.append.startsWith("PROFILE"));
+  assert.ok(own(parent.sdk.state.options.systemPrompt.append).startsWith("PROFILE"));
   assert.ok(parent.sdk.state.options.systemPrompt.append.endsWith(SUBAGENT_USAGE_DISABLED_GUARD));
   await parent.driver.close();
 
@@ -198,13 +202,13 @@ test("the delegation section ends a Claude parent's prompt, as on Pi: the guard,
   writeFileSync(join(dir, "sess-o.cypher.jsonl"), `${JSON.stringify({ type: "orchestrator-mode", data: { enabled: true } })}\n`);
   const orchestrating = harness({ promptSection: (self) => chatDelegationSection(self.chatHost?.transcript() ?? [], "", {}) });
   await orchestrating.driver.handle({ type: "start", config: { cwd: scratch, configDir, resume: "sess-o" } });
-  assert.match(orchestrating.sdk.state.options.systemPrompt.append, new RegExp(`^${ORCHESTRATOR_PROMPT_MARKER}`));
+  assert.match(own(orchestrating.sdk.state.options.systemPrompt.append), new RegExp(`^${ORCHESTRATOR_PROMPT_MARKER}`));
   assert.ok(!orchestrating.sdk.state.options.systemPrompt.append.includes(SUBAGENT_USAGE_DISABLED_GUARD));
   await orchestrating.driver.close();
 
   const child = section(join(scratch, `cc-${Math.random()}`), { PI_SUBAGENT_ROLE: "child" });
   await child.start();
-  assert.equal(child.sdk.state.options.systemPrompt.append, "PROFILE", "a child never delegates further");
+  assert.equal(own(child.sdk.state.options.systemPrompt.append), "PROFILE", "a child never delegates further");
   await child.driver.close();
 });
 

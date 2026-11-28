@@ -30,6 +30,7 @@ is `protocol/vectors/agent-events-v1.json`.
 | `translation.ts` | translation's Claude adapter (`../features/translation.ts`, §7.1): the host, side-band frames as the Pi harness's AgentEvents, `ask_user` wrapped |
 | `fast-mode.ts` | Fast mode's Claude adapter (`../features/fast-mode.ts`): sidecar state, `settings.fastMode`, `applyFlagSettings`, `fast_mode_state` notices |
 | `models.ts` | the translation model: `claude-bridge/*` as a one-off `query()` (`../features/claude-one-off.ts`, shared with Pi's helpers), the rest through Pi's model runtime over the agent dir's files |
+| `chat-modes.ts` | Cypher's prompt blocks and per-chat modes (docs/design/commands.md §1.2): the app's chat-rendering block and `/explain` (start config `chatRenderingModule`, `explainModule`), the project's context files through Pi's loader, `/scripts`; changes after the start told the model by note |
 | `models.json` | the runtime's model list (ids, names, context sizes, effort ladders), which the host lists (§15.14) |
 
 ## The pid file (for the engine's sweep, §6.3)
@@ -57,7 +58,19 @@ transcript; held in memory until the first `system/init` names the session, read
 
 - `mapper.test.mjs`, `driver.test.mjs` (fake `query()`): `npm --prefix pi-runtime test`.
 - `driver.staged.test.mjs`: the staged driver boots from the bundle alone; the real SDK adapter
-  converts every Claude tool's schema.
+  converts every Claude tool's schema; Cypher's `codemode` runs in pi-codemode's real sandbox.
+- `chat-modes.test.mjs` (fake `query()`): the exact appended prompt, `/explain`, `/scripts`,
+  `codemode`'s nested calls on the direct calls' permission path.
+
+## The appended prompt
+
+`systemPrompt.append` is built once per start by `features/prompt-blocks.ts` `claudeAppend`, in
+Pi's order: `FILE_REFERENCES`, the app's `CHAT_RENDERING`, the owner's (or a profile's) prompt
+with the memory section, the Cypher tools' notes, the delegation section, the `/explain`
+tracking block when on, then the project's context files as Pi's `<project_context>` section
+(`loadProjectContextFiles`: the agent dir's `AGENTS.md`/`CLAUDE.md` and the cwd's, never an
+ancestor's). Claude Code keeps a session's prompt for its resumes, so `/explain`, `/scripts` and
+`/orchestrate` changes reach the model as a `<system-reminder>` note ahead of the next message.
 - `modes.test.mjs` (fake `query()`): translation and Fast mode through the driver;
   `models.staged.test.mjs`: the translation model through the staged Pi's model runtime.
 - `../tools/policy-calls.staged.test.mjs`: the parity suite's fake-SDK half.

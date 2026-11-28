@@ -10,6 +10,8 @@ import { test } from "node:test";
 
 import { Driver, judgeModel, transcriptDir } from "./driver.ts";
 import { ProcessGroups } from "./pgroups.ts";
+import { FILE_REFERENCES } from "../features/prompt-blocks.ts";
+
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const scratch = mkdtempSync(join(tmpdir(), "cypher-claude-driver-test-"));
@@ -148,7 +150,7 @@ test("ready, then start sets the options §3 asks for", async () => {
   assert.equal(options.includePartialMessages, true);
   assert.equal(options.systemPrompt.type, "preset");
   assert.equal(options.systemPrompt.preset, "claude_code");
-  assert.match(options.systemPrompt.append, /^ADDENDUM/);
+  assert.ok(options.systemPrompt.append.startsWith(`${FILE_REFERENCES}\n\nADDENDUM`));
   assert.equal(options.effort, "high");
   assert.equal(options.model, "claude-haiku-5-5");
   assert.equal(typeof options.canUseTool, "function");
