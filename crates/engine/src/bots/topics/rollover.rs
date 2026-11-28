@@ -129,12 +129,21 @@ pub(super) fn entry_text(entry: &SessionMessageEntry) -> String {
         .join("\n")
 }
 
-/// Whether the doc of `chat_id` holds an unanswered question.
+/// Whether a session row waits on the owner: its `asking` (an open
+/// question, a subagent's mirrored into it, or a blocked goal,
+/// docs/design/commands.md §14.5), or, from a host that writes no
+/// `asking`, its status. The one fact Needs you reads.
+pub(super) fn row_asks(row: &p::Session) -> bool {
+    row.asking.is_some() || row.status == SessionStatus::AwaitingInput
+}
+
+/// Whether `chat_id` waits on the owner: its row asks ([`row_asks`]) or its
+/// doc holds an unanswered question.
 pub(super) fn has_open_question(doc_host: &DocHost, chat_id: &str) -> bool {
     let asking = doc_host
         .sessions()
         .and_then(|s| s.session_status(chat_id))
-        .is_some_and(|s| s.status == SessionStatus::AwaitingInput);
+        .is_some_and(|s| row_asks(&s));
     asking
         || doc_host
             .open(chat_id)
@@ -248,11 +257,9 @@ impl Bots {
             .iter()
             .filter(|e| is_owner_entry(e, &agents))
             .collect();
-        let status = doc_host
-            .sessions()
-            .and_then(|s| s.session_status(chat_id))
-            .map(|s| s.status);
-        let asking = status == Some(SessionStatus::AwaitingInput)
+        let row = doc_host.sessions().and_then(|s| s.session_status(chat_id));
+        let status = row.as_ref().map(|s| s.status);
+        let asking = row.as_ref().is_some_and(row_asks)
             || entries.iter().any(|e| {
                 e.parts.iter().any(|part| {
                     matches!(
@@ -941,6 +948,30 @@ mod tests {
             ..hard
         };
         assert_eq!(due(&pending, &settings, false, 0, 1), None);
+    }
+
+    #[test]
+    fn a_row_asks_by_its_asking_or_its_status() {
+        let mut row: p::Session = serde_json::from_value(serde_json::json!({
+            "chatId": "c", "deviceId": "h", "status": "idle",
+            "startedAt": null, "updatedAt": "2026-11-28T00:00:00Z",
+        }))
+        .unwrap();
+        assert!(!row_asks(&row));
+        // A blocked goal (docs/design/commands.md §14.5): the turn ended, the
+        // row is idle, its `asking` says the owner is waited on.
+        let goal: p::ChatGoal = serde_json::from_value(serde_json::json!({
+            "id": "g1", "objective": "Ship it", "status": "blocked",
+            "startedAt": 1, "updatedAt": 2, "stoppedReason": "needs a key",
+        }))
+        .unwrap();
+        row.asking = p::SessionAsk::for_goal(&goal);
+        assert!(row.asking.is_some(), "a blocked goal asks");
+        assert!(row_asks(&row));
+        // An older host writes only the status.
+        row.asking = None;
+        row.status = SessionStatus::AwaitingInput;
+        assert!(row_asks(&row));
     }
 
     #[test]

@@ -1160,6 +1160,100 @@ async fn the_digest_is_built_from_rows() {
     }
 }
 
+/// A plan session whose goal is blocked waits on the owner like a question
+/// (docs/design/commands.md §14.5: the row's `asking`, its status idle):
+/// the workspace chat's turn block lists it under Needs you as a blocked
+/// goal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blocked_goal_in_a_plan_session_needs_the_owner() {
+    let rig = Rig::new().await;
+    let bot = rig.create_bot(false).await;
+    rig.mutate(serde_json::json!({ "op": "createChat", "chatId": "plan-s1", "deviceId": rig.core.device_id }))
+        .await
+        .unwrap();
+    let now = now();
+    let work = p::BotWork {
+        steered: Vec::new(),
+        id: "w-goal".into(),
+        bot_id: bot.id.clone(),
+        title: "Import the CSVs".into(),
+        instruction: "Import them".into(),
+        summary: None,
+        steps: vec![p::WorkStep {
+            id: "1".into(),
+            title: "Import".into(),
+            project: None,
+            detail: None,
+            state: p::StepState::Running,
+            sessions: vec!["plan-s1".into()],
+            note: None,
+            started_at: Some(now - 50_000),
+            ended_at: None,
+            session_choice: Default::default(),
+        }],
+        state: p::WorkState::Running,
+        chat_id: bot.chat_id.clone(),
+        tool_call_id: None,
+        thread_chat_id: None,
+        created_at: now - 60_000,
+        started_at: Some(now - 50_000),
+        ended_at: None,
+        result: None,
+        decision: None,
+        stop_requested_at: None,
+        notify: false,
+        time_limit_minutes: None,
+        time_added_minutes: None,
+        warned_at: None,
+        coordinator_choice: Default::default(),
+        body_rev: None,
+        result_rev: None,
+        level: None,
+        proposed_level: None,
+        level_quote: None,
+        applied_level: None,
+    };
+    rig.core
+        .workspace
+        .put_record(
+            p::KIND_BOT_WORK,
+            &work.id,
+            &work,
+            cypher_engine::RecordFields::All,
+        )
+        .unwrap();
+    let goal: p::ChatGoal = serde_json::from_value(serde_json::json!({
+        "id": "g1", "objective": "Import the CSVs", "status": "blocked",
+        "startedAt": now - 40_000, "updatedAt": now - 30_000,
+        "stoppedReason": "the bucket needs a key",
+    }))
+    .unwrap();
+    rig.core
+        .doc_host
+        .open("plan-s1")
+        .unwrap()
+        .doc()
+        .set_goal(Some(&goal))
+        .unwrap();
+    // Boot recovery derives the ask from the doc, as after any restart.
+    let rig = rig.restart().await;
+    wait_for(
+        || {
+            rig.core.workspace.read_sessions().unwrap().iter().any(|s| {
+                s.chat_id == "plan-s1" && s.asking.as_ref().is_some_and(|a| a.goal.is_some())
+            })
+        },
+        "the plan session's row asks",
+    )
+    .await;
+    rig.say(&bot.chat_id, "what waits on me?").await;
+    let prompt = rig.seen_in(&bot.chat_id).last().unwrap().prompt.clone();
+    assert!(
+        prompt.contains("Needs you (1): a plan session's goal is blocked (in \"Import the CSVs\")"),
+        "{prompt}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_turn_block_is_sent_only_when_it_changed() {
     let rig = Rig::new().await;

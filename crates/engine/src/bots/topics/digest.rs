@@ -11,7 +11,7 @@
 //!   turn, which also carries the end of the previous topic after a size or
 //!   owner rollover (§5.3).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
@@ -225,9 +225,14 @@ impl Bots {
         let asking = |id: &str| {
             sessions
                 .iter()
-                .any(|s| s.chat_id == id && s.status == p::SessionStatus::AwaitingInput)
+                .any(|s| s.chat_id == id && super::rollover::row_asks(s))
         };
         let needs = records.needs_you(&bot.id, asking);
+        let blocked_goals: HashSet<String> = sessions
+            .iter()
+            .filter(|s| s.asking.as_ref().is_some_and(|a| a.goal.is_some()))
+            .map(|s| s.chat_id.clone())
+            .collect();
         let summary_ready = prev
             .filter(|_| !file.prev_summary_sent)
             .filter(|s| matches!(s.summary_state, SummaryState::Done | SummaryState::Fallback))
@@ -237,6 +242,7 @@ impl Bots {
             bot: &bot,
             records: &records,
             needs: &needs,
+            blocked_goals: &blocked_goals,
             since,
             opened_with: &file.decisions,
             announced: &file.announced,
@@ -410,6 +416,8 @@ pub(super) struct TurnInputs<'a> {
     pub bot: &'a Bot,
     pub records: &'a BotRecords,
     pub needs: &'a [NeedsYou],
+    /// The asking chats whose ask is a blocked goal, not a question.
+    pub blocked_goals: &'a HashSet<String>,
     /// "Ended since" starts here.
     pub since: i64,
     /// The decisions as the frozen block saw them, and those a block named
@@ -493,15 +501,22 @@ pub(super) fn turn_body(inputs: &TurnInputs<'_>) -> TurnBody {
                     p::clip(&a.action.replace('\n', " "), 120)
                 )
             }),
-            NeedsYou::Asking { work_id, .. } => Some(
-                match work_id
-                    .as_ref()
-                    .and_then(|id| records.work.iter().find(|w| &w.id == id))
-                {
-                    Some(w) => format!("a plan session asks something (in \"{}\")", w.title),
-                    None => "a routine run asks something".to_string(),
-                },
-            ),
+            NeedsYou::Asking { chat_id, work_id } => {
+                let what = if inputs.blocked_goals.contains(chat_id) {
+                    "'s goal is blocked"
+                } else {
+                    " asks something"
+                };
+                Some(
+                    match work_id
+                        .as_ref()
+                        .and_then(|id| records.work.iter().find(|w| &w.id == id))
+                    {
+                        Some(w) => format!("a plan session{what} (in \"{}\")", w.title),
+                        None => format!("a routine run{what}"),
+                    },
+                )
+            }
             NeedsYou::Review(id) => records.exchanges.iter().find(|e| &e.id == id).map(|e| {
                 let name = records
                     .connections
@@ -833,6 +848,7 @@ mod tests {
             bot: &bot,
             records: &records,
             needs: &[],
+            blocked_goals: &Default::default(),
             since: 10,
             opened_with: &opened,
             announced: &Default::default(),
@@ -859,6 +875,7 @@ mod tests {
             bot: &bot,
             records: &BotRecords::default(),
             needs: &[],
+            blocked_goals: &Default::default(),
             since: 10,
             opened_with: &HashMap::new(),
             announced: &Default::default(),
@@ -866,5 +883,42 @@ mod tests {
         });
         assert_eq!(quiet.text, "");
         assert!(!quiet.news);
+        // A blocked goal waits on the owner like a question
+        // (docs/design/commands.md §14.5); the block says which it is.
+        let records = BotRecords {
+            work: vec![work("wr", WorkState::Running, None)],
+            ..Default::default()
+        };
+        let asking = |chat: &str, work: Option<&str>| NeedsYou::Asking {
+            chat_id: chat.into(),
+            work_id: work.map(Into::into),
+        };
+        let needs = [
+            asking("s1", Some("wr")),
+            asking("s2", Some("wr")),
+            asking("r1", None),
+        ];
+        let goals: HashSet<String> = ["s1".to_string(), "r1".to_string()].into();
+        let asks = turn_body(&TurnInputs {
+            bot: &bot,
+            records: &records,
+            needs: &needs,
+            blocked_goals: &goals,
+            since: 10,
+            opened_with: &HashMap::new(),
+            announced: &Default::default(),
+            summary_ready: None,
+        });
+        let body = asks.text;
+        assert!(body.contains("Needs you (3): "), "{body}");
+        assert!(
+            body.contains("a plan session's goal is blocked (in \"Plan wr\")"),
+            "{body}"
+        );
+        assert!(
+            body.contains("a plan session asks something (in \"Plan wr\")"),
+            "{body}"
+        );
+        assert!(body.contains("a routine run's goal is blocked"), "{body}");
     }
 }
