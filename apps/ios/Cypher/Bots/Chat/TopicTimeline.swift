@@ -230,6 +230,21 @@ struct TopicConversationPage: View {
                     }
                     TranscriptView(store: store, chatId: store.chatId, scroll: scroll)
                         .environment(\.transcriptRevealEntry, entryId.map { TranscriptReveal(entryId: $0) })
+                        // The line the transcript's bottom pad meets while
+                        // pinned (SessionView and SideChatSheet report their
+                        // composer's top edge). With none reported, every
+                        // geometry change re-jumped to the last row and the
+                        // jumps fed each other: the page hung on open.
+                        .safeAreaBar(edge: .bottom, spacing: 0) {
+                            Color.clear
+                                .frame(height: 0)
+                                .onGeometryChange(for: CGFloat.self) {
+                                    $0.frame(in: .global).minY
+                                } action: { [scroll] new in
+                                    scroll.insetTopGlobalY = new
+                                    scroll.insetTopChangedAt = Date().timeIntervalSinceReferenceDate
+                                }
+                        }
                 }
             } else if let failure {
                 ContentUnavailableView(
