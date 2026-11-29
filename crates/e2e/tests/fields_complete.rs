@@ -41,6 +41,9 @@ const ROWS: &[(&str, &str)] = &[
 /// JSON holds.
 const UNTYPED: &[(&str, &str, &str)] = &[
     ("chats", "config", "ChatConfig"),
+    // This crate's own `RowE2e` (key ids and wraps, §3.4); the chat list
+    // reads only its `state`.
+    ("chats", "e2e", "RowE2e"),
     ("sessions", "contextUsage", "ContextUsage"),
     ("sessions", "throughput", "Throughput"),
     ("bots", "scope", "BotScope"),

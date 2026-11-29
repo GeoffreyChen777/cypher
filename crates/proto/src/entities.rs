@@ -222,6 +222,52 @@ pub struct Chat {
     /// never clears it (written only when set, like `startedBy`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<String>,
+    /// End-to-end encryption (docs/design/e2e-chats.md §9.2, §11), read
+    /// from the row's `e2e` and `encryptRequestedAt` fields: `None` for a
+    /// plaintext chat nobody asked to encrypt. Derived on read; the chat
+    /// writers never write it back (the host owns `e2e`, the owner
+    /// `encryptRequestedAt` through `encryptChat` / `cancelEncryptChat`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption: Option<EncryptionMark>,
+}
+
+/// What a chat row says about its encryption ([`Chat::encryption`]). On
+/// the wire a camelCase string: `"on"`, `"converting"`, `"requested"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EncryptionMark {
+    /// `e2e.state = "on"`: the content lives sealed in the chat's `e2e1`
+    /// room; clients mark it with the lock.
+    On,
+    /// `e2e.state = "converting"`: its host is moving it (§9.3 steps 2–3);
+    /// it is still plaintext.
+    Converting,
+    /// `encryptRequestedAt` is set and the row has no `e2e` yet: the owner
+    /// asked, the host hasn't started.
+    Requested,
+    /// A state a newer version wrote: shown as nothing.
+    #[serde(other)]
+    Other,
+}
+
+impl EncryptionMark {
+    /// The mark of a row with `state` (its `e2e.state`, when it has one)
+    /// and `requested` (`encryptRequestedAt` is set). Pure.
+    pub fn of(state: Option<&str>, requested: bool) -> Option<Self> {
+        match state {
+            Some("on") => Some(Self::On),
+            Some("converting") => Some(Self::Converting),
+            Some(_) => Some(Self::Other),
+            None => requested.then_some(Self::Requested),
+        }
+    }
+}
+
+impl Chat {
+    /// The chat is end-to-end encrypted ([`EncryptionMark::On`]).
+    pub fn encrypted(&self) -> bool {
+        self.encryption == Some(EncryptionMark::On)
+    }
 }
 
 /// [`Chat::runtime`] of a native Claude runtime chat.
@@ -1018,6 +1064,34 @@ pub enum TerminalEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_encryption_mark_reads_the_row_and_survives_a_newer_state() {
+        assert_eq!(
+            EncryptionMark::of(Some("on"), true),
+            Some(EncryptionMark::On)
+        );
+        assert_eq!(
+            EncryptionMark::of(Some("converting"), true),
+            Some(EncryptionMark::Converting)
+        );
+        assert_eq!(
+            EncryptionMark::of(None, true),
+            Some(EncryptionMark::Requested)
+        );
+        assert_eq!(EncryptionMark::of(None, false), None);
+        assert_eq!(
+            EncryptionMark::of(Some("rekeying"), false),
+            Some(EncryptionMark::Other)
+        );
+        // A chats frame from a newer engine still decodes.
+        let mark: EncryptionMark = serde_json::from_value(serde_json::json!("rekeying")).unwrap();
+        assert_eq!(mark, EncryptionMark::Other);
+        assert_eq!(
+            serde_json::to_value(EncryptionMark::Requested).unwrap(),
+            "requested"
+        );
+    }
 
     #[test]
     fn checkout_file_diff_text_contract_is_camel_case() {

@@ -840,6 +840,7 @@ impl Bots {
                 },
             )),
             runtime: None,
+            encryption: None,
         };
         workspace.import_chat_row(&thread)?;
         let mut updated = self

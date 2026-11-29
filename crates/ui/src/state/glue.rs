@@ -893,5 +893,6 @@ pub(super) fn side_chat_synthetic_row(
         memory: None,
         started_by: None,
         runtime: None,
+        encryption: None,
     }
 }

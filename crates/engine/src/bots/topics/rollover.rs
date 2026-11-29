@@ -867,6 +867,7 @@ pub(super) fn new_topic_chat(bot: &Bot, from: &Chat, id: &str, at: i64) -> Chat 
         memory: None,
         started_by: None,
         runtime: from.runtime.clone(),
+        encryption: None,
     }
 }
 
@@ -1031,6 +1032,7 @@ mod tests {
             memory: None,
             started_by: None,
             runtime: Some(p::CLAUDE_SDK_RUNTIME.into()),
+            encryption: None,
         };
         let bot = Bot {
             id: "b".into(),

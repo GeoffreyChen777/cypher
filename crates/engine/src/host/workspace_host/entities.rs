@@ -83,6 +83,7 @@ impl WorkspaceHost {
                     memory: None,
                     started_by: None,
                     runtime: None,
+                    encryption: None,
                 },
                 cypher_doc::NewRow {
                     from: None,
@@ -352,6 +353,7 @@ impl WorkspaceHost {
                     memory: None,
                     started_by: None,
                     runtime: None,
+                    encryption: None,
                 },
                 cypher_doc::NewRow {
                     from: Some(&parent.id),
@@ -418,6 +420,7 @@ impl WorkspaceHost {
                     memory: None,
                     started_by: None,
                     runtime: None,
+                    encryption: None,
                 },
                 cypher_doc::NewRow {
                     from: Some(&source.id),
@@ -513,6 +516,7 @@ impl WorkspaceHost {
                 runtime: launch
                     .native
                     .then(|| cypher_proto::CLAUDE_SDK_RUNTIME.to_string()),
+                encryption: None,
             })
         })?;
         Ok(ChildChatOutcome::Created(chat_id))

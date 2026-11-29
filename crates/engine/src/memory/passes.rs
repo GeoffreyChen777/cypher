@@ -390,6 +390,7 @@ impl Memory {
                 topic: None,
             }),
             runtime,
+            encryption: None,
         };
         workspace.import_chat_row(&chat)?;
         self.inner.taint.track_usage(&chat.id);

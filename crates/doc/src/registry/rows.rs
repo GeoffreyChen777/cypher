@@ -172,6 +172,12 @@ pub(crate) struct RawChat {
     pinned: bool,
     #[serde(default)]
     runtime: Option<String>,
+    /// Kept raw: only its `state` is read here (docs/design/e2e-chats.md
+    /// §3.4); the keys are the sealer's.
+    #[serde(default)]
+    e2e: Option<serde_json::Value>,
+    #[serde(default)]
+    encrypt_requested_at: Option<i64>,
 }
 
 impl From<RawChat> for Chat {
@@ -199,6 +205,13 @@ impl From<RawChat> for Chat {
             memory: raw.memory,
             started_by: raw.started_by,
             runtime: raw.runtime,
+            encryption: cypher_proto::EncryptionMark::of(
+                raw.e2e
+                    .as_ref()
+                    .and_then(|e2e| e2e.get("state"))
+                    .and_then(serde_json::Value::as_str),
+                raw.encrypt_requested_at.is_some(),
+            ),
         }
     }
 }

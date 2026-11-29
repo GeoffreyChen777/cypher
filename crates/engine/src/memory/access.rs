@@ -141,6 +141,7 @@ fn owner_chat() -> Chat {
         memory: None,
         started_by: None,
         runtime: None,
+        encryption: None,
     }
 }
 

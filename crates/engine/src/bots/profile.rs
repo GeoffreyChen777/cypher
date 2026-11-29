@@ -276,6 +276,7 @@ mod tests {
             memory: None,
             started_by: None,
             runtime: None,
+            encryption: None,
         }
     }
 

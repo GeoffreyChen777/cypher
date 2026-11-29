@@ -46,6 +46,7 @@ pub fn chat(id: &str, device_id: &str) -> Chat {
         memory: None,
         started_by: None,
         runtime: None,
+        encryption: None,
     }
 }
 

@@ -304,6 +304,7 @@ fn chat(id: &str, device_id: &str) -> Chat {
         memory: None,
         started_by: None,
         runtime: None,
+        encryption: None,
     }
 }
 
@@ -1845,6 +1846,51 @@ mod sealed {
         other.set_sealer(sealer);
         let shown = other.chat("c1").unwrap().unwrap();
         assert_eq!(shown.title.as_deref(), Some("Fix the login bug"));
+    }
+
+    #[test]
+    fn the_chat_list_carries_each_rows_encryption_mark() {
+        use cypher_proto::EncryptionMark;
+        let (ak, sealer) = ring();
+        let mut doc = RegistryDoc::new("dev-a");
+        doc.set_sealer(sealer);
+        encrypted_chat(&mut doc, &ak, "on");
+        let (converting, _) = RowE2e::mint(&ak, "chats", "conv", RowState::Converting, None);
+        doc.upsert_chat(&chat("conv", "dev-a")).unwrap();
+        assert!(doc.set_row_e2e("chats", "conv", &converting).unwrap());
+        doc.upsert_chat(&chat("asked", "dev-a")).unwrap();
+        assert!(doc.set_chat_encrypt_requested("asked", Some(9)).unwrap());
+        doc.upsert_chat(&chat("plain", "dev-a")).unwrap();
+
+        let marks: Vec<(String, Option<EncryptionMark>)> = doc
+            .read_chats()
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.id, c.encryption))
+            .collect();
+        assert_eq!(
+            marks,
+            vec![
+                ("asked".into(), Some(EncryptionMark::Requested)),
+                ("conv".into(), Some(EncryptionMark::Converting)),
+                ("on".into(), Some(EncryptionMark::On)),
+                ("plain".into(), None),
+            ]
+        );
+        // A cancelled request is plaintext again; an upsert from the chat's
+        // own fields never writes the mark back.
+        assert!(doc.set_chat_encrypt_requested("asked", None).unwrap());
+        let mut on = doc.chat("on").unwrap().unwrap();
+        assert!(on.encrypted());
+        on.encryption = None;
+        doc.upsert_chat(&on).unwrap();
+        assert!(doc.chat("on").unwrap().unwrap().encrypted());
+        assert_eq!(doc.chat("asked").unwrap().unwrap().encryption, None);
+        // On the wire (WatchChats): a camelCase string, absent when plain.
+        let wire = serde_json::to_value(doc.chat("conv").unwrap().unwrap()).unwrap();
+        assert_eq!(wire["encryption"], "converting");
+        let wire = serde_json::to_value(doc.chat("plain").unwrap().unwrap()).unwrap();
+        assert!(wire.get("encryption").is_none());
     }
 
     #[test]

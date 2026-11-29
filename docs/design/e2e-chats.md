@@ -1446,6 +1446,22 @@ across sessions.
   (key ring in the Keychain, envelope sync), Account › Encryption, lock marks, error states.
 - Headless CLI `apps/cypher/src/e2e_cli.rs`.
 
+### Step 4: desktop as built (2026-11-29)
+
+**Wire (what iOS mirrors).** The proto `Chat` (the `WatchChats` frame) gains one field,
+`encryption`, derived on read from the row's `e2e.state` and `encryptRequestedAt` and never
+written back by the chat writers:
+
+| `encryption` | Row | Clients show |
+|---|---|---|
+| absent | no `e2e`, no `encryptRequestedAt` | nothing |
+| `"on"` | `e2e.state = "on"` | the lock |
+| `"converting"` | `e2e.state = "converting"` | "Encrypting…" |
+| `"requested"` | `encryptRequestedAt` set, no `e2e` | "Encryption requested" |
+
+Any other string decodes as `Other` and shows nothing (a newer state). iOS reads the
+registry row itself, so it applies the same table to `e2e.state` / `encryptRequestedAt`.
+
 ### Step 5: conversion and the live test
 
 - `crates/engine/src/e2e/convert.rs` (state machine §9.2–9.4, memory stores §9.5),

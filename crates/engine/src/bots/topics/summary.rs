@@ -209,6 +209,7 @@ impl Bots {
             }),
             started_by: None,
             runtime,
+            encryption: None,
         };
         ws.import_chat_row(&chat)?;
         let mut running = row.clone();
