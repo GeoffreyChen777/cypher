@@ -107,6 +107,11 @@ impl RoomCipher {
         !self.keys.read_keys().is_empty()
     }
 
+    /// The id of the key new rows are sealed with.
+    pub fn write_key_id(&self) -> Option<cypher_e2e::KeyId> {
+        self.keys.write_key().map(|key| key.id())
+    }
+
     pub fn rows_sealed(&self) -> u64 {
         self.sealed.load(Ordering::Relaxed)
     }

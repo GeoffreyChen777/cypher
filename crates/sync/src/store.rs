@@ -136,7 +136,76 @@ const MIGRATIONS: &[&str] = &[
         doc_id    TEXT PRIMARY KEY,
         posted_at INTEGER NOT NULL
      ) STRICT;",
+    // v6 — conversions this host runs (docs/design/e2e-chats.md §9.2): one
+    // row per chat, workspace or memory store being encrypted, so a restart
+    // resumes where it stopped. `seeded_version` is the Loro version vector
+    // the `e2e1` seed covers, `drain_cursor` the `chat2` seq the drain has
+    // forwarded up to, `drain` 0 for an immutable doc (a closed topic),
+    // `parent` the workspace (`bots/{id}`) whose conversion started it.
+    "CREATE TABLE e2e_conversions (
+        row_kind       TEXT NOT NULL,
+        row_id         TEXT NOT NULL,
+        state          TEXT NOT NULL,
+        ck_id          TEXT,
+        seeded_version BLOB,
+        drain_cursor   INTEGER NOT NULL DEFAULT 0,
+        drain          INTEGER NOT NULL DEFAULT 1,
+        switched_at    INTEGER,
+        last_row_at    INTEGER,
+        attempts       INTEGER NOT NULL DEFAULT 0,
+        last_error     TEXT,
+        next_at        INTEGER NOT NULL DEFAULT 0,
+        created_at     INTEGER NOT NULL,
+        parent         TEXT,
+        PRIMARY KEY (row_kind, row_id)
+     ) STRICT;",
 ];
+
+/// One conversion this host runs (docs/design/e2e-chats.md §9.2), as
+/// [`DocsStore::put_conversion`] keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversionRow {
+    /// `chats`, `bots` or `memoryStores`.
+    pub kind: String,
+    pub id: String,
+    /// `requested`, `keyed`, `seeded`, `switched`, `draining`, `stubbed`.
+    pub state: String,
+    pub ck_id: Option<String>,
+    pub seeded_version: Option<Vec<u8>>,
+    pub drain_cursor: u64,
+    /// Whether the `chat2` room is drained after the switch (a closed topic
+    /// is immutable: no).
+    pub drain: bool,
+    pub switched_at: Option<i64>,
+    pub last_row_at: Option<i64>,
+    pub attempts: u32,
+    pub last_error: Option<String>,
+    pub next_at: i64,
+    pub created_at: i64,
+    /// The workspace conversion this one is part of (`bots/{id}`, §9.4).
+    pub parent: Option<String>,
+}
+
+impl ConversionRow {
+    pub fn new(kind: &str, id: &str, drain: bool) -> Self {
+        Self {
+            kind: kind.to_string(),
+            id: id.to_string(),
+            state: "requested".into(),
+            ck_id: None,
+            seeded_version: None,
+            drain_cursor: 0,
+            drain,
+            switched_at: None,
+            last_row_at: None,
+            attempts: 0,
+            last_error: None,
+            next_at: 0,
+            created_at: now_ms(),
+            parent: None,
+        }
+    }
+}
 
 /// The room of a chat whose cursor has no `cursor_rooms` row.
 pub const DEFAULT_ROOM: &str = "chat2";
@@ -379,6 +448,103 @@ impl DocsStore {
             "INSERT INTO e2e_stubs (doc_id, posted_at) VALUES (?1, ?2)
              ON CONFLICT(doc_id) DO NOTHING",
             params![doc_id, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// Every conversion this host runs, oldest first.
+    pub fn conversions(&self) -> Result<Vec<ConversionRow>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT row_kind, row_id, state, ck_id, seeded_version, drain_cursor, drain,
+                    switched_at, last_row_at, attempts, last_error, next_at, created_at, parent
+             FROM e2e_conversions ORDER BY created_at, row_kind, row_id",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(ConversionRow {
+                    kind: row.get(0)?,
+                    id: row.get(1)?,
+                    state: row.get(2)?,
+                    ck_id: row.get(3)?,
+                    seeded_version: row.get(4)?,
+                    drain_cursor: row.get::<_, i64>(5)?.max(0) as u64,
+                    drain: row.get::<_, i64>(6)? != 0,
+                    switched_at: row.get(7)?,
+                    last_row_at: row.get(8)?,
+                    attempts: row.get::<_, i64>(9)?.max(0) as u32,
+                    last_error: row.get(10)?,
+                    next_at: row.get(11)?,
+                    created_at: row.get(12)?,
+                    parent: row.get(13)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// The conversion of `kind/id`, if this host runs one.
+    pub fn conversion(&self, kind: &str, id: &str) -> Result<Option<ConversionRow>, StoreError> {
+        Ok(self
+            .conversions()?
+            .into_iter()
+            .find(|row| row.kind == kind && row.id == id))
+    }
+
+    /// Whether a conversion of the chat or store doc `doc_id` is under way.
+    pub fn converting(&self, doc_id: &str) -> Result<bool, StoreError> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM e2e_conversions WHERE row_id = ?1 AND row_kind != 'bots'",
+                params![doc_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Insert or replace one conversion row.
+    pub fn put_conversion(&self, row: &ConversionRow) -> Result<(), StoreError> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO e2e_conversions (row_kind, row_id, state, ck_id, seeded_version,
+                 drain_cursor, drain, switched_at, last_row_at, attempts, last_error, next_at,
+                 created_at, parent)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT(row_kind, row_id) DO UPDATE SET
+                 state = excluded.state, ck_id = excluded.ck_id,
+                 seeded_version = excluded.seeded_version,
+                 drain_cursor = excluded.drain_cursor, drain = excluded.drain,
+                 switched_at = excluded.switched_at, last_row_at = excluded.last_row_at,
+                 attempts = excluded.attempts, last_error = excluded.last_error,
+                 next_at = excluded.next_at, parent = excluded.parent",
+            params![
+                row.kind,
+                row.id,
+                row.state,
+                row.ck_id,
+                row.seeded_version,
+                row.drain_cursor as i64,
+                row.drain as i64,
+                row.switched_at,
+                row.last_row_at,
+                row.attempts as i64,
+                row.last_error,
+                row.next_at,
+                row.created_at,
+                row.parent,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The conversion of `kind/id` is over (done or cancelled).
+    pub fn delete_conversion(&self, kind: &str, id: &str) -> Result<(), StoreError> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM e2e_conversions WHERE row_kind = ?1 AND row_id = ?2",
+            params![kind, id],
         )?;
         Ok(())
     }
@@ -723,6 +889,31 @@ mod tests {
             store.load_snapshot("chat-1").unwrap().as_deref(),
             Some(&b"v2-longer-bytes"[..])
         );
+    }
+
+    #[test]
+    fn conversions_survive_a_reopen_and_are_replaced_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DocsStore::open(dir.path()).unwrap();
+        assert!(store.conversions().unwrap().is_empty());
+        let mut row = ConversionRow::new("chats", "c-1", true);
+        store.put_conversion(&row).unwrap();
+        store
+            .put_conversion(&ConversionRow::new("bots", "b-1", false))
+            .unwrap();
+        row.state = "seeded".into();
+        row.seeded_version = Some(vec![1, 2, 3]);
+        row.drain_cursor = 7;
+        store.put_conversion(&row).unwrap();
+        drop(store);
+        let store = DocsStore::open(dir.path()).unwrap();
+        assert_eq!(store.conversions().unwrap().len(), 2);
+        assert_eq!(store.conversion("chats", "c-1").unwrap(), Some(row));
+        assert!(store.converting("c-1").unwrap());
+        assert!(!store.converting("b-1").unwrap(), "a workspace is no doc");
+        store.delete_conversion("chats", "c-1").unwrap();
+        assert!(!store.converting("c-1").unwrap());
+        assert!(store.conversion("chats", "c-1").unwrap().is_none());
     }
 
     #[test]

@@ -734,40 +734,145 @@ impl RegistryDoc {
             .collect();
         let mut written = 0;
         for (kind, id) in due {
-            let Some(raw) = self.overlay_row_raw(&kind, &id) else {
-                continue;
-            };
-            let key_row = self.key_row(&kind, &id, &raw.fields);
-            let Some(opened) = sealing::open_row(
-                &kind,
-                &id,
-                &raw.fields,
-                &raw.clocks,
-                key_row.as_ref(),
-                self.sealer.as_ref(),
-            ) else {
-                continue;
-            };
-            let set: BTreeMap<String, Value> = opened
-                .reseal
-                .iter()
-                .filter_map(|field| {
-                    opened
-                        .fields
-                        .get(field)
-                        .map(|value| (field.clone(), value.clone()))
-                })
-                .collect();
-            if set.is_empty() {
-                continue;
-            }
-            let sealed = sealing::seal_set(&kind, &id, set, key_row.as_ref(), self.sealer.as_ref());
-            if sealed.keys().any(|field| field.ends_with("Sealed")) {
-                self.write_raw(&kind, &id, OpKind::Update, sealed);
+            if self.reseal_row(&kind, &id) {
                 written += 1;
             }
         }
         written
+    }
+
+    /// Seal whatever of `kind/id` an encrypted row holds in plaintext: a
+    /// shipped client's write (§6.2), or every text field of a row whose
+    /// chat or workspace was just switched (§9.3 step 4, §9.4 step 3).
+    /// `true` when a sealed write was queued.
+    pub fn reseal_row(&mut self, kind: &str, id: &str) -> bool {
+        let Some(raw) = self.overlay_row_raw(kind, id) else {
+            return false;
+        };
+        let key_row = self.key_row(kind, id, &raw.fields);
+        let Some(opened) = sealing::open_row(
+            kind,
+            id,
+            &raw.fields,
+            &raw.clocks,
+            key_row.as_ref(),
+            self.sealer.as_ref(),
+        ) else {
+            return false;
+        };
+        let set: BTreeMap<String, Value> = opened
+            .reseal
+            .iter()
+            .filter_map(|field| {
+                opened
+                    .fields
+                    .get(field)
+                    .map(|value| (field.clone(), value.clone()))
+            })
+            .collect();
+        if set.is_empty() {
+            return false;
+        }
+        let sealed = sealing::seal_set(kind, id, set, key_row.as_ref(), self.sealer.as_ref());
+        if sealed.keys().any(|field| field.ends_with("Sealed")) {
+            self.write_raw(kind, id, OpKind::Update, sealed);
+            return true;
+        }
+        false
+    }
+
+    /// §9.3 step 4: switch a converting `chats`, `bots` or `memoryStores`
+    /// row to `on` (`since` = `at`) and seal its own text fields with their
+    /// stand-ins in the same op. Then every row its key seals (a chat's
+    /// `sessions` row; a workspace's records) is rewritten sealed. `false`
+    /// when the row doesn't exist or isn't being converted.
+    pub fn switch_row_on(&mut self, kind: &str, id: &str, at: u64) -> Result<bool, DocError> {
+        let Some(raw) = self.overlay_row_raw(kind, id) else {
+            return Ok(false);
+        };
+        let Some(mut e2e) = sealing::parse_e2e(raw.fields.get("e2e")) else {
+            return Ok(false);
+        };
+        if e2e.state == cypher_e2e::RowState::On {
+            return Ok(true);
+        }
+        e2e.state = cypher_e2e::RowState::On;
+        e2e.since = Some(at);
+        let mut set: BTreeMap<String, Value> = BTreeMap::new();
+        if let Some(rule) = cypher_e2e::fields::rule(kind) {
+            for sealed in rule.sealed {
+                if let Some(value) = raw.fields.get(sealed.field)
+                    && !value.is_null()
+                {
+                    set.insert(sealed.field.to_string(), value.clone());
+                }
+            }
+        }
+        set.insert("e2e".into(), serde_json::to_value(&e2e)?);
+        let sealed = self.seal_for_write(kind, id, set);
+        self.write_raw(kind, id, OpKind::Update, sealed);
+        for (dependent_kind, dependent_id) in self.rows_keyed_by(kind, id) {
+            self.reseal_row(&dependent_kind, &dependent_id);
+        }
+        Ok(true)
+    }
+
+    /// The rows whose fields `kind/id`'s key seals, besides its own: the
+    /// chat's `sessions` row, or every record naming the workspace.
+    fn rows_keyed_by(&self, kind: &str, id: &str) -> Vec<(String, String)> {
+        use cypher_e2e::fields::{KeyOf, SEALED_FIELDS};
+        let mut out = Vec::new();
+        for rule in SEALED_FIELDS {
+            match (rule.key, kind) {
+                (KeyOf::Chat, KIND_CHATS) => {
+                    if self.overlay_row_raw(rule.kind, id).is_some() {
+                        out.push((rule.kind.to_string(), id.to_string()));
+                    }
+                }
+                (KeyOf::Bot, KIND_BOTS) => {
+                    for row in self.overlay_rows_raw(rule.kind) {
+                        if row.fields.get("botId").and_then(Value::as_str) == Some(id) {
+                            out.push((rule.kind.to_string(), row.id));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Every live row of `kind` as it travels.
+    fn overlay_rows_raw(&self, kind: &str) -> Vec<RegistryRow> {
+        let mut ids: Vec<String> = self
+            .authoritative
+            .get(kind)
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        for batch in &self.pending {
+            for op in &batch.ops {
+                if op.kind == kind && !ids.iter().any(|id| id == &op.id) {
+                    ids.push(op.id.clone());
+                }
+            }
+        }
+        ids.iter()
+            .filter_map(|id| self.overlay_row_raw(kind, id))
+            .collect()
+    }
+
+    /// A cancelled conversion (§9.3 "Cancel"): drop the row's `e2e` field.
+    /// Only before the switch: an `on` row is left alone. `false` when
+    /// nothing was written.
+    pub fn clear_row_e2e(&mut self, kind: &str, id: &str) -> Result<bool, DocError> {
+        let Some(e2e) = self.row_e2e(kind, id) else {
+            return Ok(false);
+        };
+        if e2e.state == cypher_e2e::RowState::On {
+            return Ok(false);
+        }
+        self.write_raw(kind, id, OpKind::Update, fields([("e2e", Value::Null)]));
+        Ok(true)
     }
 
     /// The `e2e` field of `kind/id` (`chats`, `bots`, `memoryStores`), if
@@ -1154,7 +1259,12 @@ impl RegistryDoc {
                 .child
                 .as_ref()
                 .is_some_and(|child| chat_on(&child.parent_chat_id))
-            || chat.bot.as_ref().is_some_and(|bot| row_on(KIND_BOTS, &bot.bot_id))
+            // A workspace being converted already makes new topics,
+            // threads and passes encrypted (§9.4 step 1).
+            || chat
+                .bot
+                .as_ref()
+                .is_some_and(|bot| self.row_e2e(KIND_BOTS, &bot.bot_id).is_some())
             || chat.memory.as_ref().is_some_and(|memory| {
                 memory.topic.as_deref().is_some_and(chat_on)
                     || row_on(cypher_proto::KIND_MEMORY_STORES, &memory.store_id)
