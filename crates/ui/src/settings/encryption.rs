@@ -386,7 +386,14 @@ impl Render for EncryptionPage {
 fn row_text(theme: &Theme, title: impl Into<SharedString>, meta: Vec<String>) -> gpui::Div {
     let fragments = meta
         .into_iter()
-        .map(|line| div().child(SharedString::from(line)).into_any_element())
+        // min_w_0: a long line wraps instead of running under the row's
+        // button (a flex item never shrinks below its text otherwise).
+        .map(|line| {
+            div()
+                .min_w_0()
+                .child(SharedString::from(line))
+                .into_any_element()
+        })
         .collect();
     div()
         .flex_1()
