@@ -1158,6 +1158,152 @@ What step 2 settled that the sections above left open, or changed:
 - The host creates encrypted chats only when `E2E_NEW_CHATS` isn't `off` and the policy or
   the request says so; conversion code lands in step 5.
 
+### Step 3: Edge as built (2026-11-29)
+
+What the clients and the engine code against (`apps/edge`, commit `7700a349`; iOS
+pin `b36cbad2`). Not deployed.
+
+**Rooms** (`room-routes.ts`, `chat/chat-room.ts`). The route table alone sets the
+ChatRoom's `mode`: a client's own `mode` parameter is dropped on every chat route.
+
+| Request | Forwarded to | Answers |
+|---|---|---|
+| `GET /e2e1/:chatId/ws?device=` (upgrade) | `e2e1/{chatId}` `/ws?chatId=&device=&mode=e2e1` | the chat2 protocol |
+| `GET\|POST /e2e1/:chatId/checkpoint`, `GET\|POST /e2e1/:chatId/rows`, `GET /e2e1/:chatId/stats`, `POST /e2e1/:chatId/reset` | the same path, the caller's query plus `mode=e2e1` | as chat2 |
+| `/e2e1/:chatId/{tail,diff,stub,internal/*}` | — | 404 |
+| `POST /chat2/:chatId/stub` (body = stub snapshot ≤ 256 KiB, header `x-chat2-frontier` = standard base64, may be empty) | `chat2/{chatId}` `/stub?chatId=` | `{ok, headSeq, r2Deleted}`; 400 `bad_chat` / `bad_frontier` / `empty` / `stub_is_envelope`; 403; 409 `{error:"e2e1"}`; 413; 502 `{error:"r2"}` (retry: idempotent) |
+
+- An `e2e1` room stores `meta.mode = "e2e1"` when it is claimed and checks every write
+  with `checkHeader` (no key, no cryptography): WS `push` that isn't a row envelope →
+  `error{code:"bad_push", message, batchId}`; `POST /rows` → 400
+  `{error:"bad_push", reason, batchId}`; `POST /checkpoint` whose body isn't a
+  checkpoint envelope or whose frontier isn't a frontier envelope (an empty frontier is
+  refused) → 400 `{error:"bad_envelope", reason}`; `PUT tail|diff` → 400
+  `{error:"e2e1"}`. `reason` is the step-2 refusal (`not_envelope`, `truncated`,
+  `wrong_kind`, …). A presence payload that is neither empty nor kind 07 is dropped
+  without an error frame (presence has no batch to retire). `/stats` and the internal
+  probe gain `mode` (`chat2`, `e2e1`, `stub`).
+- The stub, inside `blockConcurrencyWhile`: sockets closed with 4410 ("chat encrypted"),
+  alarm, rows, blobs and every `meta` key but the owner dropped, the body installed as
+  the checkpoint at `checkpointSeq = seqFloor = headSeq =` the old `headSeq`,
+  `meta.mode = "stub"`. Then the room itself (not the Worker route) deletes, with
+  `deleteChatR2`, its backup `backup/chat2/{doId}/latest.json`, the retired s2 backup
+  `backup/{chatId}/latest.loro` and `blob/{userId}/{chatId}/`. A stub room's `state` (WS
+  and `GET /rows`) adds `stub: "e2e1"`; pushes answer `bad_push` with the batch id;
+  `POST /rows`, `POST /checkpoint`, `PUT tail|diff` and `POST /reset` answer 409
+  `{error:"stub"}`; it keeps no nightly backup. Posting again replaces the stub.
+
+**Cloud delete** (`chat/chat-wipe.ts`, `registry/chat-wipes.ts`, `ops/orphan-sweep.ts`).
+`chatRoomNames(chatId)` = `["chat2/{id}", "e2e1/{id}"]`; a deleted chat's wipe empties
+both (`wipeChatRooms`) and deletes both backups. An `e2e1` room is a ChatRoom, so its
+backup sits in the same family under its own DO id, and the sweep's `chat2` family
+lists both rooms' backups and maps both DO ids to the chat. A room another user owns is
+left alone with its backup (`chat_wipes.rooms` records which rooms were ours; the chat
+is `skipped` only when none was). A chat's key wraps live on its `chats` row, which the
+tombstone already empties.
+
+**TrustRoom** (`trust/trust-e2e.ts`; owner auth, `/trust/*` → `t1/{userId}`). Bodies
+≤ 64 KiB, ≤ 64 envelopes per write.
+
+| Route | Body | Answer |
+|---|---|---|
+| `GET /trust/e2e` | — | `{head, keys: [AkRecord], envelopes: [KeyEnvelope], recovery: RecoveryRecord \| null, policy: PolicyRecord \| null, newChats: "off" \| "manual" \| "auto"}` |
+| `POST /trust/e2e/keys` | `{expect, key, envelopes?}` | `{head}`; 409 `{error:"conflict", head}` when `expect` isn't the newest version |
+| `PUT /trust/e2e/envelopes` | `{envelopes}` | `{ok, inserted, head}` (insert-or-ignore on `(version, to, toKey)`) |
+| `PUT /trust/e2e/recovery` | `{expectRev, recovery, envelopes?}` | `{rev, head}`; 409 `{error:"conflict", head}` |
+| `PUT /trust/e2e/policy` | `{expectRev, policy}` | `{rev, head}`; 409 `{error:"conflict", head}` |
+
+`head` (`E2eHead`) = `{keys, recoveryRev, policyRev, rev}`: newest AK version, the two
+revisions (0 = none), and `rev`, bumped by every accepted change. Refusals are 400
+`{error:"invalid", reason, index?}` (`index` = the envelope at fault; nothing of a
+refused request is stored): `malformed …`, `version` / `rev` (not `expect + 1`),
+`chain_regression` (a version naming an older chain position than the previous one),
+the step-2 signer reasons (`chain_behind`, `signer_not_member`, `signer_receive_only`,
+`bad_signature`), `unknown_version`, `wrong_version`, `recipient_not_member`,
+`wrong_recipient_key`, `no_recovery_record`, `wrong_recovery_key`, `not_recovery`,
+`recovery_envelope_missing`, `too many envelopes`; 409 `{error:"full"}` past 4,096
+versions or 16,384 envelopes; 413 too large. The rules:
+
+- Every record needs the signature of a **current** full-control member of the Edge's
+  chain; an AK record must in addition be valid at the `chainSeq` it names (step 2),
+  and `chainSeq` never decreases from one version to the next.
+- An envelope's `to` is a current member (full control or receive-only) and `toKey` its
+  `dhPub` in the chain, or `recovery` and `toKey` the current recovery record's `pub`.
+  So **setup is two writes**: `POST /keys {expect: 0}` with the members' envelopes, then
+  `PUT /recovery {expectRev: 0}` with the recovery envelope (a `recovery` envelope
+  before a recovery record exists is refused). A rotation's `POST /keys` may carry the
+  recovery envelope for the current key.
+- `PUT /recovery` takes only `recovery` envelopes sealed to the new `pub`, requires one
+  for the newest AK version (in the request, or already stored for a re-signed record
+  with the same `pub`), and deletes the recovery envelopes of every other `pub`.
+- `GET /trust/chain` answers `{entries, e2eHead}`; the room-to-room `/head` answer and
+  the chain-head push to subscribed RegistryRooms carry `e2e` (the same head), also
+  after every accepted e2e write.
+
+**RegistryRoom** (`registry/registry-room.ts`). A hello's caps are kept if they match
+`[a-z0-9][a-z0-9._-]{0,31}` (at most 16). `device_seen(device PK, at, caps JSON)` is
+written on a device's first hello, when its caps change, and otherwise at most once an
+hour; rows older than 90 days are dropped, at most 1,024 kept. A hello declaring `e2e1`
+gets `state.clients: [{device, at, caps}]` (seen in 90 days, newest first, at most 64);
+others get the `state` they got before. A socket declaring both `trust` and `e2e1` gets
+`state.trust = {length, e2e: E2eHead}` (once the room knows the head) and
+`{t:"trust", length, e2e}` frames for chain **and** key changes; a `trust`-only socket
+still gets `{t:"trust", length}` for chain growth only.
+
+**Switch.** `wrangler.jsonc` `vars.E2E_NEW_CHATS = "off"`; anything but `manual` /
+`auto` reads as `off`. Locally: `npm run dev -- --var E2E_NEW_CHATS:manual` (the dev
+script already passes `--var AUTH_MODE:dev`; [Local Edge](../development/local-edge.md)
+needs no change).
+
+**Push (§7).** No Edge change: the event handler already keeps only `questionOf(asking)`
+(`requestId`, `fromChatId`) in `eventState:` and the subagents' mode, status and time.
+A workerd test pins that a full `asking.goal` sent by any host leaves no trace.
+
+**The canary check (§14.3), test only.** `apps/edge/test/canary/` is a separate Worker
+(`cypher-edge-canary`: no account, route or workers.dev URL) whose Durable Objects are
+the production classes plus an internal dump path; each records its id in R2 under
+`__canary/do/` on its first request. `GET /__canary/dump` (only with `CANARY_DUMP=on` and
+`AUTH_MODE=dev`) answers `{at, durableObjects: [{className, id, tables: {name: rows},
+kv}], r2: [{key, size, b64}]}`, bytes as `{b64}`. The production Worker has no such
+route (route test) and its rooms don't answer the path. To run it:
+
+```sh
+cd apps/edge
+npm run dev:canary          # 127.0.0.1:27650, AUTH_MODE=dev, E2E_NEW_CHATS=manual, state in .wrangler/canary-state
+# point the scripted clients at it (CYPHER_DEV_EDGE_URL=http://127.0.0.1:27650, bearer user@org), run the session, then:
+node scripts/canary-scan.mjs --url http://127.0.0.1:27650 --out dump.json CANARY-1 CANARY-2 …
+```
+
+The scan searches every stored value raw, inside base64 (R2 backups, `e2e1:` fields),
+in a ChatRoom's chunked blobs put back together, and in each room's checkpoint plus
+rows imported into one Loro doc (snapshots can compress text); it prints
+`{hits, scanned}` and exits 1 on any hit. Inside the agent sandbox, `wrangler dev` also
+needs `WRANGLER_REGISTRY_PATH` and `WRANGLER_LOG_PATH` pointed at a writable directory.
+
+**Shipped iOS decoders.** `apps/ios/CypherTests/Sync/ShippedDecoderTests.swift` copies
+build 52's decoders and runs them on the stub's `state`, a `bad_push` frame, a stub doc
+of the §5.2 shape (built in the test: the host's own stub bytes don't exist yet) and the
+sealed rows of `e2e-rows-v1.json`: the state decodes and plans a checkpoint load within
+`headSeq`, the batch is retired, the stub shows one assistant message with the
+placeholder, the chat lists as "加密聊天" with its child link, the sessions row keeps
+its subagents and question, `bots` and `memoryStores` rows stay, the plan record is
+dropped.
+
+**What the Edge sees, beyond §6.3:** per `e2e1` row its size, time, device, batch id and
+the 8-byte key id in the header (so when a chat was re-keyed); the policy value
+(`newChats`) in plaintext; each device's caps and hourly hello times; the plaintext a
+shipped client pushes into a stub (refused, not stored).
+
+**Deviations from the sections above:** the head gains `rev` (an envelope write changes
+none of the design's three numbers); the Edge accepts new key records only from current
+full-control members and checks recipients (stricter than a reader, which still accepts
+envelopes from members since removed); setup writes the recovery envelope with the
+recovery record; the stub's R2 deletes run in the ChatRoom; `e2e1` backups share the
+`backup/chat2/` family; refused presence is dropped silently; a wipe now costs two
+ChatRoom calls, so `WIPES_PER_ALARM` is 3. Not done: account-level key records are not
+deleted with an account — the Edge has no account-delete path (the trust chain isn't
+either).
+
 ### Step 4: clients
 
 - Desktop: Settings → Encryption (`crates/ui/src/settings/encryption.rs`), device key status
