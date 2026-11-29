@@ -94,6 +94,9 @@ icon_assets![
     // as `sidebar-minimalistic`, with a title bar and two window dots).
     (WINDOW_FRAME, "window-frame"),
     (KEY_MINIMALISTIC, "key-minimalistic"),
+    // A padlock drawn in the Solar Linear style (after its
+    // `lock-keyhole-minimalistic`): an end-to-end encrypted chat.
+    (LOCK, "lock"),
     // Solar `shield-check` (Linear) — Settings → Permissions.
     (SHIELD_CHECK, "shield-check"),
     // Permission states on a command's row, each the shield with its mark:

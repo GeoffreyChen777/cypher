@@ -223,6 +223,10 @@ impl AppState {
         self.devices = devices;
     }
 
+    pub fn apply_encryption(&mut self, state: cypher_proto::EncryptionState) {
+        self.encryption = Some(state);
+    }
+
     pub fn apply_bots(&mut self, bots: Vec<cypher_proto::Bot>) {
         self.bots = bots;
         self.bots_synced = true;

@@ -308,6 +308,19 @@ impl Shell {
                     None => Empty.into_any_element(),
                 }
             }
+            SettingsSection::Encryption => {
+                let page = match &self.pages.encryption {
+                    Some(page) => page.clone(),
+                    None => {
+                        let state = self.state.clone();
+                        let page = cx
+                            .new(|cx| crate::settings::encryption::EncryptionPage::new(state, cx));
+                        self.pages.encryption = Some(page.clone());
+                        page
+                    }
+                };
+                page.into_any_element()
+            }
             SettingsSection::Harnesses => {
                 if self.pages.harnesses.is_none() {
                     let state = self.state.clone();

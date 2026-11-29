@@ -614,6 +614,10 @@ impl Shell {
             overlays.push(overlay);
         }
 
+        if let Some(overlay) = self.render_encrypt_dialog(viewport, &theme, cx) {
+            overlays.push(overlay);
+        }
+
         if let Some(overlay) = self.render_delete_worktree_dialog(viewport, &theme, cx) {
             overlays.push(overlay);
         }
@@ -666,13 +670,26 @@ impl Shell {
         let delete_id = chat_id.clone();
         let pin_id = chat_id.clone();
         let move_id = chat_id.clone();
-        let (pinned, in_project) = {
-            let chat = self.state.read(cx).chats.iter().find(|c| c.id == chat_id);
+        let (pinned, in_project, encryption) = {
+            let state = self.state.read(cx);
+            let chat = state.chats.iter().find(|c| c.id == chat_id);
             (
                 chat.is_some_and(|c| c.pinned),
                 chat.is_some_and(|c| c.space_id.is_some() && !c.is_child()),
+                // A workspace's chats and a session's children follow
+                // their workspace or parent; only a session of its own
+                // converts by itself.
+                chat.filter(|c| c.bot.is_none() && !c.is_child())
+                    .and_then(|c| {
+                        crate::encryption::menu_action(
+                            c,
+                            state.encryption.as_ref(),
+                            state.local_device_id.as_deref(),
+                        )
+                    }),
             )
         };
+        let encrypt_id = chat_id.clone();
         let menu = popover::popover_card(theme)
             .w(px(190.0))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -714,6 +731,16 @@ impl Shell {
                         .child(SharedString::from("Move to Project…")),
                 )
             })
+            .when_some(encryption, |menu, action| {
+                menu.child(self.encrypt_menu_row(
+                    "chat-menu-encrypt",
+                    crate::encryption::EncryptTarget::Chat,
+                    action,
+                    encrypt_id.clone(),
+                    theme,
+                    cx,
+                ))
+            })
             .child(
                 popover::menu_row(theme, false, format!("chat-menu-archive-{chat_id}"))
                     .id("chat-menu-archive")
@@ -753,6 +780,113 @@ impl Shell {
             menu,
             chat_menu_closing,
         ))
+    }
+
+    /// A chat's or workspace's encryption entry: "Encrypt this …" opens the
+    /// confirmation; a request still waiting for its host can be taken back.
+    pub(super) fn encrypt_menu_row(
+        &self,
+        id: &'static str,
+        target: crate::encryption::EncryptTarget,
+        action: crate::encryption::MenuAction,
+        chat_id: String,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        use crate::encryption::{EncryptTarget, MenuAction};
+        let label = match (action, target) {
+            (MenuAction::Encrypt, EncryptTarget::Chat) => "Encrypt this chat\u{2026}",
+            (MenuAction::Encrypt, EncryptTarget::Workspace) => "Encrypt this workspace\u{2026}",
+            (MenuAction::Cancel, _) => "Cancel encryption",
+        };
+        popover::menu_row(theme, false, format!("{id}-{chat_id}"))
+            .id(id)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.close_chat_menu(cx);
+                this.close_bot_menu(cx);
+                match action {
+                    MenuAction::Encrypt => this.dialogs.encrypt = Some((target, chat_id.clone())),
+                    MenuAction::Cancel => this.mutate(
+                        serde_json::json!({ "op": "cancelEncryptChat", "chatId": chat_id }),
+                        cx,
+                    ),
+                }
+                cx.notify();
+            }))
+            .child(
+                icon(icons::LOCK)
+                    .size(px(16.0))
+                    .text_color(theme.text_muted),
+            )
+            .child(SharedString::from(label))
+    }
+
+    /// "Encrypt this chat?" / "Encrypt this workspace?": the one-time
+    /// explanation, naming the devices that can't read encrypted chats.
+    fn render_encrypt_dialog(
+        &self,
+        viewport: gpui::Size<Pixels>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (target, chat_id) = self.dialogs.encrypt.clone()?;
+        let copy = {
+            let state = self.state.read(cx);
+            let host = state
+                .chats
+                .iter()
+                .find(|c| c.id == chat_id)
+                .and_then(|c| state.device_name(&c.device_id))
+                .unwrap_or("Its host")
+                .to_string();
+            let named = state
+                .encryption
+                .as_ref()
+                .map(|e| crate::encryption::with_registry_names(e, &state.devices));
+            crate::encryption::encrypt_copy(target, &host, named.as_ref())
+        };
+        let card = popover::dialog_card(theme)
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    this.dialogs.encrypt = None;
+                    cx.notify();
+                }
+            }))
+            .child(popover::dialog_title(
+                theme,
+                crate::encryption::encrypt_title(target),
+            ))
+            .child(div().mt(px(6.0)).child(popover::dialog_body(theme, copy)))
+            .child(
+                div()
+                    .mt(px(16.0))
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        popover::btn_ghost(theme, "Cancel", "encrypt-cancel")
+                            .id("encrypt-cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dialogs.encrypt = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        popover::btn_primary(theme, crate::encryption::ENCRYPT_CONFIRM)
+                            .id("encrypt-confirm")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.dialogs.encrypt = None;
+                                this.mutate(
+                                    serde_json::json!({ "op": "encryptChat", "chatId": chat_id }),
+                                    cx,
+                                );
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element();
+        Some(popover::modal("encrypt-dialog", viewport, card))
     }
 
     /// The rename-session dialog.

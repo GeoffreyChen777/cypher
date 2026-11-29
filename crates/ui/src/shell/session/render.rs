@@ -27,6 +27,16 @@ impl Shell {
             slot.state.clone(),
         );
         let has_selection = slot_state.read(cx).selected_chat.is_some();
+        // An encrypted chat this device can't open yet: say so instead of
+        // an empty transcript (docs/design/e2e-chats.md §11).
+        let locked = {
+            let state = slot_state.read(cx);
+            state
+                .selected_chat
+                .as_deref()
+                .and_then(|id| state.chats.iter().find(|c| c.id == id))
+                .is_some_and(|chat| crate::encryption::locked_here(chat, state.encryption.as_ref()))
+        };
         let has_spaces = !slot_state.read(cx).spaces.is_empty();
         // The measured status strip + composer stack floating over the
         // column's bottom (last frame's — see `bottom_stack`).
@@ -53,7 +63,11 @@ impl Shell {
         let bot_start = (has_selection && self.bot_chat_is_fresh(sid, cx))
             .then(|| self.render_bot_start(sid, stack_h, cx))
             .flatten();
-        let outlet: AnyElement = if let Some(start) = bot_start {
+        let outlet: AnyElement = if locked {
+            let (body, action) =
+                crate::encryption::locked_body(slot_state.read(cx).encryption.as_ref());
+            locked_canvas(body, action, stack_h, theme, cx)
+        } else if let Some(start) = bot_start {
             // A new bot's start screen stands in for its empty transcript.
             start
         } else if has_selection {
@@ -88,9 +102,11 @@ impl Shell {
             };
             let pickers = composer.read(cx).pickers().clone();
             let selectors = pickers.update(cx, |p, cx| p.render_target_selectors(cx));
+            let encryption = composer.update(cx, |c, cx| c.render_encryption_line(cx));
             new_chat_canvas(
                 ripples,
                 selectors,
+                encryption,
                 helper,
                 stack_h,
                 show_wordmark,
@@ -159,7 +175,8 @@ impl Shell {
             .child(chrome_stack(
                 measured,
                 status,
-                (has_selection || has_spaces).then(|| composer.clone()),
+                // Nothing can be sent into a chat this device can't seal.
+                ((has_selection || has_spaces) && !locked).then(|| composer.clone()),
             ))
             .when(file_drag_active, |el| el.child(drop_veil(theme)))
             .into_any_element()
@@ -354,11 +371,31 @@ impl Shell {
                 let notice = state
                     .shown_notice(chat_id, now)
                     .map(|n| (n.display_text(), n.at));
+                // An encryption request still waiting for its host, or a
+                // conversion under way: said quietly here, once.
+                let pending = state
+                    .chats
+                    .iter()
+                    .find(|c| c.id == chat_id)
+                    .and_then(|chat| {
+                        let host = state.device_name(&chat.device_id).unwrap_or("Its host");
+                        crate::encryption::pending_line(chat, host)
+                    });
                 let quiet = |notice: Option<(String, chrono::DateTime<Utc>)>| match notice {
                     Some((text, _)) => {
                         notice_line(text, chat_id.to_owned(), slot_state.clone(), &theme)
                     }
-                    None => Empty.into_any_element(),
+                    None => match pending.clone() {
+                        Some(line) => div()
+                            .id("session-encryption-pending")
+                            .debug_selector(|| "session-encryption-pending".into())
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme.text_faint)
+                            .child(SharedString::from(line))
+                            .into_any_element(),
+                        None => Empty.into_any_element(),
+                    },
                 };
                 if let Some((_, at)) = &notice {
                     expiring.push((chat_id.to_owned(), *at));
@@ -588,12 +625,86 @@ fn onboarding_canvas(stack_h: f32, theme: &Theme, cx: &mut Context<Shell>) -> An
         .into_any_element()
 }
 
+/// An encrypted chat this device has no key for yet: the lock, why, and the
+/// way to unlock it here (the page in Settings → Encryption).
+fn locked_canvas(
+    body: &'static str,
+    action: crate::encryption::LockedAction,
+    stack_h: f32,
+    theme: &Theme,
+    cx: &mut Context<Shell>,
+) -> AnyElement {
+    div()
+        .size_full()
+        .pb(px(stack_h))
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .child(motion::fade_in(
+            "locked-chat-canvas",
+            div()
+                .id("locked-chat")
+                .debug_selector(|| "locked-chat".into())
+                .max_w(px(360.0))
+                .px(px(12.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(
+                    icons::icon(icons::LOCK)
+                        .size(px(22.0))
+                        .text_color(theme.text_muted),
+                )
+                .child(
+                    div()
+                        .mt(px(12.0))
+                        .text_size(px(15.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text)
+                        .child(SharedString::from(crate::encryption::LOCKED_TITLE)),
+                )
+                .child(
+                    div()
+                        .mt(px(4.0))
+                        .text_size(px(13.0))
+                        .text_center()
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(body)),
+                )
+                .child(
+                    popover::btn_ghost(theme, action.label(), "locked-unlock")
+                        .id("locked-unlock")
+                        .mt(px(16.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_settings(
+                                match action {
+                                    crate::encryption::LockedAction::Unlock => {
+                                        SettingsSection::Encryption
+                                    }
+                                    crate::encryption::LockedAction::Pair => {
+                                        SettingsSection::Devices
+                                    }
+                                },
+                                cx,
+                            )
+                        })),
+                ),
+        ))
+        .into_any_element()
+}
+
 /// New-chat canvas: the Cypher wordmark over the target selectors (device +
 /// project) and the helper line; short tiles shed the helper, then the
 /// wordmark. Behind it, still water of text the pointer ripples.
+#[allow(clippy::too_many_arguments)]
 fn new_chat_canvas(
     ripples: Rc<std::cell::RefCell<crate::kit::ripples::Ripples>>,
     selectors: AnyElement,
+    encryption: Option<AnyElement>,
     helper: SharedString,
     stack_h: f32,
     show_wordmark: bool,
@@ -637,6 +748,7 @@ fn new_chat_canvas(
                     )
                 })
                 .child(selectors)
+                .children(encryption)
                 .when(show_helper, |el| {
                     el.child(
                         div()

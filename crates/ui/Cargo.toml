@@ -19,6 +19,7 @@ cypher-proto.workspace = true
 similar.workspace = true
 cypher-doc.workspace = true
 cypher-engine.workspace = true
+cypher-e2e.workspace = true
 cypher-rpc.workspace = true
 cypher-update.workspace = true
 cypher-syntax.workspace = true

@@ -1762,6 +1762,7 @@ fn settings_navigation_groups_are_disjoint_and_complete() {
         SettingsSection::WORKSPACE_SETTINGS,
         [
             SettingsSection::Devices,
+            SettingsSection::Encryption,
             SettingsSection::Memory,
             SettingsSection::Archived,
         ]
@@ -2714,6 +2715,57 @@ fn needs_you_counts_records_and_worker_questions_across_bots() {
         Some("by ANN")
     );
     assert_eq!(bots::started_by_mark(&state, "plain"), None);
+}
+
+/// docs/design/e2e-chats.md §3.5 on the desktop: a receive-only device
+/// without the key is a `DeviceKey` item on every workspace's Needs you card,
+/// on a device that may allow it, until allowed or put off.
+#[test]
+fn a_receive_only_device_waits_on_every_workspaces_needs_you() {
+    use cypher_proto::{DeviceKeyState, DeviceKeyStatus, EncryptionState};
+    let now = Utc::now();
+    let mut state = AppState::new();
+    state.apply_bots(vec![test_bot("bob"), test_bot("ann")]);
+    state.apply_chats(vec![test_bot_chat("bob"), test_bot_chat("ann")]);
+    let device = |id: &str, state| DeviceKeyStatus {
+        device_id: id.into(),
+        name: Some(id.to_uppercase()),
+        state,
+        seen_at: None,
+        blocks_default: false,
+        is_self: false,
+    };
+    let encryption = EncryptionState {
+        switch: "manual".into(),
+        member: true,
+        key_held: true,
+        published_version: 1,
+        synced: true,
+        devices: vec![
+            device("mac", DeviceKeyState::CanRead),
+            device("ci-box", DeviceKeyState::ReceiveOnly),
+            device("phone", DeviceKeyState::WaitingForKey),
+        ],
+        ..Default::default()
+    };
+    state.apply_encryption(encryption.clone());
+    for bot in state.bots.clone() {
+        assert_eq!(
+            bots::bot_needs(&state, &bot, now),
+            vec![bots::Need::DeviceKey("ci-box".into())],
+            "{}",
+            bot.id
+        );
+    }
+    // Not now puts it off; a receive-only device can't allow it at all.
+    state.device_keys_put_off.insert("ci-box".into());
+    assert_eq!(bots::needs_you_count(&state, now), 0);
+    state.device_keys_put_off.clear();
+    state.apply_encryption(EncryptionState {
+        member: false,
+        ..encryption
+    });
+    assert_eq!(bots::needs_you_count(&state, now), 0);
 }
 
 /// docs/design/plan-asks.md on the desktop: a plan's question reaches Needs

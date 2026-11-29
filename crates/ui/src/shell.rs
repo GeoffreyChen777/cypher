@@ -383,6 +383,9 @@ fn copy_surface_selection(cx: &mut App) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
     Devices,
+    /// End-to-end encrypted chats: keys, recovery passphrase, the default
+    /// for new chats (docs/design/e2e-chats.md §11).
+    Encryption,
     /// Which harnesses the composer offers (enable/disable toggles).
     Harnesses,
     Providers,
@@ -416,7 +419,12 @@ impl SettingsSection {
     pub const CLIENT_SETTINGS: [Self; 3] = [Self::Appearance, Self::Notifications, Self::Shortcuts];
     // Registry and archived conversations span the workspace, not the selected
     // host. Keep them separate from both host configuration and UI preferences.
-    pub const WORKSPACE_SETTINGS: [Self; 3] = [Self::Devices, Self::Memory, Self::Archived];
+    pub const WORKSPACE_SETTINGS: [Self; 4] = [
+        Self::Devices,
+        Self::Encryption,
+        Self::Memory,
+        Self::Archived,
+    ];
     pub const NAV_GROUPS: [(&'static str, &'static [Self]); 3] = [
         ("Device settings", &Self::DEVICE_SETTINGS),
         ("Client settings", &Self::CLIENT_SETTINGS),
@@ -424,8 +432,9 @@ impl SettingsSection {
     ];
 
     #[cfg(test)]
-    pub const ALL: [SettingsSection; 13] = [
+    pub const ALL: [SettingsSection; 14] = [
         SettingsSection::Devices,
+        SettingsSection::Encryption,
         SettingsSection::Harnesses,
         SettingsSection::Providers,
         SettingsSection::Subagents,
@@ -445,6 +454,7 @@ impl SettingsSection {
     pub fn label(self) -> &'static str {
         match self {
             SettingsSection::Devices => "Devices",
+            SettingsSection::Encryption => "Encryption",
             SettingsSection::Harnesses => "Agents",
             SettingsSection::Providers => "Providers",
             SettingsSection::Titles => "Automatic titles",
@@ -1149,6 +1159,7 @@ struct ShellMenus {
 /// trip), their subscriptions, and the first-run setup overlay.
 struct SettingsPages {
     devices: Option<Entity<DevicesPage>>,
+    encryption: Option<Entity<crate::settings::encryption::EncryptionPage>>,
     archived: Option<Entity<ArchivedPage>>,
     appearance: Option<Entity<AppearancePage>>,
     notifications: Option<Entity<NotificationsPage>>,
@@ -1195,6 +1206,9 @@ struct ShellDialogs {
     bot: Option<bots::BotDialog>,
     /// Bot id awaiting delete confirmation.
     delete_bot: Option<String>,
+    /// "Encrypt this chat / workspace?": what, and the chat whose row
+    /// carries the request (a workspace's own chat for a workspace).
+    encrypt: Option<(crate::encryption::EncryptTarget, String)>,
 }
 
 impl ShellDialogs {
@@ -1211,6 +1225,7 @@ impl ShellDialogs {
             add_space,
             bot,
             delete_bot,
+            encrypt,
         } = self;
         rename_chat.is_some()
             || delete_chat.is_some()
@@ -1222,6 +1237,7 @@ impl ShellDialogs {
             || add_space.is_some()
             || bot.is_some()
             || delete_bot.is_some()
+            || encrypt.is_some()
     }
 }
 
@@ -1669,6 +1685,7 @@ impl Shell {
             nav,
             pages: SettingsPages {
                 devices: None,
+                encryption: None,
                 archived: None,
                 appearance: None,
                 notifications: None,
@@ -1874,6 +1891,7 @@ impl Shell {
         {
             Some("settings") => Route::Settings(SettingsSection::Harnesses),
             Some("settings/devices") => Route::Settings(SettingsSection::Devices),
+            Some("settings/encryption") => Route::Settings(SettingsSection::Encryption),
             Some("settings/providers") => Route::Settings(SettingsSection::Providers),
             Some("settings/titles") => Route::Settings(SettingsSection::Titles),
             Some("settings/harnesses") => Route::Settings(SettingsSection::Harnesses),

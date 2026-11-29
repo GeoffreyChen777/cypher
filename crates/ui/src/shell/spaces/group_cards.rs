@@ -263,6 +263,7 @@ impl Shell {
                                     status: *status,
                                     selected: is_selected,
                                     pinned: chat.pinned,
+                                    encrypted: chat.encrypted(),
                                     nested: !flat,
                                 },
                                 theme,

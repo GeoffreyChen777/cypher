@@ -202,6 +202,10 @@ impl BoardUi {
 pub(super) enum Need {
     Chat,
     Record(cypher_proto::NeedsYou),
+    /// A receive-only device waits for the owner to allow it the key
+    /// (docs/design/e2e-chats.md §3.5, the design's `DeviceKey`): account
+    /// state, not a workspace's, so every workspace's card lists it.
+    DeviceKey(String),
 }
 
 /// Whether `chat_id` waits on an answer: its own question or one in a
@@ -234,6 +238,14 @@ pub(super) fn bot_needs(
                 .needs_you(&bot.id, |chat_id| chat_asking(state, &tree, chat_id, now))
                 .into_iter()
                 .map(Need::Record),
+        )
+        .chain(
+            crate::encryption::device_key_needs(
+                state.encryption.as_ref(),
+                &state.device_keys_put_off,
+            )
+            .into_iter()
+            .map(|device| Need::DeviceKey(device.device_id.clone())),
         )
         .collect()
 }
@@ -309,7 +321,7 @@ impl Shell {
             .cloned()
     }
 
-    fn close_bot_menu(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_bot_menu(&mut self, cx: &mut Context<Self>) {
         if self.menus.bot.begin_close() {
             popover::reap_popup(cx, |shell: &mut Self| &mut shell.menus.bot);
             cx.notify();
@@ -623,6 +635,24 @@ impl Shell {
         let (bot_id, position) = self.menus.bot.get().cloned()?;
         let closing = self.menus.bot.closing_since();
         let (open_id, edit_id, delete_id) = (bot_id.clone(), bot_id.clone(), bot_id.clone());
+        // Encrypting a workspace is asked on its own chat's row: its host
+        // converts the chat, its topics and records as one (§9.4).
+        let encryption = {
+            let state = self.state.read(cx);
+            state
+                .bots
+                .iter()
+                .find(|b| b.id == bot_id)
+                .and_then(|b| state.chats.iter().find(|c| c.id == b.chat_id))
+                .and_then(|chat| {
+                    crate::encryption::menu_action(
+                        chat,
+                        state.encryption.as_ref(),
+                        state.local_device_id.as_deref(),
+                    )
+                    .map(|action| (action, chat.id.clone()))
+                })
+        };
         let menu = popover::popover_card(theme)
             .w(px(170.0))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_bot_menu(cx)))
@@ -649,6 +679,16 @@ impl Shell {
                     .child(icon(icons::PEN).size(px(16.0)).text_color(theme.text_muted))
                     .child(SharedString::from("Settings…")),
             )
+            .when_some(encryption, |menu, (action, chat_id)| {
+                menu.child(self.encrypt_menu_row(
+                    "bot-menu-encrypt",
+                    crate::encryption::EncryptTarget::Workspace,
+                    action,
+                    chat_id,
+                    theme,
+                    cx,
+                ))
+            })
             .child(popover::menu_separator())
             .child(
                 popover::menu_row(theme, false, format!("bot-menu-delete-{bot_id}"))

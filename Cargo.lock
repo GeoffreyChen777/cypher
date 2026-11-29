@@ -2051,6 +2051,7 @@ dependencies = [
  "block",
  "chrono",
  "cypher-doc",
+ "cypher-e2e",
  "cypher-engine",
  "cypher-env",
  "cypher-harness",

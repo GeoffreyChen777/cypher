@@ -111,6 +111,10 @@ enum NeedKind {
     Review {
         id: String,
     },
+    /// A receive-only device asks for the key (Allow / Not now).
+    DeviceKey {
+        device_id: String,
+    },
 }
 
 /// One Needs you item as the card's row and the page's card draw it.
@@ -307,6 +311,25 @@ fn need_items(state: &crate::state::AppState, bot: &Bot, needs: Vec<Need>) -> Ve
                     at: Some(super::items::at(exchange.asked_at)),
                     waiting: false,
                     kind: NeedKind::Review { id },
+                })
+            }
+            Need::DeviceKey(device_id) => {
+                let device = state
+                    .encryption
+                    .as_ref()?
+                    .devices
+                    .iter()
+                    .find(|d| d.device_id == device_id)?;
+                Some(NeedItem {
+                    key: format!("device-key-{device_id}"),
+                    glyph: icons::LOCK,
+                    title: crate::encryption::device_key_title(device),
+                    source: "Encryption".into(),
+                    at: device
+                        .seen_at
+                        .and_then(|at| chrono::DateTime::from_timestamp_millis(at as i64)),
+                    waiting: false,
+                    kind: NeedKind::DeviceKey { device_id },
                 })
             }
         })
@@ -614,6 +637,45 @@ impl Shell {
                 .filter(|need| **need != Need::Chat)
                 .count()
         })
+    }
+
+    /// Allow a receive-only device the account key (its Needs you card):
+    /// the engine writes its envelope, and the next encryption frame takes
+    /// the card away.
+    pub(in crate::shell) fn allow_device_key(&mut self, device_id: String, cx: &mut Context<Self>) {
+        self.board.needs_decided = true;
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        let state = self.state.downgrade();
+        cx.spawn(async move |this, cx| {
+            let result = engine
+                .client()
+                .call(
+                    cypher_rpc::methods::ALLOW_DEVICE_KEY,
+                    serde_json::json!({ "deviceId": device_id }),
+                )
+                .await;
+            match result.map(serde_json::from_value::<cypher_proto::EncryptionState>) {
+                Ok(Ok(fresh)) => {
+                    state
+                        .update(cx, |state, cx| {
+                            state.apply_encryption(fresh);
+                            cx.notify();
+                        })
+                        .ok();
+                }
+                Ok(Err(_)) => {}
+                Err(err) => {
+                    this.update(cx, |this, cx| {
+                        this.sidebar.notice = Some(format!("Allow failed: {err}").into());
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            }
+        })
+        .detach();
     }
 
     /// Decide a record's card on the page (a plan, an action): the
@@ -1118,6 +1180,34 @@ impl Shell {
                         }),
                     ),
                 )))
+            }
+            NeedKind::DeviceKey { device_id } => {
+                let (allow, later) = (device_id.clone(), device_id.clone());
+                NeedContent::of(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(card_copy(crate::encryption::DEVICE_KEY_BODY, theme))
+                        .child(
+                            card_actions()
+                                .child(
+                                    quiet_button(&format!("{key}-later"), "Not now", theme)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.board.needs_decided = true;
+                                            this.state.update(cx, |state, cx| {
+                                                state.device_keys_put_off.insert(later.clone());
+                                                cx.notify();
+                                            });
+                                        })),
+                                )
+                                .child(
+                                    primary_button(&format!("{key}-allow"), "Allow", theme)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.allow_device_key(allow.clone(), cx)
+                                        })),
+                                ),
+                        ),
+                )
             }
             NeedKind::Asking { chat_id } => {
                 self.asking_content(key, chat_id, room, theme, window, cx)

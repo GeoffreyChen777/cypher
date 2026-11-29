@@ -41,6 +41,8 @@ struct BotLine {
     /// list and the logo show it too.
     unread: bool,
     online: bool,
+    /// Its own chat is end-to-end encrypted (and with it its topics).
+    encrypted: bool,
 }
 
 /// What needs the owner, by kind ([`bot_needs`]), for the logo's tooltip.
@@ -50,6 +52,9 @@ struct NeedTally {
     approvals: usize,
     questions: usize,
     reviews: usize,
+    /// Devices to allow the key: the same items in every workspace, so a
+    /// sum across workspaces counts them once.
+    devices: usize,
 }
 
 impl NeedTally {
@@ -63,13 +68,14 @@ impl NeedTally {
                     tally.questions += 1
                 }
                 Need::Record(cypher_proto::NeedsYou::Review(_)) => tally.reviews += 1,
+                Need::DeviceKey(_) => tally.devices += 1,
             }
         }
         tally
     }
 
     fn total(&self) -> usize {
-        self.plans + self.approvals + self.questions + self.reviews
+        self.plans + self.approvals + self.questions + self.reviews + self.devices
     }
 
     /// "1 plan to approve · 2 questions": each kind with a count, in a
@@ -80,6 +86,7 @@ impl NeedTally {
             (self.approvals, "action to approve", "actions to approve"),
             (self.questions, "question", "questions"),
             (self.reviews, "answer to review", "answers to review"),
+            (self.devices, "device to allow", "devices to allow"),
         ];
         kinds
             .into_iter()
@@ -97,6 +104,7 @@ impl std::iter::Sum for NeedTally {
             approvals: a.approvals + b.approvals,
             questions: a.questions + b.questions,
             reviews: a.reviews + b.reviews,
+            devices: a.devices.max(b.devices),
         })
     }
 }
@@ -257,11 +265,16 @@ fn bot_is_working(records: &cypher_proto::BotRecords, bot_id: &str) -> bool {
 /// What needs the owner in bots other than `current` (every bot from the
 /// projects view, `None`).
 fn needs_elsewhere(lines: &[BotLine], current: Option<&str>) -> NeedTally {
-    lines
+    let mut tally: NeedTally = lines
         .iter()
         .filter(|line| Some(line.bot.id.as_str()) != current)
         .map(|line| line.needs)
-        .sum()
+        .sum();
+    // A device to allow is on the current workspace's own card too.
+    if current.is_some() {
+        tally.devices = 0;
+    }
+    tally
 }
 
 /// The names of the bots other than `current` whose owner chat is unread.
@@ -309,6 +322,7 @@ fn bot_line(state: &crate::state::AppState, bot: &Bot, now: chrono::DateTime<Utc
         unread: chat.is_some_and(|c| c.is_user_facing())
             && chat_status == Some(ChatIndicator::Completed),
         online: state.device_online(&bot.host_device_id, now),
+        encrypted: chat.is_some_and(cypher_proto::Chat::encrypted),
         bot: bot.clone(),
     }
 }
@@ -539,6 +553,15 @@ impl Shell {
                         .truncate()
                         .child(SharedString::from(transcript::single_line(&line.bot.name))),
                 )
+                // Its chat and topics are end-to-end encrypted.
+                .when(line.encrypted, |el| {
+                    el.child(
+                        icon(icons::LOCK)
+                            .size(px(10.0))
+                            .flex_none()
+                            .text_color(theme.text_muted.opacity(0.7)),
+                    )
+                })
         });
         let badge = (waiting > 0).then(|| {
             let tip: SharedString = waiting_tip.into();
@@ -882,7 +905,26 @@ mod tests {
             },
             unread: false,
             online: true,
+            encrypted: false,
         }
+    }
+
+    #[test]
+    fn a_device_to_allow_counts_once_and_not_as_elsewhere_from_a_workspace() {
+        let with_device = |name: &str| BotLine {
+            needs: NeedTally {
+                devices: 1,
+                ..Default::default()
+            },
+            ..line(name, 0)
+        };
+        let lines = [with_device("A"), with_device("B"), line("C", 2)];
+        let all = needs_elsewhere(&lines, None);
+        assert_eq!(all.total(), 3);
+        assert_eq!(all.summary(), "2 questions · 1 device to allow");
+        let from_a = needs_elsewhere(&lines, Some("a"));
+        assert_eq!(from_a.devices, 0);
+        assert_eq!(from_a.total(), 2);
     }
 
     #[test]

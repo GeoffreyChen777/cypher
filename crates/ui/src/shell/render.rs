@@ -402,6 +402,7 @@ impl Shell {
     ) -> AnyElement {
         let section_icon = |item: SettingsSection| match item {
             SettingsSection::Devices => icons::MONITOR,
+            SettingsSection::Encryption => icons::LOCK,
             SettingsSection::Harnesses => icons::WIDGET,
             SettingsSection::Providers => icons::KEY_MINIMALISTIC,
             SettingsSection::Titles => icons::TUNING,
@@ -604,6 +605,7 @@ impl Shell {
             status,
             selected,
             pinned,
+            encrypted,
             nested,
         } = row;
         let corner = chat_row_corner(time_ago, status, self.pulse_ticker.entity_id(), theme);
@@ -719,6 +721,14 @@ impl Shell {
                                 .text_size(px(10.5))
                                 .text_color(theme.text_muted.opacity(0.65))
                                 .child(SharedString::from(by)),
+                        )
+                    })
+                    .when(encrypted, |el| {
+                        el.child(
+                            icon(icons::LOCK)
+                                .size(px(11.0))
+                                .flex_none()
+                                .text_color(subline),
                         )
                     })
                     .when(pinned, |el| {
@@ -1116,6 +1126,8 @@ pub(super) struct ChatRow {
     pub status: ChatIndicator,
     pub selected: bool,
     pub pinned: bool,
+    /// End-to-end encrypted: the lock, in the row's quiet ink.
+    pub encrypted: bool,
     pub nested: bool,
 }
 

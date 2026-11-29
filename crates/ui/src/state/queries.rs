@@ -593,6 +593,7 @@ impl AppState {
         self.spaces_synced = false;
         self.bots_synced = false;
         self.bot_records = Default::default();
+        self.encryption = None;
         self.transcript.clear();
         self.commands.clear();
         self.echoes.clear();

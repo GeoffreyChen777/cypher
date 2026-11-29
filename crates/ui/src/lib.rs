@@ -9,6 +9,7 @@ mod changes;
 mod command_outcome;
 mod comment_popup;
 mod composer;
+mod encryption;
 mod files;
 mod history;
 mod kit;

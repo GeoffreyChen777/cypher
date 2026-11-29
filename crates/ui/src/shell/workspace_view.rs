@@ -1071,12 +1071,13 @@ impl Shell {
     ) -> AnyElement {
         let theme = Theme::of(cx).clone();
         let now = Utc::now();
-        let (title, harness, status, target, by_bot): (
+        let (title, harness, status, target, by_bot, encrypted): (
             SharedString,
             Option<cypher_proto::HarnessId>,
             ChatIndicator,
             Option<SharedString>,
             Option<String>,
+            bool,
         ) = {
             let state = self.state.read(cx);
             match tab
@@ -1103,6 +1104,12 @@ impl Shell {
                             transcript::single_line(&step.title)
                         ))
                     });
+                    // An encrypted chat's tooltip says what the lock means.
+                    let lock = if chat.encrypted() {
+                        format!("\n{}", crate::encryption::lock_explanation(device))
+                    } else {
+                        String::new()
+                    };
                     (
                         transcript::single_line(
                             &chat.title.clone().unwrap_or_else(|| "New session".into()),
@@ -1110,11 +1117,22 @@ impl Shell {
                         .into(),
                         chat.config.as_ref().map(|c| c.harness),
                         state.display_status_for(chat, now),
-                        Some(format!("{folder} @ {device}{}", started.unwrap_or_default()).into()),
+                        Some(
+                            format!("{folder} @ {device}{}{lock}", started.unwrap_or_default())
+                                .into(),
+                        ),
                         by_bot,
+                        chat.encrypted(),
                     )
                 }
-                None => ("New session".into(), None, ChatIndicator::Idle, None, None),
+                None => (
+                    "New session".into(),
+                    None,
+                    ChatIndicator::Idle,
+                    None,
+                    None,
+                    false,
+                ),
             }
         };
         let drag = TabDrag::new(tab.clone(), title.clone(), harness);
@@ -1222,6 +1240,14 @@ impl Shell {
                     })
                     .child(title),
             )
+            .when(encrypted, |el| {
+                el.child(
+                    icon(icons::LOCK)
+                        .size(px(11.0))
+                        .flex_none()
+                        .text_color(theme.text_muted.opacity(0.7)),
+                )
+            })
             .when_some(by_bot, |el, by| {
                 el.child(
                     div()

@@ -305,6 +305,14 @@ pub struct AppState {
     /// until Approve confirms one ([`crate::plan_level`]); the card and
     /// the plan's page share them.
     pub plan_level_picks: HashMap<String, cypher_proto::SandboxLevel>,
+    /// This device's end-to-end encryption state (`WatchEncryptionState`,
+    /// docs/design/e2e-chats.md §11); `None` until a frame lands, and for
+    /// good on an engine without keys (a local workspace, signed out).
+    pub encryption: Option<cypher_proto::EncryptionState>,
+    /// Devices whose "can't read encrypted chats" Needs you item the owner
+    /// put off with Not now ([`crate::encryption::device_key_needs`]), for
+    /// this run of the app.
+    pub device_keys_put_off: HashSet<String>,
     /// The project the new-session canvas mints into. Healed by
     /// [`Self::apply_spaces`] when the row vanishes; selecting a chat implies
     /// its project.
@@ -561,6 +569,8 @@ impl AppState {
             bots: Vec::new(),
             bot_records: Default::default(),
             plan_level_picks: HashMap::new(),
+            encryption: None,
+            device_keys_put_off: HashSet::new(),
             selected_space: None,
             no_project: false,
             scratch_pending: false,
@@ -627,6 +637,8 @@ impl AppState {
         seed.bots = m.bots.clone();
         seed.bot_records = m.bot_records.clone();
         seed.bots_synced = m.bots_synced;
+        seed.encryption = m.encryption.clone();
+        seed.device_keys_put_off = m.device_keys_put_off.clone();
         seed.chats_synced = m.chats_synced;
         seed.spaces_synced = m.spaces_synced;
         seed.update = m.update.clone();
@@ -745,6 +757,8 @@ impl AppState {
             sessions,
             bots,
             bot_records,
+            encryption,
+            device_keys_put_off,
             local_device_id,
             data_dir,
             update,
