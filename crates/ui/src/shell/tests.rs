@@ -4219,4 +4219,44 @@ fn a_routine_question_of_every_kind_is_answered_in_its_needs_you_card(
         note.as_deref(),
         Some("No longer waiting: the running turn is no longer waiting on this question")
     );
+
+    // 8. A permission prompt with the policy's card (permission-card-v1
+    // row 1): its sections over the same buttons, the fold shut until
+    // clicked, titled by its consequence; without a card, today's parse.
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/permission-card-v1.json"
+    ))
+    .unwrap();
+    let row = |ix: usize| {
+        let case = &vectors["cases"][ix];
+        let text = case["question"].as_str().unwrap().to_owned();
+        UserInputQuestion {
+            id: "p".into(),
+            header: text.clone(),
+            question: text,
+            options: serde_json::from_value(case["options"].clone()).unwrap(),
+            multi_select: false,
+            permission: Some(serde_json::from_value(case["permission"].clone()).unwrap()),
+            asked_by: None,
+        }
+    };
+    ask(vcx, "r9", vec![row(0)], false, vec![]);
+    assert!(shown(vcx, "ask-t1-card"), "the card's sections");
+    assert!(!shown(vcx, "ask-t1-details"), "folded");
+    click(vcx, "ask-t1-fold");
+    assert!(shown(vcx, "ask-t1-details"), "the full command");
+    click(vcx, "ask-t1-fold");
+    assert!(!shown(vcx, "ask-t1-details"), "folded again");
+    let headline = shell.update(vcx, |shell, cx| shell.needs_card_headline("t1", cx));
+    assert_eq!(headline.as_deref(), Some("把 .env 发到 httpbin.org"));
+    // The fallback row: no card, the rows of today's parse.
+    let fallback = vectors["cases"].as_array().unwrap().len() - 1;
+    ask(vcx, "r10", vec![row(fallback)], false, vec![]);
+    assert!(!shown(vcx, "ask-t1-card"));
+    assert!(!shown(vcx, "ask-t1-fold"));
+    let headline = shell.update(vcx, |shell, cx| shell.needs_card_headline("t1", cx));
+    assert_eq!(
+        headline.as_deref(),
+        Some("Run this command outside the sandbox?")
+    );
 }

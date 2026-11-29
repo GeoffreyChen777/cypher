@@ -47,6 +47,7 @@ pub use mentions::*;
 mod comments;
 pub(crate) mod goal;
 pub mod permission_card;
+pub(crate) mod permission_draw;
 pub(crate) mod question_card;
 mod render;
 mod send;
@@ -749,6 +750,9 @@ pub struct Composer {
     /// chrome, which the body yields room to.
     wizard_total_height: Rc<std::cell::Cell<f32>>,
     wizard_body_height: Rc<std::cell::Cell<f32>>,
+    /// The permission card whose fold is open (its request, page and part
+    /// key): a new request starts folded.
+    permission_fold: Option<Arc<str>>,
     /// Set on every session/route change: flips committed before this instant
     /// SNAP instead of morphing (see [`ROUTE_SNAP_MS`]).
     route_snap_until: Option<Instant>,
@@ -1085,6 +1089,7 @@ impl Composer {
             available_height: None,
             wizard_total_height: Rc::default(),
             wizard_body_height: Rc::default(),
+            permission_fold: None,
             route_snap_until: None,
             _observe: observe,
             _pickers_observe: pickers_observe,

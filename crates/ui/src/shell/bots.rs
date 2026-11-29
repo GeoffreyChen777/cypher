@@ -103,6 +103,9 @@ pub(super) struct BoardUi {
     /// objective being typed and what came of the last action
     /// (`needs::CardGoal`).
     goals: std::collections::HashMap<String, needs::CardGoal>,
+    /// The permission cards of the Needs you page whose fold is open, by
+    /// request id.
+    permission_folds: std::collections::HashSet<String>,
     /// What the cards answered, for tests (no engine takes it there).
     #[cfg(test)]
     sent_answers: Vec<(String, String, Vec<cypher_proto::UserInputAnswer>)>,

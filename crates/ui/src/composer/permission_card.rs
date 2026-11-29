@@ -5,8 +5,13 @@
 //! block last. A request is recognised by its "Deny and stop" option, which
 //! only the extension offers; anything that does not parse stays an ordinary
 //! question.
+//!
+//! A Runtime with the permission card (docs/design/permission-card.md) sends
+//! its sections beside the question (`PermissionPrompt.card`): [`card_view`]
+//! is the one rule both desktop cards draw from (§6.1), and the plain-text
+//! [`parse`] stays the fallback for a Runtime without it (§6.3).
 
-use cypher_proto::UserInputQuestion;
+use cypher_proto::{CardSegment, PermissionCard, UserInputQuestion};
 
 use super::split_question_context;
 
@@ -97,6 +102,122 @@ impl PermissionRequest {
 
     pub fn sentences(&self) -> impl Iterator<Item = &Fact> {
         self.facts.iter().filter(|fact| fact.kind.label().is_none())
+    }
+}
+
+/// The risk line's tone: neutral ink, or the muted warning tone of a floor
+/// case (one the policy never approves automatically), the card's only colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardTone {
+    Neutral,
+    Warning,
+}
+
+impl CardTone {
+    #[cfg(test)]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Neutral => "neutral",
+            Self::Warning => "warning",
+        }
+    }
+}
+
+/// The dot ahead of the risk label.
+pub const RISK_DOT: &str = "● ";
+
+/// A permission card's sections in the order the desktop draws them (design
+/// §6.1): the risk label, the consequence, why it asks, how it relates to the
+/// owner's request, then a collapsed fold titled with what the kept option
+/// allows, holding the full command, paths or input (marked) and a write's
+/// change. All of it is the card's own text in one language; nothing is
+/// worded here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardView {
+    pub tone: CardTone,
+    /// The risk label, without the dot.
+    pub risk: String,
+    pub title: Vec<CardSegment>,
+    pub why: Vec<CardSegment>,
+    /// Paragraphs; empty when there is nothing to relate.
+    pub relation: Vec<Vec<CardSegment>>,
+    pub fold: Vec<CardSegment>,
+    pub details: Vec<CardSegment>,
+    pub change: Option<String>,
+}
+
+/// The card as the desktop shows it: in the card's language, else English.
+pub fn card_view(card: &PermissionCard) -> CardView {
+    card_view_in(card, &card.lang)
+}
+
+/// The card in `lang` (`zh`, `en`), else English.
+pub fn card_view_in(card: &PermissionCard, lang: &str) -> CardView {
+    let text = match (lang, &card.text.zh) {
+        ("zh", Some(zh)) => zh,
+        _ => &card.text.en,
+    };
+    CardView {
+        tone: if card.floor.is_some() {
+            CardTone::Warning
+        } else {
+            CardTone::Neutral
+        },
+        risk: text.risk.clone(),
+        title: text.title.clone(),
+        why: text.why.clone(),
+        relation: text
+            .relation
+            .iter()
+            .filter(|paragraph| !paragraph.is_empty())
+            .cloned()
+            .collect(),
+        fold: text.fold.clone(),
+        details: card.details.body.clone(),
+        change: card
+            .details
+            .change
+            .clone()
+            .filter(|change| !change.trim().is_empty()),
+    }
+}
+
+/// Segments as plain text: what a copy, a headline or a tooltip reads.
+pub fn plain(segments: &[CardSegment]) -> String {
+    segments
+        .iter()
+        .map(|segment| segment.text.as_str())
+        .collect()
+}
+
+/// Segments in the vectors' flat form: code in backticks, marked spans in
+/// brackets, labels as they read.
+#[cfg(test)]
+pub fn flat(segments: &[CardSegment]) -> String {
+    segments
+        .iter()
+        .map(|segment| {
+            if segment.mark.is_some() {
+                format!("[{}]", segment.text)
+            } else if segment.code {
+                format!("`{}`", segment.text)
+            } else {
+                segment.text.clone()
+            }
+        })
+        .collect()
+}
+
+/// What a mark says about its span, for the tooltip (design §5.5).
+pub fn mark_label(mark: &str) -> &'static str {
+    match mark {
+        "sensitive" => "Sensitive or secret file",
+        "outside-host" => "A host beyond this machine",
+        "outside-path" => "Outside the project folders",
+        "permission-system" => "Part of the permission system",
+        "other-task" => "Another chat's or task's work",
+        "remote" => "On a remote",
+        _ => "Marked",
     }
 }
 
@@ -262,6 +383,134 @@ pub fn parse(question: &UserInputQuestion, prompt: &str) -> Option<PermissionReq
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The vectors (docs/design/permission-card.md §9): every card row's
+    /// sections, in both languages, are what the card view draws; the
+    /// fallback row reads through today's parse.
+    fn vectors() -> serde_json::Value {
+        serde_json::from_str(include_str!(
+            "../../../../protocol/vectors/permission-card-v1.json"
+        ))
+        .expect("permission-card-v1.json")
+    }
+
+    fn case_question(case: &serde_json::Value) -> UserInputQuestion {
+        let text = case["question"].as_str().unwrap().to_owned();
+        UserInputQuestion {
+            id: "q".into(),
+            header: text.clone(),
+            question: text,
+            options: serde_json::from_value(case["options"].clone()).unwrap(),
+            multi_select: false,
+            permission: Some(serde_json::from_value(case["permission"].clone()).unwrap()),
+            asked_by: None,
+        }
+    }
+
+    #[test]
+    fn the_card_view_draws_every_vector_row_in_both_languages() {
+        let vectors = vectors();
+        let mut drawn = 0;
+        for case in vectors["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let question = case_question(case);
+            let Some(card) = question.permission.as_ref().unwrap().card.as_ref() else {
+                continue;
+            };
+            assert!(
+                parse(&question, &question.question).is_some(),
+                "{name}: a carded prompt is still a permission request"
+            );
+            for lang in ["en", "zh"] {
+                let want = &case["lines"][lang];
+                let view = card_view_in(card, lang);
+                let relation: Vec<String> = view.relation.iter().map(|p| flat(p)).collect();
+                let got = serde_json::json!({
+                    "risk": format!("{RISK_DOT}{}", view.risk),
+                    "tone": view.tone.name(),
+                    "title": flat(&view.title),
+                    "why": flat(&view.why),
+                    "relation": relation,
+                    "fold": flat(&view.fold),
+                    "details": flat(&view.details),
+                });
+                let mut want = want.clone();
+                if let Some(change) = want.as_object_mut().unwrap().remove("change") {
+                    assert_eq!(
+                        view.change.as_deref(),
+                        change.as_str(),
+                        "{name} ({lang}): change"
+                    );
+                }
+                assert_eq!(got, want, "{name} ({lang})");
+            }
+            // Shown: the card's own language.
+            assert_eq!(
+                card_view(card),
+                card_view_in(card, &card.lang),
+                "{name}: shown in its language"
+            );
+            drawn += 1;
+        }
+        assert_eq!(drawn, 9, "every card row");
+    }
+
+    #[test]
+    fn a_card_without_chinese_shows_english() {
+        let vectors = vectors();
+        let case = &vectors["cases"][0];
+        let mut question = case_question(case);
+        let card = question.permission.as_mut().unwrap().card.as_mut().unwrap();
+        assert_eq!(card.lang, "zh");
+        let english = card_view_in(card, "en");
+        card.text.zh = None;
+        assert_eq!(card_view(card), english);
+        assert_eq!(card_view(card).tone, CardTone::Warning, "a floor case");
+    }
+
+    #[test]
+    fn the_fallback_row_reads_through_todays_parse() {
+        let vectors = vectors();
+        let case = vectors["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["permission"].get("card").is_none())
+            .expect("the fallback row");
+        let question = case_question(case);
+        assert!(question.permission.as_ref().unwrap().card.is_none());
+        let request = parse(&question, &question.question).expect("a permission request");
+        let want = &case["fallback"];
+        assert_eq!(request.question, want["question"].as_str().unwrap());
+        let rows: Vec<(String, String)> = request
+            .rows()
+            .map(|fact| (fact.kind.label().unwrap().to_owned(), fact.value.clone()))
+            .collect();
+        let sentences: Vec<(String, String)> = request
+            .sentences()
+            .map(|fact| (format!("{:?}", fact.kind), fact.value.clone()))
+            .collect();
+        assert_eq!(serde_json::to_value(rows).unwrap(), want["rows"]);
+        assert_eq!(serde_json::to_value(sentences).unwrap(), want["sentences"]);
+        assert_eq!(serde_json::to_value(&request.block).unwrap(), want["block"]);
+        assert_eq!(request.serious, want["serious"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn a_card_that_does_not_decode_falls_back_to_the_parse() {
+        let vectors = vectors();
+        let case = &vectors["cases"][0];
+        let mut permission = case["permission"].clone();
+        permission["card"]["text"] = serde_json::json!("not sections");
+        let mut question = case_question(case);
+        question.permission = Some(serde_json::from_value(permission).unwrap());
+        assert!(question.permission.as_ref().unwrap().card.is_none());
+        let request = parse(&question, &question.question).expect("today's parse");
+        assert_eq!(
+            request.question,
+            "Run this dangerous command outside the sandbox?"
+        );
+    }
 
     fn question(prompt: &str, options: &[&str]) -> UserInputQuestion {
         UserInputQuestion {
