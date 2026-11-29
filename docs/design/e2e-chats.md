@@ -1462,6 +1462,57 @@ written back by the chat writers:
 Any other string decodes as `Other` and shows nothing (a newer state). iOS reads the
 registry row itself, so it applies the same table to `e2e.state` / `encryptRequestedAt`.
 
+**Engine changes the desktop needed** (commit `77ac70b9`):
+
+- `keyring::device_statuses` is the pure rule behind `EncryptionState.devices`. A member
+  whose registry hello lacks `e2e1` now reads `olderCypher` even while it holds an envelope:
+  full-control members are handed one automatically, so a shipped iPhone in the group used
+  to read `canRead` while it couldn't open anything.
+- `publishedVersion` also counts key records this device can't verify. It is display only
+  (nothing trusts it): a device outside the group read "Encryption is off" next to chats
+  marked encrypted.
+- `UnlockEncryption` on a device outside the group answers "Pair this device with your
+  others first: until then it can't check your recovery record." (`UNLOCK_NEEDS_PAIRING`)
+  instead of `signer_not_member`. Device trust adopts the server's chain only through a
+  pairing welcome, so such a device has no chain to verify the recovery record against.
+
+**Desktop UI** (`crates/ui`; the rules and wording in `src/encryption.rs`, pure and
+unit-tested; commit `b76fb307`):
+
+| Where | What |
+|---|---|
+| `AppState.encryption` | `WatchEncryptionState`, with the update watch's capped backoff (a local or signed-out engine doesn't serve it); copied into project windows and session contexts |
+| Settings → Encryption (`settings/encryption.rs`) | Status: title + one line ("This device holds the key.", "… doesn't have the key yet …", "… isn't paired with your others yet …"). Off: **Turn on encryption** opens one dialog that sets the recovery passphrase with it (typed twice or **Suggest one**, shown once as a copyable code; the engine's 12-character rule via `cypher_e2e::recovery::validate`). On: Recovery passphrase (**Check** = `UnlockEncryption`, **Change**/**Set**), **Encrypt new chats** switch (`SetNewChatsEncrypted`; shown only while the switch isn't `off`) with one line per device that blocks the default (§8.2 wording, devices outside the group named from their registry row), **Rotate keys**. Locked (member): **Unlock with recovery passphrase**. Wrong passphrase: the engine's "That passphrase doesn't open your keys." under the field |
+| Settings → Devices | each row's key standing in its meta line (lock glyph, neutral ink): "Reads encrypted chats", "Waiting for the key", "Can't read encrypted chats", "Older Cypher: can't read encrypted chats", "Not in your device group"; **Allow** (`AllowDeviceKey`) on a receive-only member when this device may hand out the key |
+| Needs you | `Need::DeviceKey(device)` (a UI-side need, not `cypher_proto::NeedsYou`: it is account state, not a workspace record) on every workspace's card while a receive-only member lacks the key and this device can allow it: **Not now** (puts it off for this run of the app) / **Allow**. Counted once in the logo's "other workspaces" tally |
+| Lock mark | neutral ink: sidebar row (beside the pin), tab (its tooltip adds "End-to-end encrypted. Cloudflare and the Cypher server can't read this chat. ‹host› and the model provider can."), the workspace's tag in the sidebar (its own chat's mark; topics follow it) |
+| New-session canvas | under the target selectors: the lock and "End-to-end encrypted" when the account default encrypts; an "Encrypted" switch while the default is plaintext and the write path is on; "‹host› can't read encrypted chats yet" when the default encrypts but the host can't (then `createChat {encrypted:false}`). `createChat` carries what the canvas showed |
+| Menus | chat row: **Encrypt this chat…** (not on workspace chats or children); workspace tag: **Encrypt this workspace…**, which is `encryptChat` on the workspace's own chat (no `bots` request field: step 5 treats a request on `bots.chatId` as the whole workspace, §9.4). Both open a one-time explanation naming each device on an older Cypher. While requested: **Cancel encryption** (`cancelEncryptChat`) and the strip under the transcript says "Encryption requested. ‹host› encrypts it once it can convert chats." ("Encrypting…" while converting) |
+| A chat this device can't open | instead of an empty transcript: the lock, "Encrypted", "Waiting for one of your devices to share the key." + **Unlock with recovery passphrase** (member), or "This device isn't paired with your others yet. Pair it to get the key." + **Pair this device** (outside the group); its composer is hidden |
+
+**CLI** (`apps/cypher/src/e2e_cli.rs`, commit `3594ea10`): `cypher e2e [status]`, `setup
+[--suggest]`, `unlock`, `change-passphrase [--suggest]`, `allow <device>`, `rotate`,
+`new-chats on|off`. Passphrases without echo on a terminal, or one stdin line
+(`printf '%s\n' "$PASS" | cypher e2e unlock`), for the step-5 live test and Linux.
+
+**Seen on a private dev instance** against a local `wrangler dev` (`E2E_NEW_CHATS=manual`):
+turning encryption on (dialog, short-passphrase hint, suggested passphrase), Settings on,
+wrong passphrase on Check, the canvas switch and the default-encrypted line, an encrypted
+chat's lock in the sidebar and tab (tooltip), Encrypt this chat → confirmation →
+`encryptRequestedAt` written (the menu turns to Cancel), the Devices key line, the
+blocking-device line, the workspace tag's lock, and on a second, unpaired instance the
+stand-in title "加密聊天", the locked chat and the Locked status. `cypher e2e status` and
+`unlock` ran against both engines.
+
+**Left for step 5:** conversion (requests stay requested); a device outside the group
+can't unlock with the passphrase (above; §3.7's "every device lost" path needs the engine
+to check the recovery record some other way, Q11); the `DeviceKey` item and Allow were
+tested only (a receive-only member always held the key before it could be made
+receive-only in the live setup); the "encryption can't be confirmed" downgrade check (no
+client calls `GetChatEncryption` yet); "Some messages couldn't be verified" (the engine
+counts `unreadable_rows` but doesn't report them to clients); "Encrypt existing chats…"
+(Q13).
+
 ### Step 4: iOS as built (2026-11-29)
 
 The phone talks to the Edge (registry, chat rooms, TrustRoom) itself and calls none of

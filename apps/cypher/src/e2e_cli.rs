@@ -246,11 +246,11 @@ impl Drop for EchoOff {
 
 /// One device's line. Pure.
 fn device_line(device: &DeviceKeyStatus) -> String {
-    let name = device
-        .name
-        .clone()
-        .filter(|n| !n.trim().is_empty())
-        .unwrap_or_else(|| device.device_id.clone());
+    // The chain names its members; others go by their id alone.
+    let name = match device.name.as_deref().filter(|n| !n.trim().is_empty()) {
+        Some(name) => format!("{} ({})", printable(name), device.device_id),
+        None => device.device_id.clone(),
+    };
     let standing = match device.state {
         DeviceKeyState::CanRead => "reads encrypted chats",
         DeviceKeyState::WaitingForKey => "waiting for the key",
@@ -260,7 +260,7 @@ fn device_line(device: &DeviceKeyStatus) -> String {
         DeviceKeyState::OlderCypher => "runs an older Cypher, can't read encrypted chats",
         DeviceKeyState::NotInGroup => "not in your device group",
     };
-    let mut line = format!("  {name} ({}): {standing}", device.device_id);
+    let mut line = format!("  {name}: {standing}");
     if device.is_self {
         line.push_str(" · this device");
     }
@@ -288,7 +288,8 @@ fn status_text(state: &EncryptionState) -> String {
     if let Some(version) = state.key_version {
         out.push_str(&format!("Key version: {version}\n"));
     }
-    if state.published_version > 0 {
+    // Only a member can check the recovery and policy records.
+    if state.published_version > 0 && state.member {
         out.push_str(&format!(
             "Recovery passphrase: {}\n",
             if state.recovery_set { "set" } else { "not set" }
@@ -331,6 +332,7 @@ mod tests {
     fn status_names_the_next_step_for_each_stage() {
         let mut state = EncryptionState {
             switch: "off".into(),
+            member: true,
             ..Default::default()
         };
         assert!(status_text(&state).starts_with("Encryption: not available"));
@@ -370,8 +372,11 @@ mod tests {
         assert!(text.contains("  mac name (mac): reads encrypted chats · this device\n"));
         assert!(text.contains("`cypher e2e allow <id>`"));
         assert!(text.contains(
-            "  ios-1 (ios-1): runs an older Cypher, can't read encrypted chats · keeps new chats from being encrypted by default\n"
+            "  ios-1: runs an older Cypher, can't read encrypted chats · keeps new chats from being encrypted by default\n"
         ));
+        // Outside the group the records can't be checked: no claims.
+        state.member = false;
+        assert!(!status_text(&state).contains("Recovery passphrase"));
     }
 
     #[test]
