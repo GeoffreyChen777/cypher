@@ -68,7 +68,7 @@ use models::{
 use session::*;
 pub(crate) use spawn::{
     MESSAGING_TOOLS, apply_profile_env, bot_tools_module, chat_rendering_module, explain_module,
-    level_file, memory_tools_module, with_permission_tool, write_level_file,
+    level_file, locked_tools, memory_tools_module, with_permission_tool, write_level_file,
 };
 use spawn::{resolve_executable, write_temp_prompt};
 

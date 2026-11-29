@@ -237,12 +237,16 @@ impl ClaudeHarness {
             .get(cypher_proto::FAST_MODEL_OPTION)
             .and_then(Value::as_bool)
             .or_else(|| crate::lock(&self.pending_fast).remove(chat));
-        let tools = match &host.profile {
+        // A bot thread or a pass: exactly the list Pi's `--tools` gets
+        // (`crate::pi::locked_tools`, the one rule for both runtimes).
+        let locked = crate::pi::locked_tools(&host.profile);
+        let tools = match (&locked, &host.profile) {
+            (Some(locked), _) => Some(super::wire::claude_tool_names(&locked.tools)),
             // As a Pi child's `--tools`: the profile's list, the messaging
             // tools (the driver offers a child the same trio, §15.16), the
             // memory tools when the run has memory, `request_permission`
             // beside file tools.
-            RunProfile::Child(child) if !child.tools.is_empty() => {
+            (None, RunProfile::Child(child)) if !child.tools.is_empty() => {
                 let mut tools = child.tools.clone();
                 let memory = cypher_proto::MEMORY_TOOLS
                     .iter()
@@ -272,7 +276,13 @@ impl ClaudeHarness {
             append_system_prompt: host
                 .appended_prompt_with_owner(self.owner_system_prompt().as_deref())
                 .map(|(_, prompt)| prompt),
-            mcp_servers: owner_mcp_servers(self.agent_dir.as_deref()),
+            // A locked run whose list reaches no MCP (Pi's `--no-mcp`)
+            // connects none of the owner's servers.
+            mcp_servers: if locked.as_ref().is_some_and(|locked| !locked.mcp) {
+                Map::new()
+            } else {
+                owner_mcp_servers(self.agent_dir.as_deref())
+            },
             bot_tools_module: bot_tools_module.map(|p| p.display().to_string()),
             memory_tools_module: memory_tools_module.map(|p| p.display().to_string()),
             // Every chat, as every Pi loads them (docs/design/commands.md §1.2).

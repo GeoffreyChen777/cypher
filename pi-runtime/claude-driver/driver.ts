@@ -51,7 +51,8 @@ export type StartConfig = {
   resume?: string | null;
   resumeSessionAt?: string | null;
   forkSession?: boolean;
-  /** A child's profile tools (§6.4) as CC names (`mcp__cypher__<name>` for Cypher's); absent: all. */
+  /** A profile's tools as CC names (`mcp__cypher__<name>` for Cypher's): a child's (§6.4), a workspace thread's or a
+   *  pass's (Rust's `pi::locked_tools`, the list Pi's `--tools` gets); absent: all. */
   tools?: string[] | null;
   /** `false`: a one-shot run (a title, a progress reading, a summary; Rust's
    *  `RunHostContext::one_shot`): the SDK's `persistSession: false` and no sidecar, so nothing of
@@ -430,7 +431,8 @@ export class Driver {
     });
     const fastMode = this.fast.start(config.fastMode);
 
-    // A child's profile (§6.4): only the tools Rust named, built-ins and Cypher tools alike.
+    // A profile's list (a child's, §6.4; a workspace thread's or a pass's): only the tools Rust named, built-ins and
+    // Cypher tools alike; an empty list leaves none.
     const only = Array.isArray(config.tools) ? new Set(config.tools) : undefined;
     const builtins = only ? BUILTIN_TOOLS.filter((name) => only.has(name)) : BUILTIN_TOOLS;
     let server;
@@ -444,7 +446,7 @@ export class Driver {
         .filter((tool) => !only || only.has(`${CYPHER_PREFIX}${tool.name}`))
         .map((tool) => (tool.name === "ask_user" && this.translation ? this.translation.wrapAsk(tool) : tool));
       // Scripts (docs/design/commands.md §1.2): Cypher's `codemode` over the chat's other Cypher
-      // tools, unless a child's profile leaves it out (as Pi's `--tools`).
+      // tools, unless a profile's list leaves it out (as Pi's `--tools`).
       const scripts = this.deps.codemode && (!only || only.has(`${CYPHER_PREFIX}${CODEMODE_TOOL}`));
       if (scripts) tools.push(this.codemodeTool(this.deps.codemode!, tools));
       this.deps.modes?.scriptsOffered(Boolean(scripts));

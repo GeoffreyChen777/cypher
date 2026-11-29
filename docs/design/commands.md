@@ -1941,6 +1941,7 @@ apps/edge code changed (the Edge reads the changed shared vector).
   `ClaudeHarness::start_config` sets `tools` only for a child's profile, so a bot profile
   runs with every built-in and Cypher tool (its read-only level still applies). Pi threads
   run with `tools_for`. The bot allowlist should reach the driver as a child's does.
+  Fixed in §18.2.
 
 ### 16.6 Verification
 
@@ -2057,3 +2058,70 @@ On `cypher/runtime-refactor-final` from `fc15f1de`, commit only: the two finds o
   cypher-ui 1335 (1 ignored), proto 140 plus its 11 vector files (31). CypherTests 823, 0
   failures (iPhone 17 `2D944534…`); swift-format lint `--strict` clean on the changed Swift
   files. Not seen on screen (step 2's live check).
+
+### 18.2 Claude workspace threads get the thread's allowlist
+
+- **Cause.** The tool list of a locked-down run reached only Pi. `pi::spawn::profile_launch`
+  turned a bot profile (and a memory pass) into `--tools` and `--no-mcp`, but
+  `ClaudeHarness::start_config` set the driver's `tools` only for a child's profile and
+  always passed the owner's MCP servers. So on the native Claude runtime every workspace
+  thread (the workspace's chat and its topics, a topic's close pass, routine, orchestration
+  and peer threads) and a native source's memory pass started with `tools: null`: every
+  built-in (`Read`, `Glob`, `WebSearch`, `WebFetch`, `TodoWrite`, `Artifact`), every Cypher tool
+  (`bash`, `write`, the goal and subagent tools, `ask_user`) and the owner's MCP servers.
+  Only its read-only level held it back. The driver already restricted both its built-ins and
+  its Cypher tools to a `tools` list; nothing sent one.
+- **Fix.** One rule, `cypher_harness::pi::locked_tools(profile)`, used by both runtimes: a
+  `Bot` or `Memory` profile runs with exactly its list (an empty one included), plus
+  `request_permission` beside file tools, and reaches MCP only when the list names `codemode`
+  or `tool_search`; `Root` and `Child` return `None`. Pi passes it as `--tools` (and
+  `--no-mcp`), as before. The Claude harness passes the same list through the one Pi→Claude
+  mapping children already use, `claude::wire::claude_tool_names` (§4, D3): `read` → `Read`,
+  `find` → `Glob`, `web_search` → `WebSearch`, `url_context` → `WebFetch` (new: Pi's page
+  reader is CC's `WebFetch`, §1.3), `todo` → `TodoWrite`, every other name →
+  `mcp__cypher__<name>`. Without MCP it sends no `mcpServers`. The list itself is still only
+  the engine's `bots::profile::tools_for` table, and no rule depends on the runtime or the
+  thread kind. A project routine's session (`is_bot_thread` false) and a plain chat have no
+  profile list, so they keep every tool on both runtimes. The driver needed no code change
+  (only comments): it already filters `BUILTIN_TOOLS` and its Cypher tools by `tools`. Pi's
+  `tool_search` maps to `mcp__cypher__tool_search`, which the driver doesn't offer, so it
+  drops out (on Claude the owner's MCP tools are offered directly).
+- **What each thread gets** (a new workspace: *Work directly* and *Coordinate*), the same on
+  both runtimes:
+
+  | Thread | Tools (Pi names) | MCP |
+  | --- | --- | --- |
+  | Workspace chat, a topic | the 6 read tools, `memory`/`search_history`/`read_history`, `bash read write edit grep find ls request_permission`, `propose_plan list_work get_work stop_work`, the 4 routine tools, the 3 shortcut tools, `list_activity`, `list_connections ask_bot`, `codemode tool_search web_search url_context`, `ask_user`, `record_decision list_decisions` (38) | yes |
+  | Routine thread | read tools, memory tools, `list_routines list_activity ask_user` (12) | no |
+  | Orchestration (plan) thread | read tools, memory tools, the 8 direct tools, `list_work get_work create_worktree start_session wait_for_session answer_session steer_session stop_session update_step finish_work`, `list_routines list_activity`, `list_connections ask_bot` (31) | no |
+  | Peer thread | the 6 read tools | no |
+  | Project routine session | every tool (no list) | the owner's |
+
+- **Tests.** engine it `bots::thread_tools::a_workspace_thread_starts_with_the_same_tools_on_claude_as_on_pi`:
+  a real engine with a recording Pi and the real Claude harness on the scripted driver
+  (`crates/harness/tests/fixtures/fake-claude-driver.sh`) runs a Pi twin and a Claude twin of
+  each kind. For each kind it checks that Pi's `--tools` (built by the real Pi harness from the
+  run's host context) is the table above, that the driver's `start` `tools` is
+  `claude_tool_names` of it, that the owner's MCP server is present exactly when Pi connects
+  MCP, and that the bot tools module is loaded exactly for the bot threads. It fails without
+  the fix (`tools: None` on Claude). harness `claude::a_bot_threads_allowlist_is_its_whole_set_on_the_driver_as_on_pi`
+  (four profiles through Pi's argv and the driver's wire: file, web and scripts tools mapped,
+  an empty list, a memory pass; fails without the fix), and `per_chat_env_and_start_config`
+  now pins a bot run's `tools` and empty `mcpServers`. pi-runtime `driver.test.mjs` "a
+  workspace thread's tools … an empty list included" (no built-in left out by the list, an
+  empty list leaves none).
+- **Verification.** `cargo fmt --all --check` and `cargo clippy --workspace --all-targets
+  -- -D warnings` clean. `cargo test -p cypher-engine -p cypher-harness -p cypher-proto
+  --no-fail-fast`: engine lib 505 (2 ignored); engine it 403 passed (3 ignored), and 8 that
+  fail only in the sandbox: no pty (`repos::repos_diffs_terminals` ×4,
+  `sync::device_routing::terminal_stream_proxies_over_the_relay`), no file watching
+  (`diff_sync_publishes_and_updates_chat_branch`), no loopback HTTP / WebSocket
+  (`sync::local_profiles::signing_in_does_not_activate_sync_for_the_running_local_profile`,
+  `turns::crash_outbox_recovery::sigkill_recovers_journal_and_unacked_outbox`). Harness 115 +
+  20 + 6 + 68 + 1; proto 140 plus its vector files. `npm --prefix pi-runtime test` 644
+  passed. Not run: the live check (step 2).
+- **Seen, not fixed.** A child's profile with an *empty* `tools` differs between the runtimes:
+  Pi passes `--tools send_message,read_inbox,reply_message` (only the messaging trio), and
+  Claude passes no list (every tool). Not a workspace thread, so out of scope here. Both
+  runtimes also put the subagent delegation section in a workspace thread's prompt
+  (`delegationSection`), though no workspace thread's list has `subagent`.

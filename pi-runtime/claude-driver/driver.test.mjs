@@ -436,6 +436,23 @@ test("a child's profile tools (start config `tools`) restrict built-ins and Cyph
   all.driver.close();
 });
 
+// docs/design/commands.md §18.2: a workspace thread's list (Rust's `pi::locked_tools`, the list Pi's `--tools` gets)
+// is the run's whole set: no built-in it leaves out, not even with an empty list, and only the Cypher tools it names.
+test("a workspace thread's tools (start config `tools`) are its whole set, an empty list included", async () => {
+  const ask = { ...progressTool, name: "ask_user" };
+  const listed = { ...progressTool, name: "list_projects" };
+  const { driver, sdk } = harness({ tools: async () => [progressTool, ask, listed] });
+  await driver.handle({ type: "start", config: { cwd: "/w", tools: ["mcp__cypher__list_projects", "mcp__cypher__ask_user", "WebSearch", "WebFetch"] } });
+  assert.deepEqual(sdk.state.options.tools, ["WebSearch", "WebFetch"]);
+  assert.deepEqual([...sdk.state.tools.keys()], ["ask_user", "list_projects"]);
+  driver.close();
+  const none = harness({ tools: async () => [progressTool, ask, listed] });
+  await none.driver.handle({ type: "start", config: { cwd: "/w", tools: [] } });
+  assert.deepEqual(none.sdk.state.options.tools, []);
+  assert.deepEqual([...none.sdk.state.tools.keys()], []);
+  none.driver.close();
+});
+
 // docs/design/runtimes.md §15.12: one-off Claude Code runs (the engine's titles, progress
 // readings, summaries) were saved as transcripts in ~/.claude/projects (≈25 in 45 min) and
 // listed in `claude --resume`. A one-shot start (`persistSession: false`) keeps nothing:

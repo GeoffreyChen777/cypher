@@ -20,6 +20,7 @@ mod bots {
     mod network;
     mod plan_body_watch;
     mod routines;
+    mod thread_tools;
     mod topics;
     mod work;
 }

@@ -143,8 +143,9 @@ pub struct StartConfig {
     /// CC assistant uuid when set.
     pub fork_session: bool,
     pub resume_session_at: Option<String>,
-    /// A child's profile tools as the names the driver offers (§4, §6.4;
-    /// [`claude_tool_names`]); `None`: the chat's whole set.
+    /// A profile's tools as the names the driver offers (§4, §6.4;
+    /// [`claude_tool_names`]): a child's, a bot thread's or a pass's
+    /// (`crate::pi::locked_tools`); `None`: the chat's whole set.
     pub tools: Option<Vec<String>>,
     /// `false` for a one-shot run ([`crate::RunHostContext::one_shot`]): the
     /// driver passes the SDK's `persistSession: false` and writes no sidecar.
@@ -211,11 +212,13 @@ pub fn fast_mode_frame(enabled: bool) -> Value {
     json!({ "type": "level", "fastMode": enabled })
 }
 
-/// A profile's Pi tool names (`agents/<name>.md` `tools`, §6.4) as the names
-/// a Claude chat offers, through §4's table: Pi's `read`/`find`/web tools are
-/// CC's built-ins (D3), `todo` is `TodoWrite`, everything else is the Cypher
-/// tool of that name (`mcp__cypher__<name>`); an `mcp__…` name or a CC
-/// built-in name passes as written. Order kept, duplicates dropped.
+/// A profile's Pi tool names (`agents/<name>.md` `tools`, §6.4; a bot
+/// thread's allowlist) as the names a Claude chat offers, through §4's
+/// table: Pi's `read`/`find` and web tools are CC's built-ins (D3; Pi's
+/// `url_context` reads a page as CC's `WebFetch` does, commands.md §1.3),
+/// `todo` is `TodoWrite`, everything else is the Cypher tool of that name
+/// (`mcp__cypher__<name>`); an `mcp__…` name or a CC built-in name passes as
+/// written. Order kept, duplicates dropped.
 pub fn claude_tool_names(pi_tools: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for name in pi_tools.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
@@ -223,7 +226,7 @@ pub fn claude_tool_names(pi_tools: &[String]) -> Vec<String> {
             "read" => "Read".to_owned(),
             "find" | "glob" => "Glob".to_owned(),
             "web_search" | "websearch" => "WebSearch".to_owned(),
-            "web_fetch" | "webfetch" => "WebFetch".to_owned(),
+            "web_fetch" | "webfetch" | "url_context" => "WebFetch".to_owned(),
             "todo" | "todo_write" => "TodoWrite".to_owned(),
             _ if name.starts_with("mcp__") => name.to_owned(),
             _ if name.chars().next().is_some_and(char::is_uppercase) => name.to_owned(),

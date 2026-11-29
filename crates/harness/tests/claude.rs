@@ -752,6 +752,13 @@ fn per_chat_env_and_start_config() {
     assert!(Path::new(bot).is_file(), "{bot}");
     let prompt = start["config"]["appendSystemPrompt"].as_str().unwrap();
     assert!(prompt.starts_with("You are a bot."), "{prompt}");
+    // Exactly its allowlist, as Pi's `--tools` (commands.md §18.2); with
+    // neither codemode nor tool_search none of the owner's MCP servers.
+    assert_eq!(
+        start["config"]["tools"],
+        serde_json::json!(["mcp__cypher__bash"])
+    );
+    assert_eq!(start["config"]["mcpServers"], serde_json::json!({}));
     let cmd = harness.spawn_command(&req, &host).unwrap();
     assert_eq!(env_of(&cmd, "CYPHER_BOT_ID"), Some(Some("bot-1".into())));
 
@@ -937,6 +944,120 @@ async fn a_child_run_carries_its_profile_prompt_and_tools() {
         .start_frame(&request("hi", None), &host("root"))
         .unwrap();
     assert_eq!(frame["config"]["tools"], Value::Null);
+}
+
+/// A bot thread's and a pass's allowlist is the run's whole set on Claude as
+/// on Pi (commands.md §18.2): the driver's `start` names exactly Pi's
+/// `--tools` in Claude's names (`read` is `Read`, `find` `Glob`, the web
+/// tools CC's, `request_permission` beside file tools), an empty list
+/// included, and the owner's MCP servers only when the list reaches MCP
+/// (codemode or tool_search; Pi's `--no-mcp` otherwise).
+#[tokio::test]
+async fn a_bot_threads_allowlist_is_its_whole_set_on_the_driver_as_on_pi() {
+    let rig = Rig::new();
+    std::fs::create_dir_all(rig.dir.path().join("agent")).unwrap();
+    std::fs::write(
+        rig.dir.path().join("agent/mcp.json"),
+        r#"{"mcpServers":{"github":{"command":"github-mcp"}}}"#,
+    )
+    .unwrap();
+    let pi = cypher_harness::pi::PiHarness::new(rig.dir.path().join("pi"))
+        .with_executable(common::fixture("fake-pi.sh"));
+    let bot = |tools: &[&str]| {
+        RunProfile::Bot(BotRunEnv {
+            bot_id: "bot-1".into(),
+            origin: BotOrigin::Owner,
+            tools: tools.iter().map(|t| t.to_string()).collect(),
+            system_prompt: "You are a bot.".into(),
+            workspace_roots: Vec::new(),
+        })
+    };
+    let pass = RunProfile::Memory(cypher_harness::MemoryRunEnv {
+        tools: cypher_proto::MEMORY_TOOLS.map(String::from).to_vec(),
+        system_prompt: "Consolidate.".into(),
+    });
+    let cases = [
+        (
+            bot(&[
+                "list_projects",
+                "read",
+                "find",
+                "bash",
+                "ask_user",
+                "codemode",
+                "web_search",
+                "url_context",
+            ]),
+            vec![
+                "mcp__cypher__list_projects",
+                "Read",
+                "Glob",
+                "mcp__cypher__bash",
+                "mcp__cypher__ask_user",
+                "mcp__cypher__codemode",
+                "WebSearch",
+                "WebFetch",
+                "mcp__cypher__request_permission",
+            ],
+            true,
+        ),
+        (
+            bot(&["list_projects", "memory"]),
+            vec!["mcp__cypher__list_projects", "mcp__cypher__memory"],
+            false,
+        ),
+        (bot(&[]), vec![], false),
+        (
+            pass,
+            vec![
+                "mcp__cypher__memory",
+                "mcp__cypher__search_history",
+                "mcp__cypher__read_history",
+            ],
+            false,
+        ),
+    ];
+    for (n, (profile, claude, mcp)) in cases.into_iter().enumerate() {
+        let mut host = host(&format!("bot-chat-{n}"));
+        host.profile = profile;
+        // Pi's launch, as `crates/harness/tests/pi.rs` pins it.
+        let args: Vec<String> = pi
+            .spawn_command(None, &host, None)
+            .unwrap()
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let at = args.iter().position(|a| a == "--tools").expect("--tools");
+        let pi_tools: Vec<String> = args[at + 1]
+            .split(',')
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            cypher_harness::claude::wire::claude_tool_names(&pi_tools),
+            claude,
+            "case {n}: {pi_tools:?}"
+        );
+        assert_eq!(!args.iter().any(|a| a == "--no-mcp"), mcp, "case {n}");
+        // The driver's start, on the wire.
+        let (mut controls, steer, _token) = controls_answering("x");
+        controls.host = host;
+        drop(steer);
+        let mut stream = rig
+            .harness
+            .run(
+                request("scenario:stream", Some("claude-bridge/claude-haiku-5-5")),
+                controls,
+            )
+            .await
+            .unwrap();
+        rest(&mut stream).await;
+        let config = rig.frames_of("start")[n]["config"].clone();
+        assert_eq!(config["tools"], serde_json::json!(claude), "case {n}");
+        let servers = config["mcpServers"].as_object().unwrap();
+        assert_eq!(servers.contains_key("github"), mcp, "case {n}: {servers:?}");
+    }
 }
 
 /// The `/` menu's Fast mode toggle (§7.1): `level {fastMode}` to a live

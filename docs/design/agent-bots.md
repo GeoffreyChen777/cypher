@@ -731,7 +731,8 @@ device. As built:
   bot. `BotRunEnv` holds the bot id, origin, tool allowlist, system prompt and workspace
   roots, derived from (chat, bot, origin) by `bots::profile::bot_env`. The pi harness turns
   a profile into `--tools`, `-e`, `--append-system-prompt` and env in one place, and every
-  spawn first clears the env of the profiles it is not. Scope and capabilities stay out of
+  spawn first clears the env of the profiles it is not. A native Claude thread starts from
+  the same list (`pi::locked_tools`, mapped by `claude_tool_names`; commands.md §18.2). Scope and capabilities stay out of
   the profile, because they are checked per call (§4.4). The persisted
   `ChildAgentProfile` keeps its synced shape.
 - **Unattended runs (built in P1).** `bots::profile::is_unattended` (orchestration

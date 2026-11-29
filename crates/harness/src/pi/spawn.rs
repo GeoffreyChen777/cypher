@@ -101,6 +101,38 @@ fn reaches_mcp(tools: &[String]) -> bool {
     })
 }
 
+/// The tool set a run is locked to when its profile names the whole set, in
+/// Pi's tool names.
+pub(crate) struct LockedTools {
+    pub tools: Vec<String>,
+    /// Whether the set reaches MCP tools ([`reaches_mcp`]); without it the
+    /// run connects no MCP server.
+    pub mcp: bool,
+}
+
+/// The one rule both runtimes start a locked-down run from: a bot thread
+/// (a workspace's chat and its topics, their close passes, its routine,
+/// orchestration and peer threads: the engine's `bots::profile::tools_for`)
+/// and a memory pass run with exactly their profile's list, an empty one
+/// included, with `request_permission` beside file tools. Pi passes it as
+/// `--tools` (and `--no-mcp` without `mcp`); the Claude driver gets it as
+/// its `tools` through `claude::wire::claude_tool_names` (and no owner MCP
+/// servers without `mcp`), so a thread has the same tools on either
+/// runtime. `None`: the run's whole set (an ordinary session; a child's
+/// profile, which each runtime adds its messaging tools to).
+pub(crate) fn locked_tools(profile: &RunProfile) -> Option<LockedTools> {
+    let tools = match profile {
+        RunProfile::Bot(bot) => &bot.tools,
+        RunProfile::Memory(pass) => &pass.tools,
+        RunProfile::Root | RunProfile::Child(_) => return None,
+    };
+    let tools = with_permission_tool(tools.clone());
+    Some(LockedTools {
+        mcp: reaches_mcp(&tools),
+        tools,
+    })
+}
+
 /// Every env var a [`RunProfile`] sets; each spawn clears them all first.
 const PROFILE_ENV: [&str; 9] = [
     ENV_CYPHER_MEMORY,
@@ -141,6 +173,15 @@ fn profile_launch(
     {
         env.push((ENV_PERMISSION_SEED, seed.to_string()));
     }
+    // Bot runs and passes see only their allowlist, even an empty one: an
+    // absent `--tools` would hand them every tool ([`locked_tools`]).
+    if let Some(locked) = locked_tools(profile) {
+        args.push("--tools".into());
+        args.push(locked.tools.join(","));
+        if !locked.mcp {
+            args.push("--no-mcp".into());
+        }
+    }
     match profile {
         RunProfile::Root => {}
         // Child-subagent semantics (Cypher-hosted child chats): the persisted
@@ -175,18 +216,12 @@ fn profile_launch(
             env.push((ENV_AGENT, child.agent.clone()));
             env.push((ENV_CHILD_INDEX, child.child_index.to_string()));
         }
-        // Bot runs see only their allowlist, even an empty one: an absent
-        // `--tools` would hand them every tool. No shell or file access
-        // unless the engine lists them (then `request_permission` beside
-        // them), no subagents, and MCP only through codemode or tool_search
-        // when the engine lists one of them (the owner's own chat). The
-        // engine enforces the bot's scope inside each bot tool.
+        // A bot run: its allowlist above (no shell or file access unless
+        // the engine lists them, no subagents, MCP only through codemode or
+        // tool_search when the engine lists one of them: the owner's own
+        // chat), and the bot tools. The engine enforces the bot's scope
+        // inside each bot tool.
         RunProfile::Bot(bot) => {
-            args.push("--tools".into());
-            args.push(with_permission_tool(bot.tools.clone()).join(","));
-            if !reaches_mcp(&bot.tools) {
-                args.push("--no-mcp".into());
-            }
             args.push("-e".into());
             args.push(
                 private_support_dir()?
@@ -203,13 +238,7 @@ fn profile_launch(
             ));
         }
         // A pass sees only its allowlist (the memory tools), like a bot.
-        RunProfile::Memory(pass) => {
-            args.push("--tools".into());
-            args.push(pass.tools.join(","));
-            if !reaches_mcp(&pass.tools) {
-                args.push("--no-mcp".into());
-            }
-        }
+        RunProfile::Memory(_) => {}
     }
     if let Some(path) = append_prompt
         && host.appended_prompt().is_some()
