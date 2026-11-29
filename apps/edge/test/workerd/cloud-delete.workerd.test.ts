@@ -10,6 +10,7 @@ import { AUTH_USER_HEADER, type Env } from "../../src/env";
 import type { ChatWipes } from "../../src/registry/chat-wipes";
 import { encodeHlc, type Op } from "../../src/registry/registry-core";
 import { RegistryRoom } from "../../src/registry/registry-room";
+import { envelope } from "./e2e-support";
 
 const USER = "user-a";
 const GRACE = 60_000;
@@ -40,9 +41,22 @@ async function seedChatRoom(chatId: string, owner = USER): Promise<void> {
   expect(tail.status).toBe(200);
 }
 
+/** An encrypted chat's room (docs/design/e2e-chats.md §5.1). */
+const e2e1Stub = (chatId: string) => env.CHAT_ROOMS.get(env.CHAT_ROOMS.idFromName(`e2e1/${chatId}`));
+const e2e1DoId = (chatId: string) => env.CHAT_ROOMS.idFromName(`e2e1/${chatId}`).toString();
+
+/** An `e2e1` room with two sealed rows (claimed as the route does). */
+async function seedE2e1Room(chatId: string, owner = USER): Promise<void> {
+  for (let i = 0; i < 2; i++) {
+    const pushed = await e2e1Stub(chatId).fetch(`https://chat/rows?device=dev1&batchId=${chatId}-e${i}&mode=e2e1`,
+      { method: "POST", headers: { [AUTH_USER_HEADER]: owner }, body: envelope("row") });
+    expect(pushed.status).toBe(200);
+  }
+}
+
 /** What a ChatRoom holds, read inside it. */
-async function chatRoomState(chatId: string) {
-  return runInDurableObject(chatStub(chatId), async (_instance, state) => {
+async function chatRoomState(chatId: string, stub = chatStub(chatId)) {
+  return runInDurableObject(stub, async (_instance, state) => {
     const tables = new Set([...state.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table'")]
       .map((raw) => raw.name as string));
     const count = (table: string) =>
@@ -435,5 +449,70 @@ describe("deleted chats' cloud data", () => {
       expect(h.entry(chat)?.state).toBe("pending");
       expect((await chatRoomState(chat)).rows).toBe(2);
     }, { CHAT_WIPE_DISABLED: "true" });
+  });
+  it("wipes both rooms of an encrypted chat, its stub and its e2e1 room, and both backups", async () => {
+    const chat = "wipe-encrypted";
+    await seedChatRoom(chat);
+    const stubbed = await chatStub(chat).fetch(`https://chat/stub?chatId=${chat}`,
+      { method: "POST", headers: { [AUTH_USER_HEADER]: USER, "x-chat2-frontier": "" }, body: "stub" });
+    expect(stubbed.status).toBe(200);
+    await seedE2e1Room(chat);
+    const own = [...await seedR2(chat), chatR2Keys.backup(e2e1DoId(chat))];
+    await env.BLOBS.put(chatR2Keys.backup(e2e1DoId(chat)), "sealed");
+    const others = await seedOtherR2(chat);
+    await withRoom("cloud-delete-encrypted", async (h) => {
+      const t0 = Date.now();
+      h.at(t0);
+      await h.push([upsertChat(chat, t0, { e2e: { v: 1, state: "on", keys: [{ id: "8c1f0a77d2e94b30", ak: 1, wrap: "x" }], since: t0 } })]);
+      await h.push(deleteChat(chat, t0 + 1));
+      // The tombstone already dropped the chat's key wraps (its `e2e` field).
+      expect(JSON.parse(String(h.row("chats", chat)?.fields))).toEqual({});
+      h.at(t0 + GRACE);
+      await h.alarm();
+      expect(h.entry(chat)).toMatchObject({ state: "wiped", room_owner: USER, rooms: "[\"chat2\",\"e2e1\"]" });
+      expect(await chatRoomState(chat)).toEqual({ rows: 0, meta: 0, blobs: 0, alarm: null });
+      expect(await chatRoomState(chat, e2e1Stub(chat))).toEqual({ rows: 0, meta: 0, blobs: 0, alarm: null });
+      expect(await present(own)).toEqual(own.map(() => false));
+      expect(await present(others)).toEqual(others.map(() => true));
+    });
+  });
+
+  it("leaves another user's e2e1 room and its backup alone, and wipes our own room of that chat", async () => {
+    const chat = "wipe-encrypted-foreign";
+    await seedChatRoom(chat);
+    await seedE2e1Room(chat, "user-b");
+    const theirs = chatR2Keys.backup(e2e1DoId(chat));
+    await env.BLOBS.put(theirs, "theirs");
+    const own = await seedR2(chat);
+    await withRoom("cloud-delete-encrypted-foreign", async (h) => {
+      const t0 = Date.now();
+      h.at(t0);
+      await h.push([upsertChat(chat, t0)]);
+      await h.push(deleteChat(chat, t0 + 1));
+      h.at(t0 + GRACE);
+      await h.alarm();
+      expect(h.entry(chat)).toMatchObject({ state: "wiped", rooms: "[\"chat2\"]" });
+      expect((await chatRoomState(chat)).rows).toBe(0);
+      expect((await chatRoomState(chat, e2e1Stub(chat))).rows).toBe(2);
+      expect(await present(own)).toEqual(own.map(() => false));
+      expect(await present([theirs])).toEqual([true]);
+    });
+  });
+
+  it("an e2e1 room alone (no chat2 room) is wiped too", async () => {
+    const chat = "wipe-e2e1-only";
+    await seedE2e1Room(chat);
+    await withRoom("cloud-delete-e2e1-only", async (h) => {
+      const t0 = Date.now();
+      h.at(t0);
+      await h.push([upsertChat(chat, t0)]);
+      await h.push(deleteChat(chat, t0 + 1));
+      h.at(t0 + GRACE);
+      await h.alarm();
+      // The chat2 room was never claimed: `room_owner` is null, so the retired
+      // s2 backup (which carries no user) is not ours to delete.
+      expect(h.entry(chat)).toMatchObject({ state: "wiped", room_owner: null });
+      expect((await chatRoomState(chat, e2e1Stub(chat))).rows).toBe(0);
+    });
   });
 });

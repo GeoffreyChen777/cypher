@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev --port 27640 --var AUTH_MODE:dev",
+    "dev:canary": "wrangler dev -c test/canary/wrangler.jsonc --port 27650 --persist-to .wrangler/canary-state",
     "deploy": "wrangler deploy",
     "build": "wrangler deploy --dry-run --outdir dist",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.workerd.json",

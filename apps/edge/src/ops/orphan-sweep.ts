@@ -23,6 +23,7 @@
  * itself inside the wipe.
  */
 import {
+  CHAT_ROOM_PREFIXES,
   chatR2Keys,
   chatRoomId,
   deleteChatR2,
@@ -205,7 +206,10 @@ class Owners {
       if (!map) {
         map = new Map();
         for (const chatId of knownChatIds(chats)) {
-          if (ID_RE.test(chatId)) map.set(chatRoomId(this.env.CHAT_ROOMS, chatId).toString(), chatId);
+          // Both rooms of a chat (docs/design/e2e-chats.md §5.4): its plaintext
+          // room or stub and its encrypted room are ChatRooms in this namespace.
+          if (!ID_RE.test(chatId)) continue;
+          for (const prefix of CHAT_ROOM_PREFIXES) map.set(chatRoomId(this.env.CHAT_ROOMS, chatId, prefix).toString(), chatId);
         }
       }
       return map;

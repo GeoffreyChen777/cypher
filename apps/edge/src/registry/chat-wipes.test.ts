@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { chatR2Keys, deleteChatR2 } from "../chat/chat-wipe";
+import { chatR2Keys, chatRoomNames, deleteChatR2 } from "../chat/chat-wipe";
 import {
   cascadeHlc,
   chatTransition,
@@ -93,6 +93,14 @@ describe("deleteChatR2", () => {
       chatR2Keys.backup(other), chatR2Keys.legacyBackup("c2"), "backup/registry/x/latest.json",
       "blob/u/c10/tool-1", "blob/v/c1/tool-1"
     ].sort());
+  });
+
+  it("deletes the backups of both rooms of an encrypted chat (docs/design/e2e-chats.md §5.4)", async () => {
+    const e2e1 = "c".repeat(64);
+    const { bucket, store } = fakeBucket([chatR2Keys.backup(doId), chatR2Keys.backup(e2e1), chatR2Keys.backup(other)]);
+    expect(await deleteChatR2(bucket, { doIds: [doId, e2e1, "../x"] })).toBe(2);
+    expect([...store]).toEqual([chatR2Keys.backup(other)]);
+    expect(chatRoomNames("c1")).toEqual(["chat2/c1", "e2e1/c1"]);
   });
 
   it("keeps the legacy backup unless ownership is confirmed", async () => {

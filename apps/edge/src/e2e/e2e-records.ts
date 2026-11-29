@@ -381,6 +381,19 @@ export const verifyEnvelope = async (
   return verifySigner(chain, record.chainSeq, Infinity, e.by, e.sig, envelopeSigningBytes(e));
 };
 
+/** Signed by `by` as a full-control member of the chain as it stands now:
+ * what the TrustRoom requires of every record it accepts (a removed or
+ * receive-only device writes nothing new). */
+export const verifyCurrentSigner = (
+  chain: ChainPositions,
+  by: string,
+  sig: string,
+  bytes: Uint8Array
+): Promise<RecordRefusal | undefined> => {
+  const len = chain.positions.length - 1;
+  return verifySigner(chain, len, len, by, sig, bytes);
+};
+
 /** Recovery and policy records: signed by a current full-control member. */
 export const verifyRecovery = (chain: ChainPositions, r: RecoveryRecord): Promise<RecordRefusal | undefined> => {
   const len = chain.positions.length - 1;

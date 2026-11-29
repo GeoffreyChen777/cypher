@@ -14,6 +14,19 @@
  *
  * Hibernation discipline: ZERO wall-clock timers; ping/pong rides the
  * auto-response pair; the daily alarm does the nightly R2 backup only.
+ *
+ * Modes (docs/design/e2e-chats.md §5), in `meta.mode`:
+ *
+ * - `chat2` (absent): the plaintext room, as above.
+ * - `e2e1`: an encrypted chat's room (`e2e1/{chatId}`, the route adds
+ *   `mode=e2e1`; stored when the room is claimed). Every row, checkpoint and
+ *   frontier must be an envelope of the right kind (a 28-byte header check,
+ *   e2e/e2e-records.ts `checkHeader`; no key, no cryptography), presence
+ *   payloads empty or kind 07, and there are no sidecars. Rows stay opaque.
+ * - `stub`: the plaintext room of an encrypted chat after `POST /stub`: one
+ *   read-only checkpoint that shipped clients import as a placeholder.
+ *   `state` carries `stub: "e2e1"`; pushes answer `bad_push` with the batch
+ *   id (shipped clients retire the batch), every other write 409.
  */
 import { createBlobStore, type BlobStore } from "../blobs";
 import {
@@ -31,8 +44,17 @@ import {
   setMeta
 } from "./chat-log";
 import { decodeFrame, encodeFrame, FRAME } from "./chat-frames";
-import { CHAT_PROBE_PATH, CHAT_WIPE_OWNER_HEADER, CHAT_WIPE_PATH, CHAT_WIPE_QUIET_HEADER, type ChatRoomProbe } from "./chat-wipe";
+import {
+  CHAT_PROBE_PATH,
+  CHAT_WIPE_OWNER_HEADER,
+  CHAT_WIPE_PATH,
+  CHAT_WIPE_QUIET_HEADER,
+  deleteChatR2,
+  type ChatRoomProbe
+} from "./chat-wipe";
+import { checkHeader, type Kind } from "../e2e/e2e-records";
 import { AUTH_USER_HEADER, json, type Env } from "../env";
+import { ID_RE } from "../identifiers";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** Inbound frame budget: one pushed row (+ header slack). */
@@ -49,12 +71,21 @@ const PRESENCE_TTL_MS = 30_000;
 const QUOTA_WINDOW_MS = 60_000;
 const QUOTA_MAX_PUSHES = 300;
 const QUOTA_MAX_BYTES = 8 * 1024 * 1024;
+/** A stub is one short assistant message (§5.2): a few KB. */
+const MAX_STUB_BYTES = 256 * 1024;
+
+/** `meta.mode`; absent = `chat2`. */
+export type ChatRoomMode = "chat2" | "e2e1" | "stub";
+/** What a stub room adds to its `state` header (§5.2). */
+export const STUB_STATE = "e2e1";
 
 interface SocketState {
   userId: string;
   device: string;
   /** Set once a valid hello established the session. */
   ready?: boolean;
+  /** Dialled through the `e2e1` route. */
+  e2e1?: boolean;
 }
 
 interface PushOutcome {
@@ -90,6 +121,8 @@ export class ChatRoom implements DurableObject {
   /** This instance ran `internalWipe`: its tables are gone. The next event
    * recreates them exactly as a fresh instance's constructor would. */
   private wiped = false;
+  /** Mirror of `meta.mode`; `undefined` = not yet read. */
+  private modeCache?: ChatRoomMode;
 
   constructor(ctx: DurableObjectState, env: Env) {
     this.ctx = ctx;
@@ -113,24 +146,36 @@ export class ChatRoom implements DurableObject {
 
     const sql = this.ctx.storage.sql;
     const owner = getMeta(sql, "owner");
+    // The route's `mode=e2e1` names the room's mode until the claim stores it.
+    const e2e1 = url.searchParams.get("mode") === "e2e1" || this.mode() === "e2e1";
+    const claim = () => {
+      setMeta(sql, "owner", userId);
+      if (e2e1) this.setMode("e2e1");
+    };
 
     if (url.pathname === "/ws") {
       // Claim-on-first-join ownership, then owner-only forever (the s2
       // discipline: chat ids are client-minted, the first authed user to
       // dial one owns it).
       if (owner && owner !== userId) return json({ error: "forbidden" }, 403);
-      if (!owner) setMeta(sql, "owner", userId);
+      if (!owner) claim();
       const device = url.searchParams.get("device") ?? "";
       const pair = new WebSocketPair();
       this.ctx.acceptWebSocket(pair[1]);
-      const state: SocketState = { userId, device };
+      const state: SocketState = { userId, device, ...(e2e1 ? { e2e1: true } : {}) };
       pair[1].serializeAttachment(state);
       return new Response(null, { status: 101, webSocket: pair[0] });
     }
 
+    if (url.pathname === "/stub" && request.method === "POST") {
+      if (e2e1) return json({ error: "e2e1" }, 409);
+      return this.installStub(request, url, userId);
+    }
+
     if (url.pathname === "/checkpoint" && request.method === "POST") {
-      if (!owner) setMeta(sql, "owner", userId);
+      if (!owner) claim();
       else if (owner !== userId) return json({ error: "forbidden" }, 403);
+      if (this.mode() === "stub") return json({ error: "stub" }, 409);
       const seqCovered = Number(url.searchParams.get("seqCovered") ?? "");
       if (!Number.isInteger(seqCovered) || seqCovered < 0) {
         return json({ error: "bad_seq_covered" }, 400);
@@ -139,6 +184,10 @@ export class ChatRoom implements DurableObject {
       if (frontier === undefined) return json({ error: "bad_frontier" }, 400);
       const body = new Uint8Array(await request.arrayBuffer());
       if (body.byteLength > MAX_CHECKPOINT_BYTES) return json({ error: "too_large" }, 413);
+      if (e2e1) {
+        const refused = refusal(body, "checkpoint") ?? refusal(frontier, "frontier");
+        if (refused) return json({ error: "bad_envelope", reason: refused }, 400);
+      }
       const outcome = commitCheckpoint(sql, this.blobs, seqCovered, frontier, body, Date.now());
       if (!outcome.ok) return json({ error: outcome.error }, 409);
       this.markBackupDirty();
@@ -178,7 +227,7 @@ export class ChatRoom implements DurableObject {
     if (url.pathname === "/rows" && request.method === "GET") {
       // HTTPS is a first-contact transport too. Claim before reading so a
       // network that cannot complete WebSocket can still bootstrap a new chat.
-      if (!owner) setMeta(sql, "owner", userId);
+      if (!owner) claim();
       else if (owner !== userId) return json({ error: "forbidden" }, 403);
       // Plain HTTPS pull collapses the WS connect → hello → state →
       // rows-request → backfill sequence into one request. The response is
@@ -190,20 +239,7 @@ export class ChatRoom implements DurableObject {
         url.searchParams.get("excludeOwn") === "1" && device !== "" ? device : undefined;
       const stats = logStats(sql);
       const frontier = this.blobs.get(FRONTIER_BLOB) ?? new Uint8Array(0);
-      const frames: Uint8Array[] = [
-        encodeFrame(
-          FRAME.state,
-          {
-            headSeq: stats.headSeq,
-            seqFloor: stats.seqFloor,
-            checkpointSeq: stats.checkpointSeq,
-            checkpointSize: stats.checkpointSize,
-            rowCount: stats.rowCount,
-            rowBytes: stats.rowBytes
-          },
-          frontier
-        )
-      ];
+      const frames: Uint8Array[] = [encodeFrame(FRAME.state, this.stateHeader(stats), frontier)];
       // This endpoint buffers its response, unlike the WS path. Stop before
       // the response becomes unbounded; omitting rowsDone makes the client
       // resume from its last contiguous cursor on the next pull.
@@ -242,8 +278,12 @@ export class ChatRoom implements DurableObject {
     }
 
     if (url.pathname === "/rows" && request.method === "POST") {
-      if (!owner) setMeta(sql, "owner", userId);
+      if (!owner) claim();
       else if (owner !== userId) return json({ error: "forbidden" }, 403);
+      if (this.mode() === "stub") {
+        this.recordPush(url.searchParams.get("device") ?? "", false);
+        return json({ error: "stub" }, 409);
+      }
       // Plain HTTPS push is the WS push twin. The unique batch id makes
       // retries exactly-once in effect.
       const device = url.searchParams.get("device") ?? "";
@@ -258,6 +298,11 @@ export class ChatRoom implements DurableObject {
         return json({ error: "too_large" }, 413);
       }
       const payload = new Uint8Array(await request.arrayBuffer());
+      const refused = e2e1 ? refusal(payload, "row") : undefined;
+      if (refused) {
+        this.recordPush(device, false);
+        return json({ error: "bad_push", reason: refused, batchId }, 400);
+      }
       const duplicateSeq = existingBatchSeq(sql, batchId);
       if (duplicateSeq !== undefined) return json({ batchId, seq: duplicateSeq, dup: true });
       if (!this.admitQuota(device, payload.byteLength)) {
@@ -284,6 +329,9 @@ export class ChatRoom implements DurableObject {
     if ((url.pathname === "/tail" || url.pathname === "/diff") && request.method === "PUT") {
       if (!owner) return json({ error: "not_found" }, 404);
       if (owner !== userId) return json({ error: "forbidden" }, 403);
+      // Sidecars are plaintext by nature; an encrypted chat has none (§5.1).
+      if (e2e1) return json({ error: "e2e1" }, 400);
+      if (this.mode() === "stub") return json({ error: "stub" }, 409);
       const name = url.pathname === "/tail" ? "sidecar-tail" : "sidecar-diff";
       const body = new Uint8Array(await request.arrayBuffer());
       if (body.byteLength > MAX_SIDECAR_BYTES) return json({ error: "too_large" }, 413);
@@ -312,6 +360,7 @@ export class ChatRoom implements DurableObject {
       this.sweepPresence();
       return json({
         ...logStats(sql),
+        mode: this.mode(),
         connectedSockets: this.ctx.getWebSockets().length,
         presence: Object.fromEntries(this.presence),
         // The ONLY per-device attribution surface. Served from
@@ -325,16 +374,20 @@ export class ChatRoom implements DurableObject {
     if (url.pathname === "/reset" && request.method === "POST") {
       if (!owner) return json({ error: "not_found" }, 404);
       if (owner !== userId) return json({ error: "forbidden" }, 403);
+      // A stub stays until the chat is deleted (§5.2).
+      if (this.mode() === "stub") return json({ error: "stub" }, 409);
       // Operator wipe. Recovery is host-driven: the host detects
       // `headSeq < cursor` on its next hello and re-seeds via checkpoint —
       // same shape as the registry reset recipe.
       sql.exec("DELETE FROM rows");
       sql.exec("DELETE FROM meta");
       sql.exec("DELETE FROM blobs");
-      // Memory mirrors of the meta rows just wiped.
+      // Memory mirrors of the meta rows just wiped. An `e2e1` room stays one:
+      // the next claim through its route stores the mode again.
       this.outcomes = new Map();
       this.outcomesDirty = false;
       this.backupDirty = false;
+      this.modeCache = undefined;
       for (const ws of this.ctx.getWebSockets()) {
         try {
           ws.close(4410, "chat room reset");
@@ -346,6 +399,101 @@ export class ChatRoom implements DurableObject {
     }
 
     return json({ error: "not found" }, 404);
+  }
+
+  // ── modes (docs/design/e2e-chats.md §5) ─────────────────────────────────
+
+  private mode(): ChatRoomMode {
+    if (this.modeCache === undefined) {
+      const stored = this.wiped ? undefined : getMeta(this.ctx.storage.sql, "mode");
+      this.modeCache = stored === "e2e1" || stored === "stub" ? stored : "chat2";
+    }
+    return this.modeCache;
+  }
+
+  private setMode(mode: Exclude<ChatRoomMode, "chat2">): void {
+    if (this.mode() === mode) return;
+    setMeta(this.ctx.storage.sql, "mode", mode);
+    this.modeCache = mode;
+  }
+
+  /** The `state` header: log metadata, plus `stub` in a stub room. */
+  private stateHeader(stats: ReturnType<typeof logStats>): Record<string, unknown> {
+    return {
+      headSeq: stats.headSeq,
+      seqFloor: stats.seqFloor,
+      checkpointSeq: stats.checkpointSeq,
+      checkpointSize: stats.checkpointSize,
+      rowCount: stats.rowCount,
+      rowBytes: stats.rowBytes,
+      ...(this.mode() === "stub" ? { stub: STUB_STATE } : {})
+    };
+  }
+
+  /** `POST /stub?chatId=` (§5.2): replace this plaintext room's content with
+   * a stub, keeping its owner and `headSeq`, then delete its R2 backup and
+   * the chat's tool-output blobs. Idempotent: posting again replaces the
+   * stub; an R2 failure answers 502 and the host retries. */
+  private async installStub(request: Request, url: URL, userId: string): Promise<Response> {
+    const chatId = url.searchParams.get("chatId") ?? "";
+    if (!ID_RE.test(chatId)) return json({ error: "bad_chat" }, 400);
+    const names = this.env.CHAT_ROOMS;
+    if (names && names.idFromName(`chat2/${chatId}`).toString() !== this.ctx.id.toString()) {
+      return json({ error: "bad_chat" }, 400);
+    }
+    const frontier = decodeBase64(request.headers.get("x-chat2-frontier") ?? "");
+    if (frontier === undefined) return json({ error: "bad_frontier" }, 400);
+    const declared = Number(request.headers.get("content-length") ?? "0");
+    if (declared > MAX_STUB_BYTES) return json({ error: "too_large" }, 413);
+    const body = new Uint8Array(await request.arrayBuffer());
+    if (body.byteLength > MAX_STUB_BYTES) return json({ error: "too_large" }, 413);
+    if (body.byteLength === 0) return json({ error: "empty" }, 400);
+    // A stub is a plaintext Loro snapshot for shipped clients: never an envelope.
+    if (checkHeader(body) !== "not_envelope" || checkHeader(frontier) !== "not_envelope") {
+      return json({ error: "stub_is_envelope" }, 400);
+    }
+    const installed = await this.ctx.blockConcurrencyWhile(async () => {
+      const sql = this.ctx.storage.sql;
+      const owner = getMeta(sql, "owner");
+      if (owner && owner !== userId) return json({ error: "forbidden" }, 403);
+      if (this.mode() === "e2e1") return json({ error: "e2e1" }, 409);
+      const head = headSeq(sql);
+      for (const ws of this.ctx.getWebSockets()) {
+        try {
+          ws.close(4410, "chat encrypted");
+        } catch {
+          /* already gone */
+        }
+      }
+      await this.ctx.storage.deleteAlarm();
+      sql.exec("DELETE FROM rows");
+      sql.exec("DELETE FROM blobs");
+      sql.exec("DELETE FROM meta");
+      const now = Date.now();
+      setMeta(sql, "owner", userId);
+      setMeta(sql, "mode", "stub");
+      for (const key of ["headSeq", "seqFloor", "checkpointSeq"]) setMeta(sql, key, String(head));
+      setMeta(sql, "checkpointSize", String(body.byteLength));
+      setMeta(sql, "checkpointAt", String(now));
+      this.blobs.put(CHECKPOINT_BLOB, body);
+      this.blobs.put(FRONTIER_BLOB, frontier);
+      // Memory mirrors of what was just replaced.
+      this.modeCache = "stub";
+      this.outcomes = new Map();
+      this.outcomesDirty = false;
+      this.backupDirty = false;
+      this.presence.clear();
+      this.quotas.clear();
+      return head;
+    });
+    if (installed instanceof Response) return installed;
+    let deleted: number;
+    try {
+      deleted = await deleteChatR2(this.env.BLOBS, { doId: this.ctx.id.toString(), chatId, userId, legacy: true });
+    } catch (err) {
+      return json({ error: "r2", message: String(err).slice(0, 200) }, 502);
+    }
+    return json({ ok: true, headSeq: installed, r2Deleted: deleted });
   }
 
   // ── deleted-chat wipe (docs/design/cloud-delete.md) ──────────────────────
@@ -390,6 +538,7 @@ export class ChatRoom implements DurableObject {
     this.backupDirty = false;
     this.presence.clear();
     this.quotas.clear();
+    this.modeCache = undefined;
     this.wiped = true;
     return json({ ok: true, owner });
   }
@@ -408,7 +557,7 @@ export class ChatRoom implements DurableObject {
       // Tables are gone on this instance; reading them would recreate nothing
       // but would throw. An empty answer is the truth.
       return { owner: null, headSeq: 0, rowCount: 0, rowBytes: 0, blobBytes: 0, lastActivityAt: 0,
-        sockets: this.ctx.getWebSockets().length, alarm: null, databaseSize: sql.databaseSize };
+        sockets: this.ctx.getWebSockets().length, alarm: null, databaseSize: sql.databaseSize, mode: "chat2" };
     }
     const stats = logStats(sql);
     const newest = [...sql.exec("SELECT COALESCE(MAX(received_at), 0) AS t FROM rows")][0]?.t as number;
@@ -422,7 +571,8 @@ export class ChatRoom implements DurableObject {
       lastActivityAt: Math.max(newest, stats.checkpointAt),
       sockets: this.ctx.getWebSockets().length,
       alarm: null,
-      databaseSize: sql.databaseSize
+      databaseSize: sql.databaseSize,
+      mode: this.mode()
     };
   }
 
@@ -496,19 +646,7 @@ export class ChatRoom implements DurableObject {
     // Metadata + frontier only — the CLIENT decides what to load next
     // (frontier included in local doc → rows only; not included → GET
     // /checkpoint first; cursor > headSeq → server lost state, re-seed).
-    send(
-      ws,
-      FRAME.state,
-      {
-        headSeq: stats.headSeq,
-        seqFloor: stats.seqFloor,
-        checkpointSeq: stats.checkpointSeq,
-        checkpointSize: stats.checkpointSize,
-        rowCount: stats.rowCount,
-        rowBytes: stats.rowBytes
-      },
-      frontier
-    );
+    send(ws, FRAME.state, this.stateHeader(stats), frontier);
   }
 
   private handleRowsReq(ws: WebSocket, state: SocketState, header: Record<string, unknown>): void {
@@ -538,6 +676,19 @@ export class ChatRoom implements DurableObject {
     if (!state.ready || batchId === "" || batchId.length > 128) {
       this.recordPush(state.device, false);
       send(ws, FRAME.error, { code: "bad_push", message: "hello first / malformed push", batchId });
+      return;
+    }
+    // A stub refuses with the code both shipped clients retire a batch on
+    // (§2.1); an `e2e1` room refuses anything but a row envelope.
+    if (this.mode() === "stub") {
+      this.recordPush(state.device, false);
+      send(ws, FRAME.error, { code: "bad_push", message: "encrypted chat: update Cypher", batchId });
+      return;
+    }
+    const refused = this.socketE2e1(state) ? refusal(payload, "row") : undefined;
+    if (refused) {
+      this.recordPush(state.device, false);
+      send(ws, FRAME.error, { code: "bad_push", message: `not a row envelope: ${refused}`, batchId });
       return;
     }
     const existingSeq = existingBatchSeq(this.ctx.storage.sql, batchId);
@@ -590,6 +741,9 @@ export class ChatRoom implements DurableObject {
     payload: Uint8Array
   ): void {
     if (!state.ready || state.device === "") return;
+    // An `e2e1` room relays only an empty payload or a presence envelope
+    // (§4.7). Dropped quietly: presence has no batch to retire.
+    if (this.socketE2e1(state) && payload.byteLength > 0 && refusal(payload, "presence")) return;
     const at = typeof header.at === "number" ? header.at : Date.now();
     this.presence.set(state.device, at);
     this.sweepPresence();
@@ -601,6 +755,10 @@ export class ChatRoom implements DurableObject {
       if (!socketState?.ready) continue;
       send(socket, FRAME.presence, { device: state.device, at }, payload);
     }
+  }
+
+  private socketE2e1(state: SocketState): boolean {
+    return state.e2e1 === true || this.mode() === "e2e1";
   }
 
   private sweepPresence(): void {
@@ -677,6 +835,7 @@ export class ChatRoom implements DurableObject {
    * room can never replace the last good copy with a hollow one. */
   async alarm(): Promise<void> {
     if (this.wiped) return; // deleted: nothing to back up, and no re-arm
+    if (this.mode() === "stub") return; // the stub's plaintext room keeps no backup
     const sql = this.ctx.storage.sql;
     this.flushOutcomes(); // converge attribution even on an idle-backup pass
     if (getMeta(sql, "backupDirty") !== "1") {
@@ -709,6 +868,9 @@ export class ChatRoom implements DurableObject {
     this.backupDirty = false;
   }
 }
+
+/** Why `bytes` is not an envelope of `kind` (§4.2), or `undefined`. */
+const refusal = (bytes: Uint8Array, kind: Kind): string | undefined => checkHeader(bytes, kind);
 
 const send = (
   ws: WebSocket,

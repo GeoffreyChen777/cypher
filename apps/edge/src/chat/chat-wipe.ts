@@ -14,12 +14,21 @@
  */
 import { ID_RE } from "../identifiers";
 
-/** ChatRoom name for a chat id: the same `idFromName` routing as the
- * `/chat2/:chatId/*` route (room-routes.ts). */
-export const chatRoomName = (chatId: string): string => `chat2/${chatId}`;
+/** The ChatRoom name prefixes a chat can have: its plaintext room (or, once
+ * encrypted, its stub) and its encrypted room (docs/design/e2e-chats.md §5).
+ * The same `idFromName` routing as `/chat2/:chatId/*` and `/e2e1/:chatId/*`
+ * (room-routes.ts). */
+export const CHAT_ROOM_PREFIXES = ["chat2", "e2e1"] as const;
+export type ChatRoomPrefix = (typeof CHAT_ROOM_PREFIXES)[number];
 
-export const chatRoomId = (ns: DurableObjectNamespace, chatId: string): DurableObjectId =>
-  ns.idFromName(chatRoomName(chatId));
+/** ChatRoom name for a chat id in one of its rooms. */
+export const chatRoomName = (chatId: string, prefix: ChatRoomPrefix = "chat2"): string => `${prefix}/${chatId}`;
+
+/** Every ChatRoom name of a chat: `["chat2/…", "e2e1/…"]`. */
+export const chatRoomNames = (chatId: string): string[] => CHAT_ROOM_PREFIXES.map((prefix) => chatRoomName(chatId, prefix));
+
+export const chatRoomId = (ns: DurableObjectNamespace, chatId: string, prefix: ChatRoomPrefix = "chat2"): DurableObjectId =>
+  ns.idFromName(chatRoomName(chatId, prefix));
 
 /** Internal wipe path on ChatRoom. Never forwarded by the Worker. */
 export const CHAT_WIPE_PATH = "/internal/wipe";
@@ -47,11 +56,15 @@ export interface ChatRoomProbe {
   alarm: number | null;
   /** SQLite database size in bytes: what the room bills as stored data. */
   databaseSize: number;
+  /** The room's mode (chat-room.ts): `chat2`, `e2e1` or `stub`. */
+  mode?: string;
 }
 
 /** Per-chat R2 key families (docs/design/cloud-delete.md §1). */
 export const chatR2Keys = {
-  /** Nightly ChatRoom backup — keyed by the room's DO id (hex). */
+  /** Nightly ChatRoom backup — keyed by the room's DO id (hex). An `e2e1`
+   * room is a ChatRoom too: its backup has the same family, under its own
+   * DO id. */
   backup: (doId: string) => `backup/chat2/${doId}/latest.json`,
   /** Retired s2 SessionRoom backup — keyed by chat id. Exact key only: a
    * prefix listing of `backup/{chatId}/` would match `backup/chat2/` or
@@ -62,8 +75,10 @@ export const chatR2Keys = {
 };
 
 export type RoomWipeOutcome =
-  /** Storage cleared (or there was none). `owner` is who owned it. */
-  | { ok: true; owner: string | null }
+  /** Storage cleared (or there was none). `owner` is who owned it. With
+   * `wipeChatRooms`, `owner` is the chat2 room's and `foreign` names the
+   * rooms that another user owns and were left alone. */
+  | { ok: true; owner: string | null; foreign?: ChatRoomPrefix[] }
   /** Owned by somebody else: left untouched. Not retryable. */
   | { ok: false; foreign: true }
   /** Active since the caller's `quietSince`: left untouched. */
@@ -98,6 +113,32 @@ export const wipeChatRoom = async (
   return { ok: true, owner: typeof body.owner === "string" ? body.owner : null };
 };
 
+/** Wipe every room of a chat (`chatRoomNames`), each with the owner check.
+ * `foreign` when no room is `owner`'s and at least one is somebody else's
+ * (the chat id is another user's chat: nothing of it is ours to delete); a
+ * transport failure in either → error (both wipes are idempotent, so the
+ * caller retries the pair). */
+export const wipeChatRooms = async (
+  ns: DurableObjectNamespace,
+  chatId: string,
+  owner: string
+): Promise<RoomWipeOutcome> => {
+  const owners = new Map<ChatRoomPrefix, string | null>();
+  const foreign: ChatRoomPrefix[] = [];
+  for (const prefix of CHAT_ROOM_PREFIXES) {
+    const outcome = await wipeChatRoom(ns, chatRoomId(ns, chatId, prefix), owner);
+    if (!outcome.ok && outcome.foreign) {
+      foreign.push(prefix);
+      continue;
+    }
+    if (!outcome.ok) return outcome;
+    owners.set(prefix, outcome.owner);
+  }
+  const ours = [...owners.values()].some((value) => value === owner);
+  if (foreign.length > 0 && !ours) return { ok: false, foreign: true };
+  return { ok: true, owner: owners.get("chat2") ?? null, ...(foreign.length > 0 ? { foreign } : {}) };
+};
+
 /** Read one ChatRoom's probe by DO id. Throws on a transport or status
  * failure (the caller reports the candidate as unverified). */
 export const probeChatRoom = async (ns: DurableObjectNamespace, id: DurableObjectId): Promise<ChatRoomProbe> => {
@@ -109,6 +150,8 @@ export const probeChatRoom = async (ns: DurableObjectNamespace, id: DurableObjec
 export interface ChatR2Target {
   /** The ChatRoom's DO id (hex): its nightly backup. */
   doId?: string;
+  /** More ChatRoom DO ids (a chat's `e2e1` room): their nightly backups. */
+  doIds?: readonly string[];
   /** Chat id (registry row id) for the chat-id-keyed families. */
   chatId?: string;
   /** The owner's user id: with `chatId`, the per-user tool-output prefix. */
@@ -127,7 +170,9 @@ const R2_DELETE_MAX = 1000;
  * Throws on an R2 failure so the caller retries. */
 export const deleteChatR2 = async (bucket: R2Bucket, target: ChatR2Target): Promise<number> => {
   const keys: string[] = [];
-  if (target.doId !== undefined && /^[0-9a-f]{64}$/.test(target.doId)) keys.push(chatR2Keys.backup(target.doId));
+  for (const doId of [target.doId, ...(target.doIds ?? [])]) {
+    if (doId !== undefined && /^[0-9a-f]{64}$/.test(doId)) keys.push(chatR2Keys.backup(doId));
+  }
   const chatId = target.chatId !== undefined && ID_RE.test(target.chatId) ? target.chatId : undefined;
   if (chatId !== undefined && target.legacy === true) keys.push(chatR2Keys.legacyBackup(chatId));
   if (chatId !== undefined && target.userId !== undefined && target.userId !== "" && !target.userId.includes("/")) {

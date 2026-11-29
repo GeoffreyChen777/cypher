@@ -110,7 +110,12 @@
     "APNS_TEAM_ID": "999875MHT4",
     // Enable only after configuring APNS_PRIVATE_KEY (Worker secret),
     // APNS_TEAM_ID and APNS_KEY_ID and completing real-device validation.
-    "NOTIFICATIONS_ENABLED": "true"
+    "NOTIFICATIONS_ENABLED": "true",
+    // End-to-end encrypted chats (docs/design/e2e-chats.md §8.1): `off` ships
+    // the read path only; `manual` lets clients offer encryption, `auto` lets
+    // a desktop make it the default once every device can read it. Flip
+    // locally with `npm run dev -- --var E2E_NEW_CHATS:manual`.
+    "E2E_NEW_CHATS": "off"
   },
   "observability": {
     "enabled": true,

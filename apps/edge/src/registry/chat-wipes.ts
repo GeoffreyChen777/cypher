@@ -9,11 +9,15 @@
  *
  * 1. tombstones the chat's live child rows (`child.parentChatId`), each of
  *    which then queues its own wipe with a full grace period;
- * 2. wipes the ChatRoom (`wipeChatRoom`, Worker-internal) — re-checking the
- *    row inside `blockConcurrencyWhile`, so no push can revive it between
- *    the check and the wipe;
- * 3. deletes the chat's R2 objects (`deleteChatR2`) and its notification
- *    state, and records `wiped`.
+ * 2. wipes the chat's ChatRooms, `chat2/{id}` and `e2e1/{id}`
+ *    (`wipeChatRooms`, Worker-internal; docs/design/e2e-chats.md §5.4) —
+ *    re-checking the row inside `blockConcurrencyWhile`, so no push can
+ *    revive it between the check and the wipe. The chat's key wraps live on
+ *    its `chats` row (`e2e`), which the tombstone already cleared;
+ * 3. deletes the chat's R2 objects (`deleteChatR2`: both rooms' backups, the
+ *    retired s2 backup, the tool-output blobs) and its notification state,
+ *    and records `wiped`. A room another user owns is left alone, with its
+ *    backup.
  *
  * Failures back off (15 min, 1 h, 6 h, then daily) and give up as `failed`
  * after MAX_ATTEMPTS. Entries live in their own table, so the 30-day
@@ -22,7 +26,7 @@
  *
  * Pure helpers are exported for chat-wipes.test.ts.
  */
-import { chatRoomId, deleteChatR2, wipeChatRoom } from "../chat/chat-wipe";
+import { CHAT_ROOM_PREFIXES, chatRoomId, deleteChatR2, wipeChatRooms, type ChatRoomPrefix } from "../chat/chat-wipe";
 import type { Env } from "../env";
 import { ID_RE } from "../identifiers";
 import { encodeHlc, maxClock, type Op, type Row } from "./registry-core";
@@ -36,10 +40,11 @@ const DAY_MS = 24 * HOUR_MS;
 export const DEFAULT_WIPE_GRACE_MS = DAY_MS;
 /** Attempts before an entry is left as `failed`. */
 export const MAX_ATTEMPTS = 8;
-/** Wipes per alarm. Each costs up to four subrequests (ChatRoom, R2 list,
- * R2 delete, its children's cascade is local); with the notification flush's
- * 32 this stays inside a 50-subrequest invocation. More due → next alarm. */
-export const WIPES_PER_ALARM = 4;
+/** Wipes per alarm. Each costs up to five subrequests (two ChatRooms, R2
+ * list, R2 delete, its children's cascade is local); with the notification
+ * flush's 32 this stays inside a 50-subrequest invocation. More due → next
+ * alarm. */
+export const WIPES_PER_ALARM = 3;
 /** Finished entries (`wiped`, `skipped`, `failed`) are purged this long
  * after they finished — well past the 30-day tombstone GC, after which no
  * row is left to re-trigger them. */
@@ -83,6 +88,8 @@ interface WipeEntry {
   attempts: number;
   roomDone: boolean;
   roomOwner: string | null;
+  /** Rooms whose backups are this user's to delete (not foreign). */
+  rooms: ChatRoomPrefix[];
 }
 
 export interface WipeStats {
@@ -103,6 +110,18 @@ interface Deps {
   setMeta: (key: string, value: string) => void;
 }
 
+/** The stored `rooms` list; NULL or unreadable = every room. */
+const parseRooms = (raw: unknown): ChatRoomPrefix[] => {
+  if (typeof raw !== "string") return [...CHAT_ROOM_PREFIXES];
+  try {
+    const list = JSON.parse(raw) as unknown;
+    if (Array.isArray(list)) return CHAT_ROOM_PREFIXES.filter((prefix) => list.includes(prefix));
+  } catch {
+    /* fall through */
+  }
+  return [...CHAT_ROOM_PREFIXES];
+};
+
 /** Ops per Edge-minted batch (the room's MAX_BATCH_OPS is 500). */
 const CASCADE_BATCH_OPS = 400;
 
@@ -112,11 +131,10 @@ export class ChatWipes {
   /** Backfill already checked by this instance. */
   private backfilled = false;
   /** Test seams: the two outbound steps. */
-  wipeRoom = (chatId: string, owner: string) =>
-    wipeChatRoom(this.env.CHAT_ROOMS, chatRoomId(this.env.CHAT_ROOMS, chatId), owner);
-  deleteR2 = (chatId: string, userId: string, legacy: boolean) =>
+  wipeRoom = (chatId: string, owner: string) => wipeChatRooms(this.env.CHAT_ROOMS, chatId, owner);
+  deleteR2 = (chatId: string, userId: string, legacy: boolean, rooms: readonly ChatRoomPrefix[] = CHAT_ROOM_PREFIXES) =>
     deleteChatR2(this.env.BLOBS, {
-      doId: chatRoomId(this.env.CHAT_ROOMS, chatId).toString(),
+      doIds: rooms.map((prefix) => chatRoomId(this.env.CHAT_ROOMS, chatId, prefix).toString()),
       chatId,
       userId,
       legacy
@@ -130,6 +148,11 @@ export class ChatWipes {
     ctx.storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS chat_wipes (chat_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, state TEXT NOT NULL, del_hlc TEXT, queued_at INTEGER NOT NULL, due INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, room_done INTEGER NOT NULL DEFAULT 0, room_owner TEXT, done_at INTEGER, last_error TEXT)"
     );
+    // `rooms`: JSON list of the room prefixes whose backups are this user's,
+    // written with `room_done` (NULL = every room: entries from before
+    // encrypted rooms existed). Added to tables created before it.
+    const columns = [...ctx.storage.sql.exec("PRAGMA table_info(chat_wipes)")].map((raw) => raw.name as string);
+    if (!columns.includes("rooms")) ctx.storage.sql.exec("ALTER TABLE chat_wipes ADD COLUMN rooms TEXT");
   }
 
   private get grace(): number {
@@ -194,7 +217,7 @@ export class ChatWipes {
     if (!this.enabled) return;
     const now = Date.now();
     const due = [...this.ctx.storage.sql.exec(
-      "SELECT chat_id, user_id, state, attempts, room_done, room_owner FROM chat_wipes WHERE state = 'pending' AND due <= ? ORDER BY due LIMIT ?",
+      "SELECT chat_id, user_id, state, attempts, room_done, room_owner, rooms FROM chat_wipes WHERE state = 'pending' AND due <= ? ORDER BY due LIMIT ?",
       now, WIPES_PER_ALARM
     )].map((raw): WipeEntry => ({
       chatId: raw.chat_id as string,
@@ -202,7 +225,8 @@ export class ChatWipes {
       state: raw.state as WipeState,
       attempts: raw.attempts as number,
       roomDone: (raw.room_done as number) === 1,
-      roomOwner: (raw.room_owner as string | null) ?? null
+      roomOwner: (raw.room_owner as string | null) ?? null,
+      rooms: parseRooms(raw.rooms)
     }));
     for (const entry of due) await this.wipe(entry);
     this.due = undefined;
@@ -235,6 +259,7 @@ export class ChatWipes {
     }
     try {
       let owner = entry.roomOwner;
+      let rooms = entry.rooms;
       if (!entry.roomDone) {
         // Re-check and wipe as one step: no push can revive the row between.
         // The callback must not throw (that would reset the room).
@@ -257,9 +282,15 @@ export class ChatWipes {
         }
         if (!outcome.ok) throw new Error(outcome.error);
         owner = outcome.owner;
-        sql.exec("UPDATE chat_wipes SET room_done = 1, room_owner = ? WHERE chat_id = ?", owner, chatId);
+        const foreign = outcome.foreign ?? [];
+        rooms = CHAT_ROOM_PREFIXES.filter((prefix) => !foreign.includes(prefix));
+        sql.exec(
+          "UPDATE chat_wipes SET room_done = 1, room_owner = ?, rooms = ? WHERE chat_id = ?",
+          owner, JSON.stringify(rooms), chatId
+        );
       }
-      await this.deleteR2(chatId, userId, owner === userId);
+      // The retired s2 backup carries no user: only when the chat2 room was ours.
+      await this.deleteR2(chatId, userId, owner === userId && rooms.includes("chat2"), rooms);
       this.deps.forgetChat(chatId);
       this.finish(chatId, "wiped", null);
     } catch (err) {

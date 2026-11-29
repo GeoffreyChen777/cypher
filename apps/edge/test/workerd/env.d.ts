@@ -11,6 +11,8 @@ declare global {
       TRUST_ROOMS: DurableObjectNamespace;
       REGISTRY_ROOMS: DurableObjectNamespace;
       CHAT_ROOMS: DurableObjectNamespace;
+      CANARY_CHAT_ROOMS: DurableObjectNamespace;
+      CANARY_REGISTRY_ROOMS: DurableObjectNamespace;
       BLOBS: R2Bucket;
     }
   }
