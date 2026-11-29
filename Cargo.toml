@@ -4,6 +4,7 @@ members = [
     "crates/env",
     "crates/secrets",
     "crates/trust",
+    "crates/e2e",
     "crates/proto",
     "crates/doc",
     "crates/net",
@@ -47,6 +48,7 @@ result_large_err = "allow"
 cypher-env = { path = "crates/env" }
 cypher-secrets = { path = "crates/secrets" }
 cypher-trust = { path = "crates/trust" }
+cypher-e2e = { path = "crates/e2e" }
 cypher-proto = { path = "crates/proto" }
 cypher-doc = { path = "crates/doc" }
 cypher-net = { path = "crates/net" }

@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # Lowest layer first.
 LAYERS = [
     ("foundation", ["cypher-env", "cypher-proto", "cypher-syntax", "cypher-secrets", "cypher-trust"]),
+    ("end-to-end keys", ["cypher-e2e"]),
     ("model and transport", ["cypher-doc", "cypher-update", "cypher-net"]),
     ("clients", ["cypher-sync", "cypher-harness"]),
     ("relay", ["cypher-rpc"]),
