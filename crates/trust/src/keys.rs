@@ -11,9 +11,23 @@ use crate::encoding::{hex, hex_bytes, put_str, unhex};
 pub const MAX_FIELD: usize = 128;
 
 /// The prefix of a durable command's signing bytes
-/// (`cypher_doc::command_signing_bytes`): the only other thing a device's
-/// identity key signs besides trust entries.
+/// (`cypher_doc::command_signing_bytes`). Besides trust entries, a device's
+/// identity key signs only bytes with this prefix or one of [`E2E_DOMAINS`].
 pub const COMMAND_DOMAIN: &[u8] = b"cypher-command-v1\0";
+
+/// The prefixes of the end-to-end encryption records a member signs
+/// (`cypher-e2e`, docs/design/e2e-chats.md §3): account-key records,
+/// key envelopes, the recovery record and the policy record.
+pub const E2E_DOMAINS: [&[u8]; 4] = [
+    b"cypher-e2e-key-v1\0",
+    b"cypher-e2e-env-v1\0",
+    b"cypher-e2e-rec-v1\0",
+    b"cypher-e2e-pol-v1\0",
+];
+
+fn is_e2e(bytes: &[u8]) -> bool {
+    E2E_DOMAINS.iter().any(|domain| bytes.starts_with(domain))
+}
 
 /// One device as the trust group knows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +78,12 @@ impl DevicePublic {
     /// signing bytes ([`COMMAND_DOMAIN`]-prefixed).
     pub fn verify_command(&self, signing_bytes: &[u8], signature: &[u8; 64]) -> bool {
         signing_bytes.starts_with(COMMAND_DOMAIN) && self.verify(signing_bytes, signature)
+    }
+
+    /// Whether `signature` is this device's over an end-to-end record's
+    /// signing bytes (one of the [`E2E_DOMAINS`]).
+    pub fn verify_e2e(&self, signing_bytes: &[u8], signature: &[u8; 64]) -> bool {
+        is_e2e(signing_bytes) && self.verify(signing_bytes, signature)
     }
 
     /// Short, human-comparable form of the device's identity key.
@@ -138,6 +158,19 @@ impl DeviceKeys {
             .then(|| self.sign(signing_bytes))
     }
 
+    /// Sign an end-to-end record's signing bytes. Anything without one of
+    /// the [`E2E_DOMAINS`] prefixes is refused.
+    pub fn sign_e2e(&self, signing_bytes: &[u8]) -> Option<[u8; 64]> {
+        is_e2e(signing_bytes).then(|| self.sign(signing_bytes))
+    }
+
+    /// The X25519 static secret, for opening the account-key envelopes
+    /// sealed to this device's chain key (`cypher-e2e`, HPKE). Nothing else
+    /// may use it outside Noise.
+    pub fn dh_secret(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(*self.dh)
+    }
+
     /// Sign arbitrary bytes — only the vector generator needs this, to build
     /// invalid entries with valid signatures.
     #[doc(hidden)]
@@ -206,6 +239,25 @@ mod tests {
         assert_eq!(keys.sign_command(b"cypher-trust-entry-v1\0..."), None);
         let entry = b"cypher-trust-entry-v1\0...";
         assert!(!public.verify_command(entry, &keys.sign(entry)));
+        assert_eq!(keys.sign_command(b"cypher-e2e-key-v1\0..."), None);
+    }
+
+    #[test]
+    fn e2e_signatures_are_scoped_to_their_four_domains() {
+        let keys = DeviceKeys::generate("a");
+        let public = keys.public("A");
+        for domain in E2E_DOMAINS {
+            let bytes = [domain, b"payload"].concat();
+            let sig = keys.sign_e2e(&bytes).unwrap();
+            assert!(public.verify_e2e(&bytes, &sig));
+            assert!(!public.verify_command(&bytes, &sig));
+        }
+        assert_eq!(keys.sign_e2e(b"cypher-trust-entry-v1\0..."), None);
+        assert_eq!(keys.sign_e2e(&[COMMAND_DOMAIN, b"x"].concat()), None);
+        assert_eq!(keys.sign_e2e(b"cypher-e2e-other-v1\0"), None);
+        let entry = b"cypher-trust-entry-v1\0...";
+        assert!(!public.verify_e2e(entry, &keys.sign(entry)));
+        assert_eq!(*keys.dh_secret(), *keys.dh);
     }
 
     #[test]
