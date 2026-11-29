@@ -1956,3 +1956,48 @@ apps/edge code changed (the Edge reads the changed shared vector).
   the changed Swift files.
 - apps/edge vitest unit 367 on a scratch copy (the Worker runs the changed plan-asks vector).
 - Not run: pi-runtime (unchanged), the live check (step 2).
+
+## 17. Polish2 live check (2026-11-29)
+
+Step 2 on `cypher/runtime-refactor-polish2` at `7b488597`, commit only. Private dev instance
+`runtime-polish2` in **dev** mode with its own local Edge on 27641 (`wrangler dev
+--persist-to` a scratch dir; `CYPHER_DEV_EDGE_URL` for the engine and, through the rig, the
+simulator). The step-4 Runtime package no longer matched `pi-runtime/` (permission card
+commits), so the branch was repackaged (30 `node --test` invocations, 452 passed) and served
+locally with `minimumCypherVersion` lowered in the served copy only; the engine's own
+`InstallPi` installed it. Pi routines ran on the scripted mock provider, the Claude chat on the
+owner's subscription (Haiku, native runtime). iOS: the CypherDev bundle on iPhone 17
+`2D944534…`, driven by `ScreenshotRigUITests`. Shots: `~/.cypher-development/runtime-polish2/shots/`
+(`d*` desktop, `i*` iOS; `.txt` are rig element dumps); answers checked in the mock's request
+log (the tool result the model received).
+
+| Item | Result |
+| --- | --- |
+| 1. iOS Needs you answers a routine's questions | **Seen.** Three project routines asking through `ask_user`. Multi-select: Apple + Mango ticked, Send answer → the model got "Apple, Mango" (`i01`–`i04`). Free text: "Lisbon" typed, sent → "Lisbon" (`i05`, `i06`). Batch: macOS + iOS / "Aurora" / Today → "1. … → macOS, iOS 2. … → Aurora 3. … → Today" (`i07`–`i14`); the routine's result card shows the model's reply with the three answers (`i19`). |
+| 2. Blocked goal outlives its run, Resume from each client | **Seen.** Two routine sessions, finished, then `/goal MOCKBLOCK …`; the mock called `goal_blocked`, the run ended (`status: idle`, row `asking` = `goal:<id>`). Both stayed in Needs you on desktop (`d07`, `d09`) and iOS (`i15`). Resume on the desktop card → `Goal complete`, item gone (`d10`, `d11`); Resume on the iOS card → `Goal complete`, "Nothing needs you" (`i16`–`i18`); desktop's Needs you empty after both (`d12`). |
+| 3. Batch panel stays open between stages | **Seen** on both. Desktop: stage 1 submitted → stage 2 in the open panel (`d14`–`d16`), stage 2 → stage 3 (`d17`, `d18`), last stage → panel drawn blank for the grace, then shut (`d19`, `d20`); the model got "Linux / Borealis / Monday". iOS: the answered card shows "Sending…", the next stage replaces it in the open sheet (`i08`–`i11`); after the last stage a blank sheet for the grace, then "Nothing needs you" (`i12`–`i14`). |
+| 4a. `/goal` on a finished routine | **Seen** both ways: typed in the session's composer (`d05`, `d06`: "Goal started: …", Steer "Goal: start") and sent with `QueueCommand` over RPC (row: goal started, then blocked). |
+| 4b. Pi workspace routine thread (no project) calls `ask_user` | **Seen.** Its request to the model listed `ask_user` among the thread's tools; the question reached Needs you (`d21`, `d22`); Teal clicked → the model got "Teal" (`d23`). |
+| 5. `/compact` "Nothing to compact yet" notice | **Seen** on screen: Pi chat (typed in the composer, `d28`) and native Claude chat (Haiku, `d29`), both above the composer; on iOS in the session's status strip (`i21`; iOS shows a notice for 90 s, so `i20`, taken later, has none). |
+
+### 17.1 Found
+
+- A session whose goal is blocked after its run ended shows **Stop** in its composer on the
+  desktop (`d08`): the composer's `run_live` reads `effective_indicator`, which answers
+  `AwaitingInput` for any row `asking`, and since §14.5 a blocked goal sets `asking` on an
+  idle session. Typing turns the button into Steer, which the engine runs as a new turn on an
+  idle chat (as `answer_goal` itself does), so an answer still goes through; only the empty
+  button is misleading. Not fixed (outside items 1–5; the indicator is shared by the sidebar
+  dot, which should stay "awaiting"). The iPhone's composer was not looked at for this.
+- The simulator's CypherDev app still held a workspace ("Card desk") and five sessions from an
+  earlier live check on another Edge; once connected it synced them into this instance's
+  Edge and engine ("administrator's Mac mini is offline"). Harmless here; a live check that
+  reuses a simulator should expect them.
+
+### 17.2 Left behind
+
+- Shots, logs, helper scripts and the Runtime package (`package/`, 206 MB) under
+  `~/.cypher-development/runtime-polish2/`. The instance's data, the Edge state, the smoke
+  project, its Claude transcript folder and the workspace/chats (deleted through the engine,
+  so the simulator's cache dropped them too, `i22`) are gone; the simulator stays booted, as
+  found.
