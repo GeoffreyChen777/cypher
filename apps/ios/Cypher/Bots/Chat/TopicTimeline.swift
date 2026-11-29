@@ -279,12 +279,19 @@ struct TopicConversationPage: View {
             failure = "Sign in to read earlier topics."
             return
         }
-        switch await TopicDocLoader.entries(chatId: chatId, config: config) {
+        // An encrypted topic is pulled from its e2e1 room with its keys.
+        let cache = config.e2e?.cache
+        let choice = E2ERoomChoice.of(e2e: model.chat(id: chatId)?.e2e, stubbed: false) { e2e in
+            cache?.keys(kind: "chats", id: chatId, e2e: e2e) ?? .none
+        }
+        switch await TopicDocLoader.entries(chatId: chatId, config: config, choice: choice) {
         case .success(let entries):
             let shown = segment?.range.map { Topics.rangeEntries(entries, from: $0.from, to: $0.to) } ?? entries
             let fed = SessionStore(chatId: chatId, config: config, offline: true)
             fed.setEntries(shown)
             store = fed
+        case .failure(.locked):
+            failure = EncryptionText.locked
         case .failure:
             failure = "The earlier topic loads once this iPhone is online."
         }

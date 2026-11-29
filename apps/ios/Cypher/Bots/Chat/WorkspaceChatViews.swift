@@ -9,15 +9,20 @@ import SwiftUI
 struct WorkspaceTitle: View {
     let bot: Bot
     let device: String
+    /// The workspace's chat (its current topic) is end-to-end encrypted.
+    var encrypted = false
 
     var body: some View {
         HStack(spacing: 8) {
             BotAvatar(bot: bot, size: 26)
             VStack(alignment: .leading, spacing: 1) {
-                Text(bot.name)
-                    .font(Theme.sans(13, weight: .medium))
-                    .foregroundStyle(Theme.text)
-                    .lineLimit(1)
+                HStack(spacing: 2) {
+                    Text(bot.name)
+                        .font(Theme.sans(13, weight: .medium))
+                        .foregroundStyle(Theme.text)
+                        .lineLimit(1)
+                    if encrypted { EncryptedHeaderMark(host: device) }
+                }
                 Text("Workspace · \(device)")
                     .font(Theme.sans(10.5))
                     .foregroundStyle(Theme.textMuted.opacity(0.6))

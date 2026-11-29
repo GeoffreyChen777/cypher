@@ -10,6 +10,13 @@
 
 import Foundation
 
+/// What sealed values opened to, kept by a reader (E2EKeyCache): the
+/// plaintext of one ciphertext under one binding never changes.
+protocol E2EFieldCache: AnyObject {
+    func cachedField(_ slot: String) -> Any?
+    func cacheField(_ slot: String, _ value: Any)
+}
+
 enum E2EStandIn: Equatable {
     /// A placeholder shipped clients show.
     case text(String)
@@ -298,9 +305,12 @@ enum E2EFields {
     /// stand-in is a shipped client's write — shown, and resealed by the
     /// row's writer; a plain value in an encrypted row with no sealed one is
     /// resealed too.
+    ///
+    /// `cache` (optional) keeps what each sealed value opened to: the
+    /// plaintext of one ciphertext under one binding never changes.
     static func unsealFields(
         kind: String, rowId: String, fields: [String: Any], clocks: [String: Any], keys: [E2EContentKey],
-        encrypted: Bool
+        encrypted: Bool, cache: E2EFieldCache? = nil
     ) -> E2EUnsealed {
         var out = E2EUnsealed(fields: fields)
         guard let rule = rule(kind) else { return out }
@@ -321,9 +331,16 @@ enum E2EFields {
                 out.reseal.append(field)
                 continue
             }
+            let slot = "\(kind)/\(rowId)/\(field)/\(text)"
+            if let cached = cache?.cachedField(slot) {
+                out.fields[field] = cached
+                continue
+            }
             do {
                 let bytes = try E2EEnvelope.openField(text, keys: keys, rowKind: kind, rowId: rowId, fieldName: field)
-                out.fields[field] = try JSONSerialization.jsonObject(with: bytes, options: [.fragmentsAllowed])
+                let value = try JSONSerialization.jsonObject(with: bytes, options: [.fragmentsAllowed])
+                out.fields[field] = value
+                cache?.cacheField(slot, value)
             } catch let refusal as E2ERefusal {
                 out.failed.append((field, refusal))
             } catch {

@@ -27,6 +27,7 @@ struct HomeView: View {
     @State private var showNotifications = false
     @State private var showPermissions = false
     @State private var showPairing = false
+    @State private var showEncryption = false
     @State private var showMemory = false
     /// Which list Home shows; kept across launches.
     @AppStorage(HomeMode.storageKey) private var mode: HomeMode = .sessions
@@ -436,6 +437,7 @@ struct HomeView: View {
             .sheet(isPresented: $showNotifications) { NotificationSettingsView() }
             .sheet(isPresented: $showPermissions) { PermissionSettingsView() }
             .sheet(isPresented: $showPairing) { PairedDevicesView() }
+            .sheet(isPresented: $showEncryption) { EncryptionSettingsView() }
             .sheet(isPresented: $showMemory) { MemorySettingsView() }
             .sheet(
                 item: $botSettings,
@@ -586,7 +588,8 @@ struct HomeView: View {
         }
     }
 
-    /// Launch rig: `-sheet memory[:<store>]` opens Memory (the view takes
+    /// Launch rig: `-sheet encryption` opens Account › Encryption, `-sheet
+    /// memory[:<store>]` opens Memory (the view takes
     /// the store itself), `-sheet bot-new` a new workspace's settings and
     /// `-sheet bot-settings:<botId>` a workspace's. (`-sheet bot-settings`
     /// with `-route bot:<id>` opens on the workspace's screen.)
@@ -595,6 +598,9 @@ struct HomeView: View {
         if spec == "memory" {
             model.launchSheet = nil
             showMemory = true
+        } else if spec == "encryption" {
+            model.launchSheet = nil
+            showEncryption = true
         } else if spec.hasPrefix("memory:") {
             showMemory = true
         } else if spec == "bot-new" {
@@ -629,6 +635,8 @@ struct HomeView: View {
                 .disabled(model.devices.isEmpty)
             Button("Paired devices") { showPairing = true }
                 .disabled(model.config?.trust == nil)
+            Button("Encryption") { showEncryption = true }
+                .disabled(model.config?.e2e == nil && model.demo == nil)
             Button("Memory") { showMemory = true }
             Button("Sign out", role: .destructive) { model.signOut() }
         } label: {

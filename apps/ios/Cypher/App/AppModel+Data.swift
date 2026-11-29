@@ -51,9 +51,9 @@ extension AppModel {
 
     /// Quick chat's first two steps: the host makes the scratch folder, then
     /// the chat row is minted there without a project. Returns the chat id.
-    func createQuickChat(deviceId: String, config: ChatConfig) async throws -> String {
+    func createQuickChat(deviceId: String, config: ChatConfig, encrypted: Bool? = nil) async throws -> String {
         guard let data else { throw RelayError.notConnected }
-        return try await data.createQuickChat(deviceId: deviceId, config: config)
+        return try await data.createQuickChat(deviceId: deviceId, config: config, encrypted: encrypted)
     }
 
     enum ForkOutcome: Equatable {
@@ -341,9 +341,9 @@ extension AppModel {
     @discardableResult
     func createChat(
         space: Space, config chatConfig: ChatConfig,
-        branch: String? = nil, cwd: String? = nil
+        branch: String? = nil, cwd: String? = nil, encrypted: Bool? = nil
     ) -> String? {
-        data?.createChat(space: space, config: chatConfig, branch: branch, cwd: cwd)
+        data?.createChat(space: space, config: chatConfig, branch: branch, cwd: cwd, encrypted: encrypted)
     }
 
     /// Browse folders on a remote device (the desktop add-space palette's data

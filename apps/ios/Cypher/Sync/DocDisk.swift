@@ -32,7 +32,17 @@ enum DocDisk {
     /// the root of the s2 redownload-forever class). Un-prefixed `<id>.loro`
     /// files from the retired s2 lineage are never read; LRU pruning ages
     /// them out.
+    ///
+    /// The magic names the room the cursor belongs to (docs/design/
+    /// e2e-chats.md §5.3): `C2SNAP01` a `chat2` cursor, `C2SNAPE1` an `e2e1`
+    /// one. A cursor read for another room than the one dialled counts as 0;
+    /// the doc itself is kept (a converted chat keeps its history).
     private static let chat2Magic = Data("C2SNAP01".utf8)
+    private static let e2e1Magic = Data("C2SNAPE1".utf8)
+
+    private static func magic(room: String) -> Data {
+        room == E2EEnvelope.room ? e2e1Magic : chat2Magic
+    }
 
     static func chat2URL(for id: String) -> URL {
         let safe = id.replacingOccurrences(of: "/", with: "_")
@@ -62,23 +72,28 @@ enum DocDisk {
         return try? JSONDecoder().decode(RoomLedger.self, from: data)
     }
 
-    /// Import the chat2 snapshot; returns its cursor and whether the
-    /// `.honest` sidecar vouches for it, or nil when absent or unreadable
-    /// (caller starts fresh at cursor 0 — the room re-serves).
-    static func loadChat2(into doc: LoroDoc, id: String) -> (cursor: UInt64, honest: Bool)? {
+    /// Import the chat2 snapshot; returns its cursor, whether the `.honest`
+    /// sidecar vouches for it and the room the cursor belongs to, or nil
+    /// when absent or unreadable (caller starts fresh at cursor 0 — the room
+    /// re-serves).
+    static func loadChat2(into doc: LoroDoc, id: String) -> (cursor: UInt64, honest: Bool, room: String)? {
         let url = chat2URL(for: id)
-        guard let data = try? Data(contentsOf: url),
-            data.count >= 16, data.prefix(8) == chat2Magic
-        else { return nil }
+        guard let data = try? Data(contentsOf: url), data.count >= 16 else { return nil }
+        let room: String
+        switch data.prefix(8) {
+        case chat2Magic: room = "chat2"
+        case e2e1Magic: room = E2EEnvelope.room
+        default: return nil
+        }
         let cursor = littleEndian(data.subdata(in: 8..<16))
         let vouched = (try? Data(contentsOf: honestURL(for: url))).map { $0.count == 8 && littleEndian($0) == cursor }
-        guard data.count > 16 else { return (cursor, vouched ?? false) }
+        guard data.count > 16 else { return (cursor, vouched ?? false, room) }
         guard
             let status = try? doc.importWith(
                 bytes: data.subdata(in: 16..<data.count),
                 origin: "disk")
         else { return nil }
-        return (cursor, (vouched ?? false) && !status.parks)
+        return (cursor, (vouched ?? false) && !status.parks, room)
     }
 
     private static func littleEndian(_ bytes: Data) -> UInt64 {
@@ -98,9 +113,11 @@ enum DocDisk {
     /// `saveChat2` on the writer queue. Read `cursor` before the export runs:
     /// the doc can only gain rows meanwhile, and content ahead of its cursor
     /// costs a re-fetch, never a gap.
-    static func saveChat2Later(doc: LoroDoc, id: String, cursor: UInt64, honest: Bool, ledger: RoomLedger? = nil) {
+    static func saveChat2Later(
+        doc: LoroDoc, id: String, cursor: UInt64, honest: Bool, room: String = "chat2", ledger: RoomLedger? = nil
+    ) {
         writer.async {
-            saveChat2(doc: doc, id: id, cursor: cursor, honest: honest)
+            saveChat2(doc: doc, id: id, cursor: cursor, honest: honest, room: room)
             if let ledger { saveLedger(ledger, id: id) }
         }
     }
@@ -120,14 +137,14 @@ enum DocDisk {
     /// whether that cursor is `honest`. The sidecar goes BEFORE a dishonest
     /// snapshot and comes AFTER an honest one, so a write cut short can only
     /// leave a snapshot unvouched for, never one vouched for wrongly.
-    static func saveChat2(doc: LoroDoc, id: String, cursor: UInt64, honest: Bool = false) {
+    static func saveChat2(doc: LoroDoc, id: String, cursor: UInt64, honest: Bool = false, room: String = "chat2") {
         guard let snapshot = try? doc.export(mode: .snapshot) else { return }
         let url = chat2URL(for: id)
         let honestURL = honestURL(for: url)
         var le = cursor.littleEndian
         let cursorBytes = withUnsafeBytes(of: &le) { Data($0) }
         if !honest { try? FileManager.default.removeItem(at: honestURL) }
-        var data = chat2Magic
+        var data = magic(room: room)
         data.append(cursorBytes)
         data.append(snapshot)
         guard (try? data.write(to: url, options: .atomic)) != nil else { return }

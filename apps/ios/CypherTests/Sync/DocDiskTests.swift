@@ -26,7 +26,7 @@ final class DocDiskTests: XCTestCase {
         return doc
     }
 
-    private func load() -> (cursor: UInt64, honest: Bool)? {
+    private func load() -> (cursor: UInt64, honest: Bool, room: String)? {
         DocDisk.loadChat2(into: LoroDoc(), id: chatId)
     }
 
@@ -57,6 +57,30 @@ final class DocDiskTests: XCTestCase {
         let saved = try XCTUnwrap(load())
         XCTAssertEqual(saved.cursor, 50)
         XCTAssertFalse(saved.honest)
+    }
+
+    func testTheCursorNamesItsRoom() throws {
+        DocDisk.saveChat2(doc: try doc(), id: chatId, cursor: 9, honest: true)
+        XCTAssertEqual(load()?.room, "chat2")
+        DocDisk.saveChat2(doc: try doc(), id: chatId, cursor: 3, honest: true, room: "e2e1")
+        let saved = try XCTUnwrap(load())
+        XCTAssertEqual(saved.room, "e2e1")
+        XCTAssertEqual(saved.cursor, 3)
+        XCTAssertTrue(saved.honest)
+        // The doc stays readable whichever room the cursor names.
+        let doc = LoroDoc()
+        _ = DocDisk.loadChat2(into: doc, id: chatId)
+        XCTAssertEqual(doc.getMap(id: "meta").get(key: "title")?.asValue()?.stringValue, "hello")
+    }
+
+    func testALedgerDescribesItsRoom() {
+        XCTAssertTrue(RoomLedger().describes("chat2"))
+        XCTAssertFalse(RoomLedger().describes("e2e1"))
+        XCTAssertTrue(RoomLedger(room: "e2e1").describes("e2e1"))
+        XCTAssertTrue(RoomLedger(room: "chat2").describes("chat2"))
+        let ledger = RoomLedger(room: "e2e1")
+        let decoded = try? JSONDecoder().decode(RoomLedger.self, from: JSONEncoder().encode(ledger))
+        XCTAssertEqual(decoded?.describes("e2e1"), true)
     }
 
     func testASnapshotWithoutASidecarIsNotHonest() throws {

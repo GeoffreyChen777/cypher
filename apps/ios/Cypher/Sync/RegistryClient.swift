@@ -37,8 +37,13 @@ enum RegistryEvent: Sendable {
     /// `state` (delivered after `.connected`) or pushed after an append. A
     /// hint only — DeviceTrustStore still reads and verifies the chain. A
     /// session that never sends this is on a Worker without chain-head
-    /// pushes (T1, docs/design/do-cost.md).
-    case trust(length: UInt64)
+    /// pushes (T1, docs/design/do-cost.md). `e2e`: the TrustRoom's key head
+    /// (docs/design/e2e-chats.md §3.9), when the room knows it.
+    case trust(length: UInt64, e2e: E2EHead?)
+    /// The devices that said hello in the last 90 days and what they
+    /// declared (`state.clients`, sent to an `e2e1` hello): the readiness
+    /// rule's input (§8.2).
+    case clients([E2EReadinessInput.Client])
 }
 
 actor RegistryClient {
@@ -259,7 +264,7 @@ actor RegistryClient {
         life.noteProtocolFrame()
 
         switch frame {
-        case .state(let seq, let full, let gcFloor, let rows, let presence, let trust):
+        case .state(let seq, let full, let gcFloor, let rows, let presence, let trust, let clients):
             life.helloAnswered()
             let wasJoined = life.joined
             life.didJoin()
@@ -271,7 +276,8 @@ actor RegistryClient {
                 roomLog.info("registry: joined (seq=\(seq), full=\(full), rows=\(rows.count))")
                 await delegate.event(.connected)
             }
-            if let trust { await delegate.event(.trust(length: trust)) }
+            if let clients { await delegate.event(.clients(clients)) }
+            if let trust { await delegate.event(.trust(length: trust.length, e2e: trust.e2e)) }
             // Anything pending (offline writes, reseeds) pushes now, and our
             // beat announces this device without waiting for the timer.
             await pushPending()
@@ -289,8 +295,8 @@ actor RegistryClient {
         case .probeOk:
             break  // liveness proven; clocks already advanced above
 
-        case .trust(let length):
-            await delegate.event(.trust(length: length))
+        case .trust(let length, let e2e):
+            await delegate.event(.trust(length: length, e2e: e2e))
 
         case .error(let code, let message):
             // Rejections are server-attributed per device; surface loudly —
@@ -325,7 +331,9 @@ private struct HelloFrame: Encodable {
     /// `trust`: this client understands the `trust` frame. The room sends it
     /// only to sockets that declared the capability, because a client redials
     /// on a frame type it does not know; an older room ignores the field.
-    var caps = ["trust"]
+    /// `e2e1`: it reads and writes encrypted chats (docs/design/e2e-chats.md
+    /// §8.2): the room answers with `state.clients` and key heads.
+    var caps = RegistryCaps.hello
 
     // Explicit null for a nil cursor (synthesized Codable would omit the key;
     // the server treats both as "no cursor", but the wire doc says null).
@@ -338,6 +346,11 @@ private struct HelloFrame: Encodable {
         try c.encode(device, forKey: .device)
         try c.encode(caps, forKey: .caps)
     }
+}
+
+/// What this client declares in its hello (`registry::frames::CAPS`).
+enum RegistryCaps {
+    static let hello = ["trust", "e2e1"]
 }
 
 private struct PushFrame: Encodable {
@@ -395,19 +408,32 @@ private struct ProbeFrame: Encodable {
 
 private enum ServerFrame: Decodable {
     case state(
-        seq: UInt64, full: Bool, gcFloor: UInt64, rows: [RegistryRow], presence: [String: Int64], trust: UInt64?)
+        seq: UInt64, full: Bool, gcFloor: UInt64, rows: [RegistryRow], presence: [String: Int64], trust: TrustHead?,
+        clients: [E2EReadinessInput.Client]?)
     case rows(seq: UInt64, rows: [RegistryRow])
     case ack(batch: String, seq: UInt64, applied: UInt64)
     case presence(device: String, at: Int64)
     case probeOk
     case error(code: String, message: String)
-    case trust(length: UInt64)
+    case trust(length: UInt64, e2e: E2EHead?)
 
     private enum Keys: String, CodingKey {
-        case t, seq, full, gcFloor, rows, presence, batch, applied, device, at, code, message, trust, length
+        case t, seq, full, gcFloor, rows, presence, batch, applied, device, at, code, message, trust, length, e2e,
+            clients
     }
 
-    private struct TrustHead: Decodable { let length: UInt64 }
+    struct TrustHead: Decodable {
+        let length: UInt64
+        let e2e: E2EHead?
+
+        private enum Keys: String, CodingKey { case length, e2e }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: Keys.self)
+            length = try c.decode(UInt64.self, forKey: .length)
+            e2e = (try? c.decodeIfPresent(E2EHead.self, forKey: .e2e)) ?? nil
+        }
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -419,9 +445,13 @@ private enum ServerFrame: Decodable {
                 gcFloor: try c.decodeIfPresent(UInt64.self, forKey: .gcFloor) ?? 0,
                 rows: try c.decode([RegistryRow].self, forKey: .rows),
                 presence: try c.decodeIfPresent([String: Int64].self, forKey: .presence) ?? [:],
-                trust: try c.decodeIfPresent(TrustHead.self, forKey: .trust)?.length)
+                trust: try c.decodeIfPresent(TrustHead.self, forKey: .trust),
+                // A malformed list costs the readiness lines, never the join.
+                clients: (try? c.decodeIfPresent([E2EReadinessInput.Client].self, forKey: .clients)) ?? nil)
         case "trust":
-            self = .trust(length: try c.decode(UInt64.self, forKey: .length))
+            self = .trust(
+                length: try c.decode(UInt64.self, forKey: .length),
+                e2e: (try? c.decodeIfPresent(E2EHead.self, forKey: .e2e)) ?? nil)
         case "rows":
             self = .rows(
                 seq: try c.decode(UInt64.self, forKey: .seq),

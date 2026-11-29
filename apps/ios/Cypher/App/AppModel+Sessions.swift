@@ -28,6 +28,9 @@ extension AppModel {
         store.hostDeviceId = chat.deviceId
         let chatId = chat.id
         store.row = { [weak self] in self?.chat(id: chatId) }
+        if let cache = config.e2e?.cache {
+            store.keys = { e2e in cache.keys(kind: "chats", id: chatId, e2e: e2e) }
+        }
         sessionStores[chat.id] = store
         if !recentSessionIds.contains(chat.id) { recentSessionIds.append(chat.id) }
         store.start()
@@ -39,6 +42,43 @@ extension AppModel {
     func planBodyStore(for chat: Chat) -> SessionStore? {
         if let demo { return demo.sessionStore(for: chat.id) }
         return warmSessionStore(for: chat)
+    }
+
+    /// The registry or the key ring changed: every live store looks again
+    /// at which room its chat names (docs/design/e2e-chats.md §5.3).
+    func reconsiderRooms() {
+        for store in sessionStores.values { store.reconsiderRoom() }
+    }
+
+    /// What a chat's encryption lets this phone do now, for its screen:
+    /// `nil` when nothing stands in the way.
+    func encryptionNotice(for chat: Chat, store: SessionStore?) -> EncryptionNotice? {
+        if store?.encryption == .locked { return .locked }
+        if let keyring = config?.e2e, !chat.isEncrypted, keyring.downgradeSuspect(chat) { return .unconfirmed }
+        if let store, store.unreadableRows > 0 { return .unreadableRows }
+        return nil
+    }
+
+    /// "Encrypt this chat" is offered: the write path is on, this iPhone
+    /// holds the key and the chat's host can read encrypted chats (§9.3).
+    /// Children inherit their parent's; a request already made waits.
+    func canEncrypt(_ chat: Chat) -> Bool {
+        guard !chat.isEncrypted, chat.encryptRequestedAt == nil, !chat.isChild else { return false }
+        if demo != nil { return DemoDataset.e2eDemo }
+        guard let keyring = config?.e2e else { return false }
+        return keyring.status.phase == .on && keyring.canEncryptNewChat(on: chat.deviceId)
+    }
+
+    /// §3.10: ask a suspect chat's host, over Noise, whether it is
+    /// plaintext; a host that says so clears the notice.
+    func confirmEncryption(_ chat: Chat) async {
+        guard let keyring = config?.e2e, let workspace else { return }
+        struct Reply: Decodable, Sendable {
+            var encrypted: Bool
+        }
+        let reply: Reply? = try? await workspace.relayClient(for: chat.deviceId).call(
+            method: "GetChatEncryption", params: ["chatId": chat.id], timeoutSeconds: 15)
+        if reply?.encrypted == false { keyring.confirmPlain(chat.id) }
     }
 
     func releaseSessionStore(chatId: String) {

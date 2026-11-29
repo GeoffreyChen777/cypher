@@ -32,6 +32,17 @@ struct E2EPolicyRecord: Codable, Equatable {
         try chain.verifySigner(from: chain.length, by: by, bytes: signingBytes, sig: sig)
     }
 
+    /// A record this device signs (Settings › Encryption › Encrypt new
+    /// chats).
+    static func create(
+        newChats: String, rev: UInt32, since: UInt64, by: String, sign: Curve25519.Signing.PrivateKey, at: UInt64
+    ) throws -> E2EPolicyRecord {
+        let unsigned = E2EPolicyRecord(v: 1, rev: rev, newChats: newChats, since: since, by: by, at: at, sig: "")
+        return E2EPolicyRecord(
+            v: 1, rev: rev, newChats: newChats, since: since, by: by, at: at,
+            sig: TrustHex.encode(try sign.signature(for: unsigned.signingBytes)))
+    }
+
     /// The record to keep: the higher `rev`; absence never replaces one.
     static func newest(held: E2EPolicyRecord?, fetched: E2EPolicyRecord?) -> E2EPolicyRecord? {
         guard let held else { return fetched }
@@ -66,7 +77,7 @@ struct E2EReadinessInput: Codable {
         let version: UInt32
     }
 
-    struct Client: Codable {
+    struct Client: Codable, Equatable, Sendable {
         let device: String
         let at: UInt64
         let caps: [String]

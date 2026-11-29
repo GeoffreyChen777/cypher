@@ -75,6 +75,78 @@ struct HTTPTrustEdge: TrustEdge {
     }
 }
 
+// The TrustRoom's end-to-end key records (docs/design/e2e-chats.md, "Step 3:
+// Edge as built"): what E2EKeyring syncs envelopes, the recovery record and
+// the policy through.
+extension HTTPTrustEdge: E2EEdge {
+    private struct Conflict: Decodable { let error: String? }
+    private struct Invalid: Decodable { let reason: String? }
+
+    private func send(_ method: String, _ path: String, _ body: some Encodable) async throws -> (Data, Int) {
+        try await request(method, path, body: try JSONEncoder().encode(body))
+    }
+
+    /// 200 → done, 409 `conflict` → the compare-and-swap lost; anything else
+    /// throws.
+    private func swap(_ answer: (Data, Int)) throws -> E2ESwap {
+        let (data, status) = answer
+        switch status {
+        case 200: return .done
+        case 409 where (try? JSONDecoder().decode(Conflict.self, from: data))?.error == "conflict": return .conflict
+        default: throw Self.failure(data, status)
+        }
+    }
+
+    private static func failure(_ data: Data, _ status: Int) -> Error {
+        if status == 400, let reason = (try? JSONDecoder().decode(Invalid.self, from: data))?.reason {
+            return E2EEdgeError.invalid(reason)
+        }
+        return E2EEdgeError.http(status)
+    }
+
+    func e2e() async throws -> E2ESnapshot {
+        let (data, status) = try await request("GET", "e2e")
+        guard status == 200 else { throw Self.failure(data, status) }
+        return try JSONDecoder().decode(E2ESnapshot.self, from: data)
+    }
+
+    func postKey(expect: UInt32, key: E2EAkRecord, envelopes: [E2EKeyEnvelope]) async throws -> E2ESwap {
+        struct Body: Encodable {
+            let expect: UInt32
+            let key: E2EAkRecord
+            let envelopes: [E2EKeyEnvelope]
+        }
+        return try swap(try await send("POST", "e2e/keys", Body(expect: expect, key: key, envelopes: envelopes)))
+    }
+
+    func putEnvelopes(_ envelopes: [E2EKeyEnvelope]) async throws {
+        struct Body: Encodable { let envelopes: [E2EKeyEnvelope] }
+        let (data, status) = try await send("PUT", "e2e/envelopes", Body(envelopes: envelopes))
+        guard status == 200 else { throw Self.failure(data, status) }
+    }
+
+    func putRecovery(expectRev: UInt32, recovery: E2ERecoveryRecord, envelopes: [E2EKeyEnvelope]) async throws
+        -> E2ESwap
+    {
+        struct Body: Encodable {
+            let expectRev: UInt32
+            let recovery: E2ERecoveryRecord
+            let envelopes: [E2EKeyEnvelope]
+        }
+        return try swap(
+            try await send(
+                "PUT", "e2e/recovery", Body(expectRev: expectRev, recovery: recovery, envelopes: envelopes)))
+    }
+
+    func putPolicy(expectRev: UInt32, policy: E2EPolicyRecord) async throws -> E2ESwap {
+        struct Body: Encodable {
+            let expectRev: UInt32
+            let policy: E2EPolicyRecord
+        }
+        return try swap(try await send("PUT", "e2e/policy", Body(expectRev: expectRev, policy: policy)))
+    }
+}
+
 /// The phone's two private keys.
 struct TrustKeys {
     let sign: Curve25519.Signing.PrivateKey
@@ -213,6 +285,9 @@ final class DeviceTrustStore {
     @ObservationIgnored private var pacer = TrustSyncPacer(due: ContinuousClock.now)
     /// The background loop's current wait; cancelled to re-plan at once.
     @ObservationIgnored private var sleeper: Task<Void, Never>?
+    /// Told after the phone adopts a new chain (E2EKeyring re-reads its
+    /// records against it).
+    @ObservationIgnored var onChainChange: (() -> Void)?
 
     init(
         deviceId: String, deviceName: String, userId: String, edge: TrustEdge,
@@ -288,6 +363,10 @@ final class DeviceTrustStore {
     /// never raise one.
     var isReceiveOnly: Bool { chain.receiveOnly.contains(deviceId) }
 
+    /// A member's name in the chain, for the encryption settings' device
+    /// lines.
+    func memberName(_ deviceId: String) -> String? { chain.members[deviceId]?.name }
+
     private func isPaired(in chain: TrustChain) -> Bool {
         chain.members[deviceId]?.dhPub == TrustHex.encode(keys.dh.publicKey.rawRepresentation)
     }
@@ -314,6 +393,7 @@ final class DeviceTrustStore {
             try? data.write(to: chainURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         }
         project()
+        onChainChange?()
     }
 
     /// Sync now, then every minute while the app runs — every 15 minutes
@@ -499,4 +579,10 @@ final class DeviceTrustStore {
         }
         adopt(verified)
     }
+}
+
+extension DeviceTrustStore: E2ETrustSource {
+    var trustEntries: [TrustEntry] { isPaired(in: chain) ? chain.entries : [] }
+    var trustKeys: TrustKeys { keys }
+    var isPairedMember: Bool { isPaired(in: chain) }
 }

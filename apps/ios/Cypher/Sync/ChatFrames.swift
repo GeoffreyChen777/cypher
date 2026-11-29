@@ -78,6 +78,9 @@ struct ChatStateHeader: Equatable {
     var checkpointSize: UInt64
     var rowCount: UInt64
     var rowBytes: UInt64
+    /// `e2e1`: the room is an encrypted chat's stub; its content lives in
+    /// the room this names (docs/design/e2e-chats.md §5.2).
+    var stub: String?
 
     init?(_ header: [String: Any]) {
         func u64(_ key: String) -> UInt64 { (header[key] as? NSNumber)?.uint64Value ?? 0 }
@@ -88,6 +91,7 @@ struct ChatStateHeader: Equatable {
         checkpointSize = u64("checkpointSize")
         rowCount = u64("rowCount")
         rowBytes = u64("rowBytes")
+        stub = header["stub"] as? String
     }
 }
 

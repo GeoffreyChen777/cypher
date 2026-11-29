@@ -162,18 +162,38 @@ enum E2EWrap {
 }
 
 /// One key of a row (`e2e.keys[]`).
-struct E2ERowKey: Codable, Equatable {
+struct E2ERowKey: Codable, Hashable, Sendable {
     let id: String
     let ak: UInt32
     let wrap: String
 }
 
 /// The `e2e` field of a `chats`, `bots` or `memoryStores` row (§3.4).
-struct E2ERowE2e: Codable, Equatable {
+struct E2ERowE2e: Codable, Hashable, Sendable {
+    static let on = "on"
+    static let converting = "converting"
+
     let v: Int
     let state: String
     let keys: [E2ERowKey]
     let since: UInt64?
+
+    /// Switched: content lives in `e2e1` and the row's text is sealed.
+    var isOn: Bool { state == Self.on }
+
+    /// A new row key under `ak`: the field of a new encrypted row this
+    /// device creates (`RowE2e::mint`).
+    static func mint(_ ak: E2EAccountKey, rowKind: String, rowId: String, since: UInt64?) throws
+        -> (field: E2ERowE2e, key: E2EContentKey)
+    {
+        let key = E2EContentKey.generate()
+        let wrap = try E2EWrap.wrapKey(key, ak: ak, rowKind: rowKind, rowId: rowId)
+        let field = E2ERowE2e(
+            v: 1, state: on,
+            keys: [E2ERowKey(id: TrustHex.encode(key.id), ak: ak.version, wrap: E2EBytes.base64url(wrap))],
+            since: since)
+        return (field, key)
+    }
 
     /// `seen` followed by the row's keys it hasn't seen, in order; the last
     /// one is the key to write with.
@@ -242,6 +262,24 @@ struct E2EAkRecord: Codable, Equatable {
 
     func matches(_ key: E2EAccountKey) -> Bool {
         key.version == version && TrustHex.encode(key.commit) == commit
+    }
+
+    /// The record publishing `key`, minted by this device at chain length
+    /// `chainSeq`; `prev` is the version before it (`AkRecord::mint`).
+    static func mint(
+        _ key: E2EAccountKey, prev: E2EAccountKey?, chainSeq: UInt64, by: String,
+        sign: Curve25519.Signing.PrivateKey, at: UInt64
+    ) throws -> E2EAkRecord {
+        guard key.version > 0, prev?.version == (key.version > 1 ? key.version - 1 : nil) else {
+            throw E2ERefusal.malformed
+        }
+        let wrap = try prev.map { E2EBytes.base64url(try E2EWrap.wrapRing(newer: key, older: $0)) }
+        let unsigned = E2EAkRecord(
+            v: 1, version: key.version, commit: TrustHex.encode(key.commit), chainSeq: chainSeq, prev: wrap, by: by,
+            at: at, sig: "")
+        return E2EAkRecord(
+            v: 1, version: key.version, commit: unsigned.commit, chainSeq: chainSeq, prev: wrap, by: by, at: at,
+            sig: try signE2E(sign, try unsigned.signingBytes))
     }
 }
 
