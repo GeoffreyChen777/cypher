@@ -28,7 +28,7 @@ use cypher_doc::{PendingBatch, RegistryDoc, RegistryRow, StateOutcome};
 
 use crate::types::{RoomStatsSnapshot, StaticUrl, SyncError, UrlProvider};
 mod actor;
-mod frames;
+pub mod frames;
 
 use actor::Actor;
 

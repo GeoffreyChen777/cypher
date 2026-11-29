@@ -93,6 +93,19 @@ impl MigrationPlan {
     pub fn destination_device(&self) -> &str {
         &self.to_space.device_id
     }
+
+    /// The chats that won't move, with why.
+    pub fn refusals(&self) -> Vec<(String, String)> {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                Planned::Refuse {
+                    chat_id, reason, ..
+                } => Some((chat_id.clone(), reason.clone())),
+                Planned::Move(_) => None,
+            })
+            .collect()
+    }
 }
 
 /// An inbound migration's staging folder.
@@ -218,6 +231,20 @@ impl ChatMigrations {
         }
         if chat.device_id != self.device_id() {
             return Some("This session is hosted on another device.");
+        }
+        // An encrypted chat moves only to a host that holds the key
+        // (docs/design/e2e-chats.md §10.2).
+        if to.device_id != self.device_id()
+            && self.inner.workspace.chat_encrypted(&chat.id)
+            && !self
+                .inner
+                .doc_host
+                .e2e()
+                .is_some_and(|e2e| e2e.keyring.device_can_read(&to.device_id))
+        {
+            return Some(
+                "The destination device can't read encrypted chats. Unlock it in Settings → Encryption.",
+            );
         }
         match chat.space_id.as_deref() {
             None => Some("Quick chats can't be moved to a project."),

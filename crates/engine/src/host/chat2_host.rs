@@ -225,6 +225,7 @@ pub struct EdgeCheckpointFetcher {
     http: reqwest::Client,
     edge: EdgeConfig,
     chat_id: String,
+    room: &'static str,
 }
 
 impl EdgeCheckpointFetcher {
@@ -233,7 +234,14 @@ impl EdgeCheckpointFetcher {
             http,
             edge,
             chat_id: chat_id.into(),
+            room: "chat2",
         }
+    }
+
+    /// Fetch from another room of the chat (`e2e1`, docs/design/e2e-chats.md §5).
+    pub fn in_room(mut self, room: &'static str) -> Self {
+        self.room = room;
+        self
     }
 }
 
@@ -242,8 +250,9 @@ impl CheckpointFetcher for EdgeCheckpointFetcher {
         let http = self.http.clone();
         let edge = self.edge.clone();
         let url = format!(
-            "{}/chat2/{}/checkpoint",
+            "{}/{}/{}/checkpoint",
             edge.url.trim_end_matches('/'),
+            self.room,
             self.chat_id
         );
         Box::pin(async move {
@@ -326,6 +335,7 @@ pub struct EdgeChatTransport {
     edge: EdgeConfig,
     chat_id: String,
     device_id: String,
+    room: &'static str,
 }
 
 impl EdgeChatTransport {
@@ -340,13 +350,21 @@ impl EdgeChatTransport {
             edge,
             chat_id: chat_id.into(),
             device_id: device_id.into(),
+            room: "chat2",
         }
+    }
+
+    /// Pull and push in another room of the chat (`e2e1`).
+    pub fn in_room(mut self, room: &'static str) -> Self {
+        self.room = room;
+        self
     }
 
     fn url(&self) -> String {
         format!(
-            "{}/chat2/{}/rows",
+            "{}/{}/{}/rows",
             self.edge.url.trim_end_matches('/'),
+            self.room,
             self.chat_id
         )
     }

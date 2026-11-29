@@ -123,9 +123,10 @@ pub fn downgrade_suspect(
 }
 
 /// The Worker var `E2E_NEW_CHATS`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Switch {
+    #[default]
     Off,
     Manual,
     Auto,
@@ -138,6 +139,14 @@ impl Switch {
             "manual" => Self::Manual,
             "auto" => Self::Auto,
             _ => Self::Off,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Manual => "manual",
+            Self::Auto => "auto",
         }
     }
 }

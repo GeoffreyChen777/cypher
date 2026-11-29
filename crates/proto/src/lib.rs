@@ -20,6 +20,7 @@ mod bot_wire;
 pub mod command_templates;
 mod commands;
 mod context_recovery;
+mod encryption;
 mod entities;
 pub mod git_refs;
 mod github;
@@ -42,6 +43,7 @@ pub use bot_topics::*;
 pub use bot_wire::*;
 pub use commands::*;
 pub use context_recovery::*;
+pub use encryption::*;
 pub use entities::*;
 pub use git_refs::{
     GitCommitPreview, GitRef, GitRefResolution, GitRefUnavailable, GithubChecksState,

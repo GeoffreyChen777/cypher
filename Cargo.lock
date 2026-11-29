@@ -1848,6 +1848,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "cypher-doc",
+ "cypher-e2e",
  "cypher-env",
  "cypher-harness",
  "cypher-net",

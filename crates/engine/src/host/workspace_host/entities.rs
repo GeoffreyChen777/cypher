@@ -18,6 +18,20 @@ impl WorkspaceHost {
         config: Option<ChatConfig>,
         cwd: Option<String>,
     ) -> Result<(), EngineError> {
+        self.create_chat_encrypted(chat_id, space_id, device_id, config, cwd, None)
+    }
+
+    /// [`Self::create_chat`] with the creator's encryption choice
+    /// (`None`: the account's default; docs/design/e2e-chats.md §3.10).
+    pub fn create_chat_encrypted(
+        &self,
+        chat_id: &str,
+        space_id: Option<&str>,
+        device_id: Option<&str>,
+        config: Option<ChatConfig>,
+        cwd: Option<String>,
+        encrypted: Option<bool>,
+    ) -> Result<(), EngineError> {
         if self.read(|doc| doc.chat(chat_id))?.is_some() {
             return Ok(()); // idempotent: optimistic client retries never duplicate
         }
@@ -38,39 +52,55 @@ impl WorkspaceHost {
             }
         };
         self.mutate(|doc| {
-            doc.upsert_chat(&Chat {
-                pinned: false,
-                id: chat_id.to_string(),
-                device_id: host_device.clone(),
-                title: None,
-                archived: false,
-                cwd: Some(cwd.unwrap_or_else(|| {
-                    space
-                        .as_ref()
-                        .map(|s| s.path.clone())
-                        .unwrap_or_else(|| "~".to_string())
-                })),
-                branch: None,
-                checkout_id: None,
-                config,
-                last_message_preview: None,
-                last_message_at: None,
-                created_at: Utc::now(),
-                harness_session_id: None,
-                // Nothing on desktop reads it; iOS builds through 0.2.0 (24)
-                // dial a chat's room only at `roomGen >= 2`.
-                room_gen: Some(2),
-                harness_session_cwd: None,
-                space_id: space.as_ref().map(|s| s.id.clone()),
-                last_seen_at: None,
-                child: None,
-                bot: None,
-                memory: None,
-                started_by: None,
-                runtime: None,
-            })
+            doc.upsert_chat_with(
+                &Chat {
+                    pinned: false,
+                    id: chat_id.to_string(),
+                    device_id: host_device.clone(),
+                    title: None,
+                    archived: false,
+                    cwd: Some(cwd.unwrap_or_else(|| {
+                        space
+                            .as_ref()
+                            .map(|s| s.path.clone())
+                            .unwrap_or_else(|| "~".to_string())
+                    })),
+                    branch: None,
+                    checkout_id: None,
+                    config,
+                    last_message_preview: None,
+                    last_message_at: None,
+                    created_at: Utc::now(),
+                    harness_session_id: None,
+                    // Nothing on desktop reads it; iOS builds through 0.2.0 (24)
+                    // dial a chat's room only at `roomGen >= 2`.
+                    room_gen: Some(2),
+                    harness_session_cwd: None,
+                    space_id: space.as_ref().map(|s| s.id.clone()),
+                    last_seen_at: None,
+                    child: None,
+                    bot: None,
+                    memory: None,
+                    started_by: None,
+                    runtime: None,
+                },
+                cypher_doc::NewRow {
+                    from: None,
+                    encrypted,
+                },
+            )
         })?;
         Ok(())
+    }
+
+    /// The owner's "Encrypt this chat" request (§9.3 step 1), or its
+    /// cancellation. `false` when no such chat.
+    pub fn set_chat_encrypt_requested(
+        &self,
+        chat_id: &str,
+        at: Option<i64>,
+    ) -> Result<bool, EngineError> {
+        Ok(self.mutate(|doc| doc.set_chat_encrypt_requested(chat_id, at))?)
     }
 
     // ── spaces (Mutate surface + owner stamps) ──────────────────────────────
@@ -298,30 +328,36 @@ impl WorkspaceHost {
             return Ok(false);
         }
         self.mutate(|doc| {
-            doc.upsert_chat(&Chat {
-                pinned: false,
-                id: side_chat_id.to_string(),
-                device_id: parent.device_id.clone(),
-                title: Some(title.to_string()),
-                archived: false,
-                cwd: parent.cwd.clone(),
-                branch: parent.branch.clone(),
-                checkout_id: parent.checkout_id.clone(),
-                config: parent.config.clone(),
-                last_message_preview: None,
-                last_message_at: None,
-                created_at: Utc::now(),
-                harness_session_id: None,
-                room_gen: Some(2),
-                harness_session_cwd: None,
-                space_id: parent.space_id.clone(),
-                last_seen_at: None,
-                child: None,
-                bot: None,
-                memory: None,
-                started_by: None,
-                runtime: None,
-            })
+            doc.upsert_chat_with(
+                &Chat {
+                    pinned: false,
+                    id: side_chat_id.to_string(),
+                    device_id: parent.device_id.clone(),
+                    title: Some(title.to_string()),
+                    archived: false,
+                    cwd: parent.cwd.clone(),
+                    branch: parent.branch.clone(),
+                    checkout_id: parent.checkout_id.clone(),
+                    config: parent.config.clone(),
+                    last_message_preview: None,
+                    last_message_at: None,
+                    created_at: Utc::now(),
+                    harness_session_id: None,
+                    room_gen: Some(2),
+                    harness_session_cwd: None,
+                    space_id: parent.space_id.clone(),
+                    last_seen_at: None,
+                    child: None,
+                    bot: None,
+                    memory: None,
+                    started_by: None,
+                    runtime: None,
+                },
+                cypher_doc::NewRow {
+                    from: Some(&parent.id),
+                    encrypted: None,
+                },
+            )
         })?;
         Ok(true)
     }
@@ -354,34 +390,40 @@ impl WorkspaceHost {
         }
         let now = Utc::now();
         self.mutate(|doc| {
-            doc.upsert_chat(&Chat {
-                pinned: false,
-                id: fork_chat_id.to_string(),
-                device_id: source.device_id.clone(),
-                title: Some(title.to_string()),
-                archived: false,
-                cwd: source.cwd.clone(),
-                branch: source.branch.clone(),
-                checkout_id: source.checkout_id.clone(),
-                config: source.config.clone(),
-                last_message_preview,
-                // Fresh activity: a fork sorts as NEWLY created, never by the
-                // source's old transcript timestamp.
-                last_message_at: Some(now),
-                created_at: now,
-                harness_session_id: harness_session_id.map(str::to_string),
-                room_gen: Some(2),
-                harness_session_cwd: harness_session_cwd.map(str::to_string),
-                space_id: source.space_id.clone(),
-                // Seen on birth: the caller selects the fork immediately, so
-                // it must never flash a "completed (unseen)" badge.
-                last_seen_at: Some(now),
-                child: None,
-                bot: None,
-                memory: None,
-                started_by: None,
-                runtime: None,
-            })
+            doc.upsert_chat_with(
+                &Chat {
+                    pinned: false,
+                    id: fork_chat_id.to_string(),
+                    device_id: source.device_id.clone(),
+                    title: Some(title.to_string()),
+                    archived: false,
+                    cwd: source.cwd.clone(),
+                    branch: source.branch.clone(),
+                    checkout_id: source.checkout_id.clone(),
+                    config: source.config.clone(),
+                    last_message_preview,
+                    // Fresh activity: a fork sorts as NEWLY created, never by the
+                    // source's old transcript timestamp.
+                    last_message_at: Some(now),
+                    created_at: now,
+                    harness_session_id: harness_session_id.map(str::to_string),
+                    room_gen: Some(2),
+                    harness_session_cwd: harness_session_cwd.map(str::to_string),
+                    space_id: source.space_id.clone(),
+                    // Seen on birth: the caller selects the fork immediately, so
+                    // it must never flash a "completed (unseen)" badge.
+                    last_seen_at: Some(now),
+                    child: None,
+                    bot: None,
+                    memory: None,
+                    started_by: None,
+                    runtime: None,
+                },
+                cypher_doc::NewRow {
+                    from: Some(&source.id),
+                    encrypted: None,
+                },
+            )
         })?;
         Ok(())
     }

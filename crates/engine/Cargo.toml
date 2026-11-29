@@ -16,6 +16,7 @@ development = []
 cypher-env.workspace = true
 cypher-secrets.workspace = true
 cypher-trust.workspace = true
+cypher-e2e.workspace = true
 cypher-proto.workspace = true
 cypher-doc.workspace = true
 cypher-net.workspace = true

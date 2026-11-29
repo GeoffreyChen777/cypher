@@ -126,9 +126,15 @@ const MIGRATIONS: &[&str] = &[
     // so a cursor from another room always reads as 0. The outbox stays
     // room-agnostic: it holds plaintext updates sealed only when sent, so
     // pending batches move with the chat.
+    // `e2e_stubs`: encrypted chats whose `chat2` stub this host has posted
+    // (§5.2); a chat without a row retries until the Edge takes it.
     "CREATE TABLE cursor_rooms (
         doc_id TEXT PRIMARY KEY,
         room   TEXT NOT NULL
+     ) STRICT;
+     CREATE TABLE e2e_stubs (
+        doc_id    TEXT PRIMARY KEY,
+        posted_at INTEGER NOT NULL
      ) STRICT;",
 ];
 
@@ -351,6 +357,29 @@ impl DocsStore {
             params![doc_id],
         )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Whether this host posted `doc_id`'s stub (§5.2 of e2e-chats.md).
+    pub fn stub_posted(&self, doc_id: &str) -> Result<bool, StoreError> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM e2e_stubs WHERE doc_id = ?1",
+                params![doc_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    pub fn mark_stub_posted(&self, doc_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO e2e_stubs (doc_id, posted_at) VALUES (?1, ?2)
+             ON CONFLICT(doc_id) DO NOTHING",
+            params![doc_id, now_ms()],
+        )?;
         Ok(())
     }
 

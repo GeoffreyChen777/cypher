@@ -127,6 +127,13 @@ impl MockRegistryServer {
             .cloned()
     }
 
+    /// Every stored row (what the room holds, for tests that scan it).
+    pub fn all_rows(&self) -> Vec<RegistryRow> {
+        let mut rows: Vec<RegistryRow> = lock(&self.state).rows.values().cloned().collect();
+        rows.sort_by(|a, b| (&a.kind, &a.id).cmp(&(&b.kind, &b.id)));
+        rows
+    }
+
     pub fn row_count(&self) -> usize {
         lock(&self.state).rows.len()
     }

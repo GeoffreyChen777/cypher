@@ -34,6 +34,29 @@ pub struct RowKeys {
 pub trait Sealer: Send + Sync + 'static {
     /// The keys of `key_kind/key_id`, whose `e2e` field is `e2e`.
     fn keys(&self, key_kind: &str, key_id: &str, e2e: &RowE2e) -> RowKeys;
+
+    /// The `e2e` field a row this device creates starts with (`chats`,
+    /// `bots`), or `None` for a plaintext row. `inherited`: it comes from an
+    /// encrypted chat or workspace (§3.4); `requested`: the creator asked
+    /// for (`Some(true)`) or against (`Some(false)`) encryption.
+    fn new_row(
+        &self,
+        _kind: &str,
+        _id: &str,
+        _inherited: bool,
+        _requested: Option<bool>,
+    ) -> Option<RowE2e> {
+        None
+    }
+}
+
+/// How a new chat row came to be: what it inherits encryption from beyond
+/// its own markers (a fork's or side chat's source), and the creator's
+/// explicit choice.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NewRow<'a> {
+    pub from: Option<&'a str>,
+    pub encrypted: Option<bool>,
 }
 
 /// Where a row's key lives: the kind and id of the row carrying the `e2e`

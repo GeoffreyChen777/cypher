@@ -52,10 +52,20 @@ impl DocHost {
         let snapshot = handle.doc.export_snapshot().ok()?;
         let frontier = handle.doc.doc().oplog_vv().encode();
         let seq_covered = stats.cursor;
+        // An encrypted topic seals its checkpoint into its `e2e1` room.
+        let cipher = lock(&handle.e2e_cipher).clone();
+        let (room, snapshot, frontier) = match &cipher {
+            None => ("chat2", snapshot, frontier),
+            Some(cipher) => {
+                let sealed = cipher.seal_checkpoint(seq_covered, &frontier, &snapshot)?;
+                (cypher_e2e::envelope::ROOM, sealed.body, sealed.frontier)
+            }
+        };
         let bearer = edge.bearer().await?;
         let url = format!(
-            "{}/chat2/{}/checkpoint?seqCovered={}",
+            "{}/{}/{}/checkpoint?seqCovered={}",
             edge.url.trim_end_matches('/'),
+            room,
             chat_id,
             seq_covered
         );

@@ -14,6 +14,7 @@ pub mod commands;
 mod core;
 mod device_identity;
 pub mod device_trust;
+pub mod e2e;
 mod error;
 pub mod git;
 pub mod goal;
@@ -46,7 +47,7 @@ pub use host::doc_host::{ChatDocHandle, CommandTrust, DocHost, DocHostConfig, Ed
 pub use host::spaces::SpacesSync;
 /// Which fields of a bot record a write carries (tests seed records with it).
 pub use host::workspace_host::Fields as RecordFields;
-pub use host::workspace_host::{DEFAULT_ORG_ID, DEFAULT_USER_ID, WorkspaceHost};
+pub use host::workspace_host::{ChildChatOutcome, DEFAULT_ORG_ID, DEFAULT_USER_ID, WorkspaceHost};
 pub use instance_lock::InstanceLock;
 pub use profile::EngineProfile;
 pub use registry::{

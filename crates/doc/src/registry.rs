@@ -28,7 +28,7 @@ mod core;
 mod rows;
 mod sealing;
 
-pub use sealing::{RowKeys, Sealer};
+pub use sealing::{NewRow, RowKeys, Sealer};
 
 pub(crate) use core::{HlcClock, row_to_seed_op};
 pub use core::{OpKind, RegistryRow, RowOp, apply_op};
@@ -903,6 +903,20 @@ impl RegistryDoc {
     }
 
     /// LWW rename (settings UI; any device may write). `false` when no such row.
+    /// The capabilities a device declares (`caps`, the registry hello's).
+    pub fn set_device_caps(&mut self, device_id: &str, caps: &[&str]) -> Result<bool, DocError> {
+        if !self.row_exists(KIND_DEVICES, device_id) {
+            return Ok(false);
+        }
+        self.write(
+            KIND_DEVICES,
+            device_id,
+            OpKind::Update,
+            fields([("caps", json!(caps))]),
+        );
+        Ok(true)
+    }
+
     pub fn rename_device(&mut self, device_id: &str, name: &str) -> Result<bool, DocError> {
         if !self.row_exists(KIND_DEVICES, device_id) {
             return Ok(false);
@@ -1123,6 +1137,44 @@ impl RegistryDoc {
     // ── chats ───────────────────────────────────────────────────────────────
 
     pub fn upsert_chat(&mut self, chat: &Chat) -> Result<(), DocError> {
+        self.upsert_chat_with(chat, NewRow::default())
+    }
+
+    /// Whether a new chat comes from an encrypted chat or workspace: its
+    /// parent, its workspace, the topic or store its memory pass writes, or
+    /// `from` (a fork's or side chat's source).
+    fn inherits_encryption(&self, chat: &Chat, from: Option<&str>) -> bool {
+        let chat_on = |id: &str| self.chat_encrypted(id);
+        let row_on = |kind: &str, id: &str| {
+            self.row_e2e(kind, id)
+                .is_some_and(|e2e| e2e.state == cypher_e2e::RowState::On)
+        };
+        from.is_some_and(chat_on)
+            || chat
+                .child
+                .as_ref()
+                .is_some_and(|child| chat_on(&child.parent_chat_id))
+            || chat.bot.as_ref().is_some_and(|bot| row_on(KIND_BOTS, &bot.bot_id))
+            || chat.memory.as_ref().is_some_and(|memory| {
+                memory.topic.as_deref().is_some_and(chat_on)
+                    || row_on(cypher_proto::KIND_MEMORY_STORES, &memory.store_id)
+                    || matches!(&memory.scope,
+                        cypher_proto::MemoryScope::Workspace { bot_id } if row_on(KIND_BOTS, bot_id))
+            })
+    }
+
+    /// [`Self::upsert_chat`] of a chat that may be new: a new row this
+    /// device writes gets its `e2e` field from the sealer (inherited from
+    /// where it comes from, or the account's default), in the same op as
+    /// its fields, so nothing of it is ever written in plaintext.
+    pub fn upsert_chat_with(&mut self, chat: &Chat, new: NewRow<'_>) -> Result<(), DocError> {
+        let e2e = match (&self.sealer, self.overlay_row_raw(KIND_CHATS, &chat.id)) {
+            (Some(sealer), None) => {
+                let inherited = self.inherits_encryption(chat, new.from);
+                sealer.new_row(KIND_CHATS, &chat.id, inherited, new.encrypted)
+            }
+            _ => None,
+        };
         let config = match &chat.config {
             Some(config) => serde_json::to_value(config)?,
             None => Value::Null,
@@ -1188,8 +1240,33 @@ impl RegistryDoc {
         if let Some(runtime) = &chat.runtime {
             set.insert("runtime".into(), json!(runtime));
         }
+        if let Some(e2e) = e2e {
+            set.insert("e2e".into(), serde_json::to_value(e2e)?);
+        }
         self.write(KIND_CHATS, &chat.id.clone(), OpKind::Upsert, set);
         Ok(())
+    }
+
+    /// The owner's "Encrypt this chat" request (`encryptRequestedAt`,
+    /// docs/design/e2e-chats.md §9.3), or its cancellation (`None`).
+    pub fn set_chat_encrypt_requested(
+        &mut self,
+        chat_id: &str,
+        at: Option<i64>,
+    ) -> Result<bool, DocError> {
+        if !self.row_exists(KIND_CHATS, chat_id) {
+            return Ok(false);
+        }
+        self.write(
+            KIND_CHATS,
+            chat_id,
+            OpKind::Update,
+            fields([(
+                "encryptRequestedAt",
+                at.map(|at| json!(at)).unwrap_or(Value::Null),
+            )]),
+        );
+        Ok(true)
     }
 
     /// Mark the runtime a chat runs on ([`Chat::runtime`]).
@@ -1606,6 +1683,11 @@ impl RegistryDoc {
         let mut set = set;
         if !bot.topics.is_default() {
             set.insert("topics".into(), serde_json::to_value(bot.topics)?);
+        }
+        if let (Some(sealer), None) = (&self.sealer, self.overlay_row_raw(KIND_BOTS, &bot.id))
+            && let Some(e2e) = sealer.new_row(KIND_BOTS, &bot.id, false, None)
+        {
+            set.insert("e2e".into(), serde_json::to_value(e2e)?);
         }
         self.write(KIND_BOTS, &bot.id.clone(), OpKind::Upsert, set);
         Ok(())

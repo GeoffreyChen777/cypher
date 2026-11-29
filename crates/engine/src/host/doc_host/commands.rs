@@ -3,8 +3,13 @@
 
 use super::launch::TrustedLaunch;
 use super::*;
+
 use crate::session::engine::Stopped;
 use crate::session::engine::questions::Holder;
+
+/// The outcome of a command to an encrypted chat whose host can't read it.
+pub(crate) const E2E_NO_KEY_OUTCOME: &str =
+    "This device can't read encrypted chats. Unlock it in Settings → Encryption.";
 
 impl DocHost {
     /// Sign the commands this device queues and check every command before
@@ -1161,6 +1166,23 @@ impl DocHost {
             else {
                 return;
             };
+            // An encrypted chat on a host that lost its key (signed out,
+            // keys deleted): nothing it would write could be sealed, so it
+            // runs nothing and says why (docs/design/e2e-chats.md §10.2).
+            if self.chat_encrypted(&handle.chat_id)
+                && !self.e2e().is_some_and(|e2e| e2e.keyring.holds_key())
+            {
+                tracing::warn!(chat = %handle.chat_id, command = %entry.id,
+                    "e2e: encrypted chat on a host without the key; refusing the command");
+                self.resolve_command(
+                    handle,
+                    &entry.id,
+                    SessionCommandStatus::Rejected,
+                    Some(E2E_NO_KEY_OUTCOME),
+                );
+                skipped.insert(entry.id.clone());
+                continue;
+            }
             let messages = handle.doc.read_entries().unwrap_or_default();
             let current_turn_id = messages.last().map(|m| m.id.clone());
             let turn_is_past = |turn_id: &str| messages.iter().any(|m| m.id == turn_id);

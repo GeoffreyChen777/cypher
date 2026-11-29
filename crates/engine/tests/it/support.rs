@@ -3,6 +3,7 @@
 //! transcript readers.
 
 pub mod bot_edge;
+pub mod e2e_edge;
 pub mod edge;
 pub mod relay;
 

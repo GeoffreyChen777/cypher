@@ -48,6 +48,7 @@ mod chats;
 mod commands;
 mod diffs;
 mod docs;
+mod e2e;
 mod files;
 mod github;
 mod goal;
@@ -58,7 +59,7 @@ mod migrations;
 mod mutate;
 mod params;
 mod pi;
-mod relay;
+pub mod relay;
 mod repos;
 mod settings;
 mod terminals;
@@ -108,6 +109,7 @@ pub struct EngineRpc {
     bots: Option<crate::bots::Bots>,
     memory: Option<crate::memory::Memory>,
     trust: Option<crate::device_trust::DeviceTrust>,
+    e2e: Option<crate::e2e::E2e>,
     engine_info: EngineInfo,
     /// Serializes `StartSubagent` (create-child scan → row → initial-run queue)
     /// so concurrent starts of the same `(parentChatId, runId)` cannot race the
@@ -170,6 +172,7 @@ impl EngineRpc {
             bots: None,
             memory: None,
             trust: None,
+            e2e: None,
             engine_info,
             start_subagent_lock: Mutex::new(()),
         }
@@ -254,6 +257,12 @@ impl EngineRpc {
     /// Attach device trust (Settings → Devices pairing).
     pub fn with_trust(mut self, trust: crate::device_trust::DeviceTrust) -> Self {
         self.trust = Some(trust);
+        self
+    }
+
+    /// Attach end-to-end encryption (Settings → Encryption).
+    pub fn with_e2e(mut self, e2e: crate::e2e::E2e) -> Self {
+        self.e2e = Some(e2e);
         self
     }
 
@@ -983,6 +992,15 @@ impl RpcService for EngineRpc {
             methods::CREATE_BOT_INVITE => Box::pin(bots::create_bot_invite(self, params)).await,
             methods::REDEEM_BOT_INVITE => Box::pin(bots::redeem_bot_invite(self, params)).await,
             methods::WATCH_DEVICE_TRUST => trust::watch(self),
+            methods::WATCH_ENCRYPTION_STATE => e2e::watch(self),
+            methods::GET_ENCRYPTION_STATE
+            | methods::SET_UP_ENCRYPTION
+            | methods::UNLOCK_ENCRYPTION
+            | methods::CHANGE_RECOVERY_PASSPHRASE
+            | methods::ROTATE_KEYS
+            | methods::ALLOW_DEVICE_KEY
+            | methods::SET_NEW_CHATS_ENCRYPTED
+            | methods::GET_CHAT_ENCRYPTION => Box::pin(e2e::call(self, method, params)).await,
             methods::START_DEVICE_PAIRING
             | methods::APPROVE_DEVICE_PAIRING
             | methods::CANCEL_DEVICE_PAIRING

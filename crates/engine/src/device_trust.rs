@@ -496,6 +496,17 @@ impl DeviceTrust {
         lock(&self.inner.keys).clone()
     }
 
+    /// This device's identity and Noise keys (end-to-end encryption seals
+    /// account keys to the Noise key, §3.3 of docs/design/e2e-chats.md).
+    pub fn device_keys(&self) -> Arc<DeviceKeys> {
+        self.keys()
+    }
+
+    /// The verified chain this device holds.
+    pub fn chain(&self) -> TrustChain {
+        lock(&self.inner.state).chain.clone()
+    }
+
     fn public(&self) -> DevicePublic {
         self.keys().public(&self.inner.device_name)
     }

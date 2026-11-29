@@ -139,6 +139,11 @@ impl WorkspaceHost {
                                         inner.signal_trust(
                                             crate::device_trust::RegistryTrust::Head(length),
                                         );
+                                        // Key records changed too, maybe
+                                        // (docs/design/e2e-chats.md §3.9).
+                                        if let Some(hook) = lock(&inner.e2e_hook).clone() {
+                                            hook();
+                                        }
                                     }
                                     Ok(cypher_sync::RegistryEvent::Disconnected) => {
                                         let Some(inner) = weak.upgrade() else { return };

@@ -19,14 +19,16 @@ impl EngineRpc {
                 config,
                 branch,
                 cwd,
+                encrypted,
             } => {
                 self.workspace
-                    .create_chat(
+                    .create_chat_encrypted(
                         &chat_id,
                         space_id.as_deref(),
                         device_id.as_deref(),
                         config,
                         cwd,
+                        encrypted,
                     )
                     .map_err(failed)?;
                 if let Some(branch) = branch.as_deref().filter(|b| !b.is_empty()) {
@@ -129,6 +131,26 @@ impl EngineRpc {
             MutateParams::SetChatPinned { chat_id, pinned } => self
                 .workspace
                 .set_chat_pinned(&chat_id, pinned)
+                .map_err(failed)
+                .map(drop),
+            MutateParams::EncryptChat { chat_id } => {
+                let available = self
+                    .doc_host
+                    .e2e()
+                    .is_some_and(|e2e| e2e.keyring.switch() != cypher_e2e::Switch::Off);
+                if !available {
+                    return Err(RpcError::Failed(
+                        "Encryption isn't available on this server yet.".into(),
+                    ));
+                }
+                self.workspace
+                    .set_chat_encrypt_requested(&chat_id, Some(crate::util::now_ms()))
+                    .map_err(failed)
+                    .map(drop)
+            }
+            MutateParams::CancelEncryptChat { chat_id } => self
+                .workspace
+                .set_chat_encrypt_requested(&chat_id, None)
                 .map_err(failed)
                 .map(drop),
             MutateParams::SetSpacePinned { space_id, pinned } => self

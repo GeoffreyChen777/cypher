@@ -218,6 +218,9 @@ struct DocHostInner {
     /// Device trust for commands (see `set_command_trust`); unset without
     /// it, when commands are neither signed nor checked.
     command_trust: Mutex<Option<Arc<dyn CommandTrust>>>,
+    /// End-to-end encryption (docs/design/e2e-chats.md): an encrypted
+    /// chat's room, keys and stub. Unset: every chat dials `chat2`.
+    e2e: OnceLock<crate::e2e::E2e>,
 }
 
 /// Device trust as the command plane uses it (the engine's `device_trust`
@@ -293,6 +296,12 @@ pub struct ChatDocHandle {
     chat2_pending_local: Mutex<Vec<Vec<u8>>>,
     /// Local-update feed into the chat2 client (drop = unsubscribe).
     chat2_local_sub: Mutex<Option<loro::Subscription>>,
+    /// The sealing hook of the encrypted chat's `e2e1` room while the client
+    /// is joined there (checkpoints are sealed with it); `None` in `chat2`.
+    e2e_cipher: Mutex<Option<Arc<cypher_sync::chat_client::RoomCipher>>>,
+    /// The `chat2` room answered with a stub: the chat is encrypted even
+    /// before its registry row says so (a cold start, §5.3).
+    e2e_stubbed: AtomicBool,
     /// Doc subscription (drop = unsubscribe) — bumps the change watch on every commit.
     _sub: loro::Subscription,
 }
@@ -543,6 +552,7 @@ impl DocHost {
                         .unwrap_or_else(|_| reqwest::Client::new())
                 }),
                 command_trust: Mutex::new(None),
+                e2e: OnceLock::new(),
             }),
         }
     }
@@ -641,6 +651,25 @@ impl DocHost {
     /// The workspace host, once wired (tests may assemble a DocHost without one).
     pub fn workspace(&self) -> Option<&WorkspaceHost> {
         self.inner.workspace.get()
+    }
+
+    /// Attach end-to-end encryption (set once, before chats open).
+    pub fn set_e2e(&self, e2e: crate::e2e::E2e) {
+        let _ = self.inner.e2e.set(e2e);
+    }
+
+    pub fn e2e(&self) -> Option<&crate::e2e::E2e> {
+        self.inner.e2e.get()
+    }
+
+    /// Whether `chat_id` is encrypted (its row says so, or its `chat2` room
+    /// turned out to be a stub).
+    pub fn chat_encrypted(&self, chat_id: &str) -> bool {
+        self.workspace()
+            .is_some_and(|ws| ws.chat_encrypted(chat_id))
+            || lock(&self.inner.handles)
+                .get(chat_id)
+                .is_some_and(|h| h.e2e_stubbed.load(Ordering::Acquire))
     }
 
     /// Whether docs sync through the Edge (else they stay on this device).
