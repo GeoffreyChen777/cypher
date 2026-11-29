@@ -1462,6 +1462,103 @@ written back by the chat writers:
 Any other string decodes as `Other` and shows nothing (a newer state). iOS reads the
 registry row itself, so it applies the same table to `e2e.state` / `encryptRequestedAt`.
 
+### Step 4: iOS as built (2026-11-29)
+
+The phone talks to the Edge (registry, chat rooms, TrustRoom) itself and calls none of
+the engine's encryption RPCs: it is a key holder in its own right (§3.5).
+
+**Keys** (`apps/ios/Cypher/Sync/E2EKeyring.swift`; the TrustRoom routes are an
+`E2EEdge` extension of `HTTPTrustEdge` in `DeviceTrustStore.swift`).
+
+- `E2EKeyring` (main actor, one per signed-in user, `AppConfig.e2e`) keeps the ring in the
+  Keychain item `e2eKeys` (this device only, after first unlock; `{user, ring}`, the ring in
+  the desktop's `e2e-keys.json` form) and, in `Application Support/trust/<user>-e2e.json`,
+  the newest verified policy (sticky) and the chats seen encrypted. Sign-out deletes both.
+- Sync = `GET /trust/e2e`, records verified as a prefix against the phone's own chain
+  (`DeviceTrustStore.trustEntries`, only while paired), the newest envelope sealed to the
+  phone's chain `dhPub` opened and the ring walked, the newest policy kept. Then, as a
+  full-control member holding the newest version, `PUT /envelopes` for every full-control
+  member without one (the handover; also the phone's own after a passphrase unlock). Runs at
+  start, every 5 min, on every adopted chain (`DeviceTrustStore.onChainChange`) and on a
+  registry `trust` frame whose `e2e.rev` moved.
+- Owner actions (Account › Encryption): **Turn on** = `POST /keys {expect: 0}` with AK v1
+  sealed to every full-control member, then `PUT /recovery {expectRev: 0}` with its
+  envelope (Argon2id on the phone, off the main actor); **Change** = a new record
+  `rev + 1`; **Check** = derive and compare `pub`, nothing written; **Unlock** = verify the
+  record against the chain, derive, open the newest `recovery` envelope, walk the ring;
+  **Encrypt new chats** = a policy record `rev + 1` signed by the phone. Refusals read as
+  the engine's `refusal_text` ("That passphrase doesn't open your keys.", "Use at least
+  12 characters.", "Encryption isn't available on this server yet.", …).
+- `E2EKeyCache` (lock-protected, `Sendable`) is what the registry replica and the rooms
+  read: `keys(kind, id, e2e) → {read, write}` (the row's keys unioned with every key seen
+  for it, unwrapped once), `mint(kind, id)` for a new row, and a cache of opened sealed
+  values (one ciphertext under one binding never changes).
+
+**Rooms** (`ChatRoomClient.swift`, `E2ERoom.swift`, `SessionStore.swift`, `DocDisk.swift`,
+`RoomLedger.swift`, `TopicDocCache.swift`).
+
+- `E2ERoomChoice.of(e2e, stubbed, keys)`: no `e2e` or `converting` → `chat2`; `on` with a
+  key → `e2e1`; `on` without one, or a `chat2` that answered `state.stub` before the row
+  arrived → `locked` (nothing dials; the store says `encryption == .locked`). The store
+  re-decides after every registry projection and every ring change (`reconsiderRoom`).
+- `E2ERoomCipher` is the hook: pushes sealed when the frame is built (WS `push`, HTTP
+  `POST /rows`; no write key → the batch stays queued), rows opened with the frame's
+  `batchId`/`device` (one key refresh on `unknown_key`, then skipped with the cursor
+  advanced: `Delegate.skipRow`, counted in `SessionStore.unreadableRows`, logged "e2e: row
+  failed authentication"), the `state` frontier opened (one that doesn't open contains
+  nothing) and the downloaded checkpoint opened and paired with it (torn → the load fails →
+  redial). The ledger, `containsFrontier` and the doc only ever see plaintext. Stream
+  previews are off in `e2e1`.
+- Stub: a plaintext client whose `state` carries `stub` imports nothing, stops and calls
+  `Delegate.stubbed`; the store marks the chat stubbed and re-decides.
+- Per-room cursor: `c2_<id>.loro`'s magic names the room (`C2SNAP01` chat2, `C2SNAPE1`
+  e2e1, same layout); the ledger (`c2_<id>.room`) carries `room`. A switch zeroes the cursor
+  (honest), starts an empty ledger for the new room and keeps the doc; the new room's heal
+  sends what it lacks (the queued batches of the old client included). Closed topics
+  (`TopicDocLoader`) pull from the room their row names; the cache index records the room.
+
+**Registry** (`RegistryCore.swift`, `RegistryClient.swift`, `WorkspaceStore*.swift`).
+
+- `RegistryDoc.sealer` (the `E2EKeyCache`): `overlayRow`/`overlayRows` unseal (key row:
+  own, the chat of a `sessions` row, the `bots` row of a record's `botId`; sealed only when
+  that row's `e2e.state` is `on`), `rawOverlayRow` reads ciphertext. `write` seals through
+  `sealedForWrite`; without a write key the sealed fields are dropped, never written plain.
+  `resealTitles()` does §6.2 for the one owner text field the phone reseals, chat titles.
+- Hello `caps: ["trust", "e2e1"]` (`RegistryCaps.hello`); `state.clients` becomes
+  `RegistryEvent.clients` (→ `E2EKeyring.clients`, the readiness input); `state.trust` and
+  `trust` frames carry `e2e` (`RegistryEvent.trust(length, e2e)`). A malformed `clients` or
+  key head is dropped, never the join.
+- `Chat` gains `e2e` and `encryptRequestedAt` (`isEncrypted`, `encryptionMark` = the
+  desktop's table above). New chats from the phone (`createChat`, quick chat) get an `e2e`
+  field minted by the phone when the request (the new session sheet's switch) or else the
+  policy says encrypted, the write path is on, the phone holds the key and the host holds
+  an envelope for the newest version (§10.2); otherwise plaintext. "Encrypt this chat"
+  writes `encryptRequestedAt` (offered under the same conditions; Cancel clears it).
+
+**UI** (native, `Session/EncryptionViews.swift`, `Home/EncryptionSettingsView.swift`). The
+lock in neutral ink (`Theme.textMuted`) on list rows, the chat header (a tap shows §11's
+sentence), the workspace header (its current topic) and the new session sheet (with the
+per-chat switch); "Encrypting…" / "Encryption requested" before the header's location;
+"Encrypt This Chat…" in the session menu with a one-time explanation (`@AppStorage
+e2eEncryptExplained`); in place of the composer "Encrypted. Waiting for one of your devices
+to share the key." with **Unlock with Recovery Passphrase**, or "This chat's encryption
+couldn't be confirmed" (sending off until the host answers `GetChatEncryption` over Noise
+with `encrypted: false`); "Some messages couldn't be verified and aren't shown." above it.
+Account › Encryption: status, Turn On (passphrase set as part of it, Suggest One), the
+waiting state ("Waiting for approval — approve on your desktop, or enter your recovery
+passphrase."), Encrypt New Chats with one line per blocking device under `auto`, Change /
+Check passphrase, each device's key state. Buttons are `NeedsCardButton` (the one decision
+height). Demo: `-demo -demo-e2e` (an encrypted and a locked chat, a fixed settings state),
+`-sheet encryption`.
+
+**Deviations and gaps.** The phone never rotates keys, re-signs policy or recovery
+records, or writes the `auto` default (desktops do); it reseals only chat titles (§6.2 for
+other owner fields it writes — decisions, reviews, run notes, edits — is left to their
+hosts); recovery works only on a paired phone (the chain verifies the record), so "every
+device lost" (§3.7) has no iOS path yet; the phone doesn't post stubs (hosts do, before
+their first `e2e1` push); it creates the CK for a chat it creates on a host, as desktops
+do (Step 3 engine note). Seen keys and confirmed-plaintext answers live in memory.
+
 ### Step 5: conversion and the live test
 
 - `crates/engine/src/e2e/convert.rs` (state machine §9.2–9.4, memory stores §9.5),
