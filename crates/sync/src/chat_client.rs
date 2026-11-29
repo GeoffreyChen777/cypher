@@ -29,8 +29,10 @@ use crate::lock;
 use crate::types::{StaticUrl, SyncError, UrlProvider};
 
 mod actor;
+pub mod cipher;
 
 use actor::*;
+pub use cipher::{ChatKeys, OpenFrontier, RoomCipher, SealedCheckpoint, StaticKeys};
 
 const PING_INTERVAL: Duration = Duration::from_secs(15);
 const SILENCE_LEASE: Duration = Duration::from_secs(45);
@@ -113,6 +115,11 @@ pub enum ChatEvent {
     /// next posts a checkpoint — the C3 host should treat this event as a
     /// checkpoint trigger, not a shrug.
     PushRejected,
+    /// The room is a stub (`state.stub`, docs/design/e2e-chats.md §5.2):
+    /// the chat's content lives in the named room (`e2e1`). Nothing of the
+    /// stub was imported and the client has stopped; the host dials that
+    /// room with the chat's keys.
+    Stubbed,
 }
 
 // ── engine-facing traits ────────────────────────────────────────────────────
@@ -550,6 +557,11 @@ pub struct ChatStatsSnapshot {
     /// Times a hello found the server behind our cursor (room reset/wiped).
     /// Nonzero means the host owes the room a re-seed checkpoint.
     pub server_resets: u64,
+    /// Rows of an encrypted chat that didn't open (skipped, cursor advanced):
+    /// "Some messages couldn't be verified and aren't shown".
+    pub unreadable_rows: u64,
+    /// The room said it is a stub (see [`ChatEvent::Stubbed`]).
+    pub stubbed: bool,
 }
 
 // ── the client ──────────────────────────────────────────────────────────────
@@ -574,6 +586,8 @@ struct Flags {
     disconnects: std::sync::atomic::AtomicU64,
     rejected: std::sync::atomic::AtomicU64,
     server_resets: std::sync::atomic::AtomicU64,
+    unreadable_rows: std::sync::atomic::AtomicU64,
+    stubbed: std::sync::atomic::AtomicBool,
 }
 
 impl ChatClient {
@@ -650,6 +664,37 @@ impl ChatClient {
         .await
     }
 
+    /// [`Self::connect_via_transport`] for an encrypted chat's room
+    /// (`e2e1/{chatId}`): every push, row, checkpoint and frontier passes
+    /// through `cipher`. The URL provider, fetcher and transport must name
+    /// the `e2e1` room.
+    pub async fn connect_sealed_via_transport(
+        provider: Arc<dyn UrlProvider>,
+        sink: Arc<dyn ChatDocSink>,
+        fetcher: Arc<dyn CheckpointFetcher>,
+        device_id: &str,
+        initial_cursor: u64,
+        transport: Arc<dyn ChatTransport>,
+        cipher: Arc<RoomCipher>,
+    ) -> Result<Self, SyncError> {
+        let connector = Arc::new(WsBinConnector {
+            url: provider,
+            preview: None,
+            ping_interval: PING_INTERVAL,
+        });
+        Self::connect_with_options(
+            connector,
+            sink,
+            fetcher,
+            device_id,
+            initial_cursor,
+            ChatTuning::default(),
+            Some(transport),
+            Some(cipher),
+        )
+        .await
+    }
+
     pub(crate) async fn connect_with_tuned(
         connector: Arc<dyn BinConnector>,
         sink: Arc<dyn ChatDocSink>,
@@ -678,6 +723,30 @@ impl ChatClient {
         initial_cursor: u64,
         tuning: ChatTuning,
         transport: Option<Arc<dyn ChatTransport>>,
+    ) -> Result<Self, SyncError> {
+        Self::connect_with_options(
+            connector,
+            sink,
+            fetcher,
+            device_id,
+            initial_cursor,
+            tuning,
+            transport,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn connect_with_options(
+        connector: Arc<dyn BinConnector>,
+        sink: Arc<dyn ChatDocSink>,
+        fetcher: Arc<dyn CheckpointFetcher>,
+        device_id: &str,
+        initial_cursor: u64,
+        tuning: ChatTuning,
+        transport: Option<Arc<dyn ChatTransport>>,
+        cipher: Option<Arc<RoomCipher>>,
     ) -> Result<Self, SyncError> {
         let (events, _) = broadcast::channel(256);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -730,6 +799,7 @@ impl ChatClient {
             http_sync_rx: sync_rx,
             hedge: crate::hedge::Hedge::default(),
             stalled: false,
+            cipher,
         };
         let task = tokio::spawn(actor.run(ready_tx));
 
@@ -926,6 +996,8 @@ impl ChatClient {
             disconnects: self.flags.disconnects.load(Relaxed),
             rejected: self.flags.rejected.load(Relaxed),
             server_resets: self.flags.server_resets.load(Relaxed),
+            unreadable_rows: self.flags.unreadable_rows.load(Relaxed),
+            stubbed: self.flags.stubbed.load(Relaxed),
         }
     }
 

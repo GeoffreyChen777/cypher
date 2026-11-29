@@ -355,6 +355,11 @@ pub fn open<'k>(
 
 // ── checkpoints and frontiers (§4.4) ────────────────────────────────────────
 
+/// A fresh random `checkpointId`.
+pub fn new_checkpoint_id() -> [u8; CHECKPOINT_ID_LEN] {
+    random()
+}
+
 /// `checkpointId ‖ u32be(len(frontier)) ‖ frontier ‖ snapshot`.
 pub fn checkpoint_plaintext(
     checkpoint_id: &[u8; CHECKPOINT_ID_LEN],

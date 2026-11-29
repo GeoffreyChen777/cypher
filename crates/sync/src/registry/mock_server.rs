@@ -31,6 +31,9 @@ struct Shared {
     trust: Option<u64>,
     /// Every hello's `caps`, in arrival order.
     hello_caps: Vec<Vec<String>>,
+    /// Devices seen saying hello: `device → (at, caps)` (the RegistryRoom's
+    /// `device_seen`, docs/design/e2e-chats.md §8.2).
+    seen: HashMap<String, (i64, Vec<String>)>,
     /// How long a hello waits for its `state` (a slow or stalled join).
     state_delay: std::time::Duration,
 }
@@ -93,6 +96,15 @@ impl MockRegistryServer {
     /// like a room whose upgrade went through but whose join is slow.
     pub fn set_state_delay(&self, delay: std::time::Duration) {
         lock(&self.state).state_delay = delay;
+    }
+
+    /// Record a device as seen with `caps` (a client that isn't connected,
+    /// such as a shipped iPhone).
+    pub fn saw_device(&self, device: &str, at: i64, caps: &[&str]) {
+        lock(&self.state).seen.insert(
+            device.to_string(),
+            (at, caps.iter().map(|c| c.to_string()).collect()),
+        );
     }
 
     /// Every hello's `caps` so far.
@@ -192,7 +204,11 @@ async fn serve(
                         trust_capable = caps.iter().any(|c| c == "trust");
                         let reply = {
                             let mut state = lock(&state);
-                            state.hello_caps.push(caps);
+                            state.hello_caps.push(caps.clone());
+                            let e2e_capable = caps.iter().any(|c| c == "e2e1");
+                            state
+                                .seen
+                                .insert(device.clone(), (crate::now_ms(), caps));
                             let full = match cursor {
                                 None => true,
                                 Some(c) => c < state.gc_floor || c > state.seq,
@@ -212,6 +228,19 @@ async fn serve(
                             });
                             if let Some(length) = state.trust.filter(|_| trust_capable) {
                                 reply["trust"] = json!({ "length": length });
+                            }
+                            if e2e_capable {
+                                let mut clients: Vec<Value> = state
+                                    .seen
+                                    .iter()
+                                    .map(|(device, (at, caps))| {
+                                        json!({"device": device, "at": at, "caps": caps})
+                                    })
+                                    .collect();
+                                clients.sort_by(|a, b| {
+                                    a["device"].as_str().cmp(&b["device"].as_str())
+                                });
+                                reply["clients"] = Value::Array(clients);
                             }
                             (reply.to_string(), state.state_delay)
                         };

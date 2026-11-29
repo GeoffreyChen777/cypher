@@ -202,6 +202,8 @@ struct Stats {
     /// The current session's trust chain length; [`NO_TRUST_HEAD`] while not
     /// joined or when the room has not reported one.
     trust_head: std::sync::atomic::AtomicU64,
+    /// The last `state.clients` (devices seen, with caps).
+    clients: Mutex<Option<Vec<cypher_e2e::policy::ClientSeen>>>,
 }
 
 const NO_TRUST_HEAD: u64 = u64::MAX;
@@ -332,6 +334,7 @@ impl RegistryClient {
         let presence = Arc::new(Mutex::new(HashMap::new()));
         let stats = Arc::new(Stats {
             trust_head: std::sync::atomic::AtomicU64::new(NO_TRUST_HEAD),
+            clients: Mutex::new(None),
             ..Stats::default()
         });
 
@@ -461,6 +464,12 @@ impl RegistryClient {
             NO_TRUST_HEAD => None,
             length => Some(length),
         }
+    }
+
+    /// The devices the room last reported seeing (`state.clients`, §8.2 of
+    /// docs/design/e2e-chats.md), `None` from a room that doesn't send them.
+    pub fn clients(&self) -> Option<Vec<cypher_e2e::policy::ClientSeen>> {
+        lock(&self.stats.clients).clone()
     }
 
     /// Leave cleanly and stop the actor.

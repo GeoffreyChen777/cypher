@@ -12,6 +12,14 @@ use serde::{Deserialize, Serialize};
 /// does not know; an older room ignores the field.
 pub const CAP_TRUST: &str = "trust";
 
+/// Hello capability: this client reads and writes end-to-end encrypted
+/// chats (docs/design/e2e-chats.md §8.2). The room records it per device and
+/// answers such a hello with `state.clients`, the readiness rule's input.
+pub const CAP_E2E: &str = cypher_e2e::policy::CAP_E2E;
+
+/// Every capability this client declares.
+pub const CAPS: &[&str] = &[CAP_TRUST, CAP_E2E];
+
 #[derive(Serialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
 pub enum ClientFrame<'a> {
@@ -52,6 +60,10 @@ pub enum ServerFrame {
         /// rooms that predate chain-head pushes.
         #[serde(default)]
         trust: Option<TrustHead>,
+        /// Devices the room saw say hello lately, with their caps; sent to
+        /// hellos that declared [`CAP_E2E`]. Absent from older rooms.
+        #[serde(default)]
+        clients: Option<Vec<cypher_e2e::policy::ClientSeen>>,
     },
     Rows {
         seq: u64,
@@ -99,12 +111,12 @@ mod tests {
         let hello = serde_json::to_value(ClientFrame::Hello {
             cursor: Some(4),
             device: "dev-a",
-            caps: &[CAP_TRUST],
+            caps: CAPS,
         })
         .unwrap();
         assert_eq!(
             hello,
-            serde_json::json!({"t":"hello","cursor":4,"device":"dev-a","caps":["trust"]})
+            serde_json::json!({"t":"hello","cursor":4,"device":"dev-a","caps":["trust","e2e1"]})
         );
     }
 
@@ -129,6 +141,30 @@ mod tests {
     fn state_from_a_room_without_chain_heads_has_no_trust() {
         let state: ServerFrame =
             serde_json::from_str(r#"{"t":"state","seq":1,"full":true,"rows":[]}"#).unwrap();
-        assert!(matches!(state, ServerFrame::State { trust: None, .. }));
+        assert!(matches!(
+            state,
+            ServerFrame::State {
+                trust: None,
+                clients: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn state_carries_the_clients_the_room_saw() {
+        let state: ServerFrame = serde_json::from_str(
+            r#"{"t":"state","seq":1,"full":true,"rows":[],"clients":[{"device":"ios-1","at":5,"caps":["trust","e2e1"]},{"device":"dev-old","at":4}]}"#,
+        )
+        .unwrap();
+        let ServerFrame::State {
+            clients: Some(clients),
+            ..
+        } = state
+        else {
+            panic!("no clients");
+        };
+        assert_eq!(clients[0].caps, ["trust", "e2e1"]);
+        assert!(clients[1].caps.is_empty());
     }
 }

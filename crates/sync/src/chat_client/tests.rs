@@ -12,6 +12,7 @@ use crate::chat_frames::{decode, encode, frame_type};
 use tokio::sync::Notify;
 
 mod recovery;
+mod sealed;
 
 fn queued(id: &str, persisted: bool) -> PendingPush {
     PendingPush {

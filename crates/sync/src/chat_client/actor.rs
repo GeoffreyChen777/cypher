@@ -45,6 +45,74 @@ pub(super) struct Actor {
     /// stopped delivering. The reconnect then recovers over HTTPS at once
     /// instead of hedging.
     pub(super) stalled: bool,
+    /// The encrypted chat's sealing hook; `None` in a plaintext room.
+    pub(super) cipher: Option<Arc<RoomCipher>>,
+}
+
+/// What the HTTPS path needs to seal and open an encrypted chat's frames.
+pub(super) struct Sealing<'a> {
+    pub(super) cipher: &'a RoomCipher,
+    pub(super) device: &'a str,
+    pub(super) flags: &'a Flags,
+}
+
+/// The room said it is a stub for an encrypted chat (`state.stub`). A
+/// sealed client is already in the content room and ignores the field.
+fn stub_room(header: &serde_json::Value) -> Option<&str> {
+    header.get("stub").and_then(serde_json::Value::as_str)
+}
+
+/// Open a sealed row; on failure log it, count it, and return `None`: the
+/// row is skipped and the cursor still advances (a poison row must never
+/// replay forever).
+fn open_row(sealing: &Sealing, header: &serde_json::Value, payload: &[u8]) -> Option<Vec<u8>> {
+    let batch_id = header.get("batchId").and_then(serde_json::Value::as_str);
+    let device = header.get("device").and_then(serde_json::Value::as_str);
+    let result = match (batch_id, device) {
+        (Some(batch_id), Some(device)) => sealing.cipher.open_row(batch_id, device, payload),
+        _ => Err(cypher_e2e::Refusal::Malformed),
+    };
+    match result {
+        Ok(update) => Some(update),
+        Err(refusal) => {
+            sealing
+                .flags
+                .unreadable_rows
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(
+                chat = sealing.cipher.chat_id(),
+                batch_id = batch_id.unwrap_or("?"),
+                device = device.unwrap_or("?"),
+                reason = refusal.reason(),
+                "e2e: row failed authentication; skipping row"
+            );
+            None
+        }
+    }
+}
+
+/// The sealed frontier of the `state` frame, opened; `None` when it
+/// doesn't open (the checkpoint is then fetched and its pair can't be
+/// confirmed: torn).
+fn open_state_frontier(
+    cipher: &RoomCipher,
+    state: &wire::StateHeader,
+    payload: &[u8],
+) -> Option<OpenFrontier> {
+    if state.checkpoint_size == 0 {
+        return None;
+    }
+    match cipher.open_frontier(state.checkpoint_seq, payload) {
+        Ok(frontier) => Some(frontier),
+        Err(refusal) => {
+            tracing::warn!(
+                chat = cipher.chat_id(),
+                reason = refusal.reason(),
+                "e2e: the room's frontier didn't open"
+            );
+            None
+        }
+    }
 }
 
 enum SessionEnd {
@@ -239,15 +307,25 @@ impl Actor {
         let sync_again = self.http_sync_again.clone();
         let sync_tx = self.http_sync_tx.clone();
         let http_timeout = self.tuning.http_timeout;
+        let cipher = self.cipher.clone();
+        let device = self.device_id.clone();
+        let flags = self.flags.clone();
         tokio::spawn(async move {
+            let sealing = cipher.as_deref().map(|cipher| Sealing {
+                cipher,
+                device: &device,
+                flags: &flags,
+            });
             let result = tokio::time::timeout(
                 http_timeout,
-                http_sync_once(
+                http_sync_once_with(
                     transport.as_ref(),
                     &shared,
                     sink.as_ref(),
                     fetcher.as_ref(),
                     &events,
+                    sealing.as_ref(),
+                    &flags,
                 ),
             )
             .await
@@ -368,6 +446,9 @@ impl Actor {
             return Err(SessionEnd::Reconnect);
         };
         lock(&self.shared).server = Some(state);
+        if self.cipher.is_none() && stub_room(&state_frame.header).is_some() {
+            return Err(self.stubbed(first_join));
+        }
 
         // Cursor amnesty, once per client: a persisted cursor above the
         // checkpoint may be lying about what the local Loro document
@@ -415,6 +496,19 @@ impl Actor {
         Ok((state_frame, state, cursor))
     }
 
+    /// The room is a stub: import nothing, tell the host, stop. The client's
+    /// queue stays in the outbox (plaintext, room-agnostic) for the sealed
+    /// client the host dials next.
+    fn stubbed(&self, first_join: bool) -> SessionEnd {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.flags.stubbed.swap(true, Relaxed) {
+            tracing::info!("chat2: the room is an encrypted chat's stub; leaving it");
+        }
+        let _ = first_join;
+        let _ = self.events.send(ChatEvent::Stubbed);
+        SessionEnd::Stop
+    }
+
     /// Bring the document up to the room's head (checkpoint when needed, then
     /// row backfill), signal readiness and flush pending pushes.
     async fn catch_up(
@@ -427,7 +521,16 @@ impl Actor {
     ) -> Result<(), SessionEnd> {
         // Same presence rule as `plan_catch_up`: SIZE, not seq — a seeded
         // room's checkpoint covers seq 0 (see the decision-table test).
-        let contained = state.checkpoint_size == 0 || self.sink.contains_frontier(state_payload);
+        let advertised = self
+            .cipher
+            .as_deref()
+            .and_then(|cipher| open_state_frontier(cipher, &state, state_payload));
+        let contained = state.checkpoint_size == 0
+            || match (&self.cipher, &advertised) {
+                (None, _) => self.sink.contains_frontier(state_payload),
+                (Some(_), Some(open)) => self.sink.contains_frontier(&open.frontier),
+                (Some(_), None) => false,
+            };
         let plan = plan_catch_up(cursor, &state, contained);
         let after = match plan {
             CatchUpPlan::RowsOnly { after } => after,
@@ -456,6 +559,24 @@ impl Actor {
                         tracing::warn!("chat2: checkpoint fetch timed out; redialing");
                         return Err(SessionEnd::Reconnect);
                     }
+                };
+                let bytes = match &self.cipher {
+                    None => bytes,
+                    Some(cipher) => match cipher.open_checkpoint(
+                        state.checkpoint_seq,
+                        &bytes,
+                        advertised.as_ref(),
+                    ) {
+                        Ok(snapshot) => snapshot,
+                        Err(refusal) => {
+                            tracing::warn!(
+                                chat = cipher.chat_id(),
+                                reason = refusal.reason(),
+                                "e2e: checkpoint doesn't open or doesn't match its frontier; redialing"
+                            );
+                            return Err(SessionEnd::Reconnect);
+                        }
+                    },
                 };
                 if let Err(err) = self.sink.apply_checkpoint(&bytes, state.checkpoint_seq) {
                     tracing::warn!(error = %err, "chat2: checkpoint import failed");
@@ -780,18 +901,42 @@ impl Actor {
                 }
                 push.sent = true;
             }
-            let frame = shared.pending.front().map(|push| {
-                (
+            let mut no_key = false;
+            let frame = shared.pending.front().and_then(|push| {
+                let sealed;
+                let payload = match &self.cipher {
+                    None => &push.bytes,
+                    Some(cipher) => {
+                        match cipher.seal_row(&push.batch_id, &self.device_id, &push.bytes) {
+                            Some(bytes) => {
+                                sealed = bytes;
+                                &sealed
+                            }
+                            None => {
+                                no_key = true;
+                                return None;
+                            }
+                        }
+                    }
+                };
+                Some((
                     push.batch_id.clone(),
                     wire::encode(
                         frame_type::PUSH,
                         &wire::PushHeader {
                             batch_id: &push.batch_id,
                         },
-                        &push.bytes,
+                        payload,
                     ),
-                )
+                ))
             });
+            if no_key {
+                // No key to seal with yet: hold the queue (it is durable)
+                // and look again shortly.
+                tracing::debug!("e2e: no chat key yet; holding pushes");
+                shared.retry_at = Some(tokio::time::Instant::now() + QUOTA_RETRY);
+                return true;
+            }
             if let Some((id, _)) = &frame {
                 shared.in_flight = Some((
                     id.clone(),
@@ -839,6 +984,7 @@ impl Actor {
         }
         match frame.kind {
             frame_type::ROW => {
+                let row_header = frame.header.clone();
                 let Ok(row) = serde_json::from_value::<wire::RowHeader>(frame.header) else {
                     return false;
                 };
@@ -862,7 +1008,20 @@ impl Actor {
                     }
                     shared.cursor
                 };
-                self.sink.apply_row(&frame.payload, effective);
+                match &self.cipher {
+                    None => self.sink.apply_row(&frame.payload, effective),
+                    Some(cipher) => {
+                        let sealing = Sealing {
+                            cipher,
+                            device: &self.device_id,
+                            flags: &self.flags,
+                        };
+                        match open_row(&sealing, &row_header, &frame.payload) {
+                            Some(update) => self.sink.apply_row(&update, effective),
+                            None => self.sink.advance_cursor(effective),
+                        }
+                    }
+                }
                 let _ = self.events.send(ChatEvent::Applied);
             }
             frame_type::ACK => {
@@ -899,6 +1058,12 @@ impl Actor {
             }
             frame_type::STATE => {
                 // Late duplicate of a hello answer — refresh the server view.
+                if self.cipher.is_none() && stub_room(&frame.header).is_some() {
+                    // Turned into a stub while joined: the session ends and
+                    // the host follows the chat to its room.
+                    self.stubbed(false);
+                    return false;
+                }
                 if let Ok(state) = serde_json::from_value::<wire::StateHeader>(frame.header) {
                     lock(&self.shared).server = Some(state);
                 }
@@ -960,12 +1125,35 @@ impl Actor {
 /// The response is a sequence of length-prefixed WS frames. A truncated or
 /// malformed response is retryable; rows after a hole are not applied and do
 /// not advance the cursor.
+#[cfg(test)]
 pub(super) async fn http_sync_once(
     transport: &dyn ChatTransport,
     shared: &Arc<Mutex<Shared>>,
     sink: &dyn ChatDocSink,
     fetcher: &dyn CheckpointFetcher,
     events: &broadcast::Sender<ChatEvent>,
+) -> Result<(), SyncError> {
+    http_sync_once_with(
+        transport,
+        shared,
+        sink,
+        fetcher,
+        events,
+        None,
+        &Flags::default(),
+    )
+    .await
+}
+
+/// [`http_sync_once`] with an encrypted chat's sealing hook.
+pub(super) async fn http_sync_once_with(
+    transport: &dyn ChatTransport,
+    shared: &Arc<Mutex<Shared>>,
+    sink: &dyn ChatDocSink,
+    fetcher: &dyn CheckpointFetcher,
+    events: &broadcast::Sender<ChatEvent>,
+    sealing: Option<&Sealing<'_>>,
+    flags: &Flags,
 ) -> Result<(), SyncError> {
     // POST pending rows first. A successful ACK retires only that batch; its
     // sequence number is not allowed to jump the receive cursor over
@@ -987,6 +1175,13 @@ pub(super) async fn http_sync_once(
             .collect()
     };
     for (batch_id, bytes) in pending {
+        let bytes = match sealing {
+            None => bytes,
+            Some(sealing) => sealing
+                .cipher
+                .seal_row(&batch_id, sealing.device, &bytes)
+                .ok_or_else(|| SyncError::Protocol("e2e: no chat key to seal with".into()))?,
+        };
         let ack = transport.push(batch_id.clone(), bytes).await?;
         let value = serde_json::from_str::<serde_json::Value>(&ack)
             .map_err(|e| SyncError::Protocol(format!("chat push bad ack: {e}")))?;
@@ -1040,13 +1235,28 @@ pub(super) async fn http_sync_once(
     }
     let state = serde_json::from_value::<wire::StateHeader>(state_frame.header.clone())
         .map_err(|e| SyncError::Protocol(format!("chat pull bad state: {e}")))?;
+    if sealing.is_none() && stub_room(&state_frame.header).is_some() {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !flags.stubbed.swap(true, Relaxed) {
+            tracing::info!("chat2: the room is an encrypted chat's stub; leaving it");
+        }
+        let _ = events.send(ChatEvent::Stubbed);
+        return Err(SyncError::Protocol("chat2: stub room".into()));
+    }
     lock(shared).server = Some(state);
     if cursor > state.head_seq {
         lock(shared).cursor = 0;
         cursor = 0;
         let _ = events.send(ChatEvent::ServerReset);
     }
-    let contained = state.checkpoint_size == 0 || sink.contains_frontier(&state_frame.payload);
+    let advertised = sealing
+        .and_then(|sealing| open_state_frontier(sealing.cipher, &state, &state_frame.payload));
+    let contained = state.checkpoint_size == 0
+        || match (sealing, &advertised) {
+            (None, _) => sink.contains_frontier(&state_frame.payload),
+            (Some(_), Some(open)) => sink.contains_frontier(&open.frontier),
+            (Some(_), None) => false,
+        };
     let plan = plan_catch_up(cursor, &state, contained);
     let after = match plan {
         CatchUpPlan::RowsOnly { after } => after,
@@ -1054,6 +1264,18 @@ pub(super) async fn http_sync_once(
             let bytes = tokio::time::timeout(CHECKPOINT_FETCH_DEADLINE, fetcher.fetch())
                 .await
                 .map_err(|_| SyncError::Protocol("chat checkpoint pull timed out".into()))??;
+            let bytes = match sealing {
+                None => bytes,
+                Some(sealing) => sealing
+                    .cipher
+                    .open_checkpoint(state.checkpoint_seq, &bytes, advertised.as_ref())
+                    .map_err(|refusal| {
+                        SyncError::Protocol(format!(
+                            "e2e: checkpoint refused: {}",
+                            refusal.reason()
+                        ))
+                    })?,
+            };
             sink.apply_checkpoint(&bytes, state.checkpoint_seq)
                 .map_err(SyncError::Loro)?;
             let mut shared_state = lock(shared);
@@ -1078,7 +1300,7 @@ pub(super) async fn http_sync_once(
         if frame.kind != frame_type::ROW {
             continue;
         }
-        let row = serde_json::from_value::<wire::RowHeader>(frame.header)
+        let row = serde_json::from_value::<wire::RowHeader>(frame.header.clone())
             .map_err(|e| SyncError::Protocol(format!("chat pull bad row: {e}")))?;
         let current = lock(shared).cursor;
         if row.seq <= current {
@@ -1092,7 +1314,13 @@ pub(super) async fn http_sync_once(
             );
             break;
         }
-        sink.apply_row(&frame.payload, row.seq);
+        match sealing {
+            None => sink.apply_row(&frame.payload, row.seq),
+            Some(sealing) => match open_row(sealing, &frame.header, &frame.payload) {
+                Some(update) => sink.apply_row(&update, row.seq),
+                None => sink.advance_cursor(row.seq),
+            },
+        }
         lock(shared).cursor = row.seq;
         applied = true;
     }

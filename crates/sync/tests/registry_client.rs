@@ -471,7 +471,10 @@ async fn trust_head_arrives_in_state_and_in_trust_frames() {
         .expect("connects");
     let mut events = client.events();
     wait_until(|| client.trust_head() == Some(3)).await;
-    assert_eq!(server.hello_caps(), vec![vec!["trust".to_string()]]);
+    assert_eq!(
+        server.hello_caps(),
+        vec![vec!["trust".to_string(), "e2e1".to_string()]]
+    );
 
     server.push_trust_head(4);
     let seen = tokio::time::timeout(Duration::from_secs(5), async {

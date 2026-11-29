@@ -1808,6 +1808,7 @@ name = "cypher-doc"
 version = "0.4.10"
 dependencies = [
  "chrono",
+ "cypher-e2e",
  "cypher-proto",
  "loro",
  "serde",
@@ -1969,6 +1970,7 @@ version = "0.4.10"
 dependencies = [
  "chrono",
  "cypher-doc",
+ "cypher-e2e",
  "cypher-env",
  "cypher-net",
  "cypher-proto",

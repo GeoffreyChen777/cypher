@@ -13,6 +13,7 @@
 mod command_auth;
 mod commands;
 mod constants;
+mod e2e_stub;
 mod parts;
 mod preview;
 mod registry;
@@ -22,6 +23,7 @@ pub mod transcript_delta;
 pub use command_auth::*;
 pub use commands::*;
 pub use constants::*;
+pub use e2e_stub::*;
 pub use parts::*;
 pub use preview::*;
 pub use registry::*;

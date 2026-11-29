@@ -1,7 +1,7 @@
 //! The connection actor: dial, hello/state handshake, push/ack, presence,
 //! probe liveness and reconnect, plus the HTTPS fallback sync.
 
-use super::frames::{CAP_TRUST, ClientFrame, ServerFrame};
+use super::frames::{CAPS, ClientFrame, ServerFrame};
 use super::*;
 
 pub(super) struct Actor {
@@ -361,7 +361,7 @@ impl Actor {
         let hello = serde_json::to_string(&ClientFrame::Hello {
             cursor,
             device: &self.device_id,
-            caps: &[CAP_TRUST],
+            caps: CAPS,
         })
         .expect("hello serializes");
         if pipe.tx.send(hello).await.is_err() {
@@ -399,6 +399,7 @@ impl Actor {
             rows,
             presence,
             trust,
+            clients,
         })) = state
         else {
             tracing::warn!("registry: no state frame within deadline");
@@ -428,6 +429,9 @@ impl Actor {
         self.stats
             .trust_head
             .store(trust.map_or(NO_TRUST_HEAD, |head| head.length), Relaxed);
+        if clients.is_some() {
+            *lock(&self.stats.clients) = clients;
+        }
         self.stats.connected.store(true, Relaxed);
         self.stats.server_known.store(true, Relaxed);
         self.stats.last_pushed_ms.store(now_ms(), Relaxed);
@@ -605,7 +609,11 @@ impl Actor {
                 rows,
                 presence,
                 trust,
+                clients,
             } => {
+                if clients.is_some() {
+                    *lock(&self.stats.clients) = clients;
+                }
                 // Servers only send state as a hello answer, but applying a
                 // late duplicate is harmless and simpler than special-casing.
                 if let Some(head) = trust {

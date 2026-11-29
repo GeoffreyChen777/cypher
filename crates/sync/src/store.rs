@@ -119,7 +119,21 @@ const MIGRATIONS: &[&str] = &[
         key   TEXT PRIMARY KEY,
         bytes BLOB NOT NULL
      ) STRICT;",
+    // v5 — the room a chat's cursor belongs to (docs/design/e2e-chats.md
+    // §5.3): an encrypted chat lives in `e2e1/{id}`, whose seqs have nothing
+    // to do with `chat2/{id}`'s. No row = `chat2`. Switching rooms zeroes
+    // the cursor in the same transaction ([`DocsStore::switch_cursor_room`]),
+    // so a cursor from another room always reads as 0. The outbox stays
+    // room-agnostic: it holds plaintext updates sealed only when sent, so
+    // pending batches move with the chat.
+    "CREATE TABLE cursor_rooms (
+        doc_id TEXT PRIMARY KEY,
+        room   TEXT NOT NULL
+     ) STRICT;",
 ];
+
+/// The room of a chat whose cursor has no `cursor_rooms` row.
+pub const DEFAULT_ROOM: &str = "chat2";
 
 /// SQLite-backed store under a data directory (`{data_dir}/docs.sqlite3`).
 ///
@@ -332,8 +346,65 @@ impl DocsStore {
             "DELETE FROM snapshot_deltas WHERE doc_id = ?1",
             params![doc_id],
         )?;
+        tx.execute(
+            "DELETE FROM cursor_rooms WHERE doc_id = ?1",
+            params![doc_id],
+        )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// The room (`chat2`, `e2e1`) the stored cursor of `doc_id` belongs to.
+    pub fn cursor_room(&self, doc_id: &str) -> Result<String, StoreError> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT room FROM cursor_rooms WHERE doc_id = ?1",
+                params![doc_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| DEFAULT_ROOM.to_string()))
+    }
+
+    /// Make `room` the room the cursor of `doc_id` belongs to and return
+    /// the cursor to join it with: the stored one when the room is
+    /// unchanged, else 0 (the old room's cursor is zeroed in the same
+    /// transaction). Call it before starting a client for `room`.
+    pub fn switch_cursor_room(&self, doc_id: &str, room: &str) -> Result<u64, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let current = tx
+            .query_row(
+                "SELECT room FROM cursor_rooms WHERE doc_id = ?1",
+                params![doc_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| DEFAULT_ROOM.to_string());
+        let cursor = if current == room {
+            tx.query_row(
+                "SELECT cursor FROM snapshots WHERE doc_id = ?1",
+                params![doc_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten()
+            .unwrap_or(0) as u64
+        } else {
+            tx.execute(
+                "INSERT INTO cursor_rooms (doc_id, room) VALUES (?1, ?2)
+                 ON CONFLICT(doc_id) DO UPDATE SET room = excluded.room",
+                params![doc_id, room],
+            )?;
+            tx.execute(
+                "UPDATE snapshots SET cursor = 0 WHERE doc_id = ?1",
+                params![doc_id],
+            )?;
+            0
+        };
+        tx.commit()?;
+        Ok(cursor)
     }
 
     /// Every stored registry item (`key → bytes`).
@@ -623,6 +694,39 @@ mod tests {
             store.load_snapshot("chat-1").unwrap().as_deref(),
             Some(&b"v2-longer-bytes"[..])
         );
+    }
+
+    #[test]
+    fn a_cursor_from_another_room_reads_as_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DocsStore::open(dir.path()).unwrap();
+        store
+            .save_snapshot_with_cursor("chat-1", b"bytes", 9, 2)
+            .unwrap();
+        assert_eq!(store.cursor_room("chat-1").unwrap(), "chat2");
+        assert_eq!(store.switch_cursor_room("chat-1", "chat2").unwrap(), 9);
+        assert_eq!(store.switch_cursor_room("chat-1", "e2e1").unwrap(), 0);
+        assert_eq!(store.cursor_room("chat-1").unwrap(), "e2e1");
+        assert_eq!(
+            store
+                .load_snapshot_with_cursor("chat-1")
+                .unwrap()
+                .unwrap()
+                .1,
+            0
+        );
+        store
+            .save_snapshot_with_cursor("chat-1", b"bytes", 3, 2)
+            .unwrap();
+        assert_eq!(store.switch_cursor_room("chat-1", "e2e1").unwrap(), 3);
+        // A chat whose room is set before its first save.
+        assert_eq!(store.switch_cursor_room("chat-2", "e2e1").unwrap(), 0);
+        store
+            .save_snapshot_with_cursor("chat-2", b"bytes", 4, 2)
+            .unwrap();
+        assert_eq!(store.switch_cursor_room("chat-2", "e2e1").unwrap(), 4);
+        store.delete_snapshot("chat-2").unwrap();
+        assert_eq!(store.cursor_room("chat-2").unwrap(), "chat2");
     }
 
     #[test]
