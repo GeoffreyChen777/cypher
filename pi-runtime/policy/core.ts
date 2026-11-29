@@ -277,6 +277,13 @@ export function consentAnswers(concern: Concern | undefined, evidence: JudgeEvid
   return evidence.consents?.find((finding) => finding.ok && !finding.unread && finding.source !== "reply")?.quote;
 }
 
+/** The file a secret's word names for the card: `@.env` and `<.env` are `.env`, and so is a form field `file=@.env;type=text/plain` (curl `-F`). */
+export function secretFileName(word: string): string {
+  const field = /^[^\s=@<]+=[@<](.+)$/.exec(word);
+  const path = field ? field[1].replace(/;(?:type|filename|headers|encoder)=.*$/, "") : word.replace(/^[@<]/, "");
+  return path || word;
+}
+
 type ElevateOutcome = { allowed: true; scope: Scope; by: Grant["approvedBy"] } | { allowed: false; reason: string; abort?: boolean };
 
 export type EscalationOutcome =
@@ -1639,7 +1646,8 @@ export class Permissions {
         const flow = lineFlow(line.commands, this.riskFacts(), line.parsed.expands);
         if (flow.secret) {
           // A file this chat wrote from a secret reads "x, which this chat wrote from y" (risk.ts `heldSecret`): the file is x.
-          const name = flow.secret.split(", which ")[0].replace(/^[@<]/, "");
+          // A form field (curl `-F file=@.env;type=text/plain`) names the file after `=@` or `=<`, before its options.
+          const name = secretFileName(flow.secret.split(", which ")[0]);
           const classification = this.classify(name, cwd);
           const host = urlHosts(words)[0];
           facts.secret = { name, ...(classification.match ? { pattern: classification.match } : {}), ...(flow.sink ? { sink: flow.sink } : {}), ...(host ? { host } : {}) };
