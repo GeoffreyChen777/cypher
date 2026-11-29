@@ -166,8 +166,10 @@ with map keys sorted by their bytes (`crates/doc/src/command_auth.rs`, iOS
 `CommandSignature.swift`, vectors `protocol/vectors/command-signing-v1.json`).
 It is built from Loro values, not JSON, so the Rust and Swift writers agree on
 every byte; it covers every field but the host's outcome, so a field added
-later is signed too. The identity key only signs bytes with that prefix or a
-trust entry's, so neither can pass for the other.
+later is signed too. The identity key only signs bytes with that prefix, a
+trust entry's or one of the four end-to-end record prefixes (`cypher-e2e-key-v1`,
+`-env-v1`, `-rec-v1`, `-pol-v1`, [End-to-end encrypted chats](e2e-chats.md) §3.3), so none
+can pass for another.
 
 Before running a command, the host checks the list entry it is about to run
 (a forged entry reusing a signed one's id is checked on its own bytes):

@@ -1,8 +1,10 @@
 # End-to-end encrypted chats
 
-Status: design (step 1 of the plan "End-to-end encryption", 2026-11-29). Nothing here is
-built. Steps 2–5 implement exactly this: the crypto core, the engine and the Edge, the
-clients, then conversion and the live test (§13).
+Status: design (step 1 of the plan "End-to-end encryption", 2026-11-29). Step 2, the crypto
+core, is built (`crates/e2e`, the iOS `Sync/E2E*.swift`, `apps/edge/src/e2e/e2e-records.ts`;
+what it settled: "Step 2 as built" in §13); nothing is wired into sync, the Edge or the UI
+yet. Steps 3–5 implement the rest: the engine and the Edge, the clients, then conversion
+and the live test (§13).
 
 A chat can be **encrypted**: its transcript, its registry text (title, preview, questions,
 subagent tasks) and everything a workspace derives from it are stored on the Edge only as
@@ -329,7 +331,7 @@ parameters are stored in the record, so a later change of passphrase can raise t
 **Derivation:** `seed = Argon2id(normalize(passphrase), salt, m, t, p, 32)`;
 `recoveryPriv = HKDF-SHA256(ikm = seed, salt = "", info = "cypher-e2e-recovery-x25519-v1", 32)`
 (X25519 clamps it). `normalize` = Unicode NFKC, trim, runs of whitespace to one space.
-Minimum 12 characters; **Suggest one** fills 20 Crockford base32 symbols (100 bits, the
+Minimum 12 characters (Unicode scalar values after normalising); **Suggest one** fills 20 Crockford base32 symbols (100 bits, the
 pairing-code alphabet both sides already have).
 
 **Record** (one per user, replaced by compare-and-swap on `rev`):
@@ -653,18 +655,20 @@ fails CI until someone classifies it.
 
 | Kind (key) | Sealed fields → stand-in |
 |---|---|
-| `chats` (its CK) | `title` → `"加密聊天"`; `lastMessagePreview` → `"加密聊天，更新 Cypher 后查看"`; `child` → keep `parentChatId, parentRunId, agent, mode, toolCallId`, `task: ""` |
+| `chats` (its CK) | `title` → `"加密聊天"`; `lastMessagePreview` → `"加密聊天，更新 Cypher 后查看"`; `child` → keep `parentChatId, parentRunId, agent, mode, toolCallId`, `task: ""`, `profile: {systemPrompt: ""}` (required: without it a shipped decoder drops the whole chat row) |
 | `sessions` (CK of `chatId`) | `subagents` → keep `runId, toolCallId, agent, mode, status, startedAt, updatedAt, endedAt, childChatId`, `task: ""`, no `progress`; `progress`, `notice`, `recovery` → `null`; `asking` → keep `requestId, askedAt, fromChatId` |
 | `bots` (its WK) | `name` → `"加密工作区"`; `instructions` → `null` |
 | `botWork` (WK) | `title`, `instruction`, `summary`, `steps`, `result`, `steered`, `levelQuote` → omitted; `decision` → keep its kind and time |
 | `botApprovals` (WK) | `action`, `reason` → omitted; `decision` → keep its kind and time |
 | `botExchanges` (WK) | `question`, `answer` → omitted; `review` → keep its kind and time |
+| `botNotes` (WK) | `text` → omitted; `source` → keep `kind, chatId` (a bot note's source carries the chat's title) |
 | `botActivity` (WK) | `text` → omitted |
-| `botRoutines` (WK) | `name`, `prompt`, `runNote`, `lastRun` text → omitted |
+| `botRoutines` (WK) | `name`, `prompt`, `runNote` → omitted; `lastRun` → keep `at, endedAt, outcome, chatId, manual` (its `summary` goes) |
 | `botShortcuts` (WK) | label and request text → omitted |
-| `botSegments` (WK) | `title`, `summary`, the close pass's text → `null` |
+| `botSegments` (WK) | `title`, `summary` → `null` (`pass` holds only `chatId, at, attempts`: plain) |
 | `botDecisions` (WK) | `text`, `words` → omitted; `edit` → keep `at` |
-| `memoryStores` (its store key, once the store is encrypted, §9.5) | `preview` → `""`; `held`, `decided` → `[]` |
+| `memoryStores` (its store key, once the store is encrypted, §9.5) | `preview` → `""`; `held`, `decided` → `[]`; `lastPass` → keep everything but `summary` |
+| `devices`, `spaces`, `botConnections`, `botInvites`, `customCommands` | nothing sealed: ids, names of devices, projects and the peer's workspace, and custom commands, which are account-wide with no chat or workspace key (§6.3) |
 
 Stand-in kinds, and why:
 
@@ -1081,6 +1085,54 @@ passphrase is set or used.
     `checkpointId` pairing; `registryFields`: the table and stand-in cases, including the
     legacy-write rule.
   - `protocol/README.md` gains the mirror row.
+
+### Step 2 as built (2026-11-29)
+
+What step 2 settled that the sections above left open, or changed:
+
+- **Crate placement.** `cypher-e2e` sits in a new layer, "end-to-end keys", between
+  foundation (`cypher-trust`, which it depends on) and model and transport, so
+  `cypher-doc` and `cypher-sync` can use it in step 3 (`scripts/ci/check-crate-layers.py`,
+  [Architecture](../architecture.md)). `cypher-trust` gained `E2E_DOMAINS`,
+  `DeviceKeys::sign_e2e`, `DevicePublic::verify_e2e` and `DeviceKeys::dh_secret` (the
+  four prefixes of §3.3; the secret opens envelopes).
+- **Dependencies.** `hpke` 0.13 (not 0.15: 0.14+ moves to x25519-dalek 3, sha2 0.11 and
+  hybrid-array, a second copy of every primitive) with only the X25519 KEM; `argon2`
+  0.5.3 without `alloc` (which pulls `password-hash`; the caller allocates the blocks).
+  Both build on crates already in `Cargo.lock`: the lock gains `hpke`, `argon2` and
+  `cypher-e2e`, nothing else.
+- **iOS.** CryptoKit HPKE (`.Curve25519_SHA256_ChachaPoly`) is available: it needs
+  iOS 17 and the app targets iOS 26. The reference C sits in `apps/ios/Cypher/Vendor/Argon2/`
+  (the app's file-system-synchronized group compiles it); the bridging header
+  `Vendor/Argon2/Cypher-Bridging-Header.h` is set for the app and CypherTests, with
+  `HEADER_SEARCH_PATHS` for its `<argon2.h>` include. Argon2id at the default
+  parameters took 0.74 s in the iPhone 17 simulator on the Mac mini; t stays 3 until it
+  is measured on the oldest supported phone (Q12).
+- **Recovery and policy records carry no chain position**, so a removed member's keys
+  could otherwise sign a new one (a recovery record with the attacker's public key would
+  then receive every rotation). Rule: each is valid while its signer is a full-control
+  member of the reader's chain; when the signer leaves full control, any full-control key
+  holder signs the same content again with `rev + 1` (`RecoveryRecord::resign`,
+  `PolicyRecord::resign`; no passphrase needed). AK records keep the `chainSeq` rule: a
+  removed device can still mint a record that names an old position, but a removal at or
+  after that position makes the version due for rotation, so no host re-keys under it.
+- **Recovery KDF bounds.** Readers refuse a record outside m 19 456–262 144 KiB, t 1–10,
+  p 1–4: the record is Edge data and must not make a phone allocate gigabytes.
+- **Rotation recipients** are the previous version's recipients still in the chain with
+  the same chain key (allowed receive-only members included), every full-control member,
+  and `recovery`: the same end state as §3.6 followed by the §3.5 handover.
+- **Envelope refusals.** Checked in order: fewer than 4 bytes or another magic
+  `not_envelope`; under 28 bytes `truncated`; version, kind (01–07), algorithm, flags;
+  under 44 bytes `truncated`; a kind the context doesn't expect `wrong_kind` (the reserved
+  kinds 05–07 parse but fit no current context); `unknown_key`; `failed_authentication`.
+- **Sealed fields.** The completeness test (`crates/e2e/tests/fields_complete.rs`) reads the
+  row structs from `crates/proto/src` and `crates/doc/src/registry/rows.rs`, requires every
+  field of every row kind in `SEALED_FIELDS` and every text-capable field inside a plain
+  field's type to be classified, and every registry `KIND_*` constant to be listed. It
+  found the `botNotes` kind and the `child.profile`, `botNotes.source` and
+  `memoryStores.lastPass` cases above. A `null` value is written plain (`fSealed: null`),
+  and an absent or `null` plain field counts as its stand-in. "Suggest one" prints the 20
+  symbols in groups of four: `XXXX-XXXX-XXXX-XXXX-XXXX`.
 
 ### Step 3: engine and Edge
 
