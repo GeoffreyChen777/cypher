@@ -1,0 +1,1252 @@
+# End-to-end encrypted chats
+
+Status: design (step 1 of the plan "End-to-end encryption", 2026-11-29). Nothing here is
+built. Steps 2–5 implement exactly this: the crypto core, the engine and the Edge, the
+clients, then conversion and the live test (§13).
+
+A chat can be **encrypted**: its transcript, its registry text (title, preview, questions,
+subagent tasks) and everything a workspace derives from it are stored on the Edge only as
+ciphertext under a key the Edge never holds. Old chats stay as they are; new chats are
+encrypted by default once every device the owner uses can read them; any chat can be
+converted.
+
+## 0. Owner decisions and decided defaults
+
+Owner decisions (2026-11-29, not reopened here):
+
+| # | Decision |
+|---|---|
+| O1 | Encryption is **per chat**. Old chats stay plaintext, new chats are encrypted, the owner can convert any chat. |
+| O2 | New chats are encrypted **by default** once all of the owner's active devices support it; it can be turned on by hand before that. |
+| O3 | Key recovery is **option B**: a new device is approved by an existing one, or unlocked with a recovery passphrase the owner sets. The server stores only passphrase-wrapped keys. Rejected: a server-held key (A, not real E2E) and devices-only (C). |
+| O4 | A workspace's main chat and all its topics count as chats. |
+| O5 | Threat model: this protects against Cloudflare and us (the Edge operator). The host device and the model providers still see plaintext. |
+
+Defaults decided in this document (each is argued in its section; the ones the owner may
+want to change are in §15):
+
+| Area | Default |
+|---|---|
+| Key hierarchy | Account key (AK, versioned) → per-chat content key (CK) and per-workspace key (WK), each wrapped by an AK version (§3) |
+| Key distribution | AK sealed with HPKE to each trust-group member's X25519 key, signed by the writing member, stored in the user's TrustRoom (§3.3, §3.9) |
+| Who gets the key | Every full-control member, automatically (pairing is the approval); receive-only members only after the owner allows it (§3.5) |
+| Device removal | New AK version; every host re-keys the encrypted chats it hosts; history stays under the old keys (§3.6) |
+| Recovery | Argon2id (m = 64 MiB, t = 3, p = 1) → an X25519 recovery key pair; the AK is sealed to its public half, so rotations need no passphrase (§3.7) |
+| AEAD | ChaCha20-Poly1305 (IETF, 96-bit random nonce), one versioned 28-byte header for every encrypted object (§4) |
+| Rooms | Same chat id; the ciphertext lives in a new room `e2e1/{chatId}`; `chat2/{chatId}` becomes a tiny read-only **stub** that shipped clients show as a placeholder (§5) |
+| Registry | Table-driven sealed fields: `<field>Sealed` holds the ciphertext, `<field>` holds a stand-in that shipped decoders accept or that hides the row from them (§6) |
+| Push | No change to alert text: it is already generic for every chat. No Notification Service Extension (§7) |
+| Default switch | Worker var `E2E_NEW_CHATS` (`off`/`manual`/`auto`) gates rollout; the account's actual default is a **signed policy record** a device writes once every active device is ready (§3.10, §8) |
+| Conversion | Host-run, resumable state machine: mint key → seed `e2e1` → switch → drain → stub (wipes the plaintext room, its R2 backup and tool-output blobs) (§9) |
+| Memory stores | Treated like chats: a store becomes encrypted when an encrypted chat or workspace can write to it (§9.5) |
+| Relay | Content of an encrypted chat crosses the device relay only inside a Noise session (§10.3) |
+
+## 1. Threat model
+
+**Protected against:** Cloudflare and the Edge operator, including a modified Worker, a
+copy of Durable Object storage or R2, and a stolen WorkOS bearer token. They can't read
+or undetectably alter the transcript, the sealed registry fields or the keys of an
+encrypted chat.
+
+**Not protected against, by design (O5):**
+
+- The **host device**: it runs the chat, keeps the plaintext doc, the run journal, Pi
+  sessions and worktrees on its disk. So does every device that opens the chat (local Loro
+  docs and `docs.sqlite3`/`c2_<id>.loro` stay plaintext, protected only by FileVault / iOS
+  Data Protection).
+- **Model providers** and MCP servers: prompts and tool results go to them in plaintext.
+- A **compromised member device**: it holds the keys until it is removed, and keeps what
+  it already read.
+
+**The Edge can still:** see metadata (§6.3); delay, drop, reorder or replay rows (Loro
+merges make reordering and replay harmless; dropping is a denial of service); serve a
+stale registry row or an older checkpoint (no freshness guarantee); withhold a newer key
+version or trust chain (it can't forge or roll back either: both are signed and devices
+fast-forward only); see what a shipped client sends into a stub room (§8.4).
+
+**Not end-to-end even for an encrypted chat:** a networked workspace's questions to
+another user's workspace travel through BotRoom as plaintext (§10.4), and relayed RPC on
+a link that isn't a Noise session (§10.3 closes that for chat content only).
+
+## 2. What exists today (facts this design relies on)
+
+- **chat2 rooms are opaque relays** ([chat2 sync](chat2-sync.md)): rows are Loro updates
+  (`rows(seq, device, batch_id UNIQUE, bytes)`), `seq` is assigned **by the server** at
+  append (`apps/edge/src/chat/chat-log.ts` `appendRow`), the checkpoint and its frontier
+  are client-written blobs, the frontier is a Loro version vector the client compares
+  with its doc. Nothing on the Edge parses them. Encryption therefore needs no Edge logic
+  beyond routing and a header check.
+- **Registry rows are per-field LWW** ([Registry sync](registry-sync.md)): any field name
+  matching `[a-zA-Z][a-zA-Z0-9]{0,63}`, ops ≤ 16 Ki UTF-16 units, bot records ≤ 14 Ki
+  (`RECORD_MAX_BYTES`). Shipped decoders ignore unknown fields: Rust `RawChat` and friends
+  have no `deny_unknown_fields` (`crates/doc/src/registry/rows.rs`); iOS reads chat fields
+  from a dictionary and decodes records with `JSONDecoder`, dropping a row that doesn't
+  decode (`apps/ios/Cypher/Sync/WorkspaceStore.swift` `project`, `changedRecords`).
+- **Device trust** ([Device trust](device-trust.md), `crates/trust`): each installation has
+  an Ed25519 identity key and an X25519 static key (Noise); the hash-chained group lives
+  in the TrustRoom `t1/{userId}`; the Edge validates appends, devices verify and only
+  fast-forward. The phone only joins: it never shows codes or approves devices. The
+  identity key signs only prefixed bytes (`cypher-command-v1\0`, trust entries).
+- **Notifications** ([Notifications](notifications.md)): alert text is already generic for
+  every chat (`noticeText` in `apps/edge/src/notifications/notifications-model.ts`:
+  "Task completed / Open Cypher to view the session."). The Worker reads only state:
+  `status`, `asking.requestId`, `subagents[].mode/status/updatedAt`, `lastMessageAt`,
+  `lastSeenAt`, `archived`, `child`, `bot` markers and the bot records' `state`,
+  `decision`, `direction`, `review`. The host's session event
+  (`crates/engine/src/auth.rs` `report_notification_event`) sends the full `asking`,
+  which can carry a goal's objective and reason.
+- **Cloud delete** ([Deleting a chat's cloud data](cloud-delete.md)): the owner's
+  RegistryRoom wipes a deleted chat's ChatRoom (`/internal/wipe`), its R2 backup
+  `backup/chat2/{doId}/latest.json` and the `blob/{userId}/{chatId}/` prefix 24 h after
+  the tombstone (`apps/edge/src/registry/chat-wipes.ts`, `apps/edge/src/chat/chat-wipe.ts`).
+- **Tool outputs and attachments are not stored on the Edge** for current chats: hosts
+  stopped uploading tool-output sidecars in `d94eef57` (2026-10-10, the route is
+  read-only), and `PUT /attachments/*` is acknowledged and discarded
+  (`apps/edge/src/legacy/attachments-route.ts`). Attachments go to the host over the
+  device relay (`UploadChunk`/`UploadCommit`, `apps/ios/Cypher/Composer/Attachments.swift`)
+  and are sealed into the doc's `sealedAttachments` map.
+- **Workspace topics** ([Workspace chat in topics](workspace-segments.md)): each topic is
+  a chat with its own room; `botSegments` (title, summary) and `botDecisions` (text, the
+  owner's words) are registry rows written by the workspace's host; a plan's long text
+  lives in the topic doc's `planBodies` ([plan body](plan-body.md)).
+- **Memory stores** ([Memory](memory.md)) are Loro docs synced through chat2 rooms
+  `chat2/mem-…`, with a `memoryStores` registry row (preview of `MEMORY.md`, held writes).
+- **iPhones write no `devices` registry row.** Only engines do (`announce_device` in
+  `crates/engine/src/host/workspace_host.rs`, with `version`, at boot). Every client sends
+  a registry `hello{device, caps}`; iOS uses its trust device id there.
+
+### 2.1 How shipped clients treat bytes they can't decode (desktop 0.4.10, iOS build 52)
+
+Read at the tags `cypher-macos-v0.4.10-b1` and `cypher-ios-v0.4.0-b52`:
+
+| Input | Desktop 0.4.10 (`crates/sync/src/chat_client/actor.rs`, `chat_frames.rs`) | iOS 52 (`ChatRoomClient.swift`, `SessionStore.swift`, `ChatFrames.swift`) |
+|---|---|---|
+| A row whose bytes aren't a Loro update | sink skips it, cursor advances | `applyRow`: "row import failed; skipping row", cursor advances |
+| A checkpoint that doesn't import | "checkpoint import failed" → `SessionEnd::Reconnect` | `applyCheckpoint` false → "checkpoint not loaded; redialing" |
+| A frontier that isn't a version vector | not contained → fetch the checkpoint | `VersionVector.decode` fails → not contained → fetch the checkpoint |
+| Unknown field in the `state` header | ignored (`StateHeader` is plain serde) | ignored (`ChatStateHeader` reads known keys) |
+| `error{code:"bad_push", batchId}` | batch retired from the queue, `PushRejected` (a compensating checkpoint only on the host) | batch retired from `pending` |
+| Unknown registry field | ignored | ignored |
+| A bot record missing a required field | row skipped | row dropped (`try?` decode) |
+
+So ciphertext in the existing room would **not** be tolerated: both clients would redial
+and download the whole (undecodable) checkpoint again after every backoff, up to every
+30 s while the chat is open, and iOS 52's room ledger would re-upload its plaintext copy
+of a converted chat (`RoomLedger` heal). This design never shows them ciphertext: they
+keep dialling `chat2/{chatId}`, which for an encrypted chat holds a small plaintext stub
+(§5.2) that both import like any doc.
+
+## 3. Keys
+
+### 3.1 Hierarchy
+
+```mermaid
+flowchart TD
+  P["Recovery passphrase"] -->|Argon2id| R["Recovery X25519 key pair (derived, never stored)"]
+  D1["Member device X25519 key (trust chain)"] -->|HPKE envelope| AK
+  R -->|HPKE envelope| AK["Account key AK v(n)"]
+  AK -->|ring: AK v(n-1) sealed under v(n)| AKo["AK v(n-1), v(n-2)…"]
+  AK -->|ChaCha20-Poly1305 wrap| CK["Chat key CK (per chat, in chats row e2e)"]
+  AK -->|wrap| WK["Workspace key WK (per workspace, in bots row e2e)"]
+  AK -->|wrap| SK["Store key (per memory store)"]
+  CK --> C["e2e1 rows, checkpoint, frontier; sealed chats/sessions fields"]
+  WK --> W["sealed bot record fields"]
+```
+
+| Key | Size | Id | Made by | Stored on the Edge as |
+|---|---|---|---|---|
+| AK | 32 random bytes | `version` (u32, 1, 2, …; linear by compare-and-swap) | a full-control member holding the previous version (or none, for v1) | an AK record (commit, ring) + one HPKE envelope per recipient, in the TrustRoom |
+| CK | 32 random bytes | 8 random bytes (`ckId`, hex in JSON) | the chat's host | `keys[]` of the chats row's `e2e` field, wrapped under an AK version |
+| WK | 32 random bytes | 8 random bytes | the workspace's host | `keys[]` of the bots row's `e2e` field |
+| Store key | 32 random bytes | 8 random bytes | the store's host | `keys[]` of the memoryStores row's `e2e` field |
+| Recovery key pair | X25519 | the recovery record's `rev` | derived from the passphrase | its public key in the recovery record; an envelope to it per AK version |
+
+Why random per-chat keys wrapped by the AK rather than keys derived from the AK: a chat can
+be re-keyed by its host without touching any other chat (§3.6), and a single chat's key can
+later be given to someone without giving them the account (no such feature is planned; the
+cost is ~120 bytes per chat row).
+
+AK records are per **user** (the TrustRoom is `t1/{userId}`), so one AK covers the user's
+chats in every organization.
+
+### 3.2 The AK record and the key ring
+
+```json
+{
+  "v": 1,
+  "version": 2,
+  "commit": "<hex 32: SHA-256(\"cypher-e2e-ak-commit-v1\\0\" ‖ u32be(version) ‖ AK)>",
+  "chainSeq": 17,
+  "prev": "<base64url 60 bytes: AK v1 wrapped under AK v2, §4.5; absent for version 1>",
+  "by": "<device id of the minting member>",
+  "at": 1764400000000,
+  "sig": "<hex 64: Ed25519 by `by`'s identity key over the signing bytes>"
+}
+```
+
+Signing bytes: `"cypher-e2e-key-v1\0" ‖ u32be(version) ‖ commit ‖ u64be(chainSeq) ‖
+lp(prev bytes) ‖ lp(by) ‖ u64be(at)`, where `lp(x) = u32be(len) ‖ x` (the trust
+encoding, `crates/trust/src/encoding.rs`).
+
+- `chainSeq` is the length of the minting device's verified trust chain. A reader accepts
+  a record only if `by` is a full-control member at that chain position.
+- `commit` lets a reader check that an envelope opened to the key the record names (a
+  wrong key is refused instead of silently encrypting new chats under it).
+- `prev` makes a ring: holding AK v(n) gives every earlier version, so a new device needs
+  one envelope, and old chats are never re-wrapped.
+
+### 3.3 Envelopes
+
+One per (AK version, recipient). The recipient is a device id or `recovery`.
+
+```json
+{
+  "v": 1,
+  "version": 2,
+  "to": "ios-3fa94c21",
+  "toKey": "<hex 32: the recipient's X25519 public key the envelope was sealed to>",
+  "enc": "<hex 32: HPKE encapsulated key>",
+  "ct": "<base64url 48 bytes: HPKE ciphertext of AK>",
+  "by": "<writer device id>",
+  "at": 1764400000000,
+  "sig": "<hex 64>"
+}
+```
+
+- **HPKE** (RFC 9180) base mode, KEM `0x0020` DHKEM(X25519, HKDF-SHA256), KDF `0x0001`
+  HKDF-SHA256, AEAD `0x0003` ChaCha20-Poly1305. `info = "cypher-e2e-ak-v1\0" ‖
+  u32be(version) ‖ lp(to) ‖ toKey`, `aad = commit`, plaintext = AK.
+  iOS: CryptoKit `HPKE.Sender` / `HPKE.Recipient` with `.Curve25519_SHA256_ChachaPoly`
+  (iOS 17+; the app targets iOS 26). Rust: the `hpke` crate (new dependency, RustCrypto
+  primitives underneath). A standard construction with test vectors on both sides beats a
+  hand-made ECIES of the same primitives.
+- **The recipient key is the device's existing X25519 key from the chain** (`dhPub`), the
+  one Noise uses. That is what lets a member that has not updated yet receive the key:
+  its envelope waits in the TrustRoom and opens once it updates. Reusing a static X25519
+  key across Noise IK and HPKE is safe here: HPKE's key schedule binds its own suite id,
+  `info` and the ephemeral key, and no output of one protocol is ever an input of the other.
+- Signing bytes: `"cypher-e2e-env-v1\0" ‖ u32be(version) ‖ lp(to) ‖ toKey ‖ enc ‖ ct ‖
+  lp(by) ‖ u64be(at)`. A reader accepts an envelope whose writer was a full-control member
+  at or after the version's `chainSeq` (it may have been removed later; its envelope for an
+  older version stays valid). HPKE alone authenticates nothing about the sender: without
+  the signature the Edge could seal a key of its own to every device.
+- The device-trust rule "the identity key only signs bytes with a known prefix" gains the
+  four prefixes of this document (`cypher-e2e-key-v1`, `-env-v1`, `-rec-v1`, `-pol-v1`).
+
+### 3.4 Chat, workspace and store keys
+
+The `e2e` field on a `chats`, `bots` or `memoryStores` row:
+
+```json
+{
+  "v": 1,
+  "state": "on",
+  "keys": [
+    { "id": "8c1f0a77d2e94b30", "ak": 2, "wrap": "<base64url 60 bytes>" }
+  ],
+  "since": 1764400000000
+}
+```
+
+- `v: 1` names the room generation: content in `e2e1/{id}` (§5.1). `state` is `on` or
+  `converting` (§9). `since` is when the row became encrypted.
+- `keys` is **append-only**; the last entry is the one to write with. `wrap` is the key
+  sealed under AK `ak` (§4.5). Readers union the list with every key they have seen for
+  that row (kept locally), so a stale row served by the Edge can't take a key away or roll
+  writers back to a key a removed device knows.
+- **One writer:** the row's host (`chats.deviceId`, `bots.hostDeviceId`,
+  `memoryStores.hostDeviceId`), like every host field. A key is minted only by the host,
+  only when the row has none or during a re-key (§3.6), never twice concurrently. A host
+  change (session migration) hands the field over; migration to a device that can't read
+  encrypted chats is refused (§10.2).
+- A chat inherits encryption from where it comes from: subagent children, forks, side chats
+  and their promotion, a workspace's topics, threads, close passes and memory passes of an
+  encrypted chat or workspace are created encrypted, each with its own CK.
+
+### 3.5 Who gets the AK: pairing is the approval
+
+- A **full-control member** gets an envelope automatically: any full-control member that
+  holds the AK and sees, in its own verified chain, a full-control member without an
+  envelope for the newest version writes one. The device that approved the pairing does so
+  right after appending the `add` entry, so a newly paired iPhone can read encrypted chats
+  within seconds. The Edge can't add a member (the chain is signed and verified on every
+  device), so this needs no second prompt.
+- The iPhone never approves pairings, but it may write envelopes for members it verifies:
+  it is a key holder like any other full-control member.
+- A **receive-only member** ("machines you don't fully trust — a shared server, a CI box")
+  gets no envelope until the owner allows it. Key-holding desktops show it as a Needs you
+  item and in Settings → Devices ("‹name› can't read encrypted chats. Allow?"). Allowing
+  writes its envelope; the envelope's existence is the allowance, so rotations re-seal to
+  it (§3.6). Until allowed, that device hosts only plaintext chats (§10.2).
+- Making a member receive-only later does not take back a key it has; Settings says so and
+  offers **Rotate keys** (§3.6).
+
+### 3.6 Device removal and rotation
+
+When a member's verified chain contains a `remove` entry newer than the newest AK record's
+`chainSeq`, any full-control key holder mints AK v(n+1) by compare-and-swap
+(`POST /trust/e2e/keys` with `expect: n`; the loser of a race reads the winner and uses
+it). The new version's recipients are exactly the previous version's recipients that are
+still members, plus `recovery` (sealed to the recovery public key: no passphrase needed).
+**Rotate keys** in Settings does the same by hand.
+
+Then each host **re-keys** what it hosts: for every encrypted chat, workspace and store row
+it is the host of, it appends a new key wrapped under AK v(n+1) to `keys` (one registry
+update per row, batched under the op cap). Writers switch to the newest key as soon as
+they see it; the host's next checkpoint re-encrypts the whole doc under it.
+
+- Old chats are **not re-wrapped**: the ring gives old AK versions, so nothing has to be
+  rewritten for new devices to read them.
+- What the removed device keeps: everything it could already read, including the old CKs.
+  What it loses: every row written under the new keys, so new messages in old chats too.
+  If it still has a valid WorkOS session it can still download ciphertext; it can't open
+  it. Settings tells the owner to also sign that device out.
+- History is not re-encrypted (it would be a full conversion of every chat for content the
+  removed device already had).
+
+### 3.7 Recovery passphrase
+
+**KDF: Argon2id**, RFC 9106. Memory-hard against the GPU/ASIC guessing that a copy of the
+recovery record invites. scrypt is also memory-hard, but Argon2id is the RFC's and OWASP's
+first choice and the Rust `argon2` crate (RustCrypto, pure Rust, same family as the
+`chacha20poly1305` and `hkdf` crates already in `Cargo.lock`) is one small dependency.
+PBKDF2 (the only KDF in CommonCrypto) was rejected: not memory-hard.
+
+**iOS implementation: the reference C implementation, vendored.** CryptoKit has no Argon2 or
+scrypt. The authors' reference code (phc-winner-argon2, CC0/Apache-2.0: `argon2.c`,
+`core.c`, `ref.c`, `blake2/blake2b.c`, about 1.5k lines, no SIMD) goes to
+`apps/ios/Cypher/Vendor/Argon2/` behind a bridging header, wrapped by
+`apps/ios/Cypher/Sync/E2ERecovery.swift`. It is the implementation most bindings are
+built on and is pinned by the RFC's test vectors plus vectors generated by the Rust crate.
+A hand-written Swift port would be a new, unreviewed implementation of a primitive; a
+libsodium package would bring a large API surface for one function.
+
+**Parameters:** m = 64 MiB (65 536 KiB), t = 3, p = 1, 16-byte random salt, 32-byte output
+(RFC 9106's second recommended setting with one lane). Step 2 measures it on the oldest
+iPhone iOS 26 supports; the target is ≤ 1.5 s, and t drops to 2 if it is slower. The
+parameters are stored in the record, so a later change of passphrase can raise them.
+
+**Derivation:** `seed = Argon2id(normalize(passphrase), salt, m, t, p, 32)`;
+`recoveryPriv = HKDF-SHA256(ikm = seed, salt = "", info = "cypher-e2e-recovery-x25519-v1", 32)`
+(X25519 clamps it). `normalize` = Unicode NFKC, trim, runs of whitespace to one space.
+Minimum 12 characters; **Suggest one** fills 20 Crockford base32 symbols (100 bits, the
+pairing-code alphabet both sides already have).
+
+**Record** (one per user, replaced by compare-and-swap on `rev`):
+
+```json
+{
+  "v": 1,
+  "rev": 2,
+  "kdf": { "alg": "argon2id", "m": 65536, "t": 3, "p": 1, "salt": "<hex 16>" },
+  "pub": "<hex 32: recovery X25519 public key>",
+  "by": "<device id>",
+  "at": 1764400000000,
+  "sig": "<hex 64 over \"cypher-e2e-rec-v1\\0\" ‖ u32be(rev) ‖ lp(\"argon2id\") ‖ u32be(m) ‖ u32be(t) ‖ u32be(p) ‖ salt ‖ pub ‖ lp(by) ‖ u64be(at)>"
+}
+```
+
+Because the AK is sealed to the recovery **public** key, rotations (§3.6) cover recovery
+without anyone typing the passphrase, and no device stores anything that opens it: the
+private half exists only while the owner types the passphrase.
+
+Flows:
+
+- **Set up** (Settings → Encryption → Turn on encryption): the owner sets the passphrase;
+  the device mints AK v1 if none exists (`expect: 0`), writes envelopes for every
+  full-control member and for `recovery`, then the recovery record. Required before the
+  first encrypted chat (§15 Q2).
+- **Change**: a key holder writes a new record (new salt, new key pair, `rev + 1`) and an
+  envelope to the new public key for the newest AK version; older recovery envelopes are
+  deleted. The old passphrase isn't needed: holding the AK is the authority.
+- **Use on a new device** (no other device available, or none online): Settings →
+  Encryption → "Unlock with recovery passphrase". The device fetches the record, verifies
+  its signature against the chain, runs Argon2id, opens the newest `recovery` envelope and
+  walks the ring. It now holds the AK; if it is a chain member it writes its own envelope,
+  so the passphrase is needed once.
+- **Every device lost**: the trust chain still lists the lost devices, and device trust has
+  no way to join a group with no member left to approve. The recovered device holds the AK
+  **outside** the group: it reads and writes encrypted chats through their rooms, hosts
+  chats, and opens new AK versions with the passphrase again after a rotation. It can't
+  receive envelopes or approve devices. Re-founding the group with a recovery-signed record
+  is a device-trust change left for later (§15 Q11).
+
+Offline guessing is the risk the record carries: anyone with the TrustRoom's storage can
+try passphrases at Argon2id's cost. A 100-bit suggested phrase is out of reach; a short
+human one is not. Settings says this in one line.
+
+### 3.8 Storage on devices
+
+| | AK ring (all versions) | Recovery private key | CKs, WKs |
+|---|---|---|---|
+| Desktop / Linux | one `cypher-secrets` secret `{device_root}/e2e-keys.json` next to `device-keys.json` (login Keychain on Apple-signed macOS, 0600 file otherwise) | never stored | unwrapped from registry rows on use, cached in memory |
+| iOS | Keychain, `e2eKeys`, this device only, after first unlock (like `deviceTrustKeys`) | never stored | in memory |
+
+A device that signs out deletes its AK ring, as it deletes its trust chain copy.
+
+### 3.9 TrustRoom records and routes
+
+New SQLite tables in `apps/edge/src/trust/trust-room.ts`:
+
+| Table | Key | Body |
+|---|---|---|
+| `e2e_keys` | `version` | AK record (§3.2) |
+| `e2e_envelopes` | `(version, recipient, to_key)` | envelope (§3.3); a re-paired device id with fresh keys gets its own row |
+| `e2e_recovery` | singleton | recovery record (§3.7) |
+| `e2e_policy` | singleton | policy record (§3.10) |
+
+Routes (owner-auth, `/trust/*` → `t1/{userId}`, `apps/edge/src/trust/trust-route.ts`):
+
+| Route | Body | Answer |
+|---|---|---|
+| `GET /trust/e2e` | — | `{head, keys, envelopes, recovery, policy, newChats}`; `newChats` is the Worker var `E2E_NEW_CHATS` |
+| `POST /trust/e2e/keys` | `{expect, key, envelopes}` | `{head}`; 409 `{head}` when `expect` isn't the head |
+| `PUT /trust/e2e/envelopes` | `{envelopes}` | `{ok}`; existing rows are kept (insert-or-ignore) |
+| `PUT /trust/e2e/recovery` | `{expectRev, recovery, envelopes}` | `{rev}`; 409 on a stale `expectRev`; deletes older `recovery` envelopes |
+| `PUT /trust/e2e/policy` | `{expectRev, policy}` | `{rev}`; 409 on a stale `expectRev` |
+
+The Edge validates shape and sizes and verifies each signature against its copy of the
+chain (Web Crypto Ed25519, as `trust-chain.ts` already does), so a stolen bearer can't fill
+the tables with junk. Devices still verify everything themselves. `GET /trust/chain`
+answers gain `e2eHead: {keys, recoveryRev, policyRev}` and the TrustRoom's chain-head hint
+to subscribed RegistryRooms carries it too, so devices fetch `/trust/e2e` only when
+something changed.
+
+### 3.10 The account's default: a signed policy record
+
+```json
+{ "v": 1, "rev": 3, "newChats": "encrypted", "since": 1764400000000, "by": "<device id>", "at": 1764400000000, "sig": "<hex 64>" }
+```
+
+Signing bytes: `"cypher-e2e-pol-v1\0" ‖ u32be(rev) ‖ lp(newChats) ‖ u64be(since) ‖ lp(by) ‖
+u64be(at)`. `newChats` is `encrypted` or `plain`.
+
+- The Worker var `E2E_NEW_CHATS` decides only what the clients **offer** (rollout, §8.1).
+  What new chats actually are is the policy record, which the Edge can't forge. Once a
+  device has seen `encrypted` it keeps it (sticky, the higher `rev` wins), so a Worker that
+  hides the record or flips the var can't quietly make new chats plaintext.
+- It is written by a full-control desktop when the readiness rule (§8.2) first holds under
+  `auto`, or by the owner in Settings → Encryption → "Encrypt new chats" at any time
+  (O2's "by hand"). The owner can switch it back to `plain` the same way (§15 Q8).
+- **Downgrade check.** A device that knows `encrypted since T` treats a chat created after
+  T without an `e2e` field as suspect: it shows it, but doesn't push to its room and says
+  "This chat's encryption couldn't be confirmed" until the chat's host, asked over a Noise
+  session (`GetChatEncryption`), confirms it is plaintext. A device also remembers every chat it has seen encrypted. The remaining gap: a
+  device that has never fetched the policy and never seen the chat can be shown a fake
+  plaintext row for a new chat, and what the owner types there reaches the Edge. The host
+  never writes into such a room, so the chat itself stays encrypted.
+
+## 4. Formats
+
+### 4.1 AEAD and nonces
+
+**ChaCha20-Poly1305 (RFC 8439)** everywhere:
+
+- Both sides have it without new code: CryptoKit `ChaChaPoly`, Rust `chacha20poly1305`
+  (already in `Cargo.lock`). Noise already uses it, so device trust and E2E
+  share one AEAD.
+- Constant-time in software, fast on Linux ARM boards without AES instructions; AES-256-GCM
+  would be as fast on Apple silicon but not everywhere headless engines run.
+
+**Nonces: 96 bits from the OS CSPRNG** (`getrandom`; CryptoKit `ChaChaPoly.Nonce()`), one
+per seal, never derived from counters (several devices write under one key with no shared
+counter). With random nonces a key stays safe for 2³² messages (collision chance 2⁻³²).
+Even a chat that streams one row every 120 ms for 10 hours a day for a year seals
+1.1 × 10⁸ ≈ 2²⁷ rows (collision chance about 2⁻⁴³), and any re-key (§3.6) starts a fresh
+budget. A host that has sealed 2³⁰ rows under one CK (counted locally) re-keys the chat.
+
+### 4.2 The envelope
+
+Every encrypted object on the Edge (rows, checkpoints, frontiers, sealed registry fields)
+is one envelope:
+
+| Offset | Bytes | Field |
+|---|---|---|
+| 0 | 4 | magic `43 59 45 31` ("CYE1") |
+| 4 | 1 | format version, `01` |
+| 5 | 1 | kind: `01` row, `02` checkpoint, `03` frontier, `04` registry field; `05` blob, `06` attachment, `07` presence are reserved |
+| 6 | 1 | algorithm: `01` = ChaCha20-Poly1305 |
+| 7 | 1 | flags, `00` (anything else: refuse) |
+| 8 | 8 | key id (the CK / WK / store key id) |
+| 16 | 12 | nonce |
+| 28 | n + 16 | ciphertext ‖ Poly1305 tag |
+
+Overhead: 44 bytes. A reader refuses, without trying to decrypt: a wrong magic ("not an
+envelope", e.g. a plaintext Loro update), an unknown version, kind, algorithm or flag, a
+kind other than the one its context expects, an unknown key id (after one key refresh), or
+fewer than 44 bytes.
+
+### 4.3 Associated data
+
+`AAD = "cypher-e2e-v1\0" ‖ header (bytes 0–27) ‖ binding(kind)`, with `lp` as in §3.2.
+The reader builds the binding from what it knows independently of the payload:
+
+| Kind | Binding | Where the reader gets it |
+|---|---|---|
+| row | `lp(chatId) ‖ lp(room) ‖ lp(batchId) ‖ lp(device)` | the room it dialled; the `row` frame's `batchId` and `device` |
+| checkpoint | `lp(chatId) ‖ lp(room) ‖ u64be(seqCovered)` | the `state` frame's `checkpointSeq` (and the seq the checkpoint response is stamped with) |
+| frontier | same as checkpoint | the `state` frame |
+| field | `lp(rowKind) ‖ lp(rowId) ‖ lp(fieldName)` | the registry row and the plain field the sealed one stands for |
+
+`room` is the room name prefix, `e2e1`. What the binding stops: moving a row to another
+chat or room, renaming its batch or device (so the Edge can't make a row look like one
+another device wrote or dodge batch dedupe), passing a checkpoint off as covering another
+seq, and swapping sealed fields between rows or fields.
+
+Not bound, on purpose:
+
+- **The row's `seq`**: the server assigns it after the client sealed the row, so it can't
+  be known at sealing time. `batchId` is the client's unique name for the row instead;
+  Loro import order doesn't matter.
+- **The user id**: keys are per user, so another user's ciphertext already fails to open.
+  Binding the WorkOS id would make an identity migration (as the `d2/` device rooms once
+  needed) destroy every encrypted chat.
+
+### 4.4 Rows, checkpoints, frontiers
+
+- **Row**: plaintext = the Loro update bytes the client would push today. Sealed when the
+  frame is built, so the durable outbox (`chat_outbox`) and the iOS queue keep plaintext
+  updates and stay room-agnostic (a conversion can move them, §9). A retry may seal the same
+  batch again with a new nonce; the room keeps the first copy (`batch_id UNIQUE`). Applies
+  to WS `push`, `POST /rows?device=&batchId=` and rows read back by `GET /rows` and HTTPS
+  pulls (`ChatRoomClient.pullSync`, `TopicDocCache`).
+- **Checkpoint**: plaintext = `checkpointId (16 random bytes) ‖ u32be(len(frontier)) ‖
+  frontier ‖ snapshot`. **Frontier** (the `x-chat2-frontier` header and the `state`
+  payload): plaintext = `checkpointId ‖ frontier`. A reader decrypts the frontier from
+  `state` for the "already included?" test; after downloading the checkpoint it checks
+  that both carry the same `checkpointId` and frontier, and otherwise treats the pair as
+  torn (as it treats a checkpoint replaced mid-download) and dials again. Range-resumed
+  downloads resume over ciphertext bytes; decryption runs once the body is complete. One
+  envelope per checkpoint: a multi-megabyte ChaCha20-Poly1305 open takes about 10 ms on a
+  phone, and Loro needs the whole snapshot in memory anyway.
+- Encrypted frontiers also hide Loro peer ids and op counters from the Edge.
+
+### 4.5 Key wraps
+
+`wrap = nonce (12) ‖ ChaCha20-Poly1305(key = AK v, nonce, plaintext = 32-byte key, aad)`,
+60 bytes, base64url without padding in JSON.
+
+| Wrap | AAD |
+|---|---|
+| CK / WK / store key in a row's `e2e.keys[]` | `"cypher-e2e-ck-v1\0" ‖ lp(rowKind) ‖ lp(rowId) ‖ keyId (8) ‖ u32be(ak)` |
+| ring: AK v(n−1) in AK v(n)'s `prev` | `"cypher-e2e-ring-v1\0" ‖ u32be(n)` |
+
+### 4.6 Sealed registry fields
+
+A sealed field's value is the string `"e2e1:" ‖ base64url-nopad(envelope)`, kind `04`,
+under the row's key (§6.1). Its plaintext is the UTF-8 JSON of the value the plain field
+would hold (a string, object or array alike). The `e2e1:` prefix lets a reader tell a
+sealed value from anything else and names the format.
+
+### 4.7 Tool outputs, attachments, previews, presence
+
+- **Tool outputs**: nothing is uploaded for any chat since `d94eef57`; full outputs stay in
+  the host's run journal and are read over the device relay. Encrypted chats keep it that
+  way. A conversion deletes the chat's old `blob/{userId}/{chatId}/` objects (§9.3); their
+  parts keep the summary the doc already holds. If uploads ever return, they use kind `05`
+  with binding `lp(chatId) ‖ lp(partId)`.
+- **Attachments** go to the host over the relay and never touch Edge storage; for an
+  encrypted chat the relay must be a Noise session (§10.3). Kind `06` is reserved for an
+  Edge-stored attachment, if one is ever added.
+- **Stream previews** (`ephemeral-stream-v1`) are dormant: the Edge rejects them. If they
+  are revived, an encrypted chat's preview frames carry kind `07` payloads.
+- **Presence** frames in an `e2e1` room carry an empty payload or a kind `07` envelope; the
+  room refuses anything else (no client sends presence content today).
+
+### 4.8 Size limits
+
+`MAX_ROW_BYTES` (1 MiB) applies to the envelope; writers split batches at
+`1 MiB − 44`. Registry writers measure the op **after** sealing against the 16 Ki op cap
+and the 14 Ki record cap: a sealed field costs `ceil(4(n + 44)/3) + 5` UTF-16 units plus its
+stand-in, so the room a bot record has for its text drops from about 14 Ki to about 10 Ki.
+The `subagents` projection's fitting (`crates/doc/src/registry.rs`) runs on the sealed
+size.
+
+## 5. Rooms: where an encrypted chat lives
+
+### 5.1 `e2e1/{chatId}`
+
+The encrypted content lives in the **same ChatRoom class** under a new name and route:
+
+| Route | DO name | Sub-routes |
+|---|---|---|
+| `/e2e1/:chatId/…` (new entry in `apps/edge/src/room-routes.ts`) | `e2e1/{chatId}` | `ws`, `checkpoint` (GET/POST), `rows` (GET/POST), `stats`, `reset` |
+
+The forwarded query adds `mode=e2e1`; the room stores `meta.mode = "e2e1"` on its first
+claim and from then on refuses (`error{code:"bad_push", batchId}` on WS, 400 on HTTP) every
+row, checkpoint or frontier that is not an envelope of the right kind (§4.2), every
+presence payload that is neither empty nor kind `07`, and `tail`/`diff` sidecars. That is a
+header check, no crypto. Everything else (owner claim, seq, checkpoints, quotas, nightly
+backup, hibernation) is the chat2 protocol unchanged, so the clients' sync code is reused
+with a sealing hook (§13, step 3).
+
+### 5.2 The stub in `chat2/{chatId}`
+
+Shipped clients dial `chat2/{chatId}` for every chat whatever the row says (M2 in
+[chat2 sync](chat2-sync.md)). For an encrypted chat that room holds a **stub**: a plaintext
+Loro doc with `meta.epoch = 2` and one complete `assistant` message with one text part:
+
+> 加密聊天，更新 Cypher 后查看
+
+`POST /chat2/:chatId/stub` (new owner-auth sub-route; body = stub snapshot, header
+`x-chat2-frontier` = the frontier to advertise) does, inside `blockConcurrencyWhile`:
+
+1. what `internalWipe` does (close sockets with 4410, delete rows, blobs and the alarm);
+2. install the body as the checkpoint, with `checkpointSeq = seqFloor = headSeq =` the old
+   `headSeq` (so no client sees `headSeq < cursor` and runs its re-seed path);
+3. set `meta.mode = "stub"`, keep `meta.owner`;
+4. the Worker route then deletes the room's R2 backup (`backup/chat2/{doId}/latest.json`)
+   and the `blob/{userId}/{chatId}/` prefix with `deleteChatR2`.
+
+A stub room answers `hello` normally, with `stub: "e2e1"` added to the `state` header (both
+shipped decoders ignore it, §2.1). It refuses every push with `error{code:"bad_push",
+batchId}` (the code both shipped clients retire a batch on, §2.1), `POST /rows` with 409
+`{error:"stub"}`, `POST /checkpoint`, `PUT tail/diff` and `reset` with 409. Posting the stub
+again replaces it (idempotent). Only deleting the chat removes it (§5.5).
+
+The host builds the stub with a fixed Loro peer id and the chat's creation time. For a new
+chat the advertised frontier is the stub's own version vector. For a **converted** chat it
+is the old doc's version vector at conversion merged with the stub's: a shipped iPhone
+holding the old plaintext copy then believes the room has everything it has, and its room
+ledger sends nothing up again (§8.4).
+
+**When the host posts it:** right after creating an encrypted chat's row, before the first
+`e2e1` push (a pending flag in the host's store retries it while offline), and as the last
+step of a conversion (§9.3). For every encrypted chat, hidden threads included: one HTTP
+request per chat, and no room for a shipped client to write plaintext into.
+
+### 5.3 Which room a current client dials
+
+| Chat row | Room | Notes |
+|---|---|---|
+| no `e2e` | `chat2/{id}` | as today |
+| `e2e.state = "converting"` | `chat2/{id}` | the host is seeding `e2e1`; writes still go to chat2 |
+| `e2e.state = "on"` | `e2e1/{id}` | content sealed with the newest key |
+| no `e2e` yet (registry not synced) but `state.stub` arrives on `chat2/{id}` | switch to `e2e1/{id}` without importing the stub | covers a cold start that dials before the registry arrives |
+
+The cursor belongs to the room: the Rust store's `snapshots` and `chat_outbox` gain a `room`
+column (`crates/sync/src/store.rs`, next migration), and iOS's `c2_<id>.loro` records the
+room its cursor and ledger belong to (`DocDisk.swift`, `RoomLedger.swift`). A cursor or
+ledger from another room reads as 0 / empty. The doc itself is kept: a converted chat keeps
+its Loro history (§9.1).
+
+### 5.4 Cloud delete covers both rooms
+
+`chat_wipes` (`apps/edge/src/registry/chat-wipes.ts`) wipes `chat2/{id}` **and**
+`e2e1/{id}`, and `deleteChatR2` deletes both rooms' backups (two DO ids). The orphan sweep
+(`apps/edge/src/ops/`) enumerates both names. `chatRoomName` in
+`apps/edge/src/chat/chat-wipe.ts` becomes `chatRoomNames(chatId) → ["chat2/…", "e2e1/…"]`.
+
+## 6. Metadata: registry rows
+
+### 6.1 Sealed fields
+
+One table, `SEALED_FIELDS`, in the crypto core (Rust `crates/e2e/src/fields.rs`, Swift
+`apps/ios/Cypher/Sync/E2EFields.swift`, pinned by `protocol/vectors/e2e-rows-v1.json`).
+For a row whose key resolves (the row's own `e2e`, or the chat or workspace it belongs to),
+each listed field `f` is written as `fSealed` (the ciphertext) plus `f` (a stand-in); every
+other field stays plaintext. The rule is generic: a field holds the owner's or an agent's
+free text, or text derived from a chat → sealed; ids, states, times, counts, enums →
+plaintext. Step 2 adds a completeness test: every `String`/`Option<String>` field of every
+row struct (and every nested one) must be listed as sealed or as plain, so a new field
+fails CI until someone classifies it.
+
+| Kind (key) | Sealed fields → stand-in |
+|---|---|
+| `chats` (its CK) | `title` → `"加密聊天"`; `lastMessagePreview` → `"加密聊天，更新 Cypher 后查看"`; `child` → keep `parentChatId, parentRunId, agent, mode, toolCallId`, `task: ""` |
+| `sessions` (CK of `chatId`) | `subagents` → keep `runId, toolCallId, agent, mode, status, startedAt, updatedAt, endedAt, childChatId`, `task: ""`, no `progress`; `progress`, `notice`, `recovery` → `null`; `asking` → keep `requestId, askedAt, fromChatId` |
+| `bots` (its WK) | `name` → `"加密工作区"`; `instructions` → `null` |
+| `botWork` (WK) | `title`, `instruction`, `summary`, `steps`, `result`, `steered`, `levelQuote` → omitted; `decision` → keep its kind and time |
+| `botApprovals` (WK) | `action`, `reason` → omitted; `decision` → keep its kind and time |
+| `botExchanges` (WK) | `question`, `answer` → omitted; `review` → keep its kind and time |
+| `botActivity` (WK) | `text` → omitted |
+| `botRoutines` (WK) | `name`, `prompt`, `runNote`, `lastRun` text → omitted |
+| `botShortcuts` (WK) | label and request text → omitted |
+| `botSegments` (WK) | `title`, `summary`, the close pass's text → `null` |
+| `botDecisions` (WK) | `text`, `words` → omitted; `edit` → keep `at` |
+| `memoryStores` (its store key, once the store is encrypted, §9.5) | `preview` → `""`; `held`, `decided` → `[]` |
+
+Stand-in kinds, and why:
+
+- **Placeholder string** where a shipped client shows the field (chat titles and previews,
+  workspace names): they show the placeholder.
+- **Omitted** for a leaf record's required text: shipped decoders then drop the row
+  (§2.1), so an old phone can't show or blindly approve a plan it can't read. The Worker's
+  Needs you rule reads only `state`, `decision`, `direction` and `review`, which stay.
+- **Kept projection** for objects the Worker or a shipped decoder needs structurally
+  (`subagents`, `asking`, `child`, `decision`): ids, kinds and times stay, text goes.
+- **Parent rows stay decodable** (`chats`, `bots`): a shipped engine that couldn't decode a
+  workspace's `bots` row could take the workspace for deleted and sweep its records.
+
+Readers unseal in one place, before decoding: `RegistryDoc`'s readers
+(`crates/doc/src/registry.rs`, `read_chats`, `read_records`, …) and iOS
+`WorkspaceStore.project` / `changedRecords`. So every consumer sees the same typed values
+as today and nothing else changes. Writers seal in one place: the op builder of
+`RegistryDoc` and iOS's registry writes (`WorkspaceStore+Bots.swift`, `updateChat`).
+
+### 6.2 Writes from shipped clients
+
+A shipped client can still write a plain field of an encrypted row: a rename on desktop
+0.4.10 writes `title` in plaintext (what the owner typed there reaches the Edge; nothing can
+stop that). Rule for every sealed field: when the plain field's clock is newer than the
+sealed field's and its value isn't the stand-in, current clients show the plain value, and
+the row's writer (the host for host fields, any key holder for owner fields like `title`)
+seals it: writes `fSealed` = seal(value) and `f` = stand-in in one op.
+
+### 6.3 What the Edge still sees
+
+- Accounts, organizations, device ids, device names and platforms (the trust chain and
+  `devices` rows), engine versions, IP addresses, when every socket opens and closes.
+- Chat ids and which chats are encrypted; parent/child links, workspace and thread markers
+  (`bot.botId`, thread kind), `spaceId`, `cwd`, `branch`, `checkoutId`, harness and model
+  config, `harnessSessionId`, `createdAt`, `lastMessageAt`, `lastSeenAt`, archived, pinned.
+- Session status and its timing (runs start, end, fail, ask), subagent counts, modes and
+  statuses, question request ids and times, whether a Needs you item exists and its kind,
+  plan/approval/exchange states, topic sequence numbers, sizes and message counts
+  (`botSegments.entries`, `bytes`), decision counts.
+- Every row's size, time and writing device (streaming cadence reveals roughly how long
+  messages are and how fast tokens arrive), checkpoint sizes, row counts.
+- Notification events, unread counts, badge numbers, push tokens, which phone is the target.
+- Key metadata: how many AK versions and when they were minted, which devices hold an
+  envelope, whether a recovery passphrase is set and its KDF parameters, the policy.
+- Plaintext that shipped clients write into stubs (refused, but it arrives, §8.4) and their
+  plain-field edits (§6.2).
+- The cross-user bot network's questions and answers (§10.4).
+
+## 7. Push notifications
+
+Nothing in the alert changes. The Worker already sends only "Task completed / Task failed /
+Your input is needed" + "Open Cypher to view the session." (or "…the workspace.") for
+every chat, never a title, prompt or output (`noticeText`), so an encrypted chat's alert is
+identical to a plaintext one's and the lock screen doesn't even reveal that the chat is
+encrypted. The alert logic keeps working because every field it reads is plaintext state
+(§2, §6.1).
+
+One change on the host: `report_notification_event` (`crates/engine/src/auth.rs`) sends the
+`asking` stand-in (`requestId, askedAt, fromChatId`) for an encrypted chat, not the full
+`SessionAsk` (whose `goal` carries the objective and reason). The Worker keeps that event
+in `notify_kv` (`eventState:`), so today it stores that text.
+
+**Notification Service Extension: not now.** One could decrypt locally: a `mutable-content`
+alert, a Keychain access group shared by the app and the extension holding the AK ring, the
+chat's wrapped CK cached in an App Group container, and a host-sealed summary in the
+payload (APNs allows 4 KB). The memory limit (about 24 MB) is enough for HPKE and
+ChaCha20-Poly1305; Argon2id never runs there. But there is no content to decrypt: alerts
+carry none for any chat, by design. Showing titles or previews on the lock screen would be
+a new feature (with its own privacy question), and the extension a new target with its own
+signing and review. Revisit if the owner wants content in alerts (§15 Q14).
+
+## 8. Rollout and shipped clients
+
+### 8.1 Phases and the server switch
+
+| Phase | Ships | `E2E_NEW_CHATS` | What works |
+|---|---|---|---|
+| R: read path | Edge (`e2e1` route, stub route, TrustRoom tables, hello caps), desktop 0.4.11 + engines, iOS build N | `off` | Everything needed to **take part** in an encrypted chat: hold keys, open envelopes, unlock with a passphrase, read and write `e2e1` rooms, unseal and seal fields, show the lock mark and the locked states. Settings → Encryption shows status and device readiness; no button creates encrypted chats yet. |
+| W: write path | none (switch only) | `manual` | Turn on encryption (passphrase, AK v1), "Encrypt new chats" by hand, new encrypted chats, "Encrypt this chat", rotation, receive-only approval. |
+| D: default | none | `auto` | A full-control desktop writes the policy record once readiness holds (§8.2). |
+
+`off` again hides the write path's buttons; it never stops reading or writing chats that are
+already encrypted, and never changes a policy record that says `encrypted` (§3.10). The
+Edge deploys first (new routes only; old clients don't call them), then the engine and
+desktop release, then the iOS build; the switch moves once those are installed on the
+owner's devices. Runtime (`pi-runtime/`) is not part of any phase (§10.1).
+
+### 8.2 The readiness rule
+
+The brief's signal, the `devices` rows' `version`, misses iPhones: they write no `devices`
+row (§2). So readiness comes from what every client sends anyway, the registry `hello`:
+
+- Current clients send `caps: ["trust", "e2e1"]` (Rust `crates/sync/src/registry.rs`, iOS
+  `RegistryClient.swift`); engines also write `caps` into their `devices` row next to
+  `version`.
+- The RegistryRoom records each hello's device id, time and caps in a new table
+  `device_seen(device PK, at, caps)` (at most one write per device per hour) and adds
+  `clients: [{device, at, caps}]` (devices seen in the last 90 days, at most 64) to the
+  `state` it sends a hello that declared `e2e1`. Shipped clients get the `state` they get
+  today.
+
+A device is **active** if it said hello in the last 30 days. It **can read** if it declared
+`e2e1`, is a chain member and holds an envelope for the newest AK version. Receive-only
+members the owner hasn't allowed, and devices the owner removed, don't count. **Ready** =
+`E2E_NEW_CHATS` is `auto`, an AK and a recovery record exist, and every active device can
+read. Every device computes it from its chain, `/trust/e2e` and `state.clients` (step 2
+pins the rule in `e2e-keys-v1.json`). The first full-control desktop that finds it true
+writes `newChats: "encrypted"`.
+
+Settings → Encryption lists what blocks it, one line per device: "iPhone ‹name› runs an
+older Cypher (seen 3 days ago)", "‹desktop› isn't in your device group", "‹desktop› hasn't
+received the key yet (offline since …)". A device id with no name in the chain or the
+`devices` rows reads as "an iPhone" / "a device".
+
+### 8.3 Why shipped clients see a placeholder and lose nothing
+
+Proven from their decode paths (§2.1):
+
+- **Registry**: an encrypted chat's row keeps `id`, `deviceId` and every plain field;
+  `title` and `lastMessagePreview` are placeholders, `titleSealed`, `lastMessagePreviewSealed`
+  and `e2e` are unknown fields both decoders ignore. The chat is listed as "加密聊天" with
+  preview "加密聊天，更新 Cypher 后查看".
+- **Room**: they dial `chat2/{chatId}`, the stub. Its `state` header is normal plus `stub`,
+  which both ignore; its checkpoint is a normal Loro snapshot with one plain assistant
+  message, which both import and show. No ciphertext ever reaches their Loro import, so no
+  error, no redial loop.
+- **Records**: an encrypted workspace's leaf records are missing required text and are
+  dropped by both decoders; `bots` and `chats` rows stay decodable (§6.1).
+- **Data loss**: none. Their local copies are untouched; the Edge holds the real content in
+  `e2e1`, which they never dial; when they update, they switch rooms and their doc catches
+  up (§5.3).
+
+### 8.4 What shipped clients can still do, and what happens
+
+| Action on a shipped client | Result |
+|---|---|
+| Open the chat | the placeholder message; on a device that had the chat before a conversion, its old local copy with the placeholder merged in (position not guaranteed: two unrelated Loro histories) |
+| Send a message | the push is refused with `bad_push` and retired; the message stays grey in that device's copy and never runs. What was typed reached the Edge (refused, not stored). The placeholder already tells the owner to update |
+| iOS 52 with the old copy of a converted chat | sends nothing again: the stub's frontier claims the old version vector (§5.2), so its room ledger finds nothing to heal |
+| Rename, archive, pin, delete | rename: plain `title` written, sealed again by a current device (§6.2); archive, pin, delete: work (plain fields) |
+| Approve a plan, answer a question | the plan isn't shown (record dropped); a question in a chat they can't read can't be answered (the panel's text lives in the doc) |
+| Move the chat to itself (migration), fork it, open a side chat | migration and forks run on the host, which refuses an old target and forks encrypted; a side chat on an old desktop forks its copy of the stub |
+| Host an encrypted chat | impossible: only current hosts create or convert them, and migration to an old device is refused (§10.2) |
+
+## 9. Converting a chat
+
+### 9.1 Same chat id, new room
+
+The chat id stays; the room name changes from `chat2/{id}` to `e2e1/{id}`. The id is
+referenced everywhere: `sessions` rows, `child.parentChatId`, bot thread markers,
+`botWork.chatId`, plan bodies, notification targets and unread rows, `lastSeenAt` reads,
+harness sessions, search indexes, signed commands (bound to their chat id) and launch
+records, local docs, comments and links in other chats. A new id would have to rewrite all
+of them, and shipped clients would show a duplicate chat. A new room name is invisible to
+everything above the sync layer.
+
+The **Loro history is kept**: the host seeds `e2e1` with its own doc's snapshot, so every
+device's local copy stays valid (no duplicated messages, unlike the M3 rebuild) and only
+cursors reset.
+
+### 9.2 States
+
+```mermaid
+stateDiagram-v2
+  [*] --> requested: owner writes encryptRequestedAt
+  requested --> keyed: host mints CK, e2e.state = converting
+  keyed --> seeded: host caught up on chat2, sealed checkpoint posted to e2e1
+  seeded --> switched: e2e.state = on, fields sealed
+  switched --> draining: chat2 stragglers forwarded into e2e1
+  draining --> stubbed: POST /chat2/:id/stub (wipes rows, backup, blobs)
+  stubbed --> done
+  requested --> cancelled: owner cancels
+  keyed --> cancelled
+  seeded --> cancelled: e2e cleared, e2e1 reset
+```
+
+The host keeps one row per conversion in its store (`e2e_conversions(chat_id PK, state,
+ck_id, seeded_version, switched_at, attempts, last_error, next_at)`, engine
+`crates/engine/src/e2e/convert.rs`); the registry `e2e.state` is what other devices see. A
+failed step retries after 1 min, 15 min, 1 h, then hourly; the error shows on the chat
+("Encrypting… couldn't reach the server, retrying").
+
+### 9.3 Steps (each idempotent)
+
+1. **requested**: "Encrypt this chat" (any device) writes the owner field
+   `encryptRequestedAt` on the chats row; it works offline and reaches the host whenever it
+   syncs. Offered only when the host can read encrypted chats; when an active device can't
+   (§8.2), the confirmation names it: "‹device› runs an older Cypher. It will show this chat
+   as encrypted and keep its own old copy until it updates."
+2. **keyed**: if the row has no `e2e`, the host mints a CK and writes
+   `e2e = {v:1, state:"converting", keys:[ck]}`; if it has one, it reuses its keys.
+3. **seeded**: once its chat2 client has joined and caught up, the host exports its
+   snapshot at version V and posts it, sealed, as the `e2e1` checkpoint (`seqCovered` = the
+   room's `headSeq`, 0 at first). Done already if the decrypted `e2e1` frontier includes V.
+4. **switched**: the host writes `e2e.state = "on"`, `since = now`, and seals the row's
+   text fields with their stand-ins in the same op, then rewrites the `sessions` row. Current
+   clients see it and switch: they dial `e2e1`, compare the frontier, and push sealed
+   whatever their doc holds beyond it (iOS through its room ledger; the Rust client exports
+   the updates after the `e2e1` frontier once, on switching). Pending outbox batches move
+   with them (§4.4).
+5. **draining**: the host stays joined to `chat2` until no row has arrived there for
+   10 minutes, and at least 10 minutes after the switch, at most 24 hours. Every op it
+   imports from `chat2` after V is pushed, sealed, into `e2e1`. Current clients check the
+   row before pushing to `chat2` and switch first, so stragglers are only those that hadn't
+   seen the switch yet.
+6. **stubbed**: `POST /chat2/:id/stub` with the stub and the frontier "V ∪ stub" (§5.2).
+   This is the plaintext wipe: the room's rows, checkpoint and frontier, its R2 backup and
+   the chat's tool-output blobs go, through the same `internalWipe` and `deleteChatR2`
+   paths that cloud delete uses.
+7. **done**: the local row is deleted. A second "Encrypt" on a done chat does nothing.
+
+**Cancel** (offered until **switched**): the host clears `e2e` and `encryptRequestedAt` and
+resets `e2e1/{id}` (`POST /e2e1/:id/reset`). After the switch there is no way back to
+plaintext (§15 Q7).
+
+**What stays plaintext on the Edge for a while:** nothing after step 6, except R2 objects
+Cloudflare itself retains after deletion and registry backups from before the switch
+(`backup/registry/{doId}/latest.json` is rewritten at the next nightly backup with the
+sealed fields; older copies are not kept).
+
+### 9.4 Workspaces and topics
+
+"Encrypt this workspace" converts the workspace as a unit, on its host:
+
+1. `bots.e2e` with a new WK, `state: "converting"`. From here every new topic, thread and
+   close pass is created encrypted.
+2. Every chat whose `bot` marker names the workspace converts as in §9.3, one at a time:
+   closed topics first (sealed and immutable: the seed is the checkpoint at `seal.version`,
+   so no draining is needed), then hidden threads, then the current topic last. A legacy
+   doc cut into ranges (`<chatId>:<n>`) is one chat and converts once.
+3. Every record of the workspace (`botWork`, `botApprovals`, `botExchanges`, `botActivity`,
+   `botRoutines`, `botShortcuts`, `botSegments`, `botDecisions`) is rewritten with sealed
+   fields and stand-ins, host and owner fields alike; a concurrent owner edit that wins over
+   the reseal is sealed again by §6.2.
+4. `bots.e2e.state = "on"`, `bots.name` sealed.
+
+A new workspace created while the policy says `encrypted` starts encrypted.
+
+### 9.5 Memory stores
+
+A memory store is a chat2 room with a doc ([Memory](memory.md)), and memory passes write
+into it what they learned from chats. So a store follows the same rules with its own store
+key: once the policy says `encrypted`, new stores are created encrypted; and a store that an
+encrypted chat or workspace is allowed to write to (`memory/access.rs` decides which) is
+converted by its host before the first such write lands (stores are at most 512 KB, so
+conversion takes seconds). Without this, facts from encrypted chats would go back to the
+Edge in plaintext through `/you` and `/project` (§15 Q5).
+
+## 10. Engine and agents
+
+### 10.1 Plaintext stays on the host
+
+Docs are plaintext in each device's local store; encryption happens only where bytes leave
+for the Edge. So runs, `search_history` / `read_history` (`crates/engine/src/bots/history.rs`,
+`bots/index.rs`, `bots/topics/search.rs`), memory passes (`memory/passes.rs`), topic
+summaries and the close pass (`bots/topics/summary.rs`), the digest (`bots/topics/digest.rs`),
+titles (`session/titles.rs`), context recovery and forks read local docs exactly as today.
+The Pi runtime and the Claude driver run on the host and never talk to the Edge about chats;
+they need no change.
+
+Every path from the engine to the Edge, and what it carries for an encrypted chat:
+
+| Path | Today | Encrypted chat |
+|---|---|---|
+| chat rows, checkpoints (`chat_client`, `host/doc_host/chat2_sync.rs`, `host/chat2_host.rs`) | Loro bytes | envelopes, `e2e1` room |
+| registry rows (`RegistryDoc` writers: `host/workspace_host/entities.rs` previews, titles, bots records, topics, memory rows) | plaintext fields | sealed fields + stand-ins (§6.1) |
+| notification event (`auth.rs`) | full `asking` | stand-in `asking` (§7) |
+| nudges (`POST /device/:id/nudge {chatId}`) | chat id | unchanged |
+| device relay (Noise or plaintext link) | RPC frames | chat content only over Noise (§10.3) |
+| BotRoom (cross-user network) | questions, answers | unchanged, not end-to-end (§10.4) |
+| tool-output sidecars, attachments | none stored | none stored |
+
+### 10.2 Hosts without the key
+
+A host can create, run or convert an encrypted chat only if it holds the AK. Otherwise:
+
+- new chats on it are created plaintext even when the policy says `encrypted`, and the
+  new-session canvas says why ("‹host› can't read encrypted chats yet");
+- a message to an encrypted chat whose host lost the key (signed out, keys deleted) is
+  answered with the command outcome "‹host› can't read encrypted chats. Unlock it in
+  Settings → Encryption.";
+- session migration (`crates/engine/src/host/doc_host/migration.rs`) refuses a target that
+  can't read encrypted chats, with that reason.
+
+### 10.3 The relay carries chat content only over Noise
+
+With "Only paired devices" off (the default), a relayed RPC from an unpaired client is
+plaintext through the DeviceRoom. Encrypted chats require trust membership anyway (no
+envelope without it), so the host refuses chat content of an encrypted chat on a plaintext
+link: `MethodSpec` (`crates/rpc/src/lib.rs`) gains `chat_content: bool`, and the relay guard
+(`crates/engine/src/rpc/relay.rs`) answers such a call with `e2e_requires_paired`. Methods
+like `WatchDocMessages`, `FetchToolBlob`, `GetTopicDigest`, `SearchWorkspaceHistory`,
+`UploadChunk`/`UploadCommit` and side-chat calls are marked; step 3 classifies every entry of
+`SPECS` with a test that fails on an unclassified method. Files, terminals and git over a
+plaintext link are not chats and stay as they are.
+
+### 10.4 Networked workspaces
+
+A question one of the owner's workspaces asks another user's workspace travels through
+`BotRoom` (`bot1/…`) in plaintext, because the other user has no key; the answer comes back
+the same way. Encrypting the workspace doesn't change that. The workspace's network
+settings say "Questions to other people's workspaces aren't end-to-end encrypted" (§15 Q10).
+
+## 11. Clients
+
+Common to desktop (`crates/ui`) and iOS (`apps/ios`):
+
+- **Lock mark**: a small lock glyph in neutral ink (not the accent colour) on encrypted
+  chats, in the sidebar / Home rows and in the chat header; no mark on plaintext ones
+  (§15 Q15). The header's lock opens a popover: "End-to-end encrypted. Cloudflare and the
+  Cypher server can't read this chat. ‹host› and the model provider can."
+- **New chats**: follow the policy; the new-session canvas (desktop) and new session sheet
+  (iOS) show the lock and, while the policy is `plain` and the write path is on, an
+  "Encrypted" toggle for that chat.
+- **"Encrypt this chat"** (chat menu) and "Encrypt this workspace" (workspace menu), with
+  the confirmation of §9.3 and the progress "Encrypting… (step)" in the header.
+- **Settings → Encryption** (desktop `crates/ui/src/settings/encryption.rs`; iOS Account ›
+  Encryption): status (key held, version, recovery set), "Encrypt new chats" switch,
+  readiness with one line per blocking device (§8.2), Set / Change recovery passphrase,
+  Unlock with recovery passphrase, Rotate keys, "Encrypt existing chats…" (§15 Q13).
+- **Settings → Devices**: each device's key status ("can read encrypted chats", "waiting
+  for the key", "older Cypher", "receive-only: Allow reading encrypted chats").
+- **Needs you** (desktop): a receive-only device without the key is an item, "‹device›
+  can't read encrypted chats", with Allow and Not now, in every workspace's Needs you card;
+  `cypher_proto::NeedsYou` gains `DeviceKey(device_id)`. No push. The phone doesn't show it
+  (it never approves devices).
+- **Error states**, each a quiet notice in the chat, never a blank transcript:
+
+| State | Shown |
+|---|---|
+| no key on this device yet | "Encrypted. Waiting for one of your devices to share the key." + "Unlock with recovery passphrase" |
+| key version this device can't open yet (rotation not reached it) | same, after one refresh of `/trust/e2e` |
+| rows that fail authentication | skipped (cursor advances, like a malformed row today), logged `e2e: row failed authentication` with chat, batch and device; "Some messages couldn't be verified and aren't shown" |
+| a sealed field that fails | the stand-in, logged |
+| encryption state can't be confirmed (§3.10) | "This chat's encryption couldn't be confirmed"; sending disabled |
+| conversion failing | "Encrypting… retrying (‹reason›)" |
+| wrong recovery passphrase | "That passphrase doesn't open your keys." (no attempt limit: the work factor is the limit) |
+
+- **Headless Linux**: `cypher e2e status`, `cypher e2e unlock` (passphrase on the
+  terminal), `cypher e2e allow <device>` (`apps/cypher/src/e2e_cli.rs`).
+
+## 12. Cost on Durable Objects and R2
+
+Baseline from [DO cost](do-cost.md): about 36,300 billed requests a day (ChatRoom about
+5,940), `billable = http + alarm + websocket messages / 20`; idle hibernated objects cost
+only stored bytes.
+
+**Requests**
+
+| Event | Extra billed requests |
+|---|---|
+| a new encrypted chat | 1 (`POST /chat2/:id/stub`); the `e2e1` room replaces the chat2 room, so sockets, pushes and checkpoints are unchanged |
+| a row, a checkpoint | 0 |
+| key sync | 0 in steady state (fetched only when `e2eHead` changes); one `GET /trust/e2e` per device per key event (setup, rotation, new device) |
+| registry hello | 0 (one SQLite write per device per hour, not a request) |
+| converting one chat | about 2 HTTP (seed checkpoint, stub) + one `e2e1` upgrade per device that has it open + the drain socket kept ≤ 24 h, plus R2: 1 list (class A) and 1–2 deletes |
+| rotation | registry ops for each encrypted row (batched, at 1/20 per frame), one `POST /trust/e2e/keys` |
+| push notifications | 0 |
+
+At about 150 chats created a day (sessions, subagents, threads, passes) that is about 150
+billed a day, 0.4% of the baseline. Converting 1,000 existing chats is a one-off of about
+3,000–5,000 billed requests.
+
+**Bytes**
+
+- Rows: +44 bytes each. Streamed text commits are the smallest rows (one every 120 ms,
+  roughly 100–400 bytes), so +10–40% on those; ordinary rows of a few KB, +1–5%. The
+  512 KB checkpoint threshold is reached a little sooner in streaming-heavy chats (at most
+  ~10% more threshold checkpoints); the 200-row threshold is unchanged.
+- Checkpoints and R2 backups: +44 bytes (+60 for the frontier) each, nothing measurable.
+- Stub rooms: about 1–2 KB of DO storage per encrypted chat, never woken after creation
+  except by shipped clients.
+- Registry: about +300 bytes per encrypted chat row (the `e2e` field ~120 B, sealed title
+  and preview ≈ 1.33 × plaintext + 64 B, stand-ins), and sealed records ≈ 1.33 × their text.
+  10,000 encrypted chats ≈ +3 MB in the RegistryRoom and on every device.
+- TrustRoom: about 400 bytes per envelope; a few devices × a few versions.
+
+**CPU**: the Edge does no cryptography on content (a 28-byte header check); Ed25519
+verification only on key, recovery and policy writes. Clients: ChaCha20-Poly1305 runs at
+about 1 GB/s on a phone (10 ms for a 10 MB checkpoint); Argon2id about 1 s, only when a
+passphrase is set or used.
+
+## 13. Implementation map
+
+### Step 2: crypto core (no wire changes)
+
+- Rust crate **`crates/e2e`** (`cypher-e2e`, depends on `cypher-trust` for device records
+  and identity signing): `envelope.rs` (§4.2–4.4 layout, AAD, seal/open, refusal reasons),
+  `wrap.rs` (§4.5), `keys.rs` (AK records, ring, HPKE envelopes, signing bytes, verification
+  against a `ChainState`), `recovery.rs` (Argon2id, normalisation, key pair, record),
+  `policy.rs` (policy record, readiness rule §8.2), `fields.rs` (`SEALED_FIELDS`, stand-ins,
+  the §6.2 rule, the completeness test over the proto structs), `tests/vectors.rs`
+  (generator and check, like `crates/trust/tests/vectors.rs`). New dependencies: `hpke`,
+  `argon2`.
+- Swift under **`apps/ios/Cypher/Sync/`**: `E2EEnvelope.swift`, `E2EKeys.swift` (CryptoKit
+  HPKE, ChaChaPoly, Curve25519.Signing), `E2ERecovery.swift` (Argon2 wrapper),
+  `E2EFields.swift`, `E2EPolicy.swift`; vendored C in `apps/ios/Cypher/Vendor/Argon2/` with a
+  bridging header for the app and test targets; `scripts/tests/e2e-vectors.swift` (standalone
+  runner, macOS stage of `scripts/check.sh`, compiles the C with clang).
+- TypeScript **`apps/edge/src/e2e/e2e-records.ts`**: envelope header check (§4.2), record
+  shapes and signing bytes for the TrustRoom's validation.
+- Vectors:
+  - `protocol/vectors/e2e-keys-v1.json`: AK records (signing bytes, signatures), ring walks,
+    HPKE envelopes **opened** (Rust seals with a fixed ephemeral key; CryptoKit can't take
+    one, so Swift opens Rust's and round-trips its own), recovery (RFC 9106 vectors plus
+    ours: passphrase → seed → key pair; normalisation cases incl. CJK and whitespace),
+    policy records, readiness cases, refusals (wrong signer, receive-only signer, removed
+    before `chainSeq`, commit mismatch, wrong passphrase).
+  - `protocol/vectors/e2e-rows-v1.json`: one sealed vector per kind (key, nonce, binding
+    inputs, plaintext → bytes, both directions); negatives: wrong key, tampered AAD (each
+    binding input changed: chat id, room, batch id, device, seq, row kind, row id, field
+    name), tampered header (kind, key id, flags), truncated, old/unknown header (version
+    `02`, algorithm `02`, magic of a plaintext Loro update); CK wraps; the checkpoint/frontier
+    `checkpointId` pairing; `registryFields`: the table and stand-in cases, including the
+    legacy-write rule.
+  - `protocol/README.md` gains the mirror row.
+
+### Step 3: engine and Edge
+
+- Edge: `room-routes.ts` (`e2e1` entry; chat2 `stub` sub-route), `chat/chat-room.ts` (mode
+  `e2e1` checks, stub mode, `stub` in `state`), `chat/chat-wipe.ts` + `registry/chat-wipes.ts`
+  + `ops/` (both rooms), `trust/trust-room.ts` (tables, routes, `e2eHead`), `registry/registry-room.ts`
+  (`device_seen`, `state.clients`), `wrangler.jsonc` (`E2E_NEW_CHATS = "off"`). Tests in
+  `apps/edge/test/workerd/` and the golden route test in `src/index.test.ts`.
+- Sync: `crates/sync/src/chat_client*` (a `RoomCipher` the client calls on push, row,
+  checkpoint and frontier; stub detection; room selection), `crates/sync/src/store.rs`
+  (`room` columns), `crates/sync/src/registry*` (`caps`, `clients`).
+- Doc: `crates/doc/src/registry.rs` (seal on write, unseal on read through a `Sealer` the
+  engine provides).
+- Engine: new `crates/engine/src/e2e/` (`keyring.rs`: TrustRoom sync, envelopes for members,
+  rotation, receive-only allowance; `sealer.rs`: key resolution per row), chat creation paths
+  inheriting `e2e` (`host/workspace_host/entities.rs`, forks, side chats, subagents,
+  `bots/topics/rollover.rs`, memory passes), stub posting, `auth.rs` (stand-in `asking`),
+  `rpc/relay.rs` + `crates/rpc/src/lib.rs` (`chat_content`), `host/doc_host/migration.rs`
+  (refusal), `devices` row `caps`. RPCs: `GetEncryptionState`, `SetUpEncryption`,
+  `UnlockEncryption`, `ChangeRecoveryPassphrase`, `RotateKeys`, `AllowDeviceKey`,
+  `SetNewChatsEncrypted`, `GetChatEncryption` (local and relayed, Noise only), Mutate
+  `encryptChat` / `cancelEncryptChat`.
+- The host creates encrypted chats only when `E2E_NEW_CHATS` isn't `off` and the policy or
+  the request says so; conversion code lands in step 5.
+
+### Step 4: clients
+
+- Desktop: Settings → Encryption (`crates/ui/src/settings/encryption.rs`), device key status
+  in `settings/devices.rs`, the lock mark (sidebar row, chat header, new-session canvas),
+  "Encrypt this chat" / "Encrypt this workspace" menus, the `DeviceKey` Needs you item
+  (`shell/bots/needs.rs`), error notices in the transcript, passphrase dialogs.
+- iOS: `ChatRoomClient.swift`, `SessionStore.swift`, `DocDisk.swift`, `RoomLedger.swift`,
+  `TopicDocCache.swift` (sealing hook, room selection, per-room cursor and ledger),
+  `RegistryClient.swift` (`caps`, `clients`), `WorkspaceStore.swift` and
+  `WorkspaceStore+Bots.swift` (unseal before decode, seal on write), `DeviceTrustStore.swift`
+  (key ring in the Keychain, envelope sync), Account › Encryption, lock marks, error states.
+- Headless CLI `apps/cypher/src/e2e_cli.rs`.
+
+### Step 5: conversion and the live test
+
+- `crates/engine/src/e2e/convert.rs` (state machine §9.2–9.4, memory stores §9.5),
+  "Encrypt existing chats…".
+- The live test (§14.4), then flip `E2E_NEW_CHATS` on the owner's go-ahead only.
+
+## 14. Test plan
+
+### 14.1 Shared vectors
+
+Every vector file runs in Rust, Swift (CypherTests and the standalone runner) and, for the
+header and record checks, TypeScript. A change to a format changes all three and the
+vectors in one commit ([protocol/README.md](../../protocol/README.md)).
+
+### 14.2 Unit and integration
+
+- `crates/e2e`: every refusal reason; nonce uniqueness over 10⁶ seals; the completeness
+  test over the proto structs; readiness rule cases.
+- `crates/sync`: a `RoomCipher` round trip against the mock room; a row whose envelope fails
+  is skipped and the cursor advances; a stub `state` switches rooms without importing; a
+  cursor from `chat2` reads as 0 in `e2e1`; the torn checkpoint/frontier pair redials.
+- Shipped decoders, pinned by copies (as `crates/proto/tests/topics_vectors.rs` pins 0.4.10's):
+  `crates/sync/tests/shipped_decoders.rs` runs a stub room's frames, an encrypted chat's
+  registry row and an encrypted workspace's records through 0.4.10's `StateHeader`,
+  `RawChat`, `RawBot`, `BotWork` decoders and its error classification; iOS
+  `CypherTests/Sync/ShippedDecoderTests.swift` does the same with build 52's
+  `ChatStateHeader`, `handleErrorFrame` classification and `WorkspaceStore` projection.
+  Expected: placeholder title and preview, stub message imported, `bad_push` retires the
+  batch, leaf records dropped, `bots` row kept.
+- Engine (`crates/engine/tests/it/e2e/`): new encrypted chat posts its stub before its first
+  `e2e1` push (and retries offline); children, forks, topics, threads and passes inherit;
+  rotation on a `remove` entry re-keys every hosted row and a CK of the removed version
+  doesn't open new rows; receive-only allowance; a host without the key refuses; migration
+  refuses an old target; the relay guard refuses `chat_content` on a plaintext link;
+  `report_notification_event` sends the stand-in.
+- Conversion: a failure injected after each step, then a restart: the machine resumes and
+  ends in `done` with the same CK; stragglers pushed to chat2 during the drain land in
+  `e2e1`; a shipped-shaped client pushing after the stub is refused; cancel before the
+  switch leaves the chat plaintext and `e2e1` empty; a second run after `done` is a no-op;
+  a workspace with closed topics, threads and records converts in order.
+- Edge workerd: `e2e1` refuses non-envelopes on every write path; stub install keeps
+  `headSeq`, deletes the R2 backup and blobs, answers `bad_push` with the batch id, refuses
+  checkpoints and resets; cloud delete wipes both rooms and both backups; TrustRoom
+  compare-and-swap races, signature and membership validation, insert-or-ignore envelopes;
+  `device_seen` rate limit and `state.clients` only for `e2e1` hellos.
+
+### 14.3 The canary check ("nothing plaintext goes back")
+
+A test-only Worker dump (workerd tests only) of every DO's SQLite and every R2 object after a
+scripted session: an encrypted chat whose title, messages, tool output, plan, decision,
+topic summary, subagent task, question and memory write each contain a unique canary string;
+then the same after converting a plaintext chat seeded with canaries. Pass: no canary in any
+byte on the Edge (shipped clients excluded from the script). Runs in the engine IT against
+`wrangler dev` in step 3 and again live in step 5.
+
+### 14.4 Live (step 5)
+
+On the Mac mini, private dev instances only, a local `wrangler dev` Edge on its own port,
+never the installed app:
+
+1. Two desktop dev instances (current), one iOS simulator with the current build, one iOS
+   simulator with build 52 built from `cypher-ios-v0.4.0-b52`, one desktop instance built
+   from `cypher-macos-v0.4.10-b1`.
+2. Set up encryption on desktop A; desktop B and the phone receive envelopes; readiness
+   lists the two old clients as blockers.
+3. New encrypted chat on A; send from the phone; the old phone and old desktop show
+   "加密聊天" and the placeholder message, their sends are refused and retired, no redial
+   loop in their logs.
+4. Convert a plaintext chat with canaries that the old phone has opened before; the canary
+   check (§14.3) passes; the old phone sends nothing up (ledger).
+5. Workspace conversion with two closed topics; Needs you items stay on current clients.
+6. Recovery: delete the phone's Keychain items, unlock with the passphrase; remove desktop B
+   from the group → AK v2, re-keyed chats, B's ring can't open new rows.
+7. Measure: Argon2id time on the simulator and on the owner's oldest real phone if the owner
+   offers one; DO/R2 sizes before and after.
+
+Visual checks (lock mark, Settings, notices) are the owner's on a dev instance.
+
+## 15. Open owner questions
+
+| # | Question | Default |
+|---|---|---|
+| Q1 | Placeholder wording for shipped clients | Your text, Chinese only: title "加密聊天", message and preview "加密聊天，更新 Cypher 后查看", workspace "加密工作区". Alternative: bilingual ("Encrypted chat — update Cypher to view · 加密聊天，更新 Cypher 后查看") |
+| Q2 | Must a recovery passphrase exist before anything is encrypted (so the default waits for it)? | Yes: setup asks for it, and `auto` waits for it. Alternative: encrypt by default without one and keep reminding (losing every device then loses those chats) |
+| Q3 | Receive-only devices need an explicit Allow to read encrypted chats | Yes; full-control devices get the key when paired |
+| Q4 | Removing a device re-keys every encrypted chat for new messages | Yes, history stays under the old keys; Settings suggests signing that device out too |
+| Q5 | Memory stores become encrypted when an encrypted chat or workspace can write to them | Yes (otherwise facts from encrypted chats go back in plaintext); a shipped host loses access to such a store until it updates |
+| Q6 | Workspace configuration text (name, instructions, routine prompts, shortcuts) is sealed with the workspace | Yes |
+| Q7 | Turning encryption off for a chat | Not offered |
+| Q8 | Turning the account default back to plaintext by hand | Allowed in Settings → Encryption (signed like turning it on) |
+| Q9 | Converting while an old device is still active | Allowed, the confirmation names the device; alternative: blocked until it updates |
+| Q10 | Networked workspaces when encrypted | Allowed, with the "not end-to-end" note; alternative: the network is off for encrypted workspaces |
+| Q11 | Every device lost | This plan: the passphrase restores the keys, the device works outside the device group. Later: re-found the group with a recovery-signed record (a device-trust change) |
+| Q12 | Argon2id cost | m = 64 MiB, t = 3, p = 1; t = 2 if the oldest supported iPhone takes over 1.5 s |
+| Q13 | "Encrypt existing chats…" in Settings (every chat, one at a time per host) | Yes, besides "Encrypt this chat" and "Encrypt this workspace" |
+| Q14 | Message content in lock-screen alerts via a Notification Service Extension | No (alerts carry no content for any chat today) |
+| Q15 | Lock mark placement | On encrypted chats in lists and the header; plaintext chats unmarked. Alternative once nearly everything is encrypted: mark the plaintext ones instead |
+
+## 16. Facts in the brief that did not hold
+
+- **"The Edge builds push text from content today."** It doesn't: alert text is fixed
+  (`noticeText`) and generic for every chat. What does reach the Edge is the host's session
+  event carrying the full `asking` (a goal's objective and reason), stored in `notify_kv`;
+  §7 changes that.
+- **"Encrypted-by-default turns on when every device reports a supporting version (registry
+  devices' `version`)."** iPhones write no `devices` row, so their version is invisible there.
+  Readiness uses the `e2e1` capability in every client's registry hello instead (§8.2).
+- **"AAD binds user, chat id, seq or checkpoint id, and the batch."** A row's `seq` is assigned
+  by the server after the client sealed it, so it can't be bound; the batch id is bound
+  instead. The user id is deliberately not bound (§4.3). Checkpoints bind `seqCovered` and a
+  `checkpointId`.
+- **"Tool-output blobs and attachments of encrypted chats encrypted too."** Neither is stored on
+  the Edge for current chats (sidecar uploads stopped in `d94eef57`; `PUT /attachments` is
+  discarded); attachments go to the host over the relay. The work is to keep the relay sealed
+  for encrypted chats and to delete converted chats' old blobs (§4.7, §10.3).
+- **"Pairing hands the key over (reuse device-trust flows)."** The phone never approves a
+  pairing, and the pairing mailbox carries only records and MACs. The key travels afterwards,
+  as a signed HPKE envelope in the TrustRoom that the approver (or any key holder) writes once
+  the `add` entry exists (§3.5).
+- **"Unlocked with a recovery passphrase … when every device is lost."** The passphrase restores
+  the keys, but device trust has no way to rejoin a group whose members are all gone (§3.7, Q11).
+- **"Registry chat rows … keep titles, previews and last-message text only as ciphertext."**
+  There is no separate last-message field (`lastMessagePreview` is it), and content also sits in
+  `sessions` rows (`subagents[].task/progress`, `progress`, `notice`, `asking.goal`), in
+  `child.task`, and in every bot record kind, which §6.1 covers.
+- **Shipped clients and an unknown row kind.** chat2 rows have no kind: they are raw Loro
+  updates. What the shipped clients do with undecodable bytes (§2.1) rules out putting
+  ciphertext in the room they dial, hence the stub.
+- [Deleting a chat's cloud data](cloud-delete.md) still says "built on `cypher/cloud-delete`,
+  not deployed", but its code is on main (`9dd49359`, `5c7ed720`). Whether the Worker with it is
+  deployed was not checked; conversion's wipe (§9.3) needs that Worker.

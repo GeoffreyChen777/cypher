@@ -33,6 +33,7 @@ how it works. Everything else is grouped here by who reads it.
 - [Permission control](design/permission-control.md) — zones, the Landstrip bash sandbox and elevation approval.
 - [Agent bots](design/agent-bots.md) — coordinator bots over a user's projects: permissions by origin, orchestration, memory, routines and the cross-user network (local read-only bots built).
 - [Workspace chat in topics](design/workspace-segments.md) — a workspace's chat cut into topics: one chat doc each, an index, the state digest, the owner's decisions, lazy history and search (design, not built).
+- [End-to-end encrypted chats](design/e2e-chats.md) — per-chat encryption the Edge can't read: account and chat keys over the trust group, the recovery passphrase, the `e2e1` rooms and the stub shipped clients see, sealed registry fields, conversion and rollout (design, not built).
 - [Memory](design/memory.md) — what agents learn and keep, as synced markdown stores (You, Project, Workspace, role): injected `MEMORY.md`, the memory tool, history search, held writes after untrusted content, and nightly consolidation.
 
 ## Development — working on the code
