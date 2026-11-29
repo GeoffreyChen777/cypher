@@ -1787,6 +1787,7 @@ version = "0.4.10"
 dependencies = [
  "anyhow",
  "clap",
+ "cypher-e2e",
  "cypher-engine",
  "cypher-env",
  "cypher-proto",

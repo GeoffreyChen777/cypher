@@ -25,6 +25,7 @@ dev-capture = ["ui", "cypher-ui/dev-capture"]
 [dependencies]
 cypher-env.workspace = true
 cypher-engine.workspace = true
+cypher-e2e.workspace = true
 cypher-rpc.workspace = true
 cypher-proto.workspace = true
 cypher-ui = { workspace = true, optional = true }
