@@ -422,6 +422,26 @@ struct PermissionPrompt: Hashable, Codable {
     var kind: String
     /// The tool call waiting on the answer.
     var toolCallId: String?
+    /// What the card shows above the unchanged buttons
+    /// (docs/design/permission-card.md). nil from a Runtime before the card,
+    /// and for a card that doesn't decode: it never costs the prompt its
+    /// kind, its call or the question, which then reads as before
+    /// (`PermissionRequest`).
+    var card: PermissionCard?
+
+    enum CodingKeys: String, CodingKey {
+        case kind, toolCallId, card
+    }
+}
+
+extension PermissionPrompt {
+    /// Lenient about the card (design §2): any error in it reads as no card.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try container.decode(String.self, forKey: .kind)
+        toolCallId = try container.decodeIfPresent(String.self, forKey: .toolCallId)
+        card = (try? container.decodeIfPresent(PermissionCard.self, forKey: .card)) ?? nil
+    }
 }
 
 /// proto agent.rs `ToolPermission`: how permission control treated one tool

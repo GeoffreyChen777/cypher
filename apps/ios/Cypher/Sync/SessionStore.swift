@@ -254,6 +254,19 @@ final class SessionStore {
         readPage()
     }
 
+    /// Where entry `id` sits in the transcript (an index for
+    /// `loadEarlier(through:)`): a search hit or a decision's message above
+    /// the window. Reads the ids only.
+    func messageIndex(of id: String) -> Int? {
+        if fed { return fedEntries.firstIndex { $0.id == id } }
+        let messages = doc.getList(id: "messages")
+        for index in 0..<Int(messages.len()) {
+            let item = messages.get(index: UInt32(index))
+            if item?.asLoroMap()?.get(key: "id")?.asValue()?.stringValue == id { return index }
+        }
+        return nil
+    }
+
     /// Demo rig (`-slow-pages`): how long a fed store's page takes to land,
     /// so it can land under a reader at rest.
     @ObservationIgnored var fedPageDelay: Duration?
@@ -896,8 +909,9 @@ final class SessionStore {
                     fields[k] = list.map { "\($0.jsonObject)" }
                 }
             }
-            // Pi's codemode script and tool_search query: the one input field
-            // the doc keeps for each (parts.rs sanitize_tool_call).
+            // The one input field the doc keeps for some tools: Pi's codemode
+            // script and tool_search query, a decision's text, a decisions
+            // query, a topic's title (parts.rs `KEPT_INPUT`).
             if tag == "unknown", let name = callMap["name"]?.stringValue,
                 let key = RenderToolCall.keptInputField(name),
                 let value = callMap["input"]?.mapValue?[key]?.stringValue

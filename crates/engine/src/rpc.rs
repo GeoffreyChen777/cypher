@@ -971,6 +971,11 @@ impl RpcService for EngineRpc {
             // Boxed: `project_git` awaits three relay calls at once, and its
             // future inlined here overflowed a default worker stack.
             methods::BOT_TOOL => Box::pin(bots::bot_tool(self, params)).await,
+            methods::SEARCH_WORKSPACE_HISTORY => {
+                Box::pin(bots::search_workspace_history(self, params)).await
+            }
+            methods::GET_TOPIC_DIGEST => bots::get_topic_digest(self, params),
+            methods::PREVIEW_TOPIC_CUT => bots::preview_topic_cut(self, params),
             methods::MEMORY_TOOL => Box::pin(memory::memory_tool(self, params)).await,
             methods::GOAL_TOOL => goal::goal_tool(self, params),
             methods::WATCH_MEMORY => memory::watch_memory(self, params),

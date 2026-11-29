@@ -184,7 +184,7 @@ impl Shell {
             // created chat's tab/prefill.
             cx.subscribe(
                 &transcript,
-                move |this: &mut Shell, _, event: &crate::transcript::TranscriptEvent, cx| {
+                move |this: &mut Shell, source, event: &crate::transcript::TranscriptEvent, cx| {
                     match event {
                         crate::transcript::TranscriptEvent::ForkRequested {
                             chat_id,
@@ -221,6 +221,12 @@ impl Shell {
                                 super::bots::PanelItem::Routine(routine_id.clone()),
                                 cx,
                             );
+                        }
+                        crate::transcript::TranscriptEvent::OpenTopic { .. }
+                        | crate::transcript::TranscriptEvent::TopicDecisions { .. }
+                        | crate::transcript::TranscriptEvent::RetryTopicSummary { .. }
+                        | crate::transcript::TranscriptEvent::TopicDigest { .. } => {
+                            this.on_topic_event(source.clone(), event, cx);
                         }
                     }
                 },

@@ -166,3 +166,26 @@ test("the tools are descriptors in the shared module's shape, registered through
   assert.deepEqual((await listed.handler({}, { toolUseId: "call-9" })).content, [{ type: "text", text: "ok" }]);
   assert.deepEqual(calls, [{ method: "BotTool", params: { chatId: "bot-chat", tool: "list_work", args: {}, toolCallId: "call-9" } }]);
 });
+
+test("the decision and topic tools carry the engine's caps", async () => {
+  const record = tools.get("record_decision").parameters;
+  assert.deepEqual(record.required, ["decision", "quote"]);
+  assert.equal(record.properties.decision.maxLength, PLAN_LIMITS.DECISION_TEXT_MAX);
+  assert.equal(record.properties.quote.maxLength, PLAN_LIMITS.DECISION_WORDS_MAX);
+  assert.match(record.properties.quote.description, /at most 200 characters$/);
+  assert.equal(record.properties.supersedes.type, "array");
+  const list = tools.get("list_decisions");
+  assert.deepEqual(list.parameters.required, []);
+  assert.ok(BOT_TOOL_DESCRIPTORS.find((tool) => tool.name === "list_decisions").readOnly);
+  assert.ok(!BOT_TOOL_DESCRIPTORS.find((tool) => tool.name === "record_decision").readOnly);
+  const finish = tools.get("finish_topic").parameters;
+  assert.deepEqual(finish.required, ["title", "summary"]);
+  assert.equal(finish.properties.title.maxLength, PLAN_LIMITS.TOPIC_TITLE_MAX);
+  assert.equal(finish.properties.summary.maxLength, PLAN_LIMITS.TOPIC_SUMMARY_MAX);
+  // A refused quote comes back as an error result with the engine's words.
+  const refusal = "That isn't something your owner wrote in this topic.";
+  globalThis.botToolsEngine = async () => ({ text: refusal, isError: true });
+  const result = await tools.get("record_decision").execute("call-d", { decision: "Ship it", quote: "ship" });
+  assert.equal(result.isError, true);
+  assert.equal(result.content[0].text, refusal);
+});

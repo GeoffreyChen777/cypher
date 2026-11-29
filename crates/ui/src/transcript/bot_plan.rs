@@ -137,14 +137,19 @@ pub fn step_span(step: &cypher_proto::WorkStep, now_ms: i64) -> Option<String> {
     Some(format_span(end - start))
 }
 
-/// The record behind a `propose_plan` call: by the call's id, else the plan
-/// of that title in the chat.
+/// The record behind a `propose_plan` call: by the call's id, wherever the
+/// plan lives now, else the plan of that title in the chat, else in its
+/// workspace `bot_id` (a live plan moves on with the current topic, so a
+/// closed topic's card finds it there; docs/design/workspace-segments.md
+/// §8.2).
 pub fn find_plan<'a>(
     records: &'a BotRecords,
     call_id: &str,
     chat_id: Option<&str>,
+    bot_id: Option<&str>,
     title: &str,
 ) -> Option<&'a BotWork> {
+    let titled = |w: &&BotWork| w.tool_call_id.is_none() && w.title.trim() == title.trim();
     records
         .work
         .iter()
@@ -154,8 +159,16 @@ pub fn find_plan<'a>(
             records
                 .work
                 .iter()
-                .filter(|w| w.chat_id == chat_id && w.tool_call_id.is_none())
-                .find(|w| w.title.trim() == title.trim())
+                .filter(|w| w.chat_id == chat_id)
+                .find(titled)
+        })
+        .or_else(|| {
+            let bot_id = bot_id?;
+            records
+                .work
+                .iter()
+                .filter(|w| w.bot_id == bot_id)
+                .find(titled)
         })
 }
 
@@ -167,7 +180,13 @@ pub(super) fn plans_key(records: &BotRecords, chat_id: Option<&str>, bot_id: Opt
         return 0;
     };
     let mut acc: Vec<u8> = Vec::new();
-    for work in records.work.iter().filter(|w| w.chat_id == chat_id) {
+    // The workspace's plans too: a closed topic's cards follow plans that
+    // moved on with the current topic.
+    for work in records
+        .work
+        .iter()
+        .filter(|w| w.chat_id == chat_id || Some(w.bot_id.as_str()) == bot_id)
+    {
         if let Ok(bytes) = serde_json::to_vec(work) {
             acc.extend_from_slice(&bytes);
         }
@@ -564,7 +583,15 @@ impl Transcript {
         };
         let found = {
             let state = self.state.read(cx);
-            find_plan(&state.bot_records, call_id, self.chat_id.as_deref(), title).map(|work| {
+            let bot_id = state.selected_bot().map(|bot| bot.id.clone());
+            find_plan(
+                &state.bot_records,
+                call_id,
+                self.chat_id.as_deref(),
+                bot_id.as_deref(),
+                title,
+            )
+            .map(|work| {
                 // Where it works, named when every step shares the project.
                 let places: Vec<Option<String>> = work
                     .steps
@@ -1315,6 +1342,34 @@ mod tests {
         assert_eq!(format_span(-5), "0s");
     }
 
+    /// A live plan moves on with the current topic (`work.chatId` = the new
+    /// topic): a closed topic's card still finds it, by call id, and by
+    /// title within the workspace for a call that has none; its key follows
+    /// the plan's record there too.
+    #[test]
+    fn a_closed_topics_plan_card_finds_its_moved_plan() {
+        let mut records = BotRecords::default();
+        let mut moved = work(WorkState::Running, vec![]);
+        moved.chat_id = "topic-2".into();
+        let mut untracked = work(WorkState::Running, vec![]);
+        untracked.id = "u".into();
+        untracked.tool_call_id = None;
+        untracked.title = "Old plan".into();
+        untracked.chat_id = "topic-2".into();
+        records.work = vec![moved, untracked];
+        let found = |call: &str, title: &str, bot: Option<&str>| {
+            find_plan(&records, call, Some("topic-1"), bot, title).map(|w| w.id.clone())
+        };
+        assert_eq!(found("call-1", "x", None).as_deref(), Some("w"));
+        assert_eq!(found("call-9", "Old plan", Some("b")).as_deref(), Some("u"));
+        assert_eq!(found("call-9", "Old plan", None), None);
+        assert_eq!(found("call-9", "Old plan", Some("other")), None);
+        let before = plans_key(&records, Some("topic-1"), Some("b"));
+        assert_ne!(before, 0);
+        records.work[0].state = WorkState::Done;
+        assert_ne!(plans_key(&records, Some("topic-1"), Some("b")), before);
+    }
+
     #[test]
     fn plans_are_found_by_call_then_by_title() {
         let mut records = BotRecords::default();
@@ -1324,14 +1379,14 @@ mod tests {
         by_title.title = "Other plan".into();
         records.work = vec![work(WorkState::Proposed, vec![]), by_title];
         assert_eq!(
-            find_plan(&records, "call-1", Some("chat"), "x").map(|w| w.id.as_str()),
+            find_plan(&records, "call-1", Some("chat"), None, "x").map(|w| w.id.as_str()),
             Some("w")
         );
         assert_eq!(
-            find_plan(&records, "call-2", Some("chat"), " Other plan").map(|w| w.id.as_str()),
+            find_plan(&records, "call-2", Some("chat"), None, " Other plan").map(|w| w.id.as_str()),
             Some("t")
         );
-        assert!(find_plan(&records, "call-2", Some("elsewhere"), "Other plan").is_none());
+        assert!(find_plan(&records, "call-2", Some("elsewhere"), None, "Other plan").is_none());
         assert_ne!(plans_key(&records, Some("chat"), None), 0);
         assert_eq!(plans_key(&records, Some("elsewhere"), None), 0);
         // A workspace's routines count in its own chat's key, so a routine's

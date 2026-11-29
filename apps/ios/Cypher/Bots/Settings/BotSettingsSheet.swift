@@ -109,6 +109,7 @@ struct BotSettingsSheet: View {
             if !editing { modelSection(draft) }
             if editing {
                 plansSection(draft)
+                topicsSection(draft)
                 SessionChoiceSection(
                     choice: draft.sessionChoice,
                     models: sessionModels,
@@ -389,6 +390,26 @@ struct BotSettingsSheet: View {
         .groupedRowStyle()
     }
 
+    /// "New topic after" (docs/design/workspace-segments.md §8.4).
+    private func topicsSection(_ draft: Binding<BotSettingsDraft>) -> some View {
+        Section {
+            Picker("New topic after", selection: draft.topics.idleMinutes) {
+                ForEach(TopicLimits.idleChoices, id: \.minutes) { choice in
+                    Text(choice.label).tag(choice.minutes)
+                }
+            }
+            .pickerStyle(.menu)
+            .accessibilityIdentifier("bot-settings-topic-idle")
+        } header: {
+            Text("Conversation")
+        } footer: {
+            Text(
+                "After a quiet stretch the chat starts a new topic; earlier ones stay above it as summaries. A long topic and /topic start one too."
+            )
+        }
+        .groupedRowStyle()
+    }
+
     /// The host's models for the sessions' picker.
     private var sessionModels: ModelChoices {
         if loadingModels { return .loading }
@@ -430,6 +451,9 @@ struct BotSettingsSheet: View {
                         botId: botId, name: draft.trimmedName, icon: draft.icon, color: draft.color,
                         instructions: draft.savedInstructions, scope: draft.scope, capabilities: draft.capabilities,
                         plans: draft.plans, sessionChoice: draft.sessionChoice)
+                    if draft.topics != model.bot(id: botId)?.topics {
+                        try await data.setTopicSettings(botId: botId, settings: draft.topics)
+                    }
                     dismiss()
                 } else {
                     guard let host = draft.hostDeviceId else {

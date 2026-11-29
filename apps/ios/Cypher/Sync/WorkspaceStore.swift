@@ -322,6 +322,12 @@ final class WorkspaceStore: WorkspaceData {
         if let rows = changedRecords("memoryStores", as: MemoryStore.self) {
             botRecords.memoryStores = rows.sorted { $0.id < $1.id }
         }
+        if let rows = changedRecords("botSegments", as: BotSegment.self) {
+            botRecords.segments = rows.sorted { ($0.botId, $0.seq, $0.id) < ($1.botId, $1.seq, $1.id) }
+        }
+        if let rows = changedRecords("botDecisions", as: TopicDecision.self) {
+            botRecords.decisions = rows.sorted { $0.at != $1.at ? $0.at > $1.at : $0.id < $1.id }
+        }
     }
 
     @ObservationIgnored private let recordEncoder = JSONEncoder()

@@ -32,6 +32,31 @@ use super::doc::{self, StoreDoc};
 use crate::EngineError;
 use crate::util::{lock, new_id};
 
+/// The config and runtime marker a background pass's chat (memory
+/// consolidation, a topic's close pass) runs with: its source chat's runtime
+/// and model, read-only, at the default thinking level. A native Claude
+/// source's pass runs on Claude too: its model id is Claude Code's, which Pi
+/// has no key for ("No API key found for the selected model").
+pub(crate) fn pass_launch(source: Option<&Chat>) -> (ChatConfig, Option<String>) {
+    let native = source.is_some_and(Chat::is_claude_native);
+    let config = source.and_then(|chat| chat.config.as_ref());
+    let harness = match config.map(|c| c.harness) {
+        _ if native => HarnessId::ClaudeCode,
+        Some(HarnessId::Mock) => HarnessId::Mock,
+        _ => HarnessId::Pi,
+    };
+    (
+        ChatConfig {
+            harness,
+            model: config.and_then(|c| c.model.clone()),
+            reasoning: None,
+            model_options: Default::default(),
+            sandbox: SandboxLevel::ReadOnly,
+        },
+        native.then(|| p::CLAUDE_SDK_RUNTIME.to_string()),
+    )
+}
+
 /// How often the host looks without being woken.
 const TICK: Duration = Duration::from_secs(60);
 /// A nightly pass runs at most once in this long.
@@ -121,7 +146,9 @@ impl Memory {
     /// The env of a pass's run: only the memory tools, and its prompt.
     pub fn run_env(&self, chat_id: &str) -> Option<cypher_harness::MemoryRunEnv> {
         let chat = self.inner.workspace.chat(chat_id).ok().flatten()?;
-        chat.memory.as_ref()?;
+        // A topic's close pass runs on the bot tools instead
+        // (crate::bots::topics).
+        chat.memory.as_ref().filter(|m| m.topic.is_none())?;
         let reader = self.reader(chat_id)?;
         let root = reader.roots.first()?;
         Some(cypher_harness::MemoryRunEnv {
@@ -326,11 +353,12 @@ impl Memory {
                 untrusted_lines(&changes),
             )
         };
-        // The newest source's model, else the default.
-        let model = sources
-            .iter()
-            .filter_map(|c| c.config.as_ref())
-            .find_map(|c| c.model.clone());
+        // The newest source's runtime and model, else the default.
+        let (config, runtime) = pass_launch(
+            sources
+                .iter()
+                .find(|c| c.config.as_ref().is_some_and(|c| c.model.is_some())),
+        );
         let folder = self.inner.root.join(&store_id);
         crate::bots::make_private_dir(&folder)?;
         let now = Utc::now();
@@ -343,13 +371,7 @@ impl Memory {
             cwd: Some(folder.to_string_lossy().into_owned()),
             branch: None,
             checkout_id: None,
-            config: Some(ChatConfig {
-                harness: HarnessId::Pi,
-                model,
-                reasoning: None,
-                model_options: Default::default(),
-                sandbox: SandboxLevel::ReadOnly,
-            }),
+            config: Some(config),
             last_message_preview: None,
             last_message_at: None,
             created_at: now,
@@ -365,8 +387,9 @@ impl Memory {
                 store_id: store_id.clone(),
                 scope: scope.clone(),
                 pass_id: pass_id.clone(),
+                topic: None,
             }),
-            runtime: None,
+            runtime,
         };
         workspace.import_chat_row(&chat)?;
         self.inner.taint.track_usage(&chat.id);
@@ -539,6 +562,50 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pass runs where its source ran: a native Claude chat's pass on
+    /// Claude with its Claude Code model id, anything else on Pi.
+    #[test]
+    fn a_pass_runs_on_its_sources_runtime() {
+        let chat = |harness: HarnessId, model: &str, runtime: Option<&str>| {
+            let mut chat: Chat = serde_json::from_value(serde_json::json!({
+                "id": "c", "deviceId": "d", "createdAt": "2026-11-28T00:00:00Z",
+                "archived": false, "pinned": false,
+            }))
+            .unwrap();
+            chat.config = Some(ChatConfig {
+                harness,
+                model: Some(model.into()),
+                reasoning: Some(p::ReasoningLevel::High),
+                model_options: Default::default(),
+                sandbox: SandboxLevel::WorkspaceWrite,
+            });
+            chat.runtime = runtime.map(str::to_owned);
+            chat
+        };
+        let native = chat(
+            HarnessId::ClaudeCode,
+            "claude-haiku-5-5",
+            Some(p::CLAUDE_SDK_RUNTIME),
+        );
+        let (config, runtime) = pass_launch(Some(&native));
+        assert_eq!(config.harness, HarnessId::ClaudeCode);
+        assert_eq!(config.model.as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(config.sandbox, SandboxLevel::ReadOnly);
+        assert_eq!(config.reasoning, None);
+        assert_eq!(runtime.as_deref(), Some(p::CLAUDE_SDK_RUNTIME));
+        let pi = chat(HarnessId::Pi, "openai/gpt-5", None);
+        let (config, runtime) = pass_launch(Some(&pi));
+        assert_eq!(
+            (config.harness, config.model.as_deref(), runtime),
+            (HarnessId::Pi, Some("openai/gpt-5"), None)
+        );
+        let (config, runtime) = pass_launch(None);
+        assert_eq!(
+            (config.harness, config.model, runtime),
+            (HarnessId::Pi, None, None)
+        );
+    }
 
     #[test]
     fn the_pass_prompt_names_its_store_and_rules() {

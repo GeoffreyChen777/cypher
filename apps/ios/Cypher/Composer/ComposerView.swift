@@ -106,8 +106,11 @@ struct ComposerView: View {
     }
 
     private func loadCommands(force: Bool = false, refresh: Bool = false) async {
-        await commands.load(
-            deviceId: chat.deviceId, harness: harness, force: force, refresh: refresh, fetch: model.listCommands)
+        let (model, chatId) = (model, chat.id)
+        await commands.load(deviceId: chat.deviceId, harness: harness, force: force, refresh: refresh) {
+            deviceId, harness in
+            try await model.listCommands(deviceId: deviceId, harness: harness, chatId: chatId)
+        }
     }
 
     /// The `/` menu's list for the draft, nil while it's closed.
@@ -349,7 +352,13 @@ struct ComposerView: View {
             isPresented: $showPicker, selection: $pickerItems,
             maxSelectionCount: 8, matching: .images
         )
-        .onChange(of: text) { _, draft in noteComposing(draft) }
+        .onChange(of: text) { _, draft in
+            noteComposing(draft)
+            // A workspace's draft rides over a rollover to its next topic.
+            if !sideChat, chat.isWorkspaceChat, let botId = chat.bot?.botId {
+                TopicDraftCarry.shared.note(botId: botId, chatId: chat.id, text: draft)
+            }
+        }
         .onChange(of: pickerItems) { _, items in
             guard !items.isEmpty else { return }
             stage(items)

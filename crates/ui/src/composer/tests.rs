@@ -177,6 +177,7 @@ fn a_permission_prompt_in_a_slash_turn_stays_a_permission_prompt() {
         permission: Some(cypher_proto::PermissionPrompt {
             kind: cypher_proto::PermissionPromptKind::Escalate,
             tool_call_id: None,
+            card: None,
         }),
         ..question(
             "Run this command outside the sandbox?",

@@ -136,10 +136,21 @@ extension WorkspaceStore {
     /// longer deadline). Forwardable, so the host answers directly. `table:
     /// 1` asks for the engine's whole command table (docs/design/commands.md
     /// §2.4); an older host ignores it and sends its harness's list.
-    func slashCommands(deviceId: String, harness: String) async throws -> [SlashCommand] {
+    func slashCommands(deviceId: String, harness: String, chatId: String?) async throws -> [SlashCommand] {
         guard deviceOnline(deviceId) else { throw RelayError.hostOffline }
         return try await relayClient(for: deviceId)
-            .call(method: "ListCommands", params: ["harness": harness, "table": 1], timeoutSeconds: 20)
+            .call(
+                method: "ListCommands", params: Self.listCommandsParams(harness: harness, chatId: chatId),
+                timeoutSeconds: 20)
+    }
+
+    /// `ListCommands`' params, naming the composer's chat so the host greys
+    /// what that chat refuses and offers what only it allows (`/topic` in a
+    /// workspace's own chat; composer/slash.rs `list_commands_params`).
+    nonisolated static func listCommandsParams(harness: String, chatId: String?) -> [String: Any] {
+        var params: [String: Any] = ["harness": harness, "table": 1]
+        if let chatId { params["chatId"] = chatId }
+        return params
     }
 
     /// SearchFiles — `@` mention candidates in a chat's or space's checkout
@@ -201,6 +212,23 @@ extension WorkspaceStore {
         if let answer { params["answer"] = answer }
         let reply: Reply = try await relayClient(for: deviceId).call(method: "SetChatGoal", params: params)
         return GoalReply(reply: reply.reply ?? "", warning: reply.warning ?? false)
+    }
+
+    /// SearchWorkspaceHistory — a search over every topic of a workspace
+    /// chat, answered by its host (docs/design/workspace-segments.md §8.3).
+    func searchWorkspaceHistory(bot: Bot, query: String, limit: Int = 30) async throws -> TopicSearchReply {
+        guard deviceOnline(bot.hostDeviceId) else { throw RelayError.hostOffline }
+        return try await relayClient(for: bot.hostDeviceId).call(
+            method: "SearchWorkspaceHistory", params: ["botId": bot.id, "query": query, "limit": limit])
+    }
+
+    /// GetTopicDigest — the frozen digest a topic's agent started with.
+    func topicDigest(bot: Bot, chatId: String) async throws -> String? {
+        struct Reply: Decodable, Sendable { var text: String? }
+        guard deviceOnline(bot.hostDeviceId) else { throw RelayError.hostOffline }
+        let reply: Reply = try await relayClient(for: bot.hostDeviceId).call(
+            method: "GetTopicDigest", params: ["chatId": chatId])
+        return reply.text.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
     }
 
     /// NoteComposing — the owner is typing in the chat's composer.

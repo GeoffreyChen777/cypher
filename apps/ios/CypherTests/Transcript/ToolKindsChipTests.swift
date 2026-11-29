@@ -63,4 +63,22 @@ final class ToolKindsChipTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(claude, 27)
         XCTAssertGreaterThanOrEqual(twinned, 15)
     }
+
+    /// Rows that name their chip read so (cypher-ui `tool_kinds_chip_vectors`
+    /// checks the same rows).
+    func testRowsThatNameTheirChipReadSo() throws {
+        let url = try TestSupport.repoRoot().appendingPathComponent("protocol/vectors/tool-kinds-v1.json")
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let cases = try XCTUnwrap(root["cases"] as? [[String: Any]])
+        var named = 0
+        for (ix, vector) in cases.enumerated() {
+            guard let want = vector["chip"] as? [String: Any] else { continue }
+            named += 1
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let mine = try chip(try XCTUnwrap(vector["expect"]), id: "n\(ix)")
+            XCTAssertEqual(mine.label, want["label"] as? String, name)
+            XCTAssertEqual(mine.detail, want["detail"] as? String, name)
+        }
+        XCTAssertGreaterThanOrEqual(named, 4)
+    }
 }

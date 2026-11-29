@@ -55,6 +55,7 @@ fn harness(runs: Runs, hold: Arc<Notify>) -> TestHarness {
                 permission: Some(PermissionPrompt {
                     kind: PermissionPromptKind::Escalate,
                     tool_call_id: None,
+                    card: None,
                 }),
                 asked_by: None,
             }]);

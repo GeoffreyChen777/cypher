@@ -1823,6 +1823,9 @@ impl Shell {
                     this.open_find(sid, cx)
                 }
             }))
+            .on_action(cx.listener(|this, _: &SearchWorkspaceHistory, _, cx| {
+                this.board_history_key(cx);
+            }))
             // Transcript/diff text takes no focus: a drag there leaves focus
             // on this root, outside every input's Copy binding. Edit → Copy
             // dispatches the action here; ⌘C arrives as a raw key (a global

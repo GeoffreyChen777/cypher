@@ -71,6 +71,11 @@ pub struct RunHostContext {
     /// a running Pi's environment. `None` (discovery, a chat without a
     /// ledger) unsets it, so no danger runs on an explicit request there.
     pub owner_words: Option<String>,
+    /// A workspace chat's new topic: the chat grants the topic before it
+    /// had, as JSON (`CYPHER_PERMISSION_SEED`; docs/design/
+    /// workspace-segments.md §3.6). The permission extension imports them
+    /// once into a session that has none. `None` for every other run.
+    pub permission_seed: Option<String>,
     /// The task this run belongs to (`CYPHER_TASK_ID`; docs/design/
     /// permission-control.md §7.3.13): `workspace:<bot>` for a workspace's
     /// chat and threads, `workspace:<bot>/plan:<work>` for a plan's sessions

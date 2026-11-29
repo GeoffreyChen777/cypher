@@ -1,5 +1,5 @@
 {
- "about": "What each tool call a runtime reports becomes in Cypher's transcript: (runtime, tool name, input) -> ToolCall (crates/proto/src/agent.rs, serde form, `kind`-tagged). docs/design/runtimes.md §4. `runtime: \"pi\"` rows are checked against `pi_typed_call` (crates/harness/src/pi/wire.rs) by cypher-harness (`tool_kinds_vectors` in crates/harness/src/pi/tests.rs). `runtime: \"claude\"` rows (phase 2a) pin the Claude runtime's decoding: CC built-ins `Read` (file_path), `Glob`, `WebSearch`, `WebFetch`, `TodoWrite` (todos -> items, done = status \"completed\"; emitted under LIVE_PLAN_TOOL_ID, given as `toolCallId`), and `Artifact`/`ArtifactComments`/`ArtifactData` or any other CC name -> Unknown with the input minus keys starting `__`; a name starting `mcp__cypher__` is stripped and then decodes exactly as the Pi row of the bare name (`pi_typed_call`); any other `mcp__` name decodes against the run's `mcpServers` as on Pi. Every `runtime: \"claude\"` row names its `piTwin`: the Pi row whose `expect` is the same ToolCall, so the Claude tool shows the same chip as on Pi; `null` for a CC-only tool (WebFetch, TodoWrite, Artifact*, a CC built-in outside the allowlist, a WebSearch without a query), which shows its own kind's chip (an `unknown` one the generic tool chip with its name). The chip checks run on both clients: cypher-ui `tool_kinds_chip_vectors` (crates/ui/src/transcript/tests.rs) and iOS `ToolKindsChipTests` (apps/ios/CypherTests/Transcript/ToolKindsChipTests.swift). `mcpServers` are the owner's configured MCP servers (default none).",
+ "about": "What each tool call a runtime reports becomes in Cypher's transcript: (runtime, tool name, input) -> ToolCall (crates/proto/src/agent.rs, serde form, `kind`-tagged). docs/design/runtimes.md §4. `runtime: \"pi\"` rows are checked against `pi_typed_call` (crates/harness/src/pi/wire.rs) by cypher-harness (`tool_kinds_vectors` in crates/harness/src/pi/tests.rs). `runtime: \"claude\"` rows (phase 2a) pin the Claude runtime's decoding: CC built-ins `Read` (file_path), `Glob`, `WebSearch`, `WebFetch`, `TodoWrite` (todos -> items, done = status \"completed\"; emitted under LIVE_PLAN_TOOL_ID, given as `toolCallId`), and `Artifact`/`ArtifactComments`/`ArtifactData` or any other CC name -> Unknown with the input minus keys starting `__`; a name starting `mcp__cypher__` is stripped and then decodes exactly as the Pi row of the bare name (`pi_typed_call`); any other `mcp__` name decodes against the run's `mcpServers` as on Pi. Every `runtime: \"claude\"` row names its `piTwin`: the Pi row whose `expect` is the same ToolCall, so the Claude tool shows the same chip as on Pi; `null` for a CC-only tool (WebFetch, TodoWrite, Artifact*, a CC built-in outside the allowlist, a WebSearch without a query), which shows its own kind's chip (an `unknown` one the generic tool chip with its name). The chip checks run on both clients: cypher-ui `tool_kinds_chip_vectors` (crates/ui/src/transcript/tests.rs) and iOS `ToolKindsChipTests` (apps/ios/CypherTests/Transcript/ToolKindsChipTests.swift). `mcpServers` are the owner's configured MCP servers (default none). A row's optional `chip` is the chip both clients show for the call as the doc keeps it (`cypher_doc::sanitize_tool_call`): `label` and `detail` (cypher_proto::view::tool_chip_content; iOS `BotToolChips.swift`).",
  "cases": [
   {
    "name": "bash: the command",
@@ -313,6 +313,90 @@
       }
      ]
     }
+   }
+  },
+  {
+   "name": "record_decision: a decision tool",
+   "runtime": "pi",
+   "tool": "record_decision",
+   "input": {
+    "decision": "Merge when green",
+    "quote": "pr 给 main 没问题合并",
+    "supersedes": [
+     "d-1"
+    ]
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "record_decision",
+    "input": {
+     "decision": "Merge when green",
+     "quote": "pr 给 main 没问题合并",
+     "supersedes": [
+      "d-1"
+     ]
+    }
+   },
+   "chip": {
+    "label": "Decision recorded",
+    "detail": "Merge when green"
+   }
+  },
+  {
+   "name": "list_decisions: a decision tool",
+   "runtime": "pi",
+   "tool": "list_decisions",
+   "input": {
+    "query": "merge",
+    "includeInactive": true
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "list_decisions",
+    "input": {
+     "query": "merge",
+     "includeInactive": true
+    }
+   },
+   "chip": {
+    "label": "Checked decisions",
+    "detail": "\"merge\""
+   }
+  },
+  {
+   "name": "list_decisions without a query",
+   "runtime": "pi",
+   "tool": "list_decisions",
+   "input": {},
+   "expect": {
+    "kind": "unknown",
+    "name": "list_decisions",
+    "input": {}
+   },
+   "chip": {
+    "label": "Checked decisions",
+    "detail": ""
+   }
+  },
+  {
+   "name": "finish_topic: a close pass's tool",
+   "runtime": "pi",
+   "tool": "finish_topic",
+   "input": {
+    "title": "Release prep",
+    "summary": "Shipped 0.4.11."
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "finish_topic",
+    "input": {
+     "title": "Release prep",
+     "summary": "Shipped 0.4.11."
+    }
+   },
+   "chip": {
+    "label": "Summarized topic",
+    "detail": "Release prep"
    }
   },
   {
@@ -881,6 +965,66 @@
     }
    },
    "piTwin": "a bot tool: an extension tool"
+  },
+  {
+   "name": "a decision tool (mcp__cypher__record_decision): unknown record_decision",
+   "runtime": "claude",
+   "tool": "mcp__cypher__record_decision",
+   "input": {
+    "decision": "Merge when green",
+    "quote": "pr 给 main 没问题合并",
+    "supersedes": [
+     "d-1"
+    ]
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "record_decision",
+    "input": {
+     "decision": "Merge when green",
+     "quote": "pr 给 main 没问题合并",
+     "supersedes": [
+      "d-1"
+     ]
+    }
+   },
+   "piTwin": "record_decision: a decision tool"
+  },
+  {
+   "name": "a decision tool (mcp__cypher__list_decisions): unknown list_decisions",
+   "runtime": "claude",
+   "tool": "mcp__cypher__list_decisions",
+   "input": {
+    "query": "merge",
+    "includeInactive": true
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "list_decisions",
+    "input": {
+     "query": "merge",
+     "includeInactive": true
+    }
+   },
+   "piTwin": "list_decisions: a decision tool"
+  },
+  {
+   "name": "a close pass's tool (mcp__cypher__finish_topic): unknown finish_topic",
+   "runtime": "claude",
+   "tool": "mcp__cypher__finish_topic",
+   "input": {
+    "title": "Release prep",
+    "summary": "Shipped 0.4.11."
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "finish_topic",
+    "input": {
+     "title": "Release prep",
+     "summary": "Shipped 0.4.11."
+    }
+   },
+   "piTwin": "finish_topic: a close pass's tool"
   },
   {
    "name": "a memory tool (mcp__cypher__memory): unknown memory",

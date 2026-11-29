@@ -1896,6 +1896,7 @@ pub(super) fn test_bot(id: &str) -> cypher_proto::Bot {
         created_at: Utc::now(),
         plans: Default::default(),
         session_choice: Default::default(),
+        topics: Default::default(),
     }
 }
 
@@ -3239,6 +3240,440 @@ fn saved_dock_tabs_come_back_after_a_restart(cx: &mut gpui::TestAppContext) {
     });
 }
 
+// ---- A workspace chat in topics (docs/design/workspace-segments.md §8) ----
+
+fn topic_row(id: &str, seq: u32, state: &str) -> cypher_proto::BotSegment {
+    serde_json::from_value(serde_json::json!({
+        "id": id, "botId": "bob", "chatId": id.split(':').next().unwrap(), "seq": seq,
+        "state": state, "reason": "idle", "openedAt": 1_764_230_400_000_i64 + i64::from(seq),
+    }))
+    .unwrap()
+}
+
+/// A chat row of workspace bob: its current topic (`main`) or a closed one.
+fn topic_chat(id: &str, closed: bool) -> cypher_proto::Chat {
+    let mut marker = cypher_proto::BotChat::owner("bob");
+    if closed {
+        marker.thread = cypher_proto::BotThread::Segment;
+    }
+    cypher_proto::Chat {
+        cwd: Some("/data/bots/bob".into()),
+        bot: Some(marker),
+        ..test_chat(id, false)
+    }
+}
+
+fn entry(id: &str, role: cypher_doc::MessageRole, text: &str) -> cypher_doc::SessionMessageEntry {
+    cypher_doc::SessionMessageEntry {
+        id: id.into(),
+        role,
+        parts: vec![cypher_doc::MessagePart::Text {
+            id: format!("{id}-t"),
+            text: text.into(),
+            agent_text: None,
+        }],
+        ..crate::test_fixtures::entry()
+    }
+}
+
+/// Bob's chat moves on to topic 2 (closed topic 1 in the index).
+fn roll_bob_over(state: &Entity<AppState>, cx: &mut gpui::VisualTestContext) {
+    state.update(cx, |s, cx| {
+        let mut bot = test_bot("bob");
+        bot.chat_id = "bob-chat-2".into();
+        s.apply_bots(vec![bot]);
+        s.apply_chats(vec![
+            test_chat("a", false),
+            topic_chat("bob-chat", true),
+            topic_chat("bob-chat-2", false),
+        ]);
+        s.apply_bot_records(cypher_proto::BotRecords {
+            segments: vec![
+                topic_row("bob-chat", 1, "closed"),
+                topic_row("bob-chat-2", 2, "open"),
+            ],
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+}
+
+fn row_ids(
+    transcript: &Entity<crate::transcript::Transcript>,
+    cx: &mut gpui::VisualTestContext,
+) -> Vec<String> {
+    transcript.read_with(cx, |t, _| {
+        t.rows().iter().map(|r| r.id.to_string()).collect()
+    })
+}
+
+/// A rollover while the owner is typing: the board follows `Bot.chatId`,
+/// the draft moves into the new topic's composer, and the old topic is the
+/// newest folded card above the new one, after its divider.
+#[gpui::test]
+fn the_board_follows_a_rollover_with_the_draft(cx: &mut gpui::TestAppContext) {
+    let (shell, vcx, sid) = workspace_board(cx);
+    let composer = shell.read_with(vcx, |shell, _| shell.tiles.slots[&sid].composer.clone());
+    composer.update(vcx, |composer, cx| {
+        composer.seed_draft("bob-chat", "half a thought".into(), cx)
+    });
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+    roll_bob_over(&state, vcx);
+    assert_eq!(board_chat(&shell, vcx).as_deref(), Some("bob-chat-2"));
+    let (composer, transcript) = shell.read_with(vcx, |shell, _| {
+        let slot = &shell.tiles.slots[&shell.board.slot.unwrap()];
+        (slot.composer.clone(), slot.transcript.clone())
+    });
+    assert_eq!(
+        composer.read_with(vcx, |c, cx| c.current_draft(cx)),
+        "half a thought"
+    );
+    let ids = row_ids(&transcript, vcx);
+    assert_eq!(
+        ids.get(..2),
+        Some(
+            &[
+                "topic-card:bob-chat".to_string(),
+                "topic-divider:bob-chat-2".to_string()
+            ][..]
+        ),
+        "{ids:?}"
+    );
+    // The current topic's opening post draws nothing of its own.
+    let slot_state = shell.read_with(vcx, |shell, _| {
+        shell.tiles.slots[&shell.board.slot.unwrap()].state.clone()
+    });
+    slot_state.update(vcx, |s, cx| {
+        let post = cypher_doc::SessionMessageEntry {
+            id: "topic-bob-chat-2".into(),
+            role: cypher_doc::MessageRole::Assistant,
+            parts: vec![cypher_doc::MessagePart::Post {
+                id: "p".into(),
+                text: "New topic. The earlier conversation is in this workspace's history.".into(),
+                from: cypher_proto::BotPost::Topic {
+                    segment_id: "bob-chat-2".into(),
+                    prev_segment_id: Some("bob-chat".into()),
+                    reason: cypher_proto::SegmentReason::Idle,
+                },
+            }],
+            ..crate::test_fixtures::entry()
+        };
+        s.apply_transcript(vec![
+            post,
+            entry("m-1", cypher_doc::MessageRole::User, "hello again"),
+        ]);
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    let ids = row_ids(&transcript, vcx);
+    assert!(
+        ids.iter().all(|id| !id.starts_with("topic-bob-chat-2")),
+        "the post's text is not drawn: {ids:?}"
+    );
+    assert_eq!(ids.len(), 3, "{ids:?}");
+}
+
+/// Show conversation opens the earlier topic in the panel, read-only and
+/// loaded only then; a legacy range shows only its own entries; the panel
+/// moving on lets it go.
+#[gpui::test]
+fn an_earlier_topic_opens_read_only_in_the_panel(cx: &mut gpui::TestAppContext) {
+    use bots::PanelItem;
+    let (shell, vcx, _) = workspace_board(cx);
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+    roll_bob_over(&state, vcx);
+    // Nothing of the earlier topic is loaded before it is opened.
+    assert!(
+        shell
+            .read_with(vcx, |shell, _| shell.topic_peek_for_test("bob-chat"))
+            .is_none()
+    );
+    // The card's Show conversation (its click is the transcript's event).
+    let transcript = shell.read_with(vcx, |shell, _| {
+        shell.tiles.slots[&shell.board.slot.unwrap()]
+            .transcript
+            .clone()
+    });
+    transcript.update(vcx, |_, cx| {
+        cx.emit(crate::transcript::TranscriptEvent::OpenTopic {
+            segment_id: "bob-chat".into(),
+        })
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        shell.read_with(vcx, |shell, _| shell.board.panel.clone()),
+        Some(PanelItem::Topic("bob-chat".into()))
+    );
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    let (peek, view) = shell
+        .read_with(vcx, |shell, _| shell.topic_peek_for_test("bob-chat"))
+        .expect("loaded on open");
+    assert_eq!(
+        peek.read_with(vcx, |s, _| s.selected_chat.clone())
+            .as_deref(),
+        Some("bob-chat")
+    );
+    peek.update(vcx, |s, cx| {
+        s.apply_transcript(vec![
+            entry("m-1", cypher_doc::MessageRole::User, "first"),
+            entry("m-2", cypher_doc::MessageRole::Assistant, "second"),
+        ]);
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    assert!(!row_ids(&view, vcx).is_empty());
+
+    // A legacy range of an old chat: only its entries.
+    state.update(vcx, |s, cx| {
+        let mut chats = s.chats.clone();
+        chats.push(topic_chat("x0", true));
+        s.apply_chats(chats);
+        let mut records = s.bot_records.clone();
+        let mut range = topic_row("x0:2", 0, "closed");
+        range.range = Some(cypher_proto::SegmentRange {
+            from: "m-2".into(),
+            to: "m-3".into(),
+        });
+        records.segments.insert(0, range);
+        s.apply_bot_records(records);
+        cx.notify();
+    });
+    shell.update(vcx, |shell, cx| {
+        shell.show_panel(PanelItem::Topic("x0:2".into()), cx)
+    });
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    assert!(
+        shell
+            .read_with(vcx, |shell, _| shell.topic_peek_for_test("bob-chat"))
+            .is_none(),
+        "the topic panel let the other topic go"
+    );
+    let (peek, view) = shell
+        .read_with(vcx, |shell, _| shell.topic_peek_for_test("x0"))
+        .expect("the old chat");
+    peek.update(vcx, |s, cx| {
+        s.apply_transcript(
+            (1..=4)
+                .map(|i| entry(&format!("m-{i}"), cypher_doc::MessageRole::User, "x"))
+                .collect(),
+        );
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    let entries: std::collections::BTreeSet<String> = view.read_with(vcx, |t, _| {
+        t.rows().iter().map(|r| r.entry_id.to_string()).collect()
+    });
+    assert_eq!(
+        entries.into_iter().collect::<Vec<_>>(),
+        ["m-2".to_string(), "m-3".to_string()]
+    );
+}
+
+/// A history hit in an earlier topic opens it and lands on the entry with
+/// the words highlighted; one in the current topic scrolls the chat.
+#[gpui::test]
+fn a_history_hit_opens_its_topic_at_the_entry(cx: &mut gpui::TestAppContext) {
+    use bots::PanelItem;
+    let (shell, vcx, _) = workspace_board(cx);
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+    roll_bob_over(&state, vcx);
+    shell.update(vcx, |shell, cx| shell.open_history(cx));
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    assert_eq!(
+        shell.read_with(vcx, |shell, _| shell.board.panel.clone()),
+        Some(PanelItem::History)
+    );
+    // The host's search answered (the RPC itself is the engine's): a hit
+    // in topic 1 opens it and lands there once its doc arrives.
+    let segments = state.read_with(vcx, |s, _| s.bot_records.segments.clone());
+    let hit: bots::history::TopicHit = serde_json::from_value(serde_json::json!({
+        "segmentId": "bob-chat", "chatId": "bob-chat", "seq": 1, "entryId": "m-7",
+        "at": 1, "role": "user", "excerpt": "merge when green", "matches": [[0, 5]], "score": -1.0,
+    }))
+    .unwrap();
+    let target = bots::history::jump_target(&hit, &segments, "bob-chat-2");
+    assert!(!target.current);
+    shell.update(vcx, |shell, cx| {
+        shell.jump_to_entry(target, Some("merge".into()), cx)
+    });
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    assert_eq!(
+        shell.read_with(vcx, |shell, _| shell.board.panel.clone()),
+        Some(PanelItem::Topic("bob-chat".into()))
+    );
+    let (peek, view) = shell
+        .read_with(vcx, |shell, _| shell.topic_peek_for_test("bob-chat"))
+        .unwrap();
+    peek.update(vcx, |s, cx| {
+        s.apply_transcript(
+            (1..=9)
+                .map(|i| {
+                    let text = if i == 7 { "merge when green" } else { "filler" };
+                    entry(&format!("m-{i}"), cypher_doc::MessageRole::User, text)
+                })
+                .collect(),
+        );
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    view.read_with(vcx, |t, _| {
+        assert!(!t.is_pinned(), "landed on the hit, not the bottom");
+        assert!(t.find_open());
+        assert_eq!(t.find_status().1, 1, "the words are highlighted");
+    });
+}
+
+/// The Decisions page: Edit sends the owner's rewording, an empty one is
+/// refused; Undo and Restore send the owner's undo field; a replaced
+/// decision sits folded under the one that replaced it.
+#[gpui::test]
+fn the_decisions_page_edits_undoes_and_restores(cx: &mut gpui::TestAppContext) {
+    use bots::PanelItem;
+    let (shell, vcx, _) = workspace_board(cx);
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+    let decision = |id: &str, at: i64, extra: serde_json::Value| -> cypher_proto::BotDecision {
+        let mut fields = serde_json::json!({
+            "id": id, "botId": "bob", "at": at, "recordedAt": at, "text": format!("decision {id}"),
+            "words": "words", "segmentId": "bob-chat", "chatId": "bob-chat", "entryId": "m-1",
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            fields[k] = v.clone();
+        }
+        serde_json::from_value(fields).unwrap()
+    };
+    state.update(vcx, |s, cx| {
+        s.apply_bot_records(cypher_proto::BotRecords {
+            decisions: vec![
+                decision("d1", 10, serde_json::json!({})),
+                decision("d0", 5, serde_json::json!({"supersededBy": "d1"})),
+                decision(
+                    "d2",
+                    12,
+                    serde_json::json!({"undo": {"undone": true, "at": 20}}),
+                ),
+            ],
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    shell.update(vcx, |shell, cx| {
+        shell.open_panel(PanelItem::Decisions(None), cx);
+        shell.settle_panel_for_test();
+        shell.board_calls_for_test();
+    });
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    // The replaced one and the undone one are folded away.
+    assert!(vcx.debug_bounds("decision-edit-d1").is_some());
+    assert!(vcx.debug_bounds("decision-edit-d0").is_none());
+    assert!(vcx.debug_bounds("decision-restore-d2").is_none());
+
+    let click = |key: &'static str, vcx: &mut gpui::VisualTestContext| {
+        let bounds = vcx.debug_bounds(key).unwrap_or_else(|| panic!("no {key}"));
+        vcx.simulate_click(bounds.center(), Default::default());
+        vcx.run_until_parked();
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+    };
+    click("decision-edit-d1", vcx);
+    let (editing, input) = shell
+        .read_with(vcx, |shell, _| shell.decision_edit_for_test())
+        .unwrap();
+    assert_eq!(editing, "d1");
+    assert_eq!(
+        input.read_with(vcx, |i, _| i.text().to_string()),
+        "decision d1"
+    );
+    // The field has the focus (typing goes there, not into the chat's
+    // composer), and Enter saves.
+    assert!(
+        vcx.update(|window, cx| input.focus_handle(cx).is_focused(window)),
+        "Edit focuses the field"
+    );
+    let enter = |vcx: &mut gpui::VisualTestContext| {
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+    };
+    input.update(vcx, |i, cx| i.set_text("   ", cx));
+    enter(vcx);
+    assert!(
+        shell
+            .read_with(vcx, |shell, _| shell.decision_edit_for_test())
+            .is_some(),
+        "an empty edit is refused and stays open"
+    );
+    input.update(vcx, |i, cx| {
+        i.set_text("Merge when green, then release", cx)
+    });
+    enter(vcx);
+    assert!(
+        shell
+            .read_with(vcx, |shell, _| shell.decision_edit_for_test())
+            .is_none(),
+        "Enter saved and closed the field"
+    );
+    click("decision-undo-d1", vcx);
+    // Restore lives under the folded "Undone"; the replaced one under its
+    // successor.
+    assert!(vcx.debug_bounds("decision-restore-d2").is_none());
+    click("decisions-undone", vcx);
+    click("decision-restore-d2", vcx);
+    click("decision-replaced-d1", vcx);
+    assert!(vcx.debug_bounds("decision-open-d0").is_some());
+    assert!(
+        vcx.debug_bounds("decision-edit-d0").is_none(),
+        "a replaced decision is history: no Edit or Undo"
+    );
+    let calls: Vec<serde_json::Value> = shell.update(vcx, |shell, _| {
+        shell
+            .board_calls_for_test()
+            .into_iter()
+            .filter(|(method, _)| method == cypher_rpc::methods::MUTATE)
+            .map(|(_, params)| params)
+            .collect()
+    });
+    assert_eq!(
+        calls,
+        vec![
+            serde_json::json!({
+                "op": "editBotDecision", "decisionId": "d1",
+                "text": "Merge when green, then release",
+            }),
+            serde_json::json!({"op": "undoBotDecision", "decisionId": "d1", "undone": true}),
+            serde_json::json!({"op": "undoBotDecision", "decisionId": "d2", "undone": false}),
+        ]
+    );
+}
+
+/// New topic sends `/topic` from the workspace chat's composer.
+#[gpui::test]
+fn new_topic_sends_the_topic_command(cx: &mut gpui::TestAppContext) {
+    let (shell, vcx, _) = workspace_board(cx);
+    shell.update(vcx, |shell, _| {
+        shell.board_calls_for_test();
+    });
+    let button = vcx
+        .debug_bounds("bot-header-new-topic")
+        .expect("the header's New topic");
+    vcx.simulate_click(button.center(), Default::default());
+    vcx.run_until_parked();
+    let calls = shell.update(vcx, |shell, _| shell.board_calls_for_test());
+    assert!(
+        calls.contains(&("send".to_string(), serde_json::json!("/topic"))),
+        "{calls:?}"
+    );
+}
+
 /// A workspace routine's question answered in its Needs you card, whatever
 /// it takes (docs/design/commands.md §13): one pick, the comment after it, a
 /// typed answer, several picks, a batch stepped through page by page; a
@@ -3767,6 +4202,7 @@ fn a_routine_question_of_every_kind_is_answered_in_its_needs_you_card(
         sent_at: None,
         dismissed: false,
         author: None,
+        forwarded_from: None,
     };
     shell.update(vcx, |shell, _| shell.seed_sent_answer("t1", "r8", "cmd-8"));
     ask(
@@ -3782,5 +4218,45 @@ fn a_routine_question_of_every_kind_is_answered_in_its_needs_you_card(
     assert_eq!(
         note.as_deref(),
         Some("No longer waiting: the running turn is no longer waiting on this question")
+    );
+
+    // 8. A permission prompt with the policy's card (permission-card-v1
+    // row 1): its sections over the same buttons, the fold shut until
+    // clicked, titled by its consequence; without a card, today's parse.
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/permission-card-v1.json"
+    ))
+    .unwrap();
+    let row = |ix: usize| {
+        let case = &vectors["cases"][ix];
+        let text = case["question"].as_str().unwrap().to_owned();
+        UserInputQuestion {
+            id: "p".into(),
+            header: text.clone(),
+            question: text,
+            options: serde_json::from_value(case["options"].clone()).unwrap(),
+            multi_select: false,
+            permission: Some(serde_json::from_value(case["permission"].clone()).unwrap()),
+            asked_by: None,
+        }
+    };
+    ask(vcx, "r9", vec![row(0)], false, vec![]);
+    assert!(shown(vcx, "ask-t1-card"), "the card's sections");
+    assert!(!shown(vcx, "ask-t1-details"), "folded");
+    click(vcx, "ask-t1-fold");
+    assert!(shown(vcx, "ask-t1-details"), "the full command");
+    click(vcx, "ask-t1-fold");
+    assert!(!shown(vcx, "ask-t1-details"), "folded again");
+    let headline = shell.update(vcx, |shell, cx| shell.needs_card_headline("t1", cx));
+    assert_eq!(headline.as_deref(), Some("把 .env 发到 httpbin.org"));
+    // The fallback row: no card, the rows of today's parse.
+    let fallback = vectors["cases"].as_array().unwrap().len() - 1;
+    ask(vcx, "r10", vec![row(fallback)], false, vec![]);
+    assert!(!shown(vcx, "ask-t1-card"));
+    assert!(!shown(vcx, "ask-t1-fold"));
+    let headline = shell.update(vcx, |shell, cx| shell.needs_card_headline("t1", cx));
+    assert_eq!(
+        headline.as_deref(),
+        Some("Run this command outside the sandbox?")
     );
 }

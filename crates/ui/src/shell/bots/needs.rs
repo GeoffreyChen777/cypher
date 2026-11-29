@@ -22,6 +22,7 @@ use super::panel::{PanelHead, PanelItem};
 use super::*;
 use crate::command_outcome::{AnswerOutcome, Outcome, answer_outcome};
 use crate::composer::permission_card::{self, FactKind, OptionRole};
+use crate::composer::permission_draw::{self, NEEDS_SIZES};
 use crate::kit::theme::MonoStyled;
 use cypher_proto::{NeedsYou, UserInputQuestion};
 
@@ -290,6 +291,20 @@ fn need_items(state: &crate::state::AppState, bot: &Bot, needs: Vec<Need>) -> Ve
 
 /// What a question asks, as its card says it: the prompt's headline and
 /// the context under it.
+/// What a question card is titled by: a permission card's consequence
+/// (design §6.1); a permission prompt without one, its parsed question; else
+/// the question.
+fn asking_headline(question: &UserInputQuestion) -> String {
+    if let Some(card) = question.permission.as_ref().and_then(|p| p.card.as_ref()) {
+        return permission_card::plain(&permission_card::card_view(card).title);
+    }
+    let prompt = question_text(question);
+    match permission_card::parse(question, &prompt) {
+        Some(request) => request.question,
+        None => prompt,
+    }
+}
+
 fn question_text(question: &UserInputQuestion) -> String {
     if question.question.trim().is_empty() {
         question.header.clone()
@@ -1057,7 +1072,7 @@ impl Shell {
                 Some((request_id, questions)) => self.board.answered.get(request_id).map(|sent| {
                     let outcome = Outcome::of(state.commands(), sent.command_id.as_deref());
                     (
-                        questions.first().map(question_text),
+                        questions.first().map(asking_headline),
                         answer_outcome(Some(outcome), false),
                     )
                 }),
@@ -1088,6 +1103,18 @@ impl Shell {
         self.asking_state(chat_id, cx)
             .2
             .and_then(|(_, shown)| shown.text())
+    }
+
+    /// What the card of `chat_id`'s open question is titled by, for tests.
+    #[cfg(test)]
+    pub(in crate::shell) fn needs_card_headline(
+        &mut self,
+        chat_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let (_, questions) = self.asking_state(chat_id, cx).0?;
+        let question = questions.first()?;
+        Some(asking_headline(question))
     }
 
     /// A session's question as its card: a permission prompt with what it
@@ -1300,6 +1327,73 @@ impl Shell {
                 .child(div().flex_1())
                 .children(broader)
                 .children(primary);
+            // The policy's card, when the Runtime sends one (design §6.1):
+            // its sections over the same buttons, titled by its consequence.
+            if let Some(card) = question
+                .permission
+                .as_ref()
+                .and_then(|prompt| prompt.card.as_ref())
+                .map(permission_card::card_view)
+            {
+                let open = self.board.permission_folds.contains(&request_id);
+                let toggle = request_id.clone();
+                let fold = permission_draw::fold_row(
+                    SharedString::from(format!("{key}-fold")),
+                    &card,
+                    open,
+                    NEEDS_SIZES,
+                    theme,
+                )
+                .debug_selector({
+                    let key = format!("{key}-fold");
+                    move || key
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.board.permission_folds.remove(&toggle) {
+                        this.board.permission_folds.insert(toggle.clone());
+                    }
+                    cx.notify();
+                }));
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .mt(px(6.0))
+                            .debug_selector({
+                                let key = format!("{key}-card");
+                                move || key
+                            })
+                            .child(permission_draw::card_head(
+                                &card,
+                                false,
+                                NEEDS_SIZES,
+                                None,
+                                theme,
+                            )),
+                    )
+                    .child(fold)
+                    .when(open, |el| {
+                        el.child(
+                            permission_draw::fold_body(
+                                &card,
+                                NEEDS_SIZES,
+                                Some(BLOCK_LINES),
+                                None,
+                                theme,
+                            )
+                            .debug_selector({
+                                let key = format!("{key}-details");
+                                move || key
+                            }),
+                        )
+                    })
+                    .child(buttons);
+                return NeedContent {
+                    title: asking_headline(&question),
+                    body,
+                };
+            }
             let body = div()
                 .flex()
                 .flex_col()
@@ -1330,7 +1424,7 @@ impl Shell {
                 .children(block)
                 .child(buttons);
             return NeedContent {
-                title: request.question,
+                title: asking_headline(&question),
                 body,
             };
         }

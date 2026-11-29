@@ -566,7 +566,19 @@ test("ssh: fails in the sandbox; approving the key files doesn't change that; es
       { outcome: "outside", scope: "always", purpose: "Sign in to the test server" },
       { outcome: "outside", scope: "rule", rule: "ssh …", purpose: "Sign in to the test server" },
     ]);
-    for (const dialog of dialogs) assert.match(dialog.title.split("\n").at(-1), /^cypher-permission: \{"kind":"(access|escalate)","toolCallId":"[^"]+"\}$/);
+    // The mark line, through Pi's RPC title as the harness reads it (wire.rs `permission_prompt`): the kind, the call,
+    // and the permission card (docs/design/permission-card.md §2), whole on one line.
+    for (const dialog of dialogs) {
+      const line = dialog.title.split("\n").at(-1);
+      assert.match(line, /^cypher-permission: \{"kind":"(access|escalate)","toolCallId":"[^"]+","card":\{.*\}\}$/);
+      const { card } = JSON.parse(line.slice("cypher-permission: ".length));
+      assert.equal(card.version, 1);
+      assert.ok(card.text.en.title.length && card.text.zh.title.length, "both languages");
+    }
+    const card = (at) => JSON.parse(dialogs[at].title.split("\n").at(-1).slice("cypher-permission: ".length)).card;
+    assert.deepEqual([card(0).category, card(0).text.en.title.map((segment) => segment.text).join("")], ["sensitive-read", "Access ~/.ssh"]);
+    assert.equal(card(1).text.en.title[0].text, "Run ");
+    assert.deepEqual(card(1).lasting, { option: "Always in app", scope: "project", patterns: ["ssh …"] });
   } finally {
     sshd.stop();
     writeFileSync(join(agentDir, "permissions.json"), enabledConfig);

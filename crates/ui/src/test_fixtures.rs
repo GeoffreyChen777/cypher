@@ -103,6 +103,7 @@ pub fn bot() -> Bot {
         created_at: DateTime::<Utc>::UNIX_EPOCH,
         plans: Default::default(),
         session_choice: Default::default(),
+        topics: Default::default(),
     }
 }
 

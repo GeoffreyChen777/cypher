@@ -77,8 +77,16 @@ impl Shell {
         let Some(chat) = state.selected_chat_row() else {
             return false;
         };
-        chat.bot.as_ref().is_some_and(|marker| marker.is_main())
-            && chat.last_message_at.is_none()
+        chat.bot.as_ref().is_some_and(|marker| {
+            // A new topic of a workspace with history is not a new
+            // workspace: its earlier topics lead it instead.
+            marker.is_main()
+                && !state
+                    .bot_records
+                    .segments
+                    .iter()
+                    .any(|s| s.bot_id == marker.bot_id && s.chat_id != chat.id)
+        }) && chat.last_message_at.is_none()
             && state.transcript.is_empty()
             && state.pending_echoes().is_empty()
             && !slot.composer.read(cx).is_sending()
@@ -260,6 +268,7 @@ mod tests {
             created_at: Utc::now(),
             plans: Default::default(),
             session_choice: Default::default(),
+            topics: Default::default(),
         }
     }
 

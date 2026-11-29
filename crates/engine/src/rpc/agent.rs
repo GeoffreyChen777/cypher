@@ -62,8 +62,10 @@ impl AgentRpc {
         }
     }
 
-    /// `BotTool` speaks for a workspace's chat hosted on this device (its
-    /// handler resolves the workspace and enforces its scope).
+    /// `BotTool` speaks for a workspace's chat hosted on this device, or for
+    /// a topic's close pass there (its `record_decision` and `finish_topic`;
+    /// docs/design/workspace-segments.md §7.4). The handler resolves the
+    /// workspace and enforces its scope; a pass gets its two tools only.
     fn require_local_bot_chat(&self, params: &Value) -> Result<(), RpcError> {
         let chat_id = params
             .get("chatId")
@@ -71,7 +73,8 @@ impl AgentRpc {
             .ok_or_else(|| RpcError::BadParams("chatId required".into()))?;
         match self.inner.workspace.chat(chat_id).map_err(failed)? {
             Some(chat)
-                if chat.bot.as_ref().is_some_and(|bot| bot.is_bot_thread())
+                if (chat.bot.as_ref().is_some_and(|bot| bot.is_bot_thread())
+                    || chat.memory.as_ref().is_some_and(|m| m.topic.is_some()))
                     && chat.device_id == self.inner.doc_host.device_id() =>
             {
                 Ok(())

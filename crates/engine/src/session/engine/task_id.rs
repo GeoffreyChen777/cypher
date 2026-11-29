@@ -255,6 +255,7 @@ mod tests {
             store_id: "s".into(),
             scope: cypher_proto::MemoryScope::You,
             pass_id: "p".into(),
+            topic: None,
         });
         assert_eq!(task_id(&pass, &records(), |_| None), None);
     }

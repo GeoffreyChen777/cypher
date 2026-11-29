@@ -268,6 +268,15 @@ impl Bots {
         tool: &str,
         mut arguments: serde_json::Value,
     ) -> Result<String, EngineError> {
+        // A workspace chat's topics tools (decisions, a close pass's
+        // finish_topic): the current topic or a close pass may call them.
+        {
+            let mut plain = arguments.clone();
+            without_call_id(&mut plain);
+            if let Some(answer) = self.topics_tool(chat_id, tool, &plain).await {
+                return answer;
+            }
+        }
         // The tracks' own tools first (coordination, memory, network); each
         // checks the thread and the bot's capabilities per call (§4.4).
         if let Some((chat, marker)) = self.thread(chat_id)? {

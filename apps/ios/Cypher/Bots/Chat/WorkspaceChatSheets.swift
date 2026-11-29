@@ -71,9 +71,9 @@ extension BotPage {
     /// height. Lists and the overview open at half height.
     var wantsFullHeight: Bool {
         switch self {
-        case .overview, .needsYou, .work, .routines, .projects, .activity, .connections, .memory: false
+        case .overview, .needsYou, .work, .routines, .projects, .activity, .connections, .memory, .decisions: false
         case .workItem, .approval, .asking, .routine, .routineForm, .project, .connection, .exchange, .connect,
-            .memoryFile, .post:
+            .memoryFile, .post, .topic:
             true
         }
     }

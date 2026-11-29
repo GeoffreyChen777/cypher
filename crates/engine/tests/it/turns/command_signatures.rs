@@ -87,6 +87,7 @@ fn run(id: &str, issued_by: &str, prompt: &str) -> SessionCommandEntry {
         sent_at: None,
         dismissed: false,
         author: None,
+        forwarded_from: None,
     }
 }
 

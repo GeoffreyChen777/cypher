@@ -484,6 +484,10 @@ enum BotPost: Hashable, Sendable {
     /// A plan's end: `outcome` is done, failed or stopped; the post's text
     /// is its result.
     case work(workId: String, title: String, outcome: WorkState, startedAt: Int64?, endedAt: Int64)
+    /// The post that opens a topic (docs/design/workspace-segments.md
+    /// §3.4): this app draws a divider instead of its text, which is for
+    /// shipped builds.
+    case topic(segmentId: String, prevSegmentId: String?, reason: SegmentReason)
     /// A source from a newer engine: shown as plain text.
     case unknown
 
@@ -497,6 +501,7 @@ enum BotPost: Hashable, Sendable {
 extension BotPost: Codable {
     private enum CodingKeys: String, CodingKey {
         case kind, routineId, name, outcome, runAt, threadChatId, workId, title, startedAt, endedAt
+        case segmentId, prevSegmentId, reason
     }
 
     init(from decoder: Decoder) throws {
@@ -516,6 +521,11 @@ extension BotPost: Codable {
                 outcome: try c.decode(WorkState.self, forKey: .outcome),
                 startedAt: try c.decodeIfPresent(Int64.self, forKey: .startedAt),
                 endedAt: try c.decode(Int64.self, forKey: .endedAt))
+        case "topic":
+            self = .topic(
+                segmentId: try c.decode(String.self, forKey: .segmentId),
+                prevSegmentId: try c.decodeIfPresent(String.self, forKey: .prevSegmentId),
+                reason: try c.decode(.reason, or: .first))
         default:
             self = .unknown
         }
@@ -538,6 +548,11 @@ extension BotPost: Codable {
             try c.encode(outcome, forKey: .outcome)
             try c.encodeIfPresent(startedAt, forKey: .startedAt)
             try c.encode(endedAt, forKey: .endedAt)
+        case .topic(let segmentId, let prevSegmentId, let reason):
+            try c.encode("topic", forKey: .kind)
+            try c.encode(segmentId, forKey: .segmentId)
+            try c.encodeIfPresent(prevSegmentId, forKey: .prevSegmentId)
+            try c.encode(reason, forKey: .reason)
         case .unknown:
             try c.encode("unknown", forKey: .kind)
         }

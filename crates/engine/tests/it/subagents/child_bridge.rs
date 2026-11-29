@@ -1045,6 +1045,7 @@ fn asking_rig() -> AskingRig {
                 permission: Some(cypher_proto::PermissionPrompt {
                     kind: cypher_proto::PermissionPromptKind::Access,
                     tool_call_id: Some("child-call".into()),
+                    card: Some(sample_card()),
                 }),
                 asked_by: None,
             }]);
@@ -1081,6 +1082,22 @@ fn pi_run(prompt: &str) -> cypher_doc::SessionCommandPayload {
 }
 
 /// The open question in `chat`'s transcript: its request id and questions.
+/// A permission card as the policy sends it (protocol/vectors/permission-card-v1.json,
+/// the file tool's sensitive read): it rides the question wherever the question goes.
+fn sample_card() -> cypher_proto::PermissionCard {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../protocol/vectors/permission-card-v1.json"
+    ))
+    .unwrap();
+    let row = vectors["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["permission"]["kind"] == "access")
+        .expect("an access row");
+    serde_json::from_value(row["permission"]["card"].clone()).unwrap()
+}
+
 fn open_question(
     core: &EngineCore,
     chat: &str,
@@ -1486,8 +1503,17 @@ async fn a_question_forwarded_into_an_ended_parent_stays_asking() {
     .await;
 
     let child_id = start(core, "run-1", PARENT).await.expect("start ok");
-    let (mirror_id, _) =
+    let (mirror_id, mirrored) =
         support::wait_for_some("forwarded question", || open_question(core, PARENT)).await;
+    // The permission card rides the question into its mirror in the root's doc (what
+    // Needs you and the phone read, docs/design/permission-card.md §2).
+    let card = |questions: &[cypher_proto::UserInputQuestion]| {
+        questions[0]
+            .permission
+            .as_ref()
+            .and_then(|prompt| prompt.card.clone())
+    };
+    assert_eq!(card(&mirrored), Some(sample_card()));
     support::wait_for(
         || {
             core.sessions

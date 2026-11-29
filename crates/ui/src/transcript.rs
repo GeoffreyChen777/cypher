@@ -77,6 +77,8 @@ use render::*;
 mod comments;
 mod progress;
 mod recovery;
+mod topic_card;
+pub use topic_card::{TopicDigest, topic_card};
 mod translation_cue;
 mod turn_changes;
 
@@ -140,9 +142,10 @@ pub const ATT_STRIP_H: f32 = ATT_THUMB_H + 10.0;
 /// What [`Transcript::sync`] last built rows from: the state's transcript
 /// revision, the selected chat, the attachment devices, the tool call cap,
 /// the chat's plans ([`bot_plan::plans_key`]), the memory cards
-/// ([`memory_card::MemoryCards`]) and the address of the host's command
-/// catalog ([`crate::slash_command::KnownCommands`]; 0 for none).
-type SyncedRevision = (u64, Option<String>, Vec<String>, u32, u64, u64, usize);
+/// ([`memory_card::MemoryCards`]), the address of the host's command
+/// catalog ([`crate::slash_command::KnownCommands`]; 0 for none) and the
+/// earlier topics leading a workspace chat ([`topic_card`]; 0 for none).
+type SyncedRevision = (u64, Option<String>, Vec<String>, u32, u64, u64, usize, u64);
 
 struct CachedRows {
     fingerprint: u64,
@@ -401,6 +404,9 @@ pub struct Transcript {
     /// rows were built with: which user rows ran as slash commands.
     known_commands: Option<Arc<crate::slash_command::CommandNames>>,
     memory_busy: std::collections::HashSet<String>,
+    /// A workspace chat's earlier topics ([`topic_card`]): open summaries
+    /// and digests, a pending reveal, a legacy range's bounds.
+    topics: topic_card::TopicUi,
     memory_errors: HashMap<String, SharedString>,
     /// In-chat find (⌘F). `None` while the find bar is closed — the shell
     /// renders the bar from this, so the two can never disagree about
@@ -642,6 +648,7 @@ impl Transcript {
             memory_cards: Default::default(),
             plan_calls: Default::default(),
             known_commands: None,
+            topics: Default::default(),
             memory_busy: Default::default(),
             memory_errors: HashMap::new(),
             find: None,

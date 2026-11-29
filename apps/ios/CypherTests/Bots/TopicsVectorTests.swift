@@ -1,0 +1,181 @@
+// A workspace chat in topics (docs/design/workspace-segments.md) against
+// protocol/vectors/workspace-topics-v1.json — the same sections the
+// engine (crates/proto/tests/topics_vectors.rs) and the desktop
+// (transcript/topic_card.rs, shell/bots/history.rs) read: rows as written
+// and what a reader derives, markers and posts, the timeline, the
+// decisions' order, where a search hit opens.
+
+import XCTest
+
+@testable import Cypher
+
+final class TopicsVectorTests: XCTestCase {
+    private func vector() throws -> [String: Any] {
+        let url = try TestSupport.repoRoot().appendingPathComponent("protocol/vectors/workspace-topics-v1.json")
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+    }
+
+    private func decode<T: Decodable>(_ type: T.Type, _ value: Any) throws -> T {
+        try JSONDecoder().decode(
+            T.self, from: JSONSerialization.data(withJSONObject: value, options: .fragmentsAllowed))
+    }
+
+    private func cases(_ section: String) throws -> [[String: Any]] {
+        try XCTUnwrap(try vector()[section] as? [[String: Any]], section)
+    }
+
+    func testRows() throws {
+        for row in try cases("rows") {
+            let name = try XCTUnwrap(row["name"] as? String)
+            let expect = try XCTUnwrap(row["expect"] as? [String: Any])
+            let fields = try XCTUnwrap(row["fields"])
+            switch row["kind"] as? String {
+            case "botSegments":
+                let segment = try decode(BotSegment.self, fields)
+                XCTAssertEqual(segment.cardTitle, expect["cardTitle"] as? String, name)
+                XCTAssertEqual(TopicCardModel(segment, decisions: []).title, expect["cardTitle"] as? String, name)
+                if let state = expect["state"] as? String { XCTAssertEqual(segment.state.rawValue, state, name) }
+                if let reason = expect["reason"] as? String { XCTAssertEqual(segment.reason.rawValue, reason, name) }
+                if let summary = expect["summaryState"] as? String {
+                    XCTAssertEqual(segment.summaryState.rawValue, summary, name)
+                }
+            case "botDecisions":
+                let decision = try decode(TopicDecision.self, fields)
+                XCTAssertEqual(decision.shownText, expect["shownText"] as? String, name)
+                XCTAssertEqual(decision.isActive, expect["active"] as? Bool, name)
+                if let source = expect["source"] as? String { XCTAssertEqual(decision.source.rawValue, source, name) }
+            default:
+                XCTFail("\(name): kind")
+            }
+        }
+    }
+
+    func testThreadsAndPosts() throws {
+        for thread in try cases("threads") {
+            let name = try XCTUnwrap(thread["name"] as? String)
+            let expect = try XCTUnwrap(thread["expect"] as? [String: Any])
+            let marker = try decode(BotChatMarker.self, try XCTUnwrap(thread["bot"]))
+            XCTAssertEqual(marker.isMain, expect["isMain"] as? Bool, name)
+            XCTAssertEqual(marker.isBotThread, expect["isBotThread"] as? Bool, name)
+            XCTAssertEqual(marker.thread == .segment, expect["thread"] as? String == "segment", name)
+            var chat = Chat(id: "c", deviceId: "d", archived: false, createdAt: 0)
+            chat.bot = marker
+            // A closed topic is history: read-only, never the workspace chat.
+            XCTAssertEqual(chat.isWorkspaceChat, expect["isMain"] as? Bool, name)
+            XCTAssertEqual(chat.isReadOnlyThread, !(expect["isMain"] as? Bool ?? true), name)
+        }
+        for post in try cases("posts") {
+            let name = try XCTUnwrap(post["name"] as? String)
+            let part = try XCTUnwrap(post["part"] as? [String: Any])
+            let from = try decode(BotPost.self, try XCTUnwrap(part["from"]))
+            let expect = try XCTUnwrap(post["expect"] as? [String: Any])
+            guard case .topic(let segmentId, _, _) = from else { return XCTFail("\(name): not a topic post") }
+            XCTAssertEqual(segmentId, expect["divider"] as? String, name)
+            XCTAssertEqual(expect["showText"] as? Bool, false)
+            XCTAssertNil(BotPostNotice(from), "\(name): no result card")
+            // It draws no row: the divider stands in for its text.
+            let entry = MessageEntry.fixture(
+                "topic-\(segmentId)", parts: [.post(id: "p", text: part["text"] as? String ?? "", from: from)],
+                createdAt: 5)
+            let rows = buildRows([entry])
+            XCTAssertTrue(rows.isEmpty, "\(name): \(rows.map(\.id))")
+            XCTAssertEqual(Topics.openingPost([entry], chatId: segmentId)?.at, 5)
+        }
+    }
+
+    func testTimeline() throws {
+        for vector in try cases("timeline") {
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let bot = try XCTUnwrap(vector["bot"] as? [String: Any])
+            let botId = try XCTUnwrap(bot["id"] as? String)
+            let chatId = try XCTUnwrap(bot["chatId"] as? String)
+            let segments = try decode([BotSegment].self, try XCTUnwrap(vector["segments"]))
+            let got: [[String]] = Topics.timeline(botId: botId, chatId: chatId, segments: segments).map {
+                switch $0 {
+                case .card(let id): ["card", id]
+                case .divider(let id): ["divider", id]
+                case .current(let id): ["current", id]
+                }
+            }
+            let expect = try XCTUnwrap(vector["expect"] as? [[String]])
+            XCTAssertEqual(got, expect, name)
+            let lead: [[String]] = Topics.lead(botId: botId, chatId: chatId, segments: segments, decisions: []).map {
+                switch $0 {
+                case .card(let card): ["card", card.id]
+                case .divider(let divider): ["divider", divider.segmentId]
+                }
+            }
+            XCTAssertEqual(lead, expect.filter { $0.first != "current" }, "\(name): lead")
+        }
+    }
+
+    func testDecisionsOrder() throws {
+        for vector in try cases("decisionsOrder") {
+            let decisions = try decode([TopicDecision].self, try XCTUnwrap(vector["decisions"]))
+            let got = Topics.activeDecisions(decisions, of: try XCTUnwrap(vector["bot"] as? String)).map(\.id)
+            XCTAssertEqual(got, vector["expect"] as? [String])
+        }
+    }
+
+    func testSearchHitsOpenWhereTheySay() throws {
+        let rows = try cases("rows").filter { $0["kind"] as? String == "botSegments" }
+            .map { try decode(BotSegment.self, try XCTUnwrap($0["fields"])) }
+        for vector in try cases("searchHits") {
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let hit = try decode(TopicHit.self, try XCTUnwrap(vector["hit"]))
+            let jump = TopicJump(hit: hit, segments: rows, currentChatId: "current-chat")
+            let expect = try XCTUnwrap(vector["expect"] as? [String: Any])
+            XCTAssertEqual(jump.chatId, expect["open"] as? String, name)
+            XCTAssertEqual(jump.entryId, expect["scrollTo"] as? String, name)
+            let range = (expect["range"] as? [String]).map { SegmentRange(from: $0[0], to: $0[1]) }
+            XCTAssertEqual(jump.range, range, name)
+            XCTAssertFalse(jump.current, name)
+        }
+    }
+    /// The words a card and a divider say (`labels`), in the owner's offset
+    /// (cypher-proto `labels_match`, cypher-ui `labels_vectors`).
+    func testLabels() throws {
+        let labels = try XCTUnwrap(try vector()["labels"] as? [String: Any])
+        func list(_ key: String) throws -> [[String: Any]] { try XCTUnwrap(labels[key] as? [[String: Any]], key) }
+        func zone(_ vector: [String: Any]) throws -> TimeZone {
+            try XCTUnwrap(TimeZone(secondsFromGMT: try XCTUnwrap(vector["utcOffsetMinutes"] as? Int) * 60))
+        }
+        func ms(_ value: Any?) -> Int64? { (value as? NSNumber)?.int64Value }
+        for vector in try list("quiet") {
+            let value = try XCTUnwrap(ms(vector["ms"]))
+            XCTAssertEqual(topicQuietWords(value), vector["expect"] as? String, "\(value)")
+        }
+        for vector in try list("spans") {
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let got = TopicDates.span(
+                first: try XCTUnwrap(ms(vector["first"])), last: ms(vector["last"]), zone: try zone(vector))
+            XCTAssertEqual(got, vector["expect"] as? String, name)
+            // The card shows it so.
+            var row = BotSegment(id: "c1", botId: "b", chatId: "c1", seq: 1, state: .closed, reason: .idle, openedAt: 0)
+            row.firstAt = ms(vector["first"])
+            row.lastAt = ms(vector["last"])
+            XCTAssertEqual(TopicCardModel(row, decisions: [], zone: try zone(vector)).when, got, name)
+        }
+        for vector in try list("dividers") {
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let got = TopicDates.divider(at: try XCTUnwrap(ms(vector["at"])), zone: try zone(vector))
+            XCTAssertEqual(got, vector["expect"] as? String, name)
+        }
+        for vector in try list("reasons") {
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let segment = try decode(BotSegment.self, try XCTUnwrap(vector["segment"]))
+            let previous = try (vector["prev"] as? [String: Any]).map { try decode(BotSegment.self, $0) }
+            XCTAssertEqual(topicDividerReason(segment, previous: previous), vector["expect"] as? String, name)
+        }
+        let counts = try list("counts")
+        for vector in counts {
+            if let n = vector["messages"] as? Int {
+                XCTAssertEqual(topicMessagesLabel(n), vector["expect"] as? String, "\(n) messages")
+            }
+            if let n = vector["decisions"] as? Int {
+                XCTAssertEqual(topicDecisionsLabel(n), vector["expect"] as? String, "\(n) decisions")
+            }
+        }
+        XCTAssertGreaterThanOrEqual(counts.count, 4)
+    }
+}

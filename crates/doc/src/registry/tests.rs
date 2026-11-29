@@ -1574,6 +1574,7 @@ fn bot(id: &str, chat_id: &str) -> Bot {
         created_at: ts(4_000),
         plans: Default::default(),
         session_choice: Default::default(),
+        topics: Default::default(),
     }
 }
 

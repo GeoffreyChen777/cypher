@@ -396,6 +396,19 @@ pub mod methods {
     /// `{chatId, tool, args}` → `{text}`. The engine resolves the bot from
     /// `chatId` and enforces its scope.
     pub const BOT_TOOL: &str = "BotTool";
+    /// A workspace chat's history search across its topics
+    /// (docs/design/workspace-segments.md §12.3), answered by the
+    /// workspace's host (forwardable): `{botId, query, limit?}` →
+    /// `{hits: [{segmentId, chatId, seq, entryId, at, role, excerpt,
+    /// matches, score}], unstored, notIndexed}`, best first.
+    pub const SEARCH_WORKSPACE_HISTORY: &str = "SearchWorkspaceHistory";
+    /// The frozen block a topic's agent started with (forwardable):
+    /// `{chatId}` → `{text, builtAt?}`.
+    pub const GET_TOPIC_DIGEST: &str = "GetTopicDigest";
+    /// The migration's dry run (forwardable): `{botId}` → `{ranges: [{n,
+    /// firstAt, lastAt, entries, ownerMessages, bytes, firstOwnerMessage}]}`.
+    /// Writes nothing.
+    pub const PREVIEW_TOPIC_CUT: &str = "PreviewTopicCut";
     // Memory (docs/design/memory.md). Every engine holds every store (they
     // sync like chats), so none of these is forwarded.
     /// One memory tool call from a run's memory extension (unary,
@@ -702,6 +715,10 @@ pub mod methods {
         MethodSpec::unary(CREATE_BOT_INVITE).forwardable(),
         MethodSpec::unary(REDEEM_BOT_INVITE).forwardable(),
         MethodSpec::unary(BOT_TOOL),
+        // A workspace's topics are read and cut on its host.
+        MethodSpec::unary(SEARCH_WORKSPACE_HISTORY).forwardable(),
+        MethodSpec::unary(GET_TOPIC_DIGEST).forwardable(),
+        MethodSpec::unary(PREVIEW_TOPIC_CUT).forwardable(),
         MethodSpec::unary(OWNER_WORDS),
         MethodSpec::unary(PERMISSION_LEVEL),
         MethodSpec::unary(MEMORY_TOOL),

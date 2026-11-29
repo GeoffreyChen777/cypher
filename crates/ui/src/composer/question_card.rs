@@ -11,7 +11,8 @@
 //! narrowest approval filled, broader ones outlined, Deny quiet, Deny and stop
 //! in red. Every other question lists its options as rows.
 
-use super::permission_card::{self, FactKind, OptionRole, PermissionRequest};
+use super::permission_card::{self, CardView, FactKind, OptionRole, PermissionRequest};
+use super::permission_draw::{self, COMPOSER_SIZES};
 use super::*;
 
 /// How long a new card ignores its shortcuts: a key typed into the composer
@@ -62,6 +63,13 @@ impl Composer {
             .is_none()
             .then(|| permission_card::parse(&question, &prompt))
             .flatten();
+        // The policy's own card, when the Runtime sends one; else the
+        // question's plain text, parsed as before (design §6.3).
+        let card = permission
+            .as_ref()
+            .and(question.permission.as_ref())
+            .and_then(|prompt| prompt.card.as_ref())
+            .map(permission_card::card_view);
         let chrome_title = wizard.slash.clone().unwrap_or_else(|| {
             SharedString::from(match &question.asked_by {
                 Some(agent) => format!("Question from {agent}"),
@@ -91,12 +99,13 @@ impl Composer {
             scope,
             key_prefix,
             permission,
+            card,
         };
 
         let header = self.wizard_header(&frame, cx);
         let (body, footer) = match frame.permission.clone() {
             Some(request) => (
-                self.permission_body(&frame, &request),
+                self.permission_body(&frame, &request, cx),
                 self.permission_actions(&frame, cx),
             ),
             None => (self.wizard_body(&frame, cx), self.wizard_footer(&frame, cx)),
@@ -137,10 +146,10 @@ impl Composer {
         let (icon, tint, title) = match &frame.permission {
             Some(request) => (
                 crate::kit::icons::SHIELD_CHECK,
-                if request.serious {
-                    theme.warning
-                } else {
-                    theme.text_muted
+                match &frame.card {
+                    Some(card) => permission_draw::risk_tint(card.tone, theme),
+                    None if request.serious => theme.warning,
+                    None => theme.text_muted,
                 },
                 SharedString::from(match &frame.question.asked_by {
                     Some(agent) => format!("Permission request from {agent}"),
@@ -532,7 +541,11 @@ impl Composer {
         &self,
         frame: &WizardFrame,
         request: &PermissionRequest,
+        cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        if let Some(card) = &frame.card {
+            return self.permission_card_body(frame, card, cx);
+        }
         let theme = &frame.theme;
         let scope = frame.scope;
         let mut body = self
@@ -667,6 +680,50 @@ impl Composer {
             );
         }
         body
+    }
+
+    /// A permission request the policy sent its card for (design §6.1): the
+    /// risk, what will happen, why it asks, how it relates to the owner's
+    /// request, then the fold with the full command and what the kept option
+    /// would allow. The buttons below are the plain request's own.
+    fn permission_card_body(
+        &self,
+        frame: &WizardFrame,
+        card: &CardView,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let theme = &frame.theme;
+        let key = |part: &str| frame.text_key(part);
+        let fold_key = frame.text_key("fold");
+        let open = self.permission_fold.as_ref() == Some(&fold_key);
+        let toggle = fold_key.clone();
+        let fold = permission_draw::fold_row("permission-fold", card, open, COMPOSER_SIZES, theme)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.permission_fold = if this.permission_fold.as_ref() == Some(&toggle) {
+                    None
+                } else {
+                    Some(toggle.clone())
+                };
+                cx.notify();
+            }));
+        self.scroll_body()
+            .child(div().mt(px(4.0)).child(permission_draw::card_head(
+                card,
+                true,
+                COMPOSER_SIZES,
+                Some((frame.scope, &key)),
+                theme,
+            )))
+            .child(fold)
+            .when(open, |el| {
+                el.child(permission_draw::fold_body(
+                    card,
+                    COMPOSER_SIZES,
+                    None,
+                    Some((frame.scope, &key)),
+                    theme,
+                ))
+            })
     }
 
     /// The scrolling body every card shares, capped so the transcript stays
@@ -823,6 +880,8 @@ struct WizardFrame {
     key_prefix: String,
     /// The page read as a permission request, when it is one.
     permission: Option<PermissionRequest>,
+    /// Its card, when the policy sent one (drawn instead of the parse).
+    card: Option<CardView>,
 }
 
 impl WizardFrame {

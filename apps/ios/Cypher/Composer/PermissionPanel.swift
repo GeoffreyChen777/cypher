@@ -1,8 +1,10 @@
 // The permission card that stands in for the question panel while the agent
 // waits on an approval (composer/permission_card.rs and question_card.rs
-// `permission_body` / `permission_actions`): the facts as rows, the notes as
-// small lines, a change or input in a code block, and the options as
-// buttons weighted by what they grant. One tap answers.
+// `permission_body` / `permission_actions`): the policy's card when the
+// prompt carries one (PermissionCard.swift, design §6.1), else the facts
+// parsed off the question as rows, the notes as small lines, a change or
+// input in a code block; the options as buttons weighted by what they
+// grant either way. One tap answers.
 
 import SwiftUI
 
@@ -278,9 +280,31 @@ struct PermissionPanel: View {
         }
     }
 
+    /// The policy's card, when the prompt carries one that decoded; nil from
+    /// an older Runtime, and the facts parsed off the question show instead
+    /// (design §6.3).
+    private var card: PermissionCardModel? {
+        question.permission?.card.map { PermissionCardModel($0) }
+    }
+
+    /// The header's shield: the card's tone, else the question's guess.
+    private var warns: Bool { card.map { $0.tone == .warning } ?? request.serious }
+
+    private func cardSections(_ card: PermissionCardModel, showsTitle: Bool) -> some View {
+        PermissionCardSections(
+            model: card, showsTitle: showsTitle, sans: { sans($0, weight: $1) },
+            plate: { view in
+                AnyView(view.plate(style, padding: 10, panelRadius: Theme.panelRadius, panelFill: whiteAlpha(0.04)))
+            })
+    }
+
     private var embedded: some View {
         VStack(alignment: .leading, spacing: 0) {
-            facts
+            if let card {
+                cardSections(card, showsTitle: false)
+            } else {
+                facts
+            }
             NeedsCardActions {
                 VStack(alignment: .leading, spacing: 8) {
                     PermissionOptionRow(
@@ -347,7 +371,7 @@ struct PermissionPanel: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            LineIconView(.shieldCheck, size: 15, color: request.serious ? Theme.warning : Theme.textMuted)
+            LineIconView(.shieldCheck, size: 15, color: warns ? Theme.warning : Theme.textMuted)
                 .accessibilityHidden(true)
             Text(question.askedBy.map { "Permission request from \($0)" } ?? "Permission request")
                 .font(Theme.sans(13, weight: .medium))
@@ -358,7 +382,17 @@ struct PermissionPanel: View {
         .padding(.horizontal, 16)
     }
 
+    @ViewBuilder
     private var content: some View {
+        if let card {
+            cardSections(card, showsTitle: true)
+        } else {
+            parsed
+        }
+    }
+
+    /// Today's card, off the question's text.
+    private var parsed: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(request.question)
                 .font(Theme.sans(16, weight: .medium))

@@ -87,6 +87,7 @@ fn view_with(scope: BotScope, sessions: Vec<Session>) -> View {
             created_at: at(0),
             plans: Default::default(),
             session_choice: Default::default(),
+            topics: Default::default(),
         },
         vec![space("s1", "/code/billing"), space("s2", "/code/secret")],
         vec![
@@ -672,6 +673,7 @@ fn index_targets_are_the_union_of_this_devices_reading_bots() {
         created_at: at(0),
         plans: Default::default(),
         session_choice: Default::default(),
+        topics: Default::default(),
     };
     let grant = |space: &str| BotScope {
         projects: ProjectGrant::Selected {
@@ -695,6 +697,7 @@ fn index_targets_are_the_union_of_this_devices_reading_bots() {
             space_id: "s1".into(),
         },
         pass_id: "p1".into(),
+        topic: None,
     });
     let chats = vec![
         chat("one", "s1", 1_000),

@@ -46,10 +46,12 @@ import {
   splitPatterns,
 } from "./discover.ts";
 import { globBase, hasGlob } from "./glob.ts";
-import { GRANT_ENTRY, GrantStore, newGrant, REVOKE_ENTRY, ROOT_ENTRY } from "./grants.ts";
+import { GRANT_ENTRY, GrantStore, newGrant, REVOKE_ENTRY, ROOT_ENTRY, SEED_ENV, seedGrants } from "./grants.ts";
 import type { Grant, GrantScope } from "./grants.ts";
 import { listWords } from "./lexicon.ts";
-import { checkDataConsent, checkExplicit, CONDITION_WORDS, consentText, describeAttribute, describeTarget, KEEP_WORDS, lineTargets, mentions, ownSpeech, ownText, QUESTION, repoName, scanConsents, scanDataConsent } from "./explicit.ts";
+import { checkDataConsent, checkExplicit, CONDITION_WORDS, consentText, describeAttribute, describeTarget, KEEP_WORDS, lineTargets, mentions, ownSpeech, ownText, QUESTION, repoName, scanConsents, scanDataConsent, targetOf } from "./explicit.ts";
+import { permissionCard, toolCardRow, toolTargets, urlHosts } from "./card.ts";
+import type { CardFacts, CardTarget, PermissionCard } from "./card.ts";
 import type { ExplicitClaim, ExplicitFacts, ExplicitResult, LineTargets, OwnerWords, Target, TargetFacts } from "./explicit.ts";
 import { answeredByConsent, conversationContext, judgePrompt, JUDGE_SYSTEM_PROMPT, parseVerdict } from "./judge.ts";
 import type { Concern, JudgeEvidence, JudgeRequest } from "./judge.ts";
@@ -66,7 +68,7 @@ import { compilePolicy, landstripStatus, splitSelf, startFilterProxy, tempDirs }
 import type { CompiledPolicy, ConcretePaths, FilterProxy, LandstripStatus } from "./sandbox.ts";
 import { benignEnv, systemLocation, quietSsh, categoryPattern, describePattern, fileSha256, filterInputs, isInert, patternError, patternMatches, resolveProgram, ruleCannotVouch, unwrap } from "./commands.ts";
 import type { CommandRule } from "./commands.ts";
-import { issuerOf, onlyReaches, usesKey } from "./risk.ts";
+import { categoryOf, issuerOf, onlyReaches, usesKey } from "./risk.ts";
 import { assessCommand, assessOpaque, credentialSource, downloadsAndRuns, exfiltrates, SINK_PROGRAMS, installedProgram, lineFlow, listingSet, normalRefspec, redirectRisk, runtimeWriteSets, secretName, secretWrites, sinkOf, TIER_RANK, unresolvedWrites } from "./risk.ts";
 import type { PatternFinding } from "./risk.ts";
 import { globsIntersect, resolvePattern, resolveText } from "./resolve.ts";
@@ -119,8 +121,21 @@ export function fact(label: string, value: string): string {
   return `${label}: ${value.replace(/\r\n?/g, "\n").split("\n").join("\n  ")}`;
 }
 
-function promptLine(kind: "escalate" | "access" | "network" | "tool", toolCallId: string | undefined): string {
-  return `\n${PROMPT_MARK}${JSON.stringify({ kind, ...(toolCallId ? { toolCallId } : {}) })}`;
+/**
+ * The mark line: the kind, the call it gates and the permission card (card.ts, docs/design/permission-card.md §2),
+ * as one line of JSON. The question above it is unchanged: an older client strips this line and ignores the card.
+ */
+export function promptLine(kind: "escalate" | "access" | "network" | "tool", toolCallId: string | undefined, card?: PermissionCard): string {
+  return `\n${PROMPT_MARK}${JSON.stringify({ kind, ...(toolCallId ? { toolCallId } : {}), ...(card ? { card } : {}) })}`;
+}
+
+/** The card for an ask's facts; undefined when it can't be built (the dialog never depends on it). */
+function cardOf(facts: CardFacts): PermissionCard | undefined {
+  try {
+    return permissionCard(facts);
+  } catch {
+    return undefined;
+  }
 }
 
 export interface AccessRequest {
@@ -260,6 +275,13 @@ export function consentAnswers(concern: Concern | undefined, evidence: JudgeEvid
   if (concern === undefined || !answeredByConsent(concern) || !evidence) return undefined;
   if (concern === "installed-app" && evidence.installedData) return evidence.installedData.finding.ok ? evidence.installedData.finding.quote : undefined;
   return evidence.consents?.find((finding) => finding.ok && !finding.unread && finding.source !== "reply")?.quote;
+}
+
+/** The file a secret's word names for the card: `@.env` and `<.env` are `.env`, and so is a form field `file=@.env;type=text/plain` (curl `-F`). */
+export function secretFileName(word: string): string {
+  const field = /^[^\s=@<]+=[@<](.+)$/.exec(word);
+  const path = field ? field[1].replace(/;(?:type|filename|headers|encoder)=.*$/, "") : word.replace(/^[@<]/, "");
+  return path || word;
 }
 
 type ElevateOutcome = { allowed: true; scope: Scope; by: Grant["approvedBy"] } | { allowed: false; reason: string; abort?: boolean };
@@ -864,6 +886,12 @@ export class Permissions {
     this.loadConfigFor(roots);
     this.created.restore(entries);
     this.grants.restore(entries);
+    // A workspace chat's new topic keeps the grants the topic before it had,
+    // imported once (the entries then carry them).
+    for (const grant of seedGrants(entries, process.env[SEED_ENV], this.chatId)) {
+      this.grants.add(grant);
+      this.appendEntry?.(GRANT_ENTRY, grant);
+    }
     this.grants.turn = userTurns(entries);
   }
 
@@ -1326,6 +1354,10 @@ export class Permissions {
       domain?: string;
       /** The floor row `gate` found for a request the policy, a grant or a rule would have allowed (round 6, W1). */
       held?: FloorHit;
+      /** A tool request's input as the tool received it (shown filtered), for the permission card. */
+      toolValue?: unknown;
+      /** The caller's floor holds this tool on every call (Artifact, D4): no kept option is ever used (card §5.4). */
+      asksEveryCall?: boolean;
     },
     ctx: RequestContext,
   ): Promise<ElevateOutcome> {
@@ -1378,6 +1410,8 @@ export class Permissions {
     const finish = (record: Partial<AuditRecord>) => this.audit.write({ ...base, latencyMs: Date.now() - started, ...record } as AuditRecord);
     // Model first: the judge decides; only the floor asks without it.
     let judgeNote: string | undefined;
+    /** How the review went, for the permission card. */
+    let reviewedCard: CardFacts["review"];
     if (floor?.id === "permission-system") judgeNote = `Only you can approve this: ${displayPath(floor.detail, this.home)} is part of the permission system itself.`;
     if (floor === undefined) {
       const first = request.classifications[0];
@@ -1416,6 +1450,7 @@ export class Permissions {
       const verdict = this.answered(reviewed, evidence);
       base.judge = verdict.state;
       Object.assign(base, verdict.audit);
+      reviewedCard = { state: verdict.state, ...(verdict.concern ? { concern: verdict.concern } : {}), note: verdict.reason };
       if (verdict.decision === "approve") {
         // Remembered for the chat, so the same access is not reviewed again; a secret, a danger, the installed app's data, or an approval of this call alone, only once.
         // Held for review (another chat's work, a deferred lift; `gate`): once, as the bash path runs it.
@@ -1439,7 +1474,8 @@ export class Permissions {
     else if (tier === "danger") options = [TASK, HUMAN.deny, HUMAN.stop];
     else options = [projectOption, ONCE, HUMAN.deny, HUMAN.stop];
     const kind = request.domain !== undefined ? "network" : request.toolInput !== undefined ? "tool" : "access";
-    const title = approvalTitle(request, judgeNote, this.home, tier === "danger") + promptLine(kind, ctx.toolCallId);
+    const card = await this.elevateCard(request, { kind, tier, floor, review: reviewedCard, options }, ctx);
+    const title = approvalTitle(request, judgeNote, this.home, tier === "danger") + promptLine(kind, ctx.toolCallId, card);
     const shown = Date.now();
     const choice = await ctx.ui.select(title, options, {
       signal: ctx.signal,
@@ -1483,8 +1519,217 @@ export class Permissions {
     }
   }
 
+  // --- The permission card (card.ts) --------------------------------------------------
+
+  /**
+   * The broadest option a dialog offers that keeps something (docs/design/permission-card.md §5.4), with its
+   * scope; undefined when every approval is one-shot (Run once, Allow once).
+   */
+  private keptOption(options: readonly string[], patterns: readonly string[]): CardFacts["lasting"] {
+    const scopes: [string, NonNullable<CardFacts["lasting"]>["scope"]][] = [
+      [HUMAN.always, "always"],
+      [`${ALWAYS_IN}${this.projectName}`, "project"],
+      [HUMAN.chat, "chat"],
+      [TASK, "task"],
+    ];
+    const found = scopes.find(([option]) => options.includes(option));
+    return found && patterns.length ? { option: found[0], scope: found[1], patterns: [...patterns] } : undefined;
+  }
+
+  /** The owner's words for the card, checked as a consent for what the request acts on when that can be read (`scanConsents`). */
+  private ownerCardFacts(read: LineTargets | undefined, ctx: RequestContext): CardFacts["owner"] {
+    const messages = this.ownerWords?.messages ?? [];
+    if (messages.length === 0) return undefined;
+    const known = read ? ("targets" in read ? read.targets : (read.known ?? [])) : [];
+    const checked = read !== undefined && !("unknown" in read) && known.length > 0;
+    // A consent the code vouches for by itself (as `consentAnswers`: a reply's assent is the judge's call).
+    const consent = checked ? scanConsents(read!, this.ownerWords, ctx.branch(), this.memoFacts()).filter((finding) => finding.ok && !finding.unread && finding.source !== "reply").at(-1) : undefined;
+    return { words: messages.map((word) => ({ text: word.text, source: word.source })), checked, consent: consent ? { quote: consent.quote, source: consent.source } : null };
+  }
+
+  /** A path the request acts on, for the card: as the owner knows it, whether it is a folder (one stat), and its mark. */
+  private pathCardTarget(canonical: string, action: string, written?: string): CardTarget {
+    const classification = this.paths.classify(canonical);
+    const mark = this.paths.isPermissionSystem(canonical) !== undefined ? "permission-system" : classification.zone === "sensitive" ? "sensitive" : classification.zone === "workspace" ? undefined : "outside-path";
+    const value = displayPath(canonical, this.home);
+    let isDir: boolean | undefined;
+    try {
+      isDir = statSync(canonical).isDirectory();
+    } catch {
+      isDir = undefined;
+    }
+    return { kind: "path", value, ...(written !== undefined && written !== value ? { written } : {}), action, ...(isDir !== undefined ? { isDir } : {}), ...(mark ? { mark } : {}) };
+  }
+
+  /** A file, domain or tool request's card (`elevate`): its facts, then card.ts's wording. */
+  private async elevateCard(
+    request: { capability: Capability; classifications: Classification[]; tool: string; command?: string; justification?: string; diff?: string; toolInput?: string; domain?: string; toolValue?: unknown; asksEveryCall?: boolean },
+    at: { kind: "access" | "network" | "tool"; tier: Tier; floor: FloorHit | undefined; review: CardFacts["review"]; options: readonly string[] },
+    ctx: RequestContext,
+  ): Promise<PermissionCard | undefined> {
+    try {
+      // The owner's words as they have written them by now (the card quotes them).
+      await this.refreshOwnerWords();
+      const facts: CardFacts = { kind: at.kind, tool: request.tool, dangerous: at.tier === "danger" };
+      if (at.floor) facts.floor = { id: at.floor.id, detail: at.floor.detail };
+      if (at.review) facts.review = at.review;
+      if (request.justification?.trim()) facts.purpose = request.justification;
+      if (at.kind === "network") {
+        facts.domain = request.domain;
+        if (request.command) {
+          facts.command = request.command;
+          facts.commands = this.commandTexts(request.command, ctx.cwd);
+        }
+        const host = targetOf({ kind: "host", name: request.domain! } as never, "reach", undefined);
+        facts.targets = [{ kind: "host", value: request.domain!, action: "reach", mark: "outside-host" }];
+        facts.owner = this.ownerCardFacts({ targets: [host] }, ctx);
+        facts.lasting = this.keptOption(at.options, [request.domain!]);
+      } else if (at.kind === "tool") {
+        const input = request.toolValue ?? request.toolInput;
+        facts.toolInput = input;
+        facts.toolRow = toolCardRow(request.tool, input);
+        facts.targets = toolTargets(request.tool, input);
+        facts.owner = this.ownerCardFacts(undefined, ctx);
+        if (request.asksEveryCall) facts.asksEveryCall = true;
+        facts.lasting = this.keptOption(at.options, [request.tool]);
+      } else {
+        facts.capability = request.capability;
+        const action = request.capability === "write" ? "write" : "read";
+        const targets = request.classifications.map((item) => this.pathCardTarget(item.path, action));
+        facts.paths = request.classifications.map((item, index) => ({
+          path: targets[index].value,
+          zone: item.zone,
+          ...(item.guard ? { guard: item.guard } : {}),
+          ...(item.match ? { match: item.match } : {}),
+          ...(targets[index].isDir !== undefined ? { isDir: targets[index].isDir } : {}),
+        }));
+        facts.targets = targets;
+        if (request.diff) facts.diff = request.diff;
+        facts.owner = this.ownerCardFacts({ targets: request.classifications.map((item) => targetOf({ kind: "path", name: item.path } as never, action, undefined)) }, ctx);
+        facts.lasting = this.keptOption(at.options, targets.map((target) => target.value));
+      }
+      return cardOf(facts);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** A bash line's card (`requestEscalation`, `askAtFullAccess`): what the line does and acts on, then card.ts's wording. */
+  private async lineCard(
+    command: string,
+    cwd: string,
+    line: LineAssessment,
+    read: LineTargets | undefined,
+    at: { floor?: FloorHit; review?: CardFacts["review"]; purpose?: string; reason?: string; onceOnly?: string; lasting?: CardFacts["lasting"] },
+    ctx: RequestContext,
+  ): Promise<PermissionCard | undefined> {
+    try {
+      await this.refreshOwnerWords();
+      const facts: CardFacts = { kind: "escalate", tool: "bash", command, dangerous: line.tier === "danger" };
+      const commands = this.commandTexts(command, cwd);
+      if (commands) facts.commands = commands;
+      if (line.kind) facts.finding = { kind: homeRelative(line.kind, this.home), ...(line.category ? { category: line.category } : {}) };
+      if (at.floor) facts.floor = { id: at.floor.id, detail: homeRelative(at.floor.detail, this.home) };
+      if (at.review) facts.review = at.review;
+      if (at.purpose?.trim()) facts.purpose = at.purpose;
+      if (at.reason?.trim()) facts.reason = at.reason;
+      if (at.onceOnly) facts.onceOnly = at.onceOnly;
+      if (at.lasting) facts.lasting = at.lasting;
+      const targets: CardTarget[] = [];
+      const add = (target: CardTarget) => {
+        if (!targets.some((other) => other.kind === target.kind && other.value === target.value)) targets.push(target);
+      };
+      const readable = line.parsed.kind !== "opaque";
+      const words = readable ? line.commands.flatMap((item) => item.words.filter((word) => word !== UNKNOWN)) : [];
+      // A secret leaving this machine (the floor's data flow, risk.ts `lineFlow`): its file and where it goes.
+      if (readable && at.floor?.id === "secret-off-machine" && line.parsed.kind !== "opaque") {
+        const flow = lineFlow(line.commands, this.riskFacts(), line.parsed.expands);
+        if (flow.secret) {
+          // A file this chat wrote from a secret reads "x, which this chat wrote from y" (risk.ts `heldSecret`): the file is x.
+          // A form field (curl `-F file=@.env;type=text/plain`) names the file after `=@` or `=<`, before its options.
+          const name = secretFileName(flow.secret.split(", which ")[0]);
+          const classification = this.classify(name, cwd);
+          const host = urlHosts(words)[0];
+          facts.secret = { name, ...(classification.match ? { pattern: classification.match } : {}), ...(flow.sink ? { sink: flow.sink } : {}), ...(host ? { host } : {}) };
+          if (classification.zone === "sensitive") add({ ...this.pathCardTarget(classification.path, "send", name), value: name, mark: "sensitive" });
+          if (host) add({ kind: "host", value: host, action: "send", mark: "outside-host" });
+        }
+      }
+      // The permission system's own file the line changes: the first word or redirection that is one.
+      if (readable && (at.floor?.id === "permission-system" || line.key === "permission-system")) {
+        found: for (const item of line.commands) {
+          for (const word of [...item.words.slice(1), ...item.writes]) {
+            if (word === UNKNOWN || word.startsWith("-")) continue;
+            const canonical = this.paths.canonical(word, item.cwd ?? cwd);
+            if (this.paths.isPermissionSystem(canonical) === undefined) continue;
+            add({ ...this.pathCardTarget(canonical, "write", word), mark: "permission-system" });
+            break found;
+          }
+        }
+      }
+      // What the line's dangerous commands name (explicit.ts `lineTargets`).
+      const known = read ? ("targets" in read ? read.targets : (read.known ?? [])) : [];
+      for (const target of known) {
+        if (target.kind === "path") {
+          const canonical = this.paths.canonical(target.value, target.dir ?? cwd);
+          const written = readable ? line.commands.flatMap((item) => item.words.slice(1).filter((word) => word !== UNKNOWN && this.paths.canonical(word, item.cwd ?? cwd) === canonical))[0] : undefined;
+          add(this.pathCardTarget(canonical, target.action, written));
+        } else if (target.kind === "host") add({ kind: "host", value: target.value, action: target.action, mark: "outside-host" });
+        else add({ kind: target.kind, value: target.value, action: target.action, ...(target.remote ? { remote: target.remote, mark: "remote" } : {}) });
+      }
+      facts.targets = targets;
+      // Whether what it destroys can be undone (grades.ts): said only when the grades say.
+      const destroying = known.filter((target) => DESTROYING_ACTIONS.test(target.action));
+      if (destroying.length) facts.undoable = !gradesOf(destroying, read?.attributes ?? []).some((grade) => grade.reversible === "irreversible");
+      facts.owner = this.ownerCardFacts(read, ctx);
+      return cardOf(facts);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** The card of a request the floor holds at Full access (`askAtFullAccess`): there is no review, and only once. */
+  private async fullAccessCard(
+    request: { kind: "escalate" | "access" | "tool"; tool: string; command?: string; cwd?: string; paths?: string[]; diff?: string; input?: unknown },
+    held: FloorHit,
+    options: readonly string[],
+    ctx: RequestContext,
+  ): Promise<PermissionCard | undefined> {
+    try {
+      if (request.kind === "escalate") {
+        const cwd = request.cwd ?? ctx.cwd;
+        const line = this.assess(request.command ?? "", cwd);
+        const read = line.tier === "danger" && line.parsed.kind !== "opaque" ? this.lineTargets(line) : undefined;
+        return await this.lineCard(request.command ?? "", cwd, line, read, { floor: held }, ctx);
+      }
+      let rendered: string | undefined;
+      if (request.kind === "tool") {
+        try {
+          rendered = (JSON.stringify(request.input, null, 2) ?? "").slice(0, 2000);
+        } catch {
+          rendered = String(request.input);
+        }
+      }
+      const classifications = (request.paths ?? []).map((path) => this.paths.classify(path));
+      return await this.elevateCard(
+        { capability: "write", classifications, tool: request.tool, ...(request.diff ? { diff: request.diff } : {}), ...(rendered !== undefined ? { toolInput: rendered, toolValue: request.input } : {}) },
+        { kind: request.kind, tier: "local", floor: held, review: undefined, options },
+        ctx,
+      );
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** A line's simple commands as text, for the card's title (directory moves included; card.ts leaves them out). */
+  private commandTexts(command: string, cwd: string): string[] | undefined {
+    const parsed = this.parse(command, cwd);
+    if (parsed.kind === "opaque") return undefined;
+    return parsed.commands.filter((item) => item.words.length > 0).map((item) => item.words.map((word) => (word === UNKNOWN ? "…" : /^[\w@%+=:,./~-]+$/.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`)).join(" "));
+  }
+
   /** A tool-level approval for an MCP or extension tool whose setting is `elevate`. */
-  async requestToolUse(name: string, input: unknown, ctx: RequestContext, options: { held?: FloorHit } = {}): Promise<{ ok: true } | { ok: false; reason: string; abort?: boolean }> {
+  async requestToolUse(name: string, input: unknown, ctx: RequestContext, options: { held?: FloorHit; asksEveryCall?: boolean } = {}): Promise<{ ok: true } | { ok: false; reason: string; abort?: boolean }> {
     this.refresh();
     const key = `tool:${name}`;
     const covered = () => {
@@ -1507,7 +1752,7 @@ export class Permissions {
     const outcome = await this.serialized(async () =>
       !held && covered()
         ? ({ allowed: true, scope: "rule", by: "rule" } as const)
-        : this.elevate({ capability: "read", classifications: [classification], key: "tools", mode: held ? "ask" : mode, tool: name, toolInput: rendered.slice(0, 2000), ...(held ? { held } : {}) }, ctx),
+        : this.elevate({ capability: "read", classifications: [classification], key: "tools", mode: held ? "ask" : mode, tool: name, toolInput: rendered.slice(0, 2000), toolValue: input, ...(held ? { held } : {}), ...(options.asksEveryCall ? { asksEveryCall: true } : {}) }, ctx),
     );
     if (!outcome.allowed) return { ok: false, reason: outcome.reason, abort: outcome.abort };
     this.rememberPseudoPath(key, outcome.scope, outcome.by);
@@ -2076,7 +2321,8 @@ export class Permissions {
     // A sourced file's variables matter only where the line uses a word known only when it runs (`$TARGET`).
     const dependsOnRuntime = commands.some((item) => item.words.includes(UNKNOWN) || item.writes.includes(UNKNOWN) || item.reads.includes(UNKNOWN));
     const unread = unreadParts(command).filter((what) => dependsOnRuntime || !what.startsWith("the variables "));
-    return { ...worst, commands, assessments, parsed, ...(shown ? { shown } : {}), ...(opaqueCode.length ? { opaqueCode } : {}), ...(unresolved.length ? { unresolved } : {}), ...(scripts.length ? { scripts } : {}), ...(unread.length ? { unread } : {}) };
+    const category = categoryOf(worst.kind);
+    return { ...worst, ...(category ? { category } : {}), commands, assessments, parsed, ...(shown ? { shown } : {}), ...(opaqueCode.length ? { opaqueCode } : {}), ...(unresolved.length ? { unresolved } : {}), ...(scripts.length ? { scripts } : {}), ...(unread.length ? { unread } : {}) };
   }
 
   /**
@@ -3143,6 +3389,8 @@ export class Permissions {
       const installedRead = !dangerous && data.length > 0;
       if (floor !== undefined) audit.explicit = { ok: false, reason: `only you can approve this: ${floor.detail}`, targets: [], passed: [] };
       let review: string | undefined;
+      /** How the review went, for the permission card. */
+      let reviewedCard: CardFacts["review"];
       if (mode === "assisted" && floor === undefined) {
         // The owner's words as they have written them by now: the evidence is checked against them.
         if (dangerous || installedRead) await this.refreshOwnerWords();
@@ -3198,6 +3446,7 @@ export class Permissions {
         }
         review = verdict.reason;
         audit.reviewer = review;
+        reviewedCard = { state: verdict.state, ...(verdict.concern ? { concern: verdict.concern } : {}), note: verdict.reason };
       }
       if (!ctx.hasUI) {
         const reason = "Permission denied: running outside the sandbox needs approval and no one is here to approve it.";
@@ -3220,9 +3469,12 @@ export class Permissions {
       if (onceOnly) lines.push(fact("Note", `${onceOnly[0].toUpperCase()}${onceOnly.slice(1)}, so it can only run once as written.`));
       if (!onceOnly && dangerous) lines.push("Note: Allow for this task covers commands like it, with the same danger, until your next message.");
       const question = dangerous ? "Run this dangerous command outside the sandbox?" : "Run this command outside the sandbox?";
-      const title = `${question}\n\nContext:\n${lines.join("\n")}${promptLine("escalate", ctx.toolCallId)}`;
       const projectOption = `${ALWAYS_IN}${this.projectName}`;
       const options = patterns.length === 0 ? [RUN_ONCE, HUMAN.deny, HUMAN.stop] : dangerous ? [TASK, HUMAN.deny, HUMAN.stop] : [projectOption, ONCE, HUMAN.deny, HUMAN.stop];
+      // The owner's "Ask me" for running outside: their rule, though no floor row read it before (no review ran).
+      const heldBy: FloorHit | undefined = floor ?? (mode === "ask" ? { id: "owner-rule", reason: "your own setting says to ask", detail: "running commands outside the sandbox is set to Ask me" } : undefined);
+      const card = await this.lineCard(command, ctx.cwd, line, read, { floor: heldBy, review: reviewedCard, purpose: proposal.label, reason: proposal.reason, onceOnly, lasting: this.keptOption(options, offered) }, ctx);
+      const title = `${question}\n\nContext:\n${lines.join("\n")}${promptLine("escalate", ctx.toolCallId, card)}`;
       const shown = Date.now();
       const choice = await ctx.ui.select(title, options, { signal: ctx.signal, timeout: this.config.ask.timeoutMs ?? undefined });
       const nobody = unanswered(choice, shown, this.config.ask.timeoutMs, ctx.signal);
@@ -3784,7 +4036,7 @@ export class Permissions {
     this.refresh();
     const held = await this.gateLine("bash:outside", command, cwd);
     if (!held || held.review) return { ok: true };
-    return this.askAtFullAccess({ kind: "escalate", tool: "bash", command, lines: [fact("Command", command)], cls: () => this.lineClassOf(command, cwd), what: command }, held, ctx);
+    return this.askAtFullAccess({ kind: "escalate", tool: "bash", command, cwd, lines: [fact("Command", command)], cls: () => this.lineClassOf(command, cwd), what: command }, held, ctx);
   }
 
   /** Full access (`floorOnly`): a file tool's writes the floor holds (the permission system, the owner's Deny, another task's work). */
@@ -3797,7 +4049,7 @@ export class Permissions {
       const held = await this.gate("file:policy", cls, { permissionSystemPath: this.paths.isPermissionSystem(canonical) !== undefined ? canonical : undefined });
       if (!held || held.review) continue;
       const shown = displayPath(canonical, this.home);
-      const outcome = await this.askAtFullAccess({ kind: "access", tool: call.tool, paths: [canonical], lines: [fact("Path", shown), ...(request.diff ? [fact("Change", request.diff.slice(0, 2000))] : [])], cls: () => cls, what: `${call.tool} ${shown}` }, held, ctx);
+      const outcome = await this.askAtFullAccess({ kind: "access", tool: call.tool, paths: [canonical], ...(request.diff ? { diff: request.diff } : {}), lines: [fact("Path", shown), ...(request.diff ? [fact("Change", request.diff.slice(0, 2000))] : [])], cls: () => cls, what: `${call.tool} ${shown}` }, held, ctx);
       if (!outcome.ok) return outcome;
     }
     return { ok: true };
@@ -3808,12 +4060,12 @@ export class Permissions {
     this.refresh();
     const held = await this.gateTool("tool:setting", name, input);
     if (!held || held.review) return { ok: true };
-    return this.askAtFullAccess({ kind: "tool", tool: name, lines: [fact("Tool", name)], cls: () => this.toolClass(name, input), what: name }, held, ctx);
+    return this.askAtFullAccess({ kind: "tool", tool: name, input, lines: [fact("Tool", name)], cls: () => this.toolClass(name, input), what: name }, held, ctx);
   }
 
   /** The owner decides a request the floor holds at Full access: once, or not at all. */
   private async askAtFullAccess(
-    request: { kind: "escalate" | "access" | "tool"; tool: string; command?: string; paths?: string[]; lines: string[]; cls: () => ActionClass; what: string },
+    request: { kind: "escalate" | "access" | "tool"; tool: string; command?: string; cwd?: string; paths?: string[]; diff?: string; input?: unknown; lines: string[]; cls: () => ActionClass; what: string },
     held: FloorHit,
     ctx: RequestContext,
   ): Promise<FullAccessOutcome> {
@@ -3828,8 +4080,9 @@ export class Permissions {
     return this.serialized(async () => {
       const lines = [fact("Note", `This always asks, at Full access too: ${homeRelative(held.detail, this.home)}.`), ...request.lines];
       const question = request.kind === "escalate" ? "Run this command?" : request.kind === "access" ? "Allow this change?" : `Allow the ${request.tool} tool?`;
-      const title = `${question}\n\nContext:\n${lines.join("\n")}${promptLine(request.kind, ctx.toolCallId)}`;
       const allow = request.kind === "escalate" ? RUN_ONCE : HUMAN.once;
+      const card = await this.fullAccessCard(request, held, [allow, HUMAN.deny, HUMAN.stop], ctx);
+      const title = `${question}\n\nContext:\n${lines.join("\n")}${promptLine(request.kind, ctx.toolCallId, card)}`;
       const shown = Date.now();
       const choice = await ctx.ui.select(title, [allow, HUMAN.deny, HUMAN.stop], { signal: ctx.signal, timeout: this.config.ask.timeoutMs ?? undefined });
       const nobody = unanswered(choice, shown, this.config.ask.timeoutMs, ctx.signal);

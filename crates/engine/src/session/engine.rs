@@ -244,6 +244,33 @@ struct Inner {
     native_child_idle: OnceLock<std::time::Duration>,
     /// Host memory of the chats' goals (docs/design/commands.md §3).
     goals: goal::GoalRuntime,
+    /// A workspace chat in topics (docs/design/workspace-segments.md): the
+    /// bot service's side, wired at assembly. Absent in bare tests.
+    topics: OnceLock<Arc<dyn TopicsHook>>,
+}
+
+/// What the sessions engine asks the workspace topics host
+/// (docs/design/workspace-segments.md): its side of `/topic`, the state
+/// digest of a workspace chat's runs, a close pass's profile, and the chat
+/// grants a new topic starts with.
+pub trait TopicsHook: Send + Sync {
+    /// `/topic [first message]` in `chat_id`: the reply and its level.
+    fn topic_command(
+        &self,
+        chat_id: &str,
+        args: &str,
+        message_id: Option<&str>,
+        running: bool,
+    ) -> (String, cypher_proto::NoticeLevel);
+    /// The per-turn block ahead of a Run's prompt in `chat_id` (the message
+    /// `message_id`), when it changed since the last one.
+    fn turn_block(&self, chat_id: &str, message_id: Option<&str>) -> Option<String>;
+    /// The frozen block of the system prompt of `chat_id`'s runs.
+    fn frozen_block(&self, chat_id: &str) -> Option<String>;
+    /// A topic's close pass: its run env.
+    fn pass_env(&self, chat: &cypher_proto::Chat) -> Option<cypher_harness::BotRunEnv>;
+    /// The chat grants a new topic's runs are seeded with (JSON).
+    fn permission_seed(&self, chat_id: &str) -> Option<String>;
 }
 
 /// A native Claude child chat's idle grace: its parent already has the
@@ -417,6 +444,7 @@ impl SessionsEngine {
                 native: OnceLock::new(),
                 native_child_idle: OnceLock::new(),
                 goals: goal::GoalRuntime::default(),
+                topics: OnceLock::new(),
             }),
         }
     }
@@ -566,6 +594,15 @@ impl SessionsEngine {
     /// Wire the memory service (called once at engine assembly).
     pub fn set_memory(&self, memory: crate::memory::Memory) {
         let _ = self.inner.memory.set(memory);
+    }
+
+    /// Wire the topics host (called once at engine assembly).
+    pub fn set_topics(&self, hook: Arc<dyn TopicsHook>) {
+        let _ = self.inner.topics.set(hook);
+    }
+
+    pub(super) fn topics(&self) -> Option<&Arc<dyn TopicsHook>> {
+        self.inner.topics.get()
     }
 
     /// Wire the turn listener (called once at engine assembly).
@@ -1010,15 +1047,22 @@ impl SessionsEngine {
                 expanded,
             ));
         }
-        // A bot chat's owner turn learns where its plans stand (approval,
-        // progress and results happen outside the conversation).
-        if let Some(ws) = self.inner.workspace()
-            && let Ok(Some(chat)) = ws.chat(chat_id)
-            && let Some(note) = crate::bots::turn_note(&ws, &chat)
-            && !is_command
-        {
-            let base = agent_prompt.as_deref().unwrap_or(&request.prompt);
-            agent_prompt = Some(crate::bots::with_turn_note(&note, base));
+        // A workspace chat's turn learns what is live (plans, Needs you,
+        // what ended, decisions changed: the topics digest's per-turn
+        // block, docs/design/workspace-segments.md §5), when it changed;
+        // without the topics host, where its plans stand.
+        if !is_command {
+            let block = match self.inner.topics.get() {
+                Some(topics) => topics.turn_block(chat_id, message_id.as_deref()),
+                None => self.inner.workspace().and_then(|ws| {
+                    let chat = ws.chat(chat_id).ok().flatten()?;
+                    crate::bots::turn_note(&ws, &chat)
+                }),
+            };
+            if let Some(note) = block {
+                let base = agent_prompt.as_deref().unwrap_or(&request.prompt);
+                agent_prompt = Some(crate::bots::with_turn_note(&note, base));
+            }
         }
         // Project-less chats store cwd `~` (the creating device can't know the
         // host's home); expand it here, on the host, where the run spawns.
@@ -2231,6 +2275,7 @@ impl Inner {
     fn host_context(&self, chat_id: &str) -> RunHostContext {
         let mut profile = RunProfile::Root;
         let mut task = None;
+        let mut topic_pass = false;
         let memory = self.memory.get();
         if let Some(ws) = self.workspace()
             && let Ok(Some(chat)) = ws.chat(chat_id)
@@ -2238,9 +2283,19 @@ impl Inner {
             task = task_id::task_id(&chat, &ws.read_bot_records(), |id| {
                 ws.chat(id).ok().flatten()
             });
-            if let Some(pass) = memory.and_then(|m| m.run_env(chat_id)) {
+            let topics = self.topics.get();
+            if let Some(pass) = topics.and_then(|t| t.pass_env(&chat)) {
+                profile = RunProfile::Bot(pass);
+                topic_pass = true;
+            } else if let Some(pass) = memory.and_then(|m| m.run_env(chat_id)) {
                 profile = RunProfile::Memory(pass);
-            } else if let Some(bot) = crate::bots::profile::bot_env(&ws, &chat) {
+            } else if let Some(mut bot) = crate::bots::profile::bot_env(&ws, &chat) {
+                // A workspace chat's frozen digest (earlier topics and
+                // decisions) closes its system prompt.
+                if let Some(frozen) = topics.and_then(|t| t.frozen_block(chat_id)) {
+                    bot.system_prompt.push_str("\n\n");
+                    bot.system_prompt.push_str(&frozen);
+                }
                 profile = RunProfile::Bot(bot);
             } else if let Some(child) = chat.child {
                 profile = RunProfile::Child(self.child_env(chat_id, child));
@@ -2249,7 +2304,14 @@ impl Inner {
         RunHostContext {
             chat_id: Some(chat_id.to_string()),
             profile,
-            memory_prompt: memory.and_then(|m| m.prompt_for(chat_id)),
+            // A close pass reads its topic with read_history (a memory
+            // tool) and has no store to show.
+            memory_prompt: if topic_pass {
+                Some(String::new())
+            } else {
+                memory.and_then(|m| m.prompt_for(chat_id))
+            },
+            permission_seed: self.topics.get().and_then(|t| t.permission_seed(chat_id)),
             owner_words: self.owner_words(chat_id),
             task_id: task,
             message_id: None,

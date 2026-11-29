@@ -2713,6 +2713,7 @@ fn permission_question(request: &str, call: Option<&str>, marked: bool) -> Messa
             permission: marked.then(|| cypher_proto::PermissionPrompt {
                 kind: cypher_proto::PermissionPromptKind::Escalate,
                 tool_call_id: call.map(str::to_owned),
+                card: None,
             }),
             asked_by: None,
         }],
@@ -3151,6 +3152,17 @@ fn tool_kinds_chip_vectors() {
     }
     assert!(claude >= 27, "{claude} claude rows");
     assert!(twinned >= 15, "{twinned} twinned rows");
+    // Rows that name their chip: the call as the doc keeps it reads so
+    // (iOS ToolKindsChipTests reads the same).
+    let mut named = 0;
+    for case in cases.iter().filter(|case| case.get("chip").is_some()) {
+        named += 1;
+        let name = case["name"].as_str().unwrap();
+        let (label, detail) = tool_chip_content(&call(case));
+        assert_eq!(label, case["chip"]["label"], "{name}");
+        assert_eq!(detail, case["chip"]["detail"], "{name}");
+    }
+    assert!(named >= 4, "{named} rows name their chip");
 }
 
 /// `protocol/vectors/chat-controls-v1.json` `fork` on the desktop (cypher-proto

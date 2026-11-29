@@ -22,9 +22,9 @@ struct SessionView: View {
     /// Reserve room around the native title slot for Back and child-session
     /// actions. A bounded title avoids an unbounded custom title-view proposal.
     private static let headerChromeInset: CGFloat = 170
-    /// The same for a workspace's chat, whose trailing group holds one more
-    /// button.
-    private static let workspaceHeaderChromeInset: CGFloat = 230
+    /// The same for a workspace's chat, whose trailing group holds two more
+    /// buttons (history search, the board).
+    private static let workspaceHeaderChromeInset: CGFloat = 274
 
     /// The view's own width, the only reliable basis for capping the principal
     /// toolbar item (its container proposes an unbounded width).
@@ -75,6 +75,10 @@ struct SessionView: View {
     @State private var botSettings: BoardTarget?
     @State private var deletingBot: Bot?
     @State private var showMemorySettings = false
+    /// The workspace chat's history search (docs/design/workspace-segments.md §8.3).
+    @State private var historyShown = false
+    /// An entry of the current topic to land on (a search hit).
+    @State private var reveal: TranscriptReveal?
 
     /// Narrower than this beside the inspector, the chat takes the
     /// sidebar's room instead.
@@ -284,6 +288,16 @@ struct SessionView: View {
         let needs = model.data?.needsYouCount(botId: bot.id) ?? 0
         ToolbarItem(placement: .topBarTrailing) {
             Button {
+                historyShown = true
+            } label: {
+                Image(systemName: "magnifyingglass")
+            }
+            .keyboardShortcut("f", modifiers: [.command, .shift])
+            .accessibilityLabel("Search History")
+            .accessibilityIdentifier("workspace-history")
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+            Button {
                 if docked, boardDocked != nil, inspectorShown {
                     hideInspector()
                 } else {
@@ -312,6 +326,10 @@ struct SessionView: View {
         }
         ToolbarItem(placement: .topBarTrailing) {
             Menu {
+                Button("New Topic", systemImage: "arrow.counterclockwise") { newTopic(chat) }
+                    .disabled(!canControl(chat))
+                Button("Decisions", systemImage: "flag") { openBoard(.decisions(segmentId: nil), botId: bot.id) }
+                Divider()
                 Button("Activity", systemImage: "waveform.path.ecg") { openBoard(.activity, botId: bot.id) }
                 Button("Memory", systemImage: "book.closed") {
                     openBoard(.memory(.workspace(botId: bot.id)), botId: bot.id)
@@ -419,6 +437,48 @@ struct SessionView: View {
             } catch {
                 controlError = error.localizedDescription
             }
+        }
+    }
+
+    /// New Topic: `/topic` into the workspace chat; the host starts the
+    /// topic at once when it is quiet, after the running turn otherwise.
+    /// The composer's draft stays.
+    private func newTopic(_ chat: Chat) {
+        guard let store = model.sessionStore(for: chat) else { return }
+        _ = sendRequest("/topic", chat: chat, store: store)
+    }
+
+    /// The earlier topics above this workspace chat's current one, and what
+    /// their cards do; nil outside a workspace's own chat.
+    private func topicLead(_ chat: Chat) -> TopicLeadContext? {
+        guard let bot = workspaceBot, let store = model.sessionStore(for: chat) else { return nil }
+        let records = model.botRecords
+        let items = Topics.lead(
+            botId: bot.id, chatId: chat.id, segments: records.segments, decisions: records.decisions,
+            currentPost: Topics.openingPost(store.entries, chatId: chat.id))
+        guard !items.isEmpty else { return nil }
+        return TopicLeadContext(
+            items: items,
+            open: { segment in openBoard(.topic(segment.id), botId: bot.id) },
+            decisions: { segmentId in openBoard(.decisions(segmentId: segmentId), botId: bot.id) },
+            retry: { segmentId in
+                Task {
+                    do {
+                        try await model.workspaceData().retryTopicSummary(botId: bot.id, segmentId: segmentId)
+                    } catch {
+                        controlError = error.localizedDescription
+                    }
+                }
+            },
+            digest: { chatId in try await model.workspaceData().topicDigest(bot: bot, chatId: chatId) })
+    }
+
+    /// A history hit: the current topic scrolls to it, an earlier one opens.
+    private func land(_ jump: TopicJump, bot: Bot) {
+        if jump.current {
+            reveal = TranscriptReveal(entryId: jump.entryId, token: (reveal?.token ?? 0) + 1)
+        } else {
+            openBoard(.topic(jump.segmentId, entryId: jump.entryId.isEmpty ? nil : jump.entryId), botId: bot.id)
         }
     }
 
@@ -551,6 +611,18 @@ struct SessionView: View {
                 }
             }
             .environment(\.commentDrafts, chat?.isControllable == true ? commentDrafts : nil)
+            .sheet(isPresented: $historyShown) {
+                if let bot = workspaceBot {
+                    HistorySearchView(bot: bot) { jump in
+                        // Once the search is gone: a board sheet can't rise
+                        // while it is still dismissing.
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(400))
+                            land(jump, bot: bot)
+                        }
+                    }
+                }
+            }
             .sheet(
                 isPresented: Binding(
                     get: { commentDrafts.presented && commentDrafts.presenter == .session },
@@ -881,6 +953,8 @@ struct SessionView: View {
         // TranscriptView) track a downward drag — with a sibling composer the
         // scroll view ends above the keyboard and the pan never engages it.
         return TranscriptView(store: store, chatId: chat.id, scroll: scroll)
+            .environment(\.transcriptTopicLead, topicLead(chat))
+            .environment(\.transcriptRevealEntry, reveal)
             // The registry row says this session HAS messages; an empty
             // transcript is therefore still hydrating (no disk snapshot yet,
             // checkpoint in flight) — show the pulse, not a black void. This
@@ -896,7 +970,11 @@ struct SessionView: View {
                     {
                         TranscriptSkeleton()
                             .background(Theme.bg)
-                    } else if store.entries.isEmpty, store.pendingSends.isEmpty, let bot = workspaceBot {
+                    } else if store.entries.isEmpty, store.pendingSends.isEmpty, let bot = workspaceBot,
+                        // A new topic of a workspace with history: its
+                        // earlier topics lead it, not the start screen.
+                        !model.botRecords.segments.contains(where: { $0.botId == bot.id && $0.chatId != chat.id })
+                    {
                         // A new workspace opens on its start screen.
                         workspaceStart(bot, chat: chat, store: store)
                             .background(Theme.bg)

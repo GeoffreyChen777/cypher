@@ -44,7 +44,7 @@ struct BotPostPage: View {
         case .routine(_, _, _, let runAt, _): [("Ran", BotTime.past(runAt))]
         case .work(_, _, _, let startedAt, let endedAt):
             [("Ended", BotTime.past(endedAt))] + (startedAt.map { [("Took", BotTime.span(endedAt - $0))] } ?? [])
-        case .unknown: []
+        case .topic, .unknown: []
         }
     }
 

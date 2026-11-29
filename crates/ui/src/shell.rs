@@ -98,6 +98,7 @@ actions!(
         ToggleSidebar,
         ToggleChanges,
         FindInChat,
+        SearchWorkspaceHistory,
         NewSession,
         NextSession,
         PrevSession,
@@ -335,6 +336,9 @@ pub fn apply_keymap(cx: &mut App, keymap: &KeymapConfig) {
         // rebindable shortcuts are the PANEL verbs, and a find bar nobody can
         // guess the key for is a find bar nobody opens).
         KeyBinding::new(&platform_combo("mod-f"), FindInChat, None),
+        // Fixed: ⇧⌘F searches a workspace chat's history, every topic of it
+        // (docs/design/workspace-segments.md §8.3); ⌘F stays the in-view find.
+        KeyBinding::new(&platform_combo("mod-shift-f"), SearchWorkspaceHistory, None),
         // Fixed: ⌘, opens Settings (macOS convention).
         KeyBinding::new(
             &platform_combo("mod-,"),

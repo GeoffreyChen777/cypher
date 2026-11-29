@@ -43,6 +43,7 @@ pub use permissions::{
     CARD_MARKER as PERMISSION_CARD_MARKER,
     MULTILINE_CARD_MARKER as MULTILINE_PERMISSION_CARD_MARKER, STORY_MARKER as PERMISSIONS_MARKER,
     TALL_CARD_MARKER as TALL_PERMISSION_CARD_MARKER,
+    VECTOR_CARDS_MARKER as VECTOR_PERMISSION_CARDS_MARKER,
 };
 pub use progress::MARKER as PROGRESS_MARKER;
 pub use refs::MARKER as REFS_MARKER;
@@ -333,7 +334,8 @@ impl Harness for MockHarness {
         }
         // Permission control demos ([`PERMISSIONS_MARKER`],
         // [`PERMISSION_CARD_MARKER`], [`TALL_PERMISSION_CARD_MARKER`],
-        // [`MULTILINE_PERMISSION_CARD_MARKER`]): the
+        // [`MULTILINE_PERMISSION_CARD_MARKER`],
+        // [`VECTOR_PERMISSION_CARDS_MARKER`]): the
         // transcript rows and the permission card, scripted, between the
         // script's opening and its Done.
         if let Some(demo) = permissions::demo_of(&request.prompt) {

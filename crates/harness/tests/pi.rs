@@ -285,6 +285,7 @@ fn run_profiles_spawn_exact_args() {
             child_index: 0,
         }),
         message_id: None,
+        permission_seed: None,
     };
     let (_, both) = remembering_child.appended_prompt().unwrap();
     assert_eq!(both, "You review code.\n\n<memory>…</memory>");
@@ -351,6 +352,7 @@ fn run_profiles_spawn_exact_args() {
             child_index: 2,
         }),
         message_id: None,
+        permission_seed: None,
     };
     let cmd = harness
         .spawn_command(None, &child, Some(&prompt))
@@ -398,6 +400,7 @@ fn run_profiles_spawn_exact_args() {
                 workspace_roots: Vec::new(),
             }),
             message_id: None,
+            permission_seed: None,
         };
         let cmd = harness
             .spawn_command(None, &bot, Some(&prompt))
@@ -459,6 +462,7 @@ fn run_profiles_spawn_exact_args() {
                         workspace_roots: Vec::new(),
                     }),
                     message_id: None,
+                    permission_seed: None,
                 },
                 None,
             )
@@ -499,6 +503,7 @@ fn run_profiles_spawn_exact_args() {
                             workspace_roots: Vec::new(),
                         }),
                         message_id: None,
+                        permission_seed: None,
                     },
                     None,
                 )
@@ -529,6 +534,7 @@ fn run_profiles_spawn_exact_args() {
             workspace_roots: Vec::new(),
         }),
         message_id: None,
+        permission_seed: None,
     };
     let args = args_of(
         &harness
@@ -754,6 +760,7 @@ fn subagents_with_file_tools_can_request_permission() {
                 child_index: 0,
             }),
             message_id: None,
+            permission_seed: None,
         };
         let cmd = harness
             .spawn_command(None, &host, None)
@@ -2927,6 +2934,7 @@ fn a_bot_working_directly_gets_its_roots_and_level() {
             workspace_roots: vec!["/work/billing".into(), "/work/web app".into()],
         }),
         message_id: None,
+        permission_seed: None,
     };
     let folder = std::env::temp_dir();
     let request = cypher_proto::RunRequest {

@@ -227,6 +227,16 @@ pub const PERMISSIONS: [ChoiceDef; 3] = [
 const PROVIDER: [ChoiceDef; 1] = [choice("add", "Add a provider in Settings")];
 
 const OPENS_ON_THE_DESKTOP: &str = "Opens on the desktop";
+
+/// Why `/topic` is greyed outside a workspace's own chat
+/// (docs/design/workspace-segments.md §8.4).
+pub const TOPIC_OUTSIDE_WORKSPACE: &str = "Starts a new topic in a workspace's own chat";
+
+/// The reason a row is greyed in every chat but a workspace's own: `None`
+/// for a row every chat may run.
+pub fn workspace_chat_only(name: &str) -> Option<&'static str> {
+    (name == "topic").then_some(TOPIC_OUTSIDE_WORKSPACE)
+}
 const OPENS_SETTINGS: &str = "Opens Settings on the desktop";
 
 /// The table, in its display order within each group (clients order the
@@ -288,6 +298,22 @@ pub const TABLE: &[CommandDef] = &[
         client_note: Some(OPENS_ON_THE_DESKTOP),
         pi: Run::Client { pass: false },
         claude: Run::Client { pass: false },
+    },
+    CommandDef {
+        name: "topic",
+        description: "Start a new topic in this workspace chat",
+        hint: Some("first message"),
+        choices: &[],
+        group: "conversation",
+        icon: "restart",
+        badge: None,
+        shown_by_default: false,
+        runtime_command: false,
+        client_note: None,
+        // The workspace's host rolls its chat over
+        // (docs/design/workspace-segments.md §3.2).
+        pi: Run::Engine,
+        claude: Run::Engine,
     },
     CommandDef {
         name: "permissions",
