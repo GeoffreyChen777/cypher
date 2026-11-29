@@ -144,8 +144,20 @@ impl EngineRpc {
                     ));
                 }
                 // A chat that is already encrypted stays as it is (§9.3
-                // step 7: a second "Encrypt" does nothing).
-                if self.workspace.chat_encrypted(&chat_id) {
+                // step 7: a second "Encrypt" does nothing), unless it is a
+                // plaintext workspace's current chat: the request stands for
+                // the workspace (§9.4), whatever its topic's own state.
+                let plaintext_workspace = || {
+                    self.workspace
+                        .read_bots()
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|bot| {
+                            bot.chat_id == chat_id
+                                && self.workspace.row_e2e("bots", &bot.id).is_none()
+                        })
+                };
+                if self.workspace.chat_encrypted(&chat_id) && !plaintext_workspace() {
                     return Ok(());
                 }
                 self.workspace

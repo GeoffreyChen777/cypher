@@ -2112,6 +2112,71 @@ mod sealed {
         assert!(doc.chat_encrypted("t2"));
     }
 
+    /// A plaintext workspace's new topic stays plaintext under an
+    /// "encrypted" default (seen live, step 5: the topic came out encrypted
+    /// and "Encrypt this workspace", a request on that topic, did nothing).
+    /// A chat outside a workspace, and a workspace's first chat (written
+    /// before its `bots` row), still follow the default.
+    #[test]
+    fn a_plaintext_workspaces_new_topic_follows_the_workspace_not_the_default() {
+        struct Default(AccountKey);
+        impl Sealer for Default {
+            fn keys(&self, kind: &str, id: &str, e2e: &RowE2e) -> RowKeys {
+                let mut ring = KeyRing::default();
+                ring.insert(self.0.clone());
+                RingSealer(ring).keys(kind, id, e2e)
+            }
+            // The account's default says "encrypted".
+            fn new_row(
+                &self,
+                kind: &str,
+                id: &str,
+                inherited: bool,
+                requested: Option<bool>,
+            ) -> Option<RowE2e> {
+                (inherited || requested.unwrap_or(true))
+                    .then(|| RowE2e::mint(&self.0, kind, id, RowState::On, Some(1)).0)
+            }
+        }
+        let ak = AccountKey::from_bytes(1, [7; 32]);
+        let mut doc = RegistryDoc::new("dev-a");
+        doc.set_sealer(Arc::new(Default(ak.clone())));
+        let in_workspace = |id: &str| {
+            let mut topic = chat(id, "dev-a");
+            topic.bot = Some(cypher_proto::BotChat::owner("w1"));
+            topic
+        };
+        // The workspace's first chat comes before its `bots` row.
+        doc.upsert_chat(&in_workspace("t1")).unwrap();
+        assert!(doc.chat_encrypted("t1"));
+        doc.put_record(
+            "bots",
+            "w1",
+            serde_json::from_value(serde_json::json!({"id":"w1"})).unwrap(),
+        )
+        .unwrap();
+        // A plaintext workspace: its next topic is plaintext.
+        doc.upsert_chat(&in_workspace("t2")).unwrap();
+        assert!(!doc.chat_encrypted("t2"));
+        // An explicit choice still wins; a chat outside follows the default.
+        doc.upsert_chat_with(
+            &in_workspace("t3"),
+            NewRow {
+                from: None,
+                encrypted: Some(true),
+            },
+        )
+        .unwrap();
+        assert!(doc.chat_encrypted("t3"));
+        doc.upsert_chat(&chat("c1", "dev-a")).unwrap();
+        assert!(doc.chat_encrypted("c1"));
+        // Once the workspace is encrypted, its topics are.
+        let (ws, _) = RowE2e::mint(&ak, "bots", "w1", RowState::On, Some(1));
+        doc.set_row_e2e("bots", "w1", &ws).unwrap();
+        doc.upsert_chat(&in_workspace("t4")).unwrap();
+        assert!(doc.chat_encrypted("t4"));
+    }
+
     #[test]
     fn without_the_key_sealed_fields_are_not_written_in_plaintext() {
         let (ak, sealer) = ring();

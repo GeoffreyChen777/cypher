@@ -1273,6 +1273,16 @@ impl RegistryDoc {
             })
     }
 
+    /// `chat` belongs to a workspace whose `bots` row exists and has no
+    /// `e2e` field. (A workspace's first chat is written before its `bots`
+    /// row; it follows the account's default, as the `bots` row then does.)
+    fn in_plaintext_workspace(&self, chat: &Chat) -> bool {
+        chat.bot.as_ref().is_some_and(|marker| {
+            self.overlay_row_raw(KIND_BOTS, &marker.bot_id).is_some()
+                && self.row_e2e(KIND_BOTS, &marker.bot_id).is_none()
+        })
+    }
+
     /// [`Self::upsert_chat`] of a chat that may be new: a new row this
     /// device writes gets its `e2e` field from the sealer (inherited from
     /// where it comes from, or the account's default), in the same op as
@@ -1281,7 +1291,15 @@ impl RegistryDoc {
         let e2e = match (&self.sealer, self.overlay_row_raw(KIND_CHATS, &chat.id)) {
             (Some(sealer), None) => {
                 let inherited = self.inherits_encryption(chat, new.from);
-                sealer.new_row(KIND_CHATS, &chat.id, inherited, new.encrypted)
+                // A workspace converts as a unit (§9.4): a plaintext
+                // workspace's new topics, threads and passes stay plaintext
+                // whatever the account's default, until "Encrypt this
+                // workspace" (an encrypted topic of a plaintext workspace
+                // would leave the workspace with no way to be encrypted).
+                let requested = new
+                    .encrypted
+                    .or_else(|| self.in_plaintext_workspace(chat).then_some(false));
+                sealer.new_row(KIND_CHATS, &chat.id, inherited, requested)
             }
             _ => None,
         };
