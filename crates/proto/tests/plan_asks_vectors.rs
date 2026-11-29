@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, TimeZone, Utc};
 use cypher_proto::view::{ChatLink, ChatTree, Indicator, effective_indicator, plan_question};
-use cypher_proto::{BotRecords, BotWork, NeedsYou, Session};
+use cypher_proto::{BotRecords, BotRoutine, BotWork, NeedsYou, Session};
 use serde_json::{Value, json};
 
 fn vectors() -> Value {
@@ -74,8 +74,13 @@ fn plan_asks_vectors() {
                 now,
             )
         };
+        let routines: Vec<BotRoutine> = case
+            .get("routines")
+            .map(|rows| serde_json::from_value(rows.clone()).unwrap())
+            .unwrap_or_default();
         let records = BotRecords {
             work: vec![work.clone()],
+            routines,
             ..Default::default()
         };
         let needs: Vec<Value> = records

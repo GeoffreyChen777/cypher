@@ -441,18 +441,38 @@ async fn a_bot_chat_refuses_commands_that_widen_its_tools() {
         cwd: cwd.clone(),
         ..run_request(prompt)
     };
-    for prompt in ["  /goal ship it", "/orchestrate"] {
-        let refused = core
-            .sessions
-            .dispatch(&bot.chat_id, HarnessId::Pi, run(prompt), None)
-            .await;
-        assert!(
-            refused.is_err_and(|e| e
-                .to_string()
-                .contains("isn't available in a workspace chat")),
-            "{prompt} must be refused"
-        );
-    }
+    // A Runtime command is refused as a send.
+    let refused = core
+        .sessions
+        .dispatch(&bot.chat_id, HarnessId::Pi, run("/orchestrate"), None)
+        .await;
+    assert!(
+        refused.is_err_and(|e| e
+            .to_string()
+            .contains("isn't available in a workspace chat")),
+        "/orchestrate must be refused"
+    );
+    // An engine command is answered with the refusal: the transcript shows
+    // the command and why it didn't run (commands.md §16).
+    core.sessions
+        .dispatch(&bot.chat_id, HarnessId::Pi, run("  /goal ship it"), None)
+        .await
+        .expect("answered, not rejected");
+    let texts: Vec<String> = support::entries(&core, &bot.chat_id)
+        .iter()
+        .flat_map(|e| e.parts.clone())
+        .filter_map(|part| match part {
+            cypher_doc::MessagePart::Text { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "/goal isn't available in a workspace chat."),
+        "{texts:#?}"
+    );
+    assert_eq!(core.sessions.chat_goal(&bot.chat_id), None, "no goal");
     // Other prompts, and the same command in an ordinary chat, still run.
     core.sessions
         .dispatch(&bot.chat_id, HarnessId::Pi, run("/compact"), None)

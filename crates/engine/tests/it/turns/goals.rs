@@ -489,6 +489,187 @@ async fn a_blocked_goal_asks_the_owner_and_an_answer_resumes_it() {
     }
 }
 
+impl Rig {
+    /// Make `chat` a project routine's session (`BotThread::RoutineSession`)
+    /// of routine `r1` in workspace `b1`, whose last run (in it) ended.
+    fn make_routine_session(&self, chat: &str) {
+        let mut row = self.core.workspace.chat(chat).unwrap().unwrap();
+        row.bot = Some(cypher_proto::BotChat::thread(
+            "b1",
+            cypher_proto::BotOrigin::Routine,
+            cypher_proto::BotThread::RoutineSession {
+                routine_id: "r1".into(),
+            },
+        ));
+        self.core.workspace.import_chat_row(&row).unwrap();
+        self.core
+            .workspace
+            .put_record(
+                cypher_proto::KIND_BOT_ROUTINES,
+                "r1",
+                &json!({
+                    "id": "r1", "botId": "b1", "name": "Inbox", "prompt": "Tidy the inbox",
+                    "createdAt": 1, "updatedAt": 1, "threadChatId": chat,
+                    "lastRun": {"at": 1, "endedAt": 2, "outcome": "done", "chatId": chat},
+                }),
+                cypher_engine::RecordFields::All,
+            )
+            .unwrap();
+    }
+
+    /// What workspace `b1`'s Needs you lists, by the rule the clients use (a
+    /// chat waits on its owner while its row asks).
+    fn needs_you(&self) -> Vec<cypher_proto::NeedsYou> {
+        let sessions = self.core.workspace.read_sessions().unwrap();
+        self.core
+            .workspace
+            .read_bot_records()
+            .needs_you("b1", |id| {
+                sessions
+                    .iter()
+                    .any(|s| s.chat_id == id && s.asking.is_some())
+            })
+    }
+}
+
+/// commands.md §16 (1, 2): `/goal` sent with `QueueCommand` to a project
+/// routine's session whose run has ended starts the goal there (it was
+/// refused as a slash command in a workspace thread, silently). When the
+/// goal blocks, the session is a Needs you item although no run is live,
+/// until the owner answers it (Pi) or clears it (Claude).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_routine_sessions_blocked_goal_stays_in_needs_you_until_settled() {
+    for (harness, settle) in [("pi", "answer"), ("claude-code", "clear")] {
+        let (rig, _dir) = rig(&[Act::Block, Act::Complete]);
+        rig.create_chat("rs", harness).await;
+        rig.make_routine_session("rs");
+        assert!(rig.needs_you().is_empty(), "{harness}: nothing asks yet");
+        let config = rig
+            .core
+            .workspace
+            .chat("rs")
+            .unwrap()
+            .unwrap()
+            .config
+            .unwrap();
+        rig.client
+            .call(
+                cypher_rpc::methods::QUEUE_COMMAND,
+                json!({
+                    "chatId": "rs",
+                    "command": SessionCommandPayload::Run {
+                        request: RunRequest {
+                            harness: Some(config.harness),
+                            model: config.model,
+                            ..run_request("/goal Call the API")
+                        },
+                        message_id: "m-goal".into(),
+                        agent_prompt: None,
+                    },
+                }),
+            )
+            .await
+            .expect("QueueCommand");
+        let blocked = rig
+            .wait_goal("rs", "blocked in the routine session", |g| {
+                g.status == "blocked"
+            })
+            .await;
+        support::wait_for_within(
+            || !rig.needs_you().is_empty(),
+            "the blocked goal in Needs you",
+            Duration::from_secs(20),
+        )
+        .await;
+        rig.settle().await;
+        // The run is over (the goal stopped it); the item stays.
+        assert_eq!(
+            rig.needs_you(),
+            vec![cypher_proto::NeedsYou::Asking {
+                chat_id: "rs".into(),
+                work_id: None,
+            }],
+            "{harness}"
+        );
+        assert_eq!(
+            rig.user_lines("rs")[..2],
+            ["/goal Call the API".to_owned(), "Goal: start".to_owned()],
+            "{harness}"
+        );
+        let params = if settle == "answer" {
+            json!({"chatId": "rs", "action": "answer", "answer": "The key is in ~/.env"})
+        } else {
+            json!({"chatId": "rs", "action": "clear"})
+        };
+        rig.client
+            .call(cypher_rpc::methods::SET_CHAT_GOAL, params)
+            .await
+            .unwrap();
+        support::wait_for_within(
+            || rig.needs_you().is_empty(),
+            "settled: gone from Needs you",
+            Duration::from_secs(20),
+        )
+        .await;
+        if settle == "answer" {
+            let done = rig
+                .wait_goal("rs", "complete after the answer", |g| {
+                    g.status == "complete"
+                })
+                .await;
+            assert_ne!(done.id, blocked.id);
+        } else {
+            assert_eq!(rig.goal("rs"), None, "{harness}: cleared");
+        }
+        rig.settle().await;
+        assert!(rig.needs_you().is_empty(), "{harness}");
+    }
+}
+
+/// commands.md §16 (2): where a goal can't run, `/goal` sent with
+/// `QueueCommand` is answered with why, visibly in the transcript, never
+/// dropped: a workspace routine's own thread refuses slash commands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn goal_in_a_routine_thread_is_refused_visibly() {
+    let (rig, _dir) = rig(&[]);
+    rig.create_chat("rt", "pi").await;
+    let mut row = rig.core.workspace.chat("rt").unwrap().unwrap();
+    row.bot = Some(cypher_proto::BotChat::thread(
+        "b1",
+        cypher_proto::BotOrigin::Routine,
+        cypher_proto::BotThread::Routine {
+            routine_id: "r1".into(),
+        },
+    ));
+    rig.core.workspace.import_chat_row(&row).unwrap();
+    rig.send("rt", "/goal Call the API");
+    let texts = || -> Vec<String> {
+        support::entries(&rig.core, "rt")
+            .iter()
+            .flat_map(|e| e.parts.clone())
+            .filter_map(|p| match p {
+                MessagePart::Text { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect()
+    };
+    support::wait_for_within(
+        || texts().len() >= 2,
+        "the command and its answer",
+        Duration::from_secs(20),
+    )
+    .await;
+    assert_eq!(
+        texts(),
+        vec![
+            "/goal Call the API".to_owned(),
+            "Slash commands aren't available in this workspace thread.".to_owned(),
+        ]
+    );
+    assert_eq!(rig.goal("rt"), None);
+    assert!(rig.prompts.lock().unwrap().is_empty(), "no turn ran");
+}
+
 /// A goal still blocked after an engine restart still asks (boot recovery
 /// rebuilds the row's `asking` from the doc's goal, §14.5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

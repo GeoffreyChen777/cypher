@@ -102,12 +102,12 @@ extension BotRecords {
                 items.append(.asking(chatId: session, workId: item.id))
             }
         }
+        // Likewise a routine's session: its run may have ended while what it
+        // asks stays open (a blocked goal outlives its run).
         for routine in routines.filter({ $0.botId == botId })
             .sorted(by: { ($0.lastRun?.at ?? 0) < ($1.lastRun?.at ?? 0) })
         {
-            if let run = routine.lastRun, run.outcome == .running,
-                let session = run.chatId, asking(session)
-            {
+            for session in routine.sessionIds where asking(session) {
                 items.append(.asking(chatId: session, workId: nil))
             }
         }

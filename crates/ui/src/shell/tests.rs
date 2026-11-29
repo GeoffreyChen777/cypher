@@ -2218,6 +2218,144 @@ fn the_needs_you_panel_shuts_once_its_last_item_is_decided(cx: &mut gpui::TestAp
     assert_eq!(panel(cx), Some(PanelItem::NeedsYou));
 }
 
+/// A routine's session and the question it asks, for the Needs you tests:
+/// the routine's standing thread `t1` and its last run, which `outcome`
+/// says how it went.
+fn routine_asking(
+    state: &Entity<AppState>,
+    outcome: cypher_proto::RunOutcome,
+    cx: &mut gpui::TestAppContext,
+) {
+    let mut thread = test_chat("t1", false);
+    thread.bot = Some(cypher_proto::BotChat::thread(
+        "bob",
+        cypher_proto::BotOrigin::Routine,
+        cypher_proto::BotThread::Routine {
+            routine_id: "r".into(),
+        },
+    ));
+    set_chats(state, vec![test_bot_chat("bob"), thread], cx);
+    let mut routine = crate::test_fixtures::bot_routine("r", "bob");
+    routine.thread_chat_id = Some("t1".into());
+    routine.last_run = Some(cypher_proto::RunRecord {
+        at: 1,
+        ended_at: None,
+        outcome,
+        summary: None,
+        chat_id: Some("t1".into()),
+        manual: false,
+    });
+    state.update(cx, |s, cx| {
+        s.apply_bot_records(cypher_proto::BotRecords {
+            routines: vec![routine],
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+/// The routine thread's row: asking `request` (a question, or the blocked
+/// goal's `goal:<id>` ask), or asking nothing.
+fn routine_row(
+    state: &Entity<AppState>,
+    asking: Option<cypher_proto::SessionAsk>,
+    cx: &mut gpui::TestAppContext,
+) {
+    let row = cypher_proto::Session {
+        chat_id: "t1".into(),
+        status: cypher_proto::SessionStatus::Idle,
+        updated_at: Utc::now(),
+        asking,
+        ..crate::test_fixtures::session()
+    };
+    state.update(cx, |s, cx| {
+        s.apply_sessions(vec![row]);
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+fn question_ask(request: &str) -> cypher_proto::SessionAsk {
+    serde_json::from_value(serde_json::json!({"requestId": request, "askedAt": 1})).unwrap()
+}
+
+/// commands.md §16 (1): a blocked goal stays in Needs you after its
+/// routine's run ended, until it is answered or cleared; so does a
+/// question, however the run went.
+#[gpui::test]
+fn a_routine_goal_blocked_after_its_run_ended_stays_in_needs_you(cx: &mut gpui::TestAppContext) {
+    let (_shell, state) = test_shell(cx);
+    set_bots(&state, &["bob"], cx);
+    let count = |cx: &mut gpui::TestAppContext| {
+        state.read_with(cx, |s, _| bots::needs_you_count(s, Utc::now()))
+    };
+    for outcome in [
+        cypher_proto::RunOutcome::Done,
+        cypher_proto::RunOutcome::Failed,
+        cypher_proto::RunOutcome::Running,
+    ] {
+        routine_asking(&state, outcome, cx);
+        // The row as the host writes it for a blocked goal (`for_goal`).
+        let goal: cypher_proto::SessionAsk = serde_json::from_value(serde_json::json!({
+            "requestId": "goal:g1", "askedAt": 1,
+            "goal": {"goalId": "g1", "objective": "Tidy the inbox", "reason": "Which folder?"},
+        }))
+        .unwrap();
+        routine_row(&state, Some(goal), cx);
+        assert_eq!(count(cx), 1, "{outcome:?}: the blocked goal is listed");
+        // Answered or cleared: the host drops the ask, the item leaves.
+        routine_row(&state, None, cx);
+        assert_eq!(count(cx), 0, "{outcome:?}: settled");
+        routine_row(&state, Some(question_ask("r1")), cx);
+        assert_eq!(count(cx), 1, "{outcome:?}: a question too");
+    }
+}
+
+/// commands.md §16 (4): answering a question's stage on the Needs you page
+/// does not shut it: the session's next stage arrives as a new item a
+/// moment later and takes its place. Once the last stage is answered and
+/// nothing more comes within the grace, the panel slides shut.
+#[gpui::test]
+fn the_needs_you_panel_waits_for_a_questions_next_stage(cx: &mut gpui::TestAppContext) {
+    use bots::PanelItem;
+    let (shell, state) = test_shell(cx);
+    set_bots(&state, &["bob"], cx);
+    routine_asking(&state, cypher_proto::RunOutcome::Running, cx);
+    routine_row(&state, Some(question_ask("stage-1")), cx);
+    let panel = |cx: &mut gpui::TestAppContext| shell.read_with(cx, |s, _| s.board.panel.clone());
+    shell.update(cx, |shell, cx| {
+        shell.open_bot("bob", cx);
+        shell.open_panel(PanelItem::NeedsYou, cx);
+    });
+    let grace = bots::needs_follow_up_grace();
+    // Stage 1 answered; it lands (the row asks nothing for a moment)…
+    shell.update(cx, |shell, _| shell.note_question_answered());
+    routine_row(&state, None, cx);
+    assert_eq!(
+        panel(cx),
+        Some(PanelItem::NeedsYou),
+        "held for the next stage"
+    );
+    // …and stage 2 arrives before the grace is over.
+    cx.executor().advance_clock(grace / 2);
+    routine_row(&state, Some(question_ask("stage-2")), cx);
+    cx.executor().advance_clock(grace);
+    cx.run_until_parked();
+    assert_eq!(panel(cx), Some(PanelItem::NeedsYou), "on stage 2");
+    // The last stage answered: nothing more comes, the panel shuts after
+    // the grace, not before.
+    shell.update(cx, |shell, _| shell.note_question_answered());
+    routine_row(&state, None, cx);
+    cx.executor().advance_clock(grace / 2);
+    cx.run_until_parked();
+    assert_eq!(panel(cx), Some(PanelItem::NeedsYou));
+    cx.executor().advance_clock(grace);
+    cx.run_until_parked();
+    assert_eq!(panel(cx), None, "shut once nothing followed");
+    // A record's decision still shuts it when it lands (no grace).
+}
+
 /// A plan whose row was cut (docs/design/plan-body.md §5): its page
 /// watches the workspace chat's body, shows the preview with one
 /// "Loading the full plan…" line until a body of the row's rev arrives

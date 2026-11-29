@@ -656,6 +656,15 @@ struct BotRoutine: Codable, Hashable, Identifiable, Sendable {
         return nil
     }
 
+    /// Every session its runs happened in (bot_records.rs `session_ids`):
+    /// the last run's, the standing thread and the latest Run now's, each
+    /// once. What any of them asks is the owner's whatever the run did since
+    /// (a goal stays blocked after its run ended).
+    var sessionIds: [String] {
+        var seen = Set<String>()
+        return [lastRun?.chatId, threadChatId, manualChatId].compactMap { $0 }.filter { seen.insert($0).inserted }
+    }
+
     /// `BotRoutine::validate`; nil when the engine accepts it.
     var validationError: String? {
         if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "Name the routine." }

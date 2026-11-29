@@ -55,6 +55,30 @@ const ICON_BUTTON: f32 = 28.0;
 /// The key of the workspace's own question among the items.
 const CHAT_KEY: &str = "chat";
 
+/// How long the Needs you page waits, empty after the owner answered a
+/// question on it, for that session's next stage before it counts as done
+/// (the iPhone's `NeedsFollowUp.grace` is the same). A stage opens as soon
+/// as the answer lands; this only has to cover a sync's round trip.
+pub(super) const FOLLOW_UP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// An answered question's grace ([`Shell::close_needs_when_done`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FollowUp {
+    /// Since when the page has been empty after the answer; `None` while
+    /// something is on it.
+    pub empty_since: Option<std::time::Instant>,
+}
+
+/// Whether an answered question's grace still holds the page open: empty
+/// since `empty_since` (`None`: not empty yet, so nothing to wait out), and
+/// [`FOLLOW_UP_GRACE`] not yet over at `now`. Pure.
+pub(super) fn follow_up_holds(
+    empty_since: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    empty_since.is_some_and(|since| now.saturating_duration_since(since) < FOLLOW_UP_GRACE)
+}
+
 /// What a Needs you item is, with what its card draws.
 enum NeedKind {
     /// The workspace's own question, waiting in its chat.
@@ -608,19 +632,75 @@ impl Shell {
     /// change, so it closes when the decision lands, not when it is sent
     /// (an item that fails or is replaced keeps the page open). The page
     /// emptied elsewhere, without a decision here, stays open.
+    ///
+    /// An answered question is not the page's last decision until its
+    /// session has had [`FOLLOW_UP_GRACE`] to ask again: a question's next
+    /// stage (a batch's next page, a comment, a typed answer) is a new
+    /// request the session opens only once the answer lands, so for a
+    /// moment the page is empty although more is on its way
+    /// ([`follow_up_holds`]; the iPhone's Needs you page keeps the same
+    /// grace, `NeedsFollowUp`).
     pub(in crate::shell) fn close_needs_when_done(&mut self, cx: &mut Context<Self>) {
         if !self.board.needs_decided || self.board.panel != Some(PanelItem::NeedsYou) {
             return;
         }
-        let done = {
-            let state = self.state.read(cx);
-            current_bot(&state.bots, self.settings.botboard_bot.as_deref()).is_none_or(|bot| {
-                need_items(state, bot, bot_needs(state, bot, Utc::now())).is_empty()
-            })
-        };
+        let done = self.needs_page_empty(cx);
+        // The executor's clock (a test's is fake).
+        let now = cx.background_executor().now();
+        if let Some(follow_up) = self.board.needs_follow_up.as_mut() {
+            if !done {
+                // The next stage (or anything else) is on the page.
+                follow_up.empty_since = None;
+                return;
+            }
+            let since = match follow_up.empty_since {
+                Some(since) => since,
+                None => {
+                    // Emptied just now: look again once the grace is over.
+                    follow_up.empty_since = Some(now);
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(FOLLOW_UP_GRACE).await;
+                        this.update(cx, |this, cx| {
+                            this.close_needs_when_done(cx);
+                            cx.notify();
+                        })
+                        .ok();
+                    })
+                    .detach();
+                    now
+                }
+            };
+            if follow_up_holds(Some(since), now) {
+                return;
+            }
+        }
         if done {
             self.close_panel(cx);
         }
+    }
+
+    /// A question on the page was answered: a decision, after which its
+    /// session may ask its next stage once the answer lands.
+    pub(in crate::shell) fn note_question_answered(&mut self) {
+        self.board.needs_decided = true;
+        self.board.needs_follow_up = Some(FollowUp::default());
+    }
+
+    /// Whether the Needs you page of the current workspace lists nothing.
+    fn needs_page_empty(&self, cx: &App) -> bool {
+        let state = self.state.read(cx);
+        current_bot(&state.bots, self.settings.botboard_bot.as_deref())
+            .is_none_or(|bot| need_items(state, bot, bot_needs(state, bot, Utc::now())).is_empty())
+    }
+
+    /// While the page waits out an answered question's grace: drawn blank
+    /// rather than "You're all caught up", which the next stage would undo.
+    fn awaiting_follow_up(&self, cx: &App) -> bool {
+        let now = cx.background_executor().now();
+        self.board
+            .needs_follow_up
+            .as_ref()
+            .is_some_and(|f| follow_up_holds(f.empty_since, now))
     }
 
     /// Open the Needs you page on the card `key` (a row, the pill). The
@@ -743,6 +823,9 @@ impl Shell {
         self.board
             .goals
             .retain(|chat_id, _| goals.contains(&chat_id.as_str()));
+        if items.is_empty() && self.awaiting_follow_up(cx) {
+            return div().size_full();
+        }
         if items.is_empty() {
             self.board.needs_focus = None;
             return div().size_full().child(
@@ -1462,7 +1545,7 @@ impl Shell {
                 command_id: None,
             },
         );
-        self.board.needs_decided = true;
+        self.note_question_answered();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let reply = engine.client().call(methods::QUEUE_COMMAND, params).await;

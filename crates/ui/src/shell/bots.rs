@@ -88,6 +88,12 @@ pub(super) struct BoardUi {
     /// left on it, the panel slides shut. Dropped when the panel shows
     /// something else or is shut.
     needs_decided: bool,
+    /// The owner answered a session's question on the Needs you page: its
+    /// session may ask its next stage at once (a batch's next question, the
+    /// comment after a pick, the answer after "Write a different
+    /// answer…"), a new item a moment after the answered one left. Since
+    /// when the page has been empty after it ([`needs::FOLLOW_UP_GRACE`]).
+    needs_follow_up: Option<needs::FollowUp>,
     /// The Review panel's editable draft, for the exchange it was opened on.
     review: Option<(String, Entity<TextInput>)>,
     /// Questions answered from the Needs you cards and the Asking page
@@ -241,6 +247,12 @@ pub(super) fn needs_you_count(state: &crate::state::AppState, now: chrono::DateT
         .iter()
         .map(|bot| bot_needs(state, bot, now).len())
         .sum()
+}
+
+/// How long the Needs you page waits for an answered question's next stage.
+#[cfg(test)]
+pub(super) fn needs_follow_up_grace() -> std::time::Duration {
+    needs::FOLLOW_UP_GRACE
 }
 
 /// "by Bob" for a session a bot started, from its work records.

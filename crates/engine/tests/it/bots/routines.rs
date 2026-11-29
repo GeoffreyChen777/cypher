@@ -387,10 +387,19 @@ async fn stopping_a_routine_waiting_for_approval_retires_its_question() {
         "stopped routine settles",
     )
     .await;
+    // The question is retired: nothing asks, so nothing is listed (the
+    // routine's session stays a Needs you item only while it asks).
+    let sessions = core.workspace.read_sessions().unwrap();
+    let asks = |id: &str| {
+        sessions
+            .iter()
+            .any(|s| s.chat_id == id && s.asking.is_some())
+    };
+    assert!(!asks(&chat));
     assert!(
         core.workspace
             .read_bot_records()
-            .needs_you(&bot.id, |_| true)
+            .needs_you(&bot.id, asks)
             .is_empty()
     );
     assert!(
@@ -1220,6 +1229,69 @@ async fn a_routine_granted_work_directly_runs_with_pi_tools() {
     let env = cypher_engine::bots::profile::bot_env(&core.workspace, &thread).unwrap();
     assert!(!env.tools.iter().any(|t| t == "bash"), "{:?}", env.tools);
     assert!(env.workspace_roots.is_empty());
+}
+
+/// commands.md §16 (3): a workspace routine's thread (no project) runs on
+/// Pi with `ask_user`, as a project routine's session and a Claude routine
+/// thread do: its questions wait for the owner in Needs you. An
+/// orchestration thread, which nobody watches, gets none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routine_thread_may_ask_its_owner() {
+    let Rig {
+        core,
+        runs,
+        dir: _dir,
+        ..
+    } = rig().await;
+    let bot = create_bot(&core, false).await;
+    save_routine(
+        &core,
+        &routine_def("r-q", &bot, "Ask me which folder.", Schedule::Manual),
+    )
+    .await;
+    mutate(
+        &core,
+        serde_json::json!({ "op": "runBotRoutine", "routineId": "r-q" }),
+    )
+    .await;
+    wait_for(
+        || last_outcome(&core, "r-q") == Some(RunOutcome::Done),
+        "the routine run to finish",
+    )
+    .await;
+    let thread = routine(&core, "r-q").last_run.unwrap().chat_id.unwrap();
+    let marker = core.workspace.chat(&thread).unwrap().unwrap().bot.unwrap();
+    assert_eq!(
+        marker.thread,
+        BotThread::Routine {
+            routine_id: "r-q".into()
+        },
+        "a workspace routine's own thread"
+    );
+    let env = runs
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(request, _)| request.prompt.contains("Ask me which folder."))
+        .and_then(|(_, env)| env.clone())
+        .expect("the run reached Pi as a bot thread");
+    assert!(env.tools.iter().any(|t| t == "ask_user"), "{:?}", env.tools);
+    assert!(cypher_engine::bots::profile::may_ask_owner(&marker));
+    // An orchestration thread is unattended: no question tool.
+    let work = BotChat::thread(
+        &bot.id,
+        BotOrigin::Owner,
+        BotThread::Work {
+            work_id: "w".into(),
+        },
+    );
+    assert!(!cypher_engine::bots::profile::may_ask_owner(&work));
+    assert!(
+        !cypher_engine::bots::profile::tools_for(&work, Some(&bot))
+            .iter()
+            .any(|t| t == "ask_user")
+    );
 }
 
 /// "Remind me tomorrow morning…" is a once routine: saved for that time,

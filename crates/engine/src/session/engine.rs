@@ -1018,17 +1018,24 @@ impl SessionsEngine {
         let is_command = custom.is_none() && request.prompt.trim_start().starts_with('/');
         // A table command the engine answers itself (docs/design/commands.md
         // §2.6): class 1 engine-run and class 3 rows never start a turn. A
-        // workspace thread's refusal comes first, as for any command.
+        // workspace thread's refusal comes first, as for any command, and is
+        // the engine's answer like any other: the transcript shows the
+        // command and why it didn't run (a rejected send would read as a
+        // failed message to retry, or as nothing at all over RPC).
         if custom.is_none()
             && let Some(route) = self.engine_route(harness_id, &request.prompt)
         {
-            if let Some(chat) = self
+            let refused = self
                 .inner
                 .workspace()
                 .and_then(|ws| ws.chat(chat_id).ok().flatten())
-            {
-                crate::bots::refuse_widening_command(&chat, &request.prompt)?;
-            }
+                .and_then(|chat| {
+                    crate::bots::refuse_widening_command(&chat, &request.prompt).err()
+                });
+            let route = match refused {
+                Some(why) => crate::commands::Route::Unavailable(why.to_string()),
+                None => route,
+            };
             return self.answer_command(
                 chat_id,
                 &request.prompt,

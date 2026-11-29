@@ -468,9 +468,12 @@ pub const OWNER_CHAT_COMMANDS: [&str; 1] = ["scripts"];
 /// Refuse a bot thread's prompt that is a slash command it may not run:
 /// one of [`REFUSED_COMMANDS`] in an owner thread (but
 /// [`OWNER_CHAT_COMMANDS`] in the owner's chat), any command at all in a
-/// routine or peer thread (§4.4). Ordinary chats run every command.
+/// routine or peer thread (§4.4). Ordinary chats run every command, and so
+/// does a project routine's session: it runs as a plain session, not as the
+/// bot (no allowlist to widen, its own level, goals allowed), the rule every
+/// other bot check reads ([`cypher_proto::BotChat::is_bot_thread`]).
 pub fn refuse_widening_command(chat: &Chat, prompt: &str) -> Result<(), EngineError> {
-    let Some(marker) = &chat.bot else {
+    let Some(marker) = chat.bot.as_ref().filter(|m| m.is_bot_thread()) else {
         return Ok(());
     };
     let Some(rest) = prompt.trim_start().strip_prefix('/') else {

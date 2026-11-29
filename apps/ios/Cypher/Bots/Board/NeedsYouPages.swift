@@ -126,6 +126,7 @@ struct NeedsYouPage: View {
     @Environment(AppModel.self) private var model
     let botId: String
     @State private var actions = BotActionRunner()
+    @State private var followUp = NeedsFollowUp()
 
     var body: some View {
         let rows = model.bot(id: botId).flatMap { bot in model.data?.boardNeedRows(bot) } ?? []
@@ -135,13 +136,76 @@ struct NeedsYouPage: View {
             }
         }
         .overlay {
-            if rows.isEmpty {
+            // An answered question's next stage is on its way: no "Nothing
+            // needs you" in between (NeedsFollowUp).
+            if rows.isEmpty, !followUp.holds(now: Date()) {
                 BotEmptyState(
                     symbol: "checkmark.circle", title: "Nothing needs you",
                     hint: "Approvals, permission prompts, questions and answers to review land here.")
             }
         }
+        .environment(\.needsQuestionAnswered, { followUp.answered() })
+        .onChange(of: rows.isEmpty, initial: true) { _, empty in
+            guard followUp.pageChanged(empty: empty, now: Date()) else { return }
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(NeedsFollowUp.grace))
+                followUp.graceOver(now: Date())
+            }
+        }
         .botActionAlert(actions)
+    }
+}
+
+extension EnvironmentValues {
+    /// Tells the Needs you page that one of its cards answered a question
+    /// (NeedsFollowUp). nil off that page.
+    @Entry var needsQuestionAnswered: (() -> Void)? = nil
+}
+
+/// An answered question's grace on the Needs you page (needs.rs
+/// `FOLLOW_UP_GRACE`, `close_needs_when_done`): a question's next stage (a
+/// batch's next page, the comment after a pick, the answer after "Write a
+/// different answer…") is a new request its session opens only once the
+/// answer lands, so for a moment the page is empty although more is on its
+/// way. While the grace holds the page stays as it is, and the next stage
+/// takes the answered one's place; after it, an empty page says so.
+struct NeedsFollowUp: Equatable {
+    /// needs.rs `FOLLOW_UP_GRACE`.
+    static let grace: TimeInterval = 2
+    /// A card answered a question and its grace isn't over.
+    private(set) var pending = false
+    /// Since when the page has been empty after the answer.
+    private(set) var emptySince: Date?
+
+    /// A card on the page answered a question.
+    mutating func answered() {
+        pending = true
+        emptySince = nil
+    }
+
+    /// The page became empty (or not) at `now`; true when that starts a
+    /// grace (the caller looks again once it is over).
+    mutating func pageChanged(empty: Bool, now: Date) -> Bool {
+        guard pending else { return false }
+        guard empty else {
+            emptySince = nil
+            return false
+        }
+        if emptySince != nil { return false }
+        emptySince = now
+        return true
+    }
+
+    /// Whether the grace still keeps an empty page from saying so.
+    func holds(now: Date) -> Bool {
+        guard pending else { return false }
+        guard let emptySince else { return true }
+        return now.timeIntervalSince(emptySince) < Self.grace
+    }
+
+    /// The grace started at `emptySince` may be over at `now`.
+    mutating func graceOver(now: Date) {
+        if let emptySince, now.timeIntervalSince(emptySince) >= Self.grace { pending = false }
     }
 }
 
@@ -264,6 +328,7 @@ struct AskingCard: View {
     var onPage = false
     /// Its question waits for its device, which is offline.
     var waiting = false
+    @Environment(\.needsQuestionAnswered) private var questionAnswered
     @State private var answerError: String?
 
     var body: some View {
@@ -355,7 +420,9 @@ struct AskingCard: View {
     }
 
     private func respond(_ requestId: String, _ answers: [UserInputAnswer]) {
-        if !store.respondInput(requestId: requestId, answers: answers) {
+        if store.respondInput(requestId: requestId, answers: answers) {
+            questionAnswered?()
+        } else {
             answerError = "Couldn't queue your answer. Please retry."
         }
     }

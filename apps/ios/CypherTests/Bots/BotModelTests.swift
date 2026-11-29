@@ -21,7 +21,7 @@ func jsonFixture(_ json: String) throws -> JSONValue {
 }
 
 final class BotModelTests: XCTestCase {
-    func testRoutineApprovalsAppearInNeedsYouOnlyWhileWaiting() throws {
+    func testRoutineApprovalsAppearInNeedsYouWhileWaiting() throws {
         var records = try decodeFixture(
             BotRecords.self,
             #"""
@@ -34,8 +34,47 @@ final class BotModelTests: XCTestCase {
         XCTAssertEqual(BotPage.settling(expected), .asking(chatId: "routine-chat", workId: nil))
         XCTAssertTrue(records.needsYou(botId: "other", chatId: nil, asking: { _ in true }).isEmpty)
         XCTAssertTrue(records.needsYou(botId: "b", chatId: nil, asking: { _ in false }).isEmpty)
+        // What it asks outlives the run (a blocked goal stays blocked after
+        // it, commands.md §16): listed until it is settled, however it went.
         records.routines[0].lastRun?.outcome = .failed
-        XCTAssertTrue(records.needsYou(botId: "b", chatId: nil, asking: { _ in true }).isEmpty)
+        XCTAssertEqual(records.needsYou(botId: "b", chatId: nil, asking: { $0 == "routine-chat" }), [expected])
+        XCTAssertTrue(records.needsYou(botId: "b", chatId: nil, asking: { _ in false }).isEmpty)
+        // Its standing thread and its latest Run now's session count too,
+        // each once.
+        records.routines[0].threadChatId = "routine-chat"
+        records.routines[0].manualChatId = "manual-chat"
+        XCTAssertEqual(
+            records.needsYou(botId: "b", chatId: nil, asking: { _ in true }),
+            [expected, .asking(chatId: "manual-chat", workId: nil)])
+    }
+
+    func testNeedsFollowUpHoldsAnEmptyPageForTheNextStage() {
+        var followUp = NeedsFollowUp()
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        // Nothing answered here: an empty page says so at once.
+        XCTAssertFalse(followUp.pageChanged(empty: true, now: t0))
+        XCTAssertFalse(followUp.holds(now: t0))
+        // A stage answered: empty for a moment, the next stage arrives.
+        followUp.answered()
+        XCTAssertTrue(followUp.holds(now: t0), "before the page has even emptied")
+        XCTAssertTrue(followUp.pageChanged(empty: true, now: t0))
+        XCTAssertFalse(followUp.pageChanged(empty: true, now: t0 + 0.5), "one grace at a time")
+        XCTAssertTrue(followUp.holds(now: t0 + 1))
+        XCTAssertFalse(followUp.pageChanged(empty: false, now: t0 + 1))
+        followUp.graceOver(now: t0 + NeedsFollowUp.grace)
+        XCTAssertTrue(followUp.pending, "the next stage came: still waiting on its answer")
+        // The last stage answered and nothing follows: after the grace the
+        // empty page says so.
+        followUp.answered()
+        let t1 = t0 + 10
+        XCTAssertTrue(followUp.pageChanged(empty: true, now: t1))
+        XCTAssertTrue(followUp.holds(now: t1 + 1))
+        followUp.graceOver(now: t1 + 1)
+        XCTAssertTrue(followUp.pending, "too early")
+        XCTAssertFalse(followUp.holds(now: t1 + NeedsFollowUp.grace))
+        followUp.graceOver(now: t1 + NeedsFollowUp.grace)
+        XCTAssertFalse(followUp.pending)
+        XCTAssertEqual(NeedsFollowUp.grace, 2, "needs.rs FOLLOW_UP_GRACE")
     }
 
     func testBotRowsDecodeFromTheRegistryAndFromCreateBot() throws {
