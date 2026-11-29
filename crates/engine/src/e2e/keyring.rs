@@ -7,7 +7,10 @@
 //!
 //! Storage: the ring is one `cypher-secrets` secret beside the user's trust
 //! chain (`{device_root}/trust/<user>/e2e-keys.json`); the newest verified
-//! policy record (sticky, §3.10) sits in `e2e-state.json` next to it.
+//! policy record (sticky, §3.10) sits in `e2e-state.json` next to it, and
+//! every row key this device has seen (§3.4: a stale row can't take one
+//! away) with the rows sealed under each key (§4.1's 2³⁰ budget) in
+//! `e2e-rows.json`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -74,6 +77,53 @@ struct State {
     row_keys: HashMap<(String, String), Vec<RowKey>>,
     /// Unwrapped row keys.
     opened: HashMap<(String, String, KeyId), ContentKey>,
+    /// Rows sealed under each key by this device, across sessions (§4.1).
+    seals: HashMap<KeyId, u64>,
+}
+
+/// `e2e-rows.json`: the seen row keys and the seal counts, kept across
+/// restarts. Not secret (wrapped keys and counts), written private anyway.
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct StoredRows {
+    #[serde(default)]
+    rows: Vec<StoredRowKeys>,
+    #[serde(default)]
+    seals: Vec<StoredSeals>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredRowKeys {
+    kind: String,
+    id: String,
+    keys: Vec<RowKey>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredSeals {
+    #[serde(with = "hex_key")]
+    key: KeyId,
+    sealed: u64,
+}
+
+mod hex_key {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(key: &[u8; 8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&key.iter().map(|b| format!("{b:02x}")).collect::<String>())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 8], D::Error> {
+        let text = String::deserialize(d)?;
+        let mut out = [0u8; 8];
+        if text.len() != 16 {
+            return Err(serde::de::Error::custom("key id"));
+        }
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = u8::from_str_radix(&text[2 * i..2 * i + 2], 16)
+                .map_err(serde::de::Error::custom)?;
+        }
+        Ok(out)
+    }
 }
 
 struct Inner {
@@ -82,6 +132,14 @@ struct Inner {
     edge: Arc<dyn E2eEdge>,
     secret: cypher_secrets::Secret,
     state_path: PathBuf,
+    rows_path: PathBuf,
+    /// Serializes writes of `e2e-rows.json` (one temporary name per process).
+    rows_write: Mutex<()>,
+    /// A write of `e2e-rows.json` is due (debounced: a first read of many
+    /// encrypted rows must not rewrite the file once per row).
+    rows_dirty: std::sync::atomic::AtomicBool,
+    /// Rows a key seals before its row is re-keyed (§4.1; tests lower it).
+    rekey_after: std::sync::atomic::AtomicU64,
     state: Mutex<State>,
     changes: watch::Sender<u64>,
     sync_lock: tokio::sync::Mutex<()>,
@@ -149,6 +207,11 @@ impl Keyring {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
+        let rows_path = dir.join("e2e-rows.json");
+        let rows: StoredRows = std::fs::read(&rows_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
         let device_id = trust.device_keys().device_id.clone();
         let (changes, _) = watch::channel(0);
         Ok(Self {
@@ -158,9 +221,25 @@ impl Keyring {
                 edge,
                 secret,
                 state_path,
+                rows_path,
+                rows_write: Mutex::new(()),
+                rows_dirty: std::sync::atomic::AtomicBool::new(false),
+                rekey_after: std::sync::atomic::AtomicU64::new(
+                    cypher_e2e::envelope::REKEY_AFTER_SEALS,
+                ),
                 state: Mutex::new(State {
                     ring,
                     policy: stored.policy,
+                    row_keys: rows
+                        .rows
+                        .into_iter()
+                        .map(|row| ((row.kind, row.id), row.keys))
+                        .collect(),
+                    seals: rows
+                        .seals
+                        .into_iter()
+                        .map(|seal| (seal.key, seal.sealed))
+                        .collect(),
                     ..State::default()
                 }),
                 changes,
@@ -251,10 +330,69 @@ impl Keyring {
         }
     }
 
+    /// The seen row keys and seal counts as stored.
+    fn rows_bytes(state: &State) -> Vec<u8> {
+        let mut rows: Vec<StoredRowKeys> = state
+            .row_keys
+            .iter()
+            .map(|((kind, id), keys)| StoredRowKeys {
+                kind: kind.clone(),
+                id: id.clone(),
+                keys: keys.clone(),
+            })
+            .collect();
+        rows.sort_by(|a, b| (&a.kind, &a.id).cmp(&(&b.kind, &b.id)));
+        let mut seals: Vec<StoredSeals> = state
+            .seals
+            .iter()
+            .map(|(key, sealed)| StoredSeals {
+                key: *key,
+                sealed: *sealed,
+            })
+            .collect();
+        seals.sort_by_key(|seal| seal.key);
+        serde_json::to_vec(&StoredRows { rows, seals }).expect("rows serialize")
+    }
+
+    /// The seen keys or seal counts changed: write them within a second.
+    fn rows_changed(&self) {
+        use std::sync::atomic::Ordering;
+        if self.inner.rows_dirty.swap(true, Ordering::AcqRel) {
+            return; // a write is already due
+        }
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                let keyring = self.clone();
+                runtime.spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    keyring.flush_rows();
+                });
+            }
+            Err(_) => self.flush_rows(),
+        }
+    }
+
+    /// Write `e2e-rows.json` now if anything changed.
+    pub fn flush_rows(&self) {
+        use std::sync::atomic::Ordering;
+        let _write = lock(&self.inner.rows_write);
+        if !self.inner.rows_dirty.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let bytes = Self::rows_bytes(&lock(&self.inner.state));
+        if let Err(err) = cypher_secrets::write_private(&self.inner.rows_path, &bytes) {
+            tracing::warn!(error = %err, "e2e: failed to save the seen row keys");
+        }
+    }
+
     /// Forget every key (sign-out).
     pub fn forget(&self) {
         let _ = self.inner.secret.delete();
         let _ = std::fs::remove_file(&self.inner.state_path);
+        let _ = std::fs::remove_file(&self.inner.rows_path);
+        self.inner
+            .rows_dirty
+            .store(false, std::sync::atomic::Ordering::Release);
         *lock(&self.inner.state) = State::default();
         self.notify();
     }
@@ -301,6 +439,7 @@ impl Keyring {
         if let Some(task) = lock(&self.inner.background).take() {
             task.abort();
         }
+        self.flush_rows();
     }
 
     /// Read the TrustRoom's records and act on them: open an envelope sealed
@@ -788,31 +927,102 @@ impl Keyring {
     /// The `e2e` field of a new encrypted row hosted here, its key cached.
     /// `None` when this device holds no account key (§10.2: plaintext).
     pub fn mint_row(&self, kind: &str, id: &str) -> Option<RowE2e> {
-        let mut state = lock(&self.inner.state);
-        let ak = state.ring.newest()?.clone();
-        let (e2e, key) = RowE2e::mint(&ak, kind, id, RowState::On, Some(now_ms()));
-        let row = (kind.to_string(), id.to_string());
-        state.row_keys.insert(row.clone(), e2e.keys.clone());
-        state.opened.insert((row.0, row.1, key.id()), key);
-        Some(e2e)
+        self.mint_row_in(kind, id, RowState::On, Some(now_ms()))
+    }
+
+    /// The `e2e` field of a row this host starts converting (§9.3 step 2):
+    /// a fresh key, `state: converting`, no `since` yet.
+    pub fn mint_converting(&self, kind: &str, id: &str) -> Option<RowE2e> {
+        self.mint_row_in(kind, id, RowState::Converting, None)
+    }
+
+    fn mint_row_in(
+        &self,
+        kind: &str,
+        id: &str,
+        row_state: RowState,
+        since: Option<u64>,
+    ) -> Option<RowE2e> {
+        let minted = {
+            let mut state = lock(&self.inner.state);
+            let ak = state.ring.newest()?.clone();
+            let (e2e, key) = RowE2e::mint(&ak, kind, id, row_state, since);
+            let row = (kind.to_string(), id.to_string());
+            state.row_keys.insert(row.clone(), e2e.keys.clone());
+            state.opened.insert((row.0, row.1, key.id()), key);
+            e2e
+        };
+        self.rows_changed();
+        Some(minted)
     }
 
     /// Re-key a hosted row under the newest account key (§3.6); `None` when
     /// it already writes with it or no key is held.
     pub fn rekey_row(&self, kind: &str, id: &str, e2e: &RowE2e) -> Option<RowE2e> {
-        let mut state = lock(&self.inner.state);
-        let ak = state.ring.newest()?.clone();
-        if e2e.keys.last().is_some_and(|last| last.ak >= ak.version()) {
-            return None;
-        }
-        let mut next = e2e.clone();
-        let row = (kind.to_string(), id.to_string());
-        let seen = state.row_keys.get(&row).cloned().unwrap_or_default();
-        next.keys = RowE2e::union(&seen, &next.keys);
-        let key = next.rekey(&ak, kind, id);
-        state.row_keys.insert(row.clone(), next.keys.clone());
-        state.opened.insert((row.0, row.1, key.id()), key);
+        self.rekey_row_if(kind, id, e2e, false)
+    }
+
+    /// Give a hosted row a fresh key under the newest account key whatever
+    /// key it writes with now (§4.1: the 2³⁰-seal budget is spent).
+    pub fn rekey_row_now(&self, kind: &str, id: &str, e2e: &RowE2e) -> Option<RowE2e> {
+        self.rekey_row_if(kind, id, e2e, true)
+    }
+
+    fn rekey_row_if(&self, kind: &str, id: &str, e2e: &RowE2e, always: bool) -> Option<RowE2e> {
+        let next = {
+            let mut state = lock(&self.inner.state);
+            let ak = state.ring.newest()?.clone();
+            if !always && e2e.keys.last().is_some_and(|last| last.ak >= ak.version()) {
+                return None;
+            }
+            let mut next = e2e.clone();
+            let row = (kind.to_string(), id.to_string());
+            let seen = state.row_keys.get(&row).cloned().unwrap_or_default();
+            next.keys = RowE2e::union(&seen, &next.keys);
+            let key = next.rekey(&ak, kind, id);
+            state.row_keys.insert(row.clone(), next.keys.clone());
+            state.opened.insert((row.0, row.1, key.id()), key);
+            next
+        };
+        self.rows_changed();
         Some(next)
+    }
+
+    /// Count `count` more rows sealed under `key` by this device and return
+    /// the total across sessions (§4.1).
+    pub fn note_seals(&self, key: KeyId, count: u64) -> u64 {
+        if count == 0 {
+            return lock(&self.inner.state)
+                .seals
+                .get(&key)
+                .copied()
+                .unwrap_or(0);
+        }
+        let total = {
+            let mut state = lock(&self.inner.state);
+            let total = state.seals.entry(key).or_insert(0);
+            *total = total.saturating_add(count);
+            *total
+        };
+        self.rows_changed();
+        total
+    }
+
+    /// Whether a key has sealed its budget of rows (§4.1): its row is due
+    /// for a fresh key.
+    pub fn seal_budget_spent(&self, total: u64) -> bool {
+        total
+            >= self
+                .inner
+                .rekey_after
+                .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[doc(hidden)]
+    pub fn set_rekey_after_for_tests(&self, seals: u64) {
+        self.inner
+            .rekey_after
+            .store(seals, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The keys of `kind/id` this device holds: every key it has seen for
@@ -823,42 +1033,50 @@ impl Keyring {
         id: &str,
         e2e: &RowE2e,
     ) -> (Vec<ContentKey>, Option<ContentKey>) {
-        let mut state = lock(&self.inner.state);
-        let row = (kind.to_string(), id.to_string());
-        let seen = state.row_keys.get(&row).cloned().unwrap_or_default();
-        let keys = RowE2e::union(&seen, &e2e.keys);
-        if keys.len() != seen.len() {
-            state.row_keys.insert(row.clone(), keys.clone());
-        }
-        let mut read = Vec::with_capacity(keys.len());
-        for key in &keys {
-            let slot = (row.0.clone(), row.1.clone(), key.id);
-            if let Some(open) = state.opened.get(&slot) {
-                read.push(open.clone());
-                continue;
+        let mut changed = false;
+        let opened = {
+            let mut state = lock(&self.inner.state);
+            let row = (kind.to_string(), id.to_string());
+            let seen = state.row_keys.get(&row).cloned().unwrap_or_default();
+            let keys = RowE2e::union(&seen, &e2e.keys);
+            if keys.len() != seen.len() {
+                state.row_keys.insert(row.clone(), keys.clone());
+                changed = true;
             }
-            let Some(ak) = state.ring.get(key.ak) else {
-                continue;
-            };
-            match cypher_e2e::wrap::unwrap_key(ak, kind, id, key.id, &key.wrap) {
-                Ok(open) => {
-                    state.opened.insert(slot, open.clone());
-                    read.push(open);
+            let mut read = Vec::with_capacity(keys.len());
+            for key in &keys {
+                let slot = (row.0.clone(), row.1.clone(), key.id);
+                if let Some(open) = state.opened.get(&slot) {
+                    read.push(open.clone());
+                    continue;
                 }
-                Err(refusal) => {
-                    tracing::warn!(
-                        kind,
-                        row = id,
-                        reason = refusal.reason(),
-                        "e2e: a row key didn't open"
-                    );
+                let Some(ak) = state.ring.get(key.ak) else {
+                    continue;
+                };
+                match cypher_e2e::wrap::unwrap_key(ak, kind, id, key.id, &key.wrap) {
+                    Ok(open) => {
+                        state.opened.insert(slot, open.clone());
+                        read.push(open);
+                    }
+                    Err(refusal) => {
+                        tracing::warn!(
+                            kind,
+                            row = id,
+                            reason = refusal.reason(),
+                            "e2e: a row key didn't open"
+                        );
+                    }
                 }
             }
+            let write = keys
+                .last()
+                .and_then(|last| read.iter().find(|k| k.id() == last.id).cloned());
+            (read, write)
+        };
+        if changed {
+            self.rows_changed();
         }
-        let write = keys
-            .last()
-            .and_then(|last| read.iter().find(|k| k.id() == last.id).cloned());
-        (read, write)
+        opened
     }
 
     // ── status ──────────────────────────────────────────────────────────────
@@ -1056,5 +1274,93 @@ pub fn refusal_text(refusal: cypher_e2e::Refusal) -> &'static str {
         UnknownAccountKey => "This device doesn't hold the key.",
         SignerNotMember | SignerReceiveOnly => "Only a device with full control can do this.",
         _ => "The key records couldn't be verified.",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Alone(Arc<DeviceKeys>, TrustChain, watch::Sender<u64>);
+
+    impl TrustView for Alone {
+        fn device_keys(&self) -> Arc<DeviceKeys> {
+            self.0.clone()
+        }
+        fn chain(&self) -> TrustChain {
+            self.1.clone()
+        }
+        fn changes(&self) -> watch::Receiver<u64> {
+            self.2.subscribe()
+        }
+    }
+
+    struct Offline;
+
+    #[async_trait::async_trait]
+    impl E2eEdge for Offline {
+        async fn fetch(&self) -> Result<E2eSnapshot, String> {
+            Err("offline".into())
+        }
+        async fn post_key(&self, _: u32, _: &AkRecord, _: &[KeyEnvelope]) -> Result<Swap, String> {
+            Err("offline".into())
+        }
+        async fn put_envelopes(&self, _: &[KeyEnvelope]) -> Result<(), String> {
+            Err("offline".into())
+        }
+        async fn put_recovery(
+            &self,
+            _: u32,
+            _: &RecoveryRecord,
+            _: &[KeyEnvelope],
+        ) -> Result<Swap, String> {
+            Err("offline".into())
+        }
+        async fn put_policy(&self, _: u32, _: &PolicyRecord) -> Result<Swap, String> {
+            Err("offline".into())
+        }
+        async fn post_stub(&self, _: &str, _: &[u8], _: &[u8]) -> Result<(), String> {
+            Err("offline".into())
+        }
+    }
+
+    fn open(root: &Path) -> Keyring {
+        let keys = DeviceKeys::generate("dev-a");
+        let chain = TrustChain::genesis(&keys, "dev-a", 1).unwrap();
+        let trust = Alone(Arc::new(keys), chain, watch::channel(0).0);
+        let keyring = Keyring::open(root, "user-1", Arc::new(trust), Arc::new(Offline)).unwrap();
+        lock(&keyring.inner.state)
+            .ring
+            .insert(AccountKey::from_bytes(1, [3; 32]));
+        keyring
+    }
+
+    #[test]
+    fn seen_row_keys_and_seal_counts_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let keyring = open(dir.path());
+        let first = keyring.mint_converting("chats", "c1").unwrap();
+        assert_eq!(first.state, RowState::Converting);
+        assert_eq!(first.since, None);
+        let second = keyring.rekey_row_now("chats", "c1", &first).unwrap();
+        assert_eq!(second.keys.len(), 2, "a fresh key under the same version");
+        let write = second.keys[1].id;
+        assert_eq!(keyring.note_seals(write, 5), 5);
+        assert_eq!(keyring.note_seals(write, 2), 7);
+        keyring.flush_rows();
+        drop(keyring);
+
+        let keyring = open(dir.path());
+        // A stale row (only the first key) still reads and writes with
+        // both: the second was seen before the restart.
+        let (read, write_key) = keyring.row_keys("chats", "c1", &first);
+        assert_eq!(read.len(), 2);
+        assert_eq!(write_key.map(|k| k.id()), Some(write));
+        assert_eq!(keyring.note_seals(write, 0), 7);
+        assert!(!keyring.seal_budget_spent(7));
+        keyring.set_rekey_after_for_tests(7);
+        assert!(keyring.seal_budget_spent(7));
+        keyring.forget();
+        assert!(!dir.path().join("trust/user-1/e2e-rows.json").exists());
     }
 }

@@ -142,6 +142,7 @@ impl DocHost {
             chat2_local_sub: Mutex::new(None),
             e2e_cipher: Mutex::new(None),
             e2e_stubbed: AtomicBool::new(false),
+            room_check: Arc::new(tokio::sync::Notify::new()),
             _sub: sub,
         });
         {
@@ -276,6 +277,7 @@ impl DocHost {
             chat2_local_sub: Mutex::new(None),
             e2e_cipher: Mutex::new(None),
             e2e_stubbed: AtomicBool::new(false),
+            room_check: Arc::new(tokio::sync::Notify::new()),
             _sub: sub,
         });
         {

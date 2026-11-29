@@ -290,6 +290,12 @@ impl DocHost {
                         let mut keys = host.e2e().map(|e2e| e2e.keyring.watch());
                         let mut refresh = tokio::time::interval(std::time::Duration::from_secs(30));
                         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        // A conversion switches the chat's room under a
+                        // joined client (§9.3 step 4): look again on every
+                        // registry change and when asked.
+                        let mut changes = host.workspace().map(|ws| ws.watch_changes());
+                        let mut sealed_reported = 0u64;
+                        let room_check = weak.upgrade().map(|handle| handle.room_check.clone());
                         loop {
                             // The stub signal can fire before the event
                             // subscription: the flag is the durable one.
@@ -311,7 +317,44 @@ impl DocHost {
                                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                                 },
                                 _ = refresh.tick(), if cipher.is_some() => {
-                                    if let Some(cipher) = &cipher { cipher.refresh(); }
+                                    if let Some(cipher) = &cipher {
+                                        cipher.refresh();
+                                        if let Some(handle) = weak.upgrade() {
+                                            host.count_seals(&handle, cipher, &mut sealed_reported);
+                                        }
+                                    }
+                                }
+                                _ = async {
+                                    match changes.as_mut() {
+                                        Some(changes) => { let _ = changes.changed().await; }
+                                        None => std::future::pending::<()>().await,
+                                    }
+                                } => {
+                                    if let Some(handle) = weak.upgrade()
+                                        && host.wanted_room(&handle) != room_name
+                                    {
+                                        tracing::info!(chat = %chat, from = room_name,
+                                            "e2e: the chat's room changed; dialing it");
+                                        lock(&handle.chat2).take();
+                                        backoff = crate::host::workspace_host::JOIN_RETRY_BASE;
+                                        continue 'dial;
+                                    }
+                                }
+                                _ = async {
+                                    match room_check.as_ref() {
+                                        Some(check) => check.notified().await,
+                                        None => std::future::pending::<()>().await,
+                                    }
+                                } => {
+                                    if let Some(handle) = weak.upgrade()
+                                        && host.wanted_room(&handle) != room_name
+                                    {
+                                        tracing::info!(chat = %chat, from = room_name,
+                                            "e2e: the chat's room changed; dialing it");
+                                        lock(&handle.chat2).take();
+                                        backoff = crate::host::workspace_host::JOIN_RETRY_BASE;
+                                        continue 'dial;
+                                    }
                                 }
                                 _ = async {
                                     match keys.as_mut() {
@@ -361,12 +404,70 @@ impl DocHost {
         });
     }
 
-    /// Which room `handle`'s chat lives in, and its keys when sealed.
-    fn chat_room(&self, handle: &ChatDocHandle) -> ChatRoom {
-        let encrypted = handle.e2e_stubbed.load(Ordering::Acquire)
+    /// The room `handle`'s chat should be joined to now (§5.3).
+    fn wanted_room(&self, handle: &ChatDocHandle) -> &'static str {
+        if self.doc_in_e2e1(handle) {
+            cypher_e2e::envelope::ROOM
+        } else {
+            "chat2"
+        }
+    }
+
+    fn doc_in_e2e1(&self, handle: &ChatDocHandle) -> bool {
+        handle.e2e_stubbed.load(Ordering::Acquire)
             || self
                 .workspace()
-                .is_some_and(|ws| ws.chat_encrypted(&handle.chat_id));
+                .is_some_and(|ws| ws.doc_encrypted(&handle.chat_id))
+    }
+
+    /// §4.1: count the rows sealed since the last look against the write
+    /// key, and give the row a fresh key once that key's budget is spent
+    /// (only its host writes the row's `e2e`).
+    fn count_seals(
+        &self,
+        handle: &ChatDocHandle,
+        cipher: &cypher_sync::chat_client::RoomCipher,
+        reported: &mut u64,
+    ) {
+        let (Some(e2e), Some(workspace)) = (self.e2e(), self.workspace()) else {
+            return;
+        };
+        let sealed = cipher.rows_sealed();
+        let delta = sealed.saturating_sub(*reported);
+        *reported = sealed;
+        let Some(key) = cipher.write_key_id() else {
+            return;
+        };
+        let total = e2e.keyring.note_seals(key, delta);
+        if delta == 0 || !e2e.keyring.seal_budget_spent(total) || !self.is_host_of(handle) {
+            return;
+        }
+        let Some((kind, row)) = workspace.doc_e2e(&handle.chat_id) else {
+            return;
+        };
+        // A store's `e2e` is its row's host's to write.
+        if kind == cypher_proto::KIND_MEMORY_STORES
+            && workspace
+                .record::<cypher_proto::MemoryStore>(kind, &handle.chat_id)
+                .is_none_or(|store| store.host_device_id != self.inner.config.device_id)
+        {
+            return;
+        }
+        if row.keys.last().map(|last| last.id) != Some(key) {
+            return; // already re-keyed
+        }
+        if let Some(next) = e2e.keyring.rekey_row_now(kind, &handle.chat_id, &row)
+            && workspace.set_row_e2e(kind, &handle.chat_id, &next)
+        {
+            tracing::info!(chat = %handle.chat_id, total,
+                "e2e: a chat key sealed its budget of rows; the chat has a fresh key");
+            cipher.refresh();
+        }
+    }
+
+    /// Which room `handle`'s chat lives in, and its keys when sealed.
+    fn chat_room(&self, handle: &ChatDocHandle) -> ChatRoom {
+        let encrypted = self.doc_in_e2e1(handle);
         if !encrypted {
             return ChatRoom::Plain;
         }
@@ -390,6 +491,19 @@ impl DocHost {
     pub(super) fn spawn_stub(&self, chat_id: &str) {
         let store = self.inner.store.clone();
         if store.stub_posted(chat_id).unwrap_or(false) {
+            return;
+        }
+        // A chat being converted gets its stub from the conversion, after
+        // the drain and with the old doc's frontier (§9.3 step 6).
+        if store.converting(chat_id).unwrap_or(false) {
+            return;
+        }
+        // A memory store's stub is its row's host's to post (every device
+        // reads as the "host" of a store doc).
+        if let Some(store_row) = self.workspace().and_then(|ws| {
+            ws.record::<cypher_proto::MemoryStore>(cypher_proto::KIND_MEMORY_STORES, chat_id)
+        }) && store_row.host_device_id != self.inner.config.device_id
+        {
             return;
         }
         let Some(e2e) = self.e2e().cloned() else {
@@ -447,6 +561,17 @@ impl DocHost {
         if !self.is_host_of(handle) {
             return;
         }
+        // A chat being converted keeps its `chat2` rows: the drain forwards
+        // them to `e2e1` (§9.3 step 5), and a checkpoint would prune them.
+        if lock(&handle.e2e_cipher).is_none()
+            && self
+                .inner
+                .store
+                .converting(&handle.chat_id)
+                .unwrap_or(false)
+        {
+            return;
+        }
         // Threshold checkpoint (rowBytes > 512KB || rows > 200), one in
         // flight at a time.
         if stats.row_bytes <= 512 * 1024 && stats.row_count <= 200 {
@@ -470,6 +595,13 @@ impl DocHost {
             None => return,
         };
         let chat_id = handle.chat_id.clone();
+        if lock(&handle.e2e_cipher).is_none()
+            && self.inner.store.converting(&chat_id).unwrap_or(false)
+        {
+            tracing::info!(chat = %chat_id, reason,
+                "e2e: chat2 checkpoint skipped while the chat is converted");
+            return;
+        }
         if handle
             .checkpointing
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)

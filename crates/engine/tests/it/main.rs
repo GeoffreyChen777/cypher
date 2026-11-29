@@ -43,6 +43,7 @@ mod repos {
 
 /// End-to-end encrypted chats (docs/design/e2e-chats.md).
 mod e2e {
+    mod conversion;
     mod encrypted_chats;
     mod live_edge;
 }

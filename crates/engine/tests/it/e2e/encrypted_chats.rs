@@ -84,6 +84,7 @@ async fn device(edge: &MockEdge, keys: &DeviceKeys) -> Device {
     core.set_e2e(E2e {
         keyring: keyring.clone(),
         edge: routes,
+        convert: Default::default(),
     });
     wait_for(|| core.workspace.registry_synced(), "registry joined").await;
     Device {

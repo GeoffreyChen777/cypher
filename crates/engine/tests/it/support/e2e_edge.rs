@@ -182,6 +182,7 @@ impl TrustEdge for TrustRoom {
 pub struct E2eRoutes {
     trust: Arc<TrustRoom>,
     rooms: Arc<Mutex<HashMap<String, Room>>>,
+    r2: Arc<Mutex<HashMap<String, Vec<u8>>>>,
 }
 
 #[async_trait]
@@ -274,6 +275,14 @@ impl E2eEdge for E2eRoutes {
         room.rows.clear();
         room.mode = Mode::Stub;
         room.checkpoint = Some((snapshot.to_vec(), frontier.to_vec(), head));
+        // The room's R2 backup, the retired s2 backup and the chat's
+        // tool-output blobs (chat-room.ts `installStub` → `deleteChatR2`).
+        let blobs = format!("/{chat_id}/");
+        self.r2.lock().unwrap().retain(|key, _| {
+            key != &format!("backup/{name}/latest.json")
+                && key != &format!("backup/{chat_id}/latest.loro")
+                && !(key.starts_with("blob/") && key.contains(&blobs))
+        });
         Ok(())
     }
 }
@@ -282,6 +291,9 @@ impl E2eEdge for E2eRoutes {
 pub struct MockEdge {
     addr: std::net::SocketAddr,
     pub rooms: Arc<Mutex<HashMap<String, Room>>>,
+    /// R2: nightly room backups (`backup/{room}/latest.json`), the retired
+    /// s2 backups and tool-output blobs.
+    pub r2: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     pub registry: MockRegistryServer,
     pub trust: Arc<TrustRoom>,
     task: tokio::task::JoinHandle<()>,
@@ -316,6 +328,7 @@ impl MockEdge {
         Self {
             addr,
             rooms,
+            r2: Arc::default(),
             registry,
             trust: Arc::default(),
             task,
@@ -331,6 +344,7 @@ impl MockEdge {
         Arc::new(E2eRoutes {
             trust: self.trust.clone(),
             rooms: self.rooms.clone(),
+            r2: self.r2.clone(),
         })
     }
 
@@ -338,10 +352,67 @@ impl MockEdge {
         *self.trust.switch.lock().unwrap() = Some(switch);
     }
 
+    /// The nightly backup (`chat-backup.ts`): every room that isn't a stub
+    /// copied to R2 (checkpoint, frontier and rows, as the backup JSON
+    /// carries them).
+    pub fn backup_now(&self) {
+        let rooms = self.rooms.lock().unwrap();
+        let mut r2 = self.r2.lock().unwrap();
+        for (name, room) in rooms.iter() {
+            if room.mode == Mode::Stub {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            if let Some((body, frontier, _)) = &room.checkpoint {
+                bytes.extend_from_slice(body);
+                bytes.extend_from_slice(frontier);
+            }
+            for row in &room.rows {
+                bytes.extend_from_slice(&row.bytes);
+            }
+            r2.insert(format!("backup/{name}/latest.json"), bytes);
+        }
+    }
+
+    /// Put an object in R2 (an s2 backup or a tool-output blob of before).
+    pub fn put_r2(&self, key: &str, bytes: &[u8]) {
+        self.r2
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), bytes.to_vec());
+    }
+
+    pub fn r2_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.r2.lock().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    }
+
+    /// The batch ids of a room's rows.
+    pub fn room_batches(&self, name: &str) -> Vec<String> {
+        self.rooms
+            .lock()
+            .unwrap()
+            .get(name)
+            .map(|room| room.rows.iter().map(|r| r.batch_id.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn room_has_checkpoint(&self, name: &str) -> bool {
+        self.rooms
+            .lock()
+            .unwrap()
+            .get(name)
+            .is_some_and(|room| room.checkpoint.is_some())
+    }
+
     /// Every byte the Edge stores: chat rows, checkpoints and frontiers of
-    /// every room, the registry rows, the TrustRoom's records.
+    /// every room, R2, the registry rows, the TrustRoom's records.
     pub fn stored(&self) -> Vec<(String, Vec<u8>)> {
         let mut out = Vec::new();
+        for (key, bytes) in self.r2.lock().unwrap().iter() {
+            out.push((format!("r2 {key}"), bytes.clone()));
+        }
         for (name, room) in self.rooms.lock().unwrap().iter() {
             for row in &room.rows {
                 out.push((format!("{name} row {}", row.seq), row.bytes.clone()));
@@ -553,6 +624,25 @@ async fn serve(
                 return respond(&mut stream, 409, &[], br#"{"error":"refused"}"#).await;
             }
             respond(&mut stream, 200, &[], b"{}").await
+        }
+        ("POST", "reset") => {
+            let refused = {
+                let mut rooms = rooms.lock().unwrap();
+                match rooms.get_mut(&name) {
+                    Some(room) if room.mode == Mode::Stub => true,
+                    Some(room) => {
+                        room.rows.clear();
+                        room.checkpoint = None;
+                        room.head_seq = 0;
+                        false
+                    }
+                    None => false,
+                }
+            };
+            if refused {
+                return respond(&mut stream, 409, &[], br#"{"error":"stub"}"#).await;
+            }
+            respond(&mut stream, 200, &[], br#"{"ok":true}"#).await
         }
         _ => respond(&mut stream, 404, &[], br#"{"error":"not_found"}"#).await,
     }

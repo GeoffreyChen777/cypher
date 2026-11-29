@@ -111,6 +111,16 @@ pub struct ChatEncryption {
     pub readable: bool,
     /// The answering device hosts the chat.
     pub hosted_here: bool,
+    /// Rows of the chat's `e2e1` room the answering device skipped because
+    /// they didn't open (§11: "Some messages couldn't be verified and aren't
+    /// shown"), since it opened the chat. 0 when none, or when the chat
+    /// isn't open there.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unreadable_rows: u64,
+}
+
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 /// `SetUpEncryption`, `UnlockEncryption`, `ChangeRecoveryPassphrase`.

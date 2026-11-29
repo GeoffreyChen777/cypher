@@ -143,16 +143,28 @@ impl EngineRpc {
                         "Encryption isn't available on this server yet.".into(),
                     ));
                 }
+                // A chat that is already encrypted stays as it is (§9.3
+                // step 7: a second "Encrypt" does nothing).
+                if self.workspace.chat_encrypted(&chat_id) {
+                    return Ok(());
+                }
                 self.workspace
                     .set_chat_encrypt_requested(&chat_id, Some(crate::util::now_ms()))
-                    .map_err(failed)
-                    .map(drop)
+                    .map_err(failed)?;
+                if let Some(converter) = self.doc_host.converter() {
+                    converter.wake();
+                }
+                Ok(())
             }
-            MutateParams::CancelEncryptChat { chat_id } => self
-                .workspace
-                .set_chat_encrypt_requested(&chat_id, None)
-                .map_err(failed)
-                .map(drop),
+            MutateParams::CancelEncryptChat { chat_id } => {
+                self.workspace
+                    .set_chat_encrypt_requested(&chat_id, None)
+                    .map_err(failed)?;
+                if let Some(converter) = self.doc_host.converter() {
+                    converter.wake();
+                }
+                Ok(())
+            }
             MutateParams::SetSpacePinned { space_id, pinned } => self
                 .workspace
                 .set_space_pinned(&space_id, pinned)

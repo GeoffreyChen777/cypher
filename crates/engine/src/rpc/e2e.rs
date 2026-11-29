@@ -93,5 +93,9 @@ fn chat_encryption(rpc: &EngineRpc, e2e: &E2e, chat_id: &str) -> cypher_proto::C
         since: row.as_ref().and_then(|row| row.since),
         readable,
         hosted_here: rpc.workspace.is_host(chat_id),
+        unreadable_rows: rpc
+            .doc_host
+            .room_stats(chat_id)
+            .map_or(0, |(_, stats)| stats.unreadable_rows),
     }
 }

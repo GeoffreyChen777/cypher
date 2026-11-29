@@ -15,6 +15,7 @@
 //! Edge are sealed (rows and checkpoints by the chat client, registry fields
 //! by the replica).
 
+pub mod convert;
 pub mod edge;
 pub mod keyring;
 
@@ -24,17 +25,20 @@ use cypher_doc::{RowKeys, Sealer};
 use cypher_e2e::{ContentKey, RowE2e, Switch};
 use cypher_sync::chat_client::ChatKeys;
 
+pub use convert::{ConvertOptions, Converter, Step};
 pub use edge::{E2eEdge, E2eSnapshot, HttpE2eEdge, Swap};
 pub use keyring::{Keyring, TrustView};
 
 use crate::host::workspace_host::WorkspaceHost;
 use crate::util::lock;
 
-/// The engine's encryption service: the key ring and the Edge it talks to.
+/// The engine's encryption service: the key ring, the Edge it talks to,
+/// and how conversions pace themselves.
 #[derive(Clone)]
 pub struct E2e {
     pub keyring: Keyring,
     pub edge: Arc<dyn E2eEdge>,
+    pub convert: ConvertOptions,
 }
 
 impl std::fmt::Debug for E2e {
@@ -119,10 +123,12 @@ impl ChatRoomKeys {
     }
 
     fn load(&self) {
+        // A chat's keys are on its `chats` row, a memory store's on its
+        // `memoryStores` row (§9.5).
         let opened = self
             .workspace
-            .row_e2e("chats", &self.chat_id)
-            .map(|e2e| self.keyring.row_keys("chats", &self.chat_id, &e2e))
+            .doc_e2e(&self.chat_id)
+            .map(|(kind, e2e)| self.keyring.row_keys(kind, &self.chat_id, &e2e))
             .unwrap_or_default();
         *lock(&self.cache) = opened;
     }

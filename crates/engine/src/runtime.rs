@@ -492,6 +492,7 @@ impl Engine {
                             core.set_e2e(crate::e2e::E2e {
                                 keyring,
                                 edge: e2e_edge,
+                                convert: crate::e2e::ConvertOptions::from_env(),
                             });
                         }
                         Err(err) => {

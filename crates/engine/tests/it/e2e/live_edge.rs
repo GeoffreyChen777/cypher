@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use cypher_e2e::recovery::KdfParams;
 use cypher_engine::device_trust::{DeviceTrust, HttpEdge, TrustEdge};
-use cypher_engine::e2e::{E2e, E2eEdge, HttpE2eEdge, Keyring};
+use cypher_engine::e2e::{ConvertOptions, E2e, E2eEdge, HttpE2eEdge, Keyring};
 use cypher_engine::{EdgeConfig, EngineCore, HarnessRegistry, RecordFields};
 use cypher_proto::HarnessId;
 use cypher_trust::{DeviceKeys, TrustChain};
@@ -54,6 +54,16 @@ struct Live {
 }
 
 async fn live_device(url: &str, org: &str, user: &str, keys: &DeviceKeys) -> Live {
+    live_device_with(url, org, user, keys, Default::default()).await
+}
+
+async fn live_device_with(
+    url: &str,
+    org: &str,
+    user: &str,
+    keys: &DeviceKeys,
+    convert: ConvertOptions,
+) -> Live {
     let id = keys.device_id.clone();
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
@@ -95,6 +105,7 @@ async fn live_device(url: &str, org: &str, user: &str, keys: &DeviceKeys) -> Liv
     core.set_e2e(E2e {
         keyring: keyring.clone(),
         edge,
+        convert,
     });
     wait_for(|| core.workspace.registry_synced(), "registry joined").await;
     Live {
@@ -306,5 +317,152 @@ async fn a_canary_session_leaves_no_plaintext_on_a_real_edge() {
             .join(" ")
     );
     println!("CONTROL {control}");
+    println!("USER {user} ORG {org}");
+}
+
+/// Conversion (§9) against the real Edge: a plaintext chat with canaries,
+/// a shipped client's straggler pushed into `chat2` during the drain, then
+/// the stub. Afterwards the scan must find none of the canaries (and the
+/// printed control, written into a chat left plaintext).
+///
+/// ```sh
+/// CYPHER_E2E_LIVE_EDGE=http://127.0.0.1:27650 \
+///   cargo test -p cypher-engine --test it e2e::live_edge::a_converted -- --ignored --nocapture
+/// ```
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the canary Edge: set CYPHER_E2E_LIVE_EDGE (npm run dev:canary in apps/edge)"]
+async fn a_converted_chat_leaves_no_plaintext_on_a_real_edge() {
+    let url = cypher_env::var("E2E_LIVE_EDGE").expect("set CYPHER_E2E_LIVE_EDGE");
+    let run = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
+    let org = format!("org-{run}");
+    let user = format!("user-{run}");
+    let chat = format!("c-conv-{run}");
+    let plain = format!("c-plain-{run}");
+    let canaries = [
+        format!("CONV-TITLE-{run}"),
+        format!("CONV-MESSAGE-{run}"),
+        format!("CONV-STRAGGLER-{run}"),
+    ];
+    let keys_a = DeviceKeys::generate(format!("dev-a-{run}"));
+    let chain = TrustChain::genesis(&keys_a, "A", 1).unwrap();
+    let bearer = format!("{user}@{org}");
+    let token: Arc<dyn cypher_rpc::TokenSource> = Arc::new(cypher_rpc::StaticToken(bearer.clone()));
+    let trust_edge = HttpEdge::new(&url, token);
+    for entry in chain.entries() {
+        trust_edge.append(entry).await.expect("append");
+    }
+    let fast = ConvertOptions {
+        drain_min: std::time::Duration::from_secs(3),
+        drain_quiet: std::time::Duration::from_secs(3),
+        poll: std::time::Duration::from_millis(500),
+        ..Default::default()
+    };
+    let a = live_device_with(&url, &org, &user, &keys_a, fast).await;
+    a.keyring
+        .set_up("correct horse battery staple")
+        .await
+        .expect("set up on the real TrustRoom");
+    let dir = tempfile::tempdir().unwrap();
+    a.core
+        .workspace
+        .create_space(
+            "sp",
+            &keys_a.device_id,
+            dir.path().to_str().unwrap(),
+            None,
+            false,
+        )
+        .unwrap();
+    for (id, title, body) in [
+        (&chat, &canaries[0], &canaries[1]),
+        (
+            &plain,
+            &format!("CONTROL-TITLE-{run}"),
+            &format!("CONTROL-PLAIN-{run}"),
+        ),
+    ] {
+        a.core
+            .workspace
+            .create_chat_encrypted(id, Some("sp"), None, None, None, Some(false))
+            .unwrap();
+        a.core.workspace.rename_chat(id, title).unwrap();
+        a.core
+            .doc_host
+            .open(id)
+            .unwrap()
+            .write_user_message("m1", body, 1_000)
+            .unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    a.core
+        .workspace
+        .set_chat_encrypt_requested(&chat, Some(1))
+        .unwrap();
+    wait_for(|| a.core.workspace.chat_encrypted(&chat), "switched").await;
+    // A shipped client that hadn't seen the switch: a plaintext row in chat2.
+    let base = a
+        .core
+        .doc_host
+        .open(&chat)
+        .unwrap()
+        .doc()
+        .export_snapshot()
+        .unwrap();
+    let doc = loro::LoroDoc::new();
+    doc.import(&base).unwrap();
+    doc.set_peer_id(0x0123_4567).unwrap();
+    let before = doc.oplog_vv();
+    doc.get_map("straggler")
+        .insert("text", canaries[2].as_str())
+        .unwrap();
+    doc.commit();
+    let row = doc.export(loro::ExportMode::updates(&before)).unwrap();
+    let status = reqwest::Client::new()
+        .post(format!("{url}/chat2/{chat}/rows"))
+        .query(&[("batchId", "old-1"), ("device", "old-phone")])
+        .bearer_auth(&bearer)
+        .body(row)
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert!(status.is_success(), "{status}");
+    support::wait_for_within(
+        || {
+            a.core
+                .doc_host
+                .converter()
+                .is_some_and(|c| c.rows().is_empty())
+        },
+        "the conversion finished",
+        std::time::Duration::from_secs(120),
+    )
+    .await;
+    assert!(
+        a.core
+            .doc_host
+            .open(&chat)
+            .unwrap()
+            .doc()
+            .doc()
+            .get_map("straggler")
+            .get("text")
+            .is_some(),
+        "the straggler reached the host"
+    );
+    // A shipped client pushing now is refused.
+    let refused = reqwest::Client::new()
+        .post(format!("{url}/chat2/{chat}/rows"))
+        .query(&[("batchId", "old-2"), ("device", "old-phone")])
+        .bearer_auth(&bearer)
+        .body(b"plain".to_vec())
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(refused.as_u16(), 409);
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    println!("CANARIES {}", canaries.join(" "));
+    println!("CONTROL CONTROL-PLAIN-{run}");
     println!("USER {user} ORG {org}");
 }

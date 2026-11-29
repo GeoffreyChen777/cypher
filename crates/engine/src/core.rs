@@ -445,6 +445,12 @@ impl EngineCore {
             crate::e2e::rekey_hosted_rows(&workspace, &ring);
         }));
         self.doc_host.set_e2e(e2e.clone());
+        // Conversions (§9): the host turns requested chats, workspaces and
+        // memory stores into encrypted ones, resuming any it had started.
+        if let Some(converter) = crate::e2e::Converter::new(&self.doc_host, &self.workspace, &e2e) {
+            converter.start();
+            self.doc_host.set_converter(converter);
+        }
         // Key changes arrive as head reports on the registry socket.
         let ring = keyring.clone();
         self.workspace.set_e2e_hook(Arc::new(move || {
@@ -662,6 +668,9 @@ impl EngineCore {
         // teardown settles/flushes the remaining normal chats.
         if let Some(trust) = self.trust() {
             trust.shutdown();
+        }
+        if let Some(converter) = self.doc_host.converter() {
+            converter.shutdown();
         }
         if let Some(e2e) = self.e2e() {
             e2e.keyring.shutdown();

@@ -211,6 +211,40 @@ impl Memory {
         Ok(handle)
     }
 
+    /// docs/design/e2e-chats.md §9.5: a store an encrypted chat or
+    /// workspace writes to becomes encrypted before the write lands, and a
+    /// store made while the account's default is "encrypted" starts so.
+    async fn encrypt_before_write(
+        &self,
+        scope: &MemoryScope,
+        from_encrypted: bool,
+    ) -> Result<(), EngineError> {
+        let (Some(converter), Some(e2e)) =
+            (self.inner.doc_host.converter(), self.inner.doc_host.e2e())
+        else {
+            return Ok(());
+        };
+        let store_id = self.store_id(scope);
+        if self.inner.workspace.doc_encrypted(&store_id) {
+            return Ok(());
+        }
+        let fresh = self.row(&store_id).is_none();
+        if !(from_encrypted || (fresh && e2e.keyring.new_chats_encrypted())) {
+            return Ok(());
+        }
+        if !e2e.keyring.holds_key() {
+            return Err(EngineError::Other(
+                "This device can't read encrypted chats. Unlock it in Settings → Encryption."
+                    .into(),
+            ));
+        }
+        self.ensure_row(scope)?;
+        converter
+            .encrypt_store_before_write(&store_id)
+            .await
+            .map_err(EngineError::Other)
+    }
+
     fn store_lock(&self, store_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         lock(&self.inner.store_locks)
             .entry(store_id.to_string())
@@ -315,6 +349,13 @@ impl Memory {
         let store_id = self.store_id(&root.scope);
         let guard = self.store_lock(&store_id);
         let _held = guard.lock().await;
+        let from_encrypted = self.inner.doc_host.chat_encrypted(&reader.chat.id)
+            || reader
+                .bot
+                .as_ref()
+                .is_some_and(|bot| self.inner.workspace.row_e2e("bots", &bot.id).is_some());
+        self.encrypt_before_write(&root.scope, from_encrypted)
+            .await?;
         let handle = self.open_for_write(&store_id).await?;
         let store = StoreDoc::new(handle.doc().doc());
         let written = self.write_in(reader, root, &store, command, args, plan)?;
@@ -913,6 +954,10 @@ impl Memory {
         let store_id = self.store_id(scope);
         let guard = self.store_lock(&store_id);
         let _held = guard.lock().await;
+        let from_encrypted = notes
+            .first()
+            .is_some_and(|note| self.inner.workspace.row_e2e("bots", &note.bot_id).is_some());
+        self.encrypt_before_write(scope, from_encrypted).await?;
         let handle = self.open_for_write(&store_id).await?;
         let store = StoreDoc::new(handle.doc().doc());
         // Notes an older device wrote after an earlier move join the same
