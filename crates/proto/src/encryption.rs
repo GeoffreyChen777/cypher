@@ -23,7 +23,8 @@ pub struct EncryptionState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_version: Option<u32>,
     /// The newest version published in the TrustRoom (0 = encryption was
-    /// never set up).
+    /// never set up). Display only: it counts records this device can't
+    /// verify (it may be outside the device group), so nothing trusts it.
     pub published_version: u32,
     /// A recovery passphrase is set.
     pub recovery_set: bool,

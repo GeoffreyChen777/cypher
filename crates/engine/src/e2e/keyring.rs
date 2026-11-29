@@ -638,9 +638,16 @@ impl Keyring {
                 .recovery
                 .clone()
                 .ok_or("No recovery passphrase is set for this account.")?;
-            record
-                .verify(&chain)
-                .map_err(|r| format!("The recovery record can't be trusted ({}).", r.reason()))?;
+            record.verify(&chain).map_err(|r| {
+                // A device outside the group holds no chain to check the
+                // record against (device trust adopts the server's chain
+                // only through a pairing welcome).
+                if chain.chain().member(&self.inner.device_id).is_none() {
+                    UNLOCK_NEEDS_PAIRING.to_string()
+                } else {
+                    format!("The recovery record can't be trusted ({}).", r.reason())
+                }
+            })?;
             let recovery = record
                 .unlock(passphrase)
                 .map_err(|r| refusal_text(r).to_string())?;
@@ -902,45 +909,17 @@ impl Keyring {
             .into_iter()
             .map(|c| (c.device, c.at))
             .collect();
-        let mut devices: Vec<DeviceKeyStatus> = chain
-            .chain()
-            .members()
-            .map(|member| {
-                let receive_only = chain.chain().is_receive_only(&member.id);
-                let state = if holds(&member.id, &member.dh_pub) {
-                    DeviceKeyState::CanRead
-                } else if receive_only {
-                    DeviceKeyState::ReceiveOnly
-                } else {
-                    DeviceKeyState::WaitingForKey
-                };
-                DeviceKeyStatus {
-                    device_id: member.id.clone(),
-                    name: Some(member.name.clone()),
-                    state,
-                    seen_at: seen.get(&member.id).copied(),
-                    blocks_default: readiness.blockers.iter().any(|b| b.device == member.id),
-                    is_self: member.id == self.inner.device_id,
-                }
-            })
-            .collect();
-        for blocker in &readiness.blockers {
-            if devices.iter().any(|d| d.device_id == blocker.device) {
-                continue;
-            }
-            devices.push(DeviceKeyStatus {
-                device_id: blocker.device.clone(),
-                name: None,
-                state: match blocker.reason {
-                    policy::BlockReason::OlderCypher => DeviceKeyState::OlderCypher,
-                    policy::BlockReason::NotInGroup => DeviceKeyState::NotInGroup,
-                    policy::BlockReason::NoKey => DeviceKeyState::WaitingForKey,
-                },
-                seen_at: Some(blocker.seen_at),
-                blocks_default: true,
-                is_self: false,
-            });
-        }
+        let devices = device_statuses(
+            chain.chain().members().map(|member| MemberKey {
+                id: &member.id,
+                name: &member.name,
+                receive_only: chain.chain().is_receive_only(&member.id),
+                holds: holds(&member.id, &member.dh_pub),
+            }),
+            &readiness,
+            &seen,
+            &self.inner.device_id,
+        );
         let missing = readiness
             .missing
             .iter()
@@ -956,7 +935,11 @@ impl Keyring {
             member: chain.full_control_now(&self.inner.device_id).is_some(),
             key_held: !ring.is_empty(),
             key_version: ring.newest().map(AccountKey::version),
-            published_version: newest.unwrap_or(0),
+            // For display only: a device outside the group can't verify the
+            // records, yet must not read "off" while chats are encrypted.
+            published_version: newest
+                .unwrap_or(0)
+                .max(snapshot.keys.iter().map(|r| r.version).max().unwrap_or(0)),
             recovery_set: snapshot
                 .recovery
                 .as_ref()
@@ -976,6 +959,72 @@ impl Keyring {
     }
 }
 
+/// One member of the chain as Settings lists it ([`device_statuses`]).
+pub struct MemberKey<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub receive_only: bool,
+    /// It holds an envelope for the newest account-key version.
+    pub holds: bool,
+}
+
+/// Settings' device lines (docs/design/e2e-chats.md §8.2, §11): every chain
+/// member, then every other active device that blocks the default. A member
+/// whose registry hello lacks `e2e1` reads as an older Cypher even while it
+/// holds an envelope: a shipped iPhone in the group is handed one
+/// automatically but can't open it. `seen` is the registry's last hello per
+/// device. Pure.
+pub fn device_statuses<'a>(
+    members: impl IntoIterator<Item = MemberKey<'a>>,
+    readiness: &policy::Readiness,
+    seen: &HashMap<String, u64>,
+    self_id: &str,
+) -> Vec<DeviceKeyStatus> {
+    let blocker = |id: &str| readiness.blockers.iter().find(|b| b.device == id);
+    let mut devices: Vec<DeviceKeyStatus> = members
+        .into_iter()
+        .map(|member| {
+            let older =
+                blocker(member.id).is_some_and(|b| b.reason == policy::BlockReason::OlderCypher);
+            let state = if older {
+                DeviceKeyState::OlderCypher
+            } else if member.holds {
+                DeviceKeyState::CanRead
+            } else if member.receive_only {
+                DeviceKeyState::ReceiveOnly
+            } else {
+                DeviceKeyState::WaitingForKey
+            };
+            DeviceKeyStatus {
+                device_id: member.id.to_string(),
+                name: Some(member.name.to_string()),
+                state,
+                seen_at: seen.get(member.id).copied(),
+                blocks_default: blocker(member.id).is_some(),
+                is_self: member.id == self_id,
+            }
+        })
+        .collect();
+    for blocker in &readiness.blockers {
+        if devices.iter().any(|d| d.device_id == blocker.device) {
+            continue;
+        }
+        devices.push(DeviceKeyStatus {
+            device_id: blocker.device.clone(),
+            name: None,
+            state: match blocker.reason {
+                policy::BlockReason::OlderCypher => DeviceKeyState::OlderCypher,
+                policy::BlockReason::NotInGroup => DeviceKeyState::NotInGroup,
+                policy::BlockReason::NoKey => DeviceKeyState::WaitingForKey,
+            },
+            seen_at: Some(blocker.seen_at),
+            blocks_default: true,
+            is_self: blocker.device == self_id,
+        });
+    }
+    devices
+}
+
 /// The records that verify, oldest first; a gap or a bad record leaves the
 /// verified prefix (a device never trusts what it can't check).
 fn verified_records(chain: &ChainState, records: &[AkRecord]) -> AkRecords {
@@ -993,6 +1042,10 @@ fn verified_records(chain: &ChainState, records: &[AkRecord]) -> AkRecords {
 }
 
 /// The owner-facing sentence for a refusal.
+/// `UnlockEncryption` on a device outside the device group.
+pub const UNLOCK_NEEDS_PAIRING: &str =
+    "Pair this device with your others first: until then it can't check your recovery record.";
+
 pub fn refusal_text(refusal: cypher_e2e::Refusal) -> &'static str {
     use cypher_e2e::Refusal::*;
     match refusal {
