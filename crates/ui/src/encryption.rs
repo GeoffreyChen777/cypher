@@ -269,23 +269,47 @@ pub fn locked_here(chat: &Chat, state: Option<&EncryptionState>) -> bool {
 pub const LOCKED_TITLE: &str = "Encrypted";
 pub const UNLOCK_ACTION: &str = "Unlock with recovery passphrase";
 
-/// Why this device has no key yet, under the locked chat's title, and the
-/// one step that gets it: a member waits for another device or unlocks
-/// with the passphrase; a device outside the group is paired first (it
-/// can't check the recovery record before). Pure.
-pub fn locked_body(state: Option<&EncryptionState>) -> (&'static str, LockedAction) {
-    if state.is_some_and(|s| s.member) {
-        (
-            "Waiting for one of your devices to share the key.",
-            LockedAction::Unlock,
-        )
-    } else {
-        (
-            "This device isn't paired with your others yet. Pair it to get the key.",
-            LockedAction::Pair,
-        )
+/// Where this device stands in the device group. `EncryptionState.member`
+/// means full control; a receive-only member is in the group too (its own
+/// device line says so), so it can check the recovery record and unlock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    FullControl,
+    ReceiveOnly,
+    Outside,
+}
+
+/// This device's [`Standing`]. Pure.
+pub fn standing(state: &EncryptionState) -> Standing {
+    if state.member {
+        return Standing::FullControl;
+    }
+    match state.devices.iter().find(|d| d.is_self) {
+        Some(me) if me.state != DeviceKeyState::NotInGroup => Standing::ReceiveOnly,
+        _ => Standing::Outside,
     }
 }
+
+/// Why this device has no key yet, under the locked chat's title, and the
+/// one step that gets it: a full-control member waits for another device or
+/// unlocks with the passphrase; a receive-only member waits for the owner's
+/// Allow or unlocks; a device outside the group is paired first (it can't
+/// check the recovery record before). Pure.
+pub fn locked_body(state: Option<&EncryptionState>) -> (&'static str, LockedAction) {
+    match state.map(standing) {
+        Some(Standing::FullControl) => (
+            "Waiting for one of your devices to share the key.",
+            LockedAction::Unlock,
+        ),
+        Some(Standing::ReceiveOnly) => (RECEIVE_ONLY_LOCKED, LockedAction::Unlock),
+        _ => (
+            "This device isn't paired with your others yet. Pair it to get the key.",
+            LockedAction::Pair,
+        ),
+    }
+}
+
+const RECEIVE_ONLY_LOCKED: &str = "This device is receive-only: a device that holds the key can allow it, or unlock it with your recovery passphrase.";
 
 /// The locked chat's button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -403,10 +427,9 @@ pub fn stage(state: &EncryptionState) -> Stage {
     }
 }
 
-/// The page's status: a short title and what it means for this device;
-/// `member`: this device is in the device group (another device can hand it
-/// the key). Pure.
-pub fn status_line(stage: Stage, member: bool) -> (&'static str, Option<&'static str>) {
+/// The page's status: a short title and what it means for this device,
+/// given where it stands in the device group. Pure.
+pub fn status_line(stage: Stage, standing: Standing) -> (&'static str, Option<&'static str>) {
     match stage {
         Stage::Unavailable => ("Encryption isn't available on this server yet", None),
         Stage::Off => ("Encryption is off", None),
@@ -414,12 +437,15 @@ pub fn status_line(stage: Stage, member: bool) -> (&'static str, Option<&'static
             "Encryption is off",
             Some("Only a device with full control can turn it on."),
         ),
-        Stage::Locked if !member => (
+        Stage::Locked if standing == Standing::Outside => (
             "Encryption is on",
             Some(
                 "This device isn't paired with your others yet. Pair it in Devices to get the key.",
             ),
         ),
+        Stage::Locked if standing == Standing::ReceiveOnly => {
+            ("Encryption is on", Some(RECEIVE_ONLY_LOCKED))
+        }
         Stage::Locked => (
             "Encryption is on",
             Some(

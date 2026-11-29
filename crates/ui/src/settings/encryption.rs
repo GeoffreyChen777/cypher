@@ -418,7 +418,8 @@ impl EncryptionPage {
         let stage = e2e::stage(state);
         let busy = self.busy;
         // Status: what this device can do, and the one step that moves it on.
-        let (title, detail) = e2e::status_line(stage, state.member);
+        let standing = e2e::standing(state);
+        let (title, detail) = e2e::status_line(stage, standing);
         let mut meta: Vec<String> = detail.map(str::to_string).into_iter().collect();
         if stage == Stage::On
             && let Some(version) = state.key_version
@@ -441,14 +442,18 @@ impl EncryptionPage {
             })
             // Outside the group the engine can't check the recovery
             // record yet: pairing comes first (its detail line says so).
-            .when(stage == Stage::Locked && state.member, |row| {
-                row.child(
-                    popover::btn_primary(theme, e2e::UNLOCK_ACTION)
-                        .id("encryption-unlock")
-                        .flex_none()
-                        .on_click(cx.listener(|this, _, _, cx| this.open(Flow::Unlock, cx))),
-                )
-            });
+            // Receive-only members are in the group and may unlock.
+            .when(
+                stage == Stage::Locked && standing != e2e::Standing::Outside,
+                |row| {
+                    row.child(
+                        popover::btn_primary(theme, e2e::UNLOCK_ACTION)
+                            .id("encryption-unlock")
+                            .flex_none()
+                            .on_click(cx.listener(|this, _, _, cx| this.open(Flow::Unlock, cx))),
+                    )
+                },
+            );
         let mut card = widgets::section_card(theme).child(status);
         if stage == Stage::On {
             card = card

@@ -429,18 +429,21 @@ fn the_page_opens_on_the_stage_the_device_is_in() {
     state.switch = "off".into();
     assert_eq!(stage(&state), Stage::Locked);
     assert!(
-        status_line(Stage::Locked, false)
+        status_line(Stage::Locked, Standing::Outside)
             .1
             .unwrap()
             .contains("Pair it in Devices")
     );
     assert!(
-        status_line(Stage::Locked, true)
+        status_line(Stage::Locked, Standing::FullControl)
             .1
             .unwrap()
             .contains("one of your devices shares it")
     );
-    assert_eq!(status_line(Stage::Off, true), ("Encryption is off", None));
+    assert_eq!(
+        status_line(Stage::Off, Standing::FullControl),
+        ("Encryption is off", None)
+    );
     state.key_held = true;
     assert_eq!(stage(&state), Stage::On);
     // A locked chat says what gets this device its key.
@@ -454,6 +457,45 @@ fn the_page_opens_on_the_stage_the_device_is_in() {
     // Outside the group it can't check the recovery record: pair first.
     assert_eq!(locked_body(None).1, LockedAction::Pair);
     assert_eq!(LockedAction::Pair.label(), "Pair this device");
+}
+
+/// A receive-only member is in the group (`member` means full control):
+/// it is offered the passphrase, never "pair this device" (seen live,
+/// step 5: a paired receive-only desktop was told to pair).
+#[test]
+fn a_receive_only_member_is_in_the_group_and_may_unlock() {
+    let me = |state| DeviceKeyStatus {
+        device_id: "me".into(),
+        name: None,
+        state,
+        seen_at: None,
+        blocks_default: false,
+        is_self: true,
+    };
+    let mut state = EncryptionState {
+        switch: "manual".into(),
+        member: false,
+        published_version: 1,
+        synced: true,
+        devices: vec![me(DeviceKeyState::ReceiveOnly)],
+        ..Default::default()
+    };
+    assert_eq!(standing(&state), Standing::ReceiveOnly);
+    assert_eq!(stage(&state), Stage::Locked);
+    let (_, detail) = status_line(Stage::Locked, standing(&state));
+    assert!(
+        detail.unwrap().contains("recovery passphrase"),
+        "{detail:?}"
+    );
+    assert!(!detail.unwrap().contains("Pair"));
+    assert_eq!(locked_body(Some(&state)).1, LockedAction::Unlock);
+    state.devices = vec![me(DeviceKeyState::NotInGroup)];
+    assert_eq!(standing(&state), Standing::Outside);
+    assert_eq!(locked_body(Some(&state)).1, LockedAction::Pair);
+    state.devices.clear();
+    assert_eq!(standing(&state), Standing::Outside);
+    state.member = true;
+    assert_eq!(standing(&state), Standing::FullControl);
 }
 
 #[test]
