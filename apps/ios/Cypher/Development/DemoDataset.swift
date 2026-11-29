@@ -1402,14 +1402,15 @@ final class DemoDataset {
     }
 
     static func prompt(
-        _ id: String, _ title: String, options: [String], kind: String?, call: String?, resolved: Bool = true
+        _ id: String, _ title: String, options: [String], kind: String?, call: String?, resolved: Bool = true,
+        card: PermissionCard? = nil
     ) -> MessagePart {
         .input(
             id: "in-\(id)", requestId: id,
             questions: [
                 UserInputQuestion(
                     id: id, header: title, question: title, options: options,
-                    permission: kind.map { PermissionPrompt(kind: $0, toolCallId: call) })
+                    permission: kind.map { PermissionPrompt(kind: $0, toolCallId: call, card: card) })
             ],
             resolved: resolved)
     }
@@ -1524,7 +1525,8 @@ final class DemoDataset {
                         escalateTitle(
                             sshStatus, purpose: purpose, pattern: "ssh deploy@web …",
                             reason: "The sandbox hides the SSH key; the task needs the server."),
-                        options: escalateOptions, kind: "escalate", call: "card-2", resolved: false),
+                        options: escalateOptions, kind: "escalate", call: "card-2", resolved: false,
+                        card: sshStatusCard),
                 ],
                 createdAt: now - 65_000, deviceId: "dev-mac", status: .streaming),
         ]

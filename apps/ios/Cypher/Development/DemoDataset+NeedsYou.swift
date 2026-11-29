@@ -82,7 +82,8 @@ extension DemoDataset {
                             UserInputQuestion(
                                 id: "q1", header: "Permission", question: question,
                                 options: ["Run once", "Allow for this chat", "Always allow", "Deny", "Deny and stop"],
-                                permission: PermissionPrompt(kind: "escalate", toolCallId: "w6-npm"))
+                                permission: PermissionPrompt(
+                                    kind: "escalate", toolCallId: "w6-npm", card: Self.npmRegistryCard))
                         ], resolved: false),
                 ], createdAt: now - minute, deviceId: "dev-mac", status: .complete),
         ])

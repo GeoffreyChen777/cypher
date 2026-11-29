@@ -246,8 +246,8 @@ struct NeedsYouItemCard: View {
 
 /// The open question of a session the workspace runs, as its card, answered
 /// where it stands (needs.rs `asking_content`): a permission prompt titled
-/// by its question, with what it asks about and the extension's own
-/// options; any other question in AskingQuestionForm, whatever it takes.
+/// by its card's consequence (else its question), with what it asks about
+/// and the extension's own options; any other question in AskingQuestionForm, whatever it takes.
 struct AskingCard: View {
     typealias Request = (entryId: String, requestId: String, questions: [UserInputQuestion])
 
@@ -280,7 +280,9 @@ struct AskingCard: View {
                 .id(ask.requestId)
             } else if let request, let question = request.questions.first {
                 if request.questions.count == 1, let permission = PermissionRequest(question) {
-                    card(title: permission.question) {
+                    // Titled by the card's consequence; by the question
+                    // from a Runtime before the card.
+                    card(title: Self.permissionTitle(question, permission)) {
                         PermissionPanel(
                             requestId: request.requestId, question: question, request: permission,
                             canRespond: canAnswer, style: .embedded
@@ -321,6 +323,12 @@ struct AskingCard: View {
     }
 
     private var titleLines: Int? { onPage ? nil : 3 }
+
+    /// A permission prompt's title: its card's consequence (design §6.1),
+    /// else the question's own line. Pure.
+    static func permissionTitle(_ question: UserInputQuestion, _ request: PermissionRequest) -> String {
+        question.permission?.card.map { PermissionCardModel($0).plainTitle } ?? request.question
+    }
 
     /// What the card says with no question open: first what came of the
     /// answer sent from this device (CommandOutcome.answer: "Sending…", or
