@@ -253,7 +253,7 @@ pub fn new_chat_line(mode: &NewChatEncryption) -> Option<String> {
 pub fn pending_line(chat: &Chat, host_name: &str) -> Option<String> {
     match chat.encryption? {
         EncryptionMark::Requested => Some(format!(
-            "Encryption requested. {host_name} encrypts it once it can convert chats."
+            "Encryption requested. {host_name} encrypts it when it's online."
         )),
         EncryptionMark::Converting => Some("Encrypting\u{2026}".into()),
         EncryptionMark::On | EncryptionMark::Other => None,
@@ -310,7 +310,8 @@ impl LockedAction {
 pub enum MenuAction {
     /// "Encrypt this chat…" / "Encrypt this workspace…".
     Encrypt,
-    /// The request is still waiting for the host: "Cancel encryption".
+    /// The request is still waiting for the host, or the host hasn't
+    /// switched the chat yet: "Cancel encryption".
     Cancel,
 }
 
@@ -324,7 +325,8 @@ pub fn menu_action(
 ) -> Option<MenuAction> {
     let state = state.filter(|s| write_path_on(s) && set_up(s))?;
     match chat.encryption {
-        Some(EncryptionMark::Requested) => Some(MenuAction::Cancel),
+        // Until the switch the host undoes it (§9.3 "Cancel").
+        Some(EncryptionMark::Requested | EncryptionMark::Converting) => Some(MenuAction::Cancel),
         Some(_) => None,
         None if can_read(state, &chat.device_id, local_id) => Some(MenuAction::Encrypt),
         None => None,

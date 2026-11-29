@@ -946,4 +946,52 @@ final class E2ESessionStoreTests: XCTestCase {
         _ = DocDisk.loadChat2(into: doc, id: chatId)
         XCTAssertEqual(doc.getMap(id: "meta").get(key: "title")?.asValue()?.stringValue, "kept")
     }
+
+    /// Conversion (docs/design/e2e-chats.md §9.3 step 4): a chat synced
+    /// through chat2 whose row turns `converting` stays there, and once the
+    /// host switches it `on` the open store leaves chat2, dials e2e1 with a
+    /// fresh cursor and keeps its doc. Nothing goes back to chat2.
+    func testAChatWhoseRowSwitchesMidSessionRedialsE2e1AndKeepsItsDoc() async throws {
+        let old = LoroDoc()
+        try old.getMap(id: "meta").insert(key: "title", v: "kept across the switch")
+        old.commit()
+        DocDisk.saveChat2(doc: old, id: chatId, cursor: 7, honest: true)
+        let config = AppConfig(
+            edgeURL: URL(string: "http://127.0.0.1:9")!, mode: .dev, userId: "u", orgId: "o", deviceId: "phone",
+            deviceName: "iPhone", devBearer: "u@o")
+        let store = SessionStore(chatId: chatId, config: config)
+        var e2e: E2ERowE2e? = nil
+        let chatId = chatId
+        store.row = {
+            Chat(
+                id: chatId, deviceId: "mac", title: nil, archived: false, cwd: nil, branch: nil, checkoutId: nil,
+                config: nil, lastMessagePreview: nil, lastMessageAt: nil, createdAt: 1, spaceId: nil, lastSeenAt: nil,
+                e2e: e2e)
+        }
+        let key = E2EContentKey.generate()
+        store.keys = { _ in E2ERowKeys(read: [key], write: key) }
+        store.start()
+        await eventually("dials chat2") { store.isHydrated }
+        XCTAssertEqual(store.room, "chat2")
+        XCTAssertEqual(store.encryption, .plain)
+        // Keyed: the host is seeding e2e1; the chat still syncs in chat2.
+        e2e = E2ERowE2e(v: 1, state: "converting", keys: [], since: nil)
+        store.reconsiderRoom()
+        XCTAssertEqual(store.room, "chat2")
+        XCTAssertEqual(store.encryption, .plain)
+        // Switched: the row says on; the open store follows.
+        e2e = E2ERowE2e(v: 1, state: "on", keys: [], since: 2)
+        store.reconsiderRoom()
+        XCTAssertEqual(store.room, "e2e1")
+        XCTAssertEqual(store.encryption, .encrypted)
+        store.stop()
+        DocDisk.finishWrites()
+        let saved = try XCTUnwrap(DocDisk.loadChat2(into: LoroDoc(), id: chatId))
+        XCTAssertEqual(saved.room, "e2e1")
+        XCTAssertEqual(saved.cursor, 0, "the chat2 cursor doesn't carry over")
+        let doc = LoroDoc()
+        _ = DocDisk.loadChat2(into: doc, id: chatId)
+        XCTAssertEqual(
+            doc.getMap(id: "meta").get(key: "title")?.asValue()?.stringValue, "kept across the switch")
+    }
 }

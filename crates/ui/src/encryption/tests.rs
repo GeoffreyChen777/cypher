@@ -347,15 +347,14 @@ fn the_menu_offers_encrypt_then_cancel_and_nothing_once_it_is_moving() {
         menu_action(&chat(None), Some(&state), mine),
         Some(MenuAction::Encrypt)
     );
-    assert_eq!(
-        menu_action(&chat(Some(EncryptionMark::Requested)), Some(&state), mine),
-        Some(MenuAction::Cancel)
-    );
-    for mark in [
-        EncryptionMark::On,
-        EncryptionMark::Converting,
-        EncryptionMark::Other,
-    ] {
+    for mark in [EncryptionMark::Requested, EncryptionMark::Converting] {
+        assert_eq!(
+            menu_action(&chat(Some(mark)), Some(&state), mine),
+            Some(MenuAction::Cancel),
+            "{mark:?}: cancel until the switch"
+        );
+    }
+    for mark in [EncryptionMark::On, EncryptionMark::Other] {
         assert_eq!(menu_action(&chat(Some(mark)), Some(&state), mine), None);
     }
     // A host that can't read, or the switch off: not offered.
@@ -371,7 +370,7 @@ fn the_menu_offers_encrypt_then_cancel_and_nothing_once_it_is_moving() {
 fn a_pending_request_says_so_honestly_and_a_locked_chat_waits_for_its_key() {
     assert_eq!(
         pending_line(&chat(Some(EncryptionMark::Requested)), "Studio").as_deref(),
-        Some("Encryption requested. Studio encrypts it once it can convert chats.")
+        Some("Encryption requested. Studio encrypts it when it's online.")
     );
     assert_eq!(
         pending_line(&chat(Some(EncryptionMark::Converting)), "Studio").as_deref(),

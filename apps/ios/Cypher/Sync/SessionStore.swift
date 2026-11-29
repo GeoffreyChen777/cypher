@@ -145,6 +145,9 @@ final class SessionStore {
     @ObservationIgnored private var cipher: E2ERoomCipher?
     /// The disk snapshot has been read (`start`); the room waits for it.
     @ObservationIgnored private var hydrated = false
+    /// Whether the room client may start (tests wait for it before changing
+    /// the row under an open store).
+    var isHydrated: Bool { hydrated }
     @ObservationIgnored private var stopped = false
     /// Local updates committed before the room client existed (while the
     /// snapshot hydrated), handed to it when it starts.
