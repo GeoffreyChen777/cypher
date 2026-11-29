@@ -63,6 +63,20 @@ final class CommandsTableTests: XCTestCase {
 
     /// Build 51 decodes every table row the same three values the current
     /// decoder reads.
+    /// `/topic` (docs/design/workspace-segments.md §8.4) is greyed outside
+    /// a workspace's own chat, saying where it works; typed, it is found.
+    func testTopicIsGreyedOutsideAWorkspaceChat() throws {
+        let root = try vector()
+        for listing in ["table, Pi", "table, Claude"] {
+            let rows = try commands(listing, in: root)
+            let topic = try XCTUnwrap(rows.first { $0.name == "topic" }, listing)
+            XCTAssertFalse(SlashMenu.enabled(topic), listing)
+            XCTAssertEqual(SlashMenu.detail(topic), "Starts a new topic in a workspace's own chat", listing)
+            let typed = SlashMenu.sections(rows, query: "topi", spaceId: nil).flatMap(\.commands).map(\.name)
+            XCTAssertTrue(typed.contains("topic"), listing)
+        }
+    }
+
     func testShippedDecoderReadsEveryTableRow() throws {
         let root = try vector()
         for listing in ["table, Pi", "table, Claude", "table, Pi, your commands"] {
@@ -125,6 +139,16 @@ final class CommandsTableTests: XCTestCase {
         let ship = try XCTUnwrap(rows.first { $0.name == "ship" })
         XCTAssertEqual(SlashMenu.accept(ship), "/ship ")
         XCTAssertNotNil(ship.icon.flatMap(SlashMenu.icon(key:)))
+    }
+
+    /// The menu names its chat, so the host can grey `/topic` outside a
+    /// workspace's own chat and offer it inside one.
+    func testTheListingNamesTheChat() {
+        let params = WorkspaceStore.listCommandsParams(harness: "claude-code", chatId: "c-1")
+        XCTAssertEqual(params["harness"] as? String, "claude-code")
+        XCTAssertEqual(params["table"] as? Int, 1)
+        XCTAssertEqual(params["chatId"] as? String, "c-1")
+        XCTAssertNil(WorkspaceStore.listCommandsParams(harness: "pi", chatId: nil)["chatId"])
     }
 
     /// Opening the menu asks the host again with the kept list on screen; a

@@ -1645,6 +1645,7 @@ async fn boot_recovery_resolves_dead_mirrors_and_keeps_own_questions() {
             permission: None,
             asked_by: Some("planner".into()),
             from_chat_id: Some("gone-child".into()),
+            goal: None,
         }),
     };
     core.workspace.record_session(&row);

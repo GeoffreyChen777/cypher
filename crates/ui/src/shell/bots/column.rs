@@ -232,6 +232,7 @@ impl Shell {
             .flex_row()
             .items_center()
             .gap(px(2.0))
+            .children(self.render_topic_actions(theme, cx))
             .child(activity)
             .child(pause)
             .child(settings)

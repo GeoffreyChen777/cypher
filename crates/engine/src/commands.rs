@@ -44,6 +44,13 @@ pub fn table_listing(
                 row.run = None;
             }
             if row.unavailable.is_none()
+                && let Some(reason) = table::workspace_chat_only(def.name)
+                && !chat.is_some_and(|chat| chat.bot.as_ref().is_some_and(|m| m.is_owner_chat()))
+            {
+                row.unavailable = Some(reason.into());
+                row.run = None;
+            }
+            if row.unavailable.is_none()
                 && let Some(chat) = chat
                 && let Err(err) =
                     crate::bots::refuse_widening_command(chat, &format!("/{}", def.name))
@@ -97,6 +104,8 @@ pub enum EngineCommand {
     Permissions(Result<Option<SandboxLevel>, String>),
     /// `/goal …` (docs/design/commands.md §3.2): its arguments.
     Goal(String),
+    /// `/topic [first message]` (docs/design/workspace-segments.md §3.2).
+    Topic(String),
 }
 
 /// The table row a prompt's first token names: `/name` exactly, after
@@ -134,6 +143,7 @@ pub fn route(runtime: Runtime, prompt: &str) -> Route {
         Run::Unavailable(reason) => Route::Unavailable(format!("/{}: {reason}", def.name)),
         Run::Engine => match def.name {
             "goal" => Route::Engine(EngineCommand::Goal(args.to_owned())),
+            "topic" => Route::Engine(EngineCommand::Topic(args.to_owned())),
             "permissions" => Route::Engine(EngineCommand::Permissions(if args.is_empty() {
                 Ok(None)
             } else {

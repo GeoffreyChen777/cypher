@@ -14,6 +14,12 @@ struct BotView: View {
         if let bot = model.bot(id: botId) {
             SessionView(chatId: bot.chatId, path: $path, route: .bot(botId))
                 .id(bot.chatId)
+                // A new topic (docs/design/workspace-segments.md §8.2): the
+                // screen is the new chat's, and the draft goes with it.
+                .onChange(of: bot.chatId) { old, new in
+                    guard let draft = TopicDraftCarry.shared.take(botId: botId, from: old) else { return }
+                    model.offerDraft(draft, chatId: new)
+                }
         } else {
             ContentUnavailableView(
                 "No Workspace", systemImage: "questionmark.square.dashed",

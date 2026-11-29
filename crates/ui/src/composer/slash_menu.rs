@@ -816,6 +816,34 @@ mod tests {
         serde_json::from_value(listing["reply"].clone()).unwrap()
     }
 
+    /// `/topic` (docs/design/workspace-segments.md §8.4) outside a
+    /// workspace's own chat: listed, greyed with its reason, and choosing it
+    /// sends nothing; typed, it is still found.
+    #[test]
+    fn topic_is_greyed_outside_a_workspace_chat() {
+        let vector = commands_vector();
+        for name in ["table, Pi", "table, Claude"] {
+            let commands = listing(&vector, name);
+            let topic = commands
+                .iter()
+                .find(|c| c.name == "topic")
+                .unwrap_or_else(|| panic!("{name}: no /topic row"));
+            assert!(!row_enabled(topic), "{name}");
+            assert_eq!(
+                row_detail(topic),
+                "Starts a new topic in a workspace's own chat",
+                "{name}"
+            );
+            let menu = table_level(&[], &commands, |_| false, "topi", None);
+            assert!(
+                menu.rows
+                    .iter()
+                    .any(|row| matches!(row, Row::Command(ix) if commands[*ix].name == "topic")),
+                "{name}: typed, it is listed"
+            );
+        }
+    }
+
     /// docs/design/commands.md §2.5: the desktop's `/` menu over the
     /// engine's table, every `render` case of commands-v1.json for it.
     #[test]

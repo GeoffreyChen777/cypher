@@ -264,6 +264,7 @@ async fn unsealed_run_expires_after_grace_not_pending_forever() {
             sent_at: None,
             dismissed: false,
             author: None,
+            forwarded_from: None,
         })
         .expect("queue stale run");
 
@@ -418,6 +419,7 @@ async fn grace_end_alone_expires_the_waiting_run_and_releases_the_queue() {
             sent_at: None,
             dismissed: false,
             author: None,
+            forwarded_from: None,
         })
         .expect("queue waiting run");
     core.doc_host

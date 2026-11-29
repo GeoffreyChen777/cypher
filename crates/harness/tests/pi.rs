@@ -285,6 +285,7 @@ fn run_profiles_spawn_exact_args() {
             child_index: 0,
         }),
         message_id: None,
+        permission_seed: None,
     };
     let (_, both) = remembering_child.appended_prompt().unwrap();
     assert_eq!(both, "You review code.\n\n<memory>…</memory>");
@@ -351,6 +352,7 @@ fn run_profiles_spawn_exact_args() {
             child_index: 2,
         }),
         message_id: None,
+        permission_seed: None,
     };
     let cmd = harness
         .spawn_command(None, &child, Some(&prompt))
@@ -398,6 +400,7 @@ fn run_profiles_spawn_exact_args() {
                 workspace_roots: Vec::new(),
             }),
             message_id: None,
+            permission_seed: None,
         };
         let cmd = harness
             .spawn_command(None, &bot, Some(&prompt))
@@ -459,6 +462,7 @@ fn run_profiles_spawn_exact_args() {
                         workspace_roots: Vec::new(),
                     }),
                     message_id: None,
+                    permission_seed: None,
                 },
                 None,
             )
@@ -499,6 +503,7 @@ fn run_profiles_spawn_exact_args() {
                             workspace_roots: Vec::new(),
                         }),
                         message_id: None,
+                        permission_seed: None,
                     },
                     None,
                 )
@@ -529,6 +534,7 @@ fn run_profiles_spawn_exact_args() {
             workspace_roots: Vec::new(),
         }),
         message_id: None,
+        permission_seed: None,
     };
     let args = args_of(
         &harness
@@ -754,6 +760,7 @@ fn subagents_with_file_tools_can_request_permission() {
                 child_index: 0,
             }),
             message_id: None,
+            permission_seed: None,
         };
         let cmd = harness
             .spawn_command(None, &host, None)
@@ -1030,6 +1037,80 @@ async fn compact_builtin_is_intercepted_and_dones_immediately() {
             Some("Context compacted: 150000 → 32000 tokens".into()),
             Some(fixture_session_file()),
         )
+    );
+}
+
+#[tokio::test]
+async fn a_compact_with_nothing_to_compact_is_a_notice_not_a_failed_run() {
+    // Pi refuses `compact` on a session too small to compact (it throws):
+    // the owner gets the quiet notice both runtimes use, the run completes,
+    // and no error or reply text is written (docs/design/commands.md §14.2).
+    let harness = harness();
+    let (controls, _steer, _token) = controls();
+    let events = run_to_end(&harness, request("/compact too small"), controls).await;
+    assert!(
+        events.contains(&AgentEvent::Notice {
+            level: cypher_proto::NoticeLevel::Info,
+            text: cypher_proto::NOTHING_TO_COMPACT.into(),
+        }),
+        "{events:?}"
+    );
+    assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Error { .. } | AgentEvent::TextDelta { .. })),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_parked_compact_with_nothing_to_compact_is_a_notice_and_stays_parked() {
+    let (controls, steer, _token) = controls();
+    let harness = harness();
+    let stream = harness
+        .run(request("scenario:parked-compact-refused"), controls)
+        .await
+        .expect("run starts");
+    let notice = AgentEvent::Notice {
+        level: cypher_proto::NoticeLevel::Info,
+        text: cypher_proto::NOTHING_TO_COMPACT.into(),
+    };
+    let events = tokio::time::timeout(Duration::from_secs(10), async move {
+        let mut events = Vec::new();
+        let mut steer = Some(steer);
+        let mut stream = stream;
+        while let Some(ev) = stream.next().await {
+            let ev = ev.expect("stream event");
+            let first_done = matches!(ev, AgentEvent::Done { .. }) && dones_so_far(&events) == 0;
+            events.push(ev);
+            if first_done && let Some(steer) = &steer {
+                steer
+                    .send(SteerMessage {
+                        prompt: "/compact".into(),
+                        message_id: None,
+                        attachments: Vec::new(),
+                    })
+                    .await
+                    .expect("compact mailbox send");
+            }
+            if dones_so_far(&events) == 2 {
+                steer = None;
+            }
+        }
+        events
+    })
+    .await
+    .expect("run finished in time");
+    assert_eq!(
+        dones(&events),
+        vec![(DoneStatus::Completed, None), (DoneStatus::Completed, None)],
+        "{events:?}"
+    );
+    assert!(events.contains(&notice), "{events:?}");
+    assert!(
+        !events.iter().any(|e| matches!(e, AgentEvent::Error { .. })),
+        "{events:?}"
     );
 }
 
@@ -2853,6 +2934,7 @@ fn a_bot_working_directly_gets_its_roots_and_level() {
             workspace_roots: vec!["/work/billing".into(), "/work/web app".into()],
         }),
         message_id: None,
+        permission_seed: None,
     };
     let folder = std::env::temp_dir();
     let request = cypher_proto::RunRequest {

@@ -63,6 +63,9 @@ const BOT_TOOLS_EXTENSION: &str = "cypher-bot-tools.ts";
 /// registers its tools only when this is set (the engine gave the run
 /// memory).
 const ENV_CYPHER_MEMORY: &str = "CYPHER_MEMORY";
+/// A new topic's chat grants, imported once by the permission extension
+/// (pi-runtime/policy/grants.ts `importSeed`).
+const ENV_PERMISSION_SEED: &str = "CYPHER_PERMISSION_SEED";
 const MEMORY_EXTENSION: &str = "cypher-memory.ts";
 
 /// The messaging tools every child gets regardless of its allowlist (the
@@ -99,8 +102,9 @@ fn reaches_mcp(tools: &[String]) -> bool {
 }
 
 /// Every env var a [`RunProfile`] sets; each spawn clears them all first.
-const PROFILE_ENV: [&str; 8] = [
+const PROFILE_ENV: [&str; 9] = [
     ENV_CYPHER_MEMORY,
+    ENV_PERMISSION_SEED,
     ENV_ROLE,
     ENV_CHANNEL_ROOT,
     ENV_RUN_ID,
@@ -129,6 +133,13 @@ fn profile_launch(
     let mut env = Vec::new();
     if memory {
         env.push((ENV_CYPHER_MEMORY, "1".to_string()));
+    }
+    if let Some(seed) = host
+        .permission_seed
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        env.push((ENV_PERMISSION_SEED, seed.to_string()));
     }
     match profile {
         RunProfile::Root => {}

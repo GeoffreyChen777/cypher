@@ -240,6 +240,39 @@ final class BotModelTests: XCTestCase {
             try decodeFixture(BotPost.self, String(decoding: JSONEncoder().encode(post), as: UTF8.self)), post)
     }
 
+    /// docs/design/workspace-segments.md: a closed topic's marker, a
+    /// topic's opening post and the workspace's topic settings read and
+    /// round-trip; a newer kind still reads as the fallback.
+    func testTopicsShapesRead() throws {
+        let marker = try decodeFixture(BotChatMarker.self, #"{"botId":"b","thread":{"kind":"segment"}}"#)
+        XCTAssertEqual(marker.thread, .segment)
+        XCTAssertFalse(marker.isMain)
+        XCTAssertEqual(
+            try decodeFixture(BotChatMarker.self, String(decoding: JSONEncoder().encode(marker), as: UTF8.self)),
+            marker)
+        XCTAssertEqual(try decodeFixture(BotThread.self, #"{"kind":"weekly"}"#), .unknown)
+        let post = try decodeFixture(
+            BotPost.self, #"{"kind":"topic","segmentId":"c2","prevSegmentId":"c1","reason":"idle"}"#)
+        XCTAssertEqual(post, .topic(segmentId: "c2", prevSegmentId: "c1", reason: .idle))
+        XCTAssertEqual(
+            try decodeFixture(BotPost.self, String(decoding: JSONEncoder().encode(post), as: UTF8.self)), post)
+        XCTAssertEqual(
+            try decodeFixture(BotPost.self, #"{"kind":"topic","segmentId":"c2","reason":"weekly"}"#),
+            .topic(segmentId: "c2", prevSegmentId: nil, reason: .unknown))
+        let bot = try decodeFixture(
+            Bot.self,
+            #"{"id":"b","name":"A","hostDeviceId":"mac","chatId":"c","createdAt":1,"topics":{"idleMinutes":0}}"#)
+        XCTAssertEqual(bot.topics.idleMinutes, 0)
+        let plain = try decodeFixture(
+            Bot.self, #"{"id":"b","name":"A","hostDeviceId":"mac","chatId":"c","createdAt":1}"#)
+        XCTAssertEqual(plain.topics, TopicSettings())
+        XCTAssertTrue(plain.topics.isDefault)
+        let records = try decodeFixture(
+            BotRecords.self,
+            #"{"segments":[{"id":"c1","botId":"b","chatId":"c1","seq":1,"openedAt":1}],"decisions":[]}"#)
+        XCTAssertEqual(records.segments.map(\.id), ["c1"])
+    }
+
     func testActivityGroupsAsTheBoardFiltersThem() {
         XCTAssertEqual(ActivityKind.approvalAsked.group, .plans)
         XCTAssertEqual(ActivityKind.worktreeCreated.group, .sessions)

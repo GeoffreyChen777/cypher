@@ -202,10 +202,11 @@ extension AppModel {
         data?.sessions[chatId]
     }
 
-    /// The slash commands of a harness (the chat's) on its host device.
-    func listCommands(deviceId: String, harness: String) async throws -> [SlashCommand] {
+    /// The slash commands of a harness (the chat's) on its host device, for
+    /// `chatId` when the menu belongs to one.
+    func listCommands(deviceId: String, harness: String, chatId: String? = nil) async throws -> [SlashCommand] {
         guard let data else { throw RelayError.hostOffline }
-        return try await data.slashCommands(deviceId: deviceId, harness: harness)
+        return try await data.slashCommands(deviceId: deviceId, harness: harness, chatId: chatId)
     }
 
     /// A device's permission settings (Settings → Permissions).
@@ -235,6 +236,16 @@ extension AppModel {
     func setChatGoal(deviceId: String, chatId: String, action: String) async throws -> String {
         guard let data else { throw RelayError.hostOffline }
         return try await data.setChatGoal(deviceId: deviceId, chatId: chatId, action: action)
+    }
+
+    /// `SetChatGoal` with an objective (edit) or an answer (a blocked goal's
+    /// Needs you card).
+    func setChatGoal(
+        deviceId: String, chatId: String, action: String, objective: String?, answer: String?
+    ) async throws -> GoalReply {
+        guard let data else { throw RelayError.hostOffline }
+        return try await data.setChatGoal(
+            deviceId: deviceId, chatId: chatId, action: action, objective: objective, answer: answer)
     }
 
     /// The owner is typing in a chat: its goal holds its next message.

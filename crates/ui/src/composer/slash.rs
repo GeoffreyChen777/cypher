@@ -31,7 +31,37 @@ pub(crate) fn fast_mode_params(
     params
 }
 
+/// `ListCommands`' params: the whole command table (docs/design/commands.md
+/// §2.4; an older host ignores `table` and sends its harness's list), for
+/// the chat the composer writes to when it has one, so the host greys what
+/// that chat refuses and offers what only it allows (`/topic` in a
+/// workspace's own chat, docs/design/workspace-segments.md §8.4).
+pub(crate) fn list_commands_params(
+    harness: HarnessId,
+    target: Option<&str>,
+    chat_id: Option<&str>,
+) -> serde_json::Value {
+    let mut params = serde_json::json!({ "harness": harness, "table": 1 });
+    if let Some(object) = params.as_object_mut() {
+        if let Some(target) = target {
+            object.insert("targetDeviceId".into(), target.into());
+        }
+        if let Some(chat_id) = chat_id {
+            object.insert("chatId".into(), chat_id.into());
+        }
+    }
+    params
+}
+
 impl Composer {
+    /// The chat this composer's `/` menu is asked for: the selected chat of
+    /// the main composer (a side chat's listing names none).
+    fn command_chat(&self, cx: &App) -> Option<String> {
+        matches!(self.transport, ComposerTransport::Main)
+            .then(|| self.state.read(cx).selected_chat.clone())
+            .flatten()
+    }
+
     /// [`offers_native_fast_mode`] for this composer.
     fn offers_fast_mode(&self, cx: &App) -> bool {
         offers_native_fast_mode(
@@ -86,7 +116,13 @@ impl Composer {
     }
 
     fn sync_slash_owner(&mut self, cx: &App) {
-        let owner = self.command_target(cx);
+        // The host and the chat: another chat's list may grey other rows.
+        let owner = self
+            .command_target(cx)
+            .map(|target| match self.command_chat(cx) {
+                Some(chat) => format!("{target}/{chat}"),
+                None => target,
+            });
         if self.slash_owner == owner {
             return;
         }
@@ -119,14 +155,10 @@ impl Composer {
             return;
         };
         let target = self.command_target(cx);
+        let params =
+            list_commands_params(harness, target.as_deref(), self.command_chat(cx).as_deref());
         let generation = self.slash_generation;
         self.slash_prefetch = Some(cx.spawn(async move |this, cx| {
-            // The whole command table (docs/design/commands.md §2.4); an
-            // older host ignores `table` and sends its harness's list.
-            let mut params = serde_json::json!({ "harness": harness, "table": 1 });
-            if let (Some(target), Some(object)) = (&target, params.as_object_mut()) {
-                object.insert("targetDeviceId".into(), target.clone().into());
-            }
             let result = engine.client().call(methods::LIST_COMMANDS, params).await;
             this.update(cx, |composer, cx| {
                 if composer.command_target(cx) != target || composer.slash_generation != generation
@@ -458,14 +490,10 @@ impl Composer {
             return;
         };
         let target = self.command_target(cx);
+        let params =
+            list_commands_params(harness, target.as_deref(), self.command_chat(cx).as_deref());
         let request = self.slash.request;
         self.slash_task = Some(cx.spawn(async move |this, cx| {
-            // The whole command table (docs/design/commands.md §2.4); an
-            // older host ignores `table` and sends its harness's list.
-            let mut params = serde_json::json!({ "harness": harness, "table": 1 });
-            if let (Some(target), Some(object)) = (&target, params.as_object_mut()) {
-                object.insert("targetDeviceId".into(), target.clone().into());
-            }
             let result = engine.client().call(methods::LIST_COMMANDS, params).await;
             this.update(cx, |composer, cx| {
                 if composer.slash.request != request || composer.command_target(cx) != target {
@@ -1110,6 +1138,21 @@ mod native_fast_mode_tests {
         assert!(!offers_native_fast_mode(false, Some(&native)));
         assert!(!offers_native_fast_mode(true, Some(&pi)));
         assert!(!offers_native_fast_mode(true, None));
+    }
+
+    /// `ListCommands` names the composer's chat, so the host can grey what
+    /// that chat refuses (`/topic` outside a workspace's own chat).
+    #[test]
+    fn list_commands_params_name_the_chat() {
+        assert_eq!(
+            list_commands_params(HarnessId::ClaudeCode, Some("mac-1"), Some("c-1")),
+            serde_json::json!({ "harness": "claude-code", "table": 1,
+                "targetDeviceId": "mac-1", "chatId": "c-1" })
+        );
+        assert_eq!(
+            list_commands_params(HarnessId::Pi, None, None),
+            serde_json::json!({ "harness": "pi", "table": 1 })
+        );
     }
 
     /// The RPC's shape (`SetChatFastMode {chatId, enabled}`), relayed to the

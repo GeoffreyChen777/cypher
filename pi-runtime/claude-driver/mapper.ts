@@ -31,6 +31,29 @@ const PERMISSION_NOTE = "[permissions] ";
 
 const event = (body: Json): Line => ({ type: "event", event: body });
 
+/** The notice a `/compact` with nothing to compact leaves, on either runtime (cypher_proto `NOTHING_TO_COMPACT`). */
+export const NOTHING_TO_COMPACT = "Nothing to compact yet";
+
+/** How each runtime words "nothing to compact" (cypher_proto `COMPACT_REFUSALS`; protocol/vectors/notice-text-v1.json `compactRefusal`). */
+const COMPACT_REFUSALS = ["Nothing to compact (session too small)", "Already compacted", "No messages to compact", "Not enough messages to compact"];
+
+/** Whether a runtime's answer to `/compact` says there is nothing to compact (cypher_proto `is_compact_refusal`). */
+export function isCompactRefusal(text: string): boolean {
+  let rest = text.trim();
+  for (const prefix of ["compact: ", "Error: "]) if (rest.startsWith(prefix)) rest = rest.slice(prefix.length).trimStart();
+  rest = rest.trimEnd().replace(/\.+$/, "");
+  return COMPACT_REFUSALS.includes(rest);
+}
+
+/** What a Claude Code local command (`/compact`) said: its synthetic reply's text, else its stderr source. */
+function localCommandText(message: Json): string {
+  const content = Array.isArray(message.message?.content) ? message.message.content : [];
+  const text = content.filter((block: Json) => block?.type === "text" && typeof block.text === "string").map((block: Json) => block.text).join("\n");
+  if (text.trim()) return text.trim();
+  const source = typeof message.local_command_source === "string" ? message.local_command_source : "";
+  return source.replace(/<\/?local-command-(stderr|stdout)>/g, "").trim();
+}
+
 /** A tool_result block's text: string content as is, else its text blocks joined with \n (images dropped). */
 export function resultText(content: unknown): string {
   if (typeof content === "string") return content;
@@ -228,6 +251,13 @@ export class Mapper {
   }
 
   private assistant(message: Json): Line[] {
+    // A Claude Code command that ran locally and failed (`/compact` on a chat with nothing to
+    // compact): its synthetic reply never streams, so say it as a notice, never as an empty turn.
+    if (message.local_command_run && message.local_command_outcome?.kind === "failed") {
+      const text = localCommandText(message);
+      if (isCompactRefusal(text)) return [event({ type: "notice", level: "info", text: NOTHING_TO_COMPACT })];
+      return text ? [event({ type: "notice", level: "warning", text })] : [];
+    }
     this.messageOpen = true;
     if (typeof message.message?.model === "string") this.messageModel = message.message.model;
     const content = Array.isArray(message.message?.content) ? message.message.content : [];

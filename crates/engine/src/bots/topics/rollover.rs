@@ -1,0 +1,1133 @@
+//! When the current topic closes and how (docs/design/workspace-segments.md
+//! §3.2–§3.4): the triggers, the facts they read, and the rollover's steps
+//! with its progress file, so an engine killed anywhere in between resumes
+//! where it stopped and ends as an uninterrupted run would have.
+
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+
+use cypher_doc::{
+    ForwardedFrom, MessagePart, MessageRole, SessionCommandEntry, SessionCommandPayload,
+    SessionCommandStatus, SessionMessageEntry,
+};
+use cypher_proto::{
+    self as p, Bot, BotChat, BotOrigin, BotPost, BotSegment, BotThread, Chat, SegmentReason,
+    SegmentSeal, SegmentState, SessionStatus, SummaryState, TopicSettings,
+};
+
+use super::{OwnerRequest, TOPIC_POST_TEXT, TopicFault, read_json, segment, write_json};
+use crate::EngineError;
+use crate::bots::Bots;
+use crate::host::doc_host::DocHost;
+use crate::host::workspace_host::{Fields, record_fields};
+use crate::util::{lock, new_id};
+
+/// What a fault stop answers (tests).
+pub(super) const FAULT: &str = "topics: stopped by a test fault";
+
+/// The last turns of the closing topic a size or owner rollover hands the
+/// new topic's first turn, and their budget (§5.3).
+const TAIL_TURNS: usize = 3;
+const TAIL_MAX: usize = 8_000;
+
+/// What the triggers read about the current topic.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct Facts {
+    pub bytes: u64,
+    pub entries: u32,
+    pub owner_messages: u32,
+    /// Owner messages that are not slash commands (`/topic` itself, a
+    /// `/compact`): what the owner has said in the topic.
+    pub owner_said: u32,
+    pub first_at: Option<i64>,
+    pub last_at: Option<i64>,
+    pub last_owner_at: Option<i64>,
+    pub first_owner_message: Option<String>,
+    /// A turn is in flight.
+    pub running: bool,
+    /// The chat asks the owner something.
+    pub asking: bool,
+    /// A command waits in its ledger (the owner's `/topic` aside).
+    pub pending: bool,
+}
+
+/// Which trigger is due (§3.2), `None` when none. Nothing rolls while the
+/// chat asks; the owner's request and the hard cap wait for the turn and
+/// the queue; idle and the soft cap also wait for a quiet stretch, counted
+/// from the topic's opening at the earliest (`opened_at`: a message dated
+/// before it, from a device whose clock is off, never closes a topic that
+/// just opened).
+pub(super) fn due(
+    facts: &Facts,
+    settings: &TopicSettings,
+    owner: bool,
+    opened_at: i64,
+    now: i64,
+) -> Option<SegmentReason> {
+    if facts.asking || facts.running || facts.pending {
+        return None;
+    }
+    if owner {
+        return Some(SegmentReason::Owner);
+    }
+    if facts.bytes >= p::HARD_BYTES {
+        return Some(SegmentReason::Size);
+    }
+    let quiet_for = now - facts.last_at.unwrap_or(opened_at).max(opened_at);
+    if facts.bytes >= p::SOFT_BYTES && quiet_for >= p::SOFT_QUIET_MS {
+        return Some(SegmentReason::Size);
+    }
+    if let (Some(idle), Some(last)) = (settings.idle_ms(), facts.last_owner_at)
+        && now - last.max(opened_at) >= idle
+        && (facts.owner_messages >= p::IDLE_MIN_OWNER_MESSAGES || facts.bytes >= p::IDLE_MIN_BYTES)
+    {
+        return Some(SegmentReason::Idle);
+    }
+    None
+}
+
+/// The message ids the engine's own agents wrote in a ledger.
+pub(super) fn agent_message_ids(commands: &[SessionCommandEntry]) -> HashSet<String> {
+    commands
+        .iter()
+        .filter(|c| c.author.is_some())
+        .filter_map(|c| message_id(&c.payload).map(str::to_owned))
+        .collect()
+}
+
+pub(super) fn message_id(payload: &SessionCommandPayload) -> Option<&str> {
+    match payload {
+        SessionCommandPayload::Run { message_id, .. } => Some(message_id),
+        SessionCommandPayload::Steer { message_id, .. } => message_id.as_deref(),
+        _ => None,
+    }
+}
+
+/// An owner message (§3.1): a user entry no agent wrote: not one whose
+/// command has an author, not a notice turn (`bot-event-`), not an id the
+/// engine's agents minted before commands said who wrote them.
+pub(super) fn is_owner_entry(entry: &SessionMessageEntry, agents: &HashSet<String>) -> bool {
+    entry.role == MessageRole::User
+        && !entry.id.starts_with(p::BOT_EVENT_PREFIX)
+        && !entry.id.starts_with("bot-answer-")
+        && !entry.id.starts_with("peer-")
+        && !entry.id.ends_with("-brief")
+        && !agents.contains(&entry.id)
+}
+
+/// The text a user entry shows.
+pub(super) fn entry_text(entry: &SessionMessageEntry) -> String {
+    entry
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            MessagePart::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Whether a session row waits on the owner: its `asking` (an open
+/// question, a subagent's mirrored into it, or a blocked goal,
+/// docs/design/commands.md §14.5), or, from a host that writes no
+/// `asking`, its status. The one fact Needs you reads.
+pub(super) fn row_asks(row: &p::Session) -> bool {
+    row.asking.is_some() || row.status == SessionStatus::AwaitingInput
+}
+
+/// Whether `chat_id` waits on the owner: its row asks ([`row_asks`]) or its
+/// doc holds an unanswered question.
+pub(super) fn has_open_question(doc_host: &DocHost, chat_id: &str) -> bool {
+    let asking = doc_host
+        .sessions()
+        .and_then(|s| s.session_status(chat_id))
+        .is_some_and(|s| row_asks(&s));
+    asking
+        || doc_host
+            .open(chat_id)
+            .ok()
+            .and_then(|handle| handle.doc().read_entries().ok())
+            .is_some_and(|entries| {
+                entries.iter().any(|e| {
+                    e.parts.iter().any(|part| {
+                        matches!(
+                            part,
+                            MessagePart::Input {
+                                resolved: false,
+                                ..
+                            }
+                        )
+                    })
+                })
+            })
+}
+
+/// Where a rollover stands, saved after each step
+/// (`<store>/topics/<botId>.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Progress {
+    pub bot_id: String,
+    #[serde(default)]
+    pub migration: bool,
+    /// The closing topic's chat.
+    pub from: String,
+    /// The closing topic's row (none for a migrated legacy doc, whose rows
+    /// are its ranges).
+    #[serde(default)]
+    pub from_segment: Option<String>,
+    /// The new topic's `prev` and `seq`.
+    pub prev: String,
+    pub seq: u32,
+    /// The new topic's chat id, minted before anything is written.
+    pub to: String,
+    pub reason: SegmentReason,
+    /// The last step done.
+    pub step: u8,
+    /// When it began: the closing topic's `closedAt`, the new one's
+    /// `openedAt`.
+    pub at: i64,
+    /// `/topic`'s text: the new topic's first message.
+    #[serde(default)]
+    pub first: Option<FirstMessage>,
+    /// A migration's cut (§9.3).
+    #[serde(default)]
+    pub cut: Option<super::migrate::SavedCut>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct FirstMessage {
+    pub text: String,
+    /// The `/topic` command it came with (its id, or the message id when
+    /// the ledger no longer has it).
+    pub command_id: String,
+}
+
+impl Bots {
+    fn progress_path(&self, bot_id: &str) -> std::path::PathBuf {
+        self.topics_dir()
+            .join(format!("{}.json", super::file_name(bot_id)))
+    }
+
+    pub(super) fn read_progress(&self, bot_id: &str) -> Option<Progress> {
+        read_json(&self.progress_path(bot_id))
+    }
+
+    pub(super) fn save_progress(&self, progress: &Progress) -> Result<(), EngineError> {
+        write_json(&self.progress_path(&progress.bot_id), progress)?;
+        Ok(())
+    }
+
+    fn clear_progress(&self, bot_id: &str) {
+        let path = self.progress_path(bot_id);
+        if let Err(err) = std::fs::remove_file(&path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %path.display(), error = %err, "topics: progress not removed");
+        }
+    }
+
+    /// Stop here when a test asked to (as if killed after `step`).
+    pub(super) fn fault_after(&self, fault: TopicFault) -> Result<(), EngineError> {
+        let mut slot = lock(&self.inner.topics.fault);
+        if *slot == Some(fault) {
+            *slot = None;
+            return Err(EngineError::Other(FAULT.into()));
+        }
+        Ok(())
+    }
+
+    /// What the triggers read about `chat_id` now. `ignore` is a message id
+    /// whose command doesn't count as pending (the `/topic` being handled).
+    pub(super) fn facts(&self, chat_id: &str, ignore: Option<&str>) -> Result<Facts, EngineError> {
+        let doc_host = &self.inner.doc_host;
+        let handle = doc_host.open(chat_id)?;
+        let doc = handle.doc();
+        let entries = doc.read_entries()?;
+        let commands = doc.read_commands()?;
+        let agents = agent_message_ids(&commands);
+        let pending = commands.iter().any(|c| {
+            c.status == SessionCommandStatus::Pending
+                && (ignore.is_none() || message_id(&c.payload) != ignore)
+        });
+        let owners: Vec<&SessionMessageEntry> = entries
+            .iter()
+            .filter(|e| is_owner_entry(e, &agents))
+            .collect();
+        let row = doc_host.sessions().and_then(|s| s.session_status(chat_id));
+        let status = row.as_ref().map(|s| s.status);
+        let asking = row.as_ref().is_some_and(row_asks)
+            || entries.iter().any(|e| {
+                e.parts.iter().any(|part| {
+                    matches!(
+                        part,
+                        MessagePart::Input {
+                            resolved: false,
+                            ..
+                        }
+                    )
+                })
+            });
+        let version = crate::host::doc_host::version_hex(doc.doc());
+        let cached = lock(&self.inner.topics.sizes)
+            .get(chat_id)
+            .filter(|(at, _)| *at == version)
+            .map(|(_, bytes)| *bytes);
+        let bytes = match cached {
+            Some(bytes) => bytes,
+            None => {
+                let bytes = doc.export_snapshot()?.len() as u64;
+                lock(&self.inner.topics.sizes).insert(chat_id.to_string(), (version, bytes));
+                bytes
+            }
+        };
+        let activity = |e: &SessionMessageEntry| e.completed_at.unwrap_or(e.created_at);
+        Ok(Facts {
+            bytes,
+            entries: entries.len() as u32,
+            owner_messages: owners.len() as u32,
+            owner_said: owners
+                .iter()
+                .filter(|e| !entry_text(e).trim_start().starts_with('/'))
+                .count() as u32,
+            first_at: entries.iter().map(|e| e.created_at).min(),
+            last_at: entries.iter().map(activity).max(),
+            last_owner_at: owners.iter().map(|e| e.created_at).max(),
+            first_owner_message: owners
+                .first()
+                .map(|e| entry_text(e))
+                .filter(|t| !t.trim().is_empty()),
+            running: status == Some(SessionStatus::Working),
+            asking,
+            pending,
+        })
+    }
+
+    /// Roll the current topic over when a trigger is due.
+    pub(super) async fn roll_if_due(
+        &self,
+        bot: &Bot,
+        rows: &[BotSegment],
+        now: i64,
+    ) -> Result<(), EngineError> {
+        let Some(current) = rows.iter().find(|s| s.id == bot.chat_id) else {
+            return Ok(());
+        };
+        if current.state != SegmentState::Open {
+            return Ok(());
+        }
+        let request = lock(&self.inner.topics.requests)
+            .get(&bot.id)
+            .filter(|r| r.chat_id == bot.chat_id)
+            .cloned();
+        if request.is_none() && self.topics_reverted(&bot.id) {
+            return Ok(());
+        }
+        // A turn in flight: nothing can roll; skip reading the doc.
+        let working = self
+            .inner
+            .doc_host
+            .sessions()
+            .and_then(|s| s.session_status(&bot.chat_id))
+            .is_some_and(|s| s.status == SessionStatus::Working);
+        if working {
+            return Ok(());
+        }
+        let ignore = request.as_ref().and_then(|r| r.message_id.as_deref());
+        let facts = self.facts(&bot.chat_id, ignore)?;
+        let Some(reason) = due(
+            &facts,
+            &bot.topics,
+            request.is_some(),
+            current.opened_at,
+            now,
+        ) else {
+            return Ok(());
+        };
+        let first = request.as_ref().and_then(|r| self.first_message(r));
+        self.roll(bot, current, reason, first, ignore, now).await
+    }
+
+    /// `/topic`'s text with the command it came in.
+    fn first_message(&self, request: &OwnerRequest) -> Option<FirstMessage> {
+        let text = request.first.clone()?;
+        let message_id = request.message_id.clone().unwrap_or_else(new_id);
+        let command_id = self
+            .inner
+            .doc_host
+            .open(&request.chat_id)
+            .ok()
+            .and_then(|h| h.doc().read_commands().ok())
+            .and_then(|commands| {
+                commands
+                    .into_iter()
+                    .find(|c| message_id_of(c) == Some(message_id.as_str()))
+                    .map(|c| c.id)
+            })
+            .unwrap_or(message_id);
+        Some(FirstMessage { text, command_id })
+    }
+
+    /// Close `current` and open a new topic after it (§3.4).
+    pub(super) async fn roll(
+        &self,
+        bot: &Bot,
+        current: &BotSegment,
+        reason: SegmentReason,
+        first: Option<FirstMessage>,
+        ignore: Option<&str>,
+        now: i64,
+    ) -> Result<(), EngineError> {
+        let from = current.chat_id.clone();
+        // 1. Hold the drain, then check again with nothing able to arrive.
+        if !self.inner.doc_host.hold_commands(&from) {
+            return Ok(());
+        }
+        let facts = match self.facts(&from, ignore) {
+            Ok(facts) => facts,
+            Err(err) => {
+                self.inner.doc_host.release_commands(&from);
+                return Err(err);
+            }
+        };
+        if facts.running || facts.asking || facts.pending {
+            self.inner.doc_host.release_commands(&from);
+            return Ok(());
+        }
+        // 2. Mint the new topic and mark the old one closing.
+        let progress = Progress {
+            bot_id: bot.id.clone(),
+            migration: false,
+            from: from.clone(),
+            from_segment: Some(current.id.clone()),
+            prev: current.id.clone(),
+            seq: current.seq + 1,
+            to: new_id(),
+            reason,
+            step: 2,
+            at: now,
+            first,
+            cut: None,
+        };
+        self.save_progress(&progress)?;
+        lock(&self.inner.topics.requests).remove(&bot.id);
+        let mut closing = current.clone();
+        closing.state = SegmentState::Closing;
+        closing.next = Some(progress.to.clone());
+        self.inner.workspace.put_record(
+            p::KIND_BOT_SEGMENTS,
+            &closing.id,
+            &closing,
+            Fields::Only(&["state", "next"]),
+        )?;
+        tracing::info!(bot = %bot.id, from = %from, to = %progress.to, reason = reason.as_str(),
+            bytes = facts.bytes, entries = facts.entries, owner_messages = facts.owner_messages,
+            "topic closing");
+        self.fault_after(TopicFault::RolloverAfter(2))?;
+        self.continue_roll(bot, progress, now).await
+    }
+
+    /// Finish a rollover from the step after `progress.step` (a fresh one
+    /// from 3; a resumed one wherever it stopped).
+    pub(super) async fn continue_roll(
+        &self,
+        bot: &Bot,
+        mut progress: Progress,
+        now: i64,
+    ) -> Result<(), EngineError> {
+        // A migration's own steps are 2 (the cut) and 3 (its rows); its
+        // rollover's follow on from 4.
+        let fault = |step: u8| {
+            if progress.migration {
+                TopicFault::MigrationAfter(step + 1)
+            } else {
+                TopicFault::RolloverAfter(step)
+            }
+        };
+        let doc_host = self.inner.doc_host.clone();
+        let workspace = self.inner.workspace.clone();
+        // A resumed rollover holds the drain again (a restart dropped it).
+        doc_host.hold_commands(&progress.from);
+        if progress.step < 3 {
+            doc_host.drop_unpublished(&progress.to);
+            self.build_new_topic(bot, &progress)?;
+            progress.step = 3;
+            self.save_progress(&progress)?;
+            self.fault_after(fault(3))?;
+        }
+        if progress.step < 4 {
+            self.publish_new_topic(bot, &progress)?;
+            progress.step = 4;
+            self.save_progress(&progress)?;
+            self.fault_after(fault(4))?;
+        }
+        if progress.step < 5 {
+            doc_host.promote_or_open(&progress.to)?;
+            progress.step = 5;
+            self.save_progress(&progress)?;
+            self.fault_after(fault(5))?;
+        }
+        if progress.step < 6 {
+            if let Some(seq) = doc_host.seal_checkpoint(&progress.from).await {
+                self.note_seal_checkpoint(&progress, seq)?;
+            }
+            doc_host.release_commands(&progress.from);
+            progress.step = 6;
+            self.save_progress(&progress)?;
+            self.fault_after(fault(6))?;
+        }
+        if progress.step < 7 {
+            self.after_close(&progress).await?;
+            progress.step = 7;
+            self.save_progress(&progress)?;
+            self.fault_after(fault(7))?;
+        }
+        doc_host.release_commands(&progress.from);
+        self.clear_progress(&progress.bot_id);
+        tracing::info!(bot = %bot.id, from = %progress.from, to = %progress.to,
+            reason = progress.reason.as_str(), at = now, "new topic opened");
+        workspace.flush();
+        Ok(())
+    }
+
+    /// Step 3: the new topic's doc, unpublished: its opening post, the live
+    /// plans' bodies, then a persisted snapshot; and the digest its agent
+    /// starts with.
+    fn build_new_topic(&self, bot: &Bot, progress: &Progress) -> Result<(), EngineError> {
+        let doc_host = &self.inner.doc_host;
+        let to = doc_host.open_ephemeral(&progress.to)?;
+        let post = crate::bots::notice::post_entry(
+            &p::topic_post_id(&progress.to),
+            TOPIC_POST_TEXT,
+            BotPost::Topic {
+                segment_id: progress.to.clone(),
+                prev_segment_id: Some(progress.prev.clone()),
+                reason: progress.reason,
+            },
+            self.device_id(),
+            progress.at,
+        );
+        to.doc().push_message(&post)?;
+        let from = doc_host.open(&progress.from)?;
+        for work in self.live_plans_of(bot, &progress.from) {
+            if let Some(bodies) = from.doc().plan_body(&work.id) {
+                if let Some(plan) = &bodies.plan {
+                    to.doc().put_plan_body(&work.id, plan)?;
+                }
+                if let Some(result) = &bodies.result {
+                    to.doc().put_plan_result(&work.id, result)?;
+                }
+            }
+        }
+        doc_host.prepare_promotion(&progress.to)?;
+        let tail = matches!(progress.reason, SegmentReason::Size | SegmentReason::Owner)
+            .then(|| self.tail_of(&progress.from))
+            .flatten();
+        self.write_digest(bot, &progress.to, Some(&progress.prev), tail, progress.at)?;
+        Ok(())
+    }
+
+    /// The last turns of `chat_id`, verbatim (§5.3).
+    /// Each turn gets a third of the budget, from its start (the owner's
+    /// message, then what answered it).
+    fn tail_of(&self, chat_id: &str) -> Option<String> {
+        let entries = self.inner.doc_host.read_transcript(chat_id).ok()??;
+        let turns = crate::session::native::brief_turns(&entries);
+        let start = turns.len().saturating_sub(TAIL_TURNS);
+        let text: Vec<String> = turns[start..]
+            .iter()
+            .map(|turn| p::clip(turn, TAIL_MAX / TAIL_TURNS))
+            .collect();
+        let text = text.join("\n\n");
+        let text = text.trim();
+        (!text.is_empty()).then(|| p::clip(text, TAIL_MAX))
+    }
+
+    /// The plans of `bot` proposed in `chat_id` that still run or wait.
+    fn live_plans_of(&self, bot: &Bot, chat_id: &str) -> Vec<p::BotWork> {
+        self.inner
+            .workspace
+            .read_bot_records()
+            .work
+            .into_iter()
+            .filter(|w| w.bot_id == bot.id && w.chat_id == chat_id && w.is_live())
+            .collect()
+    }
+
+    /// Step 4: one registry batch: the new chat and its row, `Bot.chatId`, the
+    /// old chat's marker and row, the live plans' chat. Idempotent upserts.
+    fn publish_new_topic(&self, bot: &Bot, progress: &Progress) -> Result<(), EngineError> {
+        let workspace = &self.inner.workspace;
+        let from_chat = workspace
+            .chat(&progress.from)?
+            .ok_or_else(|| EngineError::Other("the closing topic's chat is gone".into()))?;
+        let new_chat = new_topic_chat(bot, &from_chat, &progress.to, progress.at);
+        let new_row = BotSegment {
+            id: progress.to.clone(),
+            bot_id: bot.id.clone(),
+            chat_id: progress.to.clone(),
+            seq: progress.seq,
+            state: SegmentState::Open,
+            reason: progress.reason,
+            opened_at: progress.at,
+            prev: Some(progress.prev.clone()),
+            ..Bots::first_row(bot)
+        };
+        let closed = match &progress.from_segment {
+            Some(id) => {
+                let facts = self.facts(&progress.from, None)?;
+                let mut row = segment(workspace, id)
+                    .ok_or_else(|| EngineError::Other("the closing topic's row is gone".into()))?;
+                row.state = SegmentState::Closed;
+                row.closed_at = Some(progress.at);
+                row.entries = facts.entries;
+                row.owner_messages = facts.owner_messages;
+                row.bytes = facts.bytes;
+                row.first_at = facts.first_at;
+                row.last_at = facts.last_at;
+                row.next = Some(progress.to.clone());
+                row.summary_state = SummaryState::Pending;
+                row.seal = Some(SegmentSeal {
+                    version: self.inner.doc_host.doc_version(&progress.from)?,
+                    checkpoint_seq: None,
+                    bytes: facts.bytes,
+                    at: progress.at,
+                });
+                Some(record_fields(&row, Fields::All)?)
+            }
+            None => None,
+        };
+        let plans = self.live_plans_of(bot, &progress.from);
+        let new_row_fields = record_fields(&new_row, Fields::All)?;
+        let closed_marker = BotChat::thread(&bot.id, BotOrigin::Owner, BotThread::Segment);
+        workspace.batch(|doc| -> Result<(), cypher_doc::DocError> {
+            if doc.chat(&progress.to)?.is_none() {
+                doc.upsert_chat(&new_chat)?;
+            }
+            doc.put_record(p::KIND_BOT_SEGMENTS, &progress.to, new_row_fields)?;
+            doc.set_bot_chat_id(&bot.id, &progress.to)?;
+            doc.set_chat_bot_marker(&progress.from, &closed_marker)?;
+            if let (Some(id), Some(fields)) = (&progress.from_segment, closed) {
+                doc.put_record(p::KIND_BOT_SEGMENTS, id, fields)?;
+            }
+            for work in &plans {
+                let mut fields = serde_json::Map::new();
+                fields.insert("chatId".into(), serde_json::json!(progress.to));
+                doc.update_record(p::KIND_BOT_WORK, &work.id, fields)?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Step 6: the row(s) of the closed doc learn the checkpoint that seals it.
+    fn note_seal_checkpoint(&self, progress: &Progress, seq: u64) -> Result<(), EngineError> {
+        let workspace = &self.inner.workspace;
+        let ids: Vec<String> = match &progress.from_segment {
+            Some(id) => vec![id.clone()],
+            None => super::segments(workspace, &progress.bot_id)
+                .into_iter()
+                .filter(|s| s.chat_id == progress.from && s.id != progress.to)
+                .map(|s| s.id)
+                .collect(),
+        };
+        for id in ids {
+            if let Some(mut row) = segment(workspace, &id)
+                && let Some(seal) = row.seal.as_mut()
+            {
+                seal.checkpoint_seq = Some(seq);
+                workspace.put_record(p::KIND_BOT_SEGMENTS, &id, &row, Fields::Only(&["seal"]))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Step 7: the closed topic's parked process goes; the new topic gets its
+    /// first message (the text after `/topic`) and the chat's grants.
+    async fn after_close(&self, progress: &Progress) -> Result<(), EngineError> {
+        let doc_host = &self.inner.doc_host;
+        if let Some(sessions) = doc_host.sessions()
+            && let Err(err) = sessions.quiesce_idle_for_fork(&progress.from).await
+        {
+            tracing::debug!(chat = %progress.from, error = %err, "closed topic: process not stopped");
+        }
+        self.carry_grants(&progress.from, &progress.to);
+        if let Some(first) = &progress.first {
+            let request = doc_host
+                .request_from_chat_row(&progress.to, &first.text)
+                .ok_or_else(|| EngineError::Other("the new topic has no row".into()))?;
+            doc_host.queue_forwarded(
+                &progress.to,
+                SessionCommandPayload::Run {
+                    request,
+                    message_id: format!("topic-first-{}", progress.to),
+                    agent_prompt: None,
+                },
+                ForwardedFrom {
+                    chat_id: progress.from.clone(),
+                    command_id: first.command_id.clone(),
+                },
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Finish a rollover the progress file says is under way.
+    pub(super) async fn resume(
+        &self,
+        bot: &Bot,
+        progress: Progress,
+        now: i64,
+    ) -> Result<(), EngineError> {
+        if progress.bot_id != bot.id {
+            return Ok(());
+        }
+        tracing::info!(bot = %bot.id, step = progress.step, migration = progress.migration,
+            "topics: resuming");
+        if progress.migration {
+            return self.continue_migration(bot, progress, now).await;
+        }
+        self.continue_roll(bot, progress, now).await
+    }
+
+    /// A closing row with no progress file (it was lost): resume from what
+    /// the rows say.
+    pub(super) async fn resume_from_rows(
+        &self,
+        bot: &Bot,
+        closing: BotSegment,
+        now: i64,
+    ) -> Result<(), EngineError> {
+        let Some(to) = closing.next.clone() else {
+            // Never got as far as naming the next topic: open again.
+            let mut row = closing.clone();
+            row.state = SegmentState::Open;
+            return self.inner.workspace.put_record(
+                p::KIND_BOT_SEGMENTS,
+                &row.id,
+                &row,
+                Fields::Only(&["state"]),
+            );
+        };
+        let published = self.inner.workspace.chat(&to)?.is_some();
+        let progress = Progress {
+            bot_id: bot.id.clone(),
+            migration: false,
+            from: closing.chat_id.clone(),
+            from_segment: Some(closing.id.clone()),
+            prev: closing.id.clone(),
+            seq: closing.seq + 1,
+            to,
+            reason: SegmentReason::Unknown,
+            step: if published { 4 } else { 2 },
+            at: now,
+            first: None,
+            cut: None,
+        };
+        self.save_progress(&progress)?;
+        self.continue_roll(bot, progress, now).await
+    }
+
+    /// Closed topics whose seal checkpoint never landed (the Edge was away):
+    /// try once per engine run.
+    pub(super) async fn retry_seals(&self, rows: &[BotSegment]) {
+        for row in rows {
+            let unsealed = row.state == SegmentState::Closed
+                && row
+                    .seal
+                    .as_ref()
+                    .is_some_and(|s| s.checkpoint_seq.is_none())
+                && !row.is_range();
+            if !unsealed || !lock(&self.inner.topics.seal_tried).insert(row.id.clone()) {
+                continue;
+            }
+            if let Some(seq) = self.inner.doc_host.seal_checkpoint(&row.chat_id).await {
+                let mut row = row.clone();
+                if let Some(seal) = row.seal.as_mut() {
+                    seal.checkpoint_seq = Some(seq);
+                }
+                if let Err(err) = self.inner.workspace.put_record(
+                    p::KIND_BOT_SEGMENTS,
+                    &row.id,
+                    &row,
+                    Fields::Only(&["seal"]),
+                ) {
+                    tracing::warn!(topic = %row.id, error = %err, "topics: seal not recorded");
+                }
+            }
+        }
+    }
+}
+
+/// The Pi session entry kinds of a chat's grants (pi-runtime/policy/grants.ts).
+const GRANT_ENTRY: &str = "cypher-permissions.grant";
+const REVOKE_ENTRY: &str = "cypher-permissions.revoke";
+
+/// The live "allow for this chat" grants in a Pi session file's lines,
+/// tagged with `chat_id`: granted, not revoked (§3.6).
+pub(super) fn live_chat_grants(session: &str, chat_id: &str) -> Vec<serde_json::Value> {
+    let mut grants: Vec<serde_json::Value> = Vec::new();
+    let mut revoked = HashSet::new();
+    for line in session.lines() {
+        let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if entry["type"] != "custom" || entry["data"]["chatId"] != chat_id {
+            continue;
+        }
+        let data = &entry["data"];
+        match entry["customType"].as_str() {
+            Some(GRANT_ENTRY) if data["scope"] == "chat" && data["id"].is_string() => {
+                grants.push(data.clone());
+            }
+            Some(REVOKE_ENTRY) => {
+                if let Some(id) = data["id"].as_str() {
+                    revoked.insert(id.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    grants.retain(|g| !g["id"].as_str().is_some_and(|id| revoked.contains(id)));
+    grants
+}
+
+impl Bots {
+    fn grants_seed_path(&self, chat_id: &str) -> std::path::PathBuf {
+        self.topics_dir()
+            .join(format!("{}.grants.json", super::file_name(chat_id)))
+    }
+
+    /// The closing topic's chat grants, for the new topic's first run
+    /// (`CYPHER_PERMISSION_SEED`). Pi chats only: a native Claude chat's
+    /// grants live in its policy sidecar, which a new topic doesn't read.
+    pub(super) fn carry_grants(&self, from: &str, to: &str) {
+        let Some(path) = self
+            .inner
+            .workspace
+            .chat(from)
+            .ok()
+            .flatten()
+            .and_then(|chat| chat.harness_session_id)
+            .filter(|p| p.ends_with(".jsonl"))
+        else {
+            return;
+        };
+        let Ok(session) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let grants = live_chat_grants(&session, from);
+        if grants.is_empty() {
+            return;
+        }
+        if let Err(err) = write_json(&self.grants_seed_path(to), &grants) {
+            tracing::warn!(chat = %to, error = %err, "topics: grants seed not written");
+        } else {
+            tracing::info!(from = %from, to = %to, grants = grants.len(), "topics: chat grants carried");
+        }
+    }
+
+    /// The grants a new topic's runs are seeded with (JSON), when it has any.
+    pub(crate) fn permission_seed(&self, chat_id: &str) -> Option<String> {
+        std::fs::read_to_string(self.grants_seed_path(chat_id)).ok()
+    }
+}
+
+fn message_id_of(command: &SessionCommandEntry) -> Option<&str> {
+    message_id(&command.payload)
+}
+
+/// The new topic's chat row: the closing one's settings, a fresh session.
+pub(super) fn new_topic_chat(bot: &Bot, from: &Chat, id: &str, at: i64) -> Chat {
+    let at = chrono::DateTime::from_timestamp_millis(at).unwrap_or_default();
+    Chat {
+        id: id.to_string(),
+        device_id: from.device_id.clone(),
+        title: Some(bot.name.clone()),
+        archived: false,
+        pinned: from.pinned,
+        cwd: from.cwd.clone(),
+        branch: None,
+        checkout_id: None,
+        config: from.config.clone(),
+        last_message_preview: None,
+        last_message_at: None,
+        created_at: at,
+        harness_session_id: None,
+        harness_session_cwd: None,
+        space_id: from.space_id.clone(),
+        last_seen_at: Some(at),
+        room_gen: Some(2),
+        child: None,
+        bot: Some(BotChat::owner(&bot.id)),
+        memory: None,
+        started_by: None,
+        runtime: from.runtime.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const H: i64 = 3_600_000;
+
+    fn facts() -> Facts {
+        Facts {
+            bytes: 10_000,
+            owner_messages: 5,
+            last_owner_at: Some(0),
+            last_at: Some(0),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn idle_needs_six_quiet_hours_and_enough_said() {
+        let settings = TopicSettings::default();
+        assert_eq!(due(&facts(), &settings, false, 0, 5 * H), None);
+        assert_eq!(
+            due(&facts(), &settings, false, 0, 6 * H),
+            Some(SegmentReason::Idle)
+        );
+        let short = Facts {
+            owner_messages: 3,
+            ..facts()
+        };
+        assert_eq!(due(&short, &settings, false, 0, 7 * H), None, "a short day");
+        let long = Facts {
+            bytes: p::IDLE_MIN_BYTES,
+            ..short
+        };
+        assert_eq!(
+            due(&long, &settings, false, 0, 7 * H),
+            Some(SegmentReason::Idle)
+        );
+        // Counted from the topic's opening at the earliest.
+        assert_eq!(due(&facts(), &settings, false, 3 * H, 8 * H), None);
+        assert_eq!(
+            due(&facts(), &settings, false, 3 * H, 9 * H),
+            Some(SegmentReason::Idle)
+        );
+        let off = TopicSettings { idle_minutes: 0 };
+        assert_eq!(due(&facts(), &off, false, 0, 70 * H), None);
+    }
+
+    #[test]
+    fn sizes_wait_for_the_turn_and_the_soft_one_for_a_quiet_quarter() {
+        let settings = TopicSettings { idle_minutes: 0 };
+        let soft = Facts {
+            bytes: p::SOFT_BYTES,
+            last_at: Some(0),
+            ..facts()
+        };
+        assert_eq!(due(&soft, &settings, false, 0, p::SOFT_QUIET_MS - 1), None);
+        assert_eq!(
+            due(&soft, &settings, false, 0, p::SOFT_QUIET_MS),
+            Some(SegmentReason::Size)
+        );
+        let hard = Facts {
+            bytes: p::HARD_BYTES,
+            ..soft.clone()
+        };
+        assert_eq!(
+            due(&hard, &settings, false, 0, 1),
+            Some(SegmentReason::Size)
+        );
+        let running = Facts {
+            running: true,
+            ..hard.clone()
+        };
+        assert_eq!(due(&running, &settings, false, 0, 1), None);
+        let pending = Facts {
+            pending: true,
+            ..hard
+        };
+        assert_eq!(due(&pending, &settings, false, 0, 1), None);
+    }
+
+    #[test]
+    fn a_row_asks_by_its_asking_or_its_status() {
+        let mut row: p::Session = serde_json::from_value(serde_json::json!({
+            "chatId": "c", "deviceId": "h", "status": "idle",
+            "startedAt": null, "updatedAt": "2026-11-28T00:00:00Z",
+        }))
+        .unwrap();
+        assert!(!row_asks(&row));
+        // A blocked goal (docs/design/commands.md §14.5): the turn ended, the
+        // row is idle, its `asking` says the owner is waited on.
+        let goal: p::ChatGoal = serde_json::from_value(serde_json::json!({
+            "id": "g1", "objective": "Ship it", "status": "blocked",
+            "startedAt": 1, "updatedAt": 2, "stoppedReason": "needs a key",
+        }))
+        .unwrap();
+        row.asking = p::SessionAsk::for_goal(&goal);
+        assert!(row.asking.is_some(), "a blocked goal asks");
+        assert!(row_asks(&row));
+        // An older host writes only the status.
+        row.asking = None;
+        row.status = SessionStatus::AwaitingInput;
+        assert!(row_asks(&row));
+    }
+
+    #[test]
+    fn nothing_rolls_while_the_chat_asks_and_the_owner_waits_for_the_turn() {
+        let settings = TopicSettings::default();
+        let asking = Facts {
+            asking: true,
+            ..facts()
+        };
+        assert_eq!(due(&asking, &settings, true, 0, 10 * H), None);
+        let running = Facts {
+            running: true,
+            ..facts()
+        };
+        assert_eq!(due(&running, &settings, true, 0, 0), None);
+        assert_eq!(
+            due(&facts(), &settings, true, 0, 0),
+            Some(SegmentReason::Owner)
+        );
+    }
+
+    /// What a new topic's chat row carries over (§3.6): every chat setting
+    /// (harness, model, thinking, model options with Fast mode, permission
+    /// level, the runtime), its folder and project; never run state (the
+    /// harness session, a branch or checkout, the last message, unread).
+    #[test]
+    fn a_new_topic_carries_the_settings_and_not_the_session() {
+        let at = chrono::DateTime::from_timestamp_millis(1_000).unwrap();
+        let mut options = serde_json::Map::new();
+        options.insert(p::FAST_MODEL_OPTION.to_string(), serde_json::json!(true));
+        let from = Chat {
+            id: "x".into(),
+            device_id: "host".into(),
+            title: Some("Summarized title".into()),
+            archived: true,
+            pinned: true,
+            cwd: Some("/bots/b".into()),
+            branch: Some("main".into()),
+            checkout_id: Some("co".into()),
+            config: Some(p::ChatConfig {
+                harness: p::HarnessId::ClaudeCode,
+                model: Some("claude-opus-5-5".into()),
+                reasoning: Some(p::ReasoningLevel::High),
+                model_options: options,
+                sandbox: p::SandboxLevel::WorkspaceWrite,
+            }),
+            last_message_preview: Some("bye".into()),
+            last_message_at: Some(at),
+            created_at: at,
+            harness_session_id: Some("/s/x.jsonl".into()),
+            harness_session_cwd: Some("/bots/b".into()),
+            space_id: None,
+            last_seen_at: Some(at),
+            room_gen: Some(2),
+            child: None,
+            bot: Some(BotChat::owner("b")),
+            memory: None,
+            started_by: None,
+            runtime: Some(p::CLAUDE_SDK_RUNTIME.into()),
+        };
+        let bot = Bot {
+            id: "b".into(),
+            name: "Release desk".into(),
+            icon: None,
+            color: None,
+            host_device_id: "host".into(),
+            chat_id: "x".into(),
+            instructions: None,
+            scope: Default::default(),
+            capabilities: Default::default(),
+            paused: false,
+            created_at: at,
+            plans: Default::default(),
+            session_choice: Default::default(),
+            topics: Default::default(),
+        };
+        let new = new_topic_chat(&bot, &from, "y", 5_000);
+        assert_eq!(new.config, from.config);
+        assert_eq!(new.runtime, from.runtime);
+        assert_eq!(
+            (new.cwd, new.space_id, new.pinned),
+            (from.cwd, from.space_id, true)
+        );
+        assert_eq!(new.title.as_deref(), Some("Release desk"));
+        assert_eq!(new.harness_session_id, None);
+        assert_eq!(new.harness_session_cwd, None);
+        assert_eq!((new.branch, new.checkout_id), (None, None));
+        assert_eq!(
+            (new.last_message_preview, new.last_message_at),
+            (None, None)
+        );
+        assert!(!new.archived);
+        assert_eq!(new.last_seen_at, Some(new.created_at), "seen at birth");
+        assert!(new.bot.unwrap().is_owner_chat());
+    }
+
+    #[test]
+    fn a_chats_live_grants_carry_over() {
+        let line = |kind: &str, data: serde_json::Value| {
+            serde_json::json!({"type": "custom", "customType": kind, "data": data}).to_string()
+        };
+        let session = [
+            line(
+                GRANT_ENTRY,
+                serde_json::json!({"id": "g1", "scope": "chat", "chatId": "x"}),
+            ),
+            line(
+                GRANT_ENTRY,
+                serde_json::json!({"id": "g2", "scope": "chat", "chatId": "x"}),
+            ),
+            line(REVOKE_ENTRY, serde_json::json!({"id": "g2", "chatId": "x"})),
+            line(
+                GRANT_ENTRY,
+                serde_json::json!({"id": "g3", "scope": "chat", "chatId": "other"}),
+            ),
+            line(
+                GRANT_ENTRY,
+                serde_json::json!({"id": "g4", "scope": "once", "chatId": "x"}),
+            ),
+            "not json".to_string(),
+        ]
+        .join("\n");
+        let ids: Vec<String> = live_chat_grants(&session, "x")
+            .iter()
+            .map(|g| g["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(ids, ["g1"]);
+    }
+
+    #[test]
+    fn owner_messages_are_the_persons() {
+        let entry = |id: &str, role| SessionMessageEntry {
+            id: id.into(),
+            role,
+            parts: vec![],
+            created_at: 0,
+            device_id: "d".into(),
+            status: None,
+            continuation_of: None,
+            completed_at: None,
+            comments: vec![],
+            models: vec![],
+            turn_changes: None,
+            recovery: None,
+        };
+        let agents: HashSet<String> = ["m-plan".to_string()].into();
+        assert!(is_owner_entry(&entry("m-1", MessageRole::User), &agents));
+        for id in ["m-plan", "bot-event-x", "bot-answer-1", "peer-1", "w-brief"] {
+            assert!(
+                !is_owner_entry(&entry(id, MessageRole::User), &agents),
+                "{id}"
+            );
+        }
+        assert!(!is_owner_entry(
+            &entry("m-2", MessageRole::Assistant),
+            &agents
+        ));
+    }
+}

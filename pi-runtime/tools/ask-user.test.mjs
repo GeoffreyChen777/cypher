@@ -216,3 +216,8 @@ test("Claude: the owner's ask-user.json turns the comment stage on, as on Pi", a
   assert.deepEqual(await pending, { content: [{ type: "text", text: "User answered: yes — soon" }] });
   await driver.close();
 });
+
+test("ask-user-options-v1: the runtime's freeform sentinel is the one every client and the engine recognise", () => {
+  const vectors = JSON.parse(readFileSync(join(here, "..", "..", "protocol", "vectors", "ask-user-options-v1.json"), "utf8"));
+  assert.equal(FREEFORM_SENTINEL, vectors.sentinel);
+});

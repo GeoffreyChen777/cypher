@@ -87,7 +87,59 @@ pub(super) async fn redeem_bot_invite(
     RpcReply::value(&connection)
 }
 
+/// `SearchWorkspaceHistory` on the workspace's host.
+pub(super) async fn search_workspace_history(
+    rpc: &EngineRpc,
+    params: serde_json::Value,
+) -> Result<RpcReply, RpcError> {
+    let p: crate::bots::topics::SearchParams = parse_params(strip_target(params))?;
+    let reply = rpc
+        .bots()?
+        .search_workspace_history(&p)
+        .await
+        .map_err(failed)?;
+    RpcReply::value(&reply)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TopicChatParams {
+    chat_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TopicBotParams {
+    bot_id: String,
+}
+
+/// `GetTopicDigest` on the workspace's host.
+pub(super) fn get_topic_digest(
+    rpc: &EngineRpc,
+    params: serde_json::Value,
+) -> Result<RpcReply, RpcError> {
+    let p: TopicChatParams = parse_params(strip_target(params))?;
+    let reply = rpc.bots()?.topic_digest(&p.chat_id).map_err(failed)?;
+    RpcReply::value(&reply)
+}
+
+/// `PreviewTopicCut` on the workspace's host.
+pub(super) fn preview_topic_cut(
+    rpc: &EngineRpc,
+    params: serde_json::Value,
+) -> Result<RpcReply, RpcError> {
+    let p: TopicBotParams = parse_params(strip_target(params))?;
+    let reply = rpc.bots()?.preview_topic_cut(&p.bot_id).map_err(failed)?;
+    RpcReply::value(&reply)
+}
+
 impl EngineRpc {
+    /// `Mutate revertTopicMigration`: on the workspace's host, which owns
+    /// every field it writes back.
+    pub(super) fn revert_topic_migration(&self, bot_id: &str) -> Result<(), RpcError> {
+        self.bots()?.revert_topic_migration(bot_id).map_err(failed)
+    }
+
     /// A receive-only device may lower a plan's level, never raise it: the
     /// same rule as a chat's own level, whose raise such a device can't
     /// sign (`DocHost::launch_hook`).
@@ -413,6 +465,53 @@ impl EngineRpc {
                 {
                     return Err(missing("question"));
                 }
+            }
+            MutateParams::EditBotDecision { decision_id, text } => {
+                let text = text.trim().to_string();
+                if text.is_empty() {
+                    return Err(RpcError::BadParams(
+                        "A decision needs some text; undo it instead.".into(),
+                    ));
+                }
+                if text.chars().count() > p::DECISION_TEXT_MAX {
+                    return Err(RpcError::BadParams(format!(
+                        "Keep a decision under {} characters.",
+                        p::DECISION_TEXT_MAX
+                    )));
+                }
+                let edit = p::DecisionEdit { text, at: now };
+                if !ws
+                    .update_record(
+                        p::KIND_BOT_DECISIONS,
+                        &decision_id,
+                        fields(&[("edit", serde_json::json!(edit))]),
+                    )
+                    .map_err(failed)?
+                {
+                    return Err(missing("decision"));
+                }
+            }
+            MutateParams::UndoBotDecision {
+                decision_id,
+                undone,
+            } => {
+                let undo = p::DecisionUndo { undone, at: now };
+                if !ws
+                    .update_record(
+                        p::KIND_BOT_DECISIONS,
+                        &decision_id,
+                        fields(&[("undo", serde_json::json!(undo))]),
+                    )
+                    .map_err(failed)?
+                {
+                    return Err(missing("decision"));
+                }
+            }
+            MutateParams::RetryBotTopicSummary { segment_id } => {
+                let segment: p::BotSegment = ws
+                    .record(p::KIND_BOT_SEGMENTS, &segment_id)
+                    .ok_or_else(|| missing("topic"))?;
+                crate::bots::topics::retry_summary(ws, &segment).map_err(failed)?;
             }
             _ => unreachable!("only bot record edits are routed here"),
         }

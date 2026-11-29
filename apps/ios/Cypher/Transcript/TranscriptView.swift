@@ -79,6 +79,12 @@ struct TranscriptView: View {
     @Environment(\.transcriptMemoryCards) private var memoryCards
     /// Its `propose_plan` calls that made a plan: cards whatever they answered.
     @Environment(\.transcriptPlanCalls) private var planCalls
+    /// A workspace chat's earlier topics, above its current one's first
+    /// message (Bots/Chat/TopicTimeline.swift).
+    @Environment(\.transcriptTopicLead) private var topicLead
+    /// An entry to land on once its rows are in (a search hit).
+    @Environment(\.transcriptRevealEntry) private var revealEntry
+    @State private var revealed: TranscriptReveal?
 
     var body: some View {
         // The parse cache lives on the store (one per session, prewarmed
@@ -101,6 +107,11 @@ struct TranscriptView: View {
                             scroll.loaderMaxY = $0
                         }
                         .onDisappear { [scroll] in scroll.loaderMaxY = nil }
+                }
+                // Scrolling up from the current topic's first message
+                // reaches the newest earlier topic's card.
+                if floor == 0, !store.hasEarlier, let topicLead, !topicLead.items.isEmpty {
+                    TopicLeadView(lead: topicLead)
                 }
                 let lastEntryId = allRows.last?.entryId
                 // Set before the reveal that re-renders this body.
@@ -201,6 +212,9 @@ struct TranscriptView: View {
                 await settleToBottom()
                 pageEarlier()
             }
+        }
+        .onChange(of: "\(revealEntry?.entryId ?? "")#\(revealEntry?.token ?? 0)#\(store.revision)", initial: true) {
+            landReveal()
         }
         // A page the store read above the shown rows: shown at once if the
         // reader is resting near the top.
@@ -681,6 +695,36 @@ struct TranscriptView: View {
             try? await Task.sleep(for: .milliseconds(glide ? 380 : 120))
             guard jump == scroll.turnJump, !scroll.userScrolling else { return }
             scrollPosition.scrollTo(id: target.rowId, anchor: .top)
+        }
+    }
+
+    /// Lands on the requested entry once its rows are in: reads the window
+    /// down to it first when it is above, and waits out the first settle
+    /// (which would put the view back at the bottom).
+    private func landReveal() {
+        guard let reveal = revealEntry, revealed != reveal else { return }
+        let rows = transcriptRows()
+        guard let row = rows.first(where: { $0.entryId == reveal.entryId }) else {
+            if let index = store.messageIndex(of: reveal.entryId) { store.loadEarlier(through: index) }
+            return
+        }
+        revealed = reveal
+        if let ix = rows.firstIndex(where: { $0.id == row.id }), ix < shownStart(of: rows) {
+            shownFrom = rows.first?.entryId
+        }
+        Task { @MainActor in
+            for _ in 0..<40 where !settled {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            scroll.pinned = false
+            scroll.revealPending = false
+            scroll.revealAnchorId = nil
+            scroll.turnJump &+= 1
+            scrollPosition.scrollTo(id: row.id, anchor: .top)
+            // Estimated heights above it settle: land again by id.
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !scroll.userScrolling else { return }
+            scrollPosition.scrollTo(id: row.id, anchor: .top)
         }
     }
 

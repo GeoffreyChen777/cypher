@@ -264,6 +264,10 @@ edges; Rust runner `crates/proto/tests/plan_asks_vectors.rs`).
   names the child). `askedAt` is epoch ms here (not RFC 3339 like the typed
   `updatedAt`), so the registry and the typed shape agree. Rows without it come from old
   hosts.
+- **A blocked goal** ([commands.md](commands.md) §14.5) is an ask too: `asking` =
+  `{"requestId": "goal:<goal id>", "askedAt": …, "goal": {"goalId", "objective", "reason"}}`
+  while no question is open; every reader above lists it unchanged, and the clients' cards
+  settle it with the goal strip's actions.
 - **Work row** (`bot_work`) gains `steered: [chat id]`, the sessions `steer_session`
   drove. Deviation from §5: it is a work-level list, not part of `session_ids()`, because
   `session_ids()` is also the "started by this work" test that lets the plan answer,

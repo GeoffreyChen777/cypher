@@ -7,13 +7,14 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { Mapper } from "./mapper.ts";
+import { isCompactRefusal, Mapper, NOTHING_TO_COMPACT } from "./mapper.ts";
 import { claudeToolCall, piTypedCall } from "./tool-kinds.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const vectors = join(here, "..", "..", "protocol", "vectors");
 const wire = JSON.parse(readFileSync(join(vectors, "agent-events-v1.json"), "utf8"));
 const kinds = JSON.parse(readFileSync(join(vectors, "tool-kinds-v1.json"), "utf8"));
+const notices = JSON.parse(readFileSync(join(vectors, "notice-text-v1.json"), "utf8"));
 
 /** The ids a row's lines name, in order: the mapper mints exactly these (then fresh ones). */
 function mintFor(lines) {
@@ -148,4 +149,10 @@ test("tool-kinds-v1: every claude row decodes as the vector says (and every pi r
     assert.equal(id, row.toolCallId ?? "toolu_x", row.name);
   }
   for (const row of rows.filter((item) => item.runtime === "pi")) assert.deepEqual(piTypedCall(row.tool, row.input, row.mcpServers ?? []), row.expect, row.name);
+});
+
+test("notice-text-v1 compactRefusal: nothing to compact is told apart from a failed compaction, as the Pi harness does", () => {
+  assert.equal(NOTHING_TO_COMPACT, notices.nothingToCompact);
+  assert.ok(notices.compactRefusal.length >= 8);
+  for (const row of notices.compactRefusal) assert.equal(isCompactRefusal(row.text), row.refusal, row.name);
 });

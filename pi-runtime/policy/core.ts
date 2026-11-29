@@ -46,7 +46,7 @@ import {
   splitPatterns,
 } from "./discover.ts";
 import { globBase, hasGlob } from "./glob.ts";
-import { GRANT_ENTRY, GrantStore, newGrant, REVOKE_ENTRY, ROOT_ENTRY } from "./grants.ts";
+import { GRANT_ENTRY, GrantStore, newGrant, REVOKE_ENTRY, ROOT_ENTRY, SEED_ENV, seedGrants } from "./grants.ts";
 import type { Grant, GrantScope } from "./grants.ts";
 import { listWords } from "./lexicon.ts";
 import { checkDataConsent, checkExplicit, CONDITION_WORDS, consentText, describeAttribute, describeTarget, KEEP_WORDS, lineTargets, mentions, ownSpeech, ownText, QUESTION, repoName, scanConsents, scanDataConsent, targetOf } from "./explicit.ts";
@@ -879,6 +879,12 @@ export class Permissions {
     this.loadConfigFor(roots);
     this.created.restore(entries);
     this.grants.restore(entries);
+    // A workspace chat's new topic keeps the grants the topic before it had,
+    // imported once (the entries then carry them).
+    for (const grant of seedGrants(entries, process.env[SEED_ENV], this.chatId)) {
+      this.grants.add(grant);
+      this.appendEntry?.(GRANT_ENTRY, grant);
+    }
     this.grants.turn = userTurns(entries);
   }
 

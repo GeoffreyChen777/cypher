@@ -521,6 +521,7 @@ impl Pickers {
                             this.harnesses = Loadable::Idle;
                             this.model_generation = this.model_generation.wrapping_add(1);
                             this.models.clear();
+                            this.retries.clear();
                             this.ensure_harnesses(false, cx);
                         }
                         // Projects/devices/levels load nothing; no retry surface exists.

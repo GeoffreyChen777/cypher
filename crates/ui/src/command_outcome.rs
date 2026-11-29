@@ -226,6 +226,7 @@ mod tests {
             sent_at: None,
             dismissed: false,
             author: None,
+            forwarded_from: None,
         };
         let commands = vec![
             entry("a", SessionCommandStatus::Applied, None),

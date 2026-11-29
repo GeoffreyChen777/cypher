@@ -245,6 +245,7 @@ impl Pickers {
         self.harnesses = Loadable::Idle;
         self.model_generation = self.model_generation.wrapping_add(1);
         self.models.clear();
+        self.retries.clear();
     }
 
     /// Pure clear rule for a programmatic checkout target: only when a pin

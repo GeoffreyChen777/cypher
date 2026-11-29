@@ -6,7 +6,7 @@ use serde::Deserialize;
 
 use cypher_proto::{MemoryFile, valid_memory_path};
 
-use super::access::{Reader, Root};
+use super::access::{History, Reader, Root};
 use super::doc::StoreDoc;
 use super::{Memory, Planned, Written, size_label};
 use crate::EngineError;
@@ -297,20 +297,43 @@ impl Memory {
                 }
                 self.inner
                     .bots
-                    .search_history(chats, &a.query, a.limit.unwrap_or(10).clamp(1, 30))
+                    .search_history_from(
+                        &reader.chat.id,
+                        chats,
+                        &a.query,
+                        a.limit.unwrap_or(10).clamp(1, 30),
+                    )
                     .await
             }
             "read_history" => {
                 let a: ReadHistory = args(&arguments)?;
                 let id = a.session_id.trim();
+                let unreadable =
+                    || err(format!("No past conversation \"{id}\" that you can read."));
+                if let History::Topics { ids, .. } = &reader.history
+                    && !ids.iter().any(|allowed| allowed == id)
+                {
+                    return Err(unreadable());
+                }
+                // A topic of a legacy doc (`<chatId>:<n>`) reads its range.
+                let (chat_id, range) = match id.rsplit_once(':') {
+                    Some((chat_id, n)) if n.parse::<u32>().is_ok() => (chat_id, Some(id)),
+                    _ => (id, None),
+                };
                 let chat = self
                     .history_chats(&reader.history)
                     .into_iter()
-                    .find(|c| c.id == id)
-                    .ok_or_else(|| {
-                        err(format!("No past conversation \"{id}\" that you can read."))
-                    })?;
-                self.inner.bots.read_history(chat, a.from, a.limit).await
+                    .find(|c| c.id == chat_id)
+                    .ok_or_else(unreadable)?;
+                match range {
+                    Some(segment_id) => {
+                        self.inner
+                            .bots
+                            .read_topic_history(chat, segment_id, a.from, a.limit)
+                            .await
+                    }
+                    None => self.inner.bots.read_history(chat, a.from, a.limit).await,
+                }
             }
             other => Err(err(format!("Unknown memory tool: {other}"))),
         }?;

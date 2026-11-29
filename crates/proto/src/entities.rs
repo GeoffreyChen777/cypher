@@ -503,6 +503,51 @@ pub struct SessionAsk {
     /// reports questions once per root skips the child's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_chat_id: Option<String>,
+    /// Set when what waits on the owner is the chat's blocked goal, not an
+    /// input request ([`SessionAsk::for_goal`]): the Needs you card shows
+    /// it with the goal strip's actions. Older readers ignore the key and
+    /// see an open question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<GoalAsk>,
+}
+
+/// A blocked goal on a session row ([`SessionAsk::goal`]), as Needs you
+/// shows it (docs/design/commands.md §14.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalAsk {
+    /// The goal's id (it rotates on edit and resume).
+    pub goal_id: String,
+    pub objective: String,
+    /// The blocker's reason (`goal_blocked`'s, or the engine's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The request id prefix of a goal's ask ([`SessionAsk::for_goal`]).
+pub const GOAL_ASK_PREFIX: &str = "goal:";
+
+impl SessionAsk {
+    /// What a chat's goal asks of the owner, if anything: a blocked goal
+    /// waits on them (answer, edit or clear it) exactly as a question does,
+    /// so the session row carries it as its `asking` and every Needs you
+    /// reader (board items, the Worker's pushes, the phone) lists it. The
+    /// request id is stable while the goal stays blocked under one id:
+    /// `goal:<goal id>`.
+    pub fn for_goal(goal: &crate::ChatGoal) -> Option<SessionAsk> {
+        goal.needs_owner().then(|| SessionAsk {
+            request_id: format!("{GOAL_ASK_PREFIX}{}", goal.id),
+            asked_at: goal.updated_at,
+            permission: None,
+            asked_by: None,
+            from_chat_id: None,
+            goal: Some(GoalAsk {
+                goal_id: goal.id.clone(),
+                objective: goal.objective.clone(),
+                reason: goal.stopped_reason.clone(),
+            }),
+        })
+    }
 }
 
 /// A cheap model's reading of how far a long turn has got. An estimate for

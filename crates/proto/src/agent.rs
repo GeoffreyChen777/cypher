@@ -563,6 +563,36 @@ pub struct UserInputQuestion {
     pub asked_by: Option<String>,
 }
 
+/// `ask_user`'s "write your own answer" option (`FREEFORM_SENTINEL` in
+/// pi-runtime/tools/ask-user.ts, on both runtimes): picking it asks the
+/// next stage for typed text. A client shows it as its own way to write an
+/// answer, never as a button with this text; it is never the owner's
+/// answer itself. The rule is `protocol/vectors/ask-user-options-v1.json`,
+/// run by every reader (docs/design/commands.md §14.1).
+pub const ASK_USER_FREEFORM_OPTION: &str = "\u{270f}\u{fe0f} Type custom response...";
+
+/// Whether an option label is `ask_user`'s freeform sentinel
+/// ([`ASK_USER_FREEFORM_OPTION`]), as a question lists or an answer echoes it.
+pub fn is_freeform_option(label: &str) -> bool {
+    label.trim() == ASK_USER_FREEFORM_OPTION
+}
+
+impl UserInputQuestion {
+    /// The options a person picks from: the listed ones without the
+    /// freeform sentinel.
+    pub fn choices(&self) -> impl Iterator<Item = &str> {
+        self.options
+            .iter()
+            .map(String::as_str)
+            .filter(|label| !is_freeform_option(label))
+    }
+
+    /// Whether the question also takes a typed answer through the sentinel.
+    pub fn offers_freeform(&self) -> bool {
+        self.options.iter().any(|label| is_freeform_option(label))
+    }
+}
+
 /// What a permission prompt is about (Cypher's Pi permission extension).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

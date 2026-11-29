@@ -25,6 +25,11 @@ use crate::composer::permission_card::{self, FactKind, OptionRole};
 use crate::kit::theme::MonoStyled;
 use cypher_proto::{NeedsYou, UserInputQuestion};
 
+mod goal;
+mod question;
+pub(in crate::shell) use goal::CardGoal;
+pub(in crate::shell) use question::CardQuestion;
+
 /// Rows the card shows before "N more". More than the other cards' short
 /// lists: every one of these waits on the owner.
 const CARD_ROWS: usize = 5;
@@ -69,6 +74,14 @@ enum NeedKind {
     /// reads and answers its question there.
     Asking {
         chat_id: String,
+    },
+    /// A session the workspace runs has a blocked goal (its row's ask,
+    /// [`cypher_proto::SessionAsk::for_goal`]): the card settles it with the
+    /// goal strip's actions.
+    Goal {
+        chat_id: String,
+        request_id: String,
+        ask: cypher_proto::GoalAsk,
     },
     Review {
         id: String,
@@ -227,14 +240,30 @@ fn need_items(state: &crate::state::AppState, bot: &Bot, needs: Vec<Need>) -> Ve
                     (None, Some(project)) => format!("{title} · {project}"),
                     (None, None) => title.clone(),
                 };
+                // What the asker waits on: a question, or its blocked goal.
+                let goal = state
+                    .session_for(&asker)
+                    .and_then(|session| session.asking.as_ref())
+                    .and_then(|ask| Some((ask.request_id.clone(), ask.goal.clone()?)));
+                let (glyph, kind) = match goal {
+                    Some((request_id, ask)) => (
+                        icons::FLAG,
+                        NeedKind::Goal {
+                            chat_id: asker,
+                            request_id,
+                            ask,
+                        },
+                    ),
+                    None => (icons::QUESTION_CIRCLE, NeedKind::Asking { chat_id: asker }),
+                };
                 Some(NeedItem {
                     key: format!("ask-{chat_id}"),
-                    glyph: icons::QUESTION_CIRCLE,
+                    glyph,
                     title,
                     source,
                     at: chat.last_message_at,
                     waiting,
-                    kind: NeedKind::Asking { chat_id: asker },
+                    kind,
                 })
             }
             Need::Record(NeedsYou::Review(id)) => {
@@ -279,15 +308,13 @@ fn answer_click(
 ) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static + use<> {
     let shell = cx.weak_entity();
     move |_, _, cx| {
+        let answers = vec![cypher_proto::UserInputAnswer {
+            question_id: question_id.clone(),
+            labels: vec![label.clone()],
+        }];
         shell
             .update(cx, |this, cx| {
-                this.answer_session(
-                    chat_id.clone(),
-                    request_id.clone(),
-                    question_id.clone(),
-                    label.clone(),
-                    cx,
-                )
+                this.answer_session(chat_id.clone(), request_id.clone(), answers, cx)
             })
             .ok();
     }
@@ -303,6 +330,11 @@ fn quiet_button(key: &str, label: &str, theme: &Theme) -> gpui::Stateful<gpui::D
 
 /// A card's outlined button (a broader approval, an answer to pick).
 fn outline_button(key: &str, label: &str, theme: &Theme) -> gpui::Stateful<gpui::Div> {
+    outline_frame(key, theme).child(SharedString::from(label.to_string()))
+}
+
+/// An outlined button with nothing in it yet.
+fn outline_frame(key: &str, theme: &Theme) -> gpui::Stateful<gpui::Div> {
     div()
         .id(SharedString::from(key.to_string()))
         .flex_none()
@@ -321,7 +353,6 @@ fn outline_button(key: &str, label: &str, theme: &Theme) -> gpui::Stateful<gpui:
             crate::kit::theme::ink(0.07),
         ))
         .on_hover(motion::hover_listener(key.to_string()))
-        .child(SharedString::from(label.to_string()))
 }
 
 /// A card's filled button: the decision it most likely wants.
@@ -681,9 +712,22 @@ impl Shell {
                 _ => None,
             })
             .collect();
+        let goals: Vec<&str> = items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                NeedKind::Goal { chat_id, .. } => Some(chat_id.as_str()),
+                _ => None,
+            })
+            .collect();
         self.board
             .peeks
             .retain(|chat_id, _| asking.contains(&chat_id.as_str()));
+        self.board
+            .questions
+            .retain(|chat_id, _| asking.contains(&chat_id.as_str()));
+        self.board
+            .goals
+            .retain(|chat_id, _| goals.contains(&chat_id.as_str()));
         if items.is_empty() {
             self.board.needs_focus = None;
             return div().size_full().child(
@@ -727,8 +771,11 @@ impl Shell {
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme.text)
                             .child(SharedString::from(match &item.kind {
-                                // A session's card is titled by its question.
-                                NeedKind::Asking { .. } => content.title.clone(),
+                                // A session's card is titled by its question,
+                                // or by its blocked goal.
+                                NeedKind::Asking { .. } | NeedKind::Goal { .. } => {
+                                    content.title.clone()
+                                }
                                 _ => item.title.clone(),
                             })),
                     )
@@ -741,6 +788,7 @@ impl Shell {
         div().size_full().relative().child(
             div()
                 .id("bot-needs-page")
+                .debug_selector(|| "bot-needs-page".into())
                 .absolute()
                 .top_0()
                 .bottom_0()
@@ -767,7 +815,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let open = match &item.kind {
-            NeedKind::Asking { chat_id } => {
+            NeedKind::Asking { chat_id } | NeedKind::Goal { chat_id, .. } => {
                 let chat_id = chat_id.clone();
                 Some(
                     super::items::icon_button(
@@ -976,24 +1024,29 @@ impl Shell {
             NeedKind::Asking { chat_id } => {
                 self.asking_content(key, chat_id, room, theme, window, cx)
             }
+            NeedKind::Goal {
+                chat_id,
+                request_id,
+                ask,
+            } => self.goal_content(key, chat_id, request_id, ask, theme, cx),
         }
     }
 
-    /// A session's question as its card: a permission prompt with what it
-    /// asks about and the extension's own options, a question with its
-    /// answers to pick, or the way into the session for anything that takes
-    /// more than a pick.
-    fn asking_content(
+    /// What `chat_id`'s card reads: its open question, whether its
+    /// transcript has loaded, and what came of an answer sent from here
+    /// (the question's prompt and the outcome).
+    #[allow(clippy::type_complexity)]
+    fn asking_state(
         &mut self,
-        key: &str,
         chat_id: &str,
-        room: f32,
-        theme: &Theme,
-        window: &Window,
         cx: &mut Context<Self>,
-    ) -> NeedContent {
+    ) -> (
+        Option<(String, Vec<UserInputQuestion>)>,
+        bool,
+        Option<(Option<String>, AnswerOutcome)>,
+    ) {
         let peek = self.peek(chat_id, false, cx);
-        let (pending, loaded, sent) = {
+        {
             let state = peek.read(cx);
             let pending = crate::composer::pending_input_request(&state.transcript);
             // What the answer sent from here came to (one rule,
@@ -1021,7 +1074,36 @@ impl Shell {
                     }),
             };
             (pending, !state.transcript.is_empty(), sent)
-        };
+        }
+    }
+
+    /// The line a card shows in place of its answers (an answer on its
+    /// way, or turned down), for tests.
+    #[cfg(test)]
+    pub(in crate::shell) fn needs_card_note(
+        &mut self,
+        chat_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.asking_state(chat_id, cx)
+            .2
+            .and_then(|(_, shown)| shown.text())
+    }
+
+    /// A session's question as its card: a permission prompt with what it
+    /// asks about and the extension's own options, or any other question
+    /// answered here whatever it takes ([`question`]: picks, a typed
+    /// answer, a comment, a batch).
+    fn asking_content(
+        &mut self,
+        key: &str,
+        chat_id: &str,
+        room: f32,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> NeedContent {
+        let (pending, loaded, sent) = self.asking_state(chat_id, cx);
         if let Some((prompt, shown)) = sent
             && let Some(text) = shown.text()
         {
@@ -1034,6 +1116,9 @@ impl Shell {
             };
         }
         let Some((request_id, questions)) = pending else {
+            // Answered (here or elsewhere) or gone: its card starts afresh
+            // when it asks again.
+            self.board.questions.remove(chat_id);
             return NeedContent {
                 title: if loaded {
                     "Nothing to answer right now".into()
@@ -1249,78 +1334,31 @@ impl Shell {
                 body,
             };
         }
-        let (headline, context) = crate::composer::split_question_context(&prompt);
-        let context = context.map(|context| card_copy(context, theme));
-        let simple = single && !question.multi_select && !question.options.is_empty();
-        let body = if simple {
-            // One question with answers to pick: each is a button.
-            let options: Vec<AnyElement> = question
-                .options
-                .iter()
-                .enumerate()
-                .map(|(ix, label)| {
-                    outline_button(&format!("{key}-option-{ix}"), label, theme)
-                        .on_click(answer(label, cx))
-                        .into_any_element()
-                })
-                .collect();
-            div()
-                .flex()
-                .flex_col()
-                .children(context)
-                .child(card_actions().justify_start().children(options))
-        } else {
-            // Several questions, several answers or one to type: the
-            // session's own question card takes them.
-            let open = chat_id.to_string();
-            div()
-                .flex()
-                .flex_col()
-                .children(context)
-                .child(card_note(
-                    if single {
-                        "This one takes more than a pick."
-                    } else {
-                        "It asks several things at once."
-                    },
-                    theme,
-                ))
-                .child(
-                    card_actions().child(
-                        primary_button(&format!("{key}-open"), "Answer in the session", theme)
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.open_chat(open.clone(), cx)),
-                            ),
-                    ),
-                )
-        };
-        NeedContent {
-            title: headline,
-            body,
-        }
+        // Anything else (one pick, several, a typed answer, a comment, a
+        // batch) is the composer's question model, drawn as this card.
+        self.question_content(key, chat_id, &request_id, &questions, theme, cx)
     }
 
-    /// Answer a worker's question with one option, the way its question
-    /// card would (`RespondInput` queued on its session).
+    /// Answer a worker's question the way its question card would
+    /// (`RespondInput` queued on its session, `respond_input_params`).
     fn answer_session(
         &mut self,
         chat_id: String,
         request_id: String,
-        question_id: String,
-        label: String,
+        answers: Vec<cypher_proto::UserInputAnswer>,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(test)]
+        self.board
+            .sent_answers
+            .push((chat_id.clone(), request_id.clone(), answers.clone()));
         let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.sidebar.notice = Some("Engine not connected".into());
+            cx.notify();
             return;
         };
-        let command = cypher_doc::SessionCommandPayload::RespondInput {
-            request_id: request_id.clone(),
-            answers: vec![cypher_proto::UserInputAnswer {
-                question_id,
-                labels: vec![label],
-            }],
-        };
-        let Ok(command) = serde_json::to_value(&command) else {
+        let Some(params) = crate::composer::respond_input_params(&chat_id, &request_id, answers)
+        else {
             return;
         };
         self.board.answered.insert(
@@ -1333,7 +1371,6 @@ impl Shell {
         self.board.needs_decided = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let params = serde_json::json!({ "chatId": chat_id, "command": command });
             let reply = engine.client().call(methods::QUEUE_COMMAND, params).await;
             this.update(cx, |this, cx| {
                 match reply {

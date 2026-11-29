@@ -864,7 +864,9 @@ On `cypher/runtime-redesign-phase2b` (commit only):
   raw id. A pick writes the row's own shape back (`claude-code`, the CC id). Desktop:
   `crates/ui/src/pickers/pure.rs` `native_claude_models`; iOS: `HarnessCatalog.chatModels`.
   The rule is `protocol/vectors/native-claude-models-v1.json`, run by both. A legacy
-  (unmarked) `claude-code` chat is named the same way.
+  (unmarked) `claude-code` chat is named the same way. *Superseded for the picker by [commands.md](commands.md) §14.4:*
+  a native chat's picker now lists every model the host offers; a non-Claude pick moves it to
+  Pi (§8).
 - Effort round trip: the chip's level is the Run request's `reasoning` (cypher-ui
   `native_claude_chat_picks_round_trip_into_the_run`, engine
   `a_native_chat_runs_at_the_effort_its_chip_shows`), Rust puts it in `start.config.reasoning`
@@ -1661,7 +1663,9 @@ unit trio and `extensions/cypher-subagents.staged.test.mjs` came); `check-doc-li
   dependency but `@earendil-works/*` and `@landstrip/*`, while the package script also leaves
   out the Claude driver's libraries (`@anthropic-ai/claude-agent-sdk`, `zod`, since phase 2a), so
   `release.py` would refuse this Runtime ("Runtime does not match the pinned package spec").
-  Read in the code; `release.py` was not run.
+  Read in the code; `release.py` was not run. Fixed on `cypher/runtime-refactor-polish`
+  (2026-11-28): both now take the plugins to be the dependencies that are Pi packages (a `pi`
+  object in the installed `package.json`), and `release.py` derives them from the archive.
 
 ### 15.16 Refactor step 4b: subagents on Claude parents, as on Pi (2026-11-27)
 

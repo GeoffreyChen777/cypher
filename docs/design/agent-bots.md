@@ -1289,9 +1289,12 @@ asked, and holds the buttons that decide it:
   refusals (a cross, a red stop square), then the broader approvals from the broadest
   in (a shield for "Always…", a chat bubble for "…this chat"). The narrowest approval
   always keeps its label.
-- **A question** with answers to choose one of: each answer is a button. A question that
-  takes more (several questions, several answers, one to type) says so and offers
-  "Answer in the session", which opens the session live in the panel.
+- **A question**, answered in the card whatever it takes (docs/design/commands.md §13):
+  one question with answers to choose one of has each answer as a button, and a click
+  answers; several answers to pick are toggles under it, a typed answer goes in a field,
+  the optional comment after a pick shows the pick with Skip and Send, and a batch
+  steps through its questions ("2 of 3", Back, Next) and sends every answer at once. The
+  card runs the composer's own question model and sends the same `RespondInput`.
 - **A plan** to approve: its line and summary, with Details, Reject and Approve.
 - **An action** awaiting approval (§4.3): what and why, with Decline and Approve.
 - **An answer to review**: the question, and the way to its review page.

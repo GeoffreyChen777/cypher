@@ -286,6 +286,7 @@ mod tests {
             store_id: "store".into(),
             scope: cypher_proto::MemoryScope::You,
             pass_id: "pass".into(),
+            topic: None,
         });
         assert_silent(&memory);
         let mut archived = chat();

@@ -26,6 +26,12 @@ ROOT = Path(__file__).resolve().parents[2]
 PLATFORMS = ("macos-arm64", "linux-x86_64", "linux-aarch64")
 MAX_METADATA = 2 * 1024 * 1024
 MAX_ARTIFACT = 512 * 1024 * 1024
+# The dependency whose version is the Runtime's `piVersion` (the bundle's `pi`
+# link points into it). Every other name comes from pi-runtime/package.json.
+PI_PACKAGE = "@earendil-works/pi-coding-agent"
+# Policy: a Runtime dependency is an exact registry version, never a range, tag,
+# git, file or URL spec, so the bundle is reproducible from the lockfile.
+EXACT_PIN = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
 
 
 class ReleaseError(Exception):
@@ -113,11 +119,16 @@ def app_files(v):
             for name in platform_files(v, 1, platform).values()]
 
 
-def archive_metadata(path, root, required, json_member=None):
-    """Validate before publication without extracting or executing anything."""
+def archive_metadata(path, root, required, json_members=()):
+    """Validate before publication without extracting or executing anything.
+
+    Returns the parsed JSON of each of `json_members` (paths under `root`)
+    the archive holds; a caller that needs one also lists it in `required`.
+    """
     seen = {}
     total = 0
-    metadata = None
+    metadata = {}
+    wanted = {root + "/" + relative: relative for relative in json_members}
     try:
         with tarfile.open(path, "r:gz") as archive:
             for member in archive:
@@ -139,9 +150,9 @@ def archive_metadata(path, root, required, json_member=None):
                         posixpath.join(posixpath.dirname(name), member.linkname)
                         if member.issym() else member.linkname)
                     require(target == root or target.startswith(root + "/"), "Archive link escapes root")
-                if json_member and name == root + "/" + json_member:
+                if name in wanted:
                     require(member.isfile(), "Runtime metadata must be a regular file")
-                    metadata = read_json(archive.extractfile(member).read(MAX_METADATA + 1))
+                    metadata[wanted[name]] = read_json(archive.extractfile(member).read(MAX_METADATA + 1))
     except (tarfile.TarError, EOFError, OSError):
         raise ReleaseError("Invalid archive: " + path.name) from None
     for relative in required:
@@ -150,6 +161,51 @@ def archive_metadata(path, root, required, json_member=None):
         if relative in ("cypher", "Contents/MacOS/cypher", "bin/node", "bin/pi", "bin/npm"):
             require(member.mode & 0o111, "Archive binary is not executable: " + relative)
     return metadata
+
+
+def runtime_spec(spec):
+    """The Runtime's dependency pins: pi-runtime/package.json, held to policy.
+
+    Every dependency is an exact version and the lockfile beside it installs
+    exactly that version as a direct dependency, so what `npm ci` bundles is
+    what package.json says. Returns the dependencies and the lockfile.
+    """
+    dependencies = read_json(spec.read_bytes()).get("dependencies")
+    require(isinstance(dependencies, dict) and PI_PACKAGE in dependencies,
+            "Runtime package spec must depend on " + PI_PACKAGE)
+    for name, pin in dependencies.items():
+        require(isinstance(pin, str) and EXACT_PIN.fullmatch(pin),
+                "Runtime dependency {} must be pinned to an exact version".format(name))
+    lock = read_json(spec.with_name("package-lock.json").read_bytes())
+    packages = lock.get("packages")
+    require(isinstance(packages, dict) and isinstance(packages.get(""), dict)
+            and packages[""].get("dependencies") == dependencies,
+            "Runtime lockfile does not match package.json")
+    for name, pin in dependencies.items():
+        entry = packages.get("node_modules/" + name)
+        require(isinstance(entry, dict) and entry.get("version") == pin and not entry.get("link"),
+                "Runtime lockfile does not install {} {}".format(name, pin))
+    return dependencies, lock
+
+
+def is_pi_package(manifest):
+    """Pi's own test for a package manifest (pi-coding-agent's readPiManifest):
+    a `pi` object in its package.json. Pi itself, its libraries, Landstrip and
+    the Claude driver's libraries (the Agent SDK, zod) carry none."""
+    return isinstance(manifest.get("pi"), dict)
+
+
+def runtime_plugins(dependencies, installed):
+    """The Runtime's `plugins`: the bundled dependencies that are Pi packages.
+
+    `installed` maps each dependency to the package.json the archive installed
+    for it, which must be the pinned version. scripts/package-pi-runtime.sh
+    applies the same rule when it writes runtime.json.
+    """
+    for name, pin in dependencies.items():
+        require(installed[name].get("name") == name and installed[name].get("version") == pin,
+                "Runtime archive does not install {} {}".format(name, pin))
+    return {name: pin for name, pin in dependencies.items() if is_pi_package(installed[name])}
 
 
 def runtime_plan(dist, spec):
@@ -162,8 +218,8 @@ def runtime_plan(dist, spec):
     standalone one against the published application channel.
     """
     definition = read_json(spec.with_name("release.json").read_bytes())
-    spec = read_json(spec.read_bytes())["dependencies"]
-    plugins = {k: val for k, val in spec.items() if not k.startswith(("@earendil-works/", "@landstrip/"))}
+    dependencies, lock = runtime_spec(spec)
+    installed_paths = {name: "npm/node_modules/{}/package.json".format(name) for name in dependencies}
     runtime_files = {}
     runtime = None
     names = set()
@@ -180,8 +236,6 @@ def runtime_plan(dist, spec):
                 "Runtime release definition mismatch")
         name = "cypher-pi-runtime-{}-{}".format(rv, platform)
         require(meta_path.name == name + ".json", "Runtime metadata filename/version mismatch")
-        require(meta.get("piVersion") == spec["@earendil-works/pi-coding-agent"]
-                and meta.get("plugins") == plugins, "Runtime does not match the pinned package spec")
         version(meta.get("minimumCypherVersion"))
         require(isinstance(meta.get("files"), dict) and set(meta["files"]) == {platform},
                 "Runtime platform must match its filename")
@@ -194,11 +248,18 @@ def runtime_plan(dist, spec):
         require(type(entry.get("size")) is int and entry["size"] == actual_size and actual_size > 0,
                 "Runtime size does not match archive bytes")
         require(entry.get("sha256") == actual_hash, "Runtime checksum mismatch")
-        inner = archive_metadata(archive, name, [
-            "runtime.json", "bin/node", "bin/pi", "bin/npm", "provider-service.mjs",
+        members = ["runtime.json", "npm/package.json", "npm/package-lock.json"] + sorted(installed_paths.values())
+        found = archive_metadata(archive, name, members + [
+            "bin/node", "bin/pi", "bin/npm", "provider-service.mjs",
             "extensions/cypher-provider-auth.ts",
-        ], "runtime.json")
-        require(inner == {"version": rv, "piVersion": meta["piVersion"], "plugins": plugins},
+        ], members)
+        require(found["npm/package.json"].get("dependencies") == dependencies
+                and found["npm/package-lock.json"] == lock,
+                "Runtime archive was not built from pi-runtime's package.json and lockfile")
+        plugins = runtime_plugins(dependencies, {dep: found[path] for dep, path in installed_paths.items()})
+        require(meta.get("piVersion") == dependencies[PI_PACKAGE]
+                and meta.get("plugins") == plugins, "Runtime does not match the pinned package spec")
+        require(found["runtime.json"] == {"version": rv, "piVersion": meta["piVersion"], "plugins": plugins},
                 "Runtime archive metadata disagrees with its manifest")
         common = {key: meta[key] for key in ("version", "piVersion", "plugins", "minimumCypherVersion")}
         require(runtime is None or runtime == common, "Runtime metadata differs across platforms")

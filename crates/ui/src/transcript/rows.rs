@@ -175,6 +175,9 @@ pub enum RowKind {
     TurnChanges {
         changes: Arc<cypher_proto::TurnChanges>,
     },
+    /// An earlier topic's card or the divider before a topic, leading a
+    /// workspace's current topic ([`super::topic_card`]).
+    Topic(Arc<super::topic_card::TopicLead>),
     /// One top-level markdown block of a reasoning part, painted muted.
     /// `live` blocks fade in like [`RowKind::LiveMarkdown`].
     ThoughtBlock {
@@ -288,7 +291,7 @@ pub(super) fn post_card(entry_id: &str, from: &cypher_proto::BotPost) -> Option<
             at: *ended_at,
             took_ms: started_at.map(|start| ended_at.saturating_sub(start)),
         }),
-        cypher_proto::BotPost::Unknown => None,
+        cypher_proto::BotPost::Topic { .. } | cypher_proto::BotPost::Unknown => None,
     }
 }
 
@@ -406,6 +409,7 @@ pub(super) fn row_match_count(row: &Row, query: &str) -> u32 {
         | RowKind::MemoryWrite { .. }
         | RowKind::BotPost { .. }
         | RowKind::PeerAnswer { .. }
+        | RowKind::Topic(_)
         | RowKind::Thought { .. }
         | RowKind::ThoughtBlock { .. } => 0,
     };
@@ -475,6 +479,17 @@ pub enum TranscriptEvent {
     OpenBotPost { entry_id: String },
     /// A saved routine's card: open the routine in the detail panel.
     OpenBotRoutine { routine_id: String },
+    /// An earlier topic's **Show conversation**: open it (loaded then,
+    /// read-only) by its topic id.
+    OpenTopic { segment_id: String },
+    /// A topic card's "N decisions": the Decisions page for that topic.
+    TopicDecisions { segment_id: String },
+    /// A fallback summary's "Summarize again" (`retryBotTopicSummary`).
+    RetryTopicSummary { segment_id: String },
+    /// A divider's "What the agent started with" opened: fetch the topic's
+    /// frozen digest (`GetTopicDigest`) and hand it to
+    /// [`Transcript::set_topic_digest`].
+    TopicDigest { chat_id: String },
 }
 
 impl EventEmitter<TranscriptEvent> for Transcript {}
@@ -871,6 +886,8 @@ pub(super) fn entry_rows(
             } => cx.push_text_rows(&mut rows, part_id, text, agent_text.as_deref(), parse),
             // A result notice: one compact card. Its text is the card's
             // details, read in the panel, not here.
+            // A topic's opening post: its divider stands in for it.
+            MessagePart::Post { from, .. } if super::topic_card::is_topic_post(from) => {}
             MessagePart::Post {
                 id: part_id,
                 text,
@@ -1308,6 +1325,7 @@ pub(super) fn without_reply_notices(entry: &SessionMessageEntry) -> Option<Sessi
 /// still pending in the composer.
 fn part_is_silent(part: &MessagePart) -> bool {
     match part {
+        MessagePart::Post { from, .. } if super::topic_card::is_topic_post(from) => true,
         MessagePart::Text { text, .. }
         | MessagePart::Reasoning { text, .. }
         | MessagePart::Post { text, .. } => text.trim().is_empty(),

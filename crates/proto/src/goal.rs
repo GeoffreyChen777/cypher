@@ -123,6 +123,14 @@ impl ChatGoal {
         )
     }
 
+    /// Stopped by something only the owner can settle: a blocker the agent
+    /// reported (or the engine's, a context overflow). Such a goal goes to
+    /// Needs you ([`crate::SessionAsk::for_goal`]); a pause, a limit or a
+    /// usage stop stays in the goal strip.
+    pub fn needs_owner(&self) -> bool {
+        self.status == goal_status::BLOCKED
+    }
+
     /// Active seconds including the running clock at `now` (epoch ms).
     pub fn active_secs_at(&self, now: i64) -> u64 {
         let running = self

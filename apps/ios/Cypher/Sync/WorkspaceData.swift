@@ -42,14 +42,18 @@ protocol WorkspaceData: AnyObject {
     /// `git checkout` in a folder; returns git's error, nil on success.
     func switchRef(deviceId: String, repoPath: String, refName: String) async -> String?
     func createWorktree(deviceId: String, repoPath: String, branch: String) async -> String?
-    /// A harness's slash commands on a device.
-    func slashCommands(deviceId: String, harness: String) async throws -> [SlashCommand]
+    /// A harness's slash commands on a device, for `chatId` when the menu
+    /// belongs to a chat (the host greys what that chat refuses).
+    func slashCommands(deviceId: String, harness: String, chatId: String?) async throws -> [SlashCommand]
     func piSessionModes(deviceId: String, chatId: String) async throws -> PiSessionModes
     /// `SetChatFastMode`: a native Claude chat's Fast mode, set on its host.
     func setChatFastMode(deviceId: String, chatId: String, enabled: Bool) async throws
-    /// `SetChatGoal`: pause, resume or clear a chat's goal on its host;
-    /// returns the host's reply line.
-    func setChatGoal(deviceId: String, chatId: String, action: String) async throws -> String
+    /// `SetChatGoal`: pause, resume, edit (`objective`), answer (`answer`,
+    /// a blocked goal's Needs you card) or clear a chat's goal on its host;
+    /// returns the host's reply line and whether it is a refusal.
+    func setChatGoal(
+        deviceId: String, chatId: String, action: String, objective: String?, answer: String?
+    ) async throws -> GoalReply
     /// `NoteComposing`: the owner is typing in the chat (the goal's hold).
     func noteComposing(deviceId: String, chatId: String) async throws
     /// `@` mention candidates in a checkout.
@@ -127,6 +131,22 @@ protocol WorkspaceData: AnyObject {
     func watchMemory(scope: MemoryScope) -> AsyncThrowingStream<MemoryView, Error>
     /// One edit; returns the engine's one-line result.
     func editMemory(scope: MemoryScope, edit: MemoryEdit) async throws -> String
+
+    // Topics (docs/design/workspace-segments.md; live: WorkspaceStore+Bots.swift
+    // and +DeviceRelay.swift). The demo has none: the defaults below refuse.
+
+    /// The owner's rewording of a decision (its `edit` field).
+    func editDecision(decisionId: String, text: String) async throws
+    /// Undo a decision, or restore it (its `undo` field).
+    func undoDecision(decisionId: String, undone: Bool) async throws
+    /// "New topic after" (`Bot.topics`).
+    func setTopicSettings(botId: String, settings: TopicSettings) async throws
+    /// "Summarize again" on a fallback summary (the host's close pass).
+    func retryTopicSummary(botId: String, segmentId: String) async throws
+    /// The host's search over every topic of the workspace chat.
+    func searchWorkspaceHistory(bot: Bot, query: String, limit: Int) async throws -> TopicSearchReply
+    /// The frozen digest a topic's agent started with; nil for none.
+    func topicDigest(bot: Bot, chatId: String) async throws -> String?
 }
 
 extension Chat {
@@ -135,7 +155,28 @@ extension Chat {
     var isListedSession: Bool { !isChild && !isHiddenFromSessions }
 }
 
+/// `SetChatGoal`'s answer: the host's reply line, and whether it refused.
+struct GoalReply: Equatable, Sendable {
+    var reply: String
+    var warning = false
+}
+
 extension WorkspaceData {
+    func editDecision(decisionId: String, text: String) async throws { throw BotActionError.topicsUnavailable }
+    func undoDecision(decisionId: String, undone: Bool) async throws { throw BotActionError.topicsUnavailable }
+    func setTopicSettings(botId: String, settings: TopicSettings) async throws {
+        throw BotActionError.topicsUnavailable
+    }
+    func retryTopicSummary(botId: String, segmentId: String) async throws { throw BotActionError.topicsUnavailable }
+    func searchWorkspaceHistory(bot: Bot, query: String, limit: Int) async throws -> TopicSearchReply {
+        throw BotActionError.topicsUnavailable
+    }
+    func topicDigest(bot: Bot, chatId: String) async throws -> String? { nil }
+    /// Pause, resume or clear (the goal strip's buttons).
+    func setChatGoal(deviceId: String, chatId: String, action: String) async throws -> String {
+        try await setChatGoal(deviceId: deviceId, chatId: chatId, action: action, objective: nil, answer: nil).reply
+    }
+
     func runRoutine(routineId: String) async throws {
         try await runRoutine(routineId: routineId, note: nil)
     }

@@ -269,6 +269,7 @@ impl EngineRpc {
                 capabilities,
                 plans,
                 session_choice,
+                topics,
             } => {
                 let name = name.trim().to_string();
                 cypher_proto::validate_name(&name).map_err(RpcError::BadParams)?;
@@ -299,6 +300,7 @@ impl EngineRpc {
                     paused: None,
                     plans,
                     session_choice,
+                    topics,
                 };
                 if !self
                     .workspace
@@ -337,7 +339,11 @@ impl EngineRpc {
             | MutateParams::UpdateBotConnection { .. }
             | MutateParams::RevokeBotConnection { .. }
             | MutateParams::RevokeBotInvite { .. }
-            | MutateParams::ReviewBotExchange { .. }) => self.mutate_bot_record(record),
+            | MutateParams::ReviewBotExchange { .. }
+            | MutateParams::EditBotDecision { .. }
+            | MutateParams::UndoBotDecision { .. }
+            | MutateParams::RetryBotTopicSummary { .. }) => self.mutate_bot_record(record),
+            MutateParams::RevertTopicMigration { bot_id } => self.revert_topic_migration(&bot_id),
             MutateParams::DeleteBot { bot_id } => {
                 let bot = self.workspace.bot(&bot_id).map_err(failed)?;
                 let Some(chat_ids) = self.workspace.delete_bot(&bot_id).map_err(failed)? else {

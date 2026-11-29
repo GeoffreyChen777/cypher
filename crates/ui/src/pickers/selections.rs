@@ -154,9 +154,15 @@ impl Pickers {
         };
         if self.effective_harness(cx) != Some(harness) {
             if self.harness_locked(cx) {
-                return;
+                // A committed chat views any group of its own catalog (a
+                // Claude chat's are the host's whole Pi catalog); only a
+                // pick moves it.
+                if !self.provider_tabs(cx).contains(&provider) {
+                    return;
+                }
+            } else {
+                self.pick_harness(harness, cx);
             }
-            self.pick_harness(harness, cx);
         }
         self.model_rail = ModelRail::Provider;
         self.selected_provider = Some(provider);
@@ -182,12 +188,7 @@ impl Pickers {
     pub(super) fn provider_tabs(&self, cx: &App) -> Vec<String> {
         let mut seen = HashSet::new();
         let mut tabs = Vec::new();
-        let effective = self.effective_harness(cx);
-        let mut descriptors = self.rail_descriptors(cx);
-        if self.harness_locked(cx) {
-            descriptors.retain(|d| Some(d.id) == effective);
-        }
-        for descriptor in &descriptors {
+        for descriptor in &self.listed_descriptors(cx) {
             let Some(models) = self.models.get(&descriptor.id).and_then(|l| l.ready()) else {
                 if descriptor.id == HarnessId::Mock && seen.insert("mock".into()) {
                     tabs.push("mock".into());
@@ -202,6 +203,25 @@ impl Pickers {
             }
         }
         tabs
+    }
+
+    /// A committed chat's pick of a row under another harness: a Claude
+    /// chat's pick of a Pi model (or back). The row names both, and the
+    /// chat's next send hands it to that runtime (docs/design/runtimes.md
+    /// §8, `route_run`).
+    pub(super) fn pick_chat_model(
+        &mut self,
+        harness: HarnessId,
+        model_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_provider = Some(model_provider_id(harness, &model_id));
+        self.animate_close(cx);
+        self.update_chat_config(cx, move |config| {
+            config.harness = harness;
+            config.model = Some(model_id);
+        });
+        cx.notify();
     }
 
     pub(super) fn pick_model(&mut self, model_id: String, cx: &mut Context<Self>) {

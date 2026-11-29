@@ -395,6 +395,7 @@ impl SessionsEngine {
                 permission: super::ask_permission(&open.questions),
                 asked_by: None,
                 from_chat_id: None,
+                goal: None,
             });
         }
         settled.kept = own.len();

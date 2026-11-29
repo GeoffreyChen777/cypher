@@ -840,20 +840,8 @@ fn native_claude_model_vectors(cx: &mut gpui::TestAppContext) {
                 .flatten();
             assert_eq!(shown, effort, "{name}: effort chip");
             if let Some(offered) = expect.get("offered") {
-                let rows: Vec<String> = pickers
-                    .visible_model_rows(cx)
-                    .into_iter()
-                    .map(|row| row.model.id)
-                    .collect();
-                let offered: Vec<String> = serde_json::from_value(offered.clone()).unwrap();
-                assert_eq!(rows, offered, "{name}: offered");
-                assert_eq!(
-                    pickers.provider_tabs(cx),
-                    vec![expect["provider"].as_str().unwrap().to_string()],
-                    "{name}: one group"
-                );
-                // The plain list is headed by the group's name, as iOS's
-                // single-provider card is.
+                // The plain list opens on the chat's own group, headed by
+                // its name.
                 let heading =
                     model_list_heading(false, false, pickers.viewed_provider(cx).as_deref());
                 assert_eq!(
@@ -861,9 +849,150 @@ fn native_claude_model_vectors(cx: &mut gpui::TestAppContext) {
                     vectors["providerNames"][expect["provider"].as_str().unwrap()].as_str(),
                     "{name}: heading"
                 );
+                let groups: Vec<String> = serde_json::from_value(expect["groups"].clone()).unwrap();
+                assert_eq!(pickers.provider_tabs(cx), groups, "{name}: groups");
+                // Every group's rows, as a pick of each writes the row.
+                let mut rows = Vec::new();
+                for group in &groups {
+                    pickers.selected_provider = Some(group.clone());
+                    rows.extend(pickers.visible_model_rows(cx).into_iter().map(
+                        |row| serde_json::json!({ "harness": row.harness, "model": row.model.id }),
+                    ));
+                }
+                pickers.selected_provider = None;
+                assert_eq!(&serde_json::Value::Array(rows), offered, "{name}: offered");
             }
         });
     }
+}
+
+/// `native-claude-models-v1.json` `picks`: what a pick of each catalog row
+/// writes to a committed chat (the iOS twin is `HarnessCatalog.configPick`).
+#[test]
+fn chat_pick_vectors() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/native-claude-models-v1.json"
+    ))
+    .unwrap();
+    let cases = vectors["picks"]["cases"].as_array().unwrap();
+    assert!(cases.len() >= 5);
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let chat: HarnessId = serde_json::from_value(case["chat"].clone()).unwrap();
+        let (harness, model) = chat_pick(chat, HarnessId::Pi, case["row"].as_str().unwrap());
+        assert_eq!(
+            serde_json::json!({ "harness": harness, "model": model }),
+            case["writes"],
+            "{name}"
+        );
+    }
+}
+
+/// A native chat's picker offers a Pi model; picking it writes the chat's
+/// row as a Pi chat's, so its next send hands it off (runtimes.md §8).
+#[gpui::test]
+fn a_native_chat_picks_a_pi_model_from_its_picker(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext;
+
+    cx.update(crate::widgets::text_input::init);
+    let (state, pickers) = cx.update(|cx| {
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.local_device_id = Some("local-mac".into());
+            state.chats.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": "native-1", "deviceId": "local-mac", "archived": false,
+                    "createdAt": chrono::Utc::now(), "runtime": "claude-sdk",
+                    "config": {
+                        "harness": "claude-code", "model": "claude-opus-5-5",
+                        "reasoning": "high", "sandbox": "workspace-write",
+                    },
+                }))
+                .unwrap(),
+            );
+            state.selected_chat = Some("native-1".into());
+            state
+        });
+        let pickers = cx.new(|cx| {
+            let mut pickers = Pickers::new(state.clone(), cx);
+            pickers.set_side_chat();
+            pickers
+        });
+        (state, pickers)
+    });
+    pickers.update(cx, |pickers, cx| {
+        pickers.harnesses = Loadable::Ready(vec![HarnessDescriptor {
+            id: HarnessId::Pi,
+            name: "Pi".into(),
+            supports_steering: true,
+            steering_mode: cypher_proto::SteeringMode::StepBoundary,
+            reasoning_levels: Vec::new(),
+            installed: true,
+            enabled: Some(true),
+        }]);
+        pickers.store_models(
+            HarnessId::Pi,
+            Loadable::Ready(vec![
+                bare_model("openai/gpt-5", "GPT-5"),
+                bare_model("claude-bridge/claude-opus-5-5", "Claude Opus 5.5"),
+            ]),
+        );
+        assert_eq!(pickers.provider_tabs(cx), vec!["openai", "claude-bridge"]);
+        // It opens on its own group; the other group is a tab away.
+        assert_eq!(
+            pickers.viewed_provider(cx).as_deref(),
+            Some("claude-bridge")
+        );
+        pickers.pick_provider("openai".into(), cx);
+        let rows = pickers.visible_model_rows(cx);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].harness, rows[0].model.id.as_str()),
+            (HarnessId::Pi, "openai/gpt-5")
+        );
+        pickers.activate_model_index(0, cx);
+        let run = pickers.resolved(cx);
+        assert_eq!(run.harness, Some(HarnessId::Pi));
+        assert_eq!(run.model.as_deref(), Some("openai/gpt-5"));
+    });
+    cx.update(|cx| {
+        let config = state
+            .read(cx)
+            .selected_chat_row()
+            .and_then(|c| c.config.clone())
+            .unwrap();
+        assert_eq!(config.harness, HarnessId::Pi);
+        assert_eq!(config.model.as_deref(), Some("openai/gpt-5"));
+    });
+}
+
+/// A failed catalog load is tried again on its own, sooner at first: the
+/// chip names its model without the picker being opened (§14.3).
+#[test]
+fn failed_catalog_loads_retry_on_their_own_with_a_growing_wait() {
+    use std::time::{Duration, Instant};
+    assert_eq!(
+        (1..=8)
+            .map(super::loads::catalog_retry_delay)
+            .collect::<Vec<_>>(),
+        [2, 4, 8, 16, 32, 60, 60, 60].map(Duration::from_secs)
+    );
+    let mut retries = super::loads::CatalogRetries::default();
+    let now = Instant::now();
+    let pi = Some(HarnessId::Pi);
+    assert!(retries.due(pi, now), "never failed: loads");
+    assert_eq!(retries.failed(pi, now), Duration::from_secs(2));
+    assert!(!retries.due(pi, now + Duration::from_secs(1)));
+    assert!(retries.due(pi, now + Duration::from_secs(2)));
+    assert!(retries.due(None, now), "the harness list is its own slot");
+    assert_eq!(retries.failed(pi, now), Duration::from_secs(4));
+    retries.succeeded(pi);
+    assert!(retries.due(pi, now));
+    assert_eq!(
+        retries.failed(pi, now),
+        Duration::from_secs(2),
+        "a success starts over"
+    );
 }
 
 /// A native chat's picks keep its row's shape (`claude-code`, the Claude

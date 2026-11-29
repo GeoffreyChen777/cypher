@@ -76,6 +76,20 @@ impl SessionsEngine {
                 self.permissions_command(chat_id, arg)
             }
             Route::Engine(EngineCommand::Goal(args)) => self.goal_command(chat_id, &args),
+            Route::Engine(EngineCommand::Topic(args)) => {
+                let running = lock(&self.inner.statuses)
+                    .get(chat_id)
+                    .is_some_and(|session| session.status == SessionStatus::Working);
+                match self.topics() {
+                    Some(topics) => {
+                        topics.topic_command(chat_id, &args, message_id.as_deref(), running)
+                    }
+                    None => (
+                        format!("/topic: {}", table::TOPIC_OUTSIDE_WORKSPACE),
+                        NoticeLevel::Info,
+                    ),
+                }
+            }
         };
         let comments = MessageComment::from_agent_prompt(agent_prompt.unwrap_or(""));
         let handle = self.doc_handle(chat_id)?;

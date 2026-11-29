@@ -14,6 +14,9 @@ enum BotToolKind: Hashable, CaseIterable {
     case answerSession, steerSession, stopSession, updateStep, finishWork
     case listRoutines, saveRoutine, runRoutine, deleteRoutine, saveProjectTask, listActivity
     case listShortcuts, saveShortcut, deleteShortcut, listConnections, askBot
+    /// The owner's decisions and a topic's close pass
+    /// (docs/design/workspace-segments.md §6, §7.4).
+    case recordDecision, listDecisions, finishTopic
     /// `memory` by its command; `memory` while the command is unknown (the
     /// doc keeps none) or one this build does not name.
     case readMemory, searchMemory, createMemory, updateMemory, deleteMemory, renameMemory, memory
@@ -52,6 +55,9 @@ enum BotToolKind: Hashable, CaseIterable {
         case "delete_shortcut": self = .deleteShortcut
         case "list_connections": self = .listConnections
         case "ask_bot": self = .askBot
+        case "record_decision": self = .recordDecision
+        case "list_decisions": self = .listDecisions
+        case "finish_topic": self = .finishTopic
         case "memory":
             switch command {
             case "view": self = .readMemory
@@ -73,7 +79,7 @@ enum BotToolKind: Hashable, CaseIterable {
     var acts: Bool {
         switch self {
         case .listProjects, .listSessions, .sessionActivity, .searchSessions, .readSession, .projectGit,
-            .listWork, .getWork, .listRoutines, .listActivity, .listShortcuts, .listConnections,
+            .listWork, .getWork, .listRoutines, .listActivity, .listShortcuts, .listConnections, .listDecisions,
             .readMemory, .searchMemory, .memory, .searchHistory, .readHistory:
             return false
         default:
@@ -146,6 +152,9 @@ enum BotToolKind: Hashable, CaseIterable {
         case .deleteShortcut: return ("Removed a shortcut", "")
         case .listConnections: return ("Checked connections", "")
         case .askBot: return ("Asked workspace", arg("bot") ?? "")
+        case .recordDecision: return ("Decision recorded", arg("decision") ?? "")
+        case .listDecisions: return ("Checked decisions", quoted("query"))
+        case .finishTopic: return ("Summarized topic", arg("title") ?? "")
         case .readMemory: return ("Read memory", file("path"))
         case .searchMemory: return ("Searched memory", quoted("query"))
         case .createMemory: return ("Created memory", file("path"))
@@ -177,6 +186,8 @@ enum BotToolKind: Hashable, CaseIterable {
         case .saveRoutine, .runRoutine, .deleteRoutine, .saveProjectTask: "clock.arrow.circlepath"
         case .saveShortcut, .deleteShortcut: "bolt"
         case .askBot: "person.2"
+        case .recordDecision, .listDecisions: "flag"
+        case .finishTopic: "doc.text"
         case .readMemory, .createMemory, .updateMemory, .deleteMemory, .renameMemory, .memory: "book.closed"
         }
     }
@@ -201,6 +212,8 @@ enum BotToolKind: Hashable, CaseIterable {
         case .saveShortcut: .shortcut
         case .deleteShortcut: .unshortcut
         case .askBot: .ask
+        case .recordDecision: .decision
+        case .finishTopic: .summarize
         default: nil
         }
     }
@@ -212,7 +225,7 @@ enum BotToolKind: Hashable, CaseIterable {
         case .readSession, .readHistory: .session
         case .readMemory, .memory: .memory
         case .listProjects, .listSessions, .sessionActivity, .listWork, .getWork, .listRoutines, .listActivity,
-            .listShortcuts, .listConnections:
+            .listShortcuts, .listConnections, .listDecisions:
             .listing
         case .projectGit: .git
         default: nil
@@ -223,7 +236,7 @@ enum BotToolKind: Hashable, CaseIterable {
 /// What a workspace's acting tool did, in the order a summary names them.
 enum BotAction: Int, CaseIterable, Comparable {
     case plan, worktree, session, answer, steer, stop, step, finish, memory, routine, runRoutine
-    case deleteRoutine, stopWork, task, shortcut, unshortcut, ask
+    case deleteRoutine, stopWork, task, shortcut, unshortcut, ask, decision, summarize
 
     static func < (a: BotAction, b: BotAction) -> Bool { a.rawValue < b.rawValue }
 
@@ -248,6 +261,8 @@ enum BotAction: Int, CaseIterable, Comparable {
             case .shortcut: ("saved a shortcut", "saved {n} shortcuts")
             case .unshortcut: ("removed a shortcut", "removed {n} shortcuts")
             case .ask: ("asked a workspace", "asked workspaces {n} times")
+            case .decision: ("recorded a decision", "recorded {n} decisions")
+            case .summarize: ("summarized the topic", "summarized {n} topics")
             }
         return n == 1 ? one : many.replacingOccurrences(of: "{n}", with: "\(n)")
     }

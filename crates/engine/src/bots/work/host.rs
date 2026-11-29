@@ -983,6 +983,7 @@ mod tests {
             created_at: chrono::DateTime::from_timestamp_millis(0).unwrap(),
             plans,
             session_choice: Default::default(),
+            topics: Default::default(),
         }
     }
 

@@ -824,6 +824,7 @@ fn command_queue_and_outcome_round_trip() {
         sent_at: None,
         dismissed: false,
         author: None,
+        forwarded_from: None,
     };
     doc.queue_command(&entry).unwrap();
     doc.set_command_status("c1", SessionCommandStatus::Applied, None)
@@ -856,6 +857,7 @@ fn a_commands_author_is_written_signed_and_read_back() {
         sent_at: None,
         dismissed: false,
         author: author.map(str::to_string),
+        forwarded_from: None,
     };
     doc.queue_signed_command(
         "chat-1",
@@ -877,6 +879,71 @@ fn a_commands_author_is_written_signed_and_read_back() {
         !covers(&read[1].1.signing_bytes),
         "a person's entry is the same bytes as before"
     );
+}
+
+/// A send the host forwarded from a closed topic
+/// (docs/design/workspace-segments.md §3.5) names where it came from, under
+/// the host's signature; an entry without it is byte-identical to before,
+/// and an older reader (no such field) still decodes it.
+#[test]
+fn a_forwarded_commands_origin_is_signed_and_read_back() {
+    use crate::commands::{ForwardedFrom, SessionCommandPayload, SessionCommandStatus};
+    let doc = SessionDoc::init("chat-2").unwrap();
+    let entry = |id: &str, from: Option<ForwardedFrom>| SessionCommandEntry {
+        id: id.into(),
+        payload: SessionCommandPayload::Steer {
+            prompt: "Ship it.".into(),
+            message_id: Some(format!("m-{id}")),
+            agent_prompt: None,
+        },
+        issued_by: "host".into(),
+        issued_at: 10,
+        based_on: None,
+        expires_at: None,
+        status: SessionCommandStatus::Pending,
+        resolution: None,
+        sent_at: None,
+        dismissed: false,
+        author: None,
+        forwarded_from: from,
+    };
+    let from = ForwardedFrom {
+        chat_id: "chat-1".into(),
+        command_id: "c-9".into(),
+    };
+    doc.queue_signed_command("chat-2", &entry("fwd", Some(from.clone())), |_| {
+        Some([1; 64])
+    })
+    .unwrap();
+    doc.queue_signed_command("chat-2", &entry("plain", None), |_| Some([1; 64]))
+        .unwrap();
+    let read = doc.read_commands_with_auth("chat-2").unwrap();
+    assert_eq!(read[0].0.forwarded_from.as_ref(), Some(&from));
+    assert_eq!(read[1].0.forwarded_from, None);
+    let covers = |bytes: &[u8]| {
+        bytes
+            .windows(b"forwardedFrom".len())
+            .any(|w| w == b"forwardedFrom")
+    };
+    assert!(covers(&read[0].1.signing_bytes), "the signature covers it");
+    assert!(
+        !covers(&read[1].1.signing_bytes),
+        "an ordinary entry is as before"
+    );
+    // An older reader's entry shape ignores the field.
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    #[allow(dead_code)]
+    struct Shipped {
+        id: String,
+        issued_by: String,
+        #[serde(default)]
+        author: Option<String>,
+    }
+    let json = serde_json::to_value(&read[0].0).unwrap();
+    assert_eq!(json["forwardedFrom"]["commandId"], "c-9");
+    let shipped: Shipped = serde_json::from_value(json).unwrap();
+    assert_eq!(shipped.id, "fwd");
 }
 
 #[test]
@@ -913,6 +980,7 @@ fn run_request_attachments_survive_command_round_trip() {
         sent_at: None,
         dismissed: false,
         author: None,
+        forwarded_from: None,
     })
     .unwrap();
     match &doc.read_commands().unwrap()[0].payload {
@@ -1207,6 +1275,7 @@ fn a_signed_command_reads_back_with_the_bytes_it_was_signed_over() {
         sent_at: Some(10),
         dismissed: false,
         author: None,
+        forwarded_from: None,
     };
     let mut signed = Vec::new();
     doc.queue_signed_command("chat-1", &entry, |bytes| {
@@ -1279,6 +1348,7 @@ fn dismissals_sit_beside_the_ledger_and_sync() {
         sent_at: Some(10),
         dismissed: false,
         author: None,
+        forwarded_from: None,
     };
     doc.queue_signed_command("chat-1", &entry, |_| Some([7; 64]))
         .unwrap();

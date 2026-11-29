@@ -42,6 +42,7 @@ impl Bots {
             created_at: Utc::now(),
             plans: Default::default(),
             session_choice: Default::default(),
+            topics: Default::default(),
         };
         let sessions = workspace.read_sessions()?;
         Ok(View {
@@ -61,10 +62,14 @@ impl Bots {
         })
     }
 
-    /// `search_history`: `query` over `chats` (newest first), through the
-    /// index, best matches first.
-    pub(crate) async fn search_history(
+    /// `search_history` from `caller`: `query` over `chats` (newest first),
+    /// through the index, best matches first. A hit in a workspace chat's
+    /// topic is labelled by topic ("this topic" for the caller's own), and
+    /// a legacy doc's hits by the range they fall in, numbered inside it
+    /// (docs/design/workspace-segments.md §7.3).
+    pub(crate) async fn search_history_from(
         &self,
+        caller: &str,
         chats: Vec<Chat>,
         query: &str,
         limit: usize,
@@ -101,7 +106,15 @@ impl Bots {
             )
         }];
         for (chat, excerpts) in &found.hits {
-            out.push(format!("- {}", view.header(chat)));
+            let ranges = self.ranges_of(&chat.id);
+            if !ranges.is_empty() {
+                self.push_range_hits(&mut out, chat, &ranges, excerpts, caller);
+                continue;
+            }
+            match self.topic_label(chat, None, caller) {
+                Some(label) => out.push(format!("- {label}")),
+                None => out.push(format!("- {}", view.header(chat))),
+            }
             for line in excerpts {
                 out.push(format!("  {line}"));
             }
@@ -119,6 +132,99 @@ impl Bots {
             ));
         }
         Ok(out.join("\n"))
+    }
+
+    /// A legacy doc's excerpts under the topic (range) each falls in, its
+    /// `#n` counted inside the range, as `read_history` on the range id
+    /// counts them.
+    fn push_range_hits(
+        &self,
+        out: &mut Vec<String>,
+        chat: &Chat,
+        ranges: &[cypher_proto::BotSegment],
+        excerpts: &[String],
+        caller: &str,
+    ) {
+        let entries = self
+            .inner
+            .doc_host
+            .read_transcript(&chat.id)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let bounds: Vec<(usize, usize, &cypher_proto::BotSegment)> = ranges
+            .iter()
+            .filter_map(|row| {
+                let range = row.range.as_ref()?;
+                let from = entries.iter().position(|e| e.id == range.from)?;
+                let to = entries
+                    .iter()
+                    .position(|e| e.id == range.to)
+                    .unwrap_or(entries.len().saturating_sub(1));
+                Some((from, to, row))
+            })
+            .collect();
+        let mut last: Option<&str> = None;
+        for line in excerpts {
+            let index = line
+                .strip_prefix('#')
+                .and_then(|rest| rest.split(' ').next())
+                .and_then(|n| n.parse::<usize>().ok());
+            let found = index.and_then(|i| {
+                bounds
+                    .iter()
+                    .find(|(from, to, _)| (*from..=*to).contains(&i))
+                    .map(|(from, _, row)| (i - from, *row))
+            });
+            match found {
+                Some((inside, row)) => {
+                    if last != Some(row.id.as_str()) {
+                        let label = self
+                            .topic_label(chat, Some(row), caller)
+                            .unwrap_or_else(|| row.id.clone());
+                        out.push(format!("- {label}"));
+                        last = Some(row.id.as_str());
+                    }
+                    let rest = line.split_once(' ').map_or("", |(_, rest)| rest);
+                    out.push(format!("  #{inside} {rest}"));
+                }
+                None => {
+                    if last.is_some() || out.last().is_none_or(|l| !l.starts_with("- ")) {
+                        out.push(format!(
+                            "- {} (session_id {})",
+                            chat.title.as_deref().unwrap_or("(untitled)"),
+                            chat.id
+                        ));
+                        last = None;
+                    }
+                    out.push(format!("  {line}"));
+                }
+            }
+        }
+    }
+
+    /// `read_history` on a legacy doc's topic: only its range, `from`
+    /// counted inside it.
+    pub(crate) async fn read_topic_history(
+        &self,
+        chat: Chat,
+        segment_id: &str,
+        from: Option<usize>,
+        limit: Option<usize>,
+    ) -> Result<String, EngineError> {
+        let entries = self.topic_entries(&chat, segment_id).await?;
+        let view = self.history_view(vec![chat.clone()])?;
+        let label = self
+            .topic_label(
+                &chat,
+                super::topics::segment_row(&self.inner.workspace, segment_id).as_ref(),
+                "",
+            )
+            .unwrap_or_else(|| segment_id.to_string());
+        Ok(format!(
+            "{label}\n{}",
+            render_session(&view, &chat, &entries, from, limit, "read_history")
+        ))
     }
 
     /// `read_history`: one conversation's messages.

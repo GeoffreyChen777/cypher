@@ -1,9 +1,9 @@
 // A Claude-runtime chat's models on the shared vectors in
 // protocol/vectors/native-claude-models-v1.json (cypher-ui
 // `native_claude_model_vectors` in crates/ui/src/pickers/tests.rs runs the
-// same file): its picker offers the Pi catalog's Claude-subscription rows,
-// grouped as "Claude subscription", and its chip shows its Pi twin's name
-// and effort. The vector's native chat row decodes through the live store.
+// same file): its picker offers every model the host offers (its own are
+// the Claude-subscription rows, grouped as "Claude subscription"; any other
+// moves it to Pi), and its chip shows its Pi twin's name and effort. The vector's native chat row decodes through the live store.
 
 import XCTest
 
@@ -49,20 +49,37 @@ final class NativeClaudeModelsTests: XCTestCase {
             XCTAssertEqual(
                 HarnessCatalog.chipReasoning(for: current, chosen: chat["reasoning"] as? String),
                 expect["effort"] as? String, "\(name): effort chip")
-            if let offered = expect["offered"] as? [String] {
+            if let offered = expect["offered"] as? [[String: String]] {
+                // Every model the host offers, as a pick of each writes the
+                // chat's row (cypher-ui walks its groups the same way).
+                let picks = models.map { model -> [String: String] in
+                    let pick = HarnessCatalog.configPick(model.id, harness: harness)
+                    return ["harness": pick.harness, "model": pick.model]
+                }
+                XCTAssertEqual(picks, offered, "\(name): offered")
                 XCTAssertEqual(
-                    models.map { HarnessCatalog.configModelId($0.id, harness: harness) }, offered,
-                    "\(name): offered")
-                XCTAssertEqual(
-                    HarnessCatalog.providerGroups(models).map(\.id), [expect["provider"] as? String ?? ""],
-                    "\(name): one group")
-                // One group, so ModelPickerSheet heads its card with the
-                // group's name (cypher-ui heads the plain list the same way).
+                    HarnessCatalog.providerGroups(models).map(\.id), expect["groups"] as? [String] ?? [],
+                    "\(name): groups")
                 let names = try XCTUnwrap(root["providerNames"] as? [String: String])
-                XCTAssertEqual(
-                    HarnessCatalog.providerGroups(models).map(\.name),
-                    [names[expect["provider"] as? String ?? ""] ?? ""], "\(name): its heading")
+                for group in HarnessCatalog.providerGroups(models) where names[group.id] != nil {
+                    XCTAssertEqual(group.name, names[group.id], "\(name): \(group.id)'s name")
+                }
             }
+        }
+    }
+
+    /// `picks`: what a pick of each catalog row writes to a committed chat
+    /// (cypher-ui `chat_pick_vectors`). A native chat's Pi model moves it to Pi.
+    func testPickVectors() throws {
+        let picks = try XCTUnwrap(vectors()["picks"] as? [String: Any])
+        let cases = try XCTUnwrap(picks["cases"] as? [[String: Any]])
+        XCTAssertGreaterThanOrEqual(cases.count, 5)
+        for vector in cases {
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let pick = HarnessCatalog.configPick(
+                try XCTUnwrap(vector["row"] as? String), harness: try XCTUnwrap(vector["chat"] as? String))
+            XCTAssertEqual(
+                ["harness": pick.harness, "model": pick.model], vector["writes"] as? [String: String], name)
         }
     }
 

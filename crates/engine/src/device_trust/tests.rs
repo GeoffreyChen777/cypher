@@ -362,6 +362,7 @@ fn command(chat: &str, issued_by: &str, signer: Option<&DeviceTrust>) -> Command
         sent_at: None,
         dismissed: false,
         author: None,
+        forwarded_from: None,
     };
     doc.queue_signed_command(chat, &entry, |bytes| signer.and_then(|s| s.sign(bytes)))
         .unwrap();

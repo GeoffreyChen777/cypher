@@ -1,6 +1,6 @@
 {
  "version": 1,
- "about": "The engine's command table and the one `/` menu rule per platform (docs/design/commands.md §2). `table`: every Cypher command (crates/engine/src/commands/table.rs `TABLE`): name, description, `hint` (the wire's `inputHint`), `choices`, `group`, `icon` (a glyph key both clients map), `badge` (which fact the row's badge shows), `shownByDefault`, `kind` (`cypher` class 1, `runtime` class 2), `clientNote` (a client page: what typed text that reaches the engine is answered with where the runtime has no such command), and per runtime its `class` (1 Cypher command, 2 runtime command under one name, 3 unavailable) with `run` (`engine`, `shared`, `client`, `pi:<how>`, `claude:<how>`) or the class-3 `unavailable` reason. `piListed`: what a Pi host's harness lists (get_commands + the synthesized built-ins) in these cases; the Claude host lists its `NATIVE_COMMANDS` (chat-controls-v1.json `nativeCommands`). `listings`: `ListCommands` replies. Without `table` (every shipped client: desktop 0.4.10, iOS build 51) the reply is the harness's own list unchanged (`expectNames`). With `table: 1` it is `reply`: every table row as cypher_proto::SlashCommand for the chat's runtime (a class-3 row with `unavailable`, no `run`; a Pi row its Pi doesn't list is greyed \"Not in this device's Pi Runtime\"), then the runtime's own commands outside the table as `kind: private` rows, grouped and glyphed by name. A shipped client decodes every reply row (name, description, inputHint; the rest ignored). `render`: the `/` menu rule, one per platform, over a listing's `reply`: `query` is what follows the `/`; `shown` is the desktop's Settings → Commands list (its defaults are the table's shownByDefault names) and null on iOS, which has no such page. A row is listed when its name is in `shown`, or (iOS) when `shownByDefault` and nothing is typed, or when the query matches its name (desktop: the popover's fuzzy rank; iOS: prefix, then substring) — `private` rows only when in `shown` on the desktop, only when typed on iOS. iOS never lists `settingsShortcuts` rows. Rows sit under their group's heading in group order (Conversation, Agent modes, Subagents, Skills, Your commands, Other, Settings shortcuts), best match first within a group (table order with nothing typed). `enabled` is false for a row with `unavailable`, and on iOS for a `run: client` row outside Settings shortcuts (it opens a desktop page): detail \"Opens on the desktop\". `detail` is the reason when disabled, else `description · <hint>` (either alone when the other is empty). Choosing a disabled row sends nothing. Run by cypher-engine (crates/engine/tests/it/turns/commands_table.rs), cypher-proto (crates/proto/tests/commands_table.rs: the shipped three-field decoder), cypher-ui (composer/slash_menu.rs `commands_table_render_vectors`) and iOS (CypherTests/Composer/CommandsTableTests.swift). Custom commands (§5, kind custom, group yours) are always listed; a row with spaceId only in that project's chats (render case spaceId), where it hides the owner's row of the same name; a custom name hides a private row of that name.",
+ "about": "The engine's command table and the one `/` menu rule per platform (docs/design/commands.md §2). `table`: every Cypher command (crates/engine/src/commands/table.rs `TABLE`): name, description, `hint` (the wire's `inputHint`), `choices`, `group`, `icon` (a glyph key both clients map), `badge` (which fact the row's badge shows), `shownByDefault`, `kind` (`cypher` class 1, `runtime` class 2), `clientNote` (a client page: what typed text that reaches the engine is answered with where the runtime has no such command), and per runtime its `class` (1 Cypher command, 2 runtime command under one name, 3 unavailable) with `run` (`engine`, `shared`, `client`, `pi:<how>`, `claude:<how>`) or the class-3 `unavailable` reason. `piListed`: what a Pi host's harness lists (get_commands + the synthesized built-ins) in these cases; the Claude host lists its `NATIVE_COMMANDS` (chat-controls-v1.json `nativeCommands`). `listings`: `ListCommands` replies. Without `table` (every shipped client: desktop 0.4.10, iOS build 51) the reply is the harness's own list unchanged (`expectNames`). With `table: 1` it is `reply`: every table row as cypher_proto::SlashCommand for the chat's runtime (a class-3 row with `unavailable`, no `run`; a Pi row its Pi doesn't list is greyed \"Not in this device's Pi Runtime\"), then the runtime's own commands outside the table as `kind: private` rows, grouped and glyphed by name. A shipped client decodes every reply row (name, description, inputHint; the rest ignored). `render`: the `/` menu rule, one per platform, over a listing's `reply`: `query` is what follows the `/`; `shown` is the desktop's Settings → Commands list (its defaults are the table's shownByDefault names) and null on iOS, which has no such page. A row is listed when its name is in `shown`, or (iOS) when `shownByDefault` and nothing is typed, or when the query matches its name (desktop: the popover's fuzzy rank; iOS: prefix, then substring) — `private` rows only when in `shown` on the desktop, only when typed on iOS. iOS never lists `settingsShortcuts` rows. Rows sit under their group's heading in group order (Conversation, Agent modes, Subagents, Skills, Your commands, Other, Settings shortcuts), best match first within a group (table order with nothing typed). `enabled` is false for a row with `unavailable`, and on iOS for a `run: client` row outside Settings shortcuts (it opens a desktop page): detail \"Opens on the desktop\". `detail` is the reason when disabled, else `description · <hint>` (either alone when the other is empty). Choosing a disabled row sends nothing. `/topic` (docs/design/workspace-segments.md §3.2) is listed with `unavailable` outside a workspace's own chat, so every listing here greys it. Run by cypher-engine (crates/engine/tests/it/turns/commands_table.rs), cypher-proto (crates/proto/tests/commands_table.rs: the shipped three-field decoder), cypher-ui (composer/slash_menu.rs `commands_table_render_vectors`) and iOS (CypherTests/Composer/CommandsTableTests.swift). Custom commands (§5, kind custom, group yours) are always listed; a row with spaceId only in that project's chats (render case spaceId), where it hides the owner's row of the same name; a custom name hides a private row of that name.",
  "table": [
   {
    "name": "compact",
@@ -90,6 +90,25 @@
     "claude": {
      "class": 1,
      "run": "client"
+    }
+   }
+  },
+  {
+   "name": "topic",
+   "description": "Start a new topic in this workspace chat",
+   "hint": "first message",
+   "group": "conversation",
+   "icon": "restart",
+   "shownByDefault": false,
+   "kind": "cypher",
+   "runtimes": {
+    "pi": {
+     "class": 1,
+     "run": "engine"
+    },
+    "claude": {
+     "class": 1,
+     "run": "engine"
     }
    }
   },
@@ -575,6 +594,15 @@
      "shownByDefault": true
     },
     {
+     "description": "Start a new topic in this workspace chat",
+     "group": "conversation",
+     "icon": "restart",
+     "inputHint": "first message",
+     "kind": "cypher",
+     "name": "topic",
+     "unavailable": "Starts a new topic in a workspace's own chat"
+    },
+    {
      "badge": "permission",
      "choices": [
       {
@@ -846,6 +874,15 @@
      "name": "memory",
      "run": "client",
      "shownByDefault": true
+    },
+    {
+     "description": "Start a new topic in this workspace chat",
+     "group": "conversation",
+     "icon": "restart",
+     "inputHint": "first message",
+     "kind": "cypher",
+     "name": "topic",
+     "unavailable": "Starts a new topic in a workspace's own chat"
     },
     {
      "badge": "permission",
@@ -1133,6 +1170,15 @@
      "name": "memory",
      "run": "client",
      "shownByDefault": true
+    },
+    {
+     "description": "Start a new topic in this workspace chat",
+     "group": "conversation",
+     "icon": "restart",
+     "inputHint": "first message",
+     "kind": "cypher",
+     "name": "topic",
+     "unavailable": "Starts a new topic in a workspace's own chat"
     },
     {
      "badge": "permission",

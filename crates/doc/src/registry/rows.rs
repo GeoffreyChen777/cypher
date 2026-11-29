@@ -234,6 +234,9 @@ pub(crate) struct RawBot {
     /// Raw like `scope`: an unreadable choice reads as none.
     #[serde(default)]
     session_choice: Option<serde_json::Value>,
+    /// Raw like `scope`: unreadable topic settings read as the defaults.
+    #[serde(default)]
+    topics: Option<serde_json::Value>,
 }
 
 impl From<RawBot> for Bot {
@@ -270,6 +273,10 @@ impl From<RawBot> for Bot {
                 .unwrap_or_default(),
             session_choice: raw
                 .session_choice
+                .and_then(|value| serde_json::from_value(value).ok())
+                .unwrap_or_default(),
+            topics: raw
+                .topics
                 .and_then(|value| serde_json::from_value(value).ok())
                 .unwrap_or_default(),
         }

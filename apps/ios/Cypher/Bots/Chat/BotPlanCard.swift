@@ -249,7 +249,7 @@ struct BotPostNotice: Equatable {
                 case .stopped: BotStatusLabel("Stopped", .muted)
                 default: BotStatusLabel("Done", .done)
                 }
-        case .unknown:
+        case .topic, .unknown:
             return nil
         }
     }

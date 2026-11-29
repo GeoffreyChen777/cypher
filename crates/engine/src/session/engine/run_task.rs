@@ -925,6 +925,7 @@ impl<'r> RunLoop<'r> {
                         permission: super::ask_permission(questions),
                         asked_by: None,
                         from_chat_id: None,
+                        goal: None,
                     },
                 );
                 inner.set_status(chat_id, SessionStatus::AwaitingInput, false);

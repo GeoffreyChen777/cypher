@@ -30,7 +30,7 @@ builds the archive from it.
 
 | Entry | Consumer |
 | --- | --- |
-| `package.json`, `package-lock.json`, `.npmrc` | `npm ci` into the stage's `npm/` by the package script; `scripts/ci/release.py` checks the published plugin set against `dependencies` (every dependency but `@earendil-works/*` and `@landstrip/*` is a Pi plugin) |
+| `package.json`, `package-lock.json`, `.npmrc` | `npm ci` into the stage's `npm/` by the package script; every dependency is an exact version the lockfile installs; the plugins are the dependencies that are Pi packages (a `pi` object in their installed `package.json`, Pi's own test), so Pi's own packages, Landstrip and the Claude driver's Agent SDK and zod are not; the package script writes them into `runtime.json` and `scripts/ci/release.py` derives them again from the archive |
 | `release.json` | Runtime version, minimum Cypher and Node versions: the package script and `scripts/ci/release.py` |
 | `provider-service.mjs` | Copied to the stage root; embedded in the engine by `include_str!` in `crates/engine/src/pi/providers.rs` |
 | `extensions/cypher-*.ts` | Copied to the stage's `extensions/`; the engine enables them in the agent settings (`crates/engine/src/pi/runtime.rs`) |

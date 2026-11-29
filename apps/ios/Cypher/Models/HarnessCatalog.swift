@@ -102,14 +102,26 @@ enum HarnessCatalog {
     /// retired pi-claude-bridge, docs/design/runtimes.md §15.14).
     static let claudeSubscriptionProvider = "claude-bridge"
 
-    /// A chat's models (pickers/pure.rs `native_claude_models`): a
-    /// `claude-code` chat offers the Pi catalog's Claude-subscription rows,
-    /// so it shows the same name and effort chip as a pick of the same model
-    /// for a new chat. Ids stay the catalog's here; `catalogModelId` and
-    /// `configModelId` translate to and from the chat row's Claude Code id.
+    /// A chat's models: every model the host's Pi catalog offers, on a
+    /// `claude-code` chat too. Its Claude-subscription rows are its own (the
+    /// same name and effort chip as a pick of the model for a new chat);
+    /// any other row moves it to Pi when picked (`configPick`; desktop
+    /// pickers/pure.rs `chat_pick`). Ids stay the catalog's here;
+    /// `catalogModelId` and `configModelId` translate to and from the chat
+    /// row's Claude Code id.
     static func chatModels(_ piModels: [ModelInfo], harness: String) -> [ModelInfo] {
-        guard harness == "claude-code" else { return piModels }
-        return piModels.filter { providerId(of: $0.id) == claudeSubscriptionProvider }
+        piModels
+    }
+
+    /// What a pick of the catalog row `catalogId` writes to a chat whose
+    /// harness is `harness` (native-claude-models-v1.json `picks`): a
+    /// `claude-code` chat keeps a Claude-subscription row as its own Claude
+    /// Code id and hands off to Pi for any other (docs/design/runtimes.md
+    /// §8); any other chat keeps the row as listed.
+    static func configPick(_ catalogId: String, harness: String) -> (harness: String, model: String) {
+        guard harness == "claude-code" else { return (harness, catalogId) }
+        guard providerId(of: catalogId) == claudeSubscriptionProvider else { return ("pi", catalogId) }
+        return (harness, configModelId(catalogId, harness: harness))
     }
 
     /// The catalog id of the model a chat's row names.

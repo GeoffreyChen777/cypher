@@ -640,6 +640,7 @@ impl Transcript {
             RowKind::MemoryWrite { .. } => self.render_memory_card(&row.id, &row.kind, theme, cx),
             RowKind::BotPost { .. } => self.render_bot_post(&row.id, &row.kind, theme, cx),
             RowKind::BotRoutine { .. } => self.render_bot_routine(&row.id, &row.kind, theme, cx),
+            RowKind::Topic(lead) => self.render_topic(&row.id, lead, theme, cx),
             RowKind::PeerAnswer { header } => peer_answer_header(header, theme),
             RowKind::Worked { label } => worked_rule(label.clone(), theme),
             RowKind::TurnChanges { changes } => {
@@ -1588,6 +1589,8 @@ fn tool_icon_path(call: &ToolCall) -> &'static str {
             | BotToolKind::DeleteShortcut => crate::kit::icons::BOLT,
             BotToolKind::ListConnections | BotToolKind::AskBot => crate::kit::icons::BOT,
             BotToolKind::ListActivity => crate::kit::icons::PULSE,
+            BotToolKind::RecordDecision | BotToolKind::ListDecisions => crate::kit::icons::FLAG,
+            BotToolKind::FinishTopic => crate::kit::icons::DOCUMENT,
         };
     }
     match call {

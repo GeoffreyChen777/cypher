@@ -609,6 +609,12 @@ impl SessionDoc {
         if let Some(author) = &entry.author {
             fields.push(("author", author.as_str().into()));
         }
+        if let Some(from) = &entry.forwarded_from {
+            fields.push((
+                "forwardedFrom",
+                loro_value_from_json(&serde_json::to_value(from)?),
+            ));
+        }
         fields.push((
             "status",
             serde_json::to_value(entry.status)?

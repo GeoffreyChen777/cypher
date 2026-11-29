@@ -424,6 +424,23 @@ pub fn native_claude_models(pi_models: &[Model]) -> Vec<Model> {
         .collect()
 }
 
+/// Where a pick from the host's catalog lands for a committed chat whose
+/// harness is `chat` (`protocol/vectors/native-claude-models-v1.json`
+/// `picks`): a Claude chat lists the whole Pi catalog, its Claude
+/// subscription rows under their Claude Code ids (it stays on the Claude
+/// runtime) and every other row as Pi's (its next send hands it off to Pi,
+/// docs/design/runtimes.md §8). Any other chat keeps the row as listed (a
+/// Pi chat's Claude-subscription pick is moved by the host).
+pub fn chat_pick(chat: HarnessId, row_harness: HarnessId, id: &str) -> (HarnessId, String) {
+    if chat == HarnessId::ClaudeCode && row_harness == HarnessId::Pi {
+        return match cypher_proto::claude_subscription_model(id) {
+            Some(native) => (HarnessId::ClaudeCode, native.to_string()),
+            None => (HarnessId::Pi, id.to_string()),
+        };
+    }
+    (row_harness, id.to_string())
+}
+
 /// The rail's entry for a `claude-code` chat: the engine never lists that
 /// harness (its slot is hidden), but its chats have models
 /// ([`native_claude_models`]). No ladder of its own: each model row carries
