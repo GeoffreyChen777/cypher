@@ -577,7 +577,8 @@ vector table, both sides kept), desktop `e8784048`, mock harness `a5f7a449`.
 - **Drawing**: `crates/ui/src/composer/permission_draw.rs` draws the sections for both
   surfaces at their own sizes (`COMPOSER_SIZES`, `NEEDS_SIZES`): risk "● label" small and muted
   (the floor's `warning_muted` tone), title semibold, why and relation in body text with labels
-  muted, code segments in the code face on the code wash, then the fold row (chevron + `fold`)
+  muted, code segments in the code face on inline code's neutral ink and wash (as in the
+  transcript; not the emerald chip wash), then the fold row (chevron + `fold`)
   and, open, the details in the code face with marked spans washed (tooltip: the mark's kind)
   and `change` in today's Change block. The composer card's header shield takes the same tone
   (replacing the `serious` guess when a card is present); its text selects and copies as before.
@@ -603,6 +604,14 @@ today's headline), harness `the_live_card_carries_the_policys_card_beside_todays
 
 Not done: the composer card has no windowed test (none existed for it); the mark tooltips are
 English chrome like the rest of the desktop UI.
+
+Seen on screen (dev instance `permcard-a`, mock harness, light and dark; shots in
+`~/.cypher-development/runtime-permcard/shots/desktop-mock-*.png`): the composer card for rows 1–3
+(floor tone on row 1, neutral on 2–3, the fold open with marked paths) and the Needs you cards
+for rows 1, 5 and 7 through a copy of `scripts/demo/seed-workspace.py` whose permission asks are
+the vectors' rows. In Needs you the card's title sits in the card's header, so it reads above the
+risk line (the composer reads risk, then title). Where the kept pattern is the whole command (row
+1), the fold's title and body show the same command twice.
 
 Gates: `cargo fmt --all --check` clean; workspace `clippy --all-targets -D warnings` clean;
 cypher-ui 1329 (1 ignored); cypher-engine lib 505 (2 ignored) and `it` 407 (3 ignored; no

@@ -2,8 +2,9 @@
 //! docs/design/permission-card.md §6.1) on the desktop: the composer's card and
 //! the Needs you card draw the same pieces, at their own sizes. Neutral ink
 //! throughout; only a floor case's risk line takes the muted warning tone.
-//! Code segments use the code face, labels are muted, and a marked span in
-//! the details gets the code wash, its kind in the tooltip.
+//! Code segments use the code face on inline code's neutral wash, labels are
+//! muted, and a marked span in the details gets the same wash, its kind in
+//! the tooltip.
 
 use std::sync::Arc;
 
@@ -82,15 +83,16 @@ pub(crate) fn runs(
             gpui::font(theme.font_sans.clone())
         };
         font.weight = weight;
+        // Inline code's own neutral ink and wash, as in the transcript.
         let color = if segment.label {
             theme.text_muted
         } else if segment.code || segment.mark.is_some() {
-            theme.code_text
+            crate::kit::theme::inline_code_text(theme)
         } else {
             color
         };
-        let wash =
-            (segment.mark.is_some() || (segment.code && !mono_base)).then_some(theme.code_wash);
+        let wash = (segment.mark.is_some() || (segment.code && !mono_base))
+            .then(|| crate::kit::theme::inline_code_wash(theme));
         text.push_str(&segment.text);
         runs.push(TextRun {
             len: segment.text.len(),

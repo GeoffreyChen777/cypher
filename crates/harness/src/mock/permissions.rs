@@ -617,6 +617,7 @@ impl Script {
             )
             .await;
             tokio::time::sleep(Duration::from_millis(80)).await;
+            let options = question.options.clone();
             let answer = (self.request_input)(vec![question]);
             let answers = tokio::select! {
                 answers = answer => answers.unwrap_or_default(),
@@ -627,7 +628,9 @@ impl Script {
                 .and_then(|answer| answer.labels.first())
                 .cloned()
                 .unwrap_or_default();
-            if picked.starts_with("Deny") {
+            // Only a listed approval runs it: a dismissed card is a refusal.
+            let approved = !picked.starts_with("Deny") && options.contains(&picked);
+            if !approved {
                 self.result(
                     &call,
                     true,
