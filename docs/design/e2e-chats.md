@@ -2,9 +2,9 @@
 
 Status: design (step 1 of the plan "End-to-end encryption", 2026-11-29). Step 2, the crypto
 core, is built (`crates/e2e`, the iOS `Sync/E2E*.swift`, `apps/edge/src/e2e/e2e-records.ts`;
-what it settled: "Step 2 as built" in §13); nothing is wired into sync, the Edge or the UI
-yet. Steps 3–5 implement the rest: the engine and the Edge, the clients, then conversion
-and the live test (§13).
+what it settled: "Step 2 as built" in §13). Steps 3 and 4 wired it into the engine, the
+Edge and both clients, step 5 part A built conversion ("as built" notes in §13); the live
+test (step 5 part B) is still to run.
 
 A chat can be **encrypted**: its transcript, its registry text (title, preview, questions,
 subagent tasks) and everything a workspace derives from it are stored on the Edge only as
@@ -1487,7 +1487,7 @@ unit-tested; commit `b76fb307`):
 | Needs you | `Need::DeviceKey(device)` (a UI-side need, not `cypher_proto::NeedsYou`: it is account state, not a workspace record) on every workspace's card while a receive-only member lacks the key and this device can allow it: **Not now** (puts it off for this run of the app) / **Allow**. Counted once in the logo's "other workspaces" tally |
 | Lock mark | neutral ink: sidebar row (beside the pin), tab (its tooltip adds "End-to-end encrypted. Cloudflare and the Cypher server can't read this chat. ‹host› and the model provider can."), the workspace's tag in the sidebar (its own chat's mark; topics follow it) |
 | New-session canvas | under the target selectors: the lock and "End-to-end encrypted" when the account default encrypts; an "Encrypted" switch while the default is plaintext and the write path is on; "‹host› can't read encrypted chats yet" when the default encrypts but the host can't (then `createChat {encrypted:false}`). `createChat` carries what the canvas showed |
-| Menus | chat row: **Encrypt this chat…** (not on workspace chats or children); workspace tag: **Encrypt this workspace…**, which is `encryptChat` on the workspace's own chat (no `bots` request field: step 5 treats a request on `bots.chatId` as the whole workspace, §9.4). Both open a one-time explanation naming each device on an older Cypher. While requested: **Cancel encryption** (`cancelEncryptChat`) and the strip under the transcript says "Encryption requested. ‹host› encrypts it once it can convert chats." ("Encrypting…" while converting) |
+| Menus | chat row: **Encrypt this chat…** (not on workspace chats or children); workspace tag: **Encrypt this workspace…**, which is `encryptChat` on the workspace's own chat (no `bots` request field: step 5 treats a request on `bots.chatId` as the whole workspace, §9.4). Both open a one-time explanation naming each device on an older Cypher. While requested: **Cancel encryption** (`cancelEncryptChat`) and the strip under the transcript says "Encryption requested. ‹host› encrypts it once it can convert chats." ("Encrypting…" while converting; step 5 reworded it and offers Cancel while converting too) |
 | A chat this device can't open | instead of an empty transcript: the lock, "Encrypted", "Waiting for one of your devices to share the key." + **Unlock with recovery passphrase** (member), or "This device isn't paired with your others yet. Pair it to get the key." + **Pair this device** (outside the group); its composer is hidden |
 
 **CLI** (`apps/cypher/src/e2e_cli.rs`, commit `3594ea10`): `cypher e2e [status]`, `setup
@@ -1615,6 +1615,128 @@ do (Step 3 engine note). Seen keys and confirmed-plaintext answers live in memor
 - `crates/engine/src/e2e/convert.rs` (state machine §9.2–9.4, memory stores §9.5),
   "Encrypt existing chats…".
 - The live test (§14.4), then flip `E2E_NEW_CHATS` on the owner's go-ahead only.
+
+### Step 5: conversion as built (2026-11-29)
+
+Part A of step 5 (the live test is part B). Commit only, on `cypher/e2e-work`.
+
+**The state machine** (`crates/engine/src/e2e/convert.rs`, `Converter`; started by
+`EngineCore::set_e2e` on every engine with an Edge, stopped by `shutdown`). It runs on the
+row's host only and wakes on every registry change (debounced 250 ms), on `encryptChat` /
+`cancelEncryptChat`, and on a tick (`ConvertOptions::poll`, 30 s).
+
+| State (stored) | What the host does to leave it | Idempotent because |
+|---|---|---|
+| `requested` | finds the request: a chat it hosts with `encryptRequestedAt` and no `e2e`; a workspace whose current chat (`bots.chatId`) has one; a row it hosts that is `converting` without a local row (another host started it); a memory store row with `encryptRequestedAt`. Writes `e2e = {v:1, state:"converting", keys:[fresh key]}` | an existing `e2e` field is reused, so a crash after the write keeps the key |
+| `keyed` | waits until its `chat2` client is joined and caught up (`server_known`, `cursor ≥ headSeq`), then seals the doc's snapshot at V into `e2e1/{id}` as the checkpoint (`seqCovered` = the room's `headSeq`, read with `GET /e2e1/{id}/rows?after=2⁵³−1`) and stores V and the `chat2` cursor | skipped when the room's opened frontier already includes V |
+| `seeded` | `RegistryDoc::switch_row_on`: `e2e.state = on`, `since = now` and the row's own text sealed with stand-ins in **one op**, then every row its key seals rewritten sealed (`reseal_row`: the chat's `sessions` row; a workspace's records). Pokes its own open client to redial | an `on` row is left as it is |
+| `switched` → `draining` | pulls `GET /chat2/{id}/rows?after=<cursor>` every `poll`; each row is sealed and pushed to `e2e1` as batch `cv-{chat2 seq}` and imported into the host's doc; the cursor and the time of the last row are stored after each page. Ends once ≥ `drain_min` (10 min) after the switch and `drain_quiet` (10 min) without a row, at most `drain_max` (24 h); a closed topic has no drain | the batch id makes a re-push a duplicate; a stub answer ends the drain |
+| `stubbed` | `POST /chat2/{id}/stub` with the stub and the frontier V ∪ the doc's version vector ∪ the stub's, then marks the stub posted and deletes the row (**done**) | the Edge replaces a stub |
+
+Table `e2e_conversions` (`crates/sync/src/store.rs`, migration v6): `row_kind, row_id` (key),
+`state, ck_id, seeded_version, drain_cursor, drain, switched_at, last_row_at, attempts,
+last_error, next_at, created_at, parent`. `parent` is `bots/{id}` for a chat converted as part
+of a workspace, and `chats/{id}` (the chat the request was made on) for a workspace row. A
+failed step stores `last_error` and retries after 1 min, 15 min, 1 h, then hourly
+(`ConvertOptions::retry`); waiting for the `chat2` join is not a failure.
+
+**Where the plaintext goes.** The stub step is the wipe: the Edge's `installStub` (step 3,
+unchanged) closes the sockets, drops the rows, blobs, alarm and checkpoint and deletes the
+room's R2 backup, the retired s2 backup `backup/{chatId}/latest.loro` and
+`blob/{userId}/{chatId}/`, through `deleteChatR2` like cloud delete. While a chat converts the
+host posts no `chat2` checkpoint (threshold, bootstrap, push-rejected): a checkpoint prunes the
+rows the drain still has to forward. `spawn_stub` (the new-chat path) skips a chat with a
+conversion row, so only the conversion posts its stub, with the old frontier.
+
+**Clients switch by themselves.** Engines: the joined room's loop now also watches registry
+changes (`WorkspaceHost::watch_changes`) and a per-handle `room_check`; when the room the row
+names differs from the one joined it drops the client and dials again (cursor per room, outbox
+moves). iOS already re-decided on every projection (step 4); CypherTests
+`testAChatWhoseRowSwitchesMidSessionRedialsE2e1AndKeepsItsDoc` pins chat2 → converting
+(stays) → on (e2e1, cursor 0, doc kept); its one iOS change is the read-only
+`SessionStore.isHydrated` the test waits on. Desktop UI: the chat menu offers **Cancel
+encryption** while `converting` too (the host undoes it until the switch), and the requested
+line reads "Encryption requested. ‹host› encrypts it when it's online." The marks move
+requested → "Encrypting…" → lock from the row with no other client change.
+
+**Cancel** (owner clears `encryptRequestedAt` before the switch): the host resets
+`e2e1/{id}` (`POST /e2e1/{id}/reset`; 404 counts as empty) and drops `e2e`
+(`RegistryDoc::clear_row_e2e`, which never clears an `on` row).
+
+**Workspaces** (§9.4). A request on a workspace's current chat starts a `bots` row: the
+workspace is keyed (`bots.e2e` converting; new topics, threads and passes are created
+encrypted from then on: `inherits_encryption` accepts a converting workspace), then its chats
+convert in order, each started only once the one before has switched: closed topics (botSegments
+`closed`, or chats marked `thread: segment`; no drain), then the other chats whose `bot` marker
+names it (threads, routine sessions), then the current topic. Their drains overlap (a deviation:
+"one at a time" for the drains too would take 10 min per thread). When every chat is `on`,
+`switch_row_on("bots")` seals the name and instructions and rewrites every record naming the
+workspace (work, approvals, exchanges, notes, activity, routines, shortcuts, segments,
+decisions). A chat hosted elsewhere is skipped with a warning. Cancel works until the first
+chat switched; after that the request can't be withdrawn and a cancel is ignored.
+
+**Memory stores** (§9.5). `Memory::write` (every tool write) and `fold_notes` (a workspace's
+notes) call `encrypt_before_write` first: when the writer is an encrypted chat or a workspace
+with an `e2e` field, or the store is new while the default is "encrypted", and the store isn't
+encrypted, then on the store's host (`memoryStores.hostDeviceId`) the conversion runs inline up
+to the switch and waits until this device's own client has left `chat2`, so the write goes
+sealed; drain and stub follow in the background. On another device the write is refused ("This
+memory is being encrypted by the device that keeps it; try again once it is online.") and
+`encryptRequestedAt` is written on the store row for its host. Store docs pick their room and
+keys from their `memoryStores` row (`WorkspaceHost::doc_e2e`, `doc_encrypted`); only the
+row's host posts a store's stub or re-keys it.
+
+**Step 3/4 leftovers done here.** Seen row keys and the per-key seal counts persist in
+`{device_root}/trust/<user>/e2e-rows.json` (written within a second of a change, on shutdown,
+deleted with the ring at sign-out). The joined room's 30-s key refresh adds the rows sealed
+since the last look to the write key's count; at 2³⁰ the row's host appends a fresh key
+(`Keyring::rekey_row_now`). `GetChatEncryption` answers `unreadableRows`, the rows of the open
+chat this engine skipped because they didn't open. "Encrypt existing chats…" is not built:
+it is an open owner question (Q13).
+
+**Edge** (`apps/edge/src/router.ts`). The step-3 crash reproduced on `wrangler dev` 4.119 /
+workerd 1.20260801: a 403 to a `POST /e2e1/{id}/rows` from another user logged "Uncaught
+TypeError: Can't read from request stream after response has been sent" and a few requests
+later `wrangler dev` exited. Cause: `forward` streamed the client's body into the Durable
+Object's request; a room that answers before reading it (403, the stub's 409, a bad batch id)
+left the Worker pumping the client's stream after its response had gone out. The cause is
+the Worker's own code path, not the dev server, so production most likely logs the same
+uncaught exception after the client got the room's answer (not checked on Cloudflare). Fix: `forward` reads the whole body first (413 above `MAX_FORWARD_BODY_BYTES`
+= 16 MiB + 64 KiB, the largest checkpoint, without reading it); unit test
+`src/router.test.ts`. After the fix the same requests answered 403 with no error and the
+server stayed up.
+
+**Development.** `CYPHER_E2E_DRAIN_SECS=N` (read by every engine at start,
+`ConvertOptions::from_env`) makes the drain's minimum and quiet period N seconds and polls
+four times as often (1–30 s); unset, a conversion takes about 10 minutes from request to
+stub. Trigger a conversion with the desktop's "Encrypt this chat…" / "Encrypt this
+workspace…", iOS "Encrypt This Chat…", or Mutate `encryptChat {chatId}`; the engine logs
+`e2e: conversion step` per state and `e2e: stub posted` at the end.
+
+**Tests.** `crates/engine/tests/it/e2e/conversion.rs` (in-process Edge, now with R2 backups,
+blobs and `reset`): the host is stopped right after each of the six stored states and started
+again on the same disk, and the conversion ends `done` under the key minted first; a straggler
+pushed to `chat2` after the switch lands in `e2e1` as `cv-…` and reaches the other device;
+after the stub a socket push is refused with `bad_push` + the batch id and an HTTP push with
+409; no canary in any stored byte (rooms, tonight's backups, s2 backup, tool blobs, registry);
+a second request is a no-op; cancel at `seeded` leaves the chat plaintext and `e2e1` empty;
+a workspace with two closed topics, a thread and records converts in order and seals its
+name and records; a memory write from an encrypted chat encrypts `/you` first. Unit tests:
+the store table, `switch_row_on` / `clear_row_e2e` / converting-workspace inheritance, the
+seen-key and seal-count persistence, pull parsing and retries, the desktop menu rule.
+`live_edge::a_converted_chat_leaves_no_plaintext_on_a_real_edge` (`--ignored`) ran once
+against the canary Worker on `wrangler dev`: the conversion went through the real routes
+(seed, drain with a straggler, stub), and `canary-scan.mjs` found none of its three canaries
+and found the control.
+
+**Not done / gaps.** Subagent children, forks and memory-pass chats of a converted chat stay
+as they were (§9 converts the chat itself; new ones inherit). A failing conversion's reason
+shows only in the host's log, not on the chat. The desktop doesn't show "Some messages
+couldn't be verified" yet (the count is on `GetChatEncryption`). The workspace menu still
+offers Cancel after the first chat switched (the host ignores it then). The Rust client
+doesn't push "what its doc has beyond the `e2e1` frontier" on switching (§9.3 step 4): the
+drain covers what reached `chat2`, the outbox what didn't. The re-key at 2³⁰ seals is unit
+tested for its counter, not driven end to end.
 
 ## 14. Test plan
 
