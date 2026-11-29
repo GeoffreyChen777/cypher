@@ -361,6 +361,7 @@ struct PermissionCardSections: View {
         } label: {
             Text(attributed(model.fold, size: 13, weight: .regular, muted: true))
                 .foregroundStyle(Theme.textMuted)
+                .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -382,7 +383,8 @@ struct PermissionCardSections: View {
             case .plain:
                 break
             case .code:
-                piece.font = Theme.mono(size - 1)
+                // A step under the words around it: the code face runs wide.
+                piece.font = Theme.mono(size - 2)
             case .label:
                 piece.foregroundColor = Theme.textMuted
             case .mark:
