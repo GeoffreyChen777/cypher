@@ -13,6 +13,12 @@
 //!   it taller than a short chat column.
 //! - [`MULTILINE_CARD_MARKER`]: the same card for a command and a reason
 //!   that run over several lines.
+//! - [`VECTOR_CARDS_MARKER`]: every row of `protocol/vectors/permission-card-v1.json`
+//!   asked in turn, each as the policy sent it (the fallback row without a
+//!   card), so a dev instance shows every kind of permission card.
+//!
+//! The live cards carry the policy's card (docs/design/permission-card.md)
+//! beside the plain question, as a Runtime with the card sends them.
 //!
 //! The prompts in the settled run are asked through the engine's input
 //! bridge and withdrawn at once: the engine records them answered, as an
@@ -40,6 +46,8 @@ pub const CARD_MARKER: &str = "[mock:permission-card]";
 pub const TALL_CARD_MARKER: &str = "[mock:permission-card:tall]";
 /// Prompt marker: stop on a live permission card for a multi-line command.
 pub const MULTILINE_CARD_MARKER: &str = "[mock:permission-card:multiline]";
+/// Prompt marker: ask every permission card of the vectors in turn.
+pub const VECTOR_CARDS_MARKER: &str = "[mock:permission-card:vectors]";
 
 /// Which permission demo a prompt asks for, if any.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,11 +56,14 @@ pub(super) enum Demo {
     Card,
     TallCard,
     MultilineCard,
+    VectorCards,
 }
 
 pub(super) fn demo_of(prompt: &str) -> Option<Demo> {
     if prompt.contains(STORY_MARKER) {
         Some(Demo::Story)
+    } else if prompt.contains(VECTOR_CARDS_MARKER) {
+        Some(Demo::VectorCards)
     } else if prompt.contains(TALL_CARD_MARKER) {
         Some(Demo::TallCard)
     } else if prompt.contains(MULTILINE_CARD_MARKER) {
@@ -107,6 +118,7 @@ pub(super) fn run(
                 true
             }
             Demo::Card | Demo::TallCard | Demo::MultilineCard => script.card(demo).await,
+            Demo::VectorCards => script.vector_cards().await,
         };
         if finished {
             for event in done {
@@ -196,15 +208,142 @@ fn escalate_prompt(
     pattern: &str,
     reason: &str,
 ) -> UserInputQuestion {
+    let card = escalate_card(command, purpose, pattern, reason);
     let (command, reason) = (fact_value(command), fact_value(reason));
-    prompt(
+    let mut question = prompt(
         &format!("prompt-{call}"),
         &format!(
             "Run this command outside the sandbox?\n\nContext:\nPurpose: {purpose}\nCommand: {command}\nPattern: {pattern}\nReason: {reason}\nNote: It runs as you, with your files, keys, keychain and network."
         ),
         &ESCALATE_OPTIONS,
         Some((PermissionPromptKind::Escalate, Some(call))),
-    )
+    );
+    if let Some(permission) = question.permission.as_mut() {
+        permission.card = Some(card);
+    }
+    question
+}
+
+/// The card the policy sends beside an escalate to `deploy@web`
+/// (`pi-runtime/policy/card.ts`, the `outside-sandbox` rows): what it runs,
+/// why it asks, the agent's purpose, and what Always allow would keep.
+fn escalate_card(
+    command: &str,
+    purpose: &str,
+    pattern: &str,
+    reason: &str,
+) -> cypher_proto::PermissionCard {
+    let lead: String = command
+        .lines()
+        .next()
+        .unwrap_or(command)
+        .chars()
+        .take(80)
+        .collect();
+    let (before, after) = command.split_once("web").unwrap_or((command, ""));
+    let body = if after.is_empty() && before == command {
+        serde_json::json!([{ "text": command }])
+    } else {
+        serde_json::json!([
+            { "text": before },
+            { "text": "web", "mark": "outside-host" },
+            { "text": after },
+        ])
+    };
+    let relation = format!("{purpose} ({})", reason.replace('\n', " "));
+    let text = |run: &str,
+                then: &str,
+                why_label: &str,
+                why: &str,
+                purpose_label: &str,
+                fold: &str,
+                risk: &str| {
+        serde_json::json!({
+            "risk": risk,
+            "title": [{ "text": run }, { "text": lead, "code": true }, { "text": then }],
+            "why": [{ "text": why_label, "label": true }, { "text": why }],
+            "relation": [[{ "text": purpose_label, "label": true }, { "text": relation }]],
+            "fold": [{ "text": fold }, { "text": pattern, "code": true }],
+        })
+    };
+    let card = serde_json::json!({
+        "version": 1,
+        "lang": "en",
+        "category": "outside-sandbox",
+        "review": "asked",
+        "text": {
+            "en": text(
+                "Run ",
+                " outside the sandbox",
+                "Why it asks: ",
+                "Outside the sandbox it runs as you, with your files, keys and network.",
+                "The agent says it's for: ",
+                "Full command · Always allow would always allow ",
+                "Runs outside the sandbox",
+            ),
+            "zh": text(
+                "在沙盒外运行 ",
+                "",
+                "为什么问你：",
+                "沙盒外的命令以你的身份运行，能用到你的文件、密钥和网络。",
+                "agent 说用途：",
+                "完整命令 · Always allow 会一直允许 ",
+                "在沙盒外运行",
+            ),
+        },
+        "targets": [{ "kind": "host", "value": "web", "mark": "outside-host" }],
+        "details": { "body": body },
+        "purpose": purpose,
+        "lasting": { "option": "Always allow", "scope": "always", "patterns": [pattern] },
+    });
+    serde_json::from_value(card).expect("the mock's card is a card")
+}
+
+/// The vectors' rows (`protocol/vectors/permission-card-v1.json`) as the
+/// questions the policy asked: each its own call.
+fn vector_prompts() -> Vec<(String, String, UserInputQuestion)> {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/permission-card-v1.json"
+    ))
+    .expect("permission-card-v1.json");
+    vectors["cases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(ix, case)| {
+            let call = format!("vector-{}", ix + 1);
+            let title = case["question"].as_str()?;
+            let options: Vec<&str> = case["options"]
+                .as_array()?
+                .iter()
+                .filter_map(|option| option.as_str())
+                .collect();
+            let mut permission: PermissionPrompt =
+                serde_json::from_value(case["permission"].clone()).ok()?;
+            permission.tool_call_id = Some(call.clone());
+            // What the call ran or touched: the command, else the card's
+            // details, else the question's Command line.
+            let command = case["facts"]["command"]
+                .as_str()
+                .filter(|command| !command.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    let body = permission.card.as_ref()?.details.body.iter();
+                    Some(body.map(|segment| segment.text.as_str()).collect())
+                })
+                .or_else(|| {
+                    title
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Command: "))
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| "true".to_owned());
+            let mut question = prompt(&format!("prompt-{call}"), title, &options, None);
+            question.permission = Some(permission);
+            Some((call, command, question))
+        })
+        .collect()
 }
 
 struct Script {
@@ -464,6 +603,60 @@ impl Script {
 
     /// Stop on a live card for the demo's command; finish by the answer.
     /// False when the turn stopped there.
+    /// Every card of the vectors, one after another: a call, its card, the
+    /// answer's result. Deny and stop ends the run.
+    async fn vector_cards(&self) -> bool {
+        self.text("Every permission card the policy sends, one at a time.\n\n")
+            .await;
+        for (call, command, question) in vector_prompts() {
+            self.call(
+                &call,
+                ToolCall::Exec {
+                    command: command.clone(),
+                },
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let answer = (self.request_input)(vec![question]);
+            let answers = tokio::select! {
+                answers = answer => answers.unwrap_or_default(),
+                () = self.interrupt.cancelled() => return false,
+            };
+            let picked = answers
+                .first()
+                .and_then(|answer| answer.labels.first())
+                .cloned()
+                .unwrap_or_default();
+            if picked.starts_with("Deny") {
+                self.result(
+                    &call,
+                    true,
+                    "The user denied this.",
+                    record(PermissionOutcome::Denied, None, None, None),
+                )
+                .await;
+                if picked == "Deny and stop" {
+                    return false;
+                }
+            } else {
+                self.result(
+                    &call,
+                    false,
+                    "(mock) done",
+                    record(
+                        PermissionOutcome::Outside,
+                        Some(PermissionScope::Once),
+                        None,
+                        None,
+                    ),
+                )
+                .await;
+            }
+        }
+        self.text("That was every card.").await;
+        true
+    }
+
     async fn card(&self, demo: Demo) -> bool {
         const REASON: &str = "The sandbox hides the SSH key; the task needs the server.";
         let (command, purpose, pattern, reason) = match demo {
@@ -542,6 +735,46 @@ impl Script {
                     .await;
                 true
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_live_card_carries_the_policys_card_beside_todays_question() {
+        let question = escalate_prompt("card-2", SSH_STATUS, PURPOSE, "ssh deploy@web …", "why");
+        assert!(
+            question
+                .question
+                .starts_with("Run this command outside the sandbox?")
+        );
+        assert_eq!(question.options, ESCALATE_OPTIONS);
+        let card = question.permission.and_then(|p| p.card).expect("a card");
+        assert_eq!(
+            card.title_text(true),
+            format!("Run {SSH_STATUS} outside the sandbox")
+        );
+        assert!(card.floor.is_none(), "neutral ink");
+        assert!(card.text.zh.is_some());
+    }
+
+    #[test]
+    fn the_vector_demo_asks_every_row_each_its_own_call() {
+        let prompts = vector_prompts();
+        assert_eq!(prompts.len(), 10);
+        let carded = prompts
+            .iter()
+            .filter(|(_, _, q)| q.permission.as_ref().is_some_and(|p| p.card.is_some()))
+            .count();
+        assert_eq!(carded, 9, "and the fallback row without one");
+        for (call, command, question) in &prompts {
+            let permission = question.permission.as_ref().unwrap();
+            assert_eq!(permission.tool_call_id.as_deref(), Some(call.as_str()));
+            assert!(!command.is_empty());
+            assert!(question.options.iter().any(|o| o == "Deny and stop"));
         }
     }
 }
