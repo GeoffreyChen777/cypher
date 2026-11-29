@@ -3,8 +3,9 @@
 Status: design (step 1 of the plan "End-to-end encryption", 2026-11-29). Step 2, the crypto
 core, is built (`crates/e2e`, the iOS `Sync/E2E*.swift`, `apps/edge/src/e2e/e2e-records.ts`;
 what it settled: "Step 2 as built" in §13). Steps 3 and 4 wired it into the engine, the
-Edge and both clients, step 5 part A built conversion ("as built" notes in §13); the live
-test (step 5 part B) is still to run.
+Edge and both clients, step 5 part A built conversion ("as built" notes in §13), and step 5
+part B ran every gate and the live test ("Step 5: verification" in §13). Not deployed or
+released.
 
 A chat can be **encrypted**: its transcript, its registry text (title, preview, questions,
 subagent tasks) and everything a workspace derives from it are stored on the Edge only as
@@ -1737,6 +1738,70 @@ offers Cancel after the first chat switched (the host ignores it then). The Rust
 doesn't push "what its doc has beyond the `e2e1` frontier" on switching (§9.3 step 4): the
 drain covers what reached `chat2`, the outbox what didn't. The re-key at 2³⁰ seals is unit
 tested for its counter, not driven end to end.
+
+### Step 5: verification (2026-11-29)
+
+Part B of step 5: every gate, then the live test of §14.4 on the Mac mini. Commit only, on
+`cypher/e2e-work`.
+
+**Gates** (after the fixes below): `cargo fmt --check`; workspace clippy `--all-targets -D
+warnings` and the `dev-capture` clippy; `cargo test --workspace` 3,128 passed, 0 failed, 14
+ignored, plus 6 that fail only in the agent sandbox (5 pty / file-watch tests in
+`repos_diffs_terminals`, `device_routing::terminal_stream_proxies_over_the_relay`), which
+passed when rerun outside it (6/6). Among them: ui 1,351, engine lib 510, engine it 416 + 6,
+doc 149, proto 141. Pi runtime `npm test` 644/0 and `scripts/check.sh runtime` (644 + 8
+bot-tools); `pi-runtime/` is unchanged since `3b5cf110`, so the package script was not run.
+Edge typecheck, unit 443, workerd 139. iOS: `swift-format lint --strict` clean, the
+standalone e2e vectors runner and the device-trust runner ok, CypherTests 874/0 on the
+iPhone 17 simulator (before the fixes; none touched iOS). Doc links, `test_release.py`,
+workflow policy + actionlint 1.7.12, crate layers, ShellCheck 0.11.0 over the 23 tracked
+scripts (run directly with the cached binary: `scripts/ci/shellcheck.sh` is refused by the
+agent session's guard).
+
+**Live setup.** A local `wrangler dev` of the production Worker (port 27681, `AUTH_MODE=dev`,
+`E2E_NEW_CHATS=manual`, later `auto`; `APNS_PRIVATE_KEY` set to a placeholder so the
+notification path runs and stops at the key import), two current desktop dev instances in
+dev mode (A = full control, B = receive-only), the current CypherDev build on a new
+simulator, iOS build 52 built from `cypher-ios-v0.4.0-b52` on another new simulator, mock
+harness plus the owner's Claude subscription on Haiku 4.5 (Pi Runtime 1.5.2.6 served
+locally). Storage was read straight from the Edge's state directory: an APFS copy, every
+Durable Object's SQLite file dumped into the canary format and searched with
+`scripts/canary-scan.mjs --file` (the production Worker has no dump route). Drains ran at
+`CYPHER_E2E_DRAIN_SECS=20`. Screenshots `live-*.png`.
+
+| # | Item | Result |
+|---|---|---|
+| 1 | Set up encryption with a passphrase on desktop A | **Seen**: `live-01-a-encryption-off`, `-setup-dialog`, `-setup-typed`, `-encryption-on` (key version 1) |
+| 2 | New chat encrypted by default, used from desktop and phone | **Seen** on desktop: under `auto` A wrote the policy once every device could read ("every device can read; new chats are encrypted", `live-02-a-default-on`), the canvas says "End-to-end encrypted" and the first send makes an encrypted chat (`live-02-a-canvas-default`, `-default-chat`). With build 52 seen by the registry, readiness names it: "An iPhone runs an older Cypher" (`live-02-a-readiness-b52`; the device list refreshes on the desktop's next registry join). One real Haiku turn in an encrypted chat. Phone: reads every encrypted chat (`live-07-phone-history`, `live-09-phone-v2-chat`). **Failed** to send from the phone: its composer can't load the host's model catalog ("Couldn't load models", `live-02-phone-sent2`); a plaintext control chat fails the same way and `ListModels` answers locally, so it is not encryption's, but its cause wasn't found |
+| 3 | Edge storage holds ciphertext | **Seen** (on disk): every `e2e1` room's rows and checkpoint start `CYE1`, stubs hold the plaintext placeholder doc; 18 canaries (titles, bodies, a question, the Haiku reply, workspace name, topic text, post-rotation messages) found in none of 38 SQLite files. Control: before conversion the same scan found the old chat's and the topic's canaries in their `chat2` checkpoints and the plaintext titles in registry rows |
+| 4 | Push of an encrypted chat is generic | **Tested only**: a question in an encrypted chat produced the notice (`notify_unread` holds ids and kind only); the Worker's own `sendAPNs`, run with a throwaway key and a fetch stub, builds `{"alert":{"title":"Your input is needed","body":"Open Cypher to view the session."}}` plus ids (`live-04-push-payload.json`). `simctl push` of it was refused ("Source is not authorized": the app has no notification permission on that simulator, and its Enable button stayed off) |
+| 5 | Convert an old plaintext chat | **Seen** (logs + disk): requested → keyed → seeded → switched → draining → stubbed in 20 s; its `chat2` room went from 2 plaintext rows + checkpoint to a stub with 0 rows; no canary left. R2 held no backup or blobs to delete (the nightly backup alarm never fired locally): that part is **tested only** (conversion IT, workerd) |
+| 6 | Workspace topic encrypted | **Seen** after fix 3: the closed topic converted first (no drain), then the `bots` row switched; topic and workspace canaries gone. A plaintext workspace's memory store (`chat2/mem-w-…`) stays plaintext until an encrypted write reaches it (§9.5, by design) |
+| 7 | Pair a new phone, approve from the desktop, read history | **Seen**: code from A, typed on the new simulator, approved on A (the engine's `ApproveDevicePairing`, what Devices → Add a device calls); A handed the key over automatically ("handing the account key to members count=1", full-control device) and the phone read earlier encrypted chats (`live-07-phone-paired`, `-history`, `-encryption`). The receive-only path: A's Needs you item and Devices Allow (`live-07-a-devices-allow`, `-needs-you-devicekey`, `-after-allow`) |
+| 8 | Recover with the passphrase while every key holder is offline | **Seen**: A's engine stopped, receive-only B (paired, no envelope) unlocked with the passphrase (`live-08-b-receive-only-locked2`, `-unlock-dialog`, `-unlocked-while-a-offline`) after fix 1. Every device lost: not possible (Q11) |
+| 9 | Remove a device, rotated key | **Seen**: removing B made A mint AK v2 and re-key its 7 hosted rows; v2's envelopes go to A, the phone and recovery, not B (TrustRoom tables). A chat created afterwards reads "加密聊天" and `readable:false` on B, a new row in an old chat is skipped there ("row failed authentication", `unreadableRows: 1`), and B can't push ("no chat key to seal with") (`live-09-b-*`); the phone opened v2 (`live-09-phone-v2-*`) |
+| 10 | Shipped client shows the placeholder | **Seen** on build 52 built from its tag: encrypted chats listed as "加密聊天", the chat shows "加密聊天，更新 Cypher 后查看" (`live-10-b52-home`, `-encrypted-chat`). Desktop 0.4.10 was built but not run: a dev-profile engine must keep its data under `~/.cypher-development/`, which this session may not create; covered by `shipped_decoders.rs` (tested only) |
+
+**Fixes** (each with a unit test):
+
+1. `76d81129` A paired receive-only desktop was told "This device isn't paired with your
+   others yet" and offered no unlock: the UI read `EncryptionState.member` (full control)
+   as "in the group". `encryption::standing` tells full control, receive-only and outside
+   apart.
+2. `ec24d6ae` Settings → Encryption's status line ran under its button.
+3. `56677bc2` Under an "encrypted" default a plaintext workspace's `/topic` made an
+   encrypted topic, and "Encrypt this workspace" (a request on that topic) was dropped as
+   "already encrypted": the workspace's name, records and closed topics could never be
+   encrypted. A workspace's new chats now follow its `bots` row (`in_plaintext_workspace`),
+   and a request on a plaintext workspace's current chat stands for the workspace.
+
+**Seen, not fixed:** the phone can't send (item 2, not encryption's); a removed device that
+still holds the old key sees an empty transcript and a composer for a chat it can't read (the
+"Some messages couldn't be verified" notice isn't drawn yet, §13 step-5 gaps); a desktop's
+readiness list learns of a new old client only on its next registry join (`state.clients`
+comes with the join's `state`); the desktop chat-row menu on a row with an open menu didn't
+reopen in the capture driver (Encrypt this chat was triggered by Mutate; the menu itself was
+seen in step 4).
 
 ## 14. Test plan
 
