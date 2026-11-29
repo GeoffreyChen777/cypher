@@ -159,7 +159,10 @@ thread with *Coordinate: steer* answers, steers or stops a session its work didn
   threads, because codemode honours `/scripts` under `--tools`; *Work directly* may lift
   this. The bot chat runs `/scripts` after all: its allowlist names codemode (§10.4), so
   the command only switches it off and on. Peer and routine threads accept no slash
-  commands at all (built).
+  commands at all (built). A project routine's session is not a bot thread (it runs as a
+  plain session) and runs every command, `/goal` included. A refused engine command
+  (`/goal`, `/permissions`, `/topic`) is answered in the transcript with why, not
+  rejected as a send (docs/design/commands.md §16).
 
 As built (P1): the origin rides the chat row's `bot` marker (`{botId, origin}`; a missing
 origin reads as owner, an unknown one as peer). Only the engine writes it: `CreateBot`
@@ -848,13 +851,18 @@ gets the session tools that need someone there or read the outside world
   (from scripts, or by loading deferred tools). `/scripts` switches codemode as in a
   session; with it off, MCP tools are found through `tool_search`.
 - `web_search` and `url_context`: the web, through pi-web-search.
-- `ask_user`: questions to the owner, answered in the chat like a session's.
+
+`ask_user` (questions to the owner) follows its own rule, `bots::profile::may_ask_owner`:
+every thread whose questions reach the owner has it, the bot chat (answered in the chat)
+and a routine's thread (answered in Needs you, as a project routine's session's are), not
+an orchestration thread (unattended: a question fails its work) nor a peer's
+(docs/design/commands.md §16).
 
 Calls a script makes go through the same hooks as direct ones, so permission control and
 memory's taint rule (a web or MCP call holds the run's memory writes for review) apply to
 them too. `propose_plan` is `model-only`: the plan card is drawn at the call, so the model
 makes it itself, never from a script. No other thread gets these tools: routines and
-orchestration threads run unattended, and a peer's questions run for someone else. Every
+orchestration threads run in the background, and a peer's questions run for someone else. Every
 such thread, and every memory pass, starts with `--no-mcp`: no server connects, and Pi does
 not warn that MCP tools are unreachable.
 

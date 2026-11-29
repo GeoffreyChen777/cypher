@@ -1844,3 +1844,115 @@ data, the Edge state and the smoke transcripts were deleted afterwards.
   next stage arrives as a new item a moment later; the owner reopens it per stage.
 - `pi-runtime/release.json` is still 1.5.2.6, the version already published (`pi-runtime-v1.5.2.6`):
   the next Runtime release needs a new version.
+
+## 16. Polish2 step 1: the four §15.3 finds, by their cause (2026-11-29)
+
+On `cypher/runtime-refactor-polish2` from `6d286a90`, commit only. No pi-runtime and no
+apps/edge code changed (the Edge reads the changed shared vector).
+
+### 16.1 A blocked goal stays in Needs you after its run ended
+
+- **Cause.** `BotRecords::needs_you` listed a routine's session only while its last run was
+  `Running` (and only that run's session). The filter dates from when only a question could
+  ask, and a question can't outlive its run; since §14.5 a blocked goal asks too, and it
+  stays blocked after the goal stopped the run. Plans already listed their sessions "whatever
+  the work did since". The iPhone's twin (`BotRecords.needsYou`) had the same filter. The
+  Worker never had it: it pushes for a routine thread's or routine session's row by its chat
+  marker and the row's `asking` (`askingThreadOf`, `questionOf`), not by the run.
+- **Fix.** One rule for every session the workspace runs: listed while it asks (the
+  plan-question rule: its row's `asking`, a child's question), whatever its run did.
+  `BotRoutine::session_ids` (Rust) / `BotRoutine.sessionIds` (iOS): the last run's session,
+  the standing thread and the latest Run now's, each once. Settled (answered, cleared,
+  resumed) the host drops the row's ask and the item leaves; nothing else changed in the
+  cards (Clear / Edit / Resume / Send and resume as in §14.5).
+- **Tests.** `protocol/vectors/plan-asks-v1.json` gained `routines` and four cases (a goal
+  blocked after the run ended, a standing thread still blocked after a Run now in a fresh
+  session, settled, another workspace's routine), run by Rust, iOS and (sessions) the Worker;
+  proto `a_routine_session_needs_the_owner_while_it_asks_whatever_its_run_did` (was "only
+  while the run is waiting"); engine it
+  `turns::goals::a_routine_sessions_blocked_goal_stays_in_needs_you_until_settled` (Pi answered,
+  Claude cleared); cypher-ui `a_routine_goal_blocked_after_its_run_ended_stays_in_needs_you`;
+  iOS `BotModelTests.testRoutineApprovalsAppearInNeedsYouWhileWaiting`.
+  `routines::stopping_a_routine_waiting_for_approval_retires_its_question` now passes the real
+  asking predicate (it relied on the filter with `|_| true`).
+
+### 16.2 `/goal` through `QueueCommand` on a routine's session
+
+- **Cause.** Dispatch ran `bots::refuse_widening_command` before an engine command, and that
+  rule keyed on the marker's *origin*: every `routine` origin chat refused every slash
+  command. A project routine's session has origin `routine`, but it is not a bot thread
+  (`BotChat::is_bot_thread`: it runs as a plain session, with no allowlist to widen), which
+  every other check reads: `goal_refusal` allows goals there, so `SetChatGoal start` worked.
+  The refusal came back as an `Err`, so the command was resolved `Rejected` with no
+  transcript entry and no log line (only question and stop outcomes are logged), which is
+  why §15.3 saw nothing over RPC.
+- **Fix.** `refuse_widening_command` applies to bot threads only (`is_bot_thread`, the
+  composer's `in_bot_chat` rule too): a routine's session runs every command, `/goal`
+  included. And a refused *engine* command is the engine's answer like any other
+  (`Route::Unavailable` with the refusal): the transcript shows the command and why, on every
+  client, instead of a rejected send (desktop's failed row with Retry, nothing over RPC).
+  Runtime commands refused in a bot thread stay rejected sends.
+- **Tests.** The goals test above sends `/goal` with the `QueueCommand` RPC (fails without
+  the fix: the goal never starts); `goal_in_a_routine_thread_is_refused_visibly` (a
+  workspace routine's own thread: the command and "Slash commands aren't available in this
+  workspace thread." in the transcript, no turn); `agents::a_bot_chat_refuses_commands_that_widen_its_tools`
+  now expects `/goal` answered ("/goal isn't available in a workspace chat.") and
+  `/orchestrate` still rejected; profile unit `slash_commands_follow_the_origin` covers a
+  routine session.
+
+### 16.3 `ask_user` in a Pi routine thread
+
+- **Cause.** `ask_user` sat in `OWNER_CHAT_TOOLS`, the tools only the workspace chat gets
+  (web, MCP), so a routine thread's allowlist (`bots::profile::tools_for`, Pi `--tools`)
+  had none, although its questions wait for the owner in Needs you (`is_unattended` is
+  false for it). A project routine's session is a plain session (every tool), and a Claude
+  workspace thread gets no allowlist at all (see 16.5), hence the difference.
+- **Fix.** `ask_user` follows its own rule, `bots::profile::may_ask_owner`: a thread whose
+  questions reach the owner (the workspace chat; a routine's thread) has it, an
+  orchestration thread (unattended, `unattended_thread`, the same predicate
+  `is_unattended` reads) and a peer's don't. `OWNER_CHAT_TOOLS` is the four web/MCP tools.
+- **Tests.** routines it `a_routine_thread_may_ask_its_owner` (a real workspace routine run:
+  its Pi env names `ask_user`; an orchestration thread's doesn't); profile unit
+  `only_the_owners_own_chat_gets_a_sessions_tools` (routine thread asks; work, peer, topic
+  don't).
+
+### 16.4 The Needs you panel between a question's stages
+
+- **Cause.** pi-ask-user's flow (ours since §10) asks each stage as a new request: a batch's
+  `(i/n)` questions, the comment after a pick, the answer after "Write a different
+  answer…". The session opens the next one only once the answer lands, so for a moment the
+  page is empty, and PR #68's rule (`close_needs_when_done`: shut once the page's last item
+  is decided and gone) fired. Nothing can tell the last stage from the others ahead of time
+  (the comment stage depends on settings the client never sees).
+- **Fix.** An answered question is not the page's last decision until its session has had
+  `FOLLOW_UP_GRACE` (2 s) to ask again. Desktop: answering on the page notes a follow-up
+  (`note_question_answered`); the page empty after it waits out the grace (drawn blank, not
+  "You're all caught up") and looks again on a timer; a new item resets it; record decisions
+  shut at once as before. iPhone (`NeedsFollowUp`, same 2 s): the Needs you page's cards
+  report an answer (`needsQuestionAnswered`), and the page holds its "Nothing needs you"
+  state for the grace, so the next stage's card takes the place of the answered one.
+- **Tests.** cypher-ui `the_needs_you_panel_waits_for_a_questions_next_stage` (stage 1
+  answered → empty → open; stage 2 arrives → open; last stage → open within the grace, shut
+  after; fails without the fix); iOS `testNeedsFollowUpHoldsAnEmptyPageForTheNextStage`.
+
+### 16.5 Seen, not fixed
+
+- A workspace thread on the native Claude runtime gets no tool allowlist:
+  `ClaudeHarness::start_config` sets `tools` only for a child's profile, so a bot profile
+  runs with every built-in and Cypher tool (its read-only level still applies). Pi threads
+  run with `tools_for`. The bot allowlist should reach the driver as a child's does.
+
+### 16.6 Verification
+
+- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` clean.
+- `cargo test -p cypher-ui -p cypher-engine -p cypher-harness -p cypher-proto -p cypher-doc
+  --no-fail-fast`: cypher-ui 1331 (1 ignored); engine lib 505 (2 ignored); engine it 401 + 9
+  that need what the sandbox withholds (ptys, loopback HTTP); outside it,
+  `repos::repos_diffs_terminals` and `sync::` 74 passed + 1 load flake
+  (`sync::local_profiles::signing_in_does_not_activate_sync_for_the_running_local_profile`,
+  passes alone); harness 115 + 19 + 6 + 68 + 1; proto 140 plus its vector files; doc 138 + 2
+  + 4.
+- CypherTests 820, 0 failures (iPhone 17 `2D944534…`); swift-format lint `--strict` clean on
+  the changed Swift files.
+- apps/edge vitest unit 367 on a scratch copy (the Worker runs the changed plan-asks vector).
+- Not run: pi-runtime (unchanged), the live check (step 2).
