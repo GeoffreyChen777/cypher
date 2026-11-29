@@ -171,15 +171,16 @@ impl Composer {
         cx.notify();
     }
 
+    /// Whether the selected chat has a live run (Stop, Steer): its run
+    /// status, not its dot. A chat that only waits on the owner — a blocked
+    /// goal after its run ended, a question its run died under — is idle
+    /// here, so an answer typed into it goes out as an ordinary send
+    /// (docs/design/commands.md §18.1).
     fn run_live(&self, cx: &App) -> bool {
         let s = self.state.read(cx);
-        let Some(chat_id) = s.selected_chat.as_deref() else {
-            return false;
-        };
-        matches!(
-            s.indicator_for(chat_id, chrono::Utc::now()),
-            Indicator::Working | Indicator::AwaitingInput
-        )
+        s.selected_chat
+            .as_deref()
+            .is_some_and(|chat_id| s.run_live(chat_id, chrono::Utc::now()))
     }
 
     /// New-chat sends need a project: with none picked (empty device, or a
@@ -2022,5 +2023,229 @@ mod tests {
         let report = &host.called(methods::FAIL_UPLOADS)[0];
         assert_eq!(report["uploadIds"], serde_json::json!(["up-1"]));
         assert!(report.get("dismissMessageId").is_none());
+    }
+
+    // ---- the button follows a live run (docs/design/commands.md §18.1) ----
+
+    /// A host that takes every queued command and records it.
+    #[derive(Default)]
+    struct QueueHost {
+        commands: Mutex<Vec<serde_json::Value>>,
+    }
+
+    #[async_trait::async_trait]
+    impl RpcService for QueueHost {
+        async fn handle(
+            &self,
+            method: &str,
+            params: serde_json::Value,
+        ) -> Result<RpcReply, RpcError> {
+            match method {
+                methods::QUEUE_COMMAND => {
+                    self.commands
+                        .lock()
+                        .unwrap()
+                        .push(params["command"].clone());
+                    RpcReply::value(&serde_json::json!({ "commandId": "cmd-1" }))
+                }
+                other => Err(RpcError::UnknownMethod(other.into())),
+            }
+        }
+    }
+
+    /// A chat's composer over `row` (the chat's session row), its engine
+    /// answering from a [`QueueHost`].
+    fn composer_over(
+        row: cypher_proto::Session,
+        rt: &tokio::runtime::Runtime,
+        cx: &mut gpui::TestAppContext,
+    ) -> (Entity<Composer>, Arc<QueueHost>) {
+        let host = Arc::new(QueueHost::default());
+        let engine = {
+            let _guard = rt.enter();
+            EngineHandle::for_service(host.clone())
+        };
+        cx.update(|cx| {
+            cx.set_global(crate::kit::theme::Theme::for_appearance(
+                crate::kit::theme::Appearance::Dark,
+            ))
+        });
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.set_engine_for_test(engine);
+            state.local_device_id = Some("dev".into());
+            state.apply_chats(vec![cypher_proto::Chat {
+                id: "c1".into(),
+                cwd: Some("/work".into()),
+                ..crate::test_fixtures::chat()
+            }]);
+            state.apply_sessions(vec![row]);
+            state.selected_chat = Some("c1".into());
+            state
+        });
+        let composer = cx.new(|cx| Composer::new(state, cx));
+        (composer, host)
+    }
+
+    fn row(
+        status: cypher_proto::SessionStatus,
+        asking: Option<cypher_proto::SessionAsk>,
+    ) -> cypher_proto::Session {
+        cypher_proto::Session {
+            chat_id: "c1".into(),
+            status,
+            updated_at: chrono::Utc::now(),
+            asking,
+            ..crate::test_fixtures::session()
+        }
+    }
+
+    /// What a blocked goal puts on its row (`SessionAsk::for_goal`).
+    fn goal_ask() -> cypher_proto::SessionAsk {
+        cypher_proto::SessionAsk {
+            request_id: format!("{}g1", cypher_proto::GOAL_ASK_PREFIX),
+            asked_at: 1,
+            permission: None,
+            asked_by: None,
+            from_chat_id: None,
+            goal: Some(cypher_proto::GoalAsk {
+                goal_id: "g1".into(),
+                objective: "Import the CSVs".into(),
+                reason: Some("Needs an API key".into()),
+            }),
+        }
+    }
+
+    /// An `ask_user` question open mid-run.
+    fn question_ask() -> cypher_proto::SessionAsk {
+        cypher_proto::SessionAsk {
+            request_id: "q1".into(),
+            asked_at: 1,
+            permission: None,
+            asked_by: None,
+            from_chat_id: None,
+            goal: None,
+        }
+    }
+
+    fn type_text(composer: &Entity<Composer>, text: &str, cx: &mut gpui::TestAppContext) {
+        composer.update(cx, |composer, cx| {
+            composer
+                .input
+                .update(cx, |input, cx| input.set_text(text, cx))
+        });
+    }
+
+    fn mode(composer: &Entity<Composer>, cx: &mut gpui::TestAppContext) -> SendButtonMode {
+        composer.read_with(cx, |composer, cx| composer.button_mode(cx))
+    }
+
+    fn submit(
+        composer: &Entity<Composer>,
+        host: &QueueHost,
+        cx: &mut gpui::TestAppContext,
+    ) -> serde_json::Value {
+        composer.update(cx, |composer, cx| composer.on_submit(cx));
+        pump_until(cx, "the command is queued", || {
+            !host.commands.lock().unwrap().is_empty()
+        });
+        host.commands.lock().unwrap()[0].clone()
+    }
+
+    /// A session whose goal is blocked after its run ended waits on the
+    /// owner (its dot reads awaiting input) but runs nothing: the button is
+    /// Send, not Stop; an empty submit does nothing (no interrupt); a typed
+    /// answer goes out as an ordinary Run, as on any idle chat.
+    #[gpui::test]
+    fn an_idle_session_with_a_blocked_goal_sends_rather_than_stops(cx: &mut gpui::TestAppContext) {
+        cx.background_executor.allow_parking();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (composer, host) = composer_over(
+            row(cypher_proto::SessionStatus::Idle, Some(goal_ask())),
+            &rt,
+            cx,
+        );
+        composer.read_with(cx, |composer, cx| {
+            assert_eq!(
+                composer
+                    .state
+                    .read(cx)
+                    .indicator_for("c1", chrono::Utc::now()),
+                crate::state::Indicator::AwaitingInput,
+                "the dot still says it waits on the owner"
+            )
+        });
+        assert_eq!(mode(&composer, cx), SendButtonMode::Send);
+        composer.update(cx, |composer, cx| composer.on_submit(cx));
+        cx.run_until_parked();
+        assert!(
+            host.commands.lock().unwrap().is_empty(),
+            "an empty submit neither stops nor sends"
+        );
+
+        type_text(&composer, "The key is in .env", cx);
+        assert_eq!(mode(&composer, cx), SendButtonMode::Send);
+        let command = submit(&composer, &host, cx);
+        assert_eq!(command["kind"], "run", "{command}");
+        assert_eq!(command["request"]["prompt"], "The key is in .env");
+        composer.read_with(cx, |composer, cx| {
+            assert!(composer.state.read(cx).steer_message_ids().is_empty());
+        });
+    }
+
+    /// A working run shows Stop, and typed text steers it.
+    #[gpui::test]
+    fn a_live_run_still_shows_stop(cx: &mut gpui::TestAppContext) {
+        cx.background_executor.allow_parking();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (composer, host) =
+            composer_over(row(cypher_proto::SessionStatus::Working, None), &rt, cx);
+        assert_eq!(mode(&composer, cx), SendButtonMode::Stop);
+        type_text(&composer, "also the tests", cx);
+        assert_eq!(mode(&composer, cx), SendButtonMode::Steer);
+        let command = submit(&composer, &host, cx);
+        assert_eq!(command["kind"], "steer", "{command}");
+    }
+
+    /// A live run waiting on its own question (a real `ask_user` mid-run)
+    /// is still a live run: Stop, and Steer with text. So is a run whose
+    /// goal is blocked while its turn is still winding down. Only once the
+    /// row goes stale (the run died under the question) is there nothing
+    /// to stop.
+    #[gpui::test]
+    fn a_live_run_waiting_on_a_question_still_shows_stop(cx: &mut gpui::TestAppContext) {
+        cx.background_executor.allow_parking();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (composer, host) = composer_over(
+            row(
+                cypher_proto::SessionStatus::AwaitingInput,
+                Some(question_ask()),
+            ),
+            &rt,
+            cx,
+        );
+        assert_eq!(mode(&composer, cx), SendButtonMode::Stop);
+        composer.update(cx, |composer, cx| composer.on_submit(cx));
+        pump_until(cx, "the Stop is queued", || {
+            !host.commands.lock().unwrap().is_empty()
+        });
+        assert_eq!(host.commands.lock().unwrap()[0]["kind"], "interrupt");
+
+        let (composer, _) = composer_over(
+            row(cypher_proto::SessionStatus::Working, Some(goal_ask())),
+            &rt,
+            cx,
+        );
+        assert_eq!(mode(&composer, cx), SendButtonMode::Stop);
+        type_text(&composer, "go on", cx);
+        assert_eq!(mode(&composer, cx), SendButtonMode::Steer);
+
+        let mut stale = row(
+            cypher_proto::SessionStatus::AwaitingInput,
+            Some(question_ask()),
+        );
+        stale.updated_at = chrono::Utc::now() - chrono::TimeDelta::minutes(5);
+        let (composer, _) = composer_over(stale, &rt, cx);
+        assert_eq!(mode(&composer, cx), SendButtonMode::Send);
     }
 }

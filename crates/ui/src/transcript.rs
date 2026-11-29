@@ -40,7 +40,6 @@ use gpui::{
 };
 
 use cypher_doc::{MessageComment, MessagePart, MessageRole, MessageStatus, SessionMessageEntry};
-use cypher_proto::view::Indicator;
 use cypher_proto::{AnsweredModel, ToolCall};
 
 use crate::kit::live_layer::LiveLayer;

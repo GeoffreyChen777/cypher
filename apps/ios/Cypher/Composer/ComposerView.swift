@@ -91,8 +91,9 @@ struct ComposerView: View {
     private var compactAvailability: CompactAvailability {
         if !chat.isCompactable { return .unsupported }
         guard canControl else { return .offline }
-        let status = effectiveStatus(sessionRow, now: nowMs())
-        if runLive || uploading || status == .working || status == .awaitingInput { return .busy }
+        // A run, not what waits on the owner: a blocked goal on an idle
+        // chat can be compacted (docs/design/commands.md §18.1).
+        if runLive || uploading || sessionRunLive(sessionRow, now: nowMs()) { return .busy }
         return .ready
     }
 

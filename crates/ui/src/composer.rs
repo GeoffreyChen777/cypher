@@ -34,7 +34,7 @@ use crate::attachments::{self, StagedAttachment};
 use crate::kit::motion;
 use crate::kit::theme::{MonoStyled, Theme};
 use crate::pickers::Pickers;
-use crate::state::{AppState, EngineHandle, Indicator};
+use crate::state::{AppState, EngineHandle};
 use crate::widgets::text_input::{ChipTooltip, TextInput, TextInputEvent};
 pub mod context_ring;
 mod layout;

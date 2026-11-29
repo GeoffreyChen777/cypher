@@ -27,10 +27,7 @@ impl Composer {
         let state = self.state.read(cx);
         let chat_id = state.selected_chat.as_deref()?;
         let usage = state.session_for(chat_id)?.context_usage?;
-        let busy = matches!(
-            state.indicator_for(chat_id, chrono::Utc::now()),
-            crate::state::Indicator::Working | crate::state::Indicator::AwaitingInput
-        );
+        let busy = state.run_live(chat_id, chrono::Utc::now());
         let compactable =
             context_ring::compactable(state.selected_chat_row(), pickers.effective_harness(cx));
         Some(context_ring::RingReading {

@@ -1989,6 +1989,7 @@ log (the tool result the model received).
   idle chat (as `answer_goal` itself does), so an answer still goes through; only the empty
   button is misleading. Not fixed (outside items 1–5; the indicator is shared by the sidebar
   dot, which should stay "awaiting"). The iPhone's composer was not looked at for this.
+  Fixed in §18.1.
 - The simulator's CypherDev app still held a workspace ("Card desk") and five sessions from an
   earlier live check on another Edge; once connected it synced them into this instance's
   Edge and engine ("administrator's Mac mini is offline"). Harmless here; a live check that
@@ -2001,3 +2002,58 @@ log (the tool result the model received).
   project, its Claude transcript folder and the workspace/chats (deleted through the engine,
   so the simulator's cache dropped them too, `i22`) are gone; the simulator stays booted, as
   found.
+
+## 18. Final fixes (2026-11-29)
+
+On `cypher/runtime-refactor-final` from `fc15f1de`, commit only: the two finds of §17.1 and
+§16.5, by their cause.
+
+### 18.1 The composer's Stop follows a live run
+
+- **Cause.** The desktop composer took its run state from the chat's dot:
+  `Composer::run_live` was `indicator_for` ∈ {Working, AwaitingInput}, and
+  `effective_indicator` answers `AwaitingInput` for any row whose `asking` is set. That was
+  right while only a question could ask (a question lives inside its run), but since §14.5 a
+  blocked goal asks too, and it outlives the run it stopped (§16.1): an idle session showed
+  Stop (polish2 `d08`), Steer once text was typed, a busy context ring, and its transcript's
+  Fork / Restart said "wait for the chat to finish". The same dot-for-run read sat in the
+  context ring (`composer/render.rs`) and the fork / rewind gates (`transcript/render.rs`); a
+  question its run died under (row idle or stale, `asking` kept) hit it as well.
+  The iPhone's composer took `runLive` from `effectiveStatus == .working`, the same
+  ask-overridden status read the other way round: an idle blocked goal did show Send there,
+  but a live run whose row carries an ask (a turn still running while its goal blocks, a
+  question answered here whose run hasn't resumed yet) showed Send instead of Stop, and the
+  compact gauge and fork / restart gates read the blocked goal as busy, as on the desktop.
+- **Fix.** Two facts, read where each belongs. *Is a run live* is the row's run status:
+  `cypher_proto::view::run_live` — status Working or AwaitingInput (a live `ask_user` or
+  permission prompt mid-turn) and the row fresh (45 s); `asking` doesn't count.
+  `AppState::run_live` adds a send in flight. The composer's Send / Steer / Stop
+  (`Composer::run_live`, so `button_mode`, `on_submit`, `send_aside`, `compact_context`), the
+  context ring's busy state and the transcript's fork / rewind gates read it. *Waits on the
+  owner* stays `effective_indicator` / `effectiveStatus`, unchanged: the sidebar dot, badges,
+  Needs you and the Worker still read a blocked goal as awaiting input. iOS mirrors it with
+  `sessionRunLive` (`Models/Entities.swift`), read by `SessionView.runLive(chat:)` for the
+  composer's `runLive`, shortcut sends (steer or run), and the fork / restart gates, and by
+  `ComposerView.compactAvailability`. So an idle chat whose goal is blocked shows Send; an
+  empty submit does nothing; a typed answer goes out as an ordinary Run (before: a Steer the
+  engine turned into a new turn), and the goal stays the cards' and strip's to settle ("Send
+  and resume" is still the way to answer *and* resume). A live run waiting on its own question
+  keeps Stop and Steer. The side chat's composer (`SideChatSheet`, `store.status == .working`;
+  a side chat's row never asks) is unchanged.
+- **Tests.** cypher-ui `state::tests::a_run_is_live_by_its_status_not_by_what_waits_on_the_owner`
+  (table: dot and run for idle / stale / live rows with a goal ask, a question, none; a send
+  in flight), `composer::send::tests::an_idle_session_with_a_blocked_goal_sends_rather_than_stops`
+  (button Send, empty submit queues nothing, typed text queues a `run` with the prompt, no
+  steer mark), `a_live_run_still_shows_stop` (Stop, Steer queues a `steer`),
+  `a_live_run_waiting_on_a_question_still_shows_stop` (Stop queues an `interrupt`; a working
+  row with a goal ask keeps Stop; a stale question row shows Send) — the composer tests drive a
+  real `Composer` over an engine whose `QueueCommand` is recorded. With the old
+  `run_live` the blocked-goal and the stale-question cases fail (Stop instead of Send). iOS
+  `ComposerRunStateTests` (3): with the old rule the idle blocked goal already passed, while a
+  working row with a goal ask and a live question row failed (Send instead of Stop / Steer).
+- **Verification.** `cargo fmt --check` and `cargo clippy -p cypher-proto -p cypher-ui
+  --all-targets -D warnings` clean (the workspace-wide run waited on 18.2's work in progress
+  in the shared worktree; step 2 runs it from clean); `cargo test -p cypher-ui -p cypher-proto`
+  cypher-ui 1335 (1 ignored), proto 140 plus its 11 vector files (31). CypherTests 823, 0
+  failures (iPhone 17 `2D944534…`); swift-format lint `--strict` clean on the changed Swift
+  files. Not seen on screen (step 2's live check).

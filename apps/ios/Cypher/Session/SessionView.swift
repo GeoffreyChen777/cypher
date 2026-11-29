@@ -487,7 +487,7 @@ struct SessionView: View {
     /// steer, as the composer would.
     private func sendRequest(_ text: String, chat: Chat, store: SessionStore) -> Bool {
         guard canControl(chat) else { return false }
-        return liveStatus(chat: chat) == .working
+        return runLive(chat: chat)
             ? store.sendSteer(prompt: text) : store.sendRun(prompt: text, chat: chat)
     }
 
@@ -821,8 +821,7 @@ struct SessionView: View {
     private func selectionActions(for chat: Chat) -> TranscriptSelectionActions {
         let reachable = model.demo != nil || (model.connected && model.deviceOnline(chat.deviceId))
         guard chat.isForkable, reachable else { return TranscriptSelectionActions() }
-        let live = liveStatus(chat: chat)
-        let canFork = !chat.isChild && live != .working && live != .awaitingInput && forkingEntry == nil
+        let canFork = !chat.isChild && !runLive(chat: chat) && forkingEntry == nil
         let sideChat: ((TranscriptEntryContext, String) -> Void)? =
             chat.config?.harness == "pi"
             ? { entry, quote in
@@ -835,12 +834,12 @@ struct SessionView: View {
     /// The message strips' fork and restart, gated like the desktop's
     /// (transcript.rs `fork_gate` / `rewind_gate`, same order and wording).
     private func messageActions(for chat: Chat) -> TranscriptMessageActions {
-        let live = liveStatus(chat: chat)
+        let live = runLive(chat: chat)
         func blocked(_ forked: String, _ finish: String) -> String? {
             if model.demo == nil, !model.connected { return "Not connected." }
             if chat.isChild { return "Subagent chats can't be \(forked)." }
             if !chat.isForkable { return "Chats of a retired agent can't be \(forked)." }
-            if live == .working || live == .awaitingInput {
+            if live {
                 return "Wait for the chat to finish before \(finish)."
             }
             if model.demo == nil, !model.deviceOnline(chat.deviceId) {
@@ -1106,7 +1105,7 @@ struct SessionView: View {
                             // and its status row (~175pt), so it never runs
                             // under the navigation bar with the keyboard up.
                             ComposerView(
-                                store: store, chat: chat, runLive: status == .working,
+                                store: store, chat: chat, runLive: runLive(chat: chat),
                                 catalog: catalog, connectionRetry: connectionRetry,
                                 slashMenuMaxHeight: min(
                                     SlashMenuView.defaultMaxHeight,
@@ -1138,10 +1137,20 @@ struct SessionView: View {
     }
 
     private func liveStatus(chat: Chat) -> SessionStatus? {
-        if let demo = model.demo {
-            return effectiveStatus(demo.sessions[chat.id], now: nowMs())
-        }
-        return effectiveStatus(model.workspace?.sessions[chat.id], now: nowMs())
+        effectiveStatus(liveRow(chat: chat), now: nowMs())
+    }
+
+    /// Whether a run is live on the chat (Stop, Steer, the fork and restart
+    /// gates): its row's run, not what waits on the owner. A blocked goal
+    /// after its run ended reads awaiting input in `liveStatus` but runs
+    /// nothing (docs/design/commands.md §18.1).
+    private func runLive(chat: Chat) -> Bool {
+        sessionRunLive(liveRow(chat: chat), now: nowMs())
+    }
+
+    private func liveRow(chat: Chat) -> SessionRow? {
+        if let demo = model.demo { return demo.sessions[chat.id] }
+        return model.workspace?.sessions[chat.id]
     }
 
     /// `Chat.isControllable` (Pi or a native Claude chat) on a reachable host.

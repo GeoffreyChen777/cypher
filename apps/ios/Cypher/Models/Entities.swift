@@ -359,6 +359,20 @@ func effectiveStatus(_ row: SessionRow?, now: Int64) -> SessionStatus? {
     }
 }
 
+/// view.rs `run_live`: whether a run is live on this row — its status says a
+/// turn is running or waiting on the owner mid-turn (a live `ask_user` or
+/// permission prompt), and the row is fresh. The row's `asking` doesn't
+/// count: an open question or a blocked goal waits on the owner whether or
+/// not anything runs (a blocked goal outlives the run it stopped), so it is
+/// what `effectiveStatus` reads as awaiting input, not a run to stop. Stop,
+/// Steer, compaction and the fork / restart gates read this; dots and badges
+/// read `effectiveStatus` (docs/design/commands.md §18.1).
+func sessionRunLive(_ row: SessionRow?, now: Int64) -> Bool {
+    guard let row, row.status == .working || row.status == .awaitingInput else { return false }
+    // Negative ages (clock skew) are fresh.
+    return now - row.updatedAt <= sessionStaleMs
+}
+
 /// entities.rs:147 — live Working/AwaitingInput win; Errored only if unseen;
 /// else unseen ⇒ Completed; else Idle.
 func chatIndicator(chat: Chat, live: SessionStatus?) -> ChatIndicator {
