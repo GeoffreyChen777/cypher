@@ -1785,3 +1785,62 @@ general mechanism that fixes it and its tests.
   the Needs you count including it. Not seen: the desktop card (window test only), a live goal
   blocked by a real model, the phone's push, the picker and chip on a running desktop.
 - Left open: the iOS page of a goal item is still titled "Asking".
+
+## 15. Polish step 4 verification (2026-11-29)
+
+Final gates and a live check of steps 2 and 3 on `cypher/runtime-refactor-polish` from
+`2c849b88`, commit only. Shots and the release-check output:
+`~/.cypher-development/runtime-polish/shots/` (`d*` desktop; `small/` are resized copies).
+
+### 15.1 Gates
+
+- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` clean.
+- `cargo test --workspace --no-fail-fast`: 50 binaries, 2938 passed, 11 ignored, 2 failed under
+  load, both green when rerun alone: `cypher-update`
+  `auth_rotation_does_not_poll_releases_but_recovery_still_retries` (timeout) and engine it
+  `sync::local_first::headless_sign_out_closes_joined_edge_rooms_and_stops_daemon` ("headless
+  IPC did not start", as in §13.2). Per crate: cypher-ui 1301, engine lib 488, engine it 385 + 1,
+  doc 136, proto 134, harness 111 + 19 + 68, sync 72. Outside the sandbox: engine it
+  `repos::repos_diffs_terminals` 25 passed and `sync::` (incl. `device_routing`) 50 passed.
+- `npm --prefix pi-runtime test` 619; `scripts/check.sh runtime` green (619 + 7).
+- `scripts/package-pi-runtime.sh` (Node 24.19.0, outside the sandbox): 30 `node --test`
+  invocations, 452 passed, 0 failed/skipped/todo.
+- `release.py validate-runtime` on that package, as `release-pi-runtime.yml` runs it, with
+  `PLATFORMS` narrowed to `macos-arm64` (this Mac builds one platform): "validate-runtime
+  complete: Runtime 1.5.2.6" (`a3-validate-runtime.txt`).
+- apps/edge (scratch copy, the main checkout's `node_modules`): typecheck clean, vitest unit 367,
+  workerd 114.
+- swift-format lint `--strict` over Cypher, CypherTests, CypherUITests clean; CypherTests 787, 0
+  failures (iPhone Air `331FA3F3…`).
+- `check-doc-links.py` clean; `scripts/ci/test_release.py` 73 OK.
+
+### 15.2 Live check
+
+Private dev instance `runtime-polish` in **dev** mode, real Pi harness, the package above served
+locally (manifest copy with `minimumCypherVersion` 0.4.10 for the 0.4.10 dev build) and installed
+by `InstallPi`; Pi chats on a scripted mock provider, Claude chats on the owner's subscription.
+Its own local Edge on **27641**: 27640 was held by another session's Edge. The instance, its
+data, the Edge state and the smoke transcripts were deleted afterwards.
+
+| Item | Result |
+| --- | --- |
+| Needs you card: multi-select, free text, batch (desktop) | **Seen.** Three project routines asking through `ask_user`: ticks Apple + Mango then Submit → the model got "Apple, Mango" (`d04-needs-multi`, `d05-multi-ticked`, `d06-multi-sent`); "Lisbon" typed, Enter → "Lisbon" (`d07`, `d08`); the batch's three stages (macOS + iOS; "Aurora"; Today) → "macOS, iOS / Aurora / Today" (`d09`–`d14`). |
+| Same from the iOS simulator | **Not reached** (time). The CypherDev bundle and the rig were built and installed on `331FA3F3`; the rig now passes `CYPHER_DEV_EDGE_URL` on (commit below). |
+| No literal "✏️ Type custom response…" | **Seen**: multi-select shows "Or write your own" (`d04`), single choice "Write a different answer…" (`d13`). |
+| `/compact` on tiny chats | **Seen** (rows): Pi and Claude both end idle with the info notice "Nothing to compact yet", no failed run; the Claude transcript shows only the `/compact` row (`d17-compact-cc`). The notice itself was not captured on screen. |
+| Model chip on a fresh UI start | **Seen**: after `restart-ui`, "Mock LM 1" (`d23-fresh-ui`) and "Claude Sonnet 5.5 1M" (`d24-fresh-chip-claude`) without opening the picker. |
+| Native picker lists every model; non-Claude pick hands off | **Seen**: Claude tab + the mocklm tab in a native chat's picker (`d19`, `d20`); picking Mock LM 1 and sending → the row says `harness: pi`, `runtime: pi`, notice "Continued on Pi from the earlier conversation", the mock answered with the earlier conversation (`d21`, `d22`, `d23`). |
+| Blocked `/goal` in Needs you | **Partly seen.** `SetChatGoal start` on a routine's session; the mock called `goal_blocked`; the row's ask was `goal:<id>` with objective and reason; `SetChatGoal answer` resumed it and the answer led to `goal_complete`. **Not** in Needs you: that routine's run had ended, and `BotRecords::needs_you` lists a routine's session only while its run is Running (plan sessions always) — the sidebar showed it awaiting input. Card buttons: tested only (window test of §14.6). |
+| Release check on the packaged manifest | **Seen** (`a3-validate-runtime.txt`). |
+
+### 15.3 Found
+
+- Pi workspace routine *threads* (routines without a project) have no `ask_user`
+  (`OWNER_CHAT_TOOLS`): the mock's call failed "Tool ask_user not found". Project routine sessions
+  have it. §12.2 item 4 saw a Claude routine thread ask, so the runtimes differ here.
+- A `QueueCommand run` with prompt `/goal …` sent over RPC to a finished routine session left no
+  trace in the engine log and started no goal; `SetChatGoal start` worked. Not investigated.
+- After a batch stage is answered the Needs you panel slides shut (PR #68's rule) although the
+  next stage arrives as a new item a moment later; the owner reopens it per stage.
+- `pi-runtime/release.json` is still 1.5.2.6, the version already published (`pi-runtime-v1.5.2.6`):
+  the next Runtime release needs a new version.

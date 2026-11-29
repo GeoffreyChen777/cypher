@@ -17,7 +17,8 @@ import XCTest
 ///
 /// For a live app, `CYPHER_SHOT_BUNDLE` (`TEST_RUNNER_CYPHER_SHOT_BUNDLE`) names an
 /// installed bundle to drive instead of the demo build (e.g. the CypherDev bundle
-/// on a local Edge; no `-demo`), and more gestures help: `@tapText:<label part>`
+/// on a local Edge; no `-demo`; `CYPHER_DEV_EDGE_URL` is passed on to it), and more
+/// gestures help: `@tapText:<label part>`
 /// and `@tapValue:<value part>` (`_` for spaces), `@type:<text>` (`_` for
 /// spaces) into the focused field, `@sleep:<seconds>`, `@shot:<name>` (a PNG
 /// mid-sequence) and `@dump:<name>` (the element tree as text).
@@ -38,6 +39,11 @@ final class ScreenshotRigUITests: XCTestCase {
             let bundle = env["CYPHER_SHOT_BUNDLE"]
             let app = bundle.map { XCUIApplication(bundleIdentifier: $0) } ?? XCUIApplication()
             app.launchArguments = (bundle == nil ? ["-demo"] : []) + words.filter { !$0.hasPrefix("@") }
+            // The Dev bundle reads its Edge from its own environment only; pass the
+            // runner's (`TEST_RUNNER_CYPHER_DEV_EDGE_URL`) on, for an Edge on another port.
+            if bundle != nil, let edge = env["CYPHER_DEV_EDGE_URL"] {
+                app.launchEnvironment["CYPHER_DEV_EDGE_URL"] = edge
+            }
             app.launch()
             Thread.sleep(forTimeInterval: settle)
             for gesture in words where gesture.hasPrefix("@") {
