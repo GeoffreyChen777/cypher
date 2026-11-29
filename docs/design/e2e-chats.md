@@ -1304,6 +1304,135 @@ ChatRoom calls, so `WIPES_PER_ALARM` is 3. Not done: account-level key records a
 deleted with an account — the Edge has no account-delete path (the trust chain isn't
 either).
 
+### Step 3: Engine as built (2026-11-29)
+
+What the Rust side settled (commits `056a807e`, `13f0c993` and the test/doc commit after
+them). Clients (step 4) code against the RPCs and shapes below.
+
+**Sync** (`crates/sync`).
+
+- `chat_client::RoomCipher` over a `ChatKeys` source (`write_key`, `read_keys`,
+  `refresh`; answered from a cache, the client may call it under its own lock). The
+  client seals each push when the frame is built (WS and `POST /rows`), so the outbox
+  keeps plaintext and a batch can move rooms; opens every `row` frame with the frame's
+  `batchId` and `device` as binding (refresh once on an unknown key id, then skip: cursor
+  advances, `stats().unreadable_rows` counts it, log `e2e: row failed authentication`);
+  opens the `state` frontier and the downloaded checkpoint and redials a torn pair (also
+  when the frontier didn't open). `ChatClient::connect_sealed_via_transport` dials a room
+  with it. `RoomCipher::seal_checkpoint` gives the body and the `x-chat2-frontier` bytes.
+- Stub: a plaintext client whose `state` carries `stub` imports nothing, sends
+  `ChatEvent::Stubbed`, sets `stats().stubbed` (the durable signal: the event can fire
+  before a subscriber exists) and stops.
+- Store: `cursor_rooms(doc_id, room)` instead of a `room` column: `switch_cursor_room`
+  zeroes the cursor in the same transaction when the room changes, so another room's
+  cursor reads as 0 (same rule as §5.3). The outbox stays room-agnostic (§4.4 "batches
+  move"). `e2e_stubs(doc_id, posted_at)` marks a posted stub.
+- Registry: hello `caps: ["trust", "e2e1"]` (`registry::frames::CAPS`);
+  `RegistryClient::clients()` = the last `state.clients`.
+
+**Doc** (`crates/doc`). `Sealer` (`keys(kind, id, e2e) → RowKeys {read, write}`,
+`new_row(kind, id, inherited, requested) → Option<RowE2e>`) set on `RegistryDoc`.
+Writes seal in `write`/`put_record`/`update_record`/`write_session` (sizes measured
+after sealing); reads unseal in `overlay_row`, so every typed reader is unchanged. A
+row's key row is found in the replica (`chats` own / same id, `bots` by `botId`,
+`memoryStores` own); fields are sealed only when that row's `e2e.state` is `on`.
+Without a write key the sealed fields of a write to an encrypted row are dropped, never
+written plain. §6.2: reads flag plain writes newer than their sealed field;
+`reseal_due()` (run after every chats change) seals them again. New rows: `upsert_chat_with
+(chat, NewRow {from, encrypted})` asks the sealer when the row doesn't exist yet;
+inheritance = parent (`child`), `from` (fork, side chat), workspace (`bot` marker), topic
+or store (`memory` marker). `upsert_bot` asks too. `e2e_stub(chatId, createdAt)` builds
+the stub (fixed peer `0x0e2e574500000001`, one complete assistant message, `meta.epoch =
+2`). Devices row gains `caps`.
+
+**Engine** (`crates/engine/src/e2e/`).
+
+- `Keyring` (per user: `{device_root}/trust/<user>/e2e-keys.json` secret + `e2e-state.json`
+  with the newest verified policy, sticky). Sync = `GET /trust/e2e`, verify against the
+  chain, open an envelope sealed to this device, keep the newest policy; then, as a
+  full-control key holder: rotate when a removal is newer than the newest version's
+  `chainSeq` (`POST /keys`, re-key hook), hand envelopes to members without one, re-sign a
+  policy it had verified whose signer left, and write the default under `auto` when the
+  §8.2 rule holds. Runs on start, on every chain change, on every registry `trust` report
+  and every 5 min. Recovery records are not re-signed automatically (only one this
+  device verified itself could be; left to Settings).
+- `RegistrySealer`: inherited rows are always encrypted (when the key is held); other
+  new rows only while `E2E_NEW_CHATS != off`, by the request, else the policy. A host
+  without the key creates plaintext rows (§10.2). The creating device mints the key, also
+  for a chat it creates on another host (the row is new, so there is no second writer):
+  a deviation from "only the host mints".
+- Rooms (`host/doc_host/chat2_sync.rs`): each dial picks `chat2`, `e2e1` (with
+  `ChatRoomKeys`, refreshed every 30 s and on key-ring changes) or waits for a key
+  (`Locked`); a stubbed `chat2` sends the dial to `e2e1`. The host posts the stub before
+  its first `e2e1` push (retried, then marked). Threshold, bootstrap and topic-seal
+  checkpoints go to `e2e1` sealed.
+- Notification events: `WorkspaceHost::notify_session_event` sends `asking_stand_in`
+  (`requestId`, `askedAt`, `fromChatId`) for an encrypted chat (the one place every event
+  passes; `auth.rs` is unchanged).
+- Relay: `MethodSpec.chat_content` / `noise_only` (`crates/rpc`), every method classified
+  (`NOT_CHAT_CONTENT` lists the rest; a test fails on a new one). `cypher_rpc::PlaintextLink`
+  marks calls on a non-Noise conn; `RelayRpc` refuses `chat_content` calls naming an
+  encrypted chat (`chatId`, any `…ChatId`) or workspace (`botId`), or naming none while
+  this device holds the key, with `e2e_requires_paired: …`; `noise_only` methods always.
+  Gap: a side chat named only by its own ephemeral id isn't recognised as its parent's.
+- Migration (`session/migrations.rs`) refuses a destination device without an envelope
+  for the newest version; a host without the key rejects every command of an encrypted
+  chat with "This device can't read encrypted chats. Unlock it in Settings → Encryption.".
+- Plaintext on the host: runs, `search_history`/`read_history`, memory passes and topic
+  summaries read local docs; Pi runtime and Claude driver call only the engine (no change).
+
+**RPCs** (all forwardable, `noise_only`; passphrase methods also `credentials`).
+Answers are `EncryptionState` unless noted (`crates/proto/src/encryption.rs`):
+
+| Method | Params | Answer |
+|---|---|---|
+| `GetEncryptionState` | — | `EncryptionState` |
+| `WatchEncryptionState` | — | stream of `EncryptionState` |
+| `SetUpEncryption` | `{passphrase}` | mints AK v1 if none (`POST /keys {expect:0}`), then the recovery record (`PUT /recovery`) |
+| `UnlockEncryption` | `{passphrase}` | opens the newest `recovery` envelope; a member then writes its own |
+| `ChangeRecoveryPassphrase` | `{passphrase}` | new record `rev + 1` and envelope |
+| `RotateKeys` | — | mints the next version now, re-keys hosted rows |
+| `AllowDeviceKey` | `{deviceId}` | envelope to a (receive-only) member |
+| `SetNewChatsEncrypted` | `{encrypted}` | new signed policy `rev + 1` |
+| `GetChatEncryption` | `{chatId}` | `ChatEncryption {chatId, encrypted, state?, since?, readable, hostedHere}` |
+
+`EncryptionState` = `{switch: "off"|"manual"|"auto", member, keyHeld, keyVersion?,
+publishedVersion, recoverySet, newChatsEncrypted, policy?: {newChats, since, rev}, ready,
+missing: ["switchNotAuto"|"noAccountKey"|"noRecovery"], devices: [{deviceId, name?, state:
+"canRead"|"waitingForKey"|"receiveOnly"|"olderCypher"|"notInGroup", seenAt?, blocksDefault,
+isSelf}], synced, error?}`. Mutate: `createChat` gains `encrypted?: bool`; `encryptChat
+{chatId}` writes `encryptRequestedAt` (refused while the switch is `off`),
+`cancelEncryptChat {chatId}` clears it; nothing converts yet (step 5).
+
+**Tests.** `crates/sync`: cipher round trips, a sealed join (rows that don't open skipped,
+cursor advanced), torn pair redial, stub dial, per-room cursor; `tests/shipped_decoders.rs`
+(0.4.10 copies). `crates/doc`: sealed chat/session/record rows, no plaintext without a key,
+§6.2 reseal, the stub doc. `crates/engine`: `tests/it/e2e/encrypted_chats.rs` (two engines
+through an in-process Edge, `support/e2e_edge.rs`: e2e1 header checks, stub mode,
+registry proxy; canaries scanned in every stored byte; plaintext chat unchanged; history
+tools; inheritance; rotation; keyless host; migration; stand-in asking; recovery unlock),
+`rpc/relay.rs` guard test. **The §14.3 canary check ran once against `wrangler dev`** (the
+canary Worker, port 27652, private state): `tests/it/e2e/live_edge.rs` (`--ignored`,
+`CYPHER_E2E_LIVE_EDGE`) set up keys on the real TrustRoom, synced an encrypted chat between
+two engines through real `e2e1` rooms (sealed checkpoint accepted by the header check),
+wrote title, messages, a child task, workspace name and instructions, a plan, a topic
+summary and a decision with canaries; `scripts/canary-scan.mjs` found none of them in 16
+Durable Objects, and found the plaintext control chat's canary (raw, checkpoint, doc).
+Memory writes were not in the script (stores are encrypted with conversion, §9.5).
+
+**Seen on the real Edge:** a chat room claimed by one user answers 403 to another, and
+`wrangler dev` crashed ("Can't read from request stream after response has been sent")
+right after a 403 to `POST /e2e1/:id/rows` whose body the Worker hadn't read: local-dev
+only as far as checked, for the Edge side to look at.
+
+**Left for step 4:** the clients' UI and Swift side; `apps/cypher` `e2e_cli.rs`; the
+"encryption state can't be confirmed" downgrade check (the host answers
+`GetChatEncryption`; no client asks yet); a lock mark needs the chat list to carry
+`encrypted` (the proto `Chat` has no `e2e` field yet; the engine reads it from the replica).
+**Left for step 5:** conversion (`encryptChat` is only a request), memory stores (§9.5),
+persisting the per-row seen keys (they live in memory), the 2³⁰-seal re-key counter
+across sessions.
+
 ### Step 4: clients
 
 - Desktop: Settings → Encryption (`crates/ui/src/settings/encryption.rs`), device key status

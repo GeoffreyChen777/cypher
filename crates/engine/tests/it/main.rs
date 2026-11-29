@@ -44,6 +44,7 @@ mod repos {
 /// End-to-end encrypted chats (docs/design/e2e-chats.md).
 mod e2e {
     mod encrypted_chats;
+    mod live_edge;
 }
 
 /// What becomes of a whole chat: forks, moves between projects, Side Chats.

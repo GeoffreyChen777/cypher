@@ -252,8 +252,19 @@ async fn the_history_tools_read_an_encrypted_chat_on_its_host() {
         .write_user_message("m-history", "The flaky test is invoice_rounding", 1_000)
         .unwrap();
     let client = cypher_rpc::memory_client(a.core.rpc_service());
-    // The search index is filled in the background from saved copies.
+    // The search index is filled in the background from saved copies, and
+    // a copy counts once the room took it (the chat2 lineage, epoch 2).
+    wait_for(
+        || edge.room_rows("e2e1/c-1") >= 1,
+        "the sealed rows reach the room",
+    )
+    .await;
     a.core.doc_host.flush_all();
+    // A registry change runs an index pass now (else the next rescan).
+    a.core
+        .workspace
+        .rename_chat("c-1", "c-1 work, saved")
+        .unwrap();
     let mut found = String::new();
     for _ in 0..600 {
         found = memory_call(
@@ -262,12 +273,14 @@ async fn the_history_tools_read_an_encrypted_chat_on_its_host() {
             serde_json::json!({ "query": "invoice_rounding" }),
         )
         .await;
-        if found.contains("c-1") && !found.contains("no copy on this device") {
+        if found.contains("user: The flaky test is invoice_rounding") {
             break;
         }
+
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(found.contains("c-1"), "{found}");
+    assert!(found.contains("- c-1 "), "{found}");
+    assert!(found.contains("invoice_rounding"), "{found}");
     let read = memory_call(
         &client,
         "read_history",
