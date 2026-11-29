@@ -261,8 +261,8 @@ impl PiRuntimeManager {
     /// background path used to activate a new bundle (and enable its new
     /// packages in `settings.json`) while the harness kept serving the model
     /// catalog and parked children of the previous version until the engine
-    /// restarted — on a long-running Linux host that hid pi-claude-bridge's
-    /// models even though Providers reported the Claude CLI as connected.
+    /// restarted — on a long-running Linux host that hid a newly bundled
+    /// provider's models even though Providers reported it connected.
     pub fn spawn_reload_on_install<F, Fut>(&self, reload: F) -> tokio::task::JoinHandle<()>
     where
         F: FnMut() -> Fut + Send + 'static,
@@ -306,7 +306,8 @@ impl PiRuntimeManager {
                 tokio::time::sleep(INITIAL_CHECK_DELAY).await;
                 loop {
                     let ok = self.check_updates().await;
-                    tokio::time::sleep(if ok { CHECK_INTERVAL } else { CHECK_RETRY }).await;
+                    let soon = !ok || lacks_claude_driver(&self.inner.paths);
+                    tokio::time::sleep(if soon { CHECK_RETRY } else { CHECK_INTERVAL }).await;
                 }
             } => {}
         }
@@ -754,6 +755,15 @@ const CYPHER_EXTENSIONS: &[&str] = &[
     "cypher-codemode.ts",
     "cypher-permissions.ts",
     "cypher-file-references.ts",
+    // Subagents on the shared Cypher tool (docs/design/runtimes.md §15.15), in
+    // place of the pi-agent-squad package of Runtimes up to 1.5.2.6.
+    "cypher-subagents.ts",
+    // The goal tools of the engine's `/goal` (docs/design/commands.md §3.4),
+    // in place of the pi-goal package of Runtimes up to 1.5.2.6.
+    "cypher-goal.ts",
+    // `ask_user`, one Cypher definition for both runtimes (docs/design/commands.md
+    // §4), in place of the pi-ask-user package of Runtimes up to 1.5.2.6.
+    "cypher-ask-user.ts",
 ];
 
 fn initialize_agent(paths: &PiRuntimePaths, runtime: &Path) -> Result<(), String> {
@@ -974,6 +984,21 @@ fn prune_stale_managed_packages(paths: &PiRuntimePaths, runtime: &Path) -> Resul
     let temporary = settings.with_extension("json.tmp");
     std::fs::write(&temporary, bytes).map_err(|err| err.to_string())?;
     std::fs::rename(temporary, settings).map_err(|err| err.to_string())
+}
+
+/// An installed Runtime this desktop cannot run Claude chats on: it predates
+/// the Claude runtime's driver (1.5.2.6 and older). Since phase 4b nothing
+/// else runs them (docs/design/runtimes.md §15.14), so the update check runs
+/// every [`CHECK_RETRY`] instead of every [`CHECK_INTERVAL`] until one with
+/// the driver installs (the 4b desktop must be published before that Runtime,
+/// whose `minimumCypherVersion` excludes the bridge's desktops).
+fn lacks_claude_driver(paths: &PiRuntimePaths) -> bool {
+    paths.installed()
+        && !paths
+            .current
+            .join(cypher_harness::claude::DRIVER_ENTRY[0])
+            .join(cypher_harness::claude::DRIVER_ENTRY[1])
+            .is_file()
 }
 
 /// True when a status transition means a different Runtime bundle is now
@@ -1304,13 +1329,13 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let paths = PiRuntimePaths::for_data_dir(temp.path());
         let search = paths.current.join("npm/node_modules/pi-web-search");
-        let bridge = paths.current.join("npm/node_modules/pi-claude-bridge");
+        let bridge = paths.current.join("npm/node_modules/pi-example-provider");
         std::fs::create_dir_all(&search).unwrap();
         std::fs::create_dir_all(&bridge).unwrap();
         std::fs::write(search.join("package.json"), r#"{"name":"pi-web-search"}"#).unwrap();
         std::fs::write(
             bridge.join("package.json"),
-            r#"{"name":"pi-claude-bridge"}"#,
+            r#"{"name":"pi-example-provider"}"#,
         )
         .unwrap();
         std::fs::create_dir_all(&paths.agent_dir).unwrap();
@@ -1332,7 +1357,7 @@ mod tests {
                 pi_version: "0.85.1".into(),
                 plugins: BTreeMap::from([
                     ("pi-web-search".into(), "1.4.0".into()),
-                    ("pi-claude-bridge".into(), "0.7.0".into()),
+                    ("pi-example-provider".into(), "0.7.0".into()),
                 ]),
             })
             .unwrap(),
@@ -1354,7 +1379,10 @@ mod tests {
         assert_eq!(listed[1].as_str(), Some(bridge.to_str().unwrap()));
         assert_eq!(
             read_offered_packages(&paths),
-            BTreeSet::from(["pi-web-search".to_string(), "pi-claude-bridge".to_string()])
+            BTreeSet::from([
+                "pi-web-search".to_string(),
+                "pi-example-provider".to_string()
+            ])
         );
 
         // The user removes the bridge afterwards: later boots respect that.
@@ -1370,9 +1398,9 @@ mod tests {
         assert_eq!(packages(&paths).len(), 1);
 
         // A newer bundle with one more package offers only that package.
-        let squad = paths.current.join("npm/node_modules/pi-agent-squad");
-        std::fs::create_dir_all(&squad).unwrap();
-        std::fs::write(squad.join("package.json"), r#"{"name":"pi-agent-squad"}"#).unwrap();
+        let codex = paths.current.join("npm/node_modules/pi-codex-tools");
+        std::fs::create_dir_all(&codex).unwrap();
+        std::fs::write(codex.join("package.json"), r#"{"name":"pi-codex-tools"}"#).unwrap();
         std::fs::write(
             paths.current.join("runtime.json"),
             serde_json::to_vec(&InstalledRuntime {
@@ -1380,8 +1408,8 @@ mod tests {
                 pi_version: "0.85.2".into(),
                 plugins: BTreeMap::from([
                     ("pi-web-search".into(), "1.4.0".into()),
-                    ("pi-claude-bridge".into(), "0.7.0".into()),
-                    ("pi-agent-squad".into(), "0.8.5".into()),
+                    ("pi-example-provider".into(), "0.7.0".into()),
+                    ("pi-codex-tools".into(), "0.4.1".into()),
                 ]),
             })
             .unwrap(),
@@ -1390,7 +1418,7 @@ mod tests {
         reconcile_bundled_packages(&paths, &paths.current).unwrap();
         let listed = packages(&paths);
         assert_eq!(listed.len(), 2);
-        assert_eq!(listed[1].as_str(), Some(squad.to_str().unwrap()));
+        assert_eq!(listed[1].as_str(), Some(codex.to_str().unwrap()));
 
         // Devin's package waits for a Devin sign-in instead.
         let devin = paths.current.join("npm/node_modules/@buyong/pi-devin");
@@ -1403,8 +1431,8 @@ mod tests {
                 pi_version: "0.85.2".into(),
                 plugins: BTreeMap::from([
                     ("pi-web-search".into(), "1.4.0".into()),
-                    ("pi-claude-bridge".into(), "0.7.0".into()),
-                    ("pi-agent-squad".into(), "0.8.5".into()),
+                    ("pi-example-provider".into(), "0.7.0".into()),
+                    ("pi-codex-tools".into(), "0.4.1".into()),
                     ("@buyong/pi-devin".into(), "0.1.16".into()),
                 ]),
             })
@@ -1481,5 +1509,225 @@ mod tests {
                     .to_string(),
             ])
         );
+    }
+
+    /// D5 (docs/design/runtimes.md §15.15): a Runtime that carries
+    /// `cypher-subagents.ts` instead of pi-agent-squad, activating over one
+    /// with the squad, drops the squad from `settings.json` and registers the
+    /// extension, so a Pi process never loads both (they register the same
+    /// tools and commands).
+    #[test]
+    fn the_squad_gives_way_to_the_subagents_extension() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PiRuntimePaths::for_data_dir(temp.path());
+        let managed = paths.current.join("npm/node_modules");
+        for name in ["pi-agent-squad", "pi-ask-user"] {
+            std::fs::create_dir_all(managed.join(name)).unwrap();
+            std::fs::write(managed.join(name).join("package.json"), "{}").unwrap();
+        }
+        let next = temp.path().join("next-runtime");
+        std::fs::create_dir_all(next.join("npm/node_modules/pi-ask-user")).unwrap();
+        std::fs::write(next.join("npm/node_modules/pi-ask-user/package.json"), "{}").unwrap();
+        std::fs::create_dir_all(next.join("extensions")).unwrap();
+        std::fs::write(
+            next.join("extensions/cypher-subagents.ts"),
+            "export default () => {};",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&paths.agent_dir).unwrap();
+        let packages =
+            ["pi-agent-squad", "pi-ask-user"].map(|name| managed.join(name).display().to_string());
+        std::fs::write(
+            paths.agent_dir.join("settings.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "packages": packages,
+                "extensions": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        prune_stale_managed_packages(&paths, &next).unwrap();
+        initialize_agent(&paths, &next).unwrap();
+
+        let settings: Value =
+            serde_json::from_slice(&std::fs::read(paths.agent_dir.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            settings["packages"],
+            serde_json::json!([managed.join("pi-ask-user").display().to_string()])
+        );
+        assert_eq!(
+            settings["extensions"],
+            serde_json::json!([paths
+                .current
+                .join("extensions/cypher-subagents.ts")
+                .display()
+                .to_string()])
+        );
+    }
+
+    /// `/goal` in the engine (docs/design/commands.md §3.9): a Runtime that
+    /// carries `cypher-goal.ts` instead of pi-goal, activating over one with
+    /// pi-goal, drops pi-goal from `settings.json` and registers the
+    /// extension, so no Pi process has two sets of goal tools.
+    #[test]
+    fn pi_goal_gives_way_to_the_goal_extension() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PiRuntimePaths::for_data_dir(temp.path());
+        let managed = paths.current.join("npm/node_modules/@narumitw/pi-goal");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::write(managed.join("package.json"), "{}").unwrap();
+        let next = temp.path().join("next-runtime");
+        std::fs::create_dir_all(next.join("extensions")).unwrap();
+        std::fs::write(
+            next.join("extensions/cypher-goal.ts"),
+            "export default () => {};",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&paths.agent_dir).unwrap();
+        std::fs::write(
+            paths.agent_dir.join("settings.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "packages": [managed.display().to_string(), "npm:someone-else"],
+                "extensions": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        prune_stale_managed_packages(&paths, &next).unwrap();
+        initialize_agent(&paths, &next).unwrap();
+
+        let settings: Value =
+            serde_json::from_slice(&std::fs::read(paths.agent_dir.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            settings["packages"],
+            serde_json::json!(["npm:someone-else"])
+        );
+        assert_eq!(
+            settings["extensions"],
+            serde_json::json!([paths
+                .current
+                .join("extensions/cypher-goal.ts")
+                .display()
+                .to_string()])
+        );
+    }
+
+    /// `ask_user` as one Cypher tool (docs/design/commands.md §4): a Runtime
+    /// that carries `cypher-ask-user.ts` instead of pi-ask-user, activating
+    /// over one with pi-ask-user, drops the package from `settings.json` and
+    /// registers the extension, so no Pi process has two `ask_user` tools.
+    #[test]
+    fn pi_ask_user_gives_way_to_the_ask_user_extension() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PiRuntimePaths::for_data_dir(temp.path());
+        let managed = paths.current.join("npm/node_modules/pi-ask-user");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::write(managed.join("package.json"), "{}").unwrap();
+        let next = temp.path().join("next-runtime");
+        std::fs::create_dir_all(next.join("extensions")).unwrap();
+        std::fs::write(
+            next.join("extensions/cypher-ask-user.ts"),
+            "export default () => {};",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&paths.agent_dir).unwrap();
+        std::fs::write(
+            paths.agent_dir.join("settings.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "packages": [managed.display().to_string(), "npm:someone-else"],
+                "extensions": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        prune_stale_managed_packages(&paths, &next).unwrap();
+        initialize_agent(&paths, &next).unwrap();
+
+        let settings: Value =
+            serde_json::from_slice(&std::fs::read(paths.agent_dir.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            settings["packages"],
+            serde_json::json!(["npm:someone-else"])
+        );
+        assert_eq!(
+            settings["extensions"],
+            serde_json::json!([paths
+                .current
+                .join("extensions/cypher-ask-user.ts")
+                .display()
+                .to_string()])
+        );
+    }
+
+    /// Phase 4b (docs/design/runtimes.md §15.14): a Runtime without
+    /// pi-claude-bridge and pi-web-search-claude-bridge activating over one
+    /// that had them drops both from `settings.json` (the retired-package
+    /// rule), so no Pi process loads a bridge left on disk.
+    #[test]
+    fn the_bridge_packages_leave_settings_when_a_runtime_without_them_activates() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PiRuntimePaths::for_data_dir(temp.path());
+        let managed = paths.current.join("npm/node_modules");
+        let names = [
+            "pi-claude-bridge",
+            "pi-web-search-claude-bridge",
+            "pi-web-search",
+        ];
+        for name in names {
+            std::fs::create_dir_all(managed.join(name)).unwrap();
+            std::fs::write(managed.join(name).join("package.json"), "{}").unwrap();
+        }
+        let next = temp.path().join("next-runtime");
+        std::fs::create_dir_all(next.join("npm/node_modules/pi-web-search")).unwrap();
+        std::fs::write(
+            next.join("npm/node_modules/pi-web-search/package.json"),
+            "{}",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&paths.agent_dir).unwrap();
+        std::fs::write(
+            paths.agent_dir.join("settings.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "packages": names.map(|name| managed.join(name).display().to_string()),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        prune_stale_managed_packages(&paths, &next).unwrap();
+        let settings: Value =
+            serde_json::from_slice(&std::fs::read(paths.agent_dir.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            settings["packages"],
+            serde_json::json!([managed.join("pi-web-search").display().to_string()])
+        );
+    }
+
+    /// A Runtime without the Claude runtime's driver is checked for its
+    /// update every 30 minutes, one with it at the usual 6 hours.
+    #[test]
+    fn a_runtime_without_the_claude_driver_is_checked_for_its_update_sooner() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = PiRuntimePaths::for_data_dir(temp.path());
+        assert!(!lacks_claude_driver(&paths), "nothing installed yet");
+        for file in [
+            paths.executable.clone(),
+            paths.package_dir.join("package.json"),
+            paths.current.join("runtime.json"),
+        ] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "{}").unwrap();
+        }
+        assert!(paths.installed());
+        assert!(lacks_claude_driver(&paths), "1.5.2.6 and older");
+        std::fs::create_dir_all(paths.current.join("claude-driver")).unwrap();
+        std::fs::write(paths.current.join("claude-driver/main.mjs"), "").unwrap();
+        assert!(!lacks_claude_driver(&paths));
     }
 }

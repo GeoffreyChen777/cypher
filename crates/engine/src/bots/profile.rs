@@ -112,6 +112,9 @@ pub fn tools_for(marker: &cypher_proto::BotChat, bot: Option<&Bot>) -> Vec<Strin
         let owner_chat = marker
             .is_owner_chat()
             .then_some(OWNER_CHAT_TOOLS.as_slice());
+        // `ask_user` wherever a question waits for the owner: the rule that
+        // decides whether a run's question waits or fails decides the tool.
+        let asks = may_ask_owner(marker).then_some(ASK_USER_TOOL);
         for tool in work::work_tools(marker, bot)
             .into_iter()
             .chain(memory::memory_tools(marker, bot))
@@ -119,6 +122,17 @@ pub fn tools_for(marker: &cypher_proto::BotChat, bot: Option<&Bot>) -> Vec<Strin
             .chain(activity::activity_tools(marker))
             .chain(network::network_tools(marker, bot))
             .chain(owner_chat.into_iter().flatten().copied())
+            .chain(asks)
+            // Decisions (docs/design/workspace-segments.md §6): the
+            // workspace's own chat only.
+            .chain(
+                marker
+                    .is_owner_chat()
+                    .then_some(cypher_proto::BOT_DECISION_TOOLS.as_slice())
+                    .into_iter()
+                    .flatten()
+                    .copied(),
+            )
         {
             if !tools.iter().any(|t| t == tool) {
                 tools.push(tool.to_string());
@@ -137,17 +151,40 @@ pub fn tools_for(marker: &cypher_proto::BotChat, bot: Option<&Bot>) -> Vec<Strin
 ///   is `direct`), and a run whose allowlist names neither starts without
 ///   MCP at all (the pi harness passes `--no-mcp`).
 /// - `web_search` and `url_context` (pi-web-search) read the web.
-/// - `ask_user` (pi-ask-user) asks the owner, who is watching this chat.
 ///
 /// What they read is untrusted: memory's taint rule holds the run's writes
 /// for review after a web or MCP call, scripts' nested calls included.
-pub const OWNER_CHAT_TOOLS: [&str; 5] = [
+/// (`ask_user` follows [`may_ask_owner`] instead.)
+pub const OWNER_CHAT_TOOLS: [&str; 4] = [
     cypher_proto::view::CODEMODE_TOOL,
     cypher_proto::view::TOOL_SEARCH_TOOL,
     "web_search",
     "url_context",
-    "ask_user",
 ];
+
+/// Cypher's question tool (docs/design/commands.md §4), which every plain
+/// session has.
+pub const ASK_USER_TOOL: &str = "ask_user";
+
+/// Whether a bot thread's questions reach its owner, so its run may ask
+/// them ([`ASK_USER_TOOL`]): the owner's own chat (they are watching it) and
+/// a routine's thread (its questions wait in Needs you, as a project
+/// routine's session's do). Not an orchestration thread, which is
+/// unattended ([`is_unattended`]: a question fails its work), nor a peer's,
+/// which answers someone else (nor a closed topic, which never runs).
+pub fn may_ask_owner(marker: &cypher_proto::BotChat) -> bool {
+    !unattended_thread(marker)
+        && match marker.origin {
+            BotOrigin::Owner => marker.is_main(),
+            BotOrigin::Routine => true,
+            BotOrigin::Peer => false,
+        }
+}
+
+/// A thread nobody watches ([`is_unattended`]).
+fn unattended_thread(marker: &cypher_proto::BotChat) -> bool {
+    matches!(marker.thread, BotThread::Work { .. })
+}
 
 /// The permission level a bot thread's run spawns with, decided by the
 /// engine whatever the chat row says: workspace-write for an owner thread
@@ -165,9 +202,7 @@ pub fn run_sandbox(workspace: &WorkspaceHost, chat: &Chat) -> Option<SandboxLeve
 /// Routine threads and project routine sessions instead wait for their
 /// owner in Needs you, on both scheduled and manual runs.
 pub fn is_unattended(_workspace: &WorkspaceHost, chat: &Chat) -> bool {
-    chat.bot
-        .as_ref()
-        .is_some_and(|marker| matches!(marker.thread, BotThread::Work { .. }))
+    chat.bot.as_ref().is_some_and(unattended_thread)
 }
 
 /// An unattended run the engine stopped because it asked for input. The
@@ -240,6 +275,7 @@ mod tests {
             bot,
             memory: None,
             started_by: None,
+            runtime: None,
         }
     }
 
@@ -258,6 +294,7 @@ mod tests {
             created_at: DateTime::from_timestamp_millis(0).unwrap(),
             plans: Default::default(),
             session_choice: Default::default(),
+            topics: Default::default(),
         }
     }
 
@@ -293,28 +330,47 @@ mod tests {
             let tools = tools_for(&marker, Some(&bot));
             OWNER_CHAT_TOOLS.map(|tool| tools.iter().any(|t| t == tool))
         };
-        assert_eq!(reaches(BotChat::owner("b1")), [true; 5]);
+        let asks = |marker: BotChat| {
+            tools_for(&marker, Some(&bot))
+                .iter()
+                .any(|t| t == ASK_USER_TOOL)
+        };
+        assert_eq!(reaches(BotChat::owner("b1")), [true; 4]);
+        assert!(asks(BotChat::owner("b1")));
         let work = BotThread::Work {
             work_id: "w1".into(),
         };
         assert_eq!(
-            reaches(BotChat::thread("b1", BotOrigin::Owner, work)),
-            [false; 5]
+            reaches(BotChat::thread("b1", BotOrigin::Owner, work.clone())),
+            [false; 4]
+        );
+        assert!(
+            !asks(BotChat::thread("b1", BotOrigin::Owner, work)),
+            "orchestration is unattended"
         );
         let routine = BotThread::Routine {
             routine_id: "r1".into(),
         };
         assert_eq!(
-            reaches(BotChat::thread("b1", BotOrigin::Routine, routine)),
-            [false; 5]
+            reaches(BotChat::thread("b1", BotOrigin::Routine, routine.clone())),
+            [false; 4]
         );
+        // A routine's thread asks its owner, who answers in Needs you, as a
+        // project routine's session does (commands.md §16).
+        assert!(asks(BotChat::thread("b1", BotOrigin::Routine, routine)));
         let peer = BotThread::Peer {
             connection_id: "cn".into(),
         };
         assert_eq!(
-            reaches(BotChat::thread("b1", BotOrigin::Peer, peer)),
-            [false; 5]
+            reaches(BotChat::thread("b1", BotOrigin::Peer, peer.clone())),
+            [false; 4]
         );
+        assert!(!asks(BotChat::thread("b1", BotOrigin::Peer, peer)));
+        assert!(!asks(BotChat::thread(
+            "b1",
+            BotOrigin::Owner,
+            BotThread::Segment
+        )));
         // A deleted bot's thread keeps only the read tools.
         assert!(
             !tools_for(&BotChat::owner("b1"), None)
@@ -449,6 +505,7 @@ mod tests {
             permission: kind.map(|kind| cypher_proto::PermissionPrompt {
                 kind,
                 tool_call_id: None,
+                card: None,
             }),
             asked_by: None,
         };
@@ -516,6 +573,18 @@ mod tests {
                 assert!(err.to_string().contains("Slash commands aren't available"));
             }
             refuse_widening_command(&thread, "what changed? a/b").expect("plain prompts run");
+        }
+        // A project routine's session runs as a plain session: every
+        // command, `/goal` included (its own rules decide, commands.md §16).
+        let session = chat(Some(BotChat::thread(
+            "b1",
+            BotOrigin::Routine,
+            BotThread::RoutineSession {
+                routine_id: "r1".into(),
+            },
+        )));
+        for prompt in ["/goal x", "/compact", "/scripts on"] {
+            refuse_widening_command(&session, prompt).expect("a routine session runs it");
         }
     }
 }

@@ -34,7 +34,7 @@ use crate::attachments::{self, StagedAttachment};
 use crate::kit::motion;
 use crate::kit::theme::{MonoStyled, Theme};
 use crate::pickers::Pickers;
-use crate::state::{AppState, EngineHandle, Indicator};
+use crate::state::{AppState, EngineHandle};
 use crate::widgets::text_input::{ChipTooltip, TextInput, TextInputEvent};
 pub mod context_ring;
 mod layout;
@@ -45,7 +45,9 @@ pub use wizard::*;
 mod mentions;
 pub use mentions::*;
 mod comments;
+pub(crate) mod goal;
 pub mod permission_card;
+pub(crate) mod permission_draw;
 pub(crate) mod question_card;
 mod render;
 mod send;
@@ -661,6 +663,8 @@ pub struct Composer {
     slash_modes: Option<(Option<String>, PiSessionModes)>,
     slash_modes_task: Option<Task<()>>,
     slash_modes_request: u64,
+    /// The selected chat's goal strip (docs/design/commands.md §3.8).
+    goal: goal::GoalState,
     current_key: String,
     /// The resting placeholder last put in the input ([`Self::idle_placeholder`]).
     shown_placeholder: SharedString,
@@ -746,6 +750,9 @@ pub struct Composer {
     /// chrome, which the body yields room to.
     wizard_total_height: Rc<std::cell::Cell<f32>>,
     wizard_body_height: Rc<std::cell::Cell<f32>>,
+    /// The permission card whose fold is open (its request, page and part
+    /// key): a new request starts folded.
+    permission_fold: Option<Arc<str>>,
     /// Set on every session/route change: flips committed before this instant
     /// SNAP instead of morphing (see [`ROUTE_SNAP_MS`]).
     route_snap_until: Option<Instant>,
@@ -1045,6 +1052,7 @@ impl Composer {
             slash_modes: None,
             slash_modes_task: None,
             slash_modes_request: 0,
+            goal: Default::default(),
             slash_generation: 0,
             current_key,
             shown_placeholder: "Do anything…".into(),
@@ -1081,6 +1089,7 @@ impl Composer {
             available_height: None,
             wizard_total_height: Rc::default(),
             wizard_body_height: Rc::default(),
+            permission_fold: None,
             route_snap_until: None,
             _observe: observe,
             _pickers_observe: pickers_observe,

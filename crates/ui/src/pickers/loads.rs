@@ -2,7 +2,72 @@
 
 use super::*;
 
+/// The harness whose `ListModels` answers for `harness`: a `claude-code`
+/// chat's models are Pi's Claude-subscription rows ([`native_claude_models`]).
+pub(super) fn catalog_harness(harness: HarnessId) -> HarnessId {
+    match harness {
+        HarnessId::ClaudeCode => HarnessId::Pi,
+        other => other,
+    }
+}
+
+/// How long a failed catalog load waits before it is tried again on its own:
+/// 2 s, doubling to a minute. The chip names its model from these lists, so a
+/// load that failed while the host was still starting (its Runtime
+/// installing, Pi slow to list) must not wait for the picker to be opened
+/// (docs/design/commands.md §14.3).
+pub fn catalog_retry_delay(attempts: u32) -> std::time::Duration {
+    let doubling = 2u64 << attempts.saturating_sub(1).min(5);
+    std::time::Duration::from_secs(doubling.min(60))
+}
+
+/// The catalog loads that failed: the harness list (`None`) and each
+/// harness's models, with how often and until when.
+#[derive(Default)]
+pub(super) struct CatalogRetries {
+    failed: HashMap<Option<HarnessId>, (u32, std::time::Instant)>,
+}
+
+impl CatalogRetries {
+    /// A load of `slot` failed at `now`: how long until it may run again.
+    pub(super) fn failed(
+        &mut self,
+        slot: Option<HarnessId>,
+        now: std::time::Instant,
+    ) -> std::time::Duration {
+        let entry = self.failed.entry(slot).or_insert((0, now));
+        entry.0 = entry.0.saturating_add(1);
+        let delay = catalog_retry_delay(entry.0);
+        entry.1 = now + delay;
+        delay
+    }
+
+    /// Whether a failed `slot` may load again at `now` (one that never
+    /// failed may).
+    pub(super) fn due(&self, slot: Option<HarnessId>, now: std::time::Instant) -> bool {
+        self.failed.get(&slot).is_none_or(|(_, at)| now >= *at)
+    }
+
+    pub(super) fn succeeded(&mut self, slot: Option<HarnessId>) {
+        self.failed.remove(&slot);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.failed.clear();
+    }
+}
+
 impl Pickers {
+    /// Render again once a failed load's wait is over, so the eager loads
+    /// in [`Pickers::render`] try it again.
+    fn wake_after(&self, delay: std::time::Duration, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            this.update(cx, |_, cx| cx.notify()).ok();
+        })
+        .detach();
+    }
+
     pub(super) fn ensure_harnesses(&mut self, force: bool, cx: &mut Context<Self>) {
         self.sync_catalog_owner(cx);
         // Non-forced (the render loop's eager kick) only loads from Idle: an
@@ -16,7 +81,9 @@ impl Pickers {
         let reload = match self.harnesses {
             Loadable::Idle => true,
             Loadable::Loading => false,
-            Loadable::Ready(_) | Loadable::Error(_) => force,
+            Loadable::Ready(_) => force,
+            // A failure is retried on its own once its wait is over.
+            Loadable::Error(_) => force || self.retries.due(None, std::time::Instant::now()),
         };
         if !reload {
             return;
@@ -52,6 +119,12 @@ impl Pickers {
                     },
                     Err(err) => Loadable::Error(err.to_string()),
                 };
+                if matches!(pickers.harnesses, Loadable::Error(_)) {
+                    let delay = pickers.retries.failed(None, std::time::Instant::now());
+                    pickers.wake_after(delay, cx);
+                } else {
+                    pickers.retries.succeeded(None);
+                }
                 pickers.prefetch_models(cx);
                 cx.notify();
             })
@@ -71,8 +144,9 @@ impl Pickers {
         };
         // The committed chat's harness may be outside the offered set (e.g.
         // disabled after the chat was created) — its models still matter.
-        // Retired harnesses have no driver to list models from.
-        if let Some(effective) = self.effective_harness(cx)
+        // Retired harnesses have no driver to list models from. A Claude
+        // chat's models come from Pi's catalog ([`native_claude_models`]).
+        if let Some(effective) = self.effective_harness(cx).map(catalog_harness)
             && matches!(effective, HarnessId::Pi | HarnessId::Mock)
             && !targets.contains(&effective)
         {
@@ -84,13 +158,17 @@ impl Pickers {
     }
 
     pub(super) fn ensure_models(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
-        // Absent or Idle only — same render-loop hazard as `ensure_harnesses`;
-        // the retry row clears the map to re-arm.
-        if self
-            .models
-            .get(&harness)
-            .is_some_and(|slot| !matches!(slot, Loadable::Idle))
-        {
+        // The `claude-code` slot is filled from Pi's list (`load_models`).
+        let harness = catalog_harness(harness);
+        // Absent or Idle, or failed and its wait over ([`CatalogRetries`]) —
+        // same render-loop hazard as `ensure_harnesses`; the retry row
+        // clears the map to re-arm at once.
+        let due = self.retries.due(Some(harness), std::time::Instant::now());
+        if self.models.get(&harness).is_some_and(|slot| match slot {
+            Loadable::Idle => false,
+            Loadable::Error(_) => !due,
+            Loadable::Loading | Loadable::Ready(_) => true,
+        }) {
             return;
         }
         if self.engine(cx).is_none() {
@@ -111,10 +189,28 @@ impl Pickers {
             .iter()
             .filter(|(_, slot)| matches!(slot, Loadable::Ready(_)))
             .map(|(harness, _)| *harness)
+            .filter(|harness| catalog_harness(*harness) == *harness)
             .collect();
         for harness in ready {
             self.load_models(harness, cx);
         }
+    }
+
+    /// Store a loaded list; Pi's also names a Claude chat's models
+    /// ([`native_claude_models`]). Returns the slot's previous value.
+    pub(super) fn store_models(
+        &mut self,
+        harness: HarnessId,
+        loaded: Loadable<Vec<Model>>,
+    ) -> Option<Loadable<Vec<Model>>> {
+        if harness == HarnessId::Pi {
+            let native = match &loaded {
+                Loadable::Ready(models) => Loadable::Ready(native_claude_models(models)),
+                other => other.clone(),
+            };
+            self.models.insert(HarnessId::ClaudeCode, native);
+        }
+        self.models.insert(harness, loaded)
     }
 
     /// A refresh that failed must not replace rows the user can still pick
@@ -168,25 +264,50 @@ impl Pickers {
                 if Self::keeps_current_rows(pickers.models.get(&harness), &loaded) {
                     return;
                 }
+                match &loaded {
+                    Loadable::Error(_) => {
+                        let delay = pickers
+                            .retries
+                            .failed(Some(harness), std::time::Instant::now());
+                        pickers.wake_after(delay, cx);
+                    }
+                    _ => pickers.retries.succeeded(Some(harness)),
+                }
                 if let Loadable::Ready(models) = &loaded {
-                    let fresh = models
+                    // Remembered under every id a chat's row may name them
+                    // by: a Claude chat's are the Claude Code ids, so its
+                    // chip has its name at the next start before any load.
+                    let mut named: Vec<(String, String)> = models
                         .iter()
-                        .any(|m| pickers.defaults.label_for(&m.id) != Some(m.label.as_str()));
+                        .map(|m| (m.id.clone(), m.label.clone()))
+                        .collect();
+                    if harness == HarnessId::Pi {
+                        named.extend(
+                            native_claude_models(models)
+                                .into_iter()
+                                .map(|m| (m.id, m.label)),
+                        );
+                    }
+                    let fresh = named
+                        .iter()
+                        .any(|(id, label)| pickers.defaults.label_for(id) != Some(label.as_str()));
                     if fresh {
                         pickers.update_defaults(|defaults| {
                             defaults.remember_labels(
-                                models.iter().map(|m| (m.id.as_str(), m.label.as_str())),
+                                named
+                                    .iter()
+                                    .map(|(id, label)| (id.as_str(), label.as_str())),
                             );
                         });
                     }
                 }
-                let previous = pickers.models.insert(harness, loaded);
+                let previous = pickers.store_models(harness, loaded);
                 // A list that landed while its popover is open re-anchors the
                 // keyboard highlight onto the selected row (it sat at 0 while
                 // loading). A revalidation that confirmed the same rows leaves
                 // the user's arrow-key position alone.
                 if pickers.open_kind() == Some(PickerKind::HarnessModel)
-                    && pickers.effective_harness(cx) == Some(harness)
+                    && pickers.effective_harness(cx).map(catalog_harness) == Some(harness)
                     && Self::rows_changed(previous.as_ref(), pickers.models.get(&harness))
                 {
                     pickers.active = pickers.selected_model_index(cx);

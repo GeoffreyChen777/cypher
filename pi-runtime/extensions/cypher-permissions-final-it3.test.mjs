@@ -7,11 +7,11 @@ import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { after, test } from "node:test";
 
-import { Permissions } from "./cypher-permissions/core.ts";
-import { LOCAL_CONSUMERS, OWN_CREDENTIAL, PLAIN_PROGRAMS, commandText, namedRemote, secretByContent } from "./cypher-permissions/defaults.ts";
-import { printed } from "./cypher-permissions/fold.ts";
-import { secretName } from "./cypher-permissions/risk.ts";
-import { parseShell } from "./cypher-permissions/shell.ts";
+import { Permissions } from "../policy/core.ts";
+import { LOCAL_CONSUMERS, OWN_CREDENTIAL, PLAIN_PROGRAMS, commandText, namedRemote, secretByContent } from "../policy/defaults.ts";
+import { printed } from "../policy/fold.ts";
+import { secretName } from "../policy/risk.ts";
+import { parseShell } from "../policy/shell.ts";
 
 delete process.env.CYPHER_TASK_ID;
 

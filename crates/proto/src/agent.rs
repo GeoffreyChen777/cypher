@@ -315,7 +315,14 @@ pub struct TodoItem {
 
 /// A slash command advertised by the agent: typed as
 /// `/name` at the start of the composer, sent to the agent as prompt text.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// The fields after `input_hint` come from the engine's command table
+/// (docs/design/commands.md §2.4, `protocol/vectors/commands-v1.json`) and
+/// are only filled in a `ListCommands {table: 1}` reply. Every one is
+/// optional and skipped when empty, so a shipped client (desktop 0.4.10,
+/// iOS build 51), which decodes the first three fields only, reads the same
+/// row it always did.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SlashCommand {
     pub name: String,
@@ -324,6 +331,73 @@ pub struct SlashCommand {
     /// Placeholder hint for the command's argument, when it takes one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_hint: Option<String>,
+    /// Whose command it is; `None` in a legacy (harness-only) list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<CommandKind>,
+    /// Why the chat's runtime can't run it (class 3): shown greyed with this
+    /// reason; choosing it sends nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
+    /// The named choices typed after the command (`on`, `off`, …).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<CommandChoice>,
+    /// The menu group it is listed under (`conversation`, `agentModes`,
+    /// `subagents`, `skills`, `yours`, `other`, `settingsShortcuts`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// A glyph key both clients map (`flag`, `bolt`, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Which fact of the chat the row's badge shows (`goal`, `fast`,
+    /// `scripts`, `orchestrate`, `explain`, `context`, `subagents`,
+    /// `permission`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    /// Listed with nothing typed until the owner turns it off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shown_by_default: bool,
+    /// Where it runs (`engine`, `shared`, `client`, `pi:…`, `claude:…`);
+    /// informational.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+    /// A custom command of one project (docs/design/commands.md §5.3):
+    /// listed in that project's chats only, where it shadows the owner's
+    /// own row of the same name. `None` for every other row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<String>,
+}
+
+/// Whose command a [`SlashCommand`] row is (docs/design/commands.md §2.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CommandKind {
+    /// Class 1: Cypher's own, one behaviour on every runtime.
+    Cypher,
+    /// Class 2: one Cypher name, each runtime's own implementation.
+    Runtime,
+    /// The owner's custom command (§5).
+    Custom,
+    /// A runtime's own command outside the table (§2.3): hidden unless the
+    /// owner turns it on.
+    Private,
+    /// A kind a later host sends.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One named choice of a command (`/orchestrate on`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandChoice {
+    pub value: String,
+    /// Shown instead of `value` when set (a permission level's name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub description: String,
+    /// More text follows the choice (`/goal edit <objective>`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub takes_text: bool,
 }
 
 /// How a subagent run was launched (pi `cypher.subagents.v1` status protocol,
@@ -406,6 +480,14 @@ pub struct ToolDiff {
 /// provider reported a different spelling — a relay substituting a model, a
 /// CLI falling back, or just a dated snapshot of the same model (see
 /// [`AnsweredModel::substituted`]).
+/// One assistant message's token use (pi-goal `README` "Token budgets":
+/// `totalTokens`, else input + output + cache reads + cache writes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageUsage {
+    pub total_tokens: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnsweredModel {
@@ -481,6 +563,36 @@ pub struct UserInputQuestion {
     pub asked_by: Option<String>,
 }
 
+/// `ask_user`'s "write your own answer" option (`FREEFORM_SENTINEL` in
+/// pi-runtime/tools/ask-user.ts, on both runtimes): picking it asks the
+/// next stage for typed text. A client shows it as its own way to write an
+/// answer, never as a button with this text; it is never the owner's
+/// answer itself. The rule is `protocol/vectors/ask-user-options-v1.json`,
+/// run by every reader (docs/design/commands.md §14.1).
+pub const ASK_USER_FREEFORM_OPTION: &str = "\u{270f}\u{fe0f} Type custom response...";
+
+/// Whether an option label is `ask_user`'s freeform sentinel
+/// ([`ASK_USER_FREEFORM_OPTION`]), as a question lists or an answer echoes it.
+pub fn is_freeform_option(label: &str) -> bool {
+    label.trim() == ASK_USER_FREEFORM_OPTION
+}
+
+impl UserInputQuestion {
+    /// The options a person picks from: the listed ones without the
+    /// freeform sentinel.
+    pub fn choices(&self) -> impl Iterator<Item = &str> {
+        self.options
+            .iter()
+            .map(String::as_str)
+            .filter(|label| !is_freeform_option(label))
+    }
+
+    /// Whether the question also takes a typed answer through the sentinel.
+    pub fn offers_freeform(&self) -> bool {
+        self.options.iter().any(|label| is_freeform_option(label))
+    }
+}
+
 /// What a permission prompt is about (Cypher's Pi permission extension).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -489,6 +601,155 @@ pub struct PermissionPrompt {
     /// The tool call waiting on the answer, when there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// What clients show above the unchanged buttons (docs/design/permission-card.md),
+    /// built by the policy (`pi-runtime/policy/card.ts`). `None` from a Runtime before
+    /// the card, and for a card that doesn't decode: it never costs the prompt its kind,
+    /// its call or the question (clients then parse the question as before).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_card"
+    )]
+    pub card: Option<PermissionCard>,
+}
+
+/// A permission card that fails to decode reads as no card (design §2, "lenient
+/// decoding"): the rest of the prompt still decodes.
+fn lenient_card<'de, D>(deserializer: D) -> Result<Option<PermissionCard>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
+/// The permission card (docs/design/permission-card.md §3; vectors
+/// `protocol/vectors/permission-card-v1.json`). `text` is all a client renders:
+/// `text[lang]`, else `text.en`. The other fields are data for tests, the plan
+/// coordinator and accessibility; no client rebuilds a sentence from them.
+/// Strings rather than enums, so an older client reads a newer category or mark.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionCard {
+    pub version: u32,
+    /// `en` or `zh`: the language the owner writes in.
+    pub lang: String,
+    /// What kind of risk it is (`leaves-machine`, `deletes-outside`, …).
+    pub category: String,
+    /// The floor row that holds it, when one does: it is never approved
+    /// automatically (the card's only warning tone).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor: Option<String>,
+    /// How the reviewing model took part: `asked`, `unavailable`, `paused`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<String>,
+    /// The concern the reviewing model asked with (its closed list).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concern: Option<String>,
+    pub text: CardTexts,
+    #[serde(default)]
+    pub targets: Vec<CardTarget>,
+    pub details: CardDetails,
+    /// What the agent said it is for, verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<CardOwner>,
+    /// The reviewing model's reason, verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lasting: Option<CardLasting>,
+}
+
+impl PermissionCard {
+    /// The text a client shows: in the card's language, else English.
+    pub fn shown_text(&self) -> &CardText {
+        match (self.lang.as_str(), &self.text.zh) {
+            ("zh", Some(zh)) => zh,
+            _ => &self.text.en,
+        }
+    }
+
+    /// The title as plain text (code spans as written, no markup).
+    pub fn title_text(&self, english: bool) -> String {
+        let text = if english {
+            &self.text.en
+        } else {
+            self.shown_text()
+        };
+        text.title
+            .iter()
+            .map(|segment| segment.text.as_str())
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardTexts {
+    pub en: CardText,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zh: Option<CardText>,
+}
+
+/// One language's sections, in the order a client shows them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardText {
+    pub risk: String,
+    pub title: Vec<CardSegment>,
+    pub why: Vec<CardSegment>,
+    #[serde(default)]
+    pub relation: Vec<Vec<CardSegment>>,
+    pub fold: Vec<CardSegment>,
+}
+
+/// A run of text: plain, code (`code`), a muted label (`label`), or a marked
+/// target in the details (`mark`: `sensitive`, `outside-host`, …).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardSegment {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub code: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub label: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardTarget {
+    pub kind: String,
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<String>,
+}
+
+/// The command, paths or input as the request has them, marked; a write's diff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardDetails {
+    pub body: Vec<CardSegment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<String>,
+}
+
+/// The owner's words the card quotes, and how they relate to the request
+/// (`covered`, `not-mentioned`, `unknown`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardOwner {
+    pub quote: String,
+    pub source: String,
+    #[serde(rename = "match")]
+    pub matches: String,
+}
+
+/// What the broadest kept option would allow: the button's label, its scope
+/// (`project`, `task`, `chat`, `always`) and the patterns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardLasting {
+    pub option: String,
+    pub scope: String,
+    #[serde(default)]
+    pub patterns: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -589,6 +850,11 @@ pub enum AgentEvent {
         /// (pi). The engine records it on the segment's doc entry.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<AnsweredModel>,
+        /// The message's token use, when the harness reports it (a goal's
+        /// token budget, docs/design/commands.md §3.1). Additive: older
+        /// events carry none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<MessageUsage>,
     },
     ToolCall {
         id: String,
@@ -680,6 +946,15 @@ pub enum AgentEvent {
         used: u64,
         size: u64,
     },
+    /// The runtime compacted the conversation's context (Pi
+    /// `compaction_end`, Claude Code's `compact_boundary`). Run-state only,
+    /// like `ContextUsage`: the engine marks the goal contract stale (the
+    /// next message carries it in full, docs/design/commands.md §3.7) —
+    /// never journaled, never folded.
+    Compacted {
+        #[serde(default)]
+        auto: bool,
+    },
     /// The agent advertised (or changed) its slash-command set. The engine caches the latest list per
     /// harness for the composer's `/` popup; never persisted to docs.
     #[serde(rename_all = "camelCase")]
@@ -764,6 +1039,7 @@ mod tests {
             AgentEvent::AssistantMessageCompleted {
                 assistant_message_id: "a1".into(),
                 model: None,
+                usage: None,
             }
         );
         let ev = AgentEvent::AssistantMessageCompleted {
@@ -772,6 +1048,7 @@ mod tests {
                 model: "gpt-5.4".into(),
                 requested: Some("gpt-6-astra".into()),
             }),
+            usage: None,
         };
         let json = serde_json::to_string(&ev).unwrap();
         assert_eq!(

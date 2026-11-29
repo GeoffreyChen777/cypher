@@ -1,5 +1,6 @@
 //! cypher-harness — one interface over coding agents: the native Pi harness
-//! (`pi --mode rpc`, the [`pi`] module) and a mock for tests and dev rigs.
+//! (`pi --mode rpc`, the [`pi`] module), the Claude runtime (the Agent SDK
+//! through a Node driver, the [`claude`] module) and a mock for tests and dev rigs.
 //! Protocol notes: docs/design/pi-rpc.md.
 
 use async_trait::async_trait;
@@ -70,6 +71,11 @@ pub struct RunHostContext {
     /// a running Pi's environment. `None` (discovery, a chat without a
     /// ledger) unsets it, so no danger runs on an explicit request there.
     pub owner_words: Option<String>,
+    /// A workspace chat's new topic: the chat grants the topic before it
+    /// had, as JSON (`CYPHER_PERMISSION_SEED`; docs/design/
+    /// workspace-segments.md §3.6). The permission extension imports them
+    /// once into a session that has none. `None` for every other run.
+    pub permission_seed: Option<String>,
     /// The task this run belongs to (`CYPHER_TASK_ID`; docs/design/
     /// permission-control.md §7.3.13): `workspace:<bot>` for a workspace's
     /// chat and threads, `workspace:<bot>/plan:<work>` for a plan's sessions
@@ -79,19 +85,59 @@ pub struct RunHostContext {
     /// memory pass, a child whose parent row is gone) unsets it: lineage
     /// unknown.
     pub task_id: Option<String>,
+    /// The Cypher user entry id of the message that starts the run. The
+    /// Claude runtime sends it as the first `SDKUserMessage.uuid`, which
+    /// becomes the CC transcript uuid (docs/design/runtimes.md §9). `None`
+    /// mints one.
+    pub message_id: Option<String>,
+    /// The Claude runtime only: this run starts a FORK of the CC session in
+    /// `RunRequest::resume` (docs/design/runtimes.md §9): the driver resumes
+    /// it with `forkSession: true`, cut at `resume_session_at` when set, so
+    /// the new session id is the fork's own. Other harnesses ignore it.
+    pub native_fork: Option<NativeFork>,
+    /// A one-shot run (a chat title, a progress reading, a handoff or
+    /// context-recovery summary: the engine's `collect_text`): nothing of it
+    /// is kept for later. The Claude runtime runs it with the Agent SDK's
+    /// `persistSession: false`, so no CC transcript or policy sidecar lands in
+    /// `~/.claude/projects` (D2 keeps CHAT transcripts there, which also list
+    /// in `claude --resume`; docs/design/runtimes.md §15.12). Other harnesses
+    /// ignore it.
+    pub one_shot: bool,
+}
+
+/// Where a native Claude fork starts (§9): `resume_session_at` is the CC
+/// uuid of the last assistant entry kept (`None`: the whole session).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativeFork {
+    pub resume_session_at: Option<String>,
 }
 
 impl RunHostContext {
     /// Everything the run appends to its system prompt, with a name for the
     /// temp file: the profile's prompt, then the memory section.
     pub fn appended_prompt(&self) -> Option<(String, String)> {
+        self.appended_prompt_with_owner(None)
+    }
+
+    /// [`Self::appended_prompt`] with the owner's own instructions
+    /// (Settings → Agents → System prompt, [`owner_system_prompt`]) in place
+    /// of a profile prompt when the run has none: a profile's prompt (a
+    /// subagent's, a bot's, a memory pass's) still replaces them, the memory
+    /// section never does. Appending anything replaces the file on Pi
+    /// (`--append-system-prompt`), so a chat with memory lost the owner's
+    /// prompt on both runtimes until this put it beside the memory section.
+    pub fn appended_prompt_with_owner(&self, owner: Option<&str>) -> Option<(String, String)> {
         let profile = self.profile.appended_prompt();
         let memory = self
             .memory_prompt
             .as_deref()
             .filter(|prompt| !prompt.trim().is_empty());
+        let own = match profile {
+            Some((_, prompt)) => Some(prompt),
+            None => owner.filter(|prompt| !prompt.trim().is_empty()),
+        };
         let name = profile.map_or("memory", |(name, _)| name).to_string();
-        let prompt = match (profile.map(|(_, prompt)| prompt), memory) {
+        let prompt = match (own, memory) {
             (None, None) => return None,
             (Some(profile), None) => profile.to_string(),
             (None, Some(memory)) => memory.to_string(),
@@ -99,6 +145,21 @@ impl RunHostContext {
         };
         Some((name, prompt))
     }
+}
+
+/// Settings → Agents → System prompt: the agent dir's `APPEND_SYSTEM.md`
+/// (blank or over the size cap: none). Both runtimes read it per run and pass
+/// it to [`RunHostContext::appended_prompt_with_owner`].
+pub fn owner_system_prompt(agent_dir: &std::path::Path) -> Option<String> {
+    let file = agent_dir.join("APPEND_SYSTEM.md");
+    if !std::fs::metadata(&file)
+        .is_ok_and(|meta| meta.len() <= cypher_proto::AppendSystemPrompt::MAX_BYTES as u64)
+    {
+        return None;
+    }
+    let text = std::fs::read_to_string(file).ok()?;
+    let text = text.trim_end();
+    (!text.trim().is_empty()).then(|| text.to_owned())
 }
 
 /// The role a run spawns in, which fixes its tool allowlist, extensions,
@@ -251,6 +312,19 @@ pub trait Harness: Send + Sync {
     fn apply_level(&self, _chat_id: &str, _level: cypher_proto::SandboxLevel) -> bool {
         false
     }
+    /// Set a chat's Fast mode (the `/` menu's toggle) without a turn. `true`
+    /// when this harness takes it (live now, else at the chat's next start);
+    /// `false`: the harness has no such switch (Pi's goes through `/fast`).
+    fn set_fast_mode(&self, _chat_id: &str, _enabled: bool) -> bool {
+        false
+    }
+    /// A Fast mode toggle [`Harness::set_fast_mode`] is holding for the
+    /// chat's next start (no driver was live to take it). The `/` menu reads
+    /// it before the chat's own record, which only learns the value when the
+    /// next driver starts.
+    fn pending_fast_mode(&self, _chat_id: &str) -> Option<bool> {
+        None
+    }
     /// Drop cached model/command discovery so the next probe reflects a
     /// changed agent config (Pi package enablement). No-op for harnesses
     /// without a cache.
@@ -278,6 +352,7 @@ pub trait Harness: Send + Sync {
     }
 }
 
+pub mod claude;
 pub mod mock;
 pub mod pi;
 mod process;
@@ -333,6 +408,7 @@ pub(crate) fn parse_commands(value: Option<&serde_json::Value>) -> Vec<SlashComm
                     .and_then(|i| i.get("hint"))
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                ..Default::default()
             })
         })
         .collect()
@@ -356,11 +432,13 @@ mod tests {
                     name: "compact".into(),
                     description: "Compact the session".into(),
                     input_hint: None,
+                    ..Default::default()
                 },
                 SlashCommand {
                     name: "goal".into(),
                     description: "Set a goal".into(),
                     input_hint: Some("the goal".into()),
+                    ..Default::default()
                 },
             ]
         );

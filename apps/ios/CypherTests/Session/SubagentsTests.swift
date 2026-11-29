@@ -71,6 +71,39 @@ final class SubagentsTests: XCTestCase {
         XCTAssertTrue(SubagentProjection.snapshot(nil).isEmpty)
     }
 
+    /// protocol/vectors/subagent-status-v1.json: every snapshot of the shared board, which both
+    /// runtimes publish since Pi's subagents moved onto the Cypher tool (D5,
+    /// docs/design/runtimes.md §15.15), projects run for run, `childChatId` included, so the
+    /// inspector opens each child chat.
+    func testTheSharedBoardsSnapshotsProjectRunForRun() throws {
+        let url = try TestSupport.repoRoot().appendingPathComponent("protocol/vectors/subagent-status-v1.json")
+        let root = try JSONDecoder().decode(JSONValue.self, from: Data(contentsOf: url))
+        guard case .object(let fields) = root, case .array(let rows)? = fields["snapshots"] else {
+            return XCTFail("snapshots")
+        }
+        var linked = 0
+        var checked = 0
+        for row in rows {
+            guard case .object(let row) = row, case .string(let name)? = row["name"],
+                case .array(let expected)? = row["runs"]
+            else { continue }
+            let runs = SubagentProjection.snapshot(.array(expected))
+            XCTAssertEqual(runs.count, expected.count, name)
+            for (run, value) in zip(runs, expected) {
+                guard case .object(let wire) = value else { return XCTFail(name) }
+                XCTAssertEqual(.string(run.runId), wire["runId"], name)
+                XCTAssertEqual(run.childChatId.map(JSONValue.string), wire["childChatId"], name)
+                XCTAssertEqual(run.toolCallId.map(JSONValue.string), wire["toolCallId"], name)
+                XCTAssertEqual(.string(run.status.rawValue), wire["status"], name)
+                XCTAssertEqual(run.progress.map(JSONValue.string), wire["progress"], name)
+                if run.childChatId != nil { linked += 1 }
+            }
+            checked += 1
+        }
+        XCTAssertGreaterThanOrEqual(checked, 9)
+        XCTAssertGreaterThan(linked, 0)
+    }
+
     func testChildWireIgnoresProfileWithoutRequiringIt() throws {
         let value = try JSONDecoder().decode(
             JSONValue.self,

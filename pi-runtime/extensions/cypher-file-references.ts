@@ -12,32 +12,21 @@
  * `APPEND_SYSTEM.md` text, which it never writes to. Of the places an
  * extension can reach, the addendum is the one every model gets:
  * - it keeps its place in the prompt, where a custom section would not —
- *   a transcript replays sections in the order they first appeared, and
- *   pi-claude-bridge refuses a prompt whose custom sections replay out of
- *   the builder's order, which a section first added to an older session
- *   could cause;
- * - it is rendered when a subagent replaces the base prompt, and the bridge
- *   forwards it to Claude Code (Pi's own rules section is not).
- * The text never changes, so the prompt stays cache-stable across turns.
+ *   a transcript replays sections in the order they first appeared, which a
+ *   section first added to an older session could disturb;
+ * - it is rendered when a subagent replaces the base prompt (Pi's own rules
+ *   section is not).
+ * The text never changes, so the prompt stays cache-stable across turns. Claude chats get the
+ * same block from the driver (features/prompt-blocks.ts `claudeAppend`).
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-export const FILE_REFERENCES = `<file_references>
-When your reply mentions a file, write its path as inline code; the user's app turns it into a link that previews and opens the file.
-- A file: \`src/app/main.py\`. Specific lines: \`src/app/main.py:42\` or \`src/app/main.py:42-58\`. A folder: \`src/app/\`.
-- Paths are relative to your working directory; use an absolute path only for a file outside it.
-- Write the whole path every time, also when you mention the same file again: never just the file name, never a path relative to some other folder.
-- One path per inline code span, with nothing else in it. Give lines only as the \`:42\` or \`:42-58\` suffix, not as "line 42", \`#L42\` or a Markdown link.
-- This is for files and folders that exist or that you created. Commands, identifiers, globs, and example or placeholder paths stay ordinary inline code.
-</file_references>`;
+import { withFileReferences } from "../features/prompt-blocks.ts";
 
-/** The appended prompt with Cypher's block in front of the user's text. */
-export function withFileReferences(append: string): string {
-  if (append.includes(FILE_REFERENCES)) return append;
-  const own = append.trim();
-  return own ? `${FILE_REFERENCES}\n\n${own}` : FILE_REFERENCES;
-}
+// The text lives in the prompt-block builder both runtimes use (docs/design/commands.md §1.2);
+// the names stay exported from here, where the tests and older imports find them.
+export { FILE_REFERENCES, withFileReferences } from "../features/prompt-blocks.ts";
 
 export default function fileReferences(pi: ExtensionAPI) {
   pi.on("before_agent_start", (event) => {

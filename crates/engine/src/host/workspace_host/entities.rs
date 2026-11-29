@@ -67,6 +67,7 @@ impl WorkspaceHost {
                 bot: None,
                 memory: None,
                 started_by: None,
+                runtime: None,
             })
         })?;
         Ok(())
@@ -249,6 +250,11 @@ impl WorkspaceHost {
     /// LWW full-config replace on the chat row (zeron `SetChatConfig` — the
     /// composer's mid-session model/reasoning/options changes). Returns false
     /// when the chat doesn't exist.
+    /// Mark the runtime a chat runs on ([`cypher_proto::Chat::runtime`]).
+    pub fn set_chat_runtime(&self, chat_id: &str, runtime: &str) -> Result<bool, EngineError> {
+        Ok(self.mutate(|doc| doc.set_chat_runtime(chat_id, runtime))?)
+    }
+
     pub fn set_chat_config(&self, chat_id: &str, config: &ChatConfig) -> Result<bool, EngineError> {
         Ok(self.mutate(|doc| doc.set_chat_config(chat_id, config))?)
     }
@@ -314,6 +320,7 @@ impl WorkspaceHost {
                 bot: None,
                 memory: None,
                 started_by: None,
+                runtime: None,
             })
         })?;
         Ok(true)
@@ -373,6 +380,7 @@ impl WorkspaceHost {
                 bot: None,
                 memory: None,
                 started_by: None,
+                runtime: None,
             })
         })?;
         Ok(())
@@ -416,6 +424,13 @@ impl WorkspaceHost {
             .launch_config(&parent.id)
             .map(|c| c.sandbox)
             .unwrap_or(SandboxLevel::WorkspaceWrite);
+        // Read before `mutate` (which holds the registry lock).
+        let parent_launch = self.launch_config(&parent.id);
+        let reasoning = child_reasoning(
+            profile.thinking.as_deref(),
+            parent_launch.as_ref().and_then(|c| c.reasoning),
+        );
+        let launch = child_launch(profile.model.as_deref(), parent, parent_launch.as_ref());
         self.mutate(|doc| {
             doc.upsert_chat(&Chat {
                 pinned: false,
@@ -427,9 +442,9 @@ impl WorkspaceHost {
                 branch: None,
                 checkout_id: None,
                 config: Some(ChatConfig {
-                    harness: HarnessId::Pi,
-                    model: profile.model.clone(),
-                    reasoning: None,
+                    harness: launch.harness,
+                    model: launch.model.clone(),
+                    reasoning,
                     model_options: Default::default(),
                     sandbox,
                 }),
@@ -453,6 +468,9 @@ impl WorkspaceHost {
                     profile,
                 }),
                 bot: None,
+                runtime: launch
+                    .native
+                    .then(|| cypher_proto::CLAUDE_SDK_RUNTIME.to_string()),
             })
         })?;
         Ok(ChildChatOutcome::Created(chat_id))
@@ -570,4 +588,61 @@ impl WorkspaceHost {
     pub fn set_chat_checkout(&self, chat_id: &str, checkout_id: &str) -> Result<bool, EngineError> {
         Ok(self.mutate(|doc| doc.set_chat_checkout(chat_id, checkout_id))?)
     }
+}
+
+/// A child chat's effort: its profile's `thinking` when that names a level,
+/// else its parent's (runtimes.md §6.4: a child starts where its parent
+/// runs, not at the harness default).
+/// What a child chat runs on (docs/design/runtimes.md §6.4, §15.12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChildLaunch {
+    pub harness: HarnessId,
+    pub model: Option<String>,
+    /// A native Claude chat from its first run (the row's runtime marker).
+    pub native: bool,
+}
+
+/// A child's runtime and model: the model the call or its profile names
+/// (`named`), routed by that model like any chat's first run (a
+/// `claude-bridge/*` model becomes a native chat, anything
+/// else stays on Pi); with none, its parent's, as its effort and level are
+/// the parent's. A native Claude parent's child is a native chat on the
+/// parent's CC model; a Pi parent's runs the parent's Pi model, never Pi's
+/// default. A parent on another (retired) harness passes no model on.
+pub(crate) fn child_launch(
+    named: Option<&str>,
+    parent: &Chat,
+    parent_config: Option<&ChatConfig>,
+) -> ChildLaunch {
+    if let Some(model) = named.map(str::trim).filter(|model| !model.is_empty()) {
+        return ChildLaunch {
+            harness: HarnessId::Pi,
+            model: Some(model.to_owned()),
+            native: false,
+        };
+    }
+    if parent.is_claude_native() {
+        return ChildLaunch {
+            harness: HarnessId::ClaudeCode,
+            model: parent_config.and_then(|config| config.model.clone()),
+            native: true,
+        };
+    }
+    ChildLaunch {
+        harness: HarnessId::Pi,
+        model: parent_config
+            .filter(|config| config.harness == HarnessId::Pi)
+            .and_then(|config| config.model.clone()),
+        native: false,
+    }
+}
+
+pub(crate) fn child_reasoning(
+    thinking: Option<&str>,
+    parent: Option<cypher_proto::ReasoningLevel>,
+) -> Option<cypher_proto::ReasoningLevel> {
+    thinking
+        .map(|t| t.trim().to_ascii_lowercase())
+        .and_then(|t| serde_json::from_value(serde_json::Value::String(t)).ok())
+        .or(parent)
 }

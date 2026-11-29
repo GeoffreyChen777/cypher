@@ -80,6 +80,28 @@ pub fn effective_indicator(session: Option<&Session>, now: DateTime<Utc>) -> Ind
     }
 }
 
+/// Whether a run is live on this row: its status says a turn is running or
+/// waiting on the owner mid-turn (a live `ask_user` or permission prompt),
+/// and the row is fresh. The row's [`Session::asking`] doesn't count: an open
+/// question or a blocked goal waits on the owner whether or not anything
+/// runs (a blocked goal outlives the run it stopped, docs/design/commands.md
+/// §14.5), so it is what [`effective_indicator`] shows as awaiting input, not
+/// a run to stop. What controls a run (the composer's Stop and Steer, fork and
+/// restart gates, compaction) reads this; dots and badges read the
+/// indicator (docs/design/commands.md §18.1).
+pub fn run_live(session: Option<&Session>, now: DateTime<Utc>) -> bool {
+    let Some(session) = session else {
+        return false;
+    };
+    matches!(
+        session.status,
+        SessionStatus::Working | SessionStatus::AwaitingInput
+    ) && now
+        .signed_duration_since(session.updated_at)
+        .num_milliseconds()
+        <= SESSION_STALE_MS
+}
+
 /// The full display status for a chat row / tab dot: live states win, then the
 /// synced seen marker decides completed-vs-idle. Staleness gating rides on
 /// [`effective_indicator`]; the derivation itself is [`crate::chat_indicator`].

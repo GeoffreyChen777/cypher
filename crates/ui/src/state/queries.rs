@@ -524,6 +524,17 @@ impl AppState {
         effective_indicator(self.session_for(chat_id), now)
     }
 
+    /// Whether a run is live on `chat_id` (or a send to it is in flight):
+    /// what Stop, Steer and the fork / restart / compact gates follow. Not
+    /// the dot: a chat that waits on the owner with nothing running (an open
+    /// question its run died under, a blocked goal) reads awaiting input in
+    /// [`Self::indicator_for`] but has no run here
+    /// ([`cypher_proto::view::run_live`]).
+    pub fn run_live(&self, chat_id: &str, now: DateTime<Utc>) -> bool {
+        self.send_pending(chat_id, now)
+            || cypher_proto::view::run_live(self.session_for(chat_id), now)
+    }
+
     pub fn selected_chat_row(&self) -> Option<&Chat> {
         let id = self.selected_chat.as_deref()?;
         self.chats.iter().find(|c| c.id == id)
@@ -549,6 +560,12 @@ impl AppState {
 
     pub fn engine(&self) -> Option<&EngineHandle> {
         self.engine.as_ref()
+    }
+
+    /// Hand this state an engine without starting its watches.
+    #[cfg(test)]
+    pub(crate) fn set_engine_for_test(&mut self, engine: EngineHandle) {
+        self.engine = Some(engine);
     }
 
     /// Drop every account-scoped view and subscription after its runtime has

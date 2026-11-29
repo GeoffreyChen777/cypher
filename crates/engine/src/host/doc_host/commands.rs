@@ -25,7 +25,7 @@ impl DocHost {
 
     /// Append `entry` to `handle`'s ledger, signed when this device can and
     /// `sign` says it may.
-    fn append_command(
+    pub(super) fn append_command(
         &self,
         handle: &ChatDocHandle,
         entry: &SessionCommandEntry,
@@ -94,13 +94,59 @@ impl DocHost {
         entry: &SessionCommandEntry,
     ) -> Result<(SessionCommandStatus, Option<String>), EngineError> {
         let chat_id = &handle.chat_id;
+        // A closed topic of a workspace chat runs nothing: a person's send
+        // moves to the current topic (docs/design/workspace-segments.md §3.5).
+        if let Some(outcome) = self.closed_topic_outcome(handle, entry) {
+            return outcome;
+        }
+        // An engine-run command changes the chat (its permission level):
+        // only a person's message runs one, never words the engine's own
+        // agents wrote (a plan's prompt, a routine's, a peer's;
+        // docs/design/commands.md, Step 2 notes).
+        let prompt = match &entry.payload {
+            SessionCommandPayload::Run { request, .. } => Some(request.prompt.as_str()),
+            SessionCommandPayload::Steer { prompt, .. } => Some(prompt.as_str()),
+            _ => None,
+        };
+        if entry.author.is_some()
+            && let Some(name) = prompt.and_then(crate::commands::engine_command_name)
+        {
+            return Ok((
+                SessionCommandStatus::Rejected,
+                Some(format!("/{name} runs only when a person sends it")),
+            ));
+        }
+        // The chat's goal hears every message (docs/design/commands.md §3.5):
+        // its own start a goal-owned turn, any other wakes it; a manual
+        // message carries the goal contract when the agent lacks it (§3.3).
+        if let Some(prompt) = prompt {
+            let message_id = match &entry.payload {
+                SessionCommandPayload::Run { message_id, .. } => Some(message_id.as_str()),
+                SessionCommandPayload::Steer { message_id, .. } => message_id.as_deref(),
+                _ => None,
+            };
+            sessions.goal_note_message(chat_id, prompt, message_id, entry.author.as_deref());
+        }
+        let with_contract = |prompt: &str, agent_prompt: &Option<String>| -> Option<String> {
+            if entry.author.as_deref() == Some(cypher_doc::command_author::GOAL) {
+                return agent_prompt.clone();
+            }
+            match sessions.goal_contract_for(chat_id, prompt) {
+                Some(contract) => Some(crate::goal::with_contract(
+                    &contract,
+                    agent_prompt.as_deref().unwrap_or(prompt),
+                )),
+                None => agent_prompt.clone(),
+            }
+        };
         match &entry.payload {
             SessionCommandPayload::Run {
                 request,
                 message_id,
                 agent_prompt,
             } => {
-                self.execute_run(sessions, handle, request, message_id, agent_prompt)
+                let agent_prompt = with_contract(&request.prompt, agent_prompt);
+                self.execute_run(sessions, handle, request, message_id, &agent_prompt)
                     .await
             }
             SessionCommandPayload::Steer {
@@ -108,10 +154,15 @@ impl DocHost {
                 message_id,
                 agent_prompt,
             } => {
-                self.execute_steer(sessions, chat_id, prompt, message_id, agent_prompt)
+                let agent_prompt = with_contract(prompt, agent_prompt);
+                self.execute_steer(sessions, chat_id, prompt, message_id, &agent_prompt)
                     .await
             }
             SessionCommandPayload::Interrupt {} => {
+                // A person's Stop pauses the chat's active goal (§3.6).
+                if entry.author.is_none() {
+                    sessions.goal_on_stop(chat_id);
+                }
                 let outcome = match sessions.stop(chat_id).await {
                     Ok(Stopped::Run) => Ok((SessionCommandStatus::Applied, None)),
                     Ok(Stopped::NoRun(settled)) => Ok((
@@ -250,7 +301,7 @@ impl DocHost {
                 }
             }
         }
-        let harness = self.harness_for_request(chat_id, &request);
+        let harness = self.route_run(sessions, chat_id, &mut request);
         // A row with no config renders no harness glyph (and every
         // later dispatch falls back to the engine default), so stamp
         // what this run actually executes with. Claimed rows and
@@ -343,7 +394,7 @@ impl DocHost {
                 // This steer's own attachments — never the PREVIOUS turn's
                 // a reused config carries.
                 request.attachments = attachments;
-                let harness = self.harness_for_request(chat_id, &request);
+                let harness = self.route_run(sessions, chat_id, &mut request);
                 sessions
                     .dispatch_augmented(
                         chat_id,
@@ -435,7 +486,10 @@ impl DocHost {
                 "orphaned input resolve failed");
         }
         sessions.input_closed(chat_id, request_id);
-        let harness = self.harness_for_request(chat_id, &request);
+        // Routed like any send: a Claude-subscription chat runs on the Claude
+        // runtime (and a legacy one hands off), whatever the remembered
+        // request or the row says (docs/design/runtimes.md §15.14).
+        let harness = self.route_run(sessions, chat_id, &mut request);
         sessions
             .dispatch_augmented(chat_id, harness, request, None, None)
             .await?;
@@ -506,6 +560,17 @@ impl DocHost {
             .launch_config(chat_id)
             .as_ref()
             .map(crate::session::engine::LaunchConfig::of_chat)?;
+        // A native Claude chat runs what its row names, as routing
+        // dispatches it ([`Self::route_run`]): `claude-code`, the CC model.
+        if let Some(chat) = workspace.chat(chat_id).ok().flatten()
+            && chat.is_claude_native()
+        {
+            launch.harness = HarnessId::ClaudeCode;
+            launch.model = crate::registry::native_claude_model(
+                launch.model.as_deref(),
+                launch.model.as_deref(),
+            );
+        }
         // A bot thread runs at the level the engine decides (dispatch does
         // the same), so a parked bot run is not retired over the row's.
         if let Some(chat) = workspace.chat(chat_id).ok().flatten()
@@ -657,6 +722,7 @@ impl DocHost {
                 sent_at: Some(now),
                 dismissed: false,
                 author: author.map(str::to_string),
+                forwarded_from: None,
             },
             true,
         )?;
@@ -775,6 +841,7 @@ impl DocHost {
             dismissed: false,
             // An agent's message stays the agent's when it is sent again.
             author: old.author,
+            forwarded_from: None,
         };
         let retry_id = retry.id.clone();
         // A command this device didn't sign — another device's, or one

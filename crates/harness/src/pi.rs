@@ -50,6 +50,10 @@ mod client;
 mod discovery;
 pub mod fork;
 mod models;
+
+/// A Pi model directory entry as a picker row (the Claude runtime's list uses
+/// the same mapping, `claude/models.rs`).
+pub(crate) use models::model_from_wire as model_row;
 mod session;
 mod slash;
 mod spawn;
@@ -62,7 +66,21 @@ use models::{
     expected_model_providers, models_from_response, models_from_responses,
 };
 use session::*;
+pub(crate) use spawn::{
+    MESSAGING_TOOLS, apply_profile_env, bot_tools_module, chat_rendering_module, explain_module,
+    level_file, locked_tools, memory_tools_module, with_permission_tool, write_level_file,
+};
 use spawn::{resolve_executable, write_temp_prompt};
+
+/// Pi's tool-call table ([`wire::pi_typed_call`]), for the Claude runtime's
+/// `mcp__cypher__*` tools, which decode as their Pi twins.
+pub(crate) fn typed_call(
+    name: &str,
+    args: &Value,
+    mcp_servers: &[String],
+) -> cypher_proto::ToolCall {
+    pi_typed_call(name, args, mcp_servers)
+}
 use wire::{
     INPUT_TRANSLATION_STATUS_KEY, SUBAGENTS_STATUS_KEY, TRANSLATION_STATUS_KEY, mcp_server_names,
     parse_input_translation_status, parse_subagent_status, parse_translation_status,
@@ -431,7 +449,13 @@ impl Harness for PiHarness {
         // the run task so it is cleaned up when the run ends (even on early
         // error).
         let mut temp_prompt: Option<PathBuf> = None;
-        if let Some((name, prompt)) = controls.host.appended_prompt() {
+        // The owner's Settings → Agents → System prompt goes into the same
+        // file: appending anything makes Pi skip `APPEND_SYSTEM.md`.
+        let owner = self
+            .agent_dir
+            .as_deref()
+            .and_then(crate::owner_system_prompt);
+        if let Some((name, prompt)) = controls.host.appended_prompt_with_owner(owner.as_deref()) {
             temp_prompt = Some(match write_temp_prompt(&name, &prompt) {
                 Ok(path) => path,
                 Err(err) => {

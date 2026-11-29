@@ -1,7 +1,8 @@
 //! What the Pi plugins' per-chat switches are set to, for the composer's `/`
 //! menu: GPT Fast mode and codemode (the runtime's cypher-fast-mode.ts and
-//! cypher-codemode.ts), adaptive orchestration (pi-agent-squad
-//! `/orchestrate`), the current goal (pi-goal) and the live session
+//! cypher-codemode.ts), adaptive orchestration (the subagents extension's
+//! `/orchestrate`, cypher-subagents.ts; pi-agent-squad's before it, same
+//! entry), the current goal (pi-goal) and the live session
 //! explainer (the app's `/explain`, crates/harness/src/pi/explain.ts).
 //!
 //! The plugins keep this state only as custom entries in the chat's Pi
@@ -107,6 +108,29 @@ pub fn read(session_file: Option<&Path>, agent_dir: &Path) -> PiSessionModes {
         orchestrate: scan.orchestrate.unwrap_or(false),
         goal: scan.goal.flatten(),
         explain: scan.explain.unwrap_or(false),
+    }
+}
+
+/// A native Claude chat's modes (runtimes.md §7.1, §15.16): Fast mode,
+/// `/orchestrate`, `/scripts` and `/explain` from its policy sidecar (the
+/// driver keeps Pi's entries there; commands.md §1.2), else the agent
+/// default, off, on and off; the goal is the engine's own.
+pub fn read_claude(sidecar: Option<&Path>, agent_dir: Option<&Path>) -> PiSessionModes {
+    use cypher_harness::claude::transcript::{sidecar_fast_mode, sidecar_switch};
+    PiSessionModes {
+        fast: sidecar
+            .and_then(sidecar_fast_mode)
+            .unwrap_or_else(|| agent_dir.is_some_and(default_fast)),
+        orchestrate: sidecar
+            .and_then(|path| sidecar_switch(path, ORCHESTRATE_ENTRY))
+            .unwrap_or(false),
+        codemode: sidecar
+            .and_then(|path| sidecar_switch(path, CODEMODE_ENTRY))
+            .unwrap_or(true),
+        explain: sidecar
+            .and_then(|path| sidecar_switch(path, EXPLAIN_ENTRY))
+            .unwrap_or(false),
+        ..PiSessionModes::default()
     }
 }
 
@@ -317,6 +341,42 @@ mod tests {
         let modes: PiSessionModes =
             serde_json::from_str(r#"{"fast": true, "orchestrate": false}"#).unwrap();
         assert!(modes.fast && modes.codemode && !modes.explain);
+    }
+
+    /// A native chat's sidecar holds the driver's `{type, data}` lines; the
+    /// last of each switch wins (§15.16: `/orchestrate` as on Pi).
+    #[test]
+    fn a_native_chats_switches_come_from_its_sidecar() {
+        let agent = tempfile::tempdir().unwrap();
+        let sidecar = agent.path().join("s.cypher.jsonl");
+        assert_eq!(read_claude(Some(&sidecar), None), PiSessionModes::default());
+        let line = |kind: &str, enabled: bool| {
+            format!(
+                "{}\n",
+                serde_json::json!({"type": kind, "data": {"enabled": enabled}, "time": "t"})
+            )
+        };
+        std::fs::write(
+            &sidecar,
+            [
+                line(ORCHESTRATE_ENTRY, true),
+                line(FAST_ENTRY, true),
+                line("cypher-delegation.given", false),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        let modes = read_claude(Some(&sidecar), None);
+        assert!(modes.orchestrate && modes.fast && modes.codemode && !modes.explain);
+        let mut text = std::fs::read_to_string(&sidecar).unwrap();
+        text.push_str(&line(ORCHESTRATE_ENTRY, false));
+        // `/scripts` and `/explain` on a Claude chat (commands.md §1.2).
+        text.push_str(&line(CODEMODE_ENTRY, false));
+        text.push_str(&line(EXPLAIN_ENTRY, true));
+        std::fs::write(&sidecar, text).unwrap();
+        let modes = read_claude(Some(&sidecar), None);
+        assert!(!modes.orchestrate, "the last toggle wins");
+        assert!(!modes.codemode && modes.explain);
     }
 
     #[test]

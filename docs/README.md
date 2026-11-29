@@ -28,8 +28,11 @@ how it works. Everything else is grouped here by who reads it.
 - [Syntax highlighting](design/syntax-highlighting.md) — the tree-sitter highlighter in `cypher-syntax`.
 - [Notifications](design/notifications.md) — session-targeted mobile notifications.
 - [Pi RPC harness](design/pi-rpc.md) — how the engine drives Pi over its native RPC protocol.
+- [Runtimes](design/runtimes.md) — Pi for model providers, a native Agent SDK session per chat for the Claude subscription: interface, policy service, Cypher tools, phased plan (design, not built).
+- [Commands](design/commands.md) — one command table for every runtime: what the engine owns, `/goal` and `ask_user` in Cypher, custom commands (design, not built).
 - [Permission control](design/permission-control.md) — zones, the Landstrip bash sandbox and elevation approval.
 - [Agent bots](design/agent-bots.md) — coordinator bots over a user's projects: permissions by origin, orchestration, memory, routines and the cross-user network (local read-only bots built).
+- [Workspace chat in topics](design/workspace-segments.md) — a workspace's chat cut into topics: one chat doc each, an index, the state digest, the owner's decisions, lazy history and search (design, not built).
 - [Memory](design/memory.md) — what agents learn and keep, as synced markdown stores (You, Project, Workspace, role): injected `MEMORY.md`, the memory tool, history search, held writes after untrusted content, and nightly consolidation.
 
 ## Development — working on the code

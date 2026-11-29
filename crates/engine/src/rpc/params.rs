@@ -28,11 +28,31 @@ pub(super) struct ListModelsParams {
     pub(super) harness: HarnessId,
 }
 
+/// `ListCommands` (docs/design/commands.md §2.4): `table: 1` asks for the
+/// whole command table of the chat's runtime; without it (every shipped
+/// client) the reply is the harness's own list, as before.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ListCommandsParams {
+    pub(super) harness: HarnessId,
+    #[serde(default)]
+    pub(super) chat_id: Option<String>,
+    #[serde(default)]
+    pub(super) table: Option<u32>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct PiSessionModesParams {
     #[serde(default)]
     pub(super) chat_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SetChatFastModeParams {
+    pub(super) chat_id: String,
+    pub(super) enabled: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -437,6 +457,9 @@ pub(super) enum MutateParams {
         plans: Option<cypher_proto::PlanSettings>,
         #[serde(default)]
         session_choice: Option<cypher_proto::SessionChoice>,
+        /// Absent from older clients: left alone.
+        #[serde(default)]
+        topics: Option<cypher_proto::TopicSettings>,
     },
     /// The bot's kill switch: no routine runs and no new work starts.
     #[serde(rename_all = "camelCase")]
@@ -516,6 +539,19 @@ pub(super) enum MutateParams {
         #[serde(default)]
         text: Option<String>,
     },
+    /// The owner's rewording of a decision (docs/design/workspace-segments.md
+    /// §6.4): 1–300 characters; an empty text is refused (undo it instead).
+    #[serde(rename_all = "camelCase")]
+    EditBotDecision { decision_id: String, text: String },
+    /// Undo (or, with `undone: false`, restore) a decision.
+    #[serde(rename_all = "camelCase")]
+    UndoBotDecision { decision_id: String, undone: bool },
+    /// Summarize a topic again: a `fallback` (or done) row back to `pending`.
+    #[serde(rename_all = "camelCase")]
+    RetryBotTopicSummary { segment_id: String },
+    /// Undo the migration of a workspace chat into topics (§9.4).
+    #[serde(rename_all = "camelCase")]
+    RevertTopicMigration { bot_id: String },
     /// Tombstone a bot with its chat. Its host stops its run and removes its
     /// folder.
     #[serde(rename_all = "camelCase")]

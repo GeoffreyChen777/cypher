@@ -151,6 +151,8 @@ pub(super) fn card_of(
         // The log opens from the Work panel and the chat header.
         PanelItem::Activity => "work",
         PanelItem::Connection(_) | PanelItem::Invite => "network",
+        // The chat's own pages: no sidebar card owns them.
+        PanelItem::Topic(_) | PanelItem::History | PanelItem::Decisions(_) => "chat",
         PanelItem::Thread(chat_id) => match thread_kind(chat_id) {
             Some(
                 cypher_proto::BotThread::Routine { .. }

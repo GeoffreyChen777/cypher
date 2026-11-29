@@ -15,11 +15,15 @@ pub mod agent_prompt;
 pub mod attachment_refs;
 mod bot;
 mod bot_records;
+mod bot_topics;
 mod bot_wire;
+pub mod command_templates;
+mod commands;
 mod context_recovery;
 mod entities;
 pub mod git_refs;
 mod github;
+mod goal;
 mod memory;
 pub mod motion;
 mod notice;
@@ -34,7 +38,9 @@ mod workspace;
 pub use agent::*;
 pub use bot::*;
 pub use bot_records::*;
+pub use bot_topics::*;
 pub use bot_wire::*;
+pub use commands::*;
 pub use context_recovery::*;
 pub use entities::*;
 pub use git_refs::{
@@ -42,6 +48,7 @@ pub use git_refs::{
     GithubChecksSummary, GithubIssuePreview, GithubPullPreview, GithubRefState,
 };
 pub use github::*;
+pub use goal::*;
 pub use memory::*;
 pub use notice::*;
 pub use plan_body::*;

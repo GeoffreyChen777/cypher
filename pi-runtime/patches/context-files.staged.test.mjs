@@ -1,12 +1,12 @@
-// Tests for the context-file patches: both copies of Pi's loader read the
-// cwd's AGENTS.md / CLAUDE.md and the agent dir's, never an ancestor's, and the
-// patched pi-claude-bridge still loads. No network, provider or session.
+// Tests for the context-file patch: both copies of Pi's loader read the cwd's
+// AGENTS.md / CLAUDE.md and the agent dir's, never an ancestor's. No network,
+// provider or session. (The pi-claude-bridge half went with the bridge in
+// phase 4b; the Claude runtime loads no ~/.claude memory, `settingSources: []`.)
 //
-// Run against a staged runtime whose Pi and bridge are already patched:
+// Run against a staged runtime whose Pi is already patched:
 //   CYPHER_PI_RUNTIME_STAGE=<stage> <stage>/bin/node --test <this file>
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -17,7 +17,7 @@ assert.ok(stage, "CYPHER_PI_RUNTIME_STAGE must point at a staged Pi runtime");
 const modules = join(stage, "npm", "node_modules");
 const pi = join(modules, "@earendil-works", "pi-coding-agent");
 
-// Keep the bridge off the real agent directory.
+// Keep Pi off the real agent directory.
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "pi-context-files-")));
 process.env.PI_CODING_AGENT_DIR = join(scratch, "pi-agent");
 after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -59,17 +59,3 @@ for (const [entry, loadProjectContextFiles] of Object.entries(loaders)) {
     assert.deepEqual(files.map((file) => file.content), ["parent"]);
   });
 }
-
-test("the patched bridge excludes CLAUDE.local.md and still loads", async () => {
-  const entry = join(modules, "pi-claude-bridge", "src", "index.ts");
-  const source = readFileSync(join(modules, "pi-claude-bridge", "src", "cc-child.ts"), "utf-8");
-  const excludes = source.match(/^export const CLAUDE_MD_EXCLUDES = .*$/m)?.[0];
-  assert.equal(
-    excludes,
-    `export const CLAUDE_MD_EXCLUDES = ["**/CLAUDE.md", "**/CLAUDE.local.md", "**/AGENTS.md", "**/.claude/rules/**"];`,
-  );
-  const piRequire = createRequire(join(pi, "package.json"));
-  const { createJiti } = await import(pathToFileURL(piRequire.resolve("jiti")).href);
-  const bridge = await createJiti(import.meta.url).import(entry);
-  assert.equal(typeof bridge.default, "function");
-});

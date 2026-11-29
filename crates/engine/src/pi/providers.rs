@@ -129,20 +129,16 @@ pub async fn request(
     })
     .await;
     let snapshot = result.map_err(|_| "Provider operation timed out.".to_string())??;
-    Ok(with_claude_cli(snapshot, paths))
+    Ok(with_claude_cli(snapshot))
 }
 
-fn with_claude_cli(
-    mut snapshot: PiProvidersSnapshot,
-    paths: &PiRuntimePaths,
-) -> PiProvidersSnapshot {
+/// The Claude row: the host's `claude` CLI, whose sign-in the Claude runtime
+/// runs on (Pi has no Claude provider of its own).
+fn with_claude_cli(mut snapshot: PiProvidersSnapshot) -> PiProvidersSnapshot {
     snapshot
         .providers
         .retain(|provider| provider.id != "anthropic");
     let cli = cypher_harness::resolve_cli("claude");
-    if let Some(path) = &cli {
-        crate::pi::packages::sync_claude_bridge_executable(&paths.agent_dir, path);
-    }
     snapshot.providers.insert(
         0,
         PiProviderInfo {

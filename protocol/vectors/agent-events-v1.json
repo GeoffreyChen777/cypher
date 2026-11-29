@@ -1,0 +1,1093 @@
+{
+ "about": "The wire between the Claude runtime's Node driver (one per chat, ships in the Runtime bundle) and cypher-harness's Rust module crates/harness/src/claude/ (docs/design/runtimes.md §2, §2.1, §3, §5.2, §6.3). Both sides build and test against this file: the driver's mapper takes each `sdk` list and must print exactly the `lines`; the Rust decoder takes each line and must produce exactly the `event` (serde form of cypher_proto::AgentEvent, crates/proto/src/agent.rs, unchanged in this phase) or act on the frame. Phase 2a, step 1 (2026-11-26).",
+ "wire": {
+  "major": 1,
+  "minor": 0
+ },
+ "transport": {
+  "framing": "UTF-8 JSONL on stdio. LF (\\n) is the only record separator (as Pi RPC: never split on U+2028/U+2029; tolerate a trailing \\r). One JSON object per line, discriminated by `type`. stdin = control frames (engine -> driver); stdout = driver frames (driver -> engine); stderr = free-form driver/CC diagnostics, read by the Rust StderrTail only, never parsed.",
+  "spawn": "argv: `node <runtime>/claude-driver/main.mjs` (no other arguments; nothing secret or large on argv). env: exactly what crates/harness/src/pi/spawn.rs gives a Pi child for the same chat (CYPHER_CHAT_ID, CYPHER_TASK_ID, CYPHER_OWNER_WORDS, the level file, the engine IPC socket, PATH with the bundled Node first), in its own process group (§6.3). Startup config is NOT argv/env: it is the first stdin frame, `start` (below).",
+  "handshake": "1. driver prints `ready` as soon as it has loaded (before any SDK call). 2. Rust checks `wire.major`: an unknown major -> SIGTERM the driver and fail the run with Error + Done {errored} (message names both versions); a higher minor is fine (additive). 3. Rust writes `start`. 4. the driver calls query() and pushes the first `send` only when Rust writes it (Rust writes `start` then `send` back to back). 5. the first `system/init` of the process -> `SessionStarted`. Rust's handshake timeout covers ready + SessionStarted (as Pi's).",
+  "envelope": "Driver stdout: `{\"type\":\"event\",\"event\":<AgentEvent>}` for every AgentEvent, and the non-event frames `ready`, `policyAsk`, `askWithdrawn`, `reaped`. Rust passes `event` through to the run's stream as is, except that it applies the Pi harness's own ToolResult output cap and ToolProgress throttle (crates/harness/src/pi/session/run.rs on_tool_update) so the policy lives in one place. Unknown driver frame types are logged and ignored (forward compatible within a major); an `event` that does not decode as AgentEvent is a protocol error (log + Error event), not a crash.",
+  "ids": "Every `assistantMessageId` is minted by the DRIVER (uuid v4, as crates/harness/src/pi.rs new_message_id) and rotated exactly as the Pi harness does: AssistantMessageCompleted reports the current id and rotates it; Steered {prev, next} rotates it. CC's own ids (message.id `msg_…`, transcript uuids) never appear in AgentEvents. ToolCall/ToolResult/ToolProgress `id` = the CC `tool_use.id` (`toolu_…`), except TodoWrite, which uses LIVE_PLAN_TOOL_ID `acp-plan`. `sessionId` = the CC session id (uuid; Done carries it so the engine stores it as the chat's resume id)."
+ },
+ "notes": [
+  "Turn model = Pi's: one Rust run spans many turns while the chat's mailbox lives. Each CC `result` ends a turn with Done (the run stays parked, driver and CC child alive). A later `send` while parked opens the next turn: the driver emits Steered {prev, next} when CC starts that message (command_lifecycle `started` for its uuid), exactly like the Pi harness's open_parked_turn. Rust ends the run (writes `close`) on SESSION_IDLE / mailbox close (D9).",
+  "Steer (probe f, 2026-11-26): a `send` written while a turn runs is pushed into CC's input at default priority (`priority` unset = `next`). CC folds it at the next model call after the running tool returns. The SDK stream shows, in this order: `command_lifecycle {command_uuid: <steer>, state: \"queued\"}` at push time; later `user` tool_result; `user {isReplay: true, uuid: <steer>}` (only with extraArgs replay-user-messages); `command_lifecycle {command_uuid: <steer>, state: \"started\"}`; then `stream_event message_start` of the next API message. The driver emits Steered on that `started` (one Steered per started steer uuid, never for the turn's own first uuid). The turn's `result.user_message_uuids` lists every uuid it folded; `command_lifecycle completed` comes for each. The driver MUST NOT set `priority: \"now\"`: it cancels the running tool and the first command (`command_lifecycle cancelled`), ends that turn with an empty success, and starts the steer as its own turn (e7-steernow).",
+  "`send` is idempotent by uuid: a uuid the driver already pushed and CC has not completed/cancelled is acknowledged and not pushed again. This matters after `interrupt`: Query.interrupt() returns `still_queued` (steers CC still holds); they WILL run as CC's next turn (TS Query has no cancel_queued/cancel_async_message in SDK 0.3.321). The driver emits no Steered for them until CC starts them, so the engine re-sends them (mailbox retry) and the dedupe keeps each from running twice.",
+  "Interrupt: the driver sets its own flag, calls Query.interrupt() (~100 ms, step 1 1d/1e); the turn's `result` then arrives as `error_during_execution` and maps to Done {interrupted}. If no result arrives within 5 s the driver still emits Done {interrupted} and Rust escalates (SIGTERM/SIGKILL of the process group) as it does for Pi. A pending policyAsk is withdrawn (`askWithdrawn`) when its canUseTool signal aborts.",
+  "Owner dialogs: the harness never emits InputRequested/InputResolved itself; the engine does when the harness calls RunControls.request_input (crates/engine/src/session/engine.rs). So the driver prints `policyAsk` (policy questions AND ask_user AND request_permission — every owner dialog), Rust calls request_input(questions) and writes `answer` back. The rows marked `engineEvents` show the AgentEvents the engine then emits; the driver must not print them.",
+  "Dropped SDK messages (no line): stream_event input_json_delta, content_block_start/stop, message_delta, ping; `assistant` frames (their tool_use blocks become ToolCall, their text is already streamed as deltas); user isReplay; user synthetic `[Request interrupted by user…]` text; system/status; system/thinking_tokens; command_lifecycle (used only for Steered); rate_limit_event unless it carries a warning (-> Notice warning); every later system/init (refreshes model/tools only, surprise 6).",
+  "Thinking: `thinking_delta` -> ReasoningDelta. `thinking: {type: \"disabled\"}` does not stop Haiku 5.5 emitting thinking blocks after a steer (e7-steer) — map whatever arrives.",
+  "AssistantMessageCompleted.model: `model` = the `assistant` frames' message.model of that API message; `requested` only when it differs from the model init reported for the session (the resolved id, e.g. `claude-haiku-5-5`), never compared with the alias the config asked for (`haiku`), or AnsweredModel::substituted() would flag every message.",
+  "ToolResult.permission: from the policy's record for that tool_use_id (PreToolUse decision + canUseTool outcome); absent when the policy simply allowed by default (as Pi). A hook deny surfaces in CC as a tool_result with is_error and text `PreToolUse:<Tool> hook error: <reason>` -> ToolResult {isError: true, output: <reason>, permission: {outcome: denied, scope: rule}}."
+ ],
+ "additive": [
+  "Driver frame `askWithdrawn {requestId}` is new to this wire (no proto change): Rust drops the request_input receiver, which makes the engine emit InputResolved, as Pi's dialog timeout does in session/ui.rs.",
+  "No AgentEvent/ToolCall change is needed for phase 2a. SessionStarted.harness is `claude-code` (D1, decodes on every shipped client). The new/legacy marker on the chat row (D1) and the runtime-neutral fork request (§9) are proto additions of later phase-2 steps, outside this wire.",
+  "Phase 2b (§7.1): translation's side-band frames leave the driver as the `translation` / `inputTranslation` AgentEvents the Pi harness makes of Pi's `setStatus` (`status_event`, crates/harness/src/pi/session/ui.rs, with its rules: version, trimmed non-empty text and source, 256 KiB cap); `sideBand` pins status frame → driver line. Existing AgentEvent variants, no proto change. The start config's `translation` stays null: the driver reads `translation.json` from the agent dir, as Pi's extension does. Its `fastMode` is the run's request (`modelOptions.fast`): true/false applied once, null none."
+ ],
+ "control": [
+  {
+   "name": "start: the session's config (first frame after ready; exactly once)",
+   "line": {
+    "type": "start",
+    "config": {
+     "cwd": "/Users/owner/src/app",
+     "model": "claude-opus-5-5",
+     "reasoning": "high",
+     "fastMode": false,
+     "sandbox": "workspace-write",
+     "resume": null,
+     "resumeSessionAt": null,
+     "forkSession": false,
+     "tools": null,
+     "persistSession": true,
+     "configDir": null,
+     "appendSystemPrompt": "…the Cypher addendum (§7), byte-stable across turns…",
+     "mcpServers": {
+      "github": {
+       "type": "stdio",
+       "command": "github-mcp",
+       "args": [],
+       "env": {}
+      }
+     },
+     "botToolsModule": null,
+     "memoryToolsModule": "/tmp/cypher-pi-ext-123/memory.ts",
+     "chatRenderingModule": "/tmp/cypher-pi-ext-123/cypher-chat-rendering.ts",
+     "explainModule": "/tmp/cypher-pi-ext-123/cypher-explain.ts",
+     "translation": null,
+     "nativeCommands": ["compact"]
+    }
+   },
+   "notes": "camelCase. `model` is the model id from the picker (a Claude-subscription model); `reasoning` is a ReasoningLevel word or null; `sandbox` a SandboxLevel. `resume` = the CC session id to resume (from the last Done.sessionId); with `resumeSessionAt` (a CC assistant uuid) and `forkSession: true` this is §9's edit/fork. `tools` = a child chat's profile tools as CC names (`Read`, `Glob`, …, `mcp__cypher__<pi name>`; §4, §6.4), null = the chat's whole set. `persistSession` = false for a one-shot run (a title, a progress reading, a summary): the driver passes the SDK's `persistSession: false` and writes no sidecar, so nothing lands in ~/.claude/projects; true (and absent, from an older engine) for a chat. `configDir` = CLAUDE_CONFIG_DIR for the CC child, i.e. where CC keeps this chat's transcript (D2, §10). Phase 2a sends null (CC's default ~/.claude): probe d (2026-11-26) showed Keychain OAuth does not follow a non-default CLAUDE_CONFIG_DIR (`Not logged in`, apiKeySource none), so D2 fell back to ~/.claude; the field stays so a Cypher-owned dir can be switched on later without a wire change. `mcpServers` = the owner's servers (Settings → MCP) in the SDK's McpServerConfig shape; the driver adds its own in-process `cypher` server and refuses a user server named `cypher`. `botToolsModule`/`memoryToolsModule` = the app-shipped descriptor files the engine already writes for Pi's -e (§6.1), null when the run has none. `chatRenderingModule`/`explainModule` = the app-shipped prompt files the engine loads into every Pi with -e (`chat-rendering.ts`, `explain.ts`; docs/design/commands.md §1.2): the driver puts their blocks in the chat's appended prompt and runs `/explain` from the latter; absent (an older engine): neither. `translation` = the translation config for §7.1 (shape fixed by the translation step; null = off). `nativeCommands` = the Claude Code commands the driver passes through as a prompt (docs/design/commands.md §2.3); it refuses any other command Claude Code lists; absent (an older engine): `[\"compact\"]`. Unknown keys are ignored (additive)."
+  },
+  {
+   "name": "send: a user message (first prompt, steer, or a parked chat's next turn)",
+   "line": {
+    "type": "send",
+    "uuid": "5d0c6a52-2a3e-4d36-9b8e-0e9f4a8f4c11",
+    "text": "Run the tests and fix what fails.\n\n[attachments: /Users/owner/Library/Application Support/Cypher/uploads/a1/shot.png]",
+    "attachments": [
+     "/Users/owner/Library/Application Support/Cypher/uploads/a1/shot.png"
+    ]
+   },
+   "notes": "`uuid` = the Cypher user entry id (SteerMessage.message_id / the run's message id); it becomes the CC transcript uuid (step 1 4c) and is the steer accounting key. `text` = the prompt exactly as the Pi harness sends it (attachment refs already in it). `attachments` = absolute paths; the driver inlines images as `image` content blocks (base64) and leaves other files to the refs in `text`. Idempotent by uuid (see notes)."
+  },
+  {
+   "name": "interrupt",
+   "line": {
+    "type": "interrupt"
+   },
+   "notes": "Stop the running turn (Query.interrupt()). No-op when parked. Rust escalates to SIGTERM/SIGKILL of the driver's process group after its usual grace if Done does not follow."
+  },
+  {
+   "name": "answer: the owner's answer to a policyAsk",
+   "line": {
+    "type": "answer",
+    "requestId": "ask-3",
+    "answers": [
+     {
+      "questionId": "ask-3",
+      "labels": [
+       "Allow once"
+      ]
+     }
+    ]
+   },
+   "notes": "`answers` = Vec<UserInputAnswer> exactly as request_input returned it (serde camelCase). A free-text answer is its text as the single label (as Pi's input dialog). `answers: []` = cancelled/withdrawn (the receiver was dropped): the driver resolves the dialog as cancelled (policy: deny; ask_user: the tool returns `cancelled`)."
+  },
+  {
+   "name": "answer: cancelled",
+   "line": {
+    "type": "answer",
+    "requestId": "ask-4",
+    "answers": []
+   }
+  },
+  {
+   "name": "level: live changes for the next model call",
+   "line": {
+    "type": "level",
+    "sandbox": "read-only",
+    "reasoning": "low",
+    "fastMode": true
+   },
+   "notes": "Every field optional; only the present ones change. `sandbox` = Harness::apply_level (the policy re-reads the level file; the frame makes the change immediate). `reasoning` -> Query.setMaxThinkingTokens/effort. `fastMode` -> Query.applyFlagSettings({fastMode}) (probe e). The driver does not answer; the effect shows on the next turn."
+  },
+  {
+   "name": "close: end the session",
+   "line": {
+    "type": "close"
+   },
+   "notes": "Close CC's input iterable, Query.close(), sweep the chat's recorded process groups (prints `reaped` if any), flush the policy sidecar, exit 0. Rust waits its grace, then SIGTERM/SIGKILL, then runs the same sweep from the pid file (§6.3)."
+  }
+ ],
+ "driverFrames": [
+  {
+   "name": "ready",
+   "line": {
+    "type": "ready",
+    "wire": {
+     "major": 1,
+     "minor": 0
+    },
+    "driver": "0.1.0",
+    "sdk": "0.3.321",
+    "cli": "2.1.321"
+   },
+   "notes": "First stdout line. `driver` = the driver's own version, `sdk` = @anthropic-ai/claude-agent-sdk version, `cli` = the bundled Claude Code CLI version (both pinned in the Runtime bundle). Rust refuses an unknown `wire.major`."
+  },
+  {
+   "name": "policyAsk: a permission question (from canUseTool after PreToolUse said ask)",
+   "line": {
+    "type": "policyAsk",
+    "requestId": "ask-3",
+    "toolUseId": "toolu_01Dmd5cRMcioh3J8TcH4ymey",
+    "questions": [
+     {
+      "id": "ask-3",
+      "header": "Run outside the sandbox?",
+      "question": "Run outside the sandbox?\n\ngit push origin main\n\nIt needs your credentials.",
+      "options": [
+       "Allow once",
+       "Allow for this chat",
+       "Deny"
+      ],
+      "multiSelect": false,
+      "permission": {
+       "kind": "escalate",
+       "toolCallId": "toolu_01Dmd5cRMcioh3J8TcH4ymey"
+      }
+     }
+    ]
+   },
+   "engineEvents": [
+    {
+     "type": "inputRequested",
+     "requestId": "ask-3",
+     "questions": [
+      {
+       "id": "ask-3",
+       "header": "Run outside the sandbox?",
+       "question": "Run outside the sandbox?\n\ngit push origin main\n\nIt needs your credentials.",
+       "options": [
+        "Allow once",
+        "Allow for this chat",
+        "Deny"
+       ],
+       "multiSelect": false,
+       "permission": {
+        "kind": "escalate",
+        "toolCallId": "toolu_01Dmd5cRMcioh3J8TcH4ymey"
+       }
+      }
+     ]
+    },
+    {
+     "type": "inputResolved",
+     "requestId": "ask-3"
+    }
+   ],
+   "notes": "`questions` = Vec<UserInputQuestion> serde form, already final: the driver's policy host adapter strips the `cypher-permission: {…}` mark line from the library's dialog title and fills `permission` itself (the job crates/harness/src/pi/wire.rs permission_prompt does for Pi), so Rust passes them to request_input unchanged. `requestId` = the question id (one question per ask, as Pi dialogs). `toolUseId` = the gated tool call, null for a dialog with none. Optional `timeoutMs`: Rust stops waiting after it (drops the receiver) as session/ui.rs does for Pi's dialog timeout. `engineEvents` = what the engine emits around request_input; the request id there is the engine's (shown equal here)."
+  },
+  {
+   "name": "policyAsk: ask_user (the agent's own question)",
+   "line": {
+    "type": "policyAsk",
+    "requestId": "ask-5",
+    "toolUseId": "toolu_01AskUser0000000000000000",
+    "questions": [
+     {
+      "id": "ask-5",
+      "header": "Which database?",
+      "question": "Which database should the migration target?",
+      "options": [
+       "Postgres",
+       "SQLite"
+      ],
+      "multiSelect": false
+     }
+    ]
+   }
+  },
+  {
+   "name": "askWithdrawn (additive): the dialog is gone before an answer (interrupt, canUseTool signal aborted)",
+   "line": {
+    "type": "askWithdrawn",
+    "requestId": "ask-3"
+   },
+   "notes": "Rust drops that request_input receiver; the engine emits InputResolved. A late `answer` for a withdrawn id is ignored by the driver."
+  },
+  {
+   "name": "reaped: process groups the driver killed",
+   "line": {
+    "type": "reaped",
+    "groups": [
+     {
+      "pgid": 48211,
+      "toolUseId": "toolu_01Bash000000000000000000",
+      "signal": "SIGKILL"
+     }
+    ]
+   },
+   "notes": "Informational (Rust logs it; no AgentEvent). Printed by the driver after close/interrupt when its own sweep killed a recorded `bash` group still alive. When the driver itself died, Rust sweeps the per-chat pid file (pid + start time, §6.3) and logs the same shape."
+  }
+ ],
+ "events": [
+  {
+   "name": "SessionStarted: the first system/init of the process",
+   "sdk": [
+    {
+     "type": "system",
+     "subtype": "init",
+     "session_id": "81bc497e-db7e-4a5b-bfe1-abc3b5f2ff50",
+     "model": "claude-haiku-5-5",
+     "cwd": "/Users/owner/src/app",
+     "tools": [
+      "Glob",
+      "Read",
+      "WebFetch",
+      "WebSearch",
+      "TodoWrite",
+      "Artifact",
+      "mcp__cypher__bash",
+      "mcp__cypher__write"
+     ],
+     "slash_commands": [
+      "compact",
+      "context"
+     ],
+     "uuid": "8fc8d232-0000-4000-8000-000000000000"
+    }
+   ],
+   "lines": [
+    {
+     "type": "event",
+     "event": {
+      "type": "sessionStarted",
+      "harness": "claude-code",
+      "model": "claude-haiku-5-5",
+      "tools": [
+       "Glob",
+       "Read",
+       "WebFetch",
+       "WebSearch",
+       "TodoWrite",
+       "Artifact",
+       "bash",
+       "write"
+      ],
+      "cwd": "/Users/owner/src/app",
+      "sessionId": "81bc497e-db7e-4a5b-bfe1-abc3b5f2ff50",
+      "assistantMessageId": "0b7c1f2e-6a43-4d6f-9f44-3f0e1c8b9a01"
+     }
+    },
+    {
+     "type": "event",
+     "event": {
+      "type": "availableCommands",
+      "commands": [
+       {
+        "name": "compact",
+        "description": ""
+       },
+       {
+        "name": "context",
+        "description": ""
+       }
+      ]
+     }
+    }
+   ],
+   "notes": "`tools` with `mcp__cypher__` stripped (as ToolCall decoding). Before emitting, the driver checks init.tools against its allowlist (§3, surprise 1): a tool it did not ask for (e.g. `mcp__claude_ai_*`) fails the start: Error + Done {errored}. AvailableCommands from init.slash_commands (descriptions from Query.supportedCommands() when available; empty string otherwise). Later inits emit nothing (an AvailableCommands only if the list changed)."
+  },
+  {
+   "name": "TextDelta",
+   "sdk": [
+    {
+     "type": "stream_event",
+     "event": {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+       "type": "text_delta",
+       "text": " 2 3 4 5"
+      }
+     },
+     "parent_tool_use_id": null,
+     "session_id": "81bc497e-db7e-4a5b-bfe1-abc3b5f2ff50"
+    }
+   ],
+   "lines": [
+    {
+     "type": "event",
+     "event": {
+      "type": "textDelta",
+      "text": " 2 3 4 5"
+     }
+    }
+   ],
+   "notes": "Only main-thread frames (parent_tool_use_id null); there are no CC subagents (Agent/Task are off)."
+  },
+  {
+   "name": "ReasoningDelta",
+   "sdk": [
+    {
+     "type": "stream_event",
+     "event": {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+       "type": "thinking_delta",
+       "thinking": "The user wants the output"
+      }
+     },
+     "parent_tool_use_id": null
+    }
+   ],
+   "lines": [
+    {
+     "type": "event",
+     "event": {
+      "type": "reasoningDelta",
+      "text": "The user wants the output"
+     }
+    }
+   ]
+  },
+  {
+   "name": "ToolCall: an `assistant` frame with a tool_use block (Cypher tool, prefix stripped)",
+   "sdk": [
+    {
+     "type": "assistant",
+     "message": {
+      "id": "msg_01W2vtwHjS",
+      "model": "claude-haiku-5-5",
+      "role": "assistant",
+      "content": [
+       {
+        "type": "tool_use",
+        "id": "toolu_01Bash000000000000000000",
+        "name": "mcp__cypher__bash",
+        "input": {
+         "command": "cargo test -p app"
+        }
+       }
+      ]
+     },
+     "parent_tool_use_id": null
+    }
+   ],
+   "lines": [
+    {
+     "type": "event",
+     "event": {
+      "type": "toolCall",
+      "id": "toolu_01Bash000000000000000000",
+      "call": {
+       "kind": "exec",
+       "command": "cargo test -p app"
+      }
+     }
+    }
+   ],
+   "notes": "The `call` for every tool name is pinned by protocol/vectors/tool-kinds-v1.json (`runtime: \"claude\"` rows). Emitted from the complete `assistant` frame (not from input_json_delta)."
+  },
+  {
+   "name": "ToolCall: CC Read",
+   "sdk": [
+    {
+     "type": "assistant",
+     "message": {
+      "id": "msg_01Read",
+      "model": "claude-haiku-5-5",
+      "content": [
+       {
+        "type": "tool_use",
+        "id": "toolu_01Read000000000000000000",
+        "name": "Read",
+        "input": {
+         "file_path": "/Users/owner/src/app/README.md",
+         "limit": 40
+        }
+       }
+      ]
+     },
+     "parent_tool_use_id": null
+    }
+   ],
+   "lines": [
+    {
+     "type": "event",
+     "event": {
+      "type": "toolCall",
+      "id": "toolu_01Read000000000000000000",
+      "call": {
+       "kind": "readFile",
+       "path": "/Users/owner/src/app/README.md"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "ToolCall: TodoWrite under the live plan id",
+   "sdk": [
+    {
+     "type": "assistant",
+     "message": {
+      "id": "msg_01Todo",
+      "model": "claude-haiku-5-5",
+      "content": [
+       {
+        "type": "tool_use",
+        "id": "toolu_01Todo000000000000000000",
+        "name": "TodoWrite",
+        "input": {
+         "todos": [
+          {
+           "content": "Run tests",
+           "status": "completed",
+           "activeForm": "Running tests"
+          },
+          {
+           "content": "Fix failures",
+           "status": "in_progress",
+           "activeForm": "Fixing failures"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     "parent_tool_use_id": null
+    }
+   ],
+   "lines": [
+    {
+     "type": "event",
+     "event": {
+      "type": "toolCall",
+      "id": "acp-plan",
+      "call": {
+       "kind": "todo",
+       "items": [
+        {
+         "text": "Run tests",
+         "done": true
+        },
+        {
+         "text": "Fix failures",
+         "done": false
+        }
+       ]
+      }
+     }
+    }
+   ],
+   "notes": "id = LIVE_PLAN_TOOL_ID. TodoWrite's tool_result is dropped (no ToolResult for acp-plan), so the chip stays the live plan."
+  },
+  {
+   "name": "ToolCall: an owner MCP server's tool",
+   "sdk": [
+    {
+     "type": "assistant",
+     "message": {
+      "id": "msg_01Mcp",
+      "model": "claude-haiku-5-5",
+      "content": [
+       {
+        "type": "tool_use",
+        "id": "toolu_01Mcp0000000000000000000",
+        "name": "mcp__github__create_issue",
+        "input": {
+         "title": "bug"
+        }
+       }
+      ]
+     },
+     "parent_tool_use_id": null
+    }
+   ],
+   "lines": [
+    {
+     "type": "event",
+     "event": {
+      "type": "toolCall",
+      "id": "toolu_01Mcp0000000000000000000",
+      "call": {
+       "kind": "mcp",
+       "server": "github",
+       "tool": "create_issue",
+       "input": {
+        "title": "bug"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "AssistantMessageCompleted: the API message ends (stream_event message_stop after its assistant frames)",
+   "sdk": [
+    {
+     "type": "assistant",
+     "message": {
+      "id": "msg_01newHDKbv",
+      "model": "claude-haiku-5-5",
+      "content": [
+       {
+        "type": "text",
+        "text": "slept-ok\n\nBANANA"
+       }
+      ]
+     },
+     "parent_tool_use_id": null
+    },
+    {
+     "type": "stream_event",
+     "event": {
+      "type": "message_stop"
+     },
+     "parent_tool_use_id": null
+    }
+   ],
+   "lines": [
+    {
+     "type": "event",
+     "event": {
+      "type": "assistantMessageCompleted",
+      "assistantMessageId": "0b7c1f2e-6a43-4d6f-9f44-3f0e1c8b9a01",
+      "model": {
+       "model": "claude-haiku-5-5"
+      }
+     }
+    }
+   ],
+   "notes": "One per API message (CC sends one `assistant` frame per content block, all sharing message.id; the message ends at `message_stop`). Then the driver rotates its assistantMessageId (the next one is a fresh uuid). `model.requested` only when message.model differs from init's model."
+  },
+  {
+   "name": "ToolResult: success",
+   "sdk": [
+    {
+     "type": "user",
+     "message": {
+      "role": "user",
+      "content": [
+       {
+        "type": "tool_result",
+        "tool_use_id": "toolu_01Bash000000000000000000",
+        "content": [
+         {
+          "type": "text",
+          "text": "exit 0\ntest result: ok. 12 passed"
+         }
+        ]
+       }
+      ]
+     },
+     "parent_tool_use_id": null
+    }
+   ],
+   "lines": [
+    {
+     "type": "event",
+     "event": {
+      "type": "toolResult",
+      "id": "toolu_01Bash000000000000000000",
+      "isError": false,
+      "output": "exit 0\ntest result: ok. 12 passed"
+     }
+    }
+   ],
+   "notes": "`output` = the text blocks joined with \\n (string content as is; image blocks dropped). is_error from the block (absent = false)."
+  },
+  {
+   "name": "ToolResult: allowed after the owner was asked",
+   "sdk": [
+    {
+     "type": "user",
+     "message": {
+      "role": "user",
+      "content": [
+       {
+        "type": "tool_result",
+        "tool_use_id": "toolu_01Push000000000000000000",
+        "content": "exit 0\nEverything up-to-date"
+       }
+      ]
+     },
+     "parent_tool_use_id": null
+    }
+   ],
+   "lines": [
+    {
+     "type": "event",
+     "event": {
+      "type": "toolResult",
+      "id": "toolu_01Push000000000000000000",
+      "isError": false,
+      "output": "exit 0\nEverything up-to-date",
+      "permission": {
+       "outcome": "outside",
+       "scope": "once",
+       "rule": "git push",
+       "purpose": "It needs your credentials."
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "ToolResult: denied by the policy in PreToolUse",
+   "sdk": [
+    {
+     "type": "user",
+     "message": {
+      "role": "user",
+      "content": [
+       {
+        "type": "tool_result",
+        "tool_use_id": "toolu_01Secret00000000000000000",
+        "is_error": true,
+        "content": "PreToolUse:Read hook error: Reading secret files is off limits."
+       }
+      ]
+     },
+     "parent_tool_use_id": null
+    }
+   ],
+   "lines": [
+    {
+     "type": "event",
+     "event": {
+      "type": "toolResult",
+      "id": "toolu_01Secret00000000000000000",
+      "isError": true,
+      "output": "Reading secret files is off limits.",
+      "permission": {
+       "outcome": "denied",
+       "scope": "rule"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "ToolProgress: Cypher tool side channel",
+   "sdk": [],
+   "side": {
+    "toolUseId": "toolu_01Bash000000000000000000",
+    "output": "running 12 tests\ntest a ... ok\n"
+   },
+   "lines": [
+    {
+     "type": "event",
+     "event": {
+      "type": "toolProgress",
+      "id": "toolu_01Bash000000000000000000",
+      "output": "running 12 tests\ntest a ... ok\n"
+     }
+    }
+   ],
+   "notes": "Not an SDK message: the Cypher tool's handler reports progress on the driver's in-process side channel keyed by its tool_use_id, which it reads from `extra._meta[\"claudecode/toolUseId\"]` (probe a). `output` = the accumulated partial output so far (as Pi's tool_execution_update); Rust throttles and tails it."
+  },
+  {
+   "name": "Steered: a folded steer starts (command_lifecycle started for a non-first uuid)",
+   "sdk": [
+    {
+     "type": "command_lifecycle",
+     "command_uuid": "a4b0368c-0734-4c8d-b125-742e70944ada",
+     "state": "queued"
+    },
+    {
+     "type": "user",
+     "message": {
+      "role": "user",
+      "content": [
+       {
+        "type": "tool_result",
+        "tool_use_id": "toolu_01Sleep00000000000000000",
+        "content": "exit 0\nslept-ok\n"
+       }
+      ]
+     },
+     "parent_tool_use_id": null
+    },
+    {
+     "type": "user",
+     "isReplay": true,
+     "uuid": "a4b0368c-0734-4c8d-b125-742e70944ada",
+     "message": {
+      "role": "user",
+      "content": "Also: end your reply with the word BANANA."
+     },
+     "parent_tool_use_id": null
+    },
+    {
+     "type": "command_lifecycle",
+     "command_uuid": "a4b0368c-0734-4c8d-b125-742e70944ada",
+     "state": "started"
+    },
+    {
+     "type": "stream_event",
+     "event": {
+      "type": "message_start",
+      "message": {
+       "id": "msg_01newHDKbv",
+       "model": "claude-haiku-5-5"
+      }
+     },
+     "parent_tool_use_id": null
+    }
+   ],
+   "lines": [
+    {
+     "type": "event",
+     "event": {
+      "type": "toolResult",
+      "id": "toolu_01Sleep00000000000000000",
+      "isError": false,
+      "output": "exit 0\nslept-ok\n"
+     }
+    },
+    {
+     "type": "event",
+     "event": {
+      "type": "steered",
+      "assistantMessageId": "6f3d2a10-91c4-4e0b-a7a5-5a2f9b0c1d02",
+      "nextAssistantMessageId": "c2e5b7d4-3f18-4a9e-8b61-7d0e2f4a6b03"
+     }
+    }
+   ],
+   "notes": "Observed order in e7-steer (2026-11-26): queued at push (+3.4 s), tool_result (+9.4 s), replay (+5 ms), started (+1 ms), message_start of the next API message (+0.9 s). `assistantMessageId` = the driver's current id (already rotated by the previous AssistantMessageCompleted), `nextAssistantMessageId` = a fresh one, which becomes current. A parked chat's next `send` opens its turn the same way: Steered on its `started`."
+  },
+  {
+   "name": "Usage, ContextUsage, Done {completed}: result success",
+   "sdk": [
+    {
+     "type": "result",
+     "subtype": "success",
+     "is_error": false,
+     "result": "slept-ok\n\nBANANA",
+     "session_id": "81bc497e-db7e-4a5b-bfe1-abc3b5f2ff50",
+     "usage": {
+      "input_tokens": 12,
+      "output_tokens": 40,
+      "cache_read_input_tokens": 18000,
+      "cache_creation_input_tokens": 500
+     },
+     "modelUsage": {
+      "claude-haiku-5-5": {
+       "contextWindow": 200000
+      }
+     },
+     "user_message_uuid": "61605d3a-3a1b-47e7-ae45-560ebc836699",
+     "user_message_uuids": [
+      "61605d3a-3a1b-47e7-ae45-560ebc836699",
+      "a4b0368c-0734-4c8d-b125-742e70944ada"
+     ]
+    }
+   ],
+   "lines": [
+    {
+     "type": "event",
+     "event": {
+      "type": "usage",
+      "inputTokens": 18512,
+      "outputTokens": 40
+     }
+    },
+    {
+     "type": "event",
+     "event": {
+      "type": "contextUsage",
+      "used": 18552,
+      "size": 200000
+     }
+    },
+    {
+     "type": "event",
+     "event": {
+      "type": "done",
+      "status": "completed",
+      "result": "slept-ok\n\nBANANA",
+      "error": null,
+      "sessionId": "81bc497e-db7e-4a5b-bfe1-abc3b5f2ff50"
+     }
+    }
+   ],
+   "notes": "Usage.inputTokens = input + cache_read + cache_creation of the result's usage (what the turn read), outputTokens = output. ContextUsage.used = input + cache_read + cache_creation + output of the turn's LAST API call (its message_start usage plus its output), size = modelUsage[model].contextWindow; in this one-call example both come out of the same numbers. `done` fields are serde Options without skip: `result`/`error` are written as null when absent (serde form); Rust accepts them missing too. Defensive: a uuid in user_message_uuids that never got a `started` frame (not observed) gets its Steered before Done, so the engine retires it."
+  },
+  {
+   "name": "Done {interrupted}: result error_during_execution after our interrupt",
+   "sdk": [
+    {
+     "type": "user",
+     "message": {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "[Request interrupted by user]"
+       }
+      ]
+     },
+     "parent_tool_use_id": null
+    },
+    {
+     "type": "result",
+     "subtype": "error_during_execution",
+     "is_error": true,
+     "session_id": "81bc497e-db7e-4a5b-bfe1-abc3b5f2ff50",
+     "errors": [
+      "[ede_diagnostic] result_type=user stop_reason=null"
+     ]
+    }
+   ],
+   "lines": [
+    {
+     "type": "event",
+     "event": {
+      "type": "done",
+      "status": "interrupted",
+      "result": null,
+      "error": null,
+      "sessionId": "81bc497e-db7e-4a5b-bfe1-abc3b5f2ff50"
+     }
+    }
+   ],
+   "notes": "Only because the driver's own interrupt flag is set; the synthetic user text is dropped. Usage/ContextUsage may precede it as for success."
+  },
+  {
+   "name": "Error + Done {errored}: any other error result",
+   "sdk": [
+    {
+     "type": "result",
+     "subtype": "error_max_turns",
+     "is_error": true,
+     "session_id": "81bc497e-db7e-4a5b-bfe1-abc3b5f2ff50",
+     "errors": [
+      "Reached maximum number of turns"
+     ]
+    }
+   ],
+   "lines": [
+    {
+     "type": "event",
+     "event": {
+      "type": "error",
+      "message": "Reached maximum number of turns"
+     }
+    },
+    {
+     "type": "event",
+     "event": {
+      "type": "done",
+      "status": "errored",
+      "result": null,
+      "error": "Reached maximum number of turns",
+      "sessionId": "81bc497e-db7e-4a5b-bfe1-abc3b5f2ff50"
+     }
+    }
+   ],
+   "notes": "Also for a stream error / CC child exit mid-turn (message = the SDK error text). A driver crash is seen by Rust as EOF: Rust itself emits Error (with StderrTail) + Done {errored} with the last sessionId it saw, as for Pi; the next send resumes by id (step 1 1f)."
+  },
+  {
+   "name": "Notice: context compacted",
+   "sdk": [
+    {
+     "type": "system",
+     "subtype": "compact_boundary",
+     "compact_metadata": {
+      "trigger": "auto",
+      "pre_tokens": 182000
+     }
+    }
+   ],
+   "lines": [
+    {
+     "type": "event",
+     "event": {
+      "type": "notice",
+      "level": "info",
+      "text": "Context compacted"
+     }
+    },
+    {
+     "type": "event",
+     "event": {
+      "type": "compacted",
+      "auto": true
+     }
+    }
+   ],
+   "notes": "A ContextUsage refresh follows at the next API call's message_start. Compacted marks a goal's contract stale (docs/design/commands.md §3.7)."
+  },
+  {
+   "name": "Notice: /compact with nothing to compact (a failed local command)",
+   "sdk": [
+    {
+     "type": "assistant",
+     "message": {
+      "id": "c55cc6f7-9bd7-47d0-b008-a8b079692155",
+      "model": "<synthetic>",
+      "role": "assistant",
+      "stop_reason": "end_turn",
+      "type": "message",
+      "usage": {
+       "input_tokens": 0,
+       "output_tokens": 0
+      },
+      "content": [
+       {
+        "type": "text",
+        "text": "Error: No messages to compact"
+       }
+      ]
+     },
+     "parent_tool_use_id": null,
+     "local_command_source": "<local-command-stderr>Error: No messages to compact</local-command-stderr>",
+     "local_command_run": {
+      "command": "compact",
+      "args": ""
+     },
+     "local_command_outcome": {
+      "kind": "failed"
+     },
+     "session_id": "81bc497e-db7e-4a5b-bfe1-abc3b5f2ff50",
+     "uuid": "0e65c9d7-7412-4b8b-8e0d-179641db8eed"
+    },
+    {
+     "type": "assistant",
+     "message": {
+      "id": "c55cc6f8-0000-4000-8000-000000000000",
+      "model": "<synthetic>",
+      "role": "assistant",
+      "type": "message",
+      "content": [
+       {
+        "type": "text",
+        "text": "Error: Error during compaction: Conversation too long."
+       }
+      ]
+     },
+     "parent_tool_use_id": null,
+     "local_command_run": {
+      "command": "compact",
+      "args": ""
+     },
+     "local_command_outcome": {
+      "kind": "failed"
+     },
+     "session_id": "81bc497e-db7e-4a5b-bfe1-abc3b5f2ff50",
+     "uuid": "0e65c9d8-0000-4000-8000-000000000000"
+    }
+   ],
+   "lines": [
+    {
+     "type": "event",
+     "event": {
+      "type": "notice",
+      "level": "info",
+      "text": "Nothing to compact yet"
+     }
+    },
+    {
+     "type": "event",
+     "event": {
+      "type": "notice",
+      "level": "warning",
+      "text": "Error: Error during compaction: Conversation too long."
+     }
+    }
+   ],
+   "notes": "Seen live 2026-11-28 (SDK 0.3.321): `/compact` on a chat with no messages gets a synthetic assistant message (model `<synthetic>`, never streamed) carrying `local_command_run`/`local_command_outcome {kind: failed}`, then a `result` success. Nothing to compact is the same info notice the Pi harness gives (notice-text-v1.json `compactRefusal`, docs/design/commands.md §14.2); any other failed local command says its text as a warning notice. A chat with one exchange compacts normally (compact_boundary)."
+  },
+  {
+   "name": "Notice: rate-limit warning",
+   "sdk": [
+    {
+     "type": "rate_limit_event",
+     "rate_limit_info": {
+      "status": "allowed_warning",
+      "resetsAt": 1796011200,
+      "rateLimitType": "seven_day",
+      "utilization": 0.88,
+      "surpassedThreshold": 0.75
+     }
+    }
+   ],
+   "lines": [
+    {
+     "type": "event",
+     "event": {
+      "type": "notice",
+      "level": "warning",
+      "text": "Claude rate limit warning: 88% used (seven_day)"
+     }
+    }
+   ],
+   "notes": "Seen on every turn of e7-steer (seven_day 0.88, 2026-11-26). The text is Pi's claude-bridge notify text, so clients compact it as on a Pi chat (notice-text-v1.json: \"Claude: 88% of weekly limit\"). `allowed_warning` becomes a Notice again only past a new 5% step or a changed threshold; `allowed` re-arms and is dropped; `rejected` is the bridge's \"Claude subscription rate limit reached (…)\" text."
+  }
+ ],
+ "sideBand": [
+  {
+   "name": "final answer frame (version 1): rewrites the turn's last text part",
+   "status": {
+    "key": "cypher.translation.v1",
+    "value": {
+     "version": 1,
+     "text": "All done.\n\n---\n\n全部完成。"
+    }
+   },
+   "line": {
+    "type": "event",
+    "event": {
+     "type": "translation",
+     "text": "All done.\n\n---\n\n全部完成。"
+    }
+   }
+  },
+  {
+   "name": "step frame (version 2): names the statement made beside a tool call",
+   "status": {
+    "key": "cypher.translation.v1",
+    "value": {
+     "version": 2,
+     "source": "Let me look.",
+     "text": "Let me look.\n\n---\n\n我看看。"
+    }
+   },
+   "line": {
+    "type": "event",
+    "event": {
+     "type": "translation",
+     "text": "Let me look.\n\n---\n\n我看看。",
+     "source": "Let me look."
+    }
+   }
+  },
+  {
+   "name": "translated prompt: the user's words and what the agent read",
+   "status": {
+    "key": "cypher.translation.input.v1",
+    "value": {
+     "version": 1,
+     "source": "请解释",
+     "text": "Please explain"
+    }
+   },
+   "line": {
+    "type": "event",
+    "event": {
+     "type": "inputTranslation",
+     "source": "请解释",
+     "text": "Please explain"
+    }
+   }
+  }
+ ]
+}

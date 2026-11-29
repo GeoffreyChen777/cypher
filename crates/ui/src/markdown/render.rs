@@ -2156,6 +2156,32 @@ pub fn selectable_plain_text(
         .into_any_element()
 }
 
+/// [`selectable_plain_text`] for an element already built around a styled
+/// text (runs, an interactive wrapper): `layout` is that text's layout.
+pub fn selectable_element(
+    scope: super::selection::SelectionScope,
+    key: std::sync::Arc<str>,
+    text: SharedString,
+    layout: gpui::TextLayout,
+    element: AnyElement,
+    theme: &Theme,
+) -> AnyElement {
+    let sel_theme = theme.clone();
+    let underlay = canvas(
+        |_, _, _| (),
+        move |_, _, window, _| {
+            paint_text_selection(window, scope, &key, &text, &layout, &sel_theme, None);
+        },
+    )
+    .absolute()
+    .size_full();
+    div()
+        .relative()
+        .child(underlay)
+        .child(element)
+        .into_any_element()
+}
+
 /// One painted text element, registered per frame in document order — the
 /// continuity model that lets a drag span paragraphs/list items (Zed gets
 /// this for free from its single-element markdown; our tree rebuilds it).

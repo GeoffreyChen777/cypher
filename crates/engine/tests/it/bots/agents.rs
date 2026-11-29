@@ -441,18 +441,38 @@ async fn a_bot_chat_refuses_commands_that_widen_its_tools() {
         cwd: cwd.clone(),
         ..run_request(prompt)
     };
-    for prompt in ["  /goal ship it", "/orchestrate"] {
-        let refused = core
-            .sessions
-            .dispatch(&bot.chat_id, HarnessId::Pi, run(prompt), None)
-            .await;
-        assert!(
-            refused.is_err_and(|e| e
-                .to_string()
-                .contains("isn't available in a workspace chat")),
-            "{prompt} must be refused"
-        );
-    }
+    // A Runtime command is refused as a send.
+    let refused = core
+        .sessions
+        .dispatch(&bot.chat_id, HarnessId::Pi, run("/orchestrate"), None)
+        .await;
+    assert!(
+        refused.is_err_and(|e| e
+            .to_string()
+            .contains("isn't available in a workspace chat")),
+        "/orchestrate must be refused"
+    );
+    // An engine command is answered with the refusal: the transcript shows
+    // the command and why it didn't run (commands.md §16).
+    core.sessions
+        .dispatch(&bot.chat_id, HarnessId::Pi, run("  /goal ship it"), None)
+        .await
+        .expect("answered, not rejected");
+    let texts: Vec<String> = support::entries(&core, &bot.chat_id)
+        .iter()
+        .flat_map(|e| e.parts.clone())
+        .filter_map(|part| match part {
+            cypher_doc::MessagePart::Text { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "/goal isn't available in a workspace chat."),
+        "{texts:#?}"
+    );
+    assert_eq!(core.sessions.chat_goal(&bot.chat_id), None, "no goal");
     // Other prompts, and the same command in an ordinary chat, still run.
     core.sessions
         .dispatch(&bot.chat_id, HarnessId::Pi, run("/compact"), None)
@@ -492,6 +512,7 @@ fn asking_harness(answers: Arc<Mutex<Vec<Vec<UserInputAnswer>>>>) -> support::Te
             permission: Some(PermissionPrompt {
                 kind: PermissionPromptKind::Escalate,
                 tool_call_id: None,
+                card: None,
             }),
             asked_by: None,
         }]);
@@ -843,8 +864,15 @@ async fn search_reads_the_index_and_filters_scope_at_query_time() {
 
     // The background indexer holds every session (memory's
     // search_history reads them too); who reads what is decided per query.
+    // (The workspace's own chat, which its host keeps open, is indexed too.)
+    let sessions_indexed = |folder: &str| -> Vec<String> {
+        indexed_chats(folder)
+            .into_iter()
+            .filter(|id| *id != bot.chat_id)
+            .collect()
+    };
     wait_for(
-        || indexed_chats(&folder) == ["chat-billing", "chat-secret"],
+        || sessions_indexed(&folder) == ["chat-billing", "chat-secret"],
         "the sessions indexed",
     )
     .await;
@@ -896,7 +924,7 @@ async fn search_reads_the_index_and_filters_scope_at_query_time() {
         .await
         .expect("deleteChat");
     wait_for(
-        || indexed_chats(&folder) == ["chat-secret"],
+        || sessions_indexed(&folder) == ["chat-secret"],
         "the deleted chat dropped",
     )
     .await;
@@ -982,12 +1010,16 @@ async fn owner_turns_learn_where_their_plans_stand() {
     .await;
     let runs = log.lock().unwrap().clone();
     let (request, _) = runs.last().expect("the run reached the harness");
+    // The topics digest's per-turn block (docs/design/workspace-segments.md
+    // §5): what ended in the last day, with its result.
     assert!(
-        request.prompt.contains("where your plans stand")
+        request.prompt.starts_with("[Workspace now, ")
             && request
                 .prompt
-                .contains("\"Fix rounding\" (work w-done): done")
-            && request.prompt.contains("Fixed in calc.py; tests pass.")
+                .contains("Ended since the last turn: \"Fix rounding\" done ")
+            && request
+                .prompt
+                .contains("(result: Fixed in calc.py; tests pass.) [w-done]")
             && request.prompt.ends_with("Is the rounding fix done?"),
         "{}",
         request.prompt
@@ -998,7 +1030,7 @@ async fn owner_turns_learn_where_their_plans_stand() {
         .expect("the owner's message");
     assert!(
         user.parts.iter().all(|p| match p {
-            MessagePart::Text { text, .. } => !text.contains("where your plans stand"),
+            MessagePart::Text { text, .. } => !text.contains("[Workspace now, "),
             _ => true,
         }),
         "the transcript keeps the owner's words"

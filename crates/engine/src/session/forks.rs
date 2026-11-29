@@ -211,7 +211,13 @@ impl SessionForks {
         }
 
         // Quiesce a parked (Idle) Pi run before the helper touches the source
-        // session — clean path (never an aborted stamp), bounded wait.
+        // session — clean path (never an aborted stamp), bounded wait. A
+        // native Claude source is left parked: its fork never touches the
+        // source's session (the fork point is read from the CC transcript and
+        // the target's own first run resumes it with `forkSession`, which
+        // writes a new session), and ending its driver would also end what
+        // the driver owns — its `cmd &` jobs (D10) and its background
+        // subagent watches (docs/design/runtimes.md §15.12).
         match self
             .inner
             .sessions
@@ -225,7 +231,7 @@ impl SessionForks {
                      turn settles.",
                 ));
             }
-            Some(SessionStatus::Idle) => {
+            Some(SessionStatus::Idle) if !source.is_claude_native() => {
                 self.inner
                     .sessions
                     .quiesce_idle_for_fork(&source.id)
@@ -244,25 +250,40 @@ impl SessionForks {
             .as_deref()
             .unwrap_or_default()
             .to_string();
-        let pi_result = match self
-            .inner
-            .backend
-            .fork_session(PiSessionForkRequest {
-                source_session_path: source_session.clone(),
-                visible_user_prompts: visible_prompts,
-                boundary: plan.pi_boundary,
-            })
-            .await
-        {
-            Ok(result) => result,
-            Err(err) => {
-                return classify_backend_error(&err, Operation::Fork)
-                    .map(SessionForkResponse::Unavailable);
+        // A native Claude chat: the fork point comes from its CC transcript;
+        // the target is born without a session and its first run resumes the
+        // source's as a fork (`forkSession`, `resumeSessionAt`).
+        let native_point = if source.is_claude_native() {
+            match self.native_fork_point(&source, &joined, plan.pi_boundary) {
+                Ok(point) => Some(point),
+                Err(unavail) => return Ok(SessionForkResponse::Unavailable(unavail)),
             }
+        } else {
+            None
         };
-        // `None` for an EMPTY-CONTEXT fork before the first user: pi does not
-        // persist that session file until the target's first send.
-        let new_session_path = pi_result.session_path;
+        let new_session_path = if native_point.is_some() {
+            None
+        } else {
+            let pi_result = match self
+                .inner
+                .backend
+                .fork_session(PiSessionForkRequest {
+                    source_session_path: source_session.clone(),
+                    visible_user_prompts: visible_prompts,
+                    boundary: plan.pi_boundary,
+                })
+                .await
+            {
+                Ok(result) => result,
+                Err(err) => {
+                    return classify_backend_error(&err, Operation::Fork)
+                        .map(SessionForkResponse::Unavailable);
+                }
+            };
+            // `None` for an EMPTY-CONTEXT fork before the first user: pi does
+            // not persist that session file until the target's first send.
+            pi_result.session_path
+        };
 
         // Publish the target: ephemeral doc → snapshot → row → flip. The
         // mutation lock serializes this section; the row check inside makes
@@ -333,6 +354,12 @@ impl SessionForks {
                 preview,
             )?;
             self.inner.doc_host.finish_promotion(&target_id)?;
+            if let Some(point) = &native_point {
+                self.inner
+                    .workspace
+                    .set_chat_runtime(&target_id, cypher_proto::CLAUDE_SDK_RUNTIME)?;
+                self.record_native_fork(&target_id, &source_session, point);
+            }
             Ok(())
         })() {
             // Before the row was published: purge the ephemeral target and
@@ -461,25 +488,39 @@ impl SessionForks {
             .as_deref()
             .unwrap_or_default()
             .to_string();
-        let pi_result = match self
-            .inner
-            .backend
-            .fork_session(PiSessionForkRequest {
-                source_session_path: source_session.clone(),
-                visible_user_prompts: visible_prompts,
-                boundary: plan.pi_boundary,
-            })
-            .await
-        {
-            Ok(result) => result,
-            Err(err) => {
-                return classify_backend_error(&err, Operation::Rewind)
-                    .map(SessionRewindResponse::Unavailable);
+        // A native Claude chat restarts in place as a fork of its own CC
+        // session, cut at the fork point (§9 "edit turn n").
+        let native_point = if chat.is_claude_native() {
+            match self.native_fork_point(&chat, &joined, plan.pi_boundary) {
+                Ok(point) => Some(point),
+                Err(unavail) => return Ok(SessionRewindResponse::Unavailable(unavail)),
             }
+        } else {
+            None
         };
-        // `None` for a rewind to before the FIRST user: that context is empty
-        // and pi persists nothing until the next send.
-        let new_session_path = pi_result.session_path;
+        let new_session_path = if native_point.is_some() {
+            None
+        } else {
+            let pi_result = match self
+                .inner
+                .backend
+                .fork_session(PiSessionForkRequest {
+                    source_session_path: source_session.clone(),
+                    visible_user_prompts: visible_prompts,
+                    boundary: plan.pi_boundary,
+                })
+                .await
+            {
+                Ok(result) => result,
+                Err(err) => {
+                    return classify_backend_error(&err, Operation::Rewind)
+                        .map(SessionRewindResponse::Unavailable);
+                }
+            };
+            // `None` for a rewind to before the FIRST user: that context is
+            // empty and pi persists nothing until the next send.
+            pi_result.session_path
+        };
 
         // Publish in place. The mutation lock serializes this against forks
         // and other rewinds; the transcript recheck inside guards the window
@@ -526,10 +567,18 @@ impl SessionForks {
             new_session_path.as_deref(),
             &session_cwd,
         );
+        if let Some(point) = &native_point {
+            // The next run forks the pre-rewind CC session at the cut; its
+            // transcript stays (CC's store, and the fork reads it).
+            self.record_native_fork(&chat.id, &source_session, point);
+        }
         // Nothing resumes the pre-rewind session any more (its parked run was
         // quiesced above, and the new session is self-contained), so it
         // goes rather than piling up on every restart.
-        if !source_session.is_empty() && new_session_path.as_deref() != Some(&source_session) {
+        if native_point.is_none()
+            && !source_session.is_empty()
+            && new_session_path.as_deref() != Some(&source_session)
+        {
             self.delete_managed_session(Some(&source_session));
         }
 
@@ -550,6 +599,76 @@ impl SessionForks {
             composer_text: plan.composer_text.clone(),
             removed_message_ids,
         }))
+    }
+
+    /// Where a fork of a native Claude chat resumes (§9), read from the
+    /// source's CC transcript: before user message *m* = the last assistant
+    /// entry before *m*'s uuid (our entry id is the transcript uuid); after
+    /// the newest answer = the transcript's last assistant entry.
+    fn native_fork_point(
+        &self,
+        source: &Chat,
+        joined: &[SessionMessageEntry],
+        boundary: PiForkBoundary,
+    ) -> Result<cypher_harness::claude::transcript::ForkPoint, SessionForkUnavailable> {
+        use cypher_harness::claude::transcript;
+        let refuse = |why: &str| {
+            unavail(
+                SessionForkUnavailableReason::BoundaryUnavailable,
+                &format!("Cannot fork this message: {why}."),
+            )
+        };
+        let session = source.harness_session_id.as_deref().unwrap_or_default();
+        let cwd = source
+            .harness_session_cwd
+            .clone()
+            .filter(|c| !c.is_empty())
+            .or_else(|| source.cwd.as_deref().map(crate::git::repos::expand_home))
+            .unwrap_or_default();
+        let root = self
+            .inner
+            .sessions
+            .native_store()
+            .and_then(|store| store.cc_root())
+            .ok_or_else(|| refuse("the Claude transcript store is unknown on this device"))?;
+        let path = transcript::transcript_file(&root, &cwd, session);
+        let entries = transcript::entries(&path)
+            .map_err(|_| refuse("the Claude session's transcript is not on this device"))?;
+        match boundary {
+            PiForkBoundary::CloneLeaf => Ok(transcript::fork_at_end(&entries)),
+            PiForkBoundary::BeforeUser(index) => {
+                let user = joined
+                    .iter()
+                    .filter(|e| e.role == MessageRole::User)
+                    .nth(index)
+                    .ok_or_else(|| refuse("the message is not in this chat"))?;
+                transcript::fork_before_user(&entries, &user.id)
+                    .ok_or_else(|| refuse("the message never reached the Claude session"))
+            }
+        }
+    }
+
+    /// The target's first run resumes `parent` as a fork at `point`; an
+    /// empty point starts fresh, with nothing pending.
+    fn record_native_fork(
+        &self,
+        chat_id: &str,
+        parent: &str,
+        point: &cypher_harness::claude::transcript::ForkPoint,
+    ) {
+        let Some(store) = self.inner.sessions.native_store() else {
+            return;
+        };
+        let pending = match point {
+            cypher_harness::claude::transcript::ForkPoint::At(at) if !parent.is_empty() => {
+                Some(crate::session::native::PendingFork {
+                    parent_session: parent.to_owned(),
+                    resume_session_at: Some(at.clone()),
+                })
+            }
+            _ => None,
+        };
+        store.update(chat_id, |state| state.pending_fork = pending);
     }
 
     /// Validate the source chat against every prerequisite shared by a fork
@@ -595,23 +714,27 @@ impl SessionForks {
             .config
             .as_ref()
             .is_some_and(|c| c.harness == cypher_proto::HarnessId::Pi);
-        if !is_pi {
+        // A native Claude chat forks through its CC session (§9).
+        if !is_pi && !chat.is_claude_native() {
             return Ok(Err(unavail(
                 SessionForkUnavailableReason::NonPi,
                 &format!("{} requires a Pi session (Pi only in v1).", op.noun()),
             )));
         }
+        // A native chat's CC transcript is found under its session's own cwd
+        // ([`Self::native_fork_point`]), so the row's cwd need not match.
         let session_ok = chat
             .harness_session_id
             .as_deref()
             .is_some_and(|s| !s.is_empty())
-            && chat.harness_session_cwd.as_deref().is_none_or(|c| {
-                // The stored session cwd is the harness's REAL directory, so the
-                // row's `~` must be expanded before the two can compare equal.
-                c.is_empty()
-                    || chat.cwd.as_deref().map(crate::git::repos::expand_home)
-                        == Some(c.to_string())
-            });
+            && (chat.is_claude_native()
+                || chat.harness_session_cwd.as_deref().is_none_or(|c| {
+                    // The stored session cwd is the harness's REAL directory, so the
+                    // row's `~` must be expanded before the two can compare equal.
+                    c.is_empty()
+                        || chat.cwd.as_deref().map(crate::git::repos::expand_home)
+                            == Some(c.to_string())
+                }));
         if !session_ok {
             return Ok(Err(unavail(
                 SessionForkUnavailableReason::MissingSession,
@@ -707,6 +830,7 @@ impl SessionForks {
             ));
         }
         if !matches!(plan.pi_boundary, PiForkBoundary::BeforeUser(0))
+            && !source.is_claude_native()
             && existing
                 .harness_session_id
                 .as_deref()

@@ -37,6 +37,7 @@ pub(super) fn synthesize_commands(discovered: &[SlashCommand]) -> Vec<SlashComma
             name: name.to_owned(),
             description: description.to_owned(),
             input_hint: Some(hint.to_owned()),
+            ..Default::default()
         });
     }
     commands
@@ -56,10 +57,10 @@ impl PiHarness {
     /// pi's RPC handler returns `modelRuntime.getAvailableSnapshot()` with no
     /// await; `--list-models` instead awaits `getAvailable()`. A probe that
     /// reads the snapshot immediately after spawn therefore sees `[]` even
-    /// when the CLI lists dozens of models a moment later. An extension such
-    /// as pi-claude-bridge can also fill the snapshot before gateway
-    /// providers finish registering — returning at first non-empty would
-    /// cache a Claude-only catalog.
+    /// when the CLI lists dozens of models a moment later. An extension's
+    /// provider (Devin) can also fill the snapshot before gateway providers
+    /// finish registering — returning at first non-empty would cache a
+    /// partial catalog.
     pub(super) async fn discover_models(&self) -> Result<DiscoveredModels, HarnessError> {
         let (mut child, _stderr) = self
             .spawn_child(

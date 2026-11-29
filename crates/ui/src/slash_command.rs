@@ -158,6 +158,7 @@ mod tests {
             name: "goal".into(),
             description: String::new(),
             input_hint: None,
+            ..Default::default()
         };
         cx.update(|cx| {
             assert!(KnownCommands::of(cx, "mac", HarnessId::Pi).is_none());

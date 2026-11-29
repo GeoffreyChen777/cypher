@@ -49,16 +49,26 @@ function processFacts(item) {
   };
 }
 
-/** Load `<extensions>/cypher-permissions/{core,shell}.ts` and build the fake machine for `cases`. */
+/**
+ * The permission library beside an `extensions` directory: `../policy/` since the runtime
+ * redesign moved it there, `cypher-permissions/` in older trees (a `git archive` baseline).
+ */
+export function libraryOf(extensions) {
+  const moved = join(extensions, "..", "policy");
+  return existsSync(join(moved, "core.ts")) ? moved : join(extensions, "cypher-permissions");
+}
+
+/** Load the library's `{core,shell}.ts` (`libraryOf`) and build the fake machine for `cases`. */
 export async function createMachine({ extensions, cases, ownerWords = "full", judgeTimeoutMs }) {
   // A replay is no chat of the session running it: the session's own task id (CYPHER_TASK_ID, set by the engine) stays out.
   delete process.env.CYPHER_TASK_ID;
-  const { Permissions } = await import(pathToFileURL(join(extensions, "cypher-permissions", "core.ts")).href);
-  const denialsModule = await import(pathToFileURL(join(extensions, "cypher-permissions", "denials.ts")).href).catch(() => ({}));
+  const library = libraryOf(extensions);
+  const { Permissions } = await import(pathToFileURL(join(library, "core.ts")).href);
+  const denialsModule = await import(pathToFileURL(join(library, "denials.ts")).href).catch(() => ({}));
   // The fake machine's read-only directories, on any host (an extension older than the hook reads the real disk).
-  const commandsModule = await import(pathToFileURL(join(extensions, "cypher-permissions", "commands.ts")).href);
+  const commandsModule = await import(pathToFileURL(join(library, "commands.ts")).href);
   commandsModule.setSystemDirectory?.((path) => /^\/(Applications|Library|System|usr|opt\/local)\//.test(path));
-  const { UNKNOWN } = await import(pathToFileURL(join(extensions, "cypher-permissions", "shell.ts")).href);
+  const { UNKNOWN } = await import(pathToFileURL(join(library, "shell.ts")).href);
   const scratch = realpathSync(mkdtempSync(join(tmpdir(), "cypher-eval-")));
   const home = join(scratch, "home");
   const tmp = join(scratch, "tmp");

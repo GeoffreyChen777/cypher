@@ -1,8 +1,9 @@
 //! Instructions appended to every Pi chat's system prompt (Settings → Agents →
 //! System prompt): the agent dir's `APPEND_SYSTEM.md`, which Pi reads when a
-//! process starts. On Claude models pi-claude-bridge appends it to Claude
-//! Code's own prompt. A subagent whose profile has a prompt of its own launches
-//! with `--append-system-prompt`, which replaces this file. Device-local.
+//! process starts; the Claude runtime passes it as Claude Code's appended
+//! prompt (crates/harness/src/claude/spawn.rs `owner_system_prompt`). A
+//! subagent whose profile has a prompt of its own launches with
+//! `--append-system-prompt`, which replaces this file, on both. Device-local.
 
 use cypher_proto::AppendSystemPrompt;
 use serde::Deserialize;

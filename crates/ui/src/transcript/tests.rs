@@ -2438,7 +2438,7 @@ fn fork_gate_enables_only_settled_local_pi_root_chats() {
     // Non-Pi config is refused.
     assert_eq!(
         fork_gate(false, Some(&pi_chat(false, true)), false, false, true),
-        ForkGate::Disabled("Only Pi chats can be forked.")
+        ForkGate::Disabled("Chats of a retired agent can't be forked.")
     );
     // Child subagent chats are refused.
     assert_eq!(
@@ -2482,9 +2482,9 @@ fn fork_tooltips_are_role_specific_and_honour_disabled_reasons() {
     assert_eq!(
         fork_tooltip(
             MessageRole::User,
-            &ForkGate::Disabled("Only Pi chats can be forked.")
+            &ForkGate::Disabled("Chats of a retired agent can't be forked.")
         ),
-        "Only Pi chats can be forked."
+        "Chats of a retired agent can't be forked."
     );
 }
 
@@ -2538,7 +2538,7 @@ fn rewind_gate_matches_the_fork_prerequisites_plus_the_tail_rule() {
             true,
             false
         ),
-        ForkGate::Disabled("Only Pi chats can be restarted from a message.")
+        ForkGate::Disabled("Chats of a retired agent can't be restarted from a message.")
     );
     assert_eq!(
         rewind_gate(
@@ -2713,6 +2713,7 @@ fn permission_question(request: &str, call: Option<&str>, marked: bool) -> Messa
             permission: marked.then(|| cypher_proto::PermissionPrompt {
                 kind: cypher_proto::PermissionPromptKind::Escalate,
                 tool_call_id: call.map(str::to_owned),
+                card: None,
             }),
             asked_by: None,
         }],
@@ -3101,4 +3102,104 @@ fn reply_notice_parts_render_nothing_and_glued_ones_are_stripped() {
         )],
     );
     assert!(without_reply_notices(&quoted).is_none());
+}
+
+/// `protocol/vectors/tool-kinds-v1.json` on the desktop (the iOS twin is
+/// `ToolKindsChipTests`): every Claude runtime tool shows the chip of its
+/// Pi twin, once the doc has sanitized the call as it stores it; a CC-only
+/// tool (no twin) shows its own kind's chip, an unknown one its name.
+#[test]
+fn tool_kinds_chip_vectors() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/tool-kinds-v1.json"
+    ))
+    .unwrap();
+    let cases = vectors["cases"].as_array().unwrap();
+    let call = |case: &serde_json::Value| -> ToolCall {
+        let call: ToolCall = serde_json::from_value(case["expect"].clone())
+            .unwrap_or_else(|err| panic!("{}: {err}", case["name"]));
+        cypher_doc::sanitize_tool_call(&call)
+    };
+    let mut claude = 0;
+    let mut twinned = 0;
+    for case in cases.iter().filter(|case| case["runtime"] == "claude") {
+        claude += 1;
+        let name = case["name"].as_str().unwrap();
+        assert!(case.get("piTwin").is_some(), "{name}: names its piTwin");
+        let chip = tool_chip_content(&call(case));
+        match case["piTwin"].as_str() {
+            Some(twin_name) => {
+                twinned += 1;
+                let twin = cases
+                    .iter()
+                    .find(|other| other["name"] == twin_name)
+                    .unwrap_or_else(|| panic!("{name}: no row {twin_name}"));
+                assert_eq!(twin["runtime"], "pi", "{name}: the twin is a Pi row");
+                assert_eq!(case["expect"], twin["expect"], "{name}: same ToolCall");
+                assert_eq!(chip, tool_chip_content(&call(twin)), "{name}");
+            }
+            None => {
+                if let ToolCall::Unknown { name: tool, .. } = call(case) {
+                    assert_eq!(chip, ("Tool", tool), "{name}: the generic chip, named");
+                } else {
+                    assert!(
+                        !matches!(chip.0, "Tool" | ""),
+                        "{name}: its own kind's chip"
+                    );
+                }
+            }
+        }
+    }
+    assert!(claude >= 27, "{claude} claude rows");
+    assert!(twinned >= 15, "{twinned} twinned rows");
+    // Rows that name their chip: the call as the doc keeps it reads so
+    // (iOS ToolKindsChipTests reads the same).
+    let mut named = 0;
+    for case in cases.iter().filter(|case| case.get("chip").is_some()) {
+        named += 1;
+        let name = case["name"].as_str().unwrap();
+        let (label, detail) = tool_chip_content(&call(case));
+        assert_eq!(label, case["chip"]["label"], "{name}");
+        assert_eq!(detail, case["chip"]["detail"], "{name}");
+    }
+    assert!(named >= 4, "{named} rows name their chip");
+}
+
+/// `protocol/vectors/chat-controls-v1.json` `fork` on the desktop (cypher-proto
+/// `chat_controls` and iOS `ChatControlsTests` run the same file): the
+/// transcript's fork and restart affordances open exactly on the chats whose
+/// host can fork them: Pi and native Claude chats.
+#[test]
+fn chat_controls_fork_vectors() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/chat-controls-v1.json"
+    ))
+    .unwrap();
+    let cases = vectors["cases"].as_array().unwrap();
+    assert!(cases.len() >= 9);
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let mut row = vectors["baseRow"].clone();
+        match &case["harness"] {
+            serde_json::Value::Null => {
+                row.as_object_mut().unwrap().remove("config");
+            }
+            harness => row["config"]["harness"] = harness.clone(),
+        }
+        if let Some(runtime) = case.get("runtime") {
+            row["runtime"] = runtime.clone();
+        }
+        let chat: Chat = serde_json::from_value(row).unwrap();
+        let fork = case["expect"]["fork"].as_bool().unwrap();
+        assert_eq!(
+            fork_gate(false, Some(&chat), false, false, true) == ForkGate::Enabled,
+            fork,
+            "{name}: fork"
+        );
+        assert_eq!(
+            rewind_gate(false, Some(&chat), false, false, true, false) == ForkGate::Enabled,
+            fork,
+            "{name}: restart"
+        );
+    }
 }

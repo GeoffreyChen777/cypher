@@ -146,7 +146,7 @@ extension DemoDataset: WorkspaceData {
         return addWorktree(spacePath: repoPath, base: branch)
     }
 
-    func slashCommands(deviceId: String) async throws -> [SlashCommand] {
+    func slashCommands(deviceId: String, harness: String, chatId: String?) async throws -> [SlashCommand] {
         try? await Task.sleep(nanoseconds: 150_000_000)
         return Self.slashCommands
     }
@@ -154,6 +154,12 @@ extension DemoDataset: WorkspaceData {
     func piSessionModes(deviceId: String, chatId: String) async throws -> PiSessionModes {
         Self.piSessionModes
     }
+
+    func setChatFastMode(deviceId: String, chatId: String, enabled: Bool) async throws {}
+    func setChatGoal(
+        deviceId: String, chatId: String, action: String, objective: String?, answer: String?
+    ) async throws -> GoalReply { GoalReply(reply: "") }
+    func noteComposing(deviceId: String, chatId: String) async throws {}
 
     func searchFiles(_ scope: MentionScope.Files, query: String) async throws -> [FileSearchMatch] {
         try? await Task.sleep(nanoseconds: 120_000_000)

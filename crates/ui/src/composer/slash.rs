@@ -10,8 +10,96 @@ const BOT_REFUSED_COMMANDS: [&str; 3] = ["scripts", "orchestrate", "goal"];
 /// (`cypher_engine::bots::OWNER_CHAT_COMMANDS`).
 const OWNER_CHAT_COMMANDS: [&str; 1] = ["scripts"];
 
+/// Whether a composer offers its own `/fast` (`Action::FastMode`): the main
+/// composer of a native Claude chat, whose host switches Fast mode with
+/// `SetChatFastMode`; a Pi chat's `/fast` is its plugin's command.
+pub(crate) fn offers_native_fast_mode(main: bool, chat: Option<&cypher_proto::Chat>) -> bool {
+    main && chat.is_some_and(cypher_proto::Chat::is_claude_native)
+}
+
+/// `SetChatFastMode`'s params (crates/rpc `SET_CHAT_FAST_MODE`), relayed to
+/// the chat's host like `PiSessionModes`.
+pub(crate) fn fast_mode_params(
+    chat_id: &str,
+    enabled: bool,
+    target: Option<&str>,
+) -> serde_json::Value {
+    let mut params = serde_json::json!({ "chatId": chat_id, "enabled": enabled });
+    if let (Some(target), Some(object)) = (target, params.as_object_mut()) {
+        object.insert("targetDeviceId".into(), target.into());
+    }
+    params
+}
+
+/// `ListCommands`' params: the whole command table (docs/design/commands.md
+/// §2.4; an older host ignores `table` and sends its harness's list), for
+/// the chat the composer writes to when it has one, so the host greys what
+/// that chat refuses and offers what only it allows (`/topic` in a
+/// workspace's own chat, docs/design/workspace-segments.md §8.4).
+pub(crate) fn list_commands_params(
+    harness: HarnessId,
+    target: Option<&str>,
+    chat_id: Option<&str>,
+) -> serde_json::Value {
+    let mut params = serde_json::json!({ "harness": harness, "table": 1 });
+    if let Some(object) = params.as_object_mut() {
+        if let Some(target) = target {
+            object.insert("targetDeviceId".into(), target.into());
+        }
+        if let Some(chat_id) = chat_id {
+            object.insert("chatId".into(), chat_id.into());
+        }
+    }
+    params
+}
+
 impl Composer {
-    fn command_target(&self, cx: &App) -> Option<String> {
+    /// The chat this composer's `/` menu is asked for: the selected chat of
+    /// the main composer (a side chat's listing names none).
+    fn command_chat(&self, cx: &App) -> Option<String> {
+        matches!(self.transport, ComposerTransport::Main)
+            .then(|| self.state.read(cx).selected_chat.clone())
+            .flatten()
+    }
+
+    /// [`offers_native_fast_mode`] for this composer.
+    fn offers_fast_mode(&self, cx: &App) -> bool {
+        offers_native_fast_mode(
+            matches!(self.transport, ComposerTransport::Main),
+            self.state.read(cx).selected_chat_row(),
+        )
+    }
+
+    /// Switch the native chat's Fast mode to `enabled` on its host. The
+    /// menu's badge shows the value at once and is read back from the host
+    /// the next time the menu opens.
+    fn set_native_fast_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let Some(chat) = self.state.read(cx).selected_chat.clone() else {
+            return;
+        };
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        let params = fast_mode_params(&chat, enabled, self.command_target(cx).as_deref());
+        if let Some((Some(id), modes)) = &mut self.slash_modes
+            && *id == chat
+        {
+            modes.fast = enabled;
+        }
+        cx.spawn(async move |_, _| {
+            if let Err(err) = engine
+                .client()
+                .call(methods::SET_CHAT_FAST_MODE, params)
+                .await
+            {
+                tracing::warn!(%err, "SetChatFastMode failed");
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn command_target(&self, cx: &App) -> Option<String> {
         if let ComposerTransport::SideChat(side) = &self.transport {
             return Some(side.target_device_id.clone());
         }
@@ -28,7 +116,13 @@ impl Composer {
     }
 
     fn sync_slash_owner(&mut self, cx: &App) {
-        let owner = self.command_target(cx);
+        // The host and the chat: another chat's list may grey other rows.
+        let owner = self
+            .command_target(cx)
+            .map(|target| match self.command_chat(cx) {
+                Some(chat) => format!("{target}/{chat}"),
+                None => target,
+            });
         if self.slash_owner == owner {
             return;
         }
@@ -61,12 +155,10 @@ impl Composer {
             return;
         };
         let target = self.command_target(cx);
+        let params =
+            list_commands_params(harness, target.as_deref(), self.command_chat(cx).as_deref());
         let generation = self.slash_generation;
         self.slash_prefetch = Some(cx.spawn(async move |this, cx| {
-            let mut params = serde_json::json!({ "harness": harness });
-            if let (Some(target), Some(object)) = (&target, params.as_object_mut()) {
-                object.insert("targetDeviceId".into(), target.clone().into());
-            }
             let result = engine.client().call(methods::LIST_COMMANDS, params).await;
             this.update(cx, |composer, cx| {
                 if composer.command_target(cx) != target || composer.slash_generation != generation
@@ -99,11 +191,24 @@ impl Composer {
         KnownCommands::of(cx, &self.command_target(cx)?, harness)
     }
 
-    /// Whether this composer offers `/permissions`: a Pi chat's own composer
-    /// (a side chat runs with its parent's level).
+    /// Whether this composer offers `/permissions`: a Pi or native Claude
+    /// chat's own composer (a side chat runs with its parent's level). The
+    /// policy is shared, so both runtimes have levels
+    /// (docs/design/commands.md §2.2).
     pub(super) fn offers_permissions(&self, harness: Option<HarnessId>) -> bool {
         matches!(self.transport, ComposerTransport::Main)
-            && harness.unwrap_or(HarnessId::Pi) == HarnessId::Pi
+            && matches!(
+                harness.unwrap_or(HarnessId::Pi),
+                HarnessId::Pi | HarnessId::ClaudeCode
+            )
+    }
+
+    /// The host's command list for `harness`, as cached.
+    fn cached_commands(&self, harness: Option<HarnessId>) -> &[SlashCommand] {
+        harness
+            .and_then(|harness| self.slash_cache.get(&harness))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 
     /// The composer's own `/` actions this composer offers. A bot reads
@@ -117,12 +222,21 @@ impl Composer {
         if self.in_bot_chat(cx) {
             return Vec::new();
         }
+        // The command table has `/permissions`, `/memory` and `/fast` as
+        // rows; only Attach files stays the composer's own.
+        if crate::composer::slash_menu::is_table(self.cached_commands(harness)) {
+            return vec![Action::Attach];
+        }
         Action::ALL
             .into_iter()
             .filter(|action| match action {
                 Action::Attach => true,
                 Action::Permissions => self.offers_permissions(harness),
                 Action::Memory => matches!(self.transport, ComposerTransport::Main),
+                Action::FastMode => {
+                    self.offers_fast_mode(cx)
+                        && crate::prefs::slash_commands::shows_in_app(cx, "fast")
+                }
             })
             .collect()
     }
@@ -166,6 +280,17 @@ impl Composer {
     }
 
     /// Whether this composer writes into a bot's conversation.
+    /// The project of the chat this composer sends to (the selected chat's,
+    /// or the new-session canvas's pick): its custom commands are offered
+    /// (docs/design/commands.md §5.3).
+    pub(super) fn chat_space(&self, cx: &App) -> Option<String> {
+        let state = self.state.read(cx);
+        match state.selected_chat_row() {
+            Some(chat) => chat.space_id.clone(),
+            None => state.selected_space_row().map(|space| space.id.clone()),
+        }
+    }
+
     pub(super) fn in_bot_chat(&self, cx: &App) -> bool {
         matches!(self.transport, ComposerTransport::Main)
             && self
@@ -222,12 +347,17 @@ impl Composer {
                 Some(choice.command),
             );
         }
-        let offered = harness
-            .and_then(|harness| self.slash_cache.get(&harness))
-            .is_some_and(|commands| commands.iter().any(|c| c.name == choice.command));
+        let commands = self.cached_commands(harness);
+        let table = crate::composer::slash_menu::is_table(commands);
+        // Offered, and runnable here (a greyed row has no choices to pick).
+        let offered = commands
+            .iter()
+            .any(|c| c.name == choice.command && crate::composer::slash_menu::row_enabled(c));
+        // A table host's rows open their choices when typed whether or not
+        // they are turned on; an older host's only when shown.
         if !offered
-            || crate::composer::slash_menu::choices(&choice.command).is_empty()
-            || !crate::prefs::slash_commands::shows_in_app(cx, &choice.command)
+            || crate::composer::slash_menu::choices(&choice.command, commands).is_empty()
+            || (!table && !crate::prefs::slash_commands::shows_in_app(cx, &choice.command))
         {
             return (None, None);
         }
@@ -254,6 +384,8 @@ impl Composer {
         let relevant = ["fast", "scripts", "orchestrate", "goal", "explain"]
             .iter()
             .any(|name| crate::prefs::slash_commands::shows_in_app(cx, name));
+        // A native Claude chat's host answers with its Fast mode.
+        let pi = pi || self.offers_fast_mode(cx);
         if !pi || !relevant || !matches!(self.transport, ComposerTransport::Main) {
             return;
         }
@@ -333,32 +465,35 @@ impl Composer {
             self.refilter_slash(cx);
             return;
         };
-        if self.slash_cache.contains_key(&harness) {
+        let cached = self.slash_cache.contains_key(&harness);
+        // A kept list serves the menu at once; each time the menu opens it is
+        // asked for again in the background, so commands the owner made on
+        // another device (docs/design/commands.md §5) show up.
+        if cached && !opened {
             self.slash.loading = false;
             self.refilter_slash(cx);
             return;
         }
-        if self.slash_prefetch.is_some() {
+        if !cached && self.slash_prefetch.is_some() {
             self.slash.loading = true;
             self.refilter_slash(cx);
             return;
         }
-        // First open for this harness: one ListCommands, targeted like file
-        // search (the chat/space host device owns the agent binary).
+        // First open for this harness (or a refresh of the kept list): one
+        // ListCommands, targeted like file search (the chat/space host
+        // device owns the agent binary).
         self.slash.request = self.slash.request.wrapping_add(1);
-        self.slash.loading = true;
+        self.slash.loading = !cached;
         self.refilter_slash(cx);
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             self.slash.loading = false;
             return;
         };
         let target = self.command_target(cx);
+        let params =
+            list_commands_params(harness, target.as_deref(), self.command_chat(cx).as_deref());
         let request = self.slash.request;
         self.slash_task = Some(cx.spawn(async move |this, cx| {
-            let mut params = serde_json::json!({ "harness": harness });
-            if let (Some(target), Some(object)) = (&target, params.as_object_mut()) {
-                object.insert("targetDeviceId".into(), target.clone().into());
-            }
             let result = engine.client().call(methods::LIST_COMMANDS, params).await;
             this.update(cx, |composer, cx| {
                 if composer.slash.request != request || composer.command_target(cx) != target {
@@ -377,7 +512,10 @@ impl Composer {
                     },
                     Err(err) => {
                         tracing::debug!(%err, "slash command discovery failed");
-                        composer.slash.error = Some(slash_error_message(&err));
+                        // A refresh that fails keeps the list it had.
+                        if !composer.slash_cache.contains_key(&harness) {
+                            composer.slash.error = Some(slash_error_message(&err));
+                        }
                     }
                 }
                 composer.refilter_slash(cx);
@@ -395,30 +533,33 @@ impl Composer {
             .as_ref()
             .map(|t| t.query.clone())
             .unwrap_or_default();
+        let commands = self.cached_commands(self.slash.harness);
         let menu = match &self.slash.parent {
-            Some(parent) => crate::composer::slash_menu::choice_level(parent, &query),
+            Some(parent) => crate::composer::slash_menu::choice_level(parent, commands, &query),
             None => {
-                let commands = self
-                    .slash
-                    .harness
-                    .and_then(|h| self.slash_cache.get(&h))
-                    .map(Vec::as_slice)
-                    .unwrap_or_default();
                 // A bot chat refuses the commands that would widen its
                 // tools (the engine says so too), so they are not offered.
                 let bot = self.in_bot_chat(cx);
                 let owner_chat = self.in_owner_chat(cx);
-                crate::composer::slash_menu::command_level(
-                    &self.slash_actions(self.slash.harness, cx),
-                    commands,
-                    |name| {
-                        !(bot
-                            && BOT_REFUSED_COMMANDS.contains(&name)
-                            && !(owner_chat && OWNER_CHAT_COMMANDS.contains(&name)))
-                            && crate::prefs::slash_commands::shows_in_app(cx, name)
-                    },
-                    &query,
-                )
+                let shown = |name: &str| {
+                    !(bot
+                        && BOT_REFUSED_COMMANDS.contains(&name)
+                        && !(owner_chat && OWNER_CHAT_COMMANDS.contains(&name)))
+                        && crate::prefs::slash_commands::shows_in_app(cx, name)
+                };
+                let actions = self.slash_actions(self.slash.harness, cx);
+                if crate::composer::slash_menu::is_table(commands) {
+                    let space = self.chat_space(cx);
+                    crate::composer::slash_menu::table_level(
+                        &actions,
+                        commands,
+                        shown,
+                        &query,
+                        space.as_deref(),
+                    )
+                } else {
+                    crate::composer::slash_menu::command_level(&actions, commands, shown, &query)
+                }
             }
         };
         if self.slash.parent.is_some() && menu.selectable.is_empty() {
@@ -489,7 +630,7 @@ impl Composer {
         if let (Row::Choice(choice), Some(parent)) = (&row, self.slash.parent.as_deref())
             && parent == crate::composer::slash_menu::PERMISSIONS
         {
-            if let Some(level) = crate::composer::slash_menu::permission_for(choice.value) {
+            if let Some(level) = crate::composer::slash_menu::permission_for(&choice.value) {
                 self.input.update(cx, |input, cx| {
                     input.remove_plain_token(0..token.range.end, cx)
                 });
@@ -515,6 +656,21 @@ impl Composer {
                 cx.notify();
                 return;
             }
+            Row::Action(crate::composer::slash_menu::Action::FastMode) => {
+                // Switches at once, to the opposite of the host's reading
+                // (on when it hasn't answered); types nothing.
+                self.input
+                    .update(cx, |input, cx| input.remove_plain_token(token.range, cx));
+                self.reset_slash(None, cx);
+                let chat = self.state.read(cx).selected_chat.clone();
+                let on = self
+                    .slash_modes
+                    .as_ref()
+                    .filter(|(id, _)| *id == chat)
+                    .is_some_and(|(_, modes)| modes.fast);
+                self.set_native_fast_mode(!on, cx);
+                return;
+            }
             Row::Action(crate::composer::slash_menu::Action::Attach) => {
                 // The action types nothing: drop the `/…` that summoned it.
                 self.input
@@ -525,17 +681,26 @@ impl Composer {
                 return;
             }
             Row::Command(ix) => {
-                let Some(command) = self
-                    .slash
-                    .harness
-                    .and_then(|h| self.slash_cache.get(&h))
-                    .and_then(|commands| commands.get(ix))
-                else {
+                let Some(command) = self.cached_commands(self.slash.harness).get(ix) else {
                     return;
                 };
+                // A greyed row says why on its line; choosing it sends nothing.
+                if !crate::composer::slash_menu::row_enabled(command) {
+                    return;
+                }
+                // The table's `/memory` row opens memory as the action does.
+                if command.name == "memory" {
+                    self.input
+                        .update(cx, |input, cx| input.remove_plain_token(token.range, cx));
+                    self.reset_slash(None, cx);
+                    let scope = self.memory_scope(cx);
+                    cx.emit(ComposerEvent::OpenMemory { scope });
+                    cx.notify();
+                    return;
+                }
                 format!("/{}", command.name)
             }
-            Row::Choice(choice) => choice.value.to_string(),
+            Row::Choice(choice) => choice.value.clone(),
             Row::Header(_) => return,
         };
         self.input.update(cx, |input, cx| {
@@ -569,12 +734,7 @@ impl Composer {
     ) -> Option<gpui::AnyElement> {
         use crate::composer::slash_menu::{self, Row};
         let token = self.slash.token.as_ref()?;
-        let commands = self
-            .slash
-            .harness
-            .and_then(|h| self.slash_cache.get(&h))
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let commands = self.cached_commands(self.slash.harness);
         // What the badges can say about the chat this prompt goes to. A Side
         // Chat's composer has no Pi session switches of its own here.
         let main = matches!(self.transport, ComposerTransport::Main);
@@ -618,9 +778,9 @@ impl Composer {
         if !self.slash.menu.rows.is_empty() {
             let parent = self.slash.parent.clone();
             let chevron_column = self.slash.menu.rows.iter().any(|row| match row {
-                Row::Command(ix) => commands
-                    .get(*ix)
-                    .is_some_and(|command| !slash_menu::choices(&command.name).is_empty()),
+                Row::Command(ix) => commands.get(*ix).is_some_and(|command| {
+                    !slash_menu::choices(&command.name, commands).is_empty()
+                }),
                 Row::Action(action) => action.choices_command().is_some(),
                 _ => false,
             });
@@ -666,7 +826,7 @@ impl Composer {
                         let Some(command) = commands.get(*ix) else {
                             continue;
                         };
-                        slash_command_line(line, command, &facts, chevron_column, theme)
+                        slash_command_line(line, command, commands, &facts, chevron_column, theme)
                     }
                     Row::Choice(choice) => {
                         slash_choice_line(line, choice, parent.as_deref(), &facts, theme)
@@ -842,36 +1002,41 @@ fn slash_action_line(
 }
 
 /// One agent command: icon, `/name`, description (with its input hint), the
-/// badge, and the chevron when it has choices.
+/// badge, and the chevron when it has choices. A row the chat's runtime
+/// can't run is greyed, its reason in place of the description.
 fn slash_command_line(
     line: gpui::Div,
     command: &SlashCommand,
+    commands: &[SlashCommand],
     facts: &crate::composer::slash_menu::Facts<'_>,
     chevron_column: bool,
     theme: &Theme,
 ) -> gpui::Div {
     use crate::composer::slash_menu;
-    let mut description = command.description.clone();
-    if let Some(hint) = &command.input_hint {
-        if description.is_empty() {
-            description = format!("<{hint}>");
-        } else {
-            description = format!("{description} · <{hint}>");
-        }
-    }
-    let badge = slash_menu::command_badge(&command.name, facts);
-    let has_choices = !slash_menu::choices(&command.name).is_empty();
+    let enabled = slash_menu::row_enabled(command);
+    let description = slash_menu::row_detail(command);
+    let badge = slash_menu::command_badge(&command.name, facts).filter(|_| enabled);
+    let has_choices = enabled && !slash_menu::choices(&command.name, commands).is_empty();
+    let title = if enabled {
+        theme.text
+    } else {
+        theme.text_muted.opacity(0.6)
+    };
     line.child(
-        crate::kit::icons::icon(crate::prefs::slash_commands::icon(&command.name))
+        crate::kit::icons::icon(slash_menu::command_icon(command))
             .size(px(14.0))
-            .text_color(theme.text_muted),
+            .text_color(if enabled {
+                theme.text_muted
+            } else {
+                theme.text_muted.opacity(0.5)
+            }),
     )
     .child(
         div()
             .flex_none()
             .text_size(px(12.5))
             .font_weight(gpui::FontWeight::MEDIUM)
-            .text_color(theme.text)
+            .text_color(title)
             .child(SharedString::from(format!("/{}", command.name))),
     )
     .child(
@@ -942,7 +1107,7 @@ fn slash_choice_line(
             .text_size(px(12.5))
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(theme.text)
-            .child(SharedString::from(choice.title())),
+            .child(SharedString::from(choice.title().to_string())),
     )
     .child(
         div()
@@ -952,6 +1117,55 @@ fn slash_choice_line(
             .truncate()
             .text_size(px(12.0))
             .text_color(theme.text_muted.opacity(0.65))
-            .child(SharedString::from(choice.description)),
+            .child(SharedString::from(choice.description.clone())),
     )
+}
+
+#[cfg(test)]
+mod native_fast_mode_tests {
+    use super::*;
+
+    /// Only a native Claude chat's own composer offers `/fast` as an action;
+    /// a Pi chat keeps its plugin's command, a side chat neither.
+    #[test]
+    fn only_a_native_chats_main_composer_offers_its_fast_mode() {
+        let native = cypher_proto::Chat {
+            runtime: Some(cypher_proto::CLAUDE_SDK_RUNTIME.into()),
+            ..crate::test_fixtures::chat()
+        };
+        let pi = crate::test_fixtures::chat();
+        assert!(offers_native_fast_mode(true, Some(&native)));
+        assert!(!offers_native_fast_mode(false, Some(&native)));
+        assert!(!offers_native_fast_mode(true, Some(&pi)));
+        assert!(!offers_native_fast_mode(true, None));
+    }
+
+    /// `ListCommands` names the composer's chat, so the host can grey what
+    /// that chat refuses (`/topic` outside a workspace's own chat).
+    #[test]
+    fn list_commands_params_name_the_chat() {
+        assert_eq!(
+            list_commands_params(HarnessId::ClaudeCode, Some("mac-1"), Some("c-1")),
+            serde_json::json!({ "harness": "claude-code", "table": 1,
+                "targetDeviceId": "mac-1", "chatId": "c-1" })
+        );
+        assert_eq!(
+            list_commands_params(HarnessId::Pi, None, None),
+            serde_json::json!({ "harness": "pi", "table": 1 })
+        );
+    }
+
+    /// The RPC's shape (`SetChatFastMode {chatId, enabled}`), relayed to the
+    /// chat's host.
+    #[test]
+    fn fast_mode_params_name_the_chat_value_and_host() {
+        assert_eq!(
+            fast_mode_params("c-1", true, Some("mac-1")),
+            serde_json::json!({ "chatId": "c-1", "enabled": true, "targetDeviceId": "mac-1" })
+        );
+        assert_eq!(
+            fast_mode_params("c-1", false, None),
+            serde_json::json!({ "chatId": "c-1", "enabled": false })
+        );
+    }
 }

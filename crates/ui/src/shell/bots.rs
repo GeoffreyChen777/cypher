@@ -19,7 +19,9 @@ mod board;
 mod chat;
 mod choice;
 mod column;
+mod decisions;
 mod dialog;
+pub(super) mod history;
 mod items;
 mod kept;
 pub(super) mod memory;
@@ -32,6 +34,7 @@ mod projects;
 mod schedule;
 mod sessions;
 mod shortcuts;
+mod topics;
 mod work;
 
 pub(super) use column::BoardSide;
@@ -85,6 +88,12 @@ pub(super) struct BoardUi {
     /// left on it, the panel slides shut. Dropped when the panel shows
     /// something else or is shut.
     needs_decided: bool,
+    /// The owner answered a session's question on the Needs you page: its
+    /// session may ask its next stage at once (a batch's next question, the
+    /// comment after a pick, the answer after "Write a different
+    /// answer…"), a new item a moment after the answered one left. Since
+    /// when the page has been empty after it ([`needs::FOLLOW_UP_GRACE`]).
+    needs_follow_up: Option<needs::FollowUp>,
     /// The Review panel's editable draft, for the exchange it was opened on.
     review: Option<(String, Entity<TextInput>)>,
     /// Questions answered from the Needs you cards and the Asking page
@@ -92,6 +101,23 @@ pub(super) struct BoardUi {
     /// the queue call answers): their cards show that command's outcome
     /// (`command_outcome::answer_outcome`).
     answered: std::collections::HashMap<String, needs::SentAnswer>,
+    /// The question cards of the Needs you page by asking chat: the page
+    /// a batch is on, what is picked and the typed answer's field, for the
+    /// request each was made for (`needs::CardQuestion`).
+    questions: std::collections::HashMap<String, needs::CardQuestion>,
+    /// The blocked-goal cards of the Needs you page by chat: the answer or
+    /// objective being typed and what came of the last action
+    /// (`needs::CardGoal`).
+    goals: std::collections::HashMap<String, needs::CardGoal>,
+    /// The permission cards of the Needs you page whose fold is open, by
+    /// request id.
+    permission_folds: std::collections::HashSet<String>,
+    /// What the cards answered, for tests (no engine takes it there).
+    #[cfg(test)]
+    sent_answers: Vec<(String, String, Vec<cypher_proto::UserInputAnswer>)>,
+    /// What the goal cards sent, for tests: (chat, `SetChatGoal` params).
+    #[cfg(test)]
+    sent_goal_actions: Vec<(String, serde_json::Value)>,
     /// The work item whose Stop is armed (a second click stops it), and the
     /// task that disarms it.
     stop_armed: Option<String>,
@@ -154,6 +180,12 @@ pub(super) struct BoardUi {
     /// check back into Copy.
     copied: Option<String>,
     copied_reset: Option<Task<()>>,
+    /// The workspace chat's topics: the History panel, the Decisions page,
+    /// a jump waiting for an earlier topic to load ([`topics`]).
+    topics: topics::TopicsUi,
+    /// Tests: the engine calls the board made (method, params), in order.
+    #[cfg(test)]
+    pub(super) calls: Vec<(String, serde_json::Value)>,
 }
 
 impl BoardUi {
@@ -215,6 +247,12 @@ pub(super) fn needs_you_count(state: &crate::state::AppState, now: chrono::DateT
         .iter()
         .map(|bot| bot_needs(state, bot, now).len())
         .sum()
+}
+
+/// How long the Needs you page waits for an answered question's next stage.
+#[cfg(test)]
+pub(super) fn needs_follow_up_grace() -> std::time::Duration {
+    needs::FOLLOW_UP_GRACE
 }
 
 /// "by Bob" for a session a bot started, from its work records.
@@ -399,8 +437,36 @@ impl Shell {
         if settled {
             return;
         }
+        // The workspace's chat moved on to a new topic: its draft, staged
+        // files and terminal go with it (docs/design/workspace-segments.md
+        // §8.2), and an owner reading back keeps the old topic open.
+        let handover = {
+            let state = self.state.read(cx);
+            let bound_chat = bound.as_ref().and_then(|(tab, _)| tab.clone());
+            let bound_bot = bound_chat.as_deref().and_then(|chat_id| {
+                state
+                    .chats
+                    .iter()
+                    .find(|c| c.id == chat_id)
+                    .and_then(|c| c.bot.as_ref())
+                    .map(|marker| marker.bot_id.clone())
+            });
+            topics::rollover(
+                bound_chat.as_deref().map(|c| (c, bound_bot.as_deref())),
+                chat.as_deref().zip(self.settings.botboard_bot.as_deref()),
+            )
+        };
+        let reading = handover.is_some()
+            && self
+                .board
+                .slot
+                .and_then(|sid| self.tiles.slots.get(&sid))
+                .is_some_and(|slot| !slot.transcript.read(cx).is_pinned());
         if let Some(sid) = self.board.slot.take() {
             self.stash_board_slot(sid, cx);
+        }
+        if let Some((from, to)) = &handover {
+            self.hand_over_topic(from, to, reading, cx);
         }
         if let Some(chat_id) = chat.filter(|_| self.botboard()) {
             self.show_board_slot(chat_id, cx);

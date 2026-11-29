@@ -49,6 +49,20 @@ impl RingReading {
     }
 }
 
+/// Whether the chat's composer offers Compact: its row's rule
+/// (`Chat::is_compactable`, `protocol/vectors/chat-controls-v1.json`
+/// `compact`: a Pi chat or a native Claude chat, whose `/compact` is Claude
+/// Code's own); without a row, the harness its next send runs on.
+pub fn compactable(
+    row: Option<&cypher_proto::Chat>,
+    harness: Option<cypher_proto::HarnessId>,
+) -> bool {
+    match row {
+        Some(chat) => chat.is_compactable(),
+        None => harness == Some(cypher_proto::HarnessId::Pi),
+    }
+}
+
 /// Fill color for an occupancy: muted until compaction starts to matter.
 pub fn fill_color(fraction: f32, theme: &Theme) -> Hsla {
     if fraction >= DANGER_FRACTION {
@@ -389,6 +403,42 @@ mod tests {
         // A sliver is still a rounded dot, and nothing draws nothing.
         assert!(edge_arc_outline(47.0, 25.0, inset, width, 0.001).len() > EDGE_CAP_STEPS * 2);
         assert!(edge_arc_outline(47.0, 25.0, inset, width, 0.0).is_empty());
+    }
+
+    /// `protocol/vectors/chat-controls-v1.json` `compact` on the desktop
+    /// (cypher-proto `chat_controls` and iOS `ChatControlsTests` run the same
+    /// file): the ring compacts Pi and native Claude chats, never a legacy one.
+    #[test]
+    fn chat_controls_compact_vectors() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../protocol/vectors/chat-controls-v1.json"
+        ))
+        .unwrap();
+        let cases = vectors["cases"].as_array().unwrap();
+        assert!(cases.len() >= 9);
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let mut row = vectors["baseRow"].clone();
+            match &case["harness"] {
+                serde_json::Value::Null => {
+                    row.as_object_mut().unwrap().remove("config");
+                }
+                harness => row["config"]["harness"] = harness.clone(),
+            }
+            if let Some(runtime) = case.get("runtime") {
+                row["runtime"] = runtime.clone();
+            }
+            let chat: cypher_proto::Chat = serde_json::from_value(row).unwrap();
+            assert_eq!(
+                compactable(Some(&chat), Some(cypher_proto::HarnessId::Pi)),
+                case["expect"]["compact"].as_bool().unwrap(),
+                "{name}: compact"
+            );
+        }
+        // No row yet: the harness the next send runs on.
+        assert!(compactable(None, Some(cypher_proto::HarnessId::Pi)));
+        assert!(!compactable(None, Some(cypher_proto::HarnessId::Mock)));
+        assert!(!compactable(None, None));
     }
 
     #[test]

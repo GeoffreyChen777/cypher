@@ -521,6 +521,7 @@ impl Pickers {
                             this.harnesses = Loadable::Idle;
                             this.model_generation = this.model_generation.wrapping_add(1);
                             this.models.clear();
+                            this.retries.clear();
                             this.ensure_harnesses(false, cx);
                         }
                         // Projects/devices/levels load nothing; no retry surface exists.
@@ -817,6 +818,15 @@ impl Pickers {
             selected_id,
         };
 
+        // The viewed provider's name, in the menus' section heading, outside
+        // the scroll list so rows stay its direct children.
+        let heading = model_list_heading(searching, favorites_view, viewed_provider.as_deref())
+            .map(|name| {
+                div()
+                    .px(px(6.0))
+                    .child(popover::menu_heading(&theme, &name))
+            });
+
         // ── rail: icons only — the favorites star, then one mark per
         //    provider. Hidden while a search is live.
         let rail: Option<AnyElement> = (!searching).then(|| {
@@ -847,6 +857,7 @@ impl Pickers {
             .flex()
             .flex_col()
             .child(search_row)
+            .children(heading)
             .child(
                 div().flex_1().min_h_0().py(px(6.0)).child(
                     div()

@@ -12,14 +12,14 @@ import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { after, test } from "node:test";
 
-import { ENTRY_POINTS, FILE_TOOL_ACCESS, Permissions } from "./cypher-permissions/core.ts";
-import { HOME_FORMS, NETWORK_CATEGORIES, homeRelative, networkCategories, scanCode } from "./cypher-permissions/code.ts";
-import { tokenMatch } from "./cypher-permissions/denials.ts";
-import { commandEffects } from "./cypher-permissions/effects.ts";
-import { newGrant } from "./cypher-permissions/grants.ts";
-import { KIND_ALIASES, ledgerKind } from "./cypher-permissions/ledger.ts";
-import { KEY_OPTIONS, LISTERS, OPERAND_WRITERS, SUBSET_FILTERS, secretName } from "./cypher-permissions/risk.ts";
-import { API_ROUTES, TARGET_SCHEMAS, matchRoute, routeOf, typedTargets } from "./cypher-permissions/schema.ts";
+import { ENTRY_POINTS, FILE_TOOL_ACCESS, Permissions } from "../policy/core.ts";
+import { HOME_FORMS, NETWORK_CATEGORIES, homeRelative, networkCategories, scanCode } from "../policy/code.ts";
+import { tokenMatch } from "../policy/denials.ts";
+import { commandEffects } from "../policy/effects.ts";
+import { newGrant } from "../policy/grants.ts";
+import { KIND_ALIASES, ledgerKind } from "../policy/ledger.ts";
+import { KEY_OPTIONS, LISTERS, OPERAND_WRITERS, SUBSET_FILTERS, secretName } from "../policy/risk.ts";
+import { API_ROUTES, TARGET_SCHEMAS, matchRoute, routeOf, typedTargets } from "../policy/schema.ts";
 
 // A run inside a Cypher session inherits its CYPHER_TASK_ID (the engine sets it since the final pass): the tests set their own.
 delete process.env.CYPHER_TASK_ID;
@@ -194,8 +194,8 @@ const SCENARIOS = {
 
 test("W1: every entry point the code lists has a scenario, and each consults the denials and the floor", async () => {
   assert.deepEqual(Object.keys(SCENARIOS).sort(), Object.keys(ENTRY_POINTS).sort(), "a new entry point needs its scenario here");
-  // The extension's own file tools, read from its source: each has its access in FILE_TOOL_ACCESS.
-  const source = readFileSync(new URL("./cypher-permissions.ts", import.meta.url), "utf8");
+  // The extension's own file tools, read from their source (the shared tool module): each has its access in FILE_TOOL_ACCESS.
+  const source = readFileSync(new URL("../tools/checked-tools.ts", import.meta.url), "utf8");
   const own = JSON.parse(/OWN_TOOLS = new Set\((\[[^\]]*\])\)/.exec(source)[1]);
   for (const tool of own.filter((name) => name !== "bash" && name !== "request_permission")) assert.ok(tool in FILE_TOOL_ACCESS, `${tool} is a file tool the gate knows`);
   for (const [entry, run] of Object.entries(SCENARIOS)) {

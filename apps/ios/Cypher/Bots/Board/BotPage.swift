@@ -37,6 +37,11 @@ enum BotPage: Hashable {
     /// id): what a routine's run wrote, or how a plan ended once its record
     /// is gone.
     case post(entryId: String)
+    /// What the owner decided (docs/design/workspace-segments.md §6.4); a
+    /// topic id narrows it to that topic's.
+    case decisions(segmentId: String?)
+    /// An earlier topic's conversation, read-only, landing on `entryId`.
+    case topic(String, entryId: String? = nil)
 
     /// The page that settles a Needs you item; nil for the workspace's own
     /// question, which is answered in its chat.
@@ -56,7 +61,8 @@ enum BotPage: Hashable {
     /// `routine-form[:<id>]`, `projects`, `project:<spaceId>`, `activity`,
     /// `connections`, `connection:<id>`, `exchange:<id>`, `connect`,
     /// `memory[:you|:project:<spaceId>]` (the workspace's own by default),
-    /// `memory-file:<path>` (in the workspace's memory) and `post:<entryId>`.
+    /// `memory-file:<path>` (in the workspace's memory), `post:<entryId>`,
+    /// `decisions[:<topicId>]` and `topic:<topicId>`.
     /// Takes the whole sheet value, `board:` included.
     init?(launchSpec: String, botId: String) {
         guard launchSpec.hasPrefix("board:") else { return nil }
@@ -91,6 +97,10 @@ enum BotPage: Hashable {
         case ("post", let id?):
             // An entry id holds no colon of its own, but take the rest anyway.
             self = .post(entryId: rest.map { "\(id):\($0)" } ?? id)
+        case ("decisions", let id): self = .decisions(segmentId: id)
+        case ("topic", let id?):
+            // A legacy range's id holds a colon of its own (`<chatId>:<n>`).
+            self = .topic(rest.map { "\(id):\($0)" } ?? id)
         case ("memory-file", let path?):
             // The split stops at two colons; the rest is the path's own.
             self = .memoryFile(.workspace(botId: botId), path: rest.map { "\(path):\($0)" } ?? path)

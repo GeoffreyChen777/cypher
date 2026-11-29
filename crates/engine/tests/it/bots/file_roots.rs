@@ -496,6 +496,7 @@ async fn only_the_workspaces_own_chat_may_name_a_project_root() {
                 bot_id: bot.clone(),
             },
             pass_id: "pass".into(),
+            topic: None,
         });
     });
     rig.core

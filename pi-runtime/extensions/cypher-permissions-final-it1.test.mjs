@@ -7,13 +7,13 @@ import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { after, test } from "node:test";
 
-import { Permissions } from "./cypher-permissions/core.ts";
-import { DELETE_NAMES, SIGNAL_CALLS, scanCode, signaledPids } from "./cypher-permissions/code.ts";
-import { EFFECT_PARTS } from "./cypher-permissions/denials.ts";
-import { printed } from "./cypher-permissions/fold.ts";
-import { FOLDER_PUBLISHERS, folderPackage } from "./cypher-permissions/schema.ts";
-import { HOOK_TRIGGERS, projectScripts, scheduledLines, triggeredHooks, unreadParts } from "./cypher-permissions/scripts.ts";
-import { parseShell } from "./cypher-permissions/shell.ts";
+import { Permissions } from "../policy/core.ts";
+import { DELETE_NAMES, SIGNAL_CALLS, scanCode, signaledPids } from "../policy/code.ts";
+import { EFFECT_PARTS } from "../policy/denials.ts";
+import { printed } from "../policy/fold.ts";
+import { FOLDER_PUBLISHERS, folderPackage } from "../policy/schema.ts";
+import { HOOK_TRIGGERS, projectScripts, scheduledLines, triggeredHooks, unreadParts } from "../policy/scripts.ts";
+import { parseShell } from "../policy/shell.ts";
 
 delete process.env.CYPHER_TASK_ID;
 

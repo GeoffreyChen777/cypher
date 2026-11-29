@@ -302,3 +302,61 @@ fn memory_round_trips_through_the_frontmatter() {
     let odd = "---\nname: planner\ndescription: Plan\nmemory: always\n---\nBody\n";
     assert_eq!(parse(odd).unwrap().agent.memory, None);
 }
+
+/// D5 (docs/design/runtimes.md §15.15): the built-ins moved from
+/// pi-agent-squad's package into the Runtime's own `agents/`. A Runtime from
+/// before (1.5.2.6) still lists its squad's.
+#[test]
+fn builtins_come_from_the_runtimes_agents_dir_or_an_older_runtimes_squad() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = paths(temp.path());
+    let legacy = paths.current.join("npm/node_modules/pi-agent-squad/agents");
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(
+        legacy.join("planner.md"),
+        "---\nname: planner\ndescription: the squad's\n---\nOld\n",
+    )
+    .unwrap();
+    assert_eq!(builtin_dir(&paths), legacy, "an older Runtime");
+    assert_eq!(list(&paths)[0].description, "the squad's");
+
+    let bundled = paths.current.join("agents");
+    std::fs::create_dir_all(&bundled).unwrap();
+    std::fs::write(
+        bundled.join("planner.md"),
+        "---\nname: planner\ndescription: the Runtime's\n---\nNew\n",
+    )
+    .unwrap();
+    assert_eq!(builtin_dir(&paths), bundled);
+    let listed = list(&paths);
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].builtin);
+    assert_eq!(listed[0].description, "the Runtime's");
+}
+
+/// The profiles the Runtime ships (`pi-runtime/agents/`) are what this
+/// loader reads, as the `subagent` tool reads them: the three built-ins with
+/// their frontmatter.
+#[test]
+fn the_shipped_builtins_parse() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = paths(temp.path());
+    let shipped = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pi-runtime/agents");
+    std::fs::create_dir_all(paths.current.join("agents")).unwrap();
+    for name in ["actor", "planner", "reviewer"] {
+        std::fs::copy(
+            shipped.join(format!("{name}.md")),
+            paths.current.join("agents").join(format!("{name}.md")),
+        )
+        .unwrap();
+    }
+    let listed = list(&paths);
+    let names: Vec<&str> = listed.iter().map(|agent| agent.name.as_str()).collect();
+    assert_eq!(names, ["actor", "planner", "reviewer"]);
+    let planner = &listed[1];
+    assert!(planner.builtin && planner.read_only);
+    assert_eq!(planner.thinking.as_deref(), Some("xhigh"));
+    assert_eq!(planner.tools, ["read", "bash", "grep", "find", "ls"]);
+    assert!(planner.system_prompt.len() > 100);
+    assert!(!listed[0].read_only, "the actor writes");
+}

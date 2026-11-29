@@ -517,15 +517,41 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
         | AgentEvent::AvailableCommands { .. }
         | AgentEvent::SubagentStatus { .. }
         | AgentEvent::ContextUsage { .. }
+        | AgentEvent::Compacted { .. }
         | AgentEvent::Throughput { .. }
         | AgentEvent::InputTranslation { .. } => {}
     }
 }
 
+/// The tools whose doc part keeps one input field, `(tool, field, char cap)`:
+/// Pi's `codemode` script and `tool_search` query, and the workspace tools
+/// whose chip names what they were about (a decision's text, a decisions
+/// query, a closed topic's title; docs/design/workspace-segments.md §6.4).
+/// The decision and the title are also in the registry rows the call writes.
+const KEPT_INPUT: &[(&str, &str, usize)] = &[
+    (
+        cypher_proto::view::CODEMODE_TOOL,
+        "code",
+        CODEMODE_SCRIPT_MAX_CHARS,
+    ),
+    (
+        cypher_proto::view::TOOL_SEARCH_TOOL,
+        "query",
+        TOOL_SEARCH_QUERY_MAX_CHARS,
+    ),
+    (
+        "record_decision",
+        "decision",
+        cypher_proto::DECISION_TEXT_MAX,
+    ),
+    ("list_decisions", "query", TOOL_SEARCH_QUERY_MAX_CHARS),
+    ("finish_topic", "title", cypher_proto::TOPIC_TITLE_MAX),
+];
+
 /// Render-only privacy policy — strip heavy/sensitive tool inputs before a call enters the doc.
 ///
 /// Keeps: command / path / pattern / url / query / todo items / server+tool names, and
-/// the script of a Pi `codemode` call and the query of a `tool_search` (both capped).
+/// the one field of each [`KEPT_INPUT`] tool (capped).
 /// Drops: WriteFile content, EditFile old/new strings, WebFetch prompt, Mcp/Unknown input.
 /// Full inputs remain only in the host's local run journal. Idempotent.
 pub fn sanitize_tool_call(call: &ToolCall) -> ToolCall {
@@ -582,25 +608,19 @@ pub fn sanitize_tool_call(call: &ToolCall) -> ToolCall {
                 input: Some(serde_json::Value::Object(kept)),
             }
         }
-        // Pi's codemode script and tool_search query: the one field each
-        // invocation is about, capped on a char boundary. Nothing else rides.
+        // The one field some tools' invocations are about (KEPT_INPUT),
+        // capped on a char boundary. Nothing else rides.
         ToolCall::Unknown { name, input }
-            if name == cypher_proto::view::CODEMODE_TOOL
-                || name == cypher_proto::view::TOOL_SEARCH_TOOL =>
+            if let Some((_, key, cap)) = KEPT_INPUT.iter().find(|(tool, ..)| tool == name) =>
         {
-            let (key, cap) = if name == cypher_proto::view::CODEMODE_TOOL {
-                ("code", CODEMODE_SCRIPT_MAX_CHARS)
-            } else {
-                ("query", TOOL_SEARCH_QUERY_MAX_CHARS)
-            };
             let value = input
                 .as_ref()
-                .and_then(|input| input.get(key))
+                .and_then(|input| input.get(*key))
                 .and_then(serde_json::Value::as_str)
-                .map(|value| value.chars().take(cap).collect::<String>());
+                .map(|value| value.chars().take(*cap).collect::<String>());
             ToolCall::Unknown {
                 name: name.clone(),
-                input: value.map(|value| serde_json::json!({ key: value })),
+                input: value.map(|value| serde_json::json!({ *key: value })),
             }
         }
         ToolCall::Unknown { name, .. } => ToolCall::Unknown {

@@ -839,6 +839,7 @@ impl Bots {
                     connection_id: connection.id.clone(),
                 },
             )),
+            runtime: None,
         };
         workspace.import_chat_row(&thread)?;
         let mut updated = self

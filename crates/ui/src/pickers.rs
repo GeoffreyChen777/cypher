@@ -107,10 +107,15 @@ fn concrete_pi_model(id: &str) -> bool {
     })
 }
 
-/// Pi catalogs use `provider/model`. Mock has no prefix.
+/// Pi catalogs use `provider/model`. Mock has no prefix; a `claude-code`
+/// chat's bare Claude Code ids are the Claude subscription's
+/// ([`native_claude_models`]).
 fn model_provider_id(harness: HarnessId, model_id: &str) -> String {
     if harness == HarnessId::Mock {
         return "mock".into();
+    }
+    if harness == HarnessId::ClaudeCode {
+        return CLAUDE_SUBSCRIPTION_PROVIDER.into();
     }
     model_id
         .split_once('/')
@@ -122,7 +127,10 @@ fn model_provider_id(harness: HarnessId, model_id: &str) -> String {
 
 fn provider_display_name(id: &str) -> SharedString {
     SharedString::from(match id {
-        "anthropic" | "claude-code" | "claude-bridge" => "Claude",
+        "anthropic" | "claude-code" => "Claude",
+        // Told apart from an Anthropic API key's "Claude": the same models,
+        // billed to the owner's subscription (and, natively, run on it).
+        "claude-bridge" => "Claude subscription",
         "openai-codex" | "openai" => "ChatGPT",
         "devin" => "Devin",
         "mock" => "Mock",
@@ -229,6 +237,8 @@ pub struct Pickers {
     selected_provider: Option<String>,
     harnesses: Loadable<Vec<HarnessDescriptor>>,
     models: HashMap<HarnessId, Loadable<Vec<Model>>>,
+    /// Failed catalog loads and when each may run again on its own.
+    retries: loads::CatalogRetries,
     model_generation: u64,
     catalog_owner: Option<String>,
     refs: Loadable<Vec<RepoRef>>,
@@ -330,6 +340,7 @@ impl Pickers {
         let catalog_observe = cx.observe_global::<HarnessCatalogChanged>(|this: &mut Self, cx| {
             this.model_generation = this.model_generation.wrapping_add(1);
             this.models.clear();
+            this.retries.clear();
             // Cancel an older in-flight catalog request as well. Otherwise its
             // generation is stale, but Loading prevents the fresh request.
             this.load_task = None;
@@ -377,6 +388,7 @@ impl Pickers {
             selected_provider: None,
             harnesses: Loadable::Idle,
             models: HashMap::new(),
+            retries: loads::CatalogRetries::default(),
             model_generation: 0,
             catalog_owner: None,
             refs: Loadable::Idle,
@@ -449,6 +461,7 @@ impl Pickers {
             self.catalog_owner = owner;
             self.model_generation = self.model_generation.wrapping_add(1);
             self.models.clear();
+            self.retries.clear();
             self.harnesses = Loadable::Idle;
             self.load_task = None;
         }
@@ -553,6 +566,9 @@ impl Pickers {
             Some(id) if harness == HarnessId::Pi && concrete_pi_model(id) => {
                 models.iter().find(|m| m.id == id)
             }
+            // A Claude chat runs the model its row names whatever the
+            // catalog lists: never show another one in its place.
+            Some(id) if harness == HarnessId::ClaudeCode => models.iter().find(|m| m.id == id),
             Some(id) => models
                 .iter()
                 .find(|m| m.id == id)
@@ -697,7 +713,7 @@ impl Pickers {
             self.models
                 .retain(|_, slot| !matches!(slot, Loadable::Error(_)));
             // Neither is a success: the host may have taken a background
-            // Runtime update that bundles a new provider (pi-claude-bridge)
+            // Runtime update that bundles a new provider package
             // since this list was cached — nothing on the desktop observes
             // a remote host's Runtime version, so revalidate on open.
             self.revalidate_ready_models(cx);

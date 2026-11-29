@@ -45,10 +45,12 @@ use crate::uploads::Uploads;
 mod agent;
 mod bots;
 mod chats;
+mod commands;
 mod diffs;
 mod docs;
 mod files;
 mod github;
+mod goal;
 mod harnesses;
 mod mcp;
 mod memory;
@@ -310,8 +312,10 @@ impl EngineRpc {
         timeout: Duration,
         missing: &'static str,
     ) -> Result<(), RpcError> {
-        let harness = self.registry.resolve(HarnessId::Pi).map_err(failed)?;
-        let available = tokio::time::timeout(timeout, harness.models())
+        // The catalogue the pickers list: Pi's, with the Claude runtime's
+        // models under the Claude subscription's name (helper models run
+        // where they are served, `registry::one_shot_route`).
+        let available = tokio::time::timeout(timeout, self.registry.list_models(HarnessId::Pi))
             .await
             .map_err(|_| RpcError::Failed("Model catalog timed out".into()))?
             .map_err(failed)?
@@ -756,12 +760,11 @@ impl RpcService for EngineRpc {
             }
             methods::START_MCP_AUTH => Box::pin(mcp::start_mcp_auth(self, params)).await,
             methods::LOGOUT_MCP_SERVER => Box::pin(mcp::logout_mcp_server(self, params)).await,
-            methods::GET_WEB_SEARCH_FALLBACK => {
-                RpcReply::value(&crate::pi::web_search::load(self.pi_runtime()?.paths()))
-            }
-            methods::SET_WEB_SEARCH_FALLBACK => {
-                Box::pin(settings::set_web_search_fallback(self, params)).await
-            }
+            // Settings → Providers → Claude of desktops up to 0.4.10 still
+            // asks; the fallback went with pi-claude-bridge (phase 4b).
+            methods::GET_WEB_SEARCH_FALLBACK | methods::SET_WEB_SEARCH_FALLBACK => Err(
+                RpcError::Failed(settings::WEB_SEARCH_FALLBACK_RETIRED.into()),
+            ),
             methods::GET_APPEND_SYSTEM_PROMPT => {
                 RpcReply::value(&crate::pi::system_prompt::load(self.pi_runtime()?.paths()))
             }
@@ -778,12 +781,21 @@ impl RpcService for EngineRpc {
             }
             methods::LIST_MODELS => {
                 let p: ListModelsParams = parse_params(params)?;
-                let harness = self.registry.resolve(p.harness).map_err(failed)?;
-                let models = harness.models().await.map_err(failed)?;
+                let models = self.registry.list_models(p.harness).await.map_err(failed)?;
                 RpcReply::value(&models)
             }
             methods::LIST_COMMANDS => Box::pin(harnesses::list_commands(self, params)).await,
             methods::PI_SESSION_MODES => Box::pin(pi::pi_session_modes(self, params)).await,
+            methods::SET_CHAT_FAST_MODE => Box::pin(pi::set_chat_fast_mode(self, params)).await,
+            methods::SET_CHAT_GOAL => goal::set_chat_goal(self, params),
+            methods::NOTE_COMPOSING => goal::note_composing(self, params),
+            methods::WATCH_CHAT_GOAL => goal::watch_chat_goal(self, params),
+            methods::GET_GOAL_SETTINGS => goal::get_goal_settings(self),
+            methods::SET_GOAL_SETTINGS => goal::set_goal_settings(self, params),
+            methods::LIST_CUSTOM_COMMANDS => commands::list_custom_commands(self),
+            methods::SAVE_CUSTOM_COMMAND => commands::save_custom_command(self, params),
+            methods::DELETE_CUSTOM_COMMAND => commands::delete_custom_command(self, params),
+            methods::LIST_COMMAND_FILES => commands::list_command_files(self),
             methods::QUEUE_COMMAND => docs::queue_command(self, params),
             methods::RETRY_COMMAND => docs::retry_command(self, params),
             methods::DISMISS_COMMAND => docs::dismiss_command(self, params),
@@ -959,7 +971,13 @@ impl RpcService for EngineRpc {
             // Boxed: `project_git` awaits three relay calls at once, and its
             // future inlined here overflowed a default worker stack.
             methods::BOT_TOOL => Box::pin(bots::bot_tool(self, params)).await,
+            methods::SEARCH_WORKSPACE_HISTORY => {
+                Box::pin(bots::search_workspace_history(self, params)).await
+            }
+            methods::GET_TOPIC_DIGEST => bots::get_topic_digest(self, params),
+            methods::PREVIEW_TOPIC_CUT => bots::preview_topic_cut(self, params),
             methods::MEMORY_TOOL => Box::pin(memory::memory_tool(self, params)).await,
+            methods::GOAL_TOOL => goal::goal_tool(self, params),
             methods::WATCH_MEMORY => memory::watch_memory(self, params),
             methods::EDIT_MEMORY => Box::pin(memory::edit_memory(self, params)).await,
             methods::CREATE_BOT_INVITE => Box::pin(bots::create_bot_invite(self, params)).await,

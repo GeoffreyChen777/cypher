@@ -3,17 +3,41 @@
 // render_slash_popup) as a list above the phone's composer. Commands come
 // from the chat's host (`ListCommands`), and what they control from its Pi
 // session (`PiSessionModes`), both relay-forwardable. Picking a row only
-// rewrites the draft. A slash command is sent as ordinary Run text — the Pi
-// harness intercepts its built-ins (`/compact`, `/export-html`) and runs the
-// rest itself.
+// rewrites the draft. A slash command is sent as ordinary Run text — the
+// host's engine routes it (docs/design/commands.md §2.6): it answers its
+// own commands and greyed ones itself and hands the rest to the runtime.
+//
+// A host with the engine's command table (`ListCommands {table: 1}`) sends
+// every row with its group, glyph, choices and whether the chat's runtime
+// can run it; `SlashMenu.sections` lists them by the phone's rule in
+// protocol/vectors/commands-v1.json `render`. An older host's list keeps
+// the rules below that read names.
 
 import SwiftUI
 
-/// proto agent.rs `SlashCommand`.
+/// proto agent.rs `SlashCommand`. The fields after `inputHint` come from the
+/// engine's command table (docs/design/commands.md §2.4) and are absent in
+/// an older host's list.
 struct SlashCommand: Hashable, Decodable {
     var name: String
     var description: String?
     var inputHint: String?
+    /// `cypher`, `runtime`, `custom` or `private`; nil from an older host.
+    var kind: String? = nil
+    /// Why the chat's runtime can't run it: greyed with this reason.
+    var unavailable: String? = nil
+    var choices: [SlashCommandChoice]? = nil
+    /// The table's group key (`conversation`, `agentModes`, …).
+    var group: String? = nil
+    /// A glyph key (`flag`, `bolt`, …).
+    var icon: String? = nil
+    var badge: String? = nil
+    var shownByDefault: Bool? = nil
+    /// Where it runs (`engine`, `shared`, `client`, `pi:…`, `claude:…`).
+    var run: String? = nil
+    /// A custom command of one project (docs/design/commands.md §5.3): only in
+    /// that project's chats, where it hides the owner's row of the same name.
+    var spaceId: String? = nil
 
     /// What the command does, "description · <hint>" or whichever exists
     /// (composer.rs render_slash_popup) — the menu row's VoiceOver hint.
@@ -23,11 +47,37 @@ struct SlashCommand: Hashable, Decodable {
         let parts = [description, hint].compactMap { $0 }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
+
+    var isPrivate: Bool { kind == "private" }
+    /// The owner's own command (§5): always listed where it is offered.
+    var isCustom: Bool { kind == "custom" }
+}
+
+/// proto agent.rs `CommandChoice`.
+struct SlashCommandChoice: Hashable, Decodable {
+    var value: String
+    var label: String?
+    var description: String?
+    var takesText: Bool?
 }
 
 /// settings/commands.rs `CommandGroup`: what a command is for, in menu order.
 enum SlashCommandGroup: CaseIterable {
-    case conversation, agentModes, subagents, skills, other, settingsShortcuts
+    case conversation, agentModes, subagents, skills, yours, other, settingsShortcuts
+
+    /// The command table's group key; nil for one this build doesn't know.
+    init?(key: String) {
+        switch key {
+        case "conversation": self = .conversation
+        case "agentModes": self = .agentModes
+        case "subagents": self = .subagents
+        case "skills": self = .skills
+        case "yours": self = .yours
+        case "other": self = .other
+        case "settingsShortcuts": self = .settingsShortcuts
+        default: return nil
+        }
+    }
 
     var title: String {
         switch self {
@@ -35,6 +85,7 @@ enum SlashCommandGroup: CaseIterable {
         case .agentModes: return "Agent modes"
         case .subagents: return "Subagents"
         case .skills: return "Skills"
+        case .yours: return "Your commands"
         case .other: return "Other"
         case .settingsShortcuts: return "Settings shortcuts"
         }
@@ -199,11 +250,27 @@ enum SlashMenu {
     static let permissionsCommand = SlashCommand(
         name: permissions, description: "What the agent may do without asking in this chat")
 
+    /// slash_menu.rs `Action::FastMode`: a native Claude chat's own `/fast`.
+    /// Picking it switches the chat's Fast mode on its host
+    /// (`SetChatFastMode`) and types nothing; a Pi chat's `/fast` is its
+    /// plugin's command, sent as a prompt.
+    static let fast = "fast"
+
+    static let fastCommand = SlashCommand(name: fast, description: "Faster output on this chat's model")
+
     /// The commands the menu lists: the composer's own `/permissions` first
-    /// (it leads Agent modes), then the host's.
-    static func withComposerCommands(_ commands: [SlashCommand], permissions: Bool) -> [SlashCommand] {
-        guard permissions else { return commands }
-        return [permissionsCommand] + commands.filter { $0.name != Self.permissions }
+    /// (it leads Agent modes) and a native chat's own `/fast`, then the
+    /// host's.
+    static func withComposerCommands(
+        _ commands: [SlashCommand], permissions: Bool, fastMode: Bool = false
+    ) -> [SlashCommand] {
+        // The table has `/permissions` and `/fast` as rows of its own.
+        if isTable(commands) { return commands }
+        var own: [SlashCommand] = []
+        if permissions { own.append(permissionsCommand) }
+        if fastMode { own.append(fastCommand) }
+        let names = Set(own.map(\.name))
+        return own + commands.filter { !names.contains($0.name) }
     }
 
     /// `/permissions <level>` typed whole: the level, nil for a word that
@@ -247,10 +314,38 @@ enum SlashMenu {
     static func level(in draft: String, commands: [SlashCommand]) -> SlashLevel? {
         if let query = query(in: draft) { return .commands(query: query) }
         guard let token = choiceToken(in: draft),
-            commands.contains(where: { $0.name == token.command }),
-            !choiceRows(command: token.command, query: token.query).isEmpty
+            commands.contains(where: { $0.name == token.command && enabled($0) }),
+            !choiceRows(command: token.command, query: token.query, commands: commands).isEmpty
         else { return nil }
         return .choices(command: token.command, query: token.query)
+    }
+
+    /// Whether `commands` is the engine's command table (every row says
+    /// whose it is) rather than an older host's list.
+    static func isTable(_ commands: [SlashCommand]) -> Bool {
+        commands.contains { $0.kind != nil }
+    }
+
+    /// What a client page's row says on the phone (commands-v1.json): it
+    /// opens a desktop page.
+    static let opensOnTheDesktop = "Opens on the desktop"
+
+    /// Whether the phone can run `command`: not greyed by the host, and not
+    /// a desktop page (`run: client` outside Settings shortcuts).
+    static func enabled(_ command: SlashCommand) -> Bool {
+        command.unavailable == nil && !(command.run == "client" && command.group != "settingsShortcuts")
+    }
+
+    /// The row's line: the reason it is greyed, else what it does.
+    static func detail(_ command: SlashCommand) -> String? {
+        if let reason = command.unavailable { return reason }
+        if !enabled(command) { return opensOnTheDesktop }
+        return command.detail
+    }
+
+    /// A command's group: the table's, else by its name.
+    static func group(of command: SlashCommand) -> SlashCommandGroup {
+        command.group.flatMap(SlashCommandGroup.init(key:)) ?? placement(command.name).group
     }
 
     /// settings/commands.rs `placement`: the command's group, and whether it
@@ -276,6 +371,31 @@ enum SlashMenu {
 
     /// settings/commands.rs `icon`: what the command acts on. Settings
     /// shortcuts never reach the phone's menu, so their glyphs aren't here.
+    static func icon(for command: SlashCommand) -> LineIcon {
+        command.icon.flatMap(icon(key:)) ?? icon(for: command.name)
+    }
+
+    /// The glyph for a command table icon key; nil for one the phone has no
+    /// glyph for (Settings shortcuts' never reach its menu).
+    static func icon(key: String) -> LineIcon? {
+        switch key {
+        case "shieldCheck": return .shieldCheck
+        case "foldVertical": return .foldVertical
+        case "archiveUp": return .archiveUp
+        case "document": return .document
+        case "flag": return .flag
+        case "bolt": return .bolt
+        case "code": return .code
+        case "hierarchy": return .hierarchy
+        case "users": return .users
+        case "pulse": return .pulse
+        case "restart": return .restart
+        case "book": return .book
+        case "command": return .command
+        default: return nil
+        }
+    }
+
     static func icon(for name: String) -> LineIcon {
         let name = name.lowercased()
         switch name {
@@ -290,13 +410,25 @@ enum SlashMenu {
         case "subagents": return .users
         case "subagent-status": return .pulse
         case "subagent-retry": return .restart
+        case "memory": return .book
         case _ where name.hasPrefix("skill:"): return .book
         default: return .command
         }
     }
 
-    /// slash_menu.rs `choices`. (`/provider add` opens desktop Settings, and
-    /// settings shortcuts never reach the phone's menu.)
+    /// slash_menu.rs `choices`: the table row's choices, else (an older
+    /// host) the phone's own copies.
+    static func choices(for command: String, in commands: [SlashCommand]) -> [SlashChoice] {
+        guard isTable(commands) else { return choices(for: command) }
+        return commands.first { $0.name == command }?.choices?.map {
+            SlashChoice(
+                value: $0.value, description: $0.description ?? "", takesText: $0.takesText ?? false,
+                title: $0.label)
+        } ?? []
+    }
+
+    /// The phone's copies of an older host's choices. (`/provider add` opens
+    /// desktop Settings, and settings shortcuts never reach the phone's menu.)
     static func choices(for command: String) -> [SlashChoice] {
         switch command {
         case permissions:
@@ -335,8 +467,9 @@ enum SlashMenu {
     /// group (the host's order with nothing typed). With nothing typed only
     /// `shownByDefault` is listed; a typed name also finds the host's other
     /// commands, except the ones that configure desktop Settings.
-    static func sections(_ commands: [SlashCommand], query: String) -> [SlashSection] {
+    static func sections(_ commands: [SlashCommand], query: String, spaceId: String? = nil) -> [SlashSection] {
         let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
+        if isTable(commands) { return tableSections(commands, needle: needle, spaceId: spaceId) }
         let ranked = commands.enumerated().compactMap { ix, command -> (rank: Int, ix: Int, command: SlashCommand)? in
             guard !placement(command.name).advanced,
                 !needle.isEmpty || shownByDefault.contains(command.name)
@@ -354,11 +487,45 @@ enum SlashMenu {
         }
     }
 
+    /// The phone's rule over the engine's command table (commands-v1.json
+    /// `render`, platform `ios`): with nothing typed the rows shown by
+    /// default; a typed name finds every row it matches, the runtime's own
+    /// (`private`) ones included; Settings shortcuts never. Grouped by the
+    /// table's groups, prefix matches first, then table order.
+    private static func tableSections(_ commands: [SlashCommand], needle: String, spaceId: String?) -> [SlashSection] {
+        let ranked = commands.enumerated().compactMap { ix, command -> (rank: Int, ix: Int, command: SlashCommand)? in
+            guard group(of: command) != .settingsShortcuts else { return nil }
+            if command.isCustom, !customOffered(command, in: commands, spaceId: spaceId) { return nil }
+            if needle.isEmpty {
+                return (command.shownByDefault == true || command.isCustom) && !command.isPrivate
+                    ? (1, ix, command) : nil
+            }
+            let name = command.name.lowercased()
+            if name.hasPrefix(needle) { return (0, ix, command) }
+            return name.contains(needle) ? (1, ix, command) : nil
+        }
+        .sorted { ($0.rank, $0.ix) < ($1.rank, $1.ix) }
+        .map(\.command)
+        return SlashCommandGroup.allCases.compactMap { group in
+            let members = ranked.filter { Self.group(of: $0) == group }
+            return members.isEmpty ? nil : SlashSection(group: group, commands: members)
+        }
+    }
+
+    /// slash_menu.rs `custom_offered`: a project's custom command only in that
+    /// project's chats, where it hides the owner's own row of the same name.
+    static func customOffered(_ command: SlashCommand, in commands: [SlashCommand], spaceId: String?) -> Bool {
+        if let own = command.spaceId { return own == spaceId }
+        return !commands.contains {
+            $0.isCustom && $0.name == command.name && $0.spaceId != nil && $0.spaceId == spaceId
+        }
+    }
+
     /// slash_menu.rs `choice_level`: the choices of `command` that start with
     /// `query`.
-    static func choiceRows(command: String, query: String) -> [SlashChoice] {
+    static func choiceRows(command: String, query: String, commands: [SlashCommand] = []) -> [SlashChoice] {
         let query = query.lowercased()
-        return choices(for: command).filter {
+        return choices(for: command, in: commands).filter {
             $0.value.hasPrefix(query) || ($0.title?.lowercased().hasPrefix(query) ?? false)
         }
     }
@@ -421,6 +588,8 @@ enum SlashMenu {
         switch command {
         case "orchestrate": return choice.value == (modes.orchestrate ? "on" : "off")
         case "explain": return choice.value == (modes.explain ? "on" : "off")
+        case "fast": return choice.value == (modes.fast ? "on" : "off")
+        case "scripts": return choice.value == (modes.codemode ? "on" : "off")
         default: return false
         }
     }
@@ -438,6 +607,10 @@ enum SlashMenu {
         case "explain":
             return modes.explain
                 ? "The session explainer is on and follows the chat" : "The session explainer is off"
+        case "fast":
+            return "Fast mode is \(modes.fast ? "on" : "off")"
+        case "scripts":
+            return "Scripts are \(modes.codemode ? "on" : "off")"
         case "goal":
             guard let goal = modes.goal else { return "No goal yet. Type one to start it." }
             return "\(goalStatus(goal.status)): \(goal.text)"

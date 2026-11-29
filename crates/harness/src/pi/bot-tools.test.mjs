@@ -44,7 +44,7 @@ process.env.CYPHER_ENGINE_CLIENT_MODULE = client;
 process.env.CYPHER_BOT_ID = "bot-1";
 process.env.CYPHER_CHAT_ID = "bot-chat";
 
-const { default: extension, PLAN_LIMITS } = await import("./bot-tools.ts");
+const { default: extension, PLAN_LIMITS, BOT_TOOL_DESCRIPTORS } = await import("./bot-tools.ts");
 const tools = new Map();
 const handlers = new Map();
 extension({
@@ -138,4 +138,54 @@ test("a routine's prompt and a shortcut's request carry their cap", () => {
     assert.equal(field.maxLength, PLAN_LIMITS.PROMPT_MAX);
     assert.match(field.description, /at most 4,000 characters$/);
   }
+});
+
+test("the tools are descriptors in the shared module's shape, registered through the Pi adapter", async () => {
+  // pi-runtime/tools/tool.ts `CypherTool` (docs/design/runtimes.md §6.1): name, label, description, schema, handler.
+  assert.deepEqual(BOT_TOOL_DESCRIPTORS.map((tool) => tool.name), [...tools.keys()]);
+  for (const descriptor of BOT_TOOL_DESCRIPTORS) {
+    for (const key of ["name", "label", "description"]) assert.equal(typeof descriptor[key], "string", `${descriptor.name}.${key}`);
+    assert.equal(typeof descriptor.parameters, "object", descriptor.name);
+    assert.equal(typeof descriptor.handler, "function", descriptor.name);
+    // What Pi receives is the descriptor without the shared module's own fields.
+    const registered = tools.get(descriptor.name);
+    assert.ok(!("handler" in registered) && !("readOnly" in registered), descriptor.name);
+    assert.equal(registered.parameters, descriptor.parameters, descriptor.name);
+  }
+  // Read-only ones may run beside other calls (the SDK adapter's readOnlyHint); nothing that changes state is.
+  const readOnly = BOT_TOOL_DESCRIPTORS.filter((tool) => tool.readOnly).map((tool) => tool.name);
+  assert.ok(readOnly.includes("read_session") && readOnly.includes("wait_for_session"));
+  for (const name of readOnly) assert.match(name, /^(list_|get_|read_|search_|session_activity|project_git|wait_for_session)/);
+  // The handler is the same call execute makes.
+  const calls = [];
+  globalThis.botToolsEngine = async (method, params) => {
+    calls.push({ method, params });
+    return { text: "ok" };
+  };
+  const listed = BOT_TOOL_DESCRIPTORS.find((tool) => tool.name === "list_work");
+  assert.deepEqual((await listed.handler({}, { toolUseId: "call-9" })).content, [{ type: "text", text: "ok" }]);
+  assert.deepEqual(calls, [{ method: "BotTool", params: { chatId: "bot-chat", tool: "list_work", args: {}, toolCallId: "call-9" } }]);
+});
+
+test("the decision and topic tools carry the engine's caps", async () => {
+  const record = tools.get("record_decision").parameters;
+  assert.deepEqual(record.required, ["decision", "quote"]);
+  assert.equal(record.properties.decision.maxLength, PLAN_LIMITS.DECISION_TEXT_MAX);
+  assert.equal(record.properties.quote.maxLength, PLAN_LIMITS.DECISION_WORDS_MAX);
+  assert.match(record.properties.quote.description, /at most 200 characters$/);
+  assert.equal(record.properties.supersedes.type, "array");
+  const list = tools.get("list_decisions");
+  assert.deepEqual(list.parameters.required, []);
+  assert.ok(BOT_TOOL_DESCRIPTORS.find((tool) => tool.name === "list_decisions").readOnly);
+  assert.ok(!BOT_TOOL_DESCRIPTORS.find((tool) => tool.name === "record_decision").readOnly);
+  const finish = tools.get("finish_topic").parameters;
+  assert.deepEqual(finish.required, ["title", "summary"]);
+  assert.equal(finish.properties.title.maxLength, PLAN_LIMITS.TOPIC_TITLE_MAX);
+  assert.equal(finish.properties.summary.maxLength, PLAN_LIMITS.TOPIC_SUMMARY_MAX);
+  // A refused quote comes back as an error result with the engine's words.
+  const refusal = "That isn't something your owner wrote in this topic.";
+  globalThis.botToolsEngine = async () => ({ text: refusal, isError: true });
+  const result = await tools.get("record_decision").execute("call-d", { decision: "Ship it", quote: "ship" });
+  assert.equal(result.isError, true);
+  assert.equal(result.content[0].text, refusal);
 });

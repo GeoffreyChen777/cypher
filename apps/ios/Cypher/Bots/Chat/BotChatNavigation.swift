@@ -83,14 +83,20 @@ extension BotRecords {
     /// The plan behind a `propose_plan` call: by the call's id, else the
     /// plan of that title in the chat written before the id was known
     /// (bot_plan.rs `find_plan`).
-    func plan(forCall callId: String, chatId: String?, title: String = "") -> BotWork? {
+    /// The plan a `propose_plan` call made: by the call's id wherever the
+    /// plan lives now, else the plan of that title in the chat, else in its
+    /// workspace `botId` — a live plan moves on with the current topic, so
+    /// a closed topic's card finds it there (docs/design/workspace-segments.md
+    /// §8.2; transcript/bot_plan.rs `find_plan`).
+    func plan(forCall callId: String, chatId: String?, botId: String? = nil, title: String = "") -> BotWork? {
         if let work = work.first(where: { $0.toolCallId == callId }) { return work }
-        guard let chatId else { return nil }
         let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        return work.first {
-            $0.chatId == chatId && $0.toolCallId == nil
-                && $0.title.trimmingCharacters(in: .whitespacesAndNewlines) == title
+        let titled = { (w: BotWork) in
+            w.toolCallId == nil && w.title.trimmingCharacters(in: .whitespacesAndNewlines) == title
         }
+        if let chatId, let found = work.first(where: { $0.chatId == chatId && titled($0) }) { return found }
+        guard let botId else { return nil }
+        return work.first { $0.botId == botId && titled($0) }
     }
 }
 

@@ -57,8 +57,54 @@ cp "$SPEC/extensions/cypher-fast-mode.ts" "$STAGE/extensions/"
 cp "$SPEC/extensions/cypher-codemode.ts" "$STAGE/extensions/"
 cp "$SPEC/extensions/cypher-permissions.ts" "$STAGE/extensions/"
 cp "$SPEC/extensions/cypher-file-references.ts" "$STAGE/extensions/"
+cp "$SPEC/extensions/cypher-subagents.ts" "$STAGE/extensions/"
+# The goal tools of the engine's `/goal` (docs/design/commands.md §3.4), in place of
+# the pi-goal package of Runtimes up to 1.5.2.6.
+cp "$SPEC/extensions/cypher-goal.ts" "$STAGE/extensions/"
+# `ask_user`, one definition for both runtimes (docs/design/commands.md §4), in place of
+# the pi-ask-user package of Runtimes up to 1.5.2.6; the extension offers the package's
+# `ask-user` skill from `skills/`, beside `extensions/`.
+cp "$SPEC/extensions/cypher-ask-user.ts" "$STAGE/extensions/"
+mkdir -p "$STAGE/skills"
+cp -R "$SPEC/skills/ask-user" "$STAGE/skills/"
+# The permission library, runtime-neutral: the Pi extension imports it from
+# `../policy/`, beside `extensions/` as in the source tree.
+mkdir -p "$STAGE/policy"
+cp "$SPEC"/policy/*.ts "$STAGE/policy/"
+# The shared tool module (docs/design/runtimes.md §6.1): the checked file and
+# shell tools, defined once, and their Pi adapter; the extension imports them
+# from `../tools/`. Only the modules ship (not the snapshot helper or tests).
+mkdir -p "$STAGE/tools"
+cp "$SPEC"/tools/*.ts "$STAGE/tools/"
+# Translation and Fast mode, one module for both runtimes (docs/design/runtimes.md
+# §7.1): the Pi extensions and the Claude driver import them from `../features/`.
+mkdir -p "$STAGE/features"
+cp "$SPEC"/features/*.ts "$STAGE/features/"
+# The shared `subagent` tool (tools/subagent.ts and its siblings, docs/design/runtimes.md
+# §6.4) reads the orchestrator prompt beside it, and the built-in subagent profiles
+# (planner, actor, reviewer) from `agents/`, beside `tools/`; the engine lists them from
+# there too (crates/engine/src/pi/subagents.rs).
+cp "$SPEC"/tools/*.md "$STAGE/tools/"
+mkdir -p "$STAGE/agents"
+cp "$SPEC"/agents/*.md "$STAGE/agents/"
+# The Claude runtime's driver (docs/design/runtimes.md §2, §3): the engine spawns
+# `node <runtime>/claude-driver/main.mjs`; the bundle's Node strips the types of
+# its TypeScript modules (and of policy/ and tools/) as they are, and its bare
+# imports (the Agent SDK, zod, Pi's tool factories) resolve from `npm/`.
+# `models.json` is the runtime's model list, which the engine reads (§15.14).
+mkdir -p "$STAGE/claude-driver"
+cp "$SPEC"/claude-driver/*.ts "$SPEC/claude-driver/main.mjs" "$SPEC/claude-driver/package.json" \
+  "$SPEC/claude-driver/models.json" "$STAGE/claude-driver/"
+# Desktops up to 0.4.10 write a chat's live permission level only when the
+# Runtime has `extensions/cypher-permissions/level.ts` (harness spawn.rs
+# `follows_live_levels`), the library's old place. Keep that file, as a
+# re-export of the moved module, so they keep doing so.
 mkdir -p "$STAGE/extensions/cypher-permissions"
-cp "$SPEC"/extensions/cypher-permissions/*.ts "$STAGE/extensions/cypher-permissions/"
+printf '%s\n' \
+  '// The permission library moved to ../../policy/; this file only tells older' \
+  '// desktops that the Runtime follows live levels (harness spawn.rs follows_live_levels).' \
+  'export * from "../../policy/level.ts";' \
+  > "$STAGE/extensions/cypher-permissions/level.ts"
 cp "$SPEC/provider-service.mjs" "$STAGE/"
 
 # A private production dependency tree: Pi and every Cypher-curated extension
@@ -66,69 +112,18 @@ cp "$SPEC/provider-service.mjs" "$STAGE/"
 cp "$SPEC/package.json" "$SPEC/package-lock.json" "$SPEC/.npmrc" "$STAGE/npm/"
 npm ci --prefix "$STAGE/npm" --omit=dev --ignore-scripts
 
-# pi-agent-squad runs each subagent as its own hidden child process, so the
-# Subagents inspector had nothing to open. Route its runs through the engine's
-# child-chat bridge instead (see the patch header). Missing anchors fail the
-# build on purpose.
-node "$SPEC/patches/pi-agent-squad-cypher-host.mjs" \
-  "$STAGE/npm/node_modules/pi-agent-squad"
-
-# pi-agent-squad replaced the whole system prompt to add its orchestrator
-# prompt (or the delegation guard), and pi-claude-bridge forwards none of a
-# replaced prompt, so /orchestrate did nothing on Claude. Append through Pi's
-# prompt options instead (see the patch header). Missing anchors fail the build
-# on purpose.
-node "$SPEC/patches/pi-agent-squad-prompt-options.mjs" \
-  "$STAGE/npm/node_modules/pi-agent-squad"
-
-# A subagent's `--tools` allowlist dropped the permission extension's
-# request_permission, which every file-tool denial tells the agent to call. Add
-# it beside the file tools (see the patch header). Missing anchors fail the
-# build on purpose.
-node "$SPEC/patches/pi-agent-squad-permission-tool.mjs" \
-  "$STAGE/npm/node_modules/pi-agent-squad"
-
-# A subagent's model and thinking level came only from its agent file, so the
-# orchestrating model could not choose either for one task. The `subagent`
-# tool now takes per-run `model` and `thinking` (see the patch header).
-# Missing anchors fail the build on purpose.
-node "$SPEC/patches/pi-agent-squad-model-options.mjs" \
-  "$STAGE/npm/node_modules/pi-agent-squad"
-
 # Cypher labels each answer with the model that wrote it. pi-ai's Responses
-# stream and pi-claude-bridge never recorded the model the provider says
-# answered (`responseModel`), so a substituted model was invisible there (see
-# the patch headers). Missing anchors fail the build on purpose.
+# stream never recorded the model the provider says answered
+# (`responseModel`), so a substituted model was invisible there (see the patch
+# header). Missing anchors fail the build on purpose.
 node "$SPEC/patches/pi-ai-response-model.mjs" \
   "$STAGE/npm/node_modules/@earendil-works/pi-ai"
-node "$SPEC/patches/pi-claude-bridge-response-model.mjs" \
-  "$STAGE/npm/node_modules/pi-claude-bridge"
 
 # Pi walked from the cwd up to `/`, loading every ancestor's AGENTS.md /
-# CLAUDE.md, and Claude Code still read every ancestor's CLAUDE.local.md. Load
-# the cwd's only, on both routes (see the patch headers). Missing anchors fail
+# CLAUDE.md. Load the cwd's only (see the patch header). Missing anchors fail
 # the build on purpose.
 node "$SPEC/patches/pi-coding-agent-cwd-context-files.mjs" \
   "$STAGE/npm/node_modules/@earendil-works/pi-coding-agent"
-node "$SPEC/patches/pi-claude-bridge-context-files.mjs" \
-  "$STAGE/npm/node_modules/pi-claude-bridge"
-
-# pi-claude-bridge tracked its Claude Code sessions in memory only, so every pi
-# restart left the previous session JSONL in ~/.claude/projects. It now deletes
-# the ones it created at exit and sweeps a killed process's (see the patch
-# header). Missing anchors fail the build on purpose.
-node "$SPEC/patches/pi-claude-bridge-session-cleanup.mjs" \
-  "$STAGE/npm/node_modules/pi-claude-bridge"
-
-# A Claude model could not use Claude Code's own WebSearch: the bridge runs
-# Claude Code without builtin tools and pi-web-search has no claude-bridge API.
-# The bridge now runs a WebSearch-only one-off query, and pi-web-search uses it
-# when the pinned search model is a Claude Code one (see the patch headers).
-# Missing anchors fail the build on purpose.
-node "$SPEC/patches/pi-claude-bridge-web-search.mjs" \
-  "$STAGE/npm/node_modules/pi-claude-bridge"
-node "$SPEC/patches/pi-web-search-claude-code.mjs" \
-  "$STAGE/npm/node_modules/pi-web-search"
 
 # The permission extension runs ripgrep (behind `grep`) inside Landstrip and
 # checks apply_patch's file access at the operation (see the patch headers).
@@ -217,18 +212,27 @@ chmod 755 "$STAGE/bin/node" "$STAGE/bin/pi" "$STAGE/bin/npm"
 # forward-compatible repair tooling.
 printf '{\n  "packages": []\n}\n' >"$STAGE/defaults/settings.json"
 
-node - "$SPEC/package.json" "$STAGE/runtime.json" "$RUNTIME_VERSION" <<'NODE'
+node - "$SPEC/package.json" "$STAGE/npm/node_modules" "$STAGE/runtime.json" "$RUNTIME_VERSION" <<'NODE'
 const fs = require("fs");
+const path = require("path");
 const spec = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
 const dependencies = { ...spec.dependencies };
 const piVersion = dependencies["@earendil-works/pi-coding-agent"];
-// Pi itself and the Landstrip sandbox runner ship in the bundle but are not
-// Pi packages: only the rest are registered as plugins.
+// The plugins are the bundled dependencies that are Pi packages, by Pi's own
+// test: a `pi` object in their package.json (pi-coding-agent's readPiManifest).
+// Pi itself and its libraries, the Landstrip sandbox runner and the Claude
+// driver's libraries (the Agent SDK, zod) ship in the bundle but carry none.
+// scripts/ci/release.py applies the same rule to the archive.
 for (const name of Object.keys(dependencies)) {
-  if (name.startsWith("@earendil-works/") || name.startsWith("@landstrip/")) delete dependencies[name];
+  const installed = JSON.parse(fs.readFileSync(path.join(process.argv[3], name, "package.json"), "utf8"));
+  if (installed.version !== dependencies[name]) {
+    throw new Error(`${name}: installed ${installed.version}, pinned ${dependencies[name]}`);
+  }
+  const pi = installed.pi;
+  if (!(pi && typeof pi === "object" && !Array.isArray(pi))) delete dependencies[name];
 }
-fs.writeFileSync(process.argv[3], JSON.stringify({
-  version: process.argv[4],
+fs.writeFileSync(process.argv[4], JSON.stringify({
+  version: process.argv[5],
   piVersion,
   plugins: dependencies,
 }, null, 2) + "\n");
@@ -241,30 +245,30 @@ PI_PACKAGE_DIR="$STAGE/pi" CYPHER_PROVIDER_HELPER="$STAGE/provider-service.mjs" 
   "$STAGE/bin/node" --test "$SPEC/provider-service.test.mjs"
 PI_PACKAGE_DIR="$STAGE/pi" \
   "$STAGE/bin/node" --test "$ROOT/crates/harness/src/pi/engine-client.test.mjs"
-"$STAGE/bin/node" --test "$SPEC/patches/pi-agent-squad-cypher-host/cypher-host.test.mjs"
-# Loads the real squad and bridge in both orders: what reaches Claude Code.
+# Subagents on the shared Cypher tool (docs/design/runtimes.md §6.4, §15.15): the
+# tool, its host, the board, the outbox and the messaging channel against a fake
+# engine, then the bundled extension in a real Pi parent (what Pi receives is the
+# deleted pi-agent-squad's, two subagents in parallel, a background result after
+# the parent went idle, the outbox across two Pi processes, the commands).
+"$STAGE/bin/node" --test "$SPEC/tools/subagent-host.test.mjs" "$SPEC/tools/subagent.test.mjs" "$SPEC/tools/subagent-status.test.mjs"
+# The goal tools (docs/design/commands.md §3.4): pi-goal 0.55.0's definitions, both
+# adapters, the engine's GoalTool call (the smoke test above loads the extension in Pi).
+"$STAGE/bin/node" --test "$SPEC/tools/goal.test.mjs"
+# ask_user (docs/design/commands.md §4): pi-ask-user 0.17.2's own run on a Cypher-hosted Pi
+# (fixtures/pi-ask-user-0.17.2.json) on the Pi adapter and the Claude driver.
+"$STAGE/bin/node" --test "$SPEC/tools/ask-user.test.mjs"
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
-  "$STAGE/bin/node" --test "$SPEC/patches/pi-agent-squad-prompt-options.staged.test.mjs"
-# Runs each subagent allowlist the squad builds.
-CYPHER_PI_RUNTIME_STAGE="$STAGE" \
-  "$STAGE/bin/node" --test "$SPEC/patches/pi-agent-squad-permission-tool.staged.test.mjs"
-# Calls the real `subagent` tool with a stub spawner: what each run launches with.
-CYPHER_PI_RUNTIME_STAGE="$STAGE" \
-  "$STAGE/bin/node" --test "$SPEC/patches/pi-agent-squad-model-options.staged.test.mjs"
-# Feeds the patched Responses stream; loads the patched bridge.
+  "$STAGE/bin/node" --test "$SPEC/extensions/cypher-subagents.staged.test.mjs"
+# Feeds the patched Responses stream.
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/patches/response-model.staged.test.mjs"
-# Both copies of Pi's loader skip ancestors; loads the patched bridge.
+# Both copies of Pi's loader skip ancestors.
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/patches/context-files.staged.test.mjs"
-# Real bridge processes: exit deletes their sessions, the next one sweeps a
-# killed one's, and nothing the bridge did not record is touched.
+# Web search on a Pi chat is pi-web-search's own, unpatched, with no Claude
+# fallback (Claude chats search with Claude Code's WebSearch, §15.14).
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
-  "$STAGE/bin/node" --test "$SPEC/patches/session-cleanup.staged.test.mjs"
-# The pinned search model decides whether web_search runs through Claude Code;
-# a stand-in replaces Claude Code itself.
-CYPHER_PI_RUNTIME_STAGE="$STAGE" \
-  "$STAGE/bin/node" --test "$SPEC/patches/web-search.staged.test.mjs"
+  "$STAGE/bin/node" --test "$SPEC/web-search.staged.test.mjs"
 # Language gating decides whether a message costs a translation request at all,
 # so it is covered here rather than only through a live session.
 "$STAGE/bin/node" --test "$SPEC/extensions/cypher-translation.test.mjs"
@@ -272,6 +276,7 @@ CYPHER_PI_RUNTIME_STAGE="$STAGE" \
 "$STAGE/bin/node" --test "$SPEC/extensions/cypher-codemode.test.mjs"
 "$STAGE/bin/node" --test "$SPEC/extensions/cypher-permissions.test.mjs"
 "$STAGE/bin/node" --test "$SPEC/extensions/cypher-permissions-replay.test.mjs"
+"$STAGE/bin/node" --test "$SPEC/extensions/cypher-permissions-host.test.mjs"
 "$STAGE/bin/node" --test "$SPEC/extensions/cypher-file-references.test.mjs"
 # The file-reference instructions in a prompt the staged Pi builds.
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
@@ -280,6 +285,41 @@ CYPHER_PI_RUNTIME_STAGE="$STAGE" \
 # the sandbox, the grep and apply_patch hooks and the approval dialogs.
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/extensions/cypher-permissions.staged.test.mjs"
+# What Pi receives from Cypher's tool extensions is byte-identical to before the
+# shared tool module (fixtures/pi-registrations-4e75fcf9.json).
+CYPHER_PI_RUNTIME_STAGE="$STAGE" \
+  "$STAGE/bin/node" --test "$SPEC/tools/pi-registrations.staged.test.mjs"
+# Custom commands' argument rules (docs/design/commands.md §5.2) against the staged Pi's
+# own prompt-template functions.
+CYPHER_PI_RUNTIME_STAGE="$STAGE" \
+  "$STAGE/bin/node" --test "$SPEC/tools/command-templates.staged.test.mjs"
+# The parity suite: every audit-replay case through the Pi adapter's tool path
+# ends as protocol/vectors/policy-calls-v1.json says, and as the library alone.
+CYPHER_PI_RUNTIME_STAGE="$STAGE" \
+  "$STAGE/bin/node" --test "$SPEC/tools/policy-calls.staged.test.mjs"
+# The Claude driver: its mapper against agent-events-v1.json and tool-kinds-v1.json,
+# the driver against a fake query(), and the staged driver (ready from the bundle
+# alone, the real SDK adapter over every tool the Claude runtime offers).
+"$STAGE/bin/node" --test "$SPEC/claude-driver/mapper.test.mjs" "$SPEC/claude-driver/driver.test.mjs"
+# Subagents on a Claude chat (§15.16): the commands the host lists answered as Pi answers
+# them, /orchestrate from the next message, the messaging channel with a Pi and a Claude child.
+"$STAGE/bin/node" --test "$SPEC/claude-driver/subagents.test.mjs"
+CYPHER_PI_RUNTIME_STAGE="$STAGE" \
+  "$STAGE/bin/node" --test "$SPEC/claude-driver/driver.staged.test.mjs"
+# Translation and Fast mode on a Claude chat (§7.1): the driver against a fake query(),
+# then the translation model through the staged Pi's model runtime (models.json + auth.json
+# against a local gateway; a NewAPI gateway saved through the provider helper).
+"$STAGE/bin/node" --test "$SPEC/claude-driver/modes.test.mjs"
+# Cypher's prompt blocks, `/explain` and `/scripts` on a Claude chat and its `codemode` tool
+# (docs/design/commands.md §1.2); driver.staged.test.mjs above runs the tool in the real sandbox.
+"$STAGE/bin/node" --test "$SPEC/claude-driver/chat-modes.test.mjs"
+CYPHER_PI_RUNTIME_STAGE="$STAGE" \
+  "$STAGE/bin/node" --test "$SPEC/claude-driver/models.staged.test.mjs"
+# A Claude-subscription helper model on a Pi chat (its translation model, its judge) finds the
+# bundle's Agent SDK beside Pi and loads it, as Node and as Pi's extension loader load it.
+"$STAGE/bin/node" --test "$SPEC/features/claude-one-off.test.mjs"
+CYPHER_PI_RUNTIME_STAGE="$STAGE" \
+  "$STAGE/bin/node" --test "$SPEC/features/claude-one-off.staged.test.mjs"
 # Settings → MCP signs in through Pi's built-in `/mcp login`: the RPC dialog
 # shapes and the credential key the engine reads, against a local OAuth fixture.
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \

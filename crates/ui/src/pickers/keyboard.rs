@@ -32,9 +32,30 @@ impl Pickers {
         let mut descriptors = offered_harnesses(list);
         if let Some(effective) = self.effective_harness(cx)
             && !descriptors.iter().any(|d| d.id == effective)
-            && let Some(descriptor) = list.iter().find(|d| d.id == effective)
         {
-            descriptors.insert(0, descriptor.clone());
+            if let Some(descriptor) = list.iter().find(|d| d.id == effective) {
+                descriptors.insert(0, descriptor.clone());
+            } else if effective == HarnessId::ClaudeCode {
+                descriptors.insert(0, claude_chat_descriptor());
+            }
+        }
+        descriptors
+    }
+
+    /// The descriptors whose rows the picker lists. A new chat lists every
+    /// offered harness. A committed chat lists its own catalog: its
+    /// harness's, or for a Claude chat the host's whole Pi catalog, which
+    /// names its Claude-subscription models and every other model it can
+    /// move to ([`chat_pick`]); with no Pi listed, only its own models.
+    pub(super) fn listed_descriptors(&self, cx: &App) -> Vec<HarnessDescriptor> {
+        let mut descriptors = self.rail_descriptors(cx);
+        if self.harness_locked(cx) {
+            let effective = self.effective_harness(cx);
+            let catalog = effective
+                .map(super::loads::catalog_harness)
+                .filter(|catalog| descriptors.iter().any(|d| d.id == *catalog))
+                .or(effective);
+            descriptors.retain(|d| Some(d.id) == catalog);
         }
         descriptors
     }
@@ -48,18 +69,32 @@ impl Pickers {
     /// starred rows floated to the top (t3 `groupFavorites`). A locked chat
     /// restricts every view to its own harness.
     pub(super) fn visible_model_rows(&self, cx: &App) -> Vec<ModelRowData> {
-        let effective = self.effective_harness(cx);
-        let mut descriptors = self.rail_descriptors(cx);
-        if self.harness_locked(cx) {
-            descriptors.retain(|d| Some(d.id) == effective);
-        }
+        let descriptors = self.listed_descriptors(cx);
+        // A committed chat's rows land where its picks do ([`chat_pick`]).
+        let chat = self
+            .harness_locked(cx)
+            .then(|| self.effective_harness(cx))
+            .flatten();
         let row = |descriptor: &HarnessDescriptor, model: &Model| {
             let provider_id = model_provider_id(descriptor.id, &model.id);
+            let (harness, model) = match chat {
+                Some(chat) => {
+                    let (harness, id) = chat_pick(chat, descriptor.id, &model.id);
+                    (
+                        harness,
+                        Model {
+                            id,
+                            ..model.clone()
+                        },
+                    )
+                }
+                None => (descriptor.id, model.clone()),
+            };
             ModelRowData {
-                harness: descriptor.id,
+                harness,
                 provider_title: provider_display_name(&provider_id),
                 provider_id,
-                model: model.clone(),
+                model,
             }
         };
         let query = self.search.read(cx).text().trim().to_string();
@@ -108,7 +143,7 @@ impl Pickers {
             }
             ModelRail::Provider => {
                 let viewed = self.viewed_provider(cx);
-                let mut rows = Vec::new();
+                let (mut starred, mut rest) = (Vec::new(), Vec::new());
                 for descriptor in &descriptors {
                     let Some(models) = self.models.get(&descriptor.id).and_then(|l| l.ready())
                     else {
@@ -118,13 +153,14 @@ impl Pickers {
                         if Some(model_provider_id(descriptor.id, &model.id).as_str())
                             == viewed.as_deref()
                         {
-                            rows.push(row(descriptor, model));
+                            if self.defaults.is_favorite(descriptor.id, &model.id) {
+                                starred.push(row(descriptor, model));
+                            } else {
+                                rest.push(row(descriptor, model));
+                            }
                         }
                     }
                 }
-                let (starred, rest): (Vec<ModelRowData>, Vec<ModelRowData>) = rows
-                    .into_iter()
-                    .partition(|row| self.defaults.is_favorite(row.harness, &row.model.id));
                 starred.into_iter().chain(rest).collect()
             }
         }
@@ -162,7 +198,10 @@ impl Pickers {
             return;
         };
         if self.effective_harness(cx) != Some(row.harness) {
+            // A committed chat lists only rows it may move to
+            // ([`Self::listed_descriptors`], [`chat_pick`]).
             if self.harness_locked(cx) {
+                self.pick_chat_model(row.harness, row.model.id, cx);
                 return;
             }
             self.pick_harness(row.harness, cx);

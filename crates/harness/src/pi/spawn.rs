@@ -3,9 +3,10 @@
 
 use super::*;
 
-/// Env vars the subagents extension keys on (mirrors
-/// `extensions/subagents/message.ts`): a child pi process loads the extension
-/// in child mode and registers the generic messaging tools.
+/// Env vars the subagents extension keys on (mirrors the Runtime's
+/// `tools/subagent-messages.ts`, as pi-agent-squad's `message.ts` before it):
+/// a child pi process loads `extensions/cypher-subagents.ts` in child mode and
+/// registers only the generic messaging tools (a child never delegates).
 const ENV_ROLE: &str = "PI_SUBAGENT_ROLE";
 const ROLE_CHILD: &str = "child";
 const ENV_CHANNEL_ROOT: &str = "PI_SUBAGENT_CHANNEL_ROOT";
@@ -17,19 +18,21 @@ const ENV_CHILD_INDEX: &str = "PI_SUBAGENT_CHILD_INDEX";
 /// Cypher bridge.
 const ENV_CYPHER_CHAT_ID: &str = "CYPHER_CHAT_ID";
 /// The task the run belongs to ([`RunHostContext::task_id`]), read by the
-/// permission extension's ledger (`extensions/cypher-permissions/ledger.ts`):
+/// permission extension's ledger (`policy/ledger.ts`):
 /// chats of one task are never each other's "other task". Set or cleared on
 /// every spawn, like the chat id.
 const ENV_CYPHER_TASK_ID: &str = "CYPHER_TASK_ID";
 /// Local engine IPC socket path the extension's Cypher bridge helper dials
 /// (`StartSubagent` / `WatchAgentEvents`).
 const ENV_CYPHER_ENGINE_SOCKET: &str = "CYPHER_ENGINE_SOCKET";
-/// Bridge protocol the engine speaks, set with the socket: the runtime's
-/// subagents patch hosts child runs as Cypher child chats only when it reads a
-/// version it knows, so an older engine (which truncates the task to the
-/// 500-char label) keeps the extension's own child processes. `2` = the
-/// `StartSubagent` `prompt` + `address` fields and a lag-tolerant,
-/// de-duplicated `WatchAgentEvents`.
+/// Bridge protocol the engine speaks, set with the socket. Runtimes up to
+/// 1.5.2.6 (pi-agent-squad's cypher-host patch) host child runs as Cypher
+/// child chats only when they read a version they know, so an older engine
+/// (which truncates the task to the 500-char label) keeps the squad's own
+/// child processes. `2` = the `StartSubagent` `prompt` + `address` fields and
+/// a lag-tolerant, de-duplicated `WatchAgentEvents`. The shared `subagent`
+/// tool of later Runtimes always hosts its runs here (their
+/// `minimumCypherVersion` excludes engines without the bridge).
 const ENV_CYPHER_SUBAGENT_BRIDGE: &str = "CYPHER_SUBAGENT_BRIDGE";
 const SUBAGENT_BRIDGE_VERSION: &str = "2";
 const ENV_AGENT_DIR: &str = "PI_CODING_AGENT_DIR";
@@ -39,7 +42,7 @@ const ENV_AGENT_DIR: &str = "PI_CODING_AGENT_DIR";
 /// which then use the extension's configured default.
 const ENV_PERMISSION_LEVEL: &str = "CYPHER_PERMISSION_LEVEL";
 /// The owner's own words ([`RunHostContext::owner_words`]), read by the
-/// same extension (`extensions/cypher-permissions/explicit.ts`): the only
+/// same extension (`policy/explicit.ts`): the only
 /// text a dangerous command may run on without a dialog. Set or cleared on
 /// every spawn, so a run never inherits another chat's (or the engine's).
 const ENV_OWNER_WORDS: &str = "CYPHER_OWNER_WORDS";
@@ -60,11 +63,14 @@ const BOT_TOOLS_EXTENSION: &str = "cypher-bot-tools.ts";
 /// registers its tools only when this is set (the engine gave the run
 /// memory).
 const ENV_CYPHER_MEMORY: &str = "CYPHER_MEMORY";
+/// A new topic's chat grants, imported once by the permission extension
+/// (pi-runtime/policy/grants.ts `importSeed`).
+const ENV_PERMISSION_SEED: &str = "CYPHER_PERMISSION_SEED";
 const MEMORY_EXTENSION: &str = "cypher-memory.ts";
 
 /// The messaging tools every child gets regardless of its allowlist (the
-/// extension's `spawn.ts` appends the same trio).
-const MESSAGING_TOOLS: [&str; 3] = ["send_message", "read_inbox", "reply_message"];
+/// extension's `spawn.ts` appends the same trio), on either runtime.
+pub(crate) const MESSAGING_TOOLS: [&str; 3] = ["send_message", "read_inbox", "reply_message"];
 
 /// The file tools whose approvals go through `request_permission` (the
 /// permission extension's `OWN_TOOLS`, less `bash`, which escalates instead).
@@ -76,7 +82,7 @@ const FILE_TOOLS: [&str; 6] = ["read", "write", "edit", "ls", "grep", "find"];
 const PERMISSION_TOOL: &str = "request_permission";
 
 /// `tools` plus `request_permission` when it names a file tool.
-fn with_permission_tool(mut tools: Vec<String>) -> Vec<String> {
+pub(crate) fn with_permission_tool(mut tools: Vec<String>) -> Vec<String> {
     if tools.iter().any(|t| FILE_TOOLS.contains(&t.as_str()))
         && !tools.iter().any(|t| t == PERMISSION_TOOL)
     {
@@ -95,9 +101,42 @@ fn reaches_mcp(tools: &[String]) -> bool {
     })
 }
 
+/// The tool set a run is locked to when its profile names the whole set, in
+/// Pi's tool names.
+pub(crate) struct LockedTools {
+    pub tools: Vec<String>,
+    /// Whether the set reaches MCP tools ([`reaches_mcp`]); without it the
+    /// run connects no MCP server.
+    pub mcp: bool,
+}
+
+/// The one rule both runtimes start a locked-down run from: a bot thread
+/// (a workspace's chat and its topics, their close passes, its routine,
+/// orchestration and peer threads: the engine's `bots::profile::tools_for`)
+/// and a memory pass run with exactly their profile's list, an empty one
+/// included, with `request_permission` beside file tools. Pi passes it as
+/// `--tools` (and `--no-mcp` without `mcp`); the Claude driver gets it as
+/// its `tools` through `claude::wire::claude_tool_names` (and no owner MCP
+/// servers without `mcp`), so a thread has the same tools on either
+/// runtime. `None`: the run's whole set (an ordinary session; a child's
+/// profile, which each runtime adds its messaging tools to).
+pub(crate) fn locked_tools(profile: &RunProfile) -> Option<LockedTools> {
+    let tools = match profile {
+        RunProfile::Bot(bot) => &bot.tools,
+        RunProfile::Memory(pass) => &pass.tools,
+        RunProfile::Root | RunProfile::Child(_) => return None,
+    };
+    let tools = with_permission_tool(tools.clone());
+    Some(LockedTools {
+        mcp: reaches_mcp(&tools),
+        tools,
+    })
+}
+
 /// Every env var a [`RunProfile`] sets; each spawn clears them all first.
-const PROFILE_ENV: [&str; 8] = [
+const PROFILE_ENV: [&str; 9] = [
     ENV_CYPHER_MEMORY,
+    ENV_PERMISSION_SEED,
     ENV_ROLE,
     ENV_CHANNEL_ROOT,
     ENV_RUN_ID,
@@ -126,6 +165,22 @@ fn profile_launch(
     let mut env = Vec::new();
     if memory {
         env.push((ENV_CYPHER_MEMORY, "1".to_string()));
+    }
+    if let Some(seed) = host
+        .permission_seed
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        env.push((ENV_PERMISSION_SEED, seed.to_string()));
+    }
+    // Bot runs and passes see only their allowlist, even an empty one: an
+    // absent `--tools` would hand them every tool ([`locked_tools`]).
+    if let Some(locked) = locked_tools(profile) {
+        args.push("--tools".into());
+        args.push(locked.tools.join(","));
+        if !locked.mcp {
+            args.push("--no-mcp".into());
+        }
     }
     match profile {
         RunProfile::Root => {}
@@ -161,18 +216,12 @@ fn profile_launch(
             env.push((ENV_AGENT, child.agent.clone()));
             env.push((ENV_CHILD_INDEX, child.child_index.to_string()));
         }
-        // Bot runs see only their allowlist, even an empty one: an absent
-        // `--tools` would hand them every tool. No shell or file access
-        // unless the engine lists them (then `request_permission` beside
-        // them), no subagents, and MCP only through codemode or tool_search
-        // when the engine lists one of them (the owner's own chat). The
-        // engine enforces the bot's scope inside each bot tool.
+        // A bot run: its allowlist above (no shell or file access unless
+        // the engine lists them, no subagents, MCP only through codemode or
+        // tool_search when the engine lists one of them: the owner's own
+        // chat), and the bot tools. The engine enforces the bot's scope
+        // inside each bot tool.
         RunProfile::Bot(bot) => {
-            args.push("--tools".into());
-            args.push(with_permission_tool(bot.tools.clone()).join(","));
-            if !reaches_mcp(&bot.tools) {
-                args.push("--no-mcp".into());
-            }
             args.push("-e".into());
             args.push(
                 private_support_dir()?
@@ -189,13 +238,7 @@ fn profile_launch(
             ));
         }
         // A pass sees only its allowlist (the memory tools), like a bot.
-        RunProfile::Memory(pass) => {
-            args.push("--tools".into());
-            args.push(pass.tools.join(","));
-            if !reaches_mcp(&pass.tools) {
-                args.push("--no-mcp".into());
-            }
-        }
+        RunProfile::Memory(_) => {}
     }
     if let Some(path) = append_prompt
         && host.appended_prompt().is_some()
@@ -278,6 +321,43 @@ fn inject_engine_client(cmd: &mut Command) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The run profile's env (bot id and roots, memory switch, child role) and
+/// the engine client module, on another runtime's process: the Claude
+/// driver loads the same app-shipped bot/memory tool files Pi does, and
+/// they key on the same variables. Cleared first, as for Pi.
+pub(crate) fn apply_profile_env(cmd: &mut Command, host: &RunHostContext) -> std::io::Result<()> {
+    for key in PROFILE_ENV {
+        cmd.env_remove(key);
+    }
+    for (key, value) in profile_launch(host, None)?.env {
+        cmd.env(key, value);
+    }
+    inject_engine_client(cmd)
+}
+
+/// The bot tools file (`bot-tools.ts`) as written for Pi's `-e`.
+pub(crate) fn bot_tools_module() -> std::io::Result<PathBuf> {
+    Ok(private_support_dir()?.join(BOT_TOOLS_EXTENSION))
+}
+
+/// The chat-rendering block's file (`chat-rendering.ts`) as written for Pi's
+/// `--extension`; the Claude driver reads `CHAT_RENDERING` from it
+/// (docs/design/commands.md §1.2).
+pub(crate) fn chat_rendering_module() -> std::io::Result<PathBuf> {
+    Ok(private_support_dir()?.join(CHAT_RENDERING_EXTENSION))
+}
+
+/// The `/explain` file (`explain.ts`) as written for Pi's `--extension`;
+/// the Claude driver runs `/explain` from it (docs/design/commands.md §1.2).
+pub(crate) fn explain_module() -> std::io::Result<PathBuf> {
+    Ok(private_support_dir()?.join(EXPLAIN_EXTENSION))
+}
+
+/// The memory tools file (`memory.ts`) as written for Pi's `--extension`.
+pub(crate) fn memory_tools_module() -> std::io::Result<PathBuf> {
+    Ok(private_support_dir()?.join(MEMORY_EXTENSION))
+}
+
 /// The wire name of a sandbox level (`SandboxLevel`'s serde form).
 /// What a process is launched with beyond its host context: the requested
 /// model and thinking level, the permission level and GPT Fast mode.
@@ -310,7 +390,7 @@ fn permission_level(level: SandboxLevel) -> &'static str {
 }
 
 /// Where a chat's live permission level is kept for its running Pi
-/// (`extensions/cypher-permissions/level.ts` `levelFile`): under the agent
+/// (`policy/level.ts` `levelFile`): under the agent
 /// directory's `cypher-permissions/`, which is the permission system's own
 /// (config.ts `permissionSystemPatterns`): outside every sandbox's writable
 /// roots, and on the floor for a file tool or a command that would write
@@ -338,7 +418,8 @@ pub fn level_file(agent_dir: &std::path::Path, chat_id: &str) -> PathBuf {
 /// Whether the Runtime whose Pi package is `package_dir` (`<runtime>/pi`)
 /// ships a permission extension that follows [`level_file`]: its
 /// `extensions/cypher-permissions/level.ts`. An older Runtime's never reads
-/// the file.
+/// the file. (The library now lives in the Runtime's `policy/`; the package
+/// script keeps this file as a re-export so the check still holds.)
 pub fn follows_live_levels(package_dir: &std::path::Path) -> bool {
     package_dir.parent().is_some_and(|runtime| {
         runtime

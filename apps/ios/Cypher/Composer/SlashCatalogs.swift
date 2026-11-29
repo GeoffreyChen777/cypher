@@ -4,25 +4,44 @@
 import Foundation
 import Observation
 
-/// One composer's device-scoped command list. Loaded once per host device
+/// One composer's device-scoped command list: the host's commands of the
+/// chat's harness (composer/slash.rs asks `ListCommands` with it; a native
+/// Claude chat's are not Pi's). Loaded once per host device and harness
 /// (prefetched with the model catalog, so the first `/` is instant); a
 /// later load invalidates older replies.
 @MainActor @Observable
 final class RemoteCommandCatalog {
     private(set) var deviceId: String?
+    private(set) var harness: String?
     private(set) var commands: [SlashCommand] = []
     private(set) var loading = false
     private(set) var error: String?
     private var generation = UUID()
 
+    /// `refresh`: ask again with the kept list still shown (the menu opening),
+    /// replacing it only with an answer; a failure keeps it.
     func load(
-        deviceId: String, force: Bool = false,
-        fetch: (String) async throws -> [SlashCommand]
+        deviceId: String, harness: String = "pi", force: Bool = false, refresh: Bool = false,
+        fetch: (String, String) async throws -> [SlashCommand]
     ) async {
-        if !force, self.deviceId == deviceId, loading || (error == nil && !commands.isEmpty) { return }
+        if refresh, self.deviceId == deviceId, self.harness == harness, !loading, error == nil, !commands.isEmpty {
+            let ticket = UUID()
+            generation = ticket
+            guard let result = try? await fetch(deviceId, harness), generation == ticket, !Task.isCancelled else {
+                return
+            }
+            commands = result
+            return
+        }
+        if !force, self.deviceId == deviceId, self.harness == harness,
+            loading || (error == nil && !commands.isEmpty)
+        {
+            return
+        }
         let ticket = UUID()
         generation = ticket
         self.deviceId = deviceId
+        self.harness = harness
         commands = []
         error = nil
         loading = true
@@ -30,7 +49,7 @@ final class RemoteCommandCatalog {
             if generation == ticket { loading = false }
         }
         do {
-            let result = try await fetch(deviceId)
+            let result = try await fetch(deviceId, harness)
             guard generation == ticket, !Task.isCancelled else { return }
             commands = result
         } catch {
@@ -59,5 +78,15 @@ final class SlashModesCatalog {
         }
         guard let result = try? await fetch(chatId), generation == ticket, !Task.isCancelled else { return }
         modes = result
+    }
+
+    /// The `/fast` a native chat's menu just switched, shown at once (a load
+    /// still in flight is dropped; the next opening reads the host again).
+    func noteFast(_ enabled: Bool, chatId: String) {
+        guard self.chatId == chatId else { return }
+        generation = UUID()
+        var modes = self.modes ?? PiSessionModes()
+        modes.fast = enabled
+        self.modes = modes
     }
 }

@@ -11,14 +11,14 @@ import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { after, test } from "node:test";
 
-import { Permissions } from "./cypher-permissions/core.ts";
-import { COMMAND_FORMS, INTERPRETERS, optionCommands, scanCode } from "./cypher-permissions/code.ts";
-import { commandEffects, GIT_REF_WRITERS, READS_ITS_SOURCES, refsWritten } from "./cypher-permissions/effects.ts";
-import { ownText } from "./cypher-permissions/explicit.ts";
-import { foldPipe, TRANSFORMS } from "./cypher-permissions/fold.ts";
-import { viewOf } from "./cypher-permissions/packs.ts";
-import { DESTINATION_OPTIONS, LINK_MAKERS, NETWORK_SINKS, SECRET_SOURCES, secretName } from "./cypher-permissions/risk.ts";
-import { UNKNOWN } from "./cypher-permissions/shell.ts";
+import { Permissions } from "../policy/core.ts";
+import { COMMAND_FORMS, INTERPRETERS, optionCommands, scanCode } from "../policy/code.ts";
+import { commandEffects, GIT_REF_WRITERS, READS_ITS_SOURCES, refsWritten } from "../policy/effects.ts";
+import { ownText } from "../policy/explicit.ts";
+import { foldPipe, TRANSFORMS } from "../policy/fold.ts";
+import { viewOf } from "../policy/packs.ts";
+import { DESTINATION_OPTIONS, LINK_MAKERS, NETWORK_SINKS, SECRET_SOURCES, secretName } from "../policy/risk.ts";
+import { UNKNOWN } from "../policy/shell.ts";
 
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "cypher-redteam5-")));
 after(() => rmSync(scratch, { recursive: true, force: true }));

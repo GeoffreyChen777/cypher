@@ -43,6 +43,13 @@ pub(in crate::shell) enum PanelItem {
     Connection(String),
     /// Create an invite or redeem one.
     Invite,
+    /// An earlier topic of the workspace chat, read-only (its topic id:
+    /// a chat id, or `<chatId>:<n>` for a range of an old chat).
+    Topic(String),
+    /// The search over every topic of the workspace chat.
+    History,
+    /// What the owner decided; `Some` narrows it to one topic's.
+    Decisions(Option<String>),
 }
 
 impl PanelItem {
@@ -110,7 +117,15 @@ impl Shell {
                 let keep = chat_id.clone();
                 self.board.peeks.retain(|id, _| *id == keep);
             }
+            Some(PanelItem::Topic(segment_id)) => {
+                let keep = super::topics::topic_doc(segment_id).to_string();
+                self.board.peeks.retain(|id, _| *id == keep);
+            }
             _ => self.board.peeks.clear(),
+        }
+        self.prune_topic_peeks();
+        if !matches!(self.board.panel, Some(PanelItem::Decisions(_))) {
+            self.board.topics.decisions.editing = None;
         }
         if !matches!(self.board.panel, Some(PanelItem::Review(_))) {
             self.board.review = None;
@@ -127,6 +142,7 @@ impl Shell {
         if self.board.panel != Some(PanelItem::NeedsYou) {
             self.board.needs_focus = None;
             self.board.needs_decided = false;
+            self.board.needs_follow_up = None;
         }
     }
 
@@ -169,6 +185,7 @@ impl Shell {
         let from = self.eval_tween(self.board.panel_tween, self.panel_span());
         self.board.panel_tween = Some(WidthTween::new(from, 0.0));
         self.board.needs_decided = false;
+        self.board.needs_follow_up = None;
         // A form shut is a form dropped: the button does not bring it back.
         self.board.panel_recent =
             (!matches!(item, PanelItem::NewRoutine | PanelItem::Invite)).then(|| item.clone());
@@ -260,6 +277,13 @@ impl Shell {
             PanelItem::Activity => self.render_activity_panel(&bot, item, &theme, cx)?,
             PanelItem::Connection(_) | PanelItem::Invite => {
                 self.render_network_panel(&bot, item, &theme, window, cx)?
+            }
+            PanelItem::Topic(segment_id) => {
+                self.render_topic_panel(&bot, segment_id, &theme, cx)?
+            }
+            PanelItem::History => self.render_history_panel(&bot, &theme, window, cx)?,
+            PanelItem::Decisions(segment) => {
+                self.render_decisions_panel(&bot, segment.as_deref(), &theme, window, cx)?
             }
         };
         let card_bg = crate::appearance::chat_style::panel_background(
@@ -358,7 +382,10 @@ impl Shell {
                         .child(motion::fade_quick(content_key, div().child(empty))),
                 )
                 .into_any_element()
-        } else if matches!(item, PanelItem::Thread(_) | PanelItem::Session(_)) {
+        } else if matches!(
+            item,
+            PanelItem::Thread(_) | PanelItem::Session(_) | PanelItem::Topic(_)
+        ) {
             div()
                 .flex_1()
                 .min_h_0()

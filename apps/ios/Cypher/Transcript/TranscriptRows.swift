@@ -587,6 +587,12 @@ enum TranscriptRowBuilder {
             // A result notice is one compact card (its text is read from
             // the card's details); a source this app doesn't know is plain
             // text.
+            // A topic's opening post draws nothing: the divider above the
+            // topic stands in for it (docs/design/workspace-segments.md §8.2).
+            if case .post(_, _, .topic) = part {
+                if ix == lastPartIx { flushTools(lastIx: ix) }
+                continue
+            }
             if case .post(let partId, _, let from) = part, from != .unknown {
                 appendCard(
                     id: "\(entry.id)#\(partId).from", version: UInt64(truncatingIfNeeded: from.hashValue) << 1,

@@ -9,13 +9,13 @@ import { basename, dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { after, test } from "node:test";
 
-import { Permissions } from "./cypher-permissions/core.ts";
-import { CAPABILITIES, INTERPRETERS, codeOf, scanCode } from "./cypher-permissions/code.ts";
-import { classMatch, scopeMatches } from "./cypher-permissions/denials.ts";
-import { EFFECT_CLASSES, commandEffects } from "./cypher-permissions/effects.ts";
-import { ANY, ENV_CLOSE, ENV_OPEN, expandBraces, existingMatches, globsIntersect, resolvePattern } from "./cypher-permissions/resolve.ts";
-import { secretName } from "./cypher-permissions/risk.ts";
-import { UNKNOWN } from "./cypher-permissions/shell.ts";
+import { Permissions } from "../policy/core.ts";
+import { CAPABILITIES, INTERPRETERS, codeOf, scanCode } from "../policy/code.ts";
+import { classMatch, scopeMatches } from "../policy/denials.ts";
+import { EFFECT_CLASSES, commandEffects } from "../policy/effects.ts";
+import { ANY, ENV_CLOSE, ENV_OPEN, expandBraces, existingMatches, globsIntersect, resolvePattern } from "../policy/resolve.ts";
+import { secretName } from "../policy/risk.ts";
+import { UNKNOWN } from "../policy/shell.ts";
 
 const SEEDS = process.env.PERMISSIONS_SEED ? [Number(process.env.PERMISSIONS_SEED)] : [20261123, 7, 424242];
 

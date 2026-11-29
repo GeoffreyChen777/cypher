@@ -47,6 +47,8 @@ use crate::util::{new_id, now_ms};
 
 use crate::util::lock;
 
+mod commands;
+mod goal;
 mod live_level;
 pub(crate) mod questions;
 mod recovery;
@@ -188,6 +190,11 @@ struct Inner {
     /// memory; boot recovery rebuilds it from the docs
     /// ([`SessionsEngine::recover_open_questions`]).
     open_asks: Mutex<HashMap<String, Vec<SessionAsk>>>,
+    /// Each chat whose goal waits on the owner: its ask
+    /// ([`SessionAsk::for_goal`]), the row's `asking` while no question is
+    /// open (docs/design/commands.md §14.5). Derived from the doc's goal on
+    /// every goal write and at boot ([`SessionsEngine::sync_goal_ask`]).
+    goal_asks: Mutex<HashMap<String, SessionAsk>>,
     /// chat_id → journal seq of the newest terminal `Done` published —
     /// context recovery keys its verdict on a round by it.
     done_seqs: Mutex<HashMap<String, u64>>,
@@ -230,7 +237,47 @@ struct Inner {
     plugin_epoch: AtomicU64,
     /// Fixed watchdog windows; unset reads [`QuiesceWindows::from_env`] per run.
     quiesce: OnceLock<QuiesceWindows>,
+    /// The native Claude runtime's per-chat fork/handoff state (§8, §9).
+    native: OnceLock<Arc<crate::session::native::NativeStore>>,
+    /// How long a finished native Claude CHILD chat stays parked before its
+    /// driver closes; unset: [`NATIVE_CHILD_IDLE`].
+    native_child_idle: OnceLock<std::time::Duration>,
+    /// Host memory of the chats' goals (docs/design/commands.md §3).
+    goals: goal::GoalRuntime,
+    /// A workspace chat in topics (docs/design/workspace-segments.md): the
+    /// bot service's side, wired at assembly. Absent in bare tests.
+    topics: OnceLock<Arc<dyn TopicsHook>>,
 }
+
+/// What the sessions engine asks the workspace topics host
+/// (docs/design/workspace-segments.md): its side of `/topic`, the state
+/// digest of a workspace chat's runs, a close pass's profile, and the chat
+/// grants a new topic starts with.
+pub trait TopicsHook: Send + Sync {
+    /// `/topic [first message]` in `chat_id`: the reply and its level.
+    fn topic_command(
+        &self,
+        chat_id: &str,
+        args: &str,
+        message_id: Option<&str>,
+        running: bool,
+    ) -> (String, cypher_proto::NoticeLevel);
+    /// The per-turn block ahead of a Run's prompt in `chat_id` (the message
+    /// `message_id`), when it changed since the last one.
+    fn turn_block(&self, chat_id: &str, message_id: Option<&str>) -> Option<String>;
+    /// The frozen block of the system prompt of `chat_id`'s runs.
+    fn frozen_block(&self, chat_id: &str) -> Option<String>;
+    /// A topic's close pass: its run env.
+    fn pass_env(&self, chat: &cypher_proto::Chat) -> Option<cypher_harness::BotRunEnv>;
+    /// The chat grants a new topic's runs are seeded with (JSON).
+    fn permission_seed(&self, chat_id: &str) -> Option<String>;
+}
+
+/// A native Claude child chat's idle grace: its parent already has the
+/// result and a Claude child has no messaging channel, so its driver (Node +
+/// a CC child, ~250 MB) closes this long after its last turn instead of
+/// the 30 minutes of an ordinary parked session. A later send resumes it.
+pub(crate) const NATIVE_CHILD_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The turn-quiesce watchdog's silence windows (see the run task).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -382,6 +429,7 @@ impl SessionsEngine {
                 forwarded: Mutex::new(HashMap::new()),
                 held_statuses: Mutex::new(HashMap::new()),
                 open_asks: Mutex::new(HashMap::new()),
+                goal_asks: Mutex::new(HashMap::new()),
                 done_seqs: Mutex::new(HashMap::new()),
                 last_requests: Mutex::new(HashMap::new()),
                 harness_sessions: Mutex::new(HashMap::new()),
@@ -393,6 +441,10 @@ impl SessionsEngine {
                 ephemeral_tx: Mutex::new(HashMap::new()),
                 plugin_epoch: AtomicU64::new(0),
                 quiesce: OnceLock::new(),
+                native: OnceLock::new(),
+                native_child_idle: OnceLock::new(),
+                goals: goal::GoalRuntime::default(),
+                topics: OnceLock::new(),
             }),
         }
     }
@@ -425,9 +477,132 @@ impl SessionsEngine {
         let _ = self.inner.quiesce.set(windows);
     }
 
+    /// Wire the native runtime's state store (called once at assembly).
+    pub fn set_native_store(&self, store: Arc<crate::session::native::NativeStore>) {
+        let _ = self.inner.native.set(store);
+    }
+
+    pub fn native_store(&self) -> Option<Arc<crate::session::native::NativeStore>> {
+        self.inner.native.get().cloned()
+    }
+
+    /// A native Claude run's start (§9, §8 host change): the chat's
+    /// pending fork makes this run resume the parent's session with
+    /// `forkSession` (dropped once the fork has a session of its own); a
+    /// session recorded under another cwd is copied to this cwd's key and
+    /// resumed, or, when its transcript is not on this host, the chat hands
+    /// off from its doc instead.
+    fn prepare_native_run(
+        &self,
+        chat_id: &str,
+        harness_id: HarnessId,
+        request: &mut RunRequest,
+    ) -> Option<cypher_harness::NativeFork> {
+        use crate::session::native::{PendingHandoff, RUNTIME_CLAUDE};
+        if harness_id != HarnessId::ClaudeCode {
+            return None;
+        }
+        let store = self.inner.native.get()?.clone();
+        let known = self.inner.known_harness_session(chat_id);
+        if let Some(fork) = store.load(chat_id).pending_fork {
+            let own = known
+                .as_ref()
+                .map(|(id, _)| id.as_str())
+                .filter(|id| !id.is_empty());
+            if own.is_none_or(|own| own == fork.parent_session) {
+                request.resume = Some(fork.parent_session);
+                return Some(cypher_harness::NativeFork {
+                    resume_session_at: fork.resume_session_at,
+                });
+            }
+            store.update(chat_id, |state| state.pending_fork = None);
+        }
+        let (session_id, session_cwd) = known?;
+        if session_id.is_empty() || session_cwd.is_empty() || session_cwd == request.cwd {
+            return None;
+        }
+        let root = store.cc_root()?;
+        match cypher_harness::claude::transcript::copy_session(
+            &root,
+            &session_id,
+            &session_cwd,
+            &request.cwd,
+        ) {
+            Ok(_) => {
+                tracing::info!(chat = %chat_id, from = %session_cwd, to = %request.cwd, "native Claude session copied to the new cwd");
+                self.rebind_harness_session(chat_id, Some(&session_id), &request.cwd);
+                request.resume = Some(session_id);
+            }
+            Err(err) => {
+                tracing::info!(chat = %chat_id, error = %err, "native Claude session not on this host; handing off from the doc");
+                self.rebind_harness_session(chat_id, None, &request.cwd);
+                store.update(chat_id, |state| {
+                    state.pending_handoff = Some(PendingHandoff {
+                        to: RUNTIME_CLAUDE.into(),
+                        since: 0,
+                    })
+                });
+            }
+        }
+        None
+    }
+
+    /// The pending handoff to `harness_id`'s runtime, if any: the brief of
+    /// the doc entries that runtime has not seen, and the chat's notice.
+    async fn take_handoff(
+        &self,
+        chat_id: &str,
+        harness_id: HarnessId,
+        cwd: &str,
+    ) -> Option<(String, String)> {
+        use crate::session::native::{RUNTIME_CLAUDE, RUNTIME_PI};
+        let store = self.inner.native.get()?.clone();
+        let (to, from) = if harness_id == HarnessId::ClaudeCode {
+            (RUNTIME_CLAUDE, RUNTIME_PI)
+        } else {
+            (RUNTIME_PI, RUNTIME_CLAUDE)
+        };
+        let pending = store.load(chat_id).pending_handoff.filter(|h| h.to == to)?;
+        let entries = self
+            .doc_handle(chat_id)
+            .ok()
+            .and_then(|handle| handle.doc().read_entries().ok())
+            .map(cypher_doc::join_continuation_entries)
+            .unwrap_or_default();
+        let since = pending.since.min(entries.len());
+        let summarizer = store.summarizer();
+        let brief = crate::session::native::build_brief(
+            &entries[since..],
+            crate::session::native::BRIEF_BUDGET,
+            from,
+            summarizer.as_deref(),
+            cwd,
+        )
+        .await;
+        store.update(chat_id, |state| state.pending_handoff = None);
+        let brief = brief?;
+        let notice = crate::session::native::handoff_notice(to, brief.summarized);
+        tracing::info!(chat = %chat_id, to, summarized = brief.summarized, chars = brief.text.len(), "handing the chat off");
+        Some((brief.text, notice))
+    }
+
+    /// Test seam: a native Claude child's idle grace ([`NATIVE_CHILD_IDLE`]).
+    pub fn set_native_child_idle(&self, idle: std::time::Duration) {
+        let _ = self.inner.native_child_idle.set(idle);
+    }
+
     /// Wire the memory service (called once at engine assembly).
     pub fn set_memory(&self, memory: crate::memory::Memory) {
         let _ = self.inner.memory.set(memory);
+    }
+
+    /// Wire the topics host (called once at engine assembly).
+    pub fn set_topics(&self, hook: Arc<dyn TopicsHook>) {
+        let _ = self.inner.topics.set(hook);
+    }
+
+    pub(super) fn topics(&self) -> Option<&Arc<dyn TopicsHook>> {
+        self.inner.topics.get()
     }
 
     /// Wire the turn listener (called once at engine assembly).
@@ -680,6 +855,50 @@ impl SessionsEngine {
         (path.is_absolute() && path.extension().is_some_and(|ext| ext == "jsonl")).then_some(path)
     }
 
+    /// A native Claude chat's policy sidecar (`<id>.cypher.jsonl` next to
+    /// its CC transcript, §10), where its Fast mode state and its `/`
+    /// switches live (§7.1, commands.md §11.1); before its first session,
+    /// the chat's staged sidecar, where the driver keeps a switch set before
+    /// any prompt. `None` for any other chat. Blocking.
+    pub fn claude_sidecar_file(&self, chat_id: &str) -> Option<std::path::PathBuf> {
+        let chat = self.inner.workspace()?.chat(chat_id).ok().flatten()?;
+        if !chat.is_claude_native() {
+            return None;
+        }
+        let chat_cwd = || {
+            chat.cwd
+                .as_deref()
+                .map(crate::git::repos::expand_home)
+                .unwrap_or_default()
+        };
+        let root = self.native_store()?.cc_root()?;
+        match self
+            .inner
+            .known_harness_session(chat_id)
+            .filter(|(session_id, _)| !session_id.is_empty())
+        {
+            Some((session_id, cwd)) => {
+                let cwd = if cwd.is_empty() { chat_cwd() } else { cwd };
+                Some(cypher_harness::claude::transcript::sidecar_file(
+                    &root,
+                    &cwd,
+                    &session_id,
+                ))
+            }
+            None => {
+                cypher_harness::claude::transcript::staged_sidecar_file(&root, &chat_cwd(), chat_id)
+            }
+        }
+    }
+
+    /// Whether `chat_id` is a native Claude chat.
+    pub fn is_claude_native(&self, chat_id: &str) -> bool {
+        self.inner
+            .workspace()
+            .and_then(|ws| ws.chat(chat_id).ok().flatten())
+            .is_some_and(|chat| chat.is_claude_native())
+    }
+
     /// Any run currently working or blocked on input — the auto-updater's
     /// "don't restart from under a session" gate.
     pub fn any_active(&self) -> bool {
@@ -792,18 +1011,65 @@ impl SessionsEngine {
         mut message_id: Option<String>,
         startup_retry: bool,
     ) -> Result<String, EngineError> {
+        // A custom command (docs/design/commands.md §5.2): the user entry
+        // keeps `/name args`, the runtime gets the expanded template as
+        // plain text, like any message.
+        let custom = self.custom_expansion(chat_id, &request.prompt);
+        let is_command = custom.is_none() && request.prompt.trim_start().starts_with('/');
+        // A table command the engine answers itself (docs/design/commands.md
+        // §2.6): class 1 engine-run and class 3 rows never start a turn. A
+        // workspace thread's refusal comes first, as for any command, and is
+        // the engine's answer like any other: the transcript shows the
+        // command and why it didn't run (a rejected send would read as a
+        // failed message to retry, or as nothing at all over RPC).
+        if custom.is_none()
+            && let Some(route) = self.engine_route(harness_id, &request.prompt)
+        {
+            let refused = self
+                .inner
+                .workspace()
+                .and_then(|ws| ws.chat(chat_id).ok().flatten())
+                .and_then(|chat| {
+                    crate::bots::refuse_widening_command(&chat, &request.prompt).err()
+                });
+            let route = match refused {
+                Some(why) => crate::commands::Route::Unavailable(why.to_string()),
+                None => route,
+            };
+            return self.answer_command(
+                chat_id,
+                &request.prompt,
+                agent_prompt.as_deref(),
+                message_id,
+                route,
+            );
+        }
         // Read before stripping: the transcript shows the quote the user saw.
         let comments = MessageComment::from_agent_prompt(agent_prompt.as_deref().unwrap_or(""));
         let mut agent_prompt = agent_prompt_for(harness_id, agent_prompt);
-        // A bot chat's owner turn learns where its plans stand (approval,
-        // progress and results happen outside the conversation).
-        if let Some(ws) = self.inner.workspace()
-            && let Ok(Some(chat)) = ws.chat(chat_id)
-            && let Some(note) = crate::bots::turn_note(&ws, &chat)
-            && !request.prompt.trim_start().starts_with('/')
-        {
-            let base = agent_prompt.as_deref().unwrap_or(&request.prompt);
-            agent_prompt = Some(crate::bots::with_turn_note(&note, base));
+        if let Some(expanded) = custom {
+            agent_prompt = Some(crate::commands::custom::with_expansion(
+                agent_prompt,
+                &request.prompt,
+                expanded,
+            ));
+        }
+        // A workspace chat's turn learns what is live (plans, Needs you,
+        // what ended, decisions changed: the topics digest's per-turn
+        // block, docs/design/workspace-segments.md §5), when it changed;
+        // without the topics host, where its plans stand.
+        if !is_command {
+            let block = match self.inner.topics.get() {
+                Some(topics) => topics.turn_block(chat_id, message_id.as_deref()),
+                None => self.inner.workspace().and_then(|ws| {
+                    let chat = ws.chat(chat_id).ok().flatten()?;
+                    crate::bots::turn_note(&ws, &chat)
+                }),
+            };
+            if let Some(note) = block {
+                let base = agent_prompt.as_deref().unwrap_or(&request.prompt);
+                agent_prompt = Some(crate::bots::with_turn_note(&note, base));
+            }
         }
         // Project-less chats store cwd `~` (the creating device can't know the
         // host's home); expand it here, on the host, where the run spawns.
@@ -811,6 +1077,22 @@ impl SessionsEngine {
         // A quick chat's scratch folder lives under the host's temp dir,
         // which a reboot may have emptied: recreate it so the run spawns.
         crate::session::scratch::ensure_for_run(chat_id, &request.cwd);
+        // The native Claude runtime (§8, §9): a pending fork resumes its
+        // parent's session as a fork; a session under another cwd key is
+        // copied there (host change); a pending handoff prefixes the brief.
+        let native_fork = self.prepare_native_run(chat_id, harness_id, &mut request);
+        let mut handoff_notice = None;
+        if !is_command
+            && let Some((brief, notice)) =
+                self.take_handoff(chat_id, harness_id, &request.cwd).await
+        {
+            let base = agent_prompt
+                .as_deref()
+                .unwrap_or(&request.prompt)
+                .to_owned();
+            agent_prompt = Some(crate::session::native::with_brief(&brief, &base));
+            handoff_notice = Some(notice);
+        }
         // A bot's folder lives under the profile store; recreate it the same
         // way. A bot also refuses the Runtime commands that would widen its
         // tools (`/scripts` turns codemode back on under `--tools`).
@@ -918,6 +1200,19 @@ impl SessionsEngine {
             self.interrupt(chat_id).await?;
         }
 
+        // `claude-code` is the native Claude runtime only for chats marked
+        // so (D1), and for a temporary Side Chat (no row; routed by its pick,
+        // §15.14); a legacy chat stays retired, as before.
+        if harness_id == HarnessId::ClaudeCode
+            && !lock(&self.inner.ephemeral).contains(chat_id)
+            && !self
+                .inner
+                .workspace()
+                .and_then(|ws| ws.chat(chat_id).ok().flatten())
+                .is_some_and(|chat| chat.is_claude_native())
+        {
+            return Err(crate::registry::legacy_claude_error().into());
+        }
         let harness = self.inner.registry.resolve(harness_id)?;
         let handle = self.doc_handle(chat_id)?;
         // A fresh run, so no run is live here: a streaming entry still in the
@@ -1014,7 +1309,13 @@ impl SessionsEngine {
             request_input,
             steering: steer_rx,
             interrupt: interrupt_token.clone(),
-            host: self.inner.host_context(chat_id),
+            host: RunHostContext {
+                // The first user message's entry id: the Claude runtime
+                // sends it as the CC transcript uuid (runtimes.md §9).
+                message_id: Some(user_id.clone()),
+                native_fork,
+                ..self.inner.host_context(chat_id)
+            },
         };
 
         lock(&self.inner.runs).insert(
@@ -1032,6 +1333,10 @@ impl SessionsEngine {
             },
         );
         self.set_status(chat_id, SessionStatus::Working, true);
+        if let Some(notice) = handoff_notice {
+            self.inner
+                .set_notice(chat_id, cypher_proto::NoticeLevel::Info, &notice);
+        }
         // AFTER Working (same causal-order guarantee as the steer path): the
         // lastMessageAt bump must never be observable ahead of the live run.
         self.inner.note_message(chat_id, &visible_prompt);
@@ -1188,6 +1493,9 @@ impl SessionsEngine {
 
     /// Graceful shutdown: interrupt every live run so streaming entries settle.
     pub async fn shutdown(&self) {
+        // The turns this interrupts are not the goals' stops: an active goal
+        // continues after the restart (§3.7).
+        self.goal_shutting_down();
         let chats: Vec<String> = lock(&self.inner.runs).keys().cloned().collect();
         for chat_id in chats {
             if let Err(err) = self.interrupt(&chat_id).await {
@@ -1337,6 +1645,28 @@ impl Inner {
                 chat.is_memory_pass() || crate::bots::profile::is_unattended(&ws, &chat)
             })
         })
+    }
+
+    /// How long a run of `chat_id` on `harness` may stay parked: `default`,
+    /// or [`NATIVE_CHILD_IDLE`] for a native Claude child chat.
+    pub(crate) fn idle_limit(
+        &self,
+        chat_id: &str,
+        harness: HarnessId,
+        default: std::time::Duration,
+    ) -> std::time::Duration {
+        let native_child = harness == HarnessId::ClaudeCode
+            && self
+                .workspace()
+                .and_then(|ws| ws.chat(chat_id).ok().flatten())
+                .is_some_and(|chat| chat.is_child() && chat.is_claude_native());
+        if !native_child {
+            return default;
+        }
+        self.native_child_idle
+            .get()
+            .copied()
+            .unwrap_or(NATIVE_CHILD_IDLE)
     }
 
     fn quiesce_windows(&self) -> QuiesceWindows {
@@ -1729,11 +2059,37 @@ impl Inner {
         self.write_status(chat_id, run, run, Some(is_active(run)), false);
     }
 
-    /// The newest question open in `chat_id` (its row's `asking`).
+    /// The newest question open in `chat_id` (its row's `asking`), else
+    /// its blocked goal: a question can be answered right away, the goal
+    /// waits behind it.
     fn newest_ask(&self, chat_id: &str) -> Option<SessionAsk> {
         lock(&self.open_asks)
             .get(chat_id)
             .and_then(|asks| asks.last().cloned())
+            .or_else(|| lock(&self.goal_asks).get(chat_id).cloned())
+    }
+
+    /// Record what `chat_id`'s goal asks of the owner (`None`: nothing) and
+    /// write the row when that changed. A goal blocked under the same id
+    /// keeps its ask, so an edit's rewrite is no new question.
+    pub(crate) fn set_goal_ask(&self, chat_id: &str, ask: Option<SessionAsk>) {
+        let changed = {
+            let mut asks = lock(&self.goal_asks);
+            match ask {
+                Some(ask) => {
+                    if asks.get(chat_id) == Some(&ask) {
+                        false
+                    } else {
+                        asks.insert(chat_id.to_string(), ask);
+                        true
+                    }
+                }
+                None => asks.remove(chat_id).is_some(),
+            }
+        };
+        if changed {
+            self.sync_asking(chat_id);
+        }
     }
 
     /// Note a question open in `chat_id` (idempotent by request id). The
@@ -1926,6 +2282,7 @@ impl Inner {
     fn host_context(&self, chat_id: &str) -> RunHostContext {
         let mut profile = RunProfile::Root;
         let mut task = None;
+        let mut topic_pass = false;
         let memory = self.memory.get();
         if let Some(ws) = self.workspace()
             && let Ok(Some(chat)) = ws.chat(chat_id)
@@ -1933,9 +2290,19 @@ impl Inner {
             task = task_id::task_id(&chat, &ws.read_bot_records(), |id| {
                 ws.chat(id).ok().flatten()
             });
-            if let Some(pass) = memory.and_then(|m| m.run_env(chat_id)) {
+            let topics = self.topics.get();
+            if let Some(pass) = topics.and_then(|t| t.pass_env(&chat)) {
+                profile = RunProfile::Bot(pass);
+                topic_pass = true;
+            } else if let Some(pass) = memory.and_then(|m| m.run_env(chat_id)) {
                 profile = RunProfile::Memory(pass);
-            } else if let Some(bot) = crate::bots::profile::bot_env(&ws, &chat) {
+            } else if let Some(mut bot) = crate::bots::profile::bot_env(&ws, &chat) {
+                // A workspace chat's frozen digest (earlier topics and
+                // decisions) closes its system prompt.
+                if let Some(frozen) = topics.and_then(|t| t.frozen_block(chat_id)) {
+                    bot.system_prompt.push_str("\n\n");
+                    bot.system_prompt.push_str(&frozen);
+                }
                 profile = RunProfile::Bot(bot);
             } else if let Some(child) = chat.child {
                 profile = RunProfile::Child(self.child_env(chat_id, child));
@@ -1944,9 +2311,19 @@ impl Inner {
         RunHostContext {
             chat_id: Some(chat_id.to_string()),
             profile,
-            memory_prompt: memory.and_then(|m| m.prompt_for(chat_id)),
+            // A close pass reads its topic with read_history (a memory
+            // tool) and has no store to show.
+            memory_prompt: if topic_pass {
+                Some(String::new())
+            } else {
+                memory.and_then(|m| m.prompt_for(chat_id))
+            },
+            permission_seed: self.topics.get().and_then(|t| t.permission_seed(chat_id)),
             owner_words: self.owner_words(chat_id),
             task_id: task,
+            message_id: None,
+            native_fork: None,
+            one_shot: false,
         }
     }
 
@@ -2121,6 +2498,7 @@ impl Inner {
                 permission,
                 asked_by: Some(agent.clone()),
                 from_chat_id: Some(chat_id.to_string()),
+                goal: None,
             },
         );
         self.hold_awaiting_input(&root);

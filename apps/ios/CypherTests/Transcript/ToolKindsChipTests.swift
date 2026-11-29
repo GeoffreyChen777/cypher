@@ -1,0 +1,84 @@
+// The tool chips of protocol/vectors/tool-kinds-v1.json's Claude rows
+// (cypher-ui `tool_kinds_chip_vectors` in crates/ui/src/transcript/tests.rs
+// runs the same file): each call, read from a doc tool part as SessionStore
+// reads it, shows the chip of its Pi twin; a Claude-only tool shows its own
+// kind's chip, an unknown one the generic chip with its name.
+
+import Loro
+import XCTest
+
+@testable import Cypher
+
+final class ToolKindsChipTests: XCTestCase {
+    private struct NoToolPart: Error {}
+
+    private struct Chip: Equatable {
+        let label: String
+        let detail: String
+        let symbol: String
+    }
+
+    /// The call of a doc tool part whose `call` is `expect`.
+    private func chip(_ expect: Any, id: String) throws -> Chip {
+        let json: [String: Any] = [
+            "messages": [
+                [
+                    "id": "a-\(id)", "role": "assistant", "status": "complete", "createdAt": 1,
+                    "parts": [["id": id, "kind": "tool", "call": expect, "isError": false]],
+                ]
+            ]
+        ]
+        let root = try XCTUnwrap(LoroValue.fromJSON(json).mapValue)
+        let entries = SessionStore.decodeEntries(root: root)
+        guard case .tool(_, let call, _, _) = try XCTUnwrap(entries.first?.parts.first) else {
+            throw NoToolPart()
+        }
+        return Chip(label: call.chipLabel, detail: call.chipDetail, symbol: call.chipSymbol)
+    }
+
+    func testClaudeToolsShowTheirPiTwinsChips() throws {
+        let url = try TestSupport.repoRoot().appendingPathComponent("protocol/vectors/tool-kinds-v1.json")
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let cases = try XCTUnwrap(root["cases"] as? [[String: Any]])
+        var claude = 0
+        var twinned = 0
+        for (ix, vector) in cases.enumerated() where vector["runtime"] as? String == "claude" {
+            claude += 1
+            let name = try XCTUnwrap(vector["name"] as? String)
+            XCTAssertTrue(vector.keys.contains("piTwin"), "\(name): names its piTwin")
+            let expect = try XCTUnwrap(vector["expect"] as? [String: Any])
+            let mine = try chip(expect, id: "c\(ix)")
+            if let twinName = vector["piTwin"] as? String {
+                twinned += 1
+                let twin = try XCTUnwrap(cases.first { $0["name"] as? String == twinName }, "\(name): no \(twinName)")
+                XCTAssertEqual(twin["runtime"] as? String, "pi", "\(name): the twin is a Pi row")
+                XCTAssertEqual(mine, try chip(try XCTUnwrap(twin["expect"]), id: "p\(ix)"), name)
+            } else if expect["kind"] as? String == "unknown" {
+                XCTAssertEqual(mine.label, "Tool", name)
+                XCTAssertEqual(mine.detail, expect["name"] as? String, name)
+            } else {
+                XCTAssertNotEqual(mine.label, "Tool", "\(name): its own kind's chip")
+            }
+        }
+        XCTAssertGreaterThanOrEqual(claude, 27)
+        XCTAssertGreaterThanOrEqual(twinned, 15)
+    }
+
+    /// Rows that name their chip read so (cypher-ui `tool_kinds_chip_vectors`
+    /// checks the same rows).
+    func testRowsThatNameTheirChipReadSo() throws {
+        let url = try TestSupport.repoRoot().appendingPathComponent("protocol/vectors/tool-kinds-v1.json")
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let cases = try XCTUnwrap(root["cases"] as? [[String: Any]])
+        var named = 0
+        for (ix, vector) in cases.enumerated() {
+            guard let want = vector["chip"] as? [String: Any] else { continue }
+            named += 1
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let mine = try chip(try XCTUnwrap(vector["expect"]), id: "n\(ix)")
+            XCTAssertEqual(mine.label, want["label"] as? String, name)
+            XCTAssertEqual(mine.detail, want["detail"] as? String, name)
+        }
+        XCTAssertGreaterThanOrEqual(named, 4)
+    }
+}

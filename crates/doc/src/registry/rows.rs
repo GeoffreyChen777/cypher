@@ -170,6 +170,8 @@ pub(crate) struct RawChat {
     started_by: Option<cypher_proto::ChatStartedBy>,
     #[serde(default)]
     pinned: bool,
+    #[serde(default)]
+    runtime: Option<String>,
 }
 
 impl From<RawChat> for Chat {
@@ -196,6 +198,7 @@ impl From<RawChat> for Chat {
             bot: raw.bot,
             memory: raw.memory,
             started_by: raw.started_by,
+            runtime: raw.runtime,
         }
     }
 }
@@ -231,6 +234,9 @@ pub(crate) struct RawBot {
     /// Raw like `scope`: an unreadable choice reads as none.
     #[serde(default)]
     session_choice: Option<serde_json::Value>,
+    /// Raw like `scope`: unreadable topic settings read as the defaults.
+    #[serde(default)]
+    topics: Option<serde_json::Value>,
 }
 
 impl From<RawBot> for Bot {
@@ -267,6 +273,10 @@ impl From<RawBot> for Bot {
                 .unwrap_or_default(),
             session_choice: raw
                 .session_choice
+                .and_then(|value| serde_json::from_value(value).ok())
+                .unwrap_or_default(),
+            topics: raw
+                .topics
                 .and_then(|value| serde_json::from_value(value).ok())
                 .unwrap_or_default(),
         }

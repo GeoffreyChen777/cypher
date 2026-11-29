@@ -1045,6 +1045,7 @@ fn asking_rig() -> AskingRig {
                 permission: Some(cypher_proto::PermissionPrompt {
                     kind: cypher_proto::PermissionPromptKind::Access,
                     tool_call_id: Some("child-call".into()),
+                    card: Some(sample_card()),
                 }),
                 asked_by: None,
             }]);
@@ -1081,6 +1082,22 @@ fn pi_run(prompt: &str) -> cypher_doc::SessionCommandPayload {
 }
 
 /// The open question in `chat`'s transcript: its request id and questions.
+/// A permission card as the policy sends it (protocol/vectors/permission-card-v1.json,
+/// the file tool's sensitive read): it rides the question wherever the question goes.
+fn sample_card() -> cypher_proto::PermissionCard {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../protocol/vectors/permission-card-v1.json"
+    ))
+    .unwrap();
+    let row = vectors["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["permission"]["kind"] == "access")
+        .expect("an access row");
+    serde_json::from_value(row["permission"]["card"].clone()).unwrap()
+}
+
 fn open_question(
     core: &EngineCore,
     chat: &str,
@@ -1486,8 +1503,17 @@ async fn a_question_forwarded_into_an_ended_parent_stays_asking() {
     .await;
 
     let child_id = start(core, "run-1", PARENT).await.expect("start ok");
-    let (mirror_id, _) =
+    let (mirror_id, mirrored) =
         support::wait_for_some("forwarded question", || open_question(core, PARENT)).await;
+    // The permission card rides the question into its mirror in the root's doc (what
+    // Needs you and the phone read, docs/design/permission-card.md §2).
+    let card = |questions: &[cypher_proto::UserInputQuestion]| {
+        questions[0]
+            .permission
+            .as_ref()
+            .and_then(|prompt| prompt.card.clone())
+    };
+    assert_eq!(card(&mirrored), Some(sample_card()));
     support::wait_for(
         || {
             core.sessions
@@ -1619,6 +1645,7 @@ async fn boot_recovery_resolves_dead_mirrors_and_keeps_own_questions() {
             permission: None,
             asked_by: Some("planner".into()),
             from_chat_id: Some("gone-child".into()),
+            goal: None,
         }),
     };
     core.workspace.record_session(&row);
@@ -1709,4 +1736,84 @@ async fn a_second_question_moves_the_row_to_the_newest() {
     )
     .await;
     core.shutdown().await;
+}
+
+/// docs/design/runtimes.md §15.12: a subagent started with no model (neither
+/// the call nor its profile names one) ran on Pi's default model. It inherits
+/// its Pi parent's model, as it inherits the parent's effort and level; a
+/// named model still wins.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_with_no_model_runs_its_pi_parents_model() {
+    let runs: Arc<Mutex<Vec<cypher_proto::RunRequest>>> = Arc::default();
+    let log = runs.clone();
+    let harness = support::TestHarness::new(HarnessId::Pi, "Record", move |request, _| {
+        log.lock().unwrap().push(request.clone());
+        support::script(vec![child_started(&request.cwd), done_ok()])
+    })
+    .steering();
+    let dir = tempfile::tempdir().unwrap();
+    let core = engine(dir.path(), harness);
+    core.workspace
+        .create_chat(
+            PARENT,
+            None,
+            Some(core.device_id.as_str()),
+            Some(cypher_proto::ChatConfig {
+                harness: HarnessId::Pi,
+                model: Some("openai/gpt-5.5".into()),
+                reasoning: None,
+                model_options: Default::default(),
+                sandbox: SandboxLevel::WorkspaceWrite,
+            }),
+            Some("/tmp/repo".into()),
+        )
+        .expect("parent chat");
+    let mut params = start_params("run-unnamed", PARENT);
+    params.as_object_mut().unwrap().remove("model");
+    let reply = core
+        .rpc_service()
+        .handle(methods::START_SUBAGENT, params)
+        .await
+        .expect("StartSubagent");
+    let RpcReply::Value(value) = reply else {
+        panic!("StartSubagent must be unary");
+    };
+    let child_id = value["childChatId"].as_str().unwrap().to_owned();
+    support::wait_blocking(|| !runs.lock().unwrap().is_empty(), "the child's run");
+    let run = runs.lock().unwrap()[0].clone();
+    assert_eq!(run.harness, Some(HarnessId::Pi));
+    assert_eq!(
+        run.model.as_deref(),
+        Some("openai/gpt-5.5"),
+        "the parent's model"
+    );
+    let child = core.workspace.chat(&child_id).unwrap().unwrap();
+    let config = child.config.clone().unwrap();
+    assert_eq!(
+        (config.harness, config.model.as_deref()),
+        (HarnessId::Pi, Some("openai/gpt-5.5")),
+        "the chip shows it"
+    );
+    assert!(!child.is_claude_native());
+    assert_eq!(
+        child.child.unwrap().profile.model,
+        None,
+        "the profile as asked"
+    );
+
+    // A named model still wins.
+    child_id_with_named_model(&core, &runs).await;
+    core.shutdown().await;
+}
+
+async fn child_id_with_named_model(
+    core: &EngineCore,
+    runs: &Arc<Mutex<Vec<cypher_proto::RunRequest>>>,
+) {
+    start(core, "run-named", PARENT).await.expect("start ok");
+    support::wait_blocking(|| runs.lock().unwrap().len() > 1, "the second child's run");
+    assert_eq!(
+        runs.lock().unwrap()[1].model.as_deref(),
+        Some("anthropic/claude-sonnet-4")
+    );
 }

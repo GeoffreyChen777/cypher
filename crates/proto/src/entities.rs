@@ -213,6 +213,36 @@ pub struct Chat {
     /// field or is the owner's own session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_by: Option<ChatStartedBy>,
+    /// Which runtime a chat's harness id runs on, when that is not the id's
+    /// only one (docs/design/runtimes.md §9, D1). [`CLAUDE_SDK_RUNTIME`]
+    /// marks a `claude-code` chat of the native Claude runtime (the Agent
+    /// SDK); a `claude-code` chat without it is a legacy one, which stays
+    /// retired. Written once by the host when it creates the chat's first
+    /// run; clients that predate the field ignore it, and an upsert from one
+    /// never clears it (written only when set, like `startedBy`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+}
+
+/// [`Chat::runtime`] of a native Claude runtime chat.
+pub const CLAUDE_SDK_RUNTIME: &str = "claude-sdk";
+
+/// The provider id of the Claude subscription's models on the wire: a
+/// catalogue row or a chat's pick `claude-bridge/<Claude Code model id>`.
+/// The name is the retired pi-claude-bridge's (Pi's provider of the
+/// subscription until phase 4b, docs/design/runtimes.md §15.14), kept
+/// because every shipped client lists, picks and names Claude models by it:
+/// the host lists the Claude runtime's models under it in Pi's catalogue and
+/// runs any pick of it on the Claude runtime.
+pub const CLAUDE_SUBSCRIPTION_PROVIDER: &str = "claude-bridge";
+
+/// The Claude Code model a Claude-subscription pick names: `claude-bridge/<id>`
+/// → `<id>`. `None` for any other provider's model (or a bare id).
+pub fn claude_subscription_model(model: &str) -> Option<&str> {
+    model
+        .strip_prefix(CLAUDE_SUBSCRIPTION_PROVIDER)?
+        .strip_prefix('/')
+        .filter(|id| !id.is_empty() && !id.contains('/'))
 }
 
 /// Who started a session when a workspace did ([`Chat::started_by`]).
@@ -243,6 +273,44 @@ impl Chat {
             .as_ref()
             .filter(|marker| matches!(marker.thread, crate::BotThread::RoutineSession { .. }))
             .map(|marker| marker.bot_id.as_str())
+    }
+
+    /// True for a `claude-code` chat of the native Claude runtime
+    /// ([`Chat::runtime`]); a legacy `claude-code` chat is not.
+    pub fn is_claude_native(&self) -> bool {
+        self.runtime.as_deref() == Some(CLAUDE_SDK_RUNTIME)
+    }
+
+    /// True for a chat a runtime of this release drives: a Pi chat or a
+    /// native Claude chat (`claude-code` marked [`CLAUDE_SDK_RUNTIME`]).
+    /// Every client may send to it, steer and stop it, answer its questions,
+    /// pick its model and effort and comment on it. A legacy chat (an
+    /// unmarked `claude-code` one, codex, mock) is read-only on the phone;
+    /// the desktop hands it off on its next send (docs/design/runtimes.md
+    /// §8). The rule is `protocol/vectors/chat-controls-v1.json`, run by
+    /// both clients.
+    pub fn is_controllable(&self) -> bool {
+        match self.config.as_ref().map(|config| config.harness) {
+            Some(HarnessId::Pi) => true,
+            Some(HarnessId::ClaudeCode) => self.is_claude_native(),
+            _ => false,
+        }
+    }
+
+    /// True for a chat whose host can fork it or restart it from a message
+    /// (`ForkSession` / `RewindSession`): a Pi chat, or a native Claude chat,
+    /// which the host forks through its CC session (docs/design/runtimes.md
+    /// §9). Same vector, `fork`.
+    pub fn is_forkable(&self) -> bool {
+        self.is_controllable()
+    }
+
+    /// True for a chat whose composer offers Compact (the context ring's
+    /// click, which sends `/compact`): a Pi chat, or a native Claude chat,
+    /// whose `/compact` is Claude Code's own, passed through by the driver
+    /// (docs/design/runtimes.md §15.12). Same vector, `compact`.
+    pub fn is_compactable(&self) -> bool {
+        self.is_controllable()
     }
 
     /// True for a bot's own conversation (see [`crate::BotChat`]).
@@ -435,6 +503,51 @@ pub struct SessionAsk {
     /// reports questions once per root skips the child's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_chat_id: Option<String>,
+    /// Set when what waits on the owner is the chat's blocked goal, not an
+    /// input request ([`SessionAsk::for_goal`]): the Needs you card shows
+    /// it with the goal strip's actions. Older readers ignore the key and
+    /// see an open question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<GoalAsk>,
+}
+
+/// A blocked goal on a session row ([`SessionAsk::goal`]), as Needs you
+/// shows it (docs/design/commands.md §14.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalAsk {
+    /// The goal's id (it rotates on edit and resume).
+    pub goal_id: String,
+    pub objective: String,
+    /// The blocker's reason (`goal_blocked`'s, or the engine's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The request id prefix of a goal's ask ([`SessionAsk::for_goal`]).
+pub const GOAL_ASK_PREFIX: &str = "goal:";
+
+impl SessionAsk {
+    /// What a chat's goal asks of the owner, if anything: a blocked goal
+    /// waits on them (answer, edit or clear it) exactly as a question does,
+    /// so the session row carries it as its `asking` and every Needs you
+    /// reader (board items, the Worker's pushes, the phone) lists it. The
+    /// request id is stable while the goal stays blocked under one id:
+    /// `goal:<goal id>`.
+    pub fn for_goal(goal: &crate::ChatGoal) -> Option<SessionAsk> {
+        goal.needs_owner().then(|| SessionAsk {
+            request_id: format!("{GOAL_ASK_PREFIX}{}", goal.id),
+            asked_at: goal.updated_at,
+            permission: None,
+            asked_by: None,
+            from_chat_id: None,
+            goal: Some(GoalAsk {
+                goal_id: goal.id.clone(),
+                objective: goal.objective.clone(),
+                reason: goal.stopped_reason.clone(),
+            }),
+        })
+    }
 }
 
 /// A cheap model's reading of how far a long turn has got. An estimate for
@@ -653,41 +766,10 @@ pub struct TitleModelSettings {
     pub model: Option<String>,
 }
 
-/// Device-local web-search fallback for Claude Code sessions: while the
-/// conversation model is `claude-bridge/*`, Pi's `web_search` runs through
-/// the chosen model, since Pi cannot reach the conversation's own Claude Code
-/// search. A pinned `claude-bridge/*` model searches with Claude Code's
-/// WebSearch in a separate query (`claude_code`). Backed by the bundled
-/// `pi-web-search-claude-bridge` package; `available` is false on runtimes
-/// that do not ship it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WebSearchFallbackSettings {
-    #[serde(default)]
-    pub available: bool,
-    #[serde(default)]
-    pub enabled: bool,
-    /// The package ranks a search-capable model from this device's catalog
-    /// on every run (its `"model": "auto"` config, and the default).
-    #[serde(default)]
-    pub automatic: bool,
-    /// The pinned `provider/model` id; `None` while automatic.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    /// What automatic last resolved to on this device — display only, written
-    /// by the package as a runtime pointer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resolved: Option<String>,
-    /// This device's runtime can search through Claude Code, so a
-    /// `claude-bridge/*` model may be pinned. False from older engines and
-    /// runtimes.
-    #[serde(default)]
-    pub claude_code: bool,
-}
-
-/// Device-local instructions Pi appends to every chat's system prompt
-/// (Settings → Agents → System prompt): the agent dir's `APPEND_SYSTEM.md`.
-/// On Claude models pi-claude-bridge appends them to Claude Code's own prompt.
+/// Device-local instructions appended to every chat's system prompt
+/// (Settings → Agents → System prompt): the agent dir's `APPEND_SYSTEM.md`,
+/// which Pi reads and the Claude runtime passes as Claude Code's appended
+/// prompt (a run that appends a prompt of its own replaces it, on both).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AppendSystemPrompt {

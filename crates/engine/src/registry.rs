@@ -6,6 +6,18 @@
 //! this device's composer offers, persisted in `{data_dir}/harness-prefs.json`.
 //! Per-device because CLI installs are — a viewer retargets the settings page at
 //! another device and edits THAT device's set over the forwarded RPCs.
+//!
+//! The native Claude runtime (docs/design/runtimes.md, D1) revives the
+//! `claude-code` id. Its slot is HIDDEN: never listed by `ListHarnesses`,
+//! never in the enabled set, so no picker offers it as a harness. Chats reach
+//! it through the host's routing ([`route_claude_native`]): every
+//! Claude-subscription pick (`claude-bridge/<id>`) runs on it, since phase 4b
+//! deleted Pi's bridge and Settings → Agents' "Run Claude models natively"
+//! with it (docs/design/runtimes.md §15.14); a `claude-code` chat without the
+//! native marker, or a Pi chat with history on such a pick, hands off on its
+//! next send (`session::native::runtime_switch`). With no driver in the
+//! installed Runtime (1.5.2.6 and older) such a chat's run fails saying the
+//! Runtime needs its update, which Cypher installs by itself.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -85,7 +97,83 @@ fn describe(harness: &dyn Harness) -> HarnessDescriptor {
 #[serde(default, rename_all = "camelCase")]
 struct HarnessPrefsFile {
     /// `None` = the user never touched the setting → the default set.
+    /// (A `claudeNative` key that Settings → Agents' "Run Claude models
+    /// natively" wrote before phase 4b is ignored.)
     enabled: Option<Vec<HarnessId>>,
+}
+
+/// Dev override of the driver entry point (a worktree's
+/// `pi-runtime/claude-driver/main.mjs` instead of the installed Runtime's).
+const CLAUDE_DRIVER_ENV: &str = "CLAUDE_DRIVER";
+
+/// The error a legacy (unmarked) `claude-code` chat's send gets: what every
+/// retired harness answers.
+pub fn legacy_claude_error() -> HarnessError {
+    HarnessError::Unsupported(format!(
+        "{} chats are no longer supported; start a new Pi chat",
+        retired_harness_name(HarnessId::ClaudeCode).unwrap_or("Claude Code")
+    ))
+}
+
+/// The CC model a native Claude chat runs: the pick with `claude-bridge/`
+/// stripped, a bare CC id as is, else (a pick of another provider, or
+/// none) the chat's own model, stripped the same way.
+pub fn native_claude_model(picked: Option<&str>, chat_model: Option<&str>) -> Option<String> {
+    let cc = |model: &str| -> Option<String> {
+        let model = cypher_proto::claude_subscription_model(model).unwrap_or(model);
+        (!model.is_empty() && !model.contains('/')).then(|| model.to_string())
+    };
+    picked.and_then(cc).or_else(|| chat_model.and_then(cc))
+}
+
+/// Where a one-shot run of a configured helper model goes (the title model,
+/// Context recovery's model, the handoff summary): a Claude-subscription
+/// pick (`claude-bridge/<id>`) runs on the Claude runtime as its CC id, any
+/// other model on Pi (docs/design/runtimes.md §15.14). Pi has no Claude
+/// provider: with no driver in the Runtime the run fails there, saying so.
+pub fn one_shot_route(model: &str) -> (HarnessId, String) {
+    match cypher_proto::claude_subscription_model(model) {
+        Some(cc) => (HarnessId::ClaudeCode, cc.to_owned()),
+        None => (HarnessId::Pi, model.to_owned()),
+    }
+}
+
+/// The routing rule for a run the host is about to dispatch
+/// (docs/design/runtimes.md §13, §15.14), after any handoff:
+///
+/// - a chat marked native ([`cypher_proto::Chat::is_claude_native`]) runs on
+///   `claude-code` whatever the request says, its model the CC id (a
+///   `claude-bridge/` pick is stripped; a pick of another provider keeps the
+///   chat's own model — switching class is the handoff's);
+/// - a chat's FIRST run (`fresh`: no harness session yet) on Pi with a
+///   `claude-bridge/<model>` pick (the Claude subscription's wire name, which
+///   shipped clients send) becomes a native chat: `claude-code`, model
+///   `<model>`, and the caller stamps the marker;
+/// - anything else is unchanged (a legacy `claude-code` chat stays retired).
+///
+/// Returns the harness to dispatch on and whether to stamp the marker.
+pub fn route_claude_native(
+    native_chat: bool,
+    chat_model: Option<&str>,
+    fresh: bool,
+    harness: HarnessId,
+    request: &mut cypher_proto::RunRequest,
+) -> (HarnessId, bool) {
+    let picked = request.model.as_deref().unwrap_or("");
+    if native_chat {
+        request.model = native_claude_model(request.model.as_deref(), chat_model);
+        request.harness = Some(HarnessId::ClaudeCode);
+        return (HarnessId::ClaudeCode, false);
+    }
+    if fresh
+        && harness == HarnessId::Pi
+        && let Some(model) = cypher_proto::claude_subscription_model(picked)
+    {
+        request.model = Some(model.to_string());
+        request.harness = Some(HarnessId::ClaudeCode);
+        return (HarnessId::ClaudeCode, true);
+    }
+    (harness, false)
 }
 
 type Factory = Box<dyn Fn() -> Result<Arc<dyn Harness>, HarnessError> + Send + Sync>;
@@ -109,6 +197,11 @@ pub struct HarnessRegistry {
     prefs: Mutex<HarnessPrefsFile>,
     /// Where the prefs persist; `None` (tests, bare registries) skips writes.
     prefs_path: Mutex<Option<PathBuf>>,
+}
+
+/// Ids whose slot is never listed nor offered (see the module docs).
+fn hidden(id: HarnessId) -> bool {
+    id == HarnessId::ClaudeCode
 }
 
 impl Default for HarnessRegistry {
@@ -159,7 +252,7 @@ impl HarnessRegistry {
         let slots = self.slots();
         let set: Vec<HarnessId> = set
             .into_iter()
-            .filter(|id| slots.contains_key(id))
+            .filter(|id| slots.contains_key(id) && !hidden(*id))
             .collect();
         if set.is_empty() {
             default_enabled()
@@ -181,7 +274,7 @@ impl HarnessRegistry {
     /// enabling one whose CLI is missing (the settings gate, enforced where
     /// the state lives), and disabling the last enabled harness.
     pub fn set_enabled(&self, id: HarnessId, on: bool) -> Result<(), String> {
-        if !self.slots().contains_key(&id) {
+        if !self.slots().contains_key(&id) || hidden(id) {
             return Err(format!("unknown harness {id:?}"));
         }
         if on && !self.installed_for(id) {
@@ -203,6 +296,17 @@ impl HarnessRegistry {
         Ok(())
     }
 
+    /// Whether the Claude runtime can run here: its slot is there and the
+    /// installed Runtime has the driver (a stat or two; never spawns).
+    pub fn claude_runtime_installed(&self) -> bool {
+        self.installed_for(HarnessId::ClaudeCode)
+    }
+
+    /// [`one_shot_route`] on this device.
+    pub fn one_shot_route(&self, model: &str) -> (HarnessId, String) {
+        one_shot_route(model)
+    }
+
     /// Best-effort atomic write (temp + rename, the ui-settings pattern).
     fn persist_prefs(&self) {
         let Some(path) = lock(&self.prefs_path).clone() else {
@@ -219,6 +323,28 @@ impl HarnessRegistry {
         if let Err(err) = std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, &path)) {
             tracing::warn!(error = %err, "harness-prefs save failed");
         }
+    }
+
+    /// Register a slot that is resolved like any other but never listed
+    /// (the native Claude runtime's). `installed` is its presence probe, as
+    /// for [`Self::register_lazy`].
+    fn register_hidden_lazy(&self, id: HarnessId, installed: InstalledProbe, factory: Factory) {
+        self.slots().insert(
+            id,
+            Slot::Lazy {
+                descriptor: HarnessDescriptor {
+                    id,
+                    name: String::new(),
+                    supports_steering: true,
+                    steering_mode: SteeringMode::StepBoundary,
+                    reasoning_levels: Vec::new(),
+                    installed: true,
+                    enabled: None,
+                },
+                installed,
+                factory,
+            },
+        );
     }
 
     pub fn register(&self, harness: Arc<dyn Harness>) {
@@ -293,6 +419,41 @@ impl HarnessRegistry {
         }
     }
 
+    /// The models `ListModels` answers for `id`. Pi's catalogue also lists
+    /// the Claude runtime's own models under the Claude subscription's wire
+    /// name (`claude-bridge/<cc id>`, [`cypher_proto::CLAUDE_SUBSCRIPTION_PROVIDER`],
+    /// docs/design/runtimes.md §15.14), the rows every shipped client lists,
+    /// picks and names Claude models by, while the Runtime carries the
+    /// driver (with none, there is nothing to run them on). Pi's own rows of
+    /// that provider never show: an older Runtime's pi-claude-bridge still
+    /// lists them, but this host runs every such pick on the Claude runtime.
+    pub async fn list_models(
+        &self,
+        id: HarnessId,
+    ) -> Result<Vec<cypher_proto::Model>, HarnessError> {
+        let mut models = self.resolve(id)?.models().await?;
+        if id != HarnessId::Pi {
+            return Ok(models);
+        }
+        models.retain(|model| cypher_proto::claude_subscription_model(&model.id).is_none());
+        if self.installed_for(HarnessId::ClaudeCode) {
+            // The Claude list never fails Pi's: no rows are no Claude models.
+            let claude = match self.resolve(HarnessId::ClaudeCode) {
+                Ok(harness) => harness.models().await.unwrap_or_default(),
+                Err(_) => Vec::new(),
+            };
+            models.extend(claude.into_iter().map(|model| cypher_proto::Model {
+                id: format!(
+                    "{}/{}",
+                    cypher_proto::CLAUDE_SUBSCRIPTION_PROVIDER,
+                    model.id
+                ),
+                ..model
+            }));
+        }
+        Ok(models)
+    }
+
     /// Catalog for `ListHarnesses` — never forces a lazy resolve.
     pub fn descriptors(&self) -> Vec<HarnessDescriptor> {
         let enabled = self.enabled_set();
@@ -347,6 +508,9 @@ pub fn default_registry_with_bridge_and_runtime(
     runtime: Option<crate::pi::runtime::PiRuntimePaths>,
 ) -> HarnessRegistry {
     let registry = default_registry_with_runtime(pi_sessions_root.clone(), runtime.clone());
+    if let Some(runtime) = &runtime {
+        register_claude(&registry, runtime, engine_socket.clone());
+    }
     if let Some(url) = engine_socket {
         // Re-arm the plain Pi slot IN PLACE with a bridge-aware PiHarness:
         // every pi child gets the local engine IPC WebSocket as
@@ -372,6 +536,52 @@ pub fn default_registry_with_bridge_and_runtime(
         );
     }
     registry
+}
+
+/// The native Claude runtime's hidden slot: `node <runtime>/claude-driver/
+/// main.mjs` (or `CYPHER_CLAUDE_DRIVER`), per-chat state under the device
+/// root. Also sweeps the `bash` groups a previous engine's drivers left
+/// (§6.3), off the boot path.
+fn register_claude(
+    registry: &HarnessRegistry,
+    runtime: &crate::pi::runtime::PiRuntimePaths,
+    engine_socket: Option<String>,
+) {
+    let state_dir = runtime
+        .root
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| runtime.root.clone());
+    let build = {
+        let runtime = runtime.clone();
+        move || {
+            cypher_harness::claude::ClaudeHarness::new(state_dir.clone())
+                .with_runtime(runtime.current.clone(), runtime.agent_dir.clone())
+                .with_driver(cypher_env::var(CLAUDE_DRIVER_ENV).map(PathBuf::from))
+                .with_engine_bridge(engine_socket.clone())
+        }
+    };
+    let sweeper = build();
+    // The driver's presence, re-checked per routing decision like any
+    // slot's CLI probe (a stat or two; never spawns).
+    let probe = build.clone();
+    std::thread::Builder::new()
+        .name("claude-reap".into())
+        .spawn(move || {
+            let reaped = sweeper.sweep_stale_groups();
+            if !reaped.is_empty() {
+                tracing::info!(
+                    groups = reaped.len(),
+                    "reaped Claude runtime process groups at boot"
+                );
+            }
+        })
+        .ok();
+    registry.register_hidden_lazy(
+        HarnessId::ClaudeCode,
+        Box::new(move || probe().installed()),
+        Box::new(move || Ok(Arc::new(build()) as Arc<dyn Harness>)),
+    );
 }
 
 pub fn default_registry(pi_sessions_root: PathBuf) -> HarnessRegistry {
@@ -720,6 +930,309 @@ mod tests {
         registry.load_prefs(dir.path());
         assert_eq!(registry.enabled_set(), vec![HarnessId::Pi]);
         assert!(registry.set_enabled(HarnessId::Pi, false).is_err());
+    }
+
+    fn native_request(model: &str) -> cypher_proto::RunRequest {
+        serde_json::from_value(serde_json::json!({
+            "prompt": "hi",
+            "model": model,
+            "reasoning": null,
+            "cwd": "/tmp",
+            "sandbox": "workspace-write",
+            "resume": null,
+        }))
+        .unwrap()
+    }
+
+    /// The routing table: (native chat, chat model, fresh, harness, picked
+    /// model) -> (harness, stamp, model).
+    #[test]
+    fn claude_native_routing() {
+        use HarnessId::{ClaudeCode, Pi};
+        let bridge = "claude-bridge/claude-opus-5-5";
+        type Case<'a> = (
+            bool,
+            Option<&'a str>,
+            bool,
+            HarnessId,
+            &'a str,
+            HarnessId,
+            bool,
+            &'a str,
+        );
+        let cases: [Case; 8] = [
+            // A new chat's first run of a Claude pick: native.
+            (
+                false,
+                None,
+                true,
+                Pi,
+                bridge,
+                ClaudeCode,
+                true,
+                "claude-opus-5-5",
+            ),
+            // A chat that already ran on Pi: the handoff's to move
+            // (session::native::runtime_switch), not this rule's.
+            (false, Some(bridge), false, Pi, bridge, Pi, false, bridge),
+            // A Pi model: stays.
+            (
+                false,
+                None,
+                true,
+                Pi,
+                "openai/gpt-5",
+                Pi,
+                false,
+                "openai/gpt-5",
+            ),
+            // A legacy claude-code chat: unchanged (dispatch refuses it).
+            (
+                false,
+                None,
+                true,
+                ClaudeCode,
+                "claude-opus-4-6",
+                ClaudeCode,
+                false,
+                "claude-opus-4-6",
+            ),
+            // A native chat, whatever the client sends.
+            (
+                true,
+                Some("claude-opus-5-5"),
+                false,
+                Pi,
+                bridge,
+                ClaudeCode,
+                false,
+                "claude-opus-5-5",
+            ),
+            (
+                true,
+                Some("claude-opus-5-5"),
+                false,
+                ClaudeCode,
+                "claude-haiku-5-5",
+                ClaudeCode,
+                false,
+                "claude-haiku-5-5",
+            ),
+            // ...a pick of another provider keeps the chat's model (the
+            // handoff moves it first).
+            (
+                true,
+                Some("claude-opus-5-5"),
+                false,
+                Pi,
+                "openai/gpt-5",
+                ClaudeCode,
+                false,
+                "claude-opus-5-5",
+            ),
+            (
+                true,
+                Some(bridge),
+                false,
+                Pi,
+                "",
+                ClaudeCode,
+                false,
+                "claude-opus-5-5",
+            ),
+        ];
+        for (i, (native, chat_model, fresh, harness, picked, want, stamp, model)) in
+            cases.into_iter().enumerate()
+        {
+            let mut request = native_request(picked);
+            if picked.is_empty() {
+                request.model = None;
+            }
+            let got = route_claude_native(native, chat_model, fresh, harness, &mut request);
+            assert_eq!(got, (want, stamp), "case {i}");
+            assert_eq!(request.model.as_deref(), Some(model), "case {i}");
+        }
+    }
+
+    /// The `claude-code` slot is hidden: never listed, never enabled, never
+    /// toggled. Whether it can run is the Runtime's driver, re-probed per
+    /// call (a Runtime update brings it without a restart). A prefs file with
+    /// the retired switch's `claudeNative` key still loads, and the key goes
+    /// with the next write.
+    #[test]
+    fn the_claude_slot_is_hidden_and_follows_the_driver() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("harness-prefs.json"),
+            r#"{ "enabled": ["pi"], "claudeNative": false }"#,
+        )
+        .unwrap();
+        let installed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let registry = HarnessRegistry::new();
+        registry.load_prefs(dir.path());
+        test_slot(&registry, HarnessId::Pi, true);
+        test_slot(&registry, HarnessId::Mock, true);
+        assert!(!registry.claude_runtime_installed(), "no slot");
+        let probe = installed.clone();
+        registry.register_hidden_lazy(
+            HarnessId::ClaudeCode,
+            Box::new(move || probe.load(std::sync::atomic::Ordering::SeqCst)),
+            Box::new(|| Err(HarnessError::NotInstalled("test".into()))),
+        );
+        let ids: Vec<HarnessId> = registry.descriptors().iter().map(|d| d.id).collect();
+        assert_eq!(ids, vec![HarnessId::Pi, HarnessId::Mock]);
+        assert!(registry.set_enabled(HarnessId::ClaudeCode, true).is_err());
+        assert_eq!(registry.enabled_set(), vec![HarnessId::Pi]);
+        assert!(!registry.claude_runtime_installed());
+        installed.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(registry.claude_runtime_installed());
+        registry.set_enabled(HarnessId::Mock, true).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("harness-prefs.json")).unwrap();
+        assert!(!text.contains("claudeNative"), "{text}");
+    }
+
+    /// With a Runtime, the production registry has the hidden slot; without
+    /// one (tests), `claude-code` stays retired.
+    #[test]
+    fn the_production_registry_has_the_claude_slot_only_with_a_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::pi::runtime::PiRuntimePaths::for_data_dir(dir.path());
+        let registry = default_registry_with_bridge_and_runtime(
+            dir.path().join("agent-sessions"),
+            None,
+            Some(paths),
+        );
+        let ids: Vec<HarnessId> = registry.descriptors().iter().map(|d| d.id).collect();
+        assert_eq!(ids, vec![HarnessId::Mock, HarnessId::Pi]);
+        let claude = registry.resolve(HarnessId::ClaudeCode).unwrap();
+        assert_eq!(claude.id(), HarnessId::ClaudeCode);
+        // No driver in this (empty) Runtime.
+        assert!(!claude.installed());
+        assert!(!registry.claude_runtime_installed());
+        let bare = default_registry(dir.path().join("s2"));
+        assert!(bare.resolve(HarnessId::ClaudeCode).is_err());
+    }
+
+    /// A harness that only lists models (the Pi slot of the test below).
+    struct Listing(Vec<cypher_proto::Model>);
+
+    #[async_trait::async_trait]
+    impl Harness for Listing {
+        fn id(&self) -> HarnessId {
+            HarnessId::Pi
+        }
+        fn display_name(&self) -> &str {
+            "Pi"
+        }
+        fn supports_steering(&self) -> bool {
+            true
+        }
+        fn steering_mode(&self) -> SteeringMode {
+            SteeringMode::StepBoundary
+        }
+        fn reasoning_levels(&self) -> &[ReasoningLevel] {
+            &[]
+        }
+        async fn models(&self) -> Result<Vec<cypher_proto::Model>, HarnessError> {
+            Ok(self.0.clone())
+        }
+        async fn run(
+            &self,
+            _request: cypher_proto::RunRequest,
+            _controls: cypher_harness::RunControls,
+        ) -> Result<
+            futures::stream::BoxStream<'static, Result<AgentEvent, HarnessError>>,
+            HarnessError,
+        > {
+            Err(HarnessError::NotInstalled("listing only".into()))
+        }
+    }
+
+    fn row(id: &str, label: &str) -> cypher_proto::Model {
+        cypher_proto::Model {
+            id: id.into(),
+            label: label.into(),
+            description: None,
+            reasoning_levels: Vec::new(),
+            options: Vec::new(),
+        }
+    }
+
+    /// Pi's catalogue lists the Claude runtime's own models under the
+    /// subscription's wire name (§15.14), in place of any Pi rows of that
+    /// provider, and only while the Runtime has the driver; the
+    /// `claude-code` harness lists them under their CC ids.
+    #[tokio::test]
+    async fn pis_catalogue_lists_the_claude_runtimes_own_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = dir.path().join("claude-driver");
+        std::fs::create_dir_all(&driver).unwrap();
+        std::fs::write(driver.join("main.mjs"), "").unwrap();
+        std::fs::write(
+            driver.join("models.json"),
+            r#"{"models":[{"id":"claude-opus-5-5","name":"Claude Opus 5.5 1M","reasoning":true,"contextWindow":1000000,"thinkingLevelMap":{"minimal":null,"xhigh":"xhigh","max":"max"}},{"id":"claude-haiku-5-5","name":"Claude Haiku 5.5 1M","reasoning":false,"contextWindow":1000000}]}"#,
+        )
+        .unwrap();
+        let installed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let registry = HarnessRegistry::new();
+        registry.register(Arc::new(Listing(vec![
+            row("openai-codex/gpt-5.5", "GPT-5.5"),
+            row(
+                "claude-bridge/claude-opus-5-5",
+                "Claude Opus 5.5 (a Pi row)",
+            ),
+        ])));
+        let probe = installed.clone();
+        let entry = driver.join("main.mjs");
+        registry.register_hidden_lazy(
+            HarnessId::ClaudeCode,
+            Box::new(move || probe.load(std::sync::atomic::Ordering::SeqCst)),
+            Box::new(move || {
+                Ok(Arc::new(
+                    cypher_harness::claude::ClaudeHarness::new(std::env::temp_dir())
+                        .with_driver(Some(entry.clone())),
+                ) as Arc<dyn Harness>)
+            }),
+        );
+        let ids = |models: Vec<cypher_proto::Model>| -> Vec<String> {
+            models.into_iter().map(|m| m.id).collect()
+        };
+        // No driver: no Claude models, and never Pi's own rows of the
+        // subscription (an older Runtime's bridge, which this host never runs).
+        assert_eq!(
+            ids(registry.list_models(HarnessId::Pi).await.unwrap()),
+            ["openai-codex/gpt-5.5"]
+        );
+        installed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let pi = registry.list_models(HarnessId::Pi).await.unwrap();
+        assert_eq!(
+            ids(pi.clone()),
+            [
+                "openai-codex/gpt-5.5",
+                "claude-bridge/claude-opus-5-5",
+                "claude-bridge/claude-haiku-5-5"
+            ]
+        );
+        assert_eq!(
+            pi[1].label, "Claude Opus 5.5 1M",
+            "the Claude runtime's row"
+        );
+        assert_eq!(
+            pi[1].description.as_deref(),
+            Some("claude-bridge · 1M context")
+        );
+        assert_eq!(
+            pi[1].reasoning_levels,
+            [
+                ReasoningLevel::Low,
+                ReasoningLevel::Medium,
+                ReasoningLevel::High,
+                ReasoningLevel::XHigh,
+                ReasoningLevel::Max
+            ]
+        );
+        let native = registry.list_models(HarnessId::ClaudeCode).await.unwrap();
+        assert_eq!(ids(native), ["claude-opus-5-5", "claude-haiku-5-5"]);
     }
 
     /// A missing CLI can't be enabled (the settings gate).

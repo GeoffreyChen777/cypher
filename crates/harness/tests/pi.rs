@@ -272,6 +272,8 @@ fn run_profiles_spawn_exact_args() {
         memory_prompt: Some("<memory>…</memory>".into()),
         owner_words: None,
         task_id: None,
+        native_fork: None,
+        one_shot: false,
         profile: RunProfile::Child(ChildRunEnv {
             system_prompt: "You review code.".into(),
             tools: vec!["read".into()],
@@ -282,9 +284,42 @@ fn run_profiles_spawn_exact_args() {
             agent: "reviewer".into(),
             child_index: 0,
         }),
+        message_id: None,
+        permission_seed: None,
     };
     let (_, both) = remembering_child.appended_prompt().unwrap();
     assert_eq!(both, "You review code.\n\n<memory>…</memory>");
+    // Settings → Agents → System prompt: appending anything makes Pi skip
+    // APPEND_SYSTEM.md, so the owner's prompt rides in the same file, beside
+    // the memory section; only a profile's own prompt replaces it.
+    let owner = Some("Answer in haiku.");
+    assert_eq!(
+        remembering.appended_prompt_with_owner(owner),
+        Some((
+            "memory".to_string(),
+            "Answer in haiku.\n\n<memory>…</memory>".to_string()
+        ))
+    );
+    assert_eq!(
+        remembering_child
+            .appended_prompt_with_owner(owner)
+            .unwrap()
+            .1,
+        "You review code.\n\n<memory>…</memory>"
+    );
+    let plain = RunHostContext::default();
+    assert_eq!(
+        plain.appended_prompt_with_owner(owner),
+        Some(("memory".to_string(), "Answer in haiku.".to_string()))
+    );
+    assert_eq!(plain.appended_prompt_with_owner(Some("  \n")), None);
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(cypher_harness::owner_system_prompt(dir.path()), None);
+    std::fs::write(dir.path().join("APPEND_SYSTEM.md"), "Answer in haiku.\n").unwrap();
+    assert_eq!(
+        cypher_harness::owner_system_prompt(dir.path()).as_deref(),
+        owner
+    );
     let cmd = harness
         .spawn_command(None, &remembering_child, Some(&prompt))
         .expect("command builds");
@@ -304,6 +339,8 @@ fn run_profiles_spawn_exact_args() {
         memory_prompt: None,
         owner_words: None,
         task_id: None,
+        native_fork: None,
+        one_shot: false,
         profile: RunProfile::Child(ChildRunEnv {
             system_prompt: "You review code.".into(),
             tools: vec!["read".into(), "send_message".into()],
@@ -314,6 +351,8 @@ fn run_profiles_spawn_exact_args() {
             agent: "reviewer".into(),
             child_index: 2,
         }),
+        message_id: None,
+        permission_seed: None,
     };
     let cmd = harness
         .spawn_command(None, &child, Some(&prompt))
@@ -351,6 +390,8 @@ fn run_profiles_spawn_exact_args() {
             memory_prompt: None,
             owner_words: None,
             task_id: None,
+            native_fork: None,
+            one_shot: false,
             profile: RunProfile::Bot(BotRunEnv {
                 bot_id: "bot-1".into(),
                 origin,
@@ -358,6 +399,8 @@ fn run_profiles_spawn_exact_args() {
                 system_prompt: "You are a bot.".into(),
                 workspace_roots: Vec::new(),
             }),
+            message_id: None,
+            permission_seed: None,
         };
         let cmd = harness
             .spawn_command(None, &bot, Some(&prompt))
@@ -409,6 +452,8 @@ fn run_profiles_spawn_exact_args() {
                     memory_prompt: None,
                     owner_words: None,
                     task_id: None,
+                    native_fork: None,
+                    one_shot: false,
                     profile: RunProfile::Bot(BotRunEnv {
                         bot_id: "bot-1".into(),
                         origin: BotOrigin::Owner,
@@ -416,6 +461,8 @@ fn run_profiles_spawn_exact_args() {
                         system_prompt: String::new(),
                         workspace_roots: Vec::new(),
                     }),
+                    message_id: None,
+                    permission_seed: None,
                 },
                 None,
             )
@@ -446,6 +493,8 @@ fn run_profiles_spawn_exact_args() {
                         memory_prompt: None,
                         owner_words: None,
                         task_id: None,
+                        native_fork: None,
+                        one_shot: false,
                         profile: RunProfile::Bot(BotRunEnv {
                             bot_id: "bot-1".into(),
                             origin: BotOrigin::Owner,
@@ -453,6 +502,8 @@ fn run_profiles_spawn_exact_args() {
                             system_prompt: String::new(),
                             workspace_roots: Vec::new(),
                         }),
+                        message_id: None,
+                        permission_seed: None,
                     },
                     None,
                 )
@@ -473,6 +524,8 @@ fn run_profiles_spawn_exact_args() {
         memory_prompt: None,
         owner_words: None,
         task_id: None,
+        native_fork: None,
+        one_shot: false,
         profile: RunProfile::Bot(BotRunEnv {
             bot_id: "bot-1".into(),
             origin: BotOrigin::Peer,
@@ -480,6 +533,8 @@ fn run_profiles_spawn_exact_args() {
             system_prompt: String::new(),
             workspace_roots: Vec::new(),
         }),
+        message_id: None,
+        permission_seed: None,
     };
     let args = args_of(
         &harness
@@ -692,6 +747,8 @@ fn subagents_with_file_tools_can_request_permission() {
             memory_prompt: None,
             owner_words: None,
             task_id: None,
+            native_fork: None,
+            one_shot: false,
             profile: cypher_harness::RunProfile::Child(cypher_harness::ChildRunEnv {
                 system_prompt: String::new(),
                 tools: tools.iter().map(|tool| tool.to_string()).collect(),
@@ -702,6 +759,8 @@ fn subagents_with_file_tools_can_request_permission() {
                 agent: "actor".into(),
                 child_index: 0,
             }),
+            message_id: None,
+            permission_seed: None,
         };
         let cmd = harness
             .spawn_command(None, &host, None)
@@ -897,7 +956,7 @@ async fn models_keep_polling_after_an_extension_only_snapshot() {
         .expect("model discovery after partial snapshot");
     let ids: Vec<_> = models.iter().map(|m| m.id.as_str()).collect();
     assert!(
-        ids.contains(&"claude-bridge/claude-opus-5")
+        ids.contains(&"devin/swe-1")
             && ids.contains(&"mvp-lab/kimi")
             && ids.contains(&"openai/gpt-4o-mini"),
         "{ids:?}"
@@ -919,7 +978,7 @@ async fn models_listed_before_pi_stops_answering_are_kept() {
         .await
         .expect("the models pi listed before it stopped answering");
     let ids: Vec<_> = models.iter().map(|m| m.id.as_str()).collect();
-    assert_eq!(ids, ["claude-bridge/claude-opus-5"]);
+    assert_eq!(ids, ["devin/swe-1"]);
     // Cached: no second probe, which would wait out the bound again.
     let started = std::time::Instant::now();
     assert_eq!(harness.models().await.expect("cached models"), models);
@@ -978,6 +1037,80 @@ async fn compact_builtin_is_intercepted_and_dones_immediately() {
             Some("Context compacted: 150000 → 32000 tokens".into()),
             Some(fixture_session_file()),
         )
+    );
+}
+
+#[tokio::test]
+async fn a_compact_with_nothing_to_compact_is_a_notice_not_a_failed_run() {
+    // Pi refuses `compact` on a session too small to compact (it throws):
+    // the owner gets the quiet notice both runtimes use, the run completes,
+    // and no error or reply text is written (docs/design/commands.md §14.2).
+    let harness = harness();
+    let (controls, _steer, _token) = controls();
+    let events = run_to_end(&harness, request("/compact too small"), controls).await;
+    assert!(
+        events.contains(&AgentEvent::Notice {
+            level: cypher_proto::NoticeLevel::Info,
+            text: cypher_proto::NOTHING_TO_COMPACT.into(),
+        }),
+        "{events:?}"
+    );
+    assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Error { .. } | AgentEvent::TextDelta { .. })),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_parked_compact_with_nothing_to_compact_is_a_notice_and_stays_parked() {
+    let (controls, steer, _token) = controls();
+    let harness = harness();
+    let stream = harness
+        .run(request("scenario:parked-compact-refused"), controls)
+        .await
+        .expect("run starts");
+    let notice = AgentEvent::Notice {
+        level: cypher_proto::NoticeLevel::Info,
+        text: cypher_proto::NOTHING_TO_COMPACT.into(),
+    };
+    let events = tokio::time::timeout(Duration::from_secs(10), async move {
+        let mut events = Vec::new();
+        let mut steer = Some(steer);
+        let mut stream = stream;
+        while let Some(ev) = stream.next().await {
+            let ev = ev.expect("stream event");
+            let first_done = matches!(ev, AgentEvent::Done { .. }) && dones_so_far(&events) == 0;
+            events.push(ev);
+            if first_done && let Some(steer) = &steer {
+                steer
+                    .send(SteerMessage {
+                        prompt: "/compact".into(),
+                        message_id: None,
+                        attachments: Vec::new(),
+                    })
+                    .await
+                    .expect("compact mailbox send");
+            }
+            if dones_so_far(&events) == 2 {
+                steer = None;
+            }
+        }
+        events
+    })
+    .await
+    .expect("run finished in time");
+    assert_eq!(
+        dones(&events),
+        vec![(DoneStatus::Completed, None), (DoneStatus::Completed, None)],
+        "{events:?}"
+    );
+    assert!(events.contains(&notice), "{events:?}");
+    assert!(
+        !events.iter().any(|e| matches!(e, AgentEvent::Error { .. })),
+        "{events:?}"
     );
 }
 
@@ -2791,6 +2924,8 @@ fn a_bot_working_directly_gets_its_roots_and_level() {
         memory_prompt: None,
         owner_words: None,
         task_id: None,
+        native_fork: None,
+        one_shot: false,
         profile: RunProfile::Bot(BotRunEnv {
             bot_id: "bot-1".into(),
             origin: BotOrigin::Owner,
@@ -2798,6 +2933,8 @@ fn a_bot_working_directly_gets_its_roots_and_level() {
             system_prompt: "You are a bot.".into(),
             workspace_roots: vec!["/work/billing".into(), "/work/web app".into()],
         }),
+        message_id: None,
+        permission_seed: None,
     };
     let folder = std::env::temp_dir();
     let request = cypher_proto::RunRequest {

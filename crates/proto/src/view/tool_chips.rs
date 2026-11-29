@@ -106,8 +106,9 @@ fn script_summary(code: &str) -> String {
 }
 
 /// An agent bot's own tools (`crate::BOT_TOOLS`, `BOT_WORK_TOOLS`,
-/// `BOT_SCHEDULE_TOOLS`, `BOT_ACTIVITY_TOOLS`, `BOT_SHORTCUT_TOOLS`, `BOT_NETWORK_TOOLS`) and the memory tools every run
-/// gets (`crate::MEMORY_TOOLS`), by what they do.
+/// `BOT_SCHEDULE_TOOLS`, `BOT_ACTIVITY_TOOLS`, `BOT_SHORTCUT_TOOLS`, `BOT_NETWORK_TOOLS`,
+/// `BOT_DECISION_TOOLS` and a topic's close pass's `finish_topic`) and the
+/// memory tools every run gets (`crate::MEMORY_TOOLS`), by what they do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BotToolKind {
     ListProjects,
@@ -139,6 +140,11 @@ pub enum BotToolKind {
     DeleteShortcut,
     ListConnections,
     AskBot,
+    /// The owner's decisions (docs/design/workspace-segments.md §6).
+    RecordDecision,
+    ListDecisions,
+    /// A topic's close pass ends with its title and summary (§7.4).
+    FinishTopic,
     /// `memory` by its command: `view`, `search`, `create`, `str_replace`
     /// and `insert`, `delete`, `rename`; `Memory` while the command is not
     /// known yet (still streaming) or is one this build does not name.
@@ -171,6 +177,7 @@ impl BotToolKind {
                 | Self::ListActivity
                 | Self::ListShortcuts
                 | Self::ListConnections
+                | Self::ListDecisions
                 | Self::ReadMemory
                 | Self::SearchMemory
                 | Self::Memory
@@ -216,6 +223,9 @@ pub fn bot_tool_kind(call: &crate::ToolCall) -> Option<BotToolKind> {
         "delete_shortcut" => BotToolKind::DeleteShortcut,
         "list_connections" => BotToolKind::ListConnections,
         "ask_bot" => BotToolKind::AskBot,
+        "record_decision" => BotToolKind::RecordDecision,
+        "list_decisions" => BotToolKind::ListDecisions,
+        "finish_topic" => BotToolKind::FinishTopic,
         "memory" => match input
             .as_ref()
             .and_then(|input| input.get("command"))
@@ -334,6 +344,9 @@ fn bot_chip_content(
         BotToolKind::DeleteShortcut => ("Removed a shortcut", String::new()),
         BotToolKind::ListConnections => ("Checked connections", String::new()),
         BotToolKind::AskBot => ("Asked workspace", arg("bot").unwrap_or_default()),
+        BotToolKind::RecordDecision => ("Decision recorded", arg("decision").unwrap_or_default()),
+        BotToolKind::ListDecisions => ("Checked decisions", quoted("query")),
+        BotToolKind::FinishTopic => ("Summarized topic", arg("title").unwrap_or_default()),
         BotToolKind::ReadMemory => ("Read memory", file("path")),
         BotToolKind::SearchMemory => ("Searched memory", quoted("query")),
         BotToolKind::CreateMemory => ("Created memory", file("path")),
@@ -372,6 +385,8 @@ enum BotAction {
     Shortcut,
     Unshortcut,
     Ask,
+    Decision,
+    Summarize,
 }
 
 impl BotAction {
@@ -394,6 +409,8 @@ impl BotAction {
             Self::Shortcut => ("saved a shortcut", "saved {n} shortcuts"),
             Self::Unshortcut => ("removed a shortcut", "removed {n} shortcuts"),
             Self::Ask => ("asked a workspace", "asked workspaces {n} times"),
+            Self::Decision => ("recorded a decision", "recorded {n} decisions"),
+            Self::Summarize => ("summarized the topic", "summarized {n} topics"),
         };
         if n == 1 {
             one.to_string()
@@ -425,6 +442,8 @@ fn bot_action(kind: BotToolKind) -> Option<BotAction> {
         BotToolKind::SaveShortcut => BotAction::Shortcut,
         BotToolKind::DeleteShortcut => BotAction::Unshortcut,
         BotToolKind::AskBot => BotAction::Ask,
+        BotToolKind::RecordDecision => BotAction::Decision,
+        BotToolKind::FinishTopic => BotAction::Summarize,
         _ => return None,
     })
 }
@@ -588,7 +607,8 @@ pub fn work_summary(tools: &[(crate::ToolCall, bool)], thoughts: usize) -> Strin
                 | BotToolKind::ListRoutines
                 | BotToolKind::ListActivity
                 | BotToolKind::ListShortcuts
-                | BotToolKind::ListConnections => listings += 1,
+                | BotToolKind::ListConnections
+                | BotToolKind::ListDecisions => listings += 1,
                 kind => match bot_action(kind) {
                     Some(verb) => *acted.entry(verb).or_default() += 1,
                     None => other += 1,
@@ -917,6 +937,52 @@ mod tests {
                 0
             ),
             "Saved 2 shortcuts · removed a shortcut · looked over your work"
+        );
+    }
+
+    #[test]
+    fn decision_and_topic_tools_read_as_what_they_do() {
+        let chip = |name, input| tool_chip_content(&bot_call(name, input));
+        assert_eq!(
+            chip(
+                "record_decision",
+                serde_json::json!({"decision": " Merge when green\n", "quote": "pr 给 main"})
+            ),
+            ("Decision recorded", "Merge when green".to_string())
+        );
+        assert_eq!(
+            chip("list_decisions", serde_json::json!({"query": "merge"})),
+            ("Checked decisions", "\"merge\"".to_string())
+        );
+        assert_eq!(
+            chip("list_decisions", serde_json::json!({})),
+            ("Checked decisions", String::new())
+        );
+        assert_eq!(
+            chip(
+                "finish_topic",
+                serde_json::json!({"title": "Release prep", "summary": "…"})
+            ),
+            ("Summarized topic", "Release prep".to_string())
+        );
+        let kind = |name| bot_tool_kind(&bot_call(name, serde_json::json!({}))).unwrap();
+        assert!(kind("record_decision").acts() && kind("finish_topic").acts());
+        assert!(!kind("list_decisions").acts());
+        let call = |name: &str| (bot_call(name, serde_json::json!({})), false);
+        assert_eq!(
+            work_summary(
+                &[
+                    call("list_decisions"),
+                    call("record_decision"),
+                    call("record_decision")
+                ],
+                0
+            ),
+            "Recorded 2 decisions · looked over your work"
+        );
+        assert_eq!(
+            work_summary(&[call("read_history"), call("finish_topic")], 0),
+            "Summarized the topic · read 1 session"
         );
     }
 

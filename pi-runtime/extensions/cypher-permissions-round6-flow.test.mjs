@@ -11,12 +11,12 @@ import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { after, test } from "node:test";
 
-import { Permissions } from "./cypher-permissions/core.ts";
-import { commandEffects, nonPathOperands, NON_PATH_OPERANDS } from "./cypher-permissions/effects.ts";
-import { QUANTIFIED, RUNTIME, RUNTIME_OPERANDS, TEST_SOURCES, consumerWords, passes, runtimeKinds, runtimeOperand, testsOf } from "./cypher-permissions/flow.ts";
-import { apiDestroys, DELETING_SUBCOMMAND, typedTargets } from "./cypher-permissions/schema.ts";
-import { homeJoined, literalsOf } from "./cypher-permissions/code.ts";
-import { parseShell, UNKNOWN } from "./cypher-permissions/shell.ts";
+import { Permissions } from "../policy/core.ts";
+import { commandEffects, nonPathOperands, NON_PATH_OPERANDS } from "../policy/effects.ts";
+import { QUANTIFIED, RUNTIME, RUNTIME_OPERANDS, TEST_SOURCES, consumerWords, passes, runtimeKinds, runtimeOperand, testsOf } from "../policy/flow.ts";
+import { apiDestroys, DELETING_SUBCOMMAND, typedTargets } from "../policy/schema.ts";
+import { homeJoined, literalsOf } from "../policy/code.ts";
+import { parseShell, UNKNOWN } from "../policy/shell.ts";
 
 const SEEDS = process.env.PERMISSIONS_SEED ? [Number(process.env.PERMISSIONS_SEED)] : [20261124, 7, 4242];
 function prng(seed) {

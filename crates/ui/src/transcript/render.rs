@@ -252,12 +252,7 @@ impl Transcript {
         let state = self.state.read(cx);
         let now = chrono::Utc::now();
         let chat = chat_id.and_then(|id| state.chats.iter().find(|c| c.id == id));
-        let live = chat_id.is_some_and(|id| {
-            matches!(
-                state.indicator_for(id, now),
-                Indicator::Working | Indicator::AwaitingInput
-            )
-        });
+        let live = chat_id.is_some_and(|id| state.run_live(id, now));
         // The source chat's host must be present: `device_online` treats the
         // local device as trivially online and gives unknown devices the
         // benefit of the doubt, so only a REMOTE host's stale heartbeat
@@ -304,12 +299,7 @@ impl Transcript {
         let state = self.state.read(cx);
         let now = chrono::Utc::now();
         let chat = chat_id.and_then(|id| state.chats.iter().find(|c| c.id == id));
-        let live = chat_id.is_some_and(|id| {
-            matches!(
-                state.indicator_for(id, now),
-                Indicator::Working | Indicator::AwaitingInput
-            )
-        });
+        let live = chat_id.is_some_and(|id| state.run_live(id, now));
         let host_online = chat.is_none_or(|c| state.device_online(&c.device_id, now));
         rewind_gate(
             self.embedded,
@@ -640,6 +630,7 @@ impl Transcript {
             RowKind::MemoryWrite { .. } => self.render_memory_card(&row.id, &row.kind, theme, cx),
             RowKind::BotPost { .. } => self.render_bot_post(&row.id, &row.kind, theme, cx),
             RowKind::BotRoutine { .. } => self.render_bot_routine(&row.id, &row.kind, theme, cx),
+            RowKind::Topic(lead) => self.render_topic(&row.id, lead, theme, cx),
             RowKind::PeerAnswer { header } => peer_answer_header(header, theme),
             RowKind::Worked { label } => worked_rule(label.clone(), theme),
             RowKind::TurnChanges { changes } => {
@@ -1588,6 +1579,8 @@ fn tool_icon_path(call: &ToolCall) -> &'static str {
             | BotToolKind::DeleteShortcut => crate::kit::icons::BOLT,
             BotToolKind::ListConnections | BotToolKind::AskBot => crate::kit::icons::BOT,
             BotToolKind::ListActivity => crate::kit::icons::PULSE,
+            BotToolKind::RecordDecision | BotToolKind::ListDecisions => crate::kit::icons::FLAG,
+            BotToolKind::FinishTopic => crate::kit::icons::DOCUMENT,
         };
     }
     match call {

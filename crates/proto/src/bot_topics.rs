@@ -1,0 +1,772 @@
+//! A workspace chat in topics (docs/design/workspace-segments.md): the index
+//! (`botSegments` rows), the owner's decisions (`botDecisions` rows), the
+//! workspace's topic settings and the pure rules both clients and the engine
+//! share (protocol/vectors/workspace-topics-v1.json).
+//!
+//! A topic is a chat of its own. While it is current, `Bot.chat_id` names it
+//! and its marker's thread is `Main`; once closed its marker reads
+//! [`crate::BotThread::Segment`], which shipped clients decode as `Unknown`
+//! (shown nowhere). Every row here is written by the workspace's host only,
+//! except a decision's two owner fields ([`BotDecision::OWNER_FIELDS`]).
+
+use serde::{Deserialize, Serialize};
+
+use crate::Bot;
+
+pub const KIND_BOT_SEGMENTS: &str = "botSegments";
+pub const KIND_BOT_DECISIONS: &str = "botDecisions";
+
+pub const TOPIC_TITLE_MAX: usize = 120;
+pub const TOPIC_SUMMARY_MAX: usize = 1_500;
+pub const DECISION_TEXT_MAX: usize = 300;
+pub const DECISION_WORDS_MAX: usize = 200;
+pub const DECISIONS_ACTIVE_MAX: usize = 300;
+pub const DEFAULT_IDLE_MINUTES: u32 = 360;
+pub const SOFT_BYTES: u64 = 1 << 20;
+pub const HARD_BYTES: u64 = 4 << 20;
+pub const IDLE_MIN_OWNER_MESSAGES: u32 = 4;
+pub const IDLE_MIN_BYTES: u64 = 64 << 10;
+pub const SOFT_QUIET_MS: i64 = 15 * 60_000;
+/// A migrated range over [`HARD_BYTES`] splits at its largest gap between
+/// owner messages when that gap is at least this long (§9.2 rule 3).
+pub const SPLIT_MIN_GAP_MS: i64 = 30 * 60_000;
+/// The entry id of a topic's opening post: `topic-<segment id>`.
+pub const TOPIC_POST_PREFIX: &str = "topic-";
+
+/// The entry id of the post that opens `segment_id`.
+pub fn topic_post_id(segment_id: &str) -> String {
+    format!("{TOPIC_POST_PREFIX}{segment_id}")
+}
+
+/// One topic of a workspace chat (a `botSegments` row). Host-written only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotSegment {
+    /// The chat id for a whole-doc topic; `<chatId>:<n>` for a range of a legacy doc.
+    pub id: String,
+    pub bot_id: String,
+    /// The doc (chat2 room) that holds it.
+    pub chat_id: String,
+    /// 1-based order in the workspace.
+    pub seq: u32,
+    #[serde(default)]
+    pub state: SegmentState,
+    #[serde(default)]
+    pub reason: SegmentReason,
+    pub opened_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<i64>,
+    /// A legacy doc's range: first and last entry id, inclusive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<SegmentRange>,
+    /// First and last entry times (epoch ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_at: Option<i64>,
+    #[serde(default)]
+    pub entries: u32,
+    #[serde(default)]
+    pub owner_messages: u32,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub summary_state: SummaryState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass: Option<TopicPass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal: Option<SegmentSeal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev: Option<String>,
+    /// Set when it starts closing: the topic after it (a resumed rollover reuses it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+impl BotSegment {
+    /// A range of a legacy doc rather than a whole doc.
+    pub fn is_range(&self) -> bool {
+        self.range.is_some() || self.id != self.chat_id
+    }
+
+    pub fn clamp(&mut self) {
+        self.title = self
+            .title
+            .as_deref()
+            .map(|t| crate::clip(t, TOPIC_TITLE_MAX))
+            .filter(|t| !t.is_empty());
+        self.summary = self
+            .summary
+            .as_deref()
+            .map(|s| crate::clip(s, TOPIC_SUMMARY_MAX))
+            .filter(|s| !s.is_empty());
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SegmentState {
+    #[default]
+    Open,
+    Closing,
+    Closed,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SegmentReason {
+    #[default]
+    First,
+    Idle,
+    Size,
+    Owner,
+    Migration,
+    #[serde(other)]
+    Unknown,
+}
+
+impl SegmentReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::First => "first",
+            Self::Idle => "idle",
+            Self::Size => "size",
+            Self::Owner => "owner",
+            Self::Migration => "migration",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SummaryState {
+    #[default]
+    None,
+    Pending,
+    Running,
+    Done,
+    Fallback,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentRange {
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicPass {
+    pub chat_id: String,
+    pub at: i64,
+    pub attempts: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentSeal {
+    /// Loro frontiers at the close, hex.
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_seq: Option<u64>,
+    pub bytes: u64,
+    pub at: i64,
+}
+
+/// One decision of the owner's (a `botDecisions` row).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotDecision {
+    pub id: String,
+    pub bot_id: String,
+    /// When the owner said it: their message's time.
+    pub at: i64,
+    pub recorded_at: i64,
+    pub text: String,
+    /// The owner's words, verbatim from `entry_id`.
+    pub words: String,
+    #[serde(default)]
+    pub source: DecisionSource,
+    pub segment_id: String,
+    pub chat_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supersedes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+    /// Owner-written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit: Option<DecisionEdit>,
+    /// Owner-written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo: Option<DecisionUndo>,
+}
+
+impl BotDecision {
+    pub const OWNER_FIELDS: &'static [&'static str] = &["edit", "undo"];
+
+    /// What the owner sees and the model is told: their edit, else the text.
+    pub fn shown_text(&self) -> &str {
+        self.edit
+            .as_ref()
+            .map(|e| e.text.as_str())
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or(&self.text)
+    }
+
+    /// Not undone and not superseded.
+    pub fn is_active(&self) -> bool {
+        !self.undo.is_some_and(|u| u.undone) && self.superseded_by.is_none()
+    }
+
+    /// When it stopped being active (its undo, else `None` for a superseded
+    /// one whose successor's time the caller knows).
+    pub fn undone_at(&self) -> Option<i64> {
+        self.undo.filter(|u| u.undone).map(|u| u.at)
+    }
+
+    pub fn clamp(&mut self) {
+        self.text = crate::clip(&self.text, DECISION_TEXT_MAX);
+        self.words = crate::clip(&self.words, DECISION_WORDS_MAX);
+        if let Some(edit) = &mut self.edit {
+            edit.text = crate::clip(&edit.text, DECISION_TEXT_MAX);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DecisionSource {
+    #[default]
+    Agent,
+    Summary,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionEdit {
+    pub text: String,
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionUndo {
+    pub undone: bool,
+    pub at: i64,
+}
+
+/// `Bot.topics`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicSettings {
+    /// 0 = never on idle.
+    #[serde(default = "default_idle_minutes")]
+    pub idle_minutes: u32,
+}
+
+fn default_idle_minutes() -> u32 {
+    DEFAULT_IDLE_MINUTES
+}
+
+impl Default for TopicSettings {
+    fn default() -> Self {
+        Self {
+            idle_minutes: DEFAULT_IDLE_MINUTES,
+        }
+    }
+}
+
+impl TopicSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The idle gap in milliseconds; `None` when the idle trigger is off.
+    pub fn idle_ms(&self) -> Option<i64> {
+        (self.idle_minutes > 0).then(|| i64::from(self.idle_minutes) * 60_000)
+    }
+}
+
+/// What the workspace chat view shows, top to bottom.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimelineItem {
+    /// A closed (or closing) topic's card, by topic id.
+    Card(String),
+    /// The divider before the topic with this id.
+    Divider(String),
+    /// The current topic's transcript (`Bot.chat_id`).
+    Current(String),
+}
+
+/// The workspace chat's timeline: `bot`'s non-open topics by `seq`, a divider before
+/// each topic after the first, then the current chat. No rows: the current chat only.
+/// The current chat's own row is never a card, even while it is closing.
+pub fn timeline(bot: &Bot, segments: &[BotSegment]) -> Vec<TimelineItem> {
+    let mut cards: Vec<&BotSegment> = segments
+        .iter()
+        .filter(|s| s.bot_id == bot.id && s.state != SegmentState::Open && s.id != bot.chat_id)
+        .collect();
+    cards.sort_by(|a, b| a.seq.cmp(&b.seq).then(a.id.cmp(&b.id)));
+    let mut items = Vec::with_capacity(cards.len() * 2 + 1);
+    for (i, card) in cards.iter().enumerate() {
+        if i > 0 {
+            items.push(TimelineItem::Divider(card.id.clone()));
+        }
+        items.push(TimelineItem::Card(card.id.clone()));
+    }
+    if !cards.is_empty() {
+        items.push(TimelineItem::Divider(bot.chat_id.clone()));
+    }
+    items.push(TimelineItem::Current(bot.chat_id.clone()));
+    items
+}
+
+/// A topic card's title: `title`, else "Topic {seq}".
+pub fn card_title(segment: &BotSegment) -> String {
+    match segment.title.as_deref().map(str::trim) {
+        Some(title) if !title.is_empty() => title.to_string(),
+        _ => format!("Topic {}", segment.seq),
+    }
+}
+
+// ── Card and divider wording (vector section `labels`; iOS BotTopics.swift) ──
+
+/// A quiet stretch in its largest unit: "N min", "N h", "N days".
+pub fn topic_quiet_words(ms: i64) -> String {
+    let minutes = (ms / 60_000).max(1);
+    if minutes < 60 {
+        format!("{minutes} min")
+    } else if minutes < 48 * 60 {
+        format!("{} h", minutes / 60)
+    } else {
+        format!("{} days", minutes / (24 * 60))
+    }
+}
+
+/// Why a topic started, in a few words, for the divider before it: "after
+/// 7 h quiet", "the last one grew long", "you started it". `prev` is the
+/// topic before it; an idle start's gap is measured from its last entry
+/// (else its close). A legacy range says its gap only.
+pub fn topic_divider_reason(segment: &BotSegment, prev: Option<&BotSegment>) -> Option<String> {
+    let gap = || {
+        prev.and_then(|p| p.last_at.or(p.closed_at))
+            .filter(|last| segment.opened_at > *last)
+            .map(|last| {
+                format!(
+                    "after {} quiet",
+                    topic_quiet_words(segment.opened_at - last)
+                )
+            })
+    };
+    match segment.reason {
+        SegmentReason::Idle => Some(gap().unwrap_or_else(|| "after a quiet stretch".into())),
+        SegmentReason::Size => Some("the last one grew long".into()),
+        SegmentReason::Owner => Some("you started it".into()),
+        // Ranges of the old chat are cut at its quiet stretches.
+        SegmentReason::Migration => gap(),
+        SegmentReason::First | SegmentReason::Unknown => None,
+    }
+}
+
+fn local_time<Tz: chrono::TimeZone>(ms: i64, tz: &Tz) -> Option<chrono::DateTime<Tz>> {
+    chrono::DateTime::from_timestamp_millis(ms).map(|at| at.with_timezone(tz))
+}
+
+/// A topic's span on its card, in `tz`: "27 Nov 08:40–22:05" within a day,
+/// "26–27 Nov" within a month, "30 Nov – 2 Dec" across months, "27 Nov
+/// 08:40" for one time (or a `last` not after `first`).
+pub fn topic_span<Tz: chrono::TimeZone>(first: i64, last: Option<i64>, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let Some(from) = local_time(first, tz) else {
+        return String::new();
+    };
+    let to = last
+        .filter(|last| *last > first)
+        .and_then(|ms| local_time(ms, tz));
+    let Some(to) = to else {
+        return from.format("%-d %b %H:%M").to_string();
+    };
+    if from.date_naive() == to.date_naive() {
+        format!("{}–{}", from.format("%-d %b %H:%M"), to.format("%H:%M"))
+    } else if from.format("%Y-%m").to_string() == to.format("%Y-%m").to_string() {
+        format!("{}–{}", from.format("%-d"), to.format("%-d %b"))
+    } else {
+        format!("{} – {}", from.format("%-d %b"), to.format("%-d %b"))
+    }
+}
+
+/// The divider's label, in `tz`: "New topic · Thu 28 Nov, 09:12"; "New
+/// topic" with no time (`at` ≤ 0).
+pub fn topic_divider_label<Tz: chrono::TimeZone>(at: i64, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    match local_time(at, tz).filter(|_| at > 0) {
+        Some(at) => format!("New topic · {}", at.format("%a %-d %b, %H:%M")),
+        None => "New topic".into(),
+    }
+}
+
+/// A card's size: "120 messages", "1 message"; none when the row counts none.
+pub fn topic_messages_label(entries: u32) -> Option<String> {
+    match entries {
+        0 => None,
+        1 => Some("1 message".into()),
+        n => Some(format!("{n} messages")),
+    }
+}
+
+/// A card's link to its decisions: "1 decision", "3 decisions".
+pub fn topic_decisions_label(n: usize) -> String {
+    if n == 1 {
+        "1 decision".into()
+    } else {
+        format!("{n} decisions")
+    }
+}
+
+/// `bot_id`'s topics, by `seq`.
+pub fn segments_of<'a>(segments: &'a [BotSegment], bot_id: &str) -> Vec<&'a BotSegment> {
+    let mut mine: Vec<&BotSegment> = segments.iter().filter(|s| s.bot_id == bot_id).collect();
+    mine.sort_by(|a, b| a.seq.cmp(&b.seq).then(a.id.cmp(&b.id)));
+    mine
+}
+
+/// `bot_id`'s active decisions, newest `at` first, ties by id.
+pub fn active_decisions<'a>(decisions: &'a [BotDecision], bot_id: &str) -> Vec<&'a BotDecision> {
+    let mut active: Vec<&BotDecision> = decisions
+        .iter()
+        .filter(|d| d.bot_id == bot_id && d.is_active())
+        .collect();
+    active.sort_by(|a, b| b.at.cmp(&a.at).then(a.id.cmp(&b.id)));
+    active
+}
+
+/// One entry of a legacy doc, as the cut sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CutEntry {
+    pub id: String,
+    pub at: i64,
+    /// An owner message (§3.1).
+    pub owner: bool,
+    pub bytes: u64,
+}
+
+/// One range of the cut: entry indexes, inclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CutRange {
+    pub from: usize,
+    pub to: usize,
+}
+
+/// The cut of §9.2 over a legacy doc's entries:
+/// 1. a boundary before every owner message at least `idle_minutes` after
+///    the previous owner message (everything else stays with the owner
+///    message before it; entries before the first owner message open the
+///    first range);
+/// 2. a range with fewer than [`IDLE_MIN_OWNER_MESSAGES`] owner messages and
+///    under [`IDLE_MIN_BYTES`] merges into the next one (the last into the
+///    one before);
+/// 3. a range over [`HARD_BYTES`] splits before the owner message after its
+///    largest gap of at least [`SPLIT_MIN_GAP_MS`], repeatedly; failing that,
+///    before the owner message nearest its byte midpoint.
+///
+/// `idle_minutes == 0` sets no idle boundary. No entries: no ranges.
+pub fn cut_ranges(entries: &[CutEntry], idle_minutes: u32) -> Vec<CutRange> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let idle_ms = i64::from(idle_minutes) * 60_000;
+    // Rule 1.
+    let mut starts = vec![0usize];
+    let mut last_owner: Option<i64> = None;
+    for (i, entry) in entries.iter().enumerate() {
+        if !entry.owner {
+            continue;
+        }
+        if let Some(prev) = last_owner
+            && idle_ms > 0
+            && entry.at - prev >= idle_ms
+            && i > 0
+        {
+            starts.push(i);
+        }
+        last_owner = Some(entry.at);
+    }
+    let mut ranges: Vec<CutRange> = starts
+        .iter()
+        .enumerate()
+        .map(|(n, &from)| CutRange {
+            from,
+            to: starts.get(n + 1).map_or(entries.len() - 1, |next| next - 1),
+        })
+        .collect();
+    // Rule 2.
+    let small = |r: &CutRange| {
+        let slice = &entries[r.from..=r.to];
+        let owners = slice.iter().filter(|e| e.owner).count() as u32;
+        let bytes: u64 = slice.iter().map(|e| e.bytes).sum();
+        owners < IDLE_MIN_OWNER_MESSAGES && bytes < IDLE_MIN_BYTES
+    };
+    let mut i = 0;
+    while i < ranges.len() {
+        if ranges.len() > 1 && small(&ranges[i]) {
+            if i + 1 < ranges.len() {
+                ranges[i + 1].from = ranges[i].from;
+                ranges.remove(i);
+                continue;
+            }
+            ranges[i - 1].to = ranges[i].to;
+            ranges.remove(i);
+            continue;
+        }
+        i += 1;
+    }
+    // Rule 3.
+    let mut out = Vec::with_capacity(ranges.len());
+    let mut stack: Vec<CutRange> = ranges.into_iter().rev().collect();
+    while let Some(range) = stack.pop() {
+        match split_point(entries, range) {
+            Some(at) => {
+                stack.push(CutRange {
+                    from: at,
+                    to: range.to,
+                });
+                stack.push(CutRange {
+                    from: range.from,
+                    to: at - 1,
+                });
+            }
+            None => out.push(range),
+        }
+    }
+    out
+}
+
+/// Where rule 3 splits `range` (the index the second half starts at), or
+/// `None` when it is small enough or has no owner message to split before.
+fn split_point(entries: &[CutEntry], range: CutRange) -> Option<usize> {
+    let slice = &entries[range.from..=range.to];
+    let total: u64 = slice.iter().map(|e| e.bytes).sum();
+    if total <= HARD_BYTES {
+        return None;
+    }
+    // Owner messages after the range's first entry: a split before one
+    // leaves something on both sides.
+    let owners: Vec<usize> = (range.from + 1..=range.to)
+        .filter(|&i| entries[i].owner)
+        .collect();
+    if owners.is_empty() {
+        return None;
+    }
+    // The largest gap between consecutive owner messages, ≥ 30 min.
+    let mut prev_owner = (range.from..=range.to).find(|&i| entries[i].owner);
+    let mut best: Option<(i64, usize)> = None;
+    for &i in &owners {
+        if let Some(prev) = prev_owner
+            && prev < i
+        {
+            let gap = entries[i].at - entries[prev].at;
+            if gap >= SPLIT_MIN_GAP_MS && best.is_none_or(|(g, _)| gap > g) {
+                best = Some((gap, i));
+            }
+        }
+        prev_owner = Some(i);
+    }
+    if let Some((_, at)) = best {
+        return Some(at);
+    }
+    // Before the owner message nearest the byte midpoint (ties: the earlier).
+    let half = total / 2;
+    let mut offset = 0u64;
+    let mut offsets = Vec::with_capacity(slice.len());
+    for e in slice {
+        offsets.push(offset);
+        offset += e.bytes;
+    }
+    owners
+        .into_iter()
+        .min_by_key(|&i| (offsets[i - range.from].abs_diff(half), i))
+}
+
+/// The text a quote is matched in (§6.2): whitespace runs collapsed to one
+/// space and trimmed, full-width ASCII forms and the ideographic space read
+/// as their ASCII twins, and no space kept beside a CJK character (models
+/// add and drop those freely: "pr给main" quotes "pr 给 main").
+pub fn normalize_quote_text(text: &str) -> String {
+    let mapped: Vec<char> = text
+        .chars()
+        .map(|c| match c {
+            '\u{3000}' => ' ',
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            '\u{2018}' | '\u{2019}' => '\'',
+            '\u{201C}' | '\u{201D}' => '"',
+            c => c,
+        })
+        .collect();
+    let mut collapsed: Vec<char> = Vec::with_capacity(mapped.len());
+    for c in mapped {
+        if c.is_whitespace() {
+            if collapsed.last().is_some_and(|last| *last != ' ') {
+                collapsed.push(' ');
+            }
+        } else {
+            collapsed.push(c);
+        }
+    }
+    while collapsed.last() == Some(&' ') {
+        collapsed.pop();
+    }
+    let mut out = String::with_capacity(collapsed.len());
+    for (i, &c) in collapsed.iter().enumerate() {
+        if c == ' ' {
+            let before = i.checked_sub(1).map(|j| collapsed[j]);
+            let after = collapsed.get(i + 1).copied();
+            if before.is_some_and(is_cjk) || after.is_some_and(is_cjk) {
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A CJK ideograph, kana, hangul or CJK punctuation.
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32,
+        0x2E80..=0x2FFF
+        | 0x3001..=0x303F
+        | 0x3040..=0x30FF
+        | 0x3100..=0x31FF
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF
+        | 0xAC00..=0xD7AF
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE4F
+        | 0xFF61..=0xFF9F
+        | 0x20000..=0x2FA1F)
+}
+
+/// The newest of `messages` (oldest first) that holds `quote`, after
+/// [`normalize_quote_text`] on both. An empty quote matches nothing.
+pub fn find_quote<S: AsRef<str>>(messages: &[S], quote: &str) -> Option<usize> {
+    let needle = normalize_quote_text(quote);
+    if needle.is_empty() {
+        return None;
+    }
+    messages
+        .iter()
+        .rposition(|m| normalize_quote_text(m.as_ref()).contains(&needle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn owner(id: usize, hours: f64) -> CutEntry {
+        CutEntry {
+            id: format!("e{id}"),
+            at: (hours * 3_600_000.0) as i64,
+            owner: true,
+            bytes: 2_000,
+        }
+    }
+
+    #[test]
+    fn a_range_with_one_owner_message_is_never_split() {
+        let entries = vec![
+            CutEntry {
+                bytes: HARD_BYTES * 2,
+                ..owner(0, 0.0)
+            },
+            CutEntry {
+                owner: false,
+                bytes: HARD_BYTES,
+                ..owner(1, 0.1)
+            },
+        ];
+        assert_eq!(cut_ranges(&entries, 360), [CutRange { from: 0, to: 1 }]);
+    }
+
+    #[test]
+    fn idle_off_sets_no_boundary() {
+        let entries: Vec<CutEntry> = (0..8).map(|i| owner(i, i as f64 * 10.0)).collect();
+        assert_eq!(cut_ranges(&entries, 0), [CutRange { from: 0, to: 7 }]);
+        // Eight one-message days merge forward until each range has four.
+        assert_eq!(
+            cut_ranges(&entries, 360),
+            [CutRange { from: 0, to: 3 }, CutRange { from: 4, to: 7 }]
+        );
+    }
+
+    #[test]
+    fn entries_before_the_first_owner_message_open_the_first_range() {
+        let mut entries = vec![CutEntry {
+            owner: false,
+            ..owner(0, 0.0)
+        }];
+        entries.extend((1..=4).map(|i| owner(i, i as f64)));
+        entries.extend((5..=8).map(|i| owner(i, 20.0 + i as f64)));
+        assert_eq!(
+            cut_ranges(&entries, 360),
+            [CutRange { from: 0, to: 4 }, CutRange { from: 5, to: 8 }]
+        );
+    }
+
+    #[test]
+    fn decisions_read_their_owner_fields() {
+        let mut d = BotDecision {
+            id: "d".into(),
+            bot_id: "b".into(),
+            at: 1,
+            recorded_at: 2,
+            text: "t".repeat(DECISION_TEXT_MAX + 5),
+            words: "w".into(),
+            source: DecisionSource::Agent,
+            segment_id: "c".into(),
+            chat_id: "c".into(),
+            entry_id: None,
+            supersedes: vec![],
+            superseded_by: None,
+            edit: Some(DecisionEdit {
+                text: "  ".into(),
+                at: 3,
+            }),
+            undo: None,
+        };
+        d.clamp();
+        assert_eq!(d.text.chars().count(), DECISION_TEXT_MAX);
+        assert_eq!(d.shown_text(), d.text, "a blank edit shows the text");
+        assert!(d.is_active());
+        d.undo = Some(DecisionUndo {
+            undone: true,
+            at: 4,
+        });
+        assert!(!d.is_active());
+        assert_eq!(d.undone_at(), Some(4));
+    }
+
+    #[test]
+    fn topic_settings_default_and_off() {
+        let parsed: TopicSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(parsed.is_default());
+        assert_eq!(parsed.idle_ms(), Some(360 * 60_000));
+        assert_eq!(TopicSettings { idle_minutes: 0 }.idle_ms(), None);
+    }
+}

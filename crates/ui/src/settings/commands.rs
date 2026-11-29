@@ -8,6 +8,15 @@
 //! configure what a Settings page already covers behind each group's
 //! collapsed "Advanced" row. The shown names are a device-local preference in
 //! `ui-settings.json`; a hidden command still runs if typed.
+//!
+//! "Your commands" on top (docs/design/commands.md §5.4,
+//! `custom_commands.rs`) lists and edits the owner's custom commands, which
+//! every chat offers; the switches below don't apply to them.
+//!
+//! A host with the engine's command table (docs/design/commands.md §2.7)
+//! lists Cypher's commands under the table's groups and its Pi Runtime's own
+//! commands outside the table under "Pi only": turned on, they show in Pi
+//! chats' menus.
 
 use std::collections::HashSet;
 
@@ -19,6 +28,7 @@ use gpui::{
 use cypher_proto::{HarnessId, SlashCommand};
 use cypher_rpc::methods;
 
+use super::custom_commands::CustomCommandsControl;
 use super::device_target::DeviceTarget;
 use crate::kit::icons;
 use crate::kit::popover::{self, Loadable};
@@ -44,6 +54,8 @@ pub struct CommandsPage {
     /// Groups whose "Advanced" row the user expanded (page-local).
     advanced_open: HashSet<CommandGroup>,
     load_task: Option<Task<()>>,
+    /// "Your commands" (docs/design/commands.md §5.4): the owner's custom commands.
+    custom: Entity<CustomCommandsControl>,
 }
 
 impl EventEmitter<CommandsEvent> for CommandsPage {}
@@ -70,7 +82,9 @@ impl CommandsPage {
             cx.observe_global::<crate::pickers::HarnessCatalogChanged>(|page: &mut Self, cx| {
                 page.load(cx)
             });
+        let custom = cx.new(|cx| CustomCommandsControl::new(state.clone(), cx));
         let mut page = Self {
+            custom,
             state,
             target,
             generation,
@@ -103,7 +117,7 @@ impl CommandsPage {
                 .client()
                 .call(
                     methods::LIST_COMMANDS,
-                    ticket.params(serde_json::json!({ "harness": HarnessId::Pi })),
+                    ticket.params(serde_json::json!({ "harness": HarnessId::Pi, "table": 1 })),
                 )
                 .await;
             this.update(cx, |page, cx| {
@@ -330,6 +344,21 @@ impl CommandsPage {
     }
 }
 
+/// An owner's custom command row (the table lists them; this page edits them in their own card).
+fn is_custom(command: &SlashCommand) -> bool {
+    command.kind == Some(cypher_proto::CommandKind::Custom)
+}
+
+/// Where a command sits on this page: a Pi command outside the command
+/// table under "Pi only", a table row under its group, an older host's
+/// command by its name.
+fn page_group(command: &SlashCommand) -> CommandGroup {
+    if command.kind == Some(cypher_proto::CommandKind::Private) {
+        return CommandGroup::PiOnly;
+    }
+    crate::composer::slash_menu::command_group(command)
+}
+
 impl Render for CommandsPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
@@ -370,13 +399,21 @@ impl Render for CommandsPage {
             Loadable::Ready(commands) => div()
                 .flex()
                 .flex_col()
-                .children(CommandGroup::ALL.into_iter().filter_map(|group| {
-                    let members: Vec<&SlashCommand> = commands
-                        .iter()
-                        .filter(|command| placement(&command.name).group == group)
-                        .collect();
-                    (!members.is_empty()).then(|| self.group_card(group, &members, &theme, cx))
-                }))
+                .children(
+                    CommandGroup::ALL
+                        .into_iter()
+                        .chain([CommandGroup::PiOnly])
+                        .filter_map(|group| {
+                            // Custom commands have their own card above.
+                            let members: Vec<&SlashCommand> = commands
+                                .iter()
+                                .filter(|command| !is_custom(command))
+                                .filter(|command| page_group(command) == group)
+                                .collect();
+                            (!members.is_empty())
+                                .then(|| self.group_card(group, &members, &theme, cx))
+                        }),
+                )
                 .into_any_element(),
         };
 
@@ -384,7 +421,7 @@ impl Render for CommandsPage {
             Loadable::Ready(commands) => Some(
                 commands
                     .iter()
-                    .filter(|command| shows(&self.shown, &command.name))
+                    .filter(|command| !is_custom(command) && shows(&self.shown, &command.name))
                     .count(),
             ),
             _ => None,
@@ -405,6 +442,7 @@ impl Render for CommandsPage {
                         .max_w(px(560.0))
                         .line_height(px(20.0)),
                     )
+                    .child(div().mt(px(20.0)).child(self.custom.clone()))
                     .when_some(self.target.read(cx).unavailable(cx), |el, error|
                         el.child(widgets::warning_strip(&theme, error)))
                     .child(body),

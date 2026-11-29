@@ -78,6 +78,10 @@ pub const BOT_ACTIVITY_TOOLS: [&str; 1] = ["list_activity"];
 /// Shortcut tools: the workspace chat's only (shortcuts are made by asking).
 pub const BOT_SHORTCUT_TOOLS: [&str; 3] = ["list_shortcuts", "save_shortcut", "delete_shortcut"];
 
+/// Decision tools (docs/design/workspace-segments.md §6), the workspace's
+/// own chat only (and its topics' close passes).
+pub const BOT_DECISION_TOOLS: [&str; 2] = ["record_decision", "list_decisions"];
+
 /// Network tools (P4), owner threads only.
 pub const BOT_NETWORK_TOOLS: [&str; 2] = ["list_connections", "ask_bot"];
 
@@ -95,7 +99,9 @@ pub struct Bot {
     pub color: Option<String>,
     /// The engine that runs the bot. Fixed at creation.
     pub host_device_id: String,
-    /// The bot's own conversation, hosted on `host_device_id`.
+    /// The bot's own conversation, hosted on `host_device_id`: its current
+    /// topic (docs/design/workspace-segments.md §4.2), written only by the
+    /// host at a rollover. Clients never write it.
     pub chat_id: String,
     /// The owner's standing instructions, appended to the bot's system prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -117,6 +123,9 @@ pub struct Bot {
     /// its own chat.
     #[serde(default, skip_serializing_if = "crate::SessionChoice::is_empty")]
     pub session_choice: crate::SessionChoice,
+    /// When its chat starts a new topic (docs/design/workspace-segments.md).
+    #[serde(default, skip_serializing_if = "crate::TopicSettings::is_default")]
+    pub topics: crate::TopicSettings,
 }
 
 impl Bot {
@@ -432,6 +441,7 @@ mod tests {
             bot: None,
             memory: None,
             started_by: None,
+            runtime: None,
         }
     }
 

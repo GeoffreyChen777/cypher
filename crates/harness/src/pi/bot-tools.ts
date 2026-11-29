@@ -4,6 +4,13 @@
 // (cypher_proto::BOT_TOOLS). Every tool is a thin call to the engine's
 // `BotTool` RPC: the engine resolves the bot from CYPHER_CHAT_ID, enforces
 // its scope and formats the answer, so nothing here decides what is visible.
+//
+// The tools follow the shared tool module's shape (pi-runtime/tools/tool.ts,
+// docs/design/runtimes.md §6.1): each descriptor carries its handler and
+// `readOnly`, and `registerPi` below is the Pi adapter. This file ships with
+// the desktop app, not the Runtime, so it keeps its own copy of the few lines
+// it needs instead of importing the Runtime's module: neither depends on the
+// other's version.
 import { pathToFileURL } from "node:url";
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -90,6 +97,10 @@ export const PLAN_LIMITS = {
   PLAN_TIME_LIMIT_MAX_MINUTES: 4_320,
   PROMPT_MAX: 4_000,
   LEVEL_QUOTE_MAX: 300,
+  DECISION_TEXT_MAX: 300,
+  DECISION_WORDS_MAX: 200,
+  TOPIC_TITLE_MAX: 120,
+  TOPIC_SUMMARY_MAX: 1_500,
 } as const;
 const L = PLAN_LIMITS;
 /** A cap as the descriptions write it: 30,000. */
@@ -117,6 +128,19 @@ type ToolDef = {
   timeoutMs?: number;
   /** Pi's exposure; `model-only` keeps the tool out of codemode scripts. */
   exposure?: "model-only";
+};
+
+/** A tool's result, as Pi and MCP both read it (pi-runtime/tools/tool.ts `ToolResult`). */
+type ToolResult = { content: { type: "text"; text: string }[]; details?: unknown; isError?: boolean };
+
+/** One call (pi-runtime/tools/tool.ts `ToolCall`); the engine knows the chat from CYPHER_CHAT_ID. */
+type ToolCall = { signal?: AbortSignal; progress?: (update: ToolResult) => void; toolUseId: string; chat?: unknown };
+
+/** A bot tool in the shared module's shape (pi-runtime/tools/tool.ts `CypherTool`). */
+export type BotTool = ToolDef & {
+  /** Only reads, so it may run beside other calls (the SDK adapter's `readOnlyHint`, §6.1). */
+  readOnly?: boolean;
+  handler(args: unknown, call: ToolCall): Promise<ToolResult>;
 };
 
 // Every bot tool is registered; the run's `--tools` allowlist (decided by the
@@ -284,6 +308,12 @@ const TOOLS: ToolDef[] = [
       worktree: Type.Optional(Type.Boolean({ description: "Start it in a new worktree made by this call, instead of cwd (default off)" })),
       branch: Type.Optional(Type.String({ description: "worktree only: the base branch or ref (default: the checkout's current HEAD)" })),
       branch_name: Type.Optional(Type.String({ description: "worktree only: the new branch's name (default: generated)" })),
+      goal: Type.Optional(
+        Type.Boolean({
+          description:
+            "Run the prompt as the session's goal: Cypher keeps the session working on it, turn after turn, until it completes or reports a blocker (default off; the session must be on this workspace's device)",
+        }),
+      ),
       ...choiceFields("the step's, else the workspace's for sessions, else yours"),
     }),
     timeoutMs: 11 * 60_000,
@@ -463,6 +493,38 @@ const TOOLS: ToolDef[] = [
   },
   // ── end shortcuts ──
 
+  // ── decisions and topics (docs/design/workspace-segments.md §6, §7.4) ──
+  {
+    name: "record_decision",
+    label: "Decision recorded",
+    description:
+      "Record something your owner decided that should hold later: an option they picked, a go-ahead, a correction (\"not like that, do X\"), a standing rule. Quote their own words: `quote` is checked against what they wrote in this topic, and anything else (your words, a plan's brief, a notice, a tool result, another workspace's answer) is refused. When it replaces an earlier decision of theirs, name it in `supersedes` (list_decisions shows the ids). Decisions are shown to you in every later topic and on your owner's Decisions page.",
+    parameters: Type.Object({
+      decision: Type.String({ maxLength: L.DECISION_TEXT_MAX, description: `The decision in one sentence, at most ${n(L.DECISION_TEXT_MAX)} characters` }),
+      quote: Type.String({ maxLength: L.DECISION_WORDS_MAX, description: `Your owner's own words it rests on, copied from their message, at most ${n(L.DECISION_WORDS_MAX)} characters` }),
+      supersedes: Type.Optional(Type.Array(Type.String(), { description: "Ids of earlier decisions this one replaces" })),
+    }),
+  },
+  {
+    name: "list_decisions",
+    label: "Checked decisions",
+    description: "List your owner's decisions with their ids, newest first: all of them, not only the ones shown to you under \"Where things stand\".",
+    parameters: Type.Object({
+      query: Type.Optional(Type.String({ description: "Only decisions whose text or words contain this" })),
+      includeInactive: Type.Optional(Type.Boolean({ description: "Also the ones undone or replaced" })),
+    }),
+  },
+  {
+    name: "finish_topic",
+    label: "Summarized topic",
+    description: "End this close pass with the topic's title and summary, which its card in the chat shows.",
+    parameters: Type.Object({
+      title: Type.String({ maxLength: L.TOPIC_TITLE_MAX, description: `A short title, at most ${n(L.TOPIC_TITLE_MAX)} characters` }),
+      summary: Type.String({ maxLength: L.TOPIC_SUMMARY_MAX, description: `What was discussed and decided, what got done, what was left open; at most ${n(L.TOPIC_SUMMARY_MAX)} characters` }),
+    }),
+  },
+  // ── end decisions and topics ──
+
   // ── network (P4): connections, ask_bot ──
   {
     name: "list_connections",
@@ -492,7 +554,7 @@ const TOOLS: ToolDef[] = [
 
 // ── work directly (P2): workspace roots and the direct-tool gate ──
 
-/** The permission extension's root entry (pi-runtime cypher-permissions/grants.ts). */
+/** The permission extension's root entry (pi-runtime/policy/grants.ts). */
 const ROOT_ENTRY = "cypher-permissions.root";
 /** Pi's own tools a bot gets with Work directly (cypher_proto::BOT_DIRECT_TOOLS). */
 const DIRECT_TOOLS = new Set(["bash", "read", "write", "edit", "grep", "find", "ls", "request_permission"]);
@@ -568,20 +630,51 @@ function workDirectly(pi: ExtensionAPI): void {
 
 // ── end work directly ──
 
+/** The bot tools that only read (and wait on what they read): they may run beside other calls. */
+const READ_ONLY = new Set([
+  "list_projects",
+  "list_sessions",
+  "session_activity",
+  "search_sessions",
+  "read_session",
+  "project_git",
+  "list_work",
+  "get_work",
+  "wait_for_session",
+  "list_routines",
+  "list_activity",
+  "list_shortcuts",
+  "list_decisions",
+  "list_connections",
+]);
+
+/** Every bot tool with its handler: one `BotTool` call to the engine. */
+export const BOT_TOOL_DESCRIPTORS: BotTool[] = TOOLS.map((tool) => ({
+  ...tool,
+  ...(READ_ONLY.has(tool.name) ? { readOnly: true } : {}),
+  async handler(args: unknown, { toolUseId }: ToolCall): Promise<ToolResult> {
+    try {
+      const answer = await botTool(tool.name, args ?? {}, tool.timeoutMs, toolUseId);
+      return answer.isError ? failure(answer.text) : text(answer.text);
+    } catch (error) {
+      return failure(`${tool.label} failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  },
+}));
+
+/** The Pi adapter (as pi-runtime/tools/pi.ts): the descriptor's model-facing fields, and `execute` calling its handler. */
+function registerPi(pi: ExtensionAPI, tools: readonly BotTool[]): void {
+  for (const { handler, readOnly: _readOnly, ...definition } of tools) {
+    pi.registerTool({
+      ...definition,
+      execute: (id: string, params: unknown, signal?: AbortSignal, onUpdate?: (update: ToolResult) => void) =>
+        handler(params, { signal, progress: onUpdate, toolUseId: id }),
+    } as any);
+  }
+}
+
 export default function cypherBotTools(pi: ExtensionAPI): void {
   if (!process.env.CYPHER_BOT_ID) return;
   workDirectly(pi);
-  for (const tool of TOOLS) {
-    pi.registerTool({
-      ...tool,
-      execute: async (id: string, params: unknown) => {
-        try {
-          const answer = await botTool(tool.name, params ?? {}, tool.timeoutMs, id);
-          return answer.isError ? failure(answer.text) : text(answer.text);
-        } catch (error) {
-          return failure(`${tool.label} failed: ${error instanceof Error ? error.message : String(error)}`);
-        }
-      },
-    } as any);
-  }
+  registerPi(pi, BOT_TOOL_DESCRIPTORS);
 }

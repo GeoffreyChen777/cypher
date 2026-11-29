@@ -7,12 +7,9 @@ impl Composer {
     /// are the cancel signal on the wire, so Enter and the primary button
     /// both wait for a pick or typed text (an optional comment may be blank).
     pub(super) fn wizard_ready(&self, cx: &App) -> bool {
-        self.wizard.as_ref().is_some_and(|wizard| {
-            let optional = wizard
-                .current()
-                .is_some_and(|q| optional_comment_copy(&q.header, &q.question).is_some());
-            optional || wizard.page_has_pick() || !self.input.read(cx).is_empty()
-        })
+        self.wizard
+            .as_ref()
+            .is_some_and(|wizard| wizard.ready(self.input.read(cx).text()))
     }
 
     /// What the context gauge shows: the selected session's latest
@@ -30,11 +27,9 @@ impl Composer {
         let state = self.state.read(cx);
         let chat_id = state.selected_chat.as_deref()?;
         let usage = state.session_for(chat_id)?.context_usage?;
-        let busy = matches!(
-            state.indicator_for(chat_id, chrono::Utc::now()),
-            crate::state::Indicator::Working | crate::state::Indicator::AwaitingInput
-        );
-        let compactable = matches!(pickers.effective_harness(cx), Some(HarnessId::Pi));
+        let busy = state.run_live(chat_id, chrono::Utc::now());
+        let compactable =
+            context_ring::compactable(state.selected_chat_row(), pickers.effective_harness(cx));
         Some(context_ring::RingReading {
             usage,
             compactable,
@@ -218,6 +213,7 @@ impl Render for Composer {
         );
         let wizard_active = self.wizard.is_some();
         self.close_unfocused_popups(wizard_active, window, cx);
+        self.sync_goal_watch(cx);
         let mode = self.button_mode(cx);
         let layout = self.update_layout_mode(cx);
         let container = self.render_notices(mode, wide, &theme, cx);
@@ -504,6 +500,11 @@ impl Composer {
             .when_some(failure, |el, message| {
                 el.child(failure_notice(message, theme, cx))
             });
+        // The chat's goal, above everything that belongs to this message.
+        let container = match self.render_goal_strip(theme, cx) {
+            Some(strip) => container.child(strip),
+            None => container,
+        };
         let container = container.when_some(failed_delivery, |el, failed| {
             el.child(delivery_failure_notice(failed, theme, cx))
         });

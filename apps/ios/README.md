@@ -33,8 +33,12 @@ on the phone.** TLS relay transport is used; this is not end-to-end encryption.
   session's, or in another project, a quick chat, or a new project.
   `Space`/`spaceId` remain the shared wire-schema names — no schema
   migration.
-- **Pi-only:** new sessions use Pi. Existing non-Pi sessions remain readable
-  but cannot be driven from the mobile composer. The engine's mock harness
+- **Pi-only:** new sessions use Pi. A chat its host runs on the native
+  Claude runtime (`claude-code` marked `runtime: "claude-sdk"`) is driven
+  like a Pi one: send, steer, Stop, answers, model and effort, comments
+  (`Chat.isControllable`, `protocol/vectors/chat-controls-v1.json`), fork
+  and restart; side chats stay Pi-only. Other (legacy) sessions remain
+  readable but cannot be driven from the mobile composer. The engine's mock harness
   is test infrastructure, not a selectable agent.
 - **Target-device catalogs:** installed/enabled Pi and available models are
   read from that project's engine. One composer chip shows the model and its

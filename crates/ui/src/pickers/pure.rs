@@ -395,6 +395,68 @@ pub fn normalize_model_rows(models: Vec<Model>) -> Vec<Model> {
         .collect()
 }
 
+/// The Claude subscription's provider id in the host's Pi catalog: its rows
+/// are `claude-bridge/<Claude Code model id>`, the Claude runtime's own
+/// models under the name every shipped client knows (docs/design/runtimes.md
+/// §15.14).
+pub const CLAUDE_SUBSCRIPTION_PROVIDER: &str = cypher_proto::CLAUDE_SUBSCRIPTION_PROVIDER;
+
+/// A `claude-code` chat's models (docs/design/runtimes.md §15.6, §15.14;
+/// `protocol/vectors/native-claude-models-v1.json`): the Pi catalog's
+/// Claude-subscription rows (which the host lists from the Claude runtime's
+/// own list) under the Claude Code ids their rows name, with label,
+/// description, ladder and options unchanged. A native chat thus shows the
+/// same name and effort chip as a new chat's pick of that model.
+pub fn native_claude_models(pi_models: &[Model]) -> Vec<Model> {
+    pi_models
+        .iter()
+        .filter_map(|model| {
+            let id = model
+                .id
+                .strip_prefix(CLAUDE_SUBSCRIPTION_PROVIDER)?
+                .strip_prefix('/')
+                .filter(|id| !id.is_empty() && !id.contains('/'))?;
+            Some(Model {
+                id: id.to_string(),
+                ..model.clone()
+            })
+        })
+        .collect()
+}
+
+/// Where a pick from the host's catalog lands for a committed chat whose
+/// harness is `chat` (`protocol/vectors/native-claude-models-v1.json`
+/// `picks`): a Claude chat lists the whole Pi catalog, its Claude
+/// subscription rows under their Claude Code ids (it stays on the Claude
+/// runtime) and every other row as Pi's (its next send hands it off to Pi,
+/// docs/design/runtimes.md §8). Any other chat keeps the row as listed (a
+/// Pi chat's Claude-subscription pick is moved by the host).
+pub fn chat_pick(chat: HarnessId, row_harness: HarnessId, id: &str) -> (HarnessId, String) {
+    if chat == HarnessId::ClaudeCode && row_harness == HarnessId::Pi {
+        return match cypher_proto::claude_subscription_model(id) {
+            Some(native) => (HarnessId::ClaudeCode, native.to_string()),
+            None => (HarnessId::Pi, id.to_string()),
+        };
+    }
+    (row_harness, id.to_string())
+}
+
+/// The rail's entry for a `claude-code` chat: the engine never lists that
+/// harness (its slot is hidden), but its chats have models
+/// ([`native_claude_models`]). No ladder of its own: each model row carries
+/// its Pi twin's, so a ladder-less model gets no effort chip, as on Pi.
+pub fn claude_chat_descriptor() -> HarnessDescriptor {
+    HarnessDescriptor {
+        id: HarnessId::ClaudeCode,
+        name: "Claude".into(),
+        supports_steering: true,
+        steering_mode: cypher_proto::SteeringMode::StepBoundary,
+        reasoning_levels: Vec::new(),
+        installed: true,
+        enabled: Some(true),
+    }
+}
+
 pub fn harness_brand_icon(harness: HarnessId) -> (&'static str, Option<gpui::Hsla>) {
     match harness {
         HarnessId::ClaudeCode | HarnessId::Mock => (
@@ -453,4 +515,20 @@ pub(super) fn offered_harnesses_impl(
         .cloned()
         .collect();
     if offered.is_empty() { visible } else { offered }
+}
+
+/// The model list's heading: the viewed provider's name over its plain list
+/// (the rail shows marks only), so a native Claude chat's one group reads
+/// "Claude subscription" as on iOS, whose single-provider card is headed by
+/// the group's name. A search or the favorites mixes providers and names
+/// each row's in its subline instead.
+pub fn model_list_heading(
+    searching: bool,
+    favorites_view: bool,
+    viewed_provider: Option<&str>,
+) -> Option<SharedString> {
+    if searching || favorites_view {
+        return None;
+    }
+    viewed_provider.map(provider_display_name)
 }

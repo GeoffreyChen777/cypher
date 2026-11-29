@@ -1,0 +1,1479 @@
+{
+ "version": 1,
+ "about": "Workspace chat topics (docs/design/workspace-segments.md): rows, timeline, decisions, search hits, the migration cut, quote matching. `rows`: registry rows as written (kind + fields) and what a reader derives (`cardTitle` = cypher_proto::card_title, `state`/`reason`/`summaryState` as decoded, unknown values read `unknown`; `shownText` = BotDecision::shown_text, `active` = is_active). `threads`: a chat row's `bot` marker (`shippedReadsAs`: what desktop 0.4.10 / iOS 52 decode it as). `posts`: a `post` part whose `from` is a topic post: new clients draw a divider for `divider` and not the text. `timeline`: cypher_proto::timeline over `bot` and `segments` (`[kind, id]` items: card, divider, current). `decisionsOrder`: active_decisions ids. `searchHits`: one SearchWorkspaceHistory hit and where a client opens it (`open`: the chat to load; `range`: the legacy range's entry bounds when the topic is one, from its row in `rows`; `scrollTo`: the entry). `cut`: cut_ranges over `entries` (epoch-ms `at`, `owner`, `bytes`) with `idleMinutes`, as inclusive `[from, to]` entry indexes. `quotes`: find_quote over `messages` (oldest first): the index of the newest message holding `quote` after normalize_quote_text (whitespace collapsed, full-width ASCII and the ideographic space as ASCII, no space beside a CJK character), or null. `labels`: the words a card and a divider say, in the owner's time zone (`utcOffsetMinutes`): `quiet` = topic_quiet_words, `spans` = topic_span (first, last), `dividers` = topic_divider_label, `reasons` = topic_divider_reason (the topic's row and the one before it, or null), `counts` = topic_messages_label (`messages`; null = no size shown) and topic_decisions_label (`decisions`). Readers: crates/proto/tests/topics_vectors.rs (every section, plus the shipped decoders), the desktop's topics_vectors test, iOS TopicsVectorTests.",
+ "rows": [
+  {
+   "name": "closed topic with summary",
+   "kind": "botSegments",
+   "fields": {
+    "id": "c1",
+    "botId": "b",
+    "chatId": "c1",
+    "seq": 1,
+    "state": "closed",
+    "reason": "idle",
+    "openedAt": 1764200000000,
+    "closedAt": 1764260000000,
+    "entries": 120,
+    "ownerMessages": 14,
+    "bytes": 412000,
+    "title": "Release prep",
+    "summary": "Prepared 0.4.11: notes, the PR, the checks.",
+    "summaryState": "done",
+    "seal": {
+     "version": "ab12",
+     "checkpointSeq": 812,
+     "bytes": 412000,
+     "at": 1764260000000
+    },
+    "next": "c2"
+   },
+   "expect": {
+    "cardTitle": "Release prep",
+    "state": "closed"
+   }
+  },
+  {
+   "name": "legacy range, no summary yet",
+   "kind": "botSegments",
+   "fields": {
+    "id": "x0:3",
+    "botId": "b",
+    "chatId": "x0",
+    "seq": 3,
+    "state": "closed",
+    "reason": "migration",
+    "openedAt": 1763000000000,
+    "range": {
+     "from": "m-200",
+     "to": "m-311"
+    },
+    "summaryState": "pending"
+   },
+   "expect": {
+    "cardTitle": "Topic 3",
+    "state": "closed",
+    "reason": "migration",
+    "summaryState": "pending"
+   }
+  },
+  {
+   "name": "the open topic",
+   "kind": "botSegments",
+   "fields": {
+    "id": "c2",
+    "botId": "b",
+    "chatId": "c2",
+    "seq": 2,
+    "state": "open",
+    "reason": "idle",
+    "openedAt": 1764260000000,
+    "prev": "c1"
+   },
+   "expect": {
+    "cardTitle": "Topic 2",
+    "state": "open",
+    "reason": "idle",
+    "summaryState": "none"
+   }
+  },
+  {
+   "name": "unknown future values",
+   "kind": "botSegments",
+   "fields": {
+    "id": "c9",
+    "botId": "b",
+    "chatId": "c9",
+    "seq": 9,
+    "state": "frozen",
+    "reason": "weekly",
+    "openedAt": 1,
+    "summaryState": "queued",
+    "newField": 1
+   },
+   "expect": {
+    "state": "unknown",
+    "reason": "unknown",
+    "summaryState": "unknown",
+    "cardTitle": "Topic 9"
+   }
+  },
+  {
+   "name": "decision edited",
+   "kind": "botDecisions",
+   "fields": {
+    "id": "d1",
+    "botId": "b",
+    "at": 10,
+    "recordedAt": 11,
+    "text": "Merge when green",
+    "words": "pr 给 main 没问题合并",
+    "source": "agent",
+    "segmentId": "c2",
+    "chatId": "c2",
+    "entryId": "m-9",
+    "edit": {
+     "text": "Merge when green, then release",
+     "at": 20
+    }
+   },
+   "expect": {
+    "shownText": "Merge when green, then release",
+    "active": true
+   }
+  },
+  {
+   "name": "decision undone",
+   "kind": "botDecisions",
+   "fields": {
+    "id": "d2",
+    "botId": "b",
+    "at": 12,
+    "recordedAt": 13,
+    "text": "Use idle 3 h",
+    "words": "3 小时",
+    "segmentId": "c2",
+    "chatId": "c2",
+    "undo": {
+     "undone": true,
+     "at": 30
+    }
+   },
+   "expect": {
+    "shownText": "Use idle 3 h",
+    "active": false
+   }
+  },
+  {
+   "name": "decision restored",
+   "kind": "botDecisions",
+   "fields": {
+    "id": "d3",
+    "botId": "b",
+    "at": 14,
+    "recordedAt": 15,
+    "text": "t",
+    "words": "w",
+    "segmentId": "c2",
+    "chatId": "c2",
+    "undo": {
+     "undone": false,
+     "at": 31
+    }
+   },
+   "expect": {
+    "shownText": "t",
+    "active": true
+   }
+  },
+  {
+   "name": "decision superseded",
+   "kind": "botDecisions",
+   "fields": {
+    "id": "d4",
+    "botId": "b",
+    "at": 16,
+    "recordedAt": 17,
+    "text": "t",
+    "words": "w",
+    "segmentId": "c2",
+    "chatId": "c2",
+    "supersededBy": "d5"
+   },
+   "expect": {
+    "shownText": "t",
+    "active": false
+   }
+  },
+  {
+   "name": "decision from a close pass, unknown future source",
+   "kind": "botDecisions",
+   "fields": {
+    "id": "d5",
+    "botId": "b",
+    "at": 18,
+    "recordedAt": 19,
+    "text": "t2",
+    "words": "w2",
+    "source": "reviewer",
+    "segmentId": "x0:3",
+    "chatId": "x0",
+    "supersedes": [
+     "d4"
+    ]
+   },
+   "expect": {
+    "shownText": "t2",
+    "active": true,
+    "source": "unknown"
+   }
+  }
+ ],
+ "threads": [
+  {
+   "name": "closed topic marker",
+   "bot": {
+    "botId": "b",
+    "origin": "owner",
+    "thread": {
+     "kind": "segment"
+    }
+   },
+   "expect": {
+    "thread": "segment",
+    "isMain": false,
+    "isOwnerChat": false,
+    "isBotThread": true,
+    "shippedReadsAs": "unknown"
+   }
+  },
+  {
+   "name": "the current topic's marker",
+   "bot": {
+    "botId": "b",
+    "origin": "owner"
+   },
+   "expect": {
+    "thread": "main",
+    "isMain": true,
+    "isOwnerChat": true,
+    "isBotThread": true,
+    "shippedReadsAs": "main"
+   }
+  }
+ ],
+ "posts": [
+  {
+   "name": "topic post",
+   "part": {
+    "id": "topic-c2",
+    "kind": "post",
+    "text": "New topic. The earlier conversation is in this workspace's history; the latest Cypher shows it here.",
+    "from": {
+     "kind": "topic",
+     "segmentId": "c2",
+     "prevSegmentId": "c1",
+     "reason": "idle"
+    }
+   },
+   "expect": {
+    "divider": "c2",
+    "showText": false,
+    "shippedReadsAs": "unknown"
+   }
+  },
+  {
+   "name": "first topic post after a migration",
+   "part": {
+    "id": "topic-c7",
+    "kind": "post",
+    "text": "New topic.",
+    "from": {
+     "kind": "topic",
+     "segmentId": "c7",
+     "prevSegmentId": "x0:6",
+     "reason": "migration"
+    }
+   },
+   "expect": {
+    "divider": "c7",
+    "showText": false,
+    "shippedReadsAs": "unknown"
+   }
+  }
+ ],
+ "timeline": [
+  {
+   "name": "no index rows",
+   "bot": {
+    "id": "b",
+    "chatId": "x0"
+   },
+   "segments": [],
+   "expect": [
+    [
+     "current",
+     "x0"
+    ]
+   ]
+  },
+  {
+   "name": "two closed and the current",
+   "bot": {
+    "id": "b",
+    "chatId": "c3"
+   },
+   "segments": [
+    {
+     "id": "c1",
+     "botId": "b",
+     "chatId": "c1",
+     "seq": 1,
+     "state": "closed",
+     "reason": "first",
+     "openedAt": 1764086400000
+    },
+    {
+     "id": "c2",
+     "botId": "b",
+     "chatId": "c2",
+     "seq": 2,
+     "state": "closed",
+     "reason": "idle",
+     "openedAt": 1764172800000
+    },
+    {
+     "id": "c3",
+     "botId": "b",
+     "chatId": "c3",
+     "seq": 3,
+     "state": "open",
+     "reason": "idle",
+     "openedAt": 1764259200000
+    }
+   ],
+   "expect": [
+    [
+     "card",
+     "c1"
+    ],
+    [
+     "divider",
+     "c2"
+    ],
+    [
+     "card",
+     "c2"
+    ],
+    [
+     "divider",
+     "c3"
+    ],
+    [
+     "current",
+     "c3"
+    ]
+   ]
+  },
+  {
+   "name": "a closing topic is a card",
+   "bot": {
+    "id": "b",
+    "chatId": "c3"
+   },
+   "segments": [
+    {
+     "id": "c2",
+     "botId": "b",
+     "chatId": "c2",
+     "seq": 2,
+     "state": "closing",
+     "reason": "idle",
+     "openedAt": 1764172800000
+    },
+    {
+     "id": "c3",
+     "botId": "b",
+     "chatId": "c3",
+     "seq": 3,
+     "state": "open",
+     "reason": "idle",
+     "openedAt": 1764259200000
+    }
+   ],
+   "expect": [
+    [
+     "card",
+     "c2"
+    ],
+    [
+     "divider",
+     "c3"
+    ],
+    [
+     "current",
+     "c3"
+    ]
+   ]
+  },
+  {
+   "name": "another workspace's rows are ignored",
+   "bot": {
+    "id": "b",
+    "chatId": "c3"
+   },
+   "segments": [
+    {
+     "id": "z1",
+     "botId": "z",
+     "chatId": "z1",
+     "seq": 1,
+     "state": "closed",
+     "reason": "first",
+     "openedAt": 1764086400000
+    },
+    {
+     "id": "c3",
+     "botId": "b",
+     "chatId": "c3",
+     "seq": 3,
+     "state": "open",
+     "reason": "idle",
+     "openedAt": 1764259200000
+    }
+   ],
+   "expect": [
+    [
+     "current",
+     "c3"
+    ]
+   ]
+  },
+  {
+   "name": "rows out of order are sorted by seq",
+   "bot": {
+    "id": "b",
+    "chatId": "c3"
+   },
+   "segments": [
+    {
+     "id": "c3",
+     "botId": "b",
+     "chatId": "c3",
+     "seq": 3,
+     "state": "open",
+     "reason": "idle",
+     "openedAt": 1764259200000
+    },
+    {
+     "id": "c2",
+     "botId": "b",
+     "chatId": "c2",
+     "seq": 2,
+     "state": "closed",
+     "reason": "idle",
+     "openedAt": 1764172800000
+    },
+    {
+     "id": "c1",
+     "botId": "b",
+     "chatId": "c1",
+     "seq": 1,
+     "state": "closed",
+     "reason": "first",
+     "openedAt": 1764086400000
+    }
+   ],
+   "expect": [
+    [
+     "card",
+     "c1"
+    ],
+    [
+     "divider",
+     "c2"
+    ],
+    [
+     "card",
+     "c2"
+    ],
+    [
+     "divider",
+     "c3"
+    ],
+    [
+     "current",
+     "c3"
+    ]
+   ]
+  },
+  {
+   "name": "the current chat while it closes is not a card",
+   "bot": {
+    "id": "b",
+    "chatId": "c3"
+   },
+   "segments": [
+    {
+     "id": "c2",
+     "botId": "b",
+     "chatId": "c2",
+     "seq": 2,
+     "state": "closed",
+     "reason": "idle",
+     "openedAt": 1764172800000
+    },
+    {
+     "id": "c3",
+     "botId": "b",
+     "chatId": "c3",
+     "seq": 3,
+     "state": "closing",
+     "reason": "idle",
+     "openedAt": 1764259200000
+    }
+   ],
+   "expect": [
+    [
+     "card",
+     "c2"
+    ],
+    [
+     "divider",
+     "c3"
+    ],
+    [
+     "current",
+     "c3"
+    ]
+   ]
+  }
+ ],
+ "decisionsOrder": [
+  {
+   "name": "newest first, only active",
+   "bot": "b",
+   "decisions": [
+    {
+     "id": "d1",
+     "botId": "b",
+     "at": 10,
+     "recordedAt": 11,
+     "text": "decision d1",
+     "words": "words d1",
+     "segmentId": "c2",
+     "chatId": "c2"
+    },
+    {
+     "id": "d2",
+     "botId": "b",
+     "at": 12,
+     "recordedAt": 13,
+     "text": "decision d2",
+     "words": "words d2",
+     "segmentId": "c2",
+     "chatId": "c2",
+     "undo": {
+      "undone": true,
+      "at": 17
+     }
+    },
+    {
+     "id": "d6",
+     "botId": "b",
+     "at": 40,
+     "recordedAt": 41,
+     "text": "decision d6",
+     "words": "words d6",
+     "segmentId": "c2",
+     "chatId": "c2"
+    },
+    {
+     "id": "d7",
+     "botId": "b",
+     "at": 40,
+     "recordedAt": 41,
+     "text": "decision d7",
+     "words": "words d7",
+     "segmentId": "c2",
+     "chatId": "c2"
+    }
+   ],
+   "expect": [
+    "d6",
+    "d7",
+    "d1"
+   ]
+  }
+ ],
+ "searchHits": [
+  {
+   "name": "hit in a legacy range",
+   "hit": {
+    "segmentId": "x0:3",
+    "chatId": "x0",
+    "seq": 3,
+    "entryId": "m-250",
+    "at": 1763100000000,
+    "role": "user",
+    "excerpt": "merge when checks pass",
+    "matches": [
+     [
+      0,
+      5
+     ]
+    ],
+    "score": -3.1
+   },
+   "expect": {
+    "open": "x0",
+    "range": [
+     "m-200",
+     "m-311"
+    ],
+    "scrollTo": "m-250"
+   }
+  },
+  {
+   "name": "hit in a whole-doc topic, CJK excerpt in UTF-16 units",
+   "hit": {
+    "segmentId": "c1",
+    "chatId": "c1",
+    "seq": 1,
+    "entryId": "m-3",
+    "at": 1764210000000,
+    "role": "assistant",
+    "excerpt": "好的，𠀋 merge 了",
+    "matches": [
+     [
+      6,
+      5
+     ]
+    ],
+    "score": -1.2
+   },
+   "expect": {
+    "open": "c1",
+    "range": null,
+    "scrollTo": "m-3"
+   }
+  }
+ ],
+ "cut": [
+  {
+   "name": "two days split by a night",
+   "idleMinutes": 360,
+   "entries": [
+    {
+     "id": "m-0",
+     "at": 1764000000000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-1",
+     "at": 1764000000000,
+     "owner": false,
+     "bytes": 2000
+    },
+    {
+     "id": "m-2",
+     "at": 1764003600000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-3",
+     "at": 1764007200000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-4",
+     "at": 1764010800000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-5",
+     "at": 1764014400000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-6",
+     "at": 1764050400000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-7",
+     "at": 1764054000000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-8",
+     "at": 1764057600000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-9",
+     "at": 1764061200000,
+     "owner": true,
+     "bytes": 2000
+    }
+   ],
+   "expect": [
+    [
+     0,
+     5
+    ],
+    [
+     6,
+     9
+    ]
+   ]
+  },
+  {
+   "name": "small day merges into the next",
+   "idleMinutes": 360,
+   "entries": [
+    {
+     "id": "m-0",
+     "at": 1764000000000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-1",
+     "at": 1764036000000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-2",
+     "at": 1764039600000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-3",
+     "at": 1764043200000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-4",
+     "at": 1764046800000,
+     "owner": true,
+     "bytes": 2000
+    }
+   ],
+   "expect": [
+    [
+     0,
+     4
+    ]
+   ]
+  },
+  {
+   "name": "posts overnight stay with the evening",
+   "idleMinutes": 360,
+   "entries": [
+    {
+     "id": "m-0",
+     "at": 1764000000000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-1",
+     "at": 1764003600000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-2",
+     "at": 1764007200000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-3",
+     "at": 1764010800000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-4",
+     "at": 1764025200000,
+     "owner": false,
+     "bytes": 2000
+    },
+    {
+     "id": "m-5",
+     "at": 1764043200000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-6",
+     "at": 1764046800000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-7",
+     "at": 1764050400000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-8",
+     "at": 1764054000000,
+     "owner": true,
+     "bytes": 2000
+    }
+   ],
+   "expect": [
+    [
+     0,
+     4
+    ],
+    [
+     5,
+     8
+    ]
+   ]
+  },
+  {
+   "name": "a small last day merges into the one before",
+   "idleMinutes": 360,
+   "entries": [
+    {
+     "id": "m-0",
+     "at": 1764000000000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-1",
+     "at": 1764003600000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-2",
+     "at": 1764007200000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-3",
+     "at": 1764010800000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-4",
+     "at": 1764072000000,
+     "owner": true,
+     "bytes": 2000
+    }
+   ],
+   "expect": [
+    [
+     0,
+     4
+    ]
+   ]
+  },
+  {
+   "name": "a small day of large messages is its own topic",
+   "idleMinutes": 360,
+   "entries": [
+    {
+     "id": "m-0",
+     "at": 1764000000000,
+     "owner": true,
+     "bytes": 70000
+    },
+    {
+     "id": "m-1",
+     "at": 1764036000000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-2",
+     "at": 1764039600000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-3",
+     "at": 1764043200000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-4",
+     "at": 1764046800000,
+     "owner": true,
+     "bytes": 2000
+    }
+   ],
+   "expect": [
+    [
+     0,
+     0
+    ],
+    [
+     1,
+     4
+    ]
+   ]
+  },
+  {
+   "name": "idle off: one range",
+   "idleMinutes": 0,
+   "entries": [
+    {
+     "id": "m-0",
+     "at": 1764000000000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-1",
+     "at": 1764003600000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-2",
+     "at": 1764007200000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-3",
+     "at": 1764010800000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-4",
+     "at": 1764072000000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-5",
+     "at": 1764075600000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-6",
+     "at": 1764079200000,
+     "owner": true,
+     "bytes": 2000
+    },
+    {
+     "id": "m-7",
+     "at": 1764082800000,
+     "owner": true,
+     "bytes": 2000
+    }
+   ],
+   "expect": [
+    [
+     0,
+     7
+    ]
+   ]
+  },
+  {
+   "name": "over 4 MiB splits at its largest gap of 30 min or more",
+   "idleMinutes": 360,
+   "entries": [
+    {
+     "id": "m-0",
+     "at": 1764000000000,
+     "owner": true,
+     "bytes": 1048576
+    },
+    {
+     "id": "m-1",
+     "at": 1764000720000,
+     "owner": true,
+     "bytes": 1048576
+    },
+    {
+     "id": "m-2",
+     "at": 1764001440000,
+     "owner": true,
+     "bytes": 1048576
+    },
+    {
+     "id": "m-3",
+     "at": 1764007200000,
+     "owner": true,
+     "bytes": 1048576
+    },
+    {
+     "id": "m-4",
+     "at": 1764007920000,
+     "owner": true,
+     "bytes": 1048576
+    },
+    {
+     "id": "m-5",
+     "at": 1764008640000,
+     "owner": true,
+     "bytes": 1048576
+    }
+   ],
+   "expect": [
+    [
+     0,
+     2
+    ],
+    [
+     3,
+     5
+    ]
+   ]
+  },
+  {
+   "name": "over 4 MiB without such a gap splits nearest its byte midpoint",
+   "idleMinutes": 360,
+   "entries": [
+    {
+     "id": "m-0",
+     "at": 1764000000000,
+     "owner": true,
+     "bytes": 2097152
+    },
+    {
+     "id": "m-1",
+     "at": 1764000360000,
+     "owner": true,
+     "bytes": 2097152
+    },
+    {
+     "id": "m-2",
+     "at": 1764000720000,
+     "owner": true,
+     "bytes": 1048576
+    }
+   ],
+   "expect": [
+    [
+     0,
+     0
+    ],
+    [
+     1,
+     2
+    ]
+   ]
+  },
+  {
+   "name": "splits repeat until every range fits",
+   "idleMinutes": 360,
+   "entries": [
+    {
+     "id": "m-0",
+     "at": 1764000000000,
+     "owner": true,
+     "bytes": 3145728
+    },
+    {
+     "id": "m-1",
+     "at": 1764003600000,
+     "owner": true,
+     "bytes": 3145728
+    },
+    {
+     "id": "m-2",
+     "at": 1764010800000,
+     "owner": true,
+     "bytes": 3145728
+    },
+    {
+     "id": "m-3",
+     "at": 1764011160000,
+     "owner": true,
+     "bytes": 3145728
+    }
+   ],
+   "expect": [
+    [
+     0,
+     0
+    ],
+    [
+     1,
+     1
+    ],
+    [
+     2,
+     2
+    ],
+    [
+     3,
+     3
+    ]
+   ]
+  },
+  {
+   "name": "no entries, no ranges",
+   "idleMinutes": 360,
+   "entries": [],
+   "expect": []
+  }
+ ],
+ "quotes": [
+  {
+   "name": "verbatim",
+   "messages": [
+    "ship it through a PR"
+   ],
+   "quote": "through a PR",
+   "expect": 0
+  },
+  {
+   "name": "whitespace collapsed",
+   "messages": [
+    "merge   when\n checks  pass"
+   ],
+   "quote": "merge when checks pass",
+   "expect": 0
+  },
+  {
+   "name": "spaces beside CJK dropped",
+   "messages": [
+    "pr 给 main 没问题合并"
+   ],
+   "quote": "pr给main没问题合并",
+   "expect": 0
+  },
+  {
+   "name": "spaces beside CJK added by the model",
+   "messages": [
+    "pr给main没问题合并"
+   ],
+   "quote": "pr 给 main 没问题 合并",
+   "expect": 0
+  },
+  {
+   "name": "full-width forms",
+   "messages": [
+    "用ＰＲ合并，ＯＫ"
+   ],
+   "quote": "用PR合并,OK",
+   "expect": 0
+  },
+  {
+   "name": "ideographic space",
+   "messages": [
+    "先发布　再测试"
+   ],
+   "quote": "先发布再测试",
+   "expect": 0
+  },
+  {
+   "name": "the newest holding message",
+   "messages": [
+    "merge when green",
+    "no",
+    "ok: merge when green"
+   ],
+   "quote": "merge when green",
+   "expect": 2
+  },
+  {
+   "name": "not the owner's words",
+   "messages": [
+    "merge when green"
+   ],
+   "quote": "merge when everything is green",
+   "expect": null
+  },
+  {
+   "name": "an empty quote matches nothing",
+   "messages": [
+    "anything"
+   ],
+   "quote": "   ",
+   "expect": null
+  }
+ ],
+ "labels": {
+  "quiet": [
+   {
+    "ms": 10000,
+    "expect": "1 min"
+   },
+   {
+    "ms": 1800000,
+    "expect": "30 min"
+   },
+   {
+    "ms": 3540000,
+    "expect": "59 min"
+   },
+   {
+    "ms": 26400000,
+    "expect": "7 h"
+   },
+   {
+    "ms": 172740000,
+    "expect": "47 h"
+   },
+   {
+    "ms": 259200000,
+    "expect": "3 days"
+   }
+  ],
+  "spans": [
+   {
+    "name": "within a day",
+    "first": 1764232800000,
+    "last": 1764281100000,
+    "utcOffsetMinutes": 0,
+    "expect": "27 Nov 08:40–22:05"
+   },
+   {
+    "name": "one time",
+    "first": 1764230400000,
+    "last": null,
+    "utcOffsetMinutes": 0,
+    "expect": "27 Nov 08:00"
+   },
+   {
+    "name": "last not after first",
+    "first": 1764230400000,
+    "last": 1764230400000,
+    "utcOffsetMinutes": 0,
+    "expect": "27 Nov 08:00"
+   },
+   {
+    "name": "within a month",
+    "first": 1764230400000,
+    "last": 1764316800000,
+    "utcOffsetMinutes": 0,
+    "expect": "27–28 Nov"
+   },
+   {
+    "name": "across months",
+    "first": 1764230400000,
+    "last": 1764662400000,
+    "utcOffsetMinutes": 0,
+    "expect": "27 Nov – 2 Dec"
+   },
+   {
+    "name": "the owner's day, not UTC's",
+    "first": 1764273600000,
+    "last": 1764280800000,
+    "utcOffsetMinutes": 480,
+    "expect": "28 Nov 04:00–06:00"
+   },
+   {
+    "name": "two UTC days, one local day",
+    "first": 1764284400000,
+    "last": 1764291600000,
+    "utcOffsetMinutes": -300,
+    "expect": "27 Nov 18:00–20:00"
+   }
+  ],
+  "dividers": [
+   {
+    "name": "UTC",
+    "at": 1764230400000,
+    "utcOffsetMinutes": 0,
+    "expect": "New topic · Thu 27 Nov, 08:00"
+   },
+   {
+    "name": "local time",
+    "at": 1764230400000,
+    "utcOffsetMinutes": 480,
+    "expect": "New topic · Thu 27 Nov, 16:00"
+   },
+   {
+    "name": "across midnight",
+    "at": 1764291600000,
+    "utcOffsetMinutes": 60,
+    "expect": "New topic · Fri 28 Nov, 02:00"
+   },
+   {
+    "name": "no time",
+    "at": 0,
+    "utcOffsetMinutes": 0,
+    "expect": "New topic"
+   }
+  ],
+  "reasons": [
+   {
+    "name": "idle: the gap since the last entry",
+    "segment": {
+     "id": "c2",
+     "botId": "b",
+     "chatId": "c2",
+     "seq": 2,
+     "state": "closed",
+     "reason": "idle",
+     "openedAt": 61200000
+    },
+    "prev": {
+     "id": "c1",
+     "botId": "b",
+     "chatId": "c1",
+     "seq": 1,
+     "state": "closed",
+     "reason": "first",
+     "openedAt": 0,
+     "lastAt": 36000000,
+     "closedAt": 57600000
+    },
+    "expect": "after 7 h quiet"
+   },
+   {
+    "name": "idle: the close when no last entry",
+    "segment": {
+     "id": "c2",
+     "botId": "b",
+     "chatId": "c2",
+     "seq": 2,
+     "state": "closed",
+     "reason": "idle",
+     "openedAt": 61200000
+    },
+    "prev": {
+     "id": "c1",
+     "botId": "b",
+     "chatId": "c1",
+     "seq": 1,
+     "state": "closed",
+     "reason": "first",
+     "openedAt": 0,
+     "closedAt": 54000000
+    },
+    "expect": "after 2 h quiet"
+   },
+   {
+    "name": "idle with nothing before",
+    "segment": {
+     "id": "c2",
+     "botId": "b",
+     "chatId": "c2",
+     "seq": 2,
+     "state": "closed",
+     "reason": "idle",
+     "openedAt": 61200000
+    },
+    "prev": null,
+    "expect": "after a quiet stretch"
+   },
+   {
+    "name": "size",
+    "segment": {
+     "id": "c2",
+     "botId": "b",
+     "chatId": "c2",
+     "seq": 2,
+     "state": "closed",
+     "reason": "size",
+     "openedAt": 1
+    },
+    "prev": null,
+    "expect": "the last one grew long"
+   },
+   {
+    "name": "the owner's /topic",
+    "segment": {
+     "id": "c2",
+     "botId": "b",
+     "chatId": "c2",
+     "seq": 2,
+     "state": "closed",
+     "reason": "owner",
+     "openedAt": 1
+    },
+    "prev": null,
+    "expect": "you started it"
+   },
+   {
+    "name": "a legacy range: its gap",
+    "segment": {
+     "id": "x0:2",
+     "botId": "b",
+     "chatId": "x0",
+     "seq": 2,
+     "state": "closed",
+     "reason": "migration",
+     "openedAt": 259200000
+    },
+    "prev": {
+     "id": "x0:1",
+     "botId": "b",
+     "chatId": "x0",
+     "seq": 1,
+     "state": "closed",
+     "reason": "migration",
+     "openedAt": 0,
+     "lastAt": 86400000
+    },
+    "expect": "after 2 days quiet"
+   },
+   {
+    "name": "a legacy range with no gap",
+    "segment": {
+     "id": "x0:1",
+     "botId": "b",
+     "chatId": "x0",
+     "seq": 1,
+     "state": "closed",
+     "reason": "migration",
+     "openedAt": 0
+    },
+    "prev": null,
+    "expect": null
+   },
+   {
+    "name": "the first topic",
+    "segment": {
+     "id": "c1",
+     "botId": "b",
+     "chatId": "c1",
+     "seq": 1,
+     "state": "closed",
+     "reason": "first",
+     "openedAt": 0
+    },
+    "prev": null,
+    "expect": null
+   },
+   {
+    "name": "a reason this build doesn't know",
+    "segment": {
+     "id": "c2",
+     "botId": "b",
+     "chatId": "c2",
+     "seq": 2,
+     "state": "closed",
+     "reason": "weekly",
+     "openedAt": 61200000
+    },
+    "prev": null,
+    "expect": null
+   }
+  ],
+  "counts": [
+   {
+    "messages": 0,
+    "expect": null
+   },
+   {
+    "messages": 1,
+    "expect": "1 message"
+   },
+   {
+    "messages": 120,
+    "expect": "120 messages"
+   },
+   {
+    "decisions": 1,
+    "expect": "1 decision"
+   },
+   {
+    "decisions": 3,
+    "expect": "3 decisions"
+   }
+  ]
+ }
+}

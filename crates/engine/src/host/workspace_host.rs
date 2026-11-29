@@ -35,8 +35,9 @@ use crate::util::lock;
 use crate::util::now_ms;
 
 mod bot_records;
-pub use bot_records::Fields;
+pub use bot_records::{Fields, record_fields};
 mod entities;
+pub(crate) use entities::child_reasoning;
 mod persist;
 mod presence;
 mod sync;
@@ -411,6 +412,13 @@ impl WorkspaceHost {
             room.nudge();
         }
         result
+    }
+
+    /// Several registry writes as one batch (a topic rollover's,
+    /// docs/design/workspace-segments.md §3.4): every write lands, then one
+    /// change and one push.
+    pub(crate) fn batch<R>(&self, f: impl FnOnce(&mut RegistryDoc) -> R) -> R {
+        self.mutate(f)
     }
 
     fn read<R>(&self, f: impl FnOnce(&RegistryDoc) -> R) -> R {

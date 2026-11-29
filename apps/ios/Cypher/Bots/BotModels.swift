@@ -56,6 +56,8 @@ struct Bot: Codable, Hashable, Identifiable, Sendable {
     /// The model, thinking and Fast mode of the sessions it starts in
     /// projects; what it leaves out follows its own chat.
     var sessionChoice = SessionChoice()
+    /// When its chat starts a new topic (docs/design/workspace-segments.md).
+    var topics = TopicSettings()
 }
 
 extension Bot {
@@ -81,6 +83,7 @@ extension Bot {
         let plans = ((try? c.decodeIfPresent(PlanSettings.self, forKey: .plans)) ?? nil) ?? PlanSettings()
         self.plans = plans.validationError == nil ? plans : PlanSettings()
         sessionChoice = ((try? c.decodeIfPresent(SessionChoice.self, forKey: .sessionChoice)) ?? nil) ?? SessionChoice()
+        topics = ((try? c.decodeIfPresent(TopicSettings.self, forKey: .topics)) ?? nil) ?? TopicSettings()
         if let ms = try? c.decodeIfPresent(Int64.self, forKey: .createdAt) {
             createdAt = ms
         } else if let text = try? c.decodeIfPresent(String.self, forKey: .createdAt) {
@@ -353,6 +356,10 @@ enum BotThread: Hashable, Sendable {
     case routineSession(routineId: String)
     /// Where one connection's questions run.
     case peer(connectionId: String)
+    /// A closed topic of the workspace's own chat
+    /// (docs/design/workspace-segments.md): read-only history, opened from
+    /// its card. Shipped builds read it as `unknown`.
+    case segment
     /// A thread kind from a newer engine: shown nowhere, does nothing.
     case unknown
 }
@@ -368,6 +375,7 @@ extension BotThread: Codable {
         case "routine": self = .routine(routineId: try c.decode(String.self, forKey: .routineId))
         case "routineSession": self = .routineSession(routineId: try c.decode(String.self, forKey: .routineId))
         case "peer": self = .peer(connectionId: try c.decode(String.self, forKey: .connectionId))
+        case "segment": self = .segment
         default: self = .unknown
         }
     }
@@ -388,6 +396,7 @@ extension BotThread: Codable {
         case .peer(let id):
             try c.encode("peer", forKey: .kind)
             try c.encode(id, forKey: .connectionId)
+        case .segment: try c.encode("segment", forKey: .kind)
         case .unknown: try c.encode("unknown", forKey: .kind)
         }
     }

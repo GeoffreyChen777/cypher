@@ -52,7 +52,9 @@ impl SessionNotice {
     }
 }
 
-/// The prefix of pi-claude-bridge's warning (`index.ts`, `allowed_warning`):
+/// The prefix of a Claude rate-limit warning: the Claude runtime's
+/// (claude-driver/mapper.ts), worded as the retired pi-claude-bridge's
+/// (`index.ts`, `allowed_warning`) so every client compacts both alike:
 /// `Claude rate limit warning: 58% used (seven_day)`.
 const RATE_LIMIT_PREFIX: &str = "Claude rate limit warning: ";
 
@@ -131,6 +133,34 @@ pub fn compact_notice(text: &str) -> String {
         };
     }
     trimmed.lines().next().unwrap_or_default().trim().to_owned()
+}
+
+/// The notice a `/compact` leaves when its runtime finds nothing to compact
+/// (docs/design/commands.md §14.2): a quiet line, not a failed run.
+pub const NOTHING_TO_COMPACT: &str = "Nothing to compact yet";
+
+/// How each runtime words "nothing to compact": Pi's `compact` RPC throws
+/// these (`agent-session.js` `compact`), Claude Code answers its `/compact`
+/// with these as a failed local command. The vector's `compactRefusal`
+/// rows (`protocol/vectors/notice-text-v1.json`) pin the rule for the Rust
+/// harness and the Claude driver alike.
+const COMPACT_REFUSALS: &[&str] = &[
+    "Nothing to compact (session too small)",
+    "Already compacted",
+    "No messages to compact",
+    "Not enough messages to compact",
+];
+
+/// Whether a runtime's answer to `/compact` (an error message, possibly led
+/// by the command's name `compact: ` or Claude Code's `Error: `) says there
+/// is nothing to compact, rather than that compaction failed.
+pub fn is_compact_refusal(text: &str) -> bool {
+    let mut text = text.trim();
+    for prefix in ["compact: ", "Error: "] {
+        text = text.strip_prefix(prefix).unwrap_or(text).trim_start();
+    }
+    let text = text.trim_end().trim_end_matches('.');
+    COMPACT_REFUSALS.contains(&text)
 }
 
 /// Whether `text` is, as a whole, a notice an older harness streamed into

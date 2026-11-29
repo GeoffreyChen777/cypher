@@ -1,8 +1,9 @@
 //! The per-run event loop (`run_session`) and its agent-event arms.
 
 use super::setup::{
-    BUILTIN_TEXT_KEY, InterceptOutcome, builtin_match, compact_params, compact_summary,
-    intercept_builtin, refresh_context_usage, setup_session,
+    BUILTIN_NOTICE_KEY, BUILTIN_TEXT_KEY, InterceptOutcome, builtin_match, compact_params,
+    compact_refused, compact_summary, intercept_builtin, nothing_to_compact, refresh_context_usage,
+    setup_session,
 };
 use super::steer::{
     Disposition, MailboxMessage, NextTurn, disposition, emit_boundaries, requeue_stranded,
@@ -188,8 +189,13 @@ impl PiRun {
                 .map(|instructions| compact_params(instructions));
             self.idle_prompt = Some(match compact {
                 Some(params) => Box::pin(async move {
-                    let data = prompt_client.request("compact", params).await?;
-                    Ok(json!({ BUILTIN_TEXT_KEY: compact_summary(&data) }))
+                    match prompt_client.request("compact", params).await {
+                        Ok(data) => Ok(json!({ BUILTIN_TEXT_KEY: compact_summary(&data) })),
+                        Err(err) if compact_refused(&err) => {
+                            Ok(json!({ BUILTIN_NOTICE_KEY: true }))
+                        }
+                        Err(err) => Err(err),
+                    }
                 }),
                 None => {
                     let mut params = message.params();
@@ -214,6 +220,14 @@ impl PiRun {
         // nothing will ever stream for it: one Done Errored ends the
         // run (and the terminal bookkeeping reaps the child).
         match res {
+            Ok(data) if data.get(BUILTIN_NOTICE_KEY).is_some() => {
+                // A parked `/compact` with nothing to compact: a notice, and
+                // the zero grace settles the turn with no reply text.
+                if !send(&self.event_tx, nothing_to_compact()).await {
+                    return Flow::Break;
+                }
+                self.no_activity = Box::pin(tokio::time::sleep(Duration::ZERO));
+            }
             Ok(data) if data.get(BUILTIN_TEXT_KEY).is_some() => {
                 // A parked built-in finished: its line is the turn's
                 // whole output, and the zero grace settles it through
@@ -320,6 +334,13 @@ impl PiRun {
                     .and_then(|r| r.get("estimatedTokensAfter"))
                     .cloned();
                 refresh_context_usage(&self.client, &self.event_tx, estimate);
+                // The goal contract is stale now (docs/design/commands.md §3.7).
+                // A failed or aborted compaction reports no result.
+                let compacted = ev.get("result").is_some_and(|result| !result.is_null());
+                let auto = ev.get("reason").and_then(Value::as_str) != Some("manual");
+                if compacted && !send(&self.event_tx, AgentEvent::Compacted { auto }).await {
+                    return Flow::Break;
+                }
                 Flow::Continue
             }
             // agent_end/turn_*/queue_update/compaction_start/auto_retry_*/
@@ -457,6 +478,7 @@ impl PiRun {
                 AgentEvent::AssistantMessageCompleted {
                     assistant_message_id: completed,
                     model: ev.get("message").and_then(answered_model),
+                    usage: message_usage(usage),
                 },
             )
             .await
@@ -1254,4 +1276,20 @@ fn mime_for_path(path: &str) -> String {
         _ => "application/octet-stream",
     }
     .to_owned()
+}
+
+/// A Pi message's token use (pi-ai `Usage`): `totalTokens`, else its parts
+/// summed (pi-goal `assistantUsageTokens`). `None` without a usage object.
+fn message_usage(usage: Option<&Value>) -> Option<cypher_proto::MessageUsage> {
+    let usage = usage?.as_object()?;
+    let count = |key: &str| usage.get(key).and_then(Value::as_u64);
+    let total = count("totalTokens").unwrap_or_else(|| {
+        ["input", "output", "cacheRead", "cacheWrite"]
+            .iter()
+            .filter_map(|key| count(key))
+            .fold(0u64, u64::saturating_add)
+    });
+    Some(cypher_proto::MessageUsage {
+        total_tokens: total,
+    })
 }

@@ -52,6 +52,8 @@ pub(in crate::shell) struct BotDialog {
     plans: cypher_proto::PlanSettings,
     /// The model, thinking and Fast mode of the sessions it starts.
     pub(super) choice: super::choice::ChoicePicker,
+    /// When its chat starts a new topic (an existing workspace's only).
+    topics: cypher_proto::TopicSettings,
     error: Option<SharedString>,
     busy: bool,
     focus_pending: bool,
@@ -199,6 +201,7 @@ impl Shell {
                 .as_ref()
                 .map_or_else(cypher_proto::BotCapabilities::new_bot, |b| b.capabilities),
             plans: existing.as_ref().map(|b| b.plans).unwrap_or_default(),
+            topics: existing.as_ref().map(|b| b.topics).unwrap_or_default(),
             choice,
             error: None,
             busy: false,
@@ -252,6 +255,7 @@ impl Shell {
             body["botId"] = bot_id.into();
             body["plans"] = serde_json::json!(plans);
             body["sessionChoice"] = serde_json::json!(choice);
+            body["topics"] = serde_json::json!(dialog.topics);
             self.mutate(body, cx);
             return self.close_bot_dialog(cx);
         }
@@ -923,6 +927,58 @@ impl Shell {
                 )
                 .into_any_element(),
             ));
+        // ── Conversation: when the chat starts a new topic ────────────────
+        // (docs/design/workspace-segments.md §8.4; an existing workspace's
+        // own, since a new one starts on the default).
+        let topics_box = dialog.bot_id.is_some().then(|| {
+            let idle = dialog.topics.idle_minutes;
+            let pick = div()
+                .flex_none()
+                .p(px(2.0))
+                .rounded(px(8.0))
+                .bg(crate::kit::theme::ink(0.05))
+                .flex()
+                .flex_row()
+                .gap(px(2.0))
+                .children(super::topics::IDLE_CHOICES.iter().map(|&(minutes, label)| {
+                    let on = minutes == idle;
+                    div()
+                        .id(SharedString::from(format!("bot-topic-idle-{minutes}")))
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(6.0))
+                        .text_size(px(12.0))
+                        .cursor_pointer()
+                        .text_color(if on { theme.text } else { theme.text_muted })
+                        .when(on, |el| {
+                            el.bg(crate::kit::theme::card_selected_bg())
+                                .shadow(crate::kit::theme::card_selected_shadows())
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                        })
+                        .when(!on, |el| el.hover(|s| s.text_color(theme.text)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(d) = this.dialogs.bot.as_mut() {
+                                d.topics.idle_minutes = minutes;
+                            }
+                            cx.notify();
+                        }))
+                        .child(SharedString::from(label))
+                }));
+            div()
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(hairline)
+                .bg(crate::kit::theme::ink(0.02))
+                .flex()
+                .flex_col()
+                .child(plan_row(
+                    true,
+                    "New topic after",
+                    "A quiet stretch after which the chat starts a new topic. Earlier topics \
+                     stay above it as summaries; long ones and /topic start one too.",
+                    pick.into_any_element(),
+                ))
+        });
         let read_only = !(caps.work_directly || caps.coordinate || caps.steer);
         let summary = access.map(|(sessions, spaces)| {
             let text = match (sessions, spaces) {
@@ -990,6 +1046,9 @@ impl Shell {
             .children(summary)
             .child(section("Plans"))
             .child(plans_box)
+            .when_some(topics_box, |el, topics| {
+                el.child(section("Conversation")).child(topics)
+            })
             .child(section("Sessions it starts"))
             .child(div().mx(px(-8.0)).child(session_choice))
             .child(

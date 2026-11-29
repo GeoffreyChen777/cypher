@@ -104,6 +104,8 @@ final class SessionStore {
     /// id: a watched work id whose entry the doc lacks is absent. Read with
     /// each projection while any page watches, never otherwise.
     private(set) var planBodies: [String: WorkBodies] = [:]
+    /// The chat's goal strip (docs/design/commands.md §3.8), from the doc.
+    private(set) var goal: GoalStrip?
     /// Work pages on screen, per work id.
     @ObservationIgnored private var planBodyWatches: [String: Int] = [:]
 
@@ -250,6 +252,19 @@ final class SessionStore {
         guard windowHolds > 0, let start = windowStart, index < start else { return }
         windowStart = max(0, index)
         readPage()
+    }
+
+    /// Where entry `id` sits in the transcript (an index for
+    /// `loadEarlier(through:)`): a search hit or a decision's message above
+    /// the window. Reads the ids only.
+    func messageIndex(of id: String) -> Int? {
+        if fed { return fedEntries.firstIndex { $0.id == id } }
+        let messages = doc.getList(id: "messages")
+        for index in 0..<Int(messages.len()) {
+            let item = messages.get(index: UInt32(index))
+            if item?.asLoroMap()?.get(key: "id")?.asValue()?.stringValue == id { return index }
+        }
+        return nil
     }
 
     /// Demo rig (`-slow-pages`): how long a fed store's page takes to land,
@@ -599,6 +614,8 @@ final class SessionStore {
             self.adoptPlanBodies(bodies, read: bodyIds)
             self.transcriptCache.adopt(read.2)
             self.adoptCommandOutcomes(read.0.inputOutcomes)
+            let strip = GoalStrip.from(metaJSON: read.0.goal)
+            if self.goal != strip { self.goal = strip }
             if let rounds = read.1 {
                 self.outline = rounds
                 if self.earlierRounds != rounds.rounds { self.earlierRounds = rounds.rounds }
@@ -637,6 +654,9 @@ final class SessionStore {
         var inputOutcomes: [String: CommandOutcome]
         /// The messages steer commands sent.
         var steers: Set<String>
+        /// The chat's goal as the host keeps it (`meta.goal`, JSON;
+        /// docs/design/commands.md §3.1).
+        var goal: String? = nil
     }
 
     /// The prompts among the doc's first `upTo` messages. A light read — a
@@ -724,11 +744,13 @@ final class SessionStore {
         raw.insert(contentsOf: above.reversed(), at: 0)
         let commands = doc.getList(id: "commands").getDeepValue().listValue ?? []
         let steers = steerMessageIDs(commands: commands)
-        let marker = doc.getMap(id: "meta").getDeepValue().mapValue?["previewCoverage"]?.stringValue
+        let meta = doc.getMap(id: "meta").getDeepValue().mapValue
+        let marker = meta?["previewCoverage"]?.stringValue
         return WindowRead(
             entries: decodeEntries(raw, steers: steers), start: start,
             coverage: marker.flatMap { try? JSONDecoder().decode(PreviewCoverage.self, from: Data($0.utf8)) },
-            inputOutcomes: inputCommandOutcomes(commands: commands), steers: steers)
+            inputOutcomes: inputCommandOutcomes(commands: commands), steers: steers,
+            goal: meta?["goal"]?.stringValue)
     }
 
     nonisolated private static func message(at index: Int, in messages: LoroList) -> MessageEntry? {
@@ -887,8 +909,9 @@ final class SessionStore {
                     fields[k] = list.map { "\($0.jsonObject)" }
                 }
             }
-            // Pi's codemode script and tool_search query: the one input field
-            // the doc keeps for each (parts.rs sanitize_tool_call).
+            // The one input field the doc keeps for some tools: Pi's codemode
+            // script and tool_search query, a decision's text, a decisions
+            // query, a topic's title (parts.rs `KEPT_INPUT`).
             if tag == "unknown", let name = callMap["name"]?.stringValue,
                 let key = RenderToolCall.keptInputField(name),
                 let value = callMap["input"]?.mapValue?[key]?.stringValue

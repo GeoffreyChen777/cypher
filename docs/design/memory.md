@@ -25,8 +25,8 @@ Memory is not `AGENTS.md` / `CLAUDE.md`. Those are instructions people write and
 for everyone working on a repository; Cypher keeps loading them as today
 (`pi-coding-agent-cwd-context-files.mjs`). Memory is learned by the agent, belongs to one
 user, syncs across that user's devices and is never committed. Claude Code's own memory
-files stay excluded on the Claude routes (`pi-claude-bridge-context-files.mjs`) so there is
-one memory, Cypher's.
+files stay unloaded on Claude chats (the Claude runtime starts its sessions with
+`settingSources: []`, docs/design/runtimes.md) so there is one memory, Cypher's.
 
 ## 1. Scopes
 

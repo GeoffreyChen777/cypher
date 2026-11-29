@@ -177,6 +177,7 @@ fn a_permission_prompt_in_a_slash_turn_stays_a_permission_prompt() {
         permission: Some(cypher_proto::PermissionPrompt {
             kind: cypher_proto::PermissionPromptKind::Escalate,
             tool_call_id: None,
+            card: None,
         }),
         ..question(
             "Run this command outside the sandbox?",
@@ -1500,6 +1501,45 @@ fn freeform_page_owns_the_typed_input_and_answers_with_it() {
     assert_eq!(answers[0].labels, vec!["a different answer"]);
 }
 
+/// The answer rules the composer's card and the Needs you cards share
+/// (`Wizard::submit`/`ready`, `respond_input_params`): a pick-only page never
+/// reads the field (it holds the chat's draft there), every other page does,
+/// and the command is the one `RespondInput` either surface sends.
+#[test]
+fn submit_reads_the_field_only_on_pages_that_own_it() {
+    let mut pick_only = Wizard::new("req".into(), vec![question("q", &["a", "b"], false)]);
+    assert!(!pick_only.takes_typed());
+    assert!(!pick_only.ready("my chat draft"));
+    pick_only.select(1);
+    let WizardStep::Done(answers) = pick_only.submit("my chat draft") else {
+        panic!()
+    };
+    assert_eq!(answers[0].labels, vec!["b"]);
+
+    let mut free = Wizard::new("req".into(), vec![question("q", &[], false)]);
+    assert!(free.takes_typed());
+    assert!(!free.ready(""));
+    assert!(free.ready("x"));
+    let WizardStep::Done(answers) = free.submit("  typed  ") else {
+        panic!()
+    };
+    assert_eq!(answers[0].labels, vec!["typed"]);
+
+    let two = Wizard::new(
+        "req".into(),
+        vec![question("a", &["x"], false), question("b", &[], false)],
+    );
+    let dismissed = two.dismissed();
+    assert_eq!(dismissed.len(), 2);
+    assert!(dismissed.iter().all(|a| a.labels.is_empty()));
+
+    let params = respond_input_params("chat", "req", answers).unwrap();
+    assert_eq!(params["chatId"], "chat");
+    assert_eq!(params["command"]["kind"], "respondInput");
+    assert_eq!(params["command"]["requestId"], "req");
+    assert_eq!(params["command"]["answers"][0]["labels"][0], "typed");
+}
+
 /// pi-ask-user's RPC multi-select arrives as a text prompt listing the
 /// options; the card turns it into checkboxes and answers with the one
 /// comma-separated string that prompt asks for.
@@ -1551,6 +1591,29 @@ fn custom_response_sentinel_is_marked_but_still_answers_verbatim() {
     assert_eq!(answers[0].labels, vec![ASK_USER_CUSTOM_OPTION]);
     let w = Wizard::new("req".into(), vec![question("q", &["a", "b"], false)]);
     assert_eq!(w.view().custom_ix, None);
+}
+
+/// `protocol/vectors/ask-user-options-v1.json`: the composer's card (and
+/// the Needs you card, which runs the same wizard) marks exactly the
+/// sentinel as its own way to write an answer — never another label, however
+/// it starts.
+#[test]
+fn the_freeform_sentinel_follows_the_shared_rule() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/ask-user-options-v1.json"
+    ))
+    .unwrap();
+    assert_eq!(vectors["sentinel"].as_str(), Some(ASK_USER_CUSTOM_OPTION));
+    for case in vectors["labels"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let label = case["label"].as_str().unwrap();
+        if label.trim().is_empty() {
+            continue;
+        }
+        let w = Wizard::new("req".into(), vec![question("q", &["a", label], false)]);
+        let freeform = case["freeform"].as_bool().unwrap();
+        assert_eq!(w.view().custom_ix, freeform.then_some(1), "{name}");
+    }
 }
 
 /// Regression (user report): picking an option and then submitting or

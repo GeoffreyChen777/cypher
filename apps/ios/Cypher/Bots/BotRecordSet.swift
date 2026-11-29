@@ -26,11 +26,17 @@ struct BotRecords: Hashable, Sendable {
     /// Every memory store's row, not only workspaces': the app lists all of
     /// them from here. By id.
     var memoryStores: [MemoryStore] = []
+    /// Workspace chats' topics (docs/design/workspace-segments.md §4.2), by
+    /// workspace then seq.
+    var segments: [BotSegment] = []
+    /// The owners' decisions (§6), newest first.
+    var decisions: [TopicDecision] = []
 }
 
 extension BotRecords: Codable {
     private enum CodingKeys: String, CodingKey {
         case work, routines, activity, approvals, connections, invites, exchanges, shortcuts, memoryStores
+        case segments, decisions
     }
 
     /// The `WatchBotRecords` frame shape; every list defaults to empty.
@@ -45,6 +51,8 @@ extension BotRecords: Codable {
         exchanges = try c.decode(.exchanges, or: [])
         shortcuts = try c.decode(.shortcuts, or: [])
         memoryStores = try c.decode(.memoryStores, or: [])
+        segments = try c.decode(.segments, or: [])
+        decisions = try c.decode(.decisions, or: [])
     }
 }
 
@@ -94,12 +102,12 @@ extension BotRecords {
                 items.append(.asking(chatId: session, workId: item.id))
             }
         }
+        // Likewise a routine's session: its run may have ended while what it
+        // asks stays open (a blocked goal outlives its run).
         for routine in routines.filter({ $0.botId == botId })
             .sorted(by: { ($0.lastRun?.at ?? 0) < ($1.lastRun?.at ?? 0) })
         {
-            if let run = routine.lastRun, run.outcome == .running,
-                let session = run.chatId, asking(session)
-            {
+            for session in routine.sessionIds where asking(session) {
                 items.append(.asking(chatId: session, workId: nil))
             }
         }

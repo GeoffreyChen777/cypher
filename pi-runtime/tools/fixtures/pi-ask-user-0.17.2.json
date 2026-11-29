@@ -1,0 +1,1461 @@
+{
+ "about": "pi-ask-user 0.17.2's ask_user on a Cypher-hosted Pi (tools/ask-user-fixture.mjs)",
+ "registration": {
+  "exposure": "model-only",
+  "name": "ask_user",
+  "label": "Ask User",
+  "description": "Ask the user a question with optional multiple-choice answers. Use this to gather information interactively. Ask one focused question per call, or 2-4 independent questions together through questions. Before calling, gather context with tools (read/web/ref) and pass a short summary via the context field.",
+  "promptSnippet": "Ask the user one focused question (or 2-4 independent ones together) with optional multiple-choice answers to gather information interactively",
+  "promptGuidelines": [
+   "Before calling ask_user, gather context with tools (read/web/ref) and pass a short summary via the context field.",
+   "Use ask_user when the user's intent is ambiguous, when a decision requires explicit user input, or when multiple valid options exist.",
+   "Ask one focused question per ask_user call by default.",
+   "Use questions (2-4 entries) only for independent decisions whose prerequisites are already settled; ask anything that depends on another answer in a later ask_user call.",
+   "With questions, put every question inside questions. A top-level question is only shown as the batch heading and is never asked or answered.",
+   "Do not combine multiple numbered, multipart, or unrelated questions into one question's text."
+  ],
+  "executionMode": "sequential",
+  "parameters": {
+   "type": "object",
+   "properties": {
+    "question": {
+     "type": "string",
+     "description": "The question to ask the user. With questions, it is only an optional heading for the batch; put every actual question inside questions."
+    },
+    "questions": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "required": [
+       "question"
+      ],
+      "properties": {
+       "question": {
+        "type": "string",
+        "description": "One question in the batch"
+       },
+       "context": {
+        "type": "string",
+        "description": "Relevant context to show with this question (summary of findings)"
+       },
+       "options": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "required": [
+          "title"
+         ],
+         "properties": {
+          "title": {
+           "type": "string",
+           "description": "Short title for this option"
+          },
+          "description": {
+           "type": "string",
+           "description": "Longer description explaining this option"
+          }
+         }
+        },
+        "description": "List of options for this question"
+       },
+       "allowMultiple": {
+        "type": "boolean",
+        "description": "Allow selecting multiple options. Default: false"
+       },
+       "allowFreeform": {
+        "type": "boolean",
+        "description": "Add a freeform text option. Default: true"
+       }
+      }
+     },
+     "minItems": 2,
+     "maxItems": 4,
+     "description": "2-4 independent questions shown together, used instead of question. Set context, options, allowMultiple, and allowFreeform on each entry; the remaining parameters apply to the whole batch."
+    },
+    "context": {
+     "type": "string",
+     "description": "Relevant context to show before the question (summary of findings)"
+    },
+    "options": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "required": [
+       "title"
+      ],
+      "properties": {
+       "title": {
+        "type": "string",
+        "description": "Short title for this option"
+       },
+       "description": {
+        "type": "string",
+        "description": "Longer description explaining this option"
+       }
+      }
+     },
+     "description": "List of options for the user to choose from"
+    },
+    "allowMultiple": {
+     "type": "boolean",
+     "description": "Allow selecting multiple options. Default: false"
+    },
+    "allowFreeform": {
+     "type": "boolean",
+     "description": "Add a freeform text option. Default: true"
+    },
+    "allowComment": {
+     "type": "boolean",
+     "description": "Collect an optional comment after selecting one or more options. Default: PI_ASK_USER_ALLOW_COMMENT env var or allowComment in ~/.pi/agent/ask-user.json (respecting PI_CODING_AGENT_DIR) if set, otherwise false."
+    },
+    "displayMode": {
+     "type": "string",
+     "enum": [
+      "overlay",
+      "inline"
+     ],
+     "description": "UI rendering mode. 'overlay' shows a centered modal, 'inline' renders in-place. Default: PI_ASK_USER_DISPLAY_MODE env var, then displayMode in ~/.pi/agent/ask-user.json (respecting PI_CODING_AGENT_DIR), otherwise 'overlay'. Omit to respect the user's configured preference."
+    },
+    "singleSelectLayout": {
+     "type": "string",
+     "enum": [
+      "auto",
+      "list"
+     ],
+     "description": "Single-select layout. 'auto' uses a details pane on wide terminals; 'list' always keeps descriptions below options. Default: PI_ASK_USER_SINGLE_SELECT_LAYOUT env var, then singleSelectLayout in ~/.pi/agent/ask-user.json (respecting PI_CODING_AGENT_DIR), otherwise 'auto'."
+    },
+    "contextExpanded": {
+     "type": "boolean",
+     "description": "Start with oversized context expanded instead of collapsed behind a one-line summary. Default: PI_ASK_USER_CONTEXT_EXPANDED env var or contextExpanded in ~/.pi/agent/ask-user.json (respecting PI_CODING_AGENT_DIR) if set, otherwise false."
+    },
+    "overlayToggleKey": {
+     "type": "string",
+     "description": "Shortcut for hiding/showing the overlay popup (overlay mode only), e.g. 'alt+o' or 'ctrl+shift+h'. Pass 'off' to disable. Default: PI_ASK_USER_OVERLAY_TOGGLE_KEY env var, then overlayToggleKey in ~/.pi/agent/ask-user.json (respecting PI_CODING_AGENT_DIR), otherwise 'alt+o'."
+    },
+    "commentToggleKey": {
+     "type": "string",
+     "description": "Shortcut for toggling the optional comment/extra-context row when allowComment is true, e.g. 'ctrl+g'. Pass 'off' to disable. Default: PI_ASK_USER_COMMENT_TOGGLE_KEY env var, then commentToggleKey in ~/.pi/agent/ask-user.json (respecting PI_CODING_AGENT_DIR), otherwise 'ctrl+g'."
+    },
+    "timeout": {
+     "type": "number",
+     "description": "Auto-dismiss after N milliseconds. Returns null (cancelled) when expired."
+    }
+   }
+  },
+  "parameters#json": "{\"type\":\"object\",\"properties\":{\"question\":{\"type\":\"string\",\"description\":\"The question to ask the user. With questions, it is only an optional heading for the batch; put every actual question inside questions.\"},\"questions\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"question\"],\"properties\":{\"question\":{\"type\":\"string\",\"description\":\"One question in the batch\"},\"context\":{\"type\":\"string\",\"description\":\"Relevant context to show with this question (summary of findings)\"},\"options\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"title\"],\"properties\":{\"title\":{\"type\":\"string\",\"description\":\"Short title for this option\"},\"description\":{\"type\":\"string\",\"description\":\"Longer description explaining this option\"}}},\"description\":\"List of options for this question\"},\"allowMultiple\":{\"type\":\"boolean\",\"description\":\"Allow selecting multiple options. Default: false\"},\"allowFreeform\":{\"type\":\"boolean\",\"description\":\"Add a freeform text option. Default: true\"}}},\"minItems\":2,\"maxItems\":4,\"description\":\"2-4 independent questions shown together, used instead of question. Set context, options, allowMultiple, and allowFreeform on each entry; the remaining parameters apply to the whole batch.\"},\"context\":{\"type\":\"string\",\"description\":\"Relevant context to show before the question (summary of findings)\"},\"options\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"title\"],\"properties\":{\"title\":{\"type\":\"string\",\"description\":\"Short title for this option\"},\"description\":{\"type\":\"string\",\"description\":\"Longer description explaining this option\"}}},\"description\":\"List of options for the user to choose from\"},\"allowMultiple\":{\"type\":\"boolean\",\"description\":\"Allow selecting multiple options. Default: false\"},\"allowFreeform\":{\"type\":\"boolean\",\"description\":\"Add a freeform text option. Default: true\"},\"allowComment\":{\"type\":\"boolean\",\"description\":\"Collect an optional comment after selecting one or more options. Default: PI_ASK_USER_ALLOW_COMMENT env var or allowComment in ~/.pi/agent/ask-user.json (respecting PI_CODING_AGENT_DIR) if set, otherwise false.\"},\"displayMode\":{\"type\":\"string\",\"enum\":[\"overlay\",\"inline\"],\"description\":\"UI rendering mode. 'overlay' shows a centered modal, 'inline' renders in-place. Default: PI_ASK_USER_DISPLAY_MODE env var, then displayMode in ~/.pi/agent/ask-user.json (respecting PI_CODING_AGENT_DIR), otherwise 'overlay'. Omit to respect the user's configured preference.\"},\"singleSelectLayout\":{\"type\":\"string\",\"enum\":[\"auto\",\"list\"],\"description\":\"Single-select layout. 'auto' uses a details pane on wide terminals; 'list' always keeps descriptions below options. Default: PI_ASK_USER_SINGLE_SELECT_LAYOUT env var, then singleSelectLayout in ~/.pi/agent/ask-user.json (respecting PI_CODING_AGENT_DIR), otherwise 'auto'.\"},\"contextExpanded\":{\"type\":\"boolean\",\"description\":\"Start with oversized context expanded instead of collapsed behind a one-line summary. Default: PI_ASK_USER_CONTEXT_EXPANDED env var or contextExpanded in ~/.pi/agent/ask-user.json (respecting PI_CODING_AGENT_DIR) if set, otherwise false.\"},\"overlayToggleKey\":{\"type\":\"string\",\"description\":\"Shortcut for hiding/showing the overlay popup (overlay mode only), e.g. 'alt+o' or 'ctrl+shift+h'. Pass 'off' to disable. Default: PI_ASK_USER_OVERLAY_TOGGLE_KEY env var, then overlayToggleKey in ~/.pi/agent/ask-user.json (respecting PI_CODING_AGENT_DIR), otherwise 'alt+o'.\"},\"commentToggleKey\":{\"type\":\"string\",\"description\":\"Shortcut for toggling the optional comment/extra-context row when allowComment is true, e.g. 'ctrl+g'. Pass 'off' to disable. Default: PI_ASK_USER_COMMENT_TOGGLE_KEY env var, then commentToggleKey in ~/.pi/agent/ask-user.json (respecting PI_CODING_AGENT_DIR), otherwise 'ctrl+g'.\"},\"timeout\":{\"type\":\"number\",\"description\":\"Auto-dismiss after N milliseconds. Returns null (cancelled) when expired.\"}}}"
+ },
+ "keys": [
+  "exposure",
+  "name",
+  "label",
+  "description",
+  "promptSnippet",
+  "promptGuidelines",
+  "executionMode",
+  "parameters",
+  "execute",
+  "renderCall",
+  "renderResult"
+ ],
+ "runs": [
+  {
+   "name": "single select",
+   "asked": [
+    {
+     "method": "select",
+     "title": "Ship it?",
+     "options": [
+      "yes",
+      "no",
+      "✏️ Type custom response..."
+     ],
+     "signal": true
+    }
+   ],
+   "updates": [
+    {
+     "content": [
+      {
+       "type": "text",
+       "text": "Waiting for user input..."
+      }
+     ],
+     "details": {
+      "question": "Ship it?",
+      "options": [
+       {
+        "title": "yes"
+       },
+       {
+        "title": "no"
+       }
+      ],
+      "response": null,
+      "cancelled": false
+     }
+    }
+   ],
+   "result": {
+    "content": [
+     {
+      "type": "text",
+      "text": "User answered: yes"
+     }
+    ],
+    "details": {
+     "question": "Ship it?",
+     "options": [
+      {
+       "title": "yes"
+      },
+      {
+       "title": "no"
+      }
+     ],
+     "response": {
+      "kind": "selection",
+      "selections": [
+       "yes"
+      ]
+     },
+     "cancelled": false
+    }
+   }
+  },
+  {
+   "name": "single select, option objects and odd keys",
+   "asked": [
+    {
+     "method": "select",
+     "title": "Colour?\n\nContext:\nfor the logo",
+     "options": [
+      "red",
+      "blue",
+      "3",
+      "✏️ Type custom response..."
+     ],
+     "signal": true
+    }
+   ],
+   "updates": [
+    {
+     "content": [
+      {
+       "type": "text",
+       "text": "Waiting for user input..."
+      }
+     ],
+     "details": {
+      "question": "Colour?",
+      "context": "for the logo",
+      "options": [
+       {
+        "title": "red",
+        "description": "warm"
+       },
+       {
+        "title": "blue"
+       },
+       {
+        "title": "3"
+       }
+      ],
+      "response": null,
+      "cancelled": false
+     }
+    }
+   ],
+   "result": {
+    "content": [
+     {
+      "type": "text",
+      "text": "User answered: blue"
+     }
+    ],
+    "details": {
+     "question": "Colour?",
+     "context": "for the logo",
+     "options": [
+      {
+       "title": "red",
+       "description": "warm"
+      },
+      {
+       "title": "blue"
+      },
+      {
+       "title": "3"
+      }
+     ],
+     "response": {
+      "kind": "selection",
+      "selections": [
+       "blue"
+      ]
+     },
+     "cancelled": false
+    }
+   }
+  },
+  {
+   "name": "single select, no freeform",
+   "asked": [
+    {
+     "method": "select",
+     "title": "Pick",
+     "options": [
+      "a",
+      "b"
+     ],
+     "signal": true
+    }
+   ],
+   "updates": [
+    {
+     "content": [
+      {
+       "type": "text",
+       "text": "Waiting for user input..."
+      }
+     ],
+     "details": {
+      "question": "Pick",
+      "options": [
+       {
+        "title": "a"
+       },
+       {
+        "title": "b"
+       }
+      ],
+      "response": null,
+      "cancelled": false
+     }
+    }
+   ],
+   "result": {
+    "content": [
+     {
+      "type": "text",
+      "text": "User answered: b"
+     }
+    ],
+    "details": {
+     "question": "Pick",
+     "options": [
+      {
+       "title": "a"
+      },
+      {
+       "title": "b"
+      }
+     ],
+     "response": {
+      "kind": "selection",
+      "selections": [
+       "b"
+      ]
+     },
+     "cancelled": false
+    }
+   }
+  },
+  {
+   "name": "freeform through the sentinel",
+   "asked": [
+    {
+     "method": "select",
+     "title": "Name?",
+     "options": [
+      "Ada",
+      "✏️ Type custom response..."
+     ],
+     "signal": true
+    },
+    {
+     "method": "input",
+     "title": "Name?",
+     "placeholder": "Type your answer...",
+     "signal": true
+    }
+   ],
+   "updates": [
+    {
+     "content": [
+      {
+       "type": "text",
+       "text": "Waiting for user input..."
+      }
+     ],
+     "details": {
+      "question": "Name?",
+      "options": [
+       {
+        "title": "Ada"
+       }
+      ],
+      "response": null,
+      "cancelled": false
+     }
+    }
+   ],
+   "result": {
+    "content": [
+     {
+      "type": "text",
+      "text": "User answered: Grace"
+     }
+    ],
+    "details": {
+     "question": "Name?",
+     "options": [
+      {
+       "title": "Ada"
+      }
+     ],
+     "response": {
+      "kind": "freeform",
+      "text": "Grace"
+     },
+     "cancelled": false
+    }
+   }
+  },
+  {
+   "name": "freeform sentinel, blank answer",
+   "asked": [
+    {
+     "method": "select",
+     "title": "Name?",
+     "options": [
+      "Ada",
+      "✏️ Type custom response..."
+     ],
+     "signal": true
+    },
+    {
+     "method": "input",
+     "title": "Name?",
+     "placeholder": "Type your answer...",
+     "signal": true
+    }
+   ],
+   "updates": [
+    {
+     "content": [
+      {
+       "type": "text",
+       "text": "Waiting for user input..."
+      }
+     ],
+     "details": {
+      "question": "Name?",
+      "options": [
+       {
+        "title": "Ada"
+       }
+      ],
+      "response": null,
+      "cancelled": false
+     }
+    }
+   ],
+   "result": {
+    "content": [
+     {
+      "type": "text",
+      "text": "User cancelled the question"
+     }
+    ],
+    "details": {
+     "question": "Name?",
+     "options": [
+      {
+       "title": "Ada"
+      }
+     ],
+     "response": null,
+     "cancelled": true
+    }
+   }
+  },
+  {
+   "name": "no options: a text answer",
+   "asked": [
+    {
+     "method": "input",
+     "title": "Why?\n\nContext:\nctx",
+     "placeholder": "Type your answer...",
+     "signal": true
+    }
+   ],
+   "updates": [],
+   "result": {
+    "content": [
+     {
+      "type": "text",
+      "text": "User answered: because"
+     }
+    ],
+    "details": {
+     "question": "Why?",
+     "context": "ctx",
+     "options": [],
+     "response": {
+      "kind": "freeform",
+      "text": "because"
+     },
+     "cancelled": false
+    }
+   }
+  },
+  {
+   "name": "no options: cancelled",
+   "asked": [
+    {
+     "method": "input",
+     "title": "Why?",
+     "placeholder": "Type your answer...",
+     "signal": true
+    }
+   ],
+   "updates": [],
+   "result": {
+    "content": [
+     {
+      "type": "text",
+      "text": "User cancelled the question"
+     }
+    ],
+    "details": {
+     "question": "Why?",
+     "options": [],
+     "response": null,
+     "cancelled": true
+    }
+   }
+  },
+  {
+   "name": "multi-select",
+   "asked": [
+    {
+     "method": "input",
+     "title": "Which?\n\nOptions (select one or more):\n1. S — small\n2. L",
+     "placeholder": "Type your selection(s)...",
+     "signal": true
+    }
+   ],
+   "updates": [
+    {
+     "content": [
+      {
+       "type": "text",
+       "text": "Waiting for user input..."
+      }
+     ],
+     "details": {
+      "question": "Which?",
+      "options": [
+       {
+        "title": "S",
+        "description": "small"
+       },
+       {
+        "title": "L"
+       }
+      ],
+      "response": null,
+      "cancelled": false
+     }
+    }
+   ],
+   "result": {
+    "content": [
+     {
+      "type": "text",
+      "text": "User answered: S, L"
+     }
+    ],
+    "details": {
+     "question": "Which?",
+     "options": [
+      {
+       "title": "S",
+       "description": "small"
+      },
+      {
+       "title": "L"
+      }
+     ],
+     "response": {
+      "kind": "selection",
+      "selections": [
+       "S",
+       "L"
+      ]
+     },
+     "cancelled": false
+    }
+   }
+  },
+  {
+   "name": "multi-select, empty selection",
+   "asked": [
+    {
+     "method": "input",
+     "title": "Which?\n\nOptions (select one or more):\n1. S\n2. L",
+     "placeholder": "Type your selection(s)...",
+     "signal": true
+    }
+   ],
+   "updates": [
+    {
+     "content": [
+      {
+       "type": "text",
+       "text": "Waiting for user input..."
+      }
+     ],
+     "details": {
+      "question": "Which?",
+      "options": [
+       {
+        "title": "S"
+       },
+       {
+        "title": "L"
+       }
+      ],
+      "response": null,
+      "cancelled": false
+     }
+    }
+   ],
+   "result": {
+    "content": [
+     {
+      "type": "text",
+      "text": "User cancelled the question"
+     }
+    ],
+    "details": {
+     "question": "Which?",
+     "options": [
+      {
+       "title": "S"
+      },
+      {
+       "title": "L"
+      }
+     ],
+     "response": null,
+     "cancelled": true
+    }
+   }
+  },
+  {
+   "name": "multi-select with a comment",
+   "asked": [
+    {
+     "method": "input",
+     "title": "Which?\n\nOptions (select one or more):\n1. S\n2. L",
+     "placeholder": "Type your selection(s)...",
+     "signal": true
+    },
+    {
+     "method": "input",
+     "title": "Which?\n\nSelected option:\n- S",
+     "placeholder": "Optional comment (press Enter to skip)...",
+     "signal": true
+    }
+   ],
+   "updates": [
+    {
+     "content": [
+      {
+       "type": "text",
+       "text": "Waiting for user input..."
+      }
+     ],
+     "details": {
+      "question": "Which?",
+      "options": [
+       {
+        "title": "S"
+       },
+       {
+        "title": "L"
+       }
+      ],
+      "response": null,
+      "cancelled": false
+     }
+    }
+   ],
+   "result": {
+    "content": [
+     {
+      "type": "text",
+      "text": "User answered: S — only small"
+     }
+    ],
+    "details": {
+     "question": "Which?",
+     "options": [
+      {
+       "title": "S"
+      },
+      {
+       "title": "L"
+      }
+     ],
+     "response": {
+      "kind": "selection",
+      "selections": [
+       "S"
+      ],
+      "comment": "only small"
+     },
+     "cancelled": false
+    }
+   }
+  },
+  {
+   "name": "comment given",
+   "asked": [
+    {
+     "method": "select",
+     "title": "Ship?",
+     "options": [
+      "yes",
+      "no",
+      "✏️ Type custom response..."
+     ],
+     "signal": true
+    },
+    {
+     "method": "input",
+     "title": "Ship?\n\nSelected option:\n- yes",
+     "placeholder": "Optional comment (press Enter to skip)...",
+     "signal": true
+    }
+   ],
+   "updates": [
+    {
+     "content": [
+      {
+       "type": "text",
+       "text": "Waiting for user input..."
+      }
+     ],
+     "details": {
+      "question": "Ship?",
+      "options": [
+       {
+        "title": "yes"
+       },
+       {
+        "title": "no"
+       }
+      ],
+      "response": null,
+      "cancelled": false
+     }
+    }
+   ],
+   "result": {
+    "content": [
+     {
+      "type": "text",
+      "text": "User answered: yes — today"
+     }
+    ],
+    "details": {
+     "question": "Ship?",
+     "options": [
+      {
+       "title": "yes"
+      },
+      {
+       "title": "no"
+      }
+     ],
+     "response": {
+      "kind": "selection",
+      "selections": [
+       "yes"
+      ],
+      "comment": "today"
+     },
+     "cancelled": false
+    }
+   }
+  },
+  {
+   "name": "comment skipped (blank)",
+   "asked": [
+    {
+     "method": "select",
+     "title": "Ship?",
+     "options": [
+      "yes",
+      "no",
+      "✏️ Type custom response..."
+     ],
+     "signal": true
+    },
+    {
+     "method": "input",
+     "title": "Ship?\n\nSelected option:\n- no",
+     "placeholder": "Optional comment (press Enter to skip)...",
+     "signal": true
+    }
+   ],
+   "updates": [
+    {
+     "content": [
+      {
+       "type": "text",
+       "text": "Waiting for user input..."
+      }
+     ],
+     "details": {
+      "question": "Ship?",
+      "options": [
+       {
+        "title": "yes"
+       },
+       {
+        "title": "no"
+       }
+      ],
+      "response": null,
+      "cancelled": false
+     }
+    }
+   ],
+   "result": {
+    "content": [
+     {
+      "type": "text",
+      "text": "User answered: no"
+     }
+    ],
+    "details": {
+     "question": "Ship?",
+     "options": [
+      {
+       "title": "yes"
+      },
+      {
+       "title": "no"
+      }
+     ],
+     "response": {
+      "kind": "selection",
+      "selections": [
+       "no"
+      ]
+     },
+     "cancelled": false
+    }
+   }
+  },
+  {
+   "name": "cancelled at the comment",
+   "asked": [
+    {
+     "method": "select",
+     "title": "Ship?",
+     "options": [
+      "yes",
+      "no",
+      "✏️ Type custom response..."
+     ],
+     "signal": true
+    },
+    {
+     "method": "input",
+     "title": "Ship?\n\nSelected option:\n- yes",
+     "placeholder": "Optional comment (press Enter to skip)...",
+     "signal": true
+    }
+   ],
+   "updates": [
+    {
+     "content": [
+      {
+       "type": "text",
+       "text": "Waiting for user input..."
+      }
+     ],
+     "details": {
+      "question": "Ship?",
+      "options": [
+       {
+        "title": "yes"
+       },
+       {
+        "title": "no"
+       }
+      ],
+      "response": null,
+      "cancelled": false
+     }
+    }
+   ],
+   "result": {
+    "content": [
+     {
+      "type": "text",
+      "text": "User cancelled the question"
+     }
+    ],
+    "details": {
+     "question": "Ship?",
+     "options": [
+      {
+       "title": "yes"
+      },
+      {
+       "title": "no"
+      }
+     ],
+     "response": null,
+     "cancelled": true
+    }
+   }
+  },
+  {
+   "name": "cancelled at the select",
+   "asked": [
+    {
+     "method": "select",
+     "title": "Ship?",
+     "options": [
+      "yes",
+      "no",
+      "✏️ Type custom response..."
+     ],
+     "signal": true
+    }
+   ],
+   "updates": [
+    {
+     "content": [
+      {
+       "type": "text",
+       "text": "Waiting for user input..."
+      }
+     ],
+     "details": {
+      "question": "Ship?",
+      "options": [
+       {
+        "title": "yes"
+       },
+       {
+        "title": "no"
+       }
+      ],
+      "response": null,
+      "cancelled": false
+     }
+    }
+   ],
+   "result": {
+    "content": [
+     {
+      "type": "text",
+      "text": "User cancelled the question"
+     }
+    ],
+    "details": {
+     "question": "Ship?",
+     "options": [
+      {
+       "title": "yes"
+      },
+      {
+       "title": "no"
+      }
+     ],
+     "response": null,
+     "cancelled": true
+    }
+   }
+  },
+  {
+   "name": "timeout passed to the dialog",
+   "asked": [
+    {
+     "method": "select",
+     "title": "Ship?",
+     "options": [
+      "yes",
+      "✏️ Type custom response..."
+     ],
+     "signal": true,
+     "timeout": "set"
+    }
+   ],
+   "updates": [
+    {
+     "content": [
+      {
+       "type": "text",
+       "text": "Waiting for user input..."
+      }
+     ],
+     "details": {
+      "question": "Ship?",
+      "options": [
+       {
+        "title": "yes"
+       }
+      ],
+      "response": null,
+      "cancelled": false
+     }
+    }
+   ],
+   "result": {
+    "content": [
+     {
+      "type": "text",
+      "text": "User answered: yes"
+     }
+    ],
+    "details": {
+     "question": "Ship?",
+     "options": [
+      {
+       "title": "yes"
+      }
+     ],
+     "response": {
+      "kind": "selection",
+      "selections": [
+       "yes"
+      ]
+     },
+     "cancelled": false
+    }
+   }
+  },
+  {
+   "name": "batch with heading and comments",
+   "asked": [
+    {
+     "method": "select",
+     "title": "Two things\n(1/2) Colour?\n\nContext:\nfor the logo",
+     "options": [
+      "red",
+      "blue",
+      "✏️ Type custom response..."
+     ],
+     "signal": true
+    },
+    {
+     "method": "input",
+     "title": "Two things\n(1/2) Colour?\n\nContext:\nfor the logo\n\nSelected option:\n- blue",
+     "placeholder": "Optional comment (press Enter to skip)...",
+     "signal": true
+    },
+    {
+     "method": "input",
+     "title": "Two things\n(2/2) Size?\n\nOptions (select one or more):\n1. S\n2. L",
+     "placeholder": "Type your selection(s)...",
+     "signal": true
+    },
+    {
+     "method": "input",
+     "title": "Two things\n(2/2) Size?\n\nSelected options:\n- S\n- L",
+     "placeholder": "Optional comment (press Enter to skip)...",
+     "signal": true
+    }
+   ],
+   "updates": [
+    {
+     "content": [
+      {
+       "type": "text",
+       "text": "Waiting for user input..."
+      }
+     ],
+     "details": {
+      "kind": "batch",
+      "heading": "Two things",
+      "questions": [
+       {
+        "question": "Colour?",
+        "context": "for the logo",
+        "options": [
+         {
+          "title": "red"
+         },
+         {
+          "title": "blue",
+          "description": "calm"
+         }
+        ]
+       },
+       {
+        "question": "Size?",
+        "options": [
+         {
+          "title": "S"
+         },
+         {
+          "title": "L"
+         }
+        ]
+       }
+      ],
+      "answers": [],
+      "cancelled": false
+     }
+    }
+   ],
+   "result": {
+    "content": [
+     {
+      "type": "text",
+      "text": "Two things\nUser answered 2 of 2 questions:\n1. Colour? → blue — looks calm\n2. Size? → S, L"
+     }
+    ],
+    "details": {
+     "kind": "batch",
+     "heading": "Two things",
+     "questions": [
+      {
+       "question": "Colour?",
+       "context": "for the logo",
+       "options": [
+        {
+         "title": "red"
+        },
+        {
+         "title": "blue",
+         "description": "calm"
+        }
+       ]
+      },
+      {
+       "question": "Size?",
+       "options": [
+        {
+         "title": "S"
+        },
+        {
+         "title": "L"
+        }
+       ]
+      }
+     ],
+     "answers": [
+      {
+       "status": "answered",
+       "response": {
+        "kind": "selection",
+        "selections": [
+         "blue"
+        ],
+        "comment": "looks calm"
+       }
+      },
+      {
+       "status": "answered",
+       "response": {
+        "kind": "selection",
+        "selections": [
+         "S",
+         "L"
+        ]
+       }
+      }
+     ],
+     "cancelled": false
+    }
+   }
+  },
+  {
+   "name": "batch: a text question and a freeform pick",
+   "asked": [
+    {
+     "method": "input",
+     "title": "(1/2) Why?\n\nContext:\nc",
+     "placeholder": "Type your answer...",
+     "signal": true
+    },
+    {
+     "method": "select",
+     "title": "(2/2) Who?",
+     "options": [
+      "me",
+      "✏️ Type custom response..."
+     ],
+     "signal": true
+    },
+    {
+     "method": "input",
+     "title": "(2/2) Who?",
+     "placeholder": "Type your answer...",
+     "signal": true
+    }
+   ],
+   "updates": [
+    {
+     "content": [
+      {
+       "type": "text",
+       "text": "Waiting for user input..."
+      }
+     ],
+     "details": {
+      "kind": "batch",
+      "questions": [
+       {
+        "question": "Why?",
+        "context": "c",
+        "options": []
+       },
+       {
+        "question": "Who?",
+        "options": [
+         {
+          "title": "me"
+         }
+        ]
+       }
+      ],
+      "answers": [],
+      "cancelled": false
+     }
+    }
+   ],
+   "result": {
+    "content": [
+     {
+      "type": "text",
+      "text": "User answered 2 of 2 questions:\n1. Why? → reasons\n2. Who? → them"
+     }
+    ],
+    "details": {
+     "kind": "batch",
+     "questions": [
+      {
+       "question": "Why?",
+       "context": "c",
+       "options": []
+      },
+      {
+       "question": "Who?",
+       "options": [
+        {
+         "title": "me"
+        }
+       ]
+      }
+     ],
+     "answers": [
+      {
+       "status": "answered",
+       "response": {
+        "kind": "freeform",
+        "text": "reasons"
+       }
+      },
+      {
+       "status": "answered",
+       "response": {
+        "kind": "freeform",
+        "text": "them"
+       }
+      }
+     ],
+     "cancelled": false
+    }
+   }
+  },
+  {
+   "name": "batch cancelled midway",
+   "asked": [
+    {
+     "method": "select",
+     "title": "(1/2) A?",
+     "options": [
+      "1",
+      "✏️ Type custom response..."
+     ],
+     "signal": true
+    },
+    {
+     "method": "select",
+     "title": "(2/2) B?",
+     "options": [
+      "2",
+      "✏️ Type custom response..."
+     ],
+     "signal": true
+    }
+   ],
+   "updates": [
+    {
+     "content": [
+      {
+       "type": "text",
+       "text": "Waiting for user input..."
+      }
+     ],
+     "details": {
+      "kind": "batch",
+      "questions": [
+       {
+        "question": "A?",
+        "options": [
+         {
+          "title": "1"
+         }
+        ]
+       },
+       {
+        "question": "B?",
+        "options": [
+         {
+          "title": "2"
+         }
+        ]
+       }
+      ],
+      "answers": [],
+      "cancelled": false
+     }
+    }
+   ],
+   "result": {
+    "content": [
+     {
+      "type": "text",
+      "text": "User cancelled the questions"
+     }
+    ],
+    "details": {
+     "kind": "batch",
+     "questions": [
+      {
+       "question": "A?",
+       "options": [
+        {
+         "title": "1"
+        }
+       ]
+      },
+      {
+       "question": "B?",
+       "options": [
+        {
+         "title": "2"
+        }
+       ]
+      }
+     ],
+     "answers": [],
+     "cancelled": true
+    }
+   }
+  },
+  {
+   "name": "batch of one is refused",
+   "asked": [],
+   "updates": [],
+   "error": "questions needs 2-4 entries but got 1. To ask one question, use question instead."
+  },
+  {
+   "name": "batch of five is refused",
+   "asked": [],
+   "updates": [],
+   "error": "questions accepts at most 4 entries but got 5. Ask the rest in a later ask_user call."
+  },
+  {
+   "name": "batch repeating a question is refused",
+   "asked": [],
+   "updates": [],
+   "error": "questions[1] repeats the question \"same?\". Each question in a batch must be distinct."
+  },
+  {
+   "name": "batch with only malformed options is refused",
+   "asked": [],
+   "updates": [],
+   "error": "All 1 option(s) in questions[0] were malformed, so nothing could be shown to the user. Each option must be a plain string or an object like { \"title\": \"Short label\", \"description\": \"Optional detail\" }. Call ask_user again with corrected options."
+  },
+  {
+   "name": "batch entry without a question is refused",
+   "asked": [],
+   "updates": [],
+   "error": "questions[0].question must be a non-empty string."
+  },
+  {
+   "name": "only malformed options are refused",
+   "asked": [],
+   "updates": [],
+   "error": "All 1 option(s) were malformed, so nothing could be shown to the user. Each option must be a plain string or an object like { \"title\": \"Short label\", \"description\": \"Optional detail\" }. Call ask_user again with corrected options."
+  },
+  {
+   "name": "neither question nor questions",
+   "asked": [],
+   "updates": [],
+   "error": "ask_user needs question (one focused question) or questions (2-4 independent questions)."
+  },
+  {
+   "name": "no UI: the question as text",
+   "asked": [],
+   "updates": [],
+   "error": "Ask requires interactive mode. Please answer:\n\nShip?\n\nContext:\nc\n\nOptions:\n1. yes\n\nYou can also answer freely.\n\nAfter choosing an option, you may add an optional comment."
+  },
+  {
+   "name": "no UI: a batch as text",
+   "asked": [],
+   "updates": [],
+   "error": "Ask requires interactive mode. Please answer these questions:\n\nH\n\n1. A?\n   Context: x\n   y\n   Options (choose one or more):\n   1. 1\n   You can also answer freely.\n\n2. B?\n\nAfter choosing an option, you may add an optional comment."
+  },
+  {
+   "name": "aborted before asking",
+   "asked": [],
+   "updates": [],
+   "result": {
+    "content": [
+     {
+      "type": "text",
+      "text": "Cancelled"
+     }
+    ],
+    "details": {
+     "question": "Ship?",
+     "options": [],
+     "response": null,
+     "cancelled": true
+    }
+   }
+  },
+  {
+   "name": "batch aborted before asking",
+   "asked": [],
+   "updates": [],
+   "result": {
+    "content": [
+     {
+      "type": "text",
+      "text": "Cancelled"
+     }
+    ],
+    "details": {
+     "kind": "batch",
+     "questions": [],
+     "answers": [],
+     "cancelled": true
+    }
+   }
+  }
+ ]
+}

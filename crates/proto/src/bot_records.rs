@@ -34,7 +34,7 @@ pub const KIND_BOT_EXCHANGES: &str = "botExchanges";
 pub const KIND_BOT_SHORTCUTS: &str = "botShortcuts";
 
 /// Every record kind, in [`BotRecords`] order.
-pub const BOT_RECORD_KINDS: [&str; 10] = [
+pub const BOT_RECORD_KINDS: [&str; 12] = [
     KIND_BOT_WORK,
     KIND_BOT_NOTES,
     KIND_BOT_ROUTINES,
@@ -45,6 +45,8 @@ pub const BOT_RECORD_KINDS: [&str; 10] = [
     KIND_BOT_EXCHANGES,
     crate::KIND_MEMORY_STORES,
     KIND_BOT_SHORTCUTS,
+    crate::KIND_BOT_SEGMENTS,
+    crate::KIND_BOT_DECISIONS,
 ];
 
 // ── caps ────────────────────────────────────────────────────────────────────
@@ -424,6 +426,10 @@ pub enum BotThread {
     /// Where one connection's questions run.
     #[serde(rename_all = "camelCase")]
     Peer { connection_id: String },
+    /// A closed topic of the workspace's own chat
+    /// (docs/design/workspace-segments.md): read-only history, opened from
+    /// its card. Shipped clients read it as `Unknown`.
+    Segment,
     /// A thread kind from a newer engine: shown nowhere, does nothing.
     #[serde(other)]
     Unknown,
@@ -1077,6 +1083,17 @@ pub enum BotPost {
         started_at: Option<i64>,
         ended_at: i64,
     },
+    /// The post that opens a topic (docs/design/workspace-segments.md §3.4):
+    /// new clients draw a divider instead of its text, which is for shipped
+    /// clients only.
+    #[serde(rename_all = "camelCase")]
+    Topic {
+        segment_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prev_segment_id: Option<String>,
+        #[serde(default)]
+        reason: crate::SegmentReason,
+    },
     /// A source from a newer engine: shown as plain text.
     #[serde(other)]
     Unknown,
@@ -1203,6 +1220,22 @@ pub struct RunNote {
 pub const RUN_NOTE_MAX: usize = 2_000;
 
 impl BotRoutine {
+    /// Every session its runs happened in that still exists: the last run's,
+    /// the standing thread and the latest Run now's, each once. A question
+    /// or a blocked goal in any of them is the owner's whatever the run did
+    /// since (a goal stays blocked after its run ended).
+    pub fn session_ids(&self) -> Vec<&str> {
+        let mut seen = std::collections::HashSet::new();
+        self.last_run
+            .as_ref()
+            .and_then(|run| run.chat_id.as_deref())
+            .into_iter()
+            .chain(self.thread_chat_id.as_deref())
+            .chain(self.manual_chat_id.as_deref())
+            .filter(|id| seen.insert(*id))
+            .collect()
+    }
+
     /// Its runs' model, thinking level and Fast mode, as far as it names
     /// them.
     pub fn session_choice(&self) -> SessionChoice {
@@ -1732,6 +1765,10 @@ pub struct BotRecords {
     /// workspaces' — the app lists all of them from this frame.
     pub memory_stores: Vec<crate::MemoryStore>,
     pub shortcuts: Vec<BotShortcut>,
+    /// Workspace chats' topics (docs/design/workspace-segments.md §4.2).
+    pub segments: Vec<crate::BotSegment>,
+    /// The owners' decisions (§6).
+    pub decisions: Vec<crate::BotDecision>,
 }
 
 /// One item on a bot's **Needs you** card.
@@ -1795,16 +1832,16 @@ impl BotRecords {
             .filter(|r| r.bot_id == bot_id)
             .collect();
         routines.sort_by_key(|r| r.last_run.as_ref().map(|run| run.at));
+        // Likewise a routine's session: its run may have ended while what
+        // it asks stays open (a blocked goal outlives its run).
         for routine in routines {
-            if let Some(run) = &routine.last_run
-                && run.outcome == RunOutcome::Running
-                && let Some(chat_id) = &run.chat_id
-                && asking(chat_id)
-            {
-                items.push(NeedsYou::Asking {
-                    chat_id: chat_id.clone(),
-                    work_id: None,
-                });
+            for chat_id in routine.session_ids() {
+                if asking(chat_id) {
+                    items.push(NeedsYou::Asking {
+                        chat_id: chat_id.to_string(),
+                        work_id: None,
+                    });
+                }
             }
         }
         items.extend(
@@ -2601,6 +2638,7 @@ mod tests {
                 permission: None,
                 asked_by: None,
                 from_chat_id: None,
+                goal: None,
             }),
         };
         let tree = ChatTree::new([
@@ -2700,7 +2738,7 @@ mod tests {
     }
 
     #[test]
-    fn routine_approvals_need_the_owner_only_while_the_run_is_waiting() {
+    fn a_routine_session_needs_the_owner_while_it_asks_whatever_its_run_did() {
         let mut routine: BotRoutine = serde_json::from_value(serde_json::json!({
             "id": "r", "botId": "b", "name": "Cleanup", "prompt": "Clean",
             "createdAt": 0, "updatedAt": 0,
@@ -2720,11 +2758,40 @@ mod tests {
         );
         assert!(records.needs_you("other", |_| true).is_empty());
         assert!(records.needs_you("b", |_| false).is_empty());
+        // What it asks outlives its run (a goal stays blocked after it,
+        // docs/design/commands.md §16): listed while it asks, gone once not.
         for outcome in [RunOutcome::Done, RunOutcome::Failed, RunOutcome::Skipped] {
             routine.last_run.as_mut().unwrap().outcome = outcome;
             records.routines = vec![routine.clone()];
-            assert!(records.needs_you("b", |_| true).is_empty());
+            assert_eq!(
+                records.needs_you("b", |id| id == "routine-chat"),
+                vec![NeedsYou::Asking {
+                    chat_id: "routine-chat".into(),
+                    work_id: None
+                }],
+                "{outcome:?}"
+            );
+            assert!(records.needs_you("b", |_| false).is_empty());
         }
+        // Its standing thread and its latest Run now's session count too,
+        // each once, the last run's first.
+        routine.thread_chat_id = Some("routine-chat".into());
+        routine.manual_chat_id = Some("manual-chat".into());
+        records.routines = vec![routine.clone()];
+        assert_eq!(routine.session_ids(), vec!["routine-chat", "manual-chat"]);
+        assert_eq!(
+            records.needs_you("b", |_| true),
+            vec![
+                NeedsYou::Asking {
+                    chat_id: "routine-chat".into(),
+                    work_id: None
+                },
+                NeedsYou::Asking {
+                    chat_id: "manual-chat".into(),
+                    work_id: None
+                },
+            ]
+        );
     }
 
     #[test]

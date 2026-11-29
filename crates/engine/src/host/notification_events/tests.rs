@@ -316,6 +316,7 @@ async fn a_new_question_is_reported_without_a_status_change() {
         permission: None,
         asked_by: None,
         from_chat_id: None,
+        goal: None,
     };
     let mut current = session();
     current.status = SessionStatus::AwaitingInput;

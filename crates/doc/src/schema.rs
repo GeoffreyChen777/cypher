@@ -332,6 +332,11 @@ fn from_doc_part(p: DocPartJson) -> MessagePart {
     }
 }
 
+/// `meta` key of the chat's goal ([`SessionDoc::goal`]).
+pub const GOAL_KEY: &str = "goal";
+/// `meta` key of the goal contract marker ([`SessionDoc::goal_contract`]).
+pub const GOAL_CONTRACT_KEY: &str = "goalContract";
+
 /// A session doc handle: typed access over a LoroDoc with the schema above.
 pub struct SessionDoc {
     doc: LoroDoc,
@@ -403,6 +408,50 @@ impl SessionDoc {
             return Ok(false);
         };
         self.stage_preview_coverage(&coverage)
+    }
+
+    /// The chat's goal (docs/design/commands.md §3.1): JSON under `meta`
+    /// key `goal`, host-written. `None`: no goal, or one cleared.
+    pub fn goal(&self) -> Option<cypher_proto::ChatGoal> {
+        let value = self.doc.get_map("meta").get(GOAL_KEY)?;
+        let loro::ValueOrContainer::Value(LoroValue::String(json)) = value else {
+            return None;
+        };
+        serde_json::from_str(json.as_str()).ok()
+    }
+
+    /// Write (or with `None` clear) the chat's goal and commit. A write equal
+    /// to what is stored is skipped. Returns whether the doc changed.
+    pub fn set_goal(&self, goal: Option<&cypher_proto::ChatGoal>) -> Result<bool, DocError> {
+        if self.goal().as_ref() == goal {
+            return Ok(false);
+        }
+        let meta = self.doc.get_map("meta");
+        match goal {
+            Some(goal) => meta.insert(GOAL_KEY, serde_json::to_string(goal)?)?,
+            None => meta.delete(GOAL_KEY)?,
+        }
+        self.doc.commit();
+        Ok(true)
+    }
+
+    /// What the chat's agent last received of the goal contract (§3.3):
+    /// `active:<hash>`, `inactive`, `stale` (after a compaction), or `None`
+    /// (never a goal). Host-written next to [`Self::goal`].
+    pub fn goal_contract(&self) -> Option<String> {
+        match self.doc.get_map("meta").get(GOAL_CONTRACT_KEY)? {
+            loro::ValueOrContainer::Value(LoroValue::String(s)) => Some(s.to_string()),
+            _ => None,
+        }
+    }
+
+    pub fn set_goal_contract(&self, marker: &str) -> Result<(), DocError> {
+        if self.goal_contract().as_deref() == Some(marker) {
+            return Ok(());
+        }
+        self.doc.get_map("meta").insert(GOAL_CONTRACT_KEY, marker)?;
+        self.doc.commit();
+        Ok(())
     }
 
     pub fn chat_id(&self) -> Option<String> {
@@ -559,6 +608,12 @@ impl SessionDoc {
         }
         if let Some(author) = &entry.author {
             fields.push(("author", author.as_str().into()));
+        }
+        if let Some(from) = &entry.forwarded_from {
+            fields.push((
+                "forwardedFrom",
+                loro_value_from_json(&serde_json::to_value(from)?),
+            ));
         }
         fields.push((
             "status",

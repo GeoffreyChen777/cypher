@@ -20,6 +20,8 @@ mod bots {
     mod network;
     mod plan_body_watch;
     mod routines;
+    mod thread_tools;
+    mod topics;
     mod work;
 }
 
@@ -68,13 +70,20 @@ mod turns {
     mod annotated_prompt;
     mod born_chat2_race;
     mod chat_permission_level;
+    mod claude_native;
+    mod claude_native_default;
+    mod claude_native_phase3;
+    mod claude_subscription_routes;
     mod command_dismissal;
     mod command_signatures;
+    mod commands_table;
     mod context_recovery;
     mod crash_outbox_recovery;
+    mod custom_commands;
     mod e2e;
     mod extension_notices;
     mod follow_up_attachments;
+    mod goals;
     mod input_translation;
     mod lost_runs;
     mod model_switch;

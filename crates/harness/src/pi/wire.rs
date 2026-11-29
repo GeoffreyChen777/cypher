@@ -8,9 +8,12 @@ use serde_json::Value;
 
 use crate::{OUTPUT_CAP, cap_text};
 
-/// Status key of the cypher subagent status protocol: `extensions/subagents`
+/// Status key of the cypher subagent status protocol: the subagents
+/// extension (`extensions/cypher-subagents.ts`, the shared board
+/// `tools/subagent-status.ts`; pi-agent-squad's `cypher-status.ts` before it)
 /// publishes `setStatus("cypher.subagents.v1", JSON.stringify({version:1,
-/// runs:[…]}))`. Every other key stays ignored transient TUI furniture.
+/// runs:[…]}))`; `protocol/vectors/subagent-status-v1.json` pins it. Every
+/// other key stays ignored transient TUI furniture.
 pub const SUBAGENTS_STATUS_KEY: &str = "cypher.subagents.v1";
 /// Assistant-statement translation emitted by the Cypher translation extension.
 pub const TRANSLATION_STATUS_KEY: &str = "cypher.translation.v1";
@@ -367,7 +370,7 @@ pub(super) fn without_codemode_header(result: &Value) -> Value {
 }
 
 /// The line a permission dialog's title ends with (Cypher's Pi permission
-/// extension, `cypher-permissions/core.ts` `PROMPT_MARK`): what the prompt is
+/// extension, `pi-runtime/policy/core.ts` `PROMPT_MARK`): what the prompt is
 /// about, as JSON.
 const PERMISSION_PROMPT_MARK: &str = "cypher-permission: ";
 

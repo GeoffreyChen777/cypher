@@ -736,6 +736,7 @@ async fn a_question_open_across_a_crash_is_still_asking_after_recovery() {
         permission: Some(cypher_proto::PermissionPrompt {
             kind: cypher_proto::PermissionPromptKind::Escalate,
             tool_call_id: None,
+            card: None,
         }),
         asked_by: None,
     };

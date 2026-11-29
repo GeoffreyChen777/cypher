@@ -26,7 +26,7 @@ const MAX_PATTERN_CHARS: usize = 512;
 const MAX_COMMAND_WORDS: usize = 32;
 /// Programs a command rule cannot start with: each can run any other
 /// command, or (the builtins) change the variables and lookups of the
-/// commands after it. Kept in step with `cypher-permissions/commands.ts`.
+/// commands after it. Kept in step with `pi-runtime/policy/commands.ts`.
 const BANNED_PROGRAMS: &[&str] = &[
     "sh",
     "bash",
@@ -239,7 +239,7 @@ pub enum CommandDecision {
 }
 
 /// A command rule: matching commands run outside the sandbox, ask first, or
-/// never run (`cypher-permissions/commands.ts`). `Always allow` on an
+/// never run (`pi-runtime/policy/commands.ts`). `Always allow` on an
 /// escalation writes one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -263,7 +263,7 @@ pub struct CommandRule {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<String>,
     /// The user acknowledged that it may vouch for a dangerous command
-    /// (`cypher-permissions/risk.ts`); no dialog sets it.
+    /// (`pi-runtime/policy/risk.ts`); no dialog sets it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub acknowledge_danger: bool,
 }

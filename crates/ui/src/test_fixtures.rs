@@ -33,6 +33,7 @@ pub fn chat() -> Chat {
         bot: None,
         memory: None,
         started_by: None,
+        runtime: None,
     }
 }
 
@@ -102,6 +103,7 @@ pub fn bot() -> Bot {
         created_at: DateTime::<Utc>::UNIX_EPOCH,
         plans: Default::default(),
         session_choice: Default::default(),
+        topics: Default::default(),
     }
 }
 

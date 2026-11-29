@@ -31,7 +31,7 @@ pub(super) fn context_window_tag(w: u64) -> String {
 /// distinguishes the same vendor model served by several providers (deepseek
 /// vs opencode-go vs … all offering "DeepSeek V4 Flash"). The reasoning
 /// ladder is the model's own ([`model_ladder`]).
-fn model_from_wire(m: &Value) -> Option<Model> {
+pub(crate) fn model_from_wire(m: &Value) -> Option<Model> {
     let model_id = m.get("id").and_then(Value::as_str)?;
     let provider = m.get("provider").and_then(Value::as_str).unwrap_or("pi");
     let name = m.get("name").and_then(Value::as_str).unwrap_or(model_id);
@@ -72,9 +72,10 @@ fn package_enabled(packages: &[Value], name: &str) -> bool {
 }
 
 /// Providers that should appear in a complete catalog for this agent dir:
-/// NewAPI gateways, pi-claude-bridge when that package is enabled, and Devin
-/// when its package is enabled and an account is signed in (it restores its
-/// catalog a moment after startup, and has none without a sign-in).
+/// NewAPI gateways, and Devin when its package is enabled and an account is
+/// signed in (it restores its catalog a moment after startup, and has none
+/// without a sign-in). The Claude subscription's models are not Pi's: the
+/// host lists the Claude runtime's own (crates/harness/src/claude/models.rs).
 pub(super) fn expected_model_providers(agent_dir: &std::path::Path) -> HashSet<String> {
     let mut expected = HashSet::new();
     let newapi = agent_dir.join("extension-settings/provider-newapi.json");
@@ -91,9 +92,6 @@ pub(super) fn expected_model_providers(agent_dir: &std::path::Path) -> HashSet<S
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .and_then(|value| value.get("packages").and_then(Value::as_array).cloned())
         .unwrap_or_default();
-    if package_enabled(&packages, "pi-claude-bridge") {
-        expected.insert("claude-bridge".into());
-    }
     if package_enabled(&packages, "pi-devin")
         && std::fs::read_to_string(agent_dir.join("auth.json"))
             .ok()

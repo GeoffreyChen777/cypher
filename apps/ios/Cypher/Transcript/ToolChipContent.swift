@@ -21,6 +21,10 @@ extension RenderToolCall {
         switch name {
         case codemodeTool: return "code"
         case toolSearchTool: return "query"
+        // The workspace tools whose chip names what they were about.
+        case "record_decision": return "decision"
+        case "list_decisions": return "query"
+        case "finish_topic": return "title"
         default: return nil
         }
     }

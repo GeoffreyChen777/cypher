@@ -74,6 +74,13 @@ pub(super) enum History {
         agent: String,
         space_id: Option<String>,
     },
+    /// A topic's close pass (docs/design/workspace-segments.md §7.4): these
+    /// topics of the workspace's chat (topic ids: a chat id, or a legacy
+    /// doc's range `<chatId>:<n>`) and nothing else.
+    Topics {
+        bot_id: String,
+        ids: Vec<String>,
+    },
 }
 
 impl Reader {
@@ -133,6 +140,7 @@ fn owner_chat() -> Chat {
         bot: None,
         memory: None,
         started_by: None,
+        runtime: None,
     }
 }
 
@@ -214,6 +222,22 @@ impl Memory {
         };
         let title = chat.title.clone().filter(|t| !t.trim().is_empty());
 
+        // A topic's close pass reads its topic and the one before; it
+        // writes no memory (the nightly pass does).
+        if let Some(pass) = chat.memory.as_ref().filter(|m| m.topic.is_some())
+            && let Some((bot_id, ids)) = self.inner.bots.pass_history(&chat)
+        {
+            return Some(Reader {
+                author: MemoryAuthor::Consolidation {
+                    pass_id: pass.pass_id.clone(),
+                },
+                roots: Vec::new(),
+                bot: workspace.bot(&bot_id).ok().flatten(),
+                chat,
+                history: History::Topics { bot_id, ids },
+                tool_call_id: None,
+            });
+        }
         if let Some(pass) = &chat.memory {
             let root = match &pass.scope {
                 MemoryScope::You => you(true),
@@ -393,6 +417,22 @@ impl Memory {
         };
         let mut out: Vec<Chat> = match history {
             History::None => Vec::new(),
+            History::Topics { bot_id, ids } => {
+                let topic_chats: Vec<String> = ids
+                    .iter()
+                    .map(|id| {
+                        workspace
+                            .record::<p::BotSegment>(p::KIND_BOT_SEGMENTS, id)
+                            .filter(|row| &row.bot_id == bot_id)
+                            .map_or_else(|| id.clone(), |row| row.chat_id)
+                    })
+                    .collect();
+                chats
+                    .iter()
+                    .filter(|c| topic_chats.contains(&c.id))
+                    .cloned()
+                    .collect()
+            }
             History::Project(space_id) => chats
                 .iter()
                 .filter(session)

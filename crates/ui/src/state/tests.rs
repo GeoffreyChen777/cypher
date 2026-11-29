@@ -938,6 +938,95 @@ fn indicator_kinds() {
     );
 }
 
+/// A run is live by its row's status and freshness, not by what waits on
+/// the owner: a blocked goal (or a question its run died under) on an idle
+/// or stale row reads awaiting input on the dot but has no run to stop or
+/// steer; a live run waiting on its own question is still live; a send in
+/// flight counts (docs/design/commands.md §18.1).
+#[test]
+fn a_run_is_live_by_its_status_not_by_what_waits_on_the_owner() {
+    let now = Utc::now();
+    let ask = |request_id: &str, goal: bool| cypher_proto::SessionAsk {
+        request_id: request_id.into(),
+        asked_at: 1,
+        permission: None,
+        asked_by: None,
+        from_chat_id: None,
+        goal: goal.then(|| cypher_proto::GoalAsk {
+            goal_id: "g1".into(),
+            objective: "Ship it".into(),
+            reason: None,
+        }),
+    };
+    let with = |status, secs_ago, asking: Option<cypher_proto::SessionAsk>| Session {
+        asking,
+        ..session("c", status, secs_ago, now)
+    };
+    let cases = [
+        // (row, dot, run live)
+        (
+            with(SessionStatus::Idle, 0, Some(ask("goal:g1", true))),
+            Indicator::AwaitingInput,
+            false,
+        ),
+        (
+            with(SessionStatus::Idle, 0, Some(ask("q1", false))),
+            Indicator::AwaitingInput,
+            false,
+        ),
+        (
+            with(SessionStatus::AwaitingInput, 300, Some(ask("q1", false))),
+            Indicator::AwaitingInput,
+            false,
+        ),
+        (
+            with(SessionStatus::AwaitingInput, 5, Some(ask("q1", false))),
+            Indicator::AwaitingInput,
+            true,
+        ),
+        (
+            with(SessionStatus::Working, 5, Some(ask("goal:g1", true))),
+            Indicator::AwaitingInput,
+            true,
+        ),
+        (
+            with(SessionStatus::Working, 5, None),
+            Indicator::Working,
+            true,
+        ),
+        (
+            with(SessionStatus::Working, 300, None),
+            Indicator::None,
+            false,
+        ),
+        (
+            with(SessionStatus::Errored, 0, None),
+            Indicator::Errored,
+            false,
+        ),
+        (with(SessionStatus::Idle, 0, None), Indicator::None, false),
+    ];
+    for (row, dot, live) in cases {
+        let what = format!(
+            "{:?} {:?}",
+            row.status,
+            row.asking.as_ref().map(|a| &a.request_id)
+        );
+        assert_eq!(effective_indicator(Some(&row), now), dot, "dot: {what}");
+        assert_eq!(
+            cypher_proto::view::run_live(Some(&row), now),
+            live,
+            "run: {what}"
+        );
+        let mut s = AppState::new();
+        s.sessions = vec![row];
+        assert_eq!(s.run_live("c", now), live, "state: {what}");
+        s.begin_pending_send("c", "m1", now);
+        assert!(s.run_live("c", now), "a send in flight: {what}");
+    }
+    assert!(!cypher_proto::view::run_live(None, now));
+}
+
 #[test]
 fn display_status_derivation() {
     let now = Utc::now();
@@ -1892,6 +1981,7 @@ fn session_context_mirrors_main_lists(cx: &mut gpui::TestAppContext) {
             created_at: Utc::now(),
             plans: Default::default(),
             session_choice: Default::default(),
+            topics: Default::default(),
         }]);
         cx.notify();
     });
@@ -2554,6 +2644,7 @@ fn run_command(
         sent_at: Some(issued_at),
         dismissed: false,
         author: None,
+        forwarded_from: None,
     }
 }
 

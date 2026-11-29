@@ -2,7 +2,7 @@
 //! to, and the tooltip that says why not.
 
 use cypher_doc::MessageRole;
-use cypher_proto::{Chat, HarnessId};
+use cypher_proto::Chat;
 
 /// Session Fork affordance state for the timestamp strip's git-branch icon.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,7 +15,7 @@ pub enum ForkGate {
 
 /// The fork affordance gate (pure — tests exercise the real gating without a
 /// gpui App). Embedded (Side Chat) panels, offline engines, child chats,
-/// non-Pi configs, live (Working/AwaitingInput) chats, and an OFFLINE SOURCE
+/// retired-agent chats, live (Working/AwaitingInput) chats, and an OFFLINE SOURCE
 /// HOST DEVICE are all disabled. Remote Pi chats stay ENABLED while their
 /// host is online: the shell relays `ForkSession` to the source chat's host
 /// device.
@@ -38,8 +38,9 @@ pub fn fork_gate(
     if chat.is_child() {
         return ForkGate::Disabled("Subagent chats can't be forked.");
     }
-    if chat.config.as_ref().map(|c| c.harness) != Some(HarnessId::Pi) {
-        return ForkGate::Disabled("Only Pi chats can be forked.");
+    // protocol/vectors/chat-controls-v1.json `fork` (Chat::is_forkable).
+    if !chat.is_forkable() {
+        return ForkGate::Disabled("Chats of a retired agent can't be forked.");
     }
     if live {
         return ForkGate::Disabled("Wait for the chat to finish before forking.");
@@ -91,8 +92,8 @@ pub fn rewind_gate(
     if chat.is_child() {
         return ForkGate::Disabled("Subagent chats can't be restarted from a message.");
     }
-    if chat.config.as_ref().map(|c| c.harness) != Some(HarnessId::Pi) {
-        return ForkGate::Disabled("Only Pi chats can be restarted from a message.");
+    if !chat.is_forkable() {
+        return ForkGate::Disabled("Chats of a retired agent can't be restarted from a message.");
     }
     if live {
         return ForkGate::Disabled("Wait for the chat to finish before restarting it.");

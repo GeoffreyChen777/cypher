@@ -43,4 +43,10 @@ extension XCUIApplication {
         app.launch()
         return app
     }
+
+    /// The composer's send buttons (ComposerShell `ComposerAction`):
+    /// `composer-send`, or `composer-steer` while a run is live.
+    var sendButtons: XCUIElementQuery {
+        buttons.matching(NSPredicate(format: "identifier == 'composer-send' OR identifier == 'composer-steer'"))
+    }
 }

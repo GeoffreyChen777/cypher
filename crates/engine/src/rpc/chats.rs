@@ -276,15 +276,30 @@ impl EngineRpc {
                 .as_deref()
                 .filter(|p| !p.trim().is_empty())
                 .unwrap_or(&params.task);
+            // The child row's own harness and model (`child_launch`: the
+            // named model, else the parent's on the parent's runtime).
+            let child_config = self.workspace.chat_config(&child_id);
             let request = RunRequest {
                 prompt: if task.trim().is_empty() {
                     "Task: (no description provided)".to_string()
                 } else {
                     format!("Task: {task}")
                 },
-                harness: Some(HarnessId::Pi),
-                model: params.model.clone(),
-                reasoning: None,
+                harness: Some(
+                    child_config
+                        .as_ref()
+                        .map(|config| config.harness)
+                        .unwrap_or(HarnessId::Pi),
+                ),
+                model: child_config
+                    .and_then(|config| config.model)
+                    .or_else(|| params.model.clone()),
+                reasoning: crate::host::workspace_host::child_reasoning(
+                    params.thinking.as_deref(),
+                    self.workspace
+                        .launch_config(&parent.id)
+                        .and_then(|c| c.reasoning),
+                ),
                 model_options: Default::default(),
                 cwd: child_cwd.unwrap_or_else(|| "~".into()),
                 // The parent's launch level, not its row's (see

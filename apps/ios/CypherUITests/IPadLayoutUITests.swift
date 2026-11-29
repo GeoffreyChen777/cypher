@@ -126,8 +126,7 @@ final class IPadLayoutUITests: XCTestCase {
         let input = try? XCTUnwrap(editors.max { $0.frame.minX < $1.frame.minX })
         input?.tap()
         input?.typeText("Why this order?")
-        let sends = app.buttons.matching(NSPredicate(format: "label == 'Up Arrow' OR identifier == 'arrow.up'"))
-            .allElementsBoundByIndex
+        let sends = app.sendButtons.allElementsBoundByIndex
         sends.max { $0.frame.minX < $1.frame.minX }?.tap()
         let question = "Why this order?"
         let asked = app.descendants(matching: .any)

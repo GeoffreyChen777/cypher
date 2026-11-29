@@ -5,13 +5,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { describeGrade, GRADES, gradeOf, gradesOf, judgeDecides, TARGET_GRADES } from "./cypher-permissions/grades.ts";
-import { FLOOR, floorOf } from "./cypher-permissions/floor.ts";
-import { assessCommand } from "./cypher-permissions/risk.ts";
-import { asksOnly, viewOf } from "./cypher-permissions/packs.ts";
-import { answeredByConsent, CONCERN_TABLE, CONCERNS, judgePrompt, JUDGE_SYSTEM_PROMPT, parseVerdict } from "./cypher-permissions/judge.ts";
-import { consentAnswers } from "./cypher-permissions/core.ts";
-import { UNKNOWN } from "./cypher-permissions/shell.ts";
+import { describeGrade, GRADES, gradeOf, gradesOf, judgeDecides, TARGET_GRADES } from "../policy/grades.ts";
+import { FLOOR, floorOf } from "../policy/floor.ts";
+import { assessCommand } from "../policy/risk.ts";
+import { asksOnly, viewOf } from "../policy/packs.ts";
+import { answeredByConsent, CONCERN_TABLE, CONCERNS, judgePrompt, JUDGE_SYSTEM_PROMPT, parseVerdict } from "../policy/judge.ts";
+import { consentAnswers } from "../policy/core.ts";
+import { UNKNOWN } from "../policy/shell.ts";
 
 const SEED = Number(process.env.PERMISSIONS_SEED ?? 20261123);
 

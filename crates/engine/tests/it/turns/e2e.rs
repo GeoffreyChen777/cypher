@@ -153,6 +153,7 @@ fn queue_as_viewer(doc: &SessionDoc, id: &str, payload: SessionCommandPayload) {
         sent_at: None,
         dismissed: false,
         author: None,
+        forwarded_from: None,
     })
     .expect("queue command");
 }
@@ -1947,6 +1948,7 @@ async fn each_segment_records_the_models_that_answered_it() {
                 model: model.into(),
                 requested: requested.map(str::to_owned),
             }),
+            usage: None,
         };
     let script = vec![
         AgentEvent::SessionStarted {

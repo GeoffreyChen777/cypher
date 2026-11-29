@@ -26,6 +26,14 @@ enum HarnessCatalog {
         return model.reasoningLevels.first
     }
 
+    /// The level a model chip shows: the chosen one when the model takes it,
+    /// else the model's default; nil for a model without levels (no chip).
+    static func chipReasoning(for model: ModelInfo?, chosen: String?) -> String? {
+        guard let model, !model.reasoningLevels.isEmpty else { return nil }
+        if let chosen, model.reasoningLevels.contains(chosen) { return chosen }
+        return defaultReasoning(for: model)
+    }
+
     static func reasoningLabel(_ level: String) -> String {
         level == "xhigh" ? "X-High" : level.capitalized
     }
@@ -65,7 +73,9 @@ enum HarnessCatalog {
 
     static func providerName(_ id: String) -> String {
         switch id {
-        case "anthropic", "claude-code", "claude-bridge": return "Claude"
+        case "anthropic", "claude-code": return "Claude"
+        // Told apart from an Anthropic API key's "Claude" (pickers.rs).
+        case claudeSubscriptionProvider: return "Claude subscription"
         case "openai-codex", "openai": return "ChatGPT"
         case "devin": return "Devin"
         case "demo": return "Demo"
@@ -81,6 +91,57 @@ enum HarnessCatalog {
         case "openai-codex", "openai": return "codex"
         default: return nil
         }
+    }
+
+    // MARK: Claude-runtime chats (protocol/vectors/native-claude-models-v1.json)
+
+    /// The Claude subscription's provider id in the host's Pi catalog
+    /// (cypher-proto `CLAUDE_SUBSCRIPTION_PROVIDER`): its rows are
+    /// `claude-bridge/<Claude Code model id>`, the Claude runtime's own models
+    /// listed under the name every shipped client knows (kept from the
+    /// retired pi-claude-bridge, docs/design/runtimes.md §15.14).
+    static let claudeSubscriptionProvider = "claude-bridge"
+
+    /// A chat's models: every model the host's Pi catalog offers, on a
+    /// `claude-code` chat too. Its Claude-subscription rows are its own (the
+    /// same name and effort chip as a pick of the model for a new chat);
+    /// any other row moves it to Pi when picked (`configPick`; desktop
+    /// pickers/pure.rs `chat_pick`). Ids stay the catalog's here;
+    /// `catalogModelId` and `configModelId` translate to and from the chat
+    /// row's Claude Code id.
+    static func chatModels(_ piModels: [ModelInfo], harness: String) -> [ModelInfo] {
+        piModels
+    }
+
+    /// What a pick of the catalog row `catalogId` writes to a chat whose
+    /// harness is `harness` (native-claude-models-v1.json `picks`): a
+    /// `claude-code` chat keeps a Claude-subscription row as its own Claude
+    /// Code id and hands off to Pi for any other (docs/design/runtimes.md
+    /// §8); any other chat keeps the row as listed.
+    static func configPick(_ catalogId: String, harness: String) -> (harness: String, model: String) {
+        guard harness == "claude-code" else { return (harness, catalogId) }
+        guard providerId(of: catalogId) == claudeSubscriptionProvider else { return ("pi", catalogId) }
+        return (harness, configModelId(catalogId, harness: harness))
+    }
+
+    /// The catalog id of the model a chat's row names.
+    static func catalogModelId(_ model: String?, harness: String) -> String? {
+        guard harness == "claude-code", let model, !model.isEmpty, !model.contains("/") else { return model }
+        return "\(claudeSubscriptionProvider)/\(model)"
+    }
+
+    /// The id a pick writes to the chat's row (the inverse of `catalogModelId`).
+    static func configModelId(_ catalogId: String, harness: String) -> String {
+        guard harness == "claude-code" else { return catalogId }
+        let prefix = "\(claudeSubscriptionProvider)/"
+        return catalogId.hasPrefix(prefix) ? String(catalogId.dropFirst(prefix.count)) : catalogId
+    }
+
+    /// Whether the host's catalog offers the model a chat's row names (the
+    /// status row's "model unavailable" check), under the chat's own ids.
+    static func chatModelAvailable(_ piModels: [ModelInfo], model: String?, harness: String) -> Bool {
+        guard let id = catalogModelId(model, harness: harness) else { return false }
+        return chatModels(piModels, harness: harness).contains { $0.id == id }
     }
 
     static func providerGroups(_ models: [ModelInfo]) -> [ProviderGroup] {

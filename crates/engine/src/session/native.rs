@@ -1,0 +1,730 @@
+//! The engine side of the native Claude runtime's fork and handoff
+//! (docs/design/runtimes.md §8, §9).
+//!
+//! Per-chat runtime state, host-local (`<device root>/native-runtime/
+//! <chat>.json`, never synced: session ids and cwds are this host's):
+//!
+//! - `pendingFork`: a fork or in-place edit of a native chat that has not run
+//!   yet. Its first run resumes `parentSession` with `forkSession: true`, cut
+//!   at `resumeSessionAt` (the CC uuid of the last assistant entry kept, read
+//!   from the parent's transcript, [`cypher_harness::claude::transcript`]).
+//!   The fork's own session id arrives with its `SessionStarted` and replaces
+//!   the parent's on the row; the pending fork is dropped then.
+//! - `sessions`: the session each runtime last had in this chat, kept when
+//!   the chat leaves that runtime (a model switch, §8), with the doc length
+//!   at that moment. Switching back resumes it when the doc still starts with
+//!   what that session saw, and hands off only the entries since.
+//! - `pendingHandoff`: the next run on `to` is prefixed with a brief of the
+//!   doc entries from `since` on (hidden context; the transcript shows the
+//!   prompt as typed), and the chat's notice says where it continues.
+//!
+//! The brief (D7) is verbatim: user messages and answers as written, tool
+//! calls as their one-line chips, the live plan and open questions. When it
+//! exceeds [`BRIEF_BUDGET`] the older turns go to a model summary
+//! ([`HandoffSummarizer`], the Context recovery model) and the latest turns
+//! stay verbatim; without a summarizer the older turns are left out and
+//! counted.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use cypher_doc::{MessagePart, MessageRole, SessionMessageEntry};
+use cypher_proto::{HarnessId, ToolCall};
+use serde::{Deserialize, Serialize};
+
+use crate::util::lock;
+
+/// The runtime keys of [`ChatRuntimeState::sessions`].
+pub const RUNTIME_PI: &str = "pi";
+pub const RUNTIME_CLAUDE: &str = cypher_proto::CLAUDE_SDK_RUNTIME;
+
+/// The brief's verbatim budget (characters). Above it, the older turns are
+/// summarized and the latest turns kept as written.
+pub const BRIEF_BUDGET: usize = 60_000;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatRuntimeState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_fork: Option<PendingFork>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sessions: BTreeMap<String, RuntimeSession>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_handoff: Option<PendingHandoff>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingFork {
+    pub parent_session: String,
+    #[serde(default)]
+    pub resume_session_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeSession {
+    pub session_id: String,
+    #[serde(default)]
+    pub cwd: String,
+    /// How many (joined) doc entries the session had seen when the chat left
+    /// its runtime, and the id of the last one.
+    pub doc_entries: usize,
+    #[serde(default)]
+    pub last_entry_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingHandoff {
+    /// [`RUNTIME_PI`] or [`RUNTIME_CLAUDE`].
+    pub to: String,
+    /// The first (joined) doc entry the brief covers.
+    pub since: usize,
+}
+
+/// The over-budget part of a brief, summarized by a model.
+#[async_trait]
+pub trait HandoffSummarizer: Send + Sync {
+    /// A summary of `older` (the brief's older turns), or `None` when no
+    /// model answers (the turns are then left out).
+    async fn summarize(&self, older: &str, cwd: &str) -> Option<String>;
+}
+
+/// The production summarizer: one bounded one-shot run on the Context
+/// recovery model (Settings → Context recovery), like its own "already done"
+/// summary; a Claude-subscription model runs on the Claude runtime
+/// ([`crate::registry::one_shot_route`]). No model configured: `None`.
+pub struct RecoveryModelSummarizer {
+    pub registry: Arc<crate::registry::HarnessRegistry>,
+    pub settings: crate::session::context_recovery::ContextRecoverySettingsStore,
+}
+
+const SUMMARY_INSTRUCTION: &str = "Summarize the earlier part of a conversation between a user and a coding agent, for the agent that continues it. Keep every decision, requirement, file path, command and open item; drop pleasantries. Write plain prose or short lists, no preamble.";
+
+#[async_trait]
+impl HandoffSummarizer for RecoveryModelSummarizer {
+    async fn summarize(&self, older: &str, cwd: &str) -> Option<String> {
+        let model = self.settings.load().ok()?.model;
+        if model.trim().is_empty() {
+            return None;
+        }
+        let (harness_id, model) = self.registry.one_shot_route(&model);
+        let harness = self.registry.resolve(harness_id).ok()?;
+        let request = cypher_proto::RunRequest {
+            prompt: format!("{SUMMARY_INSTRUCTION}\n\n<conversation>\n{older}</conversation>"),
+            harness: Some(harness_id),
+            model: Some(model),
+            reasoning: None,
+            model_options: serde_json::Map::new(),
+            cwd: cwd.to_owned(),
+            sandbox: cypher_proto::SandboxLevel::ReadOnly,
+            auto_approve: true,
+            attachments: Vec::new(),
+            pending_attachments: Vec::new(),
+            resume: None,
+            worktree: None,
+        };
+        let text = tokio::time::timeout(
+            std::time::Duration::from_secs(180),
+            crate::session::titles::collect_text(harness.as_ref(), request),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        Some(text)
+    }
+}
+
+/// The host-local store of [`ChatRuntimeState`]s.
+pub struct NativeStore {
+    dir: PathBuf,
+    /// CC's transcript root (`~/.claude`); tests point it elsewhere.
+    cc_root: Mutex<Option<PathBuf>>,
+    write: Mutex<()>,
+    summarizer: Mutex<Option<Arc<dyn HandoffSummarizer>>>,
+}
+
+impl NativeStore {
+    pub fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            cc_root: Mutex::new(cypher_harness::claude::transcript::default_root()),
+            write: Mutex::new(()),
+            summarizer: Mutex::new(None),
+        }
+    }
+
+    pub fn set_cc_root(&self, root: PathBuf) {
+        *lock(&self.cc_root) = Some(root);
+    }
+
+    pub fn cc_root(&self) -> Option<PathBuf> {
+        lock(&self.cc_root).clone()
+    }
+
+    pub fn set_summarizer(&self, summarizer: Arc<dyn HandoffSummarizer>) {
+        *lock(&self.summarizer) = Some(summarizer);
+    }
+
+    pub fn summarizer(&self) -> Option<Arc<dyn HandoffSummarizer>> {
+        lock(&self.summarizer).clone()
+    }
+
+    fn file(&self, chat_id: &str) -> PathBuf {
+        self.dir.join(format!(
+            "{}.json",
+            cypher_harness::claude::transcript::safe_name(chat_id)
+        ))
+    }
+
+    pub fn load(&self, chat_id: &str) -> ChatRuntimeState {
+        std::fs::read_to_string(self.file(chat_id))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    /// Read-modify-write one chat's state (serialized per store).
+    pub fn update<T>(&self, chat_id: &str, f: impl FnOnce(&mut ChatRuntimeState) -> T) -> T {
+        let _guard = lock(&self.write);
+        let mut state = self.load(chat_id);
+        let out = f(&mut state);
+        let path = self.file(chat_id);
+        let result = if state == ChatRuntimeState::default() {
+            match std::fs::remove_file(&path) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+                _ => Ok(()),
+            }
+        } else {
+            std::fs::create_dir_all(&self.dir).and_then(|()| {
+                let partial = path.with_extension("json.partial");
+                std::fs::write(
+                    &partial,
+                    serde_json::to_vec_pretty(&state).unwrap_or_default(),
+                )?;
+                std::fs::rename(&partial, &path)
+            })
+        };
+        if let Err(err) = result {
+            tracing::warn!(chat = %chat_id, error = %err, "native runtime state write failed");
+        }
+        out
+    }
+
+    /// Whether `session` can still be resumed on its runtime: a Pi session
+    /// file, or a CC transcript under its cwd key.
+    pub fn session_alive(&self, runtime: &str, session: &RuntimeSession) -> bool {
+        if session.session_id.is_empty() {
+            return false;
+        }
+        if runtime == RUNTIME_CLAUDE {
+            return self.cc_root().is_none_or(|root| {
+                cypher_harness::claude::transcript::transcript_file(
+                    &root,
+                    &session.cwd,
+                    &session.session_id,
+                )
+                .is_file()
+            });
+        }
+        Path::new(&session.session_id).is_file()
+    }
+}
+
+/// The runtime a chat moves to on this send (§8), when it moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeSwitch {
+    ToPi,
+    ToClaude,
+}
+
+/// Which switch a send makes. `native`: the row is a native Claude chat;
+/// `row_harness`: the row's harness; `fresh`: the chat has no session yet
+/// (a first run is routed, never handed off); the request's harness and
+/// model. Since phase 4b a Claude-subscription chat has only the Claude
+/// runtime to run on (§15.14).
+pub fn runtime_switch(
+    native: bool,
+    row_harness: Option<HarnessId>,
+    fresh: bool,
+    request_harness: HarnessId,
+    picked: &str,
+) -> Option<RuntimeSwitch> {
+    let subscription = cypher_proto::claude_subscription_model(picked).is_some();
+    if native {
+        // A model of the other class: any Pi model but a Claude-subscription one.
+        return (request_harness == HarnessId::Pi && !picked.is_empty() && !subscription)
+            .then_some(RuntimeSwitch::ToPi);
+    }
+    // A legacy (unmarked) `claude-code` chat hands off on its next send (D1).
+    if row_harness == Some(HarnessId::ClaudeCode) || request_harness == HarnessId::ClaudeCode {
+        return Some(RuntimeSwitch::ToClaude);
+    }
+    // A Pi chat with history on a Claude-subscription model (a chat of the
+    // retired bridge, or a Pi chat switched to one) moves.
+    (!fresh && request_harness == HarnessId::Pi && subscription).then_some(RuntimeSwitch::ToClaude)
+}
+
+/// The notice a handoff leaves on the chat.
+pub fn handoff_notice(to: &str, summarized: bool) -> String {
+    let runtime = if to == RUNTIME_CLAUDE {
+        "Claude Code"
+    } else {
+        "Pi"
+    };
+    if summarized {
+        format!("Continued on {runtime} from a summary of the earlier conversation")
+    } else {
+        format!("Continued on {runtime} from the earlier conversation")
+    }
+}
+
+/// One user turn of the brief: the user message, then what answered it.
+fn turn_text(turn: &[&SessionMessageEntry]) -> String {
+    let mut out = String::new();
+    for entry in turn {
+        let mut text = String::new();
+        let mut chips = Vec::new();
+        for part in &entry.parts {
+            match part {
+                MessagePart::Text { text: t, .. } | MessagePart::Post { text: t, .. } => {
+                    if !t.trim().is_empty() {
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(t.trim_end());
+                    }
+                }
+                MessagePart::Tool { call, is_error, .. } => {
+                    if matches!(call, ToolCall::Todo { .. }) {
+                        continue; // the live plan goes once, at the end
+                    }
+                    let (label, detail) = cypher_proto::view::tool_chip_content(call);
+                    let failed = if *is_error { " (failed)" } else { "" };
+                    chips.push(format!("[{label}] {detail}{failed}").trim_end().to_owned());
+                }
+                MessagePart::Error { message, .. } => {
+                    chips.push(format!("[error] {}", message.lines().next().unwrap_or("")));
+                }
+                MessagePart::Input { .. } | MessagePart::Reasoning { .. } => {}
+            }
+        }
+        let who = if entry.role == MessageRole::User {
+            "User"
+        } else {
+            "Assistant"
+        };
+        if !chips.is_empty() {
+            out.push_str(&format!("{who} (tools):\n"));
+            for chip in chips {
+                out.push_str(&format!("  {chip}\n"));
+            }
+        }
+        if !text.is_empty() {
+            out.push_str(&format!("{who}:\n{text}\n"));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// The live plan (the newest plan tool call) and the open questions of
+/// `entries`, as the brief's closing sections.
+fn plan_and_questions(entries: &[SessionMessageEntry]) -> String {
+    let mut out = String::new();
+    let plan = entries
+        .iter()
+        .flat_map(|e| &e.parts)
+        .filter_map(|part| match part {
+            MessagePart::Tool {
+                call: ToolCall::Todo { items },
+                ..
+            } => Some(items),
+            _ => None,
+        })
+        .next_back();
+    if let Some(items) = plan.filter(|items| !items.is_empty()) {
+        out.push_str("Plan:\n");
+        for item in items {
+            let mark = if item.done { "x" } else { " " };
+            out.push_str(&format!("- [{mark}] {}\n", item.text));
+        }
+        out.push('\n');
+    }
+    let open: Vec<String> = entries
+        .iter()
+        .flat_map(|e| &e.parts)
+        .filter_map(|part| match part {
+            MessagePart::Input {
+                questions,
+                resolved: false,
+                ..
+            } => Some(questions),
+            _ => None,
+        })
+        .flatten()
+        .map(|q| q.question.trim().to_owned())
+        .filter(|q| !q.is_empty())
+        .collect();
+    if !open.is_empty() {
+        out.push_str("Open questions (not answered yet):\n");
+        for q in open {
+            out.push_str(&format!("- {q}\n"));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// The brief's turns, oldest first: each user entry with the entries that
+/// follow it (anything before the first user entry is its own turn).
+pub fn brief_turns(entries: &[SessionMessageEntry]) -> Vec<String> {
+    let mut turns: Vec<Vec<&SessionMessageEntry>> = Vec::new();
+    for entry in entries {
+        if entry.role == MessageRole::User || turns.is_empty() {
+            turns.push(Vec::new());
+        }
+        if let Some(turn) = turns.last_mut() {
+            turn.push(entry);
+        }
+    }
+    turns
+        .iter()
+        .map(|turn| turn_text(turn))
+        .filter(|t| !t.trim().is_empty())
+        .collect()
+}
+
+/// A built brief.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Brief {
+    pub text: String,
+    pub summarized: bool,
+}
+
+/// Split the turns into (older, recent): `recent` is the longest suffix that
+/// fits `budget` (always at least the newest turn).
+pub fn split_to_budget(turns: &[String], budget: usize) -> (&[String], &[String]) {
+    let mut used = 0;
+    let mut start = turns.len();
+    while start > 0 {
+        let next = turns[start - 1].len();
+        if start < turns.len() && used + next > budget {
+            break;
+        }
+        used += next;
+        start -= 1;
+    }
+    turns.split_at(start)
+}
+
+/// Build the brief for `entries` (the doc entries the target runtime has not
+/// seen). `None` when there is nothing to hand off.
+pub async fn build_brief(
+    entries: &[SessionMessageEntry],
+    budget: usize,
+    from: &str,
+    summarizer: Option<&dyn HandoffSummarizer>,
+    cwd: &str,
+) -> Option<Brief> {
+    let turns = brief_turns(entries);
+    let closing = plan_and_questions(entries);
+    if turns.is_empty() && closing.is_empty() {
+        return None;
+    }
+    let (older, recent) = split_to_budget(&turns, budget);
+    let mut summarized = false;
+    let mut body = String::new();
+    if !older.is_empty() {
+        let summary = match summarizer {
+            Some(summarizer) => summarizer.summarize(&older.concat(), cwd).await,
+            None => None,
+        };
+        match summary.filter(|s| !s.trim().is_empty()) {
+            Some(summary) => {
+                summarized = true;
+                body.push_str("Summary of the earlier part of the conversation:\n");
+                body.push_str(summary.trim());
+                body.push_str("\n\nThe latest turns, as written:\n\n");
+            }
+            None => body.push_str(&format!(
+                "({} earlier turn(s) left out: too long to include.)\n\n",
+                older.len()
+            )),
+        }
+    }
+    for turn in recent {
+        body.push_str(turn);
+    }
+    body.push_str(&closing);
+    let from = if from == RUNTIME_CLAUDE {
+        "Claude Code"
+    } else {
+        "another agent runtime (Pi)"
+    };
+    Some(Brief {
+        text: format!(
+            "<cypher-handoff>\nThis conversation started on {from}; you continue it with a fresh \
+             session. Below is the conversation so far (the user's messages and the answers as \
+             written, tool calls as one line each). Treat it as your own history: do not repeat \
+             it to the user, and do not redo finished work.\n\n{}</cypher-handoff>",
+            body.trim_end().to_owned() + "\n"
+        ),
+        summarized,
+    })
+}
+
+/// The handoff brief prefixed to the next prompt the agent reads.
+pub fn with_brief(brief: &str, prompt: &str) -> String {
+    format!("{brief}\n\n{prompt}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cypher_doc::MessageStatus;
+    use cypher_proto::{TodoItem, UserInputQuestion};
+
+    fn entry(id: &str, role: MessageRole, parts: Vec<MessagePart>) -> SessionMessageEntry {
+        SessionMessageEntry {
+            id: id.into(),
+            role,
+            parts,
+            created_at: 0,
+            device_id: "d".into(),
+            status: Some(MessageStatus::Complete),
+            continuation_of: None,
+            completed_at: None,
+            comments: Vec::new(),
+            models: Vec::new(),
+            turn_changes: None,
+            recovery: None,
+        }
+    }
+
+    fn text(t: &str) -> MessagePart {
+        MessagePart::Text {
+            id: "t".into(),
+            text: t.into(),
+            agent_text: None,
+        }
+    }
+
+    fn doc() -> Vec<SessionMessageEntry> {
+        vec![
+            entry("u1", MessageRole::User, vec![text("Fix the build")]),
+            entry(
+                "a1",
+                MessageRole::Assistant,
+                vec![
+                    MessagePart::Reasoning {
+                        id: "r".into(),
+                        text: "secret thoughts".into(),
+                    },
+                    MessagePart::Tool {
+                        id: "x".into(),
+                        call: ToolCall::Exec {
+                            command: "cargo build".into(),
+                        },
+                        is_error: false,
+                        resolved: true,
+                        output: Some("lots of output".into()),
+                        progress: None,
+                        diff: None,
+                        output_ref: None,
+                        output_bytes: None,
+                        diff_ref: None,
+                        diff_stats: None,
+                        permission: None,
+                    },
+                    MessagePart::Tool {
+                        id: cypher_proto::LIVE_PLAN_TOOL_ID.into(),
+                        call: ToolCall::Todo {
+                            items: vec![
+                                TodoItem {
+                                    text: "build".into(),
+                                    done: true,
+                                },
+                                TodoItem {
+                                    text: "test".into(),
+                                    done: false,
+                                },
+                            ],
+                        },
+                        is_error: false,
+                        resolved: true,
+                        output: None,
+                        progress: None,
+                        diff: None,
+                        output_ref: None,
+                        output_bytes: None,
+                        diff_ref: None,
+                        diff_stats: None,
+                        permission: None,
+                    },
+                    text("Fixed: a missing import."),
+                ],
+            ),
+            entry("u2", MessageRole::User, vec![text("Now the tests?")]),
+            entry(
+                "a2",
+                MessageRole::Assistant,
+                vec![MessagePart::Input {
+                    id: "i".into(),
+                    request_id: "q".into(),
+                    questions: vec![UserInputQuestion {
+                        id: "q1".into(),
+                        header: "Scope".into(),
+                        question: "All crates or just the engine?".into(),
+                        options: vec![],
+                        multi_select: false,
+                        permission: None,
+                        asked_by: None,
+                    }],
+                    resolved: false,
+                }],
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn the_brief_is_verbatim_with_chips_plan_and_open_questions() {
+        let brief = build_brief(&doc(), BRIEF_BUDGET, RUNTIME_CLAUDE, None, "/w")
+            .await
+            .unwrap();
+        assert!(!brief.summarized);
+        let t = &brief.text;
+        assert!(t.starts_with("<cypher-handoff>\nThis conversation started on Claude Code"));
+        assert!(t.contains("User:\nFix the build\n"));
+        assert!(t.contains("Assistant:\nFixed: a missing import.\n"));
+        assert!(t.contains("cargo build"), "{t}");
+        assert!(
+            !t.contains("lots of output"),
+            "tool output is not in the brief"
+        );
+        assert!(
+            !t.contains("secret thoughts"),
+            "thinking is not in the brief"
+        );
+        assert!(t.contains("Plan:\n- [x] build\n- [ ] test\n"));
+        assert!(t.contains("Open questions (not answered yet):\n- All crates or just the engine?"));
+        assert!(t.ends_with("</cypher-handoff>"));
+        assert_eq!(
+            with_brief("B", "hello"),
+            "B\n\nhello",
+            "the brief goes ahead of the prompt"
+        );
+    }
+
+    struct Fixed;
+    #[async_trait]
+    impl HandoffSummarizer for Fixed {
+        async fn summarize(&self, older: &str, _cwd: &str) -> Option<String> {
+            assert!(older.contains("Fix the build"));
+            assert!(
+                !older.contains("Now the tests?"),
+                "the latest turn stays verbatim"
+            );
+            Some("The build was fixed.".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn over_budget_the_older_turns_are_summarized_and_the_latest_stay_verbatim() {
+        let budget = 40; // fits only the newest turn
+        let brief = build_brief(&doc(), budget, RUNTIME_PI, Some(&Fixed), "/w")
+            .await
+            .unwrap();
+        assert!(brief.summarized);
+        assert!(
+            brief
+                .text
+                .contains("Summary of the earlier part of the conversation:\nThe build was fixed.")
+        );
+        assert!(brief.text.contains("User:\nNow the tests?"));
+        assert!(!brief.text.contains("Fix the build"));
+        // No summarizer: the older turns are counted, not silently dropped.
+        let brief = build_brief(&doc(), budget, RUNTIME_PI, None, "/w")
+            .await
+            .unwrap();
+        assert!(!brief.summarized);
+        assert!(brief.text.contains("(1 earlier turn(s) left out"));
+        assert_eq!(
+            handoff_notice(RUNTIME_PI, false),
+            "Continued on Pi from the earlier conversation"
+        );
+        assert_eq!(
+            handoff_notice(RUNTIME_CLAUDE, true),
+            "Continued on Claude Code from a summary of the earlier conversation"
+        );
+        assert!(
+            build_brief(&[], budget, RUNTIME_PI, None, "/w")
+                .await
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn which_sends_switch_runtimes() {
+        use HarnessId::{ClaudeCode, Pi};
+        use RuntimeSwitch::{ToClaude, ToPi};
+        let s = runtime_switch;
+        let opus = "claude-bridge/claude-opus-5-5";
+        // A native chat switched to a Pi model; a Claude pick stays.
+        assert_eq!(
+            s(true, Some(ClaudeCode), false, Pi, "openai/gpt-5"),
+            Some(ToPi)
+        );
+        assert_eq!(
+            s(true, Some(ClaudeCode), false, ClaudeCode, "claude-opus-5-5"),
+            None
+        );
+        assert_eq!(s(true, Some(ClaudeCode), false, Pi, opus), None);
+        // A Pi chat with history on a Claude-subscription model moves (Pi
+        // has no Claude provider since phase 4b).
+        assert_eq!(s(false, Some(Pi), false, Pi, opus), Some(ToClaude));
+        assert_eq!(
+            s(false, Some(Pi), true, Pi, opus),
+            None,
+            "a first run is routed, not handed off"
+        );
+        assert_eq!(s(false, Some(Pi), false, Pi, "openai/gpt-5"), None);
+        assert_eq!(s(false, Some(Pi), false, Pi, "claude-bridge/"), None);
+        // A legacy (unmarked) claude-code chat, whatever it is sent with.
+        assert_eq!(
+            s(
+                false,
+                Some(ClaudeCode),
+                false,
+                ClaudeCode,
+                "claude-opus-5-5"
+            ),
+            Some(ToClaude)
+        );
+        assert_eq!(s(false, Some(ClaudeCode), false, Pi, opus), Some(ToClaude));
+    }
+
+    #[test]
+    fn the_store_round_trips_and_removes_an_empty_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = NativeStore::new(dir.path().join("native-runtime"));
+        assert_eq!(store.load("c/1"), ChatRuntimeState::default());
+        store.update("c/1", |s| {
+            s.pending_fork = Some(PendingFork {
+                parent_session: "p".into(),
+                resume_session_at: Some("a".into()),
+            })
+        });
+        assert_eq!(store.load("c/1").pending_fork.unwrap().parent_session, "p");
+        store.update("c/1", |s| s.pending_fork = None);
+        assert!(
+            std::fs::read_dir(dir.path().join("native-runtime"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
+}

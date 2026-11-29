@@ -1,0 +1,2044 @@
+{
+ "version": 1,
+ "about": "The engine's command table and the one `/` menu rule per platform (docs/design/commands.md §2). `table`: every Cypher command (crates/engine/src/commands/table.rs `TABLE`): name, description, `hint` (the wire's `inputHint`), `choices`, `group`, `icon` (a glyph key both clients map), `badge` (which fact the row's badge shows), `shownByDefault`, `kind` (`cypher` class 1, `runtime` class 2), `clientNote` (a client page: what typed text that reaches the engine is answered with where the runtime has no such command), and per runtime its `class` (1 Cypher command, 2 runtime command under one name, 3 unavailable) with `run` (`engine`, `shared`, `client`, `pi:<how>`, `claude:<how>`) or the class-3 `unavailable` reason. `piListed`: what a Pi host's harness lists (get_commands + the synthesized built-ins) in these cases; the Claude host lists its `NATIVE_COMMANDS` (chat-controls-v1.json `nativeCommands`). `listings`: `ListCommands` replies. Without `table` (every shipped client: desktop 0.4.10, iOS build 51) the reply is the harness's own list unchanged (`expectNames`). With `table: 1` it is `reply`: every table row as cypher_proto::SlashCommand for the chat's runtime (a class-3 row with `unavailable`, no `run`; a Pi row its Pi doesn't list is greyed \"Not in this device's Pi Runtime\"), then the runtime's own commands outside the table as `kind: private` rows, grouped and glyphed by name. A shipped client decodes every reply row (name, description, inputHint; the rest ignored). `render`: the `/` menu rule, one per platform, over a listing's `reply`: `query` is what follows the `/`; `shown` is the desktop's Settings → Commands list (its defaults are the table's shownByDefault names) and null on iOS, which has no such page. A row is listed when its name is in `shown`, or (iOS) when `shownByDefault` and nothing is typed, or when the query matches its name (desktop: the popover's fuzzy rank; iOS: prefix, then substring) — `private` rows only when in `shown` on the desktop, only when typed on iOS. iOS never lists `settingsShortcuts` rows. Rows sit under their group's heading in group order (Conversation, Agent modes, Subagents, Skills, Your commands, Other, Settings shortcuts), best match first within a group (table order with nothing typed). `enabled` is false for a row with `unavailable`, and on iOS for a `run: client` row outside Settings shortcuts (it opens a desktop page): detail \"Opens on the desktop\". `detail` is the reason when disabled, else `description · <hint>` (either alone when the other is empty). Choosing a disabled row sends nothing. `/topic` (docs/design/workspace-segments.md §3.2) is listed with `unavailable` outside a workspace's own chat, so every listing here greys it. Run by cypher-engine (crates/engine/tests/it/turns/commands_table.rs), cypher-proto (crates/proto/tests/commands_table.rs: the shipped three-field decoder), cypher-ui (composer/slash_menu.rs `commands_table_render_vectors`) and iOS (CypherTests/Composer/CommandsTableTests.swift). Custom commands (§5, kind custom, group yours) are always listed; a row with spaceId only in that project's chats (render case spaceId), where it hides the owner's row of the same name; a custom name hides a private row of that name.",
+ "table": [
+  {
+   "name": "compact",
+   "description": "Compact the conversation context",
+   "hint": "custom instructions",
+   "group": "conversation",
+   "icon": "foldVertical",
+   "badge": "context",
+   "shownByDefault": true,
+   "kind": "runtime",
+   "runtimes": {
+    "pi": {
+     "class": 2,
+     "run": "pi:compact"
+    },
+    "claude": {
+     "class": 2,
+     "run": "claude:compact"
+    }
+   }
+  },
+  {
+   "name": "export-html",
+   "description": "Export the session to an HTML file",
+   "hint": "output path",
+   "group": "conversation",
+   "icon": "archiveUp",
+   "shownByDefault": false,
+   "kind": "runtime",
+   "runtimes": {
+    "pi": {
+     "class": 2,
+     "run": "pi:export-html"
+    },
+    "claude": {
+     "class": 3,
+     "unavailable": "Export runs in Pi chats only"
+    }
+   }
+  },
+  {
+   "name": "explain",
+   "description": "Explain this session's work in a page that keeps up with the chat",
+   "choices": [
+    {
+     "description": "Write the explainer now and keep it up to date",
+     "value": "on"
+    },
+    {
+     "description": "Stop updating the explainer",
+     "value": "off"
+    },
+    {
+     "description": "Show whether the explainer is on",
+     "value": "status"
+    }
+   ],
+   "group": "conversation",
+   "icon": "document",
+   "badge": "explain",
+   "shownByDefault": true,
+   "kind": "cypher",
+   "runtimes": {
+    "pi": {
+     "class": 1,
+     "run": "pi:explain"
+    },
+    "claude": {
+     "class": 1,
+     "run": "claude:explain"
+    }
+   }
+  },
+  {
+   "name": "memory",
+   "description": "What agents remember for this session's project",
+   "group": "conversation",
+   "icon": "book",
+   "shownByDefault": true,
+   "kind": "cypher",
+   "clientNote": "Opens on the desktop",
+   "runtimes": {
+    "pi": {
+     "class": 1,
+     "run": "client"
+    },
+    "claude": {
+     "class": 1,
+     "run": "client"
+    }
+   }
+  },
+  {
+   "name": "topic",
+   "description": "Start a new topic in this workspace chat",
+   "hint": "first message",
+   "group": "conversation",
+   "icon": "restart",
+   "shownByDefault": false,
+   "kind": "cypher",
+   "runtimes": {
+    "pi": {
+     "class": 1,
+     "run": "engine"
+    },
+    "claude": {
+     "class": 1,
+     "run": "engine"
+    }
+   }
+  },
+  {
+   "name": "permissions",
+   "description": "What the agent may do without asking in this chat",
+   "choices": [
+    {
+     "description": "Reads freely; every change needs your OK",
+     "label": "Ask before edits",
+     "value": "ask"
+    },
+    {
+     "description": "Edits this project; asks before touching anything else",
+     "label": "Edit project",
+     "value": "project"
+    },
+    {
+     "description": "No sandbox or review; only the riskiest actions still ask",
+     "label": "Full access",
+     "value": "full"
+    }
+   ],
+   "group": "agentModes",
+   "icon": "shieldCheck",
+   "badge": "permission",
+   "shownByDefault": true,
+   "kind": "cypher",
+   "runtimes": {
+    "pi": {
+     "class": 1,
+     "run": "engine"
+    },
+    "claude": {
+     "class": 1,
+     "run": "engine"
+    }
+   }
+  },
+  {
+   "name": "goal",
+   "description": "Work toward one objective until it is done",
+   "hint": "objective",
+   "choices": [
+    {
+     "description": "Show the current goal",
+     "value": "status"
+    },
+    {
+     "description": "Pause the active goal",
+     "value": "pause"
+    },
+    {
+     "description": "Resume a stopped or budget-limited goal",
+     "value": "resume"
+    },
+    {
+     "description": "Clear the current goal",
+     "value": "clear"
+    },
+    {
+     "description": "Edit the current goal objective",
+     "takesText": true,
+     "value": "edit"
+    }
+   ],
+   "group": "agentModes",
+   "icon": "flag",
+   "badge": "goal",
+   "shownByDefault": true,
+   "kind": "cypher",
+   "runtimes": {
+    "pi": {
+     "class": 1,
+     "run": "engine"
+    },
+    "claude": {
+     "class": 1,
+     "run": "engine"
+    }
+   }
+  },
+  {
+   "name": "fast",
+   "description": "Faster output on this chat's model",
+   "choices": [
+    {
+     "description": "Turn Fast mode on",
+     "value": "on"
+    },
+    {
+     "description": "Turn Fast mode off",
+     "value": "off"
+    }
+   ],
+   "group": "agentModes",
+   "icon": "bolt",
+   "badge": "fast",
+   "shownByDefault": true,
+   "kind": "cypher",
+   "runtimes": {
+    "pi": {
+     "class": 1,
+     "run": "shared"
+    },
+    "claude": {
+     "class": 1,
+     "run": "shared"
+    }
+   }
+  },
+  {
+   "name": "scripts",
+   "description": "Let the agent run several tools in one script. Faster, and uses less context.",
+   "choices": [
+    {
+     "description": "Let the agent run several tools in one script",
+     "value": "on"
+    },
+    {
+     "description": "One tool call at a time",
+     "value": "off"
+    }
+   ],
+   "group": "agentModes",
+   "icon": "code",
+   "badge": "scripts",
+   "shownByDefault": true,
+   "kind": "cypher",
+   "runtimes": {
+    "pi": {
+     "class": 1,
+     "run": "pi:codemode"
+    },
+    "claude": {
+     "class": 1,
+     "run": "claude:codemode"
+    }
+   }
+  },
+  {
+   "name": "orchestrate",
+   "description": "Enable/disable adaptive subagent delegation (on|off|status, default off)",
+   "choices": [
+    {
+     "description": "Let the main agent delegate to subagents",
+     "value": "on"
+    },
+    {
+     "description": "Use subagents only when asked",
+     "value": "off"
+    },
+    {
+     "description": "Show the current setting",
+     "value": "status"
+    }
+   ],
+   "group": "agentModes",
+   "icon": "hierarchy",
+   "badge": "orchestrate",
+   "shownByDefault": true,
+   "kind": "cypher",
+   "runtimes": {
+    "pi": {
+     "class": 1,
+     "run": "shared"
+    },
+    "claude": {
+     "class": 1,
+     "run": "shared"
+    }
+   }
+  },
+  {
+   "name": "subagents",
+   "description": "List available subagents",
+   "group": "subagents",
+   "icon": "users",
+   "shownByDefault": false,
+   "kind": "cypher",
+   "runtimes": {
+    "pi": {
+     "class": 1,
+     "run": "shared"
+    },
+    "claude": {
+     "class": 1,
+     "run": "shared"
+    }
+   }
+  },
+  {
+   "name": "subagent-status",
+   "description": "Show live subagent tasks and current-branch task history",
+   "group": "subagents",
+   "icon": "pulse",
+   "badge": "subagents",
+   "shownByDefault": true,
+   "kind": "cypher",
+   "runtimes": {
+    "pi": {
+     "class": 1,
+     "run": "shared"
+    },
+    "claude": {
+     "class": 1,
+     "run": "shared"
+    }
+   }
+  },
+  {
+   "name": "subagent-retry",
+   "description": "Retry an interrupted, failed, or cancelled background task",
+   "hint": "task id",
+   "group": "subagents",
+   "icon": "restart",
+   "shownByDefault": false,
+   "kind": "cypher",
+   "runtimes": {
+    "pi": {
+     "class": 1,
+     "run": "shared"
+    },
+    "claude": {
+     "class": 1,
+     "run": "shared"
+    }
+   }
+  },
+  {
+   "name": "subagent-config",
+   "description": "Configure a subagent (model / thinking) via interactive menu",
+   "group": "subagents",
+   "icon": "tuning",
+   "shownByDefault": false,
+   "kind": "cypher",
+   "runtimes": {
+    "pi": {
+     "class": 1,
+     "run": "pi:subagent-config"
+    },
+    "claude": {
+     "class": 3,
+     "unavailable": "Subagent settings open from a Pi chat or Settings → Agents"
+    }
+   }
+  },
+  {
+   "name": "provider",
+   "description": "Open Settings → Providers (/provider add to add a service)",
+   "choices": [
+    {
+     "description": "Add a provider in Settings",
+     "value": "add"
+    }
+   ],
+   "group": "settingsShortcuts",
+   "icon": "key",
+   "shownByDefault": false,
+   "kind": "cypher",
+   "clientNote": "Opens Settings on the desktop",
+   "runtimes": {
+    "pi": {
+     "class": 1,
+     "run": "client"
+    },
+    "claude": {
+     "class": 1,
+     "run": "client"
+    }
+   }
+  },
+  {
+   "name": "login",
+   "description": "Authenticate a provider in Cypher's isolated Pi runtime",
+   "group": "settingsShortcuts",
+   "icon": "key",
+   "shownByDefault": false,
+   "kind": "cypher",
+   "clientNote": "Opens Settings on the desktop",
+   "runtimes": {
+    "pi": {
+     "class": 1,
+     "run": "client"
+    },
+    "claude": {
+     "class": 1,
+     "run": "client"
+    }
+   }
+  },
+  {
+   "name": "logout",
+   "description": "Remove a provider credential from Cypher's isolated Pi runtime",
+   "group": "settingsShortcuts",
+   "icon": "logout",
+   "shownByDefault": false,
+   "kind": "cypher",
+   "clientNote": "Opens Settings on the desktop",
+   "runtimes": {
+    "pi": {
+     "class": 1,
+     "run": "client"
+    },
+    "claude": {
+     "class": 1,
+     "run": "client"
+    }
+   }
+  }
+ ],
+ "piListed": [
+  {
+   "name": "goal",
+   "description": "Run a goal to completion: /goal [--tokens 100k] <goal_to_complete>"
+  },
+  {
+   "name": "fast",
+   "description": "Toggle GPT Fast mode (service_tier: priority)"
+  },
+  {
+   "name": "scripts",
+   "description": "Let the agent run several tools in one script. Faster, and uses less context."
+  },
+  {
+   "name": "orchestrate",
+   "description": "Enable/disable adaptive subagent delegation (on|off|status, default off)"
+  },
+  {
+   "name": "subagents",
+   "description": "List available subagents"
+  },
+  {
+   "name": "subagent-config",
+   "description": "Configure a subagent (model / thinking) via interactive menu"
+  },
+  {
+   "name": "subagent-retry",
+   "description": "Retry an interrupted, failed, or cancelled background task"
+  },
+  {
+   "name": "subagent-status",
+   "description": "Show live subagent tasks and current-branch task history"
+  },
+  {
+   "name": "explain",
+   "description": "Explain this session's work in a page that keeps up with the chat"
+  },
+  {
+   "name": "perm",
+   "description": "Show permission control status: level, project folders, approval modes, grants"
+  },
+  {
+   "name": "provider",
+   "description": "Open Settings → Providers (/provider add to add a service)"
+  },
+  {
+   "name": "login",
+   "description": "Authenticate a provider in Cypher's isolated Pi runtime"
+  },
+  {
+   "name": "logout",
+   "description": "Remove a provider credential from Cypher's isolated Pi runtime"
+  },
+  {
+   "name": "skill:wiki",
+   "description": "Search the lab wiki"
+  },
+  {
+   "name": "newapi-provider-add",
+   "description": "Add a NewAPI provider"
+  },
+  {
+   "name": "compact",
+   "description": "Compact the conversation context (pi built-in)",
+   "inputHint": "custom instructions"
+  },
+  {
+   "name": "export-html",
+   "description": "Export the session to an HTML file (pi built-in)",
+   "inputHint": "output path"
+  }
+ ],
+ "listings": [
+  {
+   "name": "legacy Pi",
+   "params": {
+    "harness": "pi"
+   },
+   "expectNames": [
+    "goal",
+    "fast",
+    "scripts",
+    "orchestrate",
+    "subagents",
+    "subagent-config",
+    "subagent-retry",
+    "subagent-status",
+    "explain",
+    "perm",
+    "provider",
+    "login",
+    "logout",
+    "skill:wiki",
+    "newapi-provider-add",
+    "compact",
+    "export-html"
+   ]
+  },
+  {
+   "name": "legacy Claude",
+   "params": {
+    "harness": "claude-code"
+   },
+   "expectNames": [
+    "compact",
+    "explain",
+    "scripts",
+    "orchestrate",
+    "subagents",
+    "subagent-retry",
+    "subagent-status"
+   ]
+  },
+  {
+   "name": "table, Pi",
+   "params": {
+    "harness": "pi",
+    "table": 1
+   },
+   "reply": [
+    {
+     "badge": "context",
+     "description": "Compact the conversation context",
+     "group": "conversation",
+     "icon": "foldVertical",
+     "inputHint": "custom instructions",
+     "kind": "runtime",
+     "name": "compact",
+     "run": "pi:compact",
+     "shownByDefault": true
+    },
+    {
+     "description": "Export the session to an HTML file",
+     "group": "conversation",
+     "icon": "archiveUp",
+     "inputHint": "output path",
+     "kind": "runtime",
+     "name": "export-html",
+     "run": "pi:export-html"
+    },
+    {
+     "badge": "explain",
+     "choices": [
+      {
+       "description": "Write the explainer now and keep it up to date",
+       "value": "on"
+      },
+      {
+       "description": "Stop updating the explainer",
+       "value": "off"
+      },
+      {
+       "description": "Show whether the explainer is on",
+       "value": "status"
+      }
+     ],
+     "description": "Explain this session's work in a page that keeps up with the chat",
+     "group": "conversation",
+     "icon": "document",
+     "kind": "cypher",
+     "name": "explain",
+     "run": "pi:explain",
+     "shownByDefault": true
+    },
+    {
+     "description": "What agents remember for this session's project",
+     "group": "conversation",
+     "icon": "book",
+     "kind": "cypher",
+     "name": "memory",
+     "run": "client",
+     "shownByDefault": true
+    },
+    {
+     "description": "Start a new topic in this workspace chat",
+     "group": "conversation",
+     "icon": "restart",
+     "inputHint": "first message",
+     "kind": "cypher",
+     "name": "topic",
+     "unavailable": "Starts a new topic in a workspace's own chat"
+    },
+    {
+     "badge": "permission",
+     "choices": [
+      {
+       "description": "Reads freely; every change needs your OK",
+       "label": "Ask before edits",
+       "value": "ask"
+      },
+      {
+       "description": "Edits this project; asks before touching anything else",
+       "label": "Edit project",
+       "value": "project"
+      },
+      {
+       "description": "No sandbox or review; only the riskiest actions still ask",
+       "label": "Full access",
+       "value": "full"
+      }
+     ],
+     "description": "What the agent may do without asking in this chat",
+     "group": "agentModes",
+     "icon": "shieldCheck",
+     "kind": "cypher",
+     "name": "permissions",
+     "run": "engine",
+     "shownByDefault": true
+    },
+    {
+     "badge": "goal",
+     "choices": [
+      {
+       "description": "Show the current goal",
+       "value": "status"
+      },
+      {
+       "description": "Pause the active goal",
+       "value": "pause"
+      },
+      {
+       "description": "Resume a stopped or budget-limited goal",
+       "value": "resume"
+      },
+      {
+       "description": "Clear the current goal",
+       "value": "clear"
+      },
+      {
+       "description": "Edit the current goal objective",
+       "takesText": true,
+       "value": "edit"
+      }
+     ],
+     "description": "Work toward one objective until it is done",
+     "group": "agentModes",
+     "icon": "flag",
+     "inputHint": "objective",
+     "kind": "cypher",
+     "name": "goal",
+     "run": "engine",
+     "shownByDefault": true
+    },
+    {
+     "badge": "fast",
+     "choices": [
+      {
+       "description": "Turn Fast mode on",
+       "value": "on"
+      },
+      {
+       "description": "Turn Fast mode off",
+       "value": "off"
+      }
+     ],
+     "description": "Faster output on this chat's model",
+     "group": "agentModes",
+     "icon": "bolt",
+     "kind": "cypher",
+     "name": "fast",
+     "run": "shared",
+     "shownByDefault": true
+    },
+    {
+     "badge": "scripts",
+     "choices": [
+      {
+       "description": "Let the agent run several tools in one script",
+       "value": "on"
+      },
+      {
+       "description": "One tool call at a time",
+       "value": "off"
+      }
+     ],
+     "description": "Let the agent run several tools in one script. Faster, and uses less context.",
+     "group": "agentModes",
+     "icon": "code",
+     "kind": "cypher",
+     "name": "scripts",
+     "run": "pi:codemode",
+     "shownByDefault": true
+    },
+    {
+     "badge": "orchestrate",
+     "choices": [
+      {
+       "description": "Let the main agent delegate to subagents",
+       "value": "on"
+      },
+      {
+       "description": "Use subagents only when asked",
+       "value": "off"
+      },
+      {
+       "description": "Show the current setting",
+       "value": "status"
+      }
+     ],
+     "description": "Enable/disable adaptive subagent delegation (on|off|status, default off)",
+     "group": "agentModes",
+     "icon": "hierarchy",
+     "kind": "cypher",
+     "name": "orchestrate",
+     "run": "shared",
+     "shownByDefault": true
+    },
+    {
+     "description": "List available subagents",
+     "group": "subagents",
+     "icon": "users",
+     "kind": "cypher",
+     "name": "subagents",
+     "run": "shared"
+    },
+    {
+     "badge": "subagents",
+     "description": "Show live subagent tasks and current-branch task history",
+     "group": "subagents",
+     "icon": "pulse",
+     "kind": "cypher",
+     "name": "subagent-status",
+     "run": "shared",
+     "shownByDefault": true
+    },
+    {
+     "description": "Retry an interrupted, failed, or cancelled background task",
+     "group": "subagents",
+     "icon": "restart",
+     "inputHint": "task id",
+     "kind": "cypher",
+     "name": "subagent-retry",
+     "run": "shared"
+    },
+    {
+     "description": "Configure a subagent (model / thinking) via interactive menu",
+     "group": "subagents",
+     "icon": "tuning",
+     "kind": "cypher",
+     "name": "subagent-config",
+     "run": "pi:subagent-config"
+    },
+    {
+     "choices": [
+      {
+       "description": "Add a provider in Settings",
+       "value": "add"
+      }
+     ],
+     "description": "Open Settings → Providers (/provider add to add a service)",
+     "group": "settingsShortcuts",
+     "icon": "key",
+     "kind": "cypher",
+     "name": "provider",
+     "run": "client"
+    },
+    {
+     "description": "Authenticate a provider in Cypher's isolated Pi runtime",
+     "group": "settingsShortcuts",
+     "icon": "key",
+     "kind": "cypher",
+     "name": "login",
+     "run": "client"
+    },
+    {
+     "description": "Remove a provider credential from Cypher's isolated Pi runtime",
+     "group": "settingsShortcuts",
+     "icon": "logout",
+     "kind": "cypher",
+     "name": "logout",
+     "run": "client"
+    },
+    {
+     "description": "Show permission control status: level, project folders, approval modes, grants",
+     "group": "other",
+     "icon": "command",
+     "kind": "private",
+     "name": "perm"
+    },
+    {
+     "description": "Search the lab wiki",
+     "group": "skills",
+     "icon": "book",
+     "kind": "private",
+     "name": "skill:wiki"
+    },
+    {
+     "description": "Add a NewAPI provider",
+     "group": "settingsShortcuts",
+     "icon": "cloud",
+     "kind": "private",
+     "name": "newapi-provider-add"
+    }
+   ]
+  },
+  {
+   "name": "table, Claude",
+   "params": {
+    "harness": "claude-code",
+    "table": 1
+   },
+   "reply": [
+    {
+     "badge": "context",
+     "description": "Compact the conversation context",
+     "group": "conversation",
+     "icon": "foldVertical",
+     "inputHint": "custom instructions",
+     "kind": "runtime",
+     "name": "compact",
+     "run": "claude:compact",
+     "shownByDefault": true
+    },
+    {
+     "description": "Export the session to an HTML file",
+     "group": "conversation",
+     "icon": "archiveUp",
+     "inputHint": "output path",
+     "kind": "runtime",
+     "name": "export-html",
+     "unavailable": "Export runs in Pi chats only"
+    },
+    {
+     "badge": "explain",
+     "choices": [
+      {
+       "description": "Write the explainer now and keep it up to date",
+       "value": "on"
+      },
+      {
+       "description": "Stop updating the explainer",
+       "value": "off"
+      },
+      {
+       "description": "Show whether the explainer is on",
+       "value": "status"
+      }
+     ],
+     "description": "Explain this session's work in a page that keeps up with the chat",
+     "group": "conversation",
+     "icon": "document",
+     "kind": "cypher",
+     "name": "explain",
+     "run": "claude:explain",
+     "shownByDefault": true
+    },
+    {
+     "description": "What agents remember for this session's project",
+     "group": "conversation",
+     "icon": "book",
+     "kind": "cypher",
+     "name": "memory",
+     "run": "client",
+     "shownByDefault": true
+    },
+    {
+     "description": "Start a new topic in this workspace chat",
+     "group": "conversation",
+     "icon": "restart",
+     "inputHint": "first message",
+     "kind": "cypher",
+     "name": "topic",
+     "unavailable": "Starts a new topic in a workspace's own chat"
+    },
+    {
+     "badge": "permission",
+     "choices": [
+      {
+       "description": "Reads freely; every change needs your OK",
+       "label": "Ask before edits",
+       "value": "ask"
+      },
+      {
+       "description": "Edits this project; asks before touching anything else",
+       "label": "Edit project",
+       "value": "project"
+      },
+      {
+       "description": "No sandbox or review; only the riskiest actions still ask",
+       "label": "Full access",
+       "value": "full"
+      }
+     ],
+     "description": "What the agent may do without asking in this chat",
+     "group": "agentModes",
+     "icon": "shieldCheck",
+     "kind": "cypher",
+     "name": "permissions",
+     "run": "engine",
+     "shownByDefault": true
+    },
+    {
+     "badge": "goal",
+     "choices": [
+      {
+       "description": "Show the current goal",
+       "value": "status"
+      },
+      {
+       "description": "Pause the active goal",
+       "value": "pause"
+      },
+      {
+       "description": "Resume a stopped or budget-limited goal",
+       "value": "resume"
+      },
+      {
+       "description": "Clear the current goal",
+       "value": "clear"
+      },
+      {
+       "description": "Edit the current goal objective",
+       "takesText": true,
+       "value": "edit"
+      }
+     ],
+     "description": "Work toward one objective until it is done",
+     "group": "agentModes",
+     "icon": "flag",
+     "inputHint": "objective",
+     "kind": "cypher",
+     "name": "goal",
+     "run": "engine",
+     "shownByDefault": true
+    },
+    {
+     "badge": "fast",
+     "choices": [
+      {
+       "description": "Turn Fast mode on",
+       "value": "on"
+      },
+      {
+       "description": "Turn Fast mode off",
+       "value": "off"
+      }
+     ],
+     "description": "Faster output on this chat's model",
+     "group": "agentModes",
+     "icon": "bolt",
+     "kind": "cypher",
+     "name": "fast",
+     "run": "shared",
+     "shownByDefault": true
+    },
+    {
+     "badge": "scripts",
+     "choices": [
+      {
+       "description": "Let the agent run several tools in one script",
+       "value": "on"
+      },
+      {
+       "description": "One tool call at a time",
+       "value": "off"
+      }
+     ],
+     "description": "Let the agent run several tools in one script. Faster, and uses less context.",
+     "group": "agentModes",
+     "icon": "code",
+     "kind": "cypher",
+     "name": "scripts",
+     "run": "claude:codemode",
+     "shownByDefault": true
+    },
+    {
+     "badge": "orchestrate",
+     "choices": [
+      {
+       "description": "Let the main agent delegate to subagents",
+       "value": "on"
+      },
+      {
+       "description": "Use subagents only when asked",
+       "value": "off"
+      },
+      {
+       "description": "Show the current setting",
+       "value": "status"
+      }
+     ],
+     "description": "Enable/disable adaptive subagent delegation (on|off|status, default off)",
+     "group": "agentModes",
+     "icon": "hierarchy",
+     "kind": "cypher",
+     "name": "orchestrate",
+     "run": "shared",
+     "shownByDefault": true
+    },
+    {
+     "description": "List available subagents",
+     "group": "subagents",
+     "icon": "users",
+     "kind": "cypher",
+     "name": "subagents",
+     "run": "shared"
+    },
+    {
+     "badge": "subagents",
+     "description": "Show live subagent tasks and current-branch task history",
+     "group": "subagents",
+     "icon": "pulse",
+     "kind": "cypher",
+     "name": "subagent-status",
+     "run": "shared",
+     "shownByDefault": true
+    },
+    {
+     "description": "Retry an interrupted, failed, or cancelled background task",
+     "group": "subagents",
+     "icon": "restart",
+     "inputHint": "task id",
+     "kind": "cypher",
+     "name": "subagent-retry",
+     "run": "shared"
+    },
+    {
+     "description": "Configure a subagent (model / thinking) via interactive menu",
+     "group": "subagents",
+     "icon": "tuning",
+     "kind": "cypher",
+     "name": "subagent-config",
+     "unavailable": "Subagent settings open from a Pi chat or Settings → Agents"
+    },
+    {
+     "choices": [
+      {
+       "description": "Add a provider in Settings",
+       "value": "add"
+      }
+     ],
+     "description": "Open Settings → Providers (/provider add to add a service)",
+     "group": "settingsShortcuts",
+     "icon": "key",
+     "kind": "cypher",
+     "name": "provider",
+     "run": "client"
+    },
+    {
+     "description": "Authenticate a provider in Cypher's isolated Pi runtime",
+     "group": "settingsShortcuts",
+     "icon": "key",
+     "kind": "cypher",
+     "name": "login",
+     "run": "client"
+    },
+    {
+     "description": "Remove a provider credential from Cypher's isolated Pi runtime",
+     "group": "settingsShortcuts",
+     "icon": "logout",
+     "kind": "cypher",
+     "name": "logout",
+     "run": "client"
+    }
+   ]
+  },
+  {
+   "name": "table, Pi, your commands",
+   "params": {
+    "harness": "pi",
+    "table": 1
+   },
+   "spaces": [
+    "space-1",
+    "space-2"
+   ],
+   "customs": [
+    {
+     "name": "review",
+     "description": "Review a file",
+     "argumentHint": "file",
+     "body": "Review $1",
+     "scope": "you"
+    },
+    {
+     "name": "review",
+     "description": "Review for this project",
+     "body": "Project review of $@",
+     "scope": {
+      "project": "space-1"
+     }
+    },
+    {
+     "name": "ship",
+     "description": "Ship it",
+     "body": "Ship $1",
+     "scope": {
+      "project": "space-2"
+     }
+    },
+    {
+     "name": "perm",
+     "description": "My permission checklist",
+     "body": "Check the permissions",
+     "scope": "you"
+    }
+   ],
+   "reply": [
+    {
+     "badge": "context",
+     "description": "Compact the conversation context",
+     "group": "conversation",
+     "icon": "foldVertical",
+     "inputHint": "custom instructions",
+     "kind": "runtime",
+     "name": "compact",
+     "run": "pi:compact",
+     "shownByDefault": true
+    },
+    {
+     "description": "Export the session to an HTML file",
+     "group": "conversation",
+     "icon": "archiveUp",
+     "inputHint": "output path",
+     "kind": "runtime",
+     "name": "export-html",
+     "run": "pi:export-html"
+    },
+    {
+     "badge": "explain",
+     "choices": [
+      {
+       "description": "Write the explainer now and keep it up to date",
+       "value": "on"
+      },
+      {
+       "description": "Stop updating the explainer",
+       "value": "off"
+      },
+      {
+       "description": "Show whether the explainer is on",
+       "value": "status"
+      }
+     ],
+     "description": "Explain this session's work in a page that keeps up with the chat",
+     "group": "conversation",
+     "icon": "document",
+     "kind": "cypher",
+     "name": "explain",
+     "run": "pi:explain",
+     "shownByDefault": true
+    },
+    {
+     "description": "What agents remember for this session's project",
+     "group": "conversation",
+     "icon": "book",
+     "kind": "cypher",
+     "name": "memory",
+     "run": "client",
+     "shownByDefault": true
+    },
+    {
+     "description": "Start a new topic in this workspace chat",
+     "group": "conversation",
+     "icon": "restart",
+     "inputHint": "first message",
+     "kind": "cypher",
+     "name": "topic",
+     "unavailable": "Starts a new topic in a workspace's own chat"
+    },
+    {
+     "badge": "permission",
+     "choices": [
+      {
+       "description": "Reads freely; every change needs your OK",
+       "label": "Ask before edits",
+       "value": "ask"
+      },
+      {
+       "description": "Edits this project; asks before touching anything else",
+       "label": "Edit project",
+       "value": "project"
+      },
+      {
+       "description": "No sandbox or review; only the riskiest actions still ask",
+       "label": "Full access",
+       "value": "full"
+      }
+     ],
+     "description": "What the agent may do without asking in this chat",
+     "group": "agentModes",
+     "icon": "shieldCheck",
+     "kind": "cypher",
+     "name": "permissions",
+     "run": "engine",
+     "shownByDefault": true
+    },
+    {
+     "badge": "goal",
+     "choices": [
+      {
+       "description": "Show the current goal",
+       "value": "status"
+      },
+      {
+       "description": "Pause the active goal",
+       "value": "pause"
+      },
+      {
+       "description": "Resume a stopped or budget-limited goal",
+       "value": "resume"
+      },
+      {
+       "description": "Clear the current goal",
+       "value": "clear"
+      },
+      {
+       "description": "Edit the current goal objective",
+       "takesText": true,
+       "value": "edit"
+      }
+     ],
+     "description": "Work toward one objective until it is done",
+     "group": "agentModes",
+     "icon": "flag",
+     "inputHint": "objective",
+     "kind": "cypher",
+     "name": "goal",
+     "run": "engine",
+     "shownByDefault": true
+    },
+    {
+     "badge": "fast",
+     "choices": [
+      {
+       "description": "Turn Fast mode on",
+       "value": "on"
+      },
+      {
+       "description": "Turn Fast mode off",
+       "value": "off"
+      }
+     ],
+     "description": "Faster output on this chat's model",
+     "group": "agentModes",
+     "icon": "bolt",
+     "kind": "cypher",
+     "name": "fast",
+     "run": "shared",
+     "shownByDefault": true
+    },
+    {
+     "badge": "scripts",
+     "choices": [
+      {
+       "description": "Let the agent run several tools in one script",
+       "value": "on"
+      },
+      {
+       "description": "One tool call at a time",
+       "value": "off"
+      }
+     ],
+     "description": "Let the agent run several tools in one script. Faster, and uses less context.",
+     "group": "agentModes",
+     "icon": "code",
+     "kind": "cypher",
+     "name": "scripts",
+     "run": "pi:codemode",
+     "shownByDefault": true
+    },
+    {
+     "badge": "orchestrate",
+     "choices": [
+      {
+       "description": "Let the main agent delegate to subagents",
+       "value": "on"
+      },
+      {
+       "description": "Use subagents only when asked",
+       "value": "off"
+      },
+      {
+       "description": "Show the current setting",
+       "value": "status"
+      }
+     ],
+     "description": "Enable/disable adaptive subagent delegation (on|off|status, default off)",
+     "group": "agentModes",
+     "icon": "hierarchy",
+     "kind": "cypher",
+     "name": "orchestrate",
+     "run": "shared",
+     "shownByDefault": true
+    },
+    {
+     "description": "List available subagents",
+     "group": "subagents",
+     "icon": "users",
+     "kind": "cypher",
+     "name": "subagents",
+     "run": "shared"
+    },
+    {
+     "badge": "subagents",
+     "description": "Show live subagent tasks and current-branch task history",
+     "group": "subagents",
+     "icon": "pulse",
+     "kind": "cypher",
+     "name": "subagent-status",
+     "run": "shared",
+     "shownByDefault": true
+    },
+    {
+     "description": "Retry an interrupted, failed, or cancelled background task",
+     "group": "subagents",
+     "icon": "restart",
+     "inputHint": "task id",
+     "kind": "cypher",
+     "name": "subagent-retry",
+     "run": "shared"
+    },
+    {
+     "description": "Configure a subagent (model / thinking) via interactive menu",
+     "group": "subagents",
+     "icon": "tuning",
+     "kind": "cypher",
+     "name": "subagent-config",
+     "run": "pi:subagent-config"
+    },
+    {
+     "choices": [
+      {
+       "description": "Add a provider in Settings",
+       "value": "add"
+      }
+     ],
+     "description": "Open Settings → Providers (/provider add to add a service)",
+     "group": "settingsShortcuts",
+     "icon": "key",
+     "kind": "cypher",
+     "name": "provider",
+     "run": "client"
+    },
+    {
+     "description": "Authenticate a provider in Cypher's isolated Pi runtime",
+     "group": "settingsShortcuts",
+     "icon": "key",
+     "kind": "cypher",
+     "name": "login",
+     "run": "client"
+    },
+    {
+     "description": "Remove a provider credential from Cypher's isolated Pi runtime",
+     "group": "settingsShortcuts",
+     "icon": "logout",
+     "kind": "cypher",
+     "name": "logout",
+     "run": "client"
+    },
+    {
+     "name": "perm",
+     "description": "My permission checklist",
+     "kind": "custom",
+     "group": "yours",
+     "icon": "command",
+     "shownByDefault": true,
+     "run": "engine"
+    },
+    {
+     "name": "review",
+     "description": "Review for this project",
+     "kind": "custom",
+     "group": "yours",
+     "icon": "command",
+     "shownByDefault": true,
+     "run": "engine",
+     "spaceId": "space-1"
+    },
+    {
+     "name": "review",
+     "description": "Review a file",
+     "inputHint": "file",
+     "kind": "custom",
+     "group": "yours",
+     "icon": "command",
+     "shownByDefault": true,
+     "run": "engine"
+    },
+    {
+     "name": "ship",
+     "description": "Ship it",
+     "kind": "custom",
+     "group": "yours",
+     "icon": "command",
+     "shownByDefault": true,
+     "run": "engine",
+     "spaceId": "space-2"
+    },
+    {
+     "description": "Search the lab wiki",
+     "group": "skills",
+     "icon": "book",
+     "kind": "private",
+     "name": "skill:wiki"
+    },
+    {
+     "description": "Add a NewAPI provider",
+     "group": "settingsShortcuts",
+     "icon": "cloud",
+     "kind": "private",
+     "name": "newapi-provider-add"
+    }
+   ]
+  }
+ ],
+ "render": [
+  {
+   "name": "desktop, Claude chat, nothing typed",
+   "platform": "desktop",
+   "listing": "table, Claude",
+   "query": "",
+   "shown": [
+    "compact",
+    "goal",
+    "fast",
+    "scripts",
+    "orchestrate",
+    "subagent-status",
+    "explain",
+    "permissions",
+    "memory"
+   ],
+   "expect": [
+    {
+     "group": "Conversation",
+     "rows": [
+      {
+       "label": "/compact",
+       "enabled": true,
+       "detail": "Compact the conversation context · <custom instructions>"
+      },
+      {
+       "label": "/explain",
+       "enabled": true,
+       "detail": "Explain this session's work in a page that keeps up with the chat"
+      },
+      {
+       "label": "/memory",
+       "enabled": true,
+       "detail": "What agents remember for this session's project"
+      }
+     ]
+    },
+    {
+     "group": "Agent modes",
+     "rows": [
+      {
+       "label": "/permissions",
+       "enabled": true,
+       "detail": "What the agent may do without asking in this chat"
+      },
+      {
+       "label": "/goal",
+       "enabled": true,
+       "detail": "Work toward one objective until it is done · <objective>"
+      },
+      {
+       "label": "/fast",
+       "enabled": true,
+       "detail": "Faster output on this chat's model"
+      },
+      {
+       "label": "/scripts",
+       "enabled": true,
+       "detail": "Let the agent run several tools in one script. Faster, and uses less context."
+      },
+      {
+       "label": "/orchestrate",
+       "enabled": true,
+       "detail": "Enable/disable adaptive subagent delegation (on|off|status, default off)"
+      }
+     ]
+    },
+    {
+     "group": "Subagents",
+     "rows": [
+      {
+       "label": "/subagent-status",
+       "enabled": true,
+       "detail": "Show live subagent tasks and current-branch task history"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "desktop, Pi chat, nothing typed, a private command turned on",
+   "platform": "desktop",
+   "listing": "table, Pi",
+   "query": "",
+   "shown": [
+    "compact",
+    "goal",
+    "fast",
+    "scripts",
+    "orchestrate",
+    "subagent-status",
+    "explain",
+    "permissions",
+    "memory",
+    "perm"
+   ],
+   "expect": [
+    {
+     "group": "Conversation",
+     "rows": [
+      {
+       "label": "/compact",
+       "enabled": true,
+       "detail": "Compact the conversation context · <custom instructions>"
+      },
+      {
+       "label": "/explain",
+       "enabled": true,
+       "detail": "Explain this session's work in a page that keeps up with the chat"
+      },
+      {
+       "label": "/memory",
+       "enabled": true,
+       "detail": "What agents remember for this session's project"
+      }
+     ]
+    },
+    {
+     "group": "Agent modes",
+     "rows": [
+      {
+       "label": "/permissions",
+       "enabled": true,
+       "detail": "What the agent may do without asking in this chat"
+      },
+      {
+       "label": "/goal",
+       "enabled": true,
+       "detail": "Work toward one objective until it is done · <objective>"
+      },
+      {
+       "label": "/fast",
+       "enabled": true,
+       "detail": "Faster output on this chat's model"
+      },
+      {
+       "label": "/scripts",
+       "enabled": true,
+       "detail": "Let the agent run several tools in one script. Faster, and uses less context."
+      },
+      {
+       "label": "/orchestrate",
+       "enabled": true,
+       "detail": "Enable/disable adaptive subagent delegation (on|off|status, default off)"
+      }
+     ]
+    },
+    {
+     "group": "Subagents",
+     "rows": [
+      {
+       "label": "/subagent-status",
+       "enabled": true,
+       "detail": "Show live subagent tasks and current-branch task history"
+      }
+     ]
+    },
+    {
+     "group": "Other",
+     "rows": [
+      {
+       "label": "/perm",
+       "enabled": true,
+       "detail": "Show permission control status: level, project folders, approval modes, grants"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "desktop, Claude chat, a greyed row found by typing",
+   "platform": "desktop",
+   "listing": "table, Claude",
+   "query": "export",
+   "shown": [
+    "compact",
+    "goal",
+    "fast",
+    "scripts",
+    "orchestrate",
+    "subagent-status",
+    "explain",
+    "permissions",
+    "memory"
+   ],
+   "expect": [
+    {
+     "group": "Conversation",
+     "rows": [
+      {
+       "label": "/export-html",
+       "enabled": false,
+       "detail": "Export runs in Pi chats only"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "desktop, Pi chat, a private command not turned on is not found",
+   "platform": "desktop",
+   "listing": "table, Pi",
+   "query": "skill",
+   "shown": [
+    "compact",
+    "goal",
+    "fast",
+    "scripts",
+    "orchestrate",
+    "subagent-status",
+    "explain",
+    "permissions",
+    "memory"
+   ],
+   "expect": []
+  },
+  {
+   "name": "desktop, Pi chat, a settings shortcut found by typing",
+   "platform": "desktop",
+   "listing": "table, Pi",
+   "query": "logout",
+   "shown": [
+    "compact",
+    "goal",
+    "fast",
+    "scripts",
+    "orchestrate",
+    "subagent-status",
+    "explain",
+    "permissions",
+    "memory"
+   ],
+   "expect": [
+    {
+     "group": "Settings shortcuts",
+     "rows": [
+      {
+       "label": "/logout",
+       "enabled": true,
+       "detail": "Remove a provider credential from Cypher's isolated Pi runtime"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "iOS, Claude chat, nothing typed",
+   "platform": "ios",
+   "listing": "table, Claude",
+   "query": "",
+   "shown": null,
+   "expect": [
+    {
+     "group": "Conversation",
+     "rows": [
+      {
+       "label": "/compact",
+       "enabled": true,
+       "detail": "Compact the conversation context · <custom instructions>"
+      },
+      {
+       "label": "/explain",
+       "enabled": true,
+       "detail": "Explain this session's work in a page that keeps up with the chat"
+      },
+      {
+       "label": "/memory",
+       "enabled": false,
+       "detail": "Opens on the desktop"
+      }
+     ]
+    },
+    {
+     "group": "Agent modes",
+     "rows": [
+      {
+       "label": "/permissions",
+       "enabled": true,
+       "detail": "What the agent may do without asking in this chat"
+      },
+      {
+       "label": "/goal",
+       "enabled": true,
+       "detail": "Work toward one objective until it is done · <objective>"
+      },
+      {
+       "label": "/fast",
+       "enabled": true,
+       "detail": "Faster output on this chat's model"
+      },
+      {
+       "label": "/scripts",
+       "enabled": true,
+       "detail": "Let the agent run several tools in one script. Faster, and uses less context."
+      },
+      {
+       "label": "/orchestrate",
+       "enabled": true,
+       "detail": "Enable/disable adaptive subagent delegation (on|off|status, default off)"
+      }
+     ]
+    },
+    {
+     "group": "Subagents",
+     "rows": [
+      {
+       "label": "/subagent-status",
+       "enabled": true,
+       "detail": "Show live subagent tasks and current-branch task history"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "iOS, Pi chat, nothing typed",
+   "platform": "ios",
+   "listing": "table, Pi",
+   "query": "",
+   "shown": null,
+   "expect": [
+    {
+     "group": "Conversation",
+     "rows": [
+      {
+       "label": "/compact",
+       "enabled": true,
+       "detail": "Compact the conversation context · <custom instructions>"
+      },
+      {
+       "label": "/explain",
+       "enabled": true,
+       "detail": "Explain this session's work in a page that keeps up with the chat"
+      },
+      {
+       "label": "/memory",
+       "enabled": false,
+       "detail": "Opens on the desktop"
+      }
+     ]
+    },
+    {
+     "group": "Agent modes",
+     "rows": [
+      {
+       "label": "/permissions",
+       "enabled": true,
+       "detail": "What the agent may do without asking in this chat"
+      },
+      {
+       "label": "/goal",
+       "enabled": true,
+       "detail": "Work toward one objective until it is done · <objective>"
+      },
+      {
+       "label": "/fast",
+       "enabled": true,
+       "detail": "Faster output on this chat's model"
+      },
+      {
+       "label": "/scripts",
+       "enabled": true,
+       "detail": "Let the agent run several tools in one script. Faster, and uses less context."
+      },
+      {
+       "label": "/orchestrate",
+       "enabled": true,
+       "detail": "Enable/disable adaptive subagent delegation (on|off|status, default off)"
+      }
+     ]
+    },
+    {
+     "group": "Subagents",
+     "rows": [
+      {
+       "label": "/subagent-status",
+       "enabled": true,
+       "detail": "Show live subagent tasks and current-branch task history"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "iOS, Pi chat, typed: table rows and a private row",
+   "platform": "ios",
+   "listing": "table, Pi",
+   "query": "perm",
+   "shown": null,
+   "expect": [
+    {
+     "group": "Agent modes",
+     "rows": [
+      {
+       "label": "/permissions",
+       "enabled": true,
+       "detail": "What the agent may do without asking in this chat"
+      }
+     ]
+    },
+    {
+     "group": "Other",
+     "rows": [
+      {
+       "label": "/perm",
+       "enabled": true,
+       "detail": "Show permission control status: level, project folders, approval modes, grants"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "iOS, Pi chat, a skill found by typing",
+   "platform": "ios",
+   "listing": "table, Pi",
+   "query": "skill",
+   "shown": null,
+   "expect": [
+    {
+     "group": "Skills",
+     "rows": [
+      {
+       "label": "/skill:wiki",
+       "enabled": true,
+       "detail": "Search the lab wiki"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "iOS, settings shortcuts never listed",
+   "platform": "ios",
+   "listing": "table, Pi",
+   "query": "log",
+   "shown": null,
+   "expect": []
+  },
+  {
+   "name": "iOS, Claude chat, a greyed row found by typing",
+   "platform": "ios",
+   "listing": "table, Claude",
+   "query": "sub",
+   "shown": null,
+   "expect": [
+    {
+     "group": "Subagents",
+     "rows": [
+      {
+       "label": "/subagents",
+       "enabled": true,
+       "detail": "List available subagents"
+      },
+      {
+       "label": "/subagent-status",
+       "enabled": true,
+       "detail": "Show live subagent tasks and current-branch task history"
+      },
+      {
+       "label": "/subagent-retry",
+       "enabled": true,
+       "detail": "Retry an interrupted, failed, or cancelled background task · <task id>"
+      },
+      {
+       "label": "/subagent-config",
+       "enabled": false,
+       "detail": "Subagent settings open from a Pi chat or Settings → Agents"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "desktop, Pi chat in a project, your commands",
+   "platform": "desktop",
+   "listing": "table, Pi, your commands",
+   "spaceId": "space-1",
+   "query": "",
+   "shown": [],
+   "expect": [
+    {
+     "group": "Your commands",
+     "rows": [
+      {
+       "label": "/perm",
+       "enabled": true,
+       "detail": "My permission checklist"
+      },
+      {
+       "label": "/review",
+       "enabled": true,
+       "detail": "Review for this project"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "desktop, a chat outside every project, your commands",
+   "platform": "desktop",
+   "listing": "table, Pi, your commands",
+   "spaceId": null,
+   "query": "",
+   "shown": [],
+   "expect": [
+    {
+     "group": "Your commands",
+     "rows": [
+      {
+       "label": "/perm",
+       "enabled": true,
+       "detail": "My permission checklist"
+      },
+      {
+       "label": "/review",
+       "enabled": true,
+       "detail": "Review a file · <file>"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "iOS, Pi chat in another project, your commands",
+   "platform": "ios",
+   "listing": "table, Pi, your commands",
+   "spaceId": "space-2",
+   "query": "",
+   "shown": null,
+   "expect": [
+    {
+     "group": "Conversation",
+     "rows": [
+      {
+       "label": "/compact",
+       "enabled": true,
+       "detail": "Compact the conversation context · <custom instructions>"
+      },
+      {
+       "label": "/explain",
+       "enabled": true,
+       "detail": "Explain this session's work in a page that keeps up with the chat"
+      },
+      {
+       "label": "/memory",
+       "enabled": false,
+       "detail": "Opens on the desktop"
+      }
+     ]
+    },
+    {
+     "group": "Agent modes",
+     "rows": [
+      {
+       "label": "/permissions",
+       "enabled": true,
+       "detail": "What the agent may do without asking in this chat"
+      },
+      {
+       "label": "/goal",
+       "enabled": true,
+       "detail": "Work toward one objective until it is done · <objective>"
+      },
+      {
+       "label": "/fast",
+       "enabled": true,
+       "detail": "Faster output on this chat's model"
+      },
+      {
+       "label": "/scripts",
+       "enabled": true,
+       "detail": "Let the agent run several tools in one script. Faster, and uses less context."
+      },
+      {
+       "label": "/orchestrate",
+       "enabled": true,
+       "detail": "Enable/disable adaptive subagent delegation (on|off|status, default off)"
+      }
+     ]
+    },
+    {
+     "group": "Subagents",
+     "rows": [
+      {
+       "label": "/subagent-status",
+       "enabled": true,
+       "detail": "Show live subagent tasks and current-branch task history"
+      }
+     ]
+    },
+    {
+     "group": "Your commands",
+     "rows": [
+      {
+       "label": "/perm",
+       "enabled": true,
+       "detail": "My permission checklist"
+      },
+      {
+       "label": "/review",
+       "enabled": true,
+       "detail": "Review a file · <file>"
+      },
+      {
+       "label": "/ship",
+       "enabled": true,
+       "detail": "Ship it"
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

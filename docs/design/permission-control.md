@@ -17,8 +17,8 @@
 
 Status: **phases 0–4 implemented** (Runtime 1.1.0.2; off by default since 1.1.0.3; leaving the sandbox since 1.1.0.4, which needs Cypher 0.3.49; §10).
 
-The Runtime extension `pi-runtime/extensions/cypher-permissions.ts` (modules in
-`pi-runtime/extensions/cypher-permissions/`) replaces the npm package
+The Runtime extension `pi-runtime/extensions/cypher-permissions.ts` (the runtime-neutral library in
+`pi-runtime/policy/`, behind a host adapter; [Runtimes](runtimes.md) §5) replaces the npm package
 `pi-permission-control` 0.2.0, which Cypher used to ship disabled. That package is
 dropped from the bundle; the engine prunes its stale `settings.json` entry like any
 retired curated package.
@@ -347,7 +347,7 @@ task's work. Rows the floor would send for review run.
 | AI `bash` | Landstrip with a policy compiled per command (§6.2) | **OS-enforced**, inherited by every child process |
 | Nested calls (codemode) | The same tools | Same |
 | MCP and extension tools | Tool-level decision: `allow` (default), `elevate` or `deny` | The tool's internals are not sandboxed |
-| Subagents (child chats) | The same extension in the child's Pi; dialogs reach the UI like any child question. A child's `--tools` allowlist that names a file tool also gets `request_permission`, which Pi would otherwise drop (the engine, and a Runtime patch for runs pi-agent-squad spawns itself) | Same |
+| Subagents (child chats) | The same extension in the child's Pi; dialogs reach the UI like any child question. A child's `--tools` allowlist that names a file tool also gets `request_permission`, which Pi would otherwise drop (the engine builds every child's allowlist, `crates/harness/src/pi/spawn.rs` `with_permission_tool`, for Pi and Claude children; the Runtime patch for the local runs pi-agent-squad spawned itself went with the squad, [Runtimes](runtimes.md) §15.15) | Same |
 | User `!` / `!!` commands | Not intercepted (the user's own action) | — |
 | Pi itself, other extensions, MCP server processes | Not sandboxed | Out of scope (§11) |
 

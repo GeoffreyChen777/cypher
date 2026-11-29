@@ -51,7 +51,9 @@ final class PlanAsksTests: XCTestCase {
                 findPlanQuestion(
                     tree: tree, chatId: chat, sessions: { sessions[$0] }, deviceOnline: online.contains, now: now)
             }
-            let records = BotRecords(work: [work])
+            let routines = try JSONDecoder().decode(
+                [BotRoutine].self, from: JSONSerialization.data(withJSONObject: vector["routines"] ?? [Any]()))
+            let records = BotRecords(work: [work], routines: routines)
             let needs = records.needsYou(botId: "b", chatId: nil) { question($0) != nil }
             let expect = try XCTUnwrap(vector["expect"] as? [String: Any])
             let wantNeeds = try XCTUnwrap(expect["needsYou"] as? [[String: Any]])

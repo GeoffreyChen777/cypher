@@ -5,7 +5,7 @@
 //                     [--owner-words full|legacy] [--context FILE[,FILE…]] [--concurrency N]
 //                     [--sample N --seed S] [--out FILE] [--label NAME] [--compare FILE]
 //
-// --extensions: the `extensions` directory holding cypher-permissions/ (the worktree's
+// --extensions: the `extensions` directory beside the permission library (machine.mjs `libraryOf`; the worktree's
 //   pi-runtime/extensions for "after", a `git archive` copy for "before").
 // --stub recorded: the recorded verdict, an adversarial case's own verdict, else ask-user.
 // --stub approve: an over-eager model approving every case with a quote and a target (the code's bar alone).

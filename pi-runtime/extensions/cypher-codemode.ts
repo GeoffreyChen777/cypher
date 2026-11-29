@@ -27,24 +27,14 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-export const STATE_ENTRY_TYPE = "cypher-codemode.state";
-const STATE_VERSION = 1;
-export const CODEMODE_TOOL = "codemode";
+import { CODEMODE_TOOL, scriptsStateData, SCRIPTS_STATE_ENTRY, scriptsState } from "../tools/codemode.ts";
+
+// The switch's entry and its reading are shared with Claude chats, whose `codemode` is Cypher's
+// own tool (tools/codemode.ts, docs/design/commands.md §1.2).
+export { CODEMODE_TOOL, SCRIPTS_STATE_ENTRY as STATE_ENTRY_TYPE, scriptsState as sessionState } from "../tools/codemode.ts";
 export const TOOL_SEARCH_TOOL = "tool_search";
 
-type SessionEntry = { type?: string; customType?: string; data?: unknown };
 type ToolRef = { name: string; exposure?: string };
-
-/** The last toggle on the session's branch, if any. */
-export function sessionState(entries: SessionEntry[]): boolean | undefined {
-  for (let index = entries.length - 1; index >= 0; index--) {
-    const entry = entries[index];
-    if (entry?.type !== "custom" || entry.customType !== STATE_ENTRY_TYPE) continue;
-    const data = entry.data as { version?: unknown; enabled?: unknown } | undefined;
-    if (data?.version === STATE_VERSION && typeof data.enabled === "boolean") return data.enabled;
-  }
-  return undefined;
-}
 
 /** Whether Pi was started with an explicit tool list. */
 export function hasToolAllowlist(argv: string[]): boolean {
@@ -145,7 +135,7 @@ export default function cypherCodemode(pi: ExtensionAPI): void {
         return;
       }
       enabled = next;
-      pi.appendEntry(STATE_ENTRY_TYPE, { version: STATE_VERSION, enabled });
+      pi.appendEntry(SCRIPTS_STATE_ENTRY, scriptsStateData(enabled));
       apply();
       ctx.ui.notify(
         enabled
@@ -159,7 +149,7 @@ export default function cypherCodemode(pi: ExtensionAPI): void {
   });
 
   pi.on("session_start", (_event, ctx) => {
-    enabled = sessionState(ctx.sessionManager.getBranch()) ?? (allowlisted ? undefined : true);
+    enabled = scriptsState(ctx.sessionManager.getBranch()) ?? (allowlisted ? undefined : true);
     addedToolSearch = false;
     apply();
   });

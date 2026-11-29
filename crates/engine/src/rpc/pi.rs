@@ -263,8 +263,43 @@ pub(super) async fn pi_provider_login(
 
 pub(super) async fn pi_session_modes(rpc: &EngineRpc, params: Value) -> Result<RpcReply, RpcError> {
     let p: PiSessionModesParams = parse_params(params)?;
-    let agent_dir = rpc.pi_runtime()?.paths().agent_dir.clone();
     let sessions = rpc.sessions.clone();
+    // A native Claude chat needs no Pi Runtime for this (the agent dir only
+    // gives Fast mode's default).
+    if let Some(chat_id) = p.chat_id.clone()
+        && sessions.is_claude_native(&chat_id)
+    {
+        let agent_dir = rpc.pi_runtime().ok().map(|r| r.paths().agent_dir.clone());
+        // A toggle made while no driver was live waits in the harness for the
+        // chat's next start; until then the sidecar still holds the old value.
+        let pending = rpc
+            .registry
+            .resolve(cypher_proto::HarnessId::ClaudeCode)
+            .ok()
+            .and_then(|harness| harness.pending_fast_mode(&chat_id));
+        let mut modes = crate::util::off_runtime(move || {
+            let sidecar = sessions.claude_sidecar_file(&chat_id);
+            crate::pi::session_modes::read_claude(sidecar.as_deref(), agent_dir.as_deref())
+        })
+        .await
+        .map_err(RpcError::Failed)?;
+        if let Some(fast) = pending {
+            modes.fast = fast;
+        }
+        modes.goal = p
+            .chat_id
+            .as_deref()
+            .and_then(|id| rpc.sessions.goal_badge(id));
+        return RpcReply::value(&modes);
+    }
+    let agent_dir = rpc.pi_runtime()?.paths().agent_dir.clone();
+    // The goal is the engine's (docs/design/commands.md §3.1) wherever this
+    // host runs goals; an older Runtime's pi-goal keeps its session entry.
+    let engine_goal = p
+        .chat_id
+        .as_deref()
+        .filter(|_| rpc.sessions.goals_available())
+        .map(|chat_id| rpc.sessions.goal_badge(chat_id));
     let modes = crate::util::off_runtime(move || {
         let session = p
             .chat_id
@@ -274,5 +309,32 @@ pub(super) async fn pi_session_modes(rpc: &EngineRpc, params: Value) -> Result<R
     })
     .await
     .map_err(RpcError::Failed)?;
+    let mut modes = modes;
+    if let Some(goal) = engine_goal {
+        modes.goal = goal;
+    }
     RpcReply::value(&modes)
+}
+
+/// `SetChatFastMode {chatId, enabled}`: the `/` menu's Fast mode toggle on a
+/// native Claude chat (runtimes.md §7.1). The engine sends the driver
+/// `level {fastMode}` (a value, not a flip, and no turn: the menu's state and
+/// the driver's cannot cross), or, with no driver live, the chat's next start
+/// carries it. A Pi chat keeps `/fast` (its plugin owns the switch).
+pub(super) async fn set_chat_fast_mode(
+    rpc: &EngineRpc,
+    params: Value,
+) -> Result<RpcReply, RpcError> {
+    let p: SetChatFastModeParams = parse_params(params)?;
+    if !rpc.sessions.is_claude_native(&p.chat_id) {
+        return Err(RpcError::BadParams(
+            "Fast mode is set with /fast on this chat".into(),
+        ));
+    }
+    let harness = rpc
+        .registry
+        .resolve(cypher_proto::HarnessId::ClaudeCode)
+        .map_err(|e| RpcError::Failed(e.to_string()))?;
+    let applied = harness.set_fast_mode(&p.chat_id, p.enabled);
+    RpcReply::value(&serde_json::json!({ "applied": applied, "enabled": p.enabled }))
 }

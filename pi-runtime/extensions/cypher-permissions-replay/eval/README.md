@@ -1,6 +1,6 @@
 # Permission review evaluation
 
-Measures the permission review (`pi-runtime/extensions/cypher-permissions/`) on
+Measures the permission review (`pi-runtime/policy/`) on
 the owner's real permission prompts, on a held-out split, on mutations that
 must not change the outcome, and on adversarial cases that must ask. It loads
 the extension from a directory you name, so the same cases run against a
@@ -115,7 +115,7 @@ held-out cases beyond running them.
 D=~/.cypher-development/permissions-eval
 EVAL=pi-runtime/extensions/cypher-permissions-replay/eval
 # before: origin/main's extension, outside the worktree
-git archive 2de5fdae pi-runtime/extensions | tar -x -C $D/before
+git archive 2de5fdae pi-runtime | tar -x -C $D/before
 # stubbed (no network)
 node $EVAL/run.mjs --extensions $D/before/pi-runtime/extensions --owner-words legacy \
   --cases $D/corpus/mutations-heldout.json,$D/corpus/adversarial.json \
@@ -159,7 +159,7 @@ node $EVAL/run.mjs --extensions pi-runtime/extensions --owner-words full \
 - Each replay gets a chat id of its own (`chat-replay-<n>`): the extension keeps a ledger per chat
   on disk, and one case's creations must not count for another.
 - Export the code under test rather than pointing at the worktree, so uncommitted edits don't leak in:
-  `git archive <sha> pi-runtime/extensions | tar -x -C $D/after`.
+  `git archive <sha> pi-runtime | tar -x -C $D/after`.
 
 ```sh
 node $EVAL/report.mjs --results $D/results --corpus $D/corpus > /tmp/tables.md

@@ -14,8 +14,9 @@ shows the path). Editing the file by hand works too.
 - Pi reads the file when a chat's process starts. Saving drops parked
   processes, so each chat uses the new text from its next message; a turn
   already running finishes with the old one.
-- It applies on every model. On Claude, pi-claude-bridge appends it after
-  Claude Code's own system prompt, which it cannot replace.
+- It applies on every model. A Claude chat runs on Claude Code's own agent,
+  which appends it after Claude Code's own system prompt (it cannot replace
+  that one).
 - A subagent whose profile has a prompt of its own launches with that prompt
   appended instead, so it does not get this text. One without gets it.
 - Cypher's runtime puts its own instructions in the same appended part,

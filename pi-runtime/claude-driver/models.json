@@ -1,0 +1,22 @@
+{
+ "about": "The Claude runtime's models (docs/design/runtimes.md §15.14): what a Claude-subscription chat can run, in picker order. The host lists them (crates/harness/src/claude/models.rs): as the `claude-code` harness's models under their Claude Code ids, and in Pi's catalogue under the wire name `claude-bridge/<id>` that every shipped client knows (the provider of the retired pi-claude-bridge, kept so 0.4.10 desktops and iOS 51 can still start and name Claude chats). Fields as Pi reports a model: `name` is the label, `contextWindow` the description's size, `reasoning` + `thinkingLevelMap` the effort ladder (crates/harness/src/pi.rs `model_ladder`: a level mapped to null is off, xhigh/max only when listed). Seeded 2026-11-27 from what pi-claude-bridge registered on Runtime 1.5.2.6 (pi-ai 1.5.2's anthropic catalogue, its default Pro plan); add a model here when the bundled Agent SDK serves it. Checked against protocol/vectors/native-claude-models-v1.json `hostCatalog`.",
+ "models": [
+  {"id": "claude-fable-5-2", "name": "Claude Fable 5.2 1M", "reasoning": true, "contextWindow": 1000000, "thinkingLevelMap": {"off": null, "xhigh": "xhigh", "max": "max"}},
+  {"id": "claude-fable-5-1", "name": "Claude Fable 5.1 1M", "reasoning": true, "contextWindow": 1000000, "thinkingLevelMap": {"off": null, "xhigh": "xhigh", "max": "max"}},
+  {"id": "claude-fable-5", "name": "Claude Fable 5 1M", "reasoning": true, "contextWindow": 1000000, "thinkingLevelMap": {"off": null, "xhigh": "xhigh", "max": "max"}},
+  {"id": "claude-opus-5-5", "name": "Claude Opus 5.5 1M", "reasoning": true, "contextWindow": 1000000, "thinkingLevelMap": {"off": null, "minimal": null, "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}},
+  {"id": "claude-opus-5", "name": "Claude Opus 5 1M", "reasoning": true, "contextWindow": 1000000, "thinkingLevelMap": {"xhigh": "xhigh", "max": "max"}},
+  {"id": "claude-opus-4-8", "name": "Claude Opus 4.8 1M", "reasoning": true, "contextWindow": 1000000, "thinkingLevelMap": {"xhigh": "xhigh", "max": "max"}},
+  {"id": "claude-opus-4-7", "name": "Claude Opus 4.7 1M", "reasoning": true, "contextWindow": 1000000, "thinkingLevelMap": {"xhigh": "xhigh", "max": "max"}},
+  {"id": "claude-opus-4-6", "name": "Claude Opus 4.6", "reasoning": true, "contextWindow": 200000, "thinkingLevelMap": {"max": "max"}},
+  {"id": "claude-opus-4-5", "name": "Claude Opus 4.5 (latest)", "reasoning": true, "contextWindow": 200000},
+  {"id": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5 1M", "reasoning": true, "contextWindow": 1000000, "thinkingLevelMap": {"off": null, "minimal": null, "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}},
+  {"id": "claude-sonnet-5", "name": "Claude Sonnet 5 1M", "reasoning": true, "contextWindow": 1000000, "thinkingLevelMap": {"xhigh": "xhigh", "max": "max"}},
+  {"id": "claude-sonnet-4-6", "name": "Claude Sonnet 4.6", "reasoning": true, "contextWindow": 200000, "thinkingLevelMap": {"max": "max"}},
+  {"id": "claude-sonnet-4-5", "name": "Claude Sonnet 4.5 (latest)", "reasoning": true, "contextWindow": 200000},
+  {"id": "claude-haiku-5-5", "name": "Claude Haiku 5.5 1M", "reasoning": true, "contextWindow": 1000000, "thinkingLevelMap": {"minimal": null, "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}},
+  {"id": "claude-haiku-4-5", "name": "Claude Haiku 4.5 (latest)", "reasoning": true, "contextWindow": 200000},
+  {"id": "claude-mythos-5-2", "name": "Claude Mythos 5.2 1M", "reasoning": true, "contextWindow": 1000000, "thinkingLevelMap": {"off": null, "xhigh": "xhigh", "max": "max"}},
+  {"id": "claude-mythos-5-1", "name": "Claude Mythos 5.1 1M", "reasoning": true, "contextWindow": 1000000, "thinkingLevelMap": {"off": null, "xhigh": "xhigh", "max": "max"}}
+ ]
+}

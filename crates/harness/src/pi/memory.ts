@@ -5,6 +5,13 @@
 // the engine's `MemoryTool` RPC: the engine resolves which stores the chat
 // sees, enforces read-only roots, holds writes from runs that read untrusted
 // content and formats the answer, so nothing here decides what is visible.
+//
+// The tools follow the shared tool module's shape (pi-runtime/tools/tool.ts,
+// docs/design/runtimes.md §6.1): each descriptor carries its handler and
+// `readOnly`, and `registerPi` below is the Pi adapter. This file ships with
+// the desktop app, not the Runtime, so it keeps its own copy of the few lines
+// it needs instead of importing the Runtime's module: neither depends on the
+// other's version.
 import { pathToFileURL } from "node:url";
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -49,6 +56,23 @@ async function memoryTool(tool: string, args: unknown, toolCallId?: string): Pro
 function text(value: string) {
   return { content: [{ type: "text" as const, text: value }], details: undefined };
 }
+
+/** A tool's result, as Pi and MCP both read it (pi-runtime/tools/tool.ts `ToolResult`). */
+type ToolResult = { content: { type: "text"; text: string }[]; details?: unknown; isError?: boolean };
+
+/** One call (pi-runtime/tools/tool.ts `ToolCall`); the engine knows the chat from CYPHER_CHAT_ID. */
+type ToolCall = { signal?: AbortSignal; progress?: (update: ToolResult) => void; toolUseId: string; chat?: unknown };
+
+/** A memory tool in the shared module's shape (pi-runtime/tools/tool.ts `CypherTool`). */
+export type MemoryTool = {
+  name: string;
+  label: string;
+  description: string;
+  parameters: unknown;
+  /** Only reads, so it may run beside other calls (the SDK adapter's `readOnlyHint`, §6.1). */
+  readOnly?: boolean;
+  handler(args: unknown, call: ToolCall): Promise<ToolResult>;
+};
 
 const TOOLS = [
   {
@@ -106,18 +130,34 @@ const TOOLS = [
   },
 ];
 
-export default function cypherMemory(pi: ExtensionAPI): void {
-  if (!process.env.CYPHER_MEMORY || !process.env.CYPHER_CHAT_ID) return;
-  for (const tool of TOOLS) {
+/** Searching and reading history only read: they may run beside other calls. */
+const READ_ONLY = new Set(["search_history", "read_history"]);
+
+/** Every memory tool with its handler: one `MemoryTool` call to the engine. */
+export const MEMORY_TOOL_DESCRIPTORS: MemoryTool[] = TOOLS.map((tool) => ({
+  ...tool,
+  ...(READ_ONLY.has(tool.name) ? { readOnly: true } : {}),
+  async handler(args: unknown, { toolUseId }: ToolCall): Promise<ToolResult> {
+    try {
+      return text(await memoryTool(tool.name, args ?? {}, toolUseId));
+    } catch (error) {
+      return text(`${tool.label} failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  },
+}));
+
+/** The Pi adapter (as pi-runtime/tools/pi.ts): the descriptor's model-facing fields, and `execute` calling its handler. */
+function registerPi(pi: ExtensionAPI, tools: readonly MemoryTool[]): void {
+  for (const { handler, readOnly: _readOnly, ...definition } of tools) {
     pi.registerTool({
-      ...tool,
-      execute: async (id: string, params: unknown) => {
-        try {
-          return text(await memoryTool(tool.name, params ?? {}, id));
-        } catch (error) {
-          return text(`${tool.label} failed: ${error instanceof Error ? error.message : String(error)}`);
-        }
-      },
+      ...definition,
+      execute: (id: string, params: unknown, signal?: AbortSignal, onUpdate?: (update: ToolResult) => void) =>
+        handler(params, { signal, progress: onUpdate, toolUseId: id }),
     } as any);
   }
+}
+
+export default function cypherMemory(pi: ExtensionAPI): void {
+  if (!process.env.CYPHER_MEMORY || !process.env.CYPHER_CHAT_ID) return;
+  registerPi(pi, MEMORY_TOOL_DESCRIPTORS);
 }

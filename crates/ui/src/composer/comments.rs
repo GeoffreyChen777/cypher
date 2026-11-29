@@ -549,6 +549,8 @@ impl Composer {
             let input = self.input.read(cx);
             (input.text().to_string(), input.cursor_offset())
         };
+        // The chat's goal holds its next message while the owner types.
+        self.note_composing(cx);
         self.update_slash(&text, cursor, cx);
         self.update_issue(&text, cursor, cx);
         let token = mention_token(&text, cursor);

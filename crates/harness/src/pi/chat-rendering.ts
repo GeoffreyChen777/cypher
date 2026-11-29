@@ -7,9 +7,12 @@
 // front of Pi's appended system prompt (the `<addendum>` section) on every
 // turn, ahead of the user's APPEND_SYSTEM.md text, which it never writes to.
 // A custom prompt section would replay out of order once it first appeared
-// in an older session, which pi-claude-bridge refuses; the addendum keeps its
-// place and reaches every model. The text never changes, so the prompt stays
+// in an older session; the addendum keeps its place and reaches every model. The text never changes, so the prompt stays
 // cache-stable across turns.
+//
+// Claude chats get the same block: the engine names this file to the Claude driver (start
+// config `chatRenderingModule`), which puts `CHAT_RENDERING` into the chat's appended prompt
+// (pi-runtime/features/prompt-blocks.ts `claudeAppend`, docs/design/commands.md §1.2).
 
 export const CHAT_RENDERING = `<cypher_rendering>
 Your replies are shown in Cypher, which renders GitHub-flavored Markdown, LaTeX math ($…$ inline, $$…$$ display), Mermaid diagrams, images and artifacts.

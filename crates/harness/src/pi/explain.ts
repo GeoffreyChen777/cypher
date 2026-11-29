@@ -13,6 +13,10 @@
 // branch winning, so the engine's `/` menu (crates/engine/src/pi/session_modes.rs)
 // can read it like `/fast`'s:
 // `cypher-explain.state` `{version: 1, enabled, focus?}`.
+//
+// Claude chats run the same command from this file: the engine names it to the Claude driver
+// (start config `explainModule`), whose adapter (pi-runtime/claude-driver/chat-modes.ts) keeps
+// the same entries in the chat's sidecar and uses the texts below (docs/design/commands.md §1.2).
 
 export const EXPLAIN_TITLE = "Session explainer";
 export const STATE_ENTRY_TYPE = "cypher-explain.state";
@@ -89,6 +93,16 @@ export function withTracking(append: string, focus?: string): string {
   return rest ? `${rest}\n\n${block}` : block;
 }
 
+/** What `/explain status` says. */
+export function statusText(state: ExplainState): string {
+  return state.enabled
+    ? `The session explainer is on${state.focus ? `, focused on: ${state.focus}` : ""}.`
+    : "The session explainer is off.";
+}
+
+/** What `/explain off` says. */
+export const STOPPED_TEXT = "Stopped updating the session explainer.";
+
 type Context = {
   isIdle(): boolean;
   ui: { notify(message: string, level?: "info" | "warning" | "error"): void };
@@ -136,17 +150,12 @@ export default function explain(pi: Pi): void {
     handler: async (args, ctx) => {
       const request = parseArgs(args);
       if (request.action === "status") {
-        ctx.ui.notify(
-          state.enabled
-            ? `The session explainer is on${state.focus ? `, focused on: ${state.focus}` : ""}.`
-            : "The session explainer is off.",
-          "info",
-        );
+        ctx.ui.notify(statusText(state), "info");
         return;
       }
       if (request.action === "off") {
         save({ ...state, enabled: false });
-        ctx.ui.notify("Stopped updating the session explainer.", "info");
+        ctx.ui.notify(STOPPED_TEXT, "info");
         return;
       }
       save({ enabled: true, focus: request.focus ?? state.focus });

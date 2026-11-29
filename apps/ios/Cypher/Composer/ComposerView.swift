@@ -39,19 +39,32 @@ struct ComposerView: View {
     @State private var modes = SlashModesCatalog()
     @State private var mentionEditor = MentionEditor()
     @State private var mentionSearch = MentionSearch()
+    /// When the typing lease was last renewed (`NoteComposing`, every 3 s
+    /// while the draft is non-empty; docs/design/commands.md §3.5).
+    @State private var composingNotedAt: Date?
 
     private var harness: String { chat.config?.harness ?? "" }
 
+    /// The host's whole Pi catalog, on a native Claude chat too: its
+    /// Claude-subscription rows name its model (HarnessCatalog.chatModels),
+    /// and any other row moves it to Pi when picked (`configPick`).
     private var models: [ModelInfo] {
-        catalog.models(for: chat.deviceId)
+        HarnessCatalog.chatModels(catalog.models(for: chat.deviceId), harness: harness)
     }
 
     private var currentModel: ModelInfo? {
-        models.first { $0.id == chat.config?.model }
+        let id = HarnessCatalog.catalogModelId(chat.config?.model, harness: harness)
+        return models.first { $0.id == id }
     }
 
+    /// Whose model list this composer loads: Pi's, which also names a
+    /// native Claude chat's models.
+    private var showsCatalog: Bool { chat.isControllable }
+
+    /// A chat this release's runtimes drive (`Chat.isControllable`: Pi or a
+    /// native Claude chat), on a reachable host.
     private var canControl: Bool {
-        harness == "pi" && (model.demo != nil || (model.connected && model.deviceOnline(chat.deviceId)))
+        chat.isControllable && (model.demo != nil || (model.connected && model.deviceOnline(chat.deviceId)))
     }
 
     /// Slash commands skip the model gate, as on the desktop: `/compact`
@@ -67,17 +80,20 @@ struct ComposerView: View {
     /// The host's command names once its list has loaded, for telling a
     /// command from a message that merely starts with `/` (a path).
     private var knownCommands: Set<String>? {
-        guard commands.deviceId == chat.deviceId, !commands.loading, commands.error == nil else { return nil }
+        guard commands.deviceId == chat.deviceId, commands.harness == harness, !commands.loading,
+            commands.error == nil
+        else { return nil }
         return SlashCommandText.names(commands.commands)
     }
 
     private var sessionRow: SessionRow? { model.sessionRow(chatId: chat.id) }
 
     private var compactAvailability: CompactAvailability {
-        if harness != "pi" { return .unsupported }
+        if !chat.isCompactable { return .unsupported }
         guard canControl else { return .offline }
-        let status = effectiveStatus(sessionRow, now: nowMs())
-        if runLive || uploading || status == .working || status == .awaitingInput { return .busy }
+        // A run, not what waits on the owner: a blocked goal on an idle
+        // chat can be compacted (docs/design/commands.md §18.1).
+        if runLive || uploading || sessionRunLive(sessionRow, now: nowMs()) { return .busy }
         return .ready
     }
 
@@ -90,8 +106,12 @@ struct ComposerView: View {
             ? nil : "Couldn't queue Compact. Please retry."
     }
 
-    private func loadCommands(force: Bool = false) async {
-        await commands.load(deviceId: chat.deviceId, force: force, fetch: model.listCommands)
+    private func loadCommands(force: Bool = false, refresh: Bool = false) async {
+        let (model, chatId) = (model, chat.id)
+        await commands.load(deviceId: chat.deviceId, harness: harness, force: force, refresh: refresh) {
+            deviceId, harness in
+            try await model.listCommands(deviceId: deviceId, harness: harness, chatId: chatId)
+        }
     }
 
     /// The `/` menu's list for the draft, nil while it's closed.
@@ -99,13 +119,66 @@ struct ComposerView: View {
         canControl
             ? SlashMenu.level(
                 in: text,
-                commands: SlashMenu.withComposerCommands(commands.commands, permissions: offersPermissions))
+                commands: SlashMenu.withComposerCommands(
+                    commands.commands, permissions: offersPermissions, fastMode: offersFastMode))
             : nil
     }
 
-    /// composer/slash.rs `offers_permissions`: a Pi chat's own composer. A
-    /// side chat runs at its parent's level.
-    private var offersPermissions: Bool { !sideChat && harness == "pi" }
+    /// composer/slash.rs `offers_permissions`: a Pi or native Claude chat's
+    /// own composer (the policy is shared, so both have levels). A side chat
+    /// runs at its parent's level.
+    private var offersPermissions: Bool { !sideChat && (harness == "pi" || chat.isClaudeNative) }
+
+    /// composer/slash.rs `offers_native_fast_mode`: a native Claude chat's own
+    /// composer lists its own `/fast`, which switches the chat's Fast mode on
+    /// its host.
+    private var offersFastMode: Bool { !sideChat && chat.isClaudeNative }
+
+    /// Switch the native chat's Fast mode to the opposite of the host's
+    /// reading (on while it hasn't answered), shown at once.
+    private func toggleFastMode() {
+        let enabled = !(modes.chatId == chat.id ? modes.modes?.fast ?? false : false)
+        modes.noteFast(enabled, chatId: chat.id)
+        let deviceId = chat.deviceId
+        let chatId = chat.id
+        Task {
+            do {
+                try await model.setChatFastMode(deviceId: deviceId, chatId: chatId, enabled: enabled)
+            } catch {
+                uploadError = "Couldn't switch Fast mode. Please retry."
+            }
+        }
+    }
+
+    /// The owner is typing: the chat's goal holds its next message
+    /// (desktop composer/goal.rs `note_composing`).
+    private func noteComposing(_ draft: String) {
+        guard !sideChat, canControl, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        if let at = composingNotedAt, Date().timeIntervalSince(at) < 3 { return }
+        composingNotedAt = Date()
+        let deviceId = chat.deviceId
+        let chatId = chat.id
+        Task { try? await model.noteComposing(deviceId: deviceId, chatId: chatId) }
+    }
+
+    /// The goal strip's buttons (docs/design/commands.md §3.8): Edit types
+    /// `/goal edit <objective>`; the others go to the chat's host.
+    private func goalAction(_ action: GoalAction) {
+        if action == .edit {
+            draftState.replace(with: "/goal edit \(store.goal?.objective ?? "")")
+            return
+        }
+        guard canControl else { return }
+        let deviceId = chat.deviceId
+        let chatId = chat.id
+        Task {
+            do {
+                _ = try await model.setChatGoal(deviceId: deviceId, chatId: chatId, action: action.rawValue)
+            } catch {
+                uploadError = "Couldn't change the goal. Please retry."
+            }
+        }
+    }
 
     /// The chat's permission level (its config's sandbox).
     private var permissionLevel: PermissionLevel { PermissionLevel.of(sandbox: chat.config?.sandbox) }
@@ -158,16 +231,13 @@ struct ComposerView: View {
     }
 
     private var currentReasoning: String? {
-        guard let currentModel else { return nil }
-        guard !currentModel.reasoningLevels.isEmpty else { return nil }
-        if let r = chat.config?.reasoning, currentModel.reasoningLevels.contains(r) { return r }
-        return HarnessCatalog.defaultReasoning(for: currentModel)
+        HarnessCatalog.chipReasoning(for: currentModel, chosen: chat.config?.reasoning)
     }
 
     var body: some View {
         VStack(spacing: 6) {
-            if harness != "pi" {
-                Text("Read-only session · iOS supports Pi")
+            if !chat.isControllable {
+                Text("Read-only session · retired agent")
                     .font(Theme.sans(12))
                     .foregroundStyle(Theme.textMuted)
                     .padding(.horizontal, 20)
@@ -184,10 +254,26 @@ struct ComposerView: View {
             if let commentDrafts {
                 PendingCommentsBar(drafts: commentDrafts)
             }
+            if !sideChat, let goal = store.goal {
+                GoalStripView(strip: goal, onAction: goalAction)
+            }
             if let slashLevel {
                 SlashMenuView(
                     catalog: commands, level: slashLevel, facts: slashFacts,
-                    onPickCommand: { draftState.replace(with: SlashMenu.accept($0)) },
+                    onPickCommand: { command in
+                        // A greyed row explains itself and types nothing
+                        // (docs/design/commands.md §2.1, class 3).
+                        if !SlashMenu.enabled(command) {
+                            uploadError = SlashMenu.detail(command).map { "/\(command.name): \($0)" }
+                        } else if offersFastMode, !SlashMenu.isTable(commands.commands),
+                            command.name == SlashMenu.fast
+                        {
+                            toggleFastMode()
+                            draftState.replace(with: "")
+                        } else {
+                            draftState.replace(with: SlashMenu.accept(command))
+                        }
+                    },
                     onPickChoice: { choice in
                         // A `/permissions` choice sets the level here and
                         // types nothing: the whole `/permissions …` goes.
@@ -202,6 +288,8 @@ struct ComposerView: View {
                     },
                     onRetry: { Task { await loadCommands(force: true) } },
                     offersPermissions: offersPermissions,
+                    offersFastMode: offersFastMode,
+                    spaceId: chat.spaceId,
                     maxHeight: slashMenuMaxHeight
                 )
                 .padding(.horizontal, 16)
@@ -251,7 +339,7 @@ struct ComposerView: View {
                     ) {
                         showModelPicker = true
                     }
-                    .disabled(harness != "pi" || !canControl)
+                    .disabled(!canControl)
                     // Only Full access shows: an amber shield that opens the
                     // levels (pickers/render.rs).
                     if offersPermissions, permissionLevel.sandbox == PermissionLevel.fullAccess {
@@ -265,6 +353,13 @@ struct ComposerView: View {
             isPresented: $showPicker, selection: $pickerItems,
             maxSelectionCount: 8, matching: .images
         )
+        .onChange(of: text) { _, draft in
+            noteComposing(draft)
+            // A workspace's draft rides over a rollover to its next topic.
+            if !sideChat, chat.isWorkspaceChat, let botId = chat.bot?.botId {
+                TopicDraftCarry.shared.note(botId: botId, chatId: chat.id, text: draft)
+            }
+        }
         .onChange(of: pickerItems) { _, items in
             guard !items.isEmpty else { return }
             stage(items)
@@ -285,7 +380,7 @@ struct ComposerView: View {
             id:
                 "\(chat.id)/\(chat.deviceId)/\(harness)/\(canControl)/\(scenePhase)/\(catalogRevision)/\(connectionRetry)"
         ) {
-            guard harness == "pi" else { return }
+            guard showsCatalog else { return }
             // Prefetch, so the first `/` opens a filled menu.
             async let commandList: Void = canControl ? loadCommands() : ()
             await catalog.load(deviceId: chat.deviceId, fetch: model.listPiModels)
@@ -293,10 +388,17 @@ struct ComposerView: View {
         }
         .task(id: "\(chat.id)/\(slashLevel != nil)") {
             // Each opening asks the host afresh: a `/fast` sent since flips
-            // the badge.
-            guard slashLevel != nil, !sideChat else { return }
-            let deviceId = chat.deviceId
-            await modes.load(chatId: chat.id) { try await model.piSessionModes(deviceId: deviceId, chatId: $0) }
+            // the badge. A native Claude chat's host answers with its Fast
+            // mode; a host that can't leaves the badges off.
+            guard slashLevel != nil else { return }
+            // The list too, kept on screen meanwhile: custom commands made on
+            // another device show up (docs/design/commands.md §5).
+            async let refreshed: Void = canControl ? loadCommands(refresh: true) : ()
+            if !sideChat {
+                let deviceId = chat.deviceId
+                await modes.load(chatId: chat.id) { try await model.piSessionModes(deviceId: deviceId, chatId: $0) }
+            }
+            await refreshed
         }
         .task(id: mentionToken.map { "\(chat.id)/\($0.query)" }) {
             guard let mentionToken else { return }
@@ -341,7 +443,15 @@ struct ComposerView: View {
             ?? ChatConfig(
                 harness: harness, model: nil,
                 reasoning: nil, sandbox: "workspace-write")
-        config.model = newModel
+        if let newModel {
+            // A native chat's pick of a Pi model moves it to Pi (its next
+            // send hands it off; docs/design/runtimes.md §8).
+            let pick = HarnessCatalog.configPick(newModel, harness: harness)
+            config.harness = pick.harness
+            config.model = pick.model
+        } else {
+            config.model = nil
+        }
         config.reasoning = newReasoning.flatMap { selected.reasoningLevels.contains($0) ? $0 : nil }
         model.setChatConfig(chatId: chat.id, config: config)
     }

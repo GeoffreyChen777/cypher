@@ -46,12 +46,32 @@ export async function verifyRuntime(directory, { brokenExtension = false } = {})
       packages.push(source);
     }
     assert.ok(packages.length > 0, "Runtime must register its curated packages");
-    // Guards pi-runtime/patches/pi-agent-squad-cypher-host.mjs: an
-    // unpatched squad still loads fine, it just hides every subagent session.
-    const squad = join(runtime, "npm/node_modules/pi-agent-squad");
-    await access(join(squad, "cypher-host.ts"));
-    assert.ok((await readFile(join(squad, "spawn.ts"), "utf8")).includes("CYPHER-RUNTIME-PATCH: cypher-host"),
-      "pi-agent-squad must host subagents as Cypher child chats");
+    // Subagents are the shared Cypher tool (docs/design/runtimes.md §6.4, D5): its
+    // Pi adapter, its modules and the built-in profiles; pi-agent-squad is gone.
+    await access(join(runtime, "tools/subagent.ts"));
+    await access(join(runtime, "tools/subagent-host.ts"));
+    await access(join(runtime, "tools/subagent-orchestrator.md"));
+    for (const name of ["actor", "planner", "reviewer"]) await access(join(runtime, `agents/${name}.md`));
+    assert.ok(!("pi-agent-squad" in manifest.plugins), "pi-agent-squad must not be bundled");
+    // The goal tools of the engine's `/goal` (docs/design/commands.md §3.4); pi-goal is gone.
+    await access(join(runtime, "tools/goal.ts"));
+    assert.ok(!("@narumitw/pi-goal" in manifest.plugins), "pi-goal must not be bundled");
+    // ask_user, one Cypher definition (docs/design/commands.md §4), and the skill pi-ask-user shipped.
+    await access(join(runtime, "tools/ask-user.ts"));
+    await access(join(runtime, "skills/ask-user/SKILL.md"));
+    assert.ok(!("pi-ask-user" in manifest.plugins), "pi-ask-user must not be bundled");
+    // The permission library the extension imports from ../policy/, and the old
+    // path shipped desktops look for before they write a chat's live level
+    // (harness spawn.rs `follows_live_levels`).
+    await access(join(runtime, "policy/core.ts"));
+    await access(join(runtime, "policy/host.ts"));
+    // The shared tool module the extension imports from ../tools/ (docs/design/runtimes.md §6.1).
+    await access(join(runtime, "tools/checked-tools.ts"));
+    await access(join(runtime, "tools/pi.ts"));
+    // Translation and Fast mode, one module for both runtimes (§7.1), imported from ../features/.
+    await access(join(runtime, "features/translation.ts"));
+    await access(join(runtime, "features/fast-mode.ts"));
+    await access(join(runtime, "extensions/cypher-permissions/level.ts"));
     const extensions = [
       join(runtime, "extensions/cypher-provider-auth.ts"),
       join(runtime, "extensions/cypher-translation.ts"),
@@ -59,6 +79,9 @@ export async function verifyRuntime(directory, { brokenExtension = false } = {})
       join(runtime, "extensions/cypher-codemode.ts"),
       join(runtime, "extensions/cypher-permissions.ts"),
       join(runtime, "extensions/cypher-file-references.ts"),
+      join(runtime, "extensions/cypher-subagents.ts"),
+      join(runtime, "extensions/cypher-goal.ts"),
+      join(runtime, "extensions/cypher-ask-user.ts"),
     ];
     if (brokenExtension) {
       const path = join(root, "broken.ts");
@@ -138,8 +161,11 @@ export async function verifyRuntime(directory, { brokenExtension = false } = {})
               const names = new Set(responses.get("commands").commands.map(command => command.name));
               // `mcp` is Pi's built-in MCP, which Settings → MCP drives; `fast`
               // and `scripts` are Cypher's extensions, which the composer's /
-              // menu drives; `devin` proves the bundled Devin provider loaded.
-              for (const name of ["provider", "login", "logout", "newapi-provider-add", "mcp", "fast", "scripts", "devin"]) {
+              // menu drives; `devin` proves the bundled Devin provider loaded;
+              // `orchestrate` and `subagent-status` are the subagents extension's;
+              // `skill:ask-user` is the skill pi-ask-user shipped, now offered by
+              // cypher-ask-user.ts (docs/design/commands.md §4).
+              for (const name of ["provider", "login", "logout", "newapi-provider-add", "mcp", "fast", "scripts", "devin", "orchestrate", "subagents", "subagent-status", "skill:ask-user"]) {
                 assert.ok(names.has(name), `Required command missing: ${name}`);
               }
               finish();

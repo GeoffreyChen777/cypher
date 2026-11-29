@@ -32,6 +32,12 @@ final class DecisionButtonHeightTests: XCTestCase {
             XCTAssertEqual(prominentCircle, expected, accuracy: 1, "a prominent circle at \(size)")
             XCTAssertEqual(capsule, expected, accuracy: 1, "a capsule at \(size)")
             XCTAssertEqual(prominentCapsule, expected, accuracy: 1, "a prominent capsule at \(size)")
+            // A Needs you question's answer to pick (AskingQuestionForm).
+            let choice = Self.height(
+                NeedsCardChoice(
+                    option: .init(label: "Apple", title: "Apple", picked: true, custom: false), multi: true
+                ) {}, size)
+            XCTAssertEqual(choice, expected, accuracy: 1, "a card's choice at \(size)")
         }
         XCTAssertEqual(
             Self.height(GlassIconButton(symbol: "xmark", label: "Deny") {}, .large), 44, accuracy: 1,

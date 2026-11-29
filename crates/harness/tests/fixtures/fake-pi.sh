@@ -88,7 +88,7 @@ while read -r line; do
       # One snapshot, then nothing more: a pi that stops answering mid-probe
       # (or whose start left the probe no time). Discovery must keep what it
       # read instead of failing at its outer bound.
-      emit "{\"id\":$(rid "$line"),\"type\":\"response\",\"command\":\"get_available_models\",\"success\":true,\"data\":{\"models\":[{\"id\":\"claude-opus-5\",\"name\":\"Claude Opus 5\",\"provider\":\"claude-bridge\",\"reasoning\":true,\"contextWindow\":1000000}]}}"
+      emit "{\"id\":$(rid "$line"),\"type\":\"response\",\"command\":\"get_available_models\",\"success\":true,\"data\":{\"models\":[{\"id\":\"swe-1\",\"name\":\"SWE-1\",\"provider\":\"devin\",\"reasoning\":true,\"contextWindow\":1000000}]}}"
       exec sleep 30
     elif [ -f "$SESSION_DIR/.empty-models-once" ]; then
       rm -f "$SESSION_DIR/.empty-models-once"
@@ -96,9 +96,9 @@ while read -r line; do
     elif [ -f "$SESSION_DIR/.partial-models-once" ]; then
       rm -f "$SESSION_DIR/.partial-models-once"
       touch "$SESSION_DIR/.partial-models-grow"
-      emit "{\"id\":$(rid "$line"),\"type\":\"response\",\"command\":\"get_available_models\",\"success\":true,\"data\":{\"models\":[{\"id\":\"claude-opus-5\",\"name\":\"Claude Opus 5\",\"provider\":\"claude-bridge\",\"reasoning\":true,\"contextWindow\":1000000}]}}"
+      emit "{\"id\":$(rid "$line"),\"type\":\"response\",\"command\":\"get_available_models\",\"success\":true,\"data\":{\"models\":[{\"id\":\"swe-1\",\"name\":\"SWE-1\",\"provider\":\"devin\",\"reasoning\":true,\"contextWindow\":1000000}]}}"
     elif [ -f "$SESSION_DIR/.partial-models-grow" ]; then
-      emit "{\"id\":$(rid "$line"),\"type\":\"response\",\"command\":\"get_available_models\",\"success\":true,\"data\":{\"models\":[{\"id\":\"claude-opus-5\",\"name\":\"Claude Opus 5\",\"provider\":\"claude-bridge\",\"reasoning\":true,\"contextWindow\":1000000},{\"id\":\"claude-sonnet-4-20250514\",\"name\":\"Claude Sonnet 4\",\"provider\":\"anthropic\",\"reasoning\":true,\"contextWindow\":200000},{\"id\":\"gpt-4o-mini\",\"name\":\"GPT-4o Mini\",\"provider\":\"openai\",\"reasoning\":false,\"contextWindow\":128000},{\"id\":\"kimi\",\"name\":\"Kimi\",\"provider\":\"mvp-lab\",\"reasoning\":false,\"contextWindow\":128000}]}}"
+      emit "{\"id\":$(rid "$line"),\"type\":\"response\",\"command\":\"get_available_models\",\"success\":true,\"data\":{\"models\":[{\"id\":\"swe-1\",\"name\":\"SWE-1\",\"provider\":\"devin\",\"reasoning\":true,\"contextWindow\":1000000},{\"id\":\"claude-sonnet-4-20250514\",\"name\":\"Claude Sonnet 4\",\"provider\":\"anthropic\",\"reasoning\":true,\"contextWindow\":200000},{\"id\":\"gpt-4o-mini\",\"name\":\"GPT-4o Mini\",\"provider\":\"openai\",\"reasoning\":false,\"contextWindow\":128000},{\"id\":\"kimi\",\"name\":\"Kimi\",\"provider\":\"mvp-lab\",\"reasoning\":false,\"contextWindow\":128000}]}}"
     else
       emit "{\"id\":$(rid "$line"),\"type\":\"response\",\"command\":\"get_available_models\",\"success\":true,\"data\":{\"models\":[{\"id\":\"claude-sonnet-4-20250514\",\"name\":\"Claude Sonnet 4\",\"provider\":\"anthropic\",\"reasoning\":true,\"contextWindow\":200000,\"thinkingLevelMap\":{\"minimal\":null,\"xhigh\":\"xhigh\"}},{\"id\":\"gpt-4o-mini\",\"name\":\"GPT-4o Mini\",\"provider\":\"openai\",\"reasoning\":false,\"contextWindow\":128000}]}}"
     fi
@@ -168,6 +168,11 @@ while read -r line; do
     case "$line" in
     *'"customInstructions":"focus on api"'*)
       emit "{\"id\":$(rid "$line"),\"type\":\"response\",\"command\":\"compact\",\"success\":true,\"data\":{\"tokensBefore\":150000,\"estimatedTokensAfter\":32000}}"
+      exit 0
+      ;;
+    *'"customInstructions":"too small"'*)
+      # Pi's own refusal when the session has nothing to compact yet.
+      emit "{\"id\":$(rid "$line"),\"type\":\"response\",\"command\":\"compact\",\"success\":false,\"error\":\"Nothing to compact (session too small)\"}"
       exit 0
       ;;
     *)
@@ -542,6 +547,23 @@ while read -r line; do
       ;;
 
 
+    *scenario:parked-compact-refused*)
+      # A parked `/compact` right after a compaction: Pi refuses ("Already
+      # compacted"); the harness reports a notice, not a failed turn.
+      emit "{\"id\":$pid,\"type\":\"response\",\"command\":\"prompt\",\"success\":true}"
+      emit '{"type":"message_start","message":{"role":"assistant","id":"m1","content":[]}}'
+      emit '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"first"}}'
+      emit '{"type":"message_end","message":{"role":"assistant","id":"m1","content":[{"type":"text","text":"first"}],"stopReason":"stop"}}'
+      emit '{"type":"agent_settled"}'
+      next_cmd second || exit 1
+      if has "$second" '"type":"compact"'; then
+        emit "{\"id\":$(rid "$second"),\"type\":\"response\",\"command\":\"compact\",\"success\":false,\"error\":\"Already compacted\"}"
+        while next_cmd line; do :; done
+        exit 0
+      fi
+      emit "{\"id\":$(rid "$second"),\"type\":\"response\",\"command\":\"prompt\",\"success\":false,\"error\":\"parked /compact must run the compact RPC\"}"
+      exit 1
+      ;;
     *scenario:parked-compact*)
       # A `/compact` sent to a PARKED child must run pi's `compact` RPC (pi's
       # `prompt` never executes TUI built-ins), stream its summary, settle,

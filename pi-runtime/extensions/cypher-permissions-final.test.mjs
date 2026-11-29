@@ -11,13 +11,13 @@ import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { after, test } from "node:test";
 
-import { Permissions, patchOps } from "./cypher-permissions/core.ts";
-import { GROUP_DESTROYERS, groupOperand, passes } from "./cypher-permissions/flow.ts";
-import { taskRelation } from "./cypher-permissions/ledger.ts";
-import { SECRET_SOURCES, feederWriteTemplates } from "./cypher-permissions/risk.ts";
-import { ENV_OPTIONS, withEnvOptions } from "./cypher-permissions/schema.ts";
-import { SCRIPT_RUNNERS, projectScripts } from "./cypher-permissions/scripts.ts";
-import { parseShell } from "./cypher-permissions/shell.ts";
+import { Permissions, patchOps } from "../policy/core.ts";
+import { GROUP_DESTROYERS, groupOperand, passes } from "../policy/flow.ts";
+import { taskRelation } from "../policy/ledger.ts";
+import { SECRET_SOURCES, feederWriteTemplates } from "../policy/risk.ts";
+import { ENV_OPTIONS, withEnvOptions } from "../policy/schema.ts";
+import { SCRIPT_RUNNERS, projectScripts } from "../policy/scripts.ts";
+import { parseShell } from "../policy/shell.ts";
 
 // A run inside a Cypher session inherits its CYPHER_TASK_ID (the engine sets it since the final pass): the tests set their own.
 delete process.env.CYPHER_TASK_ID;

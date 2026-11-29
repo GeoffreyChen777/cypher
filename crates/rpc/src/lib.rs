@@ -117,6 +117,9 @@ pub mod methods {
     pub const GET_CONTEXT_RECOVERY_SETTINGS: &str = "GetContextRecoverySettings";
     /// Save them; replies with the saved settings.
     pub const SET_CONTEXT_RECOVERY_SETTINGS: &str = "SetContextRecoverySettings";
+    /// Retired with pi-claude-bridge (phase 4b): a host answers both with an
+    /// error saying why, which desktops up to 0.4.10 show in Settings →
+    /// Providers → Claude. Still forwarded, so a remote host answers.
     pub const GET_WEB_SEARCH_FALLBACK: &str = "GetWebSearchFallback";
     /// The target device's `APPEND_SYSTEM.md` (Settings → Agents).
     pub const GET_APPEND_SYSTEM_PROMPT: &str = "GetAppendSystemPrompt";
@@ -129,6 +132,36 @@ pub mod methods {
     /// session on its host device. Params `{chatId?}`; without a chat (or a
     /// session yet) the reply carries the plugins' defaults.
     pub const PI_SESSION_MODES: &str = "PiSessionModes";
+    /// Set a native Claude chat's Fast mode (the `/` menu's toggle; the
+    /// engine sends the driver `level {fastMode}`). Params `{chatId,
+    /// enabled}`; reply `{applied, enabled}`. Pi chats keep `/fast`.
+    pub const SET_CHAT_FAST_MODE: &str = "SetChatFastMode";
+    /// A chat's goal (docs/design/commands.md §3): params `{chatId, action:
+    /// start|edit|pause|resume|clear|status, objective?, tokens?, time?,
+    /// replace?}`; reply `{reply, warning, goal}`. On the chat's host.
+    pub const SET_CHAT_GOAL: &str = "SetChatGoal";
+    /// The owner is typing in a chat's composer (`{chatId}`, every 3 s while
+    /// the draft is non-empty): its goal holds its next message (§3.5).
+    pub const NOTE_COMPOSING: &str = "NoteComposing";
+    /// A chat's goal as `{goal, status, automaticLimit}` frames (stream,
+    /// `{chatId}`): now, then on every change (the goal strip, §3.8).
+    pub const WATCH_CHAT_GOAL: &str = "WatchChatGoal";
+    /// The host's goal limits `{automaticTurns, noProgressTurns,
+    /// retryUsageLimits}` (`null` limit: unlimited); Set replies with them.
+    pub const GET_GOAL_SETTINGS: &str = "GetGoalSettings";
+    pub const SET_GOAL_SETTINGS: &str = "SetGoalSettings";
+    /// The owner's custom commands (docs/design/commands.md §5): every
+    /// `customCommands` row, by name.
+    pub const LIST_CUSTOM_COMMANDS: &str = "ListCustomCommands";
+    /// Create or edit a custom command: params `{command: {name,
+    /// description, argumentHint?, body, scope: "you" | {project}},
+    /// previousId?}`; reply the saved row (a rename or a new scope moves it).
+    pub const SAVE_CUSTOM_COMMAND: &str = "SaveCustomCommand";
+    /// Delete a custom command: params `{id}`; reply `{deleted}`.
+    pub const DELETE_CUSTOM_COMMAND: &str = "DeleteCustomCommand";
+    /// The command files on a device (Claude Code's and Pi's, §5.5), shown
+    /// read-only for import: reply `[CommandFile]`.
+    pub const LIST_COMMAND_FILES: &str = "ListCommandFiles";
     pub const QUEUE_COMMAND: &str = "QueueCommand";
     /// Re-issue a failed/expired durable message command with a fresh command
     /// id while preserving its logical message identity.
@@ -363,12 +396,29 @@ pub mod methods {
     /// `{chatId, tool, args}` → `{text}`. The engine resolves the bot from
     /// `chatId` and enforces its scope.
     pub const BOT_TOOL: &str = "BotTool";
+    /// A workspace chat's history search across its topics
+    /// (docs/design/workspace-segments.md §12.3), answered by the
+    /// workspace's host (forwardable): `{botId, query, limit?}` →
+    /// `{hits: [{segmentId, chatId, seq, entryId, at, role, excerpt,
+    /// matches, score}], unstored, notIndexed}`, best first.
+    pub const SEARCH_WORKSPACE_HISTORY: &str = "SearchWorkspaceHistory";
+    /// The frozen block a topic's agent started with (forwardable):
+    /// `{chatId}` → `{text, builtAt?}`.
+    pub const GET_TOPIC_DIGEST: &str = "GetTopicDigest";
+    /// The migration's dry run (forwardable): `{botId}` → `{ranges: [{n,
+    /// firstAt, lastAt, entries, ownerMessages, bytes, firstOwnerMessage}]}`.
+    /// Writes nothing.
+    pub const PREVIEW_TOPIC_CUT: &str = "PreviewTopicCut";
     // Memory (docs/design/memory.md). Every engine holds every store (they
     // sync like chats), so none of these is forwarded.
     /// One memory tool call from a run's memory extension (unary,
     /// host-local): `{chatId, tool, args}` → `{text}`. The engine resolves
     /// which stores the chat sees and whether its writes are held.
     pub const MEMORY_TOOL: &str = "MemoryTool";
+    /// One goal tool call (`goal_complete`, `goal_blocked`, `goal_wait`)
+    /// from a run on this device (agent socket): `{chatId, tool, args}` →
+    /// `{text, accepted}` (docs/design/commands.md §3.4).
+    pub const GOAL_TOOL: &str = "GoalTool";
     /// One store as `MemoryView` frames (stream): `{scope}`.
     pub const WATCH_MEMORY: &str = "WatchMemory";
     /// One edit from the app (unary): `{scope, edit: MemoryEdit}` → `{text}`.
@@ -545,6 +595,20 @@ pub mod methods {
         MethodSpec::unary(LIST_COMMANDS).forwardable(),
         // Read from the chat's Pi session, which lives on its host.
         MethodSpec::unary(PI_SESSION_MODES).forwardable(),
+        // The chat's driver lives on its host.
+        MethodSpec::unary(SET_CHAT_FAST_MODE).forwardable(),
+        // A chat's goal lives on its host (its doc, its runs).
+        MethodSpec::unary(SET_CHAT_GOAL).forwardable(),
+        MethodSpec::unary(NOTE_COMPOSING).forwardable(),
+        MethodSpec::stream(WATCH_CHAT_GOAL).forwardable(),
+        MethodSpec::unary(GET_GOAL_SETTINGS).forwardable(),
+        MethodSpec::unary(SET_GOAL_SETTINGS).forwardable(),
+        // Custom commands are registry rows (any device writes them); the
+        // files are a device's own.
+        MethodSpec::unary(LIST_CUSTOM_COMMANDS).forwardable(),
+        MethodSpec::unary(SAVE_CUSTOM_COMMAND).forwardable(),
+        MethodSpec::unary(DELETE_CUSTOM_COMMAND).forwardable(),
+        MethodSpec::unary(LIST_COMMAND_FILES).forwardable(),
         MethodSpec::unary(QUEUE_COMMAND).forwardable(),
         MethodSpec::unary(RETRY_COMMAND).forwardable(),
         MethodSpec::unary(DISMISS_COMMAND).forwardable(),
@@ -651,9 +715,14 @@ pub mod methods {
         MethodSpec::unary(CREATE_BOT_INVITE).forwardable(),
         MethodSpec::unary(REDEEM_BOT_INVITE).forwardable(),
         MethodSpec::unary(BOT_TOOL),
+        // A workspace's topics are read and cut on its host.
+        MethodSpec::unary(SEARCH_WORKSPACE_HISTORY).forwardable(),
+        MethodSpec::unary(GET_TOPIC_DIGEST).forwardable(),
+        MethodSpec::unary(PREVIEW_TOPIC_CUT).forwardable(),
         MethodSpec::unary(OWNER_WORDS),
         MethodSpec::unary(PERMISSION_LEVEL),
         MethodSpec::unary(MEMORY_TOOL),
+        MethodSpec::unary(GOAL_TOOL),
         MethodSpec::stream(WATCH_MEMORY),
         MethodSpec::unary(EDIT_MEMORY),
         // A migration runs on the chats' current host; the staging calls

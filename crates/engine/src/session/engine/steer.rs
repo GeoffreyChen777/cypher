@@ -68,7 +68,25 @@ impl SessionsEngine {
         let Some((run_id, steer_tx, ledger, harness)) = target else {
             return Ok(SteerOutcome::NotSteerable);
         };
+        // A table command the engine answers itself is answered here too,
+        // as a notice beside the running turn (docs/design/commands.md §2.6).
+        let custom = self.custom_expansion(chat_id, prompt);
+        if custom.is_none()
+            && let Some(route) = self.engine_route(harness, prompt)
+        {
+            self.answer_command(chat_id, prompt, agent_prompt.as_deref(), message_id, route)?;
+            return Ok(SteerOutcome::Accepted);
+        }
         let comments = MessageComment::from_agent_prompt(agent_prompt.as_deref().unwrap_or(""));
+        // A custom command steers in with its expansion (docs/design/commands.md §5.2).
+        let agent_prompt = match custom {
+            Some(expanded) => Some(crate::commands::custom::with_expansion(
+                agent_prompt,
+                prompt,
+                expanded,
+            )),
+            None => agent_prompt,
+        };
         let user_id = message_id.clone().unwrap_or_else(new_id);
         // Accepted: the ledger entry and the mailbox send are atomic under
         // the ledger lock — the entry goes in BEFORE try_send, so the run

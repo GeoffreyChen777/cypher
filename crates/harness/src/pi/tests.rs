@@ -47,7 +47,7 @@ fn ui_response_keeps_a_blank_input_answer_distinct_from_cancel() {
 }
 
 #[test]
-fn expected_model_providers_read_newapi_and_claude_bridge() {
+fn expected_model_providers_read_newapi_and_never_the_retired_bridge() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("extension-settings")).unwrap();
     std::fs::write(
@@ -62,7 +62,10 @@ fn expected_model_providers_read_newapi_and_claude_bridge() {
     .unwrap();
     let expected = expected_model_providers(dir.path());
     assert!(expected.contains("mvp"), "{expected:?}");
-    assert!(expected.contains("claude-bridge"), "{expected:?}");
+    // An agent dir an older Runtime left still lists pi-claude-bridge: Pi has
+    // no such provider now (the host lists the Claude runtime's models), so
+    // a catalogue probe must not wait for it.
+    assert!(!expected.contains("claude-bridge"), "{expected:?}");
 }
 
 #[test]
@@ -91,11 +94,13 @@ fn synthesized_commands_dedup_against_the_probe() {
             name: "compact".into(), // extension wins: no synthesized twin
             description: "Compact the session".into(),
             input_hint: None,
+            ..Default::default()
         },
         SlashCommand {
             name: "skill:brave-search".into(),
             description: "Web search via Brave".into(),
             input_hint: None,
+            ..Default::default()
         },
     ];
     let commands = synthesize_commands(&probe);
@@ -121,6 +126,7 @@ fn discovered_extension_commands_are_advertised() {
         name: "compact-ui-config".into(),
         description: "Interactive compact-ui settings".into(),
         input_hint: None,
+        ..Default::default()
     }];
     let commands = synthesize_commands(&probe);
     let names: Vec<&str> = commands.iter().map(|c| c.name.as_str()).collect();
@@ -427,7 +433,7 @@ fn model_ladder_follows_thinking_level_map() {
     let ladder = |map: Value| {
         model_ladder(&json!({ "id": "m", "reasoning": true, "thinkingLevelMap": map }))
     };
-    // Live pi shapes (claude-bridge): opt-in tiers, and `null` disabling.
+    // Live pi shapes (the Claude models' maps): opt-in tiers, and `null` disabling.
     assert_eq!(
         ladder(json!({ "off": null, "minimal": null, "xhigh": "xhigh", "max": "max" })),
         [Low, Medium, High, XHigh, Max]
@@ -506,6 +512,31 @@ fn inline_images_only_image_mimes() {
 #[test]
 fn subagent_status_key_is_cypher() {
     assert_eq!(SUBAGENTS_STATUS_KEY, "cypher.subagents.v1");
+}
+
+/// `protocol/vectors/subagent-status-v1.json` `snapshots`: what the shared
+/// board (pi-runtime/tools/subagent-status.ts) publishes reads as the vector
+/// says; `null` rows are dropped whole (docs/design/runtimes.md §15.15).
+#[test]
+fn subagent_status_vectors() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/subagent-status-v1.json"
+    ))
+    .unwrap();
+    let rows = vectors["snapshots"].as_array().unwrap();
+    assert!(rows.len() >= 10, "{}", rows.len());
+    for row in rows {
+        let name = row["name"].as_str().unwrap();
+        let parsed = parse_subagent_status(row["text"].as_str().unwrap());
+        match &row["runs"] {
+            serde_json::Value::Null => assert!(parsed.is_none(), "{name}"),
+            runs => assert_eq!(
+                serde_json::to_value(parsed.unwrap_or_else(|| panic!("{name}"))).unwrap(),
+                *runs,
+                "{name}"
+            ),
+        }
+    }
 }
 
 #[test]
@@ -784,6 +815,7 @@ fn a_permission_prompt_names_itself_in_a_line_the_user_never_sees() {
         Some(cypher_proto::PermissionPrompt {
             kind: cypher_proto::PermissionPromptKind::Escalate,
             tool_call_id: Some("call-7".into()),
+            card: None,
         })
     );
     let question = "Which branch?\n\nContext:\nmain or dev";
@@ -791,6 +823,51 @@ fn a_permission_prompt_names_itself_in_a_line_the_user_never_sees() {
         super::wire::permission_prompt(question),
         (question.to_owned(), None),
         "an ordinary question is untouched"
+    );
+}
+
+/// docs/design/permission-card.md §2: the card rides the mark line of a Pi
+/// dialog's title. Every vector row's title (today's question, then the line the
+/// policy writes) comes back as the question byte for byte, with the card
+/// decoded; a card that doesn't decode still leaves the kind and the call.
+#[test]
+fn a_permission_prompts_card_rides_its_mark_line() {
+    let vectors: Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/permission-card-v1.json"
+    ))
+    .unwrap();
+    for row in vectors["cases"].as_array().unwrap() {
+        let name = row["name"].as_str().unwrap();
+        let question = row["question"].as_str().unwrap();
+        let title = format!("{question}\ncypher-permission: {}", row["permission"]);
+        let (shown, prompt) = super::wire::permission_prompt(&title);
+        assert_eq!(shown, question, "{name}: the question is today's");
+        let prompt = prompt.unwrap_or_else(|| panic!("{name}: prompt"));
+        assert_eq!(
+            serde_json::to_value(&prompt).unwrap(),
+            row["permission"],
+            "{name}"
+        );
+        assert_eq!(
+            prompt.card.is_some(),
+            row["permission"].get("card").is_some(),
+            "{name}"
+        );
+    }
+    let title = "Run this command outside the sandbox?\n\nContext:\nCommand: ls\ncypher-permission: {\"kind\":\"escalate\",\"toolCallId\":\"call-7\",\"card\":{\"version\":1,\"text\":7}}";
+    let (shown, prompt) = super::wire::permission_prompt(title);
+    assert_eq!(
+        shown,
+        "Run this command outside the sandbox?\n\nContext:\nCommand: ls"
+    );
+    assert_eq!(
+        prompt,
+        Some(cypher_proto::PermissionPrompt {
+            kind: cypher_proto::PermissionPromptKind::Escalate,
+            tool_call_id: Some("call-7".into()),
+            card: None,
+        }),
+        "a bad card costs only the card"
     );
 }
 
@@ -864,8 +941,52 @@ fn bot_tools_plan_limits_match_the_engines() {
         ),
         ("PROMPT_MAX", p::PROMPT_MAX),
         ("LEVEL_QUOTE_MAX", p::LEVEL_QUOTE_MAX),
+        ("DECISION_TEXT_MAX", p::DECISION_TEXT_MAX),
+        ("DECISION_WORDS_MAX", p::DECISION_WORDS_MAX),
+        ("TOPIC_TITLE_MAX", p::TOPIC_TITLE_MAX),
+        ("TOPIC_SUMMARY_MAX", p::TOPIC_SUMMARY_MAX),
     ]
     .into_iter()
     .collect();
     assert_eq!(declared, engine);
+}
+
+/// `protocol/vectors/tool-kinds-v1.json` (docs/design/runtimes.md §4): every
+/// Pi tool name the vector lists decodes to its `ToolCall`. The Claude
+/// runtime's rows join in phase 2.
+#[test]
+fn tool_kinds_vectors() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/tool-kinds-v1.json"
+    ))
+    .unwrap();
+    let cases = vectors["cases"].as_array().unwrap();
+    assert!(cases.len() >= 20);
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let servers: Vec<String> = case["mcpServers"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .map(|server| server.as_str().unwrap().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let expected: ToolCall = serde_json::from_value(case["expect"].clone()).unwrap();
+        let tool = case["tool"].as_str().unwrap();
+        let got = match case["runtime"].as_str() {
+            Some("pi") => pi_typed_call(tool, &case["input"], &servers),
+            // The Claude runtime's table: CC built-ins, `mcp__cypher__*` as
+            // the Pi twin, owner MCP servers as on Pi.
+            Some("claude") => crate::claude::claude_typed_call(tool, &case["input"], &servers),
+            other => panic!("{name}: unknown runtime {other:?}"),
+        };
+        assert_eq!(got, expected, "{name}");
+        // The serde form is the vector's, field for field.
+        assert_eq!(
+            serde_json::to_value(&got).unwrap(),
+            case["expect"],
+            "{name}"
+        );
+    }
 }

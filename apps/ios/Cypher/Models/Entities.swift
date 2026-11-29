@@ -69,8 +69,40 @@ struct Chat: Identifiable, Hashable {
     /// (entities.rs `started_by`): an ordinary coding session that belongs
     /// to that workspace and is listed there, not among the sessions.
     var startedBy: ChatStartedBy? = nil
+    /// Which runtime the chat's harness id runs on, when that is not the
+    /// id's only one (entities.rs `runtime`): `claude-sdk` marks a
+    /// `claude-code` chat of the native Claude runtime.
+    var runtime: String? = nil
 
     var isChild: Bool { child != nil }
+
+    /// entities.rs `is_claude_native`: a `claude-code` chat of the native
+    /// Claude runtime (a legacy `claude-code` chat is not).
+    var isClaudeNative: Bool { runtime == "claude-sdk" }
+
+    /// entities.rs `is_controllable`: a chat a runtime of this release
+    /// drives, a Pi chat or a native Claude chat. The phone may send to it,
+    /// steer and stop it, answer its questions, pick its model and effort
+    /// and comment on it; any other (legacy) chat is read-only here.
+    /// protocol/vectors/chat-controls-v1.json `control`.
+    var isControllable: Bool {
+        switch config?.harness {
+        case "pi": return true
+        case "claude-code": return isClaudeNative
+        default: return false
+        }
+    }
+
+    /// entities.rs `is_forkable`: a chat its host can fork or restart from a
+    /// message, a Pi chat or a native Claude chat (its host forks the CC
+    /// session). Same vector, `fork`.
+    var isForkable: Bool { isControllable }
+
+    /// entities.rs `is_compactable`: a chat whose composer offers Compact
+    /// (the context ring's button, which sends `/compact`), a Pi chat or a
+    /// native Claude chat, whose `/compact` is Claude Code's own. Same
+    /// vector, `compact`.
+    var isCompactable: Bool { isControllable }
 
     /// entities.rs `is_bot`: any workspace marker.
     var isBotChat: Bool { bot != nil }
@@ -206,6 +238,9 @@ struct SessionAsk: Hashable {
     var askedBy: String? = nil
     /// The child chat the question was asked in, when this row mirrors it.
     var fromChatId: String? = nil
+    /// Set when what waits is the chat's blocked goal, not a question
+    /// (entities.rs `SessionAsk::for_goal`, docs/design/commands.md §14.5).
+    var goal: GoalAsk? = nil
 
     /// Lenient like `contextUsage`: a malformed value reads as no question,
     /// never drops the row.
@@ -218,17 +253,43 @@ struct SessionAsk: Hashable {
         permission = object["permission"]?.stringValue
         askedBy = object["askedBy"]?.stringValue
         fromChatId = object["fromChatId"]?.stringValue
+        goal = GoalAsk(object["goal"])
     }
 
     init(
         requestId: String, askedAt: Int64, permission: String? = nil, askedBy: String? = nil,
-        fromChatId: String? = nil
+        fromChatId: String? = nil, goal: GoalAsk? = nil
     ) {
         self.requestId = requestId
         self.askedAt = askedAt
         self.permission = permission
         self.askedBy = askedBy
         self.fromChatId = fromChatId
+        self.goal = goal
+    }
+}
+
+/// A blocked goal on a session row (entities.rs `GoalAsk`): what Needs you
+/// shows and settles with the goal strip's actions.
+struct GoalAsk: Hashable {
+    var goalId: String
+    var objective: String
+    /// The blocker's reason.
+    var reason: String? = nil
+
+    init?(_ value: JSONValue?) {
+        guard let object = value?.objectValue,
+            let goalId = object["goalId"]?.stringValue, !goalId.isEmpty
+        else { return nil }
+        self.goalId = goalId
+        objective = object["objective"]?.stringValue ?? ""
+        reason = object["reason"]?.stringValue
+    }
+
+    init(goalId: String, objective: String, reason: String? = nil) {
+        self.goalId = goalId
+        self.objective = objective
+        self.reason = reason
     }
 }
 
@@ -298,6 +359,20 @@ func effectiveStatus(_ row: SessionRow?, now: Int64) -> SessionStatus? {
     }
 }
 
+/// view.rs `run_live`: whether a run is live on this row — its status says a
+/// turn is running or waiting on the owner mid-turn (a live `ask_user` or
+/// permission prompt), and the row is fresh. The row's `asking` doesn't
+/// count: an open question or a blocked goal waits on the owner whether or
+/// not anything runs (a blocked goal outlives the run it stopped), so it is
+/// what `effectiveStatus` reads as awaiting input, not a run to stop. Stop,
+/// Steer, compaction and the fork / restart gates read this; dots and badges
+/// read `effectiveStatus` (docs/design/commands.md §18.1).
+func sessionRunLive(_ row: SessionRow?, now: Int64) -> Bool {
+    guard let row, row.status == .working || row.status == .awaitingInput else { return false }
+    // Negative ages (clock skew) are fresh.
+    return now - row.updatedAt <= sessionStaleMs
+}
+
 /// entities.rs:147 — live Working/AwaitingInput win; Errored only if unseen;
 /// else unseen ⇒ Completed; else Idle.
 func chatIndicator(chat: Chat, live: SessionStatus?) -> ChatIndicator {
@@ -361,6 +436,26 @@ struct PermissionPrompt: Hashable, Codable {
     var kind: String
     /// The tool call waiting on the answer.
     var toolCallId: String?
+    /// What the card shows above the unchanged buttons
+    /// (docs/design/permission-card.md). nil from a Runtime before the card,
+    /// and for a card that doesn't decode: it never costs the prompt its
+    /// kind, its call or the question, which then reads as before
+    /// (`PermissionRequest`).
+    var card: PermissionCard?
+
+    enum CodingKeys: String, CodingKey {
+        case kind, toolCallId, card
+    }
+}
+
+extension PermissionPrompt {
+    /// Lenient about the card (design §2): any error in it reads as no card.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try container.decode(String.self, forKey: .kind)
+        toolCallId = try container.decodeIfPresent(String.self, forKey: .toolCallId)
+        card = (try? container.decodeIfPresent(PermissionCard.self, forKey: .card)) ?? nil
+    }
 }
 
 /// proto agent.rs `ToolPermission`: how permission control treated one tool

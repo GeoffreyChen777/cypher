@@ -38,7 +38,12 @@ pub struct TestHarness {
     reasoning: &'static [ReasoningLevel],
     run: Box<RunFn>,
     live_levels: Option<LiveLevels>,
+    fast_modes: Option<FastModes>,
+    commands: Vec<cypher_proto::SlashCommand>,
 }
+
+/// The `/` menu Fast mode toggles a harness was given: (chat id, enabled).
+pub type FastModes = Arc<Mutex<Vec<(String, bool)>>>;
 
 /// The levels a harness was told to apply to live runs, in order:
 /// (chat id, level).
@@ -60,7 +65,15 @@ impl TestHarness {
             reasoning: &[ReasoningLevel::Medium],
             run: Box::new(run),
             live_levels: None,
+            fast_modes: None,
+            commands: Vec::new(),
         }
+    }
+
+    /// What the harness lists for `ListCommands` (a Pi's discovery).
+    pub fn commands(mut self, commands: Vec<cypher_proto::SlashCommand>) -> Self {
+        self.commands = commands;
+        self
     }
 
     /// Apply levels to live runs (as Pi does), recording each into `log`.
@@ -72,6 +85,12 @@ impl TestHarness {
     /// Replays `events` on every run.
     pub fn scripted(id: HarnessId, name: &'static str, events: Vec<AgentEvent>) -> Self {
         Self::new(id, name, move |_, _| script(events.clone()))
+    }
+
+    /// Take `/` menu Fast mode toggles (as the Claude runtime), into `log`.
+    pub fn fast_modes(mut self, log: FastModes) -> Self {
+        self.fast_modes = Some(log);
+        self
     }
 
     /// Accept steering at step boundaries.
@@ -110,12 +129,31 @@ impl Harness for TestHarness {
     async fn models(&self) -> Result<Vec<Model>, HarnessError> {
         Ok(vec![])
     }
+    async fn commands(&self) -> Result<Vec<cypher_proto::SlashCommand>, HarnessError> {
+        Ok(self.commands.clone())
+    }
     fn apply_level(&self, chat_id: &str, level: SandboxLevel) -> bool {
         let Some(log) = &self.live_levels else {
             return false;
         };
         log.lock().unwrap().push((chat_id.to_string(), level));
         true
+    }
+    fn set_fast_mode(&self, chat_id: &str, enabled: bool) -> bool {
+        let Some(log) = &self.fast_modes else {
+            return false;
+        };
+        log.lock().unwrap().push((chat_id.to_string(), enabled));
+        true
+    }
+    /// The recording harness has no live driver: every toggle waits.
+    fn pending_fast_mode(&self, chat_id: &str) -> Option<bool> {
+        let log = self.fast_modes.as_ref()?;
+        let log = log.lock().unwrap();
+        log.iter()
+            .rev()
+            .find(|(chat, _)| chat == chat_id)
+            .map(|(_, on)| *on)
     }
     async fn run(
         &self,

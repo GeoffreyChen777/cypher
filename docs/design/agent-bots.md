@@ -159,7 +159,10 @@ thread with *Coordinate: steer* answers, steers or stops a session its work didn
   threads, because codemode honours `/scripts` under `--tools`; *Work directly* may lift
   this. The bot chat runs `/scripts` after all: its allowlist names codemode (§10.4), so
   the command only switches it off and on. Peer and routine threads accept no slash
-  commands at all (built).
+  commands at all (built). A project routine's session is not a bot thread (it runs as a
+  plain session) and runs every command, `/goal` included. A refused engine command
+  (`/goal`, `/permissions`, `/topic`) is answered in the transcript with why, not
+  rejected as a send (docs/design/commands.md §16).
 
 As built (P1): the origin rides the chat row's `bot` marker (`{botId, origin}`; a missing
 origin reads as owner, an unknown one as peer). Only the engine writes it: `CreateBot`
@@ -728,7 +731,8 @@ device. As built:
   bot. `BotRunEnv` holds the bot id, origin, tool allowlist, system prompt and workspace
   roots, derived from (chat, bot, origin) by `bots::profile::bot_env`. The pi harness turns
   a profile into `--tools`, `-e`, `--append-system-prompt` and env in one place, and every
-  spawn first clears the env of the profiles it is not. Scope and capabilities stay out of
+  spawn first clears the env of the profiles it is not. A native Claude thread starts from
+  the same list (`pi::locked_tools`, mapped by `claude_tool_names`; commands.md §18.2). Scope and capabilities stay out of
   the profile, because they are checked per call (§4.4). The persisted
   `ChildAgentProfile` keeps its synced shape.
 - **Unattended runs (built in P1).** `bots::profile::is_unattended` (orchestration
@@ -848,13 +852,18 @@ gets the session tools that need someone there or read the outside world
   (from scripts, or by loading deferred tools). `/scripts` switches codemode as in a
   session; with it off, MCP tools are found through `tool_search`.
 - `web_search` and `url_context`: the web, through pi-web-search.
-- `ask_user`: questions to the owner, answered in the chat like a session's.
+
+`ask_user` (questions to the owner) follows its own rule, `bots::profile::may_ask_owner`:
+every thread whose questions reach the owner has it, the bot chat (answered in the chat)
+and a routine's thread (answered in Needs you, as a project routine's session's are), not
+an orchestration thread (unattended: a question fails its work) nor a peer's
+(docs/design/commands.md §16).
 
 Calls a script makes go through the same hooks as direct ones, so permission control and
 memory's taint rule (a web or MCP call holds the run's memory writes for review) apply to
 them too. `propose_plan` is `model-only`: the plan card is drawn at the call, so the model
 makes it itself, never from a script. No other thread gets these tools: routines and
-orchestration threads run unattended, and a peer's questions run for someone else. Every
+orchestration threads run in the background, and a peer's questions run for someone else. Every
 such thread, and every memory pass, starts with `--no-mcp`: no server connects, and Pi does
 not warn that MCP tools are unreachable.
 
@@ -1289,9 +1298,12 @@ asked, and holds the buttons that decide it:
   refusals (a cross, a red stop square), then the broader approvals from the broadest
   in (a shield for "Always…", a chat bubble for "…this chat"). The narrowest approval
   always keeps its label.
-- **A question** with answers to choose one of: each answer is a button. A question that
-  takes more (several questions, several answers, one to type) says so and offers
-  "Answer in the session", which opens the session live in the panel.
+- **A question**, answered in the card whatever it takes (docs/design/commands.md §13):
+  one question with answers to choose one of has each answer as a button, and a click
+  answers; several answers to pick are toggles under it, a typed answer goes in a field,
+  the optional comment after a pick shows the pick with Skip and Send, and a batch
+  steps through its questions ("2 of 3", Back, Next) and sends every answer at once. The
+  card runs the composer's own question model and sends the same `RespondInput`.
 - **A plan** to approve: its line and summary, with Details, Reject and Approve.
 - **An action** awaiting approval (§4.3): what and why, with Decline and Approve.
 - **An answer to review**: the question, and the way to its review page.

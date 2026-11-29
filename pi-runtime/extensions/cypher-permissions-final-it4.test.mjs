@@ -7,8 +7,8 @@ import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { after, test } from "node:test";
 
-import { Permissions } from "./cypher-permissions/core.ts";
-import { secretName } from "./cypher-permissions/risk.ts";
+import { Permissions } from "../policy/core.ts";
+import { secretName } from "../policy/risk.ts";
 
 delete process.env.CYPHER_TASK_ID;
 
@@ -100,11 +100,11 @@ put(join(workspace, ".env"), "API_TOKEN=abcdef123\n");
 put(join(workspace, ".gitignore"), ".env\n");
 put(join(workspace, "notes.txt"), "plain notes\n");
 
-import { foldLiterals } from "./cypher-permissions/code.ts";
-import { offMachinePlace } from "./cypher-permissions/defaults.ts";
-import { foldPipe } from "./cypher-permissions/fold.ts";
-import { CREDENTIAL_ISSUERS, onlyReaches } from "./cypher-permissions/risk.ts";
-import { ownSpeech } from "./cypher-permissions/explicit.ts";
+import { foldLiterals } from "../policy/code.ts";
+import { offMachinePlace } from "../policy/defaults.ts";
+import { foldPipe } from "../policy/fold.ts";
+import { CREDENTIAL_ISSUERS, onlyReaches } from "../policy/risk.ts";
+import { ownSpeech } from "../policy/explicit.ts";
 
 put(join(home, ".ssh", "id_ed25519"), "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n");
 put(join(home, ".ssh", "id_ed25519.pub"), "ssh-ed25519 AAAA me@host\n");

@@ -972,11 +972,13 @@ impl ContextRecoveryService {
         prompt: String,
         cwd: &str,
     ) -> Result<String, EngineError> {
-        let harness = self.inner.registry.resolve(HarnessId::Pi)?;
+        // A Claude-subscription model runs on the Claude runtime.
+        let (harness_id, model) = self.inner.registry.one_shot_route(model);
+        let harness = self.inner.registry.resolve(harness_id)?;
         let request = RunRequest {
             prompt,
-            harness: Some(HarnessId::Pi),
-            model: Some(model.to_owned()),
+            harness: Some(harness_id),
+            model: Some(model),
             reasoning: None,
             model_options: serde_json::Map::new(),
             cwd: cwd.to_owned(),
@@ -1073,7 +1075,11 @@ impl ContextRecoveryService {
         // turn's own, and the resent prompt's round must be free to start the
         // next attempt the moment it settles.
         drop(guard);
-        let harness = inner.doc_host.harness_for_request(chat_id, &request);
+        // Routed like any send (a Claude-subscription chat runs on the
+        // Claude runtime, §15.14).
+        let harness = inner
+            .doc_host
+            .route_run(&inner.sessions, chat_id, &mut request);
         inner
             .sessions
             .dispatch_augmented(

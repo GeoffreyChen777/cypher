@@ -3,7 +3,8 @@
 //! Agents are spawned with the engine's keyless `agent.sock` (see
 //! `cypher_rpc`'s `local` module) rather than the keyed `engine.sock`. Here
 //! they reach only the calls the bundled extensions make — subagents,
-//! language detection, a workspace run's bot tools, memory, and the owner's
+//! language detection, a workspace run's bot tools, memory, the goal tools
+//! (`GoalTool`, the run's own chat), and the owner's
 //! own words and the run's level for the permission check — and only on this
 //! device: an agent that follows
 //! injected instructions cannot open terminals, change settings, or queue
@@ -61,8 +62,10 @@ impl AgentRpc {
         }
     }
 
-    /// `BotTool` speaks for a workspace's chat hosted on this device (its
-    /// handler resolves the workspace and enforces its scope).
+    /// `BotTool` speaks for a workspace's chat hosted on this device, or for
+    /// a topic's close pass there (its `record_decision` and `finish_topic`;
+    /// docs/design/workspace-segments.md §7.4). The handler resolves the
+    /// workspace and enforces its scope; a pass gets its two tools only.
     fn require_local_bot_chat(&self, params: &Value) -> Result<(), RpcError> {
         let chat_id = params
             .get("chatId")
@@ -70,7 +73,8 @@ impl AgentRpc {
             .ok_or_else(|| RpcError::BadParams("chatId required".into()))?;
         match self.inner.workspace.chat(chat_id).map_err(failed)? {
             Some(chat)
-                if chat.bot.as_ref().is_some_and(|bot| bot.is_bot_thread())
+                if (chat.bot.as_ref().is_some_and(|bot| bot.is_bot_thread())
+                    || chat.memory.as_ref().is_some_and(|m| m.topic.is_some()))
                     && chat.device_id == self.inner.doc_host.device_id() =>
             {
                 Ok(())
@@ -96,9 +100,10 @@ impl RpcService for AgentRpc {
                 self.require_local_child(&params)?
             }
             methods::BOT_TOOL => self.require_local_bot_chat(&params)?,
-            methods::MEMORY_TOOL | methods::OWNER_WORDS | methods::PERMISSION_LEVEL => {
-                self.require_local_chat(&params)?
-            }
+            methods::MEMORY_TOOL
+            | methods::OWNER_WORDS
+            | methods::PERMISSION_LEVEL
+            | methods::GOAL_TOOL => self.require_local_chat(&params)?,
             other => return Err(RpcError::UnknownMethod(other.to_string())),
         }
         self.inner.handle(method, params).await
