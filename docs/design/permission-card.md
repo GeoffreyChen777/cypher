@@ -565,6 +565,49 @@ and workspace `clippy --all-targets -D warnings` clean; cypher-proto 134 + 15 (v
 cypher-harness 113 + 19 + 6 + 66 + 1, cypher-engine lib 487 (2 ignored) and `it` 384 (2 ignored;
 no sandbox-only failures this run); `cargo check -p cypher-ui --all-targets` clean.
 
+### 8.4 Step 3 part A notes: desktop (2026-11-29)
+
+Built (commit only): merge `948ac5fe` of `cypher/runtime-refactor` @ `a0ac1522` (polish +
+segments; conflicts only in `pi-runtime/package.json`'s test list and `protocol/README.md`'s
+vector table, both sides kept), desktop `e8784048`, mock harness `a5f7a449`.
+
+- **One render model**: `permission_card::card_view(card)` (`card_view_in(card, lang)` for
+  tests) → `CardView { tone, risk, title, why, relation, fold, details, change }`, `text[lang]`
+  else `text.en`, tone `Warning` iff `card.floor` is set. Nothing is worded on the client.
+- **Drawing**: `crates/ui/src/composer/permission_draw.rs` draws the sections for both
+  surfaces at their own sizes (`COMPOSER_SIZES`, `NEEDS_SIZES`): risk "● label" small and muted
+  (the floor's `warning_muted` tone), title semibold, why and relation in body text with labels
+  muted, code segments in the code face on the code wash, then the fold row (chevron + `fold`)
+  and, open, the details in the code face with marked spans washed (tooltip: the mark's kind)
+  and `change` in today's Change block. The composer card's header shield takes the same tone
+  (replacing the `serious` guess when a card is present); its text selects and copies as before.
+  The Needs you card titles the item with the card's title (`asking_headline`) and caps each
+  block at `BLOCK_LINES` lines ("N more lines in the session"), as today's Input block.
+- **Fold state**: per request and page on the composer (`Composer.permission_fold`), per request
+  id on the Needs you page (`board.permission_folds`); a new request starts folded.
+- **Fallback**: no card, or a card that doesn't decode → `permission_card::parse` and today's
+  rows/sentences/block, unchanged.
+- **Buttons**: untouched code (`permission_actions`, `option_roles`, `shortcut_keys`, the Needs
+  you folding).
+- **Mock harness**: the ssh escalate demos carry an `outside-sandbox` card; the new marker
+  `[mock:permission-card:vectors]` asks every vector row in turn (its own call; the fallback
+  row without a card).
+
+Tests: `the_card_view_draws_every_vector_row_in_both_languages` (9 card rows × en/zh, flattened
+sections and tone equal `lines`), `a_card_without_chinese_shows_english`,
+`the_fallback_row_reads_through_todays_parse`, `a_card_that_does_not_decode_falls_back_to_the_parse`,
+`permission_draw::a_long_body_keeps_its_first_lines`, the Needs you windowed test's step 8
+(row 1: sections shown, fold opens and shuts, headline = the title; the fallback row: no card,
+today's headline), harness `the_live_card_carries_the_policys_card_beside_todays_question` and
+`the_vector_demo_asks_every_row_each_its_own_call`. Existing button tests unchanged.
+
+Not done: the composer card has no windowed test (none existed for it); the mark tooltips are
+English chrome like the rest of the desktop UI.
+
+Gates: `cargo fmt --all --check` clean; workspace `clippy --all-targets -D warnings` clean;
+cypher-ui 1329 (1 ignored); cypher-engine lib 505 (2 ignored) and `it` 407 (3 ignored; no
+sandbox-only failures); cypher-harness 115 + 19 + 6 + 68 + 1; cypher-proto 140 + vector files.
+
 ## 9. Vectors: `protocol/vectors/permission-card-v1.json`
 
 Each row has `facts` (the input of `permissionCard`), `permission` (`kind`, `toolCallId`,
