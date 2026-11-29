@@ -322,6 +322,7 @@
 				DEVELOPMENT_TEAM = 999875MHT4;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = "$(SRCROOT)/Cypher/Vendor/Argon2";
 				INFOPLIST_FILE = Cypher/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -333,6 +334,7 @@
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = "Cypher/Vendor/Argon2/Cypher-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
@@ -354,6 +356,7 @@
 				DEVELOPMENT_TEAM = 999875MHT4;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = "$(SRCROOT)/Cypher/Vendor/Argon2";
 				INFOPLIST_FILE = Cypher/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -366,6 +369,7 @@
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = "Cypher/Vendor/Argon2/Cypher-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
@@ -379,11 +383,13 @@
 				CURRENT_PROJECT_VERSION = 52;
 				DEVELOPMENT_TEAM = 999875MHT4;
 				GENERATE_INFOPLIST_FILE = YES;
+				HEADER_SEARCH_PATHS = "$(SRCROOT)/Cypher/Vendor/Argon2";
 				MARKETING_VERSION = 0.4.0;
 				PRODUCT_BUNDLE_IDENTIFIER = "ai.mvp-lab.cypher.ios.tests";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_OBJC_BRIDGING_HEADER = "Cypher/Vendor/Argon2/Cypher-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Cypher.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Cypher";
@@ -398,11 +404,13 @@
 				CURRENT_PROJECT_VERSION = 52;
 				DEVELOPMENT_TEAM = 999875MHT4;
 				GENERATE_INFOPLIST_FILE = YES;
+				HEADER_SEARCH_PATHS = "$(SRCROOT)/Cypher/Vendor/Argon2";
 				MARKETING_VERSION = 0.4.0;
 				PRODUCT_BUNDLE_IDENTIFIER = "ai.mvp-lab.cypher.ios.tests";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_OBJC_BRIDGING_HEADER = "Cypher/Vendor/Argon2/Cypher-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Cypher.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Cypher";
@@ -461,6 +469,8 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = D10000000000000000000001 /* Development.xcconfig */;
 			buildSettings = {
+				HEADER_SEARCH_PATHS = "$(SRCROOT)/Cypher/Vendor/Argon2";
+				SWIFT_OBJC_BRIDGING_HEADER = "Cypher/Vendor/Argon2/Cypher-Bridging-Header.h";
 			};
 			name = Development;
 		};
@@ -471,9 +481,11 @@
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = 999875MHT4;
 				GENERATE_INFOPLIST_FILE = YES;
+				HEADER_SEARCH_PATHS = "$(SRCROOT)/Cypher/Vendor/Argon2";
 				PRODUCT_BUNDLE_IDENTIFIER = "ai.mvp-lab.cypher.ios.dev.tests";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = CYPHER_DEVELOPMENT;
+				SWIFT_OBJC_BRIDGING_HEADER = "Cypher/Vendor/Argon2/Cypher-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Cypher.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Cypher";
 			};
