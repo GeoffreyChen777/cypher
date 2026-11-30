@@ -84,7 +84,12 @@ while read -r line; do
   *'"type":"get_available_models"'*)
     # A marker in --session-dir makes the FIRST snapshot empty (real pi's RPC
     # catalog is empty until the async refresh finishes). Discovery must poll.
-    if [ -f "$SESSION_DIR/.models-then-silence" ]; then
+    if [ -f "$SESSION_DIR/.no-models" ]; then
+      # A Pi with no provider of its own (the host's only models are the
+      # Claude runtime's): its catalog stays empty for good
+      # (docs/design/relay-links-2.md).
+      emit "{\"id\":$(rid "$line"),\"type\":\"response\",\"command\":\"get_available_models\",\"success\":true,\"data\":{\"models\":[]}}"
+    elif [ -f "$SESSION_DIR/.models-then-silence" ]; then
       # One snapshot, then nothing more: a pi that stops answering mid-probe
       # (or whose start left the probe no time). Discovery must keep what it
       # read instead of failing at its outer bound.
@@ -105,6 +110,8 @@ while read -r line; do
     ;;
 
   *'"type":"get_state"'*)
+    # A slow Pi start (a loaded Mac): the first answer comes this late.
+    if [ -f "$SESSION_DIR/.slow-start" ]; then sleep "$(cat "$SESSION_DIR/.slow-start")"; fi
     emit "{\"id\":$(rid "$line"),\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"model\":{\"id\":\"$CURRENT_MODEL\",\"name\":\"$CURRENT_NAME\",\"provider\":\"$CURRENT_PROVIDER\",\"reasoning\":true},\"thinkingLevel\":\"$CURRENT_THINKING\",\"isStreaming\":false,\"sessionFile\":\"$SESSION_FILE\",\"sessionId\":\"abc123\"}}"
     ;;
 

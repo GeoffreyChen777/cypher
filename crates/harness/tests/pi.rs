@@ -2970,3 +2970,48 @@ fn a_bot_working_directly_gets_its_roots_and_level() {
     );
     assert_eq!(cmd.as_std().get_current_dir(), Some(folder.as_path()));
 }
+
+// ── Repro for docs/design/relay-links-2.md (NOT a fix) ──────────────────────
+// A host whose Pi has no provider of its own (its only models are the Claude
+// runtime's, listed by the engine as `claude-bridge/<id>`): Pi's catalog
+// stays empty, so `expected_model_providers` is empty too and discovery waits
+// out its whole wait for a catalog that never comes, every call (an empty
+// catalog is never cached), and fails outright when Pi's first answer comes
+// later than the outer bound's two seconds of slack. These assertions pin the
+// behaviour as found; the fix is expected to flip them.
+
+#[tokio::test]
+async fn repro_relay_links_2_providerless_pi_waits_out_every_listing() {
+    let dir = tempfile::tempdir().expect("session dir");
+    std::fs::write(dir.path().join(".no-models"), b"").expect("marker");
+    let wait = Duration::from_millis(600);
+    let harness = PiHarness::new(dir.path().to_path_buf())
+        .with_executable(fixture_path())
+        .with_model_catalog_wait(wait);
+    for _ in 0..2 {
+        let started = std::time::Instant::now();
+        let models = harness.models().await.expect("get_state's model");
+        // Only the fallback from `get_state` (the engine's "unknown/unknown"
+        // row on a real host), after the full wait, and not cached: the
+        // second listing waits again.
+        assert_eq!(models.len(), 1, "{models:?}");
+        assert!(started.elapsed() >= wait, "{:?}", started.elapsed());
+    }
+}
+
+#[tokio::test]
+async fn repro_relay_links_2_providerless_pi_with_a_slow_start_fails_the_listing() {
+    let dir = tempfile::tempdir().expect("session dir");
+    std::fs::write(dir.path().join(".no-models"), b"").expect("marker");
+    // Pi's first answer 2.5 s after spawn: the inner deadline (answer + wait)
+    // lands after the outer bound (wait + 2 s).
+    std::fs::write(dir.path().join(".slow-start"), b"2.5").expect("marker");
+    let harness = PiHarness::new(dir.path().to_path_buf())
+        .with_executable(fixture_path())
+        .with_model_catalog_wait(Duration::from_millis(300));
+    let err = harness.models().await.expect_err("the outer bound wins");
+    assert!(
+        err.to_string().contains("model discovery timed out"),
+        "{err}"
+    );
+}
