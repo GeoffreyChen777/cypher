@@ -5,8 +5,8 @@ Branch `cypher/phone-send-fix` from `main` @ `3b5cf110`.
 
 ## 1. Symptom
 
-In the end-to-end encryption live test (`cypher/e2e` @ `268780cc`, `docs/design/e2e-chats.md`
-§13 "Step 5: verification", item 2) the iOS simulator's composer showed **"Couldn't load
+In the end-to-end encryption live test (`cypher/e2e` @ `268780cc`, that branch's e2e-chats
+design note, §13 "Step 5: verification", item 2) the iOS simulator's composer showed **"Couldn't load
 models"** with Send disabled, in an encrypted chat and in a plaintext control chat alike,
 while the desktop's own `ListModels` answered. Earlier live rigs on the refactor branch
 (runtime phase 3 step 5, commands step 5b) had sent from iOS without trouble.
@@ -140,10 +140,10 @@ re-renders every second. Check it on a device (§7).
 **Repro tests** (marked, added with this note): `crates/harness/tests/pi.rs`
 `repro_relay_links_2_providerless_pi_waits_out_every_listing` and
 `repro_relay_links_2_providerless_pi_with_a_slow_start_fails_the_listing`, with two new
-markers in `crates/harness/tests/fixtures/fake-pi.sh` (`.no-models`, `.slow-start`). They pin
-the current behaviour: a provider-less Pi waits out the whole wait on every call, isn't
+markers in `crates/harness/tests/fixtures/fake-pi.sh` (`.no-models`, `.slow-start`). They pinned
+the behaviour as found: a provider-less Pi waits out the whole wait on every call, isn't
 cached, and fails with "model discovery timed out" when its first answer comes later than the
-outer bound's 2 s of slack. The fix should flip their assertions. `cargo test -p
+outer bound's 2 s of slack. §8 turned them into regression tests. `cargo test -p
 cypher-harness --test pi`: 70 passed.
 
 ## 5. Affected combinations
@@ -219,3 +219,72 @@ promptly.
   the refs.
 - A real send. Send was checked for being enabled only, with no turn run.
 - iOS 0.4.10 / build 51: the iOS catalog code is the same as in build 52.
+
+## 8. Fix (2026-11-30)
+
+Step 2 of the phone-send plan, on `cypher/phone-send-fix` (`b9e4f78b`), carried into
+`cypher/e2e`. All four parts of §6, by mechanism; nothing names a provider or "no providers".
+
+1. **An empty catalog Pi holds steady is its answer.** With no provider expected, the probe
+   settles once the snapshot has gone `MODEL_CATALOG_STABLE` (2 s) without growing, counted
+   from the first snapshot, empty or not (`crates/harness/src/pi/discovery.rs:123`). Pi's RPC
+   has no "catalog complete" signal: `get_available_models` returns the un-awaited snapshot and
+   nothing else reports the refresh. Every settled answer is cached, an empty one included
+   (`DiscoveredModels::from_catalog`), until `invalidate_discovery`. Only a probe cut short
+   with nothing listed falls back to `get_state`'s model, uncached
+   (`discovery.rs:180`). That fallback no longer offers Pi's own placeholder: `unknown/unknown`
+   is filtered by the same `concrete_model` rule the run path uses
+   (`crates/harness/src/pi/models.rs:137`). With a provider expected and missing, the
+   behaviour is unchanged: poll until the wait, then keep what was listed.
+2. **One origin for both limits.** The wait's deadline and the outer bound (wait +
+   `MODEL_DISCOVERY_SLACK`) both count from the spawn (`discovery.rs:70-74`). A Pi that
+   answered `get_state` is never "model discovery timed out": past the bound it returns what it
+   read, uncached unless it listed something (`discovery.rs:141`). Only a Pi that never answers
+   within the bound is still an error.
+3. **One discovery at a time.** `PiHarness::models` (`crates/harness/src/pi.rs:432`) takes a
+   per-harness turn (`discovery_turn`); callers that waited while a probe ran share its answer,
+   error included, instead of starting their own Pi (`ModelDiscovery`, `pi.rs:256`). An
+   `invalidate_discovery` during a probe bumps an epoch: that probe caches nothing and answers no
+   caller that waited past the invalidation.
+4. **No runtime hides another's rows.** `HarnessRegistry::list_models`
+   (`crates/engine/src/registry.rs:437`) lists Pi and the Claude runtime concurrently
+   (`futures::join!`). When Pi fails and the Claude runtime has rows, the reply is those rows
+   and Pi's error is logged (`registry.rs:469`). The reply stays a bare model list, since a
+   status field would break every shipped client's decoder, so the failure is visible only in
+   the host log. With no rows at all, Pi's error is the answer, as before.
+
+**Tests.** Failing before the fix, passing after (`crates/harness/tests/pi.rs`):
+`providerless_pi_settles_on_its_empty_catalog_and_caches_it` (the first repro: one Pi, empty,
+under the wait, cached until invalidated), `providerless_pi_with_a_slow_start_still_lists`
+(the second repro: a first answer 2.5 s after spawn was "model discovery timed out"),
+`pis_placeholder_model_is_never_listed`, `concurrent_listings_share_one_discovery` (4 callers
+started 4 Pis). New, passing: `a_probe_begun_before_an_invalidation_caches_nothing`. Engine
+(`crates/engine/src/registry.rs`): `a_failing_pi_listing_keeps_the_claude_runtimes_rows` and
+`pi_and_the_claude_runtime_list_concurrently` failed before the fix (the error dropped the
+Claude rows; 805 ms for two 400 ms listings) and pass after. Fake Pi markers `.count-starts`
+and `.placeholder-model` (`crates/harness/tests/fixtures/fake-pi.sh`). Suites on
+`cypher/phone-send-fix`: harness 115 + 20 + 6 + 73 + 1; engine lib 507; engine `it` 404, plus
+7 pty and sign-in tests that fail only in the agent sandbox and pass outside it; fmt and
+workspace clippy clean. After the merge into `cypher/e2e`: harness the same, engine lib 512,
+`it` 421 + 1 (`bots::topics::a_blocked_goal_in_a_plan_session_needs_the_owner` failed once in
+the full run and passed alone 3/3), clippy clean.
+
+**Live** (step 1's rig, no Pi provider on either host, screenshots and dumps in
+`~/.cypher-development/phone-send/shots/`):
+
+| Check | Result |
+|---|---|
+| `ListModels` on the fixed `main` host | **Seen**: 3.43 s, then 0.01–0.02 s ×5 (cached); 17 Claude rows, no `unknown/unknown`. Before: 9.2–10.0 s every call, some failed |
+| Same on the merged `cypher/e2e` host | **Seen**: 4.32 s, then 0.01–0.02 s ×3 |
+| `main`'s app sends in a plaintext chat | **Seen**: chip "Claude Haiku 4.5 (latest) · Low", Send enabled after typing, sent, reply "pong" (`fix-main-a-typed`, `fix-main-a`) |
+| Build 52 on the fixed `main` host | **Seen**: in a fresh Pi chat the catalog loads and Send is enabled, 2/2 (`fix-b52-c-typed`, `fix-b52-d-typed`). Not sent |
+| `e2e`'s app, paired, in an **encrypted** chat on the merged `e2e` host | **Seen**: encryption set up on the host, phone paired (`fix-e2e-paired`; the host handed it the key), chat "Encrypted phone send" (`encryption: on`, room `e2e1`), Send enabled, sent over a secure session (`member=true`), reply "pong" (`fix-e2e-enc-typed`, `fix-e2e-enc`). That is e2e-chats §13 step 5, item 2's missing half |
+| Desktop 0.4.10's pickers against the fixed host | **Tested only**: the wire shape of `ListModels` is unchanged |
+| Concurrent callers sharing one probe | **Tested only**: the live hosts were already cached after the first call |
+
+**Seen, not this fix's.** Build 52 shows the plaintext chat that `main`'s app had just sent in
+as "Read-only session · iOS supports Pi" with the raw chip `claude-haiku-4-5`
+(`fix-b52-a-typed`). The first turn on a `claude-bridge` model ran on the Claude runtime and
+made it a `claude-code` chat. Build 52 predates `Chat.isControllable`
+([Runtimes](runtimes.md) §15.10), so a shipped phone can't send to any Claude chat once it
+has run on a refactored host. That is a release question for 0.4.11, not a catalog one.
