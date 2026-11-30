@@ -53,6 +53,11 @@ class Areas(unittest.TestCase):
         self.assertEqual(changed_areas.areas(["a-new-directory/file"]),
                          {"rust": True, "ios": False})
 
+    def test_the_vendored_c_the_macos_stage_links_counts_as_rust(self):
+        files = ["apps/ios/Cypher/Vendor/Argon2/core.c"]
+        self.assertTrue(changed_areas.areas(files)["rust"])
+        self.assertTrue(changed_areas.areas(files)["ios"])
+
     def test_one_relevant_file_among_many_is_enough(self):
         files = ["docs/README.md", "apps/landing/public/index.html", "crates/doc/src/lib.rs"]
         self.assertTrue(changed_areas.areas(files)["rust"])

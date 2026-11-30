@@ -159,7 +159,9 @@ stage_macos_test() {
     run xcrun clang -c -O2 -I "$argon2" "$source" -o "$out/argon2/$(basename "$source" .c).o"
   done
   run xcrun swiftc -module-cache-path "$out/module-cache" -import-objc-header "$argon2/Cypher-Bridging-Header.h" \
-    apps/ios/Cypher/Sync/DeviceTrust.swift apps/ios/Cypher/Sync/E2E{Envelope,Keys,Recovery,Fields,Policy}.swift \
+    apps/ios/Cypher/Sync/DeviceTrust.swift apps/ios/Cypher/Sync/E2EEnvelope.swift \
+    apps/ios/Cypher/Sync/E2EKeys.swift apps/ios/Cypher/Sync/E2ERecovery.swift \
+    apps/ios/Cypher/Sync/E2EFields.swift apps/ios/Cypher/Sync/E2EPolicy.swift \
     scripts/tests/e2e-vectors.swift "$out"/argon2/*.o -o "$out/e2e-vectors"
   run "$out/e2e-vectors" protocol/vectors/e2e-keys-v1.json protocol/vectors/e2e-rows-v1.json
   rm -rf "$out"
