@@ -2971,47 +2971,128 @@ fn a_bot_working_directly_gets_its_roots_and_level() {
     assert_eq!(cmd.as_std().get_current_dir(), Some(folder.as_path()));
 }
 
-// ── Repro for docs/design/relay-links-2.md (NOT a fix) ──────────────────────
-// A host whose Pi has no provider of its own (its only models are the Claude
-// runtime's, listed by the engine as `claude-bridge/<id>`): Pi's catalog
-// stays empty, so `expected_model_providers` is empty too and discovery waits
-// out its whole wait for a catalog that never comes, every call (an empty
-// catalog is never cached), and fails outright when Pi's first answer comes
-// later than the outer bound's two seconds of slack. These assertions pin the
-// behaviour as found; the fix is expected to flip them.
+// ── docs/design/relay-links-2.md: a Pi with no provider of its own ─────────
+// A host whose only models are the Claude runtime's (listed by the engine as
+// `claude-bridge/<id>`): Pi's catalog stays empty and no provider is
+// expected. Discovery used to wait out its whole wait for a catalog that
+// never came, on every call (an empty catalog was never cached), and failed
+// outright when Pi's first answer came later than the outer bound's two
+// seconds of slack. An empty catalog Pi holds steady is its answer.
 
 #[tokio::test]
-async fn repro_relay_links_2_providerless_pi_waits_out_every_listing() {
+async fn providerless_pi_settles_on_its_empty_catalog_and_caches_it() {
     let dir = tempfile::tempdir().expect("session dir");
     std::fs::write(dir.path().join(".no-models"), b"").expect("marker");
-    let wait = Duration::from_millis(600);
+    std::fs::write(dir.path().join(".count-starts"), b"").expect("marker");
+    // Longer than the 2 s steadiness window, so settling is what ends it.
+    let wait = Duration::from_secs(5);
     let harness = PiHarness::new(dir.path().to_path_buf())
         .with_executable(fixture_path())
         .with_model_catalog_wait(wait);
-    for _ in 0..2 {
-        let started = std::time::Instant::now();
-        let models = harness.models().await.expect("get_state's model");
-        // Only the fallback from `get_state` (the engine's "unknown/unknown"
-        // row on a real host), after the full wait, and not cached: the
-        // second listing waits again.
-        assert_eq!(models.len(), 1, "{models:?}");
-        assert!(started.elapsed() >= wait, "{:?}", started.elapsed());
-    }
+    let started = std::time::Instant::now();
+    let models = harness.models().await.expect("Pi's empty catalog");
+    let first = started.elapsed();
+    // No `get_state` stand-in: Pi confirmed it has no models.
+    assert!(models.is_empty(), "{models:?}");
+    assert!(first < wait, "settled after {first:?}, not at the wait");
+    // Cached like any answer: no second Pi.
+    let started = std::time::Instant::now();
+    assert!(harness.models().await.expect("cached").is_empty());
+    assert!(started.elapsed() < Duration::from_millis(100));
+    assert_eq!(starts(dir.path()), 1);
+    // Until the invalidation hooks drop it.
+    harness.invalidate_discovery();
+    assert!(harness.models().await.expect("rediscovered").is_empty());
+    assert_eq!(starts(dir.path()), 2);
 }
 
 #[tokio::test]
-async fn repro_relay_links_2_providerless_pi_with_a_slow_start_fails_the_listing() {
+async fn providerless_pi_with_a_slow_start_still_lists() {
     let dir = tempfile::tempdir().expect("session dir");
     std::fs::write(dir.path().join(".no-models"), b"").expect("marker");
-    // Pi's first answer 2.5 s after spawn: the inner deadline (answer + wait)
-    // lands after the outer bound (wait + 2 s).
+    // Pi's first answer 2.5 s after spawn, past the wait: both limits count
+    // from the spawn, so the outer bound (wait + 2 s) still leaves room for
+    // that answer instead of firing before the inner deadline.
     std::fs::write(dir.path().join(".slow-start"), b"2.5").expect("marker");
     let harness = PiHarness::new(dir.path().to_path_buf())
         .with_executable(fixture_path())
-        .with_model_catalog_wait(Duration::from_millis(300));
-    let err = harness.models().await.expect_err("the outer bound wins");
-    assert!(
-        err.to_string().contains("model discovery timed out"),
-        "{err}"
+        .with_model_catalog_wait(Duration::from_millis(1500));
+    let started = std::time::Instant::now();
+    let models = harness
+        .models()
+        .await
+        .expect("a Pi that answered is never a timeout");
+    // Cut short before it held steady: only `get_state`'s concrete model,
+    // as before, and nothing past the bound.
+    assert_eq!(
+        models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["anthropic/claude-sonnet-4-20250514"]
     );
+    assert!(started.elapsed() < Duration::from_millis(3500));
+}
+
+#[tokio::test]
+async fn pis_placeholder_model_is_never_listed() {
+    // Pi's agent starts on `unknown/unknown` when nothing is configured; a
+    // catalog cut short falls back to `get_state`'s model only when it is a
+    // real one.
+    let dir = tempfile::tempdir().expect("session dir");
+    std::fs::write(dir.path().join(".no-models"), b"").expect("marker");
+    std::fs::write(dir.path().join(".placeholder-model"), b"").expect("marker");
+    std::fs::write(dir.path().join(".slow-start"), b"0.5").expect("marker");
+    let harness = PiHarness::new(dir.path().to_path_buf())
+        .with_executable(fixture_path())
+        .with_model_catalog_wait(Duration::from_millis(300));
+    let models = harness.models().await.expect("listing");
+    assert!(models.is_empty(), "{models:?}");
+}
+
+#[tokio::test]
+async fn concurrent_listings_share_one_discovery() {
+    let dir = tempfile::tempdir().expect("session dir");
+    std::fs::write(dir.path().join(".no-models"), b"").expect("marker");
+    std::fs::write(dir.path().join(".count-starts"), b"").expect("marker");
+    // Cut short (start past the wait), so nothing is cached: only sharing
+    // keeps the callers to one Pi.
+    std::fs::write(dir.path().join(".slow-start"), b"0.6").expect("marker");
+    let harness = PiHarness::new(dir.path().to_path_buf())
+        .with_executable(fixture_path())
+        .with_model_catalog_wait(Duration::from_millis(400));
+    let listings = futures::future::join_all((0..4).map(|_| harness.models())).await;
+    for listing in &listings {
+        assert_eq!(listing.as_ref().expect("listing").len(), 1, "{listing:?}");
+    }
+    assert_eq!(starts(dir.path()), 1, "one Pi for four callers");
+    // A later caller runs its own: the shared result wasn't a settled one.
+    harness.models().await.expect("listing");
+    assert_eq!(starts(dir.path()), 2);
+}
+
+#[tokio::test]
+async fn a_probe_begun_before_an_invalidation_caches_nothing() {
+    let dir = tempfile::tempdir().expect("session dir");
+    std::fs::write(dir.path().join(".no-models"), b"").expect("marker");
+    std::fs::write(dir.path().join(".count-starts"), b"").expect("marker");
+    let harness = std::sync::Arc::new(
+        PiHarness::new(dir.path().to_path_buf())
+            .with_executable(fixture_path())
+            .with_model_catalog_wait(Duration::from_secs(3)),
+    );
+    let probe = tokio::spawn({
+        let harness = harness.clone();
+        async move { harness.models().await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // A provider or package changed while the probe ran.
+    harness.invalidate_discovery();
+    assert!(probe.await.expect("probe").expect("listing").is_empty());
+    harness.models().await.expect("listing");
+    assert_eq!(starts(dir.path()), 2, "the stale answer wasn't cached");
+}
+
+fn starts(dir: &std::path::Path) -> usize {
+    std::fs::read_to_string(dir.join("starts"))
+        .unwrap_or_default()
+        .lines()
+        .count()
 }

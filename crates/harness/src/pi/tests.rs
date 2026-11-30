@@ -475,6 +475,12 @@ fn models_fall_back_to_current_state_when_directory_is_empty() {
     );
     assert_eq!(models[0].reasoning_levels.len(), 4);
 
+    // Pi's placeholder is not a model.
+    let placeholder = json!({
+        "model": { "id": "unknown", "name": "unknown", "provider": "unknown" },
+    });
+    assert!(models_from_responses(&available, &placeholder).is_empty());
+
     // A non-empty directory remains authoritative.
     let available = json!({
         "models": [{ "id": "configured", "name": "Configured", "provider": "custom" }]

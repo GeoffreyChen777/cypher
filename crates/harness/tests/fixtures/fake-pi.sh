@@ -63,6 +63,15 @@ for arg in "$@"; do
 done
 [ -n "$SESSION_DIR" ] || SESSION_DIR=/tmp/pi-test
 SESSION_FILE="${SESSION_FILE:-$SESSION_DIR/session.jsonl}"
+# One line per start, for tests that count the Pi children a listing spawned.
+if [ -f "$SESSION_DIR/.count-starts" ]; then echo start >> "$SESSION_DIR/starts"; fi
+# Pi's own placeholder when nothing is configured (pi-agent-core's default
+# model): `get_state` reports `unknown/unknown`.
+if [ -f "$SESSION_DIR/.placeholder-model" ]; then
+  CURRENT_PROVIDER="unknown"
+  CURRENT_MODEL="unknown"
+  CURRENT_NAME="unknown"
+fi
 if [ -f "$SESSION_DIR/.ignore-startup-model" ]; then
   CURRENT_PROVIDER="openai"
   CURRENT_MODEL="gpt-4o-mini"

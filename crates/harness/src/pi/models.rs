@@ -123,7 +123,9 @@ pub(super) fn models_from_response(resp: &Value) -> Vec<Model> {
 /// pi can have a valid configured provider/model (including custom providers)
 /// while `get_available_models` returns `{ models: [] }`. In that case the
 /// current state is still enough to offer a concrete model rather than leaving
-/// the Cypher picker empty.
+/// the Cypher picker empty. Pi's own placeholder (`unknown/unknown`, the
+/// model its agent starts on when nothing is configured) is not a model and
+/// never stands in for one.
 pub(super) fn models_from_responses(available: &Value, state: &Value) -> Vec<Model> {
     let models = models_from_response(available);
     if !models.is_empty() {
@@ -132,14 +134,17 @@ pub(super) fn models_from_responses(available: &Value, state: &Value) -> Vec<Mod
     state
         .get("model")
         .and_then(model_from_wire)
+        .filter(|model| super::concrete_model(&model.id))
         .into_iter()
         .collect()
 }
 
-/// Result of a short-lived pi model probe. `from_catalog` is false when the
-/// directory snapshot stayed empty and we fell back to `get_state.model` —
-/// that fallback must not be cached, or the picker would keep a single row
-/// even after the catalog finishes loading.
+/// Result of a short-lived pi model probe. `from_catalog` is true when the
+/// models are Pi's catalog as it settled, an empty one included, and is
+/// cached until the discovery is invalidated. It is false when the probe was
+/// cut short before the snapshot settled and fell back to `get_state.model`:
+/// that stand-in must not be cached, or the picker would keep a single row
+/// (or none) even after the catalog finishes loading.
 pub(super) struct DiscoveredModels {
     pub(super) models: Vec<Model>,
     pub(super) from_catalog: bool,
@@ -148,7 +153,11 @@ pub(super) struct DiscoveredModels {
 /// Pause between `get_available_models` snapshots. 200ms is well under
 /// the catalog refresh we measured (~3s) without spinning the child.
 pub(super) const MODEL_CATALOG_POLL: Duration = Duration::from_millis(200);
-/// After the first non-empty snapshot, keep polling this long without growth
-/// so an instantly-registered extension catalog cannot hide gateway providers
-/// that finish loading a moment later.
+/// When no provider is expected, the snapshot settles once it has gone this
+/// long without growing, empty or not: an instantly-registered extension
+/// catalog cannot hide gateway providers that finish loading a moment later,
+/// and a Pi with no provider of its own answers its empty catalog instead of
+/// waiting out the whole wait (docs/design/relay-links-2.md).
 pub(super) const MODEL_CATALOG_STABLE: Duration = Duration::from_millis(2000);
+/// The outer bound's slack past the wait: one RPC round trip plus a poll.
+pub(super) const MODEL_DISCOVERY_SLACK: Duration = Duration::from_secs(2);
