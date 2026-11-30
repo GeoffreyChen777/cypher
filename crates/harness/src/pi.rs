@@ -62,8 +62,8 @@ mod wire;
 
 use discovery::synthesize_commands;
 use models::{
-    DiscoveredModels, MODEL_CATALOG_POLL, MODEL_CATALOG_STABLE, catalog_covers,
-    expected_model_providers, models_from_response, models_from_responses,
+    DiscoveredModels, MODEL_CATALOG_POLL, MODEL_CATALOG_STABLE, MODEL_DISCOVERY_SLACK,
+    catalog_covers, expected_model_providers, models_from_response, models_from_responses,
 };
 use session::*;
 pub(crate) use spawn::{
@@ -243,8 +243,45 @@ pub struct PiHarness {
     /// cache carrying a same-name command disables the harness-side dispatch
     /// in `run`.
     commands: Mutex<Option<Vec<SlashCommand>>>,
-    /// Model discovery cache: only a successful, non-empty probe is cached.
-    models_cache: Mutex<Option<Vec<Model>>>,
+    /// Model discovery: the cache and the last probe's answer.
+    models: Mutex<ModelDiscovery>,
+    /// One model discovery at a time: concurrent callers (the phone, the
+    /// pickers, titles, settings) wait for the probe running and share its
+    /// answer instead of each starting a Pi (docs/design/relay-links-2.md).
+    discovery_turn: tokio::sync::Mutex<()>,
+}
+
+/// [`PiHarness::models`]' state, behind one lock.
+#[derive(Default)]
+struct ModelDiscovery {
+    /// Pi's settled catalog (an empty one included), until
+    /// [`Harness::invalidate_discovery`].
+    cache: Option<Vec<Model>>,
+    /// Bumped by every finished probe.
+    round: u64,
+    /// Bumped by [`Harness::invalidate_discovery`]: a probe that began before
+    /// it caches nothing and answers no caller that waited past it.
+    epoch: u64,
+    /// The last finished probe's answer: the round it finished as, the epoch
+    /// it began in, and its result, for the callers that waited on it.
+    last: Option<(u64, u64, Result<Vec<Model>, HarnessError>)>,
+}
+
+/// A probe's error, once more for each caller that shared it.
+fn share_error(err: &HarnessError) -> HarnessError {
+    match err {
+        HarnessError::NotInstalled(message) => HarnessError::NotInstalled(message.clone()),
+        HarnessError::Unsupported(message) => HarnessError::Unsupported(message.clone()),
+        HarnessError::Protocol(message) => HarnessError::Protocol(message.clone()),
+        HarnessError::Io(err) => HarnessError::Io(std::io::Error::new(err.kind(), err.to_string())),
+    }
+}
+
+fn share(result: &Result<Vec<Model>, HarnessError>) -> Result<Vec<Model>, HarnessError> {
+    match result {
+        Ok(models) => Ok(models.clone()),
+        Err(err) => Err(share_error(err)),
+    }
 }
 
 impl PiHarness {
@@ -262,7 +299,8 @@ impl PiHarness {
             model_catalog_wait: Duration::from_secs(8),
             engine_socket: None,
             commands: Mutex::new(None),
-            models_cache: Mutex::new(None),
+            models: Mutex::new(ModelDiscovery::default()),
+            discovery_turn: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -388,18 +426,44 @@ impl Harness for PiHarness {
     }
 
     /// pi's provider/model config is the source of truth: a short-lived probe
-    /// reads the configured models (cached on success). An absent binary
-    /// surfaces as NotInstalled.
+    /// reads the configured models (cached once Pi's catalog settled, empty
+    /// or not). One probe runs at a time; callers that arrive while it runs
+    /// share its answer. An absent binary surfaces as NotInstalled.
     async fn models(&self) -> Result<Vec<Model>, HarnessError> {
         self.resolve_program()?;
-        if let Some(models) = crate::lock(&self.models_cache).clone() {
-            return Ok(models);
-        }
-        let discovered = self.discover_models().await?;
-        if discovered.from_catalog && !discovered.models.is_empty() {
-            *crate::lock(&self.models_cache) = Some(discovered.models.clone());
-        }
-        Ok(discovered.models)
+        let seen = {
+            let state = crate::lock(&self.models);
+            if let Some(models) = &state.cache {
+                return Ok(models.clone());
+            }
+            state.round
+        };
+        let _turn = self.discovery_turn.lock().await;
+        let epoch = {
+            let state = crate::lock(&self.models);
+            if let Some(models) = &state.cache {
+                return Ok(models.clone());
+            }
+            // A probe finished while this caller waited, in this epoch.
+            if let Some((round, epoch, result)) = &state.last
+                && *round != seen
+                && *epoch == state.epoch
+            {
+                return share(result);
+            }
+            state.epoch
+        };
+        let result = self.discover_models().await;
+        let mut state = crate::lock(&self.models);
+        let result = result.map(|discovered| {
+            if discovered.from_catalog && state.epoch == epoch {
+                state.cache = Some(discovered.models.clone());
+            }
+            discovered.models
+        });
+        state.round += 1;
+        state.last = Some((state.round, epoch, share(&result)));
+        result
     }
 
     async fn commands(&self) -> Result<Vec<SlashCommand>, HarnessError> {
@@ -413,7 +477,9 @@ impl Harness for PiHarness {
 
     fn invalidate_discovery(&self) {
         *crate::lock(&self.commands) = None;
-        *crate::lock(&self.models_cache) = None;
+        let mut models = crate::lock(&self.models);
+        models.cache = None;
+        models.epoch += 1;
     }
 
     async fn run_slash(&self, prompt: &str) -> Result<String, HarnessError> {

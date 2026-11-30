@@ -427,30 +427,52 @@ impl HarnessRegistry {
     /// driver (with none, there is nothing to run them on). Pi's own rows of
     /// that provider never show: an older Runtime's pi-claude-bridge still
     /// lists them, but this host runs every such pick on the Claude runtime.
+    ///
+    /// The two runtimes list side by side, and neither one's failure hides
+    /// the other's rows (docs/design/relay-links-2.md): the Claude list never
+    /// fails Pi's (no rows are no Claude models), and a Pi that can't list
+    /// still answers with the Claude rows, its error logged. The reply is a
+    /// bare list on the wire, so only with no rows at all is Pi's error the
+    /// answer, as before.
     pub async fn list_models(
         &self,
         id: HarnessId,
     ) -> Result<Vec<cypher_proto::Model>, HarnessError> {
-        let mut models = self.resolve(id)?.models().await?;
+        let harness = self.resolve(id)?;
         if id != HarnessId::Pi {
-            return Ok(models);
+            return harness.models().await;
         }
-        models.retain(|model| cypher_proto::claude_subscription_model(&model.id).is_none());
-        if self.installed_for(HarnessId::ClaudeCode) {
-            // The Claude list never fails Pi's: no rows are no Claude models.
-            let claude = match self.resolve(HarnessId::ClaudeCode) {
+        let claude = async {
+            if !self.installed_for(HarnessId::ClaudeCode) {
+                return Vec::new();
+            }
+            match self.resolve(HarnessId::ClaudeCode) {
                 Ok(harness) => harness.models().await.unwrap_or_default(),
                 Err(_) => Vec::new(),
-            };
-            models.extend(claude.into_iter().map(|model| cypher_proto::Model {
+            }
+        };
+        let (pi, claude) = futures::join!(harness.models(), claude);
+        let claude: Vec<_> = claude
+            .into_iter()
+            .map(|model| cypher_proto::Model {
                 id: format!(
                     "{}/{}",
                     cypher_proto::CLAUDE_SUBSCRIPTION_PROVIDER,
                     model.id
                 ),
                 ..model
-            }));
-        }
+            })
+            .collect();
+        let mut models = match pi {
+            Ok(models) => models,
+            Err(err) if !claude.is_empty() => {
+                tracing::warn!(error = %err, "Pi's models couldn't be listed; listing the Claude runtime's alone");
+                Vec::new()
+            }
+            Err(err) => return Err(err),
+        };
+        models.retain(|model| cypher_proto::claude_subscription_model(&model.id).is_none());
+        models.extend(claude);
         Ok(models)
     }
 
@@ -1113,13 +1135,28 @@ mod tests {
         assert!(bare.resolve(HarnessId::ClaudeCode).is_err());
     }
 
-    /// A harness that only lists models (the Pi slot of the test below).
-    struct Listing(Vec<cypher_proto::Model>);
+    /// A harness that only lists models (the Pi slot of the tests below):
+    /// its rows or an error, after `delay`.
+    struct Listing {
+        id: HarnessId,
+        models: Result<Vec<cypher_proto::Model>, &'static str>,
+        delay: std::time::Duration,
+    }
+
+    impl Listing {
+        fn pi(models: Vec<cypher_proto::Model>) -> Self {
+            Self {
+                id: HarnessId::Pi,
+                models: Ok(models),
+                delay: std::time::Duration::ZERO,
+            }
+        }
+    }
 
     #[async_trait::async_trait]
     impl Harness for Listing {
         fn id(&self) -> HarnessId {
-            HarnessId::Pi
+            self.id
         }
         fn display_name(&self) -> &str {
             "Pi"
@@ -1134,7 +1171,10 @@ mod tests {
             &[]
         }
         async fn models(&self) -> Result<Vec<cypher_proto::Model>, HarnessError> {
-            Ok(self.0.clone())
+            tokio::time::sleep(self.delay).await;
+            self.models
+                .clone()
+                .map_err(|err| HarnessError::Protocol(err.into()))
         }
         async fn run(
             &self,
@@ -1175,7 +1215,7 @@ mod tests {
         .unwrap();
         let installed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let registry = HarnessRegistry::new();
-        registry.register(Arc::new(Listing(vec![
+        registry.register(Arc::new(Listing::pi(vec![
             row("openai-codex/gpt-5.5", "GPT-5.5"),
             row(
                 "claude-bridge/claude-opus-5-5",
@@ -1233,6 +1273,85 @@ mod tests {
         );
         let native = registry.list_models(HarnessId::ClaudeCode).await.unwrap();
         assert_eq!(ids(native), ["claude-opus-5-5", "claude-haiku-5-5"]);
+    }
+
+    /// Pi's catalogue next to the Claude runtime's, as a host lists it.
+    fn listing_registry(pi: Listing, claude: Listing) -> HarnessRegistry {
+        let registry = HarnessRegistry::new();
+        registry.register(Arc::new(pi));
+        let claude: Arc<dyn Harness> = Arc::new(claude);
+        registry.register_hidden_lazy(
+            HarnessId::ClaudeCode,
+            Box::new(|| true),
+            Box::new(move || Ok(claude.clone())),
+        );
+        registry
+    }
+
+    /// One runtime that can't list never hides the other's rows
+    /// (docs/design/relay-links-2.md): a failing Pi still answers with the
+    /// Claude runtime's models. Only with no rows at all is Pi's error the
+    /// answer, as before.
+    #[tokio::test]
+    async fn a_failing_pi_listing_keeps_the_claude_runtimes_rows() {
+        let failing = || Listing {
+            id: HarnessId::Pi,
+            models: Err("model discovery timed out"),
+            delay: std::time::Duration::ZERO,
+        };
+        let claude = |models| Listing {
+            id: HarnessId::ClaudeCode,
+            models: Ok(models),
+            delay: std::time::Duration::ZERO,
+        };
+        let registry = listing_registry(
+            failing(),
+            claude(vec![row("claude-haiku-5-5", "Claude Haiku 5.5")]),
+        );
+        let ids: Vec<String> = registry
+            .list_models(HarnessId::Pi)
+            .await
+            .expect("the Claude rows")
+            .into_iter()
+            .map(|model| model.id)
+            .collect();
+        assert_eq!(ids, ["claude-bridge/claude-haiku-5-5"]);
+
+        let registry = listing_registry(failing(), claude(Vec::new()));
+        let err = registry
+            .list_models(HarnessId::Pi)
+            .await
+            .expect_err("nothing listed at all");
+        assert!(
+            err.to_string().contains("model discovery timed out"),
+            "{err}"
+        );
+    }
+
+    /// The two runtimes list side by side: the Claude rows don't wait behind
+    /// Pi's probe.
+    #[tokio::test]
+    async fn pi_and_the_claude_runtime_list_concurrently() {
+        let delay = std::time::Duration::from_millis(400);
+        let registry = listing_registry(
+            Listing {
+                delay,
+                ..Listing::pi(vec![row("openai-codex/gpt-5.5", "GPT-5.5")])
+            },
+            Listing {
+                id: HarnessId::ClaudeCode,
+                models: Ok(vec![row("claude-haiku-5-5", "Claude Haiku 5.5")]),
+                delay,
+            },
+        );
+        let started = std::time::Instant::now();
+        let models = registry.list_models(HarnessId::Pi).await.expect("both");
+        assert_eq!(models.len(), 2, "{models:?}");
+        assert!(
+            started.elapsed() < delay * 2 - std::time::Duration::from_millis(100),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     /// A missing CLI can't be enabled (the settings gate).
