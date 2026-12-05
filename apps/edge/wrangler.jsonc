@@ -113,9 +113,10 @@
     "NOTIFICATIONS_ENABLED": "true",
     // End-to-end encrypted chats (docs/design/e2e-chats.md §8.1): `off` ships
     // the read path only; `manual` lets clients offer encryption, `auto` lets
-    // a desktop make it the default once every device can read it. Flip
-    // locally with `npm run dev -- --var E2E_NEW_CHATS:manual`.
-    "E2E_NEW_CHATS": "off"
+    // a desktop make it the default once every device can read it. `manual`
+    // since 2026-12-05 (clients 0.4.11 / iOS build 53); `auto` is a separate
+    // step. Override locally with `npm run dev -- --var E2E_NEW_CHATS:<value>`.
+    "E2E_NEW_CHATS": "manual"
   },
   "observability": {
     "enabled": true,
