@@ -15,7 +15,8 @@
 use std::collections::HashSet;
 
 use cypher_proto::{
-    self as p, Bot, BotOrigin, BotThread, Chat, MemoryAuthor, MemoryScope, RoleMemory, Space,
+    self as p, Bot, BotOrigin, BotThread, Chat, MEMORY_ARCHIVE_ROOT, MemoryAuthor, MemoryScope,
+    RoleMemory, Space,
 };
 
 use super::Memory;
@@ -30,6 +31,9 @@ pub(super) struct Root {
     pub write: bool,
     /// What it is, for prompts and listings.
     pub title: String,
+    /// The store's archive (`/archive/project`…): notes a reclaim moved
+    /// out, read-only for every run, never in a prompt.
+    pub archive: bool,
 }
 
 impl Root {
@@ -40,6 +44,22 @@ impl Root {
             title: String::new(),
             scope,
             write: true,
+            archive: false,
+        }
+    }
+
+    /// The root of this store's archive: the same relative paths under
+    /// `/archive<root>`, so a note's old path still finds it.
+    pub(super) fn archive_root(&self) -> Self {
+        Self {
+            path: format!("{MEMORY_ARCHIVE_ROOT}{}", self.path),
+            scope: self.scope.clone(),
+            write: false,
+            title: format!(
+                "notes moved out of {} after two months unused (read-only; search finds them)",
+                self.path
+            ),
+            archive: true,
         }
     }
 }
@@ -146,6 +166,17 @@ fn owner_chat() -> Chat {
 
 /// The answer to writing a read-only root.
 pub(super) fn read_only_hint(reader: &Reader, root: &Root) -> String {
+    if root.archive {
+        let store = root
+            .path
+            .strip_prefix(MEMORY_ARCHIVE_ROOT)
+            .unwrap_or(&root.path);
+        return format!(
+            "{} is the archive of {store}: notes moved out after two months unused. It is \
+             read-only; to use a note again, save what still holds in {store}.",
+            root.path
+        );
+    }
     match &root.scope {
         MemoryScope::Project { .. } if reader.bot.is_some() => {
             let name = root.path.rsplit('/').next().unwrap_or("project");
@@ -219,6 +250,7 @@ impl Memory {
             scope: MemoryScope::You,
             write,
             title: "your memory of the user, across every project".into(),
+            archive: false,
         };
         let title = chat.title.clone().filter(|t| !t.trim().is_empty());
 
@@ -246,18 +278,21 @@ impl Memory {
                     scope: pass.scope.clone(),
                     write: true,
                     title: format!("the memory of the project “{}”", space_title(space_id)),
+                    archive: false,
                 },
                 MemoryScope::Workspace { .. } => Root {
                     path: "/workspace".into(),
                     scope: pass.scope.clone(),
                     write: true,
                     title: "the workspace's memory".into(),
+                    archive: false,
                 },
                 MemoryScope::Role { agent, .. } => Root {
                     path: "/role".into(),
                     scope: pass.scope.clone(),
                     write: true,
                     title: format!("the memory of the “{agent}” agent"),
+                    archive: false,
                 },
             };
             let history = match &pass.scope {
@@ -301,6 +336,7 @@ impl Memory {
                     },
                     write: writes,
                     title: format!("“{}”'s own memory: what this workspace learned", bot.name),
+                    archive: false,
                 },
             ];
             let visible: Vec<&Space> = spaces
@@ -318,8 +354,10 @@ impl Memory {
                         "the project “{}”'s memory, written by its sessions (read-only)",
                         prompt_space_name(space)
                     ),
+                    archive: false,
                 });
             }
+            let roots = self.with_archives(roots);
             return Some(Reader {
                 author: MemoryAuthor::Workspace {
                     bot_id: bot.id.clone(),
@@ -348,6 +386,7 @@ impl Memory {
                     space_id: space_id.clone(),
                 },
                 write: true,
+                archive: false,
             });
             history = History::Project(space_id);
         }
@@ -368,9 +407,11 @@ impl Memory {
                         space_id,
                     },
                     write: true,
+                    archive: false,
                 });
             }
         }
+        let roots = self.with_archives(roots);
         Some(Reader {
             author: MemoryAuthor::Session {
                 chat_id: chat.id.clone(),
@@ -382,6 +423,20 @@ impl Memory {
             chat,
             tool_call_id: None,
         })
+    }
+
+    /// `roots` and, after them, the archive of each that has one (by its
+    /// row, so a store that never archived opens no archive doc).
+    fn with_archives(&self, roots: Vec<Root>) -> Vec<Root> {
+        let archives: Vec<Root> = roots
+            .iter()
+            .filter(|root| {
+                self.row(&self.store_id(&root.scope))
+                    .is_some_and(|row| row.archive_files > 0)
+            })
+            .map(Root::archive_root)
+            .collect();
+        roots.into_iter().chain(archives).collect()
     }
 
     /// Whether a routine thread's routine may write the workspace's memory.
@@ -516,6 +571,7 @@ mod tests {
                     scope: MemoryScope::Workspace { bot_id: "b".into() },
                     write: true,
                     title: String::new(),
+                    archive: false,
                 },
                 Root {
                     path: "/projects/api".into(),
@@ -524,6 +580,7 @@ mod tests {
                     },
                     write: false,
                     title: String::new(),
+                    archive: false,
                 },
             ],
             ..Reader::owner()

@@ -134,19 +134,34 @@ impl Memory {
                     .to_string(),
             );
         }
+        // An archive is never shown: the run is told it is there to search.
+        let archives: Vec<&str> = reader
+            .roots
+            .iter()
+            .filter(|r| r.archive)
+            .map(|r| r.path.as_str())
+            .collect();
+        if !archives.is_empty() {
+            extra.push(format!(
+                "- Notes unused for two months are moved to {} (read-only, not shown here); \
+                 `memory search` still finds them.",
+                archives.join(", ")
+            ));
+        }
         let today = chrono::Local::now().format("%A, %B %-d, %Y").to_string();
         section(&roots, &extra, &today)
     }
 
-    /// The roots a prompt shows: all of them, but a workspace's read-only
-    /// project stores only when the run works in that project (a work
-    /// thread whose plan names it) or the store has content; the rest are
-    /// a click away with `memory view /`.
-    fn prompt_roots<'a>(&self, reader: &'a Reader) -> Vec<(&'a Root, Vec<MemoryFile>)> {
+    /// The roots a prompt shows: all of them but archives (never in a
+    /// prompt), and a workspace's read-only project stores only when the
+    /// run works in that project (a work thread whose plan names it) or the
+    /// store has content; the rest are a click away with `memory view /`.
+    pub(super) fn prompt_roots<'a>(&self, reader: &'a Reader) -> Vec<(&'a Root, Vec<MemoryFile>)> {
         let planned = self.planned_projects(reader);
         reader
             .roots
             .iter()
+            .filter(|root| !root.archive)
             .filter_map(|root| {
                 let files = self.read_files(root).ok()?;
                 let shown = root.write
@@ -194,6 +209,7 @@ mod tests {
             created_at: 0,
             updated_at: 0,
             last_read_at: None,
+            archived_at: None,
         }
     }
 
@@ -205,6 +221,7 @@ mod tests {
             scope: MemoryScope::You,
             write,
             title: "your memory".into(),
+            archive: false,
         }
     }
 

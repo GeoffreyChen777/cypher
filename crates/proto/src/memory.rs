@@ -45,6 +45,13 @@ pub const MEMORY_CHANGES_MAX: usize = 300;
 pub const MEMORY_PREVIEW_MAX: usize = 1_200;
 /// The longest path, root excluded.
 pub const MEMORY_PATH_MAX: usize = 160;
+/// Where a store's archive shows in a run's memory paths: `/archive/project`
+/// for `/project`, `/archive/projects/api` for `/projects/api`.
+pub const MEMORY_ARCHIVE_ROOT: &str = "/archive";
+/// A note nobody read or changed for this long is cold: a reclaim moves it
+/// to the store's archive when the store is over its target (unless
+/// `MEMORY.md` links it).
+pub const MEMORY_COLD_AFTER_MS: i64 = 60 * 24 * 3_600_000;
 
 /// Held writes a store's row carries for chat cards (newest), and the
 /// characters of each one's text.
@@ -97,6 +104,14 @@ impl MemoryScope {
             } => format!("mem-rp-{space}-{}", safe_id(agent)),
         };
         id.chars().take(128).collect()
+    }
+
+    /// The store's archive doc (and sync room) id: notes a reclaim moved
+    /// out of the store, never in a prompt and not counted toward its
+    /// target ([`MemoryStore::archive_files`]).
+    pub fn archive_id(&self, user_key: &str) -> String {
+        let store: String = self.store_id(user_key).chars().take(120).collect();
+        format!("{store}-archive")
     }
 
     /// The root this store has in a run's memory paths when it is its own
@@ -202,6 +217,92 @@ pub struct MemoryPass {
     /// consolidation's window nor counts as the night's pass.
     #[serde(skip_serializing_if = "is_false")]
     pub reclaim: bool,
+    /// What a pass that made room did, step by step (a reclaim, or a
+    /// consolidation that found the store over its target).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reclaimed: Option<ReclaimReport>,
+}
+
+/// What a pass did to bring a store back under its target, in the fixed
+/// order the engine runs it (docs/design/memory-reclaim.md): ① fold the
+/// change log, ② move cold notes to the archive, ③ only if still over, a
+/// model rewrites the oldest topic files shorter.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ReclaimReport {
+    /// ① Change-log entries folded into the one before them on the same
+    /// file by the same author.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub folded: u32,
+    /// ② Notes moved to the archive, and the bytes that took out of the
+    /// store.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub archived: u32,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub archived_bytes: u64,
+    /// The archive's version before ② (hex): "Undo" puts it back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive_undo: Option<String>,
+    /// ③ ran: a model was asked to shorten the oldest topic files.
+    #[serde(skip_serializing_if = "is_false")]
+    pub rewrite: bool,
+    /// ③ Files it rewrote, and the bytes that freed (when it ended).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub rewritten: u32,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub rewritten_bytes: u64,
+}
+
+impl ReclaimReport {
+    /// What it did, for the owner: "Archived 3 notes, freed 48 KB.
+    /// Rewrote 2 files, freed 12 KB." `None` when it did nothing that
+    /// changed a file (a folded log alone is said only with the rest).
+    pub fn line(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.archived > 0 {
+            parts.push(format!(
+                "Archived {}, freed {}.",
+                plural(self.archived as u64, "note", "notes"),
+                kb(self.archived_bytes)
+            ));
+        }
+        if self.rewritten > 0 {
+            parts.push(format!(
+                "Rewrote {} shorter, freed {}.",
+                plural(self.rewritten as u64, "file", "files"),
+                kb(self.rewritten_bytes)
+            ));
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        if self.folded > 0 {
+            parts.push(format!(
+                "Folded {} of the change log.",
+                plural(self.folded as u64, "entry", "entries")
+            ));
+        }
+        Some(parts.join(" "))
+    }
+}
+
+/// "1 note", "3 notes".
+fn plural(n: u64, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// Bytes as the owner reads them: "820 B", "48 KB" (rounded up, so
+/// something freed never reads "0 KB").
+fn kb(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else {
+        format!("{} KB", bytes.div_ceil(1024))
+    }
+}
+
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -272,6 +373,14 @@ pub struct MemoryStore {
     /// is asked for at a time ([`MemoryStore::reclaim_outstanding`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reclaim_requested_at: Option<i64>,
+    /// Notes in the store's archive ([`MemoryScope::archive_id`]) and their
+    /// size: moved there by reclaims, never in a prompt, not counted in
+    /// `files`/`bytes` nor toward the target. Written by the device whose
+    /// pass moved them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub archive_files: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub archive_bytes: u64,
     /// The newest held writes, for the approval card drawn at the tool call
     /// that made each (in the chat it was made in).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -364,6 +473,8 @@ impl MemoryStore {
             month: None,
             pass_requested_at: None,
             reclaim_requested_at: None,
+            archive_files: 0,
+            archive_bytes: 0,
             held: Vec::new(),
             decided: Vec::new(),
         }
@@ -465,6 +576,9 @@ pub struct MemoryFile {
     /// A read is no change: it moves neither `updated_at` nor the log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_read_at: Option<i64>,
+    /// In a store's archive: when a reclaim moved it there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<i64>,
 }
 
 /// What a change did to its file.
@@ -514,6 +628,11 @@ pub struct MemoryChange {
     /// so the owner and the next consolidation pass can check it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub untrusted: Option<String>,
+    /// The file was moved to the store's archive (a reclaim; the action is
+    /// `delete`, so older apps read it as one): the archive's version
+    /// before the move (hex), so Undo takes it back out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<String>,
 }
 
 /// A write held for review: made by a run that had read untrusted content
@@ -551,6 +670,9 @@ pub struct MemoryView {
     pub pending: Vec<MemoryPending>,
     /// Newest first.
     pub changes: Vec<MemoryChange>,
+    /// The store's archive (read-only), by path; empty when it has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub archive: Vec<MemoryFile>,
 }
 
 /// One edit from the app (`EditMemory {scope, edit}`).
@@ -757,6 +879,73 @@ mod tests {
         .unwrap();
         assert_eq!(old.reclaim_requested_at, None);
         assert!(!old.last_pass.unwrap().reclaim);
+    }
+
+    /// A store's archive is a doc (and room) of its own, beside the store's.
+    #[test]
+    fn archive_ids_are_room_ids_beside_their_stores() {
+        let project = MemoryScope::Project {
+            space_id: "6f1c".into(),
+        };
+        assert_eq!(project.archive_id("ab12"), "mem-p-6f1c-archive");
+        let long = MemoryScope::Role {
+            agent: "x".repeat(200),
+            space_id: None,
+        };
+        let id = long.archive_id("ab12");
+        assert!(id.len() <= 128 && id.ends_with("-archive"), "{id}");
+        assert_ne!(id, long.store_id("ab12"));
+    }
+
+    /// What a reclaim did reads in one line; the archive and report fields
+    /// stay off the wire while unset, and old rows read back without them.
+    #[test]
+    fn a_reclaim_reports_what_it_did() {
+        let report = ReclaimReport {
+            folded: 4,
+            archived: 3,
+            archived_bytes: 48 * 1024,
+            ..Default::default()
+        };
+        assert_eq!(
+            report.line().as_deref(),
+            Some("Archived 3 notes, freed 48 KB. Folded 4 entries of the change log.")
+        );
+        let report = ReclaimReport {
+            archived: 1,
+            archived_bytes: 1500,
+            rewrite: true,
+            rewritten: 2,
+            rewritten_bytes: 12 * 1024,
+            ..Default::default()
+        };
+        assert_eq!(
+            report.line().as_deref(),
+            Some("Archived 1 note, freed 2 KB. Rewrote 2 files shorter, freed 12 KB.")
+        );
+        let folded_only = ReclaimReport {
+            folded: 2,
+            ..Default::default()
+        };
+        assert_eq!(folded_only.line(), None);
+        let json = serde_json::to_value(ReclaimReport::default()).unwrap();
+        assert_eq!(json, serde_json::json!({}));
+        let store = MemoryStore::new("m".into(), MemoryScope::You, "d".into(), 1);
+        let json = serde_json::to_value(&store).unwrap();
+        assert!(json.get("archiveFiles").is_none(), "{json}");
+        let pass = serde_json::to_value(MemoryPass::default()).unwrap();
+        assert!(pass.get("reclaimed").is_none(), "{pass}");
+        let change: MemoryChange = serde_json::from_value(serde_json::json!({
+            "id": "c", "at": 1, "author": {"kind": "owner"}, "path": "/a.md",
+            "action": {"kind": "delete"},
+        }))
+        .unwrap();
+        assert_eq!(change.archive, None);
+        let view: MemoryView = serde_json::from_value(serde_json::json!({
+            "store": store, "files": [], "pending": [], "changes": [],
+        }))
+        .unwrap();
+        assert!(view.archive.is_empty());
     }
 
     #[test]

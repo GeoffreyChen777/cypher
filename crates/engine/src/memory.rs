@@ -34,6 +34,7 @@ use crate::pi::runtime::PiRuntimePaths;
 use crate::util::{lock, new_id};
 
 mod access;
+mod archive;
 mod doc;
 pub(crate) mod passes;
 mod prompt;
@@ -506,6 +507,41 @@ impl Memory {
         self.inner.hold_untrusted.store(hold, Ordering::Relaxed);
     }
 
+    /// Tests and development seeding: write `path` into `scope`'s store as
+    /// the owner, as if made and last changed at `at` (ms) and never read;
+    /// no log entry and no limits, so a store can be filled with old notes.
+    #[doc(hidden)]
+    pub async fn seed_file(
+        &self,
+        scope: &MemoryScope,
+        path: &str,
+        text: &str,
+        at: i64,
+    ) -> Result<(), EngineError> {
+        let path = tool::normalize_file(path)?;
+        let store_id = self.store_id(scope);
+        let guard = self.store_lock(&store_id);
+        let _held = guard.lock().await;
+        let handle = self.open_for_write(&store_id).await?;
+        let store = StoreDoc::new(handle.doc().doc());
+        store.put_file(
+            &MemoryFile {
+                path,
+                text: text.to_string(),
+                author: MemoryAuthor::Owner,
+                created_at: at,
+                updated_at: at,
+                last_read_at: None,
+                archived_at: None,
+            },
+            None,
+        )?;
+        store.commit();
+        self.sync_row(scope, &store_id, &store);
+        self.inner.doc_host.flush_chat_sync(&store_id);
+        Ok(())
+    }
+
     /// The chats `chat` was spawned from, nearest first.
     fn ancestors(&self, chat: &cypher_proto::Chat) -> Vec<String> {
         let mut out = Vec::new();
@@ -547,11 +583,16 @@ impl Memory {
         });
         let handle = self.open(&id)?;
         let doc = StoreDoc::new(handle.doc().doc());
+        let archive = self.archive_files(scope, &store).unwrap_or_else(|err| {
+            tracing::debug!(store = %id, error = %err, "memory archive not read");
+            Vec::new()
+        });
         Ok(MemoryView {
             store,
             files: doc.files_list(),
             pending: doc.pending(),
             changes: doc.changes(),
+            archive,
         })
     }
 
@@ -780,6 +821,20 @@ impl Memory {
             .undo
             .as_deref()
             .ok_or_else(|| EngineError::Other("That change can't be undone.".into()))?;
+        let undo_version = doc::version_hex(handle.doc().doc());
+        // A move to the archive: the note comes back out, as it was.
+        if change.archive.is_some() {
+            self.take_back_one(scope, &store, &change).await?;
+            store.log(&undo_entry(&change, undo_version))?;
+            store.mark_undone(std::slice::from_ref(&change.id))?;
+            store.commit();
+            self.sync_row(scope, &store_id, &store);
+            self.inner.doc_host.flush_chat_sync(&store_id);
+            return Ok(format!(
+                "Took {} back out of the archive.",
+                change.path.trim_start_matches('/')
+            ));
+        }
         let before = store.files_at(version)?;
         let was = |path: &str| before.iter().find(|f| f.path == path).cloned();
         let mut plans = vec![Planned {
@@ -801,28 +856,12 @@ impl Memory {
                 },
             ];
         }
-        let undo_id = new_id();
-        let undo_version = doc::version_hex(handle.doc().doc());
         for plan in &plans {
             // Back as it was, by whoever wrote it then.
             let author = was(&plan.path).map_or(MemoryAuthor::Owner, |f| f.author);
             restore(&store, plan, &author)?;
         }
-        store.log(&MemoryChange {
-            id: undo_id,
-            at: p::now_ms(),
-            author: MemoryAuthor::Owner,
-            path: change.path.clone(),
-            action: MemoryAction::Undo {
-                change_id: change.id.clone(),
-            },
-            summary: format!("Undid \"{}\"", change.summary),
-            before: None,
-            owner_text: false,
-            undo: Some(undo_version),
-            undone: false,
-            untrusted: None,
-        })?;
+        store.log(&undo_entry(&change, undo_version))?;
         store.mark_undone(std::slice::from_ref(&change.id))?;
         store.commit();
         self.sync_row(scope, &store_id, &store);
@@ -861,8 +900,15 @@ impl Memory {
             .into_iter()
             .filter(|c| matches!(&c.author, MemoryAuthor::Consolidation { pass_id: id } if id == pass_id))
             .collect();
+        // Notes it moved to the archive come back out exactly as they were
+        // (by the archive's own marks, below), not as a rewrite.
+        let archived: Vec<&str> = mine
+            .iter()
+            .filter(|c| c.archive.is_some())
+            .map(|c| c.path.as_str())
+            .collect();
         let mut touched: Vec<String> = Vec::new();
-        for change in &mine {
+        for change in mine.iter().filter(|c| c.archive.is_none()) {
             touched.push(change.path.clone());
             if let MemoryAction::Rename { from } = &change.action {
                 touched.push(from.clone());
@@ -870,8 +916,20 @@ impl Memory {
         }
         touched.sort();
         touched.dedup();
+        touched.retain(|path| !archived.contains(&path.as_str()));
         let undo_version = doc::version_hex(handle.doc().doc());
         let mut restored = 0;
+        let (back, kept) = match pass
+            .reclaimed
+            .as_ref()
+            .and_then(|r| r.archive_undo.as_deref())
+        {
+            Some(archive_undo) => {
+                self.take_back(scope, &store, &version, pass_id, archive_undo)
+                    .await?
+            }
+            None => (0, Vec::new()),
+        };
         for path in &touched {
             let then = before.iter().find(|f| &f.path == path);
             let now = store.file(path);
@@ -894,12 +952,17 @@ impl Memory {
             action: MemoryAction::Undo {
                 change_id: pass_id.to_string(),
             },
-            summary: "Undid the consolidation pass".into(),
+            summary: if pass.reclaim {
+                "Undid the pass that made room".into()
+            } else {
+                "Undid the consolidation pass".into()
+            },
             before: None,
             owner_text: false,
             undo: Some(undo_version),
             undone: false,
             untrusted: None,
+            archive: None,
         })?;
         store.commit();
         self.sync_row(scope, &store_id, &store);
@@ -908,10 +971,25 @@ impl Memory {
             p
         });
         self.put_row_fields(&row, &["lastPass"])?;
-        Ok(format!(
-            "Put memory back as it was before the pass ({restored} file{} restored).",
-            if restored == 1 { "" } else { "s" }
-        ))
+        let files = |n: usize| format!("{n} file{}", if n == 1 { "" } else { "s" });
+        let notes = |n: usize| format!("{n} note{}", if n == 1 { "" } else { "s" });
+        let mut parts = Vec::new();
+        if restored > 0 || back == 0 {
+            parts.push(format!("{} restored", files(restored)));
+        }
+        if back > 0 {
+            parts.push(format!("{} back from the archive", notes(back)));
+        }
+        let done = parts.join(", ");
+        let mut answer = format!("Put memory back as it was before the pass ({done}).");
+        if !kept.is_empty() {
+            answer.push_str(&format!(
+                " {} stayed in the archive: memory has a file at that path again ({}).",
+                notes(kept.len()),
+                kept.join(", ")
+            ));
+        }
+        Ok(answer)
     }
 
     // ── the notebook, moved in ──────────────────────────────────────────
@@ -1257,8 +1335,30 @@ fn apply(
         undo: Some(version),
         undone: false,
         untrusted: untrusted.map(|why| p::clip(why, 300)),
+        archive: None,
     })?;
     Ok(summary)
+}
+
+/// The log entry of the owner's Undo of `change`; `version`: the store's
+/// version before the undo.
+fn undo_entry(change: &MemoryChange, version: String) -> MemoryChange {
+    MemoryChange {
+        id: new_id(),
+        at: p::now_ms(),
+        author: MemoryAuthor::Owner,
+        path: change.path.clone(),
+        action: MemoryAction::Undo {
+            change_id: change.id.clone(),
+        },
+        summary: format!("Undid \"{}\"", change.summary),
+        before: None,
+        owner_text: false,
+        undo: Some(version),
+        undone: false,
+        untrusted: None,
+        archive: None,
+    }
 }
 
 /// Write back what a file was (`None`: it didn't exist), unlogged.

@@ -29,6 +29,8 @@ struct Seen {
     prompt: String,
     memory: Option<String>,
     pass_tools: Option<Vec<String>>,
+    /// A pass's system prompt.
+    pass_system: Option<String>,
 }
 
 struct Rig {
@@ -57,9 +59,11 @@ async fn rig() -> Rig {
     let (log, rpc, failing) = (seen.clone(), client.clone(), failing_passes.clone());
     let gate = pass_gate.clone();
     let harness = support::TestHarness::new(HarnessId::Pi, "Memory", move |request, controls| {
-        let pass_tools = match &controls.host.profile {
-            RunProfile::Memory(pass) => Some(pass.tools.clone()),
-            _ => None,
+        let (pass_tools, pass_system) = match &controls.host.profile {
+            RunProfile::Memory(pass) => {
+                (Some(pass.tools.clone()), Some(pass.system_prompt.clone()))
+            }
+            _ => (None, None),
         };
         if pass_tools.is_some()
             && failing
@@ -83,6 +87,7 @@ async fn rig() -> Rig {
             prompt: request.prompt.clone(),
             memory: controls.host.memory_prompt.clone(),
             pass_tools: pass_tools.clone(),
+            pass_system,
         });
         let chat_id = controls.host.chat_id.clone().unwrap_or_default();
         let started = support::session_started(HarnessId::Pi, "mock-1", &request.cwd, "s", "a-1");
@@ -1139,11 +1144,36 @@ async fn a_write_over_the_target_is_saved_and_tidied_in_the_background() {
         .iter()
         .find(|s| s.pass_tools.is_some())
         .expect("the reclaim ran");
+    // Every note is fresh, so nothing could be archived: only then does a
+    // model shorten the oldest topic files, to a budget.
     assert!(
         run.prompt.starts_with("Make room in the memory now.")
-            && run.prompt.contains("must end under 512 KB and 200 files"),
+            && run.prompt.contains("must end under 512 KB and 200 files")
+            && run
+                .prompt
+                .contains("Shorten these files, the least recently used first")
+            && run
+                .prompt
+                .contains("\n- /project/bulk-0.md · 63 KB · last used "),
         "{}",
         run.prompt
+    );
+    let system = run.pass_system.as_deref().unwrap();
+    assert!(
+        system.starts_with("You are making room in the memory of the project")
+            && system.contains("Drop narrative"),
+        "{system}"
+    );
+    let report = done.reclaimed.clone().expect("what it did");
+    assert_eq!((report.archived, report.rewrite), (0, true), "{report:?}");
+    assert_eq!(
+        (report.rewritten, report.rewritten_bytes),
+        (1, 63 * KB as u64),
+        "{report:?}"
+    );
+    assert_eq!(
+        done.summary.as_deref(),
+        Some("Rewrote 1 file shorter, freed 63 KB. Removed a stale bulk note.")
     );
     let chat = rig
         .core
@@ -1226,6 +1256,291 @@ async fn reading_a_file_marks_it_read_without_changing_it() {
     .await;
     let again = rig.view(&scope).await;
     assert_eq!(file(&again, "/testing.md").last_read_at, Some(read_at));
+}
+
+const DAY_MS: i64 = 24 * 3_600_000;
+
+/// A store filled to 480 KB with notes of every kind, 60 KB each: an index
+/// linking one old note, four old unlinked ones (`/read.md` the oldest,
+/// `/old-1.md` next, holding "zebra crossing"), three fresh ones.
+async fn seed_old_notes(rig: &Rig, scope: &MemoryScope) {
+    let now = cypher_proto::now_ms();
+    let body = |tag: &str| format!("# {tag}\n{}\n", "z".repeat(60 * 1024 - tag.len() - 4));
+    let mut old_one = body("old-1");
+    old_one.push_str("- The zebra crossing rule: never merge on Fridays.\n");
+    for (path, text, age) in [
+        (
+            MEMORY_INDEX,
+            "- Builds: see /project/linked.md\n".to_string(),
+            100,
+        ),
+        ("/linked.md", body("linked"), 200),
+        ("/read.md", body("read"), 150),
+        ("/old-1.md", old_one, 120),
+        ("/old-2.md", body("old-2"), 110),
+        ("/old-3.md", body("old-3"), 100),
+        ("/fresh-1.md", body("fresh-1"), 1),
+        ("/fresh-2.md", body("fresh-2"), 1),
+        ("/fresh-3.md", body("fresh-3"), 1),
+    ] {
+        rig.core
+            .memory
+            .seed_file(scope, path, &text, now - age * DAY_MS)
+            .await
+            .unwrap();
+    }
+}
+
+/// A write over the target makes room in the fixed order, without a model
+/// when that suffices: the change log is folded, then the oldest cold note
+/// nobody links or read lately moves to the archive, and no more once the
+/// store is under. The archive is never in a prompt, not counted toward the
+/// target, read-only, and found by view and search; Undo of the pass takes
+/// the note back out as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reclaim_archives_cold_notes_first_and_undo_takes_them_back() {
+    const KB: usize = 1024;
+    let rig = rig().await;
+    let scope = project("sp-web");
+    rig.run("c-web-1", "fix the build").await;
+    seed_old_notes(&rig, &scope).await;
+    let row = || rig.rows().into_iter().find(|r| r.scope == scope).unwrap();
+    assert!(!row().over_target(), "{} bytes", row().bytes);
+    let seeded = rig.view(&scope).await;
+    let old_one = seeded
+        .files
+        .iter()
+        .find(|f| f.path == "/old-1.md")
+        .unwrap()
+        .clone();
+    // A run reads one old note: it is warm again.
+    rig.tool(
+        "c-web-1",
+        serde_json::json!({ "command": "view", "path": "/project/read.md" }),
+    )
+    .await;
+    // Two edits in a row to one file by one session: one entry once folded.
+    rig.tool("c-web-1", serde_json::json!({ "command": "create", "path": "/project/scratch.md", "file_text": "a\n" }))
+        .await;
+    rig.tool("c-web-1", serde_json::json!({ "command": "str_replace", "path": "/project/scratch.md", "old_str": "a", "new_str": "b" }))
+        .await;
+
+    // The write over the target is saved; making room starts at once.
+    let saved = rig
+        .tool("c-web-1", serde_json::json!({ "command": "create", "path": "/project/new.md", "file_text": "n".repeat(40 * KB) }))
+        .await;
+    assert!(saved.contains("a background pass will tidy it"), "{saved}");
+    let asked = row().reclaim_requested_at.expect("a reclaim asked for");
+    let done = wait_for_pass(&rig, &scope, |p| p.at >= asked && !p.is_running()).await;
+    assert!(
+        done.reclaim && done.outcome == PassOutcome::Done,
+        "{done:?}"
+    );
+    // ① and ② sufficed: no model ran, no pass chat.
+    assert_eq!(done.chat_id, None, "{done:?}");
+    assert!(
+        rig.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|s| s.pass_tools.is_none())
+    );
+    let report = done.reclaimed.clone().unwrap();
+    assert_eq!(
+        (report.folded, report.archived, report.rewrite),
+        (1, 1, false),
+        "{report:?}"
+    );
+    assert_eq!(report.archived_bytes, old_one.text.len() as u64);
+    assert_eq!(
+        done.summary.as_deref(),
+        Some("Archived 1 note, freed 61 KB. Folded 1 entry of the change log.")
+    );
+    // Under its target, the archive not counted.
+    let after = row();
+    assert!(!after.over_target(), "{} bytes", after.bytes);
+    assert_eq!(after.archive_files, 1);
+    assert_eq!(after.archive_bytes, old_one.text.len() as u64);
+    let view = rig.view(&scope).await;
+    let paths: Vec<&str> = view.files.iter().map(|f| f.path.as_str()).collect();
+    for kept in [
+        "/linked.md",
+        "/read.md",
+        "/old-2.md",
+        "/old-3.md",
+        "/fresh-1.md",
+        "/new.md",
+    ] {
+        assert!(paths.contains(&kept), "{kept} kept: {paths:?}");
+    }
+    assert!(!paths.contains(&"/old-1.md"), "{paths:?}");
+    assert_eq!(view.archive.len(), 1);
+    let archived = &view.archive[0];
+    assert_eq!(archived.path, "/old-1.md");
+    assert_eq!(
+        (
+            archived.text.as_str(),
+            archived.created_at,
+            archived.updated_at
+        ),
+        (
+            old_one.text.as_str(),
+            old_one.created_at,
+            old_one.updated_at
+        )
+    );
+    assert!(archived.archived_at.is_some());
+    let moved = view.changes.iter().find(|c| c.path == "/old-1.md").unwrap();
+    assert!(moved.archive.is_some() && moved.summary == "Moved to the archive");
+    let scratch: Vec<_> = view
+        .changes
+        .iter()
+        .filter(|c| c.path == "/scratch.md")
+        .collect();
+    assert_eq!(scratch.len(), 1, "folded: {scratch:?}");
+    assert_eq!(scratch[0].summary, "Created (+1 more edit)");
+
+    // The next run's prompt doesn't carry the archive, only says where it is.
+    let seen = rig.run("c-web-2", "what do we know").await;
+    let memory = seen.memory.unwrap();
+    assert!(
+        !memory.contains("zebra") && !memory.contains("old-1.md"),
+        "{memory}"
+    );
+    assert!(memory.contains("/project/old-2.md"), "{memory}");
+    assert!(
+        memory.contains("Notes unused for two months are moved to /archive/project"),
+        "{memory}"
+    );
+    // view and search reach it; nobody may write it.
+    let listing = rig
+        .tool(
+            "c-web-2",
+            serde_json::json!({ "command": "view", "path": "/" }),
+        )
+        .await;
+    assert!(
+        listing.contains("- /archive/project — notes moved out of /project")
+            && listing.contains("1 file, 60.0 KB")
+            && listing.contains("read-only"),
+        "{listing}"
+    );
+    let found = rig
+        .tool(
+            "c-web-2",
+            serde_json::json!({ "command": "search", "query": "zebra crossing" }),
+        )
+        .await;
+    assert!(found.contains("- /archive/project/old-1.md"), "{found}");
+    let read = rig
+        .tool("c-web-2", serde_json::json!({ "command": "view", "path": "/archive/project/old-1.md", "view_range": [3, -1] }))
+        .await;
+    assert!(
+        read.starts_with("/archive/project/old-1.md (3 lines, read-only):")
+            && read.contains("zebra crossing rule"),
+        "{}",
+        &read[..read.len().min(300)]
+    );
+    let refused = rig
+        .tool("c-web-2", serde_json::json!({ "command": "create", "path": "/archive/project/x.md", "file_text": "x" }))
+        .await;
+    assert!(
+        refused.starts_with("/archive/project is the archive of /project")
+            && refused.contains("read-only"),
+        "{refused}"
+    );
+    let refused = rig
+        .tool(
+            "c-web-2",
+            serde_json::json!({ "command": "delete", "path": "/archive/project/old-1.md" }),
+        )
+        .await;
+    assert!(refused.contains("read-only"), "{refused}");
+    // Reading the archive marks nothing (it is written by reclaims only).
+    assert_eq!(rig.view(&scope).await.archive[0].last_read_at, None);
+
+    // Undo the pass: the note is back as it was, the archive empty again.
+    let undone = rig
+        .edit(
+            &scope,
+            serde_json::json!({ "op": "undoPass", "passId": done.id }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        undone,
+        "Put memory back as it was before the pass (1 note back from the archive)."
+    );
+    let view = rig.view(&scope).await;
+    let back = view.files.iter().find(|f| f.path == "/old-1.md").unwrap();
+    assert_eq!(
+        (&back.text, back.created_at, back.updated_at, &back.author),
+        (
+            &old_one.text,
+            old_one.created_at,
+            old_one.updated_at,
+            &old_one.author
+        )
+    );
+    assert!(view.archive.is_empty(), "{:?}", view.archive);
+    assert_eq!(row().archive_files, 0);
+    assert_eq!(row().last_pass.unwrap().outcome, PassOutcome::Undone);
+}
+
+/// One move to the archive is undone on its own from the change log.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_archived_note_comes_back_by_its_own_undo() {
+    const KB: usize = 1024;
+    let rig = rig().await;
+    let scope = project("sp-web");
+    rig.run("c-web-1", "fix the build").await;
+    seed_old_notes(&rig, &scope).await;
+    // Over by more than one note: 540 KB, then a 35 KB write.
+    rig.core
+        .memory
+        .seed_file(
+            &scope,
+            "/fresh-4.md",
+            &"f".repeat(60 * KB),
+            cypher_proto::now_ms(),
+        )
+        .await
+        .unwrap();
+    let saved = rig
+        .tool("c-web-1", serde_json::json!({ "command": "create", "path": "/project/new.md", "file_text": "n".repeat(35 * KB) }))
+        .await;
+    assert!(saved.contains("a background pass will tidy it"), "{saved}");
+    let row = || rig.rows().into_iter().find(|r| r.scope == scope).unwrap();
+    let asked = row().reclaim_requested_at.expect("asked");
+    let done = wait_for_pass(&rig, &scope, |p| p.at >= asked && !p.is_running()).await;
+    // Two cold notes had to go, the two oldest; /linked.md, older still,
+    // stays because MEMORY.md links it, and /old-2.md wasn't needed.
+    let report = done.reclaimed.unwrap();
+    let view = rig.view(&scope).await;
+    let archived: Vec<&str> = view.archive.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(report.archived as usize, archived.len());
+    assert_eq!(archived, ["/old-1.md", "/read.md"], "oldest first");
+    for kept in ["/linked.md", "/old-2.md", "/old-3.md"] {
+        assert!(view.files.iter().any(|f| f.path == kept), "{kept} stays");
+    }
+    let change = view
+        .changes
+        .iter()
+        .find(|c| c.path == "/old-1.md" && c.archive.is_some())
+        .unwrap();
+    let text = rig
+        .edit(
+            &scope,
+            serde_json::json!({ "op": "undo", "changeId": change.id }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(text, "Took old-1.md back out of the archive.");
+    let view = rig.view(&scope).await;
+    assert!(view.files.iter().any(|f| f.path == "/old-1.md"));
+    let archived: Vec<&str> = view.archive.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(archived, ["/read.md"]);
+    assert_eq!(row().archive_files, 1);
 }
 
 /// The project's last pass once `matches` holds of it (20 s at most).

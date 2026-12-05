@@ -60,6 +60,28 @@ pub(super) async fn edit_memory(
     rpc: &EngineRpc,
     params: serde_json::Value,
 ) -> Result<RpcReply, RpcError> {
+    // Development builds only: `{scope, seed: {path, text, at}}` writes a
+    // file as if made at `at` (ms), to judge reclaims with old notes.
+    #[cfg(feature = "development")]
+    if params.get("seed").is_some() {
+        #[derive(Deserialize)]
+        struct Seed {
+            path: String,
+            text: String,
+            at: i64,
+        }
+        #[derive(Deserialize)]
+        struct SeedParams {
+            scope: cypher_proto::MemoryScope,
+            seed: Seed,
+        }
+        let p: SeedParams = parse_params(params)?;
+        rpc.memory()?
+            .seed_file(&p.scope, &p.seed.path, &p.seed.text, p.seed.at)
+            .await
+            .map_err(failed)?;
+        return RpcReply::value(&serde_json::json!({ "text": "Seeded." }));
+    }
     let p: EditParams = parse_params(params)?;
     let text = rpc.memory()?.edit(p.scope, p.edit).await.map_err(failed)?;
     RpcReply::value(&serde_json::json!({ "text": text }))

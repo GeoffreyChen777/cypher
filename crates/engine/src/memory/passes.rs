@@ -44,6 +44,7 @@ use cypher_proto::{
 
 use super::Memory;
 use super::access::History;
+use super::archive;
 use super::doc::{self, StoreDoc};
 use crate::EngineError;
 use crate::util::{lock, new_id};
@@ -258,26 +259,6 @@ fn over_target_line(row: &MemoryStore) -> String {
     )
 }
 
-/// The request a reclaim pass starts with: make room, no conversations.
-fn reclaim_request(row: &MemoryStore, checks: &[String]) -> String {
-    let mut out = vec![
-        "Make room in the memory now.".to_string(),
-        over_target_line(row),
-        "There are no conversations to read this time. Keep what is still true and useful; what \
-         is in MEMORY.md matters most."
-            .to_string(),
-    ];
-    if !checks.is_empty() {
-        out.push(String::new());
-        out.push(format!(
-            "Changes made after untrusted content ({}), to check first:",
-            checks.len()
-        ));
-        out.extend(checks.iter().cloned());
-    }
-    out.join("\n")
-}
-
 /// Changes to check first, one line each: the ones runs made after reading
 /// untrusted content, newest first, at most [`SOURCES_MAX`].
 fn untrusted_lines(changes: &[p::MemoryChange]) -> Vec<String> {
@@ -308,11 +289,21 @@ impl Memory {
         // A topic's close pass runs on the bot tools instead
         // (crate::bots::topics).
         chat.memory.as_ref().filter(|m| m.topic.is_none())?;
+        let pass = chat.memory.as_ref()?;
         let reader = self.reader(chat_id)?;
         let root = reader.roots.first()?;
+        // A reclaim's model only shortens the files it is given (③).
+        let rewrite = self.row(&pass.store_id).is_some_and(|row| {
+            row.last_pass
+                .is_some_and(|p| p.id == pass.pass_id && p.reclaim)
+        });
         Some(cypher_harness::MemoryRunEnv {
             tools: MEMORY_TOOLS.iter().map(|t| t.to_string()).collect(),
-            system_prompt: pass_prompt(&root.title, &root.path),
+            system_prompt: if rewrite {
+                archive::rewrite_prompt(&root.title, &root.path)
+            } else {
+                pass_prompt(&root.title, &root.path)
+            },
         })
     }
 
@@ -524,10 +515,15 @@ impl Memory {
             retries,
             reclaim,
         };
-        self.start_pass(&candidate.scope, row, sources, since, kind)
+        self.start_pass(&candidate.scope, row, sources, since, kind, now_ms)
             .await
     }
 
+    /// Start a pass over `sources`. A store over its target first gets the
+    /// fixed, model-free steps of making room (`archive::make_room`: fold
+    /// the log, archive cold notes); a reclaim they bring under its target
+    /// ends there, without a model. Otherwise a reclaim's model only
+    /// shortens the oldest topic files it is given (③).
     async fn start_pass(
         &self,
         scope: &MemoryScope,
@@ -535,6 +531,7 @@ impl Memory {
         sources: Vec<Chat>,
         since: i64,
         kind: PassKind,
+        now_ms: i64,
     ) -> Result<(), EngineError> {
         let PassKind {
             manual,
@@ -560,6 +557,31 @@ impl Memory {
                 untrusted_lines(&changes),
             )
         };
+        // ① and ②, in engine code, before any model: they need no runtime.
+        let mut report = None;
+        if reclaim || row.over_target() {
+            match self.make_room(scope, &pass_id, now_ms).await {
+                Ok(done) => report = Some(done),
+                Err(err) => {
+                    tracing::warn!(store = %store_id, error = %err, "memory: making room failed")
+                }
+            }
+            if let Some(fresh) = self.row(&store_id) {
+                row.files = fresh.files;
+                row.bytes = fresh.bytes;
+                row.archive_files = fresh.archive_files;
+                row.archive_bytes = fresh.archive_bytes;
+            }
+        }
+        let plan = if reclaim && row.over_target() {
+            let handle = self.open(&store_id)?;
+            archive::rewrite_plan(&StoreDoc::new(handle.doc().doc()).files_list())
+        } else {
+            None
+        };
+        if reclaim && plan.is_none() {
+            return self.made_room(scope, row, pass_id, version, since, kind, report);
+        }
         // The newest source's runtime and model, else the default (a
         // reclaim reads none: the store's newest writer's chat).
         let writer = reclaim.then(|| self.newest_writer(&store_id)).flatten();
@@ -632,10 +654,17 @@ impl Memory {
             retries,
             retry_at: None,
             reclaim,
+            reclaimed: report
+                .clone()
+                .filter(|r| reclaim || r.archived > 0 || r.folded > 0)
+                .map(|mut r| {
+                    r.rewrite = plan.is_some();
+                    r
+                }),
         });
         self.put_row_fields(&row, &["lastPass"])?;
-        let prompt = if reclaim {
-            reclaim_request(&row, &checks)
+        let prompt = if let Some(plan) = &plan {
+            archive::rewrite_request(&row, scope.root(), plan, &report.unwrap_or_default())
         } else {
             let mut prompt = self.pass_request(&sources, since, &checks);
             if row.over_target() {
@@ -673,6 +702,63 @@ impl Memory {
         }
         tracing::info!(store = %store_id, chat = %chat.id, sources = sources.len(), manual,
             reclaim, "memory pass started");
+        Ok(())
+    }
+
+    /// End a reclaim that ① and ② brought under its target (or that found
+    /// nothing a model could shorten): done, no model, no chat.
+    #[allow(clippy::too_many_arguments)]
+    fn made_room(
+        &self,
+        scope: &MemoryScope,
+        mut row: MemoryStore,
+        pass_id: String,
+        version: String,
+        since: i64,
+        kind: PassKind,
+        report: Option<p::ReclaimReport>,
+    ) -> Result<(), EngineError> {
+        let report = report.unwrap_or_default();
+        let now = p::now_ms();
+        let summary = report.line().unwrap_or_else(|| {
+            if row.over_target() {
+                "Nothing could be moved or shortened.".into()
+            } else {
+                "Nothing needed to change.".into()
+            }
+        });
+        if let Some(old) = row.last_pass.as_ref().and_then(|p| p.chat_id.clone())
+            && let Err(err) = self.inner.workspace.delete_chat(&old)
+        {
+            tracing::debug!(chat = %old, error = %err, "old pass chat not deleted");
+        }
+        row.last_pass = Some(MemoryPass {
+            id: pass_id,
+            at: now,
+            ended_at: Some(now),
+            outcome: PassOutcome::Done,
+            summary: Some(summary.clone()),
+            changes: report.archived,
+            tokens: 0,
+            chat_id: None,
+            sources: 0,
+            manual: kind.manual,
+            undo: Some(version),
+            since: Some(since),
+            retries: kind.retries,
+            retry_at: None,
+            reclaim: true,
+            reclaimed: Some(report),
+        });
+        self.put_row_fields(&row, &["lastPass"])?;
+        if let MemoryScope::Workspace { bot_id } = scope {
+            self.inner.bots.note_memory_activity(
+                bot_id,
+                &format!("Memory tidied to make room: {summary}"),
+                None,
+            );
+        }
+        tracing::info!(store = %row.id, %summary, "memory reclaim done without a model");
         Ok(())
     }
 
@@ -766,11 +852,36 @@ impl Memory {
         let (failed, text) = ended;
         let store_id = row.id.clone();
         let handle = self.open(&store_id)?;
-        let changes = StoreDoc::new(handle.doc().doc())
+        let store = StoreDoc::new(handle.doc().doc());
+        let mine: Vec<p::MemoryChange> = store
             .changes()
-            .iter()
+            .into_iter()
             .filter(|c| matches!(&c.author, p::MemoryAuthor::Consolidation { pass_id } if *pass_id == pass.id))
-            .count() as u32;
+            .collect();
+        let changes = mine.len() as u32;
+        // ③'s result: the files its model changed, and what that freed.
+        if let Some(report) = pass.reclaimed.as_mut().filter(|r| r.rewrite)
+            && let Some(before) = pass.undo.as_deref().and_then(|v| store.files_at(v).ok())
+        {
+            let mut paths: Vec<&str> = mine
+                .iter()
+                .filter(|c| c.archive.is_none())
+                .map(|c| c.path.as_str())
+                .collect();
+            paths.sort_unstable();
+            paths.dedup();
+            let size = |files: &[p::MemoryFile], path: &str| {
+                files
+                    .iter()
+                    .find(|f| f.path == path)
+                    .map_or(0, |f| f.text.len() as u64)
+            };
+            let now = store.files_list();
+            let was: u64 = paths.iter().map(|path| size(&before, path)).sum();
+            let is: u64 = paths.iter().map(|path| size(&now, path)).sum();
+            report.rewritten = paths.len() as u32;
+            report.rewritten_bytes = was.saturating_sub(is);
+        }
         pass.tokens = self.inner.taint.take_usage(&chat_id);
         pass.changes = changes;
         pass.ended_at = Some(now_ms);
@@ -786,7 +897,12 @@ impl Memory {
             pass.summary = text.as_deref().map(short_reason);
             pass.retry_at = retry_at(pass.summary.as_deref(), pass.retries, now_ms);
         } else {
-            pass.summary = text;
+            // What making room did first, then the model's own words.
+            let made = pass.reclaimed.as_ref().and_then(p::ReclaimReport::line);
+            pass.summary = match (made, text) {
+                (Some(made), Some(text)) => Some(format!("{made} {}", text.trim())),
+                (made, text) => made.or(text),
+            };
             pass.retry_at = None;
         }
         let month = Local::now().format("%Y-%m").to_string();
@@ -1014,21 +1130,6 @@ mod tests {
     }
 
     #[test]
-    fn a_reclaim_is_asked_to_end_under_the_target() {
-        let mut row = MemoryStore::new("m".into(), MemoryScope::You, "d".into(), 0);
-        row.bytes = 530 * 1024;
-        row.files = 12;
-        let text = reclaim_request(&row, &["- /x.md · Created · by c1, which fetched".into()]);
-        assert!(text.starts_with("Make room in the memory now."), "{text}");
-        assert!(
-            text.contains("it holds 530 KB in 12 files, and must end under 512 KB and 200 files"),
-            "{text}"
-        );
-        assert!(text.contains("no conversations to read"), "{text}");
-        assert!(text.contains("to check first:\n- /x.md"), "{text}");
-    }
-
-    #[test]
     fn a_failure_reads_in_one_short_line() {
         let error = "harness protocol error: get_state: pi exited before responding; pi exited \
                      unexpectedly (exit code 1): Error: Failed to load extension\nError: more";
@@ -1074,6 +1175,7 @@ mod tests {
             undo: None,
             undone: false,
             untrusted: untrusted.map(String::from),
+            archive: None,
         };
         let lines = untrusted_lines(&[
             change("/a.md", Some("fetched a web page (https://e.com)")),

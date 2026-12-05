@@ -4,7 +4,7 @@
 
 use serde::Deserialize;
 
-use cypher_proto::{MemoryAuthor, MemoryFile, valid_memory_path};
+use cypher_proto::{self as p, MemoryAuthor, MemoryFile, valid_memory_path};
 
 use super::access::{History, Reader, Root};
 use super::doc::StoreDoc;
@@ -463,8 +463,14 @@ impl Memory {
         })
     }
 
+    /// `root`'s files: its store's, or for an archive root its archive's.
     pub(super) fn read_files(&self, root: &Root) -> Result<Vec<MemoryFile>, EngineError> {
-        let handle = self.open(&self.store_id(&root.scope))?;
+        let id = if root.archive {
+            self.archive_id(&root.scope)
+        } else {
+            self.store_id(&root.scope)
+        };
+        let handle = self.open(&id)?;
         Ok(StoreDoc::new(handle.doc().doc()).files_list())
     }
 
@@ -475,7 +481,9 @@ impl Memory {
         if matches!(reader.author, MemoryAuthor::Consolidation { .. }) {
             return;
         }
-        for (root, paths) in reads {
+        // An archive is written by reclaims only; a read there is not a
+        // use of the store.
+        for (root, paths) in reads.into_iter().filter(|(root, _)| !root.archive) {
             let store_id = self.store_id(&root.scope);
             let guard = self.store_lock(&store_id);
             let _held = guard.lock().await;
@@ -513,6 +521,25 @@ impl Memory {
                     if files.len() == 1 { "" } else { "s" },
                     bytes as f64 / 1024.0,
                     if root.write { "" } else { " · read-only" }
+                ));
+            }
+            return Ok((out.join("\n"), None));
+        }
+        let archives: Vec<&Root> = reader.roots.iter().filter(|r| r.archive).collect();
+        if path.trim().trim_end_matches('/') == p::MEMORY_ARCHIVE_ROOT && !archives.is_empty() {
+            let mut out = vec![format!(
+                "{} (read-only; `memory search` finds what is in it):",
+                p::MEMORY_ARCHIVE_ROOT
+            )];
+            for root in archives {
+                let files = self.read_files(root)?;
+                let bytes: usize = files.iter().map(|f| f.text.len()).sum();
+                out.push(format!(
+                    "- {} — {} file{}, {:.1} KB",
+                    root.path,
+                    files.len(),
+                    if files.len() == 1 { "" } else { "s" },
+                    bytes as f64 / 1024.0
                 ));
             }
             return Ok((out.join("\n"), None));
@@ -725,6 +752,7 @@ mod tests {
             scope: cypher_proto::MemoryScope::You,
             write: true,
             title: String::new(),
+            archive: false,
         };
         let files = vec![
             MemoryFile {
@@ -734,6 +762,7 @@ mod tests {
                 created_at: 0,
                 updated_at: 0,
                 last_read_at: None,
+                archived_at: None,
             },
             MemoryFile {
                 path: "/testing.md".into(),
@@ -742,6 +771,7 @@ mod tests {
                 created_at: 0,
                 updated_at: 0,
                 last_read_at: None,
+                archived_at: None,
             },
         ];
         let (out, hits) = search(&[(&root, files)], "cargo test");
