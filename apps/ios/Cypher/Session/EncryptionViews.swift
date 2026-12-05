@@ -97,7 +97,10 @@ struct EncryptedHeaderMark: View {
             .font(Theme.sans(13, relativeTo: .footnote))
             .foregroundStyle(Theme.text)
             .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: 280, alignment: .leading)
+            // A fixed width, not a cap: the popover measures its height at
+            // the width it is given, and a capped Text measured wider than it
+            // lays out clipped the last of its four lines.
+            .frame(width: 280, alignment: .leading)
             .padding(14)
             .presentationCompactAdaptation(.popover)
     }
