@@ -1071,13 +1071,13 @@ impl Shell {
     ) -> AnyElement {
         let theme = Theme::of(cx).clone();
         let now = Utc::now();
-        let (title, harness, status, target, by_bot, encrypted): (
+        let (title, harness, status, target, by_bot, mark): (
             SharedString,
             Option<cypher_proto::HarnessId>,
             ChatIndicator,
             Option<SharedString>,
             Option<String>,
-            bool,
+            cypher_proto::EncryptionBadge,
         ) = {
             let state = self.state.read(cx);
             match tab
@@ -1104,12 +1104,12 @@ impl Shell {
                             transcript::single_line(&step.title)
                         ))
                     });
-                    // An encrypted chat's tooltip says what the lock means.
-                    let lock = if chat.encrypted() {
-                        format!("\n{}", crate::encryption::lock_explanation(device))
-                    } else {
-                        String::new()
-                    };
+                    // The tooltip is the chat's details: what its encryption
+                    // means, also when no mark shows it.
+                    let lock =
+                        crate::encryption::tab_explanation(chat, state.encryption.as_ref(), device)
+                            .map(|line| format!("\n{line}"))
+                            .unwrap_or_default();
                     (
                         transcript::single_line(
                             &chat.title.clone().unwrap_or_else(|| "New session".into()),
@@ -1122,7 +1122,7 @@ impl Shell {
                                 .into(),
                         ),
                         by_bot,
-                        chat.encrypted(),
+                        cypher_proto::EncryptionBadge::for_chat(chat, state.encryption.as_ref()),
                     )
                 }
                 None => (
@@ -1131,7 +1131,7 @@ impl Shell {
                     ChatIndicator::Idle,
                     None,
                     None,
-                    false,
+                    cypher_proto::EncryptionBadge::None,
                 ),
             }
         };
@@ -1240,14 +1240,13 @@ impl Shell {
                     })
                     .child(title),
             )
-            .when(encrypted, |el| {
-                el.child(
-                    icon(icons::LOCK)
-                        .size(px(11.0))
-                        .flex_none()
-                        .text_color(theme.text_muted.opacity(0.7)),
-                )
-            })
+            .children(super::render::encryption_mark(
+                mark,
+                SharedString::from(format!("tile-tab-mark-{}-{index}", group.0)),
+                11.0,
+                theme.text_muted.opacity(0.7),
+                false,
+            ))
             .when_some(by_bot, |el, by| {
                 el.child(
                     div()

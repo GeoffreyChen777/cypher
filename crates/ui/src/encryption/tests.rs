@@ -1,6 +1,7 @@
 use super::*;
 use cypher_e2e::policy::{self, ReadinessInput};
 use cypher_engine::e2e::keyring::{MemberKey, device_statuses};
+use cypher_proto::EncryptionPolicy;
 
 fn vectors() -> serde_json::Value {
     let path = concat!(
@@ -303,6 +304,9 @@ fn the_canvas_follows_the_default_and_the_host() {
     let on = new_chat_encryption(Some(&state), "mac", "Mac", mine, Some(true));
     assert_eq!(on.create_param(), Some(true));
     assert_eq!(new_chat_line(&on).as_deref(), Some("End-to-end encrypted"));
+    // The switch's line differs from the plaintext default only when on.
+    assert_eq!(on.mark(), EncryptionBadge::Encrypted);
+    assert_eq!(choice.mark(), EncryptionBadge::None);
     // A host that can't read gets no switch.
     assert_eq!(
         new_chat_encryption(Some(&state), "vps", "VPS", mine, Some(true)),
@@ -317,17 +321,21 @@ fn the_canvas_follows_the_default_and_the_host() {
     let mode = new_chat_encryption(Some(&state), "mac", "Mac", mine, Some(false));
     assert_eq!(mode, NewChatEncryption::Encrypted);
     assert_eq!(mode.create_param(), Some(true));
+    // ...and as the default, nothing to say (§15 Q15).
+    assert_eq!(new_chat_line(&mode), None);
+    assert_eq!(mode.mark(), EncryptionBadge::None);
     let mode = new_chat_encryption(Some(&state), "vps", "VPS", mine, None);
     assert_eq!(
         new_chat_line(&mode).as_deref(),
-        Some("VPS can't read encrypted chats yet")
+        Some("Not encrypted. VPS can't read encrypted chats yet.")
     );
     assert_eq!(mode.create_param(), Some(false));
+    assert_eq!(mode.mark(), EncryptionBadge::Plaintext);
     // This device lost its key: it can't mint one.
     state.key_held = false;
     assert_eq!(
         new_chat_line(&new_chat_encryption(Some(&state), "mac", "Mac", mine, None)).as_deref(),
-        Some("This device can't read encrypted chats yet")
+        Some("Not encrypted. This device can't read encrypted chats yet.")
     );
 }
 
@@ -391,6 +399,83 @@ fn a_pending_request_says_so_honestly_and_a_locked_chat_waits_for_its_key() {
     // Before the first key sync it can't tell yet.
     state.synced = false;
     assert!(!locked_here(&on, Some(&state)));
+}
+
+/// §15 Q15: a chat is marked only when it differs from the account's
+/// default; every listing draws [`mark_glyph`] over the shared rule, and
+/// the no-key notice stays whatever the default
+/// (`protocol/vectors/encryption-marks-v1.json`).
+#[test]
+fn chat_marks_follow_the_shared_vectors() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../protocol/vectors/encryption-marks-v1.json"
+    );
+    let vectors: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for case in vectors["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let state = case
+            .get("state")
+            .filter(|s| !s.is_null())
+            .map(|s| EncryptionState {
+                switch: s["switch"].as_str().unwrap().into(),
+                key_held: s["keyHeld"].as_bool().unwrap(),
+                synced: s["synced"].as_bool().unwrap(),
+                policy: s["newChats"].as_str().map(|n| EncryptionPolicy {
+                    new_chats: n.into(),
+                    since: 1,
+                    rev: 1,
+                }),
+                ..Default::default()
+            });
+        let mark = serde_json::from_value::<Option<EncryptionMark>>(case["chatEncryption"].clone())
+            .unwrap();
+        let chat = chat(mark);
+        let glyph = mark_glyph(EncryptionBadge::for_chat(&chat, state.as_ref())).map(|g| g.0);
+        let expected = match case["expect"]["mark"].as_str().unwrap() {
+            "none" => None,
+            "encrypted" => Some(crate::kit::icons::LOCK),
+            "plaintext" => Some(crate::kit::icons::LOCK_OPEN),
+            other => panic!("{name}: mark {other}"),
+        };
+        assert_eq!(glyph, expected, "{name}: glyph");
+        assert_eq!(
+            locked_here(&chat, state.as_ref()),
+            case["expect"]["locked"].as_bool().unwrap(),
+            "{name}: locked"
+        );
+    }
+}
+
+/// The tab's details say what an encrypted chat is under either default
+/// (no mark says it once the default is encrypted), and a plaintext chat
+/// only where it differs from the default.
+#[test]
+fn the_tab_explains_the_chat_where_no_mark_does() {
+    let on = chat(Some(EncryptionMark::On));
+    let plain = chat(None);
+    let lock = lock_explanation("Studio");
+    let plaintext_default = holding("manual");
+    let mut encrypted_default = holding("auto");
+    encrypted_policy(&mut encrypted_default);
+    assert_eq!(
+        tab_explanation(&on, Some(&plaintext_default), "Studio"),
+        Some(lock.clone())
+    );
+    assert_eq!(
+        tab_explanation(&on, Some(&encrypted_default), "Studio"),
+        Some(lock)
+    );
+    assert_eq!(
+        tab_explanation(&plain, Some(&plaintext_default), "Studio"),
+        None
+    );
+    assert_eq!(tab_explanation(&plain, None, "Studio"), None);
+    assert_eq!(
+        tab_explanation(&plain, Some(&encrypted_default), "Studio").as_deref(),
+        Some(PLAINTEXT_TIP)
+    );
 }
 
 #[test]

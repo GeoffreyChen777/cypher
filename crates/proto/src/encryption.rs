@@ -49,6 +49,71 @@ pub struct EncryptionState {
     pub error: Option<String>,
 }
 
+impl EncryptionState {
+    /// The account's default for new chats is encrypted: its signed policy
+    /// record says `newChats: "encrypted"` (§3.10). The record decides, not
+    /// the rollout switch or whether this device holds the key: it is the
+    /// account's default, the same on every device.
+    pub fn default_encrypted(&self) -> bool {
+        self.policy
+            .as_ref()
+            .is_some_and(|p| p.new_chats == "encrypted")
+    }
+}
+
+/// The mark a chat carries for its encryption where chats are listed: the
+/// sidebar row, the tab, the workspace picker, and the new-session canvas
+/// for the chat it will create (docs/design/e2e-chats.md §11, §15 Q15).
+/// A chat is marked only when its encryption differs from the account's
+/// default: under a plaintext default the encrypted ones carry the lock,
+/// under an encrypted default the plaintext ones carry the open lock; a
+/// chat that matches the default carries nothing. Pinned by
+/// `protocol/vectors/encryption-marks-v1.json` (`mark`).
+///
+/// Not this mark: the lock of an encrypted chat this device has no key for
+/// yet ([`chat_locked_here`]), which the chat's own page shows whatever the
+/// default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EncryptionBadge {
+    /// Matches the default (or the default isn't known yet): no mark.
+    None,
+    /// Encrypted under a plaintext default: the lock.
+    Encrypted,
+    /// Plaintext under an encrypted default: the open lock, "not
+    /// encrypted, the server can read this one".
+    Plaintext,
+}
+
+impl EncryptionBadge {
+    /// The mark of a chat that is (`chat_encrypted`) or isn't encrypted,
+    /// under the account's default `default_encrypted` (`None`: not known
+    /// yet, so nothing is marked rather than a mark that may vanish). Pure.
+    pub fn of(chat_encrypted: bool, default_encrypted: Option<bool>) -> Self {
+        match (chat_encrypted, default_encrypted) {
+            (true, Some(false)) => Self::Encrypted,
+            (false, Some(true)) => Self::Plaintext,
+            _ => Self::None,
+        }
+    }
+
+    /// The mark of `chat` under this device's encryption `state` (`None`
+    /// until `WatchEncryptionState`'s first frame lands). Pure.
+    pub fn for_chat(chat: &crate::Chat, state: Option<&EncryptionState>) -> Self {
+        Self::of(
+            chat.encrypted(),
+            state.map(EncryptionState::default_encrypted),
+        )
+    }
+}
+
+/// An encrypted chat this device can't open yet: it has read the key
+/// records and holds no key. Its page shows the locked notice (§11) under
+/// either default. Pinned by `encryption-marks-v1.json` (`locked`). Pure.
+pub fn chat_locked_here(chat_encrypted: bool, state: Option<&EncryptionState>) -> bool {
+    chat_encrypted && state.is_some_and(|s| s.synced && !s.key_held)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EncryptionPolicy {

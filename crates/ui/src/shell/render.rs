@@ -605,7 +605,7 @@ impl Shell {
             status,
             selected,
             pinned,
-            encrypted,
+            mark,
             nested,
         } = row;
         let corner = chat_row_corner(time_ago, status, self.pulse_ticker.entity_id(), theme);
@@ -723,14 +723,13 @@ impl Shell {
                                 .child(SharedString::from(by)),
                         )
                     })
-                    .when(encrypted, |el| {
-                        el.child(
-                            icon(icons::LOCK)
-                                .size(px(11.0))
-                                .flex_none()
-                                .text_color(subline),
-                        )
-                    })
+                    .children(encryption_mark(
+                        mark,
+                        SharedString::from(format!("chat-row-mark-{id}")),
+                        11.0,
+                        subline,
+                        true,
+                    ))
                     .when(pinned, |el| {
                         el.child(
                             icon(icons::PIN)
@@ -1126,9 +1125,38 @@ pub(super) struct ChatRow {
     pub status: ChatIndicator,
     pub selected: bool,
     pub pinned: bool,
-    /// End-to-end encrypted: the lock, in the row's quiet ink.
-    pub encrypted: bool,
+    /// Its encryption mark, in the row's quiet ink: only where it differs
+    /// from the account's default.
+    pub mark: cypher_proto::EncryptionBadge,
     pub nested: bool,
+}
+
+/// A chat's encryption mark ([`crate::encryption::mark_glyph`]) at `size`
+/// in `ink`; `None` when the chat carries none. The sidebar row, the tab
+/// and the workspace picker all draw it. `tooltip`: the glyph explains
+/// itself on hover (not where the element around it already does, like
+/// the tab's).
+pub(super) fn encryption_mark(
+    mark: cypher_proto::EncryptionBadge,
+    id: SharedString,
+    size: f32,
+    ink: gpui::Hsla,
+    tooltip: bool,
+) -> Option<AnyElement> {
+    let (glyph, tip) = crate::encryption::mark_glyph(mark)?;
+    let tip = SharedString::from(tip);
+    Some(
+        div()
+            .id(id)
+            .flex_none()
+            .flex()
+            .items_center()
+            .when(tooltip, |el| {
+                el.tooltip(move |_, cx| cx.new(|_| super::session::FindTooltip(tip.clone())).into())
+            })
+            .child(icon(glyph).size(px(size)).text_color(ink))
+            .into_any_element(),
+    )
 }
 
 /// The sign-in gate's faint grid backdrop (zeron styles.css `.bg-grid`):

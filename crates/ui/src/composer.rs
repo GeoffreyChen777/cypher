@@ -874,18 +874,17 @@ impl Composer {
         )
     }
 
-    /// The canvas's encryption line under the target selectors: the lock
-    /// when the chat will be encrypted, the switch while that is the
-    /// owner's choice, or why its host can't. `None`: nothing to say.
+    /// The canvas's encryption line under the target selectors, said only
+    /// where the chat will differ from the account's default, with that
+    /// chat's mark: the switch while encrypting is the owner's choice (the
+    /// lock once on), or the open lock and why its host can't encrypt it
+    /// under an encrypted default. `None`: nothing to say.
     pub fn render_encryption_line(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         use crate::encryption::NewChatEncryption;
         let mode = self.new_chat_encryption(cx);
         let line = crate::encryption::new_chat_line(&mode)?;
         let theme = Theme::of(cx).clone();
-        let locked = matches!(
-            mode,
-            NewChatEncryption::Encrypted | NewChatEncryption::Choice { on: true }
-        );
+        let glyph = crate::encryption::mark_glyph(mode.mark()).map(|(glyph, _)| glyph);
         let row = div()
             .id("new-chat-encryption")
             .debug_selector(|| "new-chat-encryption".into())
@@ -899,16 +898,13 @@ impl Composer {
             .gap(px(6.0))
             .text_size(px(12.5))
             .text_color(theme.text_muted)
-            .when(
-                locked || !matches!(mode, NewChatEncryption::Choice { .. }),
-                |el| {
-                    el.child(
-                        crate::kit::icons::icon(crate::kit::icons::LOCK)
-                            .size(px(12.0))
-                            .text_color(theme.text_muted),
-                    )
-                },
-            )
+            .when_some(glyph, |el, glyph| {
+                el.child(
+                    crate::kit::icons::icon(glyph)
+                        .size(px(12.0))
+                        .text_color(theme.text_muted),
+                )
+            })
             .child(SharedString::from(line));
         Some(match mode {
             NewChatEncryption::Choice { on } => row

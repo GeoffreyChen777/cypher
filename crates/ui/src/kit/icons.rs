@@ -97,6 +97,10 @@ icon_assets![
     // A padlock drawn in the Solar Linear style (after its
     // `lock-keyhole-minimalistic`): an end-to-end encrypted chat.
     (LOCK, "lock"),
+    // The same padlock with its shackle open (after Solar's
+    // `lock-keyhole-minimalistic-unlocked`): a plaintext chat under an
+    // encrypted default (`cypher_proto::EncryptionBadge::Plaintext`).
+    (LOCK_OPEN, "lock-open"),
     // Solar `shield-check` (Linear) — Settings → Permissions.
     (SHIELD_CHECK, "shield-check"),
     // Permission states on a command's row, each the shield with its mark:

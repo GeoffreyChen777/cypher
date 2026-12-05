@@ -977,10 +977,20 @@ settings say "Questions to other people's workspaces aren't end-to-end encrypted
 
 Common to desktop (`crates/ui`) and iOS (`apps/ios`):
 
-- **Lock mark**: a small lock glyph in neutral ink (not the accent colour) on encrypted
-  chats, in the sidebar / Home rows and in the chat header; no mark on plaintext ones
-  (§15 Q15). The header's lock opens a popover: "End-to-end encrypted. Cloudflare and the
-  Cypher server can't read this chat. ‹host› and the model provider can."
+- **Encryption mark** (§15 Q15, decided 2026-12-05): a chat is marked only when its
+  encryption differs from the account's default (the policy record, §3.10). Under a
+  plaintext default encrypted chats carry a small lock; under an encrypted default
+  plaintext chats carry the open lock instead and encrypted ones nothing. Both glyphs in
+  neutral ink (not the accent colour, not a warning colour), in the sidebar / Home rows,
+  the tab and the workspace picker; tooltips "End-to-end encrypted. Cloudflare and the
+  Cypher server can't read this chat." / "Not end-to-end encrypted. Cloudflare and the
+  Cypher server can read this chat." Unmarked chats are explained by the chat's own
+  details (the desktop tab's tooltip: "… ‹host› and the model provider can." for every
+  encrypted chat) and Settings → Encryption. Until the device's encryption state loads,
+  nothing is marked. The new-session canvas follows the same rule for the chat it will
+  create. One rule, `cypher_proto::EncryptionBadge`, pinned by
+  `protocol/vectors/encryption-marks-v1.json`; the no-key notice below is separate and
+  shows under either default.
 - **New chats**: follow the policy; the new-session canvas (desktop) and new session sheet
   (iOS) show the lock and, while the policy is `plain` and the write path is on, an
   "Encrypted" toggle for that chat.
@@ -1893,7 +1903,7 @@ Visual checks (lock mark, Settings, notices) are the owner's on a dev instance.
 | Q12 | Argon2id cost | m = 64 MiB, t = 3, p = 1; t = 2 if the oldest supported iPhone takes over 1.5 s |
 | Q13 | "Encrypt existing chats…" in Settings (every chat, one at a time per host) | Yes, besides "Encrypt this chat" and "Encrypt this workspace" |
 | Q14 | Message content in lock-screen alerts via a Notification Service Extension | No (alerts carry no content for any chat today) |
-| Q15 | Lock mark placement | On encrypted chats in lists and the header; plaintext chats unmarked. Alternative once nearly everything is encrypted: mark the plaintext ones instead |
+| Q15 | Lock mark placement | Decided 2026-12-05: mark only the chats whose encryption differs from the account's default (the lock under a plaintext default, the open lock under an encrypted one; §11) |
 
 ## 16. Facts in the brief that did not hold
 

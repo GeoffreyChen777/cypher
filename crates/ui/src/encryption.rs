@@ -6,22 +6,55 @@
 //! wording and the rules are unit-tested; the views only draw them.
 //!
 //! Every status mark is neutral ink (the lock is not the accent colour), and
-//! each fact is said once: the lock on the chat, the device's standing on
-//! its row, the pending request on the chat it concerns.
+//! each fact is said once: the chat's mark where it is listed, the device's
+//! standing on its row, the pending request on the chat it concerns. A chat
+//! is marked only when its encryption differs from the account's default
+//! ([`EncryptionBadge`], §15 Q15); otherwise its tab's details and Settings →
+//! Encryption say what it is.
 
 use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
 use cypher_proto::{
-    Chat, DeviceKeyState, DeviceKeyStatus, EncryptionMark, EncryptionPolicy, EncryptionState,
+    Chat, DeviceKeyState, DeviceKeyStatus, EncryptionBadge, EncryptionMark, EncryptionState,
 };
 
-/// The lock's explanation (its tooltip on the chat's tab, §11). `host` is
-/// the chat's host device.
+/// What an encrypted chat is (its glyph's tooltip, §11).
+pub const ENCRYPTED_TIP: &str =
+    "End-to-end encrypted. Cloudflare and the Cypher server can't read this chat.";
+
+/// What a plaintext chat is under an encrypted default (its open lock's
+/// tooltip): the same sentence turned, information rather than a warning.
+pub const PLAINTEXT_TIP: &str =
+    "Not end-to-end encrypted. Cloudflare and the Cypher server can read this chat.";
+
+/// The lock's explanation with who else reads the chat. `host` is the
+/// chat's host device.
 pub fn lock_explanation(host: &str) -> String {
-    format!(
-        "End-to-end encrypted. Cloudflare and the Cypher server can't read this chat. {host} and the model provider can."
-    )
+    format!("{ENCRYPTED_TIP} {host} and the model provider can.")
+}
+
+/// The glyph and its tooltip for `mark`, or `None` when the chat carries
+/// none. Every surface that lists chats draws this. Pure.
+pub fn mark_glyph(mark: EncryptionBadge) -> Option<(&'static str, &'static str)> {
+    match mark {
+        EncryptionBadge::None => None,
+        EncryptionBadge::Encrypted => Some((crate::kit::icons::LOCK, ENCRYPTED_TIP)),
+        EncryptionBadge::Plaintext => Some((crate::kit::icons::LOCK_OPEN, PLAINTEXT_TIP)),
+    }
+}
+
+/// What the chat's tab tells about its encryption (a line of its tooltip,
+/// the chat's own details): an encrypted chat always says so, marked or
+/// not, since no other place on screen does once the default is
+/// encrypted; a plaintext chat only when it differs from the default.
+/// `host` is the chat's host device. Pure.
+pub fn tab_explanation(chat: &Chat, state: Option<&EncryptionState>, host: &str) -> Option<String> {
+    if chat.encrypted() {
+        return Some(lock_explanation(host));
+    }
+    (EncryptionBadge::for_chat(chat, state) == EncryptionBadge::Plaintext)
+        .then(|| PLAINTEXT_TIP.to_string())
 }
 
 /// The rollout switch lets this device create encrypted content (§8.1:
@@ -37,10 +70,7 @@ pub fn set_up(state: &EncryptionState) -> bool {
 
 /// The account's signed default says new chats are encrypted.
 pub fn policy_encrypted(state: &EncryptionState) -> bool {
-    state
-        .policy
-        .as_ref()
-        .is_some_and(|p: &EncryptionPolicy| p.new_chats == "encrypted")
+    state.default_encrypted()
 }
 
 /// Whether `device_id` can host encrypted chats: this device when it holds
@@ -196,6 +226,18 @@ impl NewChatEncryption {
             Self::HostCantRead { .. } => Some(false),
         }
     }
+
+    /// The mark of the chat it will create, on the chats' own rule
+    /// ([`EncryptionBadge::of`]): `Encrypted` and `HostCantRead` come only
+    /// under an encrypted default, `Choice` only under a plaintext one.
+    pub fn mark(&self) -> EncryptionBadge {
+        match self {
+            Self::Hidden => EncryptionBadge::None,
+            Self::Encrypted => EncryptionBadge::of(true, Some(true)),
+            Self::Choice { on } => EncryptionBadge::of(*on, Some(false)),
+            Self::HostCantRead { .. } => EncryptionBadge::of(false, Some(true)),
+        }
+    }
 }
 
 /// The canvas's encryption line for a chat on `host_id` (named
@@ -234,17 +276,17 @@ pub fn new_chat_encryption(
     }
 }
 
-/// The canvas line's text.
+/// The canvas line's text: said only when the chat will differ from the
+/// account's default (as its mark), and beside the owner's switch. A chat
+/// the default encrypts needs no line.
 pub fn new_chat_line(mode: &NewChatEncryption) -> Option<String> {
     match mode {
-        NewChatEncryption::Hidden => None,
-        NewChatEncryption::Encrypted | NewChatEncryption::Choice { on: true } => {
-            Some("End-to-end encrypted".into())
-        }
+        NewChatEncryption::Hidden | NewChatEncryption::Encrypted => None,
+        NewChatEncryption::Choice { on: true } => Some("End-to-end encrypted".into()),
         NewChatEncryption::Choice { on: false } => Some("Not encrypted".into()),
-        NewChatEncryption::HostCantRead { host } => {
-            Some(format!("{host} can't read encrypted chats yet"))
-        }
+        NewChatEncryption::HostCantRead { host } => Some(format!(
+            "Not encrypted. {host} can't read encrypted chats yet."
+        )),
     }
 }
 
@@ -263,7 +305,7 @@ pub fn pending_line(chat: &Chat, host_name: &str) -> Option<String> {
 /// An encrypted chat this device can't open yet: the transcript shows the
 /// locked notice instead of an empty page (§11).
 pub fn locked_here(chat: &Chat, state: Option<&EncryptionState>) -> bool {
-    chat.encrypted() && state.is_some_and(|s| s.synced && !s.key_held)
+    cypher_proto::chat_locked_here(chat.encrypted(), state)
 }
 
 pub const LOCKED_TITLE: &str = "Encrypted";

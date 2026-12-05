@@ -41,8 +41,9 @@ struct BotLine {
     /// list and the logo show it too.
     unread: bool,
     online: bool,
-    /// Its own chat is end-to-end encrypted (and with it its topics).
-    encrypted: bool,
+    /// Its own chat's encryption mark (its topics follow it), only where it
+    /// differs from the account's default.
+    mark: cypher_proto::EncryptionBadge,
 }
 
 /// What needs the owner, by kind ([`bot_needs`]), for the logo's tooltip.
@@ -322,7 +323,9 @@ fn bot_line(state: &crate::state::AppState, bot: &Bot, now: chrono::DateTime<Utc
         unread: chat.is_some_and(|c| c.is_user_facing())
             && chat_status == Some(ChatIndicator::Completed),
         online: state.device_online(&bot.host_device_id, now),
-        encrypted: chat.is_some_and(cypher_proto::Chat::encrypted),
+        mark: chat.map_or(cypher_proto::EncryptionBadge::None, |chat| {
+            cypher_proto::EncryptionBadge::for_chat(chat, state.encryption.as_ref())
+        }),
         bot: bot.clone(),
     }
 }
@@ -553,15 +556,15 @@ impl Shell {
                         .truncate()
                         .child(SharedString::from(transcript::single_line(&line.bot.name))),
                 )
-                // Its chat and topics are end-to-end encrypted.
-                .when(line.encrypted, |el| {
-                    el.child(
-                        icon(icons::LOCK)
-                            .size(px(10.0))
-                            .flex_none()
-                            .text_color(theme.text_muted.opacity(0.7)),
-                    )
-                })
+                // Its chat's (and topics') encryption mark, where it differs
+                // from the default; the trigger's own tooltip stays.
+                .children(super::super::render::encryption_mark(
+                    line.mark,
+                    "sidebar-logo-mark".into(),
+                    10.0,
+                    theme.text_muted.opacity(0.7),
+                    false,
+                ))
         });
         let badge = (waiting > 0).then(|| {
             let tip: SharedString = waiting_tip.into();
@@ -905,7 +908,7 @@ mod tests {
             },
             unread: false,
             online: true,
-            encrypted: false,
+            mark: cypher_proto::EncryptionBadge::None,
         }
     }
 
