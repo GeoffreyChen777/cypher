@@ -230,8 +230,9 @@ Not covered by a test: a push that arrives while the ChatRoom call is in flight 
 against a global set: ChatRoom `meta.owner` (new Worker-internal `GET /internal/probe`) or the
 `blob/` key's user → WorkOS memberships of any status ∪ the owner's TrustRoom subscribers
 (`GET /internal/subscribers`) → each `reg1/{org}/{owner}` (`GET /internal/chats`). Only
-`orphan` (owner's registries all read, chat neither live nor waiting for its wipe, idle 30
-days) is ever deleted. The trigger is an operator endpoint behind the `ORPHAN_SWEEP_SECRET`
+`orphan` (owner's registries all read, chat neither live nor waiting for its wipe, no other
+room-owning row owns it ([§5.1](#51-rooms-that-are-not-chats)), idle 30 days) is ever
+deleted. The trigger is an operator endpoint behind the `ORPHAN_SWEEP_SECRET`
 Worker secret. It is not a `workflow_dispatch`, because dry run → read → delete is interactive
 and pages through cursors. The facts below are what it was built from.
 
@@ -260,7 +261,7 @@ one (Worker-internal, like `/trust-head`).
 
 | Family | Keyed by |
 | --- | --- |
-| ChatRoom DO | chat id → `idFromName("chat2/{chatId}")` |
+| ChatRoom DO | chat id (or another doc id, [§5.1](#51-rooms-that-are-not-chats)) → `idFromName("chat2/{id}")`, `idFromName("e2e1/{id}")` |
 | `backup/chat2/{doId}/latest.json` | ChatRoom **DO id** |
 | `blob/{userId}/{chatId}/…` | **user id + chat id** |
 | `backup/{chatId}/latest.loro` | **chat id** (no user: delete only with confirmed ownership) |
@@ -278,3 +279,46 @@ one (Worker-internal, like `/trust-head`).
 `ChatWipes` (`apps/edge/src/registry/chat-wipes.ts`) is per registry room; a sweep that
 finds a tombstone without an entry can rely on the room's backfill or call the two
 functions directly.
+
+### 5.1 Rooms that are not chats
+
+The ChatRoom namespace holds every doc the engine syncs, not only chats: the doc host joins
+`chat2/{doc id}` (or `e2e1/{doc id}` once the doc's row is encrypted) for any doc it opens.
+An audit of the engine, the Edge and iOS on `500fb33b` (`DocHost::open` and
+`open_ephemeral` callers, `chat2_sync.rs` room choice, every `const KIND_…`) found two kinds
+of registry row that own such docs:
+
+- `chats`: a chat's own doc. Workspace chats, topics (`botSegments` point at a `chats`
+  row), threads, subagent and memory-pass sessions, and promoted side chats and forks are all
+  `chats` rows. Unpromoted side chats and forks are ephemeral (`open_ephemeral`: no room).
+- `memoryStores`: the store's doc (`mem-u-…`, `mem-p-…`, `mem-w-…`, `mem-r-…`,
+  `mem-rp-…`, [memory](memory.md)) and, since the [reclaim](memory-reclaim.md) archive, one
+  archive doc per store: the store id cut to 120 characters + `-archive`. The archive has no
+  row of its own. A store can be encrypted (its row's `e2e`), so it has an `e2e1` room too.
+
+No other kind owns a room: `sessions` share their chat's id; `bots`, `spaces`, `devices`,
+`customCommands` and the `bot…` records are rows only (plan bodies live in the workspace
+chat's doc). BotRoom, DeviceRoom, TrustRoom and RegistryRoom are other namespaces.
+
+The table is declared once, in
+[`protocol/vectors/room-owners-v1.json`](../../protocol/vectors/room-owners-v1.json):
+per kind, a `lifecycle` and the doc rules that name a row's doc ids from its id
+(`{}` = the id; `{maxChars: 120, suffix: "-archive"}` = the archive). The engine's copy is
+`crates/proto/src/rooms.rs` (`MemoryScope::archive_id` is built from its rule), the Edge's
+`apps/edge/src/registry/room-owners.ts`; both are tested against the file, and the engine's
+test fails when a declared `KIND_…` is in neither `kinds` nor `notRoomOwning`.
+
+- `chat` lifecycle (`chats` only): live → tombstone → deferred wipe ([§3](#3-the-wipe)).
+  `GET /internal/chats` keeps answering `live`, `deleted` and `wipes` for chats exactly as
+  before.
+- `kept` lifecycle (`memoryStores`): `GET /internal/chats` lists the doc ids of every row of
+  the kind, **live or tombstoned**, in a new `rooms` field (`{memoryStores: [...]}`). The sweep
+  matches them like chat ids, in every family, and classifies them `live`: never deleted.
+  Nothing deletes a memory store's cloud data today (no deferred wipe for stores), so the
+  sweep does not start: a tombstoned store keeps its rooms, as its row can be revived (user
+  and project store ids are deterministic, so recreating the scope reuses the id). Once a
+  tombstone is purged by the registry's 30-day GC its rooms are no longer known and read as
+  any unknown room would.
+
+A future kind of row whose docs sync through ChatRooms is added to the file and both
+tables; with `chat` lifecycle it would also need the deferred wipe taught about it.

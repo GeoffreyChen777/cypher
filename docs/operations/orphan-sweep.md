@@ -18,8 +18,10 @@ flowchart LR
   O -- no --> U["unverified"]
   O -- yes --> R{"all of the owner's registries read?"}
   R -- no --> U
-  R -- yes --> S{"chat in any of them"}
-  S -- live --> L["live"]
+  R -- yes --> K{"owned by another room-owning row?"}
+  K -- "yes (memory store, archive)" --> L["live"]
+  K -- no --> S{"chat in any of them"}
+  S -- live --> L
   S -- "tombstone, wipe queued or will be" --> P["pending-wipe"]
   S -- "absent, or its wipe finished" --> I{"idle 30 days, no socket?"}
   I -- no --> U
@@ -37,9 +39,13 @@ flowchart LR
 - **The owner's registries** are `reg1/{org}/{owner}` for every org from two sources: the
   owner's WorkOS memberships of any status (`active,inactive,pending`) and the registry rooms
   that subscribed to the owner's TrustRoom. Each registry answers a Worker-internal
-  `GET /internal/chats` with its live and tombstoned chat ids and its `chat_wipes` states. A
-  ChatRoom is matched by mapping each of those chat ids through `idFromName("chat2/{id}")`,
-  as routing does.
+  `GET /internal/chats` with its live and tombstoned chat ids, its `chat_wipes` states, and
+  in `rooms` the doc ids its other room-owning rows own (see [the known set](#the-known-set)).
+  A ChatRoom is matched by mapping each of those ids through `idFromName("chat2/{id}")` and
+  `idFromName("e2e1/{id}")`, as routing does.
+- **Every room-owning row counts.** A memory store's room, or its archive's, is `live`
+  whatever the state of its `memoryStores` row, in every family. Only chats go through the
+  live / tombstone / deferred-wipe rules.
 - **Never set difference against a global list.** The Edge has no index of users, so the
   sweep never compares against "all live chats everywhere". A missed user or room can only
   make a candidate `unverified` or unlisted. It can never make one `orphan`.
@@ -48,13 +54,38 @@ flowchart LR
   checks this again itself, inside the wipe (`x-cypher-wipe-quiet-since`), so a straggler
   that writes in the meantime keeps its room.
 
+## The known set
+
+More than chats sync through ChatRooms: every doc the engine syncs is a ChatRoom named after
+its id, and every such doc belongs to one registry row. The table of which row kinds own
+rooms, and which doc ids a row owns, is declared once in
+[`protocol/vectors/room-owners-v1.json`](../../protocol/vectors/room-owners-v1.json) and
+mirrored by the engine (`crates/proto/src/rooms.rs`) and the Edge
+(`apps/edge/src/registry/room-owners.ts`), each tested against the file:
+
+| Row kind | Doc ids a row owns | Lifecycle on the Edge |
+| --- | --- | --- |
+| `chats` | the chat id | live → tombstone → deferred wipe; the sweep reads `live`, `deleted`, `wipes` |
+| `memoryStores` | the store id (`mem-u-…`, `mem-p-…`, `mem-w-…`, `mem-r-…`, `mem-rp-…`) and its archive, the store id cut to 120 characters + `-archive` | kept: live or tombstoned, the sweep never deletes its rooms |
+
+Each doc id has two ChatRooms, `chat2/{id}` and `e2e1/{id}` (a memory store can be encrypted
+like a chat). `GET /internal/chats` answers `{seq, rowCount, live, deleted, wipes,
+backfilled, rooms}`; `rooms` is new and maps each kept kind to its doc ids, from live and
+tombstoned rows alike. `live`, `deleted` and `wipes` still mean chats only.
+
+**A new kind of row whose docs sync through ChatRooms goes into the table first.** The
+engine's test lists every registry row kind it declares (`const KIND_…`) and fails until the
+kind is in the file's `kinds` (it owns rooms) or `notRoomOwning` (it does not). The Edge's
+test fails until its copy of the table matches the file. A room-owning kind left out would
+read as orphans after the idle window.
+
 ## The categories
 
 | Category | Meaning | Deleted? |
 | --- | --- | --- |
 | `orphan` | Owner known, every registry of theirs read, none has the chat live or waiting for its wipe, idle for the window | yes, by `delete`, after checking it again |
 | `pending-wipe` | Tombstoned with a `pending` wipe entry, or with no entry in a registry that has not run its one-time backfill yet. The deferred wipe owns it. `delete` asks those registries to backfill, which is what their user's next request would do | no: the deferred wipe does it after its own 24 h grace |
-| `live` | Some registry of the owner has the chat live | never |
+| `live` | Some registry of the owner has the chat live, or a row of another room-owning kind (a memory store, live or tombstoned) owns the doc; the report's entry then carries `roomKind` | never |
 | `unverified` | Could not be proved orphaned; the reason says why | never |
 
 | `unverified` reason | What it means | What to do |
@@ -77,7 +108,9 @@ backups (`backup/registry/…`) are per user and are not swept.
 1. **The Worker with the sweep is deployed.** Merging to `main` runs
    `.github/workflows/deploy.yml` (`wrangler deploy` with the `CLOUDFLARE_API_TOKEN` repository
    secret). Wait for the run to finish green. The deferred wipe and its backfill ship in the
-   same deploy.
+   same deploy. **The deployed Worker must know [the known set](#the-known-set)**: a Worker
+   from before `cypher/sweep-rooms` reads only `chats` rows and lists every idle memory store
+   room and archive room as an orphan. Never run `delete` with one.
 2. **`WORKOS_API_KEY` is set on the Worker.** It already is: the `/auth/*` routes use it.
    Without it every candidate is `unverified (orgs-error)` and nothing can be deleted.
 3. **The operator secret.** One command generates it, saves it to
@@ -144,8 +177,11 @@ Check before deleting:
 
 - **`unverified` reasons.** A large `orgs-error` count means WorkOS failed. Fix that and
   dry-run again. Never delete around it.
-- **`live` count.** It should be about the number of chats in use. A count near zero while
-  orphans are large means the registries were not read properly. Stop there.
+- **`live` count.** It should be about the number of chats and memory stores in use. A
+  count near zero while orphans are large means the registries were not read properly. Stop
+  there.
+- **No `mem-` ids among the orphans.** `show` gives the chat id (doc id) where known; a
+  `mem-…` one there means the Worker does not know the room-owner table. Stop there.
 - **A few orphans from `show`.** Owners you recognise, `lastActivityAt` months old, no live
   chat of that owner among them.
 
@@ -258,7 +294,11 @@ nobody dials costs no requests.
   emptied with their alarms, the listed R2 keys gone. Live, pending-wipe and unverified data
   and other users' data stay. The unqueued tombstone gets queued, and a second dry run finds
   no orphans. A chat revived between dry run and delete, and a room written to in between,
-  are kept. An unverifiable candidate in a forged report is kept. A stale report is
+  are kept. An idle owner's memory store rooms and archive rooms, of a live and of a
+  tombstoned `memoryStores` row, come back `live` in `chat2` and `legacy` and survive a
+  delete run, while an unknown room of the same owner is an orphan and is deleted; the
+  registry's `/internal/chats` lists the stores' doc ids under `rooms`. An unverifiable
+  candidate in a forged report is kept. A stale report is
   refused. Paging resumes under a small subrequest budget and a small page limit, without
   gaps or duplicates, and operator-supplied ids work. The endpoint answers 404 with no
   secret and 401 with a wrong one. The internal paths refuse requests that carry the user
@@ -267,7 +307,12 @@ nobody dials costs no requests.
   limits, cursors, key parsing per family, the `backup/chat2/` and `backup/registry/`
   exclusion, resuming after a delimited prefix, registry merging (live anywhere wins,
   pending anywhere wins, a backfilled room's entry-less tombstone counts as gone),
-  classification, secret comparison, report aggregation.
+  classification (kept rooms are `live` by doc id and by DO id), secret comparison, report
+  aggregation.
+- `apps/edge/src/registry/room-owners.test.ts` and
+  `crates/proto/tests/room_owners_vectors.rs`: both tables match
+  `protocol/vectors/room-owners-v1.json`, the doc ids per row, the engine's memory store and
+  archive ids, and (Rust) every declared registry row kind is classified.
 - `apps/edge/src/index.test.ts`: `/ops/orphan-sweep*` answers 404 while the secret is unset
   or short and 401 on a missing or wrong one, without reaching auth or a room. The internal
   paths `/chat2/:id/internal/probe`, `/registry/:org/internal/chats` and
