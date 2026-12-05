@@ -25,7 +25,7 @@ extension DemoDataset: WorkspaceData {
                 cwd: cwd ?? space.path, branch: branch, checkoutId: nil,
                 config: config, lastMessagePreview: nil, lastMessageAt: nil,
                 createdAt: nowMs(), spaceId: space.id, lastSeenAt: nowMs(),
-                e2e: (encrypted ?? DemoDataset.e2eDemo) ? DemoDataset.demoE2E : nil))
+                e2e: (encrypted ?? DemoDataset.e2eDemoNewChatsEncrypted) ? DemoDataset.demoE2E : nil))
         return id
     }
 

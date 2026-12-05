@@ -986,14 +986,17 @@ Common to desktop (`crates/ui`) and iOS (`apps/ios`):
   Cypher server can't read this chat." / "Not end-to-end encrypted. Cloudflare and the
   Cypher server can read this chat." Unmarked chats are explained by the chat's own
   details (the desktop tab's tooltip: "… ‹host› and the model provider can." for every
-  encrypted chat) and Settings → Encryption. Until the device's encryption state loads,
-  nothing is marked. The new-session canvas follows the same rule for the chat it will
-  create. One rule, `cypher_proto::EncryptionBadge`, pinned by
+  encrypted chat; on iOS the chat header's lock, shown for every encrypted chat, whose tap
+  says the same) and Settings → Encryption. Until the device's encryption state loads
+  (iOS: until it has a key ring), nothing is marked. The new-session canvas follows the
+  same rule for the chat it will create. One rule, `cypher_proto::EncryptionBadge` (iOS
+  `EncryptionBadge` in `apps/ios/Cypher/Session/EncryptionBadge.swift`), pinned by
   `protocol/vectors/encryption-marks-v1.json`; the no-key notice below is separate and
   shows under either default.
 - **New chats**: follow the policy; the new-session canvas (desktop) and new session sheet
-  (iOS) show the lock and, while the policy is `plain` and the write path is on, an
-  "Encrypted" toggle for that chat.
+  (iOS) say nothing for a chat the encrypted default covers, the open lock and "Not
+  encrypted. ‹host› can't read encrypted chats yet." for one it can't, and, while the
+  policy is `plain` and the write path is on, an "Encrypted" toggle for that chat.
 - **"Encrypt this chat"** (chat menu) and "Encrypt this workspace" (workspace menu), with
   the confirmation of §9.3 and the progress "Encrypting… (step)" in the header.
 - **Settings → Encryption** (desktop `crates/ui/src/settings/encryption.rs`; iOS Account ›
@@ -1611,7 +1614,8 @@ waiting state ("Waiting for approval — approve on your desktop, or enter your 
 passphrase."), Encrypt New Chats with one line per blocking device under `auto`, Change /
 Check passphrase, each device's key state. Buttons are `NeedsCardButton` (the one decision
 height). Demo: `-demo -demo-e2e` (an encrypted and a locked chat, a fixed settings state),
-`-sheet encryption`.
+`-sheet encryption`; add `-demo-e2e-default` for an encrypted default (the marks turn: open
+locks on the plaintext chats).
 
 **Deviations and gaps.** The phone never rotates keys, re-signs policy or recovery
 records, or writes the `auto` default (desktops do); it reseals only chat titles (§6.2 for

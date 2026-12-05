@@ -9,8 +9,9 @@ import SwiftUI
 struct WorkspaceTitle: View {
     let bot: Bot
     let device: String
-    /// The workspace's chat (its current topic) is end-to-end encrypted.
-    var encrypted = false
+    /// The mark of the workspace's chat (its current topic) in its header
+    /// (`EncryptionBadge.forHeader`).
+    var encryption = EncryptionBadge.none
 
     var body: some View {
         HStack(spacing: 8) {
@@ -21,7 +22,7 @@ struct WorkspaceTitle: View {
                         .font(Theme.sans(13, weight: .medium))
                         .foregroundStyle(Theme.text)
                         .lineLimit(1)
-                    if encrypted { EncryptedHeaderMark(host: device) }
+                    EncryptedHeaderMark(badge: encryption, host: device)
                 }
                 Text("Workspace · \(device)")
                     .font(Theme.sans(10.5))

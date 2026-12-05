@@ -18,12 +18,21 @@ extension DemoDataset {
 
     static let e2eLockedChat = "chat-tabs"
 
+    /// `-demo-e2e-default` (with `-demo-e2e`): the account's default is
+    /// encrypted, so the marks turn (the plaintext chats carry the open
+    /// lock, the encrypted ones nothing).
+    static var e2eDemoDefaultEncrypted: Bool { ProcessInfo.processInfo.arguments.contains("-demo-e2e-default") }
+
     func markEncryptedForDemo() {
         guard Self.e2eDemo else { return }
         for ix in chats.indices where ["chat-picker", Self.e2eLockedChat].contains(chats[ix].id) {
             chats[ix].e2e = Self.demoE2E
         }
     }
+
+    /// What a demo chat created without the owner's choice is: the
+    /// default, when the demo shows encryption at all.
+    static var e2eDemoNewChatsEncrypted: Bool { e2eDemo && e2eStatus.newChatsEncrypted }
 
     static var e2eStatus: E2EStatus {
         let now = UInt64(max(0, nowMs()))
@@ -35,6 +44,11 @@ extension DemoDataset {
         status.publishedVersion = 1
         status.recoverySet = true
         status.synced = true
+        if e2eDemoDefaultEncrypted {
+            status.policy = E2EPolicyRecord(
+                v: 1, rev: 1, newChats: "encrypted", since: now - 86_400_000, by: "dev-mac", at: now - 86_400_000,
+                sig: "")
+        }
         status.readiness = E2EReadiness(
             ready: false, missing: [],
             blockers: [.init(device: "ios-7d21aa90", reason: "olderCypher", seenAt: now - 3 * 86_400_000)])

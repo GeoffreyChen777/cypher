@@ -50,6 +50,24 @@ extension AppModel {
         for store in sessionStores.values { store.reconsiderRoom() }
     }
 
+    /// This iPhone's encryption state, as Account › Encryption shows it: the
+    /// key ring's status (the demo's under `-demo-e2e`); nil while there is
+    /// no ring, and then no chat is marked.
+    var encryptionStatus: E2EStatus? {
+        if demo != nil { return DemoDataset.e2eDemo ? DemoDataset.e2eStatus : nil }
+        return config?.e2e?.status
+    }
+
+    /// The mark `chat` carries where chats are listed (EncryptionBadge).
+    func encryptionBadge(for chat: Chat) -> EncryptionBadge {
+        .forChat(chat, state: encryptionStatus)
+    }
+
+    /// The mark in `chat`'s own header (`EncryptionBadge.forHeader`).
+    func headerEncryptionBadge(for chat: Chat) -> EncryptionBadge {
+        .forHeader(chat, state: encryptionStatus)
+    }
+
     /// What a chat's encryption lets this phone do now, for its screen:
     /// `nil` when nothing stands in the way.
     func encryptionNotice(for chat: Chat, store: SessionStore?) -> EncryptionNotice? {

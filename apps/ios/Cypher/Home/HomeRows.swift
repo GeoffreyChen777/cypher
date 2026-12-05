@@ -187,11 +187,13 @@ struct ChatRow: View {
                         .foregroundStyle(Theme.text)
                         // Accessibility sizes leave room for ~2 words per line.
                         .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
-                    // Encrypted chats carry the quiet lock; plaintext ones
-                    // nothing (docs/design/e2e-chats.md §11).
-                    if chat.isEncrypted {
-                        EncryptedMark(size: 10)
-                            .accessibilityIdentifier("row-encrypted-\(chat.id)")
+                    // A quiet mark only where the chat's encryption differs
+                    // from the account's default (docs/design/e2e-chats.md
+                    // §11); its header and Account › Encryption say the rest.
+                    let badge = model.encryptionBadge(for: chat)
+                    if badge != .none {
+                        EncryptedMark(badge: badge, size: 10)
+                            .accessibilityIdentifier("row-\(badge.identifier)-\(chat.id)")
                     }
                 }
                 HStack(spacing: 6) {

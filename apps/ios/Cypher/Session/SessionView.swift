@@ -209,9 +209,8 @@ struct SessionView: View {
                         .foregroundStyle(Theme.text)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                    if chat.isEncrypted {
-                        EncryptedHeaderMark(host: model.deviceName(chat.deviceId))
-                    }
+                    EncryptedHeaderMark(
+                        badge: model.headerEncryptionBadge(for: chat), host: model.deviceName(chat.deviceId))
                 }
                 if let subtitle {
                     Text(subtitle)
@@ -314,7 +313,7 @@ struct SessionView: View {
         ToolbarItem(placement: .principal) {
             WorkspaceTitle(
                 bot: bot, device: model.deviceName(bot.hostDeviceId),
-                encrypted: chat.isEncrypted
+                encryption: model.headerEncryptionBadge(for: chat)
             )
             // The avatar's tile reads as part of Back without a gap as
             // wide as a session title's.

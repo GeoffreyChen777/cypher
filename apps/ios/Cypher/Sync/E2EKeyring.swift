@@ -293,8 +293,6 @@ struct E2EStatus: Equatable {
     var keyVersion: UInt32?
     var publishedVersion: UInt32 = 0
     var recoverySet = false
-    /// The verified policy says new chats are encrypted.
-    var newChatsEncrypted = false
     var policy: E2EPolicyRecord?
     var readiness = E2EReadiness(ready: false, missing: [], blockers: [])
     var devices: [E2EDeviceStatus] = []
@@ -302,6 +300,11 @@ struct E2EStatus: Equatable {
     var error: String?
 
     var keyHeld: Bool { keyVersion != nil }
+    /// The account's default for new chats is encrypted: the verified
+    /// policy record this device holds says so (sticky, §3.10). The record
+    /// decides, not the rollout switch or whether this device holds the key
+    /// (cypher_proto::EncryptionState::default_encrypted).
+    var newChatsEncrypted: Bool { policy?.newChats == "encrypted" }
     /// The write path is on (`manual` or `auto`).
     var writePath: Bool { switchValue != "off" }
 }
@@ -798,7 +801,6 @@ final class E2EKeyring {
         next.error = lastError
         next.keyVersion = cache.ring.newest?.version
         next.policy = policy
-        next.newChatsEncrypted = newChatsEncrypted
         guard let snapshot else {
             next.phase = source?.isPairedMember == false ? .unpaired : .unknown
             if status != next { status = next }

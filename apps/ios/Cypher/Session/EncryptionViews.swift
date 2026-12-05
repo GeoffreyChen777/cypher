@@ -1,6 +1,7 @@
 // End-to-end encryption on a chat's screens (docs/design/e2e-chats.md §11):
-// the quiet lock mark in neutral ink (list rows, the chat header, the new
-// session sheet), the header's explanation, the notices that stand in for
+// the quiet marks in neutral ink (list rows, the chat header, the new
+// session sheet; which one a chat carries is EncryptionBadge), the header's
+// explanation, the notices that stand in for
 // the composer while this iPhone can't read or write the chat, the recovery
 // passphrase sheet and "Encrypt this chat". E2EKeyring does the work.
 
@@ -21,8 +22,22 @@ enum EncryptionNotice: Equatable {
 }
 
 enum EncryptionText {
+    /// What an encrypted chat is (the lock's label).
+    static let encrypted = "End-to-end encrypted. Cloudflare and the Cypher server can't read this chat."
+    /// What a plaintext chat is under an encrypted default (the open lock's
+    /// label): the same sentence turned, information rather than a warning.
+    static let plaintext = "Not end-to-end encrypted. Cloudflare and the Cypher server can read this chat."
+
+    /// The header lock's explanation, with who else reads the chat.
     static func popover(host: String) -> String {
-        "End-to-end encrypted. Cloudflare and the Cypher server can't read this chat. \(host) and the model provider can."
+        "\(encrypted) \(host) and the model provider can."
+    }
+
+    /// The new session sheet's line for a chat the encrypted default can't
+    /// cover: `who` (its host, or this iPhone without the key) can't read
+    /// encrypted chats.
+    static func newChatPlain(_ who: String) -> String {
+        "Not encrypted. \(who) can't read encrypted chats yet."
     }
 
     static let locked = "Encrypted. Waiting for one of your devices to share the key."
@@ -37,42 +52,54 @@ enum EncryptionText {
     static let explainedKey = "e2eEncryptExplained"
 }
 
-/// The lock mark: a small glyph in neutral ink, never the accent.
+/// A chat's encryption mark (EncryptionBadge): a small glyph in neutral
+/// ink, never the accent or a warning colour; nothing for `.none`.
 struct EncryptedMark: View {
+    var badge: EncryptionBadge = .encrypted
     var size: CGFloat = 11
 
     var body: some View {
-        Image(systemName: "lock.fill")
-            .font(.system(size: size, weight: .semibold))
-            .foregroundStyle(Theme.textMuted)
-            .accessibilityLabel("End-to-end encrypted")
+        if let symbol = badge.symbol {
+            Image(systemName: symbol)
+                .font(.system(size: size, weight: .semibold))
+                .foregroundStyle(Theme.textMuted)
+                .accessibilityLabel(badge.explanation ?? "")
+        }
     }
 }
 
-/// The chat header's lock: a tap says what it means.
+/// The chat header's mark (`EncryptionBadge.forHeader`): a tap says what it
+/// means.
 struct EncryptedHeaderMark: View {
+    let badge: EncryptionBadge
     let host: String
     @State private var shown = false
 
     var body: some View {
-        Button {
-            shown = true
-        } label: {
-            EncryptedMark(size: 10)
-                .frame(minWidth: 22, minHeight: 22)
-                .contentShape(Rectangle())
+        if badge != .none {
+            Button {
+                shown = true
+            } label: {
+                EncryptedMark(badge: badge, size: 10)
+                    .frame(minWidth: 22, minHeight: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("chat-\(badge.identifier)-mark")
+            .popover(isPresented: $shown) {
+                explanation
+            }
         }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("chat-encrypted-mark")
-        .popover(isPresented: $shown) {
-            Text(EncryptionText.popover(host: host))
-                .font(Theme.sans(13, relativeTo: .footnote))
-                .foregroundStyle(Theme.text)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 280, alignment: .leading)
-                .padding(14)
-                .presentationCompactAdaptation(.popover)
-        }
+    }
+
+    private var explanation: some View {
+        Text(badge == .encrypted ? EncryptionText.popover(host: host) : EncryptionText.plaintext)
+            .font(Theme.sans(13, relativeTo: .footnote))
+            .foregroundStyle(Theme.text)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: 280, alignment: .leading)
+            .padding(14)
+            .presentationCompactAdaptation(.popover)
     }
 }
 
@@ -348,10 +375,12 @@ private struct EncryptChatPrompt: ViewModifier {
 
 // MARK: New chats
 
-/// The new session sheet's line on encryption: the lock when the new chat
-/// will be encrypted; while the account's default is plaintext and the
-/// write path is on, a switch for this chat; and why it can't be when the
-/// host can't read encrypted chats (§10.2).
+/// The new session sheet's line on encryption, said only where the chat
+/// will differ from the account's default, with that chat's mark
+/// (EncryptionBadge): under a plaintext default with the write path on, a
+/// switch to encrypt this chat; under an encrypted default nothing, unless
+/// the chat can't be encrypted: then the open lock and why (its host, or
+/// this iPhone without the key, can't read encrypted chats, §10.2).
 struct NewChatEncryptionRow: View {
     @Environment(AppModel.self) private var model
     let host: String
@@ -362,24 +391,15 @@ struct NewChatEncryptionRow: View {
         if let state {
             HStack(spacing: 8) {
                 switch state {
-                case .encrypted(let toggleable):
-                    if toggleable {
-                        Toggle(isOn: Binding(get: { choice ?? defaultOn }, set: { choice = $0 })) {
-                            label("Encrypted")
-                        }
-                        .toggleStyle(.switch)
-                        .fixedSize()
-                    } else {
-                        label("Encrypted")
-                    }
-                case .plainOffer:
+                case .choice:
+                    // The switch carries the mark the chat gets when on.
                     Toggle(isOn: Binding(get: { choice ?? false }, set: { choice = $0 })) {
-                        label("Encrypted")
+                        label("Encrypted", .of(chatEncrypted: true, defaultEncrypted: false))
                     }
                     .toggleStyle(.switch)
                     .fixedSize()
-                case .hostCantRead:
-                    label("\(model.deviceName(host)) can't read encrypted chats yet")
+                case .cantEncrypt(let who):
+                    label(EncryptionText.newChatPlain(who), .of(chatEncrypted: false, defaultEncrypted: true))
                 }
                 Spacer(minLength: 0)
             }
@@ -390,34 +410,36 @@ struct NewChatEncryptionRow: View {
     }
 
     private enum RowState {
-        /// The new chat will be encrypted; whether the owner can turn it off.
-        case encrypted(toggleable: Bool)
         /// The default is plaintext: offer encryption for this chat.
-        case plainOffer
-        case hostCantRead
-    }
-
-    private var defaultOn: Bool {
-        if model.demo != nil { return DemoDataset.e2eDemo }
-        return model.config?.e2e?.newChatsEncrypted ?? false
+        case choice
+        /// The default encrypts, but `who` can't read encrypted chats: the
+        /// chat is created plaintext.
+        case cantEncrypt(String)
     }
 
     private var state: RowState? {
         if model.demo != nil {
-            return DemoDataset.e2eDemo ? (choice ?? true ? .encrypted(toggleable: true) : .plainOffer) : nil
+            guard DemoDataset.e2eDemo else { return nil }
+            return DemoDataset.e2eStatus.newChatsEncrypted ? nil : .choice
         }
-        guard let keyring = model.config?.e2e, keyring.status.phase == .on else { return nil }
-        let can = keyring.canEncryptNewChat(on: host)
-        if keyring.newChatsEncrypted {
-            return can ? ((choice ?? true) ? .encrypted(toggleable: true) : .plainOffer) : .hostCantRead
+        guard let keyring = model.config?.e2e else { return nil }
+        let status = keyring.status
+        guard status.writePath else { return nil }
+        let can = status.phase == .on && keyring.canEncryptNewChat(on: host)
+        if status.newChatsEncrypted {
+            if can { return nil }
+            switch status.phase {
+            case .on: return .cantEncrypt(model.deviceName(host))
+            case .waitingForKey: return .cantEncrypt("This iPhone")
+            default: return nil
+            }
         }
-        guard can else { return nil }
-        return (choice ?? false) ? .encrypted(toggleable: true) : .plainOffer
+        return can ? .choice : nil
     }
 
-    private func label(_ text: String) -> some View {
+    private func label(_ text: String, _ badge: EncryptionBadge) -> some View {
         HStack(spacing: 6) {
-            EncryptedMark(size: 11)
+            EncryptedMark(badge: badge, size: 11)
             Text(text)
                 .font(Theme.sans(13, relativeTo: .footnote))
                 .foregroundStyle(Theme.textMuted)
