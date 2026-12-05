@@ -28,6 +28,7 @@
  */
 import { ChatWipes } from "./chat-wipes";
 import { applyOp, validateOp, type Op, type Row } from "./registry-core";
+import { KEPT_ROOM_KINDS, roomDocIds } from "./room-owners";
 import { AUTH_USER_HEADER, type Env } from "../env";
 import { Notifications } from "../notifications/notifications";
 
@@ -578,7 +579,9 @@ export class RegistryRoom implements DurableObject {
    * client and is refused.
    *
    * - `GET /internal/chats`: live and tombstoned `chats` ids and every
-   *   `chat_wipes` state. Read-only.
+   *   `chat_wipes` state, and in `rooms` the doc ids every other
+   *   room-owning row owns (room-owners.ts; live and tombstoned rows alike),
+   *   by kind. Read-only.
    * - `POST /internal/backfill {userId}`: queue the deferred wipe of every
    *   tombstone that has no entry yet — what this room's next authed request
    *   would do anyway (`ChatWipes.backfill`), for users who never return. */
@@ -591,10 +594,16 @@ export class RegistryRoom implements DurableObject {
       for (const raw of this.ctx.storage.sql.exec("SELECT id, deleted FROM rows WHERE kind = 'chats'")) {
         ((raw.deleted as number) === 1 ? deleted : live).push(raw.id as string);
       }
+      const rooms: Record<string, string[]> = {};
+      if (KEPT_ROOM_KINDS.length > 0) {
+        const marks = KEPT_ROOM_KINDS.map(() => "?").join(", ");
+        const kept = this.ctx.storage.sql.exec(`SELECT kind, id FROM rows WHERE kind IN (${marks}) ORDER BY kind, id`, ...KEPT_ROOM_KINDS);
+        for (const raw of kept) (rooms[raw.kind as string] ??= []).push(...roomDocIds(raw.kind as string, raw.id as string));
+      }
       const rowCount = [...this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM rows")][0]?.n as number;
       return json({
         seq: this.seq(), rowCount, live, deleted, wipes: this.wipes.states(),
-        backfilled: this.getMeta("chatWipeBackfill") === "1"
+        backfilled: this.getMeta("chatWipeBackfill") === "1", rooms
       });
     }
     if (request.method !== "POST") return json({ error: "method not allowed" }, 405);

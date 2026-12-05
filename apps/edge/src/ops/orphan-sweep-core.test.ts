@@ -11,6 +11,7 @@ import {
   emptyTallies,
   encodeCursor,
   idleCutoff,
+  knownDocIds,
   MAX_LIMIT,
   mergeRegistries,
   newRunId,
@@ -164,6 +165,28 @@ describe("orphan sweep: classification", () => {
     expect(classifyRoom(owner, "d-wiped", map, true)).toEqual({ category: "orphan", chatId: "tomb-wiped" });
     expect(classifyRoom(owner, "d-unknown", map, true)).toEqual({ category: "orphan" });
     expect(classifyRoom(owner, "d-unknown", map, false)).toEqual({ category: "unverified", reason: "recent-activity" });
+  });
+  it("keeps the rooms of every other room-owning row, live or tombstoned, in every family", () => {
+    // An idle owner whose registries hold a memory store in o1 and a
+    // tombstoned one in o2 (as `GET /internal/chats` reports them).
+    const withStores = mergeRegistries([
+      { org: "o1", chats: view({ live: ["c-live"], rooms: { memoryStores: ["mem-p-s1", "mem-p-s1-archive"] } }) },
+      { org: "o2", chats: view({ rooms: { memoryStores: ["mem-u-k", "mem-u-k-archive"] } }) }
+    ]);
+    expect([...knownDocIds(withStores)].sort()).toEqual(["c-live", "mem-p-s1", "mem-p-s1-archive", "mem-u-k", "mem-u-k-archive"]);
+    for (const id of ["mem-p-s1", "mem-p-s1-archive", "mem-u-k", "mem-u-k-archive"]) {
+      expect(chatStatus(withStores, id)).toBe("live");
+      // legacy and tool-blobs classify by doc id …
+      expect(classifyChat(withStores, id, true)).toEqual({ category: "live", chatId: id, roomKind: "memoryStores" });
+      // … chat2 by DO id through the same known set.
+      expect(classifyRoom(withStores, `do-${id}`, new Map([[`do-${id}`, id]]), true))
+        .toEqual({ category: "live", chatId: id, roomKind: "memoryStores" });
+    }
+    // An unknown room of the same owner is still an orphan once idle.
+    expect(classifyRoom(withStores, "do-x", new Map([["do-mem-p-s1", "mem-p-s1"]]), true)).toEqual({ category: "orphan" });
+    expect(classifyChat(withStores, "mem-p-other", true)).toEqual({ category: "orphan", chatId: "mem-p-other" });
+    // A registry answer from before `rooms` existed reads as none.
+    expect(mergeRegistries([{ org: "o", chats: view({}) }]).kept.size).toBe(0);
   });
   it("puts the idle cutoff minIdleDays before now", () => {
     expect(idleCutoff(100 * 86_400_000, 30)).toBe(70 * 86_400_000);
