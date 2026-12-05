@@ -78,7 +78,8 @@ async fn device_at(
         .write(&keys.to_bytes())
         .unwrap();
     let registry = Arc::new(HarnessRegistry::new());
-    let config = EdgeConfig::with_static_token(edge.url(), format!("{USER}@{ORG}"));
+    let config =
+        EdgeConfig::with_static_token(edge.url(), format!("{USER}@{ORG}")).with_device(&id);
     let core = support::test_engine(|| {
         EngineCore::assemble_with_identity(
             &data,
@@ -467,8 +468,25 @@ async fn a_conversion_survives_a_crash_after_every_state_and_leaves_no_plaintext
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cancelling_before_the_switch_leaves_the_chat_plaintext_and_e2e1_empty() {
+    cancel_before_the_switch(None).await;
+}
+
+/// The cancelling device hears of the chat only after the host has halted
+/// (a loaded machine): it cancels once it sees the request, and the cancel
+/// lands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_from_a_device_that_hears_of_the_chat_late_still_lands() {
+    cancel_before_the_switch(Some(Duration::from_secs(1))).await;
+}
+
+/// A converts a chat and halts after seeding `e2e1`; B cancels. With
+/// `b_late`, the registry reaches B that late.
+async fn cancel_before_the_switch(b_late: Option<Duration>) {
     let edge = MockEdge::start().await;
     let (a, b, rig) = pair(&edge, fast(Some(Step::Seeded))).await;
+    if let Some(late) = b_late {
+        edge.delay_registry_to("dev-b", late);
+    }
     let chat = "c-cancel";
     a.core
         .workspace
@@ -494,11 +512,21 @@ async fn cancelling_before_the_switch_leaves_the_chat_plaintext_and_e2e1_empty()
         edge.room_has_checkpoint(&format!("e2e1/{chat}")),
         "the seed"
     );
-    // The owner cancels (any device); the host comes back and undoes it.
-    b.core
-        .workspace
-        .set_chat_encrypt_requested(chat, None)
-        .unwrap();
+    // The owner cancels (any device that shows the request: a device
+    // without the row yet writes nothing); the host comes back and undoes
+    // it.
+    wait_for(
+        || b.core.workspace.encrypt_requested(chat),
+        "B sees the request",
+    )
+    .await;
+    assert!(
+        b.core
+            .workspace
+            .set_chat_encrypt_requested(chat, None)
+            .unwrap(),
+        "B's cancel was written"
+    );
     wait_for(
         || !a.core.workspace.encrypt_requested(chat),
         "A sees the cancel",

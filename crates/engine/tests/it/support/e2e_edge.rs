@@ -296,8 +296,12 @@ pub struct MockEdge {
     pub r2: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     pub registry: MockRegistryServer,
     pub trust: Arc<TrustRoom>,
+    registry_delays: RegistryDelays,
     task: tokio::task::JoinHandle<()>,
 }
+
+/// Per device: how late the registry's bytes reach it (none by default).
+type RegistryDelays = Arc<Mutex<HashMap<String, std::time::Duration>>>;
 
 impl Drop for MockEdge {
     fn drop(&mut self) {
@@ -312,7 +316,9 @@ impl MockEdge {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let rooms: Arc<Mutex<HashMap<String, Room>>> = Arc::default();
+        let registry_delays = RegistryDelays::default();
         let accept_rooms = rooms.clone();
+        let accept_delays = registry_delays.clone();
         let task = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
@@ -320,8 +326,9 @@ impl MockEdge {
                 };
                 let rooms = accept_rooms.clone();
                 let registry_addr = registry_addr.clone();
+                let delays = accept_delays.clone();
                 tokio::spawn(async move {
-                    let _ = serve(stream, rooms, registry_addr).await;
+                    let _ = serve(stream, rooms, registry_addr, delays).await;
                 });
             }
         });
@@ -331,8 +338,20 @@ impl MockEdge {
             r2: Arc::default(),
             registry,
             trust: Arc::default(),
+            registry_delays,
             task,
         }
+    }
+
+    /// Make the registry slow towards `device`: from now on every byte the
+    /// registry sends it arrives `delay` late (on sockets already open
+    /// too); what it sends the registry is not delayed. A peer that hasn't
+    /// received a row yet, as on a loaded machine.
+    pub fn delay_registry_to(&self, device: &str, delay: std::time::Duration) {
+        self.registry_delays
+            .lock()
+            .unwrap()
+            .insert(device.to_string(), delay);
     }
 
     /// The Edge base URL (`http://…`).
@@ -468,6 +487,7 @@ async fn serve(
     mut stream: TcpStream,
     rooms: Arc<Mutex<HashMap<String, Room>>>,
     registry_addr: String,
+    registry_delays: RegistryDelays,
 ) -> std::io::Result<()> {
     // Peek the request head to route: the WebSocket handshake needs the
     // bytes still in the socket.
@@ -494,9 +514,9 @@ async fn serve(
     let upgrade = head.to_ascii_lowercase().contains("upgrade: websocket");
     let path = target.split('?').next().unwrap_or("").to_string();
     if upgrade && path.starts_with("/registry/") {
-        let mut upstream = TcpStream::connect(&registry_addr).await?;
-        tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
-        return Ok(());
+        let upstream = TcpStream::connect(&registry_addr).await?;
+        let device = query_param(&target, "device").unwrap_or_default();
+        return proxy_registry(stream, upstream, registry_delays, device).await;
     }
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     if upgrade && parts.len() == 3 && parts[2] == "ws" {
@@ -646,6 +666,47 @@ async fn serve(
         }
         _ => respond(&mut stream, 404, &[], br#"{"error":"not_found"}"#).await,
     }
+}
+
+/// The registry socket, byte for byte. What the registry sends `device`
+/// goes through a delay line: each chunk is due its delay after it was
+/// read (latency, not throughput, so a slow peer still keeps up).
+async fn proxy_registry(
+    client: TcpStream,
+    upstream: TcpStream,
+    delays: RegistryDelays,
+    device: String,
+) -> std::io::Result<()> {
+    let (mut client_read, mut client_write) = client.into_split();
+    let (mut upstream_read, mut upstream_write) = upstream.into_split();
+    let up = async {
+        tokio::io::copy(&mut client_read, &mut upstream_write).await?;
+        upstream_write.shutdown().await
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let read_down = async move {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            let n = upstream_read.read(&mut buf).await?;
+            if n == 0 {
+                return Ok::<_, std::io::Error>(());
+            }
+            let delay = delays.lock().unwrap().get(&device).copied();
+            let due = tokio::time::Instant::now() + delay.unwrap_or_default();
+            if tx.send((due, buf[..n].to_vec())).is_err() {
+                return Ok(());
+            }
+        }
+    };
+    let write_down = async {
+        while let Some((due, bytes)) = rx.recv().await {
+            tokio::time::sleep_until(due).await;
+            client_write.write_all(&bytes).await?;
+        }
+        client_write.shutdown().await
+    };
+    tokio::try_join!(up, read_down, write_down)?;
+    Ok(())
 }
 
 async fn serve_socket(
