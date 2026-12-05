@@ -108,10 +108,11 @@ impl MemoryScope {
 
     /// The store's archive doc (and sync room) id: notes a reclaim moved
     /// out of the store, never in a prompt and not counted toward its
-    /// target ([`MemoryStore::archive_files`]).
+    /// target ([`MemoryStore::archive_files`]). Named by the store row's
+    /// second room rule ([`crate::rooms::MEMORY_ARCHIVE`]), so the Edge's
+    /// orphan sweep knows the room is the store's.
     pub fn archive_id(&self, user_key: &str) -> String {
-        let store: String = self.store_id(user_key).chars().take(120).collect();
-        format!("{store}-archive")
+        crate::rooms::MEMORY_ARCHIVE.apply(&self.store_id(user_key))
     }
 
     /// The root this store has in a run's memory paths when it is its own

@@ -29,6 +29,7 @@ mod memory;
 pub mod motion;
 mod notice;
 mod plan_body;
+pub mod rooms;
 pub mod scratch;
 mod session_fork;
 mod session_migration;
