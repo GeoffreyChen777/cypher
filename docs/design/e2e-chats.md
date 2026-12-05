@@ -978,25 +978,58 @@ settings say "Questions to other people's workspaces aren't end-to-end encrypted
 Common to desktop (`crates/ui`) and iOS (`apps/ios`):
 
 - **Encryption mark** (§15 Q15, decided 2026-12-05): a chat is marked only when its
-  encryption differs from the account's default (the policy record, §3.10). Under a
-  plaintext default encrypted chats carry a small lock; under an encrypted default
-  plaintext chats carry the open lock instead and encrypted ones nothing. Both glyphs in
-  neutral ink (not the accent colour, not a warning colour), in the sidebar / Home rows,
-  the tab and the workspace picker; tooltips "End-to-end encrypted. Cloudflare and the
-  Cypher server can't read this chat." / "Not end-to-end encrypted. Cloudflare and the
-  Cypher server can read this chat." Unmarked chats are explained by the chat's own
-  details (the desktop tab's tooltip: "… ‹host› and the model provider can." for every
-  encrypted chat; on iOS the chat header's lock, shown for every encrypted chat, whose tap
-  says the same) and Settings → Encryption. Until the device's encryption state loads
-  (iOS: until it has a key ring), nothing is marked. The new-session canvas follows the
-  same rule for the chat it will create. One rule, `cypher_proto::EncryptionBadge` (iOS
-  `EncryptionBadge` in `apps/ios/Cypher/Session/EncryptionBadge.swift`), pinned by
+  encryption differs from the account's default, which is the policy record this device
+  has verified (§3.10; not the rollout switch, not whether this device holds the key).
+  Under a plaintext default encrypted chats carry a small lock; under an encrypted default
+  plaintext chats carry the open lock instead and encrypted ones nothing. A chat being
+  converted or with a request pending counts as plaintext until it is `on`. Both glyphs in
+  neutral ink (not the accent colour, not a warning colour); desktop the outline icons
+  `lock` / `lock-open`, iOS the SF Symbols `lock.fill` / `lock.open`. Tooltips (iOS:
+  accessibility labels) "End-to-end encrypted. Cloudflare and the Cypher server can't read
+  this chat." / "Not end-to-end encrypted. Cloudflare and the Cypher server can read this
+  chat." Where the mark shows:
+  - desktop: the sidebar row (beside the pin; the glyph explains itself on hover), the tab
+    (the tab's own tooltip explains), the workspace's tag in the sidebar header (its own
+    chat's mark; its topics follow it; the picker's menu rows carry none), and the
+    new-session canvas line for the chat it will create (below);
+  - iOS: the Home rows, and the chat header and the workspace title by a header rule of
+    their own (`EncryptionBadge.forHeader`): the header is the chat's own details, so it
+    keeps the lock on **every** encrypted chat, under either default, and shows the open
+    lock only where the chat differs from the default; a tap explains either. The desktop
+    has no chat header; its tab shows only the listed mark, and the tab's tooltip carries
+    the details instead ("… ‹host› and the model provider can." for every encrypted chat,
+    the plaintext sentence only where the chat differs).
+
+  Unmarked chats are explained by those details and by Settings → Encryption. **Not
+  loaded → no mark**: until the device's encryption state is known (desktop: before
+  `WatchEncryptionState`'s first frame, or never on an engine that doesn't serve it; iOS:
+  while there is no key ring, e.g. signed out) nothing is marked, rather than a mark that
+  may vanish a moment later. A device that holds no verified policy record (one outside
+  the device group, which has no chain to verify it against) reads the default as
+  plaintext, so it marks encrypted chats with the lock even where the account's default is
+  encrypted. One rule, `cypher_proto::EncryptionBadge` (iOS `EncryptionBadge` in
+  `apps/ios/Cypher/Session/EncryptionBadge.swift`), pinned by
   `protocol/vectors/encryption-marks-v1.json`; the no-key notice below is separate and
   shows under either default.
-- **New chats**: follow the policy; the new-session canvas (desktop) and new session sheet
-  (iOS) say nothing for a chat the encrypted default covers, the open lock and "Not
-  encrypted. ‹host› can't read encrypted chats yet." for one it can't, and, while the
-  policy is `plain` and the write path is on, an "Encrypted" toggle for that chat.
+- **New chats**: follow the policy. The new-session canvas (desktop) and new session sheet
+  (iOS) say something only where the chat will differ from the default:
+  - encrypted default, the host can encrypt: nothing (no line, no switch);
+  - encrypted default, the host can't (an older Cypher, or a host without the key; iOS also
+    "This iPhone" while the phone waits for the key): the open lock and "Not encrypted.
+    ‹host› can't read encrypted chats yet.", and the chat is created plaintext;
+  - plaintext default with the write path on and a host that can encrypt: a switch for that
+    chat. Desktop: "Not encrypted" while off, the lock and "End-to-end encrypted" once on.
+    iOS: a standard toggle labelled with the lock and "Encrypted" (the label shows the
+    mark the chat gets when on, whether on or off).
+
+  There is no per-chat "off" switch under an encrypted default on either client (the
+  desktop never had one; iOS dropped its own on 2026-12-05). A plaintext chat created after
+  the policy's `since` is exactly what §3.10's downgrade check treats as suspect on every
+  other device ("This chat's encryption couldn't be confirmed" until the host answers),
+  so an opt-out would have made the owner's own choice look like an attack. Under an
+  encrypted default a plaintext chat now arises only from a host that can't encrypt (above)
+  or from before the default; to get one otherwise, the owner turns "Encrypt new chats"
+  off.
 - **"Encrypt this chat"** (chat menu) and "Encrypt this workspace" (workspace menu), with
   the confirmation of §9.3 and the progress "Encrypting… (step)" in the header.
 - **Settings → Encryption** (desktop `crates/ui/src/settings/encryption.rs`; iOS Account ›
@@ -1450,7 +1483,8 @@ across sessions.
 ### Step 4: clients
 
 - Desktop: Settings → Encryption (`crates/ui/src/settings/encryption.rs`), device key status
-  in `settings/devices.rs`, the lock mark (sidebar row, chat header, new-session canvas),
+  in `settings/devices.rs`, the encryption mark (sidebar row, tab, workspace tag,
+  new-session canvas; §11),
   "Encrypt this chat" / "Encrypt this workspace" menus, the `DeviceKey` Needs you item
   (`shell/bots/needs.rs`), error notices in the transcript, passphrase dialogs.
 - iOS: `ChatRoomClient.swift`, `SessionStore.swift`, `DocDisk.swift`, `RoomLedger.swift`,
@@ -1469,7 +1503,7 @@ written back by the chat writers:
 | `encryption` | Row | Clients show |
 |---|---|---|
 | absent | no `e2e`, no `encryptRequestedAt` | nothing |
-| `"on"` | `e2e.state = "on"` | the lock |
+| `"on"` | `e2e.state = "on"` | the lock (since 2026-12-05 only where it differs from the account's default, §11) |
 | `"converting"` | `e2e.state = "converting"` | "Encrypting…" |
 | `"requested"` | `encryptRequestedAt` set, no `e2e` | "Encryption requested" |
 
@@ -1499,8 +1533,8 @@ unit-tested; commit `b76fb307`):
 | Settings → Encryption (`settings/encryption.rs`) | Status: title + one line ("This device holds the key.", "… doesn't have the key yet …", "… isn't paired with your others yet …"). Off: **Turn on encryption** opens one dialog that sets the recovery passphrase with it (typed twice or **Suggest one**, shown once as a copyable code; the engine's 12-character rule via `cypher_e2e::recovery::validate`). On: Recovery passphrase (**Check** = `UnlockEncryption`, **Change**/**Set**), **Encrypt new chats** switch (`SetNewChatsEncrypted`; shown only while the switch isn't `off`) with one line per device that blocks the default (§8.2 wording, devices outside the group named from their registry row), **Rotate keys**. Locked (member): **Unlock with recovery passphrase**. Wrong passphrase: the engine's "That passphrase doesn't open your keys." under the field |
 | Settings → Devices | each row's key standing in its meta line (lock glyph, neutral ink): "Reads encrypted chats", "Waiting for the key", "Can't read encrypted chats", "Older Cypher: can't read encrypted chats", "Not in your device group"; **Allow** (`AllowDeviceKey`) on a receive-only member when this device may hand out the key |
 | Needs you | `Need::DeviceKey(device)` (a UI-side need, not `cypher_proto::NeedsYou`: it is account state, not a workspace record) on every workspace's card while a receive-only member lacks the key and this device can allow it: **Not now** (puts it off for this run of the app) / **Allow**. Counted once in the logo's "other workspaces" tally |
-| Lock mark | neutral ink: sidebar row (beside the pin), tab (its tooltip adds "End-to-end encrypted. Cloudflare and the Cypher server can't read this chat. ‹host› and the model provider can."), the workspace's tag in the sidebar (its own chat's mark; topics follow it) |
-| New-session canvas | under the target selectors: the lock and "End-to-end encrypted" when the account default encrypts; an "Encrypted" switch while the default is plaintext and the write path is on; "‹host› can't read encrypted chats yet" when the default encrypts but the host can't (then `createChat {encrypted:false}`). `createChat` carries what the canvas showed |
+| Encryption mark | (as revised by the lock-mark follow-up, 2026-12-05; §11, §15 Q15) only where the chat differs from the account's default: the lock (encrypted under a plaintext default) or the open lock `lock-open` (plaintext under an encrypted default), neutral ink, via `shell::render::encryption_mark` from `cypher_proto::EncryptionBadge`: the sidebar row (beside the pin; the glyph's own tooltip, "End-to-end encrypted. Cloudflare and the Cypher server can't read this chat." / "Not end-to-end encrypted. Cloudflare and the Cypher server can read this chat."), the tab (the tab's tooltip adds "End-to-end encrypted. … ‹host› and the model provider can." for every encrypted chat, marked or not, and the plaintext sentence where the chat differs: `encryption::tab_explanation`), the workspace's tag in the sidebar header (its own chat's mark; topics follow it). Nothing before `WatchEncryptionState`'s first frame |
+| New-session canvas | under the target selectors, only where the chat will differ from the default (`NewChatEncryption::mark`): an encrypted default whose host can encrypt shows nothing; an "Encrypted" switch while the default is plaintext and the write path is on ("Not encrypted" while off, the lock and "End-to-end encrypted" once on); the open lock and "Not encrypted. ‹host› can't read encrypted chats yet." when the default encrypts but the host can't (then `createChat {encrypted:false}`). `createChat` carries what the canvas showed |
 | Menus | chat row: **Encrypt this chat…** (not on workspace chats or children); workspace tag: **Encrypt this workspace…**, which is `encryptChat` on the workspace's own chat (no `bots` request field: step 5 treats a request on `bots.chatId` as the whole workspace, §9.4). Both open a one-time explanation naming each device on an older Cypher. While requested: **Cancel encryption** (`cancelEncryptChat`) and the strip under the transcript says "Encryption requested. ‹host› encrypts it once it can convert chats." ("Encrypting…" while converting; step 5 reworded it and offers Cancel while converting too) |
 | A chat this device can't open | instead of an empty transcript: the lock, "Encrypted", "Waiting for one of your devices to share the key." + **Unlock with recovery passphrase** (member), or "This device isn't paired with your others yet. Pair it to get the key." + **Pair this device** (outside the group); its composer is hidden |
 
@@ -1601,9 +1635,17 @@ the engine's encryption RPCs: it is a key holder in its own right (§3.5).
   writes `encryptRequestedAt` (offered under the same conditions; Cancel clears it).
 
 **UI** (native, `Session/EncryptionViews.swift`, `Home/EncryptionSettingsView.swift`). The
-lock in neutral ink (`Theme.textMuted`) on list rows, the chat header (a tap shows §11's
-sentence), the workspace header (its current topic) and the new session sheet (with the
-per-chat switch); "Encrypting…" / "Encryption requested" before the header's location;
+marks in neutral ink (`Theme.textMuted`), as revised by the lock-mark follow-up
+(2026-12-05, `Session/EncryptionBadge.swift`, §11): on Home rows only where the chat
+differs from the account's default (`lock.fill` / `lock.open`, accessibility identifiers
+`row-encrypted-<id>` / `row-plaintext-<id>`); in the chat header and the workspace header
+(its current topic) the lock on every encrypted chat and the open lock only where a
+plaintext chat differs (`forHeader`; a tap shows §11's sentence for either); the new
+session sheet's line only where the chat will differ (a lock-labelled "Encrypted" switch
+under a plaintext default, the open lock and "Not encrypted. ‹host› can't read encrypted
+chats yet." when the host can't; no per-chat off switch under an encrypted default, §11);
+the default is `E2EStatus.newChatsEncrypted` (the verified policy record), no key ring =
+no mark. "Encrypting…" / "Encryption requested" before the header's location;
 "Encrypt This Chat…" in the session menu with a one-time explanation (`@AppStorage
 e2eEncryptExplained`); in place of the composer "Encrypted. Waiting for one of your devices
 to share the key." with **Unlock with Recovery Passphrase**, or "This chat's encryption
@@ -1817,6 +1859,49 @@ comes with the join's `state`); the desktop chat-row menu on a row with an open 
 reopen in the capture driver (Encrypt this chat was triggered by Mutate; the menu itself was
 seen in step 4).
 
+### Lock mark follow-up: verification (2026-12-05)
+
+Branch `cypher/e2e-lockmark` (from `cypher/e2e`, commit only): `c8adaa63` the shared rule
+and the desktop, `44fdfb7f` iOS, `a2bcc991` the header popover fix below, then this note.
+
+**Tested only.** `encryption-marks-v1.json` (17 cases: both defaults × encrypted, plaintext,
+converting, requested and newer-version chats; no key under both defaults; records not
+read; state not loaded) through `crates/proto/tests/encryption_marks_vectors.rs`, the
+desktop's glyph test and iOS `EncryptionBadgeTests`. Gates: fmt, workspace clippy and the
+`dev-capture` clippy, proto 173, ui 1,353, swift-format strict, CypherTests 876/0 (before
+and after the fix), doc links.
+
+**Seen** on private instances against a local `wrangler dev` (`E2E_NEW_CHATS=manual`): desktop
+A (full control, key held), desktop B (outside the group), the CypherDev build on an iPhone
+17 simulator paired to A; one project with a plaintext and an encrypted chat, a plaintext
+("Atlas") and an encrypted ("Vault") workspace; the default flipped with
+`SetNewChatsEncrypted`. Light and dark for each.
+
+| Default | Surface | Seen |
+|---|---|---|
+| plaintext | desktop sidebar row, tab, workspace tag | lock on the encrypted chat and on Vault's tag; nothing on the plaintext chat or Atlas; the row glyph's tooltip |
+| plaintext | desktop canvas | "Not encrypted" + switch (no glyph); switched on: the lock and "End-to-end encrypted" |
+| plaintext | iOS Home rows, chat header, workspace title, new session sheet | lock on the encrypted row and header and on Vault's title; nothing on the plaintext row or header; the sheet's lock-labelled "Encrypted" switch |
+| encrypted | desktop sidebar row, tab, workspace tag | nothing on the encrypted chat or Vault; the open lock on the plaintext chat, its tab and Atlas's tag; the row glyph's tooltip and both tab tooltips (the plaintext sentence; the encrypted chat's "… ‹host› and the model provider can." without a mark) |
+| encrypted | desktop canvas, iOS new session sheet | no encryption line at all |
+| encrypted | iOS Home rows, chat header | nothing on the encrypted row; the open lock on the plaintext row and header; the encrypted chat's header keeps its lock; both popovers |
+| either | no-key lock | desktop B: the stand-in title, the locked page ("This device isn't paired with your others yet…", Pair this device); the unpaired phone: the header lock and "Encrypted. Waiting for one of your devices to share the key." |
+
+**Fixed:** the iOS header's encrypted popover (four lines) clipped its first and last line in
+both appearances: the capped width made it measure at another width than it laid out at
+(`a2bcc991`, fixed 280 pt width, re-seen whole).
+
+**Not seen** (tested only): "Not encrypted. ‹host› can't read encrypted chats yet." (needs a
+host without the key under an encrypted default); the not-loaded state (a frame or two at
+start); a converting or requested chat's mark.
+
+**Seen, by design but worth knowing:** a device outside the group (desktop B, the phone
+before pairing) has no verified policy record, so under the account's encrypted default it
+still shows the lock on encrypted chats and no open lock on plaintext ones; the marks agree
+with paired devices once it pairs (the phone switched on pairing). iOS Workspaces list rows
+carry no mark (only the workspace's title does), and neither do the desktop picker's menu
+rows.
+
 ## 14. Test plan
 
 ### 14.1 Shared vectors
@@ -1907,7 +1992,7 @@ Visual checks (lock mark, Settings, notices) are the owner's on a dev instance.
 | Q12 | Argon2id cost | m = 64 MiB, t = 3, p = 1; t = 2 if the oldest supported iPhone takes over 1.5 s |
 | Q13 | "Encrypt existing chats…" in Settings (every chat, one at a time per host) | Yes, besides "Encrypt this chat" and "Encrypt this workspace" |
 | Q14 | Message content in lock-screen alerts via a Notification Service Extension | No (alerts carry no content for any chat today) |
-| Q15 | Lock mark placement | Decided 2026-12-05: mark only the chats whose encryption differs from the account's default (the lock under a plaintext default, the open lock under an encrypted one; §11) |
+| Q15 | Lock mark placement | Decided 2026-12-05: mark only the chats whose encryption differs from the account's default (the lock under a plaintext default, the open lock under an encrypted one; §11). Built and checked: §13 "Lock mark follow-up: verification" |
 
 ## 16. Facts in the brief that did not hold
 
