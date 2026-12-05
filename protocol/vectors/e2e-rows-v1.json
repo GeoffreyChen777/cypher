@@ -1945,12 +1945,15 @@
           "hostDeviceId",
           "files",
           "bytes",
+          "archiveFiles",
+          "archiveBytes",
           "pending",
           "createdAt",
           "updatedAt",
           "consolidation",
           "month",
           "passRequestedAt",
+          "reclaimRequestedAt",
           "e2e"
         ],
         "sealed": [

@@ -245,8 +245,8 @@ enum E2EFields {
                 ),
             ],
             plain: [
-                "id", "scope", "hostDeviceId", "files", "bytes", "pending", "createdAt", "updatedAt", "consolidation",
-                "month", "passRequestedAt", "e2e",
+                "id", "scope", "hostDeviceId", "files", "bytes", "archiveFiles", "archiveBytes", "pending",
+                "createdAt", "updatedAt", "consolidation", "month", "passRequestedAt", "reclaimRequestedAt", "e2e",
             ]),
         E2ERowRule(
             kind: "customCommands", key: .none, sealed: [],
