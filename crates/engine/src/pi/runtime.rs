@@ -51,6 +51,14 @@ pub struct PiRuntimePaths {
 }
 
 impl PiRuntimePaths {
+    /// Where the files every Pi and Claude driver loads by path (the app's
+    /// extensions, the engine client) are kept: under the data directory,
+    /// never the OS temp folder, which macOS empties of files untouched for
+    /// three days under a live engine (cypher_harness `pi/support.rs`).
+    pub fn support_dir(&self) -> PathBuf {
+        self.root.join("support")
+    }
+
     pub fn for_data_dir(data_dir: &Path) -> Self {
         let root = data_dir.join("pi-runtime");
         let current = cypher_env::var("PI_RUNTIME_DIR")

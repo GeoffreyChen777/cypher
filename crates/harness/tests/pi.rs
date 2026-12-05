@@ -839,6 +839,42 @@ fn every_pi_loads_the_app_extensions() {
     }
 }
 
+/// The owner's 2026-11-30 failure: macOS emptied the folder of support
+/// files under a live engine, and every later Pi died with "Failed to load
+/// extension …: Extension path does not exist" (the fake pi checks the same
+/// way). Each launch checks the folder first, so the next run still starts.
+#[tokio::test]
+async fn a_run_starts_after_its_support_files_were_deleted() {
+    let root = tempfile::tempdir().unwrap();
+    let support = root.path().join("pi-runtime").join("support");
+    let harness = PiHarness::new(root.path().join("sessions"))
+        .with_executable(fixture_path())
+        .with_support_dir(&support);
+    let run = || async {
+        let (controls, _steer, _token) = controls();
+        common::dones(&run_to_end(&harness, request("scenario:happy"), controls).await)
+    };
+    let completed = vec![(DoneStatus::Completed, None)];
+    assert_eq!(run().await, completed);
+    let mut staged: Vec<_> = std::fs::read_dir(&support)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    staged.sort();
+    assert_eq!(staged.len(), 5, "{staged:?}");
+    // Emptied as dirhelper does: the folder stays, the files go.
+    for file in &staged {
+        std::fs::remove_file(file).unwrap();
+    }
+    assert_eq!(run().await, completed);
+    // And the folder itself gone.
+    std::fs::remove_dir_all(&support).unwrap();
+    assert_eq!(run().await, completed);
+    for file in &staged {
+        assert!(file.is_file(), "{} restored", file.display());
+    }
+}
+
 #[test]
 fn empty_catalog_placeholder_is_not_passed_to_pi() {
     let harness = harness();

@@ -6,7 +6,7 @@ use loro::LoroDoc;
 use cypher_proto::{MEMORY_INDEX, MemoryAction, MemoryAuthor};
 
 use super::doc::StoreDoc;
-use super::{Planned, apply, check_limits, line_summary, user_key};
+use super::{Fit, Planned, Room, apply, check_limits, line_summary, over_target_note, user_key};
 
 fn planned(path: &str, text: Option<&str>) -> Planned {
     Planned {
@@ -89,10 +89,192 @@ fn limits_are_refused_with_the_reason() {
     let doc = LoroDoc::new();
     let store = StoreDoc::new(&doc);
     let big = "x".repeat(cypher_proto::MEMORY_FILE_MAX + 1);
-    let err = check_limits(&store, &planned("/big.md", Some(&big)))
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("at most 64 KB"), "{err}");
-    assert!(check_limits(&store, &planned("/ok.md", Some("fine"))).is_ok());
-    assert!(check_limits(&store, &planned("/gone.md", None)).is_ok());
+    let err = check_limits(&store, &planned("/big.md", Some(&big)), Room::Reserve).unwrap_err();
+    assert!(err.message.contains("at most 64 KB"), "{}", err.message);
+    assert!(!err.reclaim, "a file too long is the write's to fix");
+    let fine = check_limits(&store, &planned("/ok.md", Some("fine")), Room::Reserve);
+    assert_eq!(fine.unwrap(), Fit::Under);
+    let gone = check_limits(&store, &planned("/gone.md", None), Room::Reserve);
+    assert_eq!(gone.unwrap(), Fit::Under);
+}
+
+const KB: usize = 1024;
+
+/// A store of `files` files of `size` bytes each, `/f<n>.md`.
+fn filled(files: usize, size: usize) -> LoroDoc {
+    let doc = LoroDoc::new();
+    let store = StoreDoc::new(&doc);
+    for n in 0..files {
+        store
+            .put(
+                &format!("/f{n}.md"),
+                &"x".repeat(size),
+                &MemoryAuthor::Owner,
+                1,
+            )
+            .unwrap();
+    }
+    store.commit();
+    doc
+}
+
+fn session() -> MemoryAuthor {
+    MemoryAuthor::Session {
+        chat_id: "c1".into(),
+        title: None,
+    }
+}
+
+/// A run someone waits on writes past the target into the reserve (saved,
+/// with a reclaim asked for); only past the reserve is it refused, and then
+/// it is told a reclaim comes, not to tidy. A pass gets no reserve.
+#[test]
+fn an_interactive_write_may_go_over_the_target_a_pass_may_not() {
+    assert_eq!(Room::of(&session()), Room::Reserve);
+    assert_eq!(Room::of(&MemoryAuthor::Owner), Room::Reserve);
+    assert_eq!(
+        Room::of(&MemoryAuthor::Consolidation {
+            pass_id: "p".into()
+        }),
+        Room::Target
+    );
+    // 8 × 63 KB = 504 KB, under the 512 KB target.
+    let doc = filled(8, 63 * KB);
+    let store = StoreDoc::new(&doc);
+    let write = |path: &str, size: usize, room: Room| {
+        check_limits(&store, &planned(path, Some(&"y".repeat(size))), room)
+    };
+
+    // Under the target: as ever.
+    assert_eq!(write("/a.md", 4 * KB, Room::Reserve).unwrap(), Fit::Under);
+    assert_eq!(write("/a.md", 8 * KB, Room::Target).unwrap(), Fit::Under);
+
+    // Crossing it: saved, over the target.
+    assert_eq!(
+        write("/a.md", 10 * KB, Room::Reserve).unwrap(),
+        Fit::OverTarget {
+            bytes: 514 * KB,
+            files: 9
+        }
+    );
+    // A pass may not cross it.
+    let err = write("/a.md", 10 * KB, Room::Target).unwrap_err();
+    assert!(
+        err.message
+            .contains("over its 512 KB target, which a pass must leave it under"),
+        "{}",
+        err.message
+    );
+    assert!(!err.reclaim, "the pass is the reclaim");
+
+    // Within the reserve: 504 + 64 = 568 KB ≤ 576 KB.
+    assert!(matches!(
+        write("/a.md", 64 * KB, Room::Reserve).unwrap(),
+        Fit::OverTarget { bytes, .. } if bytes == 568 * KB
+    ));
+
+    // Beyond the reserve: refused, saying a reclaim comes.
+    store
+        .put("/a.md", &"y".repeat(60 * KB), &session(), 2)
+        .unwrap();
+    let err = write("/b.md", 20 * KB, Room::Reserve).unwrap_err();
+    assert!(
+        err.reclaim,
+        "a write past the reserve asks for a reclaim too"
+    );
+    assert!(
+        err.message
+            .contains("584 KB; 576 KB is the most until it is tidied")
+            && err
+                .message
+                .contains("A background pass has been asked to tidy it")
+            && err.message.contains("save this again later")
+            && err.message.contains("Don't delete or merge notes"),
+        "{}",
+        err.message
+    );
+    assert!(!err.message.contains("Remove or merge what is stale first"));
+
+    // A write that doesn't grow an over-full store always fits, so
+    // anyone (the pass most of all) can edit it down.
+    for room in [Room::Reserve, Room::Target] {
+        assert_eq!(write("/f0.md", 10 * KB, room).unwrap(), Fit::Under);
+        assert_eq!(write("/a.md", 60 * KB, room).unwrap(), Fit::Under);
+        assert_eq!(
+            check_limits(&store, &planned("/f1.md", None), room).unwrap(),
+            Fit::Under
+        );
+    }
+}
+
+/// Files count the same way: 200 is the target, 20 more the reserve.
+#[test]
+fn files_have_a_target_and_a_reserve_too() {
+    let doc = filled(cypher_proto::MEMORY_FILES_TARGET, 10);
+    let store = StoreDoc::new(&doc);
+    let new = |path: &str, room: Room| check_limits(&store, &planned(path, Some("z")), room);
+    assert_eq!(
+        new("/new.md", Room::Reserve).unwrap(),
+        Fit::OverTarget {
+            bytes: 200 * 10 + 1,
+            files: 201
+        }
+    );
+    let err = new("/new.md", Room::Target).unwrap_err();
+    assert!(
+        err.message.contains("200 files, its target"),
+        "{}",
+        err.message
+    );
+    assert!(!err.reclaim);
+    // Editing one there is fits.
+    assert_eq!(new("/f3.md", Room::Target).unwrap(), Fit::Under);
+
+    let doc = filled(
+        cypher_proto::MEMORY_FILES_TARGET + cypher_proto::MEMORY_FILES_RESERVE,
+        10,
+    );
+    let store = StoreDoc::new(&doc);
+    let err = check_limits(&store, &planned("/new.md", Some("z")), Room::Reserve).unwrap_err();
+    assert!(err.reclaim);
+    assert!(
+        err.message
+            .contains("memory has 220 files, the most until it is tidied")
+            && err.message.contains("asked to tidy it"),
+        "{}",
+        err.message
+    );
+    // An edit, or a rename (no new file), still fits.
+    assert_eq!(
+        check_limits(&store, &planned("/f3.md", Some("zz")), Room::Reserve).unwrap(),
+        Fit::Under
+    );
+    let rename = Planned {
+        path: "/moved.md".into(),
+        text: Some("x".repeat(10)),
+        from: Some("/f3.md".into()),
+    };
+    assert_eq!(
+        check_limits(&store, &rename, Room::Target).unwrap(),
+        Fit::Under
+    );
+}
+
+/// The note on a write over the target asks nothing of the run.
+#[test]
+fn the_over_target_note_is_quiet() {
+    let note = over_target_note(530 * KB, 12);
+    assert_eq!(
+        note,
+        "(Memory is now 530 KB, over its 512 KB target; a background pass will tidy it. \
+         Nothing to do here: carry on and keep saving as usual.)"
+    );
+    let note = over_target_note(100 * KB, 201);
+    assert!(
+        note.starts_with("(Memory now has 201 files, over its target of 200;"),
+        "{note}"
+    );
+    for word in ["delete", "remove", "merge", "stale"] {
+        assert!(!note.to_lowercase().contains(word), "{note}");
+    }
 }

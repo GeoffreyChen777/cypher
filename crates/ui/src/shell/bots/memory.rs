@@ -4,9 +4,9 @@
 //! from the pieces the Botboard's panels use.
 //!
 //! A store's page reads top to bottom: writes earlier versions held for
-//! review, `MEMORY.md` rendered, the other files, consolidation, then the
-//! recent changes, each undoable and marked when made after untrusted
-//! content. A file opens on a page of its own to read, edit, copy or
+//! review, `MEMORY.md` rendered, the other files, the archive (notes a
+//! reclaim moved out, read-only), consolidation, then the recent changes,
+//! each undoable and marked when made after untrusted content. A file opens on a page of its own to read, edit, copy or
 //! delete. The pane watches its store (`WatchMemory`) while it lives; every
 //! edit is one `EditMemory` call, whose sentence shows on the page for a
 //! moment. Its host lays the page out ([`MemoryParts`]) and follows the
@@ -22,6 +22,8 @@ use cypher_proto::{
 
 /// Changes a store's page lists, newest first.
 const CHANGES_SHOWN: usize = 20;
+/// Archived notes a store's page lists, last moved first.
+const ARCHIVE_SHOWN: usize = 50;
 /// How long a reply's sentence stays on the page.
 const NOTE_MS: u64 = 4000;
 /// How long an armed Delete waits for its confirming click.
@@ -34,6 +36,8 @@ const HOUR_SAVE_MS: u64 = 700;
 pub(crate) enum MemoryPage {
     Index,
     File(String),
+    /// A note in the store's archive, read-only.
+    Archived(String),
     /// The new-file form.
     New,
 }
@@ -271,6 +275,7 @@ impl MemoryPane {
         let mut parts = match page {
             MemoryPage::Index => self.render_index(&theme, window, cx),
             MemoryPage::File(path) => self.render_file(path, &theme, window, cx),
+            MemoryPage::Archived(path) => self.render_archived(path, &theme, window, cx),
             MemoryPage::New => self.render_new(&theme, cx),
         };
         if let Some((text, error)) = self.note.clone() {
@@ -398,6 +403,37 @@ impl MemoryPane {
             )));
             for file in others {
                 body = body.child(self.file_row(file, theme, cx));
+            }
+        }
+
+        // ── the archive: notes a reclaim moved out, read-only ──
+        if !view.archive.is_empty() {
+            let (b, head) = next_section(body, "Archive");
+            let bytes: usize = view.archive.iter().map(|f| f.text.len()).sum();
+            body = b
+                .child(head.child(div().flex_1()).child(head_note(
+                    format!(
+                        "{} · {}",
+                        count(view.archive.len(), "note", "notes"),
+                        size_label(bytes)
+                    ),
+                    theme,
+                )))
+                .child(parts::quiet_line(
+                    theme,
+                    "Notes unused for two months, moved out to make room. Never in a prompt; \
+                     agents still find them with search.",
+                ));
+            let mut archived = view.archive.clone();
+            archived.sort_by_key(|f| std::cmp::Reverse(f.archived_at.unwrap_or_default()));
+            for file in archived.iter().take(ARCHIVE_SHOWN) {
+                body = body.child(self.archived_row(file, theme, cx));
+            }
+            if archived.len() > ARCHIVE_SHOWN {
+                body = body.child(parts::quiet_line(
+                    theme,
+                    format!("and {} more", archived.len() - ARCHIVE_SHOWN),
+                ));
             }
         }
 
@@ -603,6 +639,36 @@ impl MemoryPane {
             .into_any_element()
     }
 
+    /// A note in the archive: its path, size and when it was moved; a
+    /// click opens it to read.
+    fn archived_row(&self, file: &MemoryFile, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let key = format!("memory-archived-{}", file.path);
+        let path = file.path.clone();
+        hover_row(&key)
+            .cursor_pointer()
+            .on_click(
+                cx.listener(move |pane, _, _, cx| {
+                    pane.show(MemoryPage::Archived(path.clone()), cx)
+                }),
+            )
+            .child(
+                div().pt(px(2.0)).child(
+                    icon(icons::ARCHIVE_MINIMALISTIC)
+                        .size(px(14.0))
+                        .flex_none()
+                        .text_color(theme.text_muted.opacity(0.8)),
+                ),
+            )
+            .child(two_line(
+                file.path.trim_start_matches('/').to_string(),
+                archived_line(file),
+                None,
+                theme,
+            ))
+            .child(div().pt(px(5.0)).child(arrow_in(&key, theme)))
+            .into_any_element()
+    }
+
     /// The nightly pass: its switch and hour, how the last pass went and
     /// what passes cost this month, then Run now and Undo.
     fn consolidation(
@@ -706,9 +772,11 @@ impl MemoryPane {
                     div()
                         .text_color(theme.text_muted)
                         .child(SharedString::from(format!(
-                            "· {}{}",
+                            "· {}{}{}",
                             parts::past_full_ms(pass.ended_at.unwrap_or(pass.at)),
-                            if pass.manual { " · run by hand" } else { "" }
+                            if pass.manual { " · run by hand" } else { "" },
+                            // Run because a write took memory over its target.
+                            if pass.reclaim { " · to make room" } else { "" }
                         ))),
                 );
             if let Some(cost) = pass_cost(pass.changes, pass.tokens) {
@@ -720,14 +788,28 @@ impl MemoryPane {
             }
             let summary = match pass.outcome {
                 PassOutcome::Skipped => Some("Nothing new since the last pass.".to_string()),
+                // What making room did before the model failed still holds.
+                PassOutcome::Failed => {
+                    let made = pass.reclaimed.as_ref().and_then(|r| r.line());
+                    let why = pass.summary.clone().filter(|s| !s.trim().is_empty());
+                    match (made, why) {
+                        (Some(made), Some(why)) => Some(format!("{made} Then: {why}")),
+                        (made, why) => made.or(why),
+                    }
+                }
                 _ => pass.summary.clone().filter(|s| !s.trim().is_empty()),
             };
+            // A failed pass says why (above) and when it tries again.
+            let next = next_try(store, &chrono::Local::now());
             body = body.child(parts::fact(
                 theme,
                 "Last pass",
-                div().flex().flex_col().gap(px(3.0)).child(line).when_some(
-                    summary,
-                    |el, summary| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(line)
+                    .when_some(summary, |el, summary| {
                         el.child(
                             div()
                                 .text_size(px(12.0))
@@ -735,8 +817,16 @@ impl MemoryPane {
                                 .text_color(theme.text_muted)
                                 .child(super::items::text_value(&summary)),
                         )
-                    },
-                ),
+                    })
+                    .when_some(next, |el, next| {
+                        el.child(
+                            div()
+                                .text_size(px(12.0))
+                                .line_height(px(17.0))
+                                .text_color(theme.text)
+                                .child(SharedString::from(next)),
+                        )
+                    }),
             ));
         }
         if let Some(month) = store.month.as_ref().filter(|m| m.passes > 0) {
@@ -864,7 +954,18 @@ impl MemoryPane {
     ) -> AnyElement {
         let key = format!("memory-change-{}", change.id);
         let undo_key = format!("{key}-undo");
-        let exists = files.iter().any(|f| f.path == change.path);
+        // A note moved out opens in the archive while it is there.
+        let target = if files.iter().any(|f| f.path == change.path) {
+            Some(MemoryPage::File(change.path.clone()))
+        } else if self
+            .view
+            .as_ref()
+            .is_some_and(|v| v.archive.iter().any(|f| f.path == change.path))
+        {
+            Some(MemoryPage::Archived(change.path.clone()))
+        } else {
+            None
+        };
         let mut sub = format!("{} · {}", change.author.label(), parts::ago_ms(change.at));
         if change.undone {
             sub.push_str(" · undone");
@@ -887,19 +988,15 @@ impl MemoryPane {
                     )
                 }))
         });
-        let path = change.path.clone();
         hover_row(&key)
-            .when(exists, |el| {
-                el.cursor_pointer().on_click(
-                    cx.listener(move |pane, _, _, cx| {
-                        pane.show(MemoryPage::File(path.clone()), cx)
-                    }),
-                )
+            .when_some(target, |el, target| {
+                el.cursor_pointer()
+                    .on_click(cx.listener(move |pane, _, _, cx| pane.show(target.clone(), cx)))
             })
             .when(change.undone, |el| el.opacity(0.6))
             .child(
                 div().pt(px(2.0)).child(
-                    icon(action_glyph(&change.action))
+                    icon(change_glyph(change))
                         .size(px(13.0))
                         .flex_none()
                         .text_color(theme.text_muted.opacity(0.8)),
@@ -993,6 +1090,81 @@ impl MemoryPane {
                     .child(panel_markdown(
                         &file.text,
                         format!("memory-file-md-{}", file.path),
+                        13.0,
+                        theme.text,
+                        theme,
+                        window,
+                    ))
+                    .into_any_element(),
+            })
+            .pb(px(16.0));
+        parts
+    }
+
+    /// An archived note, to read and copy: nothing edits the archive.
+    fn render_archived(
+        &mut self,
+        path: &str,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> MemoryParts {
+        let file = self
+            .view
+            .as_ref()
+            .and_then(|v| v.archive.iter().find(|f| f.path == path).cloned());
+        let mut parts = MemoryParts {
+            body: div().p(px(8.0)).flex().flex_col(),
+            actions: Vec::new(),
+            footer: None,
+            empty: None,
+        };
+        let Some(file) = file else {
+            let text = match self.view {
+                Some(_) => "This note is no longer in the archive.",
+                None => "Loading…",
+            };
+            parts.body = parts.body.child(parts::quiet_line(theme, text));
+            return parts;
+        };
+        let text = file.text.clone();
+        parts.actions = vec![
+            super::items::icon_button(
+                "memory-archived-copy",
+                if self.copied {
+                    icons::CHECK
+                } else {
+                    icons::COPY
+                },
+                if self.copied { "Copied" } else { "Copy" },
+                theme,
+            )
+            .on_click(cx.listener(move |pane, _, _, cx| pane.copy(text.clone(), cx)))
+            .into_any_element(),
+        ];
+        parts.body = parts
+            .body
+            .child(
+                div()
+                    .px(px(8.0))
+                    .pt(px(4.0))
+                    .pb(px(10.0))
+                    .text_size(px(11.5))
+                    .text_color(theme.text_muted.opacity(0.85))
+                    .child(SharedString::from(format!(
+                        "In the archive · {} · {} · last changed {}",
+                        archived_line(&file),
+                        file.author.label(),
+                        parts::past_full_ms(file.updated_at.max(file.created_at)),
+                    ))),
+            )
+            .child(match file.text.trim().is_empty() {
+                true => parts::quiet_line(theme, "Empty.").into_any_element(),
+                false => div()
+                    .px(px(8.0))
+                    .child(panel_markdown(
+                        &file.text,
+                        format!("memory-archived-md-{}", file.path),
                         13.0,
                         theme.text,
                         theme,
@@ -1430,6 +1602,18 @@ fn by_line(file: &MemoryFile) -> String {
     )
 }
 
+/// "60 KB · archived 3d ago": an archived note's size and when it moved.
+fn archived_line(file: &MemoryFile) -> String {
+    match file.archived_at {
+        Some(at) => format!(
+            "{} · archived {}",
+            size_label(file.text.len()),
+            parts::ago_ms(at)
+        ),
+        None => size_label(file.text.len()),
+    }
+}
+
 /// A path's last part: `/decisions/rounding.md` reads `rounding.md`.
 pub(crate) fn file_name(path: &str) -> String {
     path.rsplit('/')
@@ -1504,6 +1688,28 @@ fn pass_cost(changes: u32, tokens: u64) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
+/// When a failed last pass is tried again: "Next try: in 12m" (its
+/// automatic retry), the nightly hour once retries are spent, or by hand
+/// when consolidation is off. `None` unless the last pass failed.
+pub(super) fn next_try(
+    store: &MemoryStore,
+    now: &chrono::DateTime<chrono::Local>,
+) -> Option<String> {
+    let pass = store
+        .last_pass
+        .as_ref()
+        .filter(|p| p.outcome == PassOutcome::Failed)?;
+    let retry = pass.retry_at.and_then(parts::local);
+    let setting = store.consolidation;
+    Some(match retry {
+        Some(at) => format!("Next try: {}", parts::next_label(&at, now)),
+        None if setting.enabled => {
+            format!("Next try: the nightly pass at {}", hour_label(setting.hour))
+        }
+        None => "Run now to try again.".to_string(),
+    })
+}
+
 /// A pass runs, or Run now asked for one its host has not started yet.
 pub(super) fn pass_waiting(store: &MemoryStore) -> bool {
     let last = store.last_pass.as_ref();
@@ -1535,8 +1741,12 @@ pub(super) fn change_title(change: &MemoryChange) -> String {
     }
 }
 
-fn action_glyph(action: &MemoryAction) -> &'static str {
-    match action {
+/// A change's glyph: what it did, a box for a move to the archive.
+fn change_glyph(change: &MemoryChange) -> &'static str {
+    if change.archive.is_some() {
+        return icons::ARCHIVE_MINIMALISTIC;
+    }
+    match &change.action {
         MemoryAction::Create => icons::DOCUMENT_ADD,
         MemoryAction::Edit => icons::PEN,
         MemoryAction::Delete => icons::TRASH_BIN_MINIMALISTIC,
@@ -1567,6 +1777,7 @@ mod tests {
             undo: Some("ab".into()),
             undone: false,
             untrusted: None,
+            archive: None,
         }
     }
 
@@ -1637,6 +1848,37 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_pass_says_when_it_tries_again() {
+        use chrono::TimeZone;
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 12, 5, 14, 0, 0)
+            .unwrap();
+        let ms = |minutes: i64| (now + chrono::Duration::minutes(minutes)).timestamp_millis();
+        let mut store = MemoryStore::new("m".into(), MemoryScope::You, "d".into(), 0);
+        assert_eq!(next_try(&store, &now), None, "no pass yet");
+        store.last_pass = Some(cypher_proto::MemoryPass {
+            outcome: PassOutcome::Failed,
+            retry_at: Some(ms(12)),
+            ..Default::default()
+        });
+        assert_eq!(next_try(&store, &now).as_deref(), Some("Next try: in 12m"));
+        store.last_pass.as_mut().unwrap().retry_at = None;
+        store.consolidation.enabled = true;
+        store.consolidation.hour = 3;
+        assert_eq!(
+            next_try(&store, &now).as_deref(),
+            Some("Next try: the nightly pass at 03:00")
+        );
+        store.consolidation.enabled = false;
+        assert_eq!(
+            next_try(&store, &now).as_deref(),
+            Some("Run now to try again.")
+        );
+        store.last_pass.as_mut().unwrap().outcome = PassOutcome::Done;
+        assert_eq!(next_try(&store, &now), None);
+    }
+
+    #[test]
     fn a_pass_waits_while_it_runs_or_was_asked_for() {
         let mut store = MemoryStore::new("m".into(), MemoryScope::You, "d".into(), 0);
         assert!(!pass_waiting(&store));
@@ -1650,6 +1892,41 @@ mod tests {
         assert!(!pass_waiting(&store), "the pass it asked for ran");
         store.last_pass.as_mut().unwrap().outcome = PassOutcome::Running;
         assert!(pass_waiting(&store));
+    }
+
+    /// A move to the archive reads as one, with its own glyph, and undoes
+    /// like any change; an archived note says how big it is and when it
+    /// moved.
+    #[test]
+    fn moves_to_the_archive_read_as_such() {
+        let mut moved = change(MemoryAction::Delete, "Moved to the archive");
+        moved.archive = Some("cd".into());
+        assert_eq!(change_title(&moved), "rounding.md · Moved to the archive");
+        assert_eq!(change_glyph(&moved), icons::ARCHIVE_MINIMALISTIC);
+        assert_eq!(
+            change_glyph(&change(MemoryAction::Delete, "")),
+            icons::TRASH_BIN_MINIMALISTIC
+        );
+        assert!(undoable(&moved));
+        let file = MemoryFile {
+            path: "/old.md".into(),
+            text: "x".repeat(64 * 1024),
+            author: MemoryAuthor::Owner,
+            created_at: 0,
+            updated_at: 0,
+            last_read_at: None,
+            archived_at: None,
+        };
+        assert_eq!(archived_line(&file), "64 KB");
+        let moved_at = MemoryFile {
+            archived_at: Some(cypher_proto::now_ms() - 3 * 24 * 3_600_000),
+            ..file
+        };
+        assert!(
+            archived_line(&moved_at).starts_with("64 KB · archived "),
+            "{}",
+            archived_line(&moved_at)
+        );
     }
 
     #[test]

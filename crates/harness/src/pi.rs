@@ -57,6 +57,7 @@ pub(crate) use models::model_from_wire as model_row;
 mod session;
 mod slash;
 mod spawn;
+mod support;
 mod throughput;
 mod wire;
 
@@ -68,7 +69,8 @@ use models::{
 use session::*;
 pub(crate) use spawn::{
     MESSAGING_TOOLS, apply_profile_env, bot_tools_module, chat_rendering_module, explain_module,
-    level_file, locked_tools, memory_tools_module, with_permission_tool, write_level_file,
+    level_file, locked_tools, memory_tools_module, support_dir, with_permission_tool,
+    write_level_file,
 };
 use spawn::{resolve_executable, write_temp_prompt};
 
@@ -209,6 +211,10 @@ pub struct PiHarness {
     /// cypher-owned pi session store (`<profile store>/agent-sessions`),
     /// passed through as `--session-dir`.
     session_dir: PathBuf,
+    /// Where the files Pi loads by path (the app's extensions, the engine
+    /// client) are kept, checked before every launch (`support.rs`). `None`:
+    /// a private temp folder.
+    support_dir: Option<PathBuf>,
     interrupt_grace: Duration,
     kill_grace: Duration,
     handshake_timeout: Duration,
@@ -291,6 +297,7 @@ impl PiHarness {
             agent_dir: None,
             package_dir: None,
             session_dir,
+            support_dir: None,
             interrupt_grace: Duration::from_secs(2),
             kill_grace: Duration::from_secs(3),
             handshake_timeout: Duration::from_secs(120),
@@ -308,6 +315,14 @@ impl PiHarness {
     /// assembly). `None` keeps the harness standalone (tests, edge-less).
     pub fn with_engine_bridge(mut self, socket: Option<String>) -> Self {
         self.engine_socket = socket;
+        self
+    }
+
+    /// Keep the files Pi loads by path in `dir` (the engine's
+    /// `<data>/pi-runtime/support`) instead of a temp folder the OS may
+    /// empty under a live engine.
+    pub fn with_support_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.support_dir = Some(dir.into());
         self
     }
 

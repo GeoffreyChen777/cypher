@@ -68,6 +68,20 @@ enum MemoryFormat {
         String(format: "%02d:00", hour)
     }
 
+    /// When a failed last pass is tried again (memory.rs `next_try`): "Next
+    /// try: in 12m" (its automatic retry), the nightly hour once retries are
+    /// spent, or by hand when consolidation is off. nil unless it failed.
+    static func nextTry(_ store: MemoryStore, now: Int64 = nowMs(), calendar: Calendar = .current) -> String? {
+        guard let pass = store.lastPass, pass.outcome == .failed else { return nil }
+        if let at = pass.retryAt {
+            return "Next try: \(BotTime.next(at, now: now, calendar: calendar))"
+        }
+        if store.consolidation.enabled {
+            return "Next try: the nightly pass at \(hour(store.consolidation.hour))"
+        }
+        return "Run now to try again."
+    }
+
     /// A pass runs, or Run now asked for one its host has not started yet.
     static func passWaiting(_ store: MemoryStore) -> Bool {
         if store.lastPass?.isRunning == true { return true }

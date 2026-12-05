@@ -124,6 +124,9 @@ pub struct ClaudeHarness {
     agent_dir: Option<PathBuf>,
     /// Where per-chat runtime state lives (`claude-runtime/<chat>/pids.jsonl`).
     state_dir: PathBuf,
+    /// Where the app-shipped files the driver loads by path are kept
+    /// (`crate::pi::support_dir`); `None`: a private temp folder.
+    support_dir: Option<PathBuf>,
     engine_socket: Option<String>,
     interrupt_grace: Duration,
     kill_grace: Duration,
@@ -145,6 +148,7 @@ impl ClaudeHarness {
             driver_override: None,
             agent_dir: None,
             state_dir,
+            support_dir: None,
             engine_socket: None,
             // Above the driver's own 5 s interrupt fallback, so its Done
             // {interrupted} lands before Rust signals the group.
@@ -163,6 +167,13 @@ impl ClaudeHarness {
     pub fn with_runtime(mut self, runtime_dir: PathBuf, agent_dir: PathBuf) -> Self {
         self.runtime_dir = Some(runtime_dir);
         self.agent_dir = Some(agent_dir);
+        self
+    }
+
+    /// Keep the app-shipped files the driver loads by path in `dir`, as
+    /// `PiHarness::with_support_dir`.
+    pub fn with_support_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.support_dir = Some(dir.into());
         self
     }
 

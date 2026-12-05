@@ -106,7 +106,7 @@ struct MemorySettingsView: View {
 }
 
 /// A store's row: its name, then "4 files · 1 to review · updated 3h ago"
-/// (the review count in amber).
+/// (the review count in amber, "last pass failed" in red).
 private struct MemoryStoreRow: View {
     let name: String
     let store: MemoryStore?
@@ -133,6 +133,11 @@ private struct MemoryStoreRow: View {
     private var facts: AttributedString {
         guard let store else { return AttributedString("Nothing yet") }
         var line = AttributedString(MemoryFormat.count(store.files, "file", "files"))
+        if store.lastPass?.outcome == .failed {
+            var failed = AttributedString("last pass failed")
+            failed.foregroundColor = Theme.danger
+            line += AttributedString(" · ") + failed
+        }
         if store.pending > 0 {
             var review = AttributedString("\(store.pending) to review")
             review.foregroundColor = Theme.warning

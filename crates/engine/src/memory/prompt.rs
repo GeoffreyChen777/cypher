@@ -134,19 +134,34 @@ impl Memory {
                     .to_string(),
             );
         }
+        // An archive is never shown: the run is told it is there to search.
+        let archives: Vec<&str> = reader
+            .roots
+            .iter()
+            .filter(|r| r.archive)
+            .map(|r| r.path.as_str())
+            .collect();
+        if !archives.is_empty() {
+            extra.push(format!(
+                "- Notes unused for two months are moved to {} (read-only, not shown here); \
+                 `memory search` still finds them.",
+                archives.join(", ")
+            ));
+        }
         let today = chrono::Local::now().format("%A, %B %-d, %Y").to_string();
         section(&roots, &extra, &today)
     }
 
-    /// The roots a prompt shows: all of them, but a workspace's read-only
-    /// project stores only when the run works in that project (a work
-    /// thread whose plan names it) or the store has content; the rest are
-    /// a click away with `memory view /`.
-    fn prompt_roots<'a>(&self, reader: &'a Reader) -> Vec<(&'a Root, Vec<MemoryFile>)> {
+    /// The roots a prompt shows: all of them but archives (never in a
+    /// prompt), and a workspace's read-only project stores only when the
+    /// run works in that project (a work thread whose plan names it) or the
+    /// store has content; the rest are a click away with `memory view /`.
+    pub(super) fn prompt_roots<'a>(&self, reader: &'a Reader) -> Vec<(&'a Root, Vec<MemoryFile>)> {
         let planned = self.planned_projects(reader);
         reader
             .roots
             .iter()
+            .filter(|root| !root.archive)
             .filter_map(|root| {
                 let files = self.read_files(root).ok()?;
                 let shown = root.write
@@ -193,6 +208,8 @@ mod tests {
             author: MemoryAuthor::Owner,
             created_at: 0,
             updated_at: 0,
+            last_read_at: None,
+            archived_at: None,
         }
     }
 
@@ -204,6 +221,7 @@ mod tests {
             scope: MemoryScope::You,
             write,
             title: "your memory".into(),
+            archive: false,
         }
     }
 
@@ -217,6 +235,23 @@ mod tests {
         let text = section(&[(&you, vec![file(MEMORY_INDEX, &long)])], &[], TODAY).unwrap();
         assert!(text.contains("MEMORY.md continues: 250 lines"), "{text}");
         assert!(text.contains("- line 199") && !text.contains("- line 200\n"));
+    }
+
+    /// What a file's metadata says (times, author, reads) never reaches
+    /// the prompt, so a read leaves its cache alone.
+    #[test]
+    fn a_read_does_not_change_the_prompt() {
+        let you = root("/you", true);
+        let files = vec![file(MEMORY_INDEX, "- a"), file("/b.md", "b")];
+        let mut read = files.clone();
+        for file in &mut read {
+            file.last_read_at = Some(123);
+            file.updated_at = 7;
+        }
+        assert_eq!(
+            section(&[(&you, files)], &[], TODAY),
+            section(&[(&you, read)], &[], TODAY)
+        );
     }
 
     #[test]

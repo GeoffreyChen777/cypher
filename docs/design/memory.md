@@ -77,15 +77,27 @@ Why not the alternatives:
 - Plain files on the host (Claude Code's model) are simplest but stay on one device: a
   project's sessions on your laptop and desktop would remember different things.
 
-Limits: 64 KB per file, 512 KB per store (both reported to the agent when hit, never
-silently cut).
+Limits: 64 KB per file (reported to the agent when hit, never silently cut). A store is
+kept under a **target** of 512 KB and 200 files, and a run someone is waiting on never does
+the housekeeping: its write that crosses the target is saved, with a one-line note that a
+background pass will tidy memory, and asks for a **reclaim** pass that starts at once
+(`reclaimRequestedAt`, whatever the hour or the consolidation setting). Interactive writes may
+use a reserve of 64 KB and 20 files above the target; past it a write is refused, saying a
+tidy-up is coming and to save again later (never "remove what is stale first"). Background
+passes get no reserve: they may not take the store over its target. A reclaim makes room in a
+fixed order: fold the change log, move notes nobody used for two months and `MEMORY.md`
+doesn't link to the store's **archive** (a doc of its own, read-only, never in a prompt, not
+counted), and only if that isn't enough have a model shorten the oldest topic files. Details:
+[Memory reclaim](memory-reclaim.md).
 
 ## 3. The memory tool
 
 One tool, `memory`, with the commands of Claude's memory tool, so models already trained
 on it use it well: `view` (a file, or a folder listing with sizes), `create`, `str_replace`,
 `insert`, `delete`, `rename`, plus `search` (§5). Paths are virtual: `/you/…`, `/project/…`,
-`/workspace/…`, `/role/…`, one root per store the run can see. A workspace sees the
+`/workspace/…`, `/role/…`, one root per store the run can see, and, read-only, `/archive/…`
+for each of those stores that has archived notes (same relative paths:
+`/archive/project/decisions/rounding.md`). A workspace sees the
 projects in its scope read-only, as `/projects/<project>/…`; a write there is refused with
 a pointer to `/workspace/projects/<project>.md`. It is a Pi extension tool
 (like the bot tools) answered by the engine, so it works on every model and provider, needs
@@ -114,6 +126,9 @@ does not prescribe what kinds of things to save.
 
 Injection happens when a run starts, like the appended prompt today, so a write is seen by
 the next run; the writing run already knows what it wrote.
+
+A store's archive is never injected; a run whose stores have one is told in one line where it
+is and that `memory search` finds it.
 
 ## 5. Transcripts and search
 
@@ -183,7 +198,8 @@ Memory works quietly: nothing in a session or workspace makes people manage it.
 
 - **Settings › Memory** is the one place to see and adjust it: your store, then each
   project's and each workspace's; a store shows `MEMORY.md` rendered, its files (read, edit, delete, add),
-  consolidation (on/off, hour, last pass, Run now, Undo) and the change log with Undo.
+  consolidation (on/off, hour, last pass, Run now, Undo), its archive (read-only) and the
+  change log with Undo.
   `/memory` in a session opens it. The subagent editor has a Memory choice (off, across
   projects, per project).
 - **No approval cards.** Writes are never held (§7). Earlier versions held writes after
@@ -229,13 +245,19 @@ calls them). The Notebook card and panel are gone.
 ## 12. As built
 
 - **Engine** (`crates/engine/src/memory*`). A store's id is its room id: `mem-u-<user key>`
-  (a hash of org and user), `mem-p-<space>`, `mem-w-<workspace>`, `mem-r-…` for roles. Its
+  (a hash of org and user), `mem-p-<space>`, `mem-w-<workspace>`, `mem-r-…` for roles; its
+  archive's is the same with `-archive` (a doc and room of its own, opened only once the row
+  says it holds notes). Its
   doc uses root containers only (`memoryFiles` for metadata, one `mem:<path>` text per file,
   `memoryPending`, `memoryChanges`, `memoryMeta`), so two devices that create the same file
   merge its text instead of keeping one side. Writes are serialized per store; a device
   opening a store for the first time waits briefly for its room to catch up before writing.
   Each change logs its author, a one-line summary, the text before (clipped) and the doc
   version before it, so Undo restores exactly; the log keeps 300 entries.
+  A run's `view` of a file, or a `search` that returns it, marks the file read
+  (`memoryReads`: path → time, at most once an hour per file, one commit per store per call;
+  `MemoryFile.lastReadAt`). It is no change: no log entry, no new `updatedAt`, no pass
+  trigger, and the prompt never shows file metadata. Consolidation passes' reads don't count.
 - **Who sees what** is resolved per call from the chat row (`memory/access.rs`), like the
   workspace tools: sessions `/you` and `/project`; subagents also `/role` when their profile
   says `memory: user|project`; workspace threads `/you`, `/workspace` and read-only
@@ -262,7 +284,22 @@ calls them). The Notebook card and panel are gone.
 - **Consolidation** runs where its sources live (a project's device, a workspace's host;
   user-level stores on the device that made them). A pass is a hidden chat (`Chat.memory`)
   run unattended with only the memory tools; its token use comes from Pi's session stats.
-  "Run now" sets the row's `passRequestedAt`, which the host picks up. Undoing a pass
+  "Run now" sets the row's `passRequestedAt`, which the host picks up. A failed pass
+  keeps a one-line reason and is retried by itself, 15 minutes after it ended and then an
+  hour after that (`MemoryPass.retries`, `retryAt`), then at the next nightly hour; not
+  one that ran out its two hours. The next pass reads from where the failed one began
+  (`since`). Settings › Memory marks the store's row "last pass failed" and its page says
+  why and when it tries again. A write over the target (§2) asks for a reclaim
+  (`reclaimRequestedAt`; one at a time, none beside a running pass, at most one an hour):
+  a pass marked `reclaim` that reads no conversations, so the next consolidation's window and
+  the nightly pass are unchanged; Run now or the nightly pass, when due, answers the request
+  instead and is told to end under the target. Any pass on a store over its target first
+  folds the change log and moves cold, unlinked notes to the store's archive in engine code
+  (no model); a reclaim that brings the store under that way ends there, and only one still
+  over has a model shorten the oldest topic files to a budget. The pass row reports each
+  step (`reclaimed`), and Undo of the pass takes archived notes back out exactly as they
+  were ([Memory reclaim](memory-reclaim.md)). Which writes get the reserve is decided in one
+  place (`check_limits`): a consolidation author's (a pass chat) never. Undoing a pass
   (once it has ended) puts back only the files it changed. Before any device has made the
   You store, the user's device with the lowest id runs its pass.
 - **Migration**: at start, each workspace host folds its notebook into `/MEMORY.md` under

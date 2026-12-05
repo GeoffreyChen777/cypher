@@ -164,6 +164,30 @@ impl MemorySettingsPage {
                         }))
                         .into_any_element(),
                 ];
+                // A failed pass shows on its row, not only on its page.
+                if store
+                    .last_pass
+                    .as_ref()
+                    .is_some_and(|p| p.outcome == cypher_proto::PassOutcome::Failed)
+                {
+                    facts.push(
+                        div()
+                            .text_color(theme.danger)
+                            .child(SharedString::from("last pass failed"))
+                            .into_any_element(),
+                    );
+                }
+                // Notes a reclaim moved out: kept, read-only, not counted.
+                if store.archive_files > 0 {
+                    facts.push(
+                        div()
+                            .child(SharedString::from(format!(
+                                "{} archived",
+                                store.archive_files
+                            )))
+                            .into_any_element(),
+                    );
+                }
                 if store.pending > 0 {
                     facts.push(
                         div()
@@ -253,7 +277,7 @@ impl Render for MemorySettingsPage {
                 store_title.clone(),
                 Some(("Memory".into(), MemoryScope::You)),
             ),
-            MemoryPage::File(path) => (
+            MemoryPage::File(path) | MemoryPage::Archived(path) => (
                 crate::shell::memory_file_name(path),
                 Some((store_title.clone(), scope.clone())),
             ),

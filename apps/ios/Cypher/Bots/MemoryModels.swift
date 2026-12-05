@@ -113,13 +113,16 @@ struct MemoryPass: Hashable, Sendable {
     var manual = false
     /// The store's version before the pass: "Undo" restores it.
     var undo: String?
+    /// A failed pass: when its host tries again by itself (ms); nil when it
+    /// waits for the nightly hour (or Run Now).
+    var retryAt: Int64?
 
     var isRunning: Bool { outcome == .running }
 }
 
 extension MemoryPass: Codable {
     private enum CodingKeys: String, CodingKey {
-        case id, at, endedAt, outcome, summary, changes, tokens, chatId, sources, manual, undo
+        case id, at, endedAt, outcome, summary, changes, tokens, chatId, sources, manual, undo, retryAt
     }
 
     init(from decoder: Decoder) throws {
@@ -135,6 +138,7 @@ extension MemoryPass: Codable {
         sources = try c.decode(.sources, or: 0)
         manual = try c.decode(.manual, or: false)
         undo = try c.decodeIfPresent(String.self, forKey: .undo)
+        retryAt = try c.decodeIfPresent(Int64.self, forKey: .retryAt)
     }
 }
 
