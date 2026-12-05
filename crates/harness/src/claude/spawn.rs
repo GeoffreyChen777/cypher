@@ -208,7 +208,8 @@ impl ClaudeHarness {
         cmd.env(ENV_PID_FILE, pid_file(&self.state_dir, chat));
         // The bot/memory profile env and the engine client module, exactly
         // as a Pi child of the same chat.
-        crate::pi::apply_profile_env(&mut cmd, host).map_err(HarnessError::Io)?;
+        let support = crate::pi::support_dir(self.support_dir.as_deref())?;
+        crate::pi::apply_profile_env(&mut cmd, host, &support);
         Ok(cmd)
     }
 
@@ -218,14 +219,16 @@ impl ClaudeHarness {
         request: &RunRequest,
         host: &RunHostContext,
     ) -> Result<StartConfig, HarnessError> {
+        // Checked right before the launch, as for Pi (`pi/support.rs`).
+        let support = crate::pi::support_dir(self.support_dir.as_deref())?;
         let bot_tools_module = match &host.profile {
-            RunProfile::Bot(_) => Some(crate::pi::bot_tools_module().map_err(HarnessError::Io)?),
+            RunProfile::Bot(_) => Some(crate::pi::bot_tools_module(&support)),
             _ => None,
         };
-        let memory_tools_module = match host.memory_prompt {
-            Some(_) => Some(crate::pi::memory_tools_module().map_err(HarnessError::Io)?),
-            None => None,
-        };
+        let memory_tools_module = host
+            .memory_prompt
+            .as_ref()
+            .map(|_| crate::pi::memory_tools_module(&support));
         let resume = request.resume.clone().filter(|id| !id.is_empty());
         // A fork needs the parent's session; without one it is a fresh start.
         let fork = host.native_fork.as_ref().filter(|_| resume.is_some());
@@ -287,17 +290,11 @@ impl ClaudeHarness {
             memory_tools_module: memory_tools_module.map(|p| p.display().to_string()),
             // Every chat, as every Pi loads them (docs/design/commands.md §1.2).
             chat_rendering_module: Some(
-                crate::pi::chat_rendering_module()
-                    .map_err(HarnessError::Io)?
+                crate::pi::chat_rendering_module(&support)
                     .display()
                     .to_string(),
             ),
-            explain_module: Some(
-                crate::pi::explain_module()
-                    .map_err(HarnessError::Io)?
-                    .display()
-                    .to_string(),
-            ),
+            explain_module: Some(crate::pi::explain_module(&support).display().to_string()),
         })
     }
 

@@ -551,7 +551,8 @@ pub fn default_registry_with_bridge_and_runtime(
                         .with_runtime_environment(
                             runtime.agent_dir.clone(),
                             runtime.package_dir.clone(),
-                        );
+                        )
+                        .with_support_dir(runtime.support_dir());
                 }
                 Ok(Arc::new(harness) as Arc<dyn Harness>)
             }),
@@ -579,6 +580,7 @@ fn register_claude(
         move || {
             cypher_harness::claude::ClaudeHarness::new(state_dir.clone())
                 .with_runtime(runtime.current.clone(), runtime.agent_dir.clone())
+                .with_support_dir(runtime.support_dir())
                 .with_driver(cypher_env::var(CLAUDE_DRIVER_ENV).map(PathBuf::from))
                 .with_engine_bridge(engine_socket.clone())
         }
@@ -697,7 +699,8 @@ fn default_registry_with_runtime(
                     .with_runtime_environment(
                         runtime.agent_dir.clone(),
                         runtime.package_dir.clone(),
-                    );
+                    )
+                    .with_support_dir(runtime.support_dir());
             }
             harness.installed()
         }),
@@ -709,7 +712,8 @@ fn default_registry_with_runtime(
                     .with_runtime_environment(
                         runtime.agent_dir.clone(),
                         runtime.package_dir.clone(),
-                    );
+                    )
+                    .with_support_dir(runtime.support_dir());
             }
             Ok(Arc::new(harness) as Arc<dyn Harness>)
         }),

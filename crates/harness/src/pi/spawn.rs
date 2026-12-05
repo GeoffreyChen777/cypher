@@ -1,7 +1,9 @@
 //! Building and spawning the pi child: CLI resolution, launch flags, PATH,
 //! the bundled engine client, and the Cypher bridge / child-subagent env.
 
+use super::support;
 use super::*;
+use std::path::Path;
 
 /// Env vars the subagents extension keys on (mirrors the Runtime's
 /// `tools/subagent-messages.ts`, as pi-agent-squad's `message.ts` before it):
@@ -57,8 +59,6 @@ const ENV_CYPHER_BOT_ID: &str = "CYPHER_BOT_ID";
 /// tools extension records them as the permission extension's extra roots
 /// for this chat before that extension loads them, and removes stale ones.
 const ENV_CYPHER_BOT_WORKSPACE_ROOTS: &str = "CYPHER_BOT_WORKSPACE_ROOTS";
-/// The bot tools extension, written beside the engine client.
-const BOT_TOOLS_EXTENSION: &str = "cypher-bot-tools.ts";
 /// The memory tools extension (`memory.ts`), loaded into every run; it
 /// registers its tools only when this is set (the engine gave the run
 /// memory).
@@ -66,7 +66,6 @@ const ENV_CYPHER_MEMORY: &str = "CYPHER_MEMORY";
 /// A new topic's chat grants, imported once by the permission extension
 /// (pi-runtime/policy/grants.ts `importSeed`).
 const ENV_PERMISSION_SEED: &str = "CYPHER_PERMISSION_SEED";
-const MEMORY_EXTENSION: &str = "cypher-memory.ts";
 
 /// The messaging tools every child gets regardless of its allowlist (the
 /// extension's `spawn.ts` appends the same trio), on either runtime.
@@ -154,11 +153,13 @@ struct ProfileLaunch {
 
 /// The one place a [`RunProfile`] becomes pi flags and env: the tool
 /// allowlist, extra extensions and the appended prompt. `append_prompt` is
-/// the temp file holding [`RunProfile::appended_prompt`].
+/// the temp file holding [`RunProfile::appended_prompt`]; `support` the
+/// checked support folder ([`support::dir`]).
 fn profile_launch(
     host: &RunHostContext,
     append_prompt: Option<&PathBuf>,
-) -> std::io::Result<ProfileLaunch> {
+    support: &Path,
+) -> ProfileLaunch {
     let profile = &host.profile;
     let memory = host.memory_prompt.is_some();
     let mut args = Vec::new();
@@ -223,12 +224,7 @@ fn profile_launch(
         // inside each bot tool.
         RunProfile::Bot(bot) => {
             args.push("-e".into());
-            args.push(
-                private_support_dir()?
-                    .join(BOT_TOOLS_EXTENSION)
-                    .display()
-                    .to_string(),
-            );
+            args.push(support.join(support::BOT_TOOLS).display().to_string());
             env.push((ENV_CYPHER_BOT_ID, bot.bot_id.clone()));
             // Always set, even empty: the extension then drops roots an
             // earlier run of this chat recorded.
@@ -246,7 +242,7 @@ fn profile_launch(
         args.push("--append-system-prompt".into());
         args.push(path.display().to_string());
     }
-    Ok(ProfileLaunch { args, env })
+    ProfileLaunch { args, env }
 }
 
 /// Write the child agent's persisted system prompt to a 0600 temp file
@@ -268,94 +264,56 @@ pub(super) fn write_temp_prompt(agent: &str, prompt: &str) -> std::io::Result<Pa
     Ok(path)
 }
 
-/// The extension that tells the model what the chat renders
-/// (`chat-rendering.ts`), loaded into every Pi with `-e`.
-const CHAT_RENDERING_EXTENSION: &str = "cypher-chat-rendering.ts";
-/// The `/explain` command and its live session explainer (`explain.ts`),
-/// loaded beside it.
-const EXPLAIN_EXTENSION: &str = "cypher-explain.ts";
-
-/// Private files Cypher-spawned Pi processes load: the engine client module
-/// the bundled extensions import, the app's own extensions, and the bot
-/// tools extension bot runs load.
-fn private_support_dir() -> std::io::Result<&'static std::path::Path> {
-    static DIRECTORY: std::sync::OnceLock<Result<tempfile::TempDir, String>> =
-        std::sync::OnceLock::new();
-    let directory = DIRECTORY.get_or_init(|| {
-        let dir = tempfile::Builder::new()
-            .prefix("cypher-private-support-")
-            .tempdir()
-            .map_err(|e| e.to_string())?;
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        for (name, contents) in [
-            ("engine-client.mjs", include_str!("engine-client.mjs")),
-            (BOT_TOOLS_EXTENSION, include_str!("bot-tools.ts")),
-            (CHAT_RENDERING_EXTENSION, include_str!("chat-rendering.ts")),
-            (EXPLAIN_EXTENSION, include_str!("explain.ts")),
-            (MEMORY_EXTENSION, include_str!("memory.ts")),
-        ] {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(dir.path().join(name))
-                .map_err(|e| e.to_string())?;
-            file.write_all(contents.as_bytes())
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(dir)
-    });
-    directory
-        .as_ref()
-        .map(|dir| dir.path())
-        .map_err(|e| std::io::Error::other(e.clone()))
-}
-
-fn inject_engine_client(cmd: &mut Command) -> std::io::Result<()> {
-    let directory = private_support_dir()?;
+fn inject_engine_client(cmd: &mut Command, support: &Path) {
     cmd.env(
         "CYPHER_ENGINE_CLIENT_MODULE",
-        directory.join("engine-client.mjs"),
+        support.join(support::ENGINE_CLIENT),
     );
-    Ok(())
 }
 
 /// The run profile's env (bot id and roots, memory switch, child role) and
 /// the engine client module, on another runtime's process: the Claude
 /// driver loads the same app-shipped bot/memory tool files Pi does, and
-/// they key on the same variables. Cleared first, as for Pi.
-pub(crate) fn apply_profile_env(cmd: &mut Command, host: &RunHostContext) -> std::io::Result<()> {
+/// they key on the same variables. Cleared first, as for Pi. `support` is
+/// the checked support folder ([`support_dir`]).
+pub(crate) fn apply_profile_env(cmd: &mut Command, host: &RunHostContext, support: &Path) {
     for key in PROFILE_ENV {
         cmd.env_remove(key);
     }
-    for (key, value) in profile_launch(host, None)?.env {
+    for (key, value) in profile_launch(host, None, support).env {
         cmd.env(key, value);
     }
-    inject_engine_client(cmd)
+    inject_engine_client(cmd, support);
 }
 
-/// The bot tools file (`bot-tools.ts`) as written for Pi's `-e`.
-pub(crate) fn bot_tools_module() -> std::io::Result<PathBuf> {
-    Ok(private_support_dir()?.join(BOT_TOOLS_EXTENSION))
+/// The support folder (`configured`, else a private temp folder) with every
+/// file checked and restored right now ([`support::dir`]); call it once per
+/// launch.
+pub(crate) fn support_dir(configured: Option<&Path>) -> std::io::Result<PathBuf> {
+    support::dir(configured)
+}
+
+/// The bot tools file (`bot-tools.ts`) in a checked support folder.
+pub(crate) fn bot_tools_module(support: &Path) -> PathBuf {
+    support.join(support::BOT_TOOLS)
 }
 
 /// The chat-rendering block's file (`chat-rendering.ts`) as written for Pi's
 /// `--extension`; the Claude driver reads `CHAT_RENDERING` from it
 /// (docs/design/commands.md §1.2).
-pub(crate) fn chat_rendering_module() -> std::io::Result<PathBuf> {
-    Ok(private_support_dir()?.join(CHAT_RENDERING_EXTENSION))
+pub(crate) fn chat_rendering_module(support: &Path) -> PathBuf {
+    support.join(support::CHAT_RENDERING)
 }
 
 /// The `/explain` file (`explain.ts`) as written for Pi's `--extension`;
 /// the Claude driver runs `/explain` from it (docs/design/commands.md §1.2).
-pub(crate) fn explain_module() -> std::io::Result<PathBuf> {
-    Ok(private_support_dir()?.join(EXPLAIN_EXTENSION))
+pub(crate) fn explain_module(support: &Path) -> PathBuf {
+    support.join(support::EXPLAIN)
 }
 
 /// The memory tools file (`memory.ts`) as written for Pi's `--extension`.
-pub(crate) fn memory_tools_module() -> std::io::Result<PathBuf> {
-    Ok(private_support_dir()?.join(MEMORY_EXTENSION))
+pub(crate) fn memory_tools_module(support: &Path) -> PathBuf {
+    support.join(support::MEMORY)
 }
 
 /// The wire name of a sandbox level (`SandboxLevel`'s serde form).
@@ -539,15 +497,14 @@ impl PiHarness {
             fast,
         } = launch;
         let (exe, mut args) = self.resolve_program()?;
-        for extension in [
-            CHAT_RENDERING_EXTENSION,
-            EXPLAIN_EXTENSION,
-            MEMORY_EXTENSION,
-        ] {
+        // Checked now, right before this launch: a folder emptied since the
+        // last one is filled again (support.rs).
+        let support = support_dir(self.support_dir.as_deref())?;
+        for extension in [support::CHAT_RENDERING, support::EXPLAIN, support::MEMORY] {
             args.push("--extension".into());
-            args.push(private_support_dir()?.join(extension).display().to_string());
+            args.push(support.join(extension).display().to_string());
         }
-        let profile = profile_launch(host, append_prompt)?;
+        let profile = profile_launch(host, append_prompt, &support);
         args.extend(profile.args);
         // A child profile is authoritative for model/thinking when it
         // supplies either launch value; otherwise the RunRequest value is
@@ -579,7 +536,7 @@ impl PiHarness {
         if let Some(package_dir) = &self.package_dir {
             cmd.env(ENV_PACKAGE_DIR, package_dir);
         }
-        inject_engine_client(&mut cmd)?;
+        inject_engine_client(&mut cmd, &support);
         cmd.env_remove(ENV_PERMISSION_LEVEL);
         if let Some(level) = sandbox {
             cmd.env(ENV_PERMISSION_LEVEL, permission_level(level));

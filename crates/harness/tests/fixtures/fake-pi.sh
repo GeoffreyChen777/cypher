@@ -59,6 +59,14 @@ for arg in "$@"; do
     esac
   fi
   if [ "$prev" = "--thinking" ]; then CURRENT_THINKING="$arg"; fi
+  # As real Pi: an extension it is told to load must exist, or it exits
+  # before answering anything.
+  if [ "$prev" = "--extension" ] || [ "$prev" = "-e" ]; then
+    if [ ! -e "$arg" ]; then
+      echo "Error: Failed to load extension \"$arg\": Extension path does not exist: $arg" >&2
+      exit 1
+    fi
+  fi
   prev="$arg"
 done
 [ -n "$SESSION_DIR" ] || SESSION_DIR=/tmp/pi-test
