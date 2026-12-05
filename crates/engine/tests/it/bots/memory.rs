@@ -6,6 +6,7 @@
 
 use crate::support;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -34,6 +35,9 @@ struct Rig {
     core: EngineCore,
     client: Arc<OnceLock<RpcClient>>,
     seen: Arc<Mutex<Vec<Seen>>>,
+    /// Passes that fail to launch before one runs, as Pi's did once its
+    /// support files were gone.
+    failing_passes: Arc<AtomicUsize>,
     _dir: tempfile::TempDir,
 }
 
@@ -45,12 +49,31 @@ async fn rig() -> Rig {
     let root = dir.path().canonicalize().unwrap();
     let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
     let client: Arc<OnceLock<RpcClient>> = Arc::default();
-    let (log, rpc) = (seen.clone(), client.clone());
+    let failing_passes: Arc<AtomicUsize> = Arc::default();
+    let (log, rpc, failing) = (seen.clone(), client.clone(), failing_passes.clone());
     let harness = support::TestHarness::new(HarnessId::Pi, "Memory", move |request, controls| {
         let pass_tools = match &controls.host.profile {
             RunProfile::Memory(pass) => Some(pass.tools.clone()),
             _ => None,
         };
+        if pass_tools.is_some()
+            && failing
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        {
+            // As Pi's handshake reports a child that died at startup.
+            return support::script(vec![AgentEvent::Done {
+                status: cypher_proto::DoneStatus::Errored,
+                result: None,
+                error: Some(
+                    "harness protocol error: get_state: pi exited before responding; pi exited \
+                     unexpectedly (exit code 1): Error: Failed to load extension \
+                     \"/tmp/x/cypher-chat-rendering.ts\": Extension path does not exist"
+                        .into(),
+                ),
+                session_id: None,
+            }]);
+        }
         log.lock().unwrap().push(Seen {
             prompt: request.prompt.clone(),
             memory: controls.host.memory_prompt.clone(),
@@ -132,6 +155,7 @@ async fn rig() -> Rig {
         core,
         client,
         seen,
+        failing_passes,
         _dir: dir,
     }
 }
@@ -941,6 +965,74 @@ async fn a_consolidation_pass_runs_with_only_memory_tools_and_can_be_undone() {
     let row = rig.rows().into_iter().find(|r| r.scope == scope).unwrap();
     assert!(!row.consolidation.enabled);
     assert_eq!(row.consolidation.hour, 4);
+}
+
+/// A pass that fails to launch says why in one line and when it tries
+/// again; at that time it runs again by itself, over the same window, and
+/// a second failure waits longer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_pass_says_why_and_retries_by_itself() {
+    let rig = rig().await;
+    let scope = project("sp-web");
+    rig.run("c-web-1", "fix the build").await;
+    rig.failing_passes.store(2, Ordering::SeqCst);
+    let settled = |after: i64| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let row = rig.rows().into_iter().find(|r| r.scope == scope).unwrap();
+            if let Some(pass) = row
+                .last_pass
+                .clone()
+                .filter(|p| p.at > after && !p.is_running())
+            {
+                break pass;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no pass after {after} settled: {:?}",
+                row.last_pass
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    rig.edit(&scope, serde_json::json!({ "op": "runPass" }))
+        .await
+        .unwrap();
+    let first = tokio::task::block_in_place(|| settled(0));
+    assert_eq!(first.outcome, PassOutcome::Failed, "{first:?}");
+    let reason = first.summary.clone().unwrap();
+    assert!(
+        reason.starts_with("get_state: pi exited before responding") && !reason.contains('\n'),
+        "{reason}"
+    );
+    assert_eq!(first.retries, 0);
+    let ended = first.ended_at.unwrap();
+    assert_eq!(first.retry_at, Some(ended + 15 * 60_000));
+    let since = first.since.expect("its window is kept");
+
+    // Retries start by the clock, which the test engine holds; consolidation
+    // stays off here, so only the retry may start.
+    rig.core.memory.hold_nightly_passes(false);
+    // Not before its time…
+    let at = |ms: i64| chrono::DateTime::from_timestamp_millis(ms).unwrap().into();
+    rig.core.memory.pass_tick_at(at(ended + 14 * 60_000)).await;
+    let row = rig.rows().into_iter().find(|r| r.scope == scope).unwrap();
+    assert_eq!(row.last_pass.unwrap().id, first.id);
+    // …then by itself (consolidation is off here: the owner started it).
+    rig.core.memory.pass_tick_at(at(ended + 15 * 60_000)).await;
+    let second = tokio::task::block_in_place(|| settled(first.at));
+    assert_eq!(second.outcome, PassOutcome::Failed, "{second:?}");
+    assert_eq!((second.retries, second.manual), (1, true));
+    assert_eq!(second.since, Some(since), "the same window");
+    let ended = second.ended_at.unwrap();
+    assert_eq!(second.retry_at, Some(ended + 60 * 60_000));
+
+    rig.core.memory.pass_tick_at(at(ended + 60 * 60_000)).await;
+    let third = tokio::task::block_in_place(|| settled(second.at));
+    assert_eq!(third.outcome, PassOutcome::Done, "{third:?}");
+    assert_eq!((third.retries, third.retry_at), (2, None));
+    assert_eq!(third.since, Some(since));
+    assert!(third.sources >= 1, "{third:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

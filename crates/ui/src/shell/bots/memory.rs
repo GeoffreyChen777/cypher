@@ -722,12 +722,17 @@ impl MemoryPane {
                 PassOutcome::Skipped => Some("Nothing new since the last pass.".to_string()),
                 _ => pass.summary.clone().filter(|s| !s.trim().is_empty()),
             };
+            // A failed pass says why (above) and when it tries again.
+            let next = next_try(store, &chrono::Local::now());
             body = body.child(parts::fact(
                 theme,
                 "Last pass",
-                div().flex().flex_col().gap(px(3.0)).child(line).when_some(
-                    summary,
-                    |el, summary| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(line)
+                    .when_some(summary, |el, summary| {
                         el.child(
                             div()
                                 .text_size(px(12.0))
@@ -735,8 +740,16 @@ impl MemoryPane {
                                 .text_color(theme.text_muted)
                                 .child(super::items::text_value(&summary)),
                         )
-                    },
-                ),
+                    })
+                    .when_some(next, |el, next| {
+                        el.child(
+                            div()
+                                .text_size(px(12.0))
+                                .line_height(px(17.0))
+                                .text_color(theme.text)
+                                .child(SharedString::from(next)),
+                        )
+                    }),
             ));
         }
         if let Some(month) = store.month.as_ref().filter(|m| m.passes > 0) {
@@ -1504,6 +1517,28 @@ fn pass_cost(changes: u32, tokens: u64) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
+/// When a failed last pass is tried again: "Next try: in 12m" (its
+/// automatic retry), the nightly hour once retries are spent, or by hand
+/// when consolidation is off. `None` unless the last pass failed.
+pub(super) fn next_try(
+    store: &MemoryStore,
+    now: &chrono::DateTime<chrono::Local>,
+) -> Option<String> {
+    let pass = store
+        .last_pass
+        .as_ref()
+        .filter(|p| p.outcome == PassOutcome::Failed)?;
+    let retry = pass.retry_at.and_then(parts::local);
+    let setting = store.consolidation;
+    Some(match retry {
+        Some(at) => format!("Next try: {}", parts::next_label(&at, now)),
+        None if setting.enabled => {
+            format!("Next try: the nightly pass at {}", hour_label(setting.hour))
+        }
+        None => "Run now to try again.".to_string(),
+    })
+}
+
 /// A pass runs, or Run now asked for one its host has not started yet.
 pub(super) fn pass_waiting(store: &MemoryStore) -> bool {
     let last = store.last_pass.as_ref();
@@ -1634,6 +1669,37 @@ mod tests {
         );
         assert_eq!(pass_cost(1, 0).as_deref(), Some("1 change"));
         assert_eq!(pass_cost(0, 0), None);
+    }
+
+    #[test]
+    fn a_failed_pass_says_when_it_tries_again() {
+        use chrono::TimeZone;
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 12, 5, 14, 0, 0)
+            .unwrap();
+        let ms = |minutes: i64| (now + chrono::Duration::minutes(minutes)).timestamp_millis();
+        let mut store = MemoryStore::new("m".into(), MemoryScope::You, "d".into(), 0);
+        assert_eq!(next_try(&store, &now), None, "no pass yet");
+        store.last_pass = Some(cypher_proto::MemoryPass {
+            outcome: PassOutcome::Failed,
+            retry_at: Some(ms(12)),
+            ..Default::default()
+        });
+        assert_eq!(next_try(&store, &now).as_deref(), Some("Next try: in 12m"));
+        store.last_pass.as_mut().unwrap().retry_at = None;
+        store.consolidation.enabled = true;
+        store.consolidation.hour = 3;
+        assert_eq!(
+            next_try(&store, &now).as_deref(),
+            Some("Next try: the nightly pass at 03:00")
+        );
+        store.consolidation.enabled = false;
+        assert_eq!(
+            next_try(&store, &now).as_deref(),
+            Some("Run now to try again.")
+        );
+        store.last_pass.as_mut().unwrap().outcome = PassOutcome::Done;
+        assert_eq!(next_try(&store, &now), None);
     }
 
     #[test]

@@ -425,7 +425,7 @@ struct MemoryPage: View {
                 .accessibilityIdentifier("memory-consolidation-hour")
             }
             if let pass = store.lastPass {
-                lastPass(pass).groupedRowStyle()
+                lastPass(pass, next: MemoryFormat.nextTry(store)).groupedRowStyle()
             }
             if let month = store.month, month.passes > 0 {
                 BotFact(
@@ -462,7 +462,7 @@ struct MemoryPage: View {
         }
     }
 
-    private func lastPass(_ pass: MemoryPass) -> some View {
+    private func lastPass(_ pass: MemoryPass, next: String?) -> some View {
         let summary =
             pass.outcome == .skipped
             ? "Nothing new since the last pass."
@@ -485,6 +485,12 @@ struct MemoryPage: View {
                 Text(summary)
                     .font(Theme.sans(14, relativeTo: .body))
                     .foregroundStyle(Theme.text)
+            }
+            // A failed pass: when it tries again.
+            if let next {
+                Text(next)
+                    .font(Theme.sans(13, relativeTo: .footnote))
+                    .foregroundStyle(Theme.textMuted)
             }
         }
         .padding(.vertical, 2)

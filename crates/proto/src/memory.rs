@@ -173,6 +173,23 @@ pub struct MemoryPass {
     /// The store's version before the pass (hex): "Undo" restores it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub undo: Option<String>,
+    /// Where the conversations it read begin (ms). A failed pass's window
+    /// is the next pass's, so nothing it missed is skipped. Absent from
+    /// passes before it was kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<i64>,
+    /// Automatic retries before this pass in its run of failures (0: the
+    /// first try).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub retries: u32,
+    /// A failed pass: when the host tries again by itself (ms). Absent when
+    /// it waits for the next nightly hour (or "Run now").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<i64>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl MemoryPass {

@@ -262,7 +262,12 @@ calls them). The Notebook card and panel are gone.
 - **Consolidation** runs where its sources live (a project's device, a workspace's host;
   user-level stores on the device that made them). A pass is a hidden chat (`Chat.memory`)
   run unattended with only the memory tools; its token use comes from Pi's session stats.
-  "Run now" sets the row's `passRequestedAt`, which the host picks up. Undoing a pass
+  "Run now" sets the row's `passRequestedAt`, which the host picks up. A failed pass
+  keeps a one-line reason and is retried by itself, 15 minutes after it ended and then an
+  hour after that (`MemoryPass.retries`, `retryAt`), then at the next nightly hour; not
+  one that ran out its two hours. The next pass reads from where the failed one began
+  (`since`). Settings › Memory marks the store's row "last pass failed" and its page says
+  why and when it tries again. Undoing a pass
   (once it has ended) puts back only the files it changed. Before any device has made the
   You store, the user's device with the lowest id runs its pass.
 - **Migration**: at start, each workspace host folds its notebook into `/MEMORY.md` under

@@ -226,6 +226,24 @@ final class MemoryFormatTests: XCTestCase {
         XCTAssertEqual(MemoryFormat.hour(3), "03:00")
     }
 
+    func testAFailedPassSaysWhenItTriesAgain() {
+        let now: Int64 = 1_800_000_000_000
+        var store = MemoryStore(id: "m", scope: .you)
+        XCTAssertNil(MemoryFormat.nextTry(store, now: now))
+        store.lastPass = MemoryPass(id: "p", at: now, outcome: .failed, retryAt: now + 12 * 60_000)
+        XCTAssertEqual(MemoryFormat.nextTry(store, now: now), "Next try: in 12m")
+        store.lastPass?.retryAt = nil
+        store.consolidation = Consolidation(enabled: true, hour: 3)
+        XCTAssertEqual(MemoryFormat.nextTry(store, now: now), "Next try: the nightly pass at 03:00")
+        store.consolidation.enabled = false
+        XCTAssertEqual(MemoryFormat.nextTry(store, now: now), "Run now to try again.")
+        store.lastPass?.outcome = .done
+        XCTAssertNil(MemoryFormat.nextTry(store, now: now))
+        let decoded = try? JSONDecoder().decode(
+            MemoryPass.self, from: Data(#"{"outcome":"failed","retryAt":5,"retries":1,"since":2}"#.utf8))
+        XCTAssertEqual(decoded?.retryAt, 5)
+    }
+
     func testAPassWaitsWhileItRunsOrWasAskedFor() {
         var store = MemoryStore(id: "m", scope: .you)
         XCTAssertFalse(MemoryFormat.passWaiting(store))

@@ -13,6 +13,12 @@
 //! made it. It is a hidden chat ([`cypher_proto::MemoryChat`]) running with
 //! only the memory tools, unattended, writing as "consolidation"; its row
 //! records the version before it, so "Undo" puts the whole pass back.
+//!
+//! A failed pass is tried again by itself, a bounded number of times
+//! ([`RETRY_DELAYS_MS`]: 15 minutes after it ended, then an hour after
+//! that), then at the next nightly hour; the next pass reads from where the
+//! failed one began, so nothing it missed is skipped. Its row says why it
+//! failed and when it will try again (Settings → Memory).
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -67,6 +73,84 @@ const FIRST_LOOKBACK_MS: i64 = 7 * 24 * 3_600_000;
 const SOURCES_MAX: usize = 100;
 /// A pass still running after this long is settled as failed.
 const PASS_TIMEOUT_MS: i64 = 2 * 3_600_000;
+/// Why a pass that ran too long failed ([`PASS_TIMEOUT_MS`]).
+const TIMED_OUT: &str = "The pass ran too long and was given up.";
+/// How long after a failed pass ended each automatic retry starts: the
+/// first try's failure waits 15 minutes, the first retry's an hour; after
+/// the last the next nightly hour (or "Run now") tries again.
+pub(super) const RETRY_DELAYS_MS: [i64; 2] = [15 * 60_000, 3_600_000];
+/// The least time from a failed pass to a nightly one: the nightly check
+/// runs every minute of its hour, and a pass that failed within it must not
+/// start again at once.
+const FAILED_NIGHTLY_GAP_MS: i64 = 3_600_000;
+/// The longest reason a failed pass's row keeps (the whole error goes to
+/// the log).
+const REASON_MAX_CHARS: usize = 200;
+
+/// When a pass that failed with `reason` after `retries` automatic retries
+/// and ended at `ended_ms` is tried again by itself: [`RETRY_DELAYS_MS`] in
+/// turn, `None` once they are spent. A pass that ran out its time is not
+/// retried: another try would cost as much again and most likely end the
+/// same way.
+pub(super) fn retry_at(reason: Option<&str>, retries: u32, ended_ms: i64) -> Option<i64> {
+    if reason == Some(TIMED_OUT) {
+        return None;
+    }
+    RETRY_DELAYS_MS
+        .get(retries as usize)
+        .map(|delay| ended_ms + delay)
+}
+
+/// Where the next pass's window begins after `last`: a failed pass's own
+/// beginning (it read nothing), any other pass's start; `None` for a store
+/// that never had one.
+pub(super) fn window_start(last: Option<&MemoryPass>) -> Option<i64> {
+    last.map(|pass| match pass.outcome {
+        PassOutcome::Failed => pass.since.unwrap_or(pass.at),
+        _ => pass.at,
+    })
+}
+
+/// A failed pass's retry that is due at `now_ms`, as the number of retries
+/// it will be. Only while consolidation is on, or for a pass the owner
+/// started by hand.
+pub(super) fn due_retry(last: Option<&MemoryPass>, enabled: bool, now_ms: i64) -> Option<u32> {
+    let pass = last.filter(|p| p.outcome == PassOutcome::Failed)?;
+    (pass.retry_at.is_some_and(|at| at <= now_ms) && (enabled || pass.manual))
+        .then_some(pass.retries + 1)
+}
+
+/// Whether the nightly hour may start a pass, given the last one's start:
+/// at most one a night ([`NIGHTLY_GAP_MS`]), but a failed last pass holds
+/// it back only [`FAILED_NIGHTLY_GAP_MS`].
+fn nightly_gap_passed(last: Option<&MemoryPass>, now_ms: i64) -> bool {
+    last.is_none_or(|pass| {
+        let gap = if pass.outcome == PassOutcome::Failed {
+            FAILED_NIGHTLY_GAP_MS
+        } else {
+            NIGHTLY_GAP_MS
+        };
+        now_ms - pass.at >= gap
+    })
+}
+
+/// A failure's reason as a row keeps it: its first line, without the
+/// harness's prefix, at most [`REASON_MAX_CHARS`].
+pub(super) fn short_reason(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let line = line
+        .strip_prefix("harness protocol error: ")
+        .unwrap_or(line);
+    if line.chars().count() <= REASON_MAX_CHARS {
+        return line.to_string();
+    }
+    let cut: String = line.chars().take(REASON_MAX_CHARS - 1).collect();
+    format!("{}…", cut.trim_end())
+}
 
 #[derive(Default)]
 pub(super) struct PassState {
@@ -177,8 +261,13 @@ impl Memory {
 
     /// One look at every store this device runs passes for.
     pub async fn pass_tick(&self) {
+        self.pass_tick_at(Local::now()).await;
+    }
+
+    /// [`Self::pass_tick`] as if it were `now` (tests: a retry's time).
+    #[doc(hidden)]
+    pub async fn pass_tick_at(&self, now: chrono::DateTime<Local>) {
         let _one = self.inner.passes.pass.lock().await;
-        let now = Local::now();
         for candidate in self.candidates() {
             if let Err(err) = self.tend(candidate, &now).await {
                 tracing::warn!(error = %err, "memory pass failed to tend");
@@ -284,33 +373,36 @@ impl Memory {
         {
             return self.settle(&candidate.scope, row.expect("has a pass"), pass, now_ms);
         }
-        let last_at = row
-            .as_ref()
-            .and_then(|r| r.last_pass.as_ref())
-            .map(|p| p.at);
+        let last = row.as_ref().and_then(|r| r.last_pass.as_ref());
+        let last_at = last.map(|p| p.at);
         let requested = row
             .as_ref()
             .and_then(|r| r.pass_requested_at)
             .filter(|at| last_at.is_none_or(|last| *at > last));
         let consolidation = row.as_ref().map(|r| r.consolidation).unwrap_or_default();
-        let nightly = !self
+        let held = self
             .inner
             .passes
             .nightly_held
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(std::sync::atomic::Ordering::Relaxed);
+        // A failed pass's retry, when its time has come (not while passes
+        // by the clock are held).
+        let retry = due_retry(last, consolidation.enabled, now_ms).filter(|_| !held);
+        let nightly = !held
             && consolidation.enabled
             && now.hour() as u8 == consolidation.hour
-            && last_at.is_none_or(|last| now_ms - last >= NIGHTLY_GAP_MS);
-        if requested.is_none() && !nightly {
+            && nightly_gap_passed(last, now_ms);
+        if requested.is_none() && retry.is_none() && !nightly {
             if now.hour() as u8 != consolidation.hour {
                 lock(&self.inner.passes.skipped).remove(&store_id);
             }
             return Ok(());
         }
-        if requested.is_none() && lock(&self.inner.passes.skipped).contains(&store_id) {
+        let asked = requested.is_some() || retry.is_some();
+        if !asked && lock(&self.inner.passes.skipped).contains(&store_id) {
             return Ok(());
         }
-        let since = last_at.unwrap_or(now_ms - FIRST_LOOKBACK_MS);
+        let since = window_start(last).unwrap_or(now_ms - FIRST_LOOKBACK_MS);
         let mut sources: Vec<Chat> = self
             .history_chats(&Self::history_of(&candidate.scope))
             .into_iter()
@@ -318,11 +410,17 @@ impl Memory {
             .collect();
         sources.truncate(SOURCES_MAX);
         let changed = row.as_ref().is_some_and(|r| r.updated_at > since);
-        if sources.is_empty() && !changed && requested.is_none() {
+        if sources.is_empty() && !changed && !asked {
             lock(&self.inner.passes.skipped).insert(store_id);
             return Ok(());
         }
-        self.start_pass(&candidate.scope, row, sources, since, requested.is_some())
+        // A retry keeps its run's count and whether the owner started it;
+        // anything else starts a new run of tries.
+        let (retries, manual) = match retry.filter(|_| requested.is_none()) {
+            Some(retries) => (retries, last.is_some_and(|p| p.manual)),
+            None => (0, requested.is_some()),
+        };
+        self.start_pass(&candidate.scope, row, sources, since, manual, retries)
             .await
     }
 
@@ -333,6 +431,7 @@ impl Memory {
         sources: Vec<Chat>,
         since: i64,
         manual: bool,
+        retries: u32,
     ) -> Result<(), EngineError> {
         let workspace = &self.inner.workspace;
         let mut row = match row {
@@ -411,6 +510,9 @@ impl Memory {
             sources: sources.len() as u32,
             manual,
             undo: Some(version),
+            since: Some(since),
+            retries,
+            retry_at: None,
         });
         self.put_row_fields(&row, &["lastPass"])?;
         let prompt = self.pass_request(&sources, since, &checks);
@@ -432,9 +534,11 @@ impl Memory {
             });
         if let Err(err) = queued {
             let mut pass = row.last_pass.clone().expect("just set");
+            let ended = p::now_ms();
             pass.outcome = PassOutcome::Failed;
-            pass.ended_at = Some(p::now_ms());
-            pass.summary = Some(format!("The pass couldn't start: {err}."));
+            pass.ended_at = Some(ended);
+            pass.summary = Some(short_reason(&format!("The pass couldn't start: {err}.")));
+            pass.retry_at = retry_at(pass.summary.as_deref(), pass.retries, ended);
             row.last_pass = Some(pass);
             self.put_row_fields(&row, &["lastPass"])?;
             return Err(err);
@@ -501,14 +605,13 @@ impl Memory {
             pass.outcome = PassOutcome::Failed;
             pass.summary = Some("The pass never started.".into());
             pass.ended_at = Some(now_ms);
+            pass.retry_at = retry_at(pass.summary.as_deref(), pass.retries, now_ms);
             row.last_pass = Some(pass);
             return self.put_row_fields(&row, &["lastPass"]);
         };
         let ended = match self.inner.bots.run_outcome(&chat_id, pass.at) {
             Some(ended) => ended,
-            None if now_ms - pass.at > PASS_TIMEOUT_MS => {
-                (true, Some("The pass ran too long and was given up.".into()))
-            }
+            None if now_ms - pass.at > PASS_TIMEOUT_MS => (true, Some(TIMED_OUT.into())),
             None => return Ok(()),
         };
         let (failed, text) = ended;
@@ -527,7 +630,16 @@ impl Memory {
         } else {
             PassOutcome::Done
         };
-        pass.summary = text;
+        if failed {
+            // The whole error to the log, a line of it to the row.
+            tracing::warn!(store = %row.id, chat = %chat_id, retries = pass.retries,
+                reason = text.as_deref().unwrap_or("unknown"), "memory pass failed");
+            pass.summary = text.as_deref().map(short_reason);
+            pass.retry_at = retry_at(pass.summary.as_deref(), pass.retries, now_ms);
+        } else {
+            pass.summary = text;
+            pass.retry_at = None;
+        }
         let month = Local::now().format("%Y-%m").to_string();
         let mut usage = row
             .month
@@ -605,6 +717,89 @@ mod tests {
             (config.harness, config.model, runtime),
             (HarnessId::Pi, None, None)
         );
+    }
+
+    /// A failed pass tries again 15 minutes after it ended, then an hour
+    /// after the retry ended, then waits for the nightly hour; a timeout is
+    /// not retried. Each retry reads the failed pass's whole window.
+    #[test]
+    fn a_failed_pass_retries_soon_then_waits_for_the_night() {
+        const MIN: i64 = 60_000;
+        let failed = |at: i64, retries: u32, retry_at: Option<i64>| MemoryPass {
+            at,
+            ended_at: Some(at + MIN),
+            outcome: PassOutcome::Failed,
+            summary: Some("pi exited unexpectedly (exit code 1)".into()),
+            since: Some(1_000),
+            retries,
+            retry_at,
+            ..Default::default()
+        };
+        let reason = Some("pi exited unexpectedly (exit code 1)");
+        // The schedule.
+        let first = retry_at(reason, 0, 100 * MIN);
+        assert_eq!(first, Some(115 * MIN));
+        assert_eq!(retry_at(reason, 1, 200 * MIN), Some(260 * MIN));
+        assert_eq!(
+            retry_at(reason, 2, 300 * MIN),
+            None,
+            "then the nightly hour"
+        );
+        assert_eq!(retry_at(Some(TIMED_OUT), 0, 100 * MIN), None);
+
+        // Due only once its time came, and only while consolidation is on
+        // (or the owner started it by hand); it counts as the next retry.
+        let pass = failed(99 * MIN, 0, first);
+        assert_eq!(due_retry(Some(&pass), true, 114 * MIN), None);
+        assert_eq!(due_retry(Some(&pass), true, 115 * MIN), Some(1));
+        assert_eq!(due_retry(Some(&pass), false, 115 * MIN), None);
+        let by_hand = MemoryPass {
+            manual: true,
+            ..pass.clone()
+        };
+        assert_eq!(due_retry(Some(&by_hand), false, 115 * MIN), Some(1));
+        let spent = failed(299 * MIN, 2, None);
+        assert_eq!(due_retry(Some(&spent), true, 10_000 * MIN), None);
+        let done = MemoryPass {
+            outcome: PassOutcome::Done,
+            ..pass.clone()
+        };
+        assert_eq!(due_retry(Some(&done), true, 115 * MIN), None);
+        assert_eq!(due_retry(None, true, 115 * MIN), None);
+
+        // The window: a failed pass's own beginning, else the pass's start.
+        assert_eq!(window_start(Some(&pass)), Some(1_000));
+        let older = MemoryPass {
+            since: None,
+            ..pass.clone()
+        };
+        assert_eq!(window_start(Some(&older)), Some(99 * MIN));
+        assert_eq!(window_start(Some(&done)), Some(99 * MIN));
+        assert_eq!(window_start(None), None);
+
+        // No pass starts again within the hour after a failure (the nightly
+        // check looks every minute of its hour); after a success, one a day.
+        assert!(!nightly_gap_passed(Some(&pass), 99 * MIN + 59 * MIN));
+        assert!(nightly_gap_passed(Some(&pass), 99 * MIN + 60 * MIN));
+        assert!(!nightly_gap_passed(Some(&done), 99 * MIN + 19 * 60 * MIN));
+        assert!(nightly_gap_passed(Some(&done), 99 * MIN + 20 * 60 * MIN));
+        assert!(nightly_gap_passed(None, 0));
+    }
+
+    #[test]
+    fn a_failure_reads_in_one_short_line() {
+        let error = "harness protocol error: get_state: pi exited before responding; pi exited \
+                     unexpectedly (exit code 1): Error: Failed to load extension\nError: more";
+        assert_eq!(
+            short_reason(error),
+            "get_state: pi exited before responding; pi exited unexpectedly (exit code 1): \
+             Error: Failed to load extension"
+        );
+        let long = "x".repeat(500);
+        let short = short_reason(&long);
+        assert_eq!(short.chars().count(), REASON_MAX_CHARS);
+        assert!(short.ends_with('…'));
+        assert_eq!(short_reason("\n  \nThe run stopped."), "The run stopped.");
     }
 
     #[test]

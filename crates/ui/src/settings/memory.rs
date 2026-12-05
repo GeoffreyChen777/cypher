@@ -164,6 +164,19 @@ impl MemorySettingsPage {
                         }))
                         .into_any_element(),
                 ];
+                // A failed pass shows on its row, not only on its page.
+                if store
+                    .last_pass
+                    .as_ref()
+                    .is_some_and(|p| p.outcome == cypher_proto::PassOutcome::Failed)
+                {
+                    facts.push(
+                        div()
+                            .text_color(theme.danger)
+                            .child(SharedString::from("last pass failed"))
+                            .into_any_element(),
+                    );
+                }
                 if store.pending > 0 {
                     facts.push(
                         div()
