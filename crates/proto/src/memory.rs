@@ -291,13 +291,13 @@ fn plural(n: u64, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// Bytes as the owner reads them: "820 B", "48 KB" (rounded up, so
-/// something freed never reads "0 KB").
+/// Bytes as the owner reads them, the way Settings sizes files: "820 B",
+/// "1.5 KB", "48 KB".
 fn kb(bytes: u64) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else {
-        format!("{} KB", bytes.div_ceil(1024))
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        _ if bytes < 10 * 1024 => format!("{:.1} KB", bytes as f64 / 1024.0),
+        _ => format!("{} KB", bytes / 1024),
     }
 }
 
@@ -921,7 +921,7 @@ mod tests {
         };
         assert_eq!(
             report.line().as_deref(),
-            Some("Archived 1 note, freed 2 KB. Rewrote 2 files shorter, freed 12 KB.")
+            Some("Archived 1 note, freed 1.5 KB. Rewrote 2 files shorter, freed 12 KB.")
         );
         let folded_only = ReclaimReport {
             folded: 2,

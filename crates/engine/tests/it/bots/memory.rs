@@ -1354,7 +1354,7 @@ async fn a_reclaim_archives_cold_notes_first_and_undo_takes_them_back() {
     assert_eq!(report.archived_bytes, old_one.text.len() as u64);
     assert_eq!(
         done.summary.as_deref(),
-        Some("Archived 1 note, freed 61 KB. Folded 1 entry of the change log.")
+        Some("Archived 1 note, freed 60 KB. Folded 1 entry of the change log.")
     );
     // Under its target, the archive not counted.
     let after = row();
