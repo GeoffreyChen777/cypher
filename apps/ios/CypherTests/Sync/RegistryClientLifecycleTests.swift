@@ -190,22 +190,22 @@ final class RegistryClientLifecycleTests: XCTestCase {
 
     // MARK: Chain-head pushes (T1, docs/design/do-cost.md)
 
-    func testHelloDeclaresTheTrustCapability() async {
+    func testHelloDeclaresTheTrustAndE2e1Capabilities() async {
         let socket = await open()
         let hello = socket.sentStrings.first { $0.contains(#""t":"hello""#) } ?? ""
-        XCTAssertTrue(hello.contains(#""caps":["trust"]"#), hello)
+        XCTAssertTrue(hello.contains(#""caps":["trust","e2e1"]"#), hello)
     }
 
     func testStateTrustAndTrustFramesBecomeTrustEvents() async {
         let socket = await open()
         socket.deliver(.string(#"{"t":"state","seq":1,"full":true,"rows":[],"trust":{"length":3}}"#))
-        await eventually { log.events.contains("trust(length: 3)") }
+        await eventually { log.events.contains("trust(length: 3, e2e: nil)") }
         let connected = log.events.firstIndex(of: "connected")
-        let head = log.events.firstIndex(of: "trust(length: 3)")
+        let head = log.events.firstIndex(of: "trust(length: 3, e2e: nil)")
         XCTAssertNotNil(connected)
         XCTAssertLessThan(connected ?? .max, head ?? .min, "joined before the head")
         socket.deliver(.string(#"{"t":"trust","length":4}"#))
-        await eventually { log.events.contains("trust(length: 4)") }
+        await eventually { log.events.contains("trust(length: 4, e2e: nil)") }
         XCTAssertNil(socket.closeCode, "a known frame keeps the session")
     }
 

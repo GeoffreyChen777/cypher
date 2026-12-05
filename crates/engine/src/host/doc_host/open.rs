@@ -140,6 +140,9 @@ impl DocHost {
             chat2: Mutex::new(None),
             chat2_pending_local: Mutex::new(Vec::new()),
             chat2_local_sub: Mutex::new(None),
+            e2e_cipher: Mutex::new(None),
+            e2e_stubbed: AtomicBool::new(false),
+            room_check: Arc::new(tokio::sync::Notify::new()),
             _sub: sub,
         });
         {
@@ -193,6 +196,22 @@ impl DocHost {
             // transcript). Push the doc's full update log as the join's
             // first batch; once acked the cursor moves and this never
             // re-arms.
+            // A cursor of another room (the chat turned out encrypted, or
+            // its cursor is still `chat2`'s) is no cursor here (§5.3 of
+            // docs/design/e2e-chats.md): this is first contact.
+            let room = if self.chat_encrypted(chat_id) {
+                cypher_e2e::envelope::ROOM
+            } else {
+                "chat2"
+            };
+            if self
+                .inner
+                .store
+                .cursor_room(chat_id)
+                .is_ok_and(|stored| stored != room)
+            {
+                chat2_cursor = 0;
+            }
             if chat2_cursor == 0 {
                 match doc
                     .doc()
@@ -256,6 +275,9 @@ impl DocHost {
             chat2: Mutex::new(None),
             chat2_pending_local: Mutex::new(Vec::new()),
             chat2_local_sub: Mutex::new(None),
+            e2e_cipher: Mutex::new(None),
+            e2e_stubbed: AtomicBool::new(false),
+            room_check: Arc::new(tokio::sync::Notify::new()),
             _sub: sub,
         });
         {

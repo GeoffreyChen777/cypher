@@ -7,6 +7,7 @@
 mod auth_cli;
 mod daemon;
 mod dev_env;
+mod e2e_cli;
 mod onboarding;
 mod pair_cli;
 mod setup_cli;
@@ -55,6 +56,13 @@ enum Command {
     Pair {
         #[command(subcommand)]
         command: Option<pair_cli::PairCommand>,
+    },
+    /// End-to-end encrypted chats on this device: status, turning it on,
+    /// unlocking with the recovery passphrase, allowing a device, rotating
+    /// keys. Without a subcommand, show the status.
+    E2e {
+        #[command(subcommand)]
+        command: Option<e2e_cli::E2eCommand>,
     },
     /// Manage `cypher headless` as a background service (launchd / systemd --user).
     Daemon {
@@ -249,6 +257,13 @@ fn main() -> anyhow::Result<()> {
             let result = runtime.block_on(pair_cli::run(engine_config_from_env()?, command));
             // An interrupted approval prompt may still own a blocking stdin
             // read; don't wait for a keystroke to exit.
+            runtime.shutdown_timeout(std::time::Duration::from_millis(250));
+            result
+        }
+        Some(Command::E2e { command }) => {
+            let runtime = tokio::runtime::Runtime::new()?;
+            let result = runtime.block_on(e2e_cli::run(engine_config_from_env()?, command));
+            // A passphrase prompt may still own a blocking stdin read.
             runtime.shutdown_timeout(std::time::Duration::from_millis(250));
             result
         }

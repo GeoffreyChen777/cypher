@@ -455,6 +455,26 @@ pub mod methods {
     /// back: `{deviceId, receiveOnly}`.
     pub const SET_DEVICE_RECEIVE_ONLY: &str = "SetDeviceReceiveOnly";
 
+    // ── end-to-end encryption (docs/design/e2e-chats.md §11) ──
+    /// `EncryptionState` of this engine's key ring.
+    pub const GET_ENCRYPTION_STATE: &str = "GetEncryptionState";
+    /// Stream of `EncryptionState`: the current one, then one per change.
+    pub const WATCH_ENCRYPTION_STATE: &str = "WatchEncryptionState";
+    /// Turn on encryption: `{passphrase}` (mints the account key if none).
+    pub const SET_UP_ENCRYPTION: &str = "SetUpEncryption";
+    /// Open the keys with the recovery passphrase: `{passphrase}`.
+    pub const UNLOCK_ENCRYPTION: &str = "UnlockEncryption";
+    /// New recovery passphrase: `{passphrase}`.
+    pub const CHANGE_RECOVERY_PASSPHRASE: &str = "ChangeRecoveryPassphrase";
+    /// Mint the next account-key version now.
+    pub const ROTATE_KEYS: &str = "RotateKeys";
+    /// Let a receive-only member read encrypted chats: `{deviceId}`.
+    pub const ALLOW_DEVICE_KEY: &str = "AllowDeviceKey";
+    /// The account's default for new chats: `{encrypted}`.
+    pub const SET_NEW_CHATS_ENCRYPTED: &str = "SetNewChatsEncrypted";
+    /// `ChatEncryption` of `{chatId}` as its host knows it.
+    pub const GET_CHAT_ENCRYPTION: &str = "GetChatEncryption";
+
     /// How one method is answered and routed. The engine derives its routing
     /// predicates from [`SPECS`], so adding a method means adding its constant
     /// above and one entry there.
@@ -475,6 +495,15 @@ pub mod methods {
         /// Answered only for this device's own viewports and CLI: the relay
         /// refuses it, so no other device can change it remotely.
         pub local: bool,
+        /// Carries the content of a chat (its transcript, registry text,
+        /// attachments, tool output): the relay refuses it on a link that
+        /// isn't a Noise session when the chat it names is end-to-end
+        /// encrypted, and, naming none, when encrypted chats exist
+        /// (docs/design/e2e-chats.md §10.3). Every method is classified:
+        /// this or [`NOT_CHAT_CONTENT`].
+        pub chat_content: bool,
+        /// Relayed only inside a Noise session (the encryption RPCs).
+        pub noise_only: bool,
     }
 
     impl MethodSpec {
@@ -486,6 +515,8 @@ pub mod methods {
                 auth: false,
                 credentials: false,
                 local: false,
+                chat_content: false,
+                noise_only: false,
             }
         }
 
@@ -517,6 +548,21 @@ pub mod methods {
         const fn local(self) -> Self {
             Self {
                 local: true,
+                ..self
+            }
+        }
+
+        const fn chat_content(self) -> Self {
+            Self {
+                chat_content: true,
+                ..self
+            }
+        }
+
+        const fn noise_only(self) -> Self {
+            Self {
+                noise_only: true,
+                chat_content: true,
                 ..self
             }
         }
@@ -598,9 +644,13 @@ pub mod methods {
         // The chat's driver lives on its host.
         MethodSpec::unary(SET_CHAT_FAST_MODE).forwardable(),
         // A chat's goal lives on its host (its doc, its runs).
-        MethodSpec::unary(SET_CHAT_GOAL).forwardable(),
+        MethodSpec::unary(SET_CHAT_GOAL)
+            .forwardable()
+            .chat_content(),
         MethodSpec::unary(NOTE_COMPOSING).forwardable(),
-        MethodSpec::stream(WATCH_CHAT_GOAL).forwardable(),
+        MethodSpec::stream(WATCH_CHAT_GOAL)
+            .forwardable()
+            .chat_content(),
         MethodSpec::unary(GET_GOAL_SETTINGS).forwardable(),
         MethodSpec::unary(SET_GOAL_SETTINGS).forwardable(),
         // Custom commands are registry rows (any device writes them); the
@@ -609,21 +659,33 @@ pub mod methods {
         MethodSpec::unary(SAVE_CUSTOM_COMMAND).forwardable(),
         MethodSpec::unary(DELETE_CUSTOM_COMMAND).forwardable(),
         MethodSpec::unary(LIST_COMMAND_FILES).forwardable(),
-        MethodSpec::unary(QUEUE_COMMAND).forwardable(),
-        MethodSpec::unary(RETRY_COMMAND).forwardable(),
-        MethodSpec::unary(DISMISS_COMMAND).forwardable(),
+        MethodSpec::unary(QUEUE_COMMAND)
+            .forwardable()
+            .chat_content(),
+        MethodSpec::unary(RETRY_COMMAND)
+            .forwardable()
+            .chat_content(),
+        MethodSpec::unary(DISMISS_COMMAND)
+            .forwardable()
+            .chat_content(),
         MethodSpec::unary(FAIL_UPLOADS).forwardable(),
-        MethodSpec::stream(WATCH_DOC_MESSAGES).forwardable(),
-        MethodSpec::stream(WATCH_DOC_COMMANDS).forwardable(),
-        MethodSpec::stream(WATCH_PLAN_BODY).forwardable(),
+        MethodSpec::stream(WATCH_DOC_MESSAGES)
+            .forwardable()
+            .chat_content(),
+        MethodSpec::stream(WATCH_DOC_COMMANDS)
+            .forwardable()
+            .chat_content(),
+        MethodSpec::stream(WATCH_PLAN_BODY)
+            .forwardable()
+            .chat_content(),
         MethodSpec::unary(PROBE_SYNC),
         MethodSpec::unary(NOTIFICATION_ACTIVITY).auth(),
         MethodSpec::unary(SYNC_STATUS),
-        MethodSpec::stream(WATCH_CHATS),
+        MethodSpec::stream(WATCH_CHATS).chat_content(),
         MethodSpec::stream(WATCH_DEVICES),
-        MethodSpec::stream(WATCH_SESSIONS),
+        MethodSpec::stream(WATCH_SESSIONS).chat_content(),
         MethodSpec::stream(WATCH_SPACES),
-        MethodSpec::unary(MUTATE),
+        MethodSpec::unary(MUTATE).chat_content(),
         MethodSpec::unary(ENGINE_INFO),
         MethodSpec::unary(ENGINE_READY),
         MethodSpec::unary(STOP_ENGINE),
@@ -636,7 +698,7 @@ pub mod methods {
         MethodSpec::unary(CREATE_ORG).auth(),
         MethodSpec::unary(SELECT_ORG).auth(),
         MethodSpec::unary(LOCAL_IMPORT_STATUS),
-        MethodSpec::stream(IMPORT_LOCAL_WORKSPACE),
+        MethodSpec::stream(IMPORT_LOCAL_WORKSPACE).chat_content(),
         // Repos/worktrees/folders are device-local filesystem state.
         MethodSpec::unary(LIST_REPOS).forwardable(),
         MethodSpec::unary(ADD_REPO).forwardable(),
@@ -684,54 +746,90 @@ pub mod methods {
         MethodSpec::unary(GET_CHECKOUT_FILE_DIFF_TEXT).forwardable(),
         // Uploads/attachments target the chat's host device (the agent reads
         // the committed file from that device's disk).
-        MethodSpec::unary(UPLOAD_CHUNK).forwardable(),
-        MethodSpec::unary(UPLOAD_COMMIT).forwardable(),
-        MethodSpec::unary(READ_ATTACHMENT_CHUNK).forwardable(),
-        MethodSpec::unary(FETCH_TOOL_BLOB),
+        MethodSpec::unary(UPLOAD_CHUNK).forwardable().chat_content(),
+        MethodSpec::unary(UPLOAD_COMMIT)
+            .forwardable()
+            .chat_content(),
+        MethodSpec::unary(READ_ATTACHMENT_CHUNK)
+            .forwardable()
+            .chat_content(),
+        MethodSpec::unary(FETCH_TOOL_BLOB).chat_content(),
         // Updates report/apply on the device whose binary they concern.
         MethodSpec::stream(UPDATE_STATUS).forwardable(),
         MethodSpec::unary(CHECK_UPDATE).forwardable(),
         MethodSpec::unary(UPDATE_ON_ACTIVATION).forwardable(),
         MethodSpec::unary(APPLY_UPDATE).forwardable(),
-        MethodSpec::unary(START_SUBAGENT),
-        MethodSpec::stream(WATCH_AGENT_EVENTS),
+        MethodSpec::unary(START_SUBAGENT).chat_content(),
+        MethodSpec::stream(WATCH_AGENT_EVENTS).chat_content(),
         // Side Chats are owned by the parent chat's host device.
-        MethodSpec::unary(START_SIDE_CHAT).forwardable(),
-        MethodSpec::unary(SEND_SIDE_CHAT).forwardable(),
-        MethodSpec::unary(INTERRUPT_SIDE_CHAT).forwardable(),
-        MethodSpec::unary(RESPOND_SIDE_CHAT_INPUT).forwardable(),
-        MethodSpec::stream(WATCH_SIDE_CHAT_STATUS).forwardable(),
-        MethodSpec::unary(PROMOTE_SIDE_CHAT).forwardable(),
-        MethodSpec::unary(DISPOSE_SIDE_CHAT).forwardable(),
+        MethodSpec::unary(START_SIDE_CHAT)
+            .forwardable()
+            .chat_content(),
+        MethodSpec::unary(SEND_SIDE_CHAT)
+            .forwardable()
+            .chat_content(),
+        MethodSpec::unary(INTERRUPT_SIDE_CHAT)
+            .forwardable()
+            .chat_content(),
+        MethodSpec::unary(RESPOND_SIDE_CHAT_INPUT)
+            .forwardable()
+            .chat_content(),
+        MethodSpec::stream(WATCH_SIDE_CHAT_STATUS)
+            .forwardable()
+            .chat_content(),
+        MethodSpec::unary(PROMOTE_SIDE_CHAT)
+            .forwardable()
+            .chat_content(),
+        MethodSpec::unary(DISPOSE_SIDE_CHAT)
+            .forwardable()
+            .chat_content(),
         // Session Forks are owned by the source chat's host device (the Pi
         // session store lives there); a rewind rewrites the same chat's Pi
         // session there too.
-        MethodSpec::unary(FORK_SESSION).forwardable(),
-        MethodSpec::unary(REWIND_SESSION).forwardable(),
+        MethodSpec::unary(FORK_SESSION).forwardable().chat_content(),
+        MethodSpec::unary(REWIND_SESSION)
+            .forwardable()
+            .chat_content(),
         // A bot is created on its host; its tools answer only there.
         MethodSpec::unary(CREATE_BOT).forwardable(),
-        MethodSpec::stream(WATCH_BOTS),
-        MethodSpec::stream(WATCH_BOT_RECORDS),
+        MethodSpec::stream(WATCH_BOTS).chat_content(),
+        MethodSpec::stream(WATCH_BOT_RECORDS).chat_content(),
         MethodSpec::unary(CREATE_BOT_INVITE).forwardable(),
         MethodSpec::unary(REDEEM_BOT_INVITE).forwardable(),
-        MethodSpec::unary(BOT_TOOL),
+        MethodSpec::unary(BOT_TOOL).chat_content(),
         // A workspace's topics are read and cut on its host.
-        MethodSpec::unary(SEARCH_WORKSPACE_HISTORY).forwardable(),
-        MethodSpec::unary(GET_TOPIC_DIGEST).forwardable(),
-        MethodSpec::unary(PREVIEW_TOPIC_CUT).forwardable(),
-        MethodSpec::unary(OWNER_WORDS),
+        MethodSpec::unary(SEARCH_WORKSPACE_HISTORY)
+            .forwardable()
+            .chat_content(),
+        MethodSpec::unary(GET_TOPIC_DIGEST)
+            .forwardable()
+            .chat_content(),
+        MethodSpec::unary(PREVIEW_TOPIC_CUT)
+            .forwardable()
+            .chat_content(),
+        MethodSpec::unary(OWNER_WORDS).chat_content(),
         MethodSpec::unary(PERMISSION_LEVEL),
-        MethodSpec::unary(MEMORY_TOOL),
-        MethodSpec::unary(GOAL_TOOL),
-        MethodSpec::stream(WATCH_MEMORY),
-        MethodSpec::unary(EDIT_MEMORY),
+        MethodSpec::unary(MEMORY_TOOL).chat_content(),
+        MethodSpec::unary(GOAL_TOOL).chat_content(),
+        MethodSpec::stream(WATCH_MEMORY).chat_content(),
+        MethodSpec::unary(EDIT_MEMORY).chat_content(),
         // A migration runs on the chats' current host; the staging calls
         // land on the destination project's device.
-        MethodSpec::stream(MIGRATE_CHATS).forwardable(),
-        MethodSpec::unary(BEGIN_CHAT_MIGRATION).forwardable(),
-        MethodSpec::unary(WRITE_CHAT_MIGRATION_CHUNK).forwardable(),
-        MethodSpec::unary(COMMIT_CHAT_MIGRATION).forwardable(),
-        MethodSpec::unary(ABORT_CHAT_MIGRATION).forwardable(),
+        MethodSpec::stream(MIGRATE_CHATS)
+            .forwardable()
+            .chat_content(),
+        MethodSpec::unary(BEGIN_CHAT_MIGRATION)
+            .forwardable()
+            .chat_content(),
+        MethodSpec::unary(WRITE_CHAT_MIGRATION_CHUNK)
+            .forwardable()
+            .chat_content(),
+        MethodSpec::unary(COMMIT_CHAT_MIGRATION)
+            .forwardable()
+            .chat_content(),
+        MethodSpec::unary(ABORT_CHAT_MIGRATION)
+            .forwardable()
+            .chat_content(),
         // Device trust signs with this device's keys and gates the relay
         // itself: never changed by another device.
         MethodSpec::stream(WATCH_DEVICE_TRUST).local(),
@@ -742,6 +840,174 @@ pub mod methods {
         MethodSpec::unary(REMOVE_TRUSTED_DEVICE).local(),
         MethodSpec::unary(SET_REQUIRE_PAIRED_DEVICES).local(),
         MethodSpec::unary(SET_DEVICE_RECEIVE_ONLY).local(),
+        // End-to-end encryption: keys and passphrases, only inside Noise.
+        MethodSpec::unary(GET_ENCRYPTION_STATE)
+            .forwardable()
+            .noise_only(),
+        MethodSpec::stream(WATCH_ENCRYPTION_STATE)
+            .forwardable()
+            .noise_only(),
+        MethodSpec::unary(SET_UP_ENCRYPTION)
+            .forwardable()
+            .credentials()
+            .noise_only(),
+        MethodSpec::unary(UNLOCK_ENCRYPTION)
+            .forwardable()
+            .credentials()
+            .noise_only(),
+        MethodSpec::unary(CHANGE_RECOVERY_PASSPHRASE)
+            .forwardable()
+            .credentials()
+            .noise_only(),
+        MethodSpec::unary(ROTATE_KEYS).forwardable().noise_only(),
+        MethodSpec::unary(ALLOW_DEVICE_KEY)
+            .forwardable()
+            .noise_only(),
+        MethodSpec::unary(SET_NEW_CHATS_ENCRYPTED)
+            .forwardable()
+            .noise_only(),
+        MethodSpec::unary(GET_CHAT_ENCRYPTION)
+            .forwardable()
+            .noise_only(),
+    ];
+
+    /// Methods that carry no chat content: device-local files, terminals and
+    /// git (not chats, §10.3), settings, logins, updates, the device group.
+    /// With [`MethodSpec::chat_content`] this classifies every method: a new
+    /// one fails `every_method_is_classified_for_encrypted_chats` until it
+    /// is listed in one or the other.
+    pub const NOT_CHAT_CONTENT: &[&str] = &[
+        LIST_HARNESSES,
+        SET_HARNESS_ENABLED,
+        LIST_PI_PACKAGES,
+        INSTALL_PI,
+        INSTALL_PI_PACKAGE,
+        SET_PI_PACKAGE_ENABLED,
+        PI_RUNTIME_STATUS,
+        LIST_PI_SUBAGENTS,
+        SAVE_PI_SUBAGENT,
+        DELETE_PI_SUBAGENT,
+        GET_PI_TRANSLATION_SETTINGS,
+        SET_PI_TRANSLATION_SETTINGS,
+        DETECT_PI_LANGUAGE,
+        PERMISSION_LEVEL,
+        GET_PI_PERMISSION_SETTINGS,
+        SET_PI_PERMISSION_SETTINGS,
+        LIST_PI_PROVIDERS,
+        SAVE_PI_PROVIDER,
+        REFRESH_PI_PROVIDER,
+        LOGOUT_PI_PROVIDER,
+        REMOVE_PI_PROVIDER,
+        BEGIN_PI_PROVIDER_LOGIN,
+        PI_PROVIDER_LOGIN_STATUS,
+        COMPLETE_PI_PROVIDER_LOGIN,
+        CANCEL_PI_PROVIDER_LOGIN,
+        PI_UPDATE_STATUS,
+        CHECK_PI_UPDATE,
+        APPLY_PI_UPDATES,
+        LIST_MCP_SERVERS,
+        ADD_MCP_SERVERS,
+        REMOVE_MCP_SERVER,
+        SET_MCP_SERVER_ENABLED,
+        START_MCP_AUTH,
+        BEGIN_MCP_LOGIN,
+        MCP_LOGIN_STATUS,
+        COMPLETE_MCP_LOGIN,
+        CANCEL_MCP_LOGIN,
+        LOGOUT_MCP_SERVER,
+        LIST_MODELS,
+        GET_TITLE_MODEL_SETTINGS,
+        SET_TITLE_MODEL_SETTINGS,
+        GET_CONTEXT_RECOVERY_SETTINGS,
+        SET_CONTEXT_RECOVERY_SETTINGS,
+        GET_WEB_SEARCH_FALLBACK,
+        GET_APPEND_SYSTEM_PROMPT,
+        SET_APPEND_SYSTEM_PROMPT,
+        SET_WEB_SEARCH_FALLBACK,
+        LIST_COMMANDS,
+        PI_SESSION_MODES,
+        SET_CHAT_FAST_MODE,
+        NOTE_COMPOSING,
+        GET_GOAL_SETTINGS,
+        SET_GOAL_SETTINGS,
+        LIST_CUSTOM_COMMANDS,
+        SAVE_CUSTOM_COMMAND,
+        DELETE_CUSTOM_COMMAND,
+        LIST_COMMAND_FILES,
+        FAIL_UPLOADS,
+        PROBE_SYNC,
+        NOTIFICATION_ACTIVITY,
+        SYNC_STATUS,
+        WATCH_DEVICES,
+        WATCH_SPACES,
+        ENGINE_INFO,
+        ENGINE_READY,
+        STOP_ENGINE,
+        AUTH_STATUS,
+        SIGN_IN,
+        SIGN_IN_HEADLESS,
+        COMPLETE_SIGN_IN,
+        SIGN_OUT,
+        LIST_ORGS,
+        CREATE_ORG,
+        SELECT_ORG,
+        LOCAL_IMPORT_STATUS,
+        LIST_REPOS,
+        ADD_REPO,
+        CLONE_REPO,
+        CREATE_REPO,
+        LIST_BRANCHES,
+        LIST_REFS,
+        LIST_GIT_HISTORY,
+        FETCH_ALL,
+        SWITCH_REF,
+        LIST_FOLDERS,
+        SEARCH_FILES,
+        SEARCH_GITHUB_ISSUES,
+        GET_GITHUB_ISSUE,
+        RESOLVE_GIT_REF,
+        GITHUB_ACCOUNT_STATUS,
+        START_GITHUB_LOGIN,
+        POLL_GITHUB_LOGIN,
+        CANCEL_GITHUB_LOGIN,
+        SIGN_OUT_GITHUB,
+        LIST_CHAT_FILE_ROOTS,
+        LIST_WORKSPACE_FILES,
+        READ_WORKSPACE_FILE,
+        WRITE_WORKSPACE_FILE,
+        READ_WORKSPACE_FILE_CHUNK,
+        CREATE_WORKSPACE_ENTRY,
+        WRITE_WORKSPACE_FILE_CHUNK,
+        MOVE_WORKSPACE_ENTRY,
+        COPY_WORKSPACE_ENTRY,
+        DELETE_WORKSPACE_ENTRY,
+        CREATE_WORKTREE,
+        DELETE_WORKTREE,
+        CREATE_SCRATCH_DIR,
+        DELETE_SCRATCH_DIR,
+        OPEN_TERMINAL,
+        SUBSCRIBE_TERMINAL,
+        WRITE_TERMINAL,
+        RESIZE_TERMINAL,
+        CLOSE_TERMINAL,
+        WATCH_CHECKOUT_DIFFS,
+        GET_CHECKOUT_DIFF,
+        GET_CHECKOUT_FILE_DIFF_TEXT,
+        UPDATE_STATUS,
+        CHECK_UPDATE,
+        UPDATE_ON_ACTIVATION,
+        APPLY_UPDATE,
+        CREATE_BOT,
+        CREATE_BOT_INVITE,
+        REDEEM_BOT_INVITE,
+        WATCH_DEVICE_TRUST,
+        START_DEVICE_PAIRING,
+        APPROVE_DEVICE_PAIRING,
+        CANCEL_DEVICE_PAIRING,
+        JOIN_DEVICE_GROUP,
+        REMOVE_TRUSTED_DEVICE,
+        SET_REQUIRE_PAIRED_DEVICES,
+        SET_DEVICE_RECEIVE_ONLY,
     ];
 
     /// The spec for `name`, or `None` for an unknown method.
@@ -789,6 +1055,35 @@ pub mod methods {
             }
             assert_eq!(SPECS.len(), declared.len());
             assert!(spec("NoSuchMethod").is_none());
+        }
+
+        #[test]
+        fn every_method_is_classified_for_encrypted_chats() {
+            for spec in SPECS {
+                let plain = super::NOT_CHAT_CONTENT.contains(&spec.name);
+                assert!(
+                    spec.chat_content != plain,
+                    "{}: classify it as chat content or list it in NOT_CHAT_CONTENT",
+                    spec.name
+                );
+            }
+            for name in super::NOT_CHAT_CONTENT {
+                assert!(spec(name).is_some(), "{name} is not a method");
+            }
+            for name in [
+                "WatchDocMessages",
+                "FetchToolBlob",
+                "GetTopicDigest",
+                "SearchWorkspaceHistory",
+                "UploadChunk",
+                "UploadCommit",
+                "StartSideChat",
+            ] {
+                assert!(spec(name).unwrap().chat_content, "{name}");
+            }
+            for name in ["OpenTerminal", "ReadWorkspaceFile", "ListGitHistory"] {
+                assert!(!spec(name).unwrap().chat_content, "{name}");
+            }
         }
 
         #[test]
@@ -880,6 +1175,34 @@ impl RpcReply {
 #[async_trait]
 pub trait RpcService: Send + Sync + 'static {
     async fn handle(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError>;
+}
+
+tokio::task_local! {
+    /// Set while a relayed call that arrived on a plaintext (non-Noise)
+    /// device-room link runs.
+    static PLAINTEXT_LINK: ();
+}
+
+/// Whether the current call came over a device-room link that isn't a
+/// Noise session (an unpaired client with "Only paired devices" off). The
+/// engine refuses encrypted chats' content on such a link
+/// ([`methods::MethodSpec::chat_content`]).
+pub fn on_plaintext_link() -> bool {
+    PLAINTEXT_LINK.try_with(|_| ()).is_ok()
+}
+
+/// The service a plaintext device-room conn reaches: `inner`, with the
+/// call marked ([`on_plaintext_link`]). Public for the engine's tests of
+/// what such a link may reach.
+pub struct PlaintextLink(pub std::sync::Arc<dyn RpcService>);
+
+#[async_trait]
+impl RpcService for PlaintextLink {
+    async fn handle(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        PLAINTEXT_LINK
+            .scope((), self.0.handle(method, params))
+            .await
+    }
 }
 
 /// Deserialize typed params out of the envelope's `params` value.

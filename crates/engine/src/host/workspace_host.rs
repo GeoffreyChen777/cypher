@@ -36,6 +36,7 @@ use crate::util::now_ms;
 
 mod bot_records;
 pub use bot_records::{Fields, record_fields};
+mod encryption;
 mod entities;
 pub(crate) use entities::child_reasoning;
 mod persist;
@@ -173,6 +174,9 @@ struct WorkspaceHostInner {
     notification_event: Mutex<Option<NotificationEventHook>>,
     /// Where the registry session's chain-head reports go (device trust).
     trust_hook: Mutex<Option<TrustHook>>,
+    /// Told on every `trust` report of the registry session: a room that
+    /// knows end-to-end keys sends one after every key change too.
+    e2e_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Deaf-socket tripwire state — see `check_presence_deafness`.
     presence_watch: Mutex<PresenceWatch>,
 }
@@ -249,6 +253,7 @@ impl WorkspaceHost {
                 launch: Mutex::new(None),
                 notification_event: Mutex::new(None),
                 trust_hook: Mutex::new(None),
+                e2e_hook: Mutex::new(None),
                 presence_watch: Mutex::new(PresenceWatch::default()),
             }),
         };
@@ -351,7 +356,16 @@ impl WorkspaceHost {
             return;
         }
         if let Some(hook) = lock(&self.inner.notification_event).clone() {
-            hook(session);
+            // An encrypted chat's event carries only the question's ids and
+            // times (docs/design/e2e-chats.md §7): the Worker keeps the
+            // event, and a goal's objective and reason are content.
+            if session.asking.is_some() && self.chat_encrypted(&session.chat_id) {
+                let mut sealed = session.clone();
+                sealed.asking = session.asking.as_ref().map(crate::e2e::asking_stand_in);
+                hook(&sealed);
+            } else {
+                hook(session);
+            }
         }
     }
 
@@ -875,6 +889,10 @@ fn announce_device(doc: &mut RegistryDoc, config: &WorkspaceHostConfig) -> Resul
         created_at: existing.and_then(|d| d.created_at).or(Some(now)),
         version: Some(env!("CARGO_PKG_VERSION").to_string()),
     })?;
+    // What this engine can do, next to its version (§8.2 of
+    // docs/design/e2e-chats.md; the readiness rule reads hellos, this is
+    // for people reading the row).
+    doc.set_device_caps(&config.device_id, cypher_sync::registry::frames::CAPS)?;
     Ok(())
 }
 

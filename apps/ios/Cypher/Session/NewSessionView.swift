@@ -39,6 +39,8 @@ struct NewSessionView: View {
     @State private var selectedRef: String?
     @State private var checkoutKind: CheckoutKind = .local
     @State private var busy = false
+    /// "Encrypted" for this chat; nil follows the account's default.
+    @State private var encryptChoice: Bool?
     @State private var mentionEditor = MentionEditor()
     @State private var mentionSearch = MentionSearch()
     @FocusState private var focused: Bool
@@ -168,6 +170,11 @@ struct NewSessionView: View {
                     }
                     .padding(.bottom, 8)
                     .disabled(busy)
+                }
+
+                if let targetDeviceId {
+                    NewChatEncryptionRow(host: targetDeviceId, choice: $encryptChoice)
+                        .disabled(busy)
                 }
 
                 composer
@@ -538,7 +545,7 @@ struct NewSessionView: View {
             guard
                 let chatId = model.createChat(
                     space: space, config: config,
-                    branch: branch, cwd: cwd)
+                    branch: branch, cwd: cwd, encrypted: encryptChoice)
             else {
                 attachError = "Couldn't create the session. Check your connection and retry."
                 busy = false
@@ -562,7 +569,8 @@ struct NewSessionView: View {
             defer { busy = false }
             guard let sessions = await loadReferences(prompt) else { return }
             do {
-                let chatId = try await model.createQuickChat(deviceId: deviceId, config: config)
+                let chatId = try await model.createQuickChat(
+                    deviceId: deviceId, config: config, encrypted: encryptChoice)
                 await startSession(chatId: chatId, prompt: prompt, sessions: sessions)
             } catch {
                 attachError =

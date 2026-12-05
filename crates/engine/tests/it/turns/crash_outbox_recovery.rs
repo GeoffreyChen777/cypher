@@ -228,6 +228,9 @@ async fn sigkill_recovers_journal_and_unacked_outbox() {
             tables,
             vec![
                 "chat_outbox",
+                "cursor_rooms",
+                "e2e_conversions",
+                "e2e_stubs",
                 "processed_commands",
                 "registry_items",
                 "schema_migrations",

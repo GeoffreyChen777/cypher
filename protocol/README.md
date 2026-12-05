@@ -21,6 +21,8 @@ Every language loads the same JSON file and runs every case in it.
 | Bot network frames (`ask`, `answer`, `state`, `link`) and invite codes | [`crates/proto/src/bot_wire.rs`](../crates/proto/src/bot_wire.rs) (inline tests) | [`apps/edge/src/bots/bot-frames.ts`](../apps/edge/src/bots/bot-frames.ts); [`bot-frames.test.ts`](../apps/edge/src/bots/bot-frames.test.ts) | — | [`bot-frames-v1.json`](vectors/bot-frames-v1.json) |
 | Stream preview codec (inactive: the Edge relay is removed) | [`crates/sync/src/stream_preview.rs`](../crates/sync/src/stream_preview.rs) (inline tests) | — (the Edge rejects preview frames: `apps/edge/test/workerd/preview.workerd.test.ts`) | [`Sync/StreamPreview.swift`](../apps/ios/Cypher/Sync/StreamPreview.swift); [`StreamPreviewTests.swift`](../apps/ios/CypherTests/Sync/StreamPreviewTests.swift) | [`stream-preview-v1.json`](vectors/stream-preview-v1.json) |
 | Device trust: chain entries (`signingBytes`, hash, replay rules, refusal reasons), pairing code and MACs, Noise IK transcript and fragmenting | [`crates/trust/src`](../crates/trust/src); generator and check [`crates/trust/tests/vectors.rs`](../crates/trust/tests/vectors.rs) | [`apps/edge/src/trust/trust-chain.ts`](../apps/edge/src/trust/trust-chain.ts) (chain only); [`trust-chain.test.ts`](../apps/edge/src/trust/trust-chain.test.ts), [`trust-room.workerd.test.ts`](../apps/edge/test/workerd/trust-room.workerd.test.ts) | [`Sync/DeviceTrust.swift`](../apps/ios/Cypher/Sync/DeviceTrust.swift); [`scripts/tests/device-trust-vectors.swift`](../scripts/tests/device-trust-vectors.swift) | [`device-trust-v1.json`](vectors/device-trust-v1.json) |
+| End-to-end keys: AK records and the ring, HPKE envelopes to chain keys (opened, refused), the recovery passphrase (normalisation, RFC 9106 Argon2id, seed → X25519) and record, the policy record and the readiness rule (docs/design/e2e-chats.md §3, §8.2) | [`crates/e2e/src`](../crates/e2e/src) (`keys.rs`, `recovery.rs`, `policy.rs`); generator and check [`crates/e2e/tests/vectors.rs`](../crates/e2e/tests/vectors.rs) | [`apps/edge/src/e2e/e2e-records.ts`](../apps/edge/src/e2e/e2e-records.ts) (record shapes, signing bytes, signatures against the chain); [`e2e-records.test.ts`](../apps/edge/src/e2e/e2e-records.test.ts) | [`Sync/E2EKeys.swift`](../apps/ios/Cypher/Sync/E2EKeys.swift), [`Sync/E2ERecovery.swift`](../apps/ios/Cypher/Sync/E2ERecovery.swift) (vendored Argon2 C), [`Sync/E2EPolicy.swift`](../apps/ios/Cypher/Sync/E2EPolicy.swift); [`E2ETests.swift`](../apps/ios/CypherTests/Sync/E2ETests.swift), [`scripts/tests/e2e-vectors.swift`](../scripts/tests/e2e-vectors.swift) | [`e2e-keys-v1.json`](vectors/e2e-keys-v1.json) |
+| End-to-end envelopes: the 28-byte header and its refusals, AAD bindings, rows/checkpoints/frontiers/sealed fields, key wraps, the checkpoint–frontier pairing, the sealed-fields table and its §6.2 read rule (docs/design/e2e-chats.md §4, §6) | [`crates/e2e/src`](../crates/e2e/src) (`envelope.rs`, `wrap.rs`, `fields.rs`); [`crates/e2e/tests/vectors.rs`](../crates/e2e/tests/vectors.rs), [`fields_complete.rs`](../crates/e2e/tests/fields_complete.rs) | [`apps/edge/src/e2e/e2e-records.ts`](../apps/edge/src/e2e/e2e-records.ts) (`checkHeader` only, no cryptography) | [`Sync/E2EEnvelope.swift`](../apps/ios/Cypher/Sync/E2EEnvelope.swift), [`Sync/E2EKeys.swift`](../apps/ios/Cypher/Sync/E2EKeys.swift) (wraps), [`Sync/E2EFields.swift`](../apps/ios/Cypher/Sync/E2EFields.swift); [`E2ETests.swift`](../apps/ios/CypherTests/Sync/E2ETests.swift), [`scripts/tests/e2e-vectors.swift`](../scripts/tests/e2e-vectors.swift) | [`e2e-rows-v1.json`](vectors/e2e-rows-v1.json) |
 | Signed durable commands and launch records: the bytes a signature covers, from the entry's Loro value tree | [`crates/doc/src/command_auth.rs`](../crates/doc/src/command_auth.rs); generator and check [`crates/doc/tests/command_vectors.rs`](../crates/doc/tests/command_vectors.rs) | — (the Edge never sees inside commands) | [`Sync/CommandSignature.swift`](../apps/ios/Cypher/Sync/CommandSignature.swift); [`scripts/tests/command-signing-vectors.swift`](../scripts/tests/command-signing-vectors.swift), [`DeviceTrustTests.swift`](../apps/ios/CypherTests/Sync/DeviceTrustTests.swift) | [`command-signing-v1.json`](vectors/command-signing-v1.json) |
 | Git refs in chat text (`#123`, `owner/repo#123`, GitHub pull/issue/commit URLs, commit SHAs) for the hover cards | [`crates/proto/src/git_refs.rs`](../crates/proto/src/git_refs.rs) (`find_git_refs`; inline tests) | — | [`Markdown/GitRefs.swift`](../apps/ios/Cypher/Markdown/GitRefs.swift); [`GitRefsTests.swift`](../apps/ios/CypherTests/Transcript/GitRefsTests.swift) | [`git-refs-v1.json`](vectors/git-refs-v1.json) |
 | Chat file previews: which paths preview (csv, tsv, pdf, video, html, svg), size caps, the csv/tsv head as a table, path-only paragraphs | [`crates/ui/src/markdown/file_preview.rs`](../crates/ui/src/markdown/file_preview.rs) (inline tests, `shared_*`) | — | — (port pending) | [`file-previews-v1.json`](vectors/file-previews-v1.json) |
@@ -34,12 +36,15 @@ Every language loads the same JSON file and runs every case in it.
 | Claude-runtime chat models: a `claude-code` chat's picker rows, group, model name and effort chip, from the Pi catalog's Claude-subscription rows (docs/design/runtimes.md §15.6) | [`crates/ui/src/pickers/pure.rs`](../crates/ui/src/pickers/pure.rs) (`native_claude_models`); [`pickers/tests.rs`](../crates/ui/src/pickers/tests.rs) (`native_claude_model_vectors`) | — | [`Models/HarnessCatalog.swift`](../apps/ios/Cypher/Models/HarnessCatalog.swift) (`chatModels`); [`NativeClaudeModelsTests.swift`](../apps/ios/CypherTests/Composer/NativeClaudeModelsTests.swift) | [`native-claude-models-v1.json`](vectors/native-claude-models-v1.json) |
 | Workspace chat topics: `botSegments`/`botDecisions` rows, the closed-topic marker and topic post, the timeline, decision order, search-hit targets, the migration cut, quote matching and the card and divider wording (docs/design/workspace-segments.md §12) | [`crates/proto/src/bot_topics.rs`](../crates/proto/src/bot_topics.rs); [`crates/proto/tests/topics_vectors.rs`](../crates/proto/tests/topics_vectors.rs) (also the 0.4.10 decoders); the desktop's `topics_vectors` test (step 3, `crates/ui/src/shell/bots/topics.rs`) | — | `Bots/BotTopics.swift`; `TopicsVectorTests.swift` (step 3) | [`workspace-topics-v1.json`](vectors/workspace-topics-v1.json) |
 | Permission card: the structured payload beside a permission question (`PermissionPrompt.card`), its wording per language and each client's rendered sections; rows from real audit lines (docs/design/permission-card.md §9) | [`crates/ui/src/composer/permission_card.rs`](../crates/ui/src/composer/permission_card.rs) (`card_view`; tests `the_card_view_draws_every_vector_row_in_both_languages`, `the_fallback_row_reads_through_todays_parse`); [`crates/proto/tests/permission_card_vectors.rs`](../crates/proto/tests/permission_card_vectors.rs) | [`pi-runtime/tools/permission-card-vectors.test.mjs`](../pi-runtime/tools/permission-card-vectors.test.mjs) (shape, render rule, the mark line; step 2 adds the producer, `pi-runtime/policy/card.ts`) | — (step 3: [`Composer/PermissionPanel.swift`](../apps/ios/Cypher/Composer/PermissionPanel.swift)) | [`permission-card-v1.json`](vectors/permission-card-v1.json) |
+| Encryption marks: which mark a chat carries where chats are listed (only where its encryption differs from the account's default) and when its page shows the no-key notice (docs/design/e2e-chats.md §11, §15 Q15) | [`crates/proto/src/encryption.rs`](../crates/proto/src/encryption.rs) (`EncryptionBadge`, `chat_locked_here`); [`crates/proto/tests/encryption_marks_vectors.rs`](../crates/proto/tests/encryption_marks_vectors.rs); the desktop's glyphs: [`crates/ui/src/encryption/tests.rs`](../crates/ui/src/encryption/tests.rs) (`chat_marks_follow_the_shared_vectors`) | — | [`Session/EncryptionBadge.swift`](../apps/ios/Cypher/Session/EncryptionBadge.swift) (`EncryptionBadge.forChat`, `lockedHere`); [`EncryptionBadgeTests.swift`](../apps/ios/CypherTests/Session/EncryptionBadgeTests.swift) | [`encryption-marks-v1.json`](vectors/encryption-marks-v1.json) |
 | Policy calls: the Pi ↔ Claude Code tool pairs (D3) and every audit-replay case's outcome, reason class and owner question (docs/design/runtimes.md §5.3) | — | [`pi-runtime/tools/policy-calls.staged.test.mjs`](../pi-runtime/tools/policy-calls.staged.test.mjs) (Pi adapter; the fake-SDK half is skipped until phase 2) | — | [`policy-calls-v1.json`](vectors/policy-calls-v1.json) |
 
 The two preview files are also run without a simulator: the macOS stage of
 `scripts/check.sh` compiles the iOS sources with
 [`scripts/tests/stream-preview-vectors.swift`](../scripts/tests/stream-preview-vectors.swift)
-and passes it both paths.
+and passes it both paths; the same stage builds
+[`scripts/tests/e2e-vectors.swift`](../scripts/tests/e2e-vectors.swift) with the
+iOS end-to-end sources and the vendored Argon2 C and runs both e2e files.
 
 ## Mirrors pinned by per-language tests
 
@@ -240,6 +245,47 @@ fails when the file is stale. Byte strings are lowercase hex.
   ephemeral keys, then `messages` in order: client messages give `fragments`
   (or their `fragmentSha256`), host fragments open to `plaintext[i] = i % 251`
   of `plaintextLen` bytes.
+
+### `e2e-keys-v1.json`
+
+Generated by `crates/e2e/tests/vectors.rs` (`UPDATE_VECTORS=1`), which also fails when
+the file is stale. Byte strings are lowercase hex; record fields keep their wire
+encoding (base64url without padding for `prev` and `ct`).
+
+- `devices` (secrets and public records) and `chain.entries`: desktop A founds the
+  group, adds desktop B, the iPhone and a receive-only box R, then removes B (entry 6;
+  `beforeRemoval` is the chain length before it).
+- `accountKeys` `{version, key, commit}`; `records` `{record, signingBytes, ringNonce}`
+  (v1 minted at chain length 6, v2 at 7 with v1 in `prev`).
+- `envelopes` `{envelope, signingBytes, info, ikmE, opener, key}`: Rust seals with a
+  fixed `ikmE` (CryptoKit can't take one); every implementation checks the signing
+  bytes and the signature, and opens with `opener`'s secret to `key`.
+- `unlock`: the newest envelope for `opener`, then the ring walk, gives `ring`.
+- `handover` (who is owed a v1 envelope before the removal), `rotation` (who v2 is
+  sealed to), `hpkeRfc9180` (RFC 9180 A.2.1, first encryption).
+- `recovery`: `rfc9106` (§5.3 Argon2id with secret and associated data),
+  `passphrases` `{input, normalized, valid}`, `derivation` (passphrase → seed →
+  secret → public), `record`.
+- `policy`: `records` and `readiness` `{name, input, expect}`.
+- `refusals` `{name, check, item, reason}`: `check` is `record`, `envelope`, `open`
+  (with `opener`), `recovery`, `policy` or `passphrase` (with `passphrase`).
+
+### `e2e-rows-v1.json`
+
+Generated by the same test. `keys` are named (`ck`, `wk`, `store`, and `impostor`,
+the chat key's id with other bytes).
+
+- `seal` `{name, key, nonce, binding, plaintext, aad, envelope}`: one per kind; sealing
+  gives `envelope` byte for byte and opening gives `plaintext` back.
+- `open` `{name, binding, envelope, keys, reason, headerReason}`: opening with `keys`
+  refuses with `reason` (`null`: opens); the header check alone (the Edge's) gives
+  `headerReason`.
+- `wraps` (a chat key under AK v2, its refusals, a row's `e2e` field), `checkpoints`
+  (the plaintext layouts and the checkpoint–frontier pairs).
+- `registryFields`: `table` (every row kind, its key and each field sealed with its
+  stand-in or plain), `seal` (a row's fields → stand-ins, the sealed names and the row
+  Rust wrote, with each field's nonce), `read` (`unsealFields` cases including the
+  §6.2 rule) and `units` (a sealed value's UTF-16 size).
 
 ### `command-signing-v1.json`
 

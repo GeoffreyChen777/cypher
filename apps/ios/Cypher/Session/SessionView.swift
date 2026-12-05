@@ -77,6 +77,11 @@ struct SessionView: View {
     @State private var showMemorySettings = false
     /// The workspace chat's history search (docs/design/workspace-segments.md §8.3).
     @State private var historyShown = false
+    /// Unlock with the recovery passphrase (an encrypted chat with no key
+    /// here yet).
+    @State private var unlockingKeys = false
+    /// "Encrypt this chat" waiting on its one-time explanation.
+    @State private var encrypting: Chat?
     /// An entry of the current topic to land on (a search hit).
     @State private var reveal: TranscriptReveal?
 
@@ -124,6 +129,20 @@ struct SessionView: View {
             }
             .onChange(of: inspectorKey, initial: true) { _, _ in publishInspector() }
             .task(id: boardRequestKey) { await openRequestedBoard() }
+            // §3.10: a chat that should be encrypted came without `e2e`;
+            // its host, over Noise, says whether it really is plaintext.
+            .task(id: encryptionUnconfirmed) {
+                if encryptionUnconfirmed, let chat { await model.confirmEncryption(chat) }
+            }
+            .sheet(isPresented: $unlockingKeys) {
+                RecoveryPassphraseSheet(
+                    mode: .unlock, keyring: model.config?.e2e,
+                    demoOutcome: model.demo != nil ? E2EKeyring.text(.wrongPassphrase) : nil)
+            }
+            .encryptChatPrompt(
+                $encrypting, host: { model.deviceName($0.deviceId) },
+                encrypt: { model.data?.requestEncryption(chatId: $0.id) }
+            )
             .onAppear {
                 model.sessionOnScreen(chatId)
                 publishInspector()
@@ -184,11 +203,15 @@ struct SessionView: View {
         // can morph with Back's Liquid Glass background during a pop.
         ToolbarItem(placement: .principal) {
             VStack(alignment: .leading, spacing: 1) {
-                Text(chat.displayTitle)
-                    .font(Theme.sans(13, weight: .medium))
-                    .foregroundStyle(Theme.text)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                HStack(spacing: 2) {
+                    Text(chat.displayTitle)
+                        .font(Theme.sans(13, weight: .medium))
+                        .foregroundStyle(Theme.text)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    EncryptedHeaderMark(
+                        badge: model.headerEncryptionBadge(for: chat), host: model.deviceName(chat.deviceId))
+                }
                 if let subtitle {
                     Text(subtitle)
                         .font(Theme.sans(10.5))
@@ -228,6 +251,13 @@ struct SessionView: View {
                     if !chat.isChild {
                         Divider()
                         Button("Rename…", systemImage: "pencil") { actions.rename(chat) }
+                        if model.canEncrypt(chat) {
+                            Button("Encrypt This Chat…", systemImage: "lock") { encrypting = chat }
+                        } else if chat.encryptRequestedAt != nil, !chat.isEncrypted {
+                            Button("Cancel Encryption", systemImage: "lock.open") {
+                                model.data?.cancelEncryptionRequest(chatId: chat.id)
+                            }
+                        }
                         if chat.archived {
                             Button("Unarchive", systemImage: "tray.and.arrow.up") {
                                 model.unarchive(chatId: chat.id)
@@ -264,6 +294,12 @@ struct SessionView: View {
         }
     }
 
+    /// §3.10's suspect chat on screen, until its host confirms it.
+    private var encryptionUnconfirmed: Bool {
+        guard let chat, !chat.isEncrypted, let keyring = model.config?.e2e else { return false }
+        return keyring.downgradeSuspect(chat)
+    }
+
     // MARK: Workspace
 
     /// The workspace this screen is the chat of; nil in any other session.
@@ -275,14 +311,17 @@ struct SessionView: View {
     @ToolbarContentBuilder
     private func workspaceToolbar(_ chat: Chat, bot: Bot) -> some ToolbarContent {
         ToolbarItem(placement: .principal) {
-            WorkspaceTitle(bot: bot, device: model.deviceName(bot.hostDeviceId))
-                // The avatar's tile reads as part of Back without a gap as
-                // wide as a session title's.
-                .padding(.leading, 4)
-                .clearsHiddenSidebarButton(splitColumns)
-                // Two buttons trail it (the board, the menu): a session's
-                // inset would have the bar push the title onto Back.
-                .frame(width: max(140, viewWidth - Self.workspaceHeaderChromeInset), alignment: .leading)
+            WorkspaceTitle(
+                bot: bot, device: model.deviceName(bot.hostDeviceId),
+                encryption: model.headerEncryptionBadge(for: chat)
+            )
+            // The avatar's tile reads as part of Back without a gap as
+            // wide as a session title's.
+            .padding(.leading, 4)
+            .clearsHiddenSidebarButton(splitColumns)
+            // Two buttons trail it (the board, the menu): a session's
+            // inset would have the bar push the title onto Back.
+            .frame(width: max(140, viewWidth - Self.workspaceHeaderChromeInset), alignment: .leading)
         }
         .sharedBackgroundVisibility(.hidden)
         let needs = model.data?.needsYouCount(botId: bot.id) ?? 0
@@ -930,6 +969,16 @@ struct SessionView: View {
     /// NAME (not the cwd basename: they differ for renamed spaces and
     /// worktree sessions), falling back to the cwd when the space row is gone.
     private var subtitle: String? {
+        guard let location = locationSubtitle else { return nil }
+        // A conversion under way or asked for says so first (§11).
+        switch chat?.encryptionMark {
+        case .converting: return "Encrypting… · \(location)"
+        case .requested: return "Encryption requested · \(location)"
+        default: return location
+        }
+    }
+
+    private var locationSubtitle: String? {
         guard let chat else { return nil }
         if chat.isScratch { return "Quick chat @ \(model.deviceName(chat.deviceId))" }
         // A workspace's own thread runs in its folder: name the workspace.
@@ -945,6 +994,7 @@ struct SessionView: View {
 
     private func content(chat: Chat, store: SessionStore) -> some View {
         let status = liveStatus(chat: chat)
+        let encryption = model.encryptionNotice(for: chat, store: store)
         // The composer is a bottom SAFE-AREA BAR on the transcript, not a
         // VStack sibling: the scroll view then spans the full height down to
         // the keyboard, which is what lets UIKit's interactive
@@ -964,8 +1014,10 @@ struct SessionView: View {
                 // animated the scroll view's jump to the arriving rows (see
                 // TranscriptView's reveal).
                 ZStack {
+                    // An encrypted chat with no key here shows its notice,
+                    // not a skeleton that never fills.
                     if store.entries.isEmpty, store.pendingSends.isEmpty,
-                        chat.lastMessageAt != nil
+                        chat.lastMessageAt != nil, encryption != .locked
                     {
                         TranscriptSkeleton()
                             .background(Theme.bg)
@@ -1063,6 +1115,8 @@ struct SessionView: View {
                         Text(line).font(Theme.sans(12)).foregroundStyle(Theme.textMuted)
                             .padding(.horizontal, 20)
                             .accessibilityIdentifier("session-sent-outcome")
+                    } else if encryption == .unreadableRows {
+                        EncryptionNoticeView(notice: .unreadableRows)
                     }
                     if let bot = workspaceBot, store.openInputRequest == nil,
                         case let shortcuts = model.data?.shortcuts(of: bot.id) ?? [], !shortcuts.isEmpty
@@ -1083,6 +1137,12 @@ struct SessionView: View {
                         if chat.isReadOnlyThread {
                             // Only the workspace writes in its threads.
                             ThreadReadOnlyNote()
+                        } else if let encryption, encryption.blocksSending {
+                            // Nothing can be read or sent here yet.
+                            EncryptionNoticeView(
+                                notice: encryption,
+                                unlock: model.config?.e2e?.status.recoverySet == true || model.demo != nil
+                                    ? { unlockingKeys = true } : nil)
                         } else if let request = store.openInputRequest, chat.isControllable {
                             QuestionPanel(
                                 requestId: request.requestId, questions: request.questions,

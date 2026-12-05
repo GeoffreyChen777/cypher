@@ -90,6 +90,7 @@ extension AppModel {
 
     func enterDemoMode() {
         demo = DemoDataset.standard()
+        demo?.markEncryptedForDemo()
         // The demo's account, not saved: an initial, never a network picture.
         profile = AccountProfile(email: "demo@letscypher.app", name: "Demo", avatarURL: nil)
         // Home opens the demo on Sessions: a list an earlier run chose
@@ -111,6 +112,8 @@ extension AppModel {
 
     func signOut() {
         config?.trust?.stop()
+        // A device that signs out deletes its key ring (§3.8).
+        config?.e2e?.forget()
         config?.invalidate()
         notifications.disconnect()
         workspace?.stop()
@@ -142,6 +145,7 @@ extension AppModel {
         tokens: AuthTokens?, devBearer: String?
     ) {
         self.config?.trust?.stop()
+        self.config?.e2e?.stop()
         self.config?.invalidate()
         let config = AppConfig(
             edgeURL: url, mode: mode, userId: userId, orgId: orgId,
@@ -156,15 +160,27 @@ extension AppModel {
                 self.updateProfile(user)
             }
         }
+        let trustEdge = HTTPTrustEdge(edgeURL: url, token: { [weak config] in await config?.currentToken() })
         let trust = DeviceTrustStore(
-            deviceId: deviceId, deviceName: deviceName, userId: userId,
-            edge: HTTPTrustEdge(edgeURL: url, token: { [weak config] in await config?.currentToken() }))
+            deviceId: deviceId, deviceName: deviceName, userId: userId, edge: trustEdge)
         config.trust = trust
+        // The end-to-end key ring rides the trust group (docs/design/
+        // e2e-chats.md §3.5): set before the workspace, whose replica seals
+        // and unseals with it.
+        let keyring = E2EKeyring(userId: userId, source: trust, edge: trustEdge)
+        config.e2e = keyring
+        trust.onChainChange = { [weak keyring] in keyring?.chainChanged() }
+        keyring.onKeysChanged = { [weak self] in
+            self?.workspace?.keysChanged()
+            self?.reconsiderRooms()
+        }
         trust.start()
+        keyring.start()
         if !DevelopmentProfile.enabled { notifications.bind(config) }
         let store = WorkspaceStore(
             config: config,
             pendingActivity: { [notifications] in notifications.pendingActivity })
+        store.onProject = { [weak self] in self?.reconsiderRooms() }
         workspace = store
         store.start()
         phase = .ready

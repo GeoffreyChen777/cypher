@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 cypher-proto.workspace = true
+cypher-e2e.workspace = true
 loro.workspace = true
 serde.workspace = true
 serde_json.workspace = true

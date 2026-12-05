@@ -2,16 +2,19 @@
  * TrustRoom — one Durable Object per user (`t1/{userId}`): the user's device
  * trust chain and the short-lived pairing mailboxes (crates/trust).
  *
- *   GET  /chain                       → { entries }
+ *   GET  /chain                       → { entries, e2eHead }
  *   POST /chain { entry }             → append; 409 { length } if `entry.seq`
  *                                       is not the next one, 400 if invalid
  *   GET|PUT /pairing/:mailbox/:slot   → one pairing message (`join` | `welcome`)
  *   DELETE  /pairing/:mailbox
- *   GET  /head?subscribe=<room>       → { length }; room-to-room only
+ *   GET  /head?subscribe=<room>       → { length, e2e }; room-to-room only
+ *   /e2e, /e2e/*                      → end-to-end key records (trust-e2e.ts)
  *
  * Chain-head pushes (T1, docs/design/do-cost.md): a RegistryRoom subscribes
  * with `GET /head?subscribe=reg1/{org}/{user}`; after every append this room
- * POSTs `{ length }` to each subscriber's `/trust-head`, and retries the ones
+ * POSTs `{ length, e2e }` to each subscriber's `/trust-head` (`e2e` = the
+ * E2E head, trust-e2e.ts; also after every accepted key-record change), and
+ * retries the ones
  * that failed from an alarm (5 s, doubling to 5 min). The push is only a hint
  * — devices still read and verify the chain over HTTPS — so a lost one only
  * delays a sync to the device's safety poll. Room-to-room paths refuse any
@@ -25,6 +28,7 @@
  */
 import { AUTH_USER_HEADER, json, type Env } from "../env";
 import { applyEntry, emptyState, parseEntry, type ChainState } from "./trust-chain";
+import { E2E_MAX_BODY, newChatsSwitch, TrustE2e } from "./trust-e2e";
 
 const MAX_BODY = 16 * 1024;
 const MAILBOX_TTL_MS = 15 * 60_000;
@@ -40,15 +44,29 @@ const MAX_SUBSCRIBERS = 64;
 const RETRY_BASE_MS = 5_000;
 const RETRY_CAP_MS = 5 * 60_000;
 
-const readBody = async (request: Request): Promise<string | undefined> => {
+const readBody = async (request: Request, max = MAX_BODY): Promise<string | undefined> => {
+  const declared = Number(request.headers.get("content-length") ?? "0");
+  if (declared > max) return undefined;
   const text = await request.text();
-  return new TextEncoder().encode(text).length > MAX_BODY ? undefined : text;
+  return new TextEncoder().encode(text).length > max ? undefined : text;
+};
+
+/** JSON body within `max` bytes: `undefined` = too large, `null` = not JSON. */
+const readJson = async (request: Request, max: number): Promise<unknown> => {
+  const text = await readBody(request, max);
+  if (text === undefined) return undefined;
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return null;
+  }
 };
 
 export class TrustRoom implements DurableObject {
   private readonly ctx: DurableObjectState;
   private readonly env: Env;
   private state?: ChainState;
+  private readonly e2e: TrustE2e;
 
   constructor(ctx: DurableObjectState, env: Env) {
     this.ctx = ctx;
@@ -63,6 +81,7 @@ export class TrustRoom implements DurableObject {
       "CREATE TABLE IF NOT EXISTS subscribers (room TEXT PRIMARY KEY, pending INTEGER NOT NULL DEFAULT 0)"
     );
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    this.e2e = new TrustE2e(ctx, () => this.entries(), () => this.ctx.waitUntil(this.pushHead(false)));
   }
 
   private entries(): unknown[] {
@@ -99,9 +118,13 @@ export class TrustRoom implements DurableObject {
     const parts = url.pathname.split("/").filter(Boolean);
 
     if (parts.length === 1 && parts[0] === "chain") {
-      if (request.method === "GET") return json({ entries: this.entries() });
+      if (request.method === "GET") return json({ entries: this.entries(), e2eHead: this.e2e.head() });
       if (request.method === "POST") return this.append(request);
       return json({ error: "method not allowed" }, 405);
+    }
+
+    if (parts[0] === "e2e") {
+      return this.e2e.fetch(request, parts.slice(1), () => readJson(request, E2E_MAX_BODY), newChatsSwitch(this.env.E2E_NEW_CHATS));
     }
 
     if (parts[0] === "pairing" && parts[1] && MAILBOX_RE.test(parts[1])) {
@@ -173,6 +196,7 @@ export class TrustRoom implements DurableObject {
       if (refused) return json({ error: "invalid", reason: refused }, 400);
       this.ctx.storage.sql.exec("INSERT INTO entries (seq, body) VALUES (?, ?)", valid.seq, JSON.stringify(valid));
       this.state = next;
+      this.e2e.chainChanged();
       this.ctx.waitUntil(this.pushHead(false));
       return json({ length: next.length });
     });
@@ -190,7 +214,7 @@ export class TrustRoom implements DurableObject {
       if (Number(count?.n ?? 0) >= MAX_SUBSCRIBERS) return json({ error: "too_many_subscribers" }, 429);
       this.ctx.storage.sql.exec("INSERT INTO subscribers (room, pending) VALUES (?, 0)", room);
     }
-    return json({ length: (await this.chainState()).length });
+    return json({ length: (await this.chainState()).length, e2e: this.e2e.head() });
   }
 
   /** Tell subscribers the current length: all of them after an append, the
@@ -200,8 +224,10 @@ export class TrustRoom implements DurableObject {
     const registries = this.env.REGISTRY_ROOMS;
     if (!registries) return;
     let length: number;
+    let e2e: ReturnType<TrustE2e["head"]>;
     try {
       length = (await this.chainState()).length;
+      e2e = this.e2e.head();
     } catch {
       return; // a corrupt log fails its reads loudly; nothing to announce
     }
@@ -218,7 +244,7 @@ export class TrustRoom implements DurableObject {
           const response = await registries.get(registries.idFromName(room)).fetch("https://registry/trust-head", {
             method: "POST",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ length })
+            body: JSON.stringify({ length, e2e })
           });
           ok = response.ok;
         } catch {

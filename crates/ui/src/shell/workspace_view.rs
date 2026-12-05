@@ -1071,12 +1071,13 @@ impl Shell {
     ) -> AnyElement {
         let theme = Theme::of(cx).clone();
         let now = Utc::now();
-        let (title, harness, status, target, by_bot): (
+        let (title, harness, status, target, by_bot, mark): (
             SharedString,
             Option<cypher_proto::HarnessId>,
             ChatIndicator,
             Option<SharedString>,
             Option<String>,
+            cypher_proto::EncryptionBadge,
         ) = {
             let state = self.state.read(cx);
             match tab
@@ -1103,6 +1104,12 @@ impl Shell {
                             transcript::single_line(&step.title)
                         ))
                     });
+                    // The tooltip is the chat's details: what its encryption
+                    // means, also when no mark shows it.
+                    let lock =
+                        crate::encryption::tab_explanation(chat, state.encryption.as_ref(), device)
+                            .map(|line| format!("\n{line}"))
+                            .unwrap_or_default();
                     (
                         transcript::single_line(
                             &chat.title.clone().unwrap_or_else(|| "New session".into()),
@@ -1110,11 +1117,22 @@ impl Shell {
                         .into(),
                         chat.config.as_ref().map(|c| c.harness),
                         state.display_status_for(chat, now),
-                        Some(format!("{folder} @ {device}{}", started.unwrap_or_default()).into()),
+                        Some(
+                            format!("{folder} @ {device}{}{lock}", started.unwrap_or_default())
+                                .into(),
+                        ),
                         by_bot,
+                        cypher_proto::EncryptionBadge::for_chat(chat, state.encryption.as_ref()),
                     )
                 }
-                None => ("New session".into(), None, ChatIndicator::Idle, None, None),
+                None => (
+                    "New session".into(),
+                    None,
+                    ChatIndicator::Idle,
+                    None,
+                    None,
+                    cypher_proto::EncryptionBadge::None,
+                ),
             }
         };
         let drag = TabDrag::new(tab.clone(), title.clone(), harness);
@@ -1222,6 +1240,13 @@ impl Shell {
                     })
                     .child(title),
             )
+            .children(super::render::encryption_mark(
+                mark,
+                SharedString::from(format!("tile-tab-mark-{}-{index}", group.0)),
+                11.0,
+                theme.text_muted.opacity(0.7),
+                false,
+            ))
             .when_some(by_bot, |el, by| {
                 el.child(
                     div()

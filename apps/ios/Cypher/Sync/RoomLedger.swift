@@ -46,6 +46,18 @@ struct RoomLedger: Codable, Equatable {
     private(set) var through: UInt64 = 0
     /// Noted rows past a gap in `(through, …)`, until the gap fills.
     private(set) var ahead: Set<UInt64> = []
+    /// The room this ledger describes (`chat2` when absent): one saved for
+    /// another room reads as empty (docs/design/e2e-chats.md §5.3).
+    private(set) var room: String?
+
+    init(room: String? = nil) {
+        self.room = room == "chat2" ? nil : room
+    }
+
+    /// Whether this ledger describes `room`.
+    func describes(_ room: String) -> Bool {
+        (self.room ?? "chat2") == room
+    }
 
     /// The hello answer (`checkpointSeq` 0 when the room has no checkpoint).
     /// Afterwards rows must be read from `through` on for the ledger to know

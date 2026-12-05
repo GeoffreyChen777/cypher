@@ -228,6 +228,12 @@ fn make_virtual_conn(
 ) -> VirtualConn {
     let (in_tx, in_rx) = mpsc::channel::<String>(256);
     let (srv_out_tx, mut srv_out_rx) = mpsc::channel::<String>(256);
+    // A conn without a Noise session: every call it makes is marked, so
+    // the engine can refuse encrypted chats' content on it.
+    let service: Arc<dyn RpcService> = match &session {
+        Some(_) => service,
+        None => Arc::new(crate::PlaintextLink(service)),
+    };
     tokio::spawn(serve_connection(service, srv_out_tx, in_rx));
     let sealing = session.clone();
     tokio::spawn(async move {

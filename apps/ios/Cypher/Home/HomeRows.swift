@@ -181,11 +181,21 @@ struct ChatRow: View {
                     .alignmentGuide(.firstTextBaseline) { [markLift] in $0[VerticalAlignment.center] + markLift }
             }
             VStack(alignment: .leading, spacing: 3) {
-                Text(chat.displayTitle)
-                    .font(Theme.sans(16, weight: .medium, relativeTo: .body))
-                    .foregroundStyle(Theme.text)
-                    // Accessibility sizes leave room for ~2 words per line.
-                    .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Text(chat.displayTitle)
+                        .font(Theme.sans(16, weight: .medium, relativeTo: .body))
+                        .foregroundStyle(Theme.text)
+                        // Accessibility sizes leave room for ~2 words per line.
+                        .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
+                    // A quiet mark only where the chat's encryption differs
+                    // from the account's default (docs/design/e2e-chats.md
+                    // §11); its header and Account › Encryption say the rest.
+                    let badge = model.encryptionBadge(for: chat)
+                    if badge != .none {
+                        EncryptedMark(badge: badge, size: 10)
+                            .accessibilityIdentifier("row-\(badge.identifier)-\(chat.id)")
+                    }
+                }
                 HStack(spacing: 6) {
                     // Pi is the only new-session harness; mark the exceptions.
                     if let harness = chat.config?.harness, harness != "pi" {

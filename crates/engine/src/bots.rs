@@ -340,6 +340,7 @@ impl Bots {
             memory: None,
             started_by: None,
             runtime: None,
+            encryption: None,
         };
         // Its chat is its first topic (docs/design/workspace-segments.md §4.2).
         let first = crate::host::workspace_host::record_fields(

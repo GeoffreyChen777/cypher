@@ -25,7 +25,10 @@ export default defineConfig({
           REGISTRY_ROOMS: { className: "RegistryRoom", useSQLite: true },
           // Deleted-chat wipes (cloud-delete.workerd.test.ts): the registry
           // calls real ChatRooms and deletes from a real R2 bucket.
-          CHAT_ROOMS: { className: "ChatRoom", useSQLite: true }
+          CHAT_ROOMS: { className: "ChatRoom", useSQLite: true },
+          // The canary dump (canary-dump.workerd.test.ts).
+          CANARY_CHAT_ROOMS: { className: "CanaryChatRoom", useSQLite: true },
+          CANARY_REGISTRY_ROOMS: { className: "CanaryRegistryRoom", useSQLite: true }
         },
         r2Buckets: ["BLOBS"]
       }

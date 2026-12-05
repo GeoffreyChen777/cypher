@@ -9,6 +9,12 @@
 // delegate closures into SessionStore's doc, which persists doc content AND
 // the room cursor in one file write (the C2 rule — they can never diverge).
 //
+// An encrypted chat's client dials `e2e1/{chatId}` with an E2ERoomCipher
+// (docs/design/e2e-chats.md §4.4): pushes are sealed as their frame is
+// built, rows, the frontier and the checkpoint opened before the delegate
+// sees them. A plaintext client whose room answers as an encrypted chat's
+// stub imports nothing and stops (`Delegate.stubbed`).
+//
 // Liveness discipline is inherited from the registry client and its
 // incidents: the text "ping" elicits a runtime auto-pong that proves NOTHING
 // about the DO, so room health is judged only by protocol frames against
@@ -76,6 +82,12 @@ actor ChatRoomClient {
         /// After a catch-up: batches with what the doc holds and the room
         /// lacks, beyond the batches still queued (RoomHeal).
         var heal: @MainActor @Sendable ([Data]) -> [Data] = { _ in [] }
+        /// A sealed row that didn't open: skipped, and the cursor still
+        /// advances to its seq (a poison row must never replay forever).
+        var skipRow: @MainActor @Sendable (UInt64) -> Void = { _ in }
+        /// The room is an encrypted chat's stub (`state.stub`): nothing was
+        /// imported and the client stopped; the chat lives in `e2e1`.
+        var stubbed: @MainActor @Sendable () -> Void = {}
     }
 
     private struct PendingPush {
@@ -94,6 +106,8 @@ actor ChatRoomClient {
     private let pushRequest: @Sendable (String) async -> URLRequest?
     private let delegate: Delegate
     private let previewEnabled: Bool
+    /// Set for an encrypted chat's `e2e1` room.
+    private let cipher: E2ERoomCipher?
     private let life: RoomSocketLifecycle<ChatRoomClient>
 
     private var quotaTask: Task<Void, Never>?
@@ -135,18 +149,20 @@ actor ChatRoomClient {
         checkpointRequest: @escaping @Sendable () async -> URLRequest?,
         rowsRequest: @escaping @Sendable (UInt64) async -> URLRequest?,
         pushRequest: @escaping @Sendable (String) async -> URLRequest?,
-        delegate: Delegate, previewEnabled: Bool = false,
+        delegate: Delegate, previewEnabled: Bool = false, cipher: E2ERoomCipher? = nil,
         transport: any WebSocketTransport = URLSessionWebSocketTransport(),
         clock: any RoomClock = SystemRoomClock()
     ) {
         self.chatId = chatId
         self.device = device
+        self.cipher = cipher
         self.urlProvider = urlProvider
         self.checkpointRequest = checkpointRequest
         self.rowsRequest = rowsRequest
         self.pushRequest = pushRequest
         self.delegate = delegate
-        self.previewEnabled = previewEnabled
+        // An encrypted chat has no stream previews (kind 07 is reserved).
+        self.previewEnabled = previewEnabled && cipher == nil
         life = RoomSocketLifecycle(
             transport: transport, clock: clock,
             hooks: .init(
@@ -195,8 +211,9 @@ actor ChatRoomClient {
     func pullSync() async {
         guard !life.closed else { return }
         for push in pending {
+            guard let body = sealed(push) else { break }
             guard var request = await pushRequest(push.batchId) else { break }
-            request.httpBody = push.bytes
+            request.httpBody = body
             guard let (data, response) = try? await URLSession.shared.data(for: request),
                 let http = response as? HTTPURLResponse
             else { break }
@@ -250,11 +267,17 @@ actor ChatRoomClient {
             stateFrame.kind == ChatFrameType.state,
             let state = ChatStateHeader(stateFrame.header)
         else { return }
+        if isStub(state) { return await leaveStub() }
+        let frontier = await openFrontier(state, stateFrame.payload)
         let contained: Bool
         if state.checkpointSize == 0 {
             contained = true
+        } else if cipher != nil, frontier.opened == nil {
+            // A sealed frontier that didn't open proves nothing: fetch the
+            // checkpoint, whose pair then can't be confirmed (torn).
+            contained = false
         } else {
-            contained = await delegate.containsFrontier(stateFrame.payload)
+            contained = await delegate.containsFrontier(frontier.plain)
         }
         let plan = chatPlanCatchUp(
             cursor: after, state: state,
@@ -262,7 +285,7 @@ actor ChatRoomClient {
         let plannedAfter: UInt64
         switch plan {
         case .checkpointThenRows(let checkpointAfter):
-            guard await loadCheckpoint(state) else { return }
+            guard await loadCheckpoint(state, advertised: frontier.opened) else { return }
             plannedAfter = checkpointAfter
         case .rowsOnly(let cursor):
             plannedAfter = cursor
@@ -272,7 +295,7 @@ actor ChatRoomClient {
         }
         // The pull read rows after `after`; the ledger knows the room only
         // if it needs none before that.
-        let ledgerFrom = await delegate.ledgerRebase(state, stateFrame.payload)
+        let ledgerFrom = await delegate.ledgerRebase(state, frontier.plain)
         guard !life.closed else { return }
         pulling = true
         await reportCatchUp()
@@ -291,14 +314,19 @@ actor ChatRoomClient {
         switch frame.kind {
         case ChatFrameType.row:
             guard let seq = (frame.header["seq"] as? NSNumber)?.uint64Value else { return }
-            await delegate.ledgerNote(seq, frame.payload)
+            let update = await openRow(frame)
+            await delegate.ledgerNote(seq, update ?? Data())
             let cursor = await delegate.cursor()
             if seq > cursor + 1 {
                 roomLog.warning("chat2 \(self.chatId, privacy: .public): HTTPS row gap (seq=\(seq), cursor=\(cursor))")
-                await delegate.applyRow(frame.payload, cursor)
+                if let update { await delegate.applyRow(update, cursor) }
                 return
             }
-            await delegate.applyRow(frame.payload, seq)
+            if let update {
+                await delegate.applyRow(update, seq)
+            } else {
+                await delegate.skipRow(seq)
+            }
         case ChatFrameType.rowsDone:
             // An HTTPS pull completed, but it must not mark the WebSocket as
             // joined: polling continues until the socket itself reaches its
@@ -481,15 +509,19 @@ actor ChatRoomClient {
             // racing second socket) — Loro re-import is a no-op; the cursor
             // advance is what matters.
             if backfillProgressAt != nil { backfillProgressAt = life.clock.now() }
-            await delegate.ledgerNote(seq, frame.payload)
+            let update = await openRow(frame)
+            guard gen == life.generation else { return }
+            await delegate.ledgerNote(seq, update ?? Data())
             let cursor = await delegate.cursor()
             if seq > cursor + 1 {
                 gapRepair = true
                 roomLog.warning(
                     "chat2 \(self.chatId, privacy: .public): row gap (seq=\(seq), cursor=\(cursor)); holding cursor")
-                await delegate.applyRow(frame.payload, cursor)
+                if let update { await delegate.applyRow(update, cursor) }
+            } else if let update {
+                await delegate.applyRow(update, seq)
             } else {
-                await delegate.applyRow(frame.payload, seq)
+                await delegate.skipRow(seq)
             }
             await maybeRepairGap(gen: gen)
 
@@ -555,8 +587,11 @@ actor ChatRoomClient {
         }
         guard life.helloSentAt != nil else { return }  // late duplicate — ignore
         life.helloAnswered()
+        if isStub(state) { return await leaveStub() }
         backfillProgressAt = life.clock.now()
         await reportCatchUp()
+        let frontier = await openFrontier(state, frame.payload)
+        guard gen == life.generation, !life.closed else { return }
 
         let cursor = await delegate.cursor()
         if cursor > state.headSeq {
@@ -582,8 +617,8 @@ actor ChatRoomClient {
         // Same presence rule as chatPlanCatchUp: SIZE, not seq — a seeded
         // room's checkpoint covers seq 0.
         var contained = state.checkpointSize == 0
-        if !contained {
-            contained = await delegate.containsFrontier(frame.payload)
+        if !contained, cipher == nil || frontier.opened != nil {
+            contained = await delegate.containsFrontier(frontier.plain)
         }
         let planCursor = await delegate.cursor()
         let plan = chatPlanCatchUp(cursor: planCursor, state: state, frontierContained: contained)
@@ -592,7 +627,7 @@ actor ChatRoomClient {
         case .rowsOnly(let a):
             after = a
         case .checkpointThenRows(let a):
-            let loaded = await loadCheckpoint(state)
+            let loaded = await loadCheckpoint(state, advertised: frontier.opened)
             guard gen == life.generation, !life.closed else { return }
             guard loaded else {
                 roomLog.warning("chat2 \(self.chatId, privacy: .public): checkpoint not loaded; redialing")
@@ -607,7 +642,7 @@ actor ChatRoomClient {
         // The ledger may need rows the doc already has (a checkpoint it
         // hasn't seen, an upgrade): ask from there, own rows included —
         // re-imports are no-ops.
-        let ledgerFrom = await delegate.ledgerRebase(state, frame.payload)
+        let ledgerFrom = await delegate.ledgerRebase(state, frontier.plain)
         let from = min(after, ledgerFrom)
         await send(
             ChatWire.encode(
@@ -697,25 +732,68 @@ actor ChatRoomClient {
     private func pushPending() async {
         guard life.joined else { return }
         for ix in pending.indices where !pending[ix].inFlight {
-            pending[ix].inFlight = true
             let push = pending[ix]
+            // No write key: it stays queued (and in the doc) until one comes.
+            guard let payload = sealed(push) else { return }
+            pending[ix].inFlight = true
             await send(
                 ChatWire.encode(
                     ChatFrameType.push,
                     header: ["batchId": push.batchId],
-                    payload: push.bytes))
+                    payload: payload))
         }
     }
 
     /// Send only the queue's head batch — the quota-probe path.
     private func pushHead(gen: Int) async {
-        guard gen == life.generation, life.joined, let head = pending.first else { return }
+        guard gen == life.generation, life.joined, let head = pending.first, let payload = sealed(head) else { return }
         pending[0].inFlight = true
         await send(
             ChatWire.encode(
                 ChatFrameType.push,
                 header: ["batchId": head.batchId],
-                payload: head.bytes))
+                payload: payload))
+    }
+
+    // MARK: Sealing (e2e1 rooms)
+
+    /// A batch's bytes as the room takes them: sealed in an `e2e1` room
+    /// (nil without a write key), else as they are.
+    private func sealed(_ push: PendingPush) -> Data? {
+        guard let cipher else { return push.bytes }
+        return cipher.sealRow(batchId: push.batchId, device: device, update: push.bytes)
+    }
+
+    /// A row's update bytes: opened in an `e2e1` room (nil when it doesn't
+    /// open: skipped), else as they came.
+    private func openRow(_ frame: ChatWireFrame) async -> Data? {
+        guard let cipher else { return frame.payload }
+        return await cipher.openRow(
+            batchId: frame.header["batchId"] as? String, device: frame.header["device"] as? String,
+            payload: frame.payload)
+    }
+
+    /// The `state` frame's frontier: in an `e2e1` room opened (`plain` is
+    /// empty when it didn't, which contains nothing), else as it came.
+    private func openFrontier(_ state: ChatStateHeader, _ payload: Data) async -> (
+        plain: Data, opened: (id: Data, frontier: Data)?
+    ) {
+        guard let cipher else { return (payload, nil) }
+        guard state.checkpointSize > 0 else { return (Data(), nil) }
+        let opened = await cipher.openFrontier(seq: state.checkpointSeq, sealed: payload)
+        return (opened?.frontier ?? Data(), opened)
+    }
+
+    /// A plaintext client in an encrypted chat's stub room (§5.3).
+    private func isStub(_ state: ChatStateHeader) -> Bool {
+        cipher == nil && state.stub != nil
+    }
+
+    /// Import nothing, tell the store, stop: it dials `e2e1` instead.
+    private func leaveStub() async {
+        roomLog.info("chat2 \(self.chatId, privacy: .public): the room is an encrypted chat's stub; leaving it")
+        stop()
+        await delegate.stubbed()
     }
 
     private func send(_ frame: Data) async {
@@ -727,7 +805,7 @@ actor ChatRoomClient {
 
     /// Fetch and import the checkpoint `state` names, once however many
     /// callers wait on it (`checkpointLoad`). True once it is in the doc.
-    private func loadCheckpoint(_ state: ChatStateHeader) async -> Bool {
+    private func loadCheckpoint(_ state: ChatStateHeader, advertised: (id: Data, frontier: Data)? = nil) async -> Bool {
         if let load = checkpointLoad, load.seq == state.checkpointSeq, load.size == state.checkpointSize {
             return await load.task.value
         }
@@ -736,7 +814,7 @@ actor ChatRoomClient {
         roomLog.info(
             "chat2 \(self.chatId, privacy: .public): fetching checkpoint (seq=\(seq), \(state.checkpointSize)B)")
         let size = Int(state.checkpointSize)
-        let task = Task { await self.fetchAndApplyCheckpoint(seq: seq, size: size) }
+        let task = Task { await self.fetchAndApplyCheckpoint(seq: seq, size: size, advertised: advertised) }
         checkpointLoad = (seq, state.checkpointSize, task)
         let loaded = await task.value
         // Done either way: a failed load is retried by a fresh one, which
@@ -745,12 +823,27 @@ actor ChatRoomClient {
         return loaded
     }
 
-    private func fetchAndApplyCheckpoint(seq: UInt64, size: Int) async -> Bool {
-        guard let bytes = await fetchCheckpoint(seq: seq, size: size) else {
+    private func fetchAndApplyCheckpoint(seq: UInt64, size: Int, advertised: (id: Data, frontier: Data)?) async
+        -> Bool
+    {
+        guard var bytes = await fetchCheckpoint(seq: seq, size: size) else {
             roomLog.warning("chat2 \(self.chatId, privacy: .public): checkpoint fetch failed")
             return false
         }
         guard !Task.isCancelled else { return false }
+        if let cipher {
+            do {
+                bytes = try await cipher.openCheckpoint(seq: seq, sealed: bytes, advertised: advertised)
+            } catch {
+                // Torn (replaced between the frontier and the download) or
+                // unreadable: the session dials again for a fresh pair.
+                let reason = (error as? E2ERefusal)?.reason ?? "malformed"
+                roomLog.warning(
+                    "e2e: checkpoint didn't open (chat \(self.chatId, privacy: .public): \(reason, privacy: .public)); redialing"
+                )
+                return false
+            }
+        }
         guard await delegate.applyCheckpoint(bytes, seq) else {
             roomLog.error("chat2 \(self.chatId, privacy: .public): checkpoint import failed")
             return false

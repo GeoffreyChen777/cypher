@@ -304,6 +304,7 @@ fn chat(id: &str, device_id: &str) -> Chat {
         memory: None,
         started_by: None,
         runtime: None,
+        encryption: None,
     }
 }
 
@@ -1757,4 +1758,470 @@ fn custom_commands_round_trip_and_fit_a_row() {
     assert_eq!(left, vec![project]);
     // Bot records don't read the kind.
     assert!(doc.read_bot_records().notes.is_empty());
+}
+
+// ── sealed fields (docs/design/e2e-chats.md §6) ─────────────────────────────
+
+mod sealed {
+    use super::*;
+    use cypher_e2e::{AccountKey, ContentKey, KeyRing, RowE2e, RowState};
+    use std::sync::Arc;
+
+    /// The engine's sealer, reduced: opens row keys with one ring.
+    struct RingSealer(KeyRing);
+
+    impl Sealer for RingSealer {
+        fn keys(&self, kind: &str, id: &str, e2e: &RowE2e) -> RowKeys {
+            let (read, _) = RowE2e::open_keys(&e2e.keys, &self.0, kind, id);
+            let write = e2e
+                .keys
+                .last()
+                .and_then(|last| read.iter().find(|key| key.id() == last.id).cloned());
+            RowKeys { read, write }
+        }
+    }
+
+    fn ring() -> (AccountKey, Arc<dyn Sealer>) {
+        let ak = AccountKey::from_bytes(1, [7; 32]);
+        let mut ring = KeyRing::default();
+        ring.insert(ak.clone());
+        (ak, Arc::new(RingSealer(ring)))
+    }
+
+    /// An encrypted chat on `doc`, its key minted under `ak`.
+    fn encrypted_chat(doc: &mut RegistryDoc, ak: &AccountKey, id: &str) -> ContentKey {
+        let (e2e, key) = RowE2e::mint(ak, "chats", id, RowState::On, Some(1));
+        doc.upsert_chat(&chat(id, "dev-a")).unwrap();
+        assert!(doc.set_row_e2e("chats", id, &e2e).unwrap());
+        key
+    }
+
+    /// What a replica without the key (or a shipped client) receives.
+    fn copy_rows(from: &RegistryDoc, kinds: &[&str], to: &mut RegistryDoc) {
+        let mut rows = Vec::new();
+        for kind in kinds {
+            rows.extend(from.overlay_rows_raw_for_tests(kind));
+        }
+        to.apply_state(1, true, 0, rows);
+    }
+
+    #[test]
+    fn an_encrypted_chat_row_travels_sealed_and_reads_plain() {
+        let (ak, sealer) = ring();
+        let mut doc = RegistryDoc::new("dev-a");
+        doc.set_sealer(sealer.clone());
+        encrypted_chat(&mut doc, &ak, "c1");
+        doc.rename_chat("c1", "Fix the login bug").unwrap();
+        doc.set_chat_last_message("c1", "the token expires", ts(5_000))
+            .unwrap();
+
+        let raw = doc.raw_row("chats", "c1").unwrap();
+        assert_eq!(raw.fields["title"], cypher_e2e::fields::CHAT_TITLE);
+        assert!(
+            raw.fields["titleSealed"]
+                .as_str()
+                .unwrap()
+                .starts_with("e2e1:")
+        );
+        let wire = serde_json::to_string(&raw).unwrap();
+        assert!(
+            !wire.contains("login bug") && !wire.contains("token expires"),
+            "{wire}"
+        );
+
+        let read = doc.chat("c1").unwrap().unwrap();
+        assert_eq!(read.title.as_deref(), Some("Fix the login bug"));
+        assert_eq!(
+            read.last_message_preview.as_deref(),
+            Some("the token expires")
+        );
+        assert!(doc.chat_encrypted("c1"));
+
+        // Another device without the key reads the stand-ins.
+        let mut other = RegistryDoc::new("dev-b");
+        copy_rows(&doc, &["chats"], &mut other);
+        let shown = other.chat("c1").unwrap().unwrap();
+        assert_eq!(shown.title.as_deref(), Some(cypher_e2e::fields::CHAT_TITLE));
+        // ... and with it, the plaintext.
+        other.set_sealer(sealer);
+        let shown = other.chat("c1").unwrap().unwrap();
+        assert_eq!(shown.title.as_deref(), Some("Fix the login bug"));
+    }
+
+    #[test]
+    fn the_chat_list_carries_each_rows_encryption_mark() {
+        use cypher_proto::EncryptionMark;
+        let (ak, sealer) = ring();
+        let mut doc = RegistryDoc::new("dev-a");
+        doc.set_sealer(sealer);
+        encrypted_chat(&mut doc, &ak, "on");
+        let (converting, _) = RowE2e::mint(&ak, "chats", "conv", RowState::Converting, None);
+        doc.upsert_chat(&chat("conv", "dev-a")).unwrap();
+        assert!(doc.set_row_e2e("chats", "conv", &converting).unwrap());
+        doc.upsert_chat(&chat("asked", "dev-a")).unwrap();
+        assert!(doc.set_chat_encrypt_requested("asked", Some(9)).unwrap());
+        doc.upsert_chat(&chat("plain", "dev-a")).unwrap();
+
+        let marks: Vec<(String, Option<EncryptionMark>)> = doc
+            .read_chats()
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.id, c.encryption))
+            .collect();
+        assert_eq!(
+            marks,
+            vec![
+                ("asked".into(), Some(EncryptionMark::Requested)),
+                ("conv".into(), Some(EncryptionMark::Converting)),
+                ("on".into(), Some(EncryptionMark::On)),
+                ("plain".into(), None),
+            ]
+        );
+        // A cancelled request is plaintext again; an upsert from the chat's
+        // own fields never writes the mark back.
+        assert!(doc.set_chat_encrypt_requested("asked", None).unwrap());
+        let mut on = doc.chat("on").unwrap().unwrap();
+        assert!(on.encrypted());
+        on.encryption = None;
+        doc.upsert_chat(&on).unwrap();
+        assert!(doc.chat("on").unwrap().unwrap().encrypted());
+        assert_eq!(doc.chat("asked").unwrap().unwrap().encryption, None);
+        // On the wire (WatchChats): a camelCase string, absent when plain.
+        let wire = serde_json::to_value(doc.chat("conv").unwrap().unwrap()).unwrap();
+        assert_eq!(wire["encryption"], "converting");
+        let wire = serde_json::to_value(doc.chat("plain").unwrap().unwrap()).unwrap();
+        assert!(wire.get("encryption").is_none());
+    }
+
+    #[test]
+    fn a_plaintext_chat_is_unchanged() {
+        let (_, sealer) = ring();
+        let mut doc = RegistryDoc::new("dev-a");
+        doc.set_sealer(sealer);
+        doc.upsert_chat(&chat("c1", "dev-a")).unwrap();
+        doc.rename_chat("c1", "Plain title").unwrap();
+        let raw = doc.raw_row("chats", "c1").unwrap();
+        assert_eq!(raw.fields["title"], "Plain title");
+        assert!(!raw.fields.contains_key("titleSealed"));
+        assert!(!doc.chat_encrypted("c1"));
+    }
+
+    #[test]
+    fn sessions_seal_under_their_chats_key() {
+        let (ak, sealer) = ring();
+        let mut doc = RegistryDoc::new("dev-a");
+        doc.set_sealer(sealer);
+        encrypted_chat(&mut doc, &ak, "c1");
+        let mut s = session("c1", "dev-a", SessionStatus::AwaitingInput);
+        s.asking = Some(cypher_proto::SessionAsk {
+            request_id: "q1".into(),
+            asked_at: 9,
+            permission: None,
+            asked_by: None,
+            from_chat_id: None,
+            goal: None,
+        });
+        s.subagents = vec![SubagentRun {
+            run_id: "r1".into(),
+            tool_call_id: Some("t1".into()),
+            agent: "scout".into(),
+            model: None,
+            task: "find the secret plan".into(),
+            mode: SubagentRunMode::Sync,
+            status: SubagentRunStatus::Running,
+            started_at: 1,
+            updated_at: 2,
+            ended_at: None,
+            progress: Some("reading the secret plan".into()),
+            child_chat_id: None,
+        }];
+        doc.upsert_session(&s).unwrap();
+        let raw = doc.raw_row("sessions", "c1").unwrap();
+        let wire = serde_json::to_string(&raw).unwrap();
+        assert!(!wire.contains("secret plan"), "{wire}");
+        assert_eq!(
+            raw.fields["asking"],
+            serde_json::json!({"requestId":"q1","askedAt":9})
+        );
+        assert_eq!(raw.fields["status"], "awaitingInput");
+        let read = doc.read_sessions().unwrap();
+        assert_eq!(read[0].subagents[0].task, "find the secret plan");
+    }
+
+    #[test]
+    fn bot_records_seal_under_their_workspaces_key_even_on_partial_updates() {
+        let (ak, sealer) = ring();
+        let mut doc = RegistryDoc::new("dev-a");
+        doc.set_sealer(sealer);
+        // The workspace row, encrypted.
+        doc.put_record(
+            "bots",
+            "w1",
+            serde_json::from_value(serde_json::json!({"id":"w1"})).unwrap(),
+        )
+        .unwrap();
+        let (e2e, _) = RowE2e::mint(&ak, "bots", "w1", RowState::On, Some(1));
+        doc.set_row_e2e("bots", "w1", &e2e).unwrap();
+        doc.put_record(
+            "botWork",
+            "k1",
+            serde_json::from_value(serde_json::json!({"id":"k1","botId":"w1","title":"Ship the rocket","state":"planning"}))
+                .unwrap(),
+        )
+        .unwrap();
+        doc.update_record(
+            "botWork",
+            "k1",
+            serde_json::from_value(serde_json::json!({"summary":"rocket shipped"})).unwrap(),
+        )
+        .unwrap();
+        let wire = serde_json::to_string(&doc.raw_row("botWork", "k1").unwrap()).unwrap();
+        assert!(!wire.contains("rocket"), "{wire}");
+        let read = doc.record("botWork", "k1").unwrap();
+        assert_eq!(read["title"], "Ship the rocket");
+        assert_eq!(read["summary"], "rocket shipped");
+        assert_eq!(read["state"], "planning");
+    }
+
+    #[test]
+    fn a_conversion_switches_the_row_and_seals_what_it_keys() {
+        let (ak, sealer) = ring();
+        let mut doc = RegistryDoc::new("dev-a");
+        doc.set_sealer(sealer);
+        // A plaintext chat with a title, a session row with a task, and a
+        // workspace with a plan.
+        doc.upsert_chat(&chat("c1", "dev-a")).unwrap();
+        doc.rename_chat("c1", "The quarterly numbers").unwrap();
+        let mut s = session("c1", "dev-a", SessionStatus::AwaitingInput);
+        s.subagents = vec![SubagentRun {
+            run_id: "r1".into(),
+            tool_call_id: None,
+            agent: "scout".into(),
+            model: None,
+            task: "add up the quarterly numbers".into(),
+            mode: SubagentRunMode::Sync,
+            status: SubagentRunStatus::Running,
+            started_at: 1,
+            updated_at: 2,
+            ended_at: None,
+            progress: None,
+            child_chat_id: None,
+        }];
+        doc.upsert_session(&s).unwrap();
+        doc.put_record(
+            "bots",
+            "w1",
+            serde_json::from_value(serde_json::json!({"id":"w1","name":"Finance desk"})).unwrap(),
+        )
+        .unwrap();
+        doc.put_record(
+            "botWork",
+            "k1",
+            serde_json::from_value(
+                serde_json::json!({"id":"k1","botId":"w1","title":"Close the books","state":"planning"}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Keyed: still plaintext, the mark says converting.
+        let (converting, _) = RowE2e::mint(&ak, "chats", "c1", RowState::Converting, None);
+        doc.set_row_e2e("chats", "c1", &converting).unwrap();
+        assert!(!doc.chat_encrypted("c1"));
+        assert_eq!(
+            doc.raw_row("chats", "c1").unwrap().fields["title"],
+            "The quarterly numbers"
+        );
+        // A cancel before the switch drops the field.
+        assert!(doc.clear_row_e2e("chats", "c1").unwrap());
+        assert!(doc.row_e2e("chats", "c1").is_none());
+        doc.set_row_e2e("chats", "c1", &converting).unwrap();
+
+        // Switched: the row and its session travel sealed, read plain.
+        assert!(doc.switch_row_on("chats", "c1", 42).unwrap());
+        assert!(doc.chat_encrypted("c1"));
+        let e2e = doc.row_e2e("chats", "c1").unwrap();
+        assert_eq!((e2e.since, &e2e.keys), (Some(42), &converting.keys));
+        let wire = serde_json::to_string(&doc.raw_row("chats", "c1").unwrap()).unwrap()
+            + &serde_json::to_string(&doc.raw_row("sessions", "c1").unwrap()).unwrap();
+        assert!(!wire.contains("quarterly"), "{wire}");
+        assert_eq!(
+            doc.chat("c1").unwrap().unwrap().title.as_deref(),
+            Some("The quarterly numbers")
+        );
+        assert_eq!(
+            doc.read_sessions().unwrap()[0].subagents[0].task,
+            "add up the quarterly numbers"
+        );
+        // An `on` row is never cleared, and switching again is a no-op.
+        assert!(!doc.clear_row_e2e("chats", "c1").unwrap());
+        assert!(doc.switch_row_on("chats", "c1", 43).unwrap());
+        assert_eq!(doc.row_e2e("chats", "c1").unwrap().since, Some(42));
+
+        // A workspace: its name and every record naming it.
+        let (ws, _) = RowE2e::mint(&ak, "bots", "w1", RowState::Converting, None);
+        doc.set_row_e2e("bots", "w1", &ws).unwrap();
+        assert!(doc.switch_row_on("bots", "w1", 50).unwrap());
+        let wire = serde_json::to_string(&doc.raw_row("bots", "w1").unwrap()).unwrap()
+            + &serde_json::to_string(&doc.raw_row("botWork", "k1").unwrap()).unwrap();
+        assert!(
+            !wire.contains("Finance") && !wire.contains("books"),
+            "{wire}"
+        );
+        assert_eq!(
+            doc.record("botWork", "k1").unwrap()["title"],
+            "Close the books"
+        );
+        // Nothing is left to reseal.
+        assert!(!doc.reseal_row("botWork", "k1"));
+    }
+
+    #[test]
+    fn a_workspace_being_converted_makes_new_topics_encrypted() {
+        struct Minting(AccountKey);
+        impl Sealer for Minting {
+            fn keys(&self, kind: &str, id: &str, e2e: &RowE2e) -> RowKeys {
+                let mut ring = KeyRing::default();
+                ring.insert(self.0.clone());
+                RingSealer(ring).keys(kind, id, e2e)
+            }
+            fn new_row(
+                &self,
+                kind: &str,
+                id: &str,
+                inherited: bool,
+                _requested: Option<bool>,
+            ) -> Option<RowE2e> {
+                inherited.then(|| RowE2e::mint(&self.0, kind, id, RowState::On, Some(1)).0)
+            }
+        }
+        let ak = AccountKey::from_bytes(1, [7; 32]);
+        let mut doc = RegistryDoc::new("dev-a");
+        doc.set_sealer(Arc::new(Minting(ak.clone())));
+        doc.put_record(
+            "bots",
+            "w1",
+            serde_json::from_value(serde_json::json!({"id":"w1"})).unwrap(),
+        )
+        .unwrap();
+        let (ws, _) = RowE2e::mint(&ak, "bots", "w1", RowState::Converting, None);
+        doc.set_row_e2e("bots", "w1", &ws).unwrap();
+        let mut topic = chat("t2", "dev-a");
+        topic.bot = Some(cypher_proto::BotChat::owner("w1"));
+        doc.upsert_chat(&topic).unwrap();
+        assert!(doc.chat_encrypted("t2"));
+    }
+
+    /// A plaintext workspace's new topic stays plaintext under an
+    /// "encrypted" default (seen live, step 5: the topic came out encrypted
+    /// and "Encrypt this workspace", a request on that topic, did nothing).
+    /// A chat outside a workspace, and a workspace's first chat (written
+    /// before its `bots` row), still follow the default.
+    #[test]
+    fn a_plaintext_workspaces_new_topic_follows_the_workspace_not_the_default() {
+        struct Default(AccountKey);
+        impl Sealer for Default {
+            fn keys(&self, kind: &str, id: &str, e2e: &RowE2e) -> RowKeys {
+                let mut ring = KeyRing::default();
+                ring.insert(self.0.clone());
+                RingSealer(ring).keys(kind, id, e2e)
+            }
+            // The account's default says "encrypted".
+            fn new_row(
+                &self,
+                kind: &str,
+                id: &str,
+                inherited: bool,
+                requested: Option<bool>,
+            ) -> Option<RowE2e> {
+                (inherited || requested.unwrap_or(true))
+                    .then(|| RowE2e::mint(&self.0, kind, id, RowState::On, Some(1)).0)
+            }
+        }
+        let ak = AccountKey::from_bytes(1, [7; 32]);
+        let mut doc = RegistryDoc::new("dev-a");
+        doc.set_sealer(Arc::new(Default(ak.clone())));
+        let in_workspace = |id: &str| {
+            let mut topic = chat(id, "dev-a");
+            topic.bot = Some(cypher_proto::BotChat::owner("w1"));
+            topic
+        };
+        // The workspace's first chat comes before its `bots` row.
+        doc.upsert_chat(&in_workspace("t1")).unwrap();
+        assert!(doc.chat_encrypted("t1"));
+        doc.put_record(
+            "bots",
+            "w1",
+            serde_json::from_value(serde_json::json!({"id":"w1"})).unwrap(),
+        )
+        .unwrap();
+        // A plaintext workspace: its next topic is plaintext.
+        doc.upsert_chat(&in_workspace("t2")).unwrap();
+        assert!(!doc.chat_encrypted("t2"));
+        // An explicit choice still wins; a chat outside follows the default.
+        doc.upsert_chat_with(
+            &in_workspace("t3"),
+            NewRow {
+                from: None,
+                encrypted: Some(true),
+            },
+        )
+        .unwrap();
+        assert!(doc.chat_encrypted("t3"));
+        doc.upsert_chat(&chat("c1", "dev-a")).unwrap();
+        assert!(doc.chat_encrypted("c1"));
+        // Once the workspace is encrypted, its topics are.
+        let (ws, _) = RowE2e::mint(&ak, "bots", "w1", RowState::On, Some(1));
+        doc.set_row_e2e("bots", "w1", &ws).unwrap();
+        doc.upsert_chat(&in_workspace("t4")).unwrap();
+        assert!(doc.chat_encrypted("t4"));
+    }
+
+    #[test]
+    fn without_the_key_sealed_fields_are_not_written_in_plaintext() {
+        let (ak, sealer) = ring();
+        let mut doc = RegistryDoc::new("dev-a");
+        doc.set_sealer(sealer);
+        encrypted_chat(&mut doc, &ak, "c1");
+        let mut other = RegistryDoc::new("dev-b");
+        copy_rows(&doc, &["chats"], &mut other);
+        other
+            .rename_chat("c1", "Typed on a device without the key")
+            .unwrap();
+        other.set_chat_archived("c1", true).unwrap();
+        let raw = other.raw_row("chats", "c1").unwrap();
+        assert_ne!(raw.fields["title"], "Typed on a device without the key");
+        assert_eq!(raw.fields["archived"], true);
+    }
+
+    #[test]
+    fn a_shipped_clients_rename_shows_and_is_sealed_again() {
+        let (ak, sealer) = ring();
+        let mut doc = RegistryDoc::new("dev-a");
+        doc.set_sealer(sealer);
+        encrypted_chat(&mut doc, &ak, "c1");
+        doc.rename_chat("c1", "Sealed title").unwrap();
+        doc.settle_pending_locally();
+        // 0.4.10 writes the plain field, newer than the sealed one.
+        let mut raw = doc.raw_row("chats", "c1").unwrap();
+        raw.fields
+            .insert("title".into(), serde_json::json!("Renamed on 0.4.10"));
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        raw.clocks
+            .insert("title".into(), hlc_by(Utc::now().timestamp_millis(), "old"));
+        doc.apply_rows(2, vec![raw]);
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        assert_eq!(
+            doc.chat("c1").unwrap().unwrap().title.as_deref(),
+            Some("Renamed on 0.4.10")
+        );
+        assert_eq!(doc.reseal_due(), 1);
+        let raw = doc.raw_row("chats", "c1").unwrap();
+        assert_eq!(raw.fields["title"], cypher_e2e::fields::CHAT_TITLE);
+        assert_eq!(
+            doc.chat("c1").unwrap().unwrap().title.as_deref(),
+            Some("Renamed on 0.4.10")
+        );
+        assert_eq!(doc.reseal_due(), 0);
+    }
 }

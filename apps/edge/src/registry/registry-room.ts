@@ -16,6 +16,9 @@
  * - `meta` — seq counter, gcFloor, per-device push attribution, backup marks.
  * - `chat_wipes` — deleted chats whose cloud data is (to be) wiped
  *   (chat-wipes.ts). Survives tombstone GC and `/reset`.
+ * - `device_seen` — each device's last hello and its caps
+ *   (docs/design/e2e-chats.md §8.2), at most one write per device per hour
+ *   unless its caps changed. Served as `state.clients` to `e2e1` hellos only.
  * - presence — memory-only by construction (15s client beats, rebroadcast).
  *
  * Hibernation discipline: ZERO wall-clock timers; ping/pong rides the
@@ -47,6 +50,18 @@ interface SocketState {
    * `trust` frame. Clients without it redial on an unknown frame type, so
    * they must never be sent one. */
   trust?: boolean;
+  /** The hello declared `caps: ["e2e1"]`: this client reads encrypted chats
+   * and gets `state.clients` and the E2E head (`trust.e2e`). */
+  e2e1?: boolean;
+}
+
+/** The E2E head the user's TrustRoom pushes with its chain length
+ * (trust/trust-e2e.ts `E2eHead`). */
+interface E2eHead {
+  keys: number;
+  recoveryRev: number;
+  policyRev: number;
+  rev: number;
 }
 
 /** Orphan-sweep reads (ops/orphan-sweep.ts); never forwarded by the Worker. */
@@ -55,6 +70,36 @@ export const SWEEP_BACKFILL_PATH = "/internal/backfill";
 
 /** Hello capability: chain-head pushes (T1, docs/design/do-cost.md). */
 const CAP_TRUST = "trust";
+/** Hello capability: end-to-end encrypted chats (docs/design/e2e-chats.md §8.2). */
+const CAP_E2E1 = "e2e1";
+/** `device_seen`: a device's row is rewritten at most this often (its caps
+ * changing writes at once), kept this long, and listed this many at most. */
+const SEEN_WRITE_MS = 60 * 60 * 1000;
+const SEEN_RETAIN_MS = 90 * DAY_MS;
+const SEEN_LIST_MAX = 64;
+const SEEN_TABLE_MAX = 1024;
+const DEVICE_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const CAP_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
+const MAX_CAPS = 16;
+
+/** A hello's caps as stored: known-shaped strings, deduplicated, bounded. */
+export const helloCaps = (raw: unknown): string[] => {
+  if (!Array.isArray(raw)) return [];
+  const caps: string[] = [];
+  for (const value of raw) {
+    if (typeof value === "string" && CAP_RE.test(value) && !caps.includes(value)) caps.push(value);
+    if (caps.length === MAX_CAPS) break;
+  }
+  return caps;
+};
+
+const e2eHeadOf = (value: unknown): E2eHead | undefined => {
+  if (typeof value !== "object" || value === null) return undefined;
+  const head = value as Record<string, unknown>;
+  const count = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  if (!count(head.keys) || !count(head.recoveryRev) || !count(head.policyRev) || !count(head.rev)) return undefined;
+  return { keys: head.keys as number, recoveryRev: head.recoveryRev as number, policyRev: head.policyRev as number, rev: head.rev as number };
+};
 
 interface WireOp extends Op {}
 
@@ -88,6 +133,8 @@ export class RegistryRoom implements DurableObject {
   private scheduledAlarm?: number | null;
   /** A TrustRoom subscription is in flight (one per instance at a time). */
   private trustSubscribing?: Promise<void>;
+  /** device → the `device_seen` row as last read or written. Memory-only. */
+  private readonly seen = new Map<string, { at: number; caps: string }>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     this.ctx = ctx;
@@ -98,6 +145,9 @@ export class RegistryRoom implements DurableObject {
     ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS rows_seq ON rows (seq)");
     ctx.storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+    );
+    ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS device_seen (device TEXT PRIMARY KEY, at INTEGER NOT NULL, caps TEXT NOT NULL)"
     );
     this.notifications = new Notifications(ctx, env, (kind, id) => this.loadRow(kind, id), () => this.scheduleAlarm());
     this.wipes = new ChatWipes(ctx, env, {
@@ -368,10 +418,16 @@ export class RegistryRoom implements DurableObject {
       state.device = frame.device;
     }
     state.ready = true;
-    state.trust = Array.isArray(frame.caps) && frame.caps.includes(CAP_TRUST);
+    const caps = helloCaps(frame.caps);
+    state.trust = caps.includes(CAP_TRUST);
+    state.e2e1 = caps.includes(CAP_E2E1);
     ws.serializeAttachment(state);
+    this.recordSeen(state.device, caps);
     const trustLength = state.trust ? this.trustLength() : undefined;
-    if (state.trust && trustLength === undefined) this.subscribeTrust(state.userId);
+    const e2eHead = state.trust && state.e2e1 ? this.e2eHead() : undefined;
+    if (state.trust && (trustLength === undefined || (state.e2e1 && e2eHead === undefined))) {
+      this.subscribeTrust(state.userId);
+    }
     const seq = this.seq();
     const gcFloor = this.gcFloor();
     // A cursor from before the tombstone-GC horizon may have missed purged
@@ -387,8 +443,54 @@ export class RegistryRoom implements DurableObject {
       gcFloor,
       rows,
       presence: Object.fromEntries(this.presence),
-      ...(trustLength === undefined ? {} : { trust: { length: trustLength } })
+      ...(trustLength === undefined ? {} : { trust: { length: trustLength, ...(e2eHead ? { e2e: e2eHead } : {}) } }),
+      // Shipped clients get the `state` they always got (§8.2).
+      ...(state.e2e1 ? { clients: this.clients() } : {})
     });
+  }
+
+  // ── devices seen (docs/design/e2e-chats.md §8.2) ──────────────────────────
+
+  /** Record a hello: at most one write per device per `SEEN_WRITE_MS`,
+   * unless its caps changed (a device that just updated counts at once). */
+  private recordSeen(device: string, caps: string[]): void {
+    if (!DEVICE_RE.test(device)) return;
+    const sql = this.ctx.storage.sql;
+    const now = Date.now();
+    const text = JSON.stringify(caps);
+    let known = this.seen.get(device);
+    if (!known) {
+      const raw = [...sql.exec("SELECT at, caps FROM device_seen WHERE device = ?", device)][0];
+      if (raw) known = { at: raw.at as number, caps: raw.caps as string };
+    }
+    if (known && known.caps === text && now - known.at < SEEN_WRITE_MS) {
+      this.seen.set(device, known);
+      return;
+    }
+    if (!known) {
+      // A new device: drop the expired ones, and the oldest past the cap.
+      sql.exec("DELETE FROM device_seen WHERE at < ?", now - SEEN_RETAIN_MS);
+      const count = Number([...sql.exec("SELECT COUNT(*) AS n FROM device_seen")][0]?.n ?? 0);
+      if (count >= SEEN_TABLE_MAX) {
+        sql.exec(
+          "DELETE FROM device_seen WHERE device IN (SELECT device FROM device_seen ORDER BY at LIMIT ?)",
+          count - SEEN_TABLE_MAX + 1
+        );
+      }
+    }
+    sql.exec(
+      "INSERT INTO device_seen (device, at, caps) VALUES (?, ?, ?) ON CONFLICT(device) DO UPDATE SET at = excluded.at, caps = excluded.caps",
+      device, now, text
+    );
+    this.seen.set(device, { at: now, caps: text });
+  }
+
+  /** Devices seen in the last 90 days, newest first, at most 64. */
+  private clients(): { device: string; at: number; caps: string[] }[] {
+    return [...this.ctx.storage.sql.exec(
+      "SELECT device, at, caps FROM device_seen WHERE at >= ? ORDER BY at DESC, device LIMIT ?",
+      Date.now() - SEEN_RETAIN_MS, SEEN_LIST_MAX
+    )].map((raw) => ({ device: raw.device as string, at: raw.at as number, caps: JSON.parse(raw.caps as string) as string[] }));
   }
 
   // ── trust chain head (T1) ─────────────────────────────────────────────────
@@ -398,16 +500,30 @@ export class RegistryRoom implements DurableObject {
     return raw === undefined ? undefined : Number(raw);
   }
 
-  /** Store a chain length and tell every capable ready socket. Lengths only
-   * grow, so a late retry carrying an older length is dropped. */
-  private applyTrustLength(length: number): void {
+  private e2eHead(): E2eHead | undefined {
+    const raw = this.getMeta("trustE2e");
+    return raw === undefined ? undefined : e2eHeadOf(JSON.parse(raw));
+  }
+
+  /** Store a chain length (and the E2E head) and tell every capable ready
+   * socket. Lengths and the head's `rev` only grow, so a late retry carrying
+   * older values is dropped. Plain `trust` sockets hear only of length
+   * changes; `e2e1` sockets also of E2E changes, as `trust.e2e`. */
+  private applyTrustLength(length: number, e2e?: E2eHead): void {
     const known = this.trustLength();
-    if (known !== undefined && length <= known) return;
-    this.setMeta("trustLength", String(length));
+    const knownE2e = this.e2eHead();
+    const grew = known === undefined || length > known;
+    const e2eChanged = e2e !== undefined && (knownE2e === undefined || e2e.rev > knownE2e.rev);
+    if (!grew && !e2eChanged) return;
+    if (grew) this.setMeta("trustLength", String(length));
+    if (e2eChanged) this.setMeta("trustE2e", JSON.stringify(e2e));
+    const current = grew ? length : known!;
+    const head = e2eChanged ? e2e : knownE2e;
     for (const socket of this.ctx.getWebSockets()) {
       const socketState = socket.deserializeAttachment() as SocketState | null;
       if (!socketState?.ready || !socketState.trust) continue;
-      send(socket, { t: "trust", length });
+      if (socketState.e2e1) send(socket, { t: "trust", length: current, ...(head ? { e2e: head } : {}) });
+      else if (grew) send(socket, { t: "trust", length });
     }
   }
 
@@ -423,9 +539,9 @@ export class RegistryRoom implements DurableObject {
           .get(trustRooms.idFromName(`t1/${userId}`))
           .fetch(`https://trust/head?subscribe=${encodeURIComponent(self)}`);
         if (!response.ok) return;
-        const body = (await response.json()) as { length?: unknown };
+        const body = (await response.json()) as { length?: unknown; e2e?: unknown };
         if (typeof body.length === "number" && Number.isInteger(body.length) && body.length >= 0) {
-          this.applyTrustLength(body.length);
+          this.applyTrustLength(body.length, e2eHeadOf(body.e2e));
         }
       } catch {
         /* the next capable hello retries; clients keep polling meanwhile */
@@ -444,15 +560,16 @@ export class RegistryRoom implements DurableObject {
     if (request.headers.get(AUTH_USER_HEADER)) return json({ error: "not found" }, 404);
     if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
     let length: unknown;
+    let e2e: unknown;
     try {
-      length = ((await request.json()) as { length?: unknown }).length;
+      ({ length, e2e } = (await request.json()) as { length?: unknown; e2e?: unknown });
     } catch {
       length = undefined;
     }
     if (typeof length !== "number" || !Number.isInteger(length) || length < 0) {
       return json({ error: "bad_length" }, 400);
     }
-    this.applyTrustLength(length);
+    this.applyTrustLength(length, e2eHeadOf(e2e));
     return json({ ok: true });
   }
 

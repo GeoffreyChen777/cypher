@@ -93,6 +93,12 @@ impl AppState {
                 methods::WATCH_BOT_RECORDS,
                 AppState::apply_bot_records,
             ),
+            spawn_advisory_watch(
+                cx,
+                handle.clone(),
+                methods::WATCH_ENCRYPTION_STATE,
+                AppState::apply_encryption,
+            ),
             // Auth frames parse tolerantly — engine and proto tags differ today.
             spawn_watch(
                 cx,
@@ -505,6 +511,48 @@ fn spawn_update_watch(cx: &mut Context<AppState>, handle: EngineHandle) -> Task<
     })
 }
 
+/// A watch an engine may not serve for good (encryption on a local or
+/// signed-out engine): the update watch's capped backoff instead of the
+/// standing watches' flat 2s, and the last frame stays until a new one.
+fn spawn_advisory_watch<T: DeserializeOwned + 'static>(
+    cx: &mut Context<AppState>,
+    handle: EngineHandle,
+    method: &'static str,
+    apply: fn(&mut AppState, T),
+) -> Task<()> {
+    cx.spawn(async move |this, cx| {
+        let mut backoff_step = 0usize;
+        loop {
+            if let Ok(mut rx) = handle
+                .client()
+                .subscribe(method, serde_json::json!({}))
+                .await
+            {
+                while let Some(value) = rx.recv().await {
+                    let Ok(parsed) = serde_json::from_value::<T>(value) else {
+                        tracing::warn!(method, "dropping malformed watch frame");
+                        continue;
+                    };
+                    backoff_step = 0;
+                    let alive = this.update(cx, |state, cx| {
+                        apply(state, parsed);
+                        cx.notify();
+                    });
+                    if alive.is_err() {
+                        return;
+                    }
+                }
+            }
+            let delay = update_backoff_delay(backoff_step);
+            backoff_step = (backoff_step + 1).min(UPDATE_BACKOFF_SECS.len() - 1);
+            if this.update(cx, |_, _| {}).is_err() {
+                return;
+            }
+            cx.background_executor().timer(delay).await;
+        }
+    })
+}
+
 /// Pi/package update watch: same advisory backoff discipline as the Cypher
 /// release stream. The last valid frame remains visible across engine
 /// reconnects so an available update never flickers away.
@@ -893,5 +941,6 @@ pub(super) fn side_chat_synthetic_row(
         memory: None,
         started_by: None,
         runtime: None,
+        encryption: None,
     }
 }

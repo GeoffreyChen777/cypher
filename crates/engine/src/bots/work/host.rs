@@ -567,6 +567,7 @@ impl Bots {
                 },
             )),
             runtime: None,
+            encryption: None,
         };
         ws.import_chat_row(&chat)?;
         Ok(chat)

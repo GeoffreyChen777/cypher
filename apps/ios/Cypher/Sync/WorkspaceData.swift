@@ -16,13 +16,15 @@ protocol WorkspaceData: AnyObject {
 
     // MARK: Writes
 
+    /// `encrypted`: the new-session sheet's choice; nil follows the
+    /// account's default for new chats (docs/design/e2e-chats.md §3.10).
     @discardableResult
-    func createChat(space: Space, config: ChatConfig, branch: String?, cwd: String?) -> String
+    func createChat(space: Space, config: ChatConfig, branch: String?, cwd: String?, encrypted: Bool?) -> String
     /// Dedups on (device, path) and returns the existing space's id.
     func createSpace(deviceId: String, path: String, gitDetected: Bool) async -> String
     /// Quick chat: a scratch folder on the device, then a chat without a
     /// project there. Returns the chat id.
-    func createQuickChat(deviceId: String, config: ChatConfig) async throws -> String
+    func createQuickChat(deviceId: String, config: ChatConfig, encrypted: Bool?) async throws -> String
     func fork(_ chat: Chat, anchor: MessageEntry, requestId: String) async throws -> ForkResponse
     /// Restart the conversation at `anchor` inside the same chat: the host
     /// deletes everything after it (and a user anchor itself).
@@ -30,6 +32,9 @@ protocol WorkspaceData: AnyObject {
     /// Returns a notice when part of the cleanup couldn't happen.
     func deleteChat(_ chat: Chat, hostOnline: Bool) async -> String?
     func rename(chatId: String, title: String)
+    /// "Encrypt this chat": the owner's request, which the host acts on.
+    func requestEncryption(chatId: String)
+    func cancelEncryptionRequest(chatId: String)
     func setArchived(chatId: String, archived: Bool)
     func setChatConfig(chatId: String, config: ChatConfig)
     func markSeen(chatId: String)

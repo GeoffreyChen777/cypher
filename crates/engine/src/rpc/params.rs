@@ -354,6 +354,10 @@ pub(super) enum MutateParams {
         /// Cwd override (isolated-worktree path); default = the space's folder.
         #[serde(default)]
         cwd: Option<String>,
+        /// End-to-end encrypt this chat (`true`) or not (`false`); absent:
+        /// the account's default (docs/design/e2e-chats.md §3.10, §11).
+        #[serde(default)]
+        encrypted: Option<bool>,
     },
     /// Create a space (device + folder pair). Idempotent by id; a live
     /// duplicate `(deviceId, path)` no-ops. `gitDetected` is seeded from the
@@ -410,6 +414,13 @@ pub(super) enum MutateParams {
     /// sessions lead their project's list.
     #[serde(rename_all = "camelCase")]
     SetChatPinned { chat_id: String, pinned: bool },
+    /// "Encrypt this chat" (docs/design/e2e-chats.md §9.3 step 1): any
+    /// device writes the request; the chat's host converts it (step 5 of the
+    /// plan builds the conversion).
+    #[serde(rename_all = "camelCase")]
+    EncryptChat { chat_id: String },
+    #[serde(rename_all = "camelCase")]
+    CancelEncryptChat { chat_id: String },
     #[serde(rename_all = "camelCase")]
     SetSpacePinned { space_id: String, pinned: bool },
     /// Sidebar glyph + colour keys for a project (synced LWW; absent/null

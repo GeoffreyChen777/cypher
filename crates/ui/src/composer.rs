@@ -669,6 +669,10 @@ pub struct Composer {
     /// The resting placeholder last put in the input ([`Self::idle_placeholder`]).
     shown_placeholder: SharedString,
     sending: bool,
+    /// The new-session canvas's "Encrypted" switch, while the account's
+    /// default is plaintext (`None`: untouched, off). Cleared once the
+    /// chat it was for is sent.
+    encrypt_choice: Option<bool>,
     failure: Option<SharedString>,
     wizard: Option<Wizard>,
     wizard_focus: FocusHandle,
@@ -850,6 +854,70 @@ impl Composer {
     /// The picker entity, for the shell's canvas target selectors.
     pub fn pickers(&self) -> &Entity<Pickers> {
         &self.pickers
+    }
+
+    /// What the chat the canvas will create is, encryption-wise, on the
+    /// device it targets ([`crate::encryption::new_chat_encryption`]).
+    pub fn new_chat_encryption(&self, cx: &App) -> crate::encryption::NewChatEncryption {
+        let state = self.state.read(cx);
+        let host = state.effective_device_id().unwrap_or_default();
+        let host_name = state
+            .device_name(&host)
+            .unwrap_or("This device")
+            .to_string();
+        crate::encryption::new_chat_encryption(
+            state.encryption.as_ref(),
+            &host,
+            &host_name,
+            state.local_device_id.as_deref(),
+            self.encrypt_choice,
+        )
+    }
+
+    /// The canvas's encryption line under the target selectors, said only
+    /// where the chat will differ from the account's default, with that
+    /// chat's mark: the switch while encrypting is the owner's choice (the
+    /// lock once on), or the open lock and why its host can't encrypt it
+    /// under an encrypted default. `None`: nothing to say.
+    pub fn render_encryption_line(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::encryption::NewChatEncryption;
+        let mode = self.new_chat_encryption(cx);
+        let line = crate::encryption::new_chat_line(&mode)?;
+        let theme = Theme::of(cx).clone();
+        let glyph = crate::encryption::mark_glyph(mode.mark()).map(|(glyph, _)| glyph);
+        let row = div()
+            .id("new-chat-encryption")
+            .debug_selector(|| "new-chat-encryption".into())
+            .mt(px(10.0))
+            .h(px(24.0))
+            .px(px(8.0))
+            .rounded(px(8.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .text_size(px(12.5))
+            .text_color(theme.text_muted)
+            .when_some(glyph, |el, glyph| {
+                el.child(
+                    crate::kit::icons::icon(glyph)
+                        .size(px(12.0))
+                        .text_color(theme.text_muted),
+                )
+            })
+            .child(SharedString::from(line));
+        Some(match mode {
+            NewChatEncryption::Choice { on } => row
+                .cursor_pointer()
+                .hover(|s| s.bg(crate::kit::theme::wash(0.06)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.encrypt_choice = Some(!on);
+                    cx.notify();
+                }))
+                .child(crate::settings::widgets::toggle_switch(&theme, on).ml(px(2.0)))
+                .into_any_element(),
+            _ => row.into_any_element(),
+        })
     }
 
     /// Target the new-session canvas at an existing checkout of `space_id`
@@ -1057,6 +1125,7 @@ impl Composer {
             current_key,
             shown_placeholder: "Do anything…".into(),
             sending: false,
+            encrypt_choice: None,
             failure: None,
             wizard: None,
             wizard_focus: cx.focus_handle(),

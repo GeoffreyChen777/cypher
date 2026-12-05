@@ -26,6 +26,9 @@ use crate::schema::DocError;
 
 mod core;
 mod rows;
+mod sealing;
+
+pub use sealing::{NewRow, RowKeys, Sealer};
 
 pub(crate) use core::{HlcClock, row_to_seed_op};
 pub use core::{OpKind, RegistryRow, RowOp, apply_op};
@@ -179,6 +182,14 @@ pub struct RegistryDoc {
     /// Pending batches held back from the server ([`Self::take_pushable`]),
     /// so each is reported once per process.
     held_back: std::collections::HashSet<String>,
+    /// Opens the keys of encrypted rows (docs/design/e2e-chats.md §6);
+    /// `None` until the engine sets one: encrypted rows then read as their
+    /// stand-ins and their sealed fields aren't written.
+    sealer: Option<std::sync::Arc<dyn Sealer>>,
+    /// Encrypted rows whose plain field holds a newer write than its sealed
+    /// one (a shipped client's rename, §6.2), found by reads; a key holder
+    /// seals them again ([`Self::reseal_due`]).
+    reseal: std::sync::Mutex<std::collections::BTreeSet<(String, String)>>,
 }
 
 impl RegistryDoc {
@@ -192,7 +203,22 @@ impl RegistryDoc {
             pending: Vec::new(),
             generation: 0,
             held_back: Default::default(),
+            sealer: None,
+            reseal: Default::default(),
         }
+    }
+
+    /// Give the replica the engine's key opener: from now on encrypted rows
+    /// read as plaintext (when this device holds their keys) and writes to
+    /// them are sealed.
+    pub fn set_sealer(&mut self, sealer: std::sync::Arc<dyn Sealer>) {
+        self.sealer = Some(sealer);
+        self.generation += 1;
+    }
+
+    /// Whether a sealer is set.
+    pub fn has_sealer(&self) -> bool {
+        self.sealer.is_some()
     }
 
     pub fn device_id(&self) -> &str {
@@ -593,6 +619,12 @@ impl RegistryDoc {
     }
 
     fn write(&mut self, kind: &str, id: &str, op: OpKind, set: BTreeMap<String, Value>) {
+        let set = self.seal_for_write(kind, id, set);
+        self.write_raw(kind, id, op, set);
+    }
+
+    /// [`Self::write`] of an already sealed (or never sealed) set.
+    fn write_raw(&mut self, kind: &str, id: &str, op: OpKind, set: BTreeMap<String, Value>) {
         let hlc = self.next_hlc();
         self.enqueue_ops(vec![RowOp {
             kind: kind.to_string(),
@@ -622,8 +654,263 @@ impl RegistryDoc {
 
     // ── overlay reads ───────────────────────────────────────────────────────
 
-    /// The row as this device should display it: authoritative + pending ops.
+    /// The row as this device should display it: authoritative + pending
+    /// ops, sealed fields opened.
     fn overlay_row(&self, kind: &str, id: &str) -> Option<RegistryRow> {
+        let mut row = self.overlay_row_raw(kind, id)?;
+        self.open_sealed(&mut row);
+        Some(row)
+    }
+
+    /// Unseal `row` in place (§6.1); rows of plaintext chats pass through.
+    fn open_sealed(&self, row: &mut RegistryRow) {
+        let key_row = self.key_row(&row.kind, &row.id, &row.fields);
+        if let Some(opened) = sealing::open_row(
+            &row.kind,
+            &row.id,
+            &row.fields,
+            &row.clocks,
+            key_row.as_ref(),
+            self.sealer.as_ref(),
+        ) {
+            if !opened.reseal.is_empty() {
+                sealing::lock(&self.reseal).insert((row.kind.clone(), row.id.clone()));
+            }
+            row.fields = opened.fields;
+        }
+    }
+
+    /// Where the key of `kind/id` lives, read from the raw rows (the `e2e`
+    /// field is never sealed). `fields` are the row's own (or a write's),
+    /// consulted first for its `e2e` and `botId`.
+    fn key_row(
+        &self,
+        kind: &str,
+        id: &str,
+        fields: &BTreeMap<String, Value>,
+    ) -> Option<sealing::KeyRow> {
+        let (key_kind, key_id) = sealing::key_target(kind, id, fields).or_else(|| {
+            // An update that doesn't carry `botId`: the stored row does.
+            let stored = self.overlay_row_raw(kind, id)?;
+            sealing::key_target(kind, id, &stored.fields)
+        })?;
+        let e2e = if key_kind == kind && key_id == id && fields.contains_key("e2e") {
+            sealing::parse_e2e(fields.get("e2e"))
+        } else {
+            let row = self.overlay_row_raw(key_kind, &key_id)?;
+            sealing::parse_e2e(row.fields.get("e2e"))
+        }?;
+        Some(sealing::KeyRow {
+            kind: key_kind,
+            id: key_id,
+            e2e,
+        })
+    }
+
+    /// `set` as it goes to the room: sealed when `kind/id` belongs to an
+    /// encrypted chat or workspace.
+    fn seal_for_write(
+        &self,
+        kind: &str,
+        id: &str,
+        set: BTreeMap<String, Value>,
+    ) -> BTreeMap<String, Value> {
+        // Kinds with nothing sealed skip the key lookup. Without a sealer
+        // a write to an encrypted row still loses its sealed fields.
+        if cypher_e2e::fields::rule(kind).is_none_or(|rule| rule.sealed.is_empty()) {
+            return set;
+        }
+        let key_row = self.key_row(kind, id, &set);
+        sealing::seal_set(kind, id, set, key_row.as_ref(), self.sealer.as_ref())
+    }
+
+    /// Seal again the encrypted rows whose plain fields hold a newer write
+    /// than their sealed ones (a shipped client's rename, §6.2). Any device
+    /// holding the row's key may: the write is the value every current
+    /// reader already shows. Returns how many rows were rewritten.
+    pub fn reseal_due(&mut self) -> usize {
+        let due: Vec<(String, String)> = std::mem::take(&mut *sealing::lock(&self.reseal))
+            .into_iter()
+            .collect();
+        let mut written = 0;
+        for (kind, id) in due {
+            if self.reseal_row(&kind, &id) {
+                written += 1;
+            }
+        }
+        written
+    }
+
+    /// Seal whatever of `kind/id` an encrypted row holds in plaintext: a
+    /// shipped client's write (§6.2), or every text field of a row whose
+    /// chat or workspace was just switched (§9.3 step 4, §9.4 step 3).
+    /// `true` when a sealed write was queued.
+    pub fn reseal_row(&mut self, kind: &str, id: &str) -> bool {
+        let Some(raw) = self.overlay_row_raw(kind, id) else {
+            return false;
+        };
+        let key_row = self.key_row(kind, id, &raw.fields);
+        let Some(opened) = sealing::open_row(
+            kind,
+            id,
+            &raw.fields,
+            &raw.clocks,
+            key_row.as_ref(),
+            self.sealer.as_ref(),
+        ) else {
+            return false;
+        };
+        let set: BTreeMap<String, Value> = opened
+            .reseal
+            .iter()
+            .filter_map(|field| {
+                opened
+                    .fields
+                    .get(field)
+                    .map(|value| (field.clone(), value.clone()))
+            })
+            .collect();
+        if set.is_empty() {
+            return false;
+        }
+        let sealed = sealing::seal_set(kind, id, set, key_row.as_ref(), self.sealer.as_ref());
+        if sealed.keys().any(|field| field.ends_with("Sealed")) {
+            self.write_raw(kind, id, OpKind::Update, sealed);
+            return true;
+        }
+        false
+    }
+
+    /// §9.3 step 4: switch a converting `chats`, `bots` or `memoryStores`
+    /// row to `on` (`since` = `at`) and seal its own text fields with their
+    /// stand-ins in the same op. Then every row its key seals (a chat's
+    /// `sessions` row; a workspace's records) is rewritten sealed. `false`
+    /// when the row doesn't exist or isn't being converted.
+    pub fn switch_row_on(&mut self, kind: &str, id: &str, at: u64) -> Result<bool, DocError> {
+        let Some(raw) = self.overlay_row_raw(kind, id) else {
+            return Ok(false);
+        };
+        let Some(mut e2e) = sealing::parse_e2e(raw.fields.get("e2e")) else {
+            return Ok(false);
+        };
+        if e2e.state == cypher_e2e::RowState::On {
+            return Ok(true);
+        }
+        e2e.state = cypher_e2e::RowState::On;
+        e2e.since = Some(at);
+        let mut set: BTreeMap<String, Value> = BTreeMap::new();
+        if let Some(rule) = cypher_e2e::fields::rule(kind) {
+            for sealed in rule.sealed {
+                if let Some(value) = raw.fields.get(sealed.field)
+                    && !value.is_null()
+                {
+                    set.insert(sealed.field.to_string(), value.clone());
+                }
+            }
+        }
+        set.insert("e2e".into(), serde_json::to_value(&e2e)?);
+        let sealed = self.seal_for_write(kind, id, set);
+        self.write_raw(kind, id, OpKind::Update, sealed);
+        for (dependent_kind, dependent_id) in self.rows_keyed_by(kind, id) {
+            self.reseal_row(&dependent_kind, &dependent_id);
+        }
+        Ok(true)
+    }
+
+    /// The rows whose fields `kind/id`'s key seals, besides its own: the
+    /// chat's `sessions` row, or every record naming the workspace.
+    fn rows_keyed_by(&self, kind: &str, id: &str) -> Vec<(String, String)> {
+        use cypher_e2e::fields::{KeyOf, SEALED_FIELDS};
+        let mut out = Vec::new();
+        for rule in SEALED_FIELDS {
+            match (rule.key, kind) {
+                (KeyOf::Chat, KIND_CHATS) => {
+                    if self.overlay_row_raw(rule.kind, id).is_some() {
+                        out.push((rule.kind.to_string(), id.to_string()));
+                    }
+                }
+                (KeyOf::Bot, KIND_BOTS) => {
+                    for row in self.overlay_rows_raw(rule.kind) {
+                        if row.fields.get("botId").and_then(Value::as_str) == Some(id) {
+                            out.push((rule.kind.to_string(), row.id));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Every live row of `kind` as it travels.
+    fn overlay_rows_raw(&self, kind: &str) -> Vec<RegistryRow> {
+        let mut ids: Vec<String> = self
+            .authoritative
+            .get(kind)
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        for batch in &self.pending {
+            for op in &batch.ops {
+                if op.kind == kind && !ids.iter().any(|id| id == &op.id) {
+                    ids.push(op.id.clone());
+                }
+            }
+        }
+        ids.iter()
+            .filter_map(|id| self.overlay_row_raw(kind, id))
+            .collect()
+    }
+
+    /// A cancelled conversion (§9.3 "Cancel"): drop the row's `e2e` field.
+    /// Only before the switch: an `on` row is left alone. `false` when
+    /// nothing was written.
+    pub fn clear_row_e2e(&mut self, kind: &str, id: &str) -> Result<bool, DocError> {
+        let Some(e2e) = self.row_e2e(kind, id) else {
+            return Ok(false);
+        };
+        if e2e.state == cypher_e2e::RowState::On {
+            return Ok(false);
+        }
+        self.write_raw(kind, id, OpKind::Update, fields([("e2e", Value::Null)]));
+        Ok(true)
+    }
+
+    /// The `e2e` field of `kind/id` (`chats`, `bots`, `memoryStores`), if
+    /// the row is encrypted (or being converted).
+    pub fn row_e2e(&self, kind: &str, id: &str) -> Option<cypher_e2e::RowE2e> {
+        let row = self.overlay_row_raw(kind, id)?;
+        sealing::parse_e2e(row.fields.get("e2e"))
+    }
+
+    /// Whether `chat_id`'s content lives in its `e2e1` room (§5.3).
+    pub fn chat_encrypted(&self, chat_id: &str) -> bool {
+        self.row_e2e(KIND_CHATS, chat_id)
+            .is_some_and(|e2e| e2e.state == cypher_e2e::RowState::On)
+    }
+
+    /// Write the `e2e` field of a `chats`, `bots` or `memoryStores` row
+    /// (only its host does, §3.4). `false` when the row doesn't exist.
+    pub fn set_row_e2e(
+        &mut self,
+        kind: &str,
+        id: &str,
+        e2e: &cypher_e2e::RowE2e,
+    ) -> Result<bool, DocError> {
+        if self.overlay_row_raw(kind, id).is_none() {
+            return Ok(false);
+        }
+        self.write_raw(
+            kind,
+            id,
+            OpKind::Update,
+            fields([("e2e", serde_json::to_value(e2e)?)]),
+        );
+        Ok(true)
+    }
+
+    /// The row as stored: authoritative + pending ops, sealed fields as
+    /// they travel.
+    fn overlay_row_raw(&self, kind: &str, id: &str) -> Option<RegistryRow> {
         let mut row = self
             .authoritative
             .get(kind)
@@ -661,6 +948,31 @@ impl RegistryDoc {
             .collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn overlay_rows_raw_for_tests(&self, kind: &str) -> Vec<RegistryRow> {
+        let mut ids: Vec<String> = self
+            .authoritative
+            .get(kind)
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        for batch in &self.pending {
+            for op in &batch.ops {
+                if op.kind == kind && !ids.iter().any(|id| id == &op.id) {
+                    ids.push(op.id.clone());
+                }
+            }
+        }
+        ids.iter()
+            .filter_map(|id| self.overlay_row_raw(kind, id))
+            .collect()
+    }
+
+    /// The raw row of `kind/id` as it travels (sealed fields sealed): the
+    /// test and diagnostics surface for "what the Edge stores".
+    pub fn raw_row(&self, kind: &str, id: &str) -> Option<RegistryRow> {
+        self.overlay_row_raw(kind, id)
+    }
+
     fn read_kind<T: serde::de::DeserializeOwned>(&self, kind: &str) -> Vec<T> {
         let mut out = Vec::new();
         for row in self.overlay_rows(kind) {
@@ -676,7 +988,7 @@ impl RegistryDoc {
     }
 
     fn row_exists(&self, kind: &str, id: &str) -> bool {
-        self.overlay_row(kind, id).is_some()
+        self.overlay_row_raw(kind, id).is_some()
     }
 
     // ── typed API ───────────────────────────────────────────────────────────
@@ -696,6 +1008,20 @@ impl RegistryDoc {
     }
 
     /// LWW rename (settings UI; any device may write). `false` when no such row.
+    /// The capabilities a device declares (`caps`, the registry hello's).
+    pub fn set_device_caps(&mut self, device_id: &str, caps: &[&str]) -> Result<bool, DocError> {
+        if !self.row_exists(KIND_DEVICES, device_id) {
+            return Ok(false);
+        }
+        self.write(
+            KIND_DEVICES,
+            device_id,
+            OpKind::Update,
+            fields([("caps", json!(caps))]),
+        );
+        Ok(true)
+    }
+
     pub fn rename_device(&mut self, device_id: &str, name: &str) -> Result<bool, DocError> {
         if !self.row_exists(KIND_DEVICES, device_id) {
             return Ok(false);
@@ -916,6 +1242,67 @@ impl RegistryDoc {
     // ── chats ───────────────────────────────────────────────────────────────
 
     pub fn upsert_chat(&mut self, chat: &Chat) -> Result<(), DocError> {
+        self.upsert_chat_with(chat, NewRow::default())
+    }
+
+    /// Whether a new chat comes from an encrypted chat or workspace: its
+    /// parent, its workspace, the topic or store its memory pass writes, or
+    /// `from` (a fork's or side chat's source).
+    fn inherits_encryption(&self, chat: &Chat, from: Option<&str>) -> bool {
+        let chat_on = |id: &str| self.chat_encrypted(id);
+        let row_on = |kind: &str, id: &str| {
+            self.row_e2e(kind, id)
+                .is_some_and(|e2e| e2e.state == cypher_e2e::RowState::On)
+        };
+        from.is_some_and(chat_on)
+            || chat
+                .child
+                .as_ref()
+                .is_some_and(|child| chat_on(&child.parent_chat_id))
+            // A workspace being converted already makes new topics,
+            // threads and passes encrypted (§9.4 step 1).
+            || chat
+                .bot
+                .as_ref()
+                .is_some_and(|bot| self.row_e2e(KIND_BOTS, &bot.bot_id).is_some())
+            || chat.memory.as_ref().is_some_and(|memory| {
+                memory.topic.as_deref().is_some_and(chat_on)
+                    || row_on(cypher_proto::KIND_MEMORY_STORES, &memory.store_id)
+                    || matches!(&memory.scope,
+                        cypher_proto::MemoryScope::Workspace { bot_id } if row_on(KIND_BOTS, bot_id))
+            })
+    }
+
+    /// `chat` belongs to a workspace whose `bots` row exists and has no
+    /// `e2e` field. (A workspace's first chat is written before its `bots`
+    /// row; it follows the account's default, as the `bots` row then does.)
+    fn in_plaintext_workspace(&self, chat: &Chat) -> bool {
+        chat.bot.as_ref().is_some_and(|marker| {
+            self.overlay_row_raw(KIND_BOTS, &marker.bot_id).is_some()
+                && self.row_e2e(KIND_BOTS, &marker.bot_id).is_none()
+        })
+    }
+
+    /// [`Self::upsert_chat`] of a chat that may be new: a new row this
+    /// device writes gets its `e2e` field from the sealer (inherited from
+    /// where it comes from, or the account's default), in the same op as
+    /// its fields, so nothing of it is ever written in plaintext.
+    pub fn upsert_chat_with(&mut self, chat: &Chat, new: NewRow<'_>) -> Result<(), DocError> {
+        let e2e = match (&self.sealer, self.overlay_row_raw(KIND_CHATS, &chat.id)) {
+            (Some(sealer), None) => {
+                let inherited = self.inherits_encryption(chat, new.from);
+                // A workspace converts as a unit (§9.4): a plaintext
+                // workspace's new topics, threads and passes stay plaintext
+                // whatever the account's default, until "Encrypt this
+                // workspace" (an encrypted topic of a plaintext workspace
+                // would leave the workspace with no way to be encrypted).
+                let requested = new
+                    .encrypted
+                    .or_else(|| self.in_plaintext_workspace(chat).then_some(false));
+                sealer.new_row(KIND_CHATS, &chat.id, inherited, requested)
+            }
+            _ => None,
+        };
         let config = match &chat.config {
             Some(config) => serde_json::to_value(config)?,
             None => Value::Null,
@@ -981,8 +1368,33 @@ impl RegistryDoc {
         if let Some(runtime) = &chat.runtime {
             set.insert("runtime".into(), json!(runtime));
         }
+        if let Some(e2e) = e2e {
+            set.insert("e2e".into(), serde_json::to_value(e2e)?);
+        }
         self.write(KIND_CHATS, &chat.id.clone(), OpKind::Upsert, set);
         Ok(())
+    }
+
+    /// The owner's "Encrypt this chat" request (`encryptRequestedAt`,
+    /// docs/design/e2e-chats.md §9.3), or its cancellation (`None`).
+    pub fn set_chat_encrypt_requested(
+        &mut self,
+        chat_id: &str,
+        at: Option<i64>,
+    ) -> Result<bool, DocError> {
+        if !self.row_exists(KIND_CHATS, chat_id) {
+            return Ok(false);
+        }
+        self.write(
+            KIND_CHATS,
+            chat_id,
+            OpKind::Update,
+            fields([(
+                "encryptRequestedAt",
+                at.map(|at| json!(at)).unwrap_or(Value::Null),
+            )]),
+        );
+        Ok(true)
     }
 
     /// Mark the runtime a chat runs on ([`Chat::runtime`]).
@@ -1349,6 +1761,10 @@ impl RegistryDoc {
         if let Some(usage) = session.context_usage {
             set.insert("contextUsage".into(), serde_json::to_value(usage)?);
         }
+        // Measured as it travels: sealed fields take about 4/3 of their
+        // plaintext plus a stand-in (§4.8), so shrinking the plain list by
+        // the excess always shrinks the sealed row by at least as much.
+        let set = self.seal_for_write(KIND_SESSIONS, &session.chat_id, set);
         let units = json_units(&set)?;
         if units > RECORD_MAX_BYTES && !runs.is_empty() {
             // What the row has left for the list once everything else is in.
@@ -1359,7 +1775,7 @@ impl RegistryDoc {
                 return self.write_session(session, &fitted);
             }
         }
-        self.write(KIND_SESSIONS, &session.chat_id.clone(), OpKind::Upsert, set);
+        self.write_raw(KIND_SESSIONS, &session.chat_id.clone(), OpKind::Upsert, set);
         Ok(())
     }
 
@@ -1395,6 +1811,11 @@ impl RegistryDoc {
         let mut set = set;
         if !bot.topics.is_default() {
             set.insert("topics".into(), serde_json::to_value(bot.topics)?);
+        }
+        if let (Some(sealer), None) = (&self.sealer, self.overlay_row_raw(KIND_BOTS, &bot.id))
+            && let Some(e2e) = sealer.new_row(KIND_BOTS, &bot.id, false, None)
+        {
+            set.insert("e2e".into(), serde_json::to_value(e2e)?);
         }
         self.write(KIND_BOTS, &bot.id.clone(), OpKind::Upsert, set);
         Ok(())
@@ -1632,11 +2053,12 @@ impl RegistryDoc {
         id: &str,
         fields: serde_json::Map<String, Value>,
     ) -> Result<(), DocError> {
-        check_record(kind, id, &fields)?;
         if fields.is_empty() {
             return Ok(());
         }
-        self.write(kind, id, OpKind::Upsert, fields.into_iter().collect());
+        let set = self.seal_for_write(kind, id, fields.into_iter().collect());
+        check_record(kind, id, &set)?;
+        self.write_raw(kind, id, OpKind::Upsert, set);
         Ok(())
     }
 
@@ -1650,9 +2072,10 @@ impl RegistryDoc {
         if !self.row_exists(kind, id) {
             return Ok(false);
         }
-        check_record(kind, id, &fields)?;
         if !fields.is_empty() {
-            self.write(kind, id, OpKind::Update, fields.into_iter().collect());
+            let set = self.seal_for_write(kind, id, fields.into_iter().collect());
+            check_record(kind, id, &set)?;
+            self.write_raw(kind, id, OpKind::Update, set);
         }
         Ok(true)
     }
@@ -1822,11 +2245,7 @@ fn short(text: &str, max: usize) -> String {
 /// with room for the op envelope.
 pub const RECORD_MAX_BYTES: usize = 14 * 1024;
 
-fn check_record(
-    kind: &str,
-    id: &str,
-    fields: &serde_json::Map<String, Value>,
-) -> Result<(), DocError> {
+fn check_record(kind: &str, id: &str, fields: &BTreeMap<String, Value>) -> Result<(), DocError> {
     // The Edge measures `JSON.stringify(op).length`: UTF-16 code units.
     let units = serde_json::to_string(fields)?.encode_utf16().count() + kind.len() + id.len();
     if units > RECORD_MAX_BYTES {

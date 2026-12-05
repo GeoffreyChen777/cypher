@@ -66,6 +66,10 @@ pub struct EngineCore {
     links: Mutex<Option<Arc<cypher_rpc::LinkCache>>>,
     /// Device trust (attached with the edge): keys, the group's chain, pairing.
     trust: Mutex<Option<crate::device_trust::DeviceTrust>>,
+    /// End-to-end encryption (attached with device trust).
+    e2e: Mutex<Option<crate::e2e::E2e>>,
+    /// Seals again what shipped clients wrote over sealed fields (§6.2).
+    e2e_reseal: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Release checker (attached by [`Engine::assemble_runtime`]) — the
     /// UpdateStatus stream + ApplyUpdate.
     updater: Mutex<Option<cypher_update::Updater>>,
@@ -351,6 +355,8 @@ impl EngineCore {
             auth: Mutex::new(None),
             links: Mutex::new(None),
             trust: Mutex::new(None),
+            e2e: Mutex::new(None),
+            e2e_reseal: Mutex::new(None),
             updater: Mutex::new(None),
             pi_runtime: Mutex::new(None),
             updater_wake: Mutex::new(None),
@@ -421,6 +427,59 @@ impl EngineCore {
 
     pub fn trust(&self) -> Option<crate::device_trust::DeviceTrust> {
         lock(&self.trust).clone()
+    }
+
+    /// Attach end-to-end encryption (docs/design/e2e-chats.md): the registry
+    /// replica seals and unseals through the key ring, encrypted chats dial
+    /// their `e2e1` rooms, a rotation re-keys the rows this device hosts.
+    /// Call before chats open.
+    pub fn set_e2e(&self, e2e: crate::e2e::E2e) {
+        let keyring = e2e.keyring.clone();
+        self.workspace
+            .set_sealer(Arc::new(crate::e2e::RegistrySealer::new(keyring.clone())));
+        let workspace = self.workspace.clone();
+        keyring.set_clients_hook(Arc::new(move || workspace.registry_clients()));
+        let workspace = self.workspace.clone();
+        let ring = keyring.clone();
+        keyring.set_rotated_hook(Arc::new(move |_version| {
+            crate::e2e::rekey_hosted_rows(&workspace, &ring);
+        }));
+        self.doc_host.set_e2e(e2e.clone());
+        // Conversions (§9): the host turns requested chats, workspaces and
+        // memory stores into encrypted ones, resuming any it had started.
+        if let Some(converter) = crate::e2e::Converter::new(&self.doc_host, &self.workspace, &e2e) {
+            converter.start();
+            self.doc_host.set_converter(converter);
+        }
+        // Key changes arrive as head reports on the registry socket.
+        let ring = keyring.clone();
+        self.workspace.set_e2e_hook(Arc::new(move || {
+            let ring = ring.clone();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    if let Err(err) = ring.sync().await {
+                        tracing::debug!(error = %err, "e2e: key sync after a head report failed");
+                    }
+                });
+            }
+        }));
+        // The registry replica flags shipped clients' plain writes over
+        // sealed fields as it reads them; seal them again after each change.
+        let workspace = self.workspace.clone();
+        let mut chats = self.workspace.watch_chats();
+        let task = tokio::spawn(async move {
+            while chats.changed().await.is_ok() {
+                workspace.reseal_due();
+            }
+        });
+        if let Some(previous) = lock(&self.e2e_reseal).replace(task) {
+            previous.abort();
+        }
+        *lock(&self.e2e) = Some(e2e);
+    }
+
+    pub fn e2e(&self) -> Option<crate::e2e::E2e> {
+        lock(&self.e2e).clone()
     }
 
     /// Attach the release checker (before building the RPC service).
@@ -512,11 +571,26 @@ impl EngineCore {
                 }
             }
         });
-        // Device-trust methods answer only for this device's own viewports.
-        let service = Arc::new(crate::rpc::RelayRpc::new(
-            self.rpc_service(),
-            self.device_id.clone(),
-        ));
+        // Device-trust methods answer only for this device's own viewports;
+        // encrypted chats' content crosses only Noise sessions.
+        let workspace = self.workspace.clone();
+        let e2e = self.e2e();
+        let guard: crate::rpc::relay::ContentGuard = Arc::new(move |_method, params| {
+            let (chats, bots) = crate::rpc::relay::named_rows(params);
+            if chats.is_empty() && bots.is_empty() {
+                return e2e.as_ref().is_some_and(|e2e| e2e.keyring.holds_key());
+            }
+            chats.iter().any(|chat| workspace.chat_encrypted(chat))
+                || bots.iter().any(|bot| {
+                    workspace
+                        .row_e2e("bots", bot)
+                        .is_some_and(|e2e| e2e.state == cypher_e2e::RowState::On)
+                })
+        });
+        let service = Arc::new(
+            crate::rpc::RelayRpc::new(self.rpc_service(), self.device_id.clone())
+                .with_content_guard(guard),
+        );
         cypher_rpc::HostRelay::spawn(config, service, on_nudge)
     }
 
@@ -553,6 +627,9 @@ impl EngineCore {
         }
         if let Some(trust) = self.trust() {
             rpc = rpc.with_trust(trust);
+        }
+        if let Some(e2e) = self.e2e() {
+            rpc = rpc.with_e2e(e2e);
         }
         if let Some(updater) = self.updater() {
             rpc = rpc.with_updater(updater);
@@ -591,6 +668,15 @@ impl EngineCore {
         // teardown settles/flushes the remaining normal chats.
         if let Some(trust) = self.trust() {
             trust.shutdown();
+        }
+        if let Some(converter) = self.doc_host.converter() {
+            converter.shutdown();
+        }
+        if let Some(e2e) = self.e2e() {
+            e2e.keyring.shutdown();
+        }
+        if let Some(task) = lock(&self.e2e_reseal).take() {
+            task.abort();
         }
         self.side_chats.shutdown().await;
         self.sessions.shutdown().await;

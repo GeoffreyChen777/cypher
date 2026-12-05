@@ -25,8 +25,19 @@ export const routeContext = (request: Request, env: Env): RouteContext => {
   return { request, env, url, parts: url.pathname.split("/").filter(Boolean) };
 };
 
-/** Forward into a DO with the verified user stamped on the request. */
-export const forward = (
+/** The largest body forwarded into a Durable Object: the largest any room
+ * takes (a 16 MiB chat checkpoint) and room for its envelope. */
+export const MAX_FORWARD_BODY_BYTES = 16 * 1024 * 1024 + 64 * 1024;
+
+/** Forward into a DO with the verified user stamped on the request.
+ *
+ * The body is read here, whole, before the room sees it. Streamed through,
+ * a room that answers before reading it (403 to another user, 409 from a
+ * stub, 400 for a bad batch id) left the Worker pumping the client's body
+ * into a finished subrequest after its own response had gone out: workerd
+ * threw "Can't read from request stream after response has been sent" as
+ * an uncaught exception, and `wrangler dev` died of it. */
+export const forward = async (
   ns: DurableObjectNamespace,
   name: string,
   request: Request,
@@ -40,7 +51,15 @@ export const forward = (
   if (search !== undefined) url.search = search;
   const headers = new Headers(request.headers);
   headers.set(AUTH_USER_HEADER, userId);
-  return stub.fetch(new Request(url.toString(), { method: request.method, body: request.body, headers }));
+  let body: ArrayBuffer | null = null;
+  if (request.body !== null) {
+    // Refused unread: nothing reads the stream after this response.
+    const declared = Number(request.headers.get("content-length") ?? "0");
+    if (declared > MAX_FORWARD_BODY_BYTES) return json({ error: "too_large" }, 413);
+    body = await request.arrayBuffer();
+    if (body.byteLength > MAX_FORWARD_BODY_BYTES) return json({ error: "too_large" }, 413);
+  }
+  return stub.fetch(new Request(url.toString(), { method: request.method, body, headers }));
 };
 
 /** 426 unless the request is a WebSocket upgrade. */

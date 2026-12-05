@@ -1,0 +1,108 @@
+{
+  "version": 1,
+  "about": "Which encryption mark a chat carries where chats are listed (docs/design/e2e-chats.md §11, §15 Q15): the desktop's sidebar row, tab and workspace picker line, the new-session canvas for the chat it will create, and the phone's Home rows. Rule: a chat is marked only when its encryption differs from the account's default. The default is the signed policy record (§3.10): `newChats: \"encrypted\"` = encrypted, anything else (no record, `plain`) = plaintext; the rollout switch and whether this device holds the key don't change it. `mark`: `encrypted` (the lock: an encrypted chat under a plaintext default), `plaintext` (the open lock in neutral ink: a plaintext chat under an encrypted default, the server can read it), `none` (it matches the default, or the state hasn't loaded: nothing is marked rather than a mark that may vanish). A chat is encrypted only when its row's `encryption` is `on`; `converting`, `requested`, a newer value and no value are plaintext. `locked`: the chat's own page shows the no-key notice (\"Encrypted. Waiting for one of your devices to share the key.\"): an encrypted chat on a device that has read the key records (`synced`) and holds no key, under either default; independent of `mark`. Inputs: `state` is the device's `GetEncryptionState` / `WatchEncryptionState` answer (null until its first frame) reduced to `switch`, `newChats` (the policy record's `newChats`, null when there is none), `keyHeld` and `synced`; `chatEncryption` is the chat row's `encryption` (cypher_proto::Chat::encryption). Run by crates/proto/tests/encryption_marks_vectors.rs (`EncryptionBadge::for_chat`, `chat_locked_here`; the desktop's surfaces all draw that one function).",
+  "cases": [
+    {
+      "name": "plaintext default: an encrypted chat carries the lock",
+      "state": { "switch": "manual", "newChats": null, "keyHeld": true, "synced": true },
+      "chatEncryption": "on",
+      "expect": { "mark": "encrypted", "locked": false }
+    },
+    {
+      "name": "plaintext default: a plaintext chat carries nothing",
+      "state": { "switch": "manual", "newChats": null, "keyHeld": true, "synced": true },
+      "chatEncryption": null,
+      "expect": { "mark": "none", "locked": false }
+    },
+    {
+      "name": "plaintext default switched back by a `plain` record: the lock",
+      "state": { "switch": "auto", "newChats": "plain", "keyHeld": true, "synced": true },
+      "chatEncryption": "on",
+      "expect": { "mark": "encrypted", "locked": false }
+    },
+    {
+      "name": "switch off, no record: an encrypted chat still carries the lock",
+      "state": { "switch": "off", "newChats": null, "keyHeld": true, "synced": true },
+      "chatEncryption": "on",
+      "expect": { "mark": "encrypted", "locked": false }
+    },
+    {
+      "name": "plaintext default: a chat being converted is still plaintext",
+      "state": { "switch": "manual", "newChats": null, "keyHeld": true, "synced": true },
+      "chatEncryption": "converting",
+      "expect": { "mark": "none", "locked": false }
+    },
+    {
+      "name": "plaintext default: a chat whose encryption was requested is still plaintext",
+      "state": { "switch": "manual", "newChats": null, "keyHeld": true, "synced": true },
+      "chatEncryption": "requested",
+      "expect": { "mark": "none", "locked": false }
+    },
+    {
+      "name": "encrypted default: an encrypted chat carries nothing",
+      "state": { "switch": "auto", "newChats": "encrypted", "keyHeld": true, "synced": true },
+      "chatEncryption": "on",
+      "expect": { "mark": "none", "locked": false }
+    },
+    {
+      "name": "encrypted default: a plaintext chat carries the open lock",
+      "state": { "switch": "auto", "newChats": "encrypted", "keyHeld": true, "synced": true },
+      "chatEncryption": null,
+      "expect": { "mark": "plaintext", "locked": false }
+    },
+    {
+      "name": "encrypted default: a chat being converted carries the open lock until it is on",
+      "state": { "switch": "manual", "newChats": "encrypted", "keyHeld": true, "synced": true },
+      "chatEncryption": "converting",
+      "expect": { "mark": "plaintext", "locked": false }
+    },
+    {
+      "name": "encrypted default: a state a newer version wrote reads as plaintext",
+      "state": { "switch": "auto", "newChats": "encrypted", "keyHeld": true, "synced": true },
+      "chatEncryption": "rekeying",
+      "expect": { "mark": "plaintext", "locked": false }
+    },
+    {
+      "name": "encrypted record, switch off: the record is the default (sticky)",
+      "state": { "switch": "off", "newChats": "encrypted", "keyHeld": true, "synced": true },
+      "chatEncryption": null,
+      "expect": { "mark": "plaintext", "locked": false }
+    },
+    {
+      "name": "no key, plaintext default: the lock on the row, the no-key notice on its page",
+      "state": { "switch": "manual", "newChats": null, "keyHeld": false, "synced": true },
+      "chatEncryption": "on",
+      "expect": { "mark": "encrypted", "locked": true }
+    },
+    {
+      "name": "no key, encrypted default: no mark on the row, the no-key notice on its page",
+      "state": { "switch": "auto", "newChats": "encrypted", "keyHeld": false, "synced": true },
+      "chatEncryption": "on",
+      "expect": { "mark": "none", "locked": true }
+    },
+    {
+      "name": "no key, encrypted default: a plaintext chat opens, with the open lock",
+      "state": { "switch": "auto", "newChats": "encrypted", "keyHeld": false, "synced": true },
+      "chatEncryption": null,
+      "expect": { "mark": "plaintext", "locked": false }
+    },
+    {
+      "name": "no key, records not read yet: no notice before they are",
+      "state": { "switch": "manual", "newChats": null, "keyHeld": false, "synced": false },
+      "chatEncryption": "on",
+      "expect": { "mark": "encrypted", "locked": false }
+    },
+    {
+      "name": "state not loaded: an encrypted chat carries nothing yet",
+      "state": null,
+      "chatEncryption": "on",
+      "expect": { "mark": "none", "locked": false }
+    },
+    {
+      "name": "state not loaded: a plaintext chat carries nothing",
+      "state": null,
+      "chatEncryption": null,
+      "expect": { "mark": "none", "locked": false }
+    }
+  ]
+}

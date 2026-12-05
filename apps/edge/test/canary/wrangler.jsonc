@@ -1,0 +1,46 @@
+{
+  // TEST ONLY: the canary Worker (canary-worker.ts) for the "nothing plaintext
+  // goes back" check, docs/design/e2e-chats.md §14.3. Run it with
+  // `npm run dev:canary` (wrangler dev on 127.0.0.1:27650, AUTH_MODE=dev,
+  // its own state directory). Never deploy it: it has no account, no route
+  // and no workers.dev URL, and its own script name, so even a mistaken
+  // `wrangler deploy -c` here could not replace the production Edge.
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "cypher-edge-canary",
+  "main": "canary-worker.ts",
+  "compatibility_date": "2026-07-01",
+  "workers_dev": false,
+  "rules": [{ "type": "Text", "globs": ["**/*.sh"], "fallthrough": true }],
+  "durable_objects": {
+    "bindings": [
+      { "name": "SESSION_ROOMS", "class_name": "SessionRoom" },
+      { "name": "DEVICE_ROOMS", "class_name": "DeviceRoom" },
+      { "name": "REGISTRY_ROOMS", "class_name": "RegistryRoom" },
+      { "name": "CHAT_ROOMS", "class_name": "ChatRoom" },
+      { "name": "PUSH_DEVICES", "class_name": "PushDevice" },
+      { "name": "TRUST_ROOMS", "class_name": "TrustRoom" },
+      { "name": "BOT_ROOMS", "class_name": "BotRoom" }
+    ]
+  },
+  "services": [
+    { "binding": "APNS_SENDER", "service": "cypher-edge-canary", "entrypoint": "APNsSender" }
+  ],
+  "migrations": [
+    {
+      "tag": "canary-v1",
+      "new_sqlite_classes": ["SessionRoom", "DeviceRoom", "RegistryRoom", "ChatRoom", "PushDevice", "TrustRoom", "BotRoom"]
+    }
+  ],
+  "r2_buckets": [
+    { "binding": "BLOBS", "bucket_name": "cypher-blobs-canary" },
+    { "binding": "RELEASES", "bucket_name": "cypher-releases-canary" }
+  ],
+  "vars": {
+    "WORKOS_CLIENT_ID": "client_canary",
+    "AUTH_MODE": "dev",
+    "NOTIFICATIONS_ENABLED": "false",
+    // The write path, so a scripted session can create encrypted chats.
+    "E2E_NEW_CHATS": "manual",
+    "CANARY_DUMP": "on"
+  }
+}

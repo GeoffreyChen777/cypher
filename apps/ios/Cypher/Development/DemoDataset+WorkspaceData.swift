@@ -15,15 +15,28 @@ extension DemoDataset: WorkspaceData {
     // MARK: Writes
 
     @discardableResult
-    func createChat(space: Space, config: ChatConfig, branch: String? = nil, cwd: String? = nil) -> String {
+    func createChat(
+        space: Space, config: ChatConfig, branch: String? = nil, cwd: String? = nil, encrypted: Bool? = nil
+    ) -> String {
         let id = "chat-\(UUID().uuidString.lowercased().prefix(8))"
         chats.append(
             Chat(
                 id: id, deviceId: space.deviceId, title: nil, archived: false,
                 cwd: cwd ?? space.path, branch: branch, checkoutId: nil,
                 config: config, lastMessagePreview: nil, lastMessageAt: nil,
-                createdAt: nowMs(), spaceId: space.id, lastSeenAt: nowMs()))
+                createdAt: nowMs(), spaceId: space.id, lastSeenAt: nowMs(),
+                e2e: (encrypted ?? DemoDataset.e2eDemoNewChatsEncrypted) ? DemoDataset.demoE2E : nil))
         return id
+    }
+
+    func requestEncryption(chatId: String) {
+        guard let ix = chats.firstIndex(where: { $0.id == chatId }) else { return }
+        chats[ix].encryptRequestedAt = nowMs()
+    }
+
+    func cancelEncryptionRequest(chatId: String) {
+        guard let ix = chats.firstIndex(where: { $0.id == chatId }) else { return }
+        chats[ix].encryptRequestedAt = nil
     }
 
     func createSpace(deviceId: String, path: String, gitDetected: Bool = false) async -> String {
@@ -39,7 +52,7 @@ extension DemoDataset: WorkspaceData {
         return id
     }
 
-    func createQuickChat(deviceId: String, config: ChatConfig) async throws -> String {
+    func createQuickChat(deviceId: String, config: ChatConfig, encrypted: Bool? = nil) async throws -> String {
         let chatId = UUID().uuidString.lowercased()
         try? await Task.sleep(nanoseconds: 200_000_000)
         chats.append(

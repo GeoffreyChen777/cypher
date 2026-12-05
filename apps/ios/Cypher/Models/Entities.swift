@@ -44,6 +44,18 @@ struct ChatConfig: Hashable, Codable {
     var sandbox: String?
 }
 
+/// A chat row's encryption state (`EncryptionMark` in crates/proto).
+enum ChatEncryptionMark: Equatable {
+    /// Sealed in its `e2e1` room: the lock.
+    case on
+    /// Its host is moving it: "Encrypting…".
+    case converting
+    /// The owner asked; the host hasn't started: "Encryption requested".
+    case requested
+    /// A state a newer version wrote: nothing shown.
+    case other
+}
+
 struct Chat: Identifiable, Hashable {
     var id: String
     var deviceId: String
@@ -73,8 +85,29 @@ struct Chat: Identifiable, Hashable {
     /// id's only one (entities.rs `runtime`): `claude-sdk` marks a
     /// `claude-code` chat of the native Claude runtime.
     var runtime: String? = nil
+    /// The row's `e2e` field (docs/design/e2e-chats.md §3.4): its keys, and
+    /// whether the chat is switched to its encrypted room.
+    var e2e: E2ERowE2e? = nil
+    /// The owner asked for this chat to be encrypted (§9.3 step 1); the host
+    /// converts it.
+    var encryptRequestedAt: Int64? = nil
 
     var isChild: Bool { child != nil }
+
+    /// End-to-end encrypted: content in `e2e1`, text fields sealed.
+    var isEncrypted: Bool { e2e?.isOn == true }
+
+    /// What the row says about its encryption: the proto `Chat.encryption`
+    /// mark the desktop reads (docs/design/e2e-chats.md, "Step 4: desktop
+    /// as built"), from the same two fields.
+    var encryptionMark: ChatEncryptionMark? {
+        switch e2e?.state {
+        case "on": return .on
+        case "converting": return .converting
+        case .some: return .other
+        case nil: return encryptRequestedAt != nil ? .requested : nil
+        }
+    }
 
     /// entities.rs `is_claude_native`: a `claude-code` chat of the native
     /// Claude runtime (a legacy `claude-code` chat is not).

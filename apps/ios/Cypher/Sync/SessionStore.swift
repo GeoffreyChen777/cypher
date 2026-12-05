@@ -11,6 +11,13 @@
 // snapshot is never read (unrelated Loro histories would duplicate every
 // message).
 //
+// An encrypted chat (its row's `e2e` is on) syncs through `e2e1/{chatId}`
+// instead, sealed by an E2ERoomCipher: the doc, the queue and every merge are
+// the same; the cursor and the room ledger belong to the room they were read
+// in, so a switch starts both over and keeps the doc (docs/design/
+// e2e-chats.md §5.3). Without a key of the chat the store dials nothing and
+// says so (`encryption == .locked`).
+//
 // The doc syncs whole, but `entries` is a window on its tail: a transcript
 // opens on its last few messages and reads earlier pages as its reader
 // scrolls back (`loadEarlier`), so a long session costs a few messages to
@@ -121,8 +128,26 @@ final class SessionStore {
     /// What the room provably holds (RoomLedger), saved beside the snapshot:
     /// after each catch-up, what the doc holds beyond it goes up again.
     @ObservationIgnored private var ledger = RoomLedger()
+    /// The room `cursor` and `ledger` belong to: `chat2`, or `e2e1` for an
+    /// encrypted chat.
+    @ObservationIgnored private(set) var room = "chat2"
+    /// What this chat's encryption means for the transcript (the lock mark
+    /// and the notices).
+    private(set) var encryption: E2EChatState = .plain
+    /// Sealed rows that didn't open since the store started.
+    private(set) var unreadableRows = 0
+    /// The chat's keys from its row's `e2e` field (E2EKeyCache); none in
+    /// demo mode and tests that don't set it.
+    @ObservationIgnored var keys: (E2ERowE2e) -> E2ERowKeys = { _ in .none }
+    /// The chat2 room answered as an encrypted chat's stub before the row
+    /// said so (a cold start).
+    @ObservationIgnored private var stubbed = false
+    @ObservationIgnored private var cipher: E2ERoomCipher?
     /// The disk snapshot has been read (`start`); the room waits for it.
     @ObservationIgnored private var hydrated = false
+    /// Whether the room client may start (tests wait for it before changing
+    /// the row under an open store).
+    var isHydrated: Bool { hydrated }
     @ObservationIgnored private var stopped = false
     /// Local updates committed before the room client existed (while the
     /// snapshot hydrated), handed to it when it starts.
@@ -339,15 +364,16 @@ final class SessionStore {
             if let saved {
                 self.cursor = saved.cursor
                 self.cursorHonest = saved.honest
+                self.room = saved.room
             }
-            if let ledger { self.ledger = ledger }
+            self.ledger = ledger.flatMap { $0.describes(self.room) ? $0 : nil } ?? RoomLedger(room: self.room)
             self.hydrated = true
             // Created only now: a save before the read would write a doc
             // missing its own history.
             self.saver = DocSaver { [weak self] in
                 guard let self else { return }
                 DocDisk.saveChat2Later(
-                    doc: self.doc, id: self.chatId, cursor: self.cursor, honest: self.cursorHonest,
+                    doc: self.doc, id: self.chatId, cursor: self.cursor, honest: self.cursorHonest, room: self.room,
                     ledger: self.ledger)
             }
             if !self.unsentLocalUpdates.isEmpty { self.saver?.poke() }
@@ -356,8 +382,87 @@ final class SessionStore {
         }
     }
 
+    /// Which room the chat syncs through now (§5.3).
+    private var roomChoice: E2ERoomChoice {
+        E2ERoomChoice.of(e2e: row()?.e2e, stubbed: stubbed, keys: keys)
+    }
+
+    /// The row or the key ring changed: dial the room it now names (a
+    /// conversion switched, a key arrived, the stub was confirmed), or give
+    /// the open cipher the keys the row now has.
+    func reconsiderRoom() {
+        guard started, hydrated, !stopped, !offline else { return }
+        let choice = roomChoice
+        if case .e2e1(let keys) = choice, let cipher, chatRoom != nil, room == E2EEnvelope.room {
+            if cipher.keys != keys { cipher.update(keys) }
+            return
+        }
+        if chatRoom != nil, choice.room == room { return }
+        if chatRoom == nil, choice == .locked {
+            setEncryption(.locked)
+            return
+        }
+        dropRoom()
+        connectIfReady()
+    }
+
+    /// Stop the room client; its queue's ops stay in the doc, and the next
+    /// room's heal sends whatever that room lacks.
+    private func dropRoom() {
+        if let chatRoom { Task { await chatRoom.stop() } }
+        chatRoom = nil
+        cipher = nil
+        connected = false
+    }
+
+    private func setEncryption(_ state: E2EChatState) {
+        if encryption != state { encryption = state }
+    }
+
+    /// The cursor and the ledger belong to the room they were read in: a
+    /// new room starts both over (the doc is kept).
+    private func enter(room next: String) {
+        guard room != next else { return }
+        roomLog.info("chat2 \(self.chatId, privacy: .public): syncing through \(next, privacy: .public) now")
+        room = next
+        cursor = 0
+        cursorHonest = true
+        ledger = RoomLedger(room: next)
+        saver?.poke()
+    }
+
+    /// Demo mode (`-demo-e2e`): show an encryption state without a room.
+    func showEncryptionForDemo(_ state: E2EChatState) {
+        guard offline else { return }
+        setEncryption(state)
+    }
+
+    /// The chat's keys as its row now names them; nil when it isn't
+    /// encrypted (any more).
+    private func freshKeys() -> E2ERowKeys? {
+        guard case .e2e1(let keys) = roomChoice else { return nil }
+        return keys
+    }
+
     private func connectIfReady() {
         guard started, hydrated, !stopped, !offline, chatRoom == nil else { return }
+        let choice = roomChoice
+        let roomName: String
+        switch choice {
+        case .locked:
+            setEncryption(.locked)
+            return
+        case .chat2:
+            setEncryption(.plain)
+            roomName = "chat2"
+            cipher = nil
+        case .e2e1(let keys):
+            setEncryption(.encrypted)
+            roomName = E2EEnvelope.room
+            cipher = E2ERoomCipher(chatId: chatId, keys: keys) { @MainActor [weak self] in self?.freshKeys() }
+        }
+        enter(room: roomName)
+        let cipher = self.cipher
         let delegate = ChatRoomClient.Delegate(
             cursor: { [weak self] in self?.cursor ?? 0 },
             cursorHonest: { [weak self] in self?.cursorHonest ?? false },
@@ -460,21 +565,35 @@ final class SessionStore {
             heal: { [weak self] queued in
                 guard let self else { return [] }
                 return RoomHeal.batches(doc: self.doc, ledger: self.ledger, queued: queued)
+            },
+            skipRow: { [weak self] seq in
+                guard let self else { return }
+                self.cursor = max(self.cursor, seq)
+                if let cipher, self.unreadableRows != cipher.unreadableRows {
+                    self.unreadableRows = cipher.unreadableRows
+                }
+                self.saver?.poke()
+            },
+            stubbed: { [weak self] in
+                guard let self, !self.stubbed else { return }
+                self.stubbed = true
+                self.dropRoom()
+                self.reconsiderRoom()
             }
         )
         let client = ChatRoomClient(
             chatId: chatId, device: config.deviceId,
-            urlProvider: { [config, chatId] in await config.chat2SocketURL(chatId: chatId) },
+            urlProvider: { [config, chatId] in await config.chat2SocketURL(chatId: chatId, room: roomName) },
             checkpointRequest: { [config, chatId] in
-                await config.chat2CheckpointRequest(chatId: chatId)
+                await config.chat2CheckpointRequest(chatId: chatId, room: roomName)
             },
             rowsRequest: { [config, chatId] after in
-                await config.chat2RowsRequest(chatId: chatId, after: after)
+                await config.chat2RowsRequest(chatId: chatId, after: after, room: roomName)
             },
             pushRequest: { [config, chatId] batchId in
-                await config.chat2PushRequest(chatId: chatId, batchId: batchId)
+                await config.chat2PushRequest(chatId: chatId, batchId: batchId, room: roomName)
             },
-            delegate: delegate, previewEnabled: config.streamPreviewEnabled)
+            delegate: delegate, previewEnabled: config.streamPreviewEnabled, cipher: cipher)
         chatRoom = client
         let unsent = unsentLocalUpdates
         unsentLocalUpdates = []

@@ -152,7 +152,7 @@ describe("TrustRoom → RegistryRoom chain head", () => {
     // Without the header both answer, and a bad subscriber name is refused.
     expect((await trustRoom("carol").fetch("https://trust/head?subscribe=nope")).status).toBe(400);
     const ok = await trustRoom("carol").fetch("https://trust/head?subscribe=reg1/org/carol");
-    expect(await ok.json()).toEqual({ length: 0 });
+    expect(await ok.json()).toEqual({ length: 0, e2e: { keys: 0, recoveryRev: 0, policyRev: 0, rev: 0 } });
   });
 
   it("retries a failed push from the alarm with a doubling backoff", async () => {

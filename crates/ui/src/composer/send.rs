@@ -422,6 +422,10 @@ impl Composer {
                 return false;
             }
         };
+        // The canvas's switch was for this chat.
+        if target.is_new {
+            self.encrypt_choice = None;
+        }
         let refs = match self.snapshot_send_refs(&text, &target, cx) {
             Ok(refs) => refs,
             Err(message) => {
@@ -546,7 +550,14 @@ impl Composer {
         };
         let space_id = space.as_ref().map(|s| s.id.clone());
         let space_path = space.as_ref().map(|s| s.path.clone());
+        // What the canvas showed: the chat is created as it said.
+        let encrypted = if is_new {
+            self.new_chat_encryption(cx).create_param()
+        } else {
+            None
+        };
         Ok(SendTarget {
+            encrypted,
             chat_id,
             is_new,
             plan,
@@ -951,6 +962,8 @@ struct SendTarget {
     host_device_id: Option<String>,
     space_id: Option<String>,
     space_path: Option<String>,
+    /// `createChat`'s `encrypted` for a new chat (the canvas's line).
+    encrypted: Option<bool>,
 }
 
 /// The references a prompt carries, snapshotted at send time (the async
@@ -1039,6 +1052,7 @@ async fn run_send(
             worktree_cwd.as_deref(),
             chat_branch.as_deref(),
             &target.resolved,
+            target.encrypted,
         );
         if let Err(err) = engine.client().call(methods::MUTATE, mutate).await {
             tracing::warn!(error = %err, "CreateChat mutate unavailable; doc host will materialize the chat");
@@ -1707,12 +1721,16 @@ fn create_chat_mutation(
     worktree_cwd: Option<&str>,
     branch: Option<&str>,
     resolved: &crate::pickers::ResolvedRunConfig,
+    encrypted: Option<bool>,
 ) -> serde_json::Value {
     let mut mutate = serde_json::json!({
         "op": "createChat",
         "chatId": chat_id,
     });
     if let Some(object) = mutate.as_object_mut() {
+        if let Some(encrypted) = encrypted {
+            object.insert("encrypted".into(), serde_json::Value::Bool(encrypted));
+        }
         match space_id {
             Some(space_id) => {
                 object.insert(
@@ -1847,6 +1865,25 @@ async fn queue_command(
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn create_chat_says_encrypted_only_when_the_canvas_did() {
+        let resolved = crate::pickers::ResolvedRunConfig {
+            harness: None,
+            model: None,
+            reasoning: None,
+            model_options: Default::default(),
+            sandbox: None,
+        };
+        let mutate = |encrypted| {
+            create_chat_mutation("c1", Some("s1"), "mac", None, None, &resolved, encrypted)
+        };
+        assert_eq!(mutate(Some(true))["encrypted"], true);
+        assert_eq!(mutate(Some(false))["encrypted"], false);
+        // Nothing to say: the engine's own rule (inherited, or the default).
+        assert!(mutate(None).get("encrypted").is_none());
+        assert_eq!(mutate(None)["op"], "createChat");
+    }
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 

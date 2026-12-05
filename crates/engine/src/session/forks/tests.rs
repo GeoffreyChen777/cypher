@@ -253,6 +253,7 @@ fn fork_title_appends_and_bounds() {
         memory: None,
         started_by: None,
         runtime: None,
+        encryption: None,
     };
     assert_eq!(fork_title(&chat), "My chat — Fork");
     chat.title = None;

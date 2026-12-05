@@ -383,6 +383,37 @@ impl DevicesPage {
         cx.notify();
     }
 
+    /// Hand the account key to a receive-only device (§3.5): its envelope
+    /// is the allowance, so later rotations include it.
+    fn allow_device_key(&mut self, device_id: String, cx: &mut Context<Self>) {
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        let state = self.state.clone();
+        self.task = Some(cx.spawn(async move |this, cx| {
+            let result = engine
+                .client()
+                .call(
+                    methods::ALLOW_DEVICE_KEY,
+                    serde_json::json!({ "deviceId": device_id }),
+                )
+                .await;
+            this.update(cx, |page, cx| {
+                match result.map(serde_json::from_value::<cypher_proto::EncryptionState>) {
+                    Ok(Ok(fresh)) => state.update(cx, |state, cx| {
+                        state.apply_encryption(fresh);
+                        cx.notify();
+                    }),
+                    Ok(Err(_)) => {}
+                    Err(err) => page.error = Some(format!("Allow failed: {err}").into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
     fn open_delete(&mut self, device_id: String, cx: &mut Context<Self>) {
         self.rename = None;
         self.delete_confirm = Some(device_id);
@@ -762,6 +793,7 @@ impl Render for DevicesPage {
         let trust = trust.filter(|_| synced);
         let rows = merge_rows(devices, trust.as_ref());
         let count = rows.len();
+        let encryption = self.state.read(cx).encryption.clone().filter(|_| synced);
         let ctx = DeviceRowContext {
             now,
             local_id,
@@ -770,6 +802,7 @@ impl Render for DevicesPage {
             updates: &updates,
             trust: trust.as_ref(),
             busy: pairing_busy,
+            encryption: encryption.as_ref(),
         };
         let rows: Vec<AnyElement> = rows
             .into_iter()
@@ -862,6 +895,7 @@ impl DevicesPage {
             updates,
             trust,
             busy,
+            encryption,
         } = ctx;
         let (now, workspace_scope, trust) = (*now, *workspace_scope, *trust);
         let device = row.device.as_ref();
@@ -890,7 +924,29 @@ impl DevicesPage {
         };
         let tile = device_tile(device.map(|_| online), platform_icon, theme);
         let id_copied = copied.as_deref() == Some(row.id.as_str());
-        let meta = device_meta(&row, online, now, id_copied, theme);
+        let mut meta = device_meta(&row, online, now, id_copied, theme);
+        // Its standing for encrypted chats, once encryption is set up; a
+        // receive-only device the owner may hand the key to gets Allow.
+        let key_status = encryption.and_then(|e| crate::encryption::key_status_label(e, &row.id));
+        if let Some(label) = key_status {
+            meta.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        crate::kit::icons::icon(crate::kit::icons::LOCK)
+                            .size(px(11.0))
+                            .text_color(theme.text_muted.opacity(0.65)),
+                    )
+                    .child(SharedString::from(label))
+                    .into_any_element(),
+            );
+        }
+        let allow = encryption
+            .filter(|e| crate::encryption::can_allow(e))
+            .is_some_and(|e| crate::encryption::awaiting_allow(e).any(|d| d.device_id == row.id));
+        let allow_id = row.id.clone();
         // Update state rides a right-aligned pill, never the meta line: a
         // long status pushed the meta onto its own row and rows stopped
         // lining up.
@@ -943,6 +999,19 @@ impl DevicesPage {
             )
             .when_some(status_pill, |el, pill| el.child(pill))
             .when_some(access_pill, |el, pill| el.child(pill))
+            .when(allow, |el| {
+                el.child(
+                    widgets::ghost_action(theme)
+                        .id(("device-allow-key", ix))
+                        .border_1()
+                        .border_color(theme.border)
+                        .hover(|s| widgets::ghost_hover(theme, s))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.allow_device_key(allow_id.clone(), cx)
+                        }))
+                        .child(SharedString::from("Allow")),
+                )
+            })
             .when_some(update_action, |el, (label, force)| {
                 let retry_check = label == "Retry";
                 let id = update_id.clone();
@@ -1424,6 +1493,8 @@ struct DeviceRowContext<'a> {
     trust: Option<&'a TrustStatus>,
     /// A pairing call is in flight.
     busy: bool,
+    /// Each device's standing for encrypted chats.
+    encryption: Option<&'a cypher_proto::EncryptionState>,
 }
 
 /// The device's identity tile. Presence lives ON the tile: a corner dot

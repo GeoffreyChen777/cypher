@@ -19,14 +19,16 @@ impl EngineRpc {
                 config,
                 branch,
                 cwd,
+                encrypted,
             } => {
                 self.workspace
-                    .create_chat(
+                    .create_chat_encrypted(
                         &chat_id,
                         space_id.as_deref(),
                         device_id.as_deref(),
                         config,
                         cwd,
+                        encrypted,
                     )
                     .map_err(failed)?;
                 if let Some(branch) = branch.as_deref().filter(|b| !b.is_empty()) {
@@ -131,6 +133,50 @@ impl EngineRpc {
                 .set_chat_pinned(&chat_id, pinned)
                 .map_err(failed)
                 .map(drop),
+            MutateParams::EncryptChat { chat_id } => {
+                let available = self
+                    .doc_host
+                    .e2e()
+                    .is_some_and(|e2e| e2e.keyring.switch() != cypher_e2e::Switch::Off);
+                if !available {
+                    return Err(RpcError::Failed(
+                        "Encryption isn't available on this server yet.".into(),
+                    ));
+                }
+                // A chat that is already encrypted stays as it is (§9.3
+                // step 7: a second "Encrypt" does nothing), unless it is a
+                // plaintext workspace's current chat: the request stands for
+                // the workspace (§9.4), whatever its topic's own state.
+                let plaintext_workspace = || {
+                    self.workspace
+                        .read_bots()
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|bot| {
+                            bot.chat_id == chat_id
+                                && self.workspace.row_e2e("bots", &bot.id).is_none()
+                        })
+                };
+                if self.workspace.chat_encrypted(&chat_id) && !plaintext_workspace() {
+                    return Ok(());
+                }
+                self.workspace
+                    .set_chat_encrypt_requested(&chat_id, Some(crate::util::now_ms()))
+                    .map_err(failed)?;
+                if let Some(converter) = self.doc_host.converter() {
+                    converter.wake();
+                }
+                Ok(())
+            }
+            MutateParams::CancelEncryptChat { chat_id } => {
+                self.workspace
+                    .set_chat_encrypt_requested(&chat_id, None)
+                    .map_err(failed)?;
+                if let Some(converter) = self.doc_host.converter() {
+                    converter.wake();
+                }
+                Ok(())
+            }
             MutateParams::SetSpacePinned { space_id, pinned } => self
                 .workspace
                 .set_space_pinned(&space_id, pinned)

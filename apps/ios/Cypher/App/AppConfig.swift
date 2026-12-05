@@ -31,6 +31,7 @@ final class AppConfig: @unchecked Sendable {
 
     private let lock = NSLock()
     private var trustStore: DeviceTrustStore?
+    private var keyring: E2EKeyring?
     private var userHandler: (@Sendable (AuthUser) -> Void)?
     private var tokens: AuthTokens?
     private var devBearer: String?
@@ -70,6 +71,21 @@ final class AppConfig: @unchecked Sendable {
             lock.lock()
             defer { lock.unlock() }
             trustStore = newValue
+        }
+    }
+
+    /// The end-to-end key ring (E2EKeyring): set with `trust` by
+    /// AppModel.connect; nil in demo mode and tests.
+    var e2e: E2EKeyring? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return keyring
+        }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            keyring = newValue
         }
     }
 
@@ -230,9 +246,12 @@ final class AppConfig: @unchecked Sendable {
     /// The chat2 log-relay room (docs/design/chat2-sync.md B) — replaces the s2
     /// session rooms, which mobile no longer dials at all. `device` rides the
     /// URL so the DO can attribute sockets and honor excludeOwn backfills.
-    func chat2SocketURL(chatId: String) async -> URL? {
+    ///
+    /// `room` is `chat2`, or `e2e1` for an encrypted chat: the same protocol
+    /// under another route (docs/design/e2e-chats.md §5.1).
+    func chat2SocketURL(chatId: String, room: String = "chat2") async -> URL? {
         guard let token = await currentToken() else { return nil }
-        var url = wsBase.appending(path: "chat2/\(chatId)/ws")
+        var url = wsBase.appending(path: "\(room)/\(chatId)/ws")
         url.append(queryItems: [
             URLQueryItem(name: "token", value: token),
             URLQueryItem(name: "device", value: deviceId),
@@ -242,9 +261,9 @@ final class AppConfig: @unchecked Sendable {
 
     /// GET /chat2/{chatId}/checkpoint — the Range-resumable doc snapshot
     /// (auth via bearer header; the caller adds Range on resume).
-    func chat2CheckpointRequest(chatId: String) async -> URLRequest? {
+    func chat2CheckpointRequest(chatId: String, room: String = "chat2") async -> URLRequest? {
         guard let token = await currentToken() else { return nil }
-        var request = URLRequest(url: edgeURL.appending(path: "chat2/\(chatId)/checkpoint"))
+        var request = URLRequest(url: edgeURL.appending(path: "\(room)/\(chatId)/checkpoint"))
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         return request
     }
@@ -252,9 +271,9 @@ final class AppConfig: @unchecked Sendable {
     /// GET /chat2/{chatId}/rows?after= — the HTTPS pull twin of the Chat2
     /// backfill. Authentication stays in the Bearer header; unlike the
     /// WebSocket URL, the token never enters the query string.
-    func chat2RowsRequest(chatId: String, after: UInt64) async -> URLRequest? {
+    func chat2RowsRequest(chatId: String, after: UInt64, room: String = "chat2") async -> URLRequest? {
         guard let token = await currentToken() else { return nil }
-        var url = edgeURL.appending(path: "chat2/\(chatId)/rows")
+        var url = edgeURL.appending(path: "\(room)/\(chatId)/rows")
         url.append(queryItems: [
             URLQueryItem(name: "after", value: String(after)),
             URLQueryItem(name: "device", value: deviceId),
@@ -266,9 +285,9 @@ final class AppConfig: @unchecked Sendable {
 
     /// POST /chat2/{chatId}/rows?batchId= — raw update push with server-side
     /// batch dedupe, used when the WebSocket upgrade is unavailable.
-    func chat2PushRequest(chatId: String, batchId: String) async -> URLRequest? {
+    func chat2PushRequest(chatId: String, batchId: String, room: String = "chat2") async -> URLRequest? {
         guard let token = await currentToken() else { return nil }
-        var url = edgeURL.appending(path: "chat2/\(chatId)/rows")
+        var url = edgeURL.appending(path: "\(room)/\(chatId)/rows")
         url.append(queryItems: [
             URLQueryItem(name: "batchId", value: batchId),
             URLQueryItem(name: "device", value: deviceId),

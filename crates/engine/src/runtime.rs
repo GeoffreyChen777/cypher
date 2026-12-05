@@ -475,8 +475,30 @@ impl Engine {
                 Arc::new(crate::device_trust::HttpEdge::new(&edge.url, token.clone())),
             ) {
                 Ok(trust) => {
-                    trust.spawn_sync(Some(token));
-                    core.set_trust(trust);
+                    trust.spawn_sync(Some(token.clone()));
+                    core.set_trust(trust.clone());
+                    // End-to-end keys ride device trust: the account key is
+                    // sealed to the members' chain keys.
+                    let e2e_edge: Arc<dyn crate::e2e::E2eEdge> =
+                        Arc::new(crate::e2e::HttpE2eEdge::new(&edge.url, token));
+                    match crate::e2e::Keyring::open(
+                        &device_root,
+                        &user_id,
+                        Arc::new(trust),
+                        e2e_edge.clone(),
+                    ) {
+                        Ok(keyring) => {
+                            keyring.spawn_sync();
+                            core.set_e2e(crate::e2e::E2e {
+                                keyring,
+                                edge: e2e_edge,
+                                convert: crate::e2e::ConvertOptions::from_env(),
+                            });
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "e2e: key ring unavailable; encrypted chats are off")
+                        }
+                    }
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "trust: device keys unavailable; pairing is off")

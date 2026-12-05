@@ -95,6 +95,54 @@ extension JSONValue {
         else { return nil }
         self = value
     }
+
+    /// The value as `JSONSerialization` gives it (E2EFields works on those).
+    var any: Any {
+        switch self {
+        case .null: return NSNull()
+        case .bool(let v): return NSNumber(value: v)
+        case .int(let v): return NSNumber(value: v)
+        case .double(let v): return NSNumber(value: v)
+        case .string(let v): return v
+        case .array(let v): return v.map(\.any)
+        case .object(let v): return v.mapValues(\.any)
+        }
+    }
+
+    /// A `JSONSerialization` value as a field value.
+    init(any: Any) {
+        switch any {
+        case let v as String: self = .string(v)
+        case let v as NSNumber:
+            if CFGetTypeID(v) == CFBooleanGetTypeID() {
+                self = .bool(v.boolValue)
+            } else if CFNumberIsFloatType(v) {
+                self = .double(v.doubleValue)
+            } else {
+                self = .int(v.int64Value)
+            }
+        case let v as [Any]: self = .array(v.map(JSONValue.init(any:)))
+        case let v as [String: Any]: self = .object(v.mapValues(JSONValue.init(any:)))
+        default: self = .null
+        }
+    }
+
+    /// A row's `e2e` field (§3.4); nil when absent, null or unreadable (the
+    /// row then reads as plaintext).
+    var e2e: E2ERowE2e? {
+        guard case .object(let o) = self, let v = o["v"]?.int64Value, let state = o["state"]?.stringValue,
+            case .array(let list)? = o["keys"]
+        else { return nil }
+        var keys: [E2ERowKey] = []
+        for item in list {
+            guard case .object(let k) = item, let id = k["id"]?.stringValue, let ak = k["ak"]?.int64Value,
+                let wrap = k["wrap"]?.stringValue, let version = UInt32(exactly: ak)
+            else { return nil }
+            keys.append(E2ERowKey(id: id, ak: version, wrap: wrap))
+        }
+        return E2ERowE2e(
+            v: Int(v), state: state, keys: keys, since: o["since"]?.int64Value.flatMap(UInt64.init(exactly:)))
+    }
 }
 
 // MARK: - HLC
@@ -327,6 +375,12 @@ final class RegistryDoc {
     /// in `WorkspaceStore.project()`).
     private var kindGenerations: [String: UInt64] = [:]
 
+    /// Seals on write and unseals on read (docs/design/e2e-chats.md §6.1),
+    /// with the keys this device holds. Not persisted; nil: every row passes
+    /// through as stored, and an encrypted row's sealed fields show their
+    /// stand-ins.
+    var sealer: E2EKeyCache?
+
     init(deviceId: String) {
         self.deviceId = deviceId
     }
@@ -498,13 +552,19 @@ final class RegistryDoc {
     }
 
     func write(kind: String, id: String, op: RegistryOpType, set: [String: JSONValue]) {
-        enqueue(ops: [RegistryOp(kind: kind, id: id, op: op, set: set, hlc: nextHlc(), clocks: nil)])
+        let sealed = sealedForWrite(kind: kind, id: id, set: set)
+        enqueue(ops: [RegistryOp(kind: kind, id: id, op: op, set: sealed, hlc: nextHlc(), clocks: nil)])
     }
 
     /// Several row writes in ONE batch (a workspace's shortcut order).
     func write(_ writes: [(kind: String, id: String, op: RegistryOpType, set: [String: JSONValue])]) {
         let hlc = nextHlc()
-        enqueue(ops: writes.map { RegistryOp(kind: $0.kind, id: $0.id, op: $0.op, set: $0.set, hlc: hlc, clocks: nil) })
+        enqueue(
+            ops: writes.map {
+                RegistryOp(
+                    kind: $0.kind, id: $0.id, op: $0.op, set: sealedForWrite(kind: $0.kind, id: $0.id, set: $0.set),
+                    hlc: hlc, clocks: nil)
+            })
     }
 
     /// Tombstone rows in ONE batch (a space delete cascades space + chats +
@@ -519,8 +579,14 @@ final class RegistryDoc {
 
     // MARK: Overlay reads (authoritative + pending ops replayed)
 
-    /// The row as this device should display it: authoritative + pending ops.
+    /// The row as this device should display it: authoritative + pending
+    /// ops, its sealed fields opened (§6.1).
     func overlayRow(kind: String, id: String) -> RegistryRow? {
+        rawOverlayRow(kind: kind, id: id).map(unsealed)
+    }
+
+    /// The row as stored: sealed fields as ciphertext, stand-ins as they are.
+    func rawOverlayRow(kind: String, id: String) -> RegistryRow? {
         var row = authoritative[kind]?[id]
         for batch in pending {
             for op in batch.ops where op.kind == kind && op.id == id {
@@ -547,6 +613,130 @@ final class RegistryDoc {
     }
 
     func rowExists(kind: String, id: String) -> Bool {
-        overlayRow(kind: kind, id: id) != nil
+        rawOverlayRow(kind: kind, id: id) != nil
+    }
+}
+
+// MARK: - Sealed fields (docs/design/e2e-chats.md §6, crates/doc registry/sealing.rs)
+
+extension RegistryDoc {
+    /// The row carrying a row's key: its own (`chats`, `bots`,
+    /// `memoryStores`), the chat with the same id (`sessions`), or the
+    /// workspace its `botId` names (every bot record).
+    struct KeyRow {
+        let kind: String
+        let id: String
+        let e2e: E2ERowE2e
+    }
+
+    func keyRow(kind: String, id: String, fields: [String: JSONValue]) -> KeyRow? {
+        guard let rule = E2EFields.rule(kind) else { return nil }
+        let target: (kind: String, id: String)
+        switch rule.key {
+        case .none: return nil
+        case .own: return fields["e2e"]?.e2e.map { KeyRow(kind: kind, id: id, e2e: $0) }
+        case .chat: target = ("chats", id)
+        case .bot:
+            guard let bot = fields["botId"]?.stringValue else { return nil }
+            target = ("bots", bot)
+        }
+        return rawOverlayRow(kind: target.kind, id: target.id)?.fields["e2e"]?.e2e.map {
+            KeyRow(kind: target.kind, id: target.id, e2e: $0)
+        }
+    }
+
+    /// Unseal a row read from the replica. Rows of a kind with no sealed
+    /// fields, and rows of plaintext chats and workspaces, pass through.
+    func unsealed(_ row: RegistryRow) -> RegistryRow {
+        opened(row).row
+    }
+
+    /// The row unsealed, and its sealed fields holding a newer plain write
+    /// a key holder seals again (§6.2).
+    func opened(_ row: RegistryRow) -> (row: RegistryRow, reseal: [String]) {
+        guard let rule = E2EFields.rule(row.kind), !rule.sealed.isEmpty else { return (row, []) }
+        let names = rule.sealed.map(\.field)
+        let key = keyRow(kind: row.kind, id: row.id, fields: row.fields)
+        let encrypted = key?.e2e.isOn ?? false
+        guard encrypted || names.contains(where: { row.fields[E2EFields.sealedName($0)] != nil }) else {
+            return (row, [])
+        }
+        let keys = key.flatMap { sealer?.keys(kind: $0.kind, id: $0.id, e2e: $0.e2e).read } ?? []
+        var subset: [String: Any] = [:]
+        for name in names {
+            if let value = row.fields[name] { subset[name] = value.any }
+            if let value = row.fields[E2EFields.sealedName(name)] { subset[E2EFields.sealedName(name)] = value.any }
+        }
+        let out = E2EFields.unsealFields(
+            kind: row.kind, rowId: row.id, fields: subset, clocks: row.clocks.mapValues { $0 as Any }, keys: keys,
+            encrypted: encrypted, cache: sealer)
+        var next = row
+        for name in names {
+            next.fields.removeValue(forKey: E2EFields.sealedName(name))
+            let value = out.fields[name].map(JSONValue.init(any:)) ?? .null
+            if value.isNull { next.fields.removeValue(forKey: name) } else { next.fields[name] = value }
+        }
+        return (next, out.reseal)
+    }
+
+    /// `set`, a write of `kind/id`, with its sealed fields sealed when the
+    /// key row is switched. Without a write key they are dropped from the
+    /// write: an encrypted row never gets plaintext in a sealed field from
+    /// this device.
+    func sealedForWrite(kind: String, id: String, set: [String: JSONValue]) -> [String: JSONValue] {
+        guard let rule = E2EFields.rule(kind), set.keys.contains(where: { rule.standIn($0) != nil }) else {
+            return set
+        }
+        var fields = rawOverlayRow(kind: kind, id: id)?.fields ?? [:]
+        fields.merge(set) { $1 }
+        guard let key = keyRow(kind: kind, id: id, fields: fields), key.e2e.isOn else { return set }
+        guard let write = sealer?.keys(kind: key.kind, id: key.id, e2e: key.e2e).write,
+            let sealed = try? E2EFields.sealFields(kind: kind, rowId: id, fields: set.mapValues(\.any), key: write)
+        else {
+            let dropped = set.keys.filter { rule.standIn($0) != nil }.sorted()
+            roomLog.warning(
+                "e2e: no key for encrypted \(kind, privacy: .public) \(id, privacy: .public); not writing \(dropped, privacy: .public)"
+            )
+            return set.filter { rule.standIn($0.key) == nil }
+        }
+        return sealed.mapValues(JSONValue.init(any:))
+    }
+
+    /// Whether a write of `kind/id` would lose its sealed fields: the row is
+    /// encrypted and this device holds no key of it.
+    func lacksWriteKey(kind: String, id: String) -> Bool {
+        guard let row = rawOverlayRow(kind: kind, id: id), let key = keyRow(kind: kind, id: id, fields: row.fields),
+            key.e2e.isOn
+        else { return false }
+        return sealer?.keys(kind: key.kind, id: key.id, e2e: key.e2e).write == nil
+    }
+
+    /// §6.2 for the owner field this phone writes on chat rows: a title a
+    /// shipped client renamed in plaintext is sealed again by a key holder.
+    /// Returns how many rows it wrote.
+    @discardableResult
+    func resealTitles() -> Int {
+        var writes: [(kind: String, id: String, op: RegistryOpType, set: [String: JSONValue])] = []
+        for row in overlayRowsRaw(kind: "chats") {
+            guard row.fields["e2e"]?.e2e?.isOn == true else { continue }
+            let (open, reseal) = opened(row)
+            guard reseal.contains("title"), let title = open.fields["title"], !lacksWriteKey(kind: "chats", id: row.id)
+            else { continue }
+            writes.append(("chats", row.id, .update, ["title": title]))
+        }
+        if !writes.isEmpty { write(writes) }
+        return writes.count
+    }
+
+    private func overlayRowsRaw(kind: String) -> [RegistryRow] {
+        var ids = authoritative[kind].map { Array($0.keys) } ?? []
+        var seen = Set(ids)
+        for batch in pending {
+            for op in batch.ops where op.kind == kind && !seen.contains(op.id) {
+                seen.insert(op.id)
+                ids.append(op.id)
+            }
+        }
+        return ids.compactMap { rawOverlayRow(kind: kind, id: $0) }
     }
 }

@@ -2,6 +2,7 @@
  * Authenticated Durable Object routes, one table entry per room kind:
  *
  *   /chat2/:chatId/…      → CHAT_ROOMS     `chat2/{chatId}`
+ *   /e2e1/:chatId/…       → CHAT_ROOMS     `e2e1/{chatId}` (`mode=e2e1`)
  *   /registry/:orgId/…    → REGISTRY_ROOMS `reg1/{orgId}/{userId}`
  *   /device/:deviceId/…   → DEVICE_ROOMS   `d2/{deviceId}`
  *   /bots/:botRoomId/…    → BOT_ROOMS      `bot1/{botRoomId}`
@@ -42,6 +43,25 @@ interface RoomRoute {
 
 const botRoom = (_url: URL, botRoomId: string) => `?room=${botRoomId}`;
 
+/** The ChatRoom's mode parameter (chat/chat-room.ts). Set only by the route
+ * table: a client's own `mode` is dropped on every chat route, so a plaintext
+ * room can't be told it is an encrypted one or the other way round. */
+const MODE_PARAM = "mode";
+
+/** The caller's query without `mode`, plus `extra` pairs. */
+const keepQuery = (url: URL, extra: Record<string, string> = {}): string => {
+  if (!url.searchParams.has(MODE_PARAM) && Object.keys(extra).length === 0) return url.search;
+  const params = new URLSearchParams(url.search);
+  params.delete(MODE_PARAM);
+  for (const [key, value] of Object.entries(extra)) params.set(key, value);
+  const text = params.toString();
+  return text === "" ? "" : `?${text}`;
+};
+
+/** docs/design/e2e-chats.md §5.1: the encrypted twin of every chat2 sub-route
+ * except the host-published sidecars. */
+const E2E1_MODE = { [MODE_PARAM]: "e2e1" };
+
 const ROOM_ROUTES: readonly RoomRoute[] = [
   {
     // docs/design/chat2-sync.md B: dumb log relays, one per chat. Chat ids are
@@ -54,12 +74,36 @@ const ROOM_ROUTES: readonly RoomRoute[] = [
       { path: ["ws"], exact: true, websocket: true, search: (url, chatId) => `?chatId=${chatId}${deviceParam(url)}` },
       // Query carries through (`seqCovered` on POST /checkpoint), as do
       // headers (`x-chat2-frontier`, `range`).
-      { path: ["checkpoint"], methods: ["GET", "POST"], exact: true, search: "keep" },
-      { path: ["rows"], methods: ["GET", "POST"], exact: true, search: "keep" },
-      { path: ["tail"], methods: ["GET", "PUT"], exact: true, search: "keep" },
-      { path: ["diff"], methods: ["GET", "PUT"], exact: true, search: "keep" },
-      { path: ["stats"], methods: ["GET"], exact: true, search: "keep" },
-      { path: ["reset"], methods: ["POST"], exact: true, search: "keep" }
+      { path: ["checkpoint"], methods: ["GET", "POST"], exact: true, search: (url) => keepQuery(url) },
+      { path: ["rows"], methods: ["GET", "POST"], exact: true, search: (url) => keepQuery(url) },
+      { path: ["tail"], methods: ["GET", "PUT"], exact: true, search: (url) => keepQuery(url) },
+      { path: ["diff"], methods: ["GET", "PUT"], exact: true, search: (url) => keepQuery(url) },
+      { path: ["stats"], methods: ["GET"], exact: true, search: (url) => keepQuery(url) },
+      { path: ["reset"], methods: ["POST"], exact: true, search: (url) => keepQuery(url) },
+      // docs/design/e2e-chats.md §5.2: the plaintext stub of an encrypted
+      // chat. The room deletes its own R2 backup and the chat's tool-output
+      // blobs, so it needs the chat id.
+      { path: ["stub"], methods: ["POST"], exact: true, search: (_url, chatId) => `?chatId=${chatId}` }
+    ]
+  },
+  {
+    // docs/design/e2e-chats.md §5.1: an encrypted chat's content, in the same
+    // ChatRoom class under its own name. The room accepts only envelopes.
+    prefix: "e2e1",
+    binding: "CHAT_ROOMS",
+    room: (chatId) => `e2e1/${chatId}`,
+    closed: true,
+    subs: [
+      {
+        path: ["ws"],
+        exact: true,
+        websocket: true,
+        search: (url, chatId) => `?chatId=${chatId}${deviceParam(url)}&${MODE_PARAM}=e2e1`
+      },
+      { path: ["checkpoint"], methods: ["GET", "POST"], exact: true, search: (url) => keepQuery(url, E2E1_MODE) },
+      { path: ["rows"], methods: ["GET", "POST"], exact: true, search: (url) => keepQuery(url, E2E1_MODE) },
+      { path: ["stats"], methods: ["GET"], exact: true, search: (url) => keepQuery(url, E2E1_MODE) },
+      { path: ["reset"], methods: ["POST"], exact: true, search: (url) => keepQuery(url, E2E1_MODE) }
     ]
   },
   {

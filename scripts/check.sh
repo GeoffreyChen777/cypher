@@ -17,7 +17,7 @@
 #   workflows    actionlint and the workflow policy (downloads actionlint)
 #   macos        macOS only: macos-lint and macos-test
 #   macos-lint   workspace clippy (gpui included)
-#   macos-test   icon, UI tests, and the Rust/Swift preview vectors
+#   macos-test   icon, UI tests, and the Rust/Swift preview, trust and e2e vectors
 #   ios          swift-format lint and the iOS unit tests on a simulator, with the
 #                Xcode pinned in .xcode-version
 #   all          fmt lint rust edge scripts runtime workflows, plus macos on macOS
@@ -41,7 +41,7 @@ NODE="${NODE:-node}"
 # Crates that build without gpui; the Linux CI jobs lint and test exactly this set.
 HEADLESS=(-p cypher -p cypher-env -p cypher-proto -p cypher-doc -p cypher-sync
   -p cypher-net -p cypher-harness -p cypher-engine -p cypher-rpc -p cypher-update -p cypher-syntax
-  -p cypher-secrets -p cypher-trust)
+  -p cypher-secrets -p cypher-trust -p cypher-e2e)
 
 run() {
   if [[ -n "${GITHUB_ACTIONS:-}" ]]; then echo "::group::$*"; else echo "+ $*"; fi
@@ -152,6 +152,18 @@ stage_macos_test() {
   run xcrun swiftc -module-cache-path "$out/module-cache" apps/ios/Cypher/Sync/CommandSignature.swift \
     scripts/tests/command-signing-vectors.swift -o "$out/command-vectors"
   run "$out/command-vectors" protocol/vectors/command-signing-v1.json
+  # End-to-end keys and envelopes; Argon2 is the vendored reference C.
+  local argon2=apps/ios/Cypher/Vendor/Argon2 source
+  mkdir -p "$out/argon2"
+  for source in "$argon2"/{argon2,core,encoding,ref,thread}.c "$argon2"/blake2/blake2b.c; do
+    run xcrun clang -c -O2 -I "$argon2" "$source" -o "$out/argon2/$(basename "$source" .c).o"
+  done
+  run xcrun swiftc -module-cache-path "$out/module-cache" -import-objc-header "$argon2/Cypher-Bridging-Header.h" \
+    apps/ios/Cypher/Sync/DeviceTrust.swift apps/ios/Cypher/Sync/E2EEnvelope.swift \
+    apps/ios/Cypher/Sync/E2EKeys.swift apps/ios/Cypher/Sync/E2ERecovery.swift \
+    apps/ios/Cypher/Sync/E2EFields.swift apps/ios/Cypher/Sync/E2EPolicy.swift \
+    scripts/tests/e2e-vectors.swift "$out"/argon2/*.o -o "$out/e2e-vectors"
+  run "$out/e2e-vectors" protocol/vectors/e2e-keys-v1.json protocol/vectors/e2e-rows-v1.json
   rm -rf "$out"
 }
 

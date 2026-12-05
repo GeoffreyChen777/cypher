@@ -8,6 +8,9 @@
 //
 // Reads are OVERLAY reads: the server's authoritative rows plus the pending
 // op-batch queue replayed on top (optimistic local writes, retired on ack).
+// Encrypted rows are unsealed before they are decoded and sealed as they are
+// written (RegistryDoc.sealer, docs/design/e2e-chats.md §6.1), so every view
+// sees the same typed values as for a plaintext row.
 // Field names are identical to the old Loro rows (camelCase, epoch-ms
 // timestamps) so the projection — and every view above it — is unchanged.
 
@@ -39,8 +42,14 @@ final class WorkspaceStore: WorkspaceData {
     /// The replica. Internal so WorkspaceStore+Bots.swift can write record
     /// rows; every write is followed by `afterLocalWrite()`.
     @ObservationIgnored private(set) var doc: RegistryDoc {
-        didSet { projectedGenerations = [:] }
+        didSet {
+            projectedGenerations = [:]
+            if doc.sealer == nil { doc.sealer = config.e2e?.cache }
+        }
     }
+    /// Told after every projection: session stores look again at which room
+    /// their chat names (an encryption switch, a key that arrived).
+    @ObservationIgnored var onProject: (() -> Void)?
     /// The kind generations the workspace records were last projected at
     /// (`projectWorkspaces`), so a frame that touched no record kind costs
     /// nothing.
@@ -61,7 +70,23 @@ final class WorkspaceStore: WorkspaceData {
         self.config = config
         self.doc = initialDocument ?? RegistryDoc(deviceId: config.deviceId)
         self.pendingActivity = pendingActivity
+        if doc.sealer == nil { doc.sealer = config.e2e?.cache }
         project()
+    }
+
+    /// The key ring gained a version: sealed fields that didn't open may
+    /// now, so every kind decodes again.
+    func keysChanged() {
+        projectedGenerations = [:]
+        project()
+        resealIfDue()
+    }
+
+    /// §6.2: a title a shipped client renamed in plaintext is sealed again.
+    private func resealIfDue() {
+        guard doc.resealTitles() > 0 else { return }
+        roomLog.info("e2e: sealing a plaintext rename again")
+        afterLocalWrite()
     }
 
     private let pendingActivity: @MainActor @Sendable () -> ActivityReport?
@@ -154,15 +179,20 @@ final class WorkspaceStore: WorkspaceData {
             }
             project()
             saver?.poke()
+            resealIfDue()
         case .connected:
             connected = true
             config.trust?.registryJoined()
-        case .trust(let length):
+        case .trust(let length, let e2e):
             config.trust?.registryHead(length)
+            if let e2e { config.e2e?.registryHead(e2e) }
+        case .clients(let clients):
+            config.e2e?.clients = clients
         case .rows(let seq, let rows):
             let contiguous = doc.applyRows(seq: seq, rows: rows)
             project()
             saver?.poke()
+            resealIfDue()
             if !contiguous {
                 roomLog.warning("registry: broadcast seq gap (seq=\(seq)); redialing")
                 if let client {
@@ -274,8 +304,12 @@ final class WorkspaceStore: WorkspaceData {
                 spaceId: f["spaceId"]?.stringValue,
                 lastSeenAt: f["lastSeenAt"]?.int64Value,
                 child: child, bot: bot, memory: memory, startedBy: startedBy,
-                runtime: f["runtime"]?.stringValue)
+                runtime: f["runtime"]?.stringValue,
+                e2e: f["e2e"]?.e2e,
+                encryptRequestedAt: f["encryptRequestedAt"]?.int64Value)
         }
+        let encrypted = chats.filter(\.isEncrypted).map(\.id)
+        if !encrypted.isEmpty { config.e2e?.noteEncrypted(encrypted) }
 
         var rows: [String: SessionRow] = [:]
         for row in doc.overlayRows(kind: "sessions") {
@@ -284,6 +318,7 @@ final class WorkspaceStore: WorkspaceData {
         }
         sessions = rows
         projectWorkspaces()
+        onProject?()
     }
 
     /// The `bots` rows and every record kind, each decoded only when its
@@ -366,10 +401,13 @@ final class WorkspaceStore: WorkspaceData {
     /// Mint a new chat onto a space (workspace_host.rs create_chat shape):
     /// a full-row upsert. The host = the space's owning device picks it up
     /// via the registry.
+    ///
+    /// `encrypted`: the new-session sheet's choice; nil follows the
+    /// account's default (E2EKeyring.newChat decides whether it can be).
     @discardableResult
     func createChat(
         space: Space, config chatConfig: ChatConfig,
-        branch: String? = nil, cwd: String? = nil
+        branch: String? = nil, cwd: String? = nil, encrypted: Bool? = nil
     ) -> String {
         let chatId = UUID().uuidString.lowercased()
         var set: [String: JSONValue] = [
@@ -389,9 +427,27 @@ final class WorkspaceStore: WorkspaceData {
         if let cfg = JSONValue(encodable: chatConfig) {
             set["config"] = cfg
         }
+        if let e2e = newChatE2E(chatId, on: space.deviceId, requested: encrypted) { set["e2e"] = e2e }
         doc.write(kind: "chats", id: chatId, op: .upsert, set: set)
         afterLocalWrite()
         return chatId
+    }
+
+    /// The `e2e` field a chat this phone creates on `host` starts with.
+    private func newChatE2E(_ chatId: String, on host: String, requested: Bool?) -> JSONValue? {
+        guard let field = config.e2e?.newChat(chatId, on: host, requested: requested) else { return nil }
+        return JSONValue(encodable: field)
+    }
+
+    /// "Encrypt this chat" (§9.3 step 1): the owner field the chat's host
+    /// converts it on; queued offline like every owner write.
+    func requestEncryption(chatId: String) {
+        updateChat(chatId, set: ["encryptRequestedAt": .int(nowMs())])
+    }
+
+    /// Cancel a request the host hasn't acted on.
+    func cancelEncryptionRequest(chatId: String) {
+        updateChat(chatId, set: ["encryptRequestedAt": .null])
     }
 
     /// Create a space. Preferred path: `Mutate {op:createSpace}` straight to
@@ -499,10 +555,12 @@ final class WorkspaceStore: WorkspaceData {
 
     /// Quick chat (composer.rs first send): the host makes the chat's
     /// scratch folder, then the row is minted there without a project.
-    func createQuickChat(deviceId: String, config chatConfig: ChatConfig) async throws -> String {
+    func createQuickChat(deviceId: String, config chatConfig: ChatConfig, encrypted: Bool? = nil) async throws
+        -> String
+    {
         let chatId = UUID().uuidString.lowercased()
         let cwd = try await createScratchDir(deviceId: deviceId, chatId: chatId)
-        createQuickChat(chatId: chatId, deviceId: deviceId, cwd: cwd, config: chatConfig)
+        createQuickChat(chatId: chatId, deviceId: deviceId, cwd: cwd, config: chatConfig, encrypted: encrypted)
         return chatId
     }
 
@@ -517,7 +575,9 @@ final class WorkspaceStore: WorkspaceData {
 
     /// Quick chat step 2: `createChat`'s full-row upsert without a project,
     /// under the id the scratch folder was made for.
-    private func createQuickChat(chatId: String, deviceId: String, cwd: String, config chatConfig: ChatConfig) {
+    private func createQuickChat(
+        chatId: String, deviceId: String, cwd: String, config chatConfig: ChatConfig, encrypted: Bool?
+    ) {
         var set: [String: JSONValue] = [
             "id": .string(chatId),
             "deviceId": .string(deviceId),
@@ -529,6 +589,7 @@ final class WorkspaceStore: WorkspaceData {
         if let cfg = JSONValue(encodable: chatConfig) {
             set["config"] = cfg
         }
+        if let e2e = newChatE2E(chatId, on: deviceId, requested: encrypted) { set["e2e"] = e2e }
         doc.write(kind: "chats", id: chatId, op: .upsert, set: set)
         afterLocalWrite()
     }

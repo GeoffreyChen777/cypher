@@ -214,6 +214,13 @@ impl Shell {
         // ordinary checkout) skips the header, and with it any stale branch
         // collapse that would otherwise hide rows with no way back.
         let flat = group.inline_groups();
+        // The account's default, which decides each row's encryption mark.
+        let default_encrypted = self
+            .state
+            .read(cx)
+            .encryption
+            .as_ref()
+            .map(cypher_proto::EncryptionState::default_encrypted);
         let rows: Vec<AnyElement> = if project_collapsed {
             Vec::new()
         } else {
@@ -263,6 +270,10 @@ impl Shell {
                                     status: *status,
                                     selected: is_selected,
                                     pinned: chat.pinned,
+                                    mark: cypher_proto::EncryptionBadge::of(
+                                        chat.encrypted(),
+                                        default_encrypted,
+                                    ),
                                     nested: !flat,
                                 },
                                 theme,
