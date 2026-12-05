@@ -193,6 +193,7 @@ mod tests {
             author: MemoryAuthor::Owner,
             created_at: 0,
             updated_at: 0,
+            last_read_at: None,
         }
     }
 
@@ -217,6 +218,23 @@ mod tests {
         let text = section(&[(&you, vec![file(MEMORY_INDEX, &long)])], &[], TODAY).unwrap();
         assert!(text.contains("MEMORY.md continues: 250 lines"), "{text}");
         assert!(text.contains("- line 199") && !text.contains("- line 200\n"));
+    }
+
+    /// What a file's metadata says (times, author, reads) never reaches
+    /// the prompt, so a read leaves its cache alone.
+    #[test]
+    fn a_read_does_not_change_the_prompt() {
+        let you = root("/you", true);
+        let files = vec![file(MEMORY_INDEX, "- a"), file("/b.md", "b")];
+        let mut read = files.clone();
+        for file in &mut read {
+            file.last_read_at = Some(123);
+            file.updated_at = 7;
+        }
+        assert_eq!(
+            section(&[(&you, files)], &[], TODAY),
+            section(&[(&you, read)], &[], TODAY)
+        );
     }
 
     #[test]

@@ -706,9 +706,11 @@ impl MemoryPane {
                     div()
                         .text_color(theme.text_muted)
                         .child(SharedString::from(format!(
-                            "· {}{}",
+                            "· {}{}{}",
                             parts::past_full_ms(pass.ended_at.unwrap_or(pass.at)),
-                            if pass.manual { " · run by hand" } else { "" }
+                            if pass.manual { " · run by hand" } else { "" },
+                            // Run because a write took memory over its target.
+                            if pass.reclaim { " · to make room" } else { "" }
                         ))),
                 );
             if let Some(cost) = pass_cost(pass.changes, pass.tokens) {

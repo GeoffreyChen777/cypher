@@ -4,7 +4,7 @@
 
 use serde::Deserialize;
 
-use cypher_proto::{MemoryFile, valid_memory_path};
+use cypher_proto::{MemoryAuthor, MemoryFile, valid_memory_path};
 
 use super::access::{History, Reader, Root};
 use super::doc::StoreDoc;
@@ -13,6 +13,8 @@ use crate::EngineError;
 
 /// One answer, like the workspace tools'.
 const ANSWER_MAX_CHARS: usize = 48_000;
+/// A file's read is marked at most this often ([`StoreDoc::mark_read`]).
+pub(super) const READ_MARK_GAP_MS: i64 = 3_600_000;
 /// Lines `search` returns, and per file.
 const SEARCH_LINES_MAX: usize = 30;
 const SEARCH_LINES_PER_FILE: usize = 5;
@@ -212,11 +214,16 @@ fn score(text: &str, words: &[String], phrase: &str) -> Option<f32> {
     Some(score)
 }
 
-/// One file a search found: its score, full path and best `(line, text)`.
-type FileHit = (f32, String, Vec<(usize, String)>);
+/// One file a search found: its score, full path, best `(line, text)`, and
+/// where it is (`roots` index, store path).
+type FileHit = (f32, String, Vec<(usize, String)>, (usize, String));
 
-/// Search the files of `roots`: the best lines, grouped by file.
-fn search(roots: &[(&Root, Vec<MemoryFile>)], query: &str) -> String {
+/// What a run read: each root's files it viewed or a search returned.
+type Reads = Vec<(Root, Vec<String>)>;
+
+/// Search the files of `roots`: the best lines, grouped by file; and the
+/// files it returned (`roots` index, store path).
+fn search(roots: &[(&Root, Vec<MemoryFile>)], query: &str) -> (String, Vec<(usize, String)>) {
     let words: Vec<String> = query
         .to_lowercase()
         .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
@@ -224,11 +231,11 @@ fn search(roots: &[(&Root, Vec<MemoryFile>)], query: &str) -> String {
         .map(String::from)
         .collect();
     if words.is_empty() {
-        return "Give search a few words to look for.".into();
+        return ("Give search a few words to look for.".into(), Vec::new());
     }
     let phrase = words.join(" ");
     let mut found: Vec<FileHit> = Vec::new();
-    for (root, files) in roots {
+    for (ix, (root, files)) in roots.iter().enumerate() {
         for file in files {
             let whole = format!("{} {}", file.path, file.text);
             let Some(file_score) = score(&whole, &words, &phrase) else {
@@ -248,16 +255,22 @@ fn search(roots: &[(&Root, Vec<MemoryFile>)], query: &str) -> String {
                 file_score,
                 format!("{}{}", root.path, file.path),
                 lines.into_iter().map(|(_, n, l)| (n, l)).collect(),
+                (ix, file.path.clone()),
             ));
         }
     }
     if found.is_empty() {
-        return format!("Nothing in memory matches \"{}\".", query.trim());
+        return (
+            format!("Nothing in memory matches \"{}\".", query.trim()),
+            Vec::new(),
+        );
     }
     found.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     let mut out = vec![format!("Memory matching \"{}\", best first:", query.trim())];
     let mut shown = 0;
-    for (_, path, lines) in found {
+    let mut hits = Vec::new();
+    for (_, path, lines, hit) in found {
+        hits.push(hit);
         out.push(format!("- {path}"));
         for (n, line) in lines {
             if shown >= SEARCH_LINES_MAX {
@@ -267,7 +280,7 @@ fn search(roots: &[(&Root, Vec<MemoryFile>)], query: &str) -> String {
             shown += 1;
         }
     }
-    out.join("\n")
+    (out.join("\n"), hits)
 }
 
 impl Memory {
@@ -347,7 +360,14 @@ impl Memory {
     ) -> Result<String, EngineError> {
         let a: MemoryArgs = args(raw)?;
         match a.command.as_str() {
-            "view" => self.view_command(reader, a.path.as_deref().unwrap_or("/"), a.view_range),
+            "view" => {
+                let path = a.path.as_deref().unwrap_or("/");
+                let (answer, read) = self.view_command(reader, path, a.view_range)?;
+                if let Some((root, file)) = read {
+                    self.note_reads(reader, vec![(root, vec![file])]).await;
+                }
+                Ok(answer)
+            }
             "search" => {
                 let query = a.query.unwrap_or_default();
                 let scoped = a.path.as_deref().filter(|p| p.trim() != "/");
@@ -360,7 +380,17 @@ impl Memory {
                     }
                     stores.push((root, self.read_files(root)?));
                 }
-                Ok(search(&stores, &query))
+                let (answer, hits) = search(&stores, &query);
+                let mut reads: Reads = Vec::new();
+                for (ix, path) in hits {
+                    let root = stores[ix].0;
+                    match reads.iter_mut().find(|(r, _)| r.path == root.path) {
+                        Some((_, paths)) => paths.push(path),
+                        None => reads.push((root.clone(), vec![path])),
+                    }
+                }
+                self.note_reads(reader, reads).await;
+                Ok(answer)
             }
             "rename" => {
                 let old = a
@@ -438,12 +468,38 @@ impl Memory {
         Ok(StoreDoc::new(handle.doc().doc()).files_list())
     }
 
+    /// Mark the files a run read ([`StoreDoc::mark_read`]): one commit per
+    /// store, at most one mark per file an hour. A pass's reads don't
+    /// count: it reads everything, which would keep every note warm.
+    async fn note_reads(&self, reader: &Reader, reads: Reads) {
+        if matches!(reader.author, MemoryAuthor::Consolidation { .. }) {
+            return;
+        }
+        for (root, paths) in reads {
+            let store_id = self.store_id(&root.scope);
+            let guard = self.store_lock(&store_id);
+            let _held = guard.lock().await;
+            let marked = self.open(&store_id).and_then(|handle| {
+                let store = StoreDoc::new(handle.doc().doc());
+                let marked = store.mark_read(&paths, cypher_proto::now_ms(), READ_MARK_GAP_MS)?;
+                if marked > 0 {
+                    store.commit();
+                }
+                Ok(marked)
+            });
+            if let Err(err) = marked {
+                tracing::debug!(store = %store_id, error = %err, "memory reads not marked");
+            }
+        }
+    }
+
+    /// The answer to `view`, and the file it read (a listing reads none).
     fn view_command(
         &self,
         reader: &Reader,
         path: &str,
         range: Option<Vec<i64>>,
-    ) -> Result<String, EngineError> {
+    ) -> Result<(String, Option<(Root, String)>), EngineError> {
         if path.trim() == "/" || path.trim().is_empty() {
             let mut out = vec!["Your memory:".to_string()];
             for root in &reader.roots {
@@ -459,7 +515,7 @@ impl Memory {
                     if root.write { "" } else { " · read-only" }
                 ));
             }
-            return Ok(out.join("\n"));
+            return Ok((out.join("\n"), None));
         }
         let (root, rest) = self.locate(reader, path)?;
         let files = self.read_files(root)?;
@@ -470,14 +526,15 @@ impl Memory {
                 .filter(|f| rest.is_empty() || f.path.starts_with(&folder))
                 .collect();
             if inside.is_empty() {
-                return Ok(if rest.is_empty() {
+                let answer = if rest.is_empty() {
                     format!(
                         "{} is empty. Start it with create {}/MEMORY.md.",
                         root.path, root.path
                     )
                 } else {
                     format!("Nothing in {}{rest}.", root.path)
-                });
+                };
+                return Ok((answer, None));
             }
             let mut out = vec![format!(
                 "{}{rest} ({}{}):",
@@ -495,7 +552,7 @@ impl Memory {
                     file.author.label()
                 ));
             }
-            return Ok(out.join("\n"));
+            return Ok((out.join("\n"), None));
         }
         let path = normalize_file(&rest)?;
         let file = files.iter().find(|f| f.path == path).ok_or_else(|| {
@@ -504,8 +561,9 @@ impl Memory {
                 root.path, root.path
             ))
         })?;
+        let read = Some((root.clone(), path.clone()));
         if file.text.is_empty() {
-            return Ok(format!("{}{path} is empty.", root.path));
+            return Ok((format!("{}{path} is empty.", root.path), read));
         }
         let lines: Vec<&str> = file.text.lines().collect();
         let (first, last) = match range.as_deref() {
@@ -527,13 +585,14 @@ impl Memory {
             _ => (1, lines.len()),
         };
         let body = lines[first - 1..last].join("\n");
-        Ok(format!(
+        let answer = format!(
             "{}{path} ({} lines{}):\n{}",
             root.path,
             lines.len(),
             if root.write { "" } else { ", read-only" },
             numbered(&body, first)
-        ))
+        );
+        Ok((answer, read))
     }
 
     /// `delete` on a folder: every file in it, one write each.
@@ -674,6 +733,7 @@ mod tests {
                 author: MemoryAuthor::Owner,
                 created_at: 0,
                 updated_at: 0,
+                last_read_at: None,
             },
             MemoryFile {
                 path: "/testing.md".into(),
@@ -681,13 +741,19 @@ mod tests {
                 author: MemoryAuthor::Owner,
                 created_at: 0,
                 updated_at: 0,
+                last_read_at: None,
             },
         ];
-        let out = search(&[(&root, files)], "cargo test");
+        let (out, hits) = search(&[(&root, files)], "cargo test");
         assert!(out.starts_with("Memory matching \"cargo test\""), "{out}");
         assert!(out.contains("/project/testing.md"));
         assert!(out.contains("1: Run cargo test"));
-        assert!(search(&[(&root, Vec::new())], "zzz").starts_with("Nothing in memory"));
+        // Both files hold the words: both were returned, so both were read.
+        let mut read: Vec<&str> = hits.iter().map(|(_, p)| p.as_str()).collect();
+        read.sort();
+        assert_eq!(read, ["/MEMORY.md", "/testing.md"]);
+        let (none, hits) = search(&[(&root, Vec::new())], "zzz");
+        assert!(none.starts_with("Nothing in memory") && hits.is_empty());
     }
 
     #[test]

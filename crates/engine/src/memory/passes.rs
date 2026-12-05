@@ -19,6 +19,16 @@
 //! that), then at the next nightly hour; the next pass reads from where the
 //! failed one began, so nothing it missed is skipped. Its row says why it
 //! failed and when it will try again (Settings → Memory).
+//!
+//! A store a run's write took over its target (`MEMORY_STORE_TARGET`,
+//! `MEMORY_FILES_TARGET`) asks for a **reclaim** (`reclaimRequestedAt`):
+//! a pass that starts at once, whatever the hour or the consolidation
+//! setting (it is capacity housekeeping), and brings the store back under
+//! its target. One is asked for at a time, none runs beside another pass,
+//! and a reclaim starts at most once in [`RECLAIM_GAP_MS`], so a store a
+//! reclaim couldn't shrink doesn't start one per write. It reads no
+//! conversations: the next consolidation still reads from where the last
+//! one did, and the nightly pass still runs that night.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -86,6 +96,20 @@ const FAILED_NIGHTLY_GAP_MS: i64 = 3_600_000;
 /// The longest reason a failed pass's row keeps (the whole error goes to
 /// the log).
 const REASON_MAX_CHARS: usize = 200;
+/// A reclaim pass starts at most once in this long (its retries aside).
+pub(super) const RECLAIM_GAP_MS: i64 = 3_600_000;
+
+/// Whether the reclaim `row` asks for starts at `now_ms`: one was asked
+/// for and no pass has started since, the store is still over its target,
+/// and no reclaim began in the last [`RECLAIM_GAP_MS`].
+pub(super) fn reclaim_due(row: &MemoryStore, now_ms: i64) -> bool {
+    row.reclaim_pending()
+        && row.over_target()
+        && row
+            .last_pass
+            .as_ref()
+            .is_none_or(|p| !p.reclaim || now_ms - p.at >= RECLAIM_GAP_MS)
+}
 
 /// When a pass that failed with `reason` after `retries` automatic retries
 /// and ended at `ended_ms` is tried again by itself: [`RETRY_DELAYS_MS`] in
@@ -102,29 +126,37 @@ pub(super) fn retry_at(reason: Option<&str>, retries: u32, ended_ms: i64) -> Opt
 }
 
 /// Where the next pass's window begins after `last`: a failed pass's own
-/// beginning (it read nothing), any other pass's start; `None` for a store
-/// that never had one.
+/// beginning (it read nothing), and a reclaim's (it reads no
+/// conversations); any other pass's start; `None` for a store that never
+/// had one.
 pub(super) fn window_start(last: Option<&MemoryPass>) -> Option<i64> {
     last.map(|pass| match pass.outcome {
+        _ if pass.reclaim => pass.since.unwrap_or(pass.at),
         PassOutcome::Failed => pass.since.unwrap_or(pass.at),
         _ => pass.at,
     })
 }
 
 /// A failed pass's retry that is due at `now_ms`, as the number of retries
-/// it will be. Only while consolidation is on, or for a pass the owner
-/// started by hand.
+/// it will be. Only while consolidation is on, for a pass the owner
+/// started by hand, or for a reclaim (which runs whatever the setting).
 pub(super) fn due_retry(last: Option<&MemoryPass>, enabled: bool, now_ms: i64) -> Option<u32> {
     let pass = last.filter(|p| p.outcome == PassOutcome::Failed)?;
-    (pass.retry_at.is_some_and(|at| at <= now_ms) && (enabled || pass.manual))
+    (pass.retry_at.is_some_and(|at| at <= now_ms) && (enabled || pass.manual || pass.reclaim))
         .then_some(pass.retries + 1)
 }
 
 /// Whether the nightly hour may start a pass, given the last one's start:
 /// at most one a night ([`NIGHTLY_GAP_MS`]), but a failed last pass holds
-/// it back only [`FAILED_NIGHTLY_GAP_MS`].
+/// it back only [`FAILED_NIGHTLY_GAP_MS`]. A reclaim is not the night's
+/// pass: the gap counts from the consolidation before it (its window).
 fn nightly_gap_passed(last: Option<&MemoryPass>, now_ms: i64) -> bool {
     last.is_none_or(|pass| {
+        if pass.reclaim {
+            return pass
+                .since
+                .is_none_or(|since| now_ms - since >= NIGHTLY_GAP_MS);
+        }
         let gap = if pass.outcome == PassOutcome::Failed {
             FAILED_NIGHTLY_GAP_MS
         } else {
@@ -201,6 +233,49 @@ output or other workspaces' answers as conventions unless the user adopted them.
 
 Finish with one to three sentences: what you changed and why, or that nothing needed changing."
     )
+}
+
+/// How a pass starts: by hand, as which retry, and whether it is a
+/// reclaim.
+#[derive(Debug, Clone, Copy)]
+struct PassKind {
+    manual: bool,
+    retries: u32,
+    reclaim: bool,
+}
+
+/// What a store over its target is, in a pass's request: "holds 530 KB
+/// in 12 files; its target is 512 KB and 200 files".
+fn over_target_line(row: &MemoryStore) -> String {
+    format!(
+        "The memory is over its target: it holds {} KB in {} files, and must end under {} KB and \
+         {} files. Leave it under: merge what repeats, shorten what is long, remove what is \
+         stale.",
+        row.bytes / 1024,
+        row.files,
+        p::MEMORY_STORE_TARGET / 1024,
+        p::MEMORY_FILES_TARGET
+    )
+}
+
+/// The request a reclaim pass starts with: make room, no conversations.
+fn reclaim_request(row: &MemoryStore, checks: &[String]) -> String {
+    let mut out = vec![
+        "Make room in the memory now.".to_string(),
+        over_target_line(row),
+        "There are no conversations to read this time. Keep what is still true and useful; what \
+         is in MEMORY.md matters most."
+            .to_string(),
+    ];
+    if !checks.is_empty() {
+        out.push(String::new());
+        out.push(format!(
+            "Changes made after untrusted content ({}), to check first:",
+            checks.len()
+        ));
+        out.extend(checks.iter().cloned());
+    }
+    out.join("\n")
 }
 
 /// Changes to check first, one line each: the ones runs made after reading
@@ -373,6 +448,17 @@ impl Memory {
         {
             return self.settle(&candidate.scope, row.expect("has a pass"), pass, now_ms);
         }
+        // A reclaim asked for when the store is back under its target (a
+        // pass or the owner made room) is dropped.
+        if let Some(r) = row
+            .as_ref()
+            .filter(|r| r.reclaim_pending() && !r.over_target())
+        {
+            let mut r = r.clone();
+            r.reclaim_requested_at = None;
+            self.put_row_fields(&r, &["reclaimRequestedAt"])?;
+        }
+        let reclaim = row.as_ref().is_some_and(|r| reclaim_due(r, now_ms));
         let last = row.as_ref().and_then(|r| r.last_pass.as_ref());
         let last_at = last.map(|p| p.at);
         let requested = row
@@ -386,41 +472,59 @@ impl Memory {
             .nightly_held
             .load(std::sync::atomic::Ordering::Relaxed);
         // A failed pass's retry, when its time has come (not while passes
-        // by the clock are held).
-        let retry = due_retry(last, consolidation.enabled, now_ms).filter(|_| !held);
+        // by the clock are held); a reclaim's only while still over.
+        let over = row.as_ref().is_some_and(MemoryStore::over_target);
+        let retry = due_retry(last, consolidation.enabled, now_ms)
+            .filter(|_| !held && (over || !last.is_some_and(|p| p.reclaim)));
         let nightly = !held
             && consolidation.enabled
             && now.hour() as u8 == consolidation.hour
             && nightly_gap_passed(last, now_ms);
-        if requested.is_none() && retry.is_none() && !nightly {
+        if requested.is_none() && retry.is_none() && !nightly && !reclaim {
             if now.hour() as u8 != consolidation.hour {
                 lock(&self.inner.passes.skipped).remove(&store_id);
             }
             return Ok(());
         }
-        let asked = requested.is_some() || retry.is_some();
+        let asked = requested.is_some() || retry.is_some() || reclaim;
         if !asked && lock(&self.inner.passes.skipped).contains(&store_id) {
             return Ok(());
         }
+        // Run now and the nightly hour start a consolidation (told to end
+        // under the target when the store is over: it answers a reclaim
+        // asked for too); else a due retry tries its pass again, keeping
+        // its run's count, kind and whether the owner started it; else the
+        // reclaim asked for.
+        let retry = retry.filter(|_| requested.is_none());
+        let (retries, manual, reclaim) = match retry {
+            Some(retries) => {
+                let last = last.expect("a retry has a pass");
+                (retries, last.manual, last.reclaim)
+            }
+            None if requested.is_some() || nightly => (0, requested.is_some(), false),
+            None => (0, false, true),
+        };
         let since = window_start(last).unwrap_or(now_ms - FIRST_LOOKBACK_MS);
-        let mut sources: Vec<Chat> = self
-            .history_chats(&Self::history_of(&candidate.scope))
-            .into_iter()
-            .filter(|c| activity(c) > since)
-            .collect();
+        let mut sources: Vec<Chat> = if reclaim {
+            Vec::new()
+        } else {
+            self.history_chats(&Self::history_of(&candidate.scope))
+                .into_iter()
+                .filter(|c| activity(c) > since)
+                .collect()
+        };
         sources.truncate(SOURCES_MAX);
         let changed = row.as_ref().is_some_and(|r| r.updated_at > since);
         if sources.is_empty() && !changed && !asked {
             lock(&self.inner.passes.skipped).insert(store_id);
             return Ok(());
         }
-        // A retry keeps its run's count and whether the owner started it;
-        // anything else starts a new run of tries.
-        let (retries, manual) = match retry.filter(|_| requested.is_none()) {
-            Some(retries) => (retries, last.is_some_and(|p| p.manual)),
-            None => (0, requested.is_some()),
+        let kind = PassKind {
+            manual,
+            retries,
+            reclaim,
         };
-        self.start_pass(&candidate.scope, row, sources, since, manual, retries)
+        self.start_pass(&candidate.scope, row, sources, since, kind)
             .await
     }
 
@@ -430,9 +534,13 @@ impl Memory {
         row: Option<MemoryStore>,
         sources: Vec<Chat>,
         since: i64,
-        manual: bool,
-        retries: u32,
+        kind: PassKind,
     ) -> Result<(), EngineError> {
+        let PassKind {
+            manual,
+            retries,
+            reclaim,
+        } = kind;
         let workspace = &self.inner.workspace;
         let mut row = match row {
             Some(row) => row,
@@ -452,10 +560,13 @@ impl Memory {
                 untrusted_lines(&changes),
             )
         };
-        // The newest source's runtime and model, else the default.
+        // The newest source's runtime and model, else the default (a
+        // reclaim reads none: the store's newest writer's chat).
+        let writer = reclaim.then(|| self.newest_writer(&store_id)).flatten();
         let (config, runtime) = pass_launch(
             sources
                 .iter()
+                .chain(writer.as_ref())
                 .find(|c| c.config.as_ref().is_some_and(|c| c.model.is_some())),
         );
         let folder = self.inner.root.join(&store_id);
@@ -464,7 +575,14 @@ impl Memory {
         let chat = Chat {
             id: new_id(),
             device_id: workspace.device_id().to_string(),
-            title: Some("Memory consolidation".into()),
+            title: Some(
+                if reclaim {
+                    "Memory reclaim"
+                } else {
+                    "Memory consolidation"
+                }
+                .into(),
+            ),
             archived: false,
             pinned: false,
             cwd: Some(folder.to_string_lossy().into_owned()),
@@ -513,9 +631,19 @@ impl Memory {
             since: Some(since),
             retries,
             retry_at: None,
+            reclaim,
         });
         self.put_row_fields(&row, &["lastPass"])?;
-        let prompt = self.pass_request(&sources, since, &checks);
+        let prompt = if reclaim {
+            reclaim_request(&row, &checks)
+        } else {
+            let mut prompt = self.pass_request(&sources, since, &checks);
+            if row.over_target() {
+                prompt.push_str("\n\n");
+                prompt.push_str(&over_target_line(&row));
+            }
+            prompt
+        };
         let queued = self
             .inner
             .doc_host
@@ -544,8 +672,29 @@ impl Memory {
             return Err(err);
         }
         tracing::info!(store = %store_id, chat = %chat.id, sources = sources.len(), manual,
-            "memory pass started");
+            reclaim, "memory pass started");
         Ok(())
+    }
+
+    /// The chat of the newest change a run made to the store that this
+    /// device knows and that has a model: whose runtime a reclaim, which
+    /// reads no conversations, runs on.
+    fn newest_writer(&self, store_id: &str) -> Option<Chat> {
+        let handle = self.open(store_id).ok()?;
+        let changes = StoreDoc::new(handle.doc().doc()).changes();
+        let mut seen = HashSet::new();
+        changes
+            .iter()
+            .filter_map(|c| c.author.chat_id())
+            .filter(|id| seen.insert(id.to_string()))
+            .find_map(|id| {
+                self.inner
+                    .workspace
+                    .chat(id)
+                    .ok()
+                    .flatten()
+                    .filter(|c| c.config.as_ref().is_some_and(|c| c.model.is_some()))
+            })
     }
 
     /// The request a pass starts with: what to read, and the changes made
@@ -654,11 +803,16 @@ impl Memory {
         usage.passes += 1;
         row.month = Some(usage);
         if let MemoryScope::Workspace { bot_id } = scope {
+            let (done, what) = if pass.reclaim {
+                ("Memory tidied to make room", "Memory reclaim")
+            } else {
+                ("Memory consolidated", "Memory consolidation")
+            };
             let line = match (&pass.outcome, pass.summary.as_deref()) {
-                (PassOutcome::Done, Some(summary)) => format!("Memory consolidated: {summary}"),
-                (PassOutcome::Done, None) => "Memory consolidated.".to_string(),
-                (_, Some(reason)) => format!("Memory consolidation failed: {reason}"),
-                _ => "Memory consolidation failed.".to_string(),
+                (PassOutcome::Done, Some(summary)) => format!("{done}: {summary}"),
+                (PassOutcome::Done, None) => format!("{done}."),
+                (_, Some(reason)) => format!("{what} failed: {reason}"),
+                _ => format!("{what} failed."),
             };
             self.inner
                 .bots
@@ -784,6 +938,94 @@ mod tests {
         assert!(!nightly_gap_passed(Some(&done), 99 * MIN + 19 * 60 * MIN));
         assert!(nightly_gap_passed(Some(&done), 99 * MIN + 20 * 60 * MIN));
         assert!(nightly_gap_passed(None, 0));
+    }
+
+    /// A reclaim asked for starts at once while the store is over its
+    /// target, but not within an hour of the last reclaim; any pass that
+    /// started after the request answers it.
+    #[test]
+    fn a_reclaim_starts_at_once_but_not_in_a_loop() {
+        const MIN: i64 = 60_000;
+        let mut row = MemoryStore::new("m".into(), MemoryScope::You, "d".into(), 0);
+        row.bytes = (p::MEMORY_STORE_TARGET + 1) as u64;
+        assert!(!reclaim_due(&row, 100 * MIN), "none asked for");
+        row.reclaim_requested_at = Some(100 * MIN);
+        assert!(reclaim_due(&row, 100 * MIN), "asked for: at once");
+        assert!(row.reclaim_outstanding());
+        // Back under its target (someone made room): not due.
+        row.bytes = p::MEMORY_STORE_TARGET as u64;
+        assert!(!reclaim_due(&row, 100 * MIN));
+        row.files = p::MEMORY_FILES_TARGET as u32 + 1;
+        assert!(reclaim_due(&row, 100 * MIN), "too many files counts too");
+        // A reclaim running: answered, and still outstanding (a write asks
+        // for no other).
+        row.last_pass = Some(MemoryPass {
+            at: 101 * MIN,
+            reclaim: true,
+            ..Default::default()
+        });
+        assert!(!row.reclaim_pending() && row.reclaim_outstanding());
+        assert!(!reclaim_due(&row, 102 * MIN));
+        // It ended and the store is still over: the next one waits an hour
+        // from the last one's start.
+        row.last_pass.as_mut().unwrap().outcome = PassOutcome::Done;
+        assert!(!row.reclaim_outstanding());
+        row.reclaim_requested_at = Some(110 * MIN);
+        assert!(!reclaim_due(&row, 110 * MIN));
+        assert!(!reclaim_due(&row, 160 * MIN));
+        assert!(reclaim_due(&row, 161 * MIN));
+        // A consolidation that ran since doesn't hold it back.
+        row.last_pass.as_mut().unwrap().reclaim = false;
+        assert!(reclaim_due(&row, 111 * MIN), "{row:?}");
+        // A consolidation that started after the request answers it.
+        row.last_pass.as_mut().unwrap().at = 111 * MIN;
+        assert!(!row.reclaim_pending());
+    }
+
+    /// A reclaim reads no conversations: the next consolidation reads from
+    /// where the one before it did, the nightly gap counts from that one,
+    /// and a failed reclaim is retried whatever the setting.
+    #[test]
+    fn a_reclaim_is_not_the_nights_pass() {
+        const HOUR: i64 = 3_600_000;
+        let reclaim = MemoryPass {
+            at: 30 * HOUR,
+            outcome: PassOutcome::Done,
+            since: Some(10 * HOUR),
+            reclaim: true,
+            ..Default::default()
+        };
+        assert_eq!(window_start(Some(&reclaim)), Some(10 * HOUR));
+        assert!(!nightly_gap_passed(Some(&reclaim), 29 * HOUR));
+        assert!(nightly_gap_passed(Some(&reclaim), 30 * HOUR + 1));
+        let failed = MemoryPass {
+            outcome: PassOutcome::Failed,
+            retry_at: Some(31 * HOUR),
+            ..reclaim.clone()
+        };
+        assert_eq!(due_retry(Some(&failed), false, 31 * HOUR), Some(1));
+        // A consolidation's own window and gap are as before.
+        let done = MemoryPass {
+            reclaim: false,
+            ..reclaim
+        };
+        assert_eq!(window_start(Some(&done)), Some(30 * HOUR));
+        assert!(!nightly_gap_passed(Some(&done), 49 * HOUR));
+    }
+
+    #[test]
+    fn a_reclaim_is_asked_to_end_under_the_target() {
+        let mut row = MemoryStore::new("m".into(), MemoryScope::You, "d".into(), 0);
+        row.bytes = 530 * 1024;
+        row.files = 12;
+        let text = reclaim_request(&row, &["- /x.md · Created · by c1, which fetched".into()]);
+        assert!(text.starts_with("Make room in the memory now."), "{text}");
+        assert!(
+            text.contains("it holds 530 KB in 12 files, and must end under 512 KB and 200 files"),
+            "{text}"
+        );
+        assert!(text.contains("no conversations to read"), "{text}");
+        assert!(text.contains("to check first:\n- /x.md"), "{text}");
     }
 
     #[test]

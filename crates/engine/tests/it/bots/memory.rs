@@ -6,7 +6,7 @@
 
 use crate::support;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -16,8 +16,8 @@ use cypher_doc::SessionCommandPayload;
 use cypher_engine::EngineCore;
 use cypher_harness::RunProfile;
 use cypher_proto::{
-    AgentEvent, Bot, BotChat, BotOrigin, BotScope, BotThread, HarnessId, MemoryEdit, MemoryScope,
-    MemoryView, PassOutcome, ProjectGrant, ToolCall,
+    AgentEvent, Bot, BotChat, BotOrigin, BotScope, BotThread, HarnessId, MEMORY_INDEX, MemoryEdit,
+    MemoryScope, MemoryView, PassOutcome, ProjectGrant, ToolCall,
 };
 use cypher_rpc::RpcClient;
 
@@ -38,19 +38,24 @@ struct Rig {
     /// Passes that fail to launch before one runs, as Pi's did once its
     /// support files were gone.
     failing_passes: Arc<AtomicUsize>,
+    /// While set, a pass waits before it writes (it stays running).
+    pass_gate: Arc<AtomicBool>,
     _dir: tempfile::TempDir,
 }
 
 /// A stand-in Pi: a prompt with FETCH fetches a web page first; a
 /// consolidation pass rewrites `/project/MEMORY.md` through the memory
-/// tool before answering; every run reports its token use.
+/// tool before answering, and a reclaim reads `/project/notes.md` and
+/// deletes `/project/bulk-0.md`; every run reports its token use.
 async fn rig() -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
     let client: Arc<OnceLock<RpcClient>> = Arc::default();
     let failing_passes: Arc<AtomicUsize> = Arc::default();
+    let pass_gate: Arc<AtomicBool> = Arc::default();
     let (log, rpc, failing) = (seen.clone(), client.clone(), failing_passes.clone());
+    let gate = pass_gate.clone();
     let harness = support::TestHarness::new(HarnessId::Pi, "Memory", move |request, controls| {
         let pass_tools = match &controls.host.profile {
             RunProfile::Memory(pass) => Some(pass.tools.clone()),
@@ -97,8 +102,29 @@ async fn rig() -> Rig {
         });
         if pass_tools.is_some() {
             let rpc = rpc.clone();
+            let gate = gate.clone();
+            let reclaim = request.prompt.starts_with("Make room");
             let write = futures::stream::once(async move {
                 let client = rpc.get().expect("client set");
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                while gate.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                if reclaim {
+                    for args in [
+                        serde_json::json!({ "command": "view", "path": "/project/notes.md" }),
+                        serde_json::json!({ "command": "delete", "path": "/project/bulk-0.md" }),
+                    ] {
+                        memory_call(client, &chat_id, "memory", args).await;
+                    }
+                    return futures::stream::iter(
+                        [
+                            support::text("Removed a stale bulk note."),
+                            support::done("s"),
+                        ]
+                        .map(Ok),
+                    );
+                }
                 // A project's pass rewrites its index (another store's has
                 // no /project, and is told so).
                 memory_call(
@@ -156,6 +182,7 @@ async fn rig() -> Rig {
         client,
         seen,
         failing_passes,
+        pass_gate,
         _dir: dir,
     }
 }
@@ -1033,6 +1060,193 @@ async fn a_failed_pass_says_why_and_retries_by_itself() {
     assert_eq!((third.retries, third.retry_at), (2, None));
     assert_eq!(third.since, Some(since));
     assert!(third.sources >= 1, "{third:?}");
+}
+
+/// A session's write that takes memory over its target is saved, with a
+/// quiet note, and a reclaim pass starts at once by itself (consolidation
+/// is off here, and passes by the clock are held); a second write over it
+/// asks for no other, a write past the reserve is refused saying a tidy-up
+/// comes, and the reclaim reads no conversations and ends under the target.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_over_the_target_is_saved_and_tidied_in_the_background() {
+    const KB: usize = 1024;
+    let rig = rig().await;
+    let scope = project("sp-web");
+    rig.run("c-web-1", "fix the build").await;
+    // 8 × 63 KB = 504 KB, under the 512 KB target.
+    for n in 0..8 {
+        rig.edit(
+            &scope,
+            serde_json::json!({ "op": "write", "path": format!("/bulk-{n}.md"), "text": "b".repeat(63 * KB) }),
+        )
+        .await
+        .unwrap();
+    }
+    let row = || rig.rows().into_iter().find(|r| r.scope == scope).unwrap();
+    assert!(!row().over_target() && row().reclaim_requested_at.is_none());
+    let create = |path: &str, size: usize| serde_json::json!({ "command": "create", "path": path, "file_text": "n".repeat(size) });
+
+    // Over the target: saved, a quiet line, a reclaim asked for…
+    rig.pass_gate.store(true, Ordering::SeqCst);
+    let saved = rig
+        .tool("c-web-1", create("/project/notes.md", 10 * KB))
+        .await;
+    assert_eq!(
+        saved,
+        "Created: /project/notes.md.\n(Memory is now 514 KB, over its 512 KB target; a \
+         background pass will tidy it. Nothing to do here: carry on and keep saving as usual.)"
+    );
+    let asked = row().reclaim_requested_at.expect("a reclaim asked for");
+    // …which starts at once, though consolidation is off.
+    assert!(!row().consolidation.enabled);
+    let running = wait_for_pass(&rig, &scope, |p| p.at > asked).await;
+    assert!(running.reclaim && running.is_running(), "{running:?}");
+    assert!(!running.manual && running.sources == 0, "{running:?}");
+
+    // While it runs, another write over the target is saved and asks for
+    // no second reclaim; one past the reserve is refused, saying so.
+    let saved = rig
+        .tool("c-web-1", create("/project/notes-2.md", 4 * KB))
+        .await;
+    assert!(saved.contains("a background pass will tidy it"), "{saved}");
+    let refused = rig
+        .tool("c-web-1", create("/project/huge.md", 63 * KB))
+        .await;
+    assert!(
+        refused.starts_with("Not saved: memory is full for now (this would make it 581 KB; 576 KB")
+            && refused
+                .contains("A background pass has been asked to tidy it; save this again later"),
+        "{refused}"
+    );
+    assert_eq!(row().reclaim_requested_at, Some(asked), "one at a time");
+    assert_eq!(row().last_pass.unwrap().id, running.id);
+
+    // It ends under the target, having read nothing: the next
+    // consolidation still reads from where it would have.
+    rig.pass_gate.store(false, Ordering::SeqCst);
+    let done = wait_for_pass(&rig, &scope, |p| p.id == running.id && !p.is_running()).await;
+    assert_eq!(done.outcome, PassOutcome::Done, "{done:?}");
+    assert_eq!(done.changes, 1);
+    assert!(
+        done.since.unwrap() < done.at - 6 * 24 * 3_600_000,
+        "{done:?}"
+    );
+    let after = row();
+    assert!(!after.over_target(), "{} bytes", after.bytes);
+    assert!(!after.reclaim_pending() && !after.reclaim_outstanding());
+    let seen = rig.seen.lock().unwrap().clone();
+    let run = seen
+        .iter()
+        .find(|s| s.pass_tools.is_some())
+        .expect("the reclaim ran");
+    assert!(
+        run.prompt.starts_with("Make room in the memory now.")
+            && run.prompt.contains("must end under 512 KB and 200 files"),
+        "{}",
+        run.prompt
+    );
+    let chat = rig
+        .core
+        .workspace
+        .chat(done.chat_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(chat.is_memory_pass());
+    let view = rig.view(&scope).await;
+    assert!(view.files.iter().all(|f| f.path != "/bulk-0.md"));
+    // What the pass read isn't marked read: passes read everything.
+    let notes = view.files.iter().find(|f| f.path == "/notes.md").unwrap();
+    assert_eq!(notes.last_read_at, None);
+}
+
+/// A session's view, or a search that returns a file, marks it read: not a
+/// change (no log entry, no new `updatedAt` on the file or the row), and
+/// a second read within the hour writes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn reading_a_file_marks_it_read_without_changing_it() {
+    let rig = rig().await;
+    let scope = project("sp-web");
+    for (path, text) in [
+        ("/project/MEMORY.md", "- See testing.md\n"),
+        ("/project/testing.md", "- Run make test before pushing\n"),
+        ("/project/deploy.md", "- Deploys go through CI\n"),
+    ] {
+        rig.tool(
+            "c-web-1",
+            serde_json::json!({ "command": "create", "path": path, "file_text": text }),
+        )
+        .await;
+    }
+    let before = rig.view(&scope).await;
+    let row_before = rig.rows().into_iter().find(|r| r.scope == scope).unwrap();
+    assert!(before.files.iter().all(|f| f.last_read_at.is_none()));
+
+    let viewed = rig
+        .tool(
+            "c-web-1",
+            serde_json::json!({ "command": "view", "path": "/project/testing.md" }),
+        )
+        .await;
+    assert!(viewed.contains("Run make test"), "{viewed}");
+    let found = rig
+        .tool(
+            "c-web-2",
+            serde_json::json!({ "command": "search", "query": "deploys" }),
+        )
+        .await;
+    assert!(found.contains("/project/deploy.md"), "{found}");
+    // A folder listing reads no file.
+    rig.tool(
+        "c-web-1",
+        serde_json::json!({ "command": "view", "path": "/project" }),
+    )
+    .await;
+
+    let after = rig.view(&scope).await;
+    let file = |view: &MemoryView, path: &str| {
+        view.files.iter().find(|f| f.path == path).cloned().unwrap()
+    };
+    let testing = file(&after, "/testing.md");
+    let read_at = testing.last_read_at.expect("viewed: marked read");
+    assert!(file(&after, "/deploy.md").last_read_at.is_some(), "found");
+    assert_eq!(file(&after, MEMORY_INDEX).last_read_at, None);
+    for f in &before.files {
+        let now = file(&after, &f.path);
+        assert_eq!((now.updated_at, &now.author), (f.updated_at, &f.author));
+    }
+    assert_eq!(after.changes, before.changes, "a read is no change");
+    let row_after = rig.rows().into_iter().find(|r| r.scope == scope).unwrap();
+    assert_eq!(row_after.updated_at, row_before.updated_at);
+
+    // Again within the hour: nothing written.
+    rig.tool(
+        "c-web-1",
+        serde_json::json!({ "command": "view", "path": "/project/testing.md" }),
+    )
+    .await;
+    let again = rig.view(&scope).await;
+    assert_eq!(file(&again, "/testing.md").last_read_at, Some(read_at));
+}
+
+/// The project's last pass once `matches` holds of it (20 s at most).
+async fn wait_for_pass(
+    rig: &Rig,
+    scope: &MemoryScope,
+    matches: impl Fn(&cypher_proto::MemoryPass) -> bool,
+) -> cypher_proto::MemoryPass {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let row = rig.rows().into_iter().find(|r| &r.scope == scope).unwrap();
+        if let Some(pass) = row.last_pass.clone().filter(|p| matches(p)) {
+            return pass;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no such pass: {:?}",
+            row.last_pass
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

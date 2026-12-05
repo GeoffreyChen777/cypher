@@ -11,6 +11,9 @@
 //!   file empties its text and drops its entry; recreating it reuses both.
 //! - `memoryPending`: id → a held write (JSON [`MemoryPending`]).
 //! - `memoryChanges`: the change log, oldest first (JSON [`MemoryChange`]).
+//! - `memoryReads`: path → when a run last read the file (ms). Apart from
+//!   the file's metadata, so marking a read never races a write's author
+//!   and times on another device, and is never a change of the file.
 //!
 //! The chat schema's own `meta` map, written when the doc host first makes
 //! the doc, is never read here.
@@ -27,6 +30,7 @@ use crate::EngineError;
 const FILES: &str = "memoryFiles";
 const PENDING: &str = "memoryPending";
 const CHANGES: &str = "memoryChanges";
+const READS: &str = "memoryReads";
 const TEXT_PREFIX: &str = "mem:";
 
 /// A file's metadata entry.
@@ -123,7 +127,42 @@ impl<'a> StoreDoc<'a> {
             author: meta.author,
             created_at: meta.created_at,
             updated_at: meta.updated_at,
+            last_read_at: self.read_at(path),
         })
+    }
+
+    fn reads(&self) -> LoroMap {
+        self.doc.get_map(READS)
+    }
+
+    fn read_at(&self, path: &str) -> Option<i64> {
+        match self.reads().get(path)?.into_value().ok()? {
+            LoroValue::I64(at) => Some(at),
+            _ => None,
+        }
+    }
+
+    /// Note that a run read `paths` at `now`, for each file not marked
+    /// within `gap_ms` (a read every few seconds is one write an hour);
+    /// how many were marked. Nothing else of the file changes; the caller
+    /// commits.
+    pub(super) fn mark_read(
+        &self,
+        paths: &[String],
+        now: i64,
+        gap_ms: i64,
+    ) -> Result<usize, EngineError> {
+        let mut marked = 0;
+        for path in paths {
+            if self.meta_of(path).is_none()
+                || self.read_at(path).is_some_and(|at| now - at < gap_ms)
+            {
+                continue;
+            }
+            self.reads().insert(path, now).map_err(loro_err)?;
+            marked += 1;
+        }
+        Ok(marked)
     }
 
     /// Create or replace `path`'s text, merged as a diff into the text
@@ -171,6 +210,9 @@ impl<'a> StoreDoc<'a> {
             container.delete(0, len).map_err(loro_err)?;
         }
         self.files().delete(path).map_err(loro_err)?;
+        if self.read_at(path).is_some() {
+            self.reads().delete(path).map_err(loro_err)?;
+        }
         Ok(())
     }
 
@@ -363,6 +405,51 @@ mod tests {
         assert_eq!(changes[0].id, format!("c{}", MEMORY_CHANGES_MAX + 4));
         store.mark_undone(&["c10".into()]).unwrap();
         assert!(store.changes().iter().any(|c| c.id == "c10" && c.undone));
+    }
+
+    /// A read is marked at most once an hour per file, apart from the
+    /// file: its author, times and the change log stay as they were.
+    #[test]
+    fn reads_are_marked_hourly_and_change_nothing_else() {
+        const HOUR: i64 = 3_600_000;
+        let doc = LoroDoc::new();
+        let store = StoreDoc::new(&doc);
+        store.put("/a.md", "a", &author(), 5).unwrap();
+        store.put("/b.md", "b", &author(), 6).unwrap();
+        store.commit();
+        let before = store.file("/a.md").unwrap();
+        assert_eq!(before.last_read_at, None);
+        let paths = ["/a.md".to_string(), "/b.md".into(), "/gone.md".into()];
+        assert_eq!(store.mark_read(&paths, 10 * HOUR, HOUR).unwrap(), 2);
+        store.commit();
+        let read = store.file("/a.md").unwrap();
+        assert_eq!(read.last_read_at, Some(10 * HOUR));
+        assert_eq!(
+            (read.updated_at, read.created_at, read.author, read.text),
+            (
+                before.updated_at,
+                before.created_at,
+                before.author,
+                before.text
+            )
+        );
+        assert!(store.changes().is_empty(), "a read is not a change");
+        assert!(store.file("/gone.md").is_none(), "no file made by a read");
+        // Within the hour: nothing written, not even a new version.
+        let version = version_hex(&doc);
+        assert_eq!(store.mark_read(&paths, 11 * HOUR - 1, HOUR).unwrap(), 0);
+        store.commit();
+        assert_eq!(version_hex(&doc), version);
+        // After it, marked again.
+        assert_eq!(store.mark_read(&paths[..1], 11 * HOUR, HOUR).unwrap(), 1);
+        assert_eq!(store.file("/a.md").unwrap().last_read_at, Some(11 * HOUR));
+        // A write keeps the mark; a delete drops it, so a file made again
+        // at the path starts unread.
+        store.put("/a.md", "a2", &author(), 12 * HOUR).unwrap();
+        assert_eq!(store.file("/a.md").unwrap().last_read_at, Some(11 * HOUR));
+        store.remove("/a.md").unwrap();
+        store.put("/a.md", "new", &author(), 13 * HOUR).unwrap();
+        assert_eq!(store.file("/a.md").unwrap().last_read_at, None);
     }
 
     #[test]

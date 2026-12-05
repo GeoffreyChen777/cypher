@@ -19,10 +19,20 @@ pub const KIND_MEMORY_STORES: &str = "memoryStores";
 pub const MEMORY_INDEX: &str = "/MEMORY.md";
 /// The longest file a store keeps.
 pub const MEMORY_FILE_MAX: usize = 64 * 1024;
-/// The most a store holds, all files together.
-pub const MEMORY_STORE_MAX: usize = 512 * 1024;
-/// The most files one store holds.
-pub const MEMORY_FILES_MAX: usize = 200;
+/// The size a store is kept under, all files together. A run someone is
+/// waiting on may write past it, into [`MEMORY_STORE_RESERVE`]: the write is
+/// saved and a background reclaim pass is asked to bring the store back
+/// under ([`MemoryStore::reclaim_requested_at`]); that run never tidies.
+/// A background pass may not write past it.
+pub const MEMORY_STORE_TARGET: usize = 512 * 1024;
+/// Room above [`MEMORY_STORE_TARGET`] only interactive writes may use; past
+/// it a write is refused until the reclaim has made room.
+pub const MEMORY_STORE_RESERVE: usize = 64 * 1024;
+/// The files a store is kept under, with the same rules as
+/// [`MEMORY_STORE_TARGET`].
+pub const MEMORY_FILES_TARGET: usize = 200;
+/// Files above [`MEMORY_FILES_TARGET`] only interactive writes may add.
+pub const MEMORY_FILES_RESERVE: usize = 20;
 /// What of a store's `MEMORY.md` the prompt carries: this many lines…
 pub const MEMORY_INDEX_LINES: usize = 200;
 /// …or this many bytes, whichever comes first.
@@ -186,10 +196,20 @@ pub struct MemoryPass {
     /// it waits for the next nightly hour (or "Run now").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_at: Option<i64>,
+    /// A reclaim: run because the store went over its target
+    /// ([`MEMORY_STORE_TARGET`], [`MEMORY_FILES_TARGET`]), to bring it back
+    /// under. It reads no conversations, so it neither moves the next
+    /// consolidation's window nor counts as the night's pass.
+    #[serde(skip_serializing_if = "is_false")]
+    pub reclaim: bool,
 }
 
 fn is_zero(n: &u32) -> bool {
     *n == 0
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl MemoryPass {
@@ -246,6 +266,12 @@ pub struct MemoryStore {
     /// A pass was asked for ("Run now") at this time; the host runs it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pass_requested_at: Option<i64>,
+    /// A write took the store over its target at this time: the host runs
+    /// a reclaim pass at once (not at the nightly hour, and whether or not
+    /// consolidation is on). Any pass that starts after it answers it; one
+    /// is asked for at a time ([`MemoryStore::reclaim_outstanding`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reclaim_requested_at: Option<i64>,
     /// The newest held writes, for the approval card drawn at the tool call
     /// that made each (in the chat it was made in).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -302,6 +328,26 @@ impl MemoryStore {
 }
 
 impl MemoryStore {
+    /// Over its size or file target (by the counts on the row).
+    pub fn over_target(&self) -> bool {
+        self.bytes as usize > MEMORY_STORE_TARGET || self.files as usize > MEMORY_FILES_TARGET
+    }
+
+    /// A reclaim was asked for and no pass has started since.
+    pub fn reclaim_pending(&self) -> bool {
+        self.reclaim_requested_at
+            .is_some_and(|at| self.last_pass.as_ref().is_none_or(|p| p.at < at))
+    }
+
+    /// A reclaim is asked for or running: a write asks for no other.
+    pub fn reclaim_outstanding(&self) -> bool {
+        self.reclaim_pending()
+            || self
+                .last_pass
+                .as_ref()
+                .is_some_and(|p| p.reclaim && p.is_running())
+    }
+
     pub fn new(id: String, scope: MemoryScope, host_device_id: String, now: i64) -> Self {
         Self {
             id,
@@ -317,6 +363,7 @@ impl MemoryStore {
             last_pass: None,
             month: None,
             pass_requested_at: None,
+            reclaim_requested_at: None,
             held: Vec::new(),
             decided: Vec::new(),
         }
@@ -413,6 +460,11 @@ pub struct MemoryFile {
     pub created_at: i64,
     #[serde(default)]
     pub updated_at: i64,
+    /// When a run last read it (`memory view` of the file, or a `search`
+    /// that returned it), kept at most hourly; not by consolidation passes.
+    /// A read is no change: it moves neither `updated_at` nor the log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_read_at: Option<i64>,
 }
 
 /// What a change did to its file.
@@ -671,5 +723,52 @@ mod tests {
         .unwrap();
         assert!(matches!(edit, MemoryEdit::Write { .. }));
         assert!(Consolidation::default().enabled);
+    }
+
+    /// The fields this change added are left out while unset, and rows
+    /// and files written before it read back.
+    #[test]
+    fn reclaim_and_read_fields_are_optional_on_the_wire() {
+        let store = MemoryStore::new("m".into(), MemoryScope::You, "d".into(), 1);
+        let json = serde_json::to_value(&store).unwrap();
+        assert!(json.get("reclaimRequestedAt").is_none(), "{json}");
+        let pass = serde_json::to_value(MemoryPass::default()).unwrap();
+        assert!(pass.get("reclaim").is_none(), "{pass}");
+        let reclaim = serde_json::to_value(MemoryPass {
+            reclaim: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(reclaim["reclaim"], true);
+        let file: MemoryFile = serde_json::from_value(serde_json::json!({
+            "path": "/MEMORY.md", "text": "x", "createdAt": 1, "updatedAt": 2,
+        }))
+        .unwrap();
+        assert_eq!(file.last_read_at, None);
+        assert!(
+            serde_json::to_value(&file)
+                .unwrap()
+                .get("lastReadAt")
+                .is_none()
+        );
+        let old: MemoryStore = serde_json::from_value(serde_json::json!({
+            "id": "m", "scope": {"kind": "you"}, "lastPass": {"id": "p", "at": 5},
+        }))
+        .unwrap();
+        assert_eq!(old.reclaim_requested_at, None);
+        assert!(!old.last_pass.unwrap().reclaim);
+    }
+
+    #[test]
+    fn a_store_is_over_its_target_by_size_or_files() {
+        let mut store = MemoryStore::new("m".into(), MemoryScope::You, "d".into(), 1);
+        store.bytes = MEMORY_STORE_TARGET as u64;
+        store.files = MEMORY_FILES_TARGET as u32;
+        assert!(!store.over_target(), "at the target is under it");
+        store.bytes += 1;
+        assert!(store.over_target());
+        store.bytes -= 1;
+        store.files += 1;
+        assert!(store.over_target());
     }
 }

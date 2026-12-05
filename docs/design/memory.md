@@ -77,8 +77,14 @@ Why not the alternatives:
 - Plain files on the host (Claude Code's model) are simplest but stay on one device: a
   project's sessions on your laptop and desktop would remember different things.
 
-Limits: 64 KB per file, 512 KB per store (both reported to the agent when hit, never
-silently cut).
+Limits: 64 KB per file (reported to the agent when hit, never silently cut). A store is
+kept under a **target** of 512 KB and 200 files, and a run someone is waiting on never does
+the housekeeping: its write that crosses the target is saved, with a one-line note that a
+background pass will tidy memory, and asks for a **reclaim** pass that starts at once
+(`reclaimRequestedAt`, whatever the hour or the consolidation setting). Interactive writes may
+use a reserve of 64 KB and 20 files above the target; past it a write is refused, saying a
+tidy-up is coming and to save again later (never "remove what is stale first"). Background
+passes get no reserve: they may not take the store over its target.
 
 ## 3. The memory tool
 
@@ -236,6 +242,10 @@ calls them). The Notebook card and panel are gone.
   opening a store for the first time waits briefly for its room to catch up before writing.
   Each change logs its author, a one-line summary, the text before (clipped) and the doc
   version before it, so Undo restores exactly; the log keeps 300 entries.
+  A run's `view` of a file, or a `search` that returns it, marks the file read
+  (`memoryReads`: path → time, at most once an hour per file, one commit per store per call;
+  `MemoryFile.lastReadAt`). It is no change: no log entry, no new `updatedAt`, no pass
+  trigger, and the prompt never shows file metadata. Consolidation passes' reads don't count.
 - **Who sees what** is resolved per call from the chat row (`memory/access.rs`), like the
   workspace tools: sessions `/you` and `/project`; subagents also `/role` when their profile
   says `memory: user|project`; workspace threads `/you`, `/workspace` and read-only
@@ -267,7 +277,12 @@ calls them). The Notebook card and panel are gone.
   hour after that (`MemoryPass.retries`, `retryAt`), then at the next nightly hour; not
   one that ran out its two hours. The next pass reads from where the failed one began
   (`since`). Settings › Memory marks the store's row "last pass failed" and its page says
-  why and when it tries again. Undoing a pass
+  why and when it tries again. A write over the target (§2) asks for a reclaim
+  (`reclaimRequestedAt`; one at a time, none beside a running pass, at most one an hour):
+  a pass marked `reclaim` that reads no conversations, so the next consolidation's window and
+  the nightly pass are unchanged; Run now or the nightly pass, when due, answers the request
+  instead and is told to end under the target. Which writes get the reserve is decided in one
+  place (`check_limits`): a consolidation author's (a pass chat) never. Undoing a pass
   (once it has ended) puts back only the files it changed. Before any device has made the
   You store, the user's device with the lowest id runs its pass.
 - **Migration**: at start, each workspace host folds its notebook into `/MEMORY.md` under

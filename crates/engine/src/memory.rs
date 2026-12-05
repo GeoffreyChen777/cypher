@@ -334,7 +334,15 @@ impl Memory {
     ) -> Result<Written, EngineError> {
         let store_id = self.store_id(&root.scope);
         let planned = plan(store)?;
-        check_limits(store, &planned)?;
+        let fit = match check_limits(store, &planned, Room::of(&reader.author)) {
+            Ok(fit) => fit,
+            Err(refused) => {
+                if refused.reclaim {
+                    self.request_reclaim(&root.scope, &store_id);
+                }
+                return Err(refused.into());
+            }
+        };
         if let Some(text) = &planned.text {
             let (_, secrets) = crate::bots::scrub_secrets(text);
             if secrets > 0 {
@@ -409,7 +417,47 @@ impl Memory {
         store.commit();
         self.sync_row(&root.scope, &store_id, store);
         self.note_activity(root, &format!("{summary}: {shown}"), reader);
-        Ok(Written::Applied(format!("{summary}: {shown}.")))
+        let mut answer = format!("{summary}: {shown}.");
+        // Over the target: saved all the same, and tidied in the
+        // background; the run is told in a quiet line.
+        if let Fit::OverTarget { bytes, files } = fit {
+            self.request_reclaim(&root.scope, &store_id);
+            answer.push('\n');
+            answer.push_str(&over_target_note(bytes, files));
+        }
+        Ok(Written::Applied(answer))
+    }
+
+    /// Ask the store's host for a reclaim pass, at once and whatever the
+    /// consolidation setting (it is capacity housekeeping, not
+    /// consolidation): unless one is asked for or running already, so a
+    /// burst of writes over the target asks once.
+    fn request_reclaim(&self, scope: &MemoryScope, store_id: &str) {
+        let row = match self.row(store_id) {
+            Some(row) => row,
+            None => match self.ensure_row(scope) {
+                Ok(row) => row,
+                Err(err) => {
+                    tracing::warn!(store = %store_id, error = %err, "memory reclaim not asked for");
+                    return;
+                }
+            },
+        };
+        if row.reclaim_outstanding() {
+            return;
+        }
+        let mut row = row;
+        row.reclaim_requested_at = Some(p::now_ms());
+        match self.put_row_fields(&row, &["reclaimRequestedAt"]) {
+            Ok(()) => {
+                tracing::info!(store = %store_id, bytes = row.bytes, files = row.files,
+                    "memory over its target: reclaim asked for");
+                self.wake_passes();
+            }
+            Err(err) => {
+                tracing::warn!(store = %store_id, error = %err, "memory reclaim not asked for")
+            }
+        }
     }
 
     /// What untrusted content `reader`, or a parent it was spawned from,
@@ -971,41 +1019,174 @@ fn user_key(org: &str, user: &str) -> String {
     digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
-/// Refuse a write past the store's limits (said, never cut silently).
-fn check_limits(store: &StoreDoc, planned: &Planned) -> Result<(), EngineError> {
-    let Some(text) = &planned.text else {
-        return Ok(());
-    };
-    if text.len() > p::MEMORY_FILE_MAX {
-        return Err(EngineError::Other(format!(
-            "{} would be {} KB; a memory file holds at most {} KB. Split it into topic files.",
-            planned.path,
-            text.len() / 1024,
-            p::MEMORY_FILE_MAX / 1024
-        )));
+/// How far a write may take a store ([`p::MEMORY_STORE_TARGET`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Room {
+    /// A background pass: up to the target, never past it. It is what
+    /// makes room, so it may not use the reserve.
+    Target,
+    /// A run someone waits on (a session, a workspace thread, the owner in
+    /// the app): into the reserve above the target, so it never stops to
+    /// tidy; going over asks for a reclaim pass instead.
+    Reserve,
+}
+
+impl Room {
+    /// The room `author`'s writes get: a consolidation pass's (a hidden
+    /// pass chat writes as one) only the target, anyone else's the reserve.
+    fn of(author: &MemoryAuthor) -> Self {
+        match author {
+            MemoryAuthor::Consolidation { .. } => Self::Target,
+            _ => Self::Reserve,
+        }
     }
+}
+
+/// Where a write that fits leaves the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fit {
+    Under,
+    /// Over its target, within the reserve: saved, and a reclaim is asked
+    /// for. The store's size and files after the write.
+    OverTarget {
+        bytes: usize,
+        files: usize,
+    },
+}
+
+/// A write past the limits: what the run is told, and whether the store
+/// needs a reclaim pass for it.
+#[derive(Debug)]
+struct Refused {
+    message: String,
+    reclaim: bool,
+}
+
+impl From<Refused> for EngineError {
+    fn from(refused: Refused) -> Self {
+        EngineError::Other(refused.message)
+    }
+}
+
+/// The note on a saved write that left the store over its target: quiet,
+/// and nothing to act on, so the run doesn't start tidying.
+fn over_target_note(bytes: usize, files: usize) -> String {
+    let over = if bytes > p::MEMORY_STORE_TARGET {
+        format!(
+            "Memory is now {} KB, over its {} KB target",
+            bytes / 1024,
+            p::MEMORY_STORE_TARGET / 1024
+        )
+    } else {
+        format!(
+            "Memory now has {files} files, over its target of {}",
+            p::MEMORY_FILES_TARGET
+        )
+    };
+    format!(
+        "({over}; a background pass will tidy it. Nothing to do here: carry on and keep saving \
+         as usual.)"
+    )
+}
+
+/// Check a write against the store's limits (said, never cut silently).
+/// A write that doesn't make the store bigger, or add a file, always fits,
+/// so a store over its limits can still be edited down. `room`: how far
+/// past the target it may go ([`Room`]).
+fn check_limits(store: &StoreDoc, planned: &Planned, room: Room) -> Result<Fit, Refused> {
+    let refused = |message: String, reclaim: bool| Refused { message, reclaim };
     let files = store.files_list();
+    let bytes_now: usize = files.iter().map(|f| f.text.len()).sum();
     let others: usize = files
         .iter()
         .filter(|f| f.path != planned.path && Some(&f.path) != planned.from.as_ref())
         .map(|f| f.text.len())
         .sum();
-    if others + text.len() > p::MEMORY_STORE_MAX {
-        return Err(EngineError::Other(format!(
-            "This memory would hold {} KB; it holds at most {} KB. Remove or merge what is stale \
-             first.",
-            (others + text.len()) / 1024,
-            p::MEMORY_STORE_MAX / 1024
-        )));
+    let Some(text) = &planned.text else {
+        // A delete only makes room.
+        return Ok(Fit::Under);
+    };
+    if text.len() > p::MEMORY_FILE_MAX {
+        return Err(refused(
+            format!(
+                "{} would be {} KB; a memory file holds at most {} KB. Split it into topic files.",
+                planned.path,
+                text.len() / 1024,
+                p::MEMORY_FILE_MAX / 1024
+            ),
+            false,
+        ));
     }
-    let new_file = !files.iter().any(|f| f.path == planned.path);
-    if new_file && planned.from.is_none() && files.len() >= p::MEMORY_FILES_MAX {
-        return Err(EngineError::Other(format!(
-            "This memory already has {} files, its most. Merge some first.",
-            p::MEMORY_FILES_MAX
-        )));
+    let bytes = others + text.len();
+    let new_file = planned.from.is_none() && !files.iter().any(|f| f.path == planned.path);
+    let count = files.len() + usize::from(new_file);
+    let grows = bytes > bytes_now;
+    let (bytes_max, files_max) = match room {
+        Room::Target => (p::MEMORY_STORE_TARGET, p::MEMORY_FILES_TARGET),
+        Room::Reserve => (
+            p::MEMORY_STORE_TARGET + p::MEMORY_STORE_RESERVE,
+            p::MEMORY_FILES_TARGET + p::MEMORY_FILES_RESERVE,
+        ),
+    };
+    let too_big = grows && bytes > bytes_max;
+    let too_many = new_file && count > files_max;
+    match room {
+        Room::Target if too_big => {
+            return Err(refused(
+                format!(
+                    "This memory would hold {} KB, over its {} KB target, which a pass must \
+                     leave it under. Fold, shorten or remove what is stale first.",
+                    bytes / 1024,
+                    p::MEMORY_STORE_TARGET / 1024
+                ),
+                false,
+            ));
+        }
+        Room::Target if too_many => {
+            return Err(refused(
+                format!(
+                    "This memory has {} files, its target, which a pass must not go past. Merge \
+                     some first, or add this to a file there is.",
+                    files.len()
+                ),
+                false,
+            ));
+        }
+        Room::Reserve if too_big => {
+            return Err(refused(
+                format!(
+                    "Not saved: memory is full for now (this would make it {} KB; {} KB is the \
+                     most until it is tidied). A background pass has been asked to tidy it; \
+                     save this again later. Don't delete or merge notes to make room.",
+                    bytes / 1024,
+                    bytes_max / 1024
+                ),
+                true,
+            ));
+        }
+        Room::Reserve if too_many => {
+            return Err(refused(
+                format!(
+                    "Not saved: memory has {} files, the most until it is tidied. A background \
+                     pass has been asked to tidy it; save this again later, or add it to a file \
+                     there is. Don't delete or merge notes to make room.",
+                    files.len()
+                ),
+                true,
+            ));
+        }
+        _ => {}
     }
-    Ok(())
+    let over =
+        (grows && bytes > p::MEMORY_STORE_TARGET) || (new_file && count > p::MEMORY_FILES_TARGET);
+    Ok(if over {
+        Fit::OverTarget {
+            bytes,
+            files: count,
+        }
+    } else {
+        Fit::Under
+    })
 }
 
 /// Apply `planned` and log it; the log line's summary.
