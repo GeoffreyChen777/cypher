@@ -1297,7 +1297,8 @@ others get the `state` they got before. A socket declaring both `trust` and `e2e
 `{t:"trust", length, e2e}` frames for chain **and** key changes; a `trust`-only socket
 still gets `{t:"trust", length}` for chain growth only.
 
-**Switch.** `wrangler.jsonc` `vars.E2E_NEW_CHATS = "off"`; anything but `manual` /
+**Switch.** `wrangler.jsonc` `vars.E2E_NEW_CHATS` (`"off"` as built; `"manual"` in production
+since 2026-12-05); anything but `manual` /
 `auto` reads as `off`. Locally: `npm run dev -- --var E2E_NEW_CHATS:manual` (the dev
 script already passes `--var AUTH_MODE:dev`; [Local Edge](../development/local-edge.md)
 needs no change).
