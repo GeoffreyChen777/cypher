@@ -6,9 +6,10 @@
  *
  * Safety rule: a candidate is `orphan` only when its owner is known, every
  * registry room of that owner was read, none of them has the chat live or
- * waiting for its deferred wipe, and the data has been idle for the idle
- * window. Everything else is `live`, `pending-wipe` or `unverified`, and
- * only `orphan` is ever deleted.
+ * waiting for its deferred wipe, no row of theirs of another room-owning kind
+ * owns it (registry/room-owners.ts: a memory store, its archive), and the
+ * data has been idle for the idle window. Everything else is `live`,
+ * `pending-wipe` or `unverified`, and only `orphan` is ever deleted.
  */
 import { ID_RE } from "../identifiers";
 
@@ -160,6 +161,9 @@ export interface RegistryChats {
   wipes: Record<string, string>;
   /** The room already ran its one-time backfill (`chatWipeBackfill`). */
   backfilled?: boolean;
+  /** Doc ids owned by rows of the other room-owning kinds (`kept` in
+   * registry/room-owners.ts), live or tombstoned, by kind. */
+  rooms?: Record<string, string[]>;
 }
 
 /** Everything one owner's registries say about their chats. */
@@ -174,12 +178,20 @@ export interface OwnerChats {
   unqueued: Set<string>;
   /** Registries (by org) holding such tombstones. */
   unqueuedOrgs: string[];
+  /** doc id → the kind of the non-chat row that owns its rooms. Never
+   * deleted by the sweep, whatever the row's state. */
+  kept: Map<string, string>;
 }
 
 export const mergeRegistries = (views: { org: string; chats: RegistryChats }[]): OwnerChats => {
-  const out: OwnerChats = { orgs: [], live: new Set(), deleted: new Set(), wipes: new Map(), unqueued: new Set(), unqueuedOrgs: [] };
+  const out: OwnerChats = {
+    orgs: [], live: new Set(), deleted: new Set(), wipes: new Map(), unqueued: new Set(), unqueuedOrgs: [], kept: new Map()
+  };
   for (const { org, chats } of views) {
     out.orgs.push(org);
+    for (const [kind, ids] of Object.entries(chats.rooms ?? {})) {
+      for (const id of ids) if (!out.kept.has(id)) out.kept.set(id, kind);
+    }
     for (const id of chats.live) out.live.add(id);
     for (const id of chats.deleted) out.deleted.add(id);
     for (const [id, state] of Object.entries(chats.wipes)) {
@@ -202,6 +214,8 @@ export const mergeRegistries = (views: { org: string; chats: RegistryChats }[]):
 export type ChatStatus = "live" | "pending-wipe" | "gone";
 
 export const chatStatus = (owner: OwnerChats, chatId: string): ChatStatus => {
+  // A memory store's (or another kept kind's) room: nothing here deletes it.
+  if (owner.kept.has(chatId)) return "live";
   if (owner.live.has(chatId)) return "live";
   if (owner.wipes.get(chatId) === "pending") return "pending-wipe";
   // A tombstone the room's pending backfill will queue (its next authed
@@ -212,27 +226,33 @@ export const chatStatus = (owner: OwnerChats, chatId: string): ChatStatus => {
   return "gone";
 };
 
-/** Every chat id the owner's registries know of (for DO id matching). */
-export const knownChatIds = (owner: OwnerChats): Set<string> =>
-  new Set([...owner.live, ...owner.deleted, ...owner.wipes.keys()]);
+/** Every doc id the owner's registries know of (for DO id matching): their
+ * chats and the docs of every other room-owning row. */
+export const knownDocIds = (owner: OwnerChats): Set<string> =>
+  new Set([...owner.live, ...owner.deleted, ...owner.wipes.keys(), ...owner.kept.keys()]);
 
 export interface Verdict {
   category: Category;
   reason?: UnverifiedReason;
+  /** The doc id: a chat's, or a kept room's. */
   chatId?: string;
+  /** Set when the doc belongs to a non-chat row (`memoryStores`). */
+  roomKind?: string;
 }
 
-/** Classify a candidate whose chat id is known (tool blobs, legacy). */
+/** Classify a candidate whose doc id is known (tool blobs, legacy). */
 export const classifyChat = (owner: OwnerChats, chatId: string, idle: boolean): Verdict => {
+  const roomKind = owner.kept.get(chatId);
+  if (roomKind !== undefined) return { category: "live", chatId, roomKind };
   const status = chatStatus(owner, chatId);
   if (status === "live") return { category: "live", chatId };
   if (status === "pending-wipe") return { category: "pending-wipe", chatId };
   return idle ? { category: "orphan", chatId } : { category: "unverified", reason: "recent-activity", chatId };
 };
 
-/** Classify a ChatRoom by DO id: `chatIdOf` maps the owner's known chat ids
- * through the route's `idFromName`. No match = no chat of the owner's uses
- * this room. */
+/** Classify a ChatRoom by DO id: `chatIdOf` maps the owner's known doc ids
+ * through the route's `idFromName`. No match = no chat or other room-owning
+ * row of the owner's uses this room. */
 export const classifyRoom = (owner: OwnerChats, doId: string, chatIdOf: Map<string, string>, idle: boolean): Verdict => {
   const chatId = chatIdOf.get(doId);
   if (chatId !== undefined) return classifyChat(owner, chatId, idle);

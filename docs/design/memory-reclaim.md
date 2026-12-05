@@ -213,8 +213,10 @@ device's writes fill the reserve and are then refused until the host updates. An
 moves as deletes). Undoing a new pass from an older app's engine puts the notes back into the
 store but leaves their archive copies (a duplicate, nothing lost).
 
-**Before any operator runs the orphan sweep's delete** (`docs/operations/orphan-sweep.md`):
-it treats a ChatRoom no registry `chats` row maps to as an orphan once idle 30 days, and
-memory store rooms (`mem-…`) have never been `chats` rows; archive rooms (`mem-…-archive`),
-written only by reclaims, are idle most of the time. `GET /internal/chats` needs to report
-the `memoryStores` row ids and each id's archive id as live first.
+**The orphan sweep** (`docs/operations/orphan-sweep.md`) treated a ChatRoom no registry
+`chats` row maps to as an orphan once idle 30 days, and memory store rooms (`mem-…`) have
+never been `chats` rows; archive rooms (`mem-…-archive`), written only by reclaims, are idle
+most of the time. Fixed on `cypher/sweep-rooms`: `GET /internal/chats` reports every
+`memoryStores` row's store and archive ids, and the sweep keeps them, from the shared
+room-owner table ([cloud-delete §5.1](cloud-delete.md#51-rooms-that-are-not-chats)). An
+Edge without that fix must not run the sweep's delete.

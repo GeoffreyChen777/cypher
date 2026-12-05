@@ -14,10 +14,13 @@
  *   `meta.owner`, or the user segment of a `blob/` key;
  * - the owner's registry rooms are `reg1/{org}/{owner}` for every org the
  *   owner has (WorkOS memberships of any status ∪ the owner's TrustRoom
- *   subscribers), each asked for its live/tombstoned chats and wipe states.
+ *   subscribers), each asked for its live/tombstoned chats and wipe states,
+ *   and for the docs its other room-owning rows own (registry/room-owners.ts:
+ *   memory stores and their archives), which are never deleted.
  *
  * A candidate is deleted only when all of that succeeded, no registry has the
- * chat live or waiting for its wipe, and it has been idle for the idle window
+ * chat live or waiting for its wipe, no other registry row owns it, and it
+ * has been idle for the idle window
  * (orphan-sweep-core.ts). Delete mode acts only on the orphans a dry-run page
  * listed, re-verifying each one first; the ChatRoom re-checks the idle window
  * itself inside the wipe.
@@ -44,7 +47,7 @@ import {
   emptyTallies,
   encodeCursor,
   idleCutoff,
-  knownChatIds,
+  knownDocIds,
   MAX_REPORT_AGE_MS,
   mergeRegistries,
   newRunId,
@@ -205,11 +208,12 @@ class Owners {
     const chatIdOf = () => {
       if (!map) {
         map = new Map();
-        for (const chatId of knownChatIds(chats)) {
-          // Both rooms of a chat (docs/design/e2e-chats.md §5.4): its plaintext
-          // room or stub and its encrypted room are ChatRooms in this namespace.
-          if (!ID_RE.test(chatId)) continue;
-          for (const prefix of CHAT_ROOM_PREFIXES) map.set(chatRoomId(this.env.CHAT_ROOMS, chatId, prefix).toString(), chatId);
+        for (const docId of knownDocIds(chats)) {
+          // Both rooms of a doc (docs/design/e2e-chats.md §5.4): its plaintext
+          // room or stub and its encrypted room are ChatRooms in this
+          // namespace — a chat's, and a memory store's alike.
+          if (!ID_RE.test(docId)) continue;
+          for (const prefix of CHAT_ROOM_PREFIXES) map.set(chatRoomId(this.env.CHAT_ROOMS, docId, prefix).toString(), docId);
         }
       }
       return map;
@@ -225,7 +229,10 @@ export interface Entry {
   /** chat2: ChatRoom DO id; tool-blobs: `blob/{user}/{chat}/`; legacy: chat id. */
   id: string;
   owner?: string | null;
+  /** The doc id: a chat's, or (with `roomKind`) another row's doc. */
   chatId?: string;
+  /** The kind of the non-chat row owning the doc (`memoryStores`). */
+  roomKind?: string;
   doBytes: number;
   r2Bytes: number;
   /** R2 keys this candidate owns; only orphans list them in full. */
@@ -304,7 +311,8 @@ const fromVerdict = (base: Omit<Entry, "category">, verdict: Verdict): Entry => 
   ...base,
   category: verdict.category,
   ...(verdict.reason ? { reason: verdict.reason } : {}),
-  ...(verdict.chatId ? { chatId: verdict.chatId } : {})
+  ...(verdict.chatId ? { chatId: verdict.chatId } : {}),
+  ...(verdict.roomKind ? { roomKind: verdict.roomKind } : {})
 });
 
 interface Ctx {

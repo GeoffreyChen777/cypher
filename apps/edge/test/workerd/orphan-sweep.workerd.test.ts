@@ -90,7 +90,8 @@ const ORGS: Record<string, string[] | "error"> = {
   carol: "error",
   dave: [],
   erin: [],
-  frank: ["o1"]
+  frank: ["o1"],
+  gina: ["o1"]
 };
 const deps = (extra: Partial<SweepDeps> = {}): SweepDeps => ({
   orgSources: [
@@ -377,6 +378,62 @@ describe("orphan sweep", () => {
     expect(answer.counts.orphan!.count).toBe(2);
     expect(answer.done).toBe(true);
     expect(answer.remaining).toBeUndefined();
+  });
+
+  it("never orphans a memory store's room or its archive's, live or tombstoned, in chat2 and legacy", async () => {
+    // gina is idle: one chat, a live project store, a tombstoned user store,
+    // and one room no row of hers owns.
+    const store = (id: string, scope: Record<string, string>): Op =>
+      ({ kind: "memoryStores", id, op: "upsert", set: { id, scope } as Op["set"], hlc: hlc() });
+    await push("o1", "gina", [upsert("g-live"), store("mem-p-g1", { kind: "project", spaceId: "g1" }), store("mem-u-g2", { kind: "you" })]);
+    await push("o1", "gina", [{ kind: "memoryStores", id: "mem-u-g2", op: "delete", hlc: hlc() }]);
+    const memory = ["mem-p-g1", "mem-p-g1-archive", "mem-u-g2", "mem-u-g2-archive"];
+    for (const id of ["g-live", ...memory, "g-unknown"]) {
+      await seedRoom(id, "gina");
+      await env.BLOBS.put(chatR2Keys.legacyBackup(id), "loro");
+    }
+
+    // The registry reports the stores' doc ids apart from its chats.
+    const read = await registry("o1", "gina").fetch("https://registry/internal/chats");
+    const chats = (await read.json()) as { live: string[]; deleted: string[]; rooms: Record<string, string[]> };
+    expect(chats.live).toEqual(["g-live"]);
+    expect(chats.deleted).toEqual([]);
+    expect(chats.rooms).toEqual({ memoryStores: memory });
+
+    // chat2, by DO id: the four memory rooms are live, the unknown one an orphan.
+    const ids = [...memory, "g-unknown"].map(doId);
+    const scan = await runSweep({ family: "chat2", ids }, sweepEnv, deps());
+    const answer = (await scan.json()) as ScanAnswer;
+    expect(answer.counts.live!.count).toBe(4);
+    expect(answer.counts.orphan!.count).toBe(1);
+    const page = await readPage(answer.report);
+    expect(page.orphans.map((o) => o.id)).toEqual([doId("g-unknown")]);
+
+    // legacy, by doc id: the same.
+    const legacy = await dryRun("legacy");
+    const listed: Record<string, string[]> = { orphans: [], pendingWipe: [], unverified: [] };
+    for (const a of legacy) {
+      const p = await readPage(a.report);
+      listed.orphans!.push(...p.orphans.map((o) => o.id));
+      listed.pendingWipe!.push(...p.pendingWipe.map((o) => o.id));
+      listed.unverified!.push(...p.unverified.map((o) => o.id));
+    }
+    expect(listed.orphans).toContain("g-unknown");
+    for (const id of ["g-live", ...memory]) {
+      for (const ids of Object.values(listed)) expect(ids).not.toContain(id);
+    }
+
+    // Deleting both runs' pages (the runbook's order) removes the unknown
+    // room only.
+    await deleteRun("legacy", legacy[0]!.runId, legacy.map((a) => a.page));
+    await deleteRun("chat2", answer.runId, [answer.page]);
+    expect(await roomRows("g-unknown")).toBe(0);
+    expect(await exists(chatR2Keys.legacyBackup("g-unknown"))).toBe(false);
+    for (const id of ["g-live", ...memory]) {
+      expect(await roomRows(id)).toBe(2);
+      expect(await exists(chatR2Keys.backup(doId(id)))).toBe(true);
+      expect(await exists(chatR2Keys.legacyBackup(id))).toBe(true);
+    }
   });
 
   it("refuses the endpoint without the secret and its internal reads from clients", async () => {

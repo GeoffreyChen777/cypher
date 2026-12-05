@@ -1,0 +1,189 @@
+{
+  "about": [
+    "Which registry row kinds own sync rooms in the Edge's ChatRoom namespace, and the doc ids a row's rooms are named by (docs/design/cloud-delete.md §5.1). Every doc id has one ChatRoom per entry of roomPrefixes: `<prefix>/<doc id>` (the plaintext room or stub, and the encrypted room).",
+    "kinds: {kind, lifecycle, docs}. A doc rule {maxChars?, suffix?} names one doc id from the row id: its first maxChars characters (Unicode scalar values; absent = all of it), then suffix (absent = none). `{}` is the row id itself.",
+    "lifecycle `chat`: the row's rooms follow the chat lifecycle (live, tombstoned, deferred wipe; only `chats`). lifecycle `kept`: every row of the kind, live or tombstoned, keeps its rooms; the orphan sweep never deletes them.",
+    "notRoomOwning: every other registry row kind the engine declares. A kind in neither list fails the Rust test; a room-owning kind missing from `kinds` is not known to the orphan sweep, so its rooms would read as orphans.",
+    "docIds: {name, kind, id, docIds}: the doc ids a row of `kind` with `id` owns, in rule order (none for a kind that owns no room). memoryScopes: {scope, userKey, storeId, archiveId}: a memory store's id and its archive's id as the engine names them (crates/proto/src/memory.rs); storeId is the memoryStores row id, archiveId its second doc id."
+  ],
+  "roomPrefixes": [
+    "chat2",
+    "e2e1"
+  ],
+  "kinds": [
+    {
+      "kind": "chats",
+      "lifecycle": "chat",
+      "docs": [
+        {}
+      ]
+    },
+    {
+      "kind": "memoryStores",
+      "lifecycle": "kept",
+      "docs": [
+        {},
+        {
+          "maxChars": 120,
+          "suffix": "-archive"
+        }
+      ]
+    }
+  ],
+  "notRoomOwning": [
+    "botActivity",
+    "botApprovals",
+    "botConnections",
+    "botDecisions",
+    "botExchanges",
+    "botInvites",
+    "botNotes",
+    "botRoutines",
+    "botSegments",
+    "botShortcuts",
+    "botWork",
+    "bots",
+    "customCommands",
+    "devices",
+    "sessions",
+    "spaces"
+  ],
+  "docIds": [
+    {
+      "name": "a chat owns the room named by its id",
+      "kind": "chats",
+      "id": "7b0c8e1e-2f43-4d7b-9a51-0d6c1f3e2a90",
+      "docIds": [
+        "7b0c8e1e-2f43-4d7b-9a51-0d6c1f3e2a90"
+      ]
+    },
+    {
+      "name": "a store owns its own room and its archive's",
+      "kind": "memoryStores",
+      "id": "mem-p-6f1c",
+      "docIds": [
+        "mem-p-6f1c",
+        "mem-p-6f1c-archive"
+      ]
+    },
+    {
+      "name": "a user-level store",
+      "kind": "memoryStores",
+      "id": "mem-u-ab12",
+      "docIds": [
+        "mem-u-ab12",
+        "mem-u-ab12-archive"
+      ]
+    },
+    {
+      "name": "a workspace store",
+      "kind": "memoryStores",
+      "id": "mem-w-b-1",
+      "docIds": [
+        "mem-w-b-1",
+        "mem-w-b-1-archive"
+      ]
+    },
+    {
+      "name": "a store id at the 128-character cap: its archive keeps 120 characters",
+      "kind": "memoryStores",
+      "id": "mem-rp-ssssssssssssssssssssssssssssssssssss-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "docIds": [
+        "mem-rp-ssssssssssssssssssssssssssssssssssss-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "mem-rp-ssssssssssssssssssssssssssssssssssss-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-archive"
+      ]
+    },
+    {
+      "name": "characters, not bytes, are counted",
+      "kind": "memoryStores",
+      "id": "mem-p-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaéé",
+      "docIds": [
+        "mem-p-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaéé",
+        "mem-p-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaé-archive"
+      ]
+    },
+    {
+      "name": "a workspace row owns no room (its chat is a chats row)",
+      "kind": "bots",
+      "id": "b-1",
+      "docIds": []
+    },
+    {
+      "name": "a session row owns no room (it shares its chat's id)",
+      "kind": "sessions",
+      "id": "7b0c8e1e-2f43-4d7b-9a51-0d6c1f3e2a90",
+      "docIds": []
+    },
+    {
+      "name": "a kind nobody declared owns no room",
+      "kind": "somethingNew",
+      "id": "x-1",
+      "docIds": []
+    }
+  ],
+  "memoryScopes": [
+    {
+      "scope": {
+        "kind": "you"
+      },
+      "userKey": "ab12",
+      "storeId": "mem-u-ab12",
+      "archiveId": "mem-u-ab12-archive"
+    },
+    {
+      "scope": {
+        "kind": "project",
+        "spaceId": "6f1c"
+      },
+      "userKey": "ab12",
+      "storeId": "mem-p-6f1c",
+      "archiveId": "mem-p-6f1c-archive"
+    },
+    {
+      "scope": {
+        "kind": "workspace",
+        "botId": "b-1"
+      },
+      "userKey": "ab12",
+      "storeId": "mem-w-b-1",
+      "archiveId": "mem-w-b-1-archive"
+    },
+    {
+      "scope": {
+        "kind": "role",
+        "agent": "code reviewer"
+      },
+      "userKey": "ab12",
+      "storeId": "mem-r-ab12-code_reviewer",
+      "archiveId": "mem-r-ab12-code_reviewer-archive"
+    },
+    {
+      "scope": {
+        "kind": "role",
+        "agent": "planner",
+        "spaceId": "6f1c"
+      },
+      "userKey": "ab12",
+      "storeId": "mem-rp-6f1c-planner",
+      "archiveId": "mem-rp-6f1c-planner-archive"
+    },
+    {
+      "scope": {
+        "kind": "role",
+        "agent": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      },
+      "userKey": "ab12",
+      "storeId": "mem-r-ab12-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "archiveId": "mem-r-ab12-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-archive"
+    },
+    {
+      "scope": {
+        "kind": "project",
+        "spaceId": "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp"
+      },
+      "userKey": "ab12",
+      "storeId": "mem-p-pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp",
+      "archiveId": "mem-p-pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp-archive"
+    }
+  ]
+}
