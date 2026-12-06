@@ -34,10 +34,29 @@ private struct NavigationChromeFixture: View {
 
 @MainActor
 final class NavigationChromeTests: XCTestCase {
+    /// Waits for `condition`; a timeout reports where UIKit and the path were.
     private func settle(
+        _ nav: UINavigationController? = nil, _ driver: NavigationDriver? = nil,
         file: StaticString = #filePath, line: UInt = #line, _ condition: @MainActor () -> Bool
     ) async throws {
-        try await waitUntil("the navigation to settle", file: file, line: line, condition)
+        try await waitUntil(
+            "the navigation to settle (controllers: \(nav?.viewControllers.count ?? -1), "
+                + "in transition: \(nav?.transitionCoordinator != nil), path: \(driver?.path ?? []))",
+            file: file, line: line, condition)
+    }
+
+    /// Settles a transition, then lets SwiftUI's own write of the path land:
+    /// it records the finished transition in the frame UIKit reports it done,
+    /// and a path change in that same frame is dropped, leaving the stack on
+    /// screen and the path apart for good (CI, 4 times).
+    private func settleTransition(
+        _ nav: UINavigationController, _ driver: NavigationDriver, controllers: Int,
+        file: StaticString = #filePath, line: UInt = #line
+    ) async throws {
+        try await settle(nav, driver, file: file, line: line) {
+            nav.viewControllers.count == controllers && nav.transitionCoordinator == nil
+        }
+        await nextFrames()
     }
 
     func testSessionTitlesStayOutOfBackButtonGroupAcrossAnimatedPushAndPop() async throws {
@@ -52,12 +71,12 @@ final class NavigationChromeTests: XCTestCase {
         try await settle { navigationController(in: host) != nil }
         let nav = try XCTUnwrap(navigationController(in: host))
         driver.path = [.space("space-cypher")]
-        try await settle { nav.viewControllers.count == 2 && nav.transitionCoordinator == nil }
+        try await settleTransition(nav, driver, controllers: 2)
         let project = try XCTUnwrap(nav.topViewController)
 
         for destination: Route in [.chat("chat-tabs"), .newSession(spaceId: "space-cypher")] {
             withAnimation { driver.path.append(destination) }
-            try await settle { nav.viewControllers.count == 3 && nav.transitionCoordinator == nil }
+            try await settleTransition(nav, driver, controllers: 3)
             let item = try XCTUnwrap(nav.navigationBar.topItem)
             XCTAssertEqual(
                 item.leftBarButtonItems?.count ?? 0, 0,
@@ -70,7 +89,7 @@ final class NavigationChromeTests: XCTestCase {
             XCTAssertNotNil(nav.interactivePopGestureRecognizer)
 
             withAnimation { driver.path.removeLast() }
-            try await settle { nav.viewControllers.count == 2 && nav.transitionCoordinator == nil }
+            try await settleTransition(nav, driver, controllers: 2)
             XCTAssertTrue(nav.topViewController === project)
             let restored = try XCTUnwrap(nav.navigationBar.topItem)
             XCTAssertEqual(restored.leftBarButtonItems?.count ?? 0, 0)
@@ -90,11 +109,11 @@ final class NavigationChromeTests: XCTestCase {
         let nav = try XCTUnwrap(navigationController(in: host))
 
         driver.path = SessionNavigation.openingNotification("chat-tabs", in: [])
-        try await settle { nav.viewControllers.count == 2 && nav.transitionCoordinator == nil }
+        try await settleTransition(nav, driver, controllers: 2)
         XCTAssertEqual(driver.path, [.chat("chat-tabs")])
 
         driver.path = SessionNavigation.openingNotification("chat-tabs", in: driver.path)
-        try await settle { nav.viewControllers.count == 2 && nav.transitionCoordinator == nil }
+        try await settleTransition(nav, driver, controllers: 2)
         XCTAssertEqual(nav.viewControllers.count, 2)
         XCTAssertEqual(driver.path, [.chat("chat-tabs")])
     }

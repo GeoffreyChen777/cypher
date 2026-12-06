@@ -226,6 +226,20 @@ with `-test-iterations` locally only, never in CI).
   `sleep` (`crates/engine/tests/it/turns/uploads_and_titles.rs:257`) with a wait
   for the second run's titling to have finished (an event or counter), not a
   sleep. Prove: before, the injected pause fails 100 %; after, passes.
+
+  *Fix & evidence (step 2).* The title is written by
+  `WorkspaceHost::rename_chat_if_untitled` (check and write in one registry
+  mutation), and the worktree branch is renamed only after that write won, so
+  the branch follows the title the chat really has. `TitleGenerator` keeps one
+  generation per chat in flight (`InFlight` claim, released on drop); a second
+  trigger while one runs is a no-op, a later one (the Done-time retry) runs.
+  `settled_calls()` counts finished `maybe_generate` calls; the e2e test waits
+  for all four triggers of its two runs to settle instead of sleeping 400 ms.
+  Regression `session::titles::tests::a_rename_between_the_check_and_the_write_wins`
+  (a `cfg(test)` hook pauses the titler between its re-check and its write; the
+  user renames in the pause): without the fix it failed 1/1 with the CI value
+  (`left: Some("Chosen Model Title")`, `right: Some("My Custom Name")`); with
+  it, passes. `one_generation_per_chat_at_a_time` covers the in-flight claim.
 - **F2-2 Whole-row writes from stale reads.** Same class as F2-1 and as
   `delete_routine`: `WorkspaceHost::set_chat_activity`
   (`crates/engine/src/host/workspace_host/entities.rs:216-235`) reads the chat,
@@ -264,9 +278,78 @@ with `-test-iterations` locally only, never in CI).
   `pi-runtime/**/*.test.mjs` and 5 in `apps/edge/test/workerd/`: replace waits for
   "long enough" with awaiting the event or `node:test` mock timers
   (`mock.timers`) / vitest fake timers where the code under test owns the timer.
+
+  *Fix & evidence (step 2).* Every audited site in the suites CI runs is
+  converted; no wait in them depends on time passing any more.
+  - Mechanism: `pi-runtime/test-support/waits.mjs` (not shipped: the packaging
+    copies explicit paths). The fakes `bump()` at every boundary they own (a
+    frame written, a prompt pushed, an engine call, a sidecar entry, an SDK
+    message the driver has finished with — a "processed up to X" marker) and
+    `until(check)` re-checks after each bump. "Nothing happened" asserts get a
+    barrier: `drain()` (one event-loop turn, used only where the path has no
+    timer or I/O of its own) or a later marker through the same channel. Edge:
+    the same `until`/`bump` in `apps/edge/test/workerd/e2e-support.ts`, plus
+    `watchedState` (the DO's `waitUntil` work, awaited).
+  - pi-runtime: `claude-driver/outbox` (5 sites), `claude-driver/subagents` (4),
+    `tools/subagent` (5), `claude-driver/phase2b` (7 + two `tick()`s),
+    `tools/ask-user` (3), `claude-driver/driver` (3), `translation-reply` (1),
+    `features/claude-one-off` (1), `tools/subagent-host` (2),
+    `extensions/cypher-permissions` (2 waits + 3 child bodies). Product-owned
+    timers run under `mock.timers`: the driver's interrupt fallback, the
+    subagent host's run timeout and re-subscribe pause, the driver's 2 s
+    background-group watch. Real processes are awaited by their own events:
+    a killed job's death is the end of a named pipe it holds; a child's
+    environment is read after its `spawn` event. Two latent races found in the
+    tests themselves (not the product): the `/subagent-retry` test took the
+    first new event for the retry's answer, which the failure's hand-over can
+    precede; the background-kill test could kill the job before it had opened
+    its pipe. No product race found: the sleeps covered fakes and timers, and
+    `sendAndWait` registers for the reply before it queues the steer.
+  - Edge: `device-room` (the superseded socket's close: wait until the room no
+    longer lists it, then a host→client frame as the marker), `e2e-chat-room`
+    (a fourth presence as the marker), `trust-e2e` (a `probe` on the trust-only
+    socket as the marker), `trust-room` (its own poll loop gone; the retry
+    test awaits the push's `waitUntil` instead of polling SQL).
+  - Evidence: each converted file 20× in a row, 0 failures, with the machine
+    at load average 14–86 (the Rust session building); the Edge workerd files
+    20× as a set; `npm --prefix pi-runtime test` and `npm --prefix apps/edge
+    test`/`typecheck` once each.
+  - Allowlist (step 4's starting list; it can only shrink):
+    - `pi-runtime/test-support/waits.mjs:28`, `apps/edge/test/workerd/e2e-support.ts:45`:
+      the failure limit of `until` (30 s / 10 s). It never decides a passing
+      test, only how long a broken one takes to say what it waited for.
+    - `pi-runtime/claude-driver/phase2b.test.mjs` (the background-job test):
+      after the job's death, a mocked watch tick per event-loop turn until
+      launchd/init has reaped the orphan (a zombie still answers `kill 0`);
+      bounded by the same failure limit, no `setTimeout`.
+    - `pi-runtime/provider-service.test.mjs:170,174`: a real Pi RPC process is
+      re-asked for its catalog every 200 ms until its plugin answers (Pi's RPC
+      has no "plugin loaded" event), with a 20 s failure limit. Skipped
+      unless `PI_PACKAGE_DIR` is set (staged runs only).
+    - Staged suites (not in CI; need a staged Runtime, not run here):
+      failure limits at `pi-runtime/claude-driver/driver.staged.test.mjs:42`,
+      `pi-runtime/mcp-login.staged.test.mjs:138`,
+      `pi-runtime/extensions/cypher-permissions.staged.test.mjs:137`,
+      `pi-runtime/extensions/cypher-subagents.staged.test.mjs:234`; and
+      `cypher-subagents.staged.test.mjs:123/152`, the fake engine inside Pi's
+      child process polling a file every 40 ms (files are its only channel to
+      the test; no budget).
+  - Not done: `pi-runtime/extensions/cypher-subagents.staged.test.mjs:350`, a
+    300 ms "delivered once" wait, stays: it needs the staged Runtime to prove a
+    barrier and none is available here. Also seen, outside this item's audit:
+    `await tick()` (setImmediate) counting in `claude-driver/driver.test.mjs`
+    (22) and `tools/subagent-host.test.mjs` (20) is turn-counting, not time,
+    but brittle to any added await; Edge's `vi.waitFor` has a 1 s default
+    budget; and under this machine's load several unrelated Edge workerd tests
+    (canary-dump, orphan-sweep, trust-room vectors) hit vitest's 5 s per-test
+    timeout, differently on each run — CI's runners have not shown it, but it
+    is the same kind of wall-clock budget.
 - **F2-9 `cargo test` stops at the first failing binary.** Add `--no-fail-fast`
   to `stage_rust_test` (and `stage_macos_test`) in `scripts/check.sh`, so one
   flake cannot hide another failure. (Reporting only; no retry.)
+
+  *Fix (step 2).* Done: `--no-fail-fast` on both `cargo test` lines; the stage
+  still fails when any binary fails.
 
 ### Step 3 — iOS (apps/ios, including DiffRenderer)
 
@@ -312,32 +395,139 @@ with `-test-iterations` locally only, never in CI).
   by the destination) before popping, or drive without animation where the test
   only checks the bar items. If the lost pop reproduces with a real user flow
   (back tap during a push), it is a product bug: fix there.
+
+  *Fix & evidence (step 3): mechanism suspected, not reproduced locally.* The
+  CI job logs of all four failures (`target/flakes/logs/136721460887.log`,
+  `137227750017.log`, `139028014224.log`, `145838844515.log`) show SwiftUI's own
+  warnings in this test seconds before the
+  30 s timeout: `Update NavigationRequestObserver tried to update multiple
+  times per frame` and `Update NavigationAuthority bound path tried to update
+  multiple times per frame`. SwiftUI applies one write of a bound path per
+  frame; the test wrote `removeLast()` the moment UIKit reported the push done,
+  the frame in which SwiftUI writes the path back for the finished push, and a
+  dropped write leaves the stack and the path apart for good. Four injected
+  interleavings, 5 runs each, all passed locally (no warning, no lost pop): the
+  pop inside the push's `transitionCoordinator` completion, the pop from a
+  `CADisplayLink` tick at the first frame UIKit reports done, the pop
+  mid-push, and the pop one frame later. So the fix rests on the CI warning,
+  not on a local reproduction. Test fix: `settleTransition` waits for UIKit
+  and then `nextFrames()` (a `CADisplayLink`-counted frame boundary in
+  `TestSupport.swift`, an event, not a time) before the next path write; the
+  failure message now carries `viewControllers.count`, whether a transition
+  is running and `driver.path`, so a recurrence says which state it stuck in.
+  The same frame boundary replaced the 300 ms "home mounted" sleeps in
+  `NotificationNavigationTests` (a tap writes the path right after the stack's
+  first one). Product: the app writes the path programmatically on a
+  notification tap (`SessionNavigation.openingNotification`); a tap landing
+  in the frame a push completes would hit the same drop. Not reproduced, not
+  changed; noted for whoever sees a notification open nothing.
 - **F3-3 Reading position moves after it was held.**
   `testSourceVirtualizationPreservesReadingPosition…`
   (`apps/ios/CypherTests/Workspace/WorkspaceDiffWebTests.swift:600-626`): the
   anchor is restored, then later reflow frames move it (166 → 197). Fix in the
   renderer: re-anchor until layout is stable (ResizeObserver settles) and report
   "reflow done"; the test waits for that signal and asserts once.
+
+  *Fix & evidence (step 3).* Product: `updateSource` (`renderer.mjs`) pinned
+  the line once, two frames after `setOptions`, while Pierre went on measuring
+  wrapped rows over later frames, each measurement moving every row below it
+  (a visible jump for a reader toggling wrap). It now re-pins the line every
+  frame until the document height and the line's position hold for three
+  frames in a row (or the reader scrolls), and only then posts `rendered`.
+  Test: no `eventually`; one assertion after `rendered`. Before (the old
+  renderer swapped into the built app, same test): 3 of 20 runs failed with
+  CI's shape, line 197 drifting to 172/174 (`target/ios-no-flakes/before-f33.log`).
+  After: see the 20× counts below. A frame count, not a time, bounds the loop.
 - **F3-4 Cut-off checkpoint test on wall time.**
   `ChatRoomCatchUpTests.testACutOffCheckpointDownloadResumesWhereItStopped`
   (`apps/ios/CypherTests/Sync/ChatRoomCatchUpTests.swift:308-322`): a fixed 100 ms
   `Task.sleep` before `drop()` and a 10 s wall-clock `eventually` for the first
   load to give up. Drive the give-up from the test clock (the stub's attempts and
   the backoff on `clock`), wait on the stub's own "attempt N started" signal.
+
+  *Fix & evidence (step 3).* Where the brief was wrong: the give-up does not
+  run on any clock: `fetchCheckpoint` retries immediately (four attempts, no
+  backoff), the stub's `.fail` replies end each at once. The CI log
+  (139706656246) shows the four attempts done by 05:19:00.934 and the
+  client's next line ("checkpoint fetch failed") at 05:19:11.903, with nothing
+  left to wait on in between: the whole process stalled ~11 s (the client's
+  actor and the test's poll were both silent). The test's private
+  `eventually` (`TestSupport+RoomSockets.swift`) ran on `Date()` with a 10 s
+  budget and, waking past its deadline, failed without checking the condition
+  again. Fix: `eventually` is now a thin wrapper over `waitUntil` (one budget,
+  `ContinuousClock`, a last check after the deadline, the message an
+  autoclosure so it can carry state) for every room test; the 100 ms sleep
+  before `drop()` went (URLSession hands a task's data to its delegate before
+  its completion, so the drop cannot overtake the 4000 bytes). Not reproduced
+  by injection (stalling the whole process deterministically was not
+  attempted); the evidence is the log's 11 s gap. 20× counts below.
 - **F3-5 Product deadlines in tests.** The renderer's 8 s highlight deadline and
   8 s worker-init timeout (`renderer.mjs:307,450`), `WorkspaceDiffWebView.renderDeadline`,
   `MermaidRenderer.renderDeadline`: make them injectable from tests (as
   `renderDeadline` already is for the native side) so tests that check the
   timeout path use a short deadline and every other test disables it.
+
+  *Fix & evidence (step 3).* `WorkspaceDiffWebView.highlightDeadline` (8 s)
+  now travels in the render payload; the page uses it for the worker's
+  initialisation timeout and the busy-highlight deadline.
+  `WorkspaceDiffWebTests.setUp` raises it with `renderDeadline` to the 60 s
+  launch budget, so no diff test meets a product timer it does not test.
+  `MermaidRenderer.renderDeadline` was already a static the tests can set.
+  No test exercises the highlight-timeout path today (none did before).
 - **F3-6 Fixed sleeps in CypherTests.** 30 lines: `NotificationNavigationTests.swift`
   (1200/800/600/400 ms layout waits), `WorkspaceDiffWebTests.swift` (`Fixture.wait`
   100 ms poll + its own `eventually`), `ComposerDraftTests.swift`,
   `TestSupport+RoomSockets.swift`. Replace with `waitUntil` on the real condition;
   fold the private `eventually` helpers into `TestSupport.swift`'s `waitUntil`
   (one budget, `@MainActor` condition, failure message carries the last state).
+
+  *Fix & evidence (step 3).* 30 → 6 sleep lines in `apps/ios/CypherTests`.
+  New in `TestSupport.swift`: `waitUntil(_:in:script:)` (a page condition; a
+  script may return a string describing what it saw, and the failure reports
+  the last one) and `nextFrames()`. Gone: `WorkspaceDiffWebTests`'s private
+  20 ms `eventually` and 100 ms `Fixture.settle` loop, the source-fallback
+  poll loop, the 1.5 s timed context load (now a gate the test opens), and
+  the sleeps before absence checks (a JS round trip for the bridge, the rows of
+  the second gap, the reopened file's folded context);
+  `NotificationNavigationTests` 1200/800/600/400/300/900 ms (focus, a frame
+  boundary, then a wait for the laid-out state the assertions describe;
+  `pendingBoard == nil` plus a frame for the gone item); `BotDemoTests` 2 s
+  (waits for the pass to end); `SessionWindowTests` 100 ms (the second
+  `loadEarlier` is refused synchronously, so nothing can land later);
+  `ComposerTextInputTests`/`ComposerDraftTests` 100/100/50 ms (a frame
+  boundary); `ContextRecoveryTests`' 50 ms stage sampler (could miss a stage
+  shorter than its period) → an Observation-driven recorder; the room tests'
+  `eventually` (F3-4). **Sleeps that stay (allowlist for step 4):**
+  - `CypherTests/TestSupport.swift:48`: `waitUntil`'s own 10 ms poll interval.
+  - `CypherTests/TestSupport+RoomSockets.swift:159`: `settle()`, 10 × 1 ms to
+    let the client's actor run after the test moves the manual clock; used by
+    many room tests as "after the advance, before asserting". Not converted in
+    this step (each call site needs its own barrier); a candidate for step 4's
+    count-only-goes-down list.
+  - `CypherTests/Workspace/WorkspaceDiffWebTests.swift:175`: 250 ms after a
+    blocked navigation, then asserting the URL did not change. The policy
+    decision cancels without any callback the test can await; a hook would be
+    needed in `decidePolicyFor`.
+  - `CypherTests/Workspace/WorkspaceDiffWebTests.swift:227`: 20 ms between
+    eight input updates: pacing so each reaches the view (the test is "the
+    latest input wins while the page starts"), not a wait for a condition.
+  - `CypherTests/Workspace/WorkspaceDiffWebTests.swift:168`: a JS
+    `setTimeout(…, 2000)` that resolves "timeout" if no CSP violation fires: a
+    bound on a failure, the pass path resolves on the event.
+  `CypherUITests` (19 sleeps, not in CI) were not touched.
 - **F3-7 Animation in unit tests.** 21 lines; where a test checks structure, not
   motion, disable animations for the hosted window (`UIView.setAnimationsEnabled(false)`
   / a `Transaction` with `disablesAnimations`) instead of polling for transitions.
+
+  *Fix & evidence (step 3): reviewed, kept.* The 21 lines are deliberate:
+  `RunProgressTests` drive the tween with an explicit `now:` (a test clock,
+  no real animation); `NavigationChromeTests` is about bar items *across*
+  animated push and pop (the bug it guards showed only when animated); in
+  `NotificationNavigationTests` the animated pop is the case under test (a
+  tap arriving mid-pop). Turning animation off would delete what they test.
+  What made them flaky was how they waited, fixed in F3-2/F3-6: waits are on
+  UIKit's own state (`transitionCoordinator == nil`, controller count) plus a
+  frame boundary before the next path write, never a time.
 
 ## Guards (step 4)
 
