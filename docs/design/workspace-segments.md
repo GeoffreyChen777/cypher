@@ -550,6 +550,33 @@ current topic's first message reaches the newest card first. The cards come from
   card alone, which a tap/click opens in place: the whole summary, each decision's
   verbatim words, and that line last. **Open** and, on a fallback summary, "Summarize
   again" show on hover (desktop) / in the card's menu (iOS).
+- **The abstract's budget is the card's own width.** `topic_summary_abstract(summary,
+  lines, cols)` takes the columns one line of *that* card holds, so the rule cuts the text
+  once and the client's clamp never has to cut it again (a phone handed a wide card's 92
+  columns cut it a second time, mid-word: `…旧卡片把摘要压成三行，经…`). A column is half
+  an em — what a Latin character averages in a proportional UI font, and exactly half of a
+  CJK or full-width one — so `topic_abstract_cols(width_px, font_px)` = `floor(2 × width ÷
+  font)`, a CJK character costs 2 columns and a Latin one 1, and the budget is `lines ×
+  cols`. Each client passes the width its own layout really leaves the abstract (text
+  width: the card's insets and anything beside it already taken off) and the size it draws
+  it in, after any text scaling: the desktop's resting card is about 575 px at 12.5 px =
+  `TOPIC_ABSTRACT_COLS` (92), an iPhone's about 337 px at 13 pt = 51. The estimate is of a
+  proportional font, not a measurement, so the clamp (`line_clamp` **with** `text_ellipsis`,
+  `lineLimit` on iOS) stays the safety net under it.
+- **One ellipsis, never four dots.** A cut abstract always reports `cut = true`, but it
+  ends in '…' only where it broke off mid-sentence: a cut that lands on a sentence's own
+  mark (`.!?` or `．。！？；…`, under any closing quote or bracket —
+  `topic_abstract_ends_sentence`) keeps that mark alone, so a card reads "…for the class."
+  and not "…for the class.…". The clients read "was anything left out" from the flag, not
+  from the text.
+  - Each client measures and passes its own columns: the desktop in
+    `crates/ui/src/transcript/topic_card.rs` (the card's text width from the row's own
+    bounds, `12.5` px text), iOS in `apps/ios/Cypher/Bots/BotTopics.swift` /
+    `Chat/TopicTimeline.swift` (the card's width from the layout, `13` pt scaled by
+    `UIFontMetrics` for `.footnote`, as `TopicLimits.abstractCols(width:fontPx:)` mirroring
+    `topic_abstract_cols`). `workspace-topics-v1.json` carries `cols` on every
+    `summaryAbstract` case and an `abstractCols` section for the width arithmetic, so both
+    clients are tested on narrow cards too, not only on the 92-column one.
 - **Open** loads the doc and shows the topic's entries in place, read-only,
   under the card header, with **Fold** at the top. Plan cards in it are found by tool call
   id across the workspace's plans (desktop `crates/ui/src/transcript/bot_plan.rs`, iOS

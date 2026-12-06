@@ -441,8 +441,8 @@ pub fn topic_decisions_label(n: usize) -> String {
     }
 }
 
-// ── The quiet card (vector sections `cardDate`, `summaryAbstract`,
-// `cardDetail`, `cardDecisions`; iOS BotTopics.swift) ──────────────────────
+// ── The quiet card (vector sections `cardDate`, `abstractCols`,
+// `summaryAbstract`, `cardDetail`, `cardDecisions`; iOS BotTopics.swift) ──
 //
 // A folded topic card rests on three things: its title, one date, and an
 // abstract of its summary that ends at a sentence. Its size, its time range
@@ -498,12 +498,57 @@ fn is_wide(c: char) -> bool {
         | 0x20000..=0x3FFFD)
 }
 
-/// Columns per line of a card's abstract: 46 CJK characters, 92 Latin ones.
+/// Columns per line of a card's abstract on a wide card: 46 CJK characters,
+/// 92 Latin ones. It is what the desktop's resting card has (about 575 px of
+/// text at 12.5 px, [`topic_abstract_cols`]) and what the vectors' wide cases
+/// pass — not a limit of the rule: a narrow card passes its own number, which
+/// is the whole point of [`topic_summary_abstract`]'s `cols`.
 pub const TOPIC_ABSTRACT_COLS: usize = 92;
 
-/// A sentence ends here (ASCII and CJK both).
+/// The columns one line of `width_px` holds, drawn in `font_px` text.
+///
+/// A column is half an em: what a Latin character averages in a
+/// proportional UI font, and exactly half of a CJK or full-width one (whose
+/// advance is one em). So a line holds `floor(2 × width ÷ font)` columns,
+/// and a CJK character costs two of them ([`char_cols`]). `0` for a width
+/// or a size that is not a positive, finite number.
+///
+/// Both clients work their card's budget out this way, from the width their
+/// own layout really leaves the abstract (the text's width, with the card's
+/// insets and anything beside it already taken off) and the point size they
+/// draw it in, after whatever text scaling they apply — so the same card
+/// gets the same number on both and the text is cut once, by this rule,
+/// rather than again by the client. It estimates a proportional font rather
+/// than measuring it, so the client's line clamp (with its ellipsis, see
+/// `topic_card.rs`) stays the safety net under it.
+pub fn topic_abstract_cols(width_px: f64, font_px: f64) -> usize {
+    if !width_px.is_finite() || !font_px.is_finite() || width_px <= 0.0 || font_px <= 0.0 {
+        return 0;
+    }
+    let cols = (2.0 * width_px / font_px).floor();
+    if cols <= 0.0 {
+        0
+    } else {
+        cols.min(u32::MAX as f64) as usize
+    }
+}
+
+/// A sentence ends here (ASCII and CJK both, the full-width full stop among
+/// them).
 fn is_sentence_end(c: char) -> bool {
-    matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | '；' | '…')
+    matches!(c, '.' | '!' | '?' | '。' | '．' | '！' | '？' | '；' | '…')
+}
+
+/// Whether an abstract already ends on a sentence of its own: one of
+/// [`is_sentence_end`]'s marks, under any closing quote or bracket it took
+/// with it ([`is_closer`]). [`topic_summary_abstract`] appends its '…' only
+/// when this is false, so that a cut at a sentence boundary reads "…for the
+/// class." and not "…for the class.…".
+pub fn topic_abstract_ends_sentence(text: &str) -> bool {
+    text.chars()
+        .rev()
+        .find(|&c| !is_closer(c))
+        .is_some_and(is_sentence_end)
 }
 
 /// Punctuation that stays with the sentence it closes: a quote or bracket
@@ -541,25 +586,37 @@ fn one_paragraph(summary: &str) -> String {
 /// A topic's summary as a card's abstract, and whether anything was cut.
 ///
 /// The summary is read as one paragraph ([`one_paragraph`]) and measured in
-/// columns ([`TOPIC_ABSTRACT_COLS`] per line, a CJK or full-width character
-/// costing two): the abstract is the longest run of whole sentences that fits
-/// `lines` lines. A sentence ends at `.!?` or `。！？；…`, taking any closing
-/// quote or bracket with it; an ASCII end also needs a space or the end of
-/// the text after it, so "0.4.11" and "e.g." are not sentence ends.
+/// columns — `cols` of them per line, `lines` lines, a CJK or full-width
+/// character costing two and every other one ([`char_cols`]) — and the
+/// abstract is the longest run of whole sentences that fits that budget. A
+/// sentence ends at `.!?` or `。．！？；…`, taking any closing quote or
+/// bracket with it; an ASCII end also needs a space or the end of the text
+/// after it, so "0.4.11" and "e.g." are not sentence ends.
 ///
-/// When even the first sentence is longer than that, the abstract is cut at
-/// the budget instead — on a character boundary, never inside a Latin word
-/// (it falls back to the last space), and never between a character and the
-/// punctuation that trails it.
+/// `cols` is what the card drawing it really has per line, which it works
+/// out from its own layout with [`topic_abstract_cols`]: a phone's card
+/// holds about half a wide one's ([`TOPIC_ABSTRACT_COLS`]), and passing the
+/// wide number there is what made a phone cut the abstract a second time,
+/// mid-word.
 ///
-/// A cut abstract ends in '…' and reports `true`. Nothing here measures
-/// layout: the clients still clamp what they draw.
-pub fn topic_summary_abstract(summary: &str, lines: usize) -> (String, bool) {
+/// When even the first sentence is longer than the budget, the abstract is
+/// cut at the budget instead — on a character boundary, never inside a Latin
+/// word (it falls back to the last space), and never between a character and
+/// the punctuation that trails it.
+///
+/// A cut abstract reports `true` and ends in '…', unless it already ends on
+/// a sentence's own mark ([`topic_abstract_ends_sentence`]), which no '…'
+/// follows. So `true` is the only honest answer to "was anything left out":
+/// the text itself says so only where it broke off mid-sentence.
+///
+/// Nothing here measures layout: the clients still clamp what they draw,
+/// with an ellipsis, so an overshooting budget still ends in one.
+pub fn topic_summary_abstract(summary: &str, lines: usize, cols: usize) -> (String, bool) {
     let text = one_paragraph(summary);
     if text.is_empty() {
         return (String::new(), false);
     }
-    let budget = lines.saturating_mul(TOPIC_ABSTRACT_COLS);
+    let budget = lines.saturating_mul(cols);
     if budget == 0 {
         return (String::new(), true);
     }
@@ -640,7 +697,9 @@ pub fn topic_summary_abstract(summary: &str, lines: usize) -> (String, bool) {
         (None, None) => return (String::new(), true),
     };
     let mut out = text[..end].trim_end().to_string();
-    out.push('…');
+    if !topic_abstract_ends_sentence(&out) {
+        out.push('…');
+    }
     (out, true)
 }
 
@@ -1032,6 +1091,40 @@ mod tests {
         });
         assert!(!d.is_active());
         assert_eq!(d.undone_at(), Some(4));
+    }
+
+    #[test]
+    fn a_cards_columns_come_from_its_own_width() {
+        // The desktop's resting card, and an iPhone's: half as many.
+        assert_eq!(topic_abstract_cols(575.0, 12.5), TOPIC_ABSTRACT_COLS);
+        assert_eq!(topic_abstract_cols(337.0, 13.0), 51);
+        // A part of a column is no column, and nothing is drawn in nothing.
+        assert_eq!(topic_abstract_cols(6.0, 13.0), 0);
+        assert_eq!(topic_abstract_cols(0.0, 13.0), 0);
+        assert_eq!(topic_abstract_cols(300.0, 0.0), 0);
+        assert_eq!(topic_abstract_cols(f64::NAN, 13.0), 0);
+        assert_eq!(topic_abstract_cols(f64::INFINITY, 13.0), 0);
+    }
+
+    #[test]
+    fn a_cut_at_a_sentence_end_adds_no_ellipsis() {
+        let two = "We ship it today. The rest waits for the next version.";
+        assert_eq!(
+            topic_summary_abstract(two, 1, 20),
+            ("We ship it today.".into(), true),
+            "never \"today.…\""
+        );
+        // A mark of its own under its closers, and the CJK marks.
+        assert!(topic_abstract_ends_sentence("先合并到 main。"));
+        assert!(topic_abstract_ends_sentence("你说“先合并”。"));
+        assert!(topic_abstract_ends_sentence("这一步只改规则．"));
+        assert!(topic_abstract_ends_sentence("ship it (today.)"));
+        assert!(!topic_abstract_ends_sentence("我们照着做了，"));
+        assert!(!topic_abstract_ends_sentence("read from"));
+        assert!(!topic_abstract_ends_sentence(""));
+        // Mid-sentence, the cut says so — once.
+        let (text, cut) = topic_summary_abstract(two, 1, 12);
+        assert_eq!((text.as_str(), cut), ("We ship it…", true));
     }
 
     #[test]

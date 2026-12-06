@@ -378,15 +378,45 @@ fn quiet_card_matches() {
         );
         assert_eq!(got, case["expect"].as_str().unwrap(), "{name}");
     }
+    for case in cases("abstractCols") {
+        let name = case["name"].as_str().unwrap();
+        let got = cypher_proto::topic_abstract_cols(
+            case["widthPx"].as_f64().unwrap(),
+            case["fontPx"].as_f64().unwrap(),
+        );
+        assert_eq!(got as u64, case["expect"].as_u64().unwrap(), "{name}");
+    }
+    // The wide card's columns are the ones the constant names.
+    assert_eq!(cypher_proto::TOPIC_ABSTRACT_COLS, 92);
     for case in cases("summaryAbstract") {
         let name = case["name"].as_str().unwrap();
         // A row without a summary reads as an empty one.
         let summary = case["summary"].as_str().unwrap_or_default();
         let lines = case["lines"].as_u64().unwrap() as usize;
-        let (text, cut) = cypher_proto::topic_summary_abstract(summary, lines);
+        // Every case names the columns its card has: that is the budget.
+        let cols = case["cols"].as_u64().unwrap() as usize;
+        let (text, cut) = cypher_proto::topic_summary_abstract(summary, lines, cols);
         assert_eq!(text, case["expect"].as_str().unwrap(), "{name}");
         assert_eq!(cut, case["cut"].as_bool().unwrap(), "{name}: cut");
-        assert_eq!(text.ends_with('…'), cut, "{name}: '…' only when cut");
+        if cut && !text.is_empty() {
+            // A cut abstract says so: its own sentence mark, or the '…'.
+            assert!(
+                cypher_proto::topic_abstract_ends_sentence(&text),
+                "{name}: a cut abstract ends on a mark"
+            );
+            // And only one of the two: never "…for the class.…".
+            let without = text.strip_suffix('…');
+            assert!(
+                !without.is_some_and(cypher_proto::topic_abstract_ends_sentence),
+                "{name}: a sentence's mark and an '…' after it"
+            );
+        } else if !cut {
+            assert_eq!(
+                text.ends_with('…'),
+                summary.trim_end().ends_with('…'),
+                "{name}: nothing cut, nothing added"
+            );
+        }
         if cut {
             assert!(
                 summary.chars().count() >= text.chars().count(),
