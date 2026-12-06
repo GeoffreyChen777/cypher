@@ -499,7 +499,6 @@ struct SessionView: View {
         return TopicLeadContext(
             items: items,
             open: { segment in openBoard(.topic(segment.id), botId: bot.id) },
-            decisions: { segmentId in openBoard(.decisions(segmentId: segmentId), botId: bot.id) },
             retry: { segmentId in
                 Task {
                     do {

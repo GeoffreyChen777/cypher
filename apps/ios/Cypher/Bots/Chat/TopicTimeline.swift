@@ -2,7 +2,8 @@
 // §8.2): above the current topic's first message, its earlier topics as
 // quiet cards (oldest at the top) with a divider before each topic after
 // the first. A card rests on its date, its title, two lines of its summary
-// and the owner's decisions; a tap opens the rest in place. The cards come
+// and the owner's decisions; a tap anywhere on it — its one gesture — opens
+// the rest in place: the whole summary and every decision. The cards come
 // from the `botSegments` rows alone, so they show with nothing loaded; the
 // icon button at a card's trailing edge loads that topic's sealed doc once
 // (TopicDocCache) and reads it, read-only, on a page of its own. The
@@ -21,8 +22,6 @@ struct TopicLeadContext {
     var items: [TopicLeadItem]
     /// Show the topic's conversation, read-only.
     var open: (BotSegment) -> Void
-    /// "+2 more": the Decisions page for that topic, where all of them are.
-    var decisions: (String) -> Void
     /// "Summarize again" on a fallback summary.
     var retry: (String) -> Void
     /// The frozen digest of a topic's chat (nil: none), from its host.
@@ -67,20 +66,34 @@ struct TopicLeadView: View {
 /// An earlier topic, quiet (docs/design/workspace-segments.md §8.2): its
 /// date and title on one line, two lines of its summary that end at a whole
 /// sentence, and the owner's decisions themselves behind a hairline. A tap
-/// opens the card in place — the whole summary, each decision's verbatim
-/// words, and what the topic was made of. The icon at its trailing edge
-/// opens the conversation.
+/// anywhere on the card ("+N more" included: it is text, not a way of its
+/// own) opens it in place — the whole summary, every decision with its
+/// verbatim words, and what the topic was made of. The icon at its trailing
+/// edge opens the conversation.
+///
+/// The abstract is cut once, by the shared rule, to the columns this card
+/// really has: the width the layout gives the abstract and the size its
+/// text is drawn in at the current Dynamic Type setting
+/// (`TopicLimits.abstractCols(width:fontPx:)`), then checked against the
+/// text as drawn (`TopicAbstractLayout`). The line limit stays under it as
+/// a net and is not what ends the text.
 struct TopicCardView: View {
     let card: TopicCardModel
     let lead: TopicLeadContext
     @State private var expanded = false
+    /// The width the layout gives the abstract; nil until it has said.
+    @State private var abstractWidth: CGFloat?
+    @State private var abstractMemo = TopicAbstractMemo()
     @ScaledMetric(relativeTo: .footnote) private var indent: CGFloat = 14
+    /// The abstract's text size as drawn: `TopicAbstractLayout.fontPoints`
+    /// through the `.footnote` metrics, as `Theme.sans(_:relativeTo:)` does.
+    @ScaledMetric(relativeTo: .footnote) private var abstractFontPx: CGFloat = TopicAbstractLayout.fontPoints
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             head
             summary
-            if !card.shownDecisions.isEmpty {
+            if card.decisions > 0 {
                 Rectangle().fill(Theme.border).frame(height: 0.5)
                 decisions
             }
@@ -129,12 +142,16 @@ struct TopicCardView: View {
 
     /// Two lines of the summary at rest, all of it once open.
     @ViewBuilder private var summary: some View {
-        if let abstract = card.abstract {
-            Text(expanded ? (card.summary ?? abstract) : abstract)
-                .font(Theme.sans(13, relativeTo: .footnote))
-                .foregroundStyle(Theme.textMuted)
-                .lineLimit(expanded ? nil : 2)
-                .fixedSize(horizontal: false, vertical: true)
+        if let whole = card.summary {
+            TopicAbstractText(text: expanded ? whole : abstract, lines: expanded ? nil : TopicLimits.abstractLines)
+                // The whole width the card gives its text, whatever the
+                // text in it: that is the width the abstract is cut to.
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onGeometryChange(for: CGFloat.self) {
+                    $0.size.width
+                } action: {
+                    abstractWidth = $0
+                }
         } else if card.summarizing {
             Text("Summarizing…")
                 .font(Theme.sans(13, relativeTo: .footnote))
@@ -142,23 +159,36 @@ struct TopicCardView: View {
         }
     }
 
-    /// The decisions themselves — the one thing on the card that lasts.
+    /// The resting card's abstract: the rule's, on this card's own columns.
+    private var abstract: String {
+        // Until the layout has said how wide the card is (its first pass):
+        // a wide card's columns, under the line limit.
+        guard let width = abstractWidth, width > 0 else {
+            return card.abstract(cols: TopicLimits.abstractCols).text
+        }
+        let fontPx = abstractFontPx
+        return abstractMemo.text(.init(summary: card.summary, width: width, fontPx: fontPx)) {
+            let cols = TopicLimits.abstractCols(width: Double(width), fontPx: Double(fontPx))
+            return card.abstract(cols: cols) {
+                TopicAbstractLayout.lines($0, width: width, fontPx: fontPx) <= TopicLimits.abstractLines
+            }.text
+        }
+    }
+
+    /// The decisions themselves — the one thing on the card that lasts: the
+    /// first three at rest, every one of them once open.
     private var decisions: some View {
-        VStack(alignment: .leading, spacing: expanded ? 10 : 5) {
-            ForEach(card.shownDecisions) { decision in
+        let listed = card.listedDecisions(expanded: expanded)
+        return VStack(alignment: .leading, spacing: expanded ? 10 : 5) {
+            ForEach(listed.rows) { decision in
                 decisionRow(decision)
             }
-            if card.moreDecisions > 0 {
-                Button {
-                    lead.decisions(card.id)
-                } label: {
-                    Text("+\(card.moreDecisions) more")
-                        .font(Theme.sans(12, relativeTo: .caption))
-                        .foregroundStyle(Theme.textFaint)
-                }
-                .buttonStyle(.plain)
-                .padding(.leading, indent)
-                .accessibilityIdentifier("topic-decisions-\(card.id)")
+            if listed.more > 0 {
+                // Text, not a button: the card's own tap opens the rest.
+                Text("+\(listed.more) more")
+                    .font(Theme.sans(12, relativeTo: .caption))
+                    .foregroundStyle(Theme.textFaint)
+                    .padding(.leading, indent)
             }
         }
     }
@@ -191,6 +221,79 @@ struct TopicCardView: View {
             }
         }
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// A card's summary text: the abstract at rest (`lines` of it at most, the
+/// net under the rule's own cut), the whole summary once open.
+struct TopicAbstractText: View {
+    let text: String
+    var lines: Int?
+
+    var body: some View {
+        Text(text)
+            .font(Theme.sans(TopicAbstractLayout.fontPoints, relativeTo: .footnote))
+            .foregroundStyle(Theme.textMuted)
+            .lineLimit(lines)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// How `TopicAbstractText` is really drawn, for the check under the rule's
+/// estimate (`topicFittedAbstract`): the lines a text takes in the card's
+/// width, in the abstract's own face and size.
+enum TopicAbstractLayout {
+    /// The abstract's text size at the default Dynamic Type setting.
+    static let fontPoints: CGFloat = 13
+
+    /// `Theme.sans(_:relativeTo:)`'s regular face at `fontPx`, the size
+    /// already scaled.
+    static func font(_ fontPx: CGFloat) -> UIFont {
+        UIFont(name: "Geist-Regular", size: fontPx) ?? Theme.sansUI(fontPx)
+    }
+
+    /// The lines `text` wraps to in `width`, drawn at `fontPx`.
+    static func lines(_ text: String, width: CGFloat, fontPx: CGFloat) -> Int {
+        guard !text.isEmpty, width > 0, fontPx > 0 else { return 0 }
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byWordWrapping
+        style.lineBreakStrategy = .standard
+        let storage = NSTextStorage(string: text, attributes: [.font: font(fontPx), .paragraphStyle: style])
+        let manager = NSLayoutManager()
+        let container = NSTextContainer(size: CGSize(width: width, height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        manager.addTextContainer(container)
+        storage.addLayoutManager(manager)
+        let glyphs = manager.numberOfGlyphs
+        var lines = 0
+        var glyph = 0
+        while glyph < glyphs {
+            var fragment = NSRange()
+            manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: &fragment)
+            glyph = max(NSMaxRange(fragment), glyph + 1)
+            lines += 1
+        }
+        return lines
+    }
+}
+
+/// One card's fitted abstract, kept while its summary, its width and its
+/// text size stay what they were: a card's body runs far more often than
+/// any of the three changes, and the fit measures text.
+final class TopicAbstractMemo {
+    struct Key: Equatable {
+        var summary: String?
+        var width: CGFloat
+        var fontPx: CGFloat
+    }
+
+    private var kept: (key: Key, text: String)?
+
+    func text(_ key: Key, make: () -> String) -> String {
+        if let kept, kept.key == key { return kept.text }
+        let text = make()
+        kept = (key, text)
+        return text
     }
 }
 

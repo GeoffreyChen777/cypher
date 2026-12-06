@@ -20,9 +20,24 @@ enum TopicLimits {
     /// How many of a topic's decisions a card lists before it counts the
     /// rest (bot_topics.rs `TOPIC_CARD_DECISIONS`).
     static let cardDecisions = 3
-    /// Columns per line of a card's abstract: 46 CJK characters, 92 Latin
-    /// ones (bot_topics.rs `TOPIC_ABSTRACT_COLS`).
+    /// Columns per line of a card's abstract on a wide card: 46 CJK
+    /// characters, 92 Latin ones (bot_topics.rs `TOPIC_ABSTRACT_COLS`). Not
+    /// a limit of the rule: a card passes the columns its own width holds
+    /// (`abstractCols(width:fontPx:)`), and a phone's holds about half.
     static let abstractCols = 92
+    /// The lines of its abstract a resting card draws.
+    static let abstractLines = 2
+
+    /// The columns one line of `width` holds, drawn in `fontPx` text
+    /// (bot_topics.rs `topic_abstract_cols`): a column is half an em — what
+    /// a Latin character averages, and exactly half of a CJK or full-width
+    /// one — so `floor(2 × width ÷ font)`. 0 for a width or a size that is
+    /// not a positive, finite number.
+    static func abstractCols(width: Double, fontPx: Double) -> Int {
+        guard width.isFinite, fontPx.isFinite, width > 0, fontPx > 0 else { return 0 }
+        let cols = (2 * width / fontPx).rounded(.down)
+        return cols <= 0 ? 0 : Int(min(cols, Double(UInt32.max)))
+    }
     /// The workspace settings' "New topic after" choices, minutes (0 = never).
     static let idleChoices: [(minutes: Int, label: String)] = [
         (120, "2 h"), (360, "6 h"), (720, "12 h"), (1440, "24 h"), (0, "Never"),
@@ -317,8 +332,8 @@ func topicDecisionsLabel(_ count: Int) -> String {
 // MARK: - The quiet card
 
 // bot_topics.rs' "quiet card" rules, pinned by workspace-topics-v1.json's
-// `cardDate`, `summaryAbstract`, `cardDetail` and `cardDecisions`: a folded
-// card rests on its title, one date, an abstract that ends at a sentence,
+// `cardDate`, `abstractCols`, `summaryAbstract`, `cardDetail` and
+// `cardDecisions`: a folded card rests on its title, one date, an abstract that ends at a sentence,
 // and the owner's decisions. Its size, its time range and its decision
 // count are forensics — they belong to the expanded card's detail line.
 
@@ -326,8 +341,9 @@ func topicDecisionsLabel(_ count: Int) -> String {
 /// Unicode scalars rather than Swift `Character`s so that a column and a
 /// cut land exactly where the engine's `char` loop puts them.
 private enum TopicAbstract {
-    /// `is_sentence_end`: a sentence ends here (ASCII and CJK both).
-    static let sentenceEnds = Set(".!?。！？；…".unicodeScalars)
+    /// `is_sentence_end`: a sentence ends here (ASCII and CJK both, the
+    /// full-width full stop among them).
+    static let sentenceEnds = Set(".!?。．！？；…".unicodeScalars)
     /// `is_closer`: a quote or bracket that stays with the sentence it closes.
     static let closers = Set("\"')]”’）】」』》〉".unicodeScalars)
     /// `is_trailing`: punctuation that never starts a line, so a cut may not
@@ -373,26 +389,48 @@ private enum TopicAbstract {
     }
 }
 
+/// Whether an abstract already ends on a sentence of its own: one of the
+/// sentence marks (`.!?` or `．。！？；…`), under any closing quote or bracket
+/// it took with it (bot_topics.rs `topic_abstract_ends_sentence`). A cut
+/// abstract gets its '…' only when this is false, so that a cut at a
+/// sentence boundary reads "…for the class." and not "…for the class.…".
+func topicAbstractEndsSentence(_ text: String) -> Bool {
+    text.unicodeScalars.last { !TopicAbstract.closers.contains($0) }
+        .map { TopicAbstract.sentenceEnds.contains($0) } ?? false
+}
+
 /// A topic's summary as a card's abstract, and whether anything was cut
 /// (bot_topics.rs `topic_summary_abstract`).
 ///
-/// The summary is read as one paragraph and measured in columns
-/// (`TopicLimits.abstractCols` per line, a CJK or full-width character
-/// costing two): the abstract is the longest run of whole sentences that
-/// fits `lines` lines. A sentence ends at `.!?` or `。！？；…`, taking any
-/// closing quote or bracket with it; an ASCII end also needs a space or the
-/// end of the text after it and a closed word of two characters or more
-/// with no further '.', so "0.4.11" and "e.g." are not sentence ends.
+/// The summary is read as one paragraph and measured in columns — `cols` of
+/// them per line, `lines` lines, a CJK or full-width character costing two
+/// and every other one — and the abstract is the longest run of whole
+/// sentences that fits that budget. A sentence ends at `.!?` or `。．！？；…`,
+/// taking any closing quote or bracket with it; an ASCII end also needs a
+/// space or the end of the text after it and a closed word of two
+/// characters or more with no further '.', so "0.4.11" and "e.g." are not
+/// sentence ends.
 ///
-/// When even the first sentence is longer than that, the abstract is cut at
-/// the budget instead — never inside a Latin word (it falls back to the last
-/// space), and never between a character and the punctuation that trails it.
-/// A cut abstract ends in '…' and reports `true`. Nothing here measures
-/// layout: the card still clamps what it draws.
-func topicSummaryAbstract(_ summary: String?, lines: Int) -> (text: String, cut: Bool) {
+/// `cols` is what the card drawing it really has per line
+/// (`TopicLimits.abstractCols(width:fontPx:)`): a phone's card holds about
+/// half a wide one's, and passing the wide number there is what made a
+/// phone cut the abstract a second time, mid-word.
+///
+/// When even the first sentence is longer than the budget, the abstract is
+/// cut at the budget instead — never inside a Latin word (it falls back to
+/// the last space), and never between a character and the punctuation that
+/// trails it.
+///
+/// A cut abstract reports `true` and ends in '…', unless it already ends on
+/// a sentence's own mark (`topicAbstractEndsSentence`), which no '…'
+/// follows: `true` is the only honest answer to "was anything left out".
+/// Nothing here measures layout: `topicFittedAbstract` checks the result
+/// against the text as drawn, and the card still clamps under that.
+func topicSummaryAbstract(_ summary: String?, lines: Int, cols perLine: Int) -> (text: String, cut: Bool) {
     let text = TopicAbstract.oneParagraph(summary ?? "")
     if text.isEmpty { return ("", false) }
-    let budget = max(lines, 0) * TopicLimits.abstractCols
+    let (product, overflow) = max(lines, 0).multipliedReportingOverflow(by: max(perLine, 0))
+    let budget = overflow ? Int.max : product
     if budget == 0 { return ("", true) }
     let chars = Array(text.unicodeScalars)
     func char(_ n: Int) -> Unicode.Scalar? { chars.indices.contains(n) ? chars[n] : nil }
@@ -450,7 +488,42 @@ func topicSummaryAbstract(_ summary: String?, lines: Int) -> (text: String, cut:
     }
     var kept = Array(chars[0..<end])
     while let last = kept.last, TopicAbstract.isSpace(last) { kept.removeLast() }
-    return (String(String.UnicodeScalarView(kept)) + "…", true)
+    let out = String(String.UnicodeScalarView(kept))
+    return (topicAbstractEndsSentence(out) ? out : out + "…", true)
+}
+
+/// The abstract a card draws: `topicSummaryAbstract` at the card's own
+/// columns, checked against the text as it is really drawn.
+///
+/// `cols` estimates a proportional font (half an em a column) and knows
+/// nothing of where a line wraps, so now and then the rule's text needs a
+/// line more than the card has — and the card's line clamp would then cut it
+/// a second time, mid-word, which is exactly what the rule is there to
+/// prevent. So `fits` is asked whether the text takes no more than `lines`
+/// lines as drawn (the card measures it in its own font and width), and
+/// while it does not the rule is run again on fewer columns: the text is
+/// always one the rule ended, at a sentence or with its own '…'.
+///
+/// When nothing the rule can make fits (a card a few points wide), the
+/// estimate's text is returned as it was: the clamp is the net under it.
+func topicFittedAbstract(
+    _ summary: String?, lines: Int, cols: Int, fits: (String) -> Bool
+) -> (text: String, cut: Bool) {
+    let first = topicSummaryAbstract(summary, lines: lines, cols: cols)
+    var tried = first
+    var columns = cols
+    while !tried.text.isEmpty {
+        if fits(tried.text) { return tried }
+        // Fewer columns until the rule ends the text somewhere earlier:
+        // only a text that changed is worth measuring again.
+        var next = tried
+        while columns > 0, next.text == tried.text {
+            columns -= 1
+            next = topicSummaryAbstract(summary, lines: lines, cols: columns)
+        }
+        tried = next
+    }
+    return first
 }
 
 /// The forensic line of an expanded card, in `zone`: "14 messages ·
@@ -549,10 +622,6 @@ struct TopicCardModel: Hashable, Identifiable, Sendable {
     var date: String
     /// "14 messages · 23:20–23:40 · 1 decision": the expanded card's line.
     var detail: String
-    /// Two lines of the summary, ending at a whole sentence; nil with none.
-    var abstract: String?
-    /// The abstract leaves something out (it ends in '…').
-    var abstractCut: Bool
     /// The topic's active decisions, oldest first — all of them.
     var decisionRows: [TopicDecision]
 
@@ -565,9 +634,34 @@ struct TopicCardModel: Hashable, Identifiable, Sendable {
     var fallback: Bool { segment.summaryState == .fallback }
     /// How many decisions the topic stands for.
     var decisions: Int { decisionRows.count }
-    /// The ones the card lists; the rest are counted as "+N more".
+    /// The ones the card lists at rest; the rest are counted as "+N more".
     var shownDecisions: [TopicDecision] { Array(decisionRows.prefix(TopicLimits.cardDecisions)) }
     var moreDecisions: Int { max(decisions - TopicLimits.cardDecisions, 0) }
+
+    /// The decisions the card lists and how many it only counts: at rest
+    /// the first three and the rest as "+N more"; open, every one of them
+    /// and nothing left to count. "+N more" is plain text — the open card
+    /// is where the rest are, so the card's one tap is the way to them.
+    func listedDecisions(expanded: Bool) -> (rows: [TopicDecision], more: Int) {
+        expanded ? (decisionRows, 0) : (shownDecisions, moreDecisions)
+    }
+
+    /// The summary as the resting card's abstract, on a card whose lines
+    /// hold `cols` columns (`TopicLimits.abstractCols(width:fontPx:)`), and
+    /// whether it leaves anything out — `topicSummaryAbstract`, which ends
+    /// it at a whole sentence. Empty with no summary.
+    func abstract(cols: Int, lines: Int = TopicLimits.abstractLines) -> (text: String, cut: Bool) {
+        topicSummaryAbstract(summary, lines: lines, cols: cols)
+    }
+
+    /// The same, checked against the text as drawn (`topicFittedAbstract`):
+    /// `fits` says whether a text takes no more than `lines` lines on the
+    /// card.
+    func abstract(
+        cols: Int, lines: Int = TopicLimits.abstractLines, fits: (String) -> Bool
+    ) -> (text: String, cut: Bool) {
+        topicFittedAbstract(summary, lines: lines, cols: cols, fits: fits)
+    }
 
     init(
         _ segment: BotSegment, decisions: [TopicDecision], now: Int64 = TopicDates.now,
@@ -580,12 +674,6 @@ struct TopicCardModel: Hashable, Identifiable, Sendable {
         date = TopicDates.card(at: segment.firstAt ?? segment.openedAt, now: now, zone: zone)
         decisionRows = Topics.cardDecisions(decisions, of: segment.botId, segmentId: segment.id)
         detail = topicCardDetail(segment, decisions: decisionRows.count, zone: zone)
-        let summary = segment.summary.flatMap {
-            $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0
-        }
-        let (text, cut) = topicSummaryAbstract(summary, lines: 2)
-        abstract = text.isEmpty ? nil : text
-        abstractCut = cut
     }
 }
 
