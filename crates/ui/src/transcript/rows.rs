@@ -479,14 +479,12 @@ pub enum TranscriptEvent {
     OpenBotPost { entry_id: String },
     /// A saved routine's card: open the routine in the detail panel.
     OpenBotRoutine { routine_id: String },
-    /// An earlier topic's **Show conversation**: open it (loaded then,
-    /// read-only) by its topic id.
+    /// An earlier topic card's **Open**: show it (loaded then, read-only)
+    /// by its topic id.
     OpenTopic { segment_id: String },
-    /// A topic card's "N decisions": the Decisions page for that topic.
-    TopicDecisions { segment_id: String },
     /// A fallback summary's "Summarize again" (`retryBotTopicSummary`).
     RetryTopicSummary { segment_id: String },
-    /// A divider's "What the agent started with" opened: fetch the topic's
+    /// A divider's "What I was handed" opened: fetch the topic's
     /// frozen digest (`GetTopicDigest`) and hand it to
     /// [`Transcript::set_topic_digest`].
     TopicDigest { chat_id: String },

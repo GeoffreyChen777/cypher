@@ -3566,7 +3566,7 @@ fn the_board_follows_a_rollover_with_the_draft(cx: &mut gpui::TestAppContext) {
     assert_eq!(ids.len(), 3, "{ids:?}");
 }
 
-/// Show conversation opens the earlier topic in the panel, read-only and
+/// A card's Open shows the earlier topic in the panel, read-only and
 /// loaded only then; a legacy range shows only its own entries; the panel
 /// moving on lets it go.
 #[gpui::test]
@@ -3581,7 +3581,7 @@ fn an_earlier_topic_opens_read_only_in_the_panel(cx: &mut gpui::TestAppContext) 
             .read_with(vcx, |shell, _| shell.topic_peek_for_test("bob-chat"))
             .is_none()
     );
-    // The card's Show conversation (its click is the transcript's event).
+    // The card's Open (its click is the transcript's event).
     let transcript = shell.read_with(vcx, |shell, _| {
         shell.tiles.slots[&shell.board.slot.unwrap()]
             .transcript

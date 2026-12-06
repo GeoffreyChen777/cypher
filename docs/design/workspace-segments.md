@@ -541,18 +541,23 @@ top; a divider; the current topic's transcript; the composer. Scrolling up from 
 current topic's first message reaches the newest card first. The cards come from
 `botSegments` rows, so they show with no doc loaded.
 
-- **Folded card**: the title (`Topic N` until a summary exists), the date range and
-  message count in secondary ink, the summary clamped to three lines (tap/click expands),
-  "3 decisions" when there are any, and **Show conversation**. A card whose pass is running
-  says "Summarizing…" in secondary ink; a fallback summary shows as written, with
-  "Summarize again" in the card's menu.
-- **Show conversation** loads the doc and shows the topic's entries in place, read-only,
+- **Folded card** (the quiet card, `cypher_proto::bot_topics`): one date (`topic_card_date`)
+  in secondary ink beside the title (`Topic N` until a summary exists), two lines of the
+  summary that end at a sentence (`topic_summary_abstract`), then the topic's decisions
+  themselves — a neutral mark and the sentence each, the first `TOPIC_CARD_DECISIONS` of
+  them and "+N more". A card whose pass is running says "Summarizing…" in secondary ink.
+  Its size, time range and decision count (`topic_card_detail`) belong to the expanded
+  card alone, which a tap/click opens in place: the whole summary, each decision's
+  verbatim words, and that line last. **Open** and, on a fallback summary, "Summarize
+  again" show on hover (desktop) / in the card's menu (iOS).
+- **Open** loads the doc and shows the topic's entries in place, read-only,
   under the card header, with **Fold** at the top. Plan cards in it are found by tool call
   id across the workspace's plans (desktop `crates/ui/src/transcript/bot_plan.rs`, iOS
   `apps/ios/Cypher/Bots/Chat/BotPlanCard.swift`), because a live plan's `chatId` moved on.
 - **Divider** between topics: a hairline with "New topic · Thu 28 Nov, 09:12" and the
   reason in small secondary text ("after 7 h quiet", "long topic", "you started it"), plus
-  the collapsed "What the agent started with" (§5.4). It replaces the topic post's text.
+  the collapsed "What I was handed" (§5.4), on that same row. It replaces the topic post's
+  text.
 - Neutral ink only: no accent colour for cards, dividers or counts. On iOS, native list
   and disclosure styles.
 - **When `Bot.chatId` moves** while the chat is open: the current transcript becomes the
