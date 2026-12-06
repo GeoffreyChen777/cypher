@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 
+import { drain, progress } from "../test-support/waits.mjs";
 import { childMessagingTools } from "./subagent-messages.ts";
 import { BACKGROUND_EVENT_TYPE, hasResultDelivery, TASK_STATE_ENTRY } from "./subagent-tasks.ts";
 import {
@@ -33,14 +34,8 @@ const scratch = mkdtempSync(join(tmpdir(), "cypher-subagent-tool-"));
 after(() => {
   for (const feature of features) feature.shutdown();
 });
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const until = async (check, what) => {
-  for (let i = 0; i < 400; i++) {
-    if (check()) return;
-    await sleep(5);
-  }
-  assert.fail(`timed out waiting for ${what}`);
-};
+// Every fake below bumps at each of its boundaries; `until` waits for those, never for time.
+const { bump, until } = progress();
 
 /**
  * The engine: StartSubagent makes a child chat whose journal WatchAgentEvents replays from the
@@ -53,6 +48,7 @@ function fakeEngine({ onSteer } = {}) {
     const journal = engine.journals.get(childChatId);
     journal.events.push(...events);
     for (const wake of journal.wakers.splice(0)) wake();
+    bump();
   };
   engine.connect = async () => ({
     async call(method, params) {
@@ -60,17 +56,21 @@ function fakeEngine({ onSteer } = {}) {
         engine.started.push(params);
         const childChatId = `child-${engine.started.length}`;
         engine.journals.set(childChatId, { events: [], wakers: [] });
+        bump();
         return { childChatId };
       }
       if (method === "QueueCommand") {
         engine.queued.push(params);
-        if (params.command.kind === "steer") setTimeout(() => onSteer?.(params.chatId, params.command.prompt), 5);
+        bump();
+        // The child's reply turn comes after the steer was accepted (sendAndWait registered for it first).
+        if (params.command.kind === "steer") queueMicrotask(() => onSteer?.(params.chatId, params.command.prompt));
         return {};
       }
       throw new Error(`unexpected ${method}`);
     },
     async *subscribe(_method, params, options) {
       engine.watches.push(params.chatId);
+      bump();
       const journal = engine.journals.get(params.chatId);
       let at = 0;
       while (!options?.signal?.aborted) {
@@ -108,14 +108,15 @@ function piSession() {
     sent,
     injected,
     status,
-    store: { entries: () => branch, append: (type, data) => branch.push({ type: "custom", customType: type, data }), delivered: (id) => hasResultDelivery(branch, id) },
+    store: { entries: () => branch, append: (type, data) => (branch.push({ type: "custom", customType: type, data }), bump()), delivered: (id) => hasResultDelivery(branch, id) },
     // Pi appends a custom message to the branch once it has taken it.
     deliver: (_text, message) => {
       sent.push(message);
       branch.push({ type: "custom_message", customType: BACKGROUND_EVENT_TYPE, content: message.text, display: true, details: message.details });
+      bump();
     },
-    inject: (message) => injected.push(message),
-    sink: (text) => status.push(text),
+    inject: (message) => (injected.push(message), bump()),
+    sink: (text) => (status.push(text), bump()),
   };
 }
 
@@ -192,8 +193,13 @@ test("model options: resolved against the parent's models; a bad model or level 
   const { feature } = piParent({ engine, dir: agentsDir() });
   const launched = async (args) => {
     const before = engine.started.length;
-    const reply = call(feature, { agent: "planner", task: "t", ...args });
-    await sleep(5);
+    let answered = false;
+    const reply = call(feature, { agent: "planner", task: "t", ...args }).finally(() => {
+      answered = true;
+      bump();
+    });
+    // Either a child chat starts or the call is answered without one (refused).
+    await until(() => answered || engine.started.length > before, "a child chat or the refusal");
     if (engine.started.length === before) return { text: textOf(await reply) };
     const started = engine.started.at(-1);
     engine.emit(`child-${engine.started.length}`, ...answer("ok"));
@@ -241,10 +247,13 @@ test("the outbox on Pi: the parent's process ends while the child works; the nex
   await call(first.feature, { agent: "actor", task: "job", async: true });
   await until(() => taskStates(session.branch).get("fedcba9876543210")?.status === "running", "running");
   first.feature.shutdown(); // Pi's session_shutdown: the parked parent closed (idle), the child lives on
-  await sleep(20);
+  // Barrier: shutdown aborts the watch; an interrupt would be a QueueCommand on the fake client,
+  // a promise chain with no timer of its own (watchChild returns on abort).
+  await drain();
   assert.deepEqual(engine.queued, [], "the child chat is not interrupted: only the watch ends");
   engine.emit("child-1", started(), ...answer("finished while nobody watched"));
-  await sleep(20);
+  // Barrier: a live watch would yield these events and deliver through promise chains only.
+  await drain();
   assert.deepEqual(session.sent, [], "nobody watching, nothing delivered");
   assert.equal(taskStates(session.branch).get("fedcba9876543210").status, "running", "not given up as interrupted: the child chat lives on");
 
