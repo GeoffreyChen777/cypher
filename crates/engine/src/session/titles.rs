@@ -10,12 +10,21 @@
 //!    [`Harness`] trait (read-only sandbox, minimal reasoning, auto-approve),
 //!    retrying on cypher's short backoff ladder; fall back to the prompt's first
 //!    words when every attempt produces nothing;
-//! 4. re-check the title (a user rename during generation wins);
-//! 5. when the chat sits in a cypher worktree (`cypher/<name>` branch), rename
-//!    the branch from the title and update the chat's branch row;
-//! 6. `rename_chat` in the workspace doc.
+//! 4. write the title only if the chat is still unnamed, check and write in
+//!    one registry mutation (`rename_chat_if_untitled`): a user rename at any
+//!    point before the write wins;
+//! 5. when that write landed and the chat sits in a cypher worktree
+//!    (`cypher/<name>` branch), rename the branch from the title and update
+//!    the chat's branch row.
+//!
+//! One generation per chat at a time: the dispatch-time and Done-time
+//! triggers both call [`TitleGenerator::maybe_generate`]; while one runs the
+//! other is a no-op (the Done-time call only matters as the retry of a
+//! generation that already failed).
 
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::StreamExt;
 
@@ -39,7 +48,19 @@ struct Inner {
     registry: Arc<HarnessRegistry>,
     repos: Repos,
     settings: Option<crate::session::title_settings::TitleSettingsStore>,
+    /// Chats with a generation under way (one per chat at a time).
+    in_flight: std::sync::Mutex<HashSet<String>>,
+    /// `maybe_generate` calls that have finished (ran, or were skipped):
+    /// the barrier tests wait on instead of sleeping.
+    settled: AtomicU64,
+    /// Test seam: awaited after the re-check, right before the title is
+    /// written, so a test can land a user rename in that window.
+    #[cfg(test)]
+    before_title_write: std::sync::Mutex<Option<TitleWriteHook>>,
 }
+
+#[cfg(test)]
+type TitleWriteHook = Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct TitleGenerator {
@@ -54,6 +75,10 @@ impl TitleGenerator {
                 registry,
                 repos,
                 settings: None,
+                in_flight: std::sync::Mutex::new(HashSet::new()),
+                settled: AtomicU64::new(0),
+                #[cfg(test)]
+                before_title_write: std::sync::Mutex::new(None),
             }),
         }
     }
@@ -68,9 +93,21 @@ impl TitleGenerator {
         self
     }
 
-    /// Fire-and-forget: title `chat_id` if it's still untitled. Called by the run
-    /// task after a completed exchange; runs detached so it never delays anything.
-    pub fn maybe_generate(&self, chat_id: &str, harness: HarnessId, prompt: &str, cwd: &str) {
+    /// Fire-and-forget: title `chat_id` if it's still untitled. Called at
+    /// dispatch and after a completed exchange; runs detached so it never
+    /// delays anything. Returns false (and does nothing) while another
+    /// generation for the chat is under way.
+    pub fn maybe_generate(
+        &self,
+        chat_id: &str,
+        harness: HarnessId,
+        prompt: &str,
+        cwd: &str,
+    ) -> bool {
+        let Some(claim) = InFlight::claim(&self.inner, chat_id) else {
+            self.inner.settled.fetch_add(1, Ordering::SeqCst);
+            return false;
+        };
         let this = self.clone();
         let chat_id = chat_id.to_string();
         let prompt = prompt.to_string();
@@ -79,7 +116,17 @@ impl TitleGenerator {
             if let Err(err) = this.generate(&chat_id, harness, &prompt, &cwd).await {
                 tracing::debug!(chat = %chat_id, error = %err, "chat auto-titling skipped");
             }
+            drop(claim);
+            this.inner.settled.fetch_add(1, Ordering::SeqCst);
         });
+        true
+    }
+
+    /// How many `maybe_generate` calls have finished, including the ones
+    /// skipped because a generation was already running. Tests wait for this
+    /// to pass a count instead of sleeping.
+    pub fn settled_calls(&self) -> u64 {
+        self.inner.settled.load(Ordering::SeqCst)
     }
 
     async fn generate(
@@ -123,9 +170,29 @@ impl TitleGenerator {
         {
             return Ok(());
         }
+        #[cfg(test)]
+        {
+            let hook = self.inner.before_title_write.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook().await;
+            }
+        }
+
+        // The write itself re-checks under the registry lock: a name set
+        // since the check above (the user's, another device's) is kept.
+        if !self
+            .inner
+            .workspace
+            .rename_chat_if_untitled(chat_id, &title)?
+        {
+            return Ok(());
+        }
+        tracing::info!(chat = %chat_id, title = %title, "chat auto-titled");
 
         // Rename the worktree branch when the chat still sits on its original
         // cypher/<name> branch (guards live inside rename_worktree_branch).
+        // Only after this titler's name won, so the branch follows the title
+        // the chat actually has.
         if let (Some(chat_cwd), Some(branch)) = (&latest.cwd, &latest.branch)
             && branch.starts_with("cypher/")
         {
@@ -150,9 +217,6 @@ impl TitleGenerator {
                 }
             }
         }
-
-        self.inner.workspace.rename_chat(chat_id, &title)?;
-        tracing::info!(chat = %chat_id, title = %title, "chat auto-titled");
         Ok(())
     }
 
@@ -236,6 +300,35 @@ impl TitleGenerator {
             }
         }
         None
+    }
+}
+
+/// A chat's claim on the one generation it may have running; released on drop
+/// (also when the generation task panics).
+struct InFlight {
+    inner: Arc<Inner>,
+    chat_id: String,
+}
+
+impl InFlight {
+    fn claim(inner: &Arc<Inner>, chat_id: &str) -> Option<Self> {
+        inner
+            .in_flight
+            .lock()
+            .unwrap()
+            .insert(chat_id.to_string())
+            .then(|| Self {
+                inner: inner.clone(),
+                chat_id: chat_id.to_string(),
+            })
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.inner.in_flight.lock() {
+            set.remove(&self.chat_id);
+        }
     }
 }
 
@@ -491,6 +584,160 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(requests.lock().unwrap().len(), 5);
+        core.shutdown().await;
+    }
+
+    /// F2-1 (docs/development/flaky-tests.md): a user who names the chat
+    /// while the titler is between its "still untitled?" check and its write
+    /// keeps that name. The pause is injected; without a conditional write
+    /// the generated title overwrites the rename every time.
+    #[tokio::test]
+    async fn a_rename_between_the_check_and_the_write_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(HarnessRegistry::new());
+        registry.register(Arc::new(RecordingTitleHarness {
+            requests: Arc::default(),
+        }));
+        let core =
+            crate::EngineCore::assemble(dir.path(), registry.clone(), HarnessId::Pi, None).unwrap();
+        core.memory.shutdown().await;
+        core.title_settings
+            .save(&cypher_proto::TitleModelSettings {
+                model: Some("provider/first".into()),
+            })
+            .unwrap();
+        let generator = TitleGenerator::new(core.workspace.clone(), registry, core.repos.clone())
+            .with_settings(core.title_settings.clone());
+        core.workspace
+            .create_chat(
+                "racy",
+                None,
+                Some(&core.device_id),
+                None,
+                Some(dir.path().to_string_lossy().into()),
+            )
+            .unwrap();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let gate = Arc::new(std::sync::Mutex::new(Some((entered_tx, release_rx))));
+        *generator.inner.before_title_write.lock().unwrap() = Some(Arc::new(move || {
+            let gate = gate.lock().unwrap().take();
+            Box::pin(async move {
+                if let Some((entered, release)) = gate {
+                    let _ = entered.send(());
+                    let _ = release.await;
+                }
+            })
+        }));
+
+        let titler = generator.clone();
+        let cwd = dir.path().to_string_lossy().to_string();
+        let run = tokio::spawn(async move {
+            titler
+                .generate("racy", HarnessId::Pi, "Fix the title picker", &cwd)
+                .await
+        });
+        entered_rx.await.expect("the titler reached its write");
+        // The user names the chat inside the window.
+        assert!(
+            core.workspace
+                .rename_chat("racy", "My Custom Name")
+                .unwrap()
+        );
+        release_tx.send(()).unwrap();
+        run.await.unwrap().unwrap();
+
+        assert_eq!(
+            core.workspace
+                .chat("racy")
+                .unwrap()
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("My Custom Name")
+        );
+        core.shutdown().await;
+    }
+
+    async fn settle(generator: &TitleGenerator, calls: u64) {
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while generator.settled_calls() < calls {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            waited.is_ok(),
+            "titling calls settled: {} of {calls}",
+            generator.settled_calls()
+        );
+    }
+
+    /// F2-1: the dispatch-time and Done-time triggers never run two
+    /// generations for one chat at once — the second is a no-op while the
+    /// first is under way, and a later call (a retry) runs again.
+    #[tokio::test]
+    async fn one_generation_per_chat_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let registry = Arc::new(HarnessRegistry::new());
+        registry.register(Arc::new(RecordingTitleHarness {
+            requests: requests.clone(),
+        }));
+        let core =
+            crate::EngineCore::assemble(dir.path(), registry.clone(), HarnessId::Pi, None).unwrap();
+        core.memory.shutdown().await;
+        core.title_settings
+            .save(&cypher_proto::TitleModelSettings {
+                model: Some("provider/first".into()),
+            })
+            .unwrap();
+        let generator = TitleGenerator::new(core.workspace.clone(), registry, core.repos.clone())
+            .with_settings(core.title_settings.clone());
+        let cwd = dir.path().to_string_lossy().to_string();
+        core.workspace
+            .create_chat("busy", None, Some(&core.device_id), None, Some(cwd.clone()))
+            .unwrap();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let gate = Arc::new(std::sync::Mutex::new(Some((entered_tx, release_rx))));
+        *generator.inner.before_title_write.lock().unwrap() = Some(Arc::new(move || {
+            let gate = gate.lock().unwrap().take();
+            Box::pin(async move {
+                if let Some((entered, release)) = gate {
+                    let _ = entered.send(());
+                    let _ = release.await;
+                }
+            })
+        }));
+
+        assert!(generator.maybe_generate("busy", HarnessId::Pi, "Fix it", &cwd));
+        entered_rx
+            .await
+            .expect("first generation reached its write");
+        assert!(
+            !generator.maybe_generate("busy", HarnessId::Pi, "Fix it", &cwd),
+            "a second generation started while the first was running"
+        );
+        release_tx.send(()).unwrap();
+        settle(&generator, 2).await;
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            core.workspace
+                .chat("busy")
+                .unwrap()
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("Chosen Model Title")
+        );
+        // Claim released: the next trigger runs (and skips the named chat
+        // without a model run).
+        assert!(generator.maybe_generate("busy", HarnessId::Pi, "Fix it", &cwd));
+        settle(&generator, 3).await;
+        assert_eq!(requests.lock().unwrap().len(), 1);
         core.shutdown().await;
     }
 

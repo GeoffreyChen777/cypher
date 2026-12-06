@@ -472,6 +472,11 @@ impl SessionsEngine {
         let _ = self.inner.titles.set(titles);
     }
 
+    /// The chat auto-titler, once wired (tests wait on its settled calls).
+    pub fn titles(&self) -> Option<&crate::session::titles::TitleGenerator> {
+        self.inner.titles.get()
+    }
+
     /// Test seam: fix the watchdog windows instead of reading the env per run.
     pub fn set_quiesce_windows(&self, windows: QuiesceWindows) {
         let _ = self.inner.quiesce.set(windows);

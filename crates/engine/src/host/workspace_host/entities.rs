@@ -211,6 +211,18 @@ impl WorkspaceHost {
         Ok(self.mutate(|doc| doc.rename_chat(chat_id, title))?)
     }
 
+    /// Name the chat only while it is still unnamed — the check and the write
+    /// under one registry lock, so a name set in between (the user's rename,
+    /// another titler) is never overwritten. Returns whether it wrote.
+    pub fn rename_chat_if_untitled(&self, chat_id: &str, title: &str) -> Result<bool, EngineError> {
+        Ok(self.mutate(|doc| match doc.chat(chat_id)? {
+            Some(chat) if chat.title.as_deref().is_none_or(|t| t.trim().is_empty()) => {
+                doc.rename_chat(chat_id, title)
+            }
+            _ => Ok(false),
+        })?)
+    }
+
     /// Backdate a chat's activity timestamps (epoch ms). Returns false when
     /// the chat doesn't exist.
     pub fn set_chat_activity(
