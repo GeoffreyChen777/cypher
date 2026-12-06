@@ -1,4 +1,5 @@
 import SwiftUI
+import WebKit
 import XCTest
 @testable import Cypher
 
@@ -48,6 +49,61 @@ func waitUntil(
     }
     XCTFail("Timed out waiting for \(what())", file: file, line: line)
     throw WaitTimedOut()
+}
+
+/// Returns after the display has drawn `count` more frames. SwiftUI applies
+/// at most one write of a navigation path per frame and drops the rest
+/// ("bound path tried to update multiple times per frame"), so a test that
+/// writes the path again right after a transition waits for a frame first.
+@MainActor
+func nextFrames(_ count: Int = 2) async {
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+        FrameWaiter(count: count, continuation).start()
+    }
+}
+
+@MainActor
+private final class FrameWaiter: NSObject {
+    private var remaining: Int
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var link: CADisplayLink?
+
+    init(count: Int, _ continuation: CheckedContinuation<Void, Never>) {
+        remaining = count
+        self.continuation = continuation
+    }
+
+    func start() {
+        let link = CADisplayLink(target: self, selector: #selector(tick))
+        link.add(to: .main, forMode: .common)
+        self.link = link
+    }
+
+    @objc private func tick() {
+        remaining -= 1
+        guard remaining <= 0 else { return }
+        link?.invalidate()
+        link = nil
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
+/// Waits until `script` returns `true` in `web`. A script may return anything
+/// else to describe the state it saw; a timeout reports the last such value,
+/// so a failure says where the page was.
+@MainActor
+func waitUntil(
+    _ what: String, in web: WKWebView, script: String, timeout: Duration = waitBudget,
+    file: StaticString = #filePath, line: UInt = #line
+) async throws {
+    var last = "nothing"
+    try await waitUntil("\(what) (the page last reported \(last))", timeout: timeout, file: file, line: line) {
+        let value = try await web.evaluateJavaScript(script)
+        if value as? Bool == true { return true }
+        last = value.map { String(describing: $0) } ?? "null"
+        return false
+    }
 }
 
 /// `TranscriptRowBuilder.rows` with fresh parse caches, as a first render

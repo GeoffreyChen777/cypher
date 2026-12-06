@@ -21,29 +21,25 @@ final class WorkspaceDiffWebTests: XCTestCase {
     /// gives up on a render the test is still waiting for.
     private static let launchBudget: Duration = .seconds(60)
     private var savedDeadline = WorkspaceDiffWebView.renderDeadline
+    private var savedHighlightDeadline = WorkspaceDiffWebView.highlightDeadline
 
+    /// The page's own highlighting deadlines are raised with the view's, so
+    /// no test here meets a product timer it is not testing.
     override func setUp() async throws {
         savedDeadline = WorkspaceDiffWebView.renderDeadline
+        savedHighlightDeadline = WorkspaceDiffWebView.highlightDeadline
         WorkspaceDiffWebView.renderDeadline = Self.launchBudget
+        WorkspaceDiffWebView.highlightDeadline = Self.launchBudget
     }
 
     override func tearDown() async throws {
         WorkspaceDiffWebView.renderDeadline = savedDeadline
+        WorkspaceDiffWebView.highlightDeadline = savedHighlightDeadline
     }
 
-    /// Polls `script` until it returns true. The renderer reports `rendered`
-    /// once its rows are mounted; their highlighting, layout and scroll
-    /// position settle over the frames after that.
-    private func eventually(
-        _ web: WKWebView, _ script: String, timeout: Duration = waitBudget
-    ) async throws -> Bool {
-        let deadline = ContinuousClock.now + timeout
-        while ContinuousClock.now < deadline {
-            if (try await web.evaluateJavaScript(script)) as? Bool == true { return true }
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        return false
-    }
+    /// The shadow root's mounted code rows, as a JS expression.
+    private static let rows =
+        "[...document.querySelector('diffs-container').shadowRoot.querySelectorAll('[data-content] [data-line]')]"
 
     @MainActor
     private final class Fixture {
@@ -90,27 +86,27 @@ final class WorkspaceDiffWebTests: XCTestCase {
             if let web = view as? WKWebView { return web }
             return view.subviews.lazy.compactMap { self.web(in: $0) }.first
         }
-        func wait() async throws -> WKWebView {
-            try await settle()
-            XCTAssertEqual(status, .rendered)
-            return try XCTUnwrap(web())
+        func wait(file: StaticString = #filePath, line: UInt = #line) async throws -> WKWebView {
+            try await settle(file: file, line: line)
+            XCTAssertEqual(status, .rendered, file: file, line: line)
+            return try XCTUnwrap(web(), file: file, line: line)
         }
-        /// Waits out `.loading` for as long as the view itself would.
-        func settle() async throws {
-            let deadline = ContinuousClock.now + WorkspaceDiffWebView.renderDeadline + .seconds(1)
-            while status == .loading, ContinuousClock.now < deadline {
-                try await Task.sleep(for: .milliseconds(100))
-            }
+        /// Waits out `.loading` for as long as the view itself would: its own
+        /// deadline ends `.loading` first.
+        func settle(file: StaticString = #filePath, line: UInt = #line) async throws {
+            try await waitUntil(
+                "the renderer to finish loading",
+                timeout: WorkspaceDiffWebView.renderDeadline + waitBudget, file: file, line: line
+            ) { self.status != .loading }
         }
-        func waitForHighlight(
-            in web: WKWebView, file: Bool = false, sourceFile: StaticString = #filePath, line: UInt = #line
-        ) async throws {
-            try await waitUntil("the worker's highlighted \(file ? "file" : "diff")", file: sourceFile, line: line) {
-                let count =
-                    try await web.evaluateJavaScript(
-                        "window.cypherDiff.inspect().\(file ? "cachedFiles" : "cachedDiffs")") as? Int
-                return (count ?? 0) > 0
-            }
+        /// Waits until the highlighted rows are in the DOM: no highlight is in
+        /// the worker, and none has arrived that a view has yet to apply.
+        func waitForHighlight(in web: WKWebView, file: StaticString = #filePath, line: UInt = #line) async throws {
+            try await waitUntil(
+                "the highlighted rows", in: web,
+                script: "(() => { const i = window.cypherDiff.inspect(); "
+                    + "return i.highlighted || JSON.stringify(i); })()",
+                file: file, line: line)
         }
     }
 
@@ -194,11 +190,12 @@ final class WorkspaceDiffWebTests: XCTestCase {
         print("[diff renderer] 3000-line fixture: \(nodes ?? -1) mounted shadow DOM elements")
         XCTAssertLessThan(try XCTUnwrap(nodes), 2_000, "Only a viewport of token spans should be mounted")
         _ = try await web.evaluateJavaScript("window.scrollTo(0, document.documentElement.scrollHeight)")
-        let reachedEnd = try await eventually(
-            web,
-            "document.querySelector('diffs-container').shadowRoot.querySelector('pre').textContent.includes('let value3000 = 3000')"
+        // Virtualized scrolling must reveal the final line, not truncate the document.
+        try await waitUntil(
+            "the final line", in: web,
+            script:
+                "document.querySelector('diffs-container').shadowRoot.querySelector('pre').textContent.includes('let value3000 = 3000')"
         )
-        XCTAssertTrue(reachedEnd, "Virtualized scrolling must reveal the final line, not truncate the document")
         let bottomNodes =
             try await web.evaluateJavaScript(
                 "document.querySelector('diffs-container').shadowRoot.querySelectorAll('*').length") as? Int
@@ -248,11 +245,11 @@ final class WorkspaceDiffWebTests: XCTestCase {
         XCTAssertEqual(focus, #"{"start":200,"end":202}"#)
         let scrolled = try await web.evaluateJavaScript("window.scrollY") as? Double
         XCTAssertGreaterThan(scrolled ?? 0, 1_000, "the cited lines are scrolled into view")
-        let selected = try await eventually(
-            web,
-            "document.querySelector('diffs-container').shadowRoot.querySelectorAll('[data-selected-line]').length > 0"
+        try await waitUntil(
+            "the cited lines marked", in: web,
+            script:
+                "document.querySelector('diffs-container').shadowRoot.querySelectorAll('[data-selected-line]').length > 0"
         )
-        XCTAssertTrue(selected, "the cited lines are marked")
     }
 
     /// Pierre's whole-file window, centred on 50-line slices, dropped every
@@ -267,8 +264,8 @@ final class WorkspaceDiffWebTests: XCTestCase {
             Math.max(...[...document.querySelector('diffs-container').shadowRoot
               .querySelectorAll('[data-line]')].map(row => +row.getAttribute('data-line')))
             """
-        let complete = try await eventually(web, "\(lastRow) >= 60")
-        XCTAssertTrue(complete, "every row of the file is mounted")
+        try await waitUntil(
+            "every row of the file mounted", in: web, script: "\(lastRow) >= 60 || `last row ${\(lastRow)}`")
         let scrolled = try await web.evaluateJavaScript("window.scrollY") as? Double
         XCTAssertGreaterThan(scrolled ?? 0, 0)
     }
@@ -279,21 +276,22 @@ final class WorkspaceDiffWebTests: XCTestCase {
         let fixture = try Fixture(patch: "", source: .init(text: text), comment: { quotes.append($0) })
         defer { fixture.close() }
         let web = try await fixture.wait()
-        // The rows are mounted plain and replaced when their highlighting
-        // arrives, and a row replaced under a selection drops out of it (the
-        // comment then took two lines of three). Select once the highlighted
-        // rows are in, and until the selection holds all three lines.
-        try await fixture.waitForHighlight(in: web, file: true)
-        let selected = try await eventually(
-            web,
-            """
-            (() => { const lines = [...document.querySelector('diffs-container').shadowRoot
-                .querySelectorAll('[data-content] [data-line]')];
-              if (lines.length < 5) return false;
-              document.getSelection().setBaseAndExtent(lines[2], 0, lines[4], lines[4].childNodes.length);
-              return document.getSelection().toString().includes('let value5 = 5'); })()
-            """)
-        XCTAssertTrue(selected, "lines 3 to 5 are selected")
+        // Highlighting has landed, so the only rebuild is the one forced below.
+        try await fixture.waitForHighlight(in: web)
+        let selected =
+            try await web.evaluateJavaScript(
+                """
+                (() => { const lines = \(Self.rows);
+                  document.getSelection().setBaseAndExtent(lines[2], 0, lines[4], lines[4].childNodes.length);
+                  window.selectedRow = lines[4];
+                  return document.getSelection().toString(); })()
+                """) as? String
+        XCTAssertTrue(selected?.contains("let value5 = 5") == true, "lines 3 to 5 are selected: \(selected ?? "nil")")
+        // The rows are rebuilt under the selection, as when their highlighting
+        // lands while the reader is selecting (CI's quote lost its last line).
+        let rebuilt =
+            try await web.evaluateJavaScript("window.cypherDiff.rebuild(); !window.selectedRow.isConnected") as? Bool
+        XCTAssertEqual(rebuilt, true, "the selected rows were replaced")
         let view = try XCTUnwrap(web as? WorkspaceWebView)
         XCTAssertTrue(view.commentsEnabled)
         view.commentOnSelection?()
@@ -301,10 +299,41 @@ final class WorkspaceDiffWebTests: XCTestCase {
         XCTAssertEqual(quotes, ["let value3 = 3\nlet value4 = 4\nlet value5 = 5"])
         let cleared = try await web.evaluateJavaScript("document.getSelection().toString()") as? String
         XCTAssertEqual(cleared, "", "the selection goes once commented on")
-        // Nothing selected: no comment.
+        // Nothing selected: no comment. The page answers in order, so once a
+        // later comment on line 1 arrives, the empty one has been handled.
         view.commentOnSelection?()
-        try await Task.sleep(for: .milliseconds(300))
-        XCTAssertEqual(quotes.count, 1)
+        _ = try await web.evaluateJavaScript(
+            "(() => { const line = \(Self.rows)[0]; document.getSelection().setBaseAndExtent(line, 0, line, line.childNodes.length); return true; })()"
+        )
+        view.commentOnSelection?()
+        try await waitUntil("the comment on line 1") { quotes.count >= 2 }
+        XCTAssertEqual(quotes, ["let value3 = 3\nlet value4 = 4\nlet value5 = 5", "let value1 = 1"])
+    }
+
+    /// A selection made while the highlighted rows land holds: the renderer
+    /// carries it across the rebuild, so the highlight arriving mid-selection
+    /// (the CI failure) and a forced rebuild are the same case.
+    func testASelectionSurvivesItsRowsBeingRebuilt() async throws {
+        let text = (1...30).map { "let value\($0) = \($0)" }.joined(separator: "\n") + "\n"
+        let fixture = try Fixture(patch: "", source: .init(text: text))
+        defer { fixture.close() }
+        let web = try await fixture.wait()
+        try await fixture.waitForHighlight(in: web)
+        let text1 =
+            try await web.evaluateJavaScript(
+                """
+                (() => { const lines = \(Self.rows);
+                  const end = lines[11];
+                  document.getSelection().setBaseAndExtent(lines[9], 0, end, end.childNodes.length);
+                  window.firstRow = lines[9];
+                  return document.getSelection().toString(); })()
+                """) as? String
+        let text2 =
+            try await web.evaluateJavaScript(
+                "window.cypherDiff.rebuild(); window.firstRow.isConnected ? 'not rebuilt' : document.getSelection().toString()"
+            ) as? String
+        XCTAssertEqual(text1, "let value10 = 10\nlet value11 = 11\nlet value12 = 12")
+        XCTAssertEqual(text2, text1)
     }
 
     func testARoundsFileOpensItsCard() async throws {
@@ -352,7 +381,9 @@ final class WorkspaceDiffWebTests: XCTestCase {
               event: 'context', id: window.cypherDiff.inspect().id, token: 'bad', file: '999999'
             }); true
             """)
-        try await Task.sleep(for: .milliseconds(100))
+        // The handler judges a request on receipt, and the page's messages
+        // arrive in order: one more round trip and it has seen this one.
+        _ = try await web.evaluateJavaScript("true")
         XCTAssertTrue(requested.isEmpty, "The bridge must not authorize unknown file indices")
         let text = "document.querySelector('diffs-container').shadowRoot.querySelector('pre').textContent"
         let before = try await web.evaluateJavaScript(text) as? String
@@ -361,14 +392,18 @@ final class WorkspaceDiffWebTests: XCTestCase {
             """
             document.querySelector('diffs-container').shadowRoot.querySelector('[data-expand-button]').click()
             """)
-        let expanded = try await eventually(web, "\(text).includes('let value2 = 2')")
-        XCTAssertTrue(expanded, "Collapsed unchanged prefix should display its real source")
+        // The collapsed unchanged prefix displays its real source.
+        try await waitUntil("the expanded prefix", in: web, script: "\(text).includes('let value2 = 2')")
         XCTAssertEqual(requested, ["Sources/Example.swift"])
+        let mounted = "\(Self.rows).length"
+        let rowsBefore = try await web.evaluateJavaScript(mounted) as? Int ?? 0
         _ = try await web.evaluateJavaScript(
             """
             document.querySelector('diffs-container').shadowRoot.querySelector('[data-expand-button]').click()
             """)
-        try await Task.sleep(for: .milliseconds(300))
+        // A second request would hold the rows back until it answered.
+        try await waitUntil(
+            "the second gap's rows", in: web, script: "\(mounted) > \(rowsBefore) || `${\(mounted)} rows`")
         XCTAssertEqual(requested.count, 1, "Other gaps reuse the same validated source pair")
         _ = try await web.evaluateJavaScript("document.querySelector('.file-header').click()")
         let bytes = try await web.evaluateJavaScript("window.cypherDiff.inspect().retainedSourceBytes")
@@ -377,7 +412,9 @@ final class WorkspaceDiffWebTests: XCTestCase {
             "document.querySelector('.file-header').getAttribute('aria-expanded')")
         XCTAssertEqual(collapsed as? String, "false")
         _ = try await web.evaluateJavaScript("document.querySelector('.file-header').click()")
-        try await Task.sleep(for: .milliseconds(300))
+        try await waitUntil(
+            "the reopened file's rows", in: web,
+            script: "!!document.querySelector('diffs-container')?.shadowRoot?.querySelector('[data-expand-button]')")
         let again = try await web.evaluateJavaScript(text) as? String
         XCTAssertFalse(again?.contains("let value2 = 2") == true, "Reopened file starts folded")
     }
@@ -391,9 +428,9 @@ final class WorkspaceDiffWebTests: XCTestCase {
         let web = try await fixture.wait()
         _ = try await web.evaluateJavaScript(
             "document.querySelector('diffs-container').shadowRoot.querySelector('[data-expand-button]').click()")
-        let noticed = try await eventually(
-            web, "(document.querySelector('.context-notice')?.textContent ?? '').includes('Refresh')")
-        XCTAssertTrue(noticed, "a stale context asks for a refresh")
+        try await waitUntil(
+            "a stale context asking for a refresh", in: web,
+            script: "(document.querySelector('.context-notice')?.textContent ?? '').includes('Refresh')")
         XCTAssertEqual(fixture.status, .rendered, "One failed expansion should not blank the whole list")
         let text =
             try await web.evaluateJavaScript(
@@ -419,12 +456,11 @@ final class WorkspaceDiffWebTests: XCTestCase {
         defer { fixture.close() }
         let web = try await fixture.wait()
         _ = try await web.evaluateJavaScript("document.querySelector('.context-notice button').click()")
-        let visible = try await eventually(
-            web,
-            """
-            document.querySelector('diffs-container')?.shadowRoot?.querySelector('pre')?.textContent.includes('unchanged') ?? false
-            """)
-        XCTAssertTrue(visible)
+        try await waitUntil(
+            "the unchanged code", in: web,
+            script:
+                "document.querySelector('diffs-container')?.shadowRoot?.querySelector('pre')?.textContent.includes('unchanged') ?? false"
+        )
         let editable = try await web.evaluateJavaScript(
             """
             document.querySelector('diffs-container').shadowRoot.querySelectorAll('textarea,input,[contenteditable=true]').length
@@ -450,12 +486,15 @@ final class WorkspaceDiffWebTests: XCTestCase {
 
     func testPresentationGeometryAndContextStates() async throws {
         let (_, snapshot, entries) = try await demo()
+        // The context load answers when the test lets it, not after a time.
+        let (release, released) = AsyncStream<Void>.makeStream()
         let fixture = try Fixture(
             patch: snapshot.patch, entries: entries,
             loadSources: { _ in
-                try await Task.sleep(for: .milliseconds(1_500))
+                for await _ in release { break }
                 throw WorkspaceDiffContextError.stale
             })
+        defer { released.finish() }
         defer { fixture.close() }
         let web = try await fixture.wait()
         let geometry = """
@@ -474,7 +513,6 @@ final class WorkspaceDiffWebTests: XCTestCase {
         XCTAssertEqual(expanded[3], expanded[4], accuracy: 0.5)
         XCTAssertEqual(expanded[5], expanded[6], accuracy: 0.5, "Summary and file counts share a trailing column")
         _ = try await web.evaluateJavaScript("document.querySelector('.file-header').click()")
-        try await Task.sleep(for: .milliseconds(200))
         let collapsed = try await web.evaluateJavaScript(geometry) as! [Double]
         XCTAssertEqual(expanded, collapsed, "Rotating the same SVG must preserve its center and row height")
         let emptyHeight =
@@ -483,17 +521,16 @@ final class WorkspaceDiffWebTests: XCTestCase {
         XCTAssertEqual(emptyHeight, 0, "Collapsed files must not retain blank padding")
         _ = try await web.evaluateJavaScript("document.querySelector('.file-header').click()")
         // The reopened file's rows mount over the next frames.
-        let expandable = try await eventually(
-            web, "!!document.querySelector('diffs-container')?.shadowRoot?.querySelector('[data-expand-button]')")
-        XCTAssertTrue(expandable, "The reopened file shows its folded context")
+        try await waitUntil(
+            "the reopened file's folded context", in: web,
+            script: "!!document.querySelector('diffs-container')?.shadowRoot?.querySelector('[data-expand-button]')")
         _ = try await web.evaluateJavaScript(
             "document.querySelector('diffs-container').shadowRoot.querySelector('[data-expand-button]').click()")
         let noticeState = "document.querySelector('.context-notice').dataset.state"
-        let loading = try await eventually(web, "\(noticeState) === 'loading'", timeout: .seconds(1))
-        XCTAssertTrue(loading, "The notice shows while the 1.5s load is under way")
+        try await waitUntil("the notice while the load is under way", in: web, script: "\(noticeState) === 'loading'")
         try await capture(web, "context-loading")
-        let warning = try await eventually(web, "\(noticeState) === 'warning'")
-        XCTAssertTrue(warning, "A stale load leaves a warning")
+        released.yield()
+        try await waitUntil("a stale load's warning", in: web, script: "\(noticeState) === 'warning'")
         try await capture(web, "context-stale")
         let centered = try await web.evaluateJavaScript(
             """
@@ -549,13 +586,12 @@ final class WorkspaceDiffWebTests: XCTestCase {
             }, source: .init(text: source))
         defer { fixture.close() }
         let web = try await fixture.wait()
-        try await fixture.waitForHighlight(in: web, file: true)
-        // The worker caches its tokens before the rows repaint with them.
-        let painted = try await eventually(
-            web,
-            "document.querySelector('diffs-container').shadowRoot.querySelectorAll('[data-content] span[style]').length > 0"
-        )
-        XCTAssertTrue(painted, "The worker's highlighting must reach the rows")
+        try await fixture.waitForHighlight(in: web)
+        let painted =
+            try await web.evaluateJavaScript(
+                "document.querySelector('diffs-container').shadowRoot.querySelectorAll('[data-content] span[style]').length > 0"
+            ) as? Bool
+        XCTAssertEqual(painted, true, "The worker's highlighting must reach the rows")
         XCTAssertEqual(web.accessibilityIdentifier, "workspace-source-web")
         let info = try await web.evaluateJavaScript("window.cypherDiff.inspect()") as! [String: Any]
         XCTAssertEqual(info["mode"] as? String, "file")
@@ -610,20 +646,19 @@ final class WorkspaceDiffWebTests: XCTestCase {
             """
         // `rendered` can arrive before the virtualizer has sized the document,
         // when a scroll to 4000 would clamp to the top.
-        let tall = try await eventually(web, "document.documentElement.scrollHeight > 4000 + innerHeight")
-        XCTAssertTrue(tall, "The virtualized file must take its full height")
+        try await waitUntil(
+            "the virtualized file at its full height", in: web,
+            script: "document.documentElement.scrollHeight > 4000 + innerHeight")
         _ = try await web.evaluateJavaScript("window.scrollTo(0, 4000); true")
-        let scrolled = try await eventually(web, "\(visibleLine) > 100")
-        XCTAssertTrue(scrolled, "Scrolling must mount the rows it reaches")
+        // Scrolling must mount the rows it reaches.
+        try await waitUntil("the rows at 4000", in: web, script: "\(visibleLine) > 100 || `line ${\(visibleLine)}`")
         let before = try await web.evaluateJavaScript(visibleLine) as? Int ?? -1
         fixture.update(source: .init(text: text, wrap: true))
+        // `rendered` comes once the rows have reflowed and the line holds.
         _ = try await fixture.wait()
-        // Rows reflow over the frames after the wrap; the anchor holds through them.
-        let held = try await eventually(web, "Math.abs(\(visibleLine) - \(before)) <= 2")
         let after = try await web.evaluateJavaScript(visibleLine) as? Int ?? -1
-        XCTAssertTrue(held, "Wrapping must keep line \(before) in view, not \(after)")
         XCTAssertGreaterThan(before, 100)
-        XCTAssertEqual(Double(before), Double(after), accuracy: 2)
+        XCTAssertEqual(Double(before), Double(after), accuracy: 2, "Wrapping must keep line \(before) in view")
         let count =
             try await web.evaluateJavaScript(
                 "document.querySelector('diffs-container').shadowRoot.querySelectorAll('[data-content] [data-line]').length"
@@ -646,15 +681,13 @@ final class WorkspaceDiffWebTests: XCTestCase {
         defer { hosted.close() }
         let host = hosted.host
         var web: WKWebView?
-        let deadline = ContinuousClock.now + WorkspaceDiffWebView.renderDeadline
-        while ContinuousClock.now < deadline {
+        var state = "no web view"
+        try await waitUntil("the source page rendered (\(state))", timeout: WorkspaceDiffWebView.renderDeadline) {
             web = firstSubview(WKWebView.self, in: host.view)
-            if let web, let state = try? await web.evaluateJavaScript("window.cypherDiff?.inspect().status"),
-                state as? String == "rendered"
-            {
-                break
-            }
-            try await Task.sleep(for: .milliseconds(100))
+            guard let web else { return false }
+            let status = try? await web.evaluateJavaScript("window.cypherDiff?.inspect().status ?? 'starting'")
+            state = status as? String ?? "starting"
+            return state == "rendered"
         }
         let loaded = try XCTUnwrap(web)
         _ = try await loaded.evaluateJavaScript(

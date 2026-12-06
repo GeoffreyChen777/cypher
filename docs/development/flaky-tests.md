@@ -283,6 +283,27 @@ with `-test-iterations` locally only, never in CI).
   `cypherDiff.inspect()` for tests. Regression: in the test, select, then force a
   re-render (a test hook that re-applies highlighting), then comment; assert all
   three lines. Prove: before, the forced re-render fails 100 % with the CI value.
+
+  *Fix & evidence (step 3).* Pierre rebuilds a view's rows with `innerHTML`
+  on every forced render (`File.applyFullRender`, `FileDiff.applyHunksToDOM`),
+  and a highlight result arriving is one (`handleHighlightRender` →
+  `rerender`); a virtualized view applies it a frame or more after the
+  worker's cache holds it, which is the window the old `cachedFiles` wait left
+  open. Product: `renderer.mjs` wraps the base `render` of both view classes and
+  carries a selection whose ends sit in rows across the rebuild, by
+  `data-line-index` and character offset (`holdSelection`), so neither the
+  visible selection nor the Comment's quote changes. `inspect()` now reports
+  `highlightsPending` (worker tasks + results that arrived but are not applied
+  yet) and `highlighted`; `waitForHighlight` waits on that.
+  `cypherDiff.rebuild()` forces the rebuild at a chosen moment. Regression:
+  `testCommentTakesTheSelectedCodeWithoutLineNumbers` selects lines 3–5, calls
+  `rebuild()`, checks the selected row node is gone from the DOM, then
+  comments; `testASelectionSurvivesItsRowsBeingRebuilt` checks the visible
+  selection. Before (fix switched off, hook kept): both fail on the first run,
+  the quote being exactly CI's value `let value3 = 3\nlet value4 = 4\n`
+  (`target/ios-no-flakes/before-f31.log`). After: pass. The test's
+  "nothing selected" check no longer sleeps 300 ms: it comments on line 1
+  afterwards and waits for that quote, the page answering in order.
 - **F3-2 NavigationChrome pop never settles.** First prove the mechanism: make
   `waitUntil` failures report state (here `nav.viewControllers.count`,
   `transitionCoordinator`, `driver.path`); reproduce by issuing `removeLast` at

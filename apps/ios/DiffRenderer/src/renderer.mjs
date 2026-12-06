@@ -25,6 +25,101 @@ VirtualizedFile.prototype.computeRenderRangeFromWindow = function (file, fileTop
   return { ...range, totalLines: reach, bufferAfter: Math.max(0, (lineCount - reach) * lineHeight) };
 };
 
+// A view rebuilds its rows when their highlighting arrives (and when it
+// re-renders for any other reason), and WebKit moves a selection's ends out of
+// removed rows: a reader selecting while the colours landed lost the lines
+// they had selected, and a Comment then quoted part of it or nothing. A
+// selection whose ends sit in rows is carried across every render by line
+// index and character offset.
+function selectedRange(root) {
+  const selection = document.getSelection();
+  if (!selection || selection.rangeCount === 0) return;
+  let range;
+  if (selection.getComposedRanges) {
+    try { range = selection.getComposedRanges({ shadowRoots: [root] })[0]; } catch {
+      try { range = selection.getComposedRanges(root)[0]; } catch { /* use the plain range */ }
+    }
+  }
+  range ??= selection.getRangeAt(0);
+  return range && !range.collapsed ? range : undefined;
+}
+
+function rowPoint(root, node, offset) {
+  if (!root.contains(node)) return;
+  const element = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+  const row = element?.closest("[data-line-index]");
+  const column = row?.closest("[data-content]");
+  if (!row || !column) return;
+  const before = document.createRange();
+  before.setStart(row, 0);
+  before.setEnd(node, offset);
+  return { column: [...root.querySelectorAll("[data-content]")].indexOf(column),
+    row: row.getAttribute("data-line-index"), offset: before.toString().length };
+}
+
+function pointIn(root, point) {
+  const column = root.querySelectorAll("[data-content]")[point.column];
+  const row = column && [...column.querySelectorAll("[data-line-index]")]
+    .find(candidate => candidate.getAttribute("data-line-index") === point.row);
+  if (!row) return;
+  const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+  let remaining = point.offset, last;
+  for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+    if (remaining <= text.length) return [text, remaining];
+    remaining -= text.length;
+    last = text;
+  }
+  return last ? [last, last.length] : [row, 0];
+}
+
+function holdSelection(view) {
+  const root = view.fileContainer?.shadowRoot;
+  const range = root && selectedRange(root);
+  if (!range) return () => {};
+  const start = rowPoint(root, range.startContainer, range.startOffset);
+  const end = rowPoint(root, range.endContainer, range.endOffset);
+  if (!start || !end) return () => {};
+  return () => {
+    const now = selectedRange(root);
+    if (now && now.startContainer === range.startContainer && now.startOffset === range.startOffset
+      && now.endContainer === range.endContainer && now.endOffset === range.endOffset
+      && range.startContainer.isConnected && range.endContainer.isConnected) return;
+    const from = pointIn(root, start), to = pointIn(root, end);
+    if (from && to) document.getSelection()?.setBaseAndExtent(...from, ...to);
+  };
+}
+
+for (const component of [VirtualizedFile, VirtualizedFileDiff]) {
+  const base = Object.getPrototypeOf(component.prototype);
+  const render = base.render;
+  base.render = function (...args) {
+    const restore = holdSelection(this);
+    const result = render.apply(this, args);
+    restore();
+    return result;
+  };
+}
+
+// Rows wait for a highlight result that has arrived but is not in the DOM yet:
+// virtualized views apply it on a later frame.
+function highlightsPending() {
+  const stats = pool?.getStats();
+  const busy = stats ? stats.busyWorkers + stats.activeTasks + stats.queuedTasks : 0;
+  return busy + cards.filter(card => card.view && card.view.isVisible !== false
+    && (card.view.fileRenderer ?? card.view.hunksRenderer)?.pendingHighlightResult != null).length;
+}
+
+// Rebuilds every mounted view's rows, as a highlight result arriving does.
+// Tests use it to rebuild the rows under a selection at a chosen moment.
+function rebuild() {
+  for (const card of cards) {
+    const view = card.view;
+    if (!view || view.isVisible === false) continue;
+    if (view instanceof VirtualizedFileDiff) view.render({ fileDiff: view.fileDiff, forceRender: true });
+    else view.render({ file: view.file, forceRender: true });
+  }
+}
+
 let virtualizer, pool, workerURL, highlightDeadline;
 let cards = [], retainedSourceBytes = 0;
 let sourceRecord;
@@ -234,11 +329,31 @@ async function updateSource(input) {
   state = { ...state, id: input.id, wrap: input.wrap };
   document.documentElement.style.colorScheme = input.dark ? "dark" : "light";
   card.view.setOptions(card.options);
-  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+  await frame();
+  await frame();
   if (ticket !== generation || card.input.id !== input.id) return;
   if (reflow && anchor && y > 0) {
-    const position = card.view.getLinePosition(anchor.lineNumber);
-    if (position) window.scrollTo(0, (card.view.top ?? 0) + position.top - offset);
+    // Wrapped rows are measured over the frames after the first layout, and
+    // each measurement moves every row below it: the line pinned once drifted
+    // a screen away (166 to 197). Pin it every frame until the document and
+    // the line both hold still for three frames, or the reader scrolls.
+    let stable = 0, height = -1, pinned = -1;
+    while (stable < 3) {
+      if (pinned >= 0 && Math.abs(window.scrollY - pinned) > 1) break;
+      const position = card.view.getLinePosition(anchor.lineNumber);
+      if (!position) break;
+      const scrollHeight = document.documentElement.scrollHeight;
+      const target = Math.min(Math.max(0, scrollHeight - window.innerHeight),
+        Math.max(0, (card.view.top ?? 0) + position.top - offset));
+      const moved = Math.abs(window.scrollY - target) > 1 || scrollHeight !== height;
+      stable = moved ? 0 : stable + 1;
+      height = scrollHeight;
+      if (Math.abs(window.scrollY - target) > 1) window.scrollTo(0, target);
+      pinned = window.scrollY;
+      await frame();
+      if (ticket !== generation || card.input.id !== input.id) return;
+    }
   }
   notify("rendered", input.id);
 }
@@ -299,12 +414,14 @@ async function render(input) {
     });
     document.documentElement.style.colorScheme = input.dark ? "dark" : "light";
     const style = input.split ? "split" : "unified";
+    // The native view sets it (tests raise it); 8s otherwise.
+    const highlightBudget = Number.isFinite(input.highlightDeadline) ? input.highlightDeadline : 8_000;
     // Inline, locally bundled worker: no network fetch, CDN or file-origin
     // module worker dependency. One worker and two cached ASTs, not defaults 8/100.
     workerURL = URL.createObjectURL(new Blob([__WORKER_SOURCE__], { type: "text/javascript" }));
     pool = new WorkerPoolManager({
       workerFactory: () => new Worker(workerURL),
-      poolSize: 1, totalASTLRUCacheSize: 2, workerInitializationTimeout: 8_000,
+      poolSize: 1, totalASTLRUCacheSize: 2, workerInitializationTimeout: highlightBudget,
     }, {
       langs: [], theme: themes, preferredHighlighter: "shiki-js",
       lineDiffType: plain ? "none" : "word-alt",
@@ -447,7 +564,7 @@ async function render(input) {
       if (highlightDeadline) return;
       highlightDeadline = setTimeout(() => {
         failWorker(ticket);
-      }, 8_000);
+      }, highlightBudget);
     });
     window.scrollTo(0, 0);
     await reveal(input, ticket);
@@ -473,9 +590,13 @@ function takeSelection() {
 }
 
 window.cypherDiff = Object.freeze({
-  render, dispose, contextResult, takeSelection,
-  inspect: () => ({ ...state, cachedDiffs: pool?.getStats().diffCacheSize ?? 0,
-    cachedFiles: pool?.getStats().fileCacheSize ?? 0, generation, retainedSourceBytes }),
+  render, dispose, contextResult, takeSelection, rebuild,
+  inspect: () => {
+    const pending = highlightsPending();
+    return { ...state, cachedDiffs: pool?.getStats().diffCacheSize ?? 0,
+      cachedFiles: pool?.getStats().fileCacheSize ?? 0, generation, retainedSourceBytes,
+      highlightsPending: pending, highlighted: state.status === "rendered" && pending === 0 };
+  },
 });
 window.addEventListener("pagehide", dispose);
 window.addEventListener("unhandledrejection", event => {
