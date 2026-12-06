@@ -88,7 +88,8 @@ CI skips the heavy Rust jobs or the iOS job when a change cannot affect them;
 first use. `CARGO=…`, `PYTHON=…` and `NODE=…` substitute the tools, for example
 a wrapper that serializes heavy builds.
 
-Tests per platform:
+Tests per platform (why tests flaked, every flake since September and the rules
+for fixing one: [flaky-tests.md](flaky-tests.md)):
 
 - **Rust**: inline `#[cfg(test)] mod tests`, `foo/tests.rs` for larger suites,
   integration tests in `<crate>/tests/`. The engine's are one binary,
