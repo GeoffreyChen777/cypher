@@ -223,7 +223,6 @@ impl Shell {
                             );
                         }
                         crate::transcript::TranscriptEvent::OpenTopic { .. }
-                        | crate::transcript::TranscriptEvent::TopicDecisions { .. }
                         | crate::transcript::TranscriptEvent::RetryTopicSummary { .. }
                         | crate::transcript::TranscriptEvent::TopicDigest { .. } => {
                             this.on_topic_event(source.clone(), event, cx);

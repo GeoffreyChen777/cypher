@@ -2,9 +2,9 @@
 //! (docs/design/workspace-segments.md §8): the glue around the transcript's
 //! topic lead ([`crate::transcript::TopicLead`]).
 //!
-//! - **Earlier topics** are folded cards above the current topic; **Show
-//!   conversation** opens one in the detail panel, read-only, loaded only
-//!   then (`WatchDocMessages` through a session context, evicted with it).
+//! - **Earlier topics** are folded cards above the current topic; a card's
+//!   **Open** shows one in the detail panel, read-only, loaded only then
+//!   (`WatchDocMessages` through a session context, evicted with it).
 //!   A legacy range shows only its own entries. The right side is where
 //!   details go on the Botboard, and a topic's doc keys everything it draws
 //!   (attachments, plans, tool output) by its own chat, which a second doc
@@ -13,7 +13,7 @@
 //!   takes the draft, staged files and terminal with it; an owner reading
 //!   back in the old topic keeps reading it in the panel.
 //! - **New topic** sends `/topic` from the workspace chat's composer.
-//! - The divider's **What the agent started with** is fetched from the host
+//! - The divider's **What I was handed** is fetched from the host
 //!   (`GetTopicDigest`) the first time it opens.
 
 use super::panel::PanelHead;
@@ -135,9 +135,6 @@ impl Shell {
             E::OpenTopic { segment_id } => {
                 self.show_panel(PanelItem::Topic(segment_id.clone()), cx)
             }
-            E::TopicDecisions { segment_id } => {
-                self.show_panel(PanelItem::Decisions(Some(segment_id.clone())), cx)
-            }
             E::RetryTopicSummary { segment_id } => self.board_mutate(
                 serde_json::json!({ "op": "retryBotTopicSummary", "segmentId": segment_id }),
                 cx,
@@ -210,7 +207,12 @@ impl Shell {
                 .count();
             (segment, decisions)
         };
-        let card = crate::transcript::topic_card(&segment, &[], &chrono::Local);
+        let card = crate::transcript::topic_card(
+            &segment,
+            &[],
+            chrono::Utc::now().timestamp_millis(),
+            &chrono::Local,
+        );
         let chat_id = segment.chat_id.clone();
         self.peek(&chat_id, true, cx);
         let view = self.board.peeks.get(&chat_id)?.transcript.clone()?;
@@ -246,8 +248,15 @@ impl Shell {
         {
             view.update(cx, |t, cx| t.reveal_entry(&entry, words.as_deref(), cx));
         }
-        let mut facts = vec![card.when.clone()];
-        facts.extend(card.size.clone());
+        // The panel's own note keeps the whole span and size: the card's
+        // quiet date is for the folded card in the transcript, and the
+        // panel's title already names the topic.
+        let mut facts = vec![cypher_proto::topic_span(
+            segment.first_at.unwrap_or(segment.opened_at),
+            segment.last_at.or(segment.closed_at),
+            &chrono::Local,
+        )];
+        facts.extend(cypher_proto::topic_messages_label(segment.entries));
         self.board.panel_title_note = Some(
             div()
                 .flex_none()

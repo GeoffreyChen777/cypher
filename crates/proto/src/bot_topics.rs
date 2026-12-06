@@ -441,6 +441,337 @@ pub fn topic_decisions_label(n: usize) -> String {
     }
 }
 
+// ── The quiet card (vector sections `cardDate`, `abstractCols`,
+// `summaryAbstract`, `cardDetail`, `cardDecisions`; iOS BotTopics.swift) ──
+//
+// A folded topic card rests on three things: its title, one date, and an
+// abstract of its summary that ends at a sentence. Its size, its time range
+// and its decision count are forensics: they belong to the expanded card
+// ([`topic_card_detail`]), not the resting one.
+
+/// How many of a topic's decisions a card lists before it counts the rest.
+pub const TOPIC_CARD_DECISIONS: usize = 3;
+
+/// A card's one date, in `tz`: "5 Dec", and "5 Dec 2025" when its year is
+/// not the year `now` falls in. Empty for no time (`at` ≤ 0). `now` is the
+/// clock of the client drawing the card (both are epoch ms), so that a card
+/// drawn on New Year's Day starts naming the year.
+pub fn topic_card_date<Tz: chrono::TimeZone>(at: i64, now: i64, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let Some(at) = local_time(at, tz).filter(|_| at > 0) else {
+        return String::new();
+    };
+    let this_year = local_time(now, tz).map(|now| now.format("%Y").to_string());
+    let year = at.format("%Y").to_string();
+    if this_year.is_some_and(|this| this == year) {
+        at.format("%-d %b").to_string()
+    } else {
+        at.format("%-d %b %Y").to_string()
+    }
+}
+
+/// The columns `c` is taken to draw in: two for a CJK or full-width
+/// character, one for everything else. A card's budget is counted in these,
+/// so Chinese costs twice as much per character as Latin does.
+fn char_cols(c: char) -> usize {
+    if is_wide(c) { 2 } else { 1 }
+}
+
+/// A character drawn twice as wide as Latin: CJK (ideographs, kana, hangul,
+/// their punctuation), the full-width forms, and emoji.
+fn is_wide(c: char) -> bool {
+    matches!(c as u32,
+        0x1100..=0x115F
+        | 0x2E80..=0x303E
+        | 0x3041..=0x33FF
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF
+        | 0xA000..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE4F
+        | 0xFF01..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1FAFF
+        | 0x20000..=0x3FFFD)
+}
+
+/// Columns per line of a card's abstract on a wide card: 46 CJK characters,
+/// 92 Latin ones. It is what the desktop's resting card has (about 575 px of
+/// text at 12.5 px, [`topic_abstract_cols`]) and what the vectors' wide cases
+/// pass — not a limit of the rule: a narrow card passes its own number, which
+/// is the whole point of [`topic_summary_abstract`]'s `cols`.
+pub const TOPIC_ABSTRACT_COLS: usize = 92;
+
+/// The columns one line of `width_px` holds, drawn in `font_px` text.
+///
+/// A column is half an em: what a Latin character averages in a
+/// proportional UI font, and exactly half of a CJK or full-width one (whose
+/// advance is one em). So a line holds `floor(2 × width ÷ font)` columns,
+/// and a CJK character costs two of them ([`char_cols`]). `0` for a width
+/// or a size that is not a positive, finite number.
+///
+/// Both clients work their card's budget out this way, from the width their
+/// own layout really leaves the abstract (the text's width, with the card's
+/// insets and anything beside it already taken off) and the point size they
+/// draw it in, after whatever text scaling they apply — so the same card
+/// gets the same number on both and the text is cut once, by this rule,
+/// rather than again by the client. It estimates a proportional font rather
+/// than measuring it, so the client's line clamp (with its ellipsis, see
+/// `topic_card.rs`) stays the safety net under it.
+pub fn topic_abstract_cols(width_px: f64, font_px: f64) -> usize {
+    if !width_px.is_finite() || !font_px.is_finite() || width_px <= 0.0 || font_px <= 0.0 {
+        return 0;
+    }
+    let cols = (2.0 * width_px / font_px).floor();
+    if cols <= 0.0 {
+        0
+    } else {
+        cols.min(u32::MAX as f64) as usize
+    }
+}
+
+/// A sentence ends here (ASCII and CJK both, the full-width full stop among
+/// them).
+fn is_sentence_end(c: char) -> bool {
+    matches!(c, '.' | '!' | '?' | '。' | '．' | '！' | '？' | '；' | '…')
+}
+
+/// Whether an abstract already ends on a sentence of its own: one of
+/// [`is_sentence_end`]'s marks, under any closing quote or bracket it took
+/// with it ([`is_closer`]). [`topic_summary_abstract`] appends its '…' only
+/// when this is false, so that a cut at a sentence boundary reads "…for the
+/// class." and not "…for the class.…".
+pub fn topic_abstract_ends_sentence(text: &str) -> bool {
+    text.chars()
+        .rev()
+        .find(|&c| !is_closer(c))
+        .is_some_and(is_sentence_end)
+}
+
+/// Punctuation that stays with the sentence it closes: a quote or bracket
+/// right after its end (`。"`, `."`, `。）`, `.)`).
+fn is_closer(c: char) -> bool {
+    matches!(
+        c,
+        '"' | '\'' | ')' | ']' | '”' | '’' | '）' | '】' | '」' | '』' | '》' | '〉'
+    )
+}
+
+/// Punctuation that never starts a line: it belongs to the character before
+/// it, so a cut may not fall between them.
+fn is_trailing(c: char) -> bool {
+    is_sentence_end(c) || is_closer(c) || matches!(c, ',' | ':' | ';' | '，' | '、' | '：' | '·')
+}
+
+/// A summary as one paragraph: every whitespace run (line breaks and the
+/// blank lines between a summary's bullets included) becomes one space, and
+/// the ends are trimmed. Nothing else is touched: this text is shown.
+fn one_paragraph(summary: &str) -> String {
+    let mut out = String::with_capacity(summary.len());
+    for c in summary.trim().chars() {
+        if c.is_whitespace() {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A topic's summary as a card's abstract, and whether anything was cut.
+///
+/// The summary is read as one paragraph ([`one_paragraph`]) and measured in
+/// columns — `cols` of them per line, `lines` lines, a CJK or full-width
+/// character costing two and every other one ([`char_cols`]) — and the
+/// abstract is the longest run of whole sentences that fits that budget. A
+/// sentence ends at `.!?` or `。．！？；…`, taking any closing quote or
+/// bracket with it; an ASCII end also needs a space or the end of the text
+/// after it, so "0.4.11" and "e.g." are not sentence ends.
+///
+/// `cols` is what the card drawing it really has per line, which it works
+/// out from its own layout with [`topic_abstract_cols`]: a phone's card
+/// holds about half a wide one's ([`TOPIC_ABSTRACT_COLS`]), and passing the
+/// wide number there is what made a phone cut the abstract a second time,
+/// mid-word.
+///
+/// When even the first sentence is longer than the budget, the abstract is
+/// cut at the budget instead — on a character boundary, never inside a Latin
+/// word (it falls back to the last space), and never between a character and
+/// the punctuation that trails it.
+///
+/// A cut abstract reports `true` and ends in '…', unless it already ends on
+/// a sentence's own mark ([`topic_abstract_ends_sentence`]), which no '…'
+/// follows. So `true` is the only honest answer to "was anything left out":
+/// the text itself says so only where it broke off mid-sentence.
+///
+/// Nothing here measures layout: the clients still clamp what they draw,
+/// with an ellipsis, so an overshooting budget still ends in one.
+pub fn topic_summary_abstract(summary: &str, lines: usize, cols: usize) -> (String, bool) {
+    let text = one_paragraph(summary);
+    if text.is_empty() {
+        return (String::new(), false);
+    }
+    let budget = lines.saturating_mul(cols);
+    if budget == 0 {
+        return (String::new(), true);
+    }
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let char_at = |n: usize| chars.get(n).map(|&(_, c)| c);
+    // The columns up to and including each character, and the byte it ends at.
+    let mut cols = Vec::with_capacity(chars.len());
+    let mut total = 0usize;
+    for &(_, c) in &chars {
+        total += char_cols(c);
+        cols.push(total);
+    }
+    let ends_at = |n: usize| chars.get(n + 1).map_or(text.len(), |&(byte, _)| byte);
+    if total <= budget {
+        return (text, false);
+    }
+    // Where whole sentences end: the sentence end plus the closers it takes.
+    let mut sentence: Option<usize> = None;
+    for n in 0..chars.len() {
+        if !is_sentence_end(chars[n].1) {
+            continue;
+        }
+        let mut last = n;
+        while char_at(last + 1).is_some_and(is_closer) {
+            last += 1;
+        }
+        // An ASCII end needs a space or the text's end after it, and the
+        // word it closes must be two characters or more and hold no further
+        // '.': "0.4.11" and "e.g." are not sentence ends.
+        if chars[n].1.is_ascii() {
+            if !char_at(last + 1).is_none_or(char::is_whitespace) {
+                continue;
+            }
+            let word = chars[..n]
+                .iter()
+                .rev()
+                .take_while(|(_, c)| !c.is_whitespace())
+                .map(|&(_, c)| c);
+            let (letters, dots) = word.fold((0usize, 0usize), |(letters, dots), c| {
+                (letters + 1, dots + usize::from(c == '.'))
+            });
+            if letters < 2 || dots > 0 {
+                continue;
+            }
+        }
+        if cols[last] > budget {
+            break;
+        }
+        sentence = Some(ends_at(last));
+    }
+    // Failing that, the last character inside the budget that doesn't leave
+    // the punctuation trailing it behind, and the last space before it.
+    let mut cut: Option<usize> = None;
+    let mut space: Option<usize> = None;
+    for n in 0..chars.len() {
+        if cols[n] > budget {
+            break;
+        }
+        if chars[n].1 == ' ' {
+            space = Some(chars[n].0);
+        }
+        if !char_at(n + 1).is_some_and(is_trailing) {
+            cut = Some(ends_at(n));
+        }
+    }
+    let end = match (sentence, cut) {
+        (Some(end), _) => end,
+        // A Latin word is never cut in half.
+        (None, Some(end)) => {
+            let mid_word = text[end..].chars().next().is_some_and(|c| {
+                !c.is_whitespace() && !is_wide(c) && !text[..end].ends_with(char::is_whitespace)
+            });
+            match space.filter(|_| mid_word) {
+                Some(space) => space,
+                None => end,
+            }
+        }
+        (None, None) => return (String::new(), true),
+    };
+    let mut out = text[..end].trim_end().to_string();
+    if !topic_abstract_ends_sentence(&out) {
+        out.push('…');
+    }
+    (out, true)
+}
+
+/// A card's times, in `tz`: "23:20–23:40" within a local day, one time when
+/// that is all the row has, and [`topic_span`]'s form across days. Empty
+/// when the row has no first entry time.
+fn topic_card_times<Tz: chrono::TimeZone>(first: Option<i64>, last: Option<i64>, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let Some(from) = first
+        .filter(|first| *first > 0)
+        .and_then(|ms| local_time(ms, tz))
+    else {
+        return String::new();
+    };
+    let to = last
+        .filter(|last| Some(*last) > first)
+        .and_then(|ms| local_time(ms, tz));
+    match to {
+        Some(to) if to.date_naive() == from.date_naive() => {
+            format!("{}–{}", from.format("%H:%M"), to.format("%H:%M"))
+        }
+        Some(_) => topic_span(first.unwrap_or_default(), last, tz),
+        None => from.format("%H:%M").to_string(),
+    }
+}
+
+/// The forensic line of an expanded card, in `tz`: "14 messages · 23:20–23:40
+/// · 1 decision". Each part is left out when the row doesn't have it (no
+/// entries counted, no first entry time, no active decision), so an empty
+/// row says nothing at all.
+///
+/// `decisions` is the count of [`topic_card_decisions`]: a `botSegments` row
+/// doesn't hold one, so the caller passes it.
+pub fn topic_card_detail<Tz: chrono::TimeZone>(
+    segment: &BotSegment,
+    decisions: usize,
+    tz: &Tz,
+) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let mut parts: Vec<String> = Vec::with_capacity(3);
+    parts.extend(topic_messages_label(segment.entries));
+    let times = topic_card_times(segment.first_at, segment.last_at, tz);
+    if !times.is_empty() {
+        parts.push(times);
+    }
+    if decisions > 0 {
+        parts.push(topic_decisions_label(decisions));
+    }
+    parts.join(" · ")
+}
+
+/// The decisions a topic's card stands for: `segment_id`'s active ones
+/// (neither undone nor superseded, like [`active_decisions`]), oldest first,
+/// ties by id. The whole list, so the caller can show the first
+/// [`TOPIC_CARD_DECISIONS`] and count the rest from its length.
+pub fn topic_card_decisions<'a>(
+    decisions: &'a [BotDecision],
+    bot_id: &str,
+    segment_id: &str,
+) -> Vec<&'a BotDecision> {
+    let mut mine: Vec<&BotDecision> = decisions
+        .iter()
+        .filter(|d| d.bot_id == bot_id && d.segment_id == segment_id && d.is_active())
+        .collect();
+    mine.sort_by(|a, b| a.at.cmp(&b.at).then(a.id.cmp(&b.id)));
+    mine
+}
+
 /// `bot_id`'s topics, by `seq`.
 pub fn segments_of<'a>(segments: &'a [BotSegment], bot_id: &str) -> Vec<&'a BotSegment> {
     let mut mine: Vec<&BotSegment> = segments.iter().filter(|s| s.bot_id == bot_id).collect();
@@ -760,6 +1091,40 @@ mod tests {
         });
         assert!(!d.is_active());
         assert_eq!(d.undone_at(), Some(4));
+    }
+
+    #[test]
+    fn a_cards_columns_come_from_its_own_width() {
+        // The desktop's resting card, and an iPhone's: half as many.
+        assert_eq!(topic_abstract_cols(575.0, 12.5), TOPIC_ABSTRACT_COLS);
+        assert_eq!(topic_abstract_cols(337.0, 13.0), 51);
+        // A part of a column is no column, and nothing is drawn in nothing.
+        assert_eq!(topic_abstract_cols(6.0, 13.0), 0);
+        assert_eq!(topic_abstract_cols(0.0, 13.0), 0);
+        assert_eq!(topic_abstract_cols(300.0, 0.0), 0);
+        assert_eq!(topic_abstract_cols(f64::NAN, 13.0), 0);
+        assert_eq!(topic_abstract_cols(f64::INFINITY, 13.0), 0);
+    }
+
+    #[test]
+    fn a_cut_at_a_sentence_end_adds_no_ellipsis() {
+        let two = "We ship it today. The rest waits for the next version.";
+        assert_eq!(
+            topic_summary_abstract(two, 1, 20),
+            ("We ship it today.".into(), true),
+            "never \"today.…\""
+        );
+        // A mark of its own under its closers, and the CJK marks.
+        assert!(topic_abstract_ends_sentence("先合并到 main。"));
+        assert!(topic_abstract_ends_sentence("你说“先合并”。"));
+        assert!(topic_abstract_ends_sentence("这一步只改规则．"));
+        assert!(topic_abstract_ends_sentence("ship it (today.)"));
+        assert!(!topic_abstract_ends_sentence("我们照着做了，"));
+        assert!(!topic_abstract_ends_sentence("read from"));
+        assert!(!topic_abstract_ends_sentence(""));
+        // Mid-sentence, the cut says so — once.
+        let (text, cut) = topic_summary_abstract(two, 1, 12);
+        assert_eq!((text.as_str(), cut), ("We ship it…", true));
     }
 
     #[test]

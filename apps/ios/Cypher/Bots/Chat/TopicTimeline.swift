@@ -1,14 +1,18 @@
 // A workspace chat as one timeline (docs/design/workspace-segments.md
 // §8.2): above the current topic's first message, its earlier topics as
-// folded cards (oldest at the top) with a divider before each topic after
-// the first. The cards come from the `botSegments` rows alone, so they show
-// with nothing loaded; **Show conversation** loads that topic's sealed doc
-// once (TopicDocCache) and reads it, read-only, on a page of its own. The
-// divider's "What the agent started with" asks the host for the frozen
-// digest the first time it opens.
+// quiet cards (oldest at the top) with a divider before each topic after
+// the first. A card rests on its date, its title, two lines of its summary
+// and the owner's decisions; a tap anywhere on it — its one gesture — opens
+// the rest in place: the whole summary and every decision. The cards come
+// from the `botSegments` rows alone, so they show with nothing loaded; the
+// icon button at a card's trailing edge loads that topic's sealed doc once
+// (TopicDocCache) and reads it, read-only, on a page of its own. The
+// divider's "What I was handed" asks the host for the frozen digest the
+// first time it opens.
 //
-// Neutral ink only: no accent colour for cards, dividers or counts; native
-// disclosure and menu styles.
+// Neutral ink only: no accent colour for cards, dividers or decisions. No
+// option behind a long press or a menu: the ways in are small visible icon
+// buttons, all one height, and every size follows Dynamic Type.
 
 import SwiftUI
 
@@ -16,10 +20,8 @@ import SwiftUI
 /// its cards can do.
 struct TopicLeadContext {
     var items: [TopicLeadItem]
-    /// Show conversation.
+    /// Show the topic's conversation, read-only.
     var open: (BotSegment) -> Void
-    /// "3 decisions": the Decisions page for that topic.
-    var decisions: (String) -> Void
     /// "Summarize again" on a fallback summary.
     var retry: (String) -> Void
     /// The frozen digest of a topic's chat (nil: none), from its host.
@@ -61,78 +63,266 @@ struct TopicLeadView: View {
     }
 }
 
-/// An earlier topic, folded: its title, when and how long, its summary in
-/// three lines (a tap shows it all), and the way into its conversation.
+/// An earlier topic, quiet (docs/design/workspace-segments.md §8.2): its
+/// date and title on one line, two lines of its summary that end at a whole
+/// sentence, and the owner's decisions themselves behind a hairline. A tap
+/// anywhere on the card ("+N more" included: it is text, not a way of its
+/// own) opens it in place — the whole summary, every decision with its
+/// verbatim words, and what the topic was made of. The icon at its trailing
+/// edge opens the conversation.
+///
+/// The abstract is cut once, by the shared rule, to the columns this card
+/// really has: the width the layout gives the abstract and the size its
+/// text is drawn in at the current Dynamic Type setting
+/// (`TopicLimits.abstractCols(width:fontPx:)`), then checked against the
+/// text as drawn (`TopicAbstractLayout`). The line limit stays under it as
+/// a net and is not what ends the text.
 struct TopicCardView: View {
     let card: TopicCardModel
     let lead: TopicLeadContext
     @State private var expanded = false
+    /// The width the layout gives the abstract; nil until it has said.
+    @State private var abstractWidth: CGFloat?
+    @State private var abstractMemo = TopicAbstractMemo()
+    @ScaledMetric(relativeTo: .footnote) private var indent: CGFloat = 14
+    /// The abstract's text size as drawn: `TopicAbstractLayout.fontPoints`
+    /// through the `.footnote` metrics, as `Theme.sans(_:relativeTo:)` does.
+    @ScaledMetric(relativeTo: .footnote) private var abstractFontPx: CGFloat = TopicAbstractLayout.fontPoints
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(card.title)
-                    .font(Theme.sans(14, weight: .medium))
-                    .foregroundStyle(Theme.text)
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-                if card.fallback {
-                    Menu {
-                        Button("Summarize Again", systemImage: "arrow.clockwise") { lead.retry(card.id) }
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .foregroundStyle(Theme.textMuted)
-                            .frame(width: 28, height: 22)
-                    }
-                    .accessibilityLabel("Topic menu")
-                }
+        VStack(alignment: .leading, spacing: 8) {
+            head
+            summary
+            if card.decisions > 0 {
+                Rectangle().fill(Theme.border).frame(height: 0.5)
+                decisions
             }
-            Text(facts)
-                .font(Theme.sans(12))
-                .foregroundStyle(Theme.textFaint)
-                .lineLimit(1)
-            if let summary = card.summary {
-                Text(summary)
-                    .font(Theme.sans(13))
-                    .foregroundStyle(Theme.textMuted)
-                    .lineLimit(expanded ? nil : 3)
-                    .onTapGesture { expanded.toggle() }
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityHint(expanded ? "Shows less" : "Shows the whole summary")
-            } else if card.summarizing {
-                Text("Summarizing…")
-                    .font(Theme.sans(13))
+            if expanded, !card.detail.isEmpty {
+                Text(card.detail)
+                    .font(Theme.sans(12, relativeTo: .caption))
                     .foregroundStyle(Theme.textFaint)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            HStack(spacing: 16) {
-                Button("Show conversation") { lead.open(card.segment) }
-                    .accessibilityIdentifier("topic-show-\(card.id)")
-                if card.decisions > 0 {
-                    Button(topicDecisionsLabel(card.decisions)) {
-                        lead.decisions(card.id)
-                    }
-                }
-            }
-            .font(Theme.sans(13, weight: .medium))
-            .foregroundStyle(Theme.text)
-            .buttonStyle(.borderless)
-            .padding(.top, 2)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.border, lineWidth: 1))
+        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .onTapGesture { withAnimation(.easeOut(duration: 0.16)) { expanded.toggle() } }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("topic-card-\(card.id)")
+        .accessibilityAction(named: expanded ? "Show less" : "Show the whole topic") { expanded.toggle() }
     }
 
-    private var facts: String {
-        ([card.when] + (card.size.map { [$0] } ?? [])).filter { !$0.isEmpty }.joined(separator: " · ")
+    /// The date, the title, and the ways in — every button one height.
+    private var head: some View {
+        HStack(alignment: .center, spacing: Theme.iconButtonGap) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                if !card.date.isEmpty {
+                    Text(card.date)
+                        .font(Theme.sans(12, relativeTo: .footnote))
+                        .foregroundStyle(Theme.textFaint)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                Text(card.title)
+                    .font(Theme.sans(14, weight: .medium, relativeTo: .subheadline))
+                    .foregroundStyle(Theme.text)
+                    .lineLimit(expanded ? nil : 2)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if card.fallback {
+                TopicCardIcon(symbol: "arrow.clockwise", label: "Summarize again") { lead.retry(card.id) }
+                    .accessibilityIdentifier("topic-retry-\(card.id)")
+            }
+            TopicCardIcon(symbol: "text.bubble", label: "Show conversation") { lead.open(card.segment) }
+                .accessibilityIdentifier("topic-show-\(card.id)")
+        }
+    }
+
+    /// Two lines of the summary at rest, all of it once open.
+    @ViewBuilder private var summary: some View {
+        if let whole = card.summary {
+            TopicAbstractText(text: expanded ? whole : abstract, lines: expanded ? nil : TopicLimits.abstractLines)
+                // The whole width the card gives its text, whatever the
+                // text in it: that is the width the abstract is cut to.
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onGeometryChange(for: CGFloat.self) {
+                    $0.size.width
+                } action: {
+                    abstractWidth = $0
+                }
+        } else if card.summarizing {
+            Text("Summarizing…")
+                .font(Theme.sans(13, relativeTo: .footnote))
+                .foregroundStyle(Theme.textFaint)
+        }
+    }
+
+    /// The resting card's abstract: the rule's, on this card's own columns.
+    private var abstract: String {
+        // Until the layout has said how wide the card is (its first pass):
+        // a wide card's columns, under the line limit.
+        guard let width = abstractWidth, width > 0 else {
+            return card.abstract(cols: TopicLimits.abstractCols).text
+        }
+        let fontPx = abstractFontPx
+        return abstractMemo.text(.init(summary: card.summary, width: width, fontPx: fontPx)) {
+            let cols = TopicLimits.abstractCols(width: Double(width), fontPx: Double(fontPx))
+            return card.abstract(cols: cols) {
+                TopicAbstractLayout.lines($0, width: width, fontPx: fontPx) <= TopicLimits.abstractLines
+            }.text
+        }
+    }
+
+    /// The decisions themselves — the one thing on the card that lasts: the
+    /// first three at rest, every one of them once open.
+    private var decisions: some View {
+        let listed = card.listedDecisions(expanded: expanded)
+        return VStack(alignment: .leading, spacing: expanded ? 10 : 5) {
+            ForEach(listed.rows) { decision in
+                decisionRow(decision)
+            }
+            if listed.more > 0 {
+                // Text, not a button: the card's own tap opens the rest.
+                Text("+\(listed.more) more")
+                    .font(Theme.sans(12, relativeTo: .caption))
+                    .foregroundStyle(Theme.textFaint)
+                    .padding(.leading, indent)
+            }
+        }
+    }
+
+    /// One decision: a quiet mark and what it says; open, the owner's own
+    /// words behind a thin rule.
+    private func decisionRow(_ decision: TopicDecision) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("◆")
+                    .font(Theme.sans(9, relativeTo: .caption2))
+                    .foregroundStyle(Theme.textFaint)
+                    .accessibilityHidden(true)
+                Text(decision.shownText)
+                    .font(Theme.sans(13, relativeTo: .footnote))
+                    .foregroundStyle(Theme.text)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if expanded, !decision.words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text(decision.words)
+                    .font(Theme.sans(12, relativeTo: .caption))
+                    .foregroundStyle(Theme.textFaint)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, 8)
+                    .overlay(alignment: .leading) {
+                        Rectangle().fill(Theme.border).frame(width: 1.5)
+                    }
+                    .padding(.leading, indent)
+            }
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 
-/// The hairline before a topic: when it started and why, and the digest
-/// its agent started with, folded.
+/// A card's summary text: the abstract at rest (`lines` of it at most, the
+/// net under the rule's own cut), the whole summary once open.
+struct TopicAbstractText: View {
+    let text: String
+    var lines: Int?
+
+    var body: some View {
+        Text(text)
+            .font(Theme.sans(TopicAbstractLayout.fontPoints, relativeTo: .footnote))
+            .foregroundStyle(Theme.textMuted)
+            .lineLimit(lines)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// How `TopicAbstractText` is really drawn, for the check under the rule's
+/// estimate (`topicFittedAbstract`): the lines a text takes in the card's
+/// width, in the abstract's own face and size.
+enum TopicAbstractLayout {
+    /// The abstract's text size at the default Dynamic Type setting.
+    static let fontPoints: CGFloat = 13
+
+    /// `Theme.sans(_:relativeTo:)`'s regular face at `fontPx`, the size
+    /// already scaled.
+    static func font(_ fontPx: CGFloat) -> UIFont {
+        UIFont(name: "Geist-Regular", size: fontPx) ?? Theme.sansUI(fontPx)
+    }
+
+    /// The lines `text` wraps to in `width`, drawn at `fontPx`.
+    static func lines(_ text: String, width: CGFloat, fontPx: CGFloat) -> Int {
+        guard !text.isEmpty, width > 0, fontPx > 0 else { return 0 }
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byWordWrapping
+        style.lineBreakStrategy = .standard
+        let storage = NSTextStorage(string: text, attributes: [.font: font(fontPx), .paragraphStyle: style])
+        let manager = NSLayoutManager()
+        let container = NSTextContainer(size: CGSize(width: width, height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        manager.addTextContainer(container)
+        storage.addLayoutManager(manager)
+        let glyphs = manager.numberOfGlyphs
+        var lines = 0
+        var glyph = 0
+        while glyph < glyphs {
+            var fragment = NSRange()
+            manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: &fragment)
+            glyph = max(NSMaxRange(fragment), glyph + 1)
+            lines += 1
+        }
+        return lines
+    }
+}
+
+/// One card's fitted abstract, kept while its summary, its width and its
+/// text size stay what they were: a card's body runs far more often than
+/// any of the three changes, and the fit measures text.
+final class TopicAbstractMemo {
+    struct Key: Equatable {
+        var summary: String?
+        var width: CGFloat
+        var fontPx: CGFloat
+    }
+
+    private var kept: (key: Key, text: String)?
+
+    func text(_ key: Key, make: () -> String) -> String {
+        if let kept, kept.key == key { return kept.text }
+        let text = make()
+        kept = (key, text)
+        return text
+    }
+}
+
+/// A card's way in: a small icon button in the native style, its round wash
+/// and glyph growing with Dynamic Type so that every button on a card keeps
+/// the same height at any text size.
+private struct TopicCardIcon: View {
+    let symbol: String
+    let label: String
+    let action: () -> Void
+    @ScaledMetric(relativeTo: .footnote) private var side: CGFloat = 30
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(.footnote, weight: .medium))
+                .foregroundStyle(Theme.textMuted)
+                .frame(width: side, height: side)
+                .background(Theme.text.opacity(0.05), in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+}
+
+/// The hairline before a topic, as one row: when it started, why, and — on
+/// that same row — the way into the digest its agent was handed. The digest
+/// itself opens underneath, fetched from the host the first time.
 struct TopicDividerView: View {
     let divider: TopicDividerModel
     let lead: TopicLeadContext
@@ -140,50 +330,67 @@ struct TopicDividerView: View {
     @State private var digest: Result<String?, Error>?
 
     var body: some View {
-        VStack(spacing: 4) {
+        VStack(spacing: 6) {
             HStack(spacing: 8) {
                 rule
                 VStack(spacing: 1) {
                     Text(divider.label)
-                        .font(Theme.sans(11.5))
+                        .font(Theme.sans(11.5, relativeTo: .caption2))
                         .foregroundStyle(Theme.textMuted)
-                    if let reason = divider.reason {
-                        Text(reason)
-                            .font(Theme.sans(11))
-                            .foregroundStyle(Theme.textFaint)
-                    }
+                        .fixedSize(horizontal: false, vertical: true)
+                    second
                 }
-                .fixedSize()
+                .layoutPriority(1)
                 rule
             }
-            .accessibilityElement(children: .combine)
-            if let chatId = divider.digestChatId {
-                DisclosureGroup(isExpanded: $expanded) {
-                    Text(digestText)
-                        .font(Theme.sans(12))
-                        .foregroundStyle(Theme.textMuted)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(10)
-                        .background(Theme.text.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
-                        .textSelection(.enabled)
-                } label: {
-                    Text("What the agent started with")
-                        .font(Theme.sans(12))
-                        .foregroundStyle(Theme.textFaint)
-                }
-                .tint(Theme.textFaint)
-                .task(id: expanded) {
-                    guard expanded, digest == nil else { return }
-                    do {
-                        digest = .success(try await lead.digest(chatId))
-                    } catch {
-                        digest = .failure(error)
-                    }
-                }
+            if expanded, divider.digestChatId != nil {
+                Text(digestText)
+                    .font(Theme.sans(12, relativeTo: .caption))
+                    .foregroundStyle(Theme.textMuted)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(Theme.text.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+                    .textSelection(.enabled)
             }
         }
         .padding(.vertical, 4)
         .accessibilityIdentifier("topic-divider-\(divider.segmentId)")
+        .task(id: expanded) {
+            guard expanded, digest == nil, let chatId = divider.digestChatId else { return }
+            do {
+                digest = .success(try await lead.digest(chatId))
+            } catch {
+                digest = .failure(error)
+            }
+        }
+    }
+
+    /// Why the topic started, and the digest disclosure beside it.
+    @ViewBuilder private var second: some View {
+        HStack(spacing: 4) {
+            if let reason = divider.reason {
+                Text(divider.digestChatId == nil ? reason : "\(reason) ·")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if divider.digestChatId != nil {
+                Button {
+                    withAnimation(.easeOut(duration: 0.16)) { expanded.toggle() }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text("What I was handed")
+                            .fixedSize(horizontal: false, vertical: true)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8, weight: .semibold))
+                            .rotationEffect(.degrees(expanded ? 0 : -90))
+                            .accessibilityHidden(true)
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("topic-digest-\(divider.segmentId)")
+            }
+        }
+        .font(Theme.sans(11, relativeTo: .caption2))
+        .foregroundStyle(Theme.textFaint)
     }
 
     private var rule: some View {

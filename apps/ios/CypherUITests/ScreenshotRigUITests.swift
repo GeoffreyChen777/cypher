@@ -22,6 +22,15 @@ import XCTest
 /// and `@tapValue:<value part>` (`_` for spaces), `@type:<text>` (`_` for
 /// spaces) into the focused field, `@sleep:<seconds>`, `@shot:<name>` (a PNG
 /// mid-sequence) and `@dump:<name>` (the element tree as text).
+///
+/// `CYPHER_SHOT_ATTACH` (`TEST_RUNNER_CYPHER_SHOT_ATTACH`, any value) drives
+/// the app as someone else runs it instead of launching it: the rig waits (ten
+/// minutes at most) until the app is in the foreground, so start it with
+/// `simctl launch <udid> <bundle> -demo …` once this test case has started
+/// (`xcodebuild test` installs the app first, which stops a running one), and
+/// stop it yourself. For a loaded machine, where XCUITest's own launch times
+/// out ("does not have a process ID") although `simctl launch` takes seconds.
+/// An entry's launch arguments are then ignored; its gestures run as usual.
 final class ScreenshotRigUITests: XCTestCase {
     @MainActor
     func testWritesTheRequestedScreens() throws {
@@ -44,7 +53,13 @@ final class ScreenshotRigUITests: XCTestCase {
             if bundle != nil, let edge = env["CYPHER_DEV_EDGE_URL"] {
                 app.launchEnvironment["CYPHER_DEV_EDGE_URL"] = edge
             }
-            app.launch()
+            let attach = env["CYPHER_SHOT_ATTACH"] != nil
+            if attach {
+                _ = app.wait(for: .runningForeground, timeout: 600)
+                app.activate()
+            } else {
+                app.launch()
+            }
             Thread.sleep(forTimeInterval: settle)
             for gesture in words where gesture.hasPrefix("@") {
                 switch gesture {
@@ -91,7 +106,7 @@ final class ScreenshotRigUITests: XCTestCase {
             }
             let url = URL(fileURLWithPath: dir).appendingPathComponent("\(name).png")
             try XCUIScreen.main.screenshot().pngRepresentation.write(to: url)
-            app.terminate()
+            if !attach { app.terminate() }
         }
     }
 }

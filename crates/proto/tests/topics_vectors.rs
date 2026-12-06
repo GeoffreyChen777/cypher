@@ -1,7 +1,8 @@
 //! `protocol/vectors/workspace-topics-v1.json` against cypher-proto: the
 //! rows, markers and posts decode with the values the vector names, the pure
-//! rules (timeline, decision order, the migration cut, quote matching) give
-//! its answers, and the shapes desktop 0.4.10 and iOS build 52 shipped with
+//! rules (timeline, decision order, the migration cut, quote matching, the
+//! quiet card's date, abstract, detail line and decisions) give its
+//! answers, and the shapes desktop 0.4.10 and iOS build 52 shipped with
 //! (copied below) decode every new row, marker and part without an error.
 
 use cypher_proto::{
@@ -358,6 +359,105 @@ fn labels_match() {
         }
     }
     assert!(counts.len() >= 4);
+}
+
+/// The quiet card (option A): its date, its abstract, the line it shows
+/// expanded and the decisions it stands for.
+#[test]
+fn quiet_card_matches() {
+    let tz = |case: &Value| {
+        chrono::FixedOffset::east_opt(case["utcOffsetMinutes"].as_i64().unwrap() as i32 * 60)
+            .unwrap()
+    };
+    for case in cases("cardDate") {
+        let name = case["name"].as_str().unwrap();
+        let got = cypher_proto::topic_card_date(
+            case["at"].as_i64().unwrap(),
+            case["now"].as_i64().unwrap(),
+            &tz(&case),
+        );
+        assert_eq!(got, case["expect"].as_str().unwrap(), "{name}");
+    }
+    for case in cases("abstractCols") {
+        let name = case["name"].as_str().unwrap();
+        let got = cypher_proto::topic_abstract_cols(
+            case["widthPx"].as_f64().unwrap(),
+            case["fontPx"].as_f64().unwrap(),
+        );
+        assert_eq!(got as u64, case["expect"].as_u64().unwrap(), "{name}");
+    }
+    // The wide card's columns are the ones the constant names.
+    assert_eq!(cypher_proto::TOPIC_ABSTRACT_COLS, 92);
+    for case in cases("summaryAbstract") {
+        let name = case["name"].as_str().unwrap();
+        // A row without a summary reads as an empty one.
+        let summary = case["summary"].as_str().unwrap_or_default();
+        let lines = case["lines"].as_u64().unwrap() as usize;
+        // Every case names the columns its card has: that is the budget.
+        let cols = case["cols"].as_u64().unwrap() as usize;
+        let (text, cut) = cypher_proto::topic_summary_abstract(summary, lines, cols);
+        assert_eq!(text, case["expect"].as_str().unwrap(), "{name}");
+        assert_eq!(cut, case["cut"].as_bool().unwrap(), "{name}: cut");
+        if cut && !text.is_empty() {
+            // A cut abstract says so: its own sentence mark, or the '…'.
+            assert!(
+                cypher_proto::topic_abstract_ends_sentence(&text),
+                "{name}: a cut abstract ends on a mark"
+            );
+            // And only one of the two: never "…for the class.…".
+            let without = text.strip_suffix('…');
+            assert!(
+                !without.is_some_and(cypher_proto::topic_abstract_ends_sentence),
+                "{name}: a sentence's mark and an '…' after it"
+            );
+        } else if !cut {
+            assert_eq!(
+                text.ends_with('…'),
+                summary.trim_end().ends_with('…'),
+                "{name}: nothing cut, nothing added"
+            );
+        }
+        if cut {
+            assert!(
+                summary.chars().count() >= text.chars().count(),
+                "{name}: an abstract only shortens"
+            );
+        }
+    }
+    for case in cases("cardDetail") {
+        let name = case["name"].as_str().unwrap();
+        let segment: BotSegment = serde_json::from_value(case["segment"].clone()).unwrap();
+        let decisions = case["decisions"].as_u64().unwrap() as usize;
+        let got = cypher_proto::topic_card_detail(&segment, decisions, &tz(&case));
+        assert_eq!(got, case["expect"].as_str().unwrap(), "{name}");
+        if let Some(title) = case.get("expectTitle") {
+            assert_eq!(cypher_proto::card_title(&segment), *title, "{name}: title");
+        }
+    }
+    for case in cases("cardDecisions") {
+        let name = case["name"].as_str().unwrap();
+        let decisions: Vec<BotDecision> =
+            serde_json::from_value(case["decisions"].clone()).unwrap();
+        let got = cypher_proto::topic_card_decisions(
+            &decisions,
+            case["bot"].as_str().unwrap(),
+            case["segmentId"].as_str().unwrap(),
+        );
+        let ids: Vec<&str> = got.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(json!(ids), case["expect"], "{name}");
+        // The card lists the first three and counts the rest itself.
+        let shown: Vec<&str> = ids
+            .iter()
+            .take(cypher_proto::TOPIC_CARD_DECISIONS)
+            .copied()
+            .collect();
+        assert_eq!(json!(shown), case["shown"], "{name}: shown");
+        assert_eq!(
+            json!(ids.len() - shown.len()),
+            case["rest"],
+            "{name}: the rest"
+        );
+    }
 }
 
 fn shipped_main() -> ShippedBotThread {

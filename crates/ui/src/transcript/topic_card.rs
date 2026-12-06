@@ -3,8 +3,20 @@
 //! first message, one folded card per earlier topic (oldest at the top) and
 //! a divider before each topic after the first. They come from the
 //! `botSegments` rows alone, so they show with no earlier doc loaded; a
-//! card's **Show conversation** asks the shell to open that topic (loaded
-//! then, read-only, in the detail panel).
+//! card's **Open** asks the shell to open that topic (loaded then,
+//! read-only, in the detail panel).
+//!
+//! A card rests on three things (the quiet card, `cypher_proto::bot_topics`):
+//! its date and title on one line, two lines of its summary that end at a
+//! sentence, and the owner's decisions themselves. Its size, time range and
+//! decision count are forensics — they belong to the expanded card, which a
+//! click opens together with the decisions' verbatim words. Actions show on
+//! hover alone.
+//!
+//! The abstract is cut for the card's own width: each card measures the
+//! text width its layout really has when it is painted, and the shared rule
+//! gets the columns that width holds ([`abstract_cols`]), so a narrow window
+//! shortens the abstract to whole sentences instead of clamping it mid-word.
 //!
 //! The current topic's opening post (`BotPost::Topic`) draws nothing: the
 //! divider stands in for its text, which is for shipped clients.
@@ -15,10 +27,46 @@ use super::*;
 
 use chrono::TimeZone;
 use cypher_proto::{
-    Bot, BotDecision, BotSegment, SegmentReason, SummaryState, TimelineItem, card_title,
-    segments_of, timeline, topic_divider_label, topic_divider_reason, topic_messages_label,
-    topic_span,
+    Bot, BotDecision, BotSegment, SegmentReason, SummaryState, TOPIC_ABSTRACT_COLS,
+    TOPIC_CARD_DECISIONS, TimelineItem, card_title, segments_of, timeline, topic_abstract_cols,
+    topic_card_date, topic_card_decisions, topic_card_detail, topic_divider_label,
+    topic_divider_reason, topic_summary_abstract,
 };
+
+/// How many lines of its summary a resting card shows: the abstract is cut
+/// to this many ([`topic_summary_abstract`]) and clamped to it as well, so
+/// the two can't drift apart.
+const ABSTRACT_LINES: usize = 2;
+
+/// The size a card's abstract is drawn in: what its columns are counted at.
+const ABSTRACT_FONT_PX: f32 = 12.5;
+
+/// A card's own insets, each side: its padding and its border. Its text is
+/// that much narrower than the reply column the card fills.
+const CARD_PAD_X: f32 = 12.0;
+const CARD_BORDER: f32 = 1.0;
+
+/// The width a card leaves its text in a reply column `column` px wide.
+/// Only the estimate for a card that has not been painted yet: a painted
+/// one measures itself ([`TopicUi::text_width`]).
+fn abstract_width(column: f32) -> f32 {
+    column - 2.0 * (CARD_PAD_X + CARD_BORDER)
+}
+
+/// The columns one line of a card's abstract holds in `width` px of text
+/// ([`topic_abstract_cols`] at the size it is drawn in), and never more than
+/// a wide card's [`TOPIC_ABSTRACT_COLS`].
+///
+/// The cap is the card's measure, not its room: the full 736 px column
+/// leaves the text 710 px, which is 113 columns, but the card the owner
+/// approved carried 92 a line, and it keeps saying exactly that much. Below
+/// 575 px of text the width is the limit, and the abstract shortens with it.
+fn abstract_cols(width: f32) -> usize {
+    topic_abstract_cols(f64::from(width), f64::from(ABSTRACT_FONT_PX)).min(TOPIC_ABSTRACT_COLS)
+}
+
+/// What a divider's digest disclosure is called, on its one row.
+const DIGEST_LABEL: &str = "What I was handed";
 
 /// What leads the current topic's rows: an earlier topic's card, or the
 /// divider before a topic.
@@ -35,17 +83,46 @@ pub struct TopicCard {
     /// The doc that holds it (a legacy range's is the old chat).
     pub chat_id: String,
     pub title: String,
-    /// "27 Nov 08:40–22:05".
-    pub when: String,
-    /// "120 messages", when the row counts them.
-    pub size: Option<String>,
+    /// Its one date, beside the title: "5 Dec", "5 Dec 2025"
+    /// ([`topic_card_date`]). Empty when the row has no time at all.
+    pub date: String,
+    /// "120 messages · 08:40–22:05 · 1 decision" ([`topic_card_detail`]):
+    /// the expanded card's last line, and nothing the resting one shows.
+    pub detail: String,
+    /// Its whole summary, which the expanded card shows. The resting card
+    /// shows an abstract of it cut for its own width
+    /// ([`TopicCard::resting_abstract`]).
     pub summary: Option<String>,
     /// Its close pass is queued or running.
     pub summarizing: bool,
     /// The summary is the engine's fallback: "Summarize again" is offered.
     pub fallback: bool,
-    /// Decisions recorded in it.
-    pub decisions: usize,
+    /// Its active decisions, oldest first — the whole list. The resting card
+    /// shows [`TOPIC_CARD_DECISIONS`] of them and counts the rest.
+    pub decisions: Vec<TopicCardDecision>,
+}
+
+impl TopicCard {
+    /// What the resting card shows of its summary when one line of it holds
+    /// `cols` columns: [`ABSTRACT_LINES`] lines' worth, ending at a sentence
+    /// ([`topic_summary_abstract`]). `None` for no summary, and for a card
+    /// with no room for any of it.
+    pub fn resting_abstract(&self, cols: usize) -> Option<String> {
+        self.summary
+            .as_deref()
+            .map(|text| topic_summary_abstract(text, ABSTRACT_LINES, cols).0)
+            .filter(|text| !text.is_empty())
+    }
+}
+
+/// One decision as a card lists it (§8.2 "Folded card").
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TopicCardDecision {
+    /// What it says: the owner's edit, else what was recorded
+    /// ([`BotDecision::shown_text`]).
+    pub text: String,
+    /// The words the owner said it in, which the expanded card quotes.
+    pub words: String,
 }
 
 /// The hairline before a topic (§8.2 "Divider").
@@ -56,57 +133,65 @@ pub struct TopicDivider {
     pub label: String,
     /// "after 7 h quiet", "the last one grew long", "you started it".
     pub reason: Option<String>,
-    /// The chat whose frozen digest "What the agent started with" shows:
+    /// The chat whose frozen digest "What I was handed" shows:
     /// a whole-doc topic's (a legacy range has none).
     pub digest_chat: Option<String>,
 }
 
-/// A topic's card from its row.
+/// A topic's card from its row. `now` is the clock of the client drawing it,
+/// which is what tells the card's date whether it falls in the current year.
 pub fn topic_card<Tz: TimeZone>(
     segment: &BotSegment,
     decisions: &[BotDecision],
+    now: i64,
     tz: &Tz,
 ) -> TopicCard
 where
     Tz::Offset: std::fmt::Display,
 {
     let first = segment.first_at.unwrap_or(segment.opened_at);
-    let last = segment.last_at.or(segment.closed_at);
-    let size = topic_messages_label(segment.entries);
     let summary = segment
         .summary
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let mine = topic_card_decisions(decisions, &segment.bot_id, &segment.id);
     TopicCard {
         segment_id: segment.id.clone(),
         chat_id: segment.chat_id.clone(),
         title: single_line(&card_title(segment)),
-        when: topic_span(first, last, tz),
-        size,
+        date: topic_card_date(first, now, tz),
+        detail: topic_card_detail(segment, mine.len(), tz),
         summary,
         summarizing: matches!(
             segment.summary_state,
             SummaryState::Pending | SummaryState::Running
         ),
         fallback: segment.summary_state == SummaryState::Fallback,
-        decisions: decisions
-            .iter()
-            .filter(|d| d.bot_id == segment.bot_id && d.segment_id == segment.id)
-            .count(),
+        // One line each: a decision is a sentence, and the words are quoted
+        // as a fragment, not as the message's own layout.
+        decisions: mine
+            .into_iter()
+            .map(|d| TopicCardDecision {
+                text: single_line(d.shown_text()),
+                words: single_line(&d.words),
+            })
+            .collect(),
     }
 }
 
 /// What leads `bot`'s current topic ([`timeline`] without its `Current`).
 /// `current_post` is the current doc's opening post (its time and reason),
 /// which names the last divider while the current topic's row is on its
-/// way. No earlier topics: nothing.
+/// way. No earlier topics: nothing. `now` is the drawing client's clock
+/// (see [`topic_card`]).
 pub fn topic_lead<Tz: TimeZone>(
     bot: &Bot,
     segments: &[BotSegment],
     decisions: &[BotDecision],
     current_post: Option<(i64, SegmentReason)>,
+    now: i64,
     tz: &Tz,
 ) -> Vec<TopicLead>
 where
@@ -125,7 +210,7 @@ where
         match item {
             TimelineItem::Card(id) => {
                 if let Some(segment) = mine.iter().find(|s| s.id == id) {
-                    lead.push(TopicLead::Card(topic_card(segment, decisions, tz)));
+                    lead.push(TopicLead::Card(topic_card(segment, decisions, now, tz)));
                 }
             }
             TimelineItem::Divider(id) => {
@@ -204,7 +289,7 @@ pub(super) fn is_topic_post(from: &cypher_proto::BotPost) -> bool {
     matches!(from, cypher_proto::BotPost::Topic { .. })
 }
 
-/// The frozen digest a divider's "What the agent started with" shows.
+/// The frozen digest a divider's "What I was handed" shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TopicDigest {
     Loading,
@@ -220,6 +305,10 @@ pub(super) struct TopicUi {
     open_summaries: std::collections::HashSet<String>,
     open_digests: std::collections::HashSet<String>,
     digests: HashMap<String, TopicDigest>,
+    /// The width a card's text had when one was last painted (px): every
+    /// card fills the same column, so one number serves them all. `None`
+    /// until a card has been painted.
+    text_width: std::rc::Rc<std::cell::Cell<Option<f32>>>,
     /// A search hit or a decision's link to land on once its entry's rows
     /// exist: the entry id and the words to highlight.
     pub(super) reveal: Option<(String, Option<String>)>,
@@ -319,6 +408,7 @@ impl Transcript {
             &records.segments,
             &records.decisions,
             opening_post(&state.transcript, chat_id),
+            chrono::Utc::now().timestamp_millis(),
             &chrono::Local,
         )
     }
@@ -432,6 +522,20 @@ impl Transcript {
         self.sync(cx);
     }
 
+    /// The columns one line of a resting card's abstract holds in this
+    /// transcript right now ([`abstract_cols`]): from the width a card's text
+    /// was last painted at, and before any was, from the column the shell
+    /// measured for this tile. With neither (a tile's first frame), a wide
+    /// card's, which the first paint then corrects.
+    fn topic_abstract_cols(&self, cx: &App) -> usize {
+        let width = self.topics.text_width.get().or_else(|| {
+            self.viewport_size
+                .filter(|(width, _)| *width > 0.0)
+                .map(|_| abstract_width(self.preview_column(cx)))
+        });
+        width.map_or(TOPIC_ABSTRACT_COLS, abstract_cols)
+    }
+
     /// A [`RowKind::Topic`] row.
     pub(super) fn render_topic(
         &mut self,
@@ -446,6 +550,12 @@ impl Transcript {
         }
     }
 
+    /// A folded topic card: its date and title, two lines of its summary,
+    /// and the owner's decisions. A click opens it in place (the whole
+    /// summary, each decision's words, and the forensic line); the actions
+    /// show while the row is hovered, and on an opened card, which is how
+    /// the keyboard reaches them. The card is the one gesture: nothing on it
+    /// but its body and those actions takes a click, "+N more" included.
     fn render_topic_card(
         &mut self,
         row_id: &SharedString,
@@ -454,35 +564,42 @@ impl Transcript {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let open = self.topics.open_summaries.contains(&card.segment_id);
-        let mut facts = vec![card.when.clone()];
-        facts.extend(card.size.clone());
-        let facts = facts
-            .into_iter()
-            .filter(|f| !f.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · ");
-        let summary_key: SharedString = format!("{row_id}-summary").into();
+        let hovered = self
+            .hovered_entry
+            .as_ref()
+            .is_some_and(|(row, _)| row == row_id);
+        // What one line of the abstract holds at this card's width.
+        let cols = self.topic_abstract_cols(cx);
         let summary = match (&card.summary, card.summarizing) {
-            (Some(text), _) => {
-                let segment = card.segment_id.clone();
-                Some(
+            (Some(whole), _) => {
+                let text = if open {
+                    Some(whole.clone())
+                } else {
+                    card.resting_abstract(cols)
+                };
+                text.map(|text| {
                     div()
-                        .id(summary_key.clone())
-                        .cursor_pointer()
-                        .text_size(px(12.5))
+                        .text_size(px(ABSTRACT_FONT_PX))
                         .line_height(px(18.0))
                         .text_color(theme.text_muted)
-                        .when(!open, |el| el.line_clamp(3))
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.toggle_summary(&segment, cx)),
-                        )
-                        .child(SharedString::from(text.clone()))
-                        .into_any_element(),
-                )
+                        // The abstract is cut for this width and ends at a
+                        // sentence; its columns estimate a proportional font
+                        // though, so the clamp stays as the safety net under
+                        // it, and says so with an ellipsis (without one, a
+                        // narrow window cut the second line off at the card's
+                        // edge mid-character).
+                        .when(!open, |el| el.line_clamp(ABSTRACT_LINES).text_ellipsis())
+                        .debug_selector({
+                            let key = format!("topic-abstract-{}", card.segment_id);
+                            move || key.clone()
+                        })
+                        .child(SharedString::from(text))
+                        .into_any_element()
+                })
             }
             (None, true) => Some(
                 div()
-                    .text_size(px(12.5))
+                    .text_size(px(ABSTRACT_FONT_PX))
                     .text_color(theme.text_faint)
                     .child("Summarizing…")
                     .into_any_element(),
@@ -510,86 +627,229 @@ impl Transcript {
                 .on_hover(motion::hover_listener(key.clone()))
                 .child(SharedString::from(label))
         };
-        let segment = card.segment_id.clone();
-        let show = link(format!("{row_id}-show"), "Show conversation".into(), theme)
-            .debug_selector({
-                let key = format!("topic-show-{}", card.segment_id);
-                move || key.clone()
-            })
-            .on_click(cx.listener(move |_, _, _, cx| {
-                cx.emit(TranscriptEvent::OpenTopic {
-                    segment_id: segment.clone(),
+        let mut actions: Vec<AnyElement> = Vec::new();
+        if hovered || open {
+            let segment = card.segment_id.clone();
+            actions.push(
+                link(format!("{row_id}-open"), "Open".into(), theme)
+                    .role(gpui::Role::Button)
+                    .aria_label("Open this topic")
+                    .tab_index(0)
+                    .debug_selector({
+                        let key = format!("topic-open-{}", card.segment_id);
+                        move || key.clone()
+                    })
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        // The card body toggles: an action is not a toggle.
+                        cx.stop_propagation();
+                        cx.emit(TranscriptEvent::OpenTopic {
+                            segment_id: segment.clone(),
+                        })
+                    }))
+                    .into_any_element(),
+            );
+            if card.fallback {
+                let segment = card.segment_id.clone();
+                actions.push(
+                    link(format!("{row_id}-again"), "Summarize again".into(), theme)
+                        .role(gpui::Role::Button)
+                        .aria_label("Summarize again")
+                        .tab_index(0)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(TranscriptEvent::RetryTopicSummary {
+                                segment_id: segment.clone(),
+                            })
+                        }))
+                        .into_any_element(),
+                );
+            }
+        }
+        let shown = if open {
+            card.decisions.len()
+        } else {
+            TOPIC_CARD_DECISIONS.min(card.decisions.len())
+        };
+        let more = card.decisions.len() - shown;
+        let decisions = (!card.decisions.is_empty()).then(|| {
+            div()
+                .w_full()
+                .mt(px(3.0))
+                .pt(px(7.0))
+                // The hairline that holds the decisions apart from the
+                // summary above them.
+                .border_t_1()
+                .border_color(theme.border)
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .children(card.decisions.iter().take(shown).map(|decision| {
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(10.0))
+                                .line_height(px(18.0))
+                                .text_color(theme.text_faint)
+                                .child("◆"),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .line_height(px(18.0))
+                                        .text_color(theme.text)
+                                        .child(SharedString::from(decision.text.clone())),
+                                )
+                                // Opened: the words the owner said it in.
+                                .when(open && !decision.words.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .w_full()
+                                            .border_l_1()
+                                            .border_color(theme.border)
+                                            .pl(px(8.0))
+                                            .mb(px(2.0))
+                                            .text_size(px(11.5))
+                                            .line_height(px(16.0))
+                                            .text_color(theme.text_faint)
+                                            .child(SharedString::from(decision.words.clone())),
+                                    )
+                                }),
+                        )
+                }))
+                // Plain text: the card it sits on is what a click on it
+                // unfolds, and it has no control or hover of its own.
+                .when(more > 0, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(16.0))
+                            .text_color(theme.text_faint)
+                            .debug_selector({
+                                let key = format!("topic-more-{}", card.segment_id);
+                                move || key.clone()
+                            })
+                            .child(SharedString::from(format!("+{more} more"))),
+                    )
                 })
-            }));
-        let decisions = (card.decisions > 0).then(|| {
-            let segment = card.segment_id.clone();
-            let label = cypher_proto::topic_decisions_label(card.decisions);
-            link(format!("{row_id}-decisions"), label, theme).on_click(cx.listener(
-                move |_, _, _, cx| {
-                    cx.emit(TranscriptEvent::TopicDecisions {
-                        segment_id: segment.clone(),
-                    })
-                },
-            ))
         });
-        let again = card.fallback.then(|| {
-            let segment = card.segment_id.clone();
-            link(format!("{row_id}-again"), "Summarize again".into(), theme).on_click(cx.listener(
-                move |_, _, _, cx| {
-                    cx.emit(TranscriptEvent::RetryTopicSummary {
-                        segment_id: segment.clone(),
-                    })
+        // The card's own text width, read where it is painted: the header
+        // row spans exactly what the abstract below it does. The abstract
+        // was cut for the width known when this row was built; when the
+        // layout turns out to hold a different number of columns (the window
+        // was resized, or this is the first paint), the next frame cuts it
+        // again. Painted nowhere and takes no input.
+        let measure = {
+            let measured = self.topics.text_width.clone();
+            let transcript = cx.entity_id();
+            gpui::canvas(
+                move |bounds, window, _| {
+                    let width = f32::from(bounds.size.width);
+                    // A row laid out with no room at all says nothing about
+                    // the width its card will have.
+                    if width <= 0.0 {
+                        return;
+                    }
+                    measured.set(Some(width));
+                    if abstract_cols(width) != cols {
+                        window.on_next_frame(move |_, cx| cx.notify(transcript));
+                    }
                 },
-            ))
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0()
+        };
+        // Opened: how big the topic was, when it ran, how many decisions it
+        // holds. A resting card says none of it.
+        let detail = (open && !card.detail.is_empty()).then(|| {
+            div()
+                .text_size(px(11.5))
+                .line_height(px(16.0))
+                .text_color(theme.text_faint)
+                .child(SharedString::from(card.detail.clone()))
         });
+        let segment = card.segment_id.clone();
         div()
+            .id(SharedString::from(format!("{row_id}-card")))
+            .role(gpui::Role::Button)
+            .aria_label(if open {
+                "Fold this topic"
+            } else {
+                "Unfold this topic"
+            })
+            .tab_index(0)
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_summary(&segment, cx)))
             .w_full()
             .rounded(px(12.0))
             .border_1()
             .border_color(theme.border)
             .bg(crate::kit::theme::ink(0.02))
-            .px(px(12.0))
-            .pt(px(9.0))
-            .pb(px(6.0))
+            .px(px(CARD_PAD_X))
+            .py(px(9.0))
             .flex()
             .flex_col()
             .gap(px(4.0))
             .child(
                 div()
+                    .relative()
+                    .w_full()
+                    .child(measure)
                     .flex()
                     .flex_row()
                     .items_baseline()
                     .gap(px(8.0))
+                    .when(!card.date.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(11.5))
+                                .text_color(theme.text_muted)
+                                .child(SharedString::from(card.date.clone())),
+                        )
+                    })
                     .child(
                         div()
                             .min_w_0()
+                            .flex_1()
                             .truncate()
                             .text_size(px(13.0))
                             .line_height(px(17.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme.text)
                             .child(SharedString::from(card.title.clone())),
                     )
+                    // The actions' lane is this wide whether they show or
+                    // not, so a card's title never shifts under them.
                     .child(
                         div()
                             .flex_none()
-                            .text_size(px(11.5))
-                            .text_color(theme.text_faint)
-                            .child(SharedString::from(facts)),
+                            .min_w(px(48.0))
+                            .mr(px(-8.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(2.0))
+                            .children(actions),
                     ),
             )
             .children(summary)
-            .child(
-                div()
-                    .ml(px(-8.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(2.0))
-                    .child(show)
-                    .children(decisions)
-                    .children(again),
-            )
+            .children(decisions)
+            .children(detail)
             .into_any_element()
     }
 
@@ -606,7 +866,7 @@ impl Transcript {
             .flex_none()
             .flex()
             .flex_row()
-            .items_baseline()
+            .items_center()
             .gap(px(6.0))
             .text_size(px(11.5))
             .child(
@@ -621,6 +881,8 @@ impl Transcript {
                     .child(SharedString::from(reason.clone())),
             );
         }
+        // The disclosure rides on the divider's own row; only what it opens
+        // is a row of its own.
         let digest = divider.digest_chat.as_ref().map(|chat| {
             let key: SharedString = format!("{row_id}-digest").into();
             let toggle_with = divider.clone();
@@ -653,7 +915,7 @@ impl Transcript {
                     .size(px(10.0))
                     .text_color(theme.text_faint),
                 )
-                .child(SharedString::from("What the agent started with"));
+                .child(SharedString::from(DIGEST_LABEL));
             let body = open.then(|| {
                 let text = match self.topics.digests.get(chat) {
                     Some(TopicDigest::Text(Some(text))) => text.clone(),
@@ -664,7 +926,7 @@ impl Transcript {
                     Some(TopicDigest::Loading) | None => "Loading…".into(),
                 };
                 div()
-                    .mt(px(6.0))
+                    .mt(px(2.0))
                     .w_full()
                     .rounded(px(10.0))
                     .bg(crate::kit::theme::ink(0.03))
@@ -675,14 +937,12 @@ impl Transcript {
                     .text_color(theme.text_muted)
                     .child(SharedString::from(text))
             });
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .child(toggle)
-                .children(body)
+            (toggle.ml(px(2.0)), body)
         });
+        let (toggle, body) = match digest {
+            Some((toggle, body)) => (Some(toggle), body),
+            None => (None, None),
+        };
         div()
             .w_full()
             .flex()
@@ -696,10 +956,10 @@ impl Transcript {
                     .items_center()
                     .gap(px(10.0))
                     .child(rule())
-                    .child(caption)
+                    .child(caption.children(toggle))
                     .child(rule()),
             )
-            .children(digest)
+            .children(body)
             .into_any_element()
     }
 }
@@ -708,6 +968,9 @@ impl Transcript {
 mod tests {
     use super::*;
     use chrono::Utc;
+
+    /// The clock the tests draw their cards on: 5 Dec 2026, 12:00 UTC.
+    const NOW: i64 = 1_796_558_400_000;
 
     fn vector() -> serde_json::Value {
         serde_json::from_str(include_str!(
@@ -745,7 +1008,7 @@ mod tests {
                 "botSegments" => {
                     let row: BotSegment = serde_json::from_value(case["fields"].clone()).unwrap();
                     assert_eq!(card_title(&row), expect["cardTitle"], "{name}");
-                    let card = topic_card(&row, &[], &Utc);
+                    let card = topic_card(&row, &[], NOW, &Utc);
                     assert_eq!(card.title, expect["cardTitle"], "{name}");
                     for (field, value) in [
                         ("state", serde_json::to_value(row.state).unwrap()),
@@ -827,7 +1090,7 @@ mod tests {
                 .collect();
             assert_eq!(serde_json::Value::Array(got), case["expect"], "{name}");
             // The lead is the timeline without its current transcript.
-            let lead = topic_lead(&bot, &segments, &[], None, &Utc);
+            let lead = topic_lead(&bot, &segments, &[], None, NOW, &Utc);
             let ids: Vec<serde_json::Value> = lead
                 .iter()
                 .map(|item| match item {
@@ -862,33 +1125,401 @@ mod tests {
         }
     }
 
+    /// One decision row of `segment_id`, said at `at`.
+    fn decision(id: &str, segment_id: &str, at: i64) -> BotDecision {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "botId": "b", "at": at, "recordedAt": at,
+            "text": format!("decision {id}"), "words": format!("words {id}"),
+            "segmentId": segment_id, "chatId": segment_id,
+        }))
+        .unwrap()
+    }
+
+    /// A card's resting state: its one date and title, an abstract of its
+    /// summary, and the decisions themselves — with the size, the times and
+    /// the decision count held back for the expanded card's detail line.
     #[test]
     fn cards_say_when_what_and_how_far_the_summary_got() {
         let mut row = segment("c1", 1, "closed", "idle", 1_764_230_400_000);
-        row.first_at = Some(1_764_230_400_000); // 27 Nov 08:00 UTC
-        row.last_at = Some(1_764_280_800_000); // 27 Nov 22:00 UTC
+        row.first_at = Some(1_764_230_400_000); // 27 Nov 2025 08:00 UTC
+        row.last_at = Some(1_764_280_800_000); // 27 Nov 2025 22:00 UTC
         row.entries = 120;
         row.summary_state = SummaryState::Running;
-        let card = topic_card(&row, &[], &Utc);
+        let card = topic_card(&row, &[], NOW, &Utc);
         assert_eq!(card.title, "Topic 1");
-        assert_eq!(card.when, "27 Nov 08:00–22:00");
-        assert_eq!(card.size.as_deref(), Some("120 messages"));
+        // Drawn in 2026: a 2025 topic names its year.
+        assert_eq!(card.date, "27 Nov 2025");
+        // The day is the card's date: the detail line carries the times.
+        assert_eq!(card.detail, "120 messages · 08:00–22:00");
         assert!(card.summarizing && !card.fallback);
+        assert_eq!(card.summary, None);
+        assert_eq!(card.resting_abstract(TOPIC_ABSTRACT_COLS), None);
+        assert!(card.decisions.is_empty());
+        // A summary the engine fell back to, and two decisions of the
+        // owner's: the card carries both decisions and their words, and the
+        // count reaches the detail line.
         row.summary = Some("Shipped it.".into());
         row.summary_state = SummaryState::Fallback;
-        let decision: BotDecision = serde_json::from_value(serde_json::json!({
-            "id": "d", "botId": "b", "at": 1, "recordedAt": 1, "text": "t", "words": "w",
-            "segmentId": "c1", "chatId": "c1",
-        }))
-        .unwrap();
-        let card = topic_card(&row, &[decision], &Utc);
+        let card = topic_card(
+            &row,
+            &[decision("d2", "c1", 200), decision("d1", "c1", 100)],
+            NOW,
+            &Utc,
+        );
         assert_eq!(card.summary.as_deref(), Some("Shipped it."));
+        // Short enough to stand whole: the abstract is the summary.
+        assert_eq!(
+            card.resting_abstract(TOPIC_ABSTRACT_COLS).as_deref(),
+            Some("Shipped it.")
+        );
+        // A card too narrow for any of it shows none of it.
+        assert_eq!(card.resting_abstract(0), None);
         assert!(card.fallback && !card.summarizing);
-        assert_eq!(card.decisions, 1);
+        let said: Vec<&str> = card.decisions.iter().map(|d| d.text.as_str()).collect();
+        assert_eq!(said, ["decision d1", "decision d2"], "oldest first");
+        let words: Vec<&str> = card.decisions.iter().map(|d| d.words.as_str()).collect();
+        assert_eq!(words, ["words d1", "words d2"]);
+        assert_eq!(card.detail, "120 messages · 08:00–22:00 · 2 decisions");
+        // A topic with no time at all shows no date and says nothing.
+        let empty = segment("c2", 2, "closed", "idle", 0);
+        let card = topic_card(&empty, &[], NOW, &Utc);
+        assert_eq!(card.date, "");
+        assert_eq!(card.detail, "");
     }
 
-    /// The vector's `labels` as the card and the divider show them: the
-    /// span and size on a card, the divider's label and reason in the lead
+    /// The vector's quiet-card sections as the desktop card carries them:
+    /// the date, the abstract at each case's own width, the detail line (fed
+    /// by the card's own decision count) and the decisions it lists (iOS
+    /// reads the same cases; the rules themselves are cypher_proto's).
+    #[test]
+    fn quiet_card_vectors() {
+        let vector = vector();
+        let tz = |case: &serde_json::Value| {
+            chrono::FixedOffset::east_opt(case["utcOffsetMinutes"].as_i64().unwrap() as i32 * 60)
+                .unwrap()
+        };
+        for case in vector["cardDate"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let at = case["at"].as_i64().unwrap();
+            let mut row = segment("c1", 1, "closed", "idle", at);
+            row.first_at = Some(at);
+            let now = case["now"].as_i64().unwrap();
+            assert_eq!(
+                topic_card(&row, &[], now, &tz(case)).date,
+                case["expect"],
+                "{name}"
+            );
+        }
+        // Every row of the table, at the columns the row names: a row of
+        // the card's own line count through the card, any other through the
+        // rule the card calls. No row is compared against another's width.
+        let wide = abstract_cols(abstract_width(MAX_CONTENT_WIDTH));
+        let mut card_widths = std::collections::BTreeSet::new();
+        for case in vector["summaryAbstract"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let lines = case["lines"].as_u64().unwrap() as usize;
+            let cols = case["cols"].as_u64().unwrap() as usize;
+            let summary = case["summary"].as_str();
+            let want = case["expect"].as_str().unwrap();
+            if lines != ABSTRACT_LINES {
+                assert_eq!(
+                    topic_summary_abstract(summary.unwrap_or_default(), lines, cols).0,
+                    want,
+                    "{name}"
+                );
+                continue;
+            }
+            let mut row = segment("c1", 1, "closed", "idle", 1);
+            row.summary = summary.map(str::to_owned);
+            let card = topic_card(&row, &[], NOW, &Utc);
+            assert_eq!(
+                card.resting_abstract(cols).as_deref(),
+                (!want.is_empty()).then_some(want),
+                "{name}"
+            );
+            card_widths.insert(cols);
+            // The card in the full column is a wide card: it says what the
+            // table's wide rows say.
+            if cols == TOPIC_ABSTRACT_COLS {
+                assert_eq!(
+                    card.resting_abstract(wide).as_deref(),
+                    (!want.is_empty()).then_some(want),
+                    "{name}: in the full column"
+                );
+            }
+        }
+        // The table holds the card at its wide size and at narrower ones.
+        assert!(
+            card_widths.contains(&TOPIC_ABSTRACT_COLS),
+            "{card_widths:?}"
+        );
+        assert!(
+            card_widths
+                .iter()
+                .any(|cols| (1..TOPIC_ABSTRACT_COLS).contains(cols)),
+            "{card_widths:?}"
+        );
+        // The width arithmetic, where a case is drawn at the card's size:
+        // the card's columns are the rule's, up to a wide card's.
+        let mut at_card_size = 0;
+        for case in vector["abstractCols"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            if case["fontPx"].as_f64() != Some(f64::from(ABSTRACT_FONT_PX)) {
+                continue;
+            }
+            at_card_size += 1;
+            let want = (case["expect"].as_u64().unwrap() as usize).min(TOPIC_ABSTRACT_COLS);
+            assert_eq!(
+                abstract_cols(case["widthPx"].as_f64().unwrap() as f32),
+                want,
+                "{name}"
+            );
+        }
+        assert!(at_card_size > 0, "no abstractCols case at the card's size");
+        for case in vector["cardDetail"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let row: BotSegment = serde_json::from_value(case["segment"].clone()).unwrap();
+            let decisions: Vec<BotDecision> = (0..case["decisions"].as_u64().unwrap())
+                .map(|n| decision(&format!("d{n}"), &row.id, 100 + n as i64))
+                .collect();
+            let card = topic_card(&row, &decisions, NOW, &tz(case));
+            assert_eq!(card.detail, case["expect"], "{name}");
+        }
+        for case in vector["cardDecisions"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let decisions: Vec<BotDecision> =
+                serde_json::from_value(case["decisions"].clone()).unwrap();
+            let row = segment(case["segmentId"].as_str().unwrap(), 1, "closed", "idle", 1);
+            let card = topic_card(&row, &decisions, NOW, &Utc);
+            // The card holds them all, in order, with the words under them.
+            let texts: Vec<String> = card.decisions.iter().map(|d| d.text.clone()).collect();
+            let want: Vec<String> = case["expect"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|id| format!("decision {}", id.as_str().unwrap()))
+                .collect();
+            assert_eq!(texts, want, "{name}");
+            // Resting, it lists the first three and counts the rest.
+            let shown: Vec<String> = texts.iter().take(TOPIC_CARD_DECISIONS).cloned().collect();
+            let want_shown: Vec<String> = case["shown"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|id| format!("decision {}", id.as_str().unwrap()))
+                .collect();
+            assert_eq!(shown, want_shown, "{name}: shown");
+            assert_eq!(
+                serde_json::json!(texts.len() - shown.len()),
+                case["rest"],
+                "{name}: the rest"
+            );
+        }
+    }
+
+    /// A card's columns from its width: the full column is a wide card (and
+    /// no more than one, though it has room for 113), and under 575 px of
+    /// text every 6.25 px is a column less.
+    #[test]
+    fn a_cards_columns_follow_its_width() {
+        assert_eq!(abstract_width(MAX_CONTENT_WIDTH), 710.0);
+        assert_eq!(topic_abstract_cols(710.0, f64::from(ABSTRACT_FONT_PX)), 113);
+        assert_eq!(abstract_cols(710.0), TOPIC_ABSTRACT_COLS);
+        assert_eq!(abstract_cols(575.0), TOPIC_ABSTRACT_COLS);
+        assert_eq!(abstract_cols(574.0), 91);
+        assert_eq!(abstract_cols(378.0), 60);
+        assert_eq!(abstract_cols(6.0), 0);
+        assert_eq!(abstract_cols(0.0), 0);
+        assert_eq!(abstract_cols(-26.0), 0);
+        // Narrower says less, and never by cutting a sentence the wider
+        // card finished.
+        let mut row = segment("c1", 1, "closed", "idle", 1);
+        row.summary = Some(SUMMARY.into());
+        let card = topic_card(&row, &[], NOW, &Utc);
+        let wide = card.resting_abstract(TOPIC_ABSTRACT_COLS).unwrap();
+        let narrow = card.resting_abstract(60).unwrap();
+        assert_eq!(
+            wide,
+            "The idle bill came from alarms the rooms kept setting for themselves. \
+             The heartbeat each device sent every thirty seconds made up the rest of it."
+        );
+        assert_eq!(
+            narrow,
+            "The idle bill came from alarms the rooms kept setting for themselves."
+        );
+    }
+
+    /// A summary of three sentences: 69, 75 and 65 columns.
+    const SUMMARY: &str = "The idle bill came from alarms the rooms kept setting for themselves. \
+        The heartbeat each device sent every thirty seconds made up the rest of it. \
+        Both are gone now, and the phone stops polling in the background.";
+
+    /// A transcript in a window `width` px wide whose workspace has one
+    /// earlier topic (`c1`, with [`SUMMARY`] and four decisions) above the
+    /// current one.
+    struct CardRig {
+        transcript: Entity<Transcript>,
+        visual: gpui::VisualTestContext,
+    }
+
+    impl CardRig {
+        fn new(cx: &mut gpui::TestAppContext, width: f32) -> Self {
+            let state = cx.update(|cx| {
+                cx.set_global(Theme::for_appearance(crate::kit::theme::Appearance::Dark));
+                let state = cx.new(|_| AppState::new());
+                state.update(cx, |s, _| {
+                    let mut closed = segment("c1", 1, "closed", "first", 1_764_230_400_000);
+                    closed.summary = Some(SUMMARY.into());
+                    closed.summary_state = SummaryState::Done;
+                    s.bots = vec![bot("b", "c2")];
+                    s.bot_records.segments =
+                        vec![closed, segment("c2", 2, "open", "idle", 1_764_316_800_000)];
+                    s.bot_records.decisions = (0..4)
+                        .map(|n| decision(&format!("d{n}"), "c1", 100 + n))
+                        .collect();
+                    s.selected_chat = Some("c2".into());
+                    s.set_transcript(vec![SessionMessageEntry {
+                        id: "m1".into(),
+                        role: MessageRole::User,
+                        parts: vec![MessagePart::Text {
+                            id: "m1#t".into(),
+                            text: "hello".into(),
+                            agent_text: None,
+                        }],
+                        ..crate::test_fixtures::entry()
+                    }]);
+                });
+                state
+            });
+            let window = cx.open_window(gpui::size(px(width), px(600.0)), |_, cx| {
+                Transcript::new(state.clone(), gpui::WeakEntity::new_invalid(), cx)
+            });
+            let transcript = window.root(cx).unwrap();
+            let mut rig = CardRig {
+                transcript,
+                visual: gpui::VisualTestContext::from_window(window.into(), cx),
+            };
+            rig.transcript.update(&mut rig.visual, |t, cx| t.sync(cx));
+            rig.frames(4);
+            rig
+        }
+
+        fn frames(&mut self, n: usize) {
+            for _ in 0..n {
+                self.visual.update(|w, cx| {
+                    w.simulate_next_frame(cx);
+                });
+                self.visual.run_until_parked();
+                self.visual.update(|w, cx| {
+                    w.refresh();
+                    w.draw(cx).clear();
+                });
+                self.visual.run_until_parked();
+            }
+        }
+
+        /// The columns the card cuts its abstract for, and the width it
+        /// measured them from.
+        fn cols(&mut self) -> (usize, Option<f32>) {
+            self.transcript.update(&mut self.visual, |t, cx| {
+                (t.topic_abstract_cols(cx), t.topics.text_width.get())
+            })
+        }
+
+        /// The painted abstract's width.
+        fn abstract_px(&mut self) -> f32 {
+            f32::from(
+                self.visual
+                    .debug_bounds("topic-abstract-c1")
+                    .expect("the card draws its abstract")
+                    .size
+                    .width,
+            )
+        }
+    }
+
+    /// The card cuts its abstract for the width its own layout gives the
+    /// text — with nothing but that layout to tell it (no shell here sets a
+    /// viewport size) — and cuts it again when the window is resized.
+    #[gpui::test]
+    fn the_card_measures_the_width_it_cuts_its_abstract_for(cx: &mut gpui::TestAppContext) {
+        // A window with room for the whole column: a wide card.
+        let mut rig = CardRig::new(cx, 900.0);
+        let painted = rig.abstract_px();
+        assert_eq!(
+            painted,
+            abstract_width(MAX_CONTENT_WIDTH),
+            "the full column"
+        );
+        assert_eq!(rig.cols(), (TOPIC_ABSTRACT_COLS, Some(painted)));
+        // Narrowed: the columns are the ones the painted text really has.
+        rig.visual.simulate_resize(gpui::size(px(500.0), px(600.0)));
+        rig.frames(4);
+        let painted = rig.abstract_px();
+        // The window less the row's gutters and the card's own insets.
+        assert_eq!(painted, abstract_width(500.0 - 2.0 * 48.0));
+        let (cols, measured) = rig.cols();
+        assert_eq!(measured, Some(painted));
+        assert_eq!(cols, 60);
+        assert_eq!(
+            cols,
+            topic_abstract_cols(f64::from(painted), f64::from(ABSTRACT_FONT_PX))
+        );
+        // And widened again, it is a wide card again.
+        rig.visual.simulate_resize(gpui::size(px(900.0), px(600.0)));
+        rig.frames(4);
+        assert_eq!(rig.cols().0, TOPIC_ABSTRACT_COLS);
+    }
+
+    /// A tile the shell has measured cuts its first frame's abstract for
+    /// that width already: the column less the card's insets.
+    #[gpui::test]
+    fn an_unpainted_card_goes_by_the_tiles_column(cx: &mut gpui::TestAppContext) {
+        let mut rig = CardRig::new(cx, 500.0);
+        rig.transcript.update(&mut rig.visual, |t, cx| {
+            t.topics.text_width.set(None);
+            assert_eq!(t.topic_abstract_cols(cx), TOPIC_ABSTRACT_COLS);
+            t.set_viewport_size(500.0, 600.0, cx);
+            assert_eq!(t.topic_abstract_cols(cx), 60);
+        });
+    }
+
+    /// The card is the one gesture: a click on "+1 more" is a click on the
+    /// card and unfolds it, where every decision is listed; nothing else on
+    /// a resting card takes a click, and Open is not drawn until the row is
+    /// hovered.
+    #[gpui::test]
+    fn more_decisions_is_the_cards_own_click(cx: &mut gpui::TestAppContext) {
+        let mut rig = CardRig::new(cx, 900.0);
+        let events = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        rig.visual.update(|_, cx| {
+            let events = events.clone();
+            cx.subscribe(&rig.transcript, move |_, _: &TranscriptEvent, _| {
+                events.set(events.get() + 1)
+            })
+            .detach();
+        });
+        assert!(rig.visual.debug_bounds("topic-open-c1").is_none());
+        let more = rig
+            .visual
+            .debug_bounds("topic-more-c1")
+            .expect("three of four decisions, and the rest counted");
+        rig.visual
+            .simulate_click(more.center(), gpui::Modifiers::none());
+        rig.frames(2);
+        let open = rig
+            .transcript
+            .read_with(&rig.visual, |t, _| t.topics.open_summaries.contains("c1"));
+        assert!(open, "a click on \"+1 more\" unfolds the card");
+        assert_eq!(events.get(), 0, "and does nothing else");
+        // Unfolded, every decision is listed: nothing is left to count.
+        assert!(rig.visual.debug_bounds("topic-more-c1").is_none());
+        assert!(rig.visual.debug_bounds("topic-open-c1").is_some());
+    }
+
+    /// The vector's `labels` as the desktop shows them: the span and size in
+    /// the topic panel's note (a card keeps them for its detail line alone,
+    /// `quiet_card_vectors`), the divider's label and reason in the lead
     /// (the words are cypher_proto's; iOS reads the same cases).
     #[test]
     fn labels_vectors() {
@@ -899,10 +1530,9 @@ mod tests {
         };
         for case in labels["spans"].as_array().unwrap() {
             let name = case["name"].as_str().unwrap();
-            let mut row = segment("c1", 1, "closed", "idle", case["first"].as_i64().unwrap());
-            row.last_at = case["last"].as_i64();
+            let row = segment("c1", 1, "closed", "idle", case["first"].as_i64().unwrap());
             assert_eq!(
-                topic_card(&row, &[], &tz(case)).when,
+                cypher_proto::topic_span(row.opened_at, case["last"].as_i64(), &tz(case)),
                 case["expect"],
                 "{name}"
             );
@@ -913,7 +1543,7 @@ mod tests {
                 segment("c1", 1, "closed", "first", 0),
                 segment("c2", 2, "open", "idle", case["at"].as_i64().unwrap()),
             ];
-            let lead = topic_lead(&bot("b", "c2"), &rows, &[], None, &tz(case));
+            let lead = topic_lead(&bot("b", "c2"), &rows, &[], None, NOW, &tz(case));
             let Some(TopicLead::Divider(divider)) = lead.get(1) else {
                 panic!("{name}: no divider");
             };
@@ -929,7 +1559,7 @@ mod tests {
             };
             let mut open = current.clone();
             open.state = cypher_proto::SegmentState::Open;
-            let lead = topic_lead(&bot("b", &open.id), &[prev, open], &[], None, &Utc);
+            let lead = topic_lead(&bot("b", &open.id), &[prev, open], &[], None, NOW, &Utc);
             let Some(TopicLead::Divider(divider)) = lead.get(1) else {
                 panic!("{name}: no divider");
             };
@@ -937,10 +1567,8 @@ mod tests {
         }
         for case in labels["counts"].as_array().unwrap() {
             if let Some(n) = case["messages"].as_u64() {
-                let mut row = segment("c1", 1, "closed", "idle", 1);
-                row.entries = n as u32;
                 assert_eq!(
-                    topic_card(&row, &[], &Utc).size.as_deref(),
+                    cypher_proto::topic_messages_label(n as u32).as_deref(),
                     case["expect"].as_str(),
                     "{n}"
                 );
@@ -964,6 +1592,7 @@ mod tests {
             std::slice::from_ref(&range),
             &[],
             Some((3 * 3_600_000, SegmentReason::Idle)),
+            NOW,
             &Utc,
         );
         assert_eq!(lead.len(), 2);
@@ -977,7 +1606,7 @@ mod tests {
         let mut second = range.clone();
         second.id = "x0:2".into();
         second.seq = 2;
-        let lead = topic_lead(&bot, &[range, second], &[], None, &Utc);
+        let lead = topic_lead(&bot, &[range, second], &[], None, NOW, &Utc);
         let TopicLead::Divider(between) = &lead[1] else {
             panic!("no divider");
         };

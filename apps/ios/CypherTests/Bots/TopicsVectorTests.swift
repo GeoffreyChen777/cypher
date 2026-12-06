@@ -3,7 +3,8 @@
 // engine (crates/proto/tests/topics_vectors.rs) and the desktop
 // (transcript/topic_card.rs, shell/bots/history.rs) read: rows as written
 // and what a reader derives, markers and posts, the timeline, the
-// decisions' order, where a search hit opens.
+// decisions' order, where a search hit opens, and the quiet card's date,
+// abstract, detail line and decisions.
 
 import XCTest
 
@@ -177,5 +178,141 @@ final class TopicsVectorTests: XCTestCase {
             }
         }
         XCTAssertGreaterThanOrEqual(counts.count, 4)
+    }
+
+    /// The quiet card (`cardDate`, `abstractCols`, `summaryAbstract`,
+    /// `cardDetail`, `cardDecisions`): its one date, the columns its own
+    /// width holds, the abstract that ends at a whole sentence within them,
+    /// the forensic line its expanded state keeps, and the decisions it
+    /// stands for — the same rules as bot_topics.rs.
+    func testQuietCard() throws {
+        func zone(_ vector: [String: Any]) throws -> TimeZone {
+            try XCTUnwrap(TimeZone(secondsFromGMT: try XCTUnwrap(vector["utcOffsetMinutes"] as? Int) * 60))
+        }
+        func ms(_ value: Any?) -> Int64? { (value as? NSNumber)?.int64Value }
+        func row(_ id: String, _ botId: String) -> BotSegment {
+            BotSegment(id: id, botId: botId, chatId: id, seq: 1, state: .closed, reason: .idle, openedAt: 1)
+        }
+        func decision(_ id: String, _ segment: BotSegment, at: Int64) throws -> TopicDecision {
+            try decode(
+                TopicDecision.self,
+                [
+                    "id": id, "botId": segment.botId, "at": at, "recordedAt": at, "text": "decision \(id)",
+                    "words": "words \(id)", "segmentId": segment.id, "chatId": segment.chatId,
+                ] as [String: Any])
+        }
+
+        let dates = try cases("cardDate")
+        for vector in dates {
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let got = TopicDates.card(
+                at: try XCTUnwrap(ms(vector["at"])), now: try XCTUnwrap(ms(vector["now"])),
+                zone: try zone(vector))
+            XCTAssertEqual(got, vector["expect"] as? String, name)
+        }
+        XCTAssertEqual(dates.count, 5)
+
+        // The width arithmetic: a card's columns from its own layout.
+        let widths = try cases("abstractCols")
+        for vector in widths {
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let got = TopicLimits.abstractCols(
+                width: try XCTUnwrap((vector["widthPx"] as? NSNumber)?.doubleValue, name),
+                fontPx: try XCTUnwrap((vector["fontPx"] as? NSNumber)?.doubleValue, name))
+            XCTAssertEqual(got, vector["expect"] as? Int, name)
+        }
+        XCTAssertFalse(widths.isEmpty)
+        XCTAssertEqual(TopicLimits.abstractCols(width: .nan, fontPx: 13), 0)
+        XCTAssertEqual(TopicLimits.abstractCols(width: .infinity, fontPx: 13), 0)
+
+        // Every row of the table on its own budget: each case names the
+        // columns its card has, the narrow ones as much as the wide one.
+        let abstracts = try cases("summaryAbstract")
+        var budgets = Set<Int>()
+        for vector in abstracts {
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let summary = vector["summary"] as? String
+            let lines = try XCTUnwrap(vector["lines"] as? Int, name)
+            let cols = try XCTUnwrap(vector["cols"] as? Int, name)
+            budgets.insert(cols)
+            let (text, cut) = topicSummaryAbstract(summary, lines: lines, cols: cols)
+            XCTAssertEqual(text, vector["expect"] as? String, name)
+            XCTAssertEqual(cut, vector["cut"] as? Bool, name)
+            // The card is handed the same columns, so it carries the same
+            // words — and so does the fitted text when the drawing agrees.
+            var segment = row("c1", "b")
+            segment.summary = summary
+            let card = TopicCardModel(segment, decisions: [])
+            let drawn = card.abstract(cols: cols, lines: lines)
+            XCTAssertEqual(drawn.text, text, name)
+            XCTAssertEqual(drawn.cut, cut, name)
+            let fitted = card.abstract(cols: cols, lines: lines) { _ in true }
+            XCTAssertEqual(fitted.text, text, name)
+            XCTAssertEqual(fitted.cut, cut, name)
+            if cut, !text.isEmpty {
+                // A cut abstract says so: its own sentence mark, or the '…'
+                // — and only one of the two, never "…for the class.…".
+                XCTAssertTrue(topicAbstractEndsSentence(text), "\(name): a cut abstract ends on a mark")
+                if text.hasSuffix("…") {
+                    XCTAssertFalse(
+                        topicAbstractEndsSentence(String(text.dropLast())),
+                        "\(name): a sentence's mark and an '…' after it")
+                }
+            } else if !cut {
+                let trimmed = (summary ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                XCTAssertEqual(text.hasSuffix("…"), trimmed.hasSuffix("…"), "\(name): nothing cut, nothing added")
+            }
+        }
+        XCTAssertFalse(abstracts.isEmpty)
+        XCTAssertGreaterThan(budgets.count, 1, "narrow cards are in the table, not only the wide one")
+        XCTAssertTrue(budgets.contains(TopicLimits.abstractCols))
+        XCTAssertTrue(topicAbstractEndsSentence("这一步只改规则．"), "the full-width full stop")
+        XCTAssertTrue(topicAbstractEndsSentence("你说“先合并”。"))
+        XCTAssertTrue(topicAbstractEndsSentence("ship it (today.)"))
+        XCTAssertFalse(topicAbstractEndsSentence("我们照着做了，"))
+        XCTAssertFalse(topicAbstractEndsSentence(""))
+
+        let details = try cases("cardDetail")
+        for vector in details {
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let segment = try decode(BotSegment.self, try XCTUnwrap(vector["segment"]))
+            let count = try XCTUnwrap(vector["decisions"] as? Int)
+            let tz = try zone(vector)
+            XCTAssertEqual(topicCardDetail(segment, decisions: count, zone: tz), vector["expect"] as? String, name)
+            let rows = try (0..<count).map { try decision("d\($0)", segment, at: Int64($0 + 1)) }
+            let card = TopicCardModel(segment, decisions: rows, zone: tz)
+            XCTAssertEqual(card.detail, vector["expect"] as? String, name)
+            if let title = vector["expectTitle"] as? String { XCTAssertEqual(card.title, title, name) }
+        }
+        XCTAssertEqual(details.count, 7)
+
+        let listed = try cases("cardDecisions")
+        for vector in listed {
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let botId = try XCTUnwrap(vector["bot"] as? String)
+            let segmentId = try XCTUnwrap(vector["segmentId"] as? String)
+            let rows = try decode([TopicDecision].self, try XCTUnwrap(vector["decisions"]))
+            let expect = try XCTUnwrap(vector["expect"] as? [String])
+            XCTAssertEqual(Topics.cardDecisions(rows, of: botId, segmentId: segmentId).map(\.id), expect, name)
+            // The card lists the first three of them and counts the rest.
+            let card = TopicCardModel(row(segmentId, botId), decisions: rows)
+            XCTAssertEqual(card.decisionRows.map(\.id), expect, name)
+            XCTAssertEqual(card.shownDecisions.map(\.id), vector["shown"] as? [String], name)
+            XCTAssertEqual(card.moreDecisions, vector["rest"] as? Int, name)
+            // At rest that is what it lists; open, every one of them, so
+            // "+N more" needs no way of its own.
+            let resting = card.listedDecisions(expanded: false)
+            XCTAssertEqual(resting.rows.map(\.id), vector["shown"] as? [String], name)
+            XCTAssertEqual(resting.more, vector["rest"] as? Int, name)
+            let open = card.listedDecisions(expanded: true)
+            XCTAssertEqual(open.rows.map(\.id), expect, name)
+            XCTAssertEqual(open.more, 0, name)
+            XCTAssertEqual(card.decisions, expect.count, name)
+        }
+        XCTAssertEqual(listed.count, 6)
+        XCTAssertEqual(TopicLimits.cardDecisions, 3)
+        // The wide card's columns are the ones the constant names.
+        XCTAssertEqual(TopicLimits.abstractCols, 92)
+        XCTAssertEqual(TopicLimits.abstractLines, 2)
     }
 }

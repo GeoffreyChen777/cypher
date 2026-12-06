@@ -1,6 +1,6 @@
 {
  "version": 1,
- "about": "Workspace chat topics (docs/design/workspace-segments.md): rows, timeline, decisions, search hits, the migration cut, quote matching. `rows`: registry rows as written (kind + fields) and what a reader derives (`cardTitle` = cypher_proto::card_title, `state`/`reason`/`summaryState` as decoded, unknown values read `unknown`; `shownText` = BotDecision::shown_text, `active` = is_active). `threads`: a chat row's `bot` marker (`shippedReadsAs`: what desktop 0.4.10 / iOS 52 decode it as). `posts`: a `post` part whose `from` is a topic post: new clients draw a divider for `divider` and not the text. `timeline`: cypher_proto::timeline over `bot` and `segments` (`[kind, id]` items: card, divider, current). `decisionsOrder`: active_decisions ids. `searchHits`: one SearchWorkspaceHistory hit and where a client opens it (`open`: the chat to load; `range`: the legacy range's entry bounds when the topic is one, from its row in `rows`; `scrollTo`: the entry). `cut`: cut_ranges over `entries` (epoch-ms `at`, `owner`, `bytes`) with `idleMinutes`, as inclusive `[from, to]` entry indexes. `quotes`: find_quote over `messages` (oldest first): the index of the newest message holding `quote` after normalize_quote_text (whitespace collapsed, full-width ASCII and the ideographic space as ASCII, no space beside a CJK character), or null. `labels`: the words a card and a divider say, in the owner's time zone (`utcOffsetMinutes`): `quiet` = topic_quiet_words, `spans` = topic_span (first, last), `dividers` = topic_divider_label, `reasons` = topic_divider_reason (the topic's row and the one before it, or null), `counts` = topic_messages_label (`messages`; null = no size shown) and topic_decisions_label (`decisions`). Readers: crates/proto/tests/topics_vectors.rs (every section, plus the shipped decoders), the desktop's topics_vectors test, iOS TopicsVectorTests.",
+ "about": "Workspace chat topics (docs/design/workspace-segments.md): rows, timeline, decisions, search hits, the migration cut, quote matching. `rows`: registry rows as written (kind + fields) and what a reader derives (`cardTitle` = cypher_proto::card_title, `state`/`reason`/`summaryState` as decoded, unknown values read `unknown`; `shownText` = BotDecision::shown_text, `active` = is_active). `threads`: a chat row's `bot` marker (`shippedReadsAs`: what desktop 0.4.10 / iOS 52 decode it as). `posts`: a `post` part whose `from` is a topic post: new clients draw a divider for `divider` and not the text. `timeline`: cypher_proto::timeline over `bot` and `segments` (`[kind, id]` items: card, divider, current). `decisionsOrder`: active_decisions ids. `searchHits`: one SearchWorkspaceHistory hit and where a client opens it (`open`: the chat to load; `range`: the legacy range's entry bounds when the topic is one, from its row in `rows`; `scrollTo`: the entry). `cut`: cut_ranges over `entries` (epoch-ms `at`, `owner`, `bytes`) with `idleMinutes`, as inclusive `[from, to]` entry indexes. `quotes`: find_quote over `messages` (oldest first): the index of the newest message holding `quote` after normalize_quote_text (whitespace collapsed, full-width ASCII and the ideographic space as ASCII, no space beside a CJK character), or null. `labels`: the words a card and a divider say, in the owner's time zone (`utcOffsetMinutes`): `quiet` = topic_quiet_words, `spans` = topic_span (first, last), `dividers` = topic_divider_label, `reasons` = topic_divider_reason (the topic's row and the one before it, or null), `counts` = topic_messages_label (`messages`; null = no size shown) and topic_decisions_label (`decisions`). The quiet card (option A) reads five more rules, in the owner's time zone (`utcOffsetMinutes`): `cardDate` = topic_card_date (`at` on the card, `now` the client's clock: the year shows only when it differs from `now`'s; empty for `at` ≤ 0), `abstractCols` = topic_abstract_cols (`widthPx` of text drawn at `fontPx`: how many columns one line of a card holds, floor(2 × width ÷ font), 0 for a width or size that is not positive — a column is half an em, so a Latin character costs 1 and a CJK or full-width one 2), `summaryAbstract` = topic_summary_abstract over `summary` (null = the row has none) for `lines` lines of `cols` columns each — the columns the card drawing it really has, from `abstractCols`; 92 is a wide desktop card and about 51 an iPhone's, and the budget is `lines` × `cols` columns with a CJK or full-width character costing 2 and every other 1. `expect` is the abstract and `cut` whether anything was left out: it is cut at the last whole sentence that fits, else at the budget (never inside a Latin word or between a character and the punctuation trailing it), and a cut abstract ends in '…' unless it already ends on a sentence's own mark (.!? ．。！？；… under any closing quote or bracket), which no '…' follows. A client passing a wide card's columns on a phone is what made the abstract cut twice, the second time mid-word. `cardDetail` = topic_card_detail over `segment` and a count of `decisions` (the expanded card's line; `expectTitle` = card_title where the vector names it), `cardDecisions` = topic_card_decisions over `decisions` for `bot` and `segmentId` (`expect`: every active one oldest first, ties by id; `shown`: the first TOPIC_CARD_DECISIONS = 3 a card lists, `rest`: how many it counts beyond them). Readers: crates/proto/tests/topics_vectors.rs (every section, plus the shipped decoders), the desktop's topics_vectors test, iOS TopicsVectorTests.",
  "rows": [
   {
    "name": "closed topic with summary",
@@ -1475,5 +1475,625 @@
     "expect": "3 decisions"
    }
   ]
- }
+ },
+ "cardDate": [
+  {
+   "name": "this year",
+   "at": 1796512800000,
+   "now": 1796558400000,
+   "utcOffsetMinutes": 0,
+   "expect": "5 Dec"
+  },
+  {
+   "name": "another year",
+   "at": 1764976800000,
+   "now": 1796558400000,
+   "utcOffsetMinutes": 0,
+   "expect": "5 Dec 2025"
+  },
+  {
+   "name": "the owner's day, not UTC's",
+   "at": 1796512800000,
+   "now": 1796558400000,
+   "utcOffsetMinutes": 480,
+   "expect": "6 Dec"
+  },
+  {
+   "name": "the year the card is drawn in, not the one it was closed in",
+   "at": 1798758000000,
+   "now": 1798761600000,
+   "utcOffsetMinutes": 0,
+   "expect": "31 Dec 2026"
+  },
+  {
+   "name": "no time",
+   "at": 0,
+   "now": 1796558400000,
+   "utcOffsetMinutes": 0,
+   "expect": ""
+  }
+ ],
+ "abstractCols": [
+  {
+   "name": "the desktop's resting card",
+   "widthPx": 575,
+   "fontPx": 12.5,
+   "expect": 92
+  },
+  {
+   "name": "an iPhone's card",
+   "widthPx": 337,
+   "fontPx": 13,
+   "expect": 51
+  },
+  {
+   "name": "part of a column is no column",
+   "widthPx": 6,
+   "fontPx": 13,
+   "expect": 0
+  },
+  {
+   "name": "no width: nothing fits",
+   "widthPx": 0,
+   "fontPx": 13,
+   "expect": 0
+  },
+  {
+   "name": "no font size: nothing fits",
+   "widthPx": 300,
+   "fontPx": 0,
+   "expect": 0
+  }
+ ],
+ "summaryAbstract": [
+  {
+   "name": "Chinese: whole sentences, the rest left out",
+   "summary": "你定下权限修复要表驱动，不再按短语分支。我们读完 CI 日志，找到真正的根因：测试里的竞态，而不是产品 bug。两个 iOS 构建随后都跑通了，加密聊天也能发消息。下一个版本再发布，这一轮只合并到 main 就好。",
+   "lines": 2,
+   "cols": 92,
+   "expect": "你定下权限修复要表驱动，不再按短语分支。我们读完 CI 日志，找到真正的根因：测试里的竞态，而不是产品 bug。两个 iOS 构建随后都跑通了，加密聊天也能发消息。",
+   "cut": true
+  },
+  {
+   "name": "English: whole sentences, the rest left out",
+   "summary": "You decided the permission fix has to be table-driven, with no per-phrase branches. We read the CI logs and found the real cause: a race in the test, not a product bug. Both iOS builds passed afterwards, and an encrypted chat could send. The release waits for the next version.",
+   "lines": 2,
+   "cols": 92,
+   "expect": "You decided the permission fix has to be table-driven, with no per-phrase branches. We read the CI logs and found the real cause: a race in the test, not a product bug.",
+   "cut": true
+  },
+  {
+   "name": "shorter than the budget: nothing cut",
+   "summary": "你让我把稀疏卡片做成选项 A。",
+   "lines": 2,
+   "cols": 92,
+   "expect": "你让我把稀疏卡片做成选项 A。",
+   "cut": false
+  },
+  {
+   "name": "a sentence end a quote closes",
+   "summary": "你说“先合并到 main，再发版本”。我们照着做了，CI 第二次才全绿，原因是 Linux 上的竞态，而这个竞态在上一轮已经出现过一次，只是当时没有读日志。",
+   "lines": 2,
+   "cols": 92,
+   "expect": "你说“先合并到 main，再发版本”。我们照着做了，CI 第二次才全绿，原因是 Linux 上的竞态，而这个竞态在上一轮已经出现过一次，只是当时没有读日志。",
+   "cut": false
+  },
+  {
+   "name": "one very long Chinese sentence: cut at the budget",
+   "summary": "这一轮我们把权限判定、话题收束、决定记录和内存回收四件事一起改了，顺带把表驱动的规则抽到 protocol/vectors 里让桌面端和 iOS 端共用，并且把 CI 里那个只在 Linux 上出现的竞态也一并修好了，所以这段话一直没有句号",
+   "lines": 2,
+   "cols": 92,
+   "expect": "这一轮我们把权限判定、话题收束、决定记录和内存回收四件事一起改了，顺带把表驱动的规则抽到 protocol/vectors 里让桌面端和 iOS 端共用，并且把 CI 里那个只在 Linux 上出现的竞态也一并修好了，…",
+   "cut": true
+  },
+  {
+   "name": "one very long English sentence: cut at a word, not inside one",
+   "summary": "We moved the permission rules, the topic close pass, the decision rows and the memory reclaim into one table-driven description that both the desktop and the iOS client read from protocol/vectors so that neither side can drift from the other, and we fixed the Linux-only race in CI along the way with no full stop anywhere in this sentence",
+   "lines": 2,
+   "cols": 92,
+   "expect": "We moved the permission rules, the topic close pass, the decision rows and the memory reclaim into one table-driven description that both the desktop and the iOS client read from…",
+   "cut": true
+  },
+  {
+   "name": "newlines and bullets read as one paragraph",
+   "summary": "你定下的事：\n\n- 卡片只留标题、日期和摘要。\n- 消息数和时间范围移到展开后。\n\n其余照旧。",
+   "lines": 2,
+   "cols": 92,
+   "expect": "你定下的事： - 卡片只留标题、日期和摘要。 - 消息数和时间范围移到展开后。 其余照旧。",
+   "cut": false
+  },
+  {
+   "name": "a version number and an abbreviation are not sentence ends",
+   "summary": "We shipped desktop 0.4.11 and Runtime 1.5.2.7 together, e.g. the card redesign rides on both of them, which is why the engine was left alone in this step and why the vectors carry the rules instead of either client, and the line keeps going past the budget without a full stop",
+   "lines": 2,
+   "cols": 92,
+   "expect": "We shipped desktop 0.4.11 and Runtime 1.5.2.7 together, e.g. the card redesign rides on both of them, which is why the engine was left alone in this step and why the vectors carry the…",
+   "cut": true
+  },
+  {
+   "name": "no summary",
+   "summary": null,
+   "lines": 2,
+   "cols": 92,
+   "expect": "",
+   "cut": false
+  },
+  {
+   "name": "a blank summary",
+   "summary": "   \n  ",
+   "lines": 2,
+   "cols": 92,
+   "expect": "",
+   "cut": false
+  },
+  {
+   "name": "one line: half the budget",
+   "summary": "你定下权限修复要表驱动，不再按短语分支。我们读完 CI 日志，找到真正的根因：测试里的竞态，而不是产品 bug。两个 iOS 构建随后都跑通了。",
+   "lines": 1,
+   "cols": 92,
+   "expect": "你定下权限修复要表驱动，不再按短语分支。",
+   "cut": true
+  },
+  {
+   "name": "the card the owner saw, on a wide desktop card",
+   "summary": "你决定把折叠的话题卡片改成安静的一版：一行日期和标题，两行摘要，再往下是你自己说过的决定。旧卡片把摘要压成三行，经常在半个词上截断，比如把“有两个 i”切开，中文里这件事更明显。我们先把四条规则写进 proto，再让桌面端和 iOS 端都按它们渲染，向量文件同时为两端作证。大小、时间和消息条数都移到展开后的那一行，因为它们是事后取证用的，决定才是会留下来的东西。",
+   "lines": 2,
+   "cols": 92,
+   "expect": "你决定把折叠的话题卡片改成安静的一版：一行日期和标题，两行摘要，再往下是你自己说过的决定。旧卡片把摘要压成三行，经常在半个词上截断，比如把“有两个 i”切开，中文里这件事更明显。",
+   "cut": true
+  },
+  {
+   "name": "the same card on an iPhone: half the columns, one sentence",
+   "summary": "你决定把折叠的话题卡片改成安静的一版：一行日期和标题，两行摘要，再往下是你自己说过的决定。旧卡片把摘要压成三行，经常在半个词上截断，比如把“有两个 i”切开，中文里这件事更明显。我们先把四条规则写进 proto，再让桌面端和 iOS 端都按它们渲染，向量文件同时为两端作证。大小、时间和消息条数都移到展开后的那一行，因为它们是事后取证用的，决定才是会留下来的东西。",
+   "lines": 2,
+   "cols": 51,
+   "expect": "你决定把折叠的话题卡片改成安静的一版：一行日期和标题，两行摘要，再往下是你自己说过的决定。",
+   "cut": true
+  },
+  {
+   "name": "a phone's one line: no sentence fits, so the budget cuts it",
+   "summary": "你决定把折叠的话题卡片改成安静的一版：一行日期和标题，两行摘要，再往下是你自己说过的决定。旧卡片把摘要压成三行，经常在半个词上截断，比如把“有两个 i”切开，中文里这件事更明显。我们先把四条规则写进 proto，再让桌面端和 iOS 端都按它们渲染，向量文件同时为两端作证。大小、时间和消息条数都移到展开后的那一行，因为它们是事后取证用的，决定才是会留下来的东西。",
+   "lines": 1,
+   "cols": 51,
+   "expect": "你决定把折叠的话题卡片改成安静的一版：一行日期和标…",
+   "cut": true
+  },
+  {
+   "name": "a narrow English card still cuts at a word",
+   "summary": "We moved the permission rules, the topic close pass, the decision rows and the memory reclaim into one table-driven description that both the desktop and the iOS client read from protocol/vectors so that neither side can drift from the other, and we fixed the Linux-only race in CI along the way with no full stop anywhere in this sentence",
+   "lines": 2,
+   "cols": 46,
+   "expect": "We moved the permission rules, the topic close pass, the decision rows and the memory…",
+   "cut": true
+  },
+  {
+   "name": "a cut at a sentence end keeps its full stop and adds no '…'",
+   "summary": "We ship it today. The rest waits for the next version.",
+   "lines": 1,
+   "cols": 20,
+   "expect": "We ship it today.",
+   "cut": true
+  },
+  {
+   "name": "a sentence that ends in an ellipsis gets no second one",
+   "summary": "我们先这样…后面再说，这段话很长很长，已经超过预算了。",
+   "lines": 1,
+   "cols": 12,
+   "expect": "我们先这样…",
+   "cut": true
+  },
+  {
+   "name": "a full-width full stop ends a sentence too",
+   "summary": "这一步只改共享规则．客户端随后跟上，这句话还要再长一些才会超过预算。",
+   "lines": 1,
+   "cols": 20,
+   "expect": "这一步只改共享规则．",
+   "cut": true
+  },
+  {
+   "name": "no columns at all: nothing is shown, and that is a cut",
+   "summary": "你决定把折叠的话题卡片改成安静的一版：一行日期和标题，两行摘要，再往下是你自己说过的决定。旧卡片把摘要压成三行，经常在半个词上截断，比如把“有两个 i”切开，中文里这件事更明显。我们先把四条规则写进 proto，再让桌面端和 iOS 端都按它们渲染，向量文件同时为两端作证。大小、时间和消息条数都移到展开后的那一行，因为它们是事后取证用的，决定才是会留下来的东西。",
+   "lines": 2,
+   "cols": 0,
+   "expect": "",
+   "cut": true
+  }
+ ],
+ "cardDetail": [
+  {
+   "name": "a full card",
+   "utcOffsetMinutes": 0,
+   "decisions": 1,
+   "segment": {
+    "id": "c1",
+    "botId": "b",
+    "chatId": "c1",
+    "seq": 1,
+    "state": "closed",
+    "reason": "idle",
+    "openedAt": 1796500000000,
+    "entries": 14,
+    "firstAt": 1796512800000,
+    "lastAt": 1796514000000,
+    "title": "Release prep"
+   },
+   "expect": "14 messages · 23:20–23:40 · 1 decision"
+  },
+  {
+   "name": "no decisions",
+   "utcOffsetMinutes": 0,
+   "decisions": 0,
+   "segment": {
+    "id": "c1",
+    "botId": "b",
+    "chatId": "c1",
+    "seq": 1,
+    "state": "closed",
+    "reason": "idle",
+    "openedAt": 1796500000000,
+    "entries": 14,
+    "firstAt": 1796512800000,
+    "lastAt": 1796514000000,
+    "title": "Release prep"
+   },
+   "expect": "14 messages · 23:20–23:40"
+  },
+  {
+   "name": "five decisions",
+   "utcOffsetMinutes": 0,
+   "decisions": 5,
+   "segment": {
+    "id": "c1",
+    "botId": "b",
+    "chatId": "c1",
+    "seq": 1,
+    "state": "closed",
+    "reason": "idle",
+    "openedAt": 1796500000000,
+    "entries": 14,
+    "firstAt": 1796512800000,
+    "lastAt": 1796514000000,
+    "title": "Release prep"
+   },
+   "expect": "14 messages · 23:20–23:40 · 5 decisions"
+  },
+  {
+   "name": "one message, one time",
+   "utcOffsetMinutes": 0,
+   "decisions": 0,
+   "segment": {
+    "id": "c1",
+    "botId": "b",
+    "chatId": "c1",
+    "seq": 1,
+    "state": "closed",
+    "reason": "idle",
+    "openedAt": 1796500000000,
+    "entries": 1,
+    "firstAt": 1796512800000
+   },
+   "expect": "1 message · 23:20"
+  },
+  {
+   "name": "an empty row says nothing",
+   "utcOffsetMinutes": 0,
+   "decisions": 0,
+   "segment": {
+    "id": "c1",
+    "botId": "b",
+    "chatId": "c1",
+    "seq": 1,
+    "state": "closed",
+    "reason": "idle",
+    "openedAt": 1796500000000
+   },
+   "expect": ""
+  },
+  {
+   "name": "the owner's day, not UTC's",
+   "utcOffsetMinutes": 480,
+   "decisions": 0,
+   "segment": {
+    "id": "c1",
+    "botId": "b",
+    "chatId": "c1",
+    "seq": 1,
+    "state": "closed",
+    "reason": "idle",
+    "openedAt": 1796500000000,
+    "entries": 9,
+    "firstAt": 1796486400000,
+    "lastAt": 1796500800000
+   },
+   "expect": "9 messages · 00:00–04:00"
+  },
+  {
+   "name": "a legacy migrated range across days",
+   "utcOffsetMinutes": 0,
+   "decisions": 2,
+   "segment": {
+    "id": "x0:2",
+    "botId": "b",
+    "chatId": "x0",
+    "seq": 2,
+    "state": "closed",
+    "reason": "migration",
+    "openedAt": 1796500000000,
+    "range": {
+     "from": "e40",
+     "to": "e280"
+    },
+    "entries": 240,
+    "firstAt": 1795768800000,
+    "lastAt": 1795903500000
+   },
+   "expect": "240 messages · 27–28 Nov · 2 decisions",
+   "expectTitle": "Topic 2"
+  }
+ ],
+ "cardDecisions": [
+  {
+   "name": "no decisions",
+   "bot": "b",
+   "segmentId": "c1",
+   "decisions": [],
+   "expect": [],
+   "shown": [],
+   "rest": 0
+  },
+  {
+   "name": "one decision",
+   "bot": "b",
+   "segmentId": "c1",
+   "decisions": [
+    {
+     "id": "d1",
+     "botId": "b",
+     "at": 100,
+     "recordedAt": 101,
+     "text": "decision d1",
+     "words": "words d1",
+     "segmentId": "c1",
+     "chatId": "c1"
+    }
+   ],
+   "expect": [
+    "d1"
+   ],
+   "shown": [
+    "d1"
+   ],
+   "rest": 0
+  },
+  {
+   "name": "five, oldest first; the card shows three",
+   "bot": "b",
+   "segmentId": "c1",
+   "decisions": [
+    {
+     "id": "d5",
+     "botId": "b",
+     "at": 150,
+     "recordedAt": 151,
+     "text": "decision d5",
+     "words": "words d5",
+     "segmentId": "c1",
+     "chatId": "c1"
+    },
+    {
+     "id": "d4",
+     "botId": "b",
+     "at": 140,
+     "recordedAt": 141,
+     "text": "decision d4",
+     "words": "words d4",
+     "segmentId": "c1",
+     "chatId": "c1"
+    },
+    {
+     "id": "d3",
+     "botId": "b",
+     "at": 130,
+     "recordedAt": 131,
+     "text": "decision d3",
+     "words": "words d3",
+     "segmentId": "c1",
+     "chatId": "c1"
+    },
+    {
+     "id": "d2",
+     "botId": "b",
+     "at": 120,
+     "recordedAt": 121,
+     "text": "decision d2",
+     "words": "words d2",
+     "segmentId": "c1",
+     "chatId": "c1"
+    },
+    {
+     "id": "d1",
+     "botId": "b",
+     "at": 110,
+     "recordedAt": 111,
+     "text": "decision d1",
+     "words": "words d1",
+     "segmentId": "c1",
+     "chatId": "c1"
+    }
+   ],
+   "expect": [
+    "d1",
+    "d2",
+    "d3",
+    "d4",
+    "d5"
+   ],
+   "shown": [
+    "d1",
+    "d2",
+    "d3"
+   ],
+   "rest": 2
+  },
+  {
+   "name": "an undone and a superseded one are left out",
+   "bot": "b",
+   "segmentId": "c1",
+   "decisions": [
+    {
+     "id": "d1",
+     "botId": "b",
+     "at": 100,
+     "recordedAt": 101,
+     "text": "decision d1",
+     "words": "words d1",
+     "segmentId": "c1",
+     "chatId": "c1"
+    },
+    {
+     "id": "d2",
+     "botId": "b",
+     "at": 110,
+     "recordedAt": 111,
+     "text": "decision d2",
+     "words": "words d2",
+     "segmentId": "c1",
+     "chatId": "c1",
+     "undo": {
+      "undone": true,
+      "at": 200
+     }
+    },
+    {
+     "id": "d3",
+     "botId": "b",
+     "at": 120,
+     "recordedAt": 121,
+     "text": "decision d3",
+     "words": "words d3",
+     "segmentId": "c1",
+     "chatId": "c1",
+     "supersededBy": "d5"
+    },
+    {
+     "id": "d4",
+     "botId": "b",
+     "at": 130,
+     "recordedAt": 131,
+     "text": "decision d4",
+     "words": "words d4",
+     "segmentId": "c1",
+     "chatId": "c1",
+     "undo": {
+      "undone": false,
+      "at": 210
+     }
+    },
+    {
+     "id": "d5",
+     "botId": "b",
+     "at": 140,
+     "recordedAt": 141,
+     "text": "decision d5",
+     "words": "words d5",
+     "segmentId": "c1",
+     "chatId": "c1",
+     "supersedes": [
+      "d3"
+     ]
+    }
+   ],
+   "expect": [
+    "d1",
+    "d4",
+    "d5"
+   ],
+   "shown": [
+    "d1",
+    "d4",
+    "d5"
+   ],
+   "rest": 0
+  },
+  {
+   "name": "another topic's and another workspace's are left out",
+   "bot": "b",
+   "segmentId": "c1",
+   "decisions": [
+    {
+     "id": "d1",
+     "botId": "b",
+     "at": 100,
+     "recordedAt": 101,
+     "text": "decision d1",
+     "words": "words d1",
+     "segmentId": "c1",
+     "chatId": "c1"
+    },
+    {
+     "id": "d9",
+     "botId": "b",
+     "at": 90,
+     "recordedAt": 91,
+     "text": "decision d9",
+     "words": "words d9",
+     "segmentId": "c2",
+     "chatId": "c2"
+    },
+    {
+     "id": "d8",
+     "botId": "other",
+     "at": 80,
+     "recordedAt": 81,
+     "text": "decision d8",
+     "words": "words d8",
+     "segmentId": "c1",
+     "chatId": "c1"
+    }
+   ],
+   "expect": [
+    "d1"
+   ],
+   "shown": [
+    "d1"
+   ],
+   "rest": 0
+  },
+  {
+   "name": "ties by id",
+   "bot": "b",
+   "segmentId": "c1",
+   "decisions": [
+    {
+     "id": "d7",
+     "botId": "b",
+     "at": 40,
+     "recordedAt": 41,
+     "text": "decision d7",
+     "words": "words d7",
+     "segmentId": "c1",
+     "chatId": "c1"
+    },
+    {
+     "id": "d6",
+     "botId": "b",
+     "at": 40,
+     "recordedAt": 41,
+     "text": "decision d6",
+     "words": "words d6",
+     "segmentId": "c1",
+     "chatId": "c1"
+    }
+   ],
+   "expect": [
+    "d6",
+    "d7"
+   ],
+   "shown": [
+    "d6",
+    "d7"
+   ],
+   "rest": 0
+  }
+ ]
 }
