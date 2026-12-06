@@ -522,8 +522,10 @@ impl Transcript {
                         .line_height(px(18.0))
                         .text_color(theme.text_muted)
                         // The abstract already ends at a sentence: the clamp
-                        // is the safety net under it.
-                        .when(!open, |el| el.line_clamp(ABSTRACT_LINES))
+                        // is the safety net under it, and says so with an
+                        // ellipsis — a narrow window otherwise cut the second
+                        // line off at the card's edge mid-character.
+                        .when(!open, |el| el.line_clamp(ABSTRACT_LINES).text_ellipsis())
                         .child(SharedString::from(text))
                         .into_any_element(),
                 )
