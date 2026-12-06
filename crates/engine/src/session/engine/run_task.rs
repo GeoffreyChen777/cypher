@@ -1240,10 +1240,14 @@ impl<'r> RunLoop<'r> {
         };
         inner.fail_orphaned_subagents(chat_id, owner_reason);
         inner.remove_run(chat_id, run_id);
-        inner.set_status(chat_id, final_status, false);
+        inner.finish_point(chat_id, FinishPoint::Removed);
+        // Only while this run still owns the row: a run dispatched since the
+        // removal above shows its own status, not this one's end.
+        inner.settle_status(chat_id, run_id, final_status);
         if !self.interrupted && !orphans.is_empty() {
             redispatch_orphans(&self.scope, orphans);
         }
+        inner.finish_point(chat_id, FinishPoint::Done);
     }
 }
 

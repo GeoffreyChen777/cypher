@@ -184,6 +184,16 @@ struct Inner {
     /// Root chats showing as awaiting input for a forwarded question, with
     /// the status their own run last set (see [`Inner::set_status`]).
     held_statuses: Mutex<HashMap<String, SessionStatus>>,
+    /// The run whose status each chat's row shows, set by the dispatch that
+    /// starts it. A run that ends writes its final status only while it
+    /// still owns the row, decided under the `statuses` lock (always taken
+    /// before this one), so a run dispatched between the old run's removal
+    /// and its final write is never shown Idle (F2-6,
+    /// docs/development/flaky-tests.md).
+    status_owners: Mutex<HashMap<String, String>>,
+    /// Test seam: called by a run's end-of-run bookkeeping at each
+    /// [`FinishPoint`], so a test can hold it between steps.
+    finish_hook: Mutex<Option<FinishHook>>,
     /// Questions open in each chat, oldest first: its own run's input
     /// requests and the subagent questions mirrored into it. The newest is
     /// the row's [`Session::asking`] (docs/design/plan-asks.md). Host
@@ -278,6 +288,30 @@ pub trait TopicsHook: Send + Sync {
 /// a CC child, ~250 MB) closes this long after its last turn instead of
 /// the 30 minutes of an ordinary parked session. A later send resumes it.
 pub(crate) const NATIVE_CHILD_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Who may write a chat's status row (see [`Inner::status_owners`]).
+#[derive(Clone, Copy)]
+enum StatusOwner<'a> {
+    /// Any writer (every status change inside a run, and outside runs).
+    Any,
+    /// A dispatch starting this run: it owns the row from now on.
+    Claim(&'a str),
+    /// A run's final status: written only while this run owns the row.
+    IfOwner(&'a str),
+}
+
+/// Steps of a run's end-of-run bookkeeping a test hook can hold.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FinishPoint {
+    /// The run's handle is gone; its final status is not yet written.
+    Removed,
+    /// The bookkeeping is over.
+    Done,
+}
+
+#[doc(hidden)]
+pub type FinishHook = Arc<dyn Fn(&str, FinishPoint) + Send + Sync>;
 
 /// The turn-quiesce watchdog's silence windows (see the run task).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -428,6 +462,8 @@ impl SessionsEngine {
                 spent_child_channels: Mutex::new(HashMap::new()),
                 forwarded: Mutex::new(HashMap::new()),
                 held_statuses: Mutex::new(HashMap::new()),
+                status_owners: Mutex::new(HashMap::new()),
+                finish_hook: Mutex::new(None),
                 open_asks: Mutex::new(HashMap::new()),
                 goal_asks: Mutex::new(HashMap::new()),
                 done_seqs: Mutex::new(HashMap::new()),
@@ -475,6 +511,14 @@ impl SessionsEngine {
     /// The chat auto-titler, once wired (tests wait on its settled calls).
     pub fn titles(&self) -> Option<&crate::session::titles::TitleGenerator> {
         self.inner.titles.get()
+    }
+
+    /// Test seam: `hook(chat_id, point)` runs inside a run's end-of-run
+    /// bookkeeping (synchronously, on the run task's thread) at each
+    /// [`FinishPoint`].
+    #[doc(hidden)]
+    pub fn set_finish_hook(&self, hook: FinishHook) {
+        *lock(&self.inner.finish_hook) = Some(hook);
     }
 
     /// Test seam: fix the watchdog windows instead of reading the env per run.
@@ -1337,7 +1381,9 @@ impl SessionsEngine {
                 launch: LaunchConfig::of_request(harness_id, &request),
             },
         );
-        self.set_status(chat_id, SessionStatus::Working, true);
+        // This run owns the row from here: an older run still finishing
+        // must not overwrite its Working.
+        self.inner.claim_status(chat_id, &run_id);
         if let Some(notice) = handoff_notice {
             self.inner
                 .set_notice(chat_id, cypher_proto::NoticeLevel::Info, &notice);
@@ -2008,19 +2054,62 @@ impl Inner {
     /// driving the turn timer and the end-of-turn hook, and comes back when
     /// the last question closes.
     fn set_status(&self, chat_id: &str, status: SessionStatus, fresh_start: bool) {
-        let held = lock(&self.held_statuses)
-            .get_mut(chat_id)
-            .map(|run| std::mem::replace(run, status));
+        self.set_status_as(chat_id, status, fresh_start, StatusOwner::Any);
+    }
+
+    /// A newly dispatched run's Working: it owns the row from now on.
+    fn claim_status(&self, chat_id: &str, run_id: &str) {
+        self.set_status_as(
+            chat_id,
+            SessionStatus::Working,
+            true,
+            StatusOwner::Claim(run_id),
+        );
+    }
+
+    /// A run's final status, written only while that run still owns the
+    /// row; returns whether it was written.
+    pub(super) fn settle_status(&self, chat_id: &str, run_id: &str, status: SessionStatus) -> bool {
+        self.set_status_as(chat_id, status, false, StatusOwner::IfOwner(run_id))
+    }
+
+    fn set_status_as(
+        &self,
+        chat_id: &str,
+        status: SessionStatus,
+        fresh_start: bool,
+        owner: StatusOwner<'_>,
+    ) -> bool {
+        let held = {
+            let mut held = lock(&self.held_statuses);
+            // Lock order held → statuses → status_owners, as everywhere.
+            if let StatusOwner::IfOwner(run_id) = owner
+                && !self.owns_status(chat_id, run_id)
+            {
+                return false;
+            }
+            held.get_mut(chat_id)
+                .map(|run| std::mem::replace(run, status))
+        };
         match held {
-            None => self.write_status(chat_id, status, status, None, fresh_start),
-            Some(before) => self.write_status(
+            None => self.write_status_as(chat_id, status, status, None, fresh_start, owner),
+            Some(before) => self.write_status_as(
                 chat_id,
                 SessionStatus::AwaitingInput,
                 status,
                 Some(is_active(before)),
                 fresh_start,
+                owner,
             ),
         }
+    }
+
+    /// No other run has claimed `chat_id`'s row.
+    fn owns_status(&self, chat_id: &str, run_id: &str) -> bool {
+        let _statuses = lock(&self.statuses);
+        lock(&self.status_owners)
+            .get(chat_id)
+            .is_none_or(|owner| owner == run_id)
     }
 
     /// The status the chat's own run is in, under any awaiting-input hold.
@@ -2181,12 +2270,48 @@ impl Inner {
         run_was_active: Option<bool>,
         fresh_start: bool,
     ) {
+        self.write_status_as(
+            chat_id,
+            shown,
+            run,
+            run_was_active,
+            fresh_start,
+            StatusOwner::Any,
+        );
+    }
+
+    /// [`Self::write_status`] with a run-ownership rule (see
+    /// [`Inner::status_owners`]); false when the rule kept it from writing.
+    fn write_status_as(
+        &self,
+        chat_id: &str,
+        shown: SessionStatus,
+        run: SessionStatus,
+        run_was_active: Option<bool>,
+        fresh_start: bool,
+        owner: StatusOwner<'_>,
+    ) -> bool {
         let status = shown;
         let now = Utc::now();
         let seed = self.durable_context_usage(chat_id);
         let asking = self.newest_ask(chat_id);
         let (session, entered_attention, settled) = {
             let mut statuses = lock(&self.statuses);
+            // The ownership check and the write are one step under the
+            // statuses lock: a dispatch's claim lands wholly before or after.
+            match owner {
+                StatusOwner::Any => {}
+                StatusOwner::Claim(run_id) => {
+                    lock(&self.status_owners).insert(chat_id.to_string(), run_id.to_string());
+                }
+                StatusOwner::IfOwner(run_id) => {
+                    let mut owners = lock(&self.status_owners);
+                    if owners.get(chat_id).is_some_and(|o| o != run_id) {
+                        return false;
+                    }
+                    owners.remove(chat_id);
+                }
+            }
             // A run that starts waiting on the user or fails is new activity
             // even when no message text lands (a question, a crash): the
             // badge on every device keys off `lastMessageAt` vs the synced
@@ -2263,6 +2388,7 @@ impl Inner {
         {
             listener(chat_id, TurnEvent::End);
         }
+        true
     }
 
     /// The doc host, once wired. `None` before assembly or after retirement.
@@ -2666,6 +2792,13 @@ impl Inner {
             }
         }
         found
+    }
+
+    pub(super) fn finish_point(&self, chat_id: &str, point: FinishPoint) {
+        let hook = lock(&self.finish_hook).clone();
+        if let Some(hook) = hook {
+            hook(chat_id, point);
+        }
     }
 
     fn remove_run(&self, chat_id: &str, run_id: &str) {

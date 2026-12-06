@@ -97,6 +97,7 @@ mod turns {
     mod projectless;
     mod queue_first_attachments;
     mod restart_resume;
+    mod run_handover;
     mod steer_ledger;
     mod turn_quiesce;
     mod unarchive_on_send;
