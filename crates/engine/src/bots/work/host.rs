@@ -35,7 +35,7 @@ use super::coordinate::{commands_of, last_answer, last_error};
 use super::{text, workspace_roots};
 use crate::EngineError;
 use crate::bots::Bots;
-use crate::bots::notice::{Notice, Wake};
+use crate::bots::notice::{Notice, NoticePass, Wake};
 use crate::host::workspace_host::Fields;
 use crate::util::new_id;
 
@@ -161,6 +161,9 @@ impl Bots {
         if bots.is_empty() {
             return Ok(());
         }
+        // However many notices this pass posts, the workspace's agent hears
+        // about them in one turn (`crate::bots::notice`).
+        let notices = self.notice_pass();
         let records = ws.read_bot_records();
         for bot in &bots {
             let mut work: Vec<&BotWork> = records.work_of(&bot.id).collect();
@@ -215,7 +218,7 @@ impl Bots {
                     tracing::warn!(work = %w.id, error = %err, "bot work item pass failed");
                 }
                 self.mark_sessions(bot, w);
-                self.post_work_notice(bot, w, p::now_ms());
+                self.post_work_notice(bot, w, p::now_ms(), &notices);
             }
             // Approved plans start oldest decision first, while the bot may
             // start work and a slot is free.
@@ -305,7 +308,7 @@ impl Bots {
     /// Tell the workspace's chat a plan ended, once ([`crate::bots::notice`]):
     /// its result as a post, and the agent's short turn about it. A plan
     /// the owner stopped gets the post alone: they know.
-    fn post_work_notice(&self, bot: &Bot, work: &BotWork, now_ms: i64) {
+    fn post_work_notice(&self, bot: &Bot, work: &BotWork, now_ms: i64, pass: &NoticePass) {
         let Some(ended) = work.ended_at else {
             return;
         };
@@ -358,7 +361,7 @@ impl Bots {
             }),
             entry_id,
         };
-        self.post_notice(bot, notice, now_ms);
+        self.post_notice(bot, notice, now_ms, pass);
     }
 
     /// Expire this device's bots' pending approvals: all of them at start

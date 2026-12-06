@@ -519,11 +519,41 @@ settles, the host puts a **result notice** in the bot chat (`bots/notice.rs`):
 
 A bot chat in the middle of a turn gets both once that turn settles. A paused bot gets
 the post alone, and so does a plan the owner stopped themselves. A notice is written
-only within a day of the job's end. A plan is announced only when the host that ended it
+only within a day of the job's end.
+
+**Written once is a durable fact.** The post entry ids this host has written are kept
+beside the bots' folders, in `<store>/bots/notices.json`, and dropped from it two days
+later (longer than the day a job may still be announced). Neither of the other two
+answers holds on its own: what the engine remembers goes with a restart, and the chat
+doc it would read is a *new, empty* doc after a rollover into a new topic (§13.1), which
+holds none of the earlier topics' posts. Together those two announced every job of the
+last day a second time, in one batch, each with a turn of its own (seen 2026-12-05).
+The ledger is host-local on purpose: the docs are the shared record, and this only keeps
+one host from announcing the same job twice.
+
+**One turn per pass.** A pass of the work host or the scheduler writes every card it
+owes — the cards are the record — but starts at most one turn. A pass with one notice
+starts exactly that notice's turn. A pass with several (a chat that was busy for an hour,
+a host that was off) starts one turn instead: `[3 background jobs ended]`, then a line per
+job with its headline and the start of its output, then the same closing instruction; it
+names every job however many ended, and the cards hold each one's whole output. Its
+message id is `bot-event-<last post id>`, so it follows the last card it is about. A plan is announced only when the host that ended it
 writes notices (`BotWork.notify`, set as the plan ends), so plans that ended under an
 older engine are not announced after an update. Since the turn is the engine's own
 message, a plan proposed later never takes it for the owner's instruction (`propose_plan`
 records the owner's newest message, skipping the engine's).
+
+**A card is dated by its job, not by its writing.** The post entry is stamped when the
+host writes it, which can be long after the job ended (a host that slept through the
+night writes yesterday's plan in the morning), and that stamp is what orders the chat,
+`lastMessageAt` and the badge, so it stays. What the clients *show* as the card's time,
+in the strip under it, is the payload's end time: `post_shown_at(from, entry time)` in
+`crates/proto/src/bot_records.rs`, pinned for the desktop and the phone by
+`protocol/vectors/result-notices-v1.json`. The entry's time stands when the payload has
+no end time, when it is no time (≤ 0), and when it is later than the card itself. A
+plan's post carries `endedAt`; a routine's carries only `runAt`, its run's start, which
+its card already names ("Routine · Today 09:00"), so its strip stays on the entry's time
+until the payload gains an end time.
 
 ## 7. Memory
 

@@ -165,7 +165,7 @@ struct Inner {
     hosts: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// The scheduler's in-memory state (routines and recurring tasks).
     schedule: memory::ScheduleState,
-    /// Result notices already in their chats.
+    /// Result notices already in their chats (durable: `bots/notices.json`).
     notices: notice::NoticeState,
     /// The workspace chats' topics (docs/design/workspace-segments.md).
     topics: topics::TopicsState,
@@ -179,6 +179,7 @@ struct Indexer {
 impl Bots {
     pub fn new(workspace: WorkspaceHost, doc_host: DocHost, repos: Repos, root: PathBuf) -> Self {
         let index = index::SearchIndex::new(root.with_file_name("bots-index.sqlite"));
+        let notices = notice::NoticeState::load(&root);
         Self {
             inner: Arc::new(Inner {
                 workspace,
@@ -194,7 +195,7 @@ impl Bots {
                 hosts_cancel: Default::default(),
                 hosts: Default::default(),
                 schedule: Default::default(),
-                notices: Default::default(),
+                notices,
                 topics: Default::default(),
             }),
         }

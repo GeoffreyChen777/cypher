@@ -106,6 +106,8 @@ struct Rig {
     runs: Runs,
     words: Words,
     root: tempfile::TempDir,
+    /// What [`rig`] was given, so a restart brings the same stand-in back.
+    finish: bool,
 }
 
 fn rig(finish: bool) -> Rig {
@@ -139,6 +141,7 @@ fn rig_with(finish: bool, tune: impl FnOnce(support::TestHarness) -> support::Te
         runs,
         words,
         root,
+        finish,
     }
 }
 
@@ -154,6 +157,68 @@ fn billing_only() -> BotScope {
 impl Rig {
     fn client(&self) -> cypher_rpc::RpcClient {
         cypher_rpc::memory_client(self.core.rpc_service())
+    }
+
+    /// Restart the engine on the same data dir, as an update does; the runs
+    /// seen so far are kept (an untuned stand-in Pi).
+    async fn restart(self) -> Self {
+        let Rig {
+            core,
+            runs,
+            words,
+            root,
+            finish,
+        } = self;
+        core.shutdown().await;
+        drop(core);
+        let core = support::engine_at(
+            &root.path().join("data"),
+            harness(runs.clone(), words.clone(), finish),
+        );
+        Rig {
+            core,
+            runs,
+            words,
+            root,
+            finish,
+        }
+    }
+
+    /// A run in `chat` as its row configures it.
+    fn request(&self, chat: &str, prompt: &str) -> RunRequest {
+        let row = self.core.workspace.chat(chat).unwrap().unwrap();
+        let config = row.config.unwrap();
+        RunRequest {
+            harness: Some(config.harness),
+            model: config.model,
+            cwd: row.cwd.unwrap(),
+            ..run_request(prompt)
+        }
+    }
+
+    /// Send the owner's message (or a slash command) to `chat`.
+    fn send(&self, chat: &str, prompt: &str, message_id: &str) {
+        self.core
+            .doc_host
+            .queue_command(
+                chat,
+                SessionCommandPayload::Run {
+                    request: self.request(chat, prompt),
+                    message_id: message_id.into(),
+                    agent_prompt: None,
+                },
+            )
+            .expect("queue");
+    }
+
+    /// The prompts the stand-in Pi has been given.
+    fn prompts(&self) -> Vec<String> {
+        self.runs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(r, _)| r.prompt.clone())
+            .collect()
     }
 
     async fn bot(&self, caps: serde_json::Value) -> Bot {
@@ -2356,6 +2421,188 @@ async fn a_plan_without_its_full_text_never_runs() {
                 .any(|e| e.id == post_id)
         },
         "the failure's notice",
+    )
+    .await;
+    rig.core.shutdown().await;
+}
+
+/// The bug of 2026-12-05: a workspace whose chat had rolled into a new
+/// topic, on an engine that then restarted, announced every job of the last
+/// day a second time — the new doc holds none of the old posts, and the
+/// restart lost what the engine remembered. The ledger under the bots root
+/// is the durable record, so neither a rollover nor a restart announces a
+/// job twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollover_and_a_restart_never_announce_a_plan_twice() {
+    let rig = rig(true);
+    let bot = rig.bot(coordinate()).await;
+    let first = bot.chat_id.clone();
+    let work_id = rig.propose(&bot, "Fix rounding").await;
+    rig.approve(&work_id).await;
+
+    // One notice, exactly as always: the card, then the turn that carries
+    // the plan's own output.
+    let post_id = p::work_post_id(&work_id);
+    let event_id = format!("{}{post_id}", p::BOT_EVENT_PREFIX);
+    wait_for(
+        || {
+            support::entries(&rig.core, &first)
+                .iter()
+                .any(|e| e.id == event_id)
+        },
+        "the plan's notice",
+    )
+    .await;
+    let told = |rig: &Rig| -> Vec<String> {
+        rig.prompts()
+            .into_iter()
+            .filter(|prompt| prompt.contains("[Plan \"Fix rounding\" finished]\n\nAll done."))
+            .collect()
+    };
+    wait_for(|| told(&rig).len() == 1, "the turn with the plan's output").await;
+
+    // The chat rolls into a new topic: a brand-new, empty doc, with
+    // `Bot.chatId` repointed at it.
+    rig.send(&first, "/topic", "m-topic");
+    let second = wait_for_some("the new topic", || {
+        let now = rig.core.workspace.bot(&bot.id).unwrap().unwrap().chat_id;
+        (now != first).then_some(now)
+    })
+    .await;
+    assert!(
+        !support::entries(&rig.core, &second)
+            .iter()
+            .any(|e| e.id == post_id),
+        "the new topic starts without the old posts"
+    );
+
+    // And the engine restarts, which is what loses an in-memory record.
+    let rig = rig.restart().await;
+    let bot = rig.core.workspace.bot(&bot.id).unwrap().unwrap();
+    assert_eq!(bot.chat_id, second);
+
+    // The restarted host still announces what it has NOT announced: a plan
+    // whose full text is gone fails as it starts, in the new topic.
+    let broken = propose_long(&rig, &bot, "Broken").await;
+    assert!(
+        rig.core
+            .doc_host
+            .open(&second)
+            .unwrap()
+            .doc()
+            .delete_plan_body(&broken)
+            .unwrap()
+    );
+    rig.mutate(serde_json::json!({ "op": "resolveBotPlan", "workId": broken, "approve": true }))
+        .await;
+    let broken_post = p::work_post_id(&broken);
+    wait_for(
+        || {
+            support::entries(&rig.core, &second)
+                .iter()
+                .any(|e| e.id == broken_post)
+        },
+        "the new plan's notice",
+    )
+    .await;
+
+    // The plan announced before the rollover is not announced again: no
+    // card, no turn, in either doc.
+    for chat in [&first, &second] {
+        let posts = support::entries(&rig.core, chat)
+            .into_iter()
+            .filter(|e| e.id == post_id || e.id == event_id)
+            .count();
+        assert_eq!(
+            posts,
+            if chat == &first { 2 } else { 0 },
+            "the old notice in {chat}"
+        );
+    }
+    assert_eq!(
+        told(&rig).len(),
+        1,
+        "one turn for one plan, across the rollover and the restart: {:?}",
+        told(&rig)
+    );
+    rig.core.shutdown().await;
+}
+
+/// A pass that posts several notices starts ONE turn about them all: a batch
+/// (a chat that was busy for an hour, a host that was off) must not wake the
+/// workspace's agent once per job. Every card is still written — the cards
+/// are the record.
+#[tokio::test(flavor = "multi_thread")]
+async fn several_notices_in_one_pass_start_one_turn() {
+    let rig = rig(false);
+    let bot = rig.bot(coordinate()).await;
+    // The chat is in the middle of a turn (held until interrupted), so the
+    // notices wait for it and are posted together once it settles.
+    rig.send(&bot.chat_id, "long", "m-hold");
+    wait_for(
+        || rig.session_status(&bot.chat_id) == Some(SessionStatus::Working),
+        "the chat mid-turn",
+    )
+    .await;
+
+    // Two plans that fail the moment they start: their full text is gone.
+    let first = propose_long(&rig, &bot, "First").await;
+    let second = propose_long(&rig, &bot, "Second").await;
+    let handle = rig.core.doc_host.open(&bot.chat_id).unwrap();
+    for id in [&first, &second] {
+        assert!(handle.doc().delete_plan_body(id).unwrap());
+        rig.mutate(serde_json::json!({ "op": "resolveBotPlan", "workId": id, "approve": true }))
+            .await;
+        wait_for(
+            || rig.work(id).state == WorkState::Failed,
+            "the plan to fail",
+        )
+        .await;
+    }
+    let cards = |rig: &Rig| -> usize {
+        support::entries(&rig.core, &bot.chat_id)
+            .iter()
+            .filter(|e| e.id == p::work_post_id(&first) || e.id == p::work_post_id(&second))
+            .count()
+    };
+    assert_eq!(cards(&rig), 0, "a chat mid-turn is told after its turn");
+
+    rig.core.sessions.interrupt(&bot.chat_id).await.unwrap();
+    wait_for(|| cards(&rig) == 2, "both cards").await;
+    let batch = wait_for_some("the one turn", || {
+        rig.prompts()
+            .into_iter()
+            .find(|prompt| prompt.contains("[2 background jobs ended]"))
+    })
+    .await;
+    assert!(batch.contains("- Plan \"First\" failed: "), "{batch}");
+    assert!(batch.contains("- Plan \"Second\" failed: "), "{batch}");
+    assert!(batch.contains("card for each one"), "{batch}");
+    let prompts = rig.prompts();
+    assert_eq!(
+        prompts
+            .iter()
+            .filter(|prompt| prompt.contains("background jobs ended"))
+            .count(),
+        1,
+        "{prompts:?}"
+    );
+    assert!(
+        prompts
+            .iter()
+            .all(|prompt| !prompt.contains("[Plan \"First\" failed]")
+                && !prompt.contains("[Plan \"Second\" failed]")),
+        "no turn of its own per job: {prompts:?}"
+    );
+    // The turn follows the last card it is about.
+    let event = format!("{}{}", p::BOT_EVENT_PREFIX, p::work_post_id(&second));
+    wait_for(
+        || {
+            support::entries(&rig.core, &bot.chat_id)
+                .iter()
+                .any(|e| e.id == event)
+        },
+        "the turn's message",
     )
     .await;
     rig.core.shutdown().await;

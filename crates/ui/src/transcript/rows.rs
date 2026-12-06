@@ -295,6 +295,24 @@ pub(super) fn post_card(entry_id: &str, from: &cypher_proto::BotPost) -> Option<
     }
 }
 
+/// The time the strip under an entry shows: the entry's own, except under a
+/// result notice, whose card shows when its job ended rather than when the
+/// host got to writing it ([`cypher_proto::post_shown_at`], the rule the
+/// phone draws from too). Only the label moves: the entry keeps its
+/// `created_at` and its place in the transcript.
+pub(super) fn strip_time(entry: &SessionMessageEntry) -> i64 {
+    entry
+        .parts
+        .iter()
+        .find_map(|part| match part {
+            MessagePart::Post { from, .. } => {
+                Some(cypher_proto::post_shown_at(from, entry.created_at))
+            }
+            _ => None,
+        })
+        .unwrap_or(entry.created_at)
+}
+
 /// One version of a translated text part ([`Row::translation`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TranslationSide {
@@ -1025,7 +1043,7 @@ pub(super) fn entry_rows(
     if !cx.streaming
         && let Some(last) = rows.last_mut()
     {
-        last.timestamp = Some(entry.created_at);
+        last.timestamp = Some(strip_time(entry));
         last.version ^= 1 << 62;
         if entry.role == MessageRole::Assistant
             && let Some(label) = answered_label(&entry.models)

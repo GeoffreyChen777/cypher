@@ -496,6 +496,28 @@ enum BotPost: Hashable, Sendable {
     /// post before it is what the owner sees, so its own message draws
     /// nothing.
     static let eventPrefix = "bot-event-"
+
+    /// When the job this post is about ended, for the sources whose payload
+    /// says so (bot_records.rs `BotPost::ended_at`): a plan's does, a
+    /// routine's carries only when its run started.
+    var endedAt: Int64? {
+        switch self {
+        case .work(_, _, _, _, let endedAt): endedAt
+        case .routine, .topic, .unknown: nil
+        }
+    }
+
+    /// The time this post's card shows as its own, given when its entry was
+    /// written (bot_records.rs `post_shown_at`, on the shared vectors in
+    /// protocol/vectors/result-notices-v1.json). A host can write the card
+    /// long after the job ended, so the card shows the end; the entry keeps
+    /// its own time and its place. The entry's time stands for a payload
+    /// without an end time, an end that is no time, and one later than the
+    /// card itself.
+    func shownAt(entryAt: Int64) -> Int64 {
+        guard let endedAt, endedAt > 0, entryAt <= 0 || endedAt <= entryAt else { return entryAt }
+        return endedAt
+    }
 }
 
 extension BotPost: Codable {
