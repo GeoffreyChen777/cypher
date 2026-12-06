@@ -1099,6 +1099,42 @@ pub enum BotPost {
     Unknown,
 }
 
+impl BotPost {
+    /// When the job this post is about ended (epoch ms), for the sources
+    /// whose payload says so. A plan's does. A routine's carries only when
+    /// its run started (`run_at`), a topic's opening post and an unknown
+    /// source name no job.
+    pub fn ended_at(&self) -> Option<i64> {
+        match self {
+            Self::Work { ended_at, .. } => Some(*ended_at),
+            Self::Routine { .. } | Self::Topic { .. } | Self::Unknown => None,
+        }
+    }
+}
+
+/// The time a post's card shows as its own (the strip under it), given the
+/// time its entry was written (`entry_at`, the entry's `createdAt`; both
+/// epoch ms).
+///
+/// A card is written when its host gets to it, which can be long after the
+/// job ended: a host that slept through the night posts yesterday's plan in
+/// the morning. So the card shows when the job ended, and its entry keeps
+/// its own time and its place in the conversation. Three things fall back to
+/// the entry's time: a source whose payload has no end time, an end time that
+/// is no time (≤ 0), and one later than the card itself (a job cannot end
+/// after its card was written; the two clocks disagree and the card's is the
+/// one the rest of the conversation is on). An entry without a time of its
+/// own (≤ 0) takes any real end time.
+///
+/// Both clients draw from this rule (`protocol/vectors/result-notices-v1.json`;
+/// iOS `BotPost.shownAt(entryAt:)`).
+pub fn post_shown_at(from: &BotPost, entry_at: i64) -> i64 {
+    match from.ended_at() {
+        Some(ended) if ended > 0 && (entry_at <= 0 || ended <= entry_at) => ended,
+        _ => entry_at,
+    }
+}
+
 /// The id prefix of the turn a host starts in a workspace chat to tell its
 /// agent that a background job ended (`bot-event-<post entry id>`). The
 /// post before it is what the owner sees; apps draw nothing for the turn's

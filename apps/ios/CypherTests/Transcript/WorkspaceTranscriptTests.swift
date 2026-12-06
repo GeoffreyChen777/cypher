@@ -252,6 +252,41 @@ final class WorkspaceTranscriptTests: XCTestCase {
         XCTAssertEqual(prose, 1, "its text is not drawn; an unknown source is plain text")
     }
 
+    /// A card can be written long after its job ended (a host that slept):
+    /// the strip under it says when the plan ended, and the entry keeps its
+    /// own time. The same table as bot_plan.rs
+    /// `a_notices_strip_shows_when_its_job_ended`; the rule is on the shared
+    /// vectors (`ResultNoticeVectorTests`).
+    func testANoticesStripShowsWhenItsJobEnded() {
+        let hour: Int64 = 3_600_000
+        let (ended, written) = (100 * hour, 120 * hour)
+        func post(_ from: BotPost) -> MessageEntry {
+            .fixture("post", parts: [.post(id: "p0", text: "Migrated invoices.", from: from)], createdAt: written)
+        }
+        func work(_ endedAt: Int64) -> BotPost {
+            .work(workId: "w", title: "Fix invoice rounding", outcome: .done, startedAt: ended - hour, endedAt: endedAt)
+        }
+        func strip(_ entry: MessageEntry) -> Int64? {
+            let rows = buildRows([entry])
+            XCTAssertEqual(rows.count, 1)
+            return rows.first?.timestamp
+        }
+        // A plan that ended 20 hours before its card was written.
+        let late = post(work(ended))
+        XCTAssertEqual(strip(late), ended)
+        XCTAssertEqual(late.createdAt, written, "the entry keeps its own time")
+        // An end time after the card, or none at all: the entry's time.
+        XCTAssertEqual(strip(post(work(written + 1))), written)
+        XCTAssertEqual(strip(post(work(0))), written)
+        // A routine's payload has no end time, an unknown source no job.
+        let routine = BotPost.routine(
+            routineId: "r", name: "Morning brief", outcome: .done, runAt: ended, threadChatId: nil)
+        XCTAssertEqual(strip(post(routine)), written)
+        XCTAssertEqual(strip(post(.unknown)), written)
+        // An ordinary answer is on its own time, as ever.
+        XCTAssertEqual(strip(.fixture("a", parts: [.text(id: "t0", text: "Done.")], createdAt: written)), written)
+    }
+
     /// A refused call from a build that answered it as an ordinary result:
     /// told by its answer, it stays a chip, so only the plan that was made
     /// is a card. A call with a plan record is a card whatever it answered.

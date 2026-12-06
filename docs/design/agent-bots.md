@@ -543,6 +543,18 @@ older engine are not announced after an update. Since the turn is the engine's o
 message, a plan proposed later never takes it for the owner's instruction (`propose_plan`
 records the owner's newest message, skipping the engine's).
 
+**A card is dated by its job, not by its writing.** The post entry is stamped when the
+host writes it, which can be long after the job ended (a host that slept through the
+night writes yesterday's plan in the morning), and that stamp is what orders the chat,
+`lastMessageAt` and the badge, so it stays. What the clients *show* as the card's time,
+in the strip under it, is the payload's end time: `post_shown_at(from, entry time)` in
+`crates/proto/src/bot_records.rs`, pinned for the desktop and the phone by
+`protocol/vectors/result-notices-v1.json`. The entry's time stands when the payload has
+no end time, when it is no time (≤ 0), and when it is later than the card itself. A
+plan's post carries `endedAt`; a routine's carries only `runAt`, its run's start, which
+its card already names ("Routine · Today 09:00"), so its strip stays on the entry's time
+until the payload gains an end time.
+
 ## 7. Memory
 
 A workspace's memory is its store in [Memory](memory.md): markdown files under

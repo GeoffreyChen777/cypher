@@ -766,7 +766,7 @@ enum TranscriptRowBuilder {
         // when streaming flips off (chips).
         guard !streaming, rows.count > entryStart else { return }
         let last = rows.count - 1
-        rows[last].timestamp = entry.createdAt
+        rows[last].timestamp = stripTime(entry)
         rows[last].version ^= 1 << 62
         rows[last].copyable = entry.parts.contains { part in
             switch part {
@@ -779,6 +779,18 @@ enum TranscriptRowBuilder {
             rows[last].answered = label
             rows[last].version ^= fnv1a(label.text + (label.substituted ?? ""))
         }
+    }
+
+    /// rows.rs `strip_time`: the time the strip under an entry shows — the
+    /// entry's own, except under a result notice, whose card shows when its
+    /// job ended rather than when the host got to writing it
+    /// (`BotPost.shownAt`). Only the label moves: the entry keeps its
+    /// `createdAt` and its place in the transcript.
+    static func stripTime(_ entry: MessageEntry) -> Int64 {
+        for part in entry.parts {
+            if case .post(_, _, let from) = part { return from.shownAt(entryAt: entry.createdAt) }
+        }
+        return entry.createdAt
     }
 
     /// transcript.rs `thought_preview`: a thought's label in a work run — its

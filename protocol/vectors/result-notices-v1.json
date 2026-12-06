@@ -1,0 +1,96 @@
+{
+  "about": "Result notices in a workspace chat (docs/design/agent-bots.md §6.8): the `post` part a host writes when a plan or a routine's run ends. `shownAt` is the time the card shows as its own, in the strip under it (crates/proto/src/bot_records.rs `post_shown_at`; iOS `BotPost.shownAt(entryAt:)`): `from` is the post's payload as the doc holds it, `entryAt` the entry's own `createdAt` (when the card was written), `expect` the epoch ms the strip shows. The card shows when the job ended, since a host can write it long after (asleep, offline); the entry keeps its `createdAt` and its place in the conversation. It falls back to `entryAt` for a payload without an end time (a routine's carries only its run's start), for an end time that is no time (<= 0) and for one later than the card itself. `endedAt` (null = the payload has none) is what `BotPost::ended_at` reads. Run by crates/proto/tests/result_notices_vectors.rs and apps/ios/CypherTests/Bots/ResultNoticeVectorTests.swift; the desktop (crates/ui transcript/rows.rs) and the phone (Transcript/TranscriptRows.swift) put the answer on the row.",
+  "shownAt": [
+    {
+      "name": "a plan's card written the moment it ended",
+      "from": { "kind": "work", "workId": "w1", "title": "Fix invoice rounding", "outcome": "done", "startedAt": 1796474760000, "endedAt": 1796475600000 },
+      "entryAt": 1796475600000,
+      "endedAt": 1796475600000,
+      "expect": 1796475600000
+    },
+    {
+      "name": "a plan's card written seconds after: the end, not the write",
+      "from": { "kind": "work", "workId": "w1", "title": "Fix invoice rounding", "outcome": "done", "startedAt": 1796474760000, "endedAt": 1796475600000 },
+      "entryAt": 1796475604000,
+      "endedAt": 1796475600000,
+      "expect": 1796475600000
+    },
+    {
+      "name": "a host that slept 20 hours: yesterday's plan is dated yesterday",
+      "from": { "kind": "work", "workId": "w1", "title": "Fix invoice rounding", "outcome": "done", "startedAt": 1796474760000, "endedAt": 1796475600000 },
+      "entryAt": 1796548320000,
+      "endedAt": 1796475600000,
+      "expect": 1796475600000
+    },
+    {
+      "name": "a failed plan, late",
+      "from": { "kind": "work", "workId": "w2", "title": "Migrate the store", "outcome": "failed", "startedAt": 1796474760000, "endedAt": 1796475600000 },
+      "entryAt": 1796548320000,
+      "endedAt": 1796475600000,
+      "expect": 1796475600000
+    },
+    {
+      "name": "a stopped plan that never started (no startedAt), late",
+      "from": { "kind": "work", "workId": "w3", "title": "Tidy the docs", "outcome": "stopped", "endedAt": 1796475600000 },
+      "entryAt": 1796548320000,
+      "endedAt": 1796475600000,
+      "expect": 1796475600000
+    },
+    {
+      "name": "an end time later than the card: the card's own time",
+      "from": { "kind": "work", "workId": "w1", "title": "Fix invoice rounding", "outcome": "done", "endedAt": 1796548350000 },
+      "entryAt": 1796548320000,
+      "endedAt": 1796548350000,
+      "expect": 1796548320000
+    },
+    {
+      "name": "an end time of zero is no time",
+      "from": { "kind": "work", "workId": "w1", "title": "Fix invoice rounding", "outcome": "done", "endedAt": 0 },
+      "entryAt": 1796548320000,
+      "endedAt": 0,
+      "expect": 1796548320000
+    },
+    {
+      "name": "a negative end time is no time",
+      "from": { "kind": "work", "workId": "w1", "title": "Fix invoice rounding", "outcome": "done", "endedAt": -1 },
+      "entryAt": 1796548320000,
+      "endedAt": -1,
+      "expect": 1796548320000
+    },
+    {
+      "name": "an entry without a time of its own takes the end time",
+      "from": { "kind": "work", "workId": "w1", "title": "Fix invoice rounding", "outcome": "done", "endedAt": 1796475600000 },
+      "entryAt": 0,
+      "endedAt": 1796475600000,
+      "expect": 1796475600000
+    },
+    {
+      "name": "a routine's payload has no end time (runAt is its start): the entry's time",
+      "from": { "kind": "routine", "routineId": "r1", "name": "Morning brief", "outcome": "done", "runAt": 1796547600000, "threadChatId": "c9" },
+      "entryAt": 1796547604000,
+      "endedAt": null,
+      "expect": 1796547604000
+    },
+    {
+      "name": "a routine's late card stays on the entry's time",
+      "from": { "kind": "routine", "routineId": "r1", "name": "Morning brief", "outcome": "failed", "runAt": 1796475600000 },
+      "entryAt": 1796548320000,
+      "endedAt": null,
+      "expect": 1796548320000
+    },
+    {
+      "name": "a topic's opening post names no job",
+      "from": { "kind": "topic", "segmentId": "c2", "prevSegmentId": "c1", "reason": "idle" },
+      "entryAt": 1796548320000,
+      "endedAt": null,
+      "expect": 1796548320000
+    },
+    {
+      "name": "a source from a newer engine, even one that names an end: the entry's time",
+      "from": { "kind": "answer", "endedAt": 1796475600000 },
+      "entryAt": 1796548320000,
+      "endedAt": null,
+      "expect": 1796548320000
+    }
+  ]
+}

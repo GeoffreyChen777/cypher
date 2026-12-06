@@ -1333,6 +1333,69 @@ mod tests {
         assert!(rows_for_entry(&told, true, &mut parse).is_empty());
     }
 
+    /// A card can be written long after its job ended (a host that slept):
+    /// the strip under it says when the plan ended, and the entry keeps its
+    /// own time. `protocol/vectors/result-notices-v1.json` holds the rule;
+    /// the phone's twin is `testANoticesStripShowsWhenItsJobEnded`.
+    #[test]
+    fn a_notices_strip_shows_when_its_job_ended() {
+        const HOUR: i64 = 3_600_000;
+        let (ended, written) = (100 * HOUR, 120 * HOUR);
+        let post = |from: cypher_proto::BotPost| SessionMessageEntry {
+            id: "post".into(),
+            role: MessageRole::Assistant,
+            parts: vec![MessagePart::Post {
+                id: "p0".into(),
+                text: "Migrated invoices.".into(),
+                from,
+            }],
+            created_at: written,
+            completed_at: Some(written),
+            status: Some(cypher_doc::MessageStatus::Complete),
+            ..crate::test_fixtures::entry()
+        };
+        let work = |ended_at: i64| cypher_proto::BotPost::Work {
+            work_id: "w".into(),
+            title: "Fix invoice rounding".into(),
+            outcome: WorkState::Done,
+            started_at: Some(ended - HOUR),
+            ended_at,
+        };
+        let mut parse = |_: &str, text: &str| Arc::new(parse_full(text));
+        let mut strip = |entry: &SessionMessageEntry| {
+            let rows = rows_for_entry(entry, false, &mut parse);
+            assert_eq!(rows.len(), 1);
+            rows[0].timestamp
+        };
+        // A plan that ended 20 hours before its card was written.
+        let late = post(work(ended));
+        assert_eq!(strip(&late), Some(ended));
+        assert_eq!(late.created_at, written, "the entry keeps its own time");
+        // An end time after the card, or none at all: the entry's time.
+        assert_eq!(strip(&post(work(written + 1))), Some(written));
+        assert_eq!(strip(&post(work(0))), Some(written));
+        // A routine's payload has no end time, an unknown source no job.
+        let routine = cypher_proto::BotPost::Routine {
+            routine_id: "r".into(),
+            name: "Morning brief".into(),
+            outcome: cypher_proto::RunOutcome::Done,
+            run_at: ended,
+            thread_chat_id: None,
+        };
+        assert_eq!(strip(&post(routine)), Some(written));
+        assert_eq!(strip(&post(cypher_proto::BotPost::Unknown)), Some(written));
+        // An ordinary answer is on its own time, as ever.
+        let answer = SessionMessageEntry {
+            parts: vec![MessagePart::Text {
+                id: "t0".into(),
+                text: "Done.".into(),
+                agent_text: None,
+            }],
+            ..post(work(ended))
+        };
+        assert_eq!(strip(&answer), Some(written));
+    }
+
     #[test]
     fn spans_read_in_their_largest_units() {
         assert_eq!(format_span(40_000), "40s");
