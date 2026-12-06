@@ -4,22 +4,41 @@
 // policy sidecar, Artifact delete asking with permission control off at Full access, and a
 // real `sleep 30 &` that survives its call and dies with the driver.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 
 import { askUserTool, FREEFORM_SENTINEL } from "../tools/ask-user.ts";
 import { chatDelegationSection, ORCHESTRATOR_PROMPT_MARKER, SUBAGENT_USAGE_DISABLED_GUARD, subagents } from "../tools/subagent.ts";
 import { chatPermissions } from "./claude-host.ts";
 import { Driver, transcriptDir } from "./driver.ts";
 import { FILE_REFERENCES } from "../features/prompt-blocks.ts";
+import { FAILURE_LIMIT_MS, progress } from "../test-support/waits.mjs";
 
 // Every Claude chat's prompt opens with Cypher's file references (features/prompt-blocks.ts, commands.md §1.2).
 const own = (append) => (append.startsWith(`${FILE_REFERENCES}\n\n`) ? append.slice(FILE_REFERENCES.length + 2) : append);
 
-const tick = () => new Promise((resolve) => setImmediate(resolve));
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// Every fake below bumps at each of its boundaries; `until` waits for those, never for time.
+const { bump, until } = progress();
+const turn = () => new Promise((resolve) => setImmediate(resolve));
+/**
+ * A named pipe. `closedByAll` resolves, once the pipe is open at both ends (a writer must have it
+ * open first), to the promise of its end: every writer has closed it (a process holding it died).
+ */
+const fifo = (name) => {
+  const path = join(scratch, `${name}-${Math.random()}.fifo`);
+  execFileSync("mkfifo", [path]);
+  return path;
+};
+const closedByAll = (path) =>
+  new Promise((opened, failed) => {
+    const stream = createReadStream(path);
+    const ended = new Promise((resolve, reject) => stream.on("end", resolve).on("error", reject));
+    stream.on("open", () => opened({ ended })).on("error", failed).resume();
+  });
 const scratch = mkdtempSync(join(tmpdir(), "cypher-claude-driver-2b-"));
 
 function fakeZ() {
@@ -31,7 +50,8 @@ function fakeZ() {
 }
 
 function fakeSdk() {
-  const state = { options: undefined, pushed: [], closed: false, feed: undefined, tools: new Map() };
+  // `consumed`: SDK messages the driver has finished with (it asked for the next one).
+  const state = { options: undefined, pushed: [], consumed: 0, closed: false, feed: undefined, tools: new Map() };
   const queue = [];
   let wake;
   state.feed = (...messages) => {
@@ -41,12 +61,19 @@ function fakeSdk() {
   const query = ({ prompt, options }) => {
     state.options = options;
     (async () => {
-      for await (const message of prompt) state.pushed.push(message);
+      for await (const message of prompt) {
+        state.pushed.push(message);
+        bump();
+      }
     })();
     return {
       async *[Symbol.asyncIterator]() {
         while (!state.closed) {
-          while (queue.length) yield queue.shift();
+          while (queue.length) {
+            yield queue.shift();
+            state.consumed++;
+            bump();
+          }
           await new Promise((resolve) => (wake = resolve));
         }
       },
@@ -74,7 +101,10 @@ function harness(overrides = {}) {
   const driver = new Driver({
     query: sdk.query,
     sdk: sdk.sdk,
-    write: (frame) => out.push(JSON.parse(JSON.stringify(frame))),
+    write: (frame) => {
+      out.push(JSON.parse(JSON.stringify(frame)));
+      bump();
+    },
     versions: { sdk: "0.3.321", cli: "2.1.321" },
     tools: async () => [],
     permissions: () => ({ async syncLevel() {}, enforcing: false, floorOnly: false, config: { judge: {} }, useHost() {}, reload() {}, setTurn() {}, async stopProxy() {} }),
@@ -101,9 +131,11 @@ function fakeEngine() {
         engine.started.push(params);
         const childChatId = `child-${engine.started.length}`;
         engine.streams.set(childChatId, { events: [], wake: undefined });
+        bump();
         return { childChatId };
       }
       if (method === "QueueCommand") engine.queued.push(params);
+      bump();
       return {};
     },
     async *subscribe(_method, params, options) {
@@ -137,8 +169,8 @@ test("subagent: two calls in flight at once (readOnlyHint), both results returne
   assert.deepEqual(sdk.state.tools.get("subagent").extras, { annotations: { readOnlyHint: true } });
   const first = call(sdk, "subagent", { agent: "reviewer", task: "review A" }, "toolu_a");
   const second = call(sdk, "subagent", { agent: "actor", task: "do B", thinking: "high" }, "toolu_b");
-  for (let i = 0; i < 20 && engine.started.length < 2; i++) await sleep(5);
   // Both started before either finished.
+  await until(() => engine.started.length === 2, "both child chats");
   assert.equal(engine.started.length, 2);
   const [a, b] = engine.started;
   assert.equal(a.parentChatId, "parent-1");
@@ -171,12 +203,14 @@ test("subagent async: the call returns at once; the result reaches the parent ch
   assert.deepEqual(reply, {
     content: [{ type: "text", text: "Started background subagent actor at address actor#01234567 (run 01234567). Send messages to that address to reach this exact process; the logical name actor resolves to the newest active run." }],
   });
-  for (let i = 0; i < 20 && engine.started.length < 1; i++) await sleep(5);
+  await until(() => engine.started.length === 1, "the child chat");
   assert.equal(engine.started[0].mode, "async");
   assert.equal(engine.started[0].toolCallId, "toolu_bg");
   assert.equal(sdk.state.pushed.length, 0);
   engine.release("child-1", [{ type: "done", status: "completed", result: "all done" }]);
-  for (let i = 0; i < 50 && sdk.state.pushed.length < 1; i++) await sleep(5);
+  await until(() => sdk.state.pushed.length >= 1, "the background result");
+  // Barrier: a second delivery would come through the same promise chains.
+  await turn();
   assert.equal(sdk.state.pushed.length, 1);
   assert.equal(sdk.state.pushed[0].message.content, "[background subagent done] Subagent actor done (run 01234567)\n\n--- result ---\nall done");
   assert.equal(sdk.state.pushed[0].priority, undefined);
@@ -219,8 +253,9 @@ test("ask_user: a batch with comments asks each stage as the Pi harness's questi
   const answers = ["blue", "looks calm", "S, L", ""];
   const asked = [];
   for (const label of answers) {
-    let frame;
-    for (let i = 0; i < 50 && !(frame = out.filter((f) => f.type === "policyAsk")[asked.length]); i++) await sleep(2);
+    const nth = () => out.filter((f) => f.type === "policyAsk")[asked.length];
+    await until(nth, `ask ${asked.length + 1}`);
+    const frame = nth();
     asked.push(frame);
     await driver.handle({ type: "answer", requestId: frame.requestId, answers: [{ questionId: frame.requestId, labels: [label] }] });
   }
@@ -245,9 +280,10 @@ test("ask_user: a batch with comments asks each stage as the Pi harness's questi
   // One question, cancelled at the comment stage: pi-ask-user's cancel text.
   const single = call(sdk, "ask_user", { question: "Ship?", options: ["yes", "no"], allowComment: true }, "toolu_one");
   for (const labels of [["yes"], []]) {
-    let frame;
     const seen = asked.length;
-    for (let i = 0; i < 50 && !(frame = out.filter((f) => f.type === "policyAsk")[seen]); i++) await sleep(2);
+    const nth = () => out.filter((f) => f.type === "policyAsk")[seen];
+    await until(nth, `ask ${seen + 1}`);
+    const frame = nth();
     asked.push(frame);
     await driver.handle({ type: "answer", requestId: frame.requestId, answers: labels.length ? [{ questionId: frame.requestId, labels }] : [] });
   }
@@ -265,8 +301,7 @@ test("fork: the parent's policy sidecar is copied to the fork's session, read on
   await driver.handle({ type: "start", config: { cwd: scratch, resume: "sess-0", forkSession: true, configDir } });
   await driver.handle({ type: "send", uuid: "u-1", text: "hi" });
   sdk.state.feed({ type: "system", subtype: "init", session_id: "sess-fork", model: "claude-haiku-5-5", cwd: scratch, tools: ["Read"], slash_commands: [] });
-  await tick();
-  await tick();
+  await until(() => sdk.state.consumed === 1, "the driver to process init");
   const fork = join(dir, "sess-fork.cypher.jsonl");
   assert.ok(existsSync(fork));
   assert.equal(readFileSync(fork, "utf8"), readFileSync(parent, "utf8"));
@@ -313,11 +348,15 @@ test("Artifact delete asks the owner even with permission control off at Full ac
 test("bash: `sleep 30 &` survives its call (recorded, not exited), interrupt leaves it, the driver's close kills it", async () => {
   const pidFile = join(scratch, `bg-${Math.random()}.jsonl`);
   const marker = join(scratch, `bg-${Math.random()}.pid`);
+  // The sleep holds this pipe open for writing until it dies: its end is the sleep's death.
+  const held = fifo("bg");
   const { driver, out } = harness({ pidFile });
   await driver.handle({ type: "start", config: { cwd: scratch } });
   const ops = driver.groups.operations("toolu_bg", "/bin/sh");
   const chunks = [];
-  const done = await ops.exec(`sleep 30 & echo $! > ${marker}; echo started`, scratch, { onData: (data) => chunks.push(String(data)) });
+  const done = await ops.exec(`sleep 30 > ${held} & echo $! > ${marker}; echo started`, scratch, { onData: (data) => chunks.push(String(data)) });
+  // Open before anything may kill it: a writer killed before it opened the pipe would never close it.
+  const { ended: died } = await closedByAll(held);
   assert.equal(done.exitCode, 0);
   assert.match(chunks.join(""), /started/);
   const sleeper = Number(readFileSync(marker, "utf8").trim());
@@ -342,8 +381,8 @@ test("bash: `sleep 30 &` survives its call (recorded, not exited), interrupt lea
     await driver.close();
     const reaped = out.find((frame) => frame.type === "reaped");
     assert.deepEqual(reaped.groups, [{ pgid: spawned.pgid, toolUseId: "toolu_bg", signal: "SIGKILL" }]);
-    for (let i = 0; i < 100 && alive(sleeper); i++) await sleep(10);
-    assert.ok(!alive(sleeper), "closing the driver killed it");
+    // Closing the driver killed it: the pipe it held is closed (its exit, not a time).
+    await died;
     assert.deepEqual(lines().at(-1), { op: "exit", pgid: spawned.pgid });
     assert.deepEqual(driver.groups.groups(), []);
   } finally {
@@ -353,12 +392,32 @@ test("bash: `sleep 30 &` survives its call (recorded, not exited), interrupt lea
 
 test("bash: a background job that ends on its own closes its record", async () => {
   const pidFile = join(scratch, `bg2-${Math.random()}.jsonl`);
-  const { driver } = harness({ pidFile });
-  await driver.handle({ type: "start", config: { cwd: scratch } });
-  await driver.groups.operations("toolu_short", "/bin/sh").exec("sleep 1 &", scratch, { onData() {} });
-  assert.equal(driver.groups.background().length, 1);
-  for (let i = 0; i < 80 && driver.groups.background().length; i++) await sleep(50);
-  assert.deepEqual(driver.groups.background(), []);
-  assert.equal(readFileSync(pidFile, "utf8").trim().split("\n").at(-1), JSON.stringify({ op: "exit", pgid: JSON.parse(readFileSync(pidFile, "utf8").split("\n")[0]).pgid }));
-  await driver.close();
+  // The job is `cat` between two pipes: it ends when the test closes the first, and its end
+  // closes the second. The 2 s watch over background groups is the driver's own timer: mocked.
+  const input = fifo("in");
+  const output = fifo("out");
+  mock.timers.enable({ apis: ["setInterval"] });
+  try {
+    const { driver } = harness({ pidFile });
+    await driver.handle({ type: "start", config: { cwd: scratch } });
+    await driver.groups.operations("toolu_short", "/bin/sh").exec(`cat ${input} > ${output} &`, scratch, { onData() {} });
+    assert.equal(driver.groups.background().length, 1);
+    const { ended } = await closedByAll(output);
+    await writeFile(input, "");
+    await ended;
+    mock.timers.tick(2000);
+    // The watch asks the kernel whether the group is gone; an orphan's exit is reaped by
+    // launchd/init, outside this process, so a zombie can still answer for a moment: a watch
+    // tick per event-loop turn until it is reaped (bounded only by the failure limit).
+    const limit = Date.now() + FAILURE_LIMIT_MS;
+    while (driver.groups.background().length && Date.now() < limit) {
+      await turn();
+      mock.timers.tick(2000);
+    }
+    assert.deepEqual(driver.groups.background(), []);
+    assert.equal(readFileSync(pidFile, "utf8").trim().split("\n").at(-1), JSON.stringify({ op: "exit", pgid: JSON.parse(readFileSync(pidFile, "utf8").split("\n")[0]).pgid }));
+    await driver.close();
+  } finally {
+    mock.timers.reset();
+  }
 });
