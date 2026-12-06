@@ -519,7 +519,25 @@ settles, the host puts a **result notice** in the bot chat (`bots/notice.rs`):
 
 A bot chat in the middle of a turn gets both once that turn settles. A paused bot gets
 the post alone, and so does a plan the owner stopped themselves. A notice is written
-only within a day of the job's end. A plan is announced only when the host that ended it
+only within a day of the job's end.
+
+**Written once is a durable fact.** The post entry ids this host has written are kept
+beside the bots' folders, in `<store>/bots/notices.json`, and dropped from it two days
+later (longer than the day a job may still be announced). Neither of the other two
+answers holds on its own: what the engine remembers goes with a restart, and the chat
+doc it would read is a *new, empty* doc after a rollover into a new topic (§13.1), which
+holds none of the earlier topics' posts. Together those two announced every job of the
+last day a second time, in one batch, each with a turn of its own (seen 2026-12-05).
+The ledger is host-local on purpose: the docs are the shared record, and this only keeps
+one host from announcing the same job twice.
+
+**One turn per pass.** A pass of the work host or the scheduler writes every card it
+owes — the cards are the record — but starts at most one turn. A pass with one notice
+starts exactly that notice's turn. A pass with several (a chat that was busy for an hour,
+a host that was off) starts one turn instead: `[3 background jobs ended]`, then a line per
+job with its headline and the start of its output, then the same closing instruction; it
+names every job however many ended, and the cards hold each one's whole output. Its
+message id is `bot-event-<last post id>`, so it follows the last card it is about. A plan is announced only when the host that ended it
 writes notices (`BotWork.notify`, set as the plan ends), so plans that ended under an
 older engine are not announced after an update. Since the turn is the engine's own
 message, a plan proposed later never takes it for the owner's instruction (`propose_plan`

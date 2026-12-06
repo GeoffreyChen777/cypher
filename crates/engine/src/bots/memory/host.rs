@@ -28,7 +28,7 @@ use cypher_proto::{
 };
 
 use super::super::Bots;
-use super::super::notice::{Notice, Posted, Wake};
+use super::super::notice::{Notice, NoticePass, Posted, Wake};
 use super::record_activity;
 use super::schedule::{self, Progress};
 use crate::EngineError;
@@ -145,6 +145,9 @@ impl Bots {
             .collect();
         let spaces = workspace.read_spaces().unwrap_or_default();
         let now = Local::now();
+        // One turn for the whole pass, however many runs it announces
+        // (`crate::bots::notice`).
+        let notices = self.notice_pass();
         let mut watching = false;
         for routine in &records.routines {
             let Some(bot) = bots.get(&routine.bot_id) else {
@@ -160,7 +163,7 @@ impl Bots {
                     _ => continue,
                 },
             };
-            match self.tend_routine(bot, routine, space, &now).await {
+            match self.tend_routine(bot, routine, space, &now, &notices).await {
                 Ok(watch) => watching |= watch,
                 Err(err) => {
                     tracing::warn!(routine = %routine.id, error = %err, "routine pass failed")
@@ -181,6 +184,7 @@ impl Bots {
         routine: &BotRoutine,
         space: Option<&Space>,
         now: &DateTime<Local>,
+        notices: &NoticePass,
     ) -> Result<bool, EngineError> {
         let now_ms = now.timestamp_millis();
         let mut routine = routine.clone();
@@ -222,7 +226,7 @@ impl Bots {
                 self.write_routine(&mut routine)?;
                 write = false;
             }
-            watching |= self.post_routine_output(bot, &routine, &run, now_ms);
+            watching |= self.post_routine_output(bot, &routine, &run, now_ms, notices);
         }
 
         let running = schedule::is_running(routine.last_run.as_ref());
@@ -736,6 +740,7 @@ impl Bots {
         routine: &BotRoutine,
         run: &RunRecord,
         now_ms: i64,
+        pass: &NoticePass,
     ) -> bool {
         let outcome = run.outcome;
         if !matches!(outcome, RunOutcome::Done | RunOutcome::Failed) {
@@ -787,7 +792,7 @@ impl Bots {
             }),
             entry_id,
         };
-        self.post_notice(bot, notice, now_ms) == Posted::Waiting
+        self.post_notice(bot, notice, now_ms, pass) == Posted::Waiting
     }
 }
 
