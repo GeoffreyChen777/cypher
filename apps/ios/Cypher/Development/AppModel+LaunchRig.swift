@@ -14,6 +14,8 @@ extension AppModel {
             // DemoDataset+NeedsYou.swift: a permission prompt, a long title.
             demo?.addNeedsYouStates(many: args.contains("-demo-needs-many"))
         }
+        // DemoDataset+Topics.swift: earlier topics above Ember's chat.
+        if args.contains("-demo-topics") { demo?.addTopics() }
         // DemoDataset+PlanAsks.swift: a plan's questions, every way one asks.
         if args.contains("-demo-plan-asks") { demo?.addPlanAsks() }
         // `-plan-asks-answer <chat id>`: that question answered elsewhere
