@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 
 import { Driver, judgeModel, transcriptDir } from "./driver.ts";
 import { ProcessGroups } from "./pgroups.ts";
@@ -241,8 +241,15 @@ test("interrupt with no result in time ends the turn itself; the late result is 
   await driver.handle({ type: "send", uuid: "u-1", text: "long" });
   sdk.state.feed(init());
   await tick();
-  await driver.handle({ type: "interrupt" });
-  await new Promise((resolve) => setTimeout(resolve, 80));
+  // The fallback is the driver's own timer (interruptFallbackMs, 50 here): mocked, and run out.
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    await driver.handle({ type: "interrupt" });
+    assert.deepEqual(events("done"), [], "not before the fallback");
+    mock.timers.tick(50);
+  } finally {
+    mock.timers.reset();
+  }
   assert.deepEqual(events("done").map((event) => event.status), ["interrupted"]);
   sdk.state.feed({ type: "result", subtype: "error_during_execution", is_error: true, session_id: "sess-1" });
   await tick();
@@ -384,8 +391,9 @@ test("bash process groups: each command its own group, spawn/exit lines in the p
   assert.deepEqual(lines[1], { op: "exit", pgid: lines[0].pgid });
   assert.throws(() => process.kill(-lines[0].pgid, 0));
   const abort = new AbortController();
+  // exec records the group as it spawns; spawn returns once the child runs in its own group
+  // (libuv reports back only after the child's exec), so the abort below finds it.
   const running = ops.exec("sleep 30", scratch, { onData() {}, signal: abort.signal });
-  await new Promise((resolve) => setTimeout(resolve, 100));
   assert.equal(groups.groups().length, 1);
   abort.abort();
   await assert.rejects(running, /aborted/);
@@ -400,8 +408,9 @@ test("bash process groups: each command its own group, spawn/exit lines in the p
 test("close: closes CC's input and the query, reaps live groups, exits 0", async () => {
   const { driver, sdk, out } = harness();
   await driver.handle({ type: "start", config: { cwd: "/w" } });
+  // Recorded and in its own group once exec has spawned it (see the abort above): close reaps it.
   const running = driver.groups.operations("toolu_long", "/bin/sh").exec("sleep 30", scratch, { onData() {} });
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(driver.groups.groups().length, 1);
   await driver.handle({ type: "close" });
   await running.catch(() => {});
   assert.equal(sdk.state.closed, true);
