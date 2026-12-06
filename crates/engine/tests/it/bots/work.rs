@@ -451,14 +451,17 @@ async fn an_approved_plan_runs_in_its_own_thread_from_a_brief() {
     let work = rig.work(&work_id);
     assert_eq!(work.result.as_deref(), Some("All done."));
     assert!(work.ended_at.is_some());
-    assert_eq!(
-        rig.activity(&bot),
-        [
+    // The host logs WorkFinished just after it settles the row.
+    support::wait_eq(
+        "the plan's activity",
+        || rig.activity(&bot),
+        vec![
             ActivityKind::PlanProposed,
             ActivityKind::PlanApproved,
-            ActivityKind::WorkFinished
-        ]
-    );
+            ActivityKind::WorkFinished,
+        ],
+    )
+    .await;
 
     // The bot chat follows up with list_work and get_work.
     let listed = rig
@@ -682,16 +685,23 @@ async fn a_work_thread_drives_its_sessions_through_commands() {
     let told = notice_runs();
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].contains("one or two sentences"), "{}", told[0]);
-    let kinds = rig.activity(&bot);
-    for kind in [
-        ActivityKind::SessionStarted,
-        ActivityKind::SessionAnswered,
-        ActivityKind::SessionSteered,
-        ActivityKind::SessionStopped,
-        ActivityKind::WorkFinished,
-    ] {
-        assert!(kinds.contains(&kind), "{kind:?} in {kinds:?}");
-    }
+    // WorkFinished is logged just after the row settles.
+    support::wait_until(
+        "every kind of activity",
+        || rig.activity(&bot),
+        |kinds| {
+            [
+                ActivityKind::SessionStarted,
+                ActivityKind::SessionAnswered,
+                ActivityKind::SessionSteered,
+                ActivityKind::SessionStopped,
+                ActivityKind::WorkFinished,
+            ]
+            .iter()
+            .all(|kind| kinds.contains(kind))
+        },
+    )
+    .await;
     // The thread's run is interrupted by nothing; the owner can stop it.
     rig.core.sessions.interrupt(&thread).await.unwrap();
     rig.core.shutdown().await;
@@ -749,7 +759,13 @@ async fn stop_reaches_the_thread_and_every_session() {
     .await;
     let work = rig.work(&work_id);
     assert!(work.steps.iter().all(|s| s.state == StepState::Skipped));
-    assert!(rig.activity(&bot).contains(&ActivityKind::WorkStopped));
+    // The host logs the activity just after it writes the row.
+    support::wait_until(
+        "the WorkStopped activity",
+        || rig.activity(&bot),
+        |kinds| kinds.contains(&ActivityKind::WorkStopped),
+    )
+    .await;
     // A settled thread after Stop leaves the state alone.
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(rig.work(&work_id).state, WorkState::Stopped);
@@ -965,7 +981,13 @@ async fn however_a_plan_ends_its_open_steps_end_with_it() {
         work.steps.iter().map(|s| s.state).collect::<Vec<_>>(),
         [StepState::Failed, StepState::Skipped]
     );
-    assert!(rig.activity(&bot).contains(&ActivityKind::WorkFailed));
+    // The host logs the activity just after it writes the row.
+    support::wait_until(
+        "the WorkFailed activity",
+        || rig.activity(&bot),
+        |kinds| kinds.contains(&ActivityKind::WorkFailed),
+    )
+    .await;
 
     // A row an older engine left: ended, a step still running. The host
     // closes it on its next pass.
@@ -1607,7 +1629,13 @@ async fn approvals_gate_tainted_threads_and_others_sessions() {
     assert_eq!(approval.thread_chat_id, thread);
     assert_eq!(approval.work_id.as_deref(), Some(work_id.as_str()));
     assert_eq!(approval.action, "Steer the session \"sp-billing work\"");
-    assert!(rig.activity(&bot).contains(&ActivityKind::ApprovalAsked));
+    // The host logs the activity just after it writes the row.
+    support::wait_until(
+        "the ApprovalAsked activity",
+        || rig.activity(&bot),
+        |kinds| kinds.contains(&ActivityKind::ApprovalAsked),
+    )
+    .await;
     rig.mutate(serde_json::json!({ "op": "resolveBotApproval", "approvalId": approval.id, "approve": true }))
         .await;
     let answer = call.await.unwrap();
@@ -2411,7 +2439,13 @@ async fn a_plan_without_its_full_text_never_runs() {
         rig.run_of("Carry out this approved plan").is_none(),
         "nothing ran on the previews"
     );
-    assert!(rig.activity(&bot).contains(&ActivityKind::WorkFailed));
+    // The host logs the activity just after it writes the row.
+    support::wait_until(
+        "the WorkFailed activity",
+        || rig.activity(&bot),
+        |kinds| kinds.contains(&ActivityKind::WorkFailed),
+    )
+    .await;
     // The workspace's chat hears that it failed.
     let post_id = p::work_post_id(&missing);
     wait_for(

@@ -465,10 +465,12 @@ async fn interrupt_stamps_streaming_entry_aborted() {
     // Journal closed with a Done — nothing left to recover.
     let journal = RunJournal::open(dir.path().join("orgs/dev-org/dev-user/journals")).unwrap();
     assert!(journal.stale_sessions().unwrap().is_empty());
-    assert_eq!(
-        core.sessions.session_status(CHAT).map(|s| s.status),
-        Some(SessionStatus::Idle)
-    );
+    support::wait_eq(
+        "the interrupted run to settle Idle",
+        || core.sessions.session_status(CHAT).map(|s| s.status),
+        Some(SessionStatus::Idle),
+    )
+    .await;
 }
 #[tokio::test]
 async fn steer_with_no_live_run_falls_back_to_new_turn() {
@@ -1261,10 +1263,13 @@ async fn wrong_id_respond_is_rejected_and_correct_answer_still_resumes() {
         "answered turn to complete",
     )
     .await;
-    assert_eq!(
-        core.sessions.session_status(CHAT).map(|s| s.status),
-        Some(SessionStatus::Idle)
-    );
+    // The entry completes before the run settles its status.
+    support::wait_eq(
+        "the answered run to settle Idle",
+        || core.sessions.session_status(CHAT).map(|s| s.status),
+        Some(SessionStatus::Idle),
+    )
+    .await;
 }
 
 /// Resilience: interrupting a run that is BLOCKED on a question unparks the

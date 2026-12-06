@@ -392,7 +392,8 @@ async fn an_invite_connects_both_bots_and_auto_answers_flow_back() {
     assert_eq!(outgoing.len(), 1);
     assert_eq!(outgoing[0].state, ExchangeState::Answered);
     assert_eq!(activity(&bob, ActivityKind::PeerAsked).len(), 1);
-    assert_eq!(hub.pending_asks(&room), 0, "the ask was acknowledged");
+    // The pull acknowledges the ask after it stores the question.
+    support::wait_eq("the ask acknowledged", || hub.pending_asks(&room), 0).await;
     // Each engine only ever called its own user's rooms.
     assert!(
         hub.calls()
@@ -1020,7 +1021,8 @@ async fn a_push_room_is_pulled_on_nudges_not_every_minute() {
     assert!(!has_incoming(&alice, "ex-lost-2"), "pulled without a nudge");
     alice.core.bots.host_relay_joined();
     wait_for(|| has_incoming(&alice, "ex-lost-2"), "the pull on rejoin").await;
-    assert_eq!(hub.pending_asks(&room), 0, "both acknowledged");
+    // The acknowledgement follows the stored question.
+    support::wait_eq("both asks acknowledged", || hub.pending_asks(&room), 0).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1049,5 +1051,5 @@ async fn an_engine_start_pulls_every_room() {
     let alice = restart(&hub, alice, "alice", "Alice").await;
     alice.core.bots.set_pull_cadence(POLL, SAFETY);
     wait_for(|| has_incoming(&alice, "ex-while-down"), "the start's pull").await;
-    assert_eq!(hub.pending_asks(&room), 0);
+    support::wait_eq("the ask acknowledged", || hub.pending_asks(&room), 0).await;
 }

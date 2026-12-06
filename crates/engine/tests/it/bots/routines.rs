@@ -823,10 +823,12 @@ async fn a_project_routine_runs_as_a_plain_session_in_its_own_worktree() {
     )
     .await;
     let second = routine(&core, &id).manual_chat_id.unwrap();
-    assert!(
-        core.workspace.chat(&manual).unwrap().is_none(),
-        "the last manual run's session is replaced"
-    );
+    // The last manual run's session is replaced (removed as its own step).
+    wait_for(
+        || core.workspace.chat(&manual).unwrap().is_none(),
+        "the last manual run's session to be removed",
+    )
+    .await;
     let again = core.workspace.chat(&second).unwrap().unwrap();
     assert_eq!(
         again.cwd.as_deref(),

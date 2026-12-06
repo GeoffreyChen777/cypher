@@ -453,7 +453,12 @@ async fn a_command_during_a_turn_is_answered_beside_it() {
         Duration::from_secs(20),
     )
     .await;
-    assert_eq!(rig.sandbox("busy"), SandboxLevel::ReadOnly);
+    support::wait_eq(
+        "the new level stored",
+        || rig.sandbox("busy"),
+        SandboxLevel::ReadOnly,
+    )
+    .await;
     let entries = support::entries(&rig.core, "busy");
     assert!(
         entries
