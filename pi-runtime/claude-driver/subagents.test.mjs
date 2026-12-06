@@ -24,18 +24,13 @@ import {
 import { Driver, transcriptDir } from "./driver.ts";
 import { claudeSubagents, DELEGATION_GIVEN_ENTRY, delegationNote } from "./subagents.ts";
 import { FILE_REFERENCES } from "../features/prompt-blocks.ts";
+import { progress } from "../test-support/waits.mjs";
 
 // Every Claude chat's prompt opens with Cypher's file references (features/prompt-blocks.ts, commands.md §1.2).
 const own = (append) => (append.startsWith(`${FILE_REFERENCES}\n\n`) ? append.slice(FILE_REFERENCES.length + 2) : append);
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const until = async (check, what, tries = 600) => {
-  for (let i = 0; i < tries; i++) {
-    if (check()) return;
-    await sleep(5);
-  }
-  assert.fail(`timed out waiting for ${what}`);
-};
+// Every fake below bumps at each of its boundaries; `until` waits for those, never for time.
+const { bump, until } = progress();
 const scratch = mkdtempSync(join(tmpdir(), "cypher-claude-subagents-"));
 const drivers = [];
 after(async () => {
@@ -51,7 +46,8 @@ function fakeZ() {
 }
 
 function fakeSdk() {
-  const state = { options: undefined, pushed: [], closed: false, feed: undefined, tools: new Map() };
+  // `consumed`: SDK messages the driver has finished with (it asked for the next one).
+  const state = { options: undefined, pushed: [], consumed: 0, closed: false, feed: undefined, tools: new Map() };
   const queue = [];
   let wake;
   state.feed = (...messages) => {
@@ -61,12 +57,19 @@ function fakeSdk() {
   const query = ({ prompt, options }) => {
     state.options = options;
     (async () => {
-      for await (const message of prompt) state.pushed.push(message);
+      for await (const message of prompt) {
+        state.pushed.push(message);
+        bump();
+      }
     })();
     return {
       async *[Symbol.asyncIterator]() {
         while (!state.closed) {
-          while (queue.length) yield queue.shift();
+          while (queue.length) {
+            yield queue.shift();
+            state.consumed++;
+            bump();
+          }
           await new Promise((resolve) => (wake = resolve));
         }
       },
@@ -99,6 +102,7 @@ function fakeEngine({ onSteer } = {}) {
     const journal = engine.journals.get(childChatId);
     journal.events.push(...events);
     for (const wake of journal.wakers.splice(0)) wake();
+    bump();
   };
   engine.connect = async () => ({
     async call(method, params) {
@@ -106,11 +110,14 @@ function fakeEngine({ onSteer } = {}) {
         engine.started.push(params);
         const childChatId = `child-${engine.started.length}`;
         engine.journals.set(childChatId, { events: [], wakers: [] });
+        bump();
         return { childChatId };
       }
       if (method === "QueueCommand") {
         engine.queued.push(params);
-        if (params.command.kind === "steer") setTimeout(() => onSteer?.(params.chatId, params.command.prompt), 5);
+        bump();
+        // The child's reply turn comes after the steer was accepted (sendAndWait registered for it first).
+        if (params.command.kind === "steer") queueMicrotask(() => onSteer?.(params.chatId, params.command.prompt));
         return {};
       }
       throw new Error(`unexpected ${method}`);
@@ -145,14 +152,26 @@ function agentsDir() {
 function chat({ engine = fakeEngine(), dir = agentsDir(), env = { CYPHER_CHAT_ID: "parent-1" }, mint, messageRoot } = {}) {
   const sdk = fakeSdk();
   const out = [];
-  const write = (frame) => out.push(JSON.parse(JSON.stringify(frame)));
+  const write = (frame) => {
+    out.push(JSON.parse(JSON.stringify(frame)));
+    bump();
+  };
   const subagents = claudeSubagents({ agentDirs: () => [dir], write, env, connect: engine.connect, ...(mint ? { mint } : {}), ...(messageRoot ? { messageRoot } : {}) });
   const driver = new Driver({
     query: sdk.query,
     sdk: sdk.sdk,
     write,
     versions: { sdk: "0.3.321", cli: "2.1.321" },
-    tools: async (config, self) => subagents.tools(config, self),
+    tools: async (config, self) => {
+      // The sidecar's entries are a boundary too: a spy on the chat's host (made before the tools).
+      const host = self.chatHost;
+      const append = host.appendEntry.bind(host);
+      host.appendEntry = (type, data) => {
+        append(type, data);
+        bump();
+      };
+      return subagents.tools(config, self);
+    },
     permissions: () => ({ async syncLevel() {}, enforcing: false, floorOnly: false, config: { judge: {} }, useHost() {}, reload() {}, setTurn() {}, async stopProxy() {} }),
     pidFile: join(scratch, `pids-${Math.random()}.jsonl`),
     exit: () => {},
@@ -199,8 +218,8 @@ test("a Claude parent answers /subagents, /orchestrate, /subagent-status, /subag
   const reply = async (text) => {
     const before = events().length;
     await driver.handle({ type: "send", uuid: `u-${Math.random()}`, text });
-    await until(() => events().length > before, `the answer to ${text}`);
-    await sleep(5);
+    // The answer is whole once its `done` (a reply turn) or its notice (while a turn runs) is out.
+    await until(() => events().slice(before).some((event) => event.type === "done" || event.type === "notice"), `the answer to ${text}`);
     return events().slice(before);
   };
   const turn = (text) => [
@@ -264,9 +283,10 @@ test("/subagent-retry starts a failed background run again on a Claude parent, a
   const before = events().length;
   await driver.handle({ type: "send", uuid: "u-retry", text: `/subagent-retry ${"1".repeat(16)}` });
   await until(() => engine.started.length === 2, "the retry's child");
-  await until(() => events().length > before, "the answer");
   // The failure's own hand-over may land first: the retry's answer is a reply or (in the result's turn) a notice.
-  const said = events().slice(before).find((event) => (event.type === "textDelta" || event.type === "notice") && /^Retry started/.test(event.text));
+  const retried = () => events().slice(before).find((event) => (event.type === "textDelta" || event.type === "notice") && /^Retry started/.test(event.text));
+  await until(retried, "the retry's answer");
+  const said = retried();
   assert.equal(said.text, "Retry started at actor#22222222 (new run 22222222, retry of 11111111).");
   assert.equal(engine.started[1].prompt ?? engine.started[1].task, engine.started[0].prompt ?? engine.started[0].task);
   await driver.close();
@@ -298,8 +318,10 @@ test("/orchestrate on a Claude chat takes effect from its next message, as on Pi
 
   // Off again, and the driver closes before another message: the next driver of the chat starts
   // with the guard and, since the model was last told "on", tells it at the first message.
+  const answered = first.events().length;
   await first.driver.handle({ type: "send", uuid: "u-5", text: "/orchestrate off" });
-  await sleep(10);
+  // Recorded before it is answered (the command's reply, a notice while the turn runs).
+  await until(() => first.events().slice(answered).some((event) => event.type === "done" || event.type === "notice"), "the answer to /orchestrate off");
   await first.driver.close();
   const second = chat();
   await second.driver.handle({ type: "start", config: { cwd: scratch, configDir, resume: "sess-o" } });
