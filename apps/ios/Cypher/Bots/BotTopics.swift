@@ -17,6 +17,12 @@ enum TopicLimits {
     static let decisionTextMax = 300
     static let decisionWordsMax = 200
     static let defaultIdleMinutes = 360
+    /// How many of a topic's decisions a card lists before it counts the
+    /// rest (bot_topics.rs `TOPIC_CARD_DECISIONS`).
+    static let cardDecisions = 3
+    /// Columns per line of a card's abstract: 46 CJK characters, 92 Latin
+    /// ones (bot_topics.rs `TOPIC_ABSTRACT_COLS`).
+    static let abstractCols = 92
     /// The workspace settings' "New topic after" choices, minutes (0 = never).
     static let idleChoices: [(minutes: Int, label: String)] = [
         (120, "2 h"), (360, "6 h"), (720, "12 h"), (1440, "24 h"), (0, "Never"),
@@ -253,6 +259,17 @@ enum Topics {
             .sorted { $0.at != $1.at ? $0.at > $1.at : $0.id < $1.id }
     }
 
+    /// bot_topics.rs `topic_card_decisions`: the decisions a topic's card
+    /// stands for — `segmentId`'s active ones, oldest first, ties by id. The
+    /// whole list, so the card shows the first `TopicLimits.cardDecisions`
+    /// and counts the rest from its length.
+    static func cardDecisions(
+        _ decisions: [TopicDecision], of botId: String, segmentId: String
+    ) -> [TopicDecision] {
+        decisions.filter { $0.botId == botId && $0.segmentId == segmentId && $0.isActive }
+            .sorted { $0.at != $1.at ? $0.at < $1.at : $0.id < $1.id }
+    }
+
     /// The chat that holds topic `segmentId`: itself, or a range's old chat.
     static func doc(of segmentId: String) -> String {
         String(segmentId.split(separator: ":", maxSplits: 1).first ?? Substring(segmentId))
@@ -292,9 +309,162 @@ func topicMessagesLabel(_ entries: Int) -> String? {
     entries > 0 ? (entries == 1 ? "1 message" : "\(entries) messages") : nil
 }
 
-/// A card's link to its decisions: "1 decision", "3 decisions".
+/// A card's count of its decisions: "1 decision", "3 decisions".
 func topicDecisionsLabel(_ count: Int) -> String {
     count == 1 ? "1 decision" : "\(count) decisions"
+}
+
+// MARK: - The quiet card
+
+// bot_topics.rs' "quiet card" rules, pinned by workspace-topics-v1.json's
+// `cardDate`, `summaryAbstract`, `cardDetail` and `cardDecisions`: a folded
+// card rests on its title, one date, an abstract that ends at a sentence,
+// and the owner's decisions. Its size, its time range and its decision
+// count are forensics — they belong to the expanded card's detail line.
+
+/// The private helpers of bot_topics.rs' `topic_summary_abstract`, over
+/// Unicode scalars rather than Swift `Character`s so that a column and a
+/// cut land exactly where the engine's `char` loop puts them.
+private enum TopicAbstract {
+    /// `is_sentence_end`: a sentence ends here (ASCII and CJK both).
+    static let sentenceEnds = Set(".!?。！？；…".unicodeScalars)
+    /// `is_closer`: a quote or bracket that stays with the sentence it closes.
+    static let closers = Set("\"')]”’）】」』》〉".unicodeScalars)
+    /// `is_trailing`: punctuation that never starts a line, so a cut may not
+    /// fall before it.
+    static let trailing = sentenceEnds.union(closers).union(",:;，、：·".unicodeScalars)
+
+    /// `is_wide`: a character drawn twice as wide as Latin — CJK
+    /// (ideographs, kana, hangul, their punctuation), the full-width forms,
+    /// and emoji.
+    static func isWide(_ c: Unicode.Scalar) -> Bool {
+        switch c.value {
+        case 0x1100...0x115F, 0x2E80...0x303E, 0x3041...0x33FF, 0x3400...0x4DBF, 0x4E00...0x9FFF,
+            0xA000...0xA4CF, 0xAC00...0xD7A3, 0xF900...0xFAFF, 0xFE30...0xFE4F, 0xFF01...0xFF60,
+            0xFFE0...0xFFE6, 0x1F300...0x1FAFF, 0x20000...0x3FFFD:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// `char_cols`: the columns `c` is taken to draw in.
+    static func columns(_ c: Unicode.Scalar) -> Int { isWide(c) ? 2 : 1 }
+
+    static func isSpace(_ c: Unicode.Scalar) -> Bool { c.properties.isWhitespace }
+
+    /// `one_paragraph`: every whitespace run (the blank lines between a
+    /// summary's bullets included) becomes one space and the ends are
+    /// trimmed. Nothing else is touched: this text is shown.
+    static func oneParagraph(_ summary: String) -> String {
+        var scalars = Array(summary.unicodeScalars)
+        let start = scalars.firstIndex { !isSpace($0) } ?? scalars.endIndex
+        let end = scalars.lastIndex { !isSpace($0) }.map { $0 + 1 } ?? scalars.endIndex
+        scalars = start < end ? Array(scalars[start..<end]) : []
+        var out = String.UnicodeScalarView()
+        for c in scalars {
+            if isSpace(c) {
+                if out.last != " " { out.append(" ") }
+            } else {
+                out.append(c)
+            }
+        }
+        return String(out)
+    }
+}
+
+/// A topic's summary as a card's abstract, and whether anything was cut
+/// (bot_topics.rs `topic_summary_abstract`).
+///
+/// The summary is read as one paragraph and measured in columns
+/// (`TopicLimits.abstractCols` per line, a CJK or full-width character
+/// costing two): the abstract is the longest run of whole sentences that
+/// fits `lines` lines. A sentence ends at `.!?` or `。！？；…`, taking any
+/// closing quote or bracket with it; an ASCII end also needs a space or the
+/// end of the text after it and a closed word of two characters or more
+/// with no further '.', so "0.4.11" and "e.g." are not sentence ends.
+///
+/// When even the first sentence is longer than that, the abstract is cut at
+/// the budget instead — never inside a Latin word (it falls back to the last
+/// space), and never between a character and the punctuation that trails it.
+/// A cut abstract ends in '…' and reports `true`. Nothing here measures
+/// layout: the card still clamps what it draws.
+func topicSummaryAbstract(_ summary: String?, lines: Int) -> (text: String, cut: Bool) {
+    let text = TopicAbstract.oneParagraph(summary ?? "")
+    if text.isEmpty { return ("", false) }
+    let budget = max(lines, 0) * TopicLimits.abstractCols
+    if budget == 0 { return ("", true) }
+    let chars = Array(text.unicodeScalars)
+    func char(_ n: Int) -> Unicode.Scalar? { chars.indices.contains(n) ? chars[n] : nil }
+    // The columns up to and including each character.
+    var cols: [Int] = []
+    cols.reserveCapacity(chars.count)
+    var total = 0
+    for c in chars {
+        total += TopicAbstract.columns(c)
+        cols.append(total)
+    }
+    if total <= budget { return (text, false) }
+    // Where whole sentences end: the sentence end plus the closers it takes.
+    var sentence: Int?
+    for n in chars.indices where TopicAbstract.sentenceEnds.contains(chars[n]) {
+        var last = n
+        while let next = char(last + 1), TopicAbstract.closers.contains(next) { last += 1 }
+        if chars[n].isASCII {
+            if let after = char(last + 1), !TopicAbstract.isSpace(after) { continue }
+            var letters = 0
+            var dots = 0
+            var back = n - 1
+            while let c = char(back), !TopicAbstract.isSpace(c) {
+                letters += 1
+                if c == "." { dots += 1 }
+                back -= 1
+            }
+            if letters < 2 || dots > 0 { continue }
+        }
+        if cols[last] > budget { break }
+        sentence = last + 1
+    }
+    // Failing that, the last character inside the budget that doesn't leave
+    // the punctuation trailing it behind, and the last space before it.
+    var cut: Int?
+    var space: Int?
+    for n in chars.indices {
+        if cols[n] > budget { break }
+        if chars[n] == " " { space = n }
+        let nextTrails = char(n + 1).map { TopicAbstract.trailing.contains($0) } ?? false
+        if !nextTrails { cut = n + 1 }
+    }
+    let end: Int
+    if let sentence {
+        end = sentence
+    } else if let cut {
+        // A Latin word is never cut in half.
+        let midWord =
+            char(cut).map {
+                !TopicAbstract.isSpace($0) && !TopicAbstract.isWide($0) && !TopicAbstract.isSpace(chars[cut - 1])
+            } ?? false
+        end = midWord ? (space ?? cut) : cut
+    } else {
+        return ("", true)
+    }
+    var kept = Array(chars[0..<end])
+    while let last = kept.last, TopicAbstract.isSpace(last) { kept.removeLast() }
+    return (String(String.UnicodeScalarView(kept)) + "…", true)
+}
+
+/// The forensic line of an expanded card, in `zone`: "14 messages ·
+/// 23:20–23:40 · 1 decision" (bot_topics.rs `topic_card_detail`). Each part
+/// is left out when the row doesn't have it, so an empty row says nothing.
+/// `decisions` is the count of `Topics.cardDecisions`: a `botSegments` row
+/// doesn't hold one, so the caller passes it.
+func topicCardDetail(_ segment: BotSegment, decisions: Int, zone: TimeZone = .current) -> String {
+    var parts: [String] = []
+    if let size = topicMessagesLabel(segment.entries) { parts.append(size) }
+    let times = TopicDates.cardTimes(first: segment.firstAt, last: segment.lastAt, zone: zone)
+    if !times.isEmpty { parts.append(times) }
+    if decisions > 0 { parts.append(topicDecisionsLabel(decisions)) }
+    return parts.joined(separator: " · ")
 }
 
 enum TopicDates {
@@ -332,15 +502,59 @@ enum TopicDates {
         let date = Date(timeIntervalSince1970: Double(at) / 1000)
         return "New topic · \(formatter("EEE d MMM, HH:mm", zone).string(from: date))"
     }
+
+    /// This phone's clock, epoch ms: what a card's date is read against.
+    static var now: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
+
+    /// A card's one date, in `zone`: "5 Dec", and "5 Dec 2025" when its year
+    /// is not the year `now` falls in (bot_topics.rs `topic_card_date`).
+    /// Empty for no time. `now` is the clock of the client drawing the card,
+    /// so that a card drawn on New Year's Day starts naming the year.
+    static func card(at: Int64, now: Int64, zone: TimeZone = .current) -> String {
+        guard at > 0 else { return "" }
+        let date = Date(timeIntervalSince1970: Double(at) / 1000)
+        let year = formatter("yyyy", zone)
+        let thisYear = year.string(from: Date(timeIntervalSince1970: Double(now) / 1000))
+        return formatter(year.string(from: date) == thisYear ? "d MMM" : "d MMM yyyy", zone).string(from: date)
+    }
+
+    /// A card's times, in `zone`: "23:20–23:40" within a local day, one time
+    /// when that is all the row has, and `span`'s form across days
+    /// (bot_topics.rs `topic_card_times`). Empty with no first entry time.
+    static func cardTimes(first: Int64?, last: Int64?, zone: TimeZone = .current) -> String {
+        guard let first, first > 0 else { return "" }
+        let from = Date(timeIntervalSince1970: Double(first) / 1000)
+        let clock = formatter("HH:mm", zone)
+        guard let last, last > first else { return clock.string(from: from) }
+        let to = Date(timeIntervalSince1970: Double(last) / 1000)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        if calendar.isDate(from, inSameDayAs: to) {
+            return "\(clock.string(from: from))–\(clock.string(from: to))"
+        }
+        return span(first: first, last: last, zone: zone)
+    }
 }
 
-/// An earlier topic's folded card, as drawn.
+/// An earlier topic's card, as drawn: at rest its date and title, two lines
+/// of its summary and the owner's decisions themselves; expanded, the whole
+/// summary, each decision's words and the forensic detail line.
 struct TopicCardModel: Hashable, Identifiable, Sendable {
     var segment: BotSegment
+    /// The topic's span, as the history search lists it.
     var when: String
     /// "120 messages".
     var size: String?
-    var decisions: Int
+    /// The card's one date: "5 Dec", "5 Dec 2025" in another year.
+    var date: String
+    /// "14 messages · 23:20–23:40 · 1 decision": the expanded card's line.
+    var detail: String
+    /// Two lines of the summary, ending at a whole sentence; nil with none.
+    var abstract: String?
+    /// The abstract leaves something out (it ends in '…').
+    var abstractCut: Bool
+    /// The topic's active decisions, oldest first — all of them.
+    var decisionRows: [TopicDecision]
 
     var id: String { segment.id }
     var title: String { segment.cardTitle }
@@ -349,13 +563,29 @@ struct TopicCardModel: Hashable, Identifiable, Sendable {
     }
     var summarizing: Bool { segment.summarizing }
     var fallback: Bool { segment.summaryState == .fallback }
+    /// How many decisions the topic stands for.
+    var decisions: Int { decisionRows.count }
+    /// The ones the card lists; the rest are counted as "+N more".
+    var shownDecisions: [TopicDecision] { Array(decisionRows.prefix(TopicLimits.cardDecisions)) }
+    var moreDecisions: Int { max(decisions - TopicLimits.cardDecisions, 0) }
 
-    init(_ segment: BotSegment, decisions: [TopicDecision], zone: TimeZone = .current) {
+    init(
+        _ segment: BotSegment, decisions: [TopicDecision], now: Int64 = TopicDates.now,
+        zone: TimeZone = .current
+    ) {
         self.segment = segment
         when = TopicDates.span(
             first: segment.firstAt ?? segment.openedAt, last: segment.lastAt ?? segment.closedAt, zone: zone)
         size = topicMessagesLabel(segment.entries)
-        self.decisions = decisions.filter { $0.botId == segment.botId && $0.segmentId == segment.id }.count
+        date = TopicDates.card(at: segment.firstAt ?? segment.openedAt, now: now, zone: zone)
+        decisionRows = Topics.cardDecisions(decisions, of: segment.botId, segmentId: segment.id)
+        detail = topicCardDetail(segment, decisions: decisionRows.count, zone: zone)
+        let summary = segment.summary.flatMap {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0
+        }
+        let (text, cut) = topicSummaryAbstract(summary, lines: 2)
+        abstract = text.isEmpty ? nil : text
+        abstractCut = cut
     }
 }
 
@@ -364,8 +594,8 @@ struct TopicDividerModel: Hashable, Identifiable, Sendable {
     var segmentId: String
     var label: String
     var reason: String?
-    /// The chat whose digest "What the agent started with" shows; none for
-    /// a legacy range.
+    /// The chat whose digest "What I was handed" shows; none for a legacy
+    /// range.
     var digestChatId: String?
 
     var id: String { "divider-\(segmentId)" }

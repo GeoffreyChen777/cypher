@@ -3,7 +3,8 @@
 // engine (crates/proto/tests/topics_vectors.rs) and the desktop
 // (transcript/topic_card.rs, shell/bots/history.rs) read: rows as written
 // and what a reader derives, markers and posts, the timeline, the
-// decisions' order, where a search hit opens.
+// decisions' order, where a search hit opens, and the quiet card's date,
+// abstract, detail line and decisions.
 
 import XCTest
 
@@ -177,5 +178,88 @@ final class TopicsVectorTests: XCTestCase {
             }
         }
         XCTAssertGreaterThanOrEqual(counts.count, 4)
+    }
+
+    /// The quiet card (`cardDate`, `summaryAbstract`, `cardDetail`,
+    /// `cardDecisions`): its one date, the abstract that ends at a whole
+    /// sentence, the forensic line its expanded state keeps, and the
+    /// decisions it stands for — the same rules as bot_topics.rs.
+    func testQuietCard() throws {
+        func zone(_ vector: [String: Any]) throws -> TimeZone {
+            try XCTUnwrap(TimeZone(secondsFromGMT: try XCTUnwrap(vector["utcOffsetMinutes"] as? Int) * 60))
+        }
+        func ms(_ value: Any?) -> Int64? { (value as? NSNumber)?.int64Value }
+        func row(_ id: String, _ botId: String) -> BotSegment {
+            BotSegment(id: id, botId: botId, chatId: id, seq: 1, state: .closed, reason: .idle, openedAt: 1)
+        }
+        func decision(_ id: String, _ segment: BotSegment, at: Int64) throws -> TopicDecision {
+            try decode(
+                TopicDecision.self,
+                [
+                    "id": id, "botId": segment.botId, "at": at, "recordedAt": at, "text": "decision \(id)",
+                    "words": "words \(id)", "segmentId": segment.id, "chatId": segment.chatId,
+                ] as [String: Any])
+        }
+
+        let dates = try cases("cardDate")
+        for vector in dates {
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let got = TopicDates.card(
+                at: try XCTUnwrap(ms(vector["at"])), now: try XCTUnwrap(ms(vector["now"])),
+                zone: try zone(vector))
+            XCTAssertEqual(got, vector["expect"] as? String, name)
+        }
+        XCTAssertEqual(dates.count, 5)
+
+        let abstracts = try cases("summaryAbstract")
+        for vector in abstracts {
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let lines = try XCTUnwrap(vector["lines"] as? Int)
+            let (text, cut) = topicSummaryAbstract(vector["summary"] as? String, lines: lines)
+            XCTAssertEqual(text, vector["expect"] as? String, name)
+            XCTAssertEqual(cut, vector["cut"] as? Bool, name)
+            // The card draws two lines of it, so it carries the same words.
+            if lines == 2 {
+                var segment = row("c1", "b")
+                segment.summary = vector["summary"] as? String
+                let card = TopicCardModel(segment, decisions: [])
+                XCTAssertEqual(card.abstract ?? "", text, name)
+                XCTAssertEqual(card.abstractCut, cut, name)
+            }
+        }
+        XCTAssertEqual(abstracts.count, 11)
+
+        let details = try cases("cardDetail")
+        for vector in details {
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let segment = try decode(BotSegment.self, try XCTUnwrap(vector["segment"]))
+            let count = try XCTUnwrap(vector["decisions"] as? Int)
+            let tz = try zone(vector)
+            XCTAssertEqual(topicCardDetail(segment, decisions: count, zone: tz), vector["expect"] as? String, name)
+            let rows = try (0..<count).map { try decision("d\($0)", segment, at: Int64($0 + 1)) }
+            let card = TopicCardModel(segment, decisions: rows, zone: tz)
+            XCTAssertEqual(card.detail, vector["expect"] as? String, name)
+            if let title = vector["expectTitle"] as? String { XCTAssertEqual(card.title, title, name) }
+        }
+        XCTAssertEqual(details.count, 7)
+
+        let listed = try cases("cardDecisions")
+        for vector in listed {
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let botId = try XCTUnwrap(vector["bot"] as? String)
+            let segmentId = try XCTUnwrap(vector["segmentId"] as? String)
+            let rows = try decode([TopicDecision].self, try XCTUnwrap(vector["decisions"]))
+            let expect = try XCTUnwrap(vector["expect"] as? [String])
+            XCTAssertEqual(Topics.cardDecisions(rows, of: botId, segmentId: segmentId).map(\.id), expect, name)
+            // The card lists the first three of them and counts the rest.
+            let card = TopicCardModel(row(segmentId, botId), decisions: rows)
+            XCTAssertEqual(card.decisionRows.map(\.id), expect, name)
+            XCTAssertEqual(card.shownDecisions.map(\.id), vector["shown"] as? [String], name)
+            XCTAssertEqual(card.moreDecisions, vector["rest"] as? Int, name)
+            XCTAssertEqual(card.decisions, expect.count, name)
+        }
+        XCTAssertEqual(listed.count, 6)
+        XCTAssertEqual(TopicLimits.cardDecisions, 3)
+        XCTAssertEqual(TopicLimits.abstractCols, 92)
     }
 }
