@@ -1806,14 +1806,23 @@ impl Bots {
         let key = (chat.id.clone(), session.id.clone());
         let was_running = work.state == WorkState::Running;
         loop {
-            let commands = commands_of(&handle.doc().read_commands()?);
-            let entries = handle.doc().read_entries()?;
+            // The status row first, then the doc: the session's run writes
+            // its final entry before its final status, so a row that says
+            // the run is over comes with every entry it wrote. Read the other
+            // way round, a run ending between the reads read as finished
+            // without its last answer.
             let row = self
                 .inner
                 .workspace
                 .read_sessions()?
                 .into_iter()
                 .find(|s| s.chat_id == session.id);
+            let hook = lock(&self.inner.work.wait_read_hook).clone();
+            if let Some(hook) = hook {
+                hook().await;
+            }
+            let commands = commands_of(&handle.doc().read_commands()?);
+            let entries = handle.doc().read_entries()?;
             let state = session_state(row.as_ref(), &commands, &entries, p::now_ms());
             let read_before = match &state {
                 SessionState::Asking { request_id, .. }

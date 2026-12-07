@@ -89,7 +89,15 @@ pub(super) struct WorkShared {
     asked: Mutex<std::collections::HashMap<(String, String), String>>,
     /// Sessions known to carry their workspace's mark (`Chat::started_by`).
     marked: Mutex<std::collections::HashSet<String>>,
+    /// Test seam: awaited by `wait_for_session` after its first read of a
+    /// pass, so a test can settle the session between its reads.
+    pub(super) wait_read_hook: Mutex<Option<WaitReadHook>>,
 }
+
+/// See [`WorkShared::wait_read_hook`].
+#[doc(hidden)]
+pub type WaitReadHook =
+    std::sync::Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
 
 impl Default for WorkShared {
     fn default() -> Self {
@@ -100,6 +108,7 @@ impl Default for WorkShared {
             approval_wait: Mutex::new(APPROVAL_WAIT),
             asked: Default::default(),
             marked: Default::default(),
+            wait_read_hook: Default::default(),
         }
     }
 }
@@ -285,6 +294,13 @@ impl Bots {
     pub fn set_pi_runtime(&self, paths: PiRuntimePaths) {
         *lock(&self.inner.work.pi_paths) = Some(paths);
         *lock(&self.inner.work.sandbox) = None;
+    }
+
+    /// Test seam: `hook` runs inside every `wait_for_session` pass after
+    /// its first read (the session's status row) and before the rest.
+    #[doc(hidden)]
+    pub fn set_wait_read_hook(&self, hook: WaitReadHook) {
+        *lock(&self.inner.work.wait_read_hook) = Some(hook);
     }
 
     /// Tests: how long an action waits for the owner's approval.

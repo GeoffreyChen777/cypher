@@ -495,6 +495,99 @@ async fn an_approved_plan_runs_in_its_own_thread_from_a_brief() {
     rig.core.shutdown().await;
 }
 
+/// `wait_for_session` reads a session's status row and its transcript in
+/// two steps. A run that ended between them was reported as "finished its
+/// run" without its last answer when the transcript was read first: the run
+/// writes its final entry before its final status. Found in step 2's stress
+/// runs of `a_work_thread_drives_its_sessions_through_commands` (1 in 20,
+/// docs/development/flaky-tests.md). The pause between the reads is injected.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_ending_between_a_waits_reads_comes_with_its_answer() {
+    let rig = rig(false);
+    let bot = rig.bot(coordinate()).await;
+    let work_id = rig.propose(&bot, "Migrate").await;
+    let thread = rig.approve(&work_id).await;
+    let session = session_id_of(
+        &rig.tool(
+            &thread,
+            "start_session",
+            serde_json::json!({
+                "step": 1, "project": "sp-billing", "prompt": "ask", "title": "Migrate tables",
+            }),
+        )
+        .await,
+    );
+    wait_for(
+        || rig.session_status(&session) == Some(SessionStatus::AwaitingInput),
+        "the session to ask",
+    )
+    .await;
+    let asked = rig
+        .tool(
+            &thread,
+            "wait_for_session",
+            serde_json::json!({ "session_id": session, "timeout_s": 5 }),
+        )
+        .await;
+    assert!(asked.contains("is asking a question"), "{asked}");
+
+    // The next wait pauses after its first read; in the pause the question
+    // is answered and the session's run ends (its registry row says Idle).
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+    let gate = Arc::new(Mutex::new(Some((entered_tx, go_rx))));
+    rig.core.bots.set_wait_read_hook(Arc::new(move || {
+        let gate = gate.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some((entered, go)) = gate {
+                let _ = entered.send(());
+                let _ = go.await;
+            }
+        })
+    }));
+    let settle_in_the_pause = async {
+        entered_rx.await.expect("the wait reached its pause");
+        let answered = rig
+            .tool(
+                &thread,
+                "answer_session",
+                serde_json::json!({ "session_id": session, "answers": ["invoices"] }),
+            )
+            .await;
+        assert!(answered.starts_with("Answered session"), "{answered}");
+        support::wait_eq(
+            "the session's registry row to say Idle",
+            || {
+                rig.core
+                    .workspace
+                    .read_sessions()
+                    .unwrap()
+                    .into_iter()
+                    .find(|s| s.chat_id == session)
+                    .map(|s| s.status)
+            },
+            Some(SessionStatus::Idle),
+        )
+        .await;
+        go_tx.send(()).unwrap();
+    };
+    // No timeout_s: the injected pause (an answer and a whole run) is spent
+    // inside this call's budget, and a short one would end the wait as
+    // "still working" on a slow runner. The wait returns as soon as the
+    // session has finished either way.
+    let (waited, ()) = tokio::join!(
+        rig.tool(
+            &thread,
+            "wait_for_session",
+            serde_json::json!({ "session_id": session }),
+        ),
+        settle_in_the_pause
+    );
+    assert!(waited.contains("finished its run"), "{waited}");
+    assert!(waited.contains("Migrated invoices."), "{waited}");
+    rig.core.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_work_thread_drives_its_sessions_through_commands() {
     let rig = rig(false);
