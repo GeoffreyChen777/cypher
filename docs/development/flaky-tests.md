@@ -282,6 +282,31 @@ with `-test-iterations` locally only, never in CI).
   are F2-4's class) and asserts written by the same write as the waited value.
   `support::wait_until`/`wait_eq` print the last value on timeout;
   `wait_for`/`wait_for_some` print how long they waited. Commit `66be0926`.
+
+  **A product read-skew found by the stress runs.**
+  `bots::work::a_work_thread_drives_its_sessions_through_commands` failed 1 of
+  20: `wait_for_session` answered "finished its run." without the session's
+  last answer. It read the transcript, then the status row, while the run
+  writes its final entry before its final status; a run ending between the
+  reads looked finished without its answer, so the coordinating agent lost the
+  result. Fix: read the row first (`bots/work/coordinate.rs`). Regression
+  `bots::work::a_session_ending_between_a_waits_reads_comes_with_its_answer`
+  (a test seam pauses the wait after its first read; the question is answered
+  and the run ends in the pause): old order 3/3 fail with the stress run's
+  message; fixed 20/20 alone, 20/20 under load. One failure in an earlier
+  20-run loop of that test was not reproduced in 115 later runs; its output
+  was not kept. Probable cause (unproven): the test's own 10 s `timeout_s`
+  used up by the injected pause on a loaded machine; the test now uses the
+  default budget. Commit `5ee759dd`.
+
+  **Open finding, not fixed:** `turns::goals::a_goal_survives_an_engine_restart`
+  failed once under load (`a shutdown is not a stop`, left `"complete"`, right
+  `"active"`). The test reads the goal right after the second engine starts
+  and expects the cut-off continuation still pending, but that engine's boot
+  recovery may already have run it to completion (its harness completes at
+  once): a test that asserts a transient state (class 2). The product
+  behaviour is right. Fix for step 4 or later: check "not a stop" before the
+  second engine can act (the stored goal), or hold its continuation.
 - **F2-4 Sleep-then-assert-absence.** Replace each "sleep N ms then assert nothing
   happened" in `crates/engine/tests/it/{turns/turn_quiesce,bots/work,bots/network,
   bots/routines}.rs`, `crates/sync/src/chat_client/tests*.rs`,
@@ -426,6 +451,50 @@ with `-test-iterations` locally only, never in CI).
 
   *Fix (step 2).* Done: `--no-fail-fast` on both `cargo test` lines; the stage
   still fails when any binary fails.
+
+**Step 2 (Rust) stress runs**, 2026-12-07, on the Mac mini with an iOS build
+and other sessions running beside them. The engine's `it` binary takes 392 s
+inside the agent sandbox (where 9 pty/IPC/OAuth tests cannot run) and about
+70 s outside it, so whole-binary runs were done outside it.
+
+| what | runs | failures |
+|---|---|---|
+| `titling_e2e…` after F2-1 | 20 | 0 |
+| `turns::run_handover` (F2-6), fixed / ownership check disabled | 20 / 3 | 0 / 3 |
+| touched areas (`bots::work`, `bots::routines`, `bots::network`, `turns::e2e`, `turns::commands_table`, `turns::uploads_and_titles`, `turns::run_handover`; 81 tests), default threads | 20 | 1: the `wait_for_session` read-skew, fixed after (`5ee759dd`) |
+| the same, `--test-threads=2`, run concurrently with the line above as load | 20 | 0 |
+| `a_session_ending_between_a_waits_reads…`, fixed / old read order | 20 + 20 under load / 3 | 0 / 3 (1 unexplained in an earlier loop, see F2-3) |
+| `bots::work` after the read-skew fix | 20 | 0 |
+| `bots::`/`turns::`/`sessions::` subsets run as load beside those loops | 8 | 1: `a_goal_survives_an_engine_restart`, open (see F2-3) |
+| whole `it` binary (437 tests), outside the sandbox, final tree (`5ee759dd`), default threads | 20 | **4**, four different tests, below |
+| engine lib (532) + harness lib (118), once | 1 | 0 |
+
+**Open findings from the 20 whole-binary runs (not fixed; step 2 ran out of
+time).** Each failed once in 20; none is in the census above, so CI has not
+yet hit them or they hid behind other failures:
+
+- `turns::command_signatures::the_host_runs_only_commands_device_trust_accepts`
+  (`command_signatures.rs:210`): the host's own queued, signed command resolved
+  `Rejected` instead of `Applied`. Not analysed; first suspect: the trust
+  state the signature is checked against is not settled yet when the command
+  is applied (a product check-then-act, class 1).
+- `bots::topics::hard_size_rolls_at_turn_end`: "timed out after 30 s waiting
+  for the turn runs" (`topics.rs:552`): the held turn never showed Working.
+  Not analysed.
+- `bots::work::an_approved_plan_runs_in_its_own_thread_from_a_brief`
+  (`work.rs:400`): the thread id `approve` returned had no chat row when read
+  right after (`expect("thread")`), next to engine errors "journal append
+  failed … No such file or directory". Not analysed.
+- `bots::topics::a_blocked_goal_in_a_plan_session_needs_the_owner`
+  (`topics.rs:1251`): the bot chat's last recorded prompt was the "[Plan …
+  finished]" notice turn, not the owner's question: the test takes
+  `seen_in(..).last()` and the notice turn can run after `say`. Probably a test
+  ordering assumption (class 2); not verified.
+
+`cargo fmt --all --check` and `cargo clippy -p cypher-engine -p cypher-harness
+--all-targets -- -D warnings` are clean. Not done: 20 whole-binary runs with
+`--test-threads=2`, and the other headless crates' suites (`cypher-sync`,
+`cypher-rpc`, `cypher-doc`) were not run in this step (their code is untouched).
 
 #### Remaining Rust test sleeps
 
