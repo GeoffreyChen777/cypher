@@ -1,7 +1,8 @@
 import { env } from "cloudflare:test";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { decodeDeviceFrame, encodeDeviceFrame, type DeviceFrameHeader } from "../../src/device/device-frame";
 import { AUTH_USER_HEADER } from "../../src/env";
+import { bump, until } from "./e2e-support";
 
 // DeviceRoom's relay through real hibernatable WebSockets: what a client is
 // told when the host's socket goes away or is replaced.
@@ -33,10 +34,12 @@ const join = async (stub: DurableObjectStub, role: "host" | "client", connId?: s
       const bytes = new Uint8Array(data instanceof Blob ? await data.arrayBuffer() : (data as ArrayBuffer));
       const { header, payload } = decodeDeviceFrame(bytes);
       frames.push({ header, text: new TextDecoder().decode(payload) });
+      bump();
     });
   });
   ws.addEventListener("close", (event) => {
     closed = event.code;
+    bump();
   });
   ws.accept();
   return {
@@ -54,6 +57,18 @@ const hostSockets = async (stub: DurableObjectStub): Promise<number> => {
   return ((await response.json()) as { hostSockets: number }).hostSockets;
 };
 
+/**
+ * Until the room lists `n` host sockets: a /status round trip per check, as
+ * no test socket sees the room drop a closed one. No budget decides a pass;
+ * the limit only names a check that never comes true.
+ */
+const hostSocketsReach = async (stub: DurableObjectStub, n: number): Promise<void> => {
+  const limit = Date.now() + 10_000;
+  let now = await hostSockets(stub);
+  while (now !== n && Date.now() < limit) now = await hostSockets(stub);
+  expect(now).toBe(n);
+};
+
 const relayErrors = (frames: Frame[]) =>
   frames.filter((f) => f.header.k === " relay").map((f) => (JSON.parse(f.text) as { error: string }).error);
 
@@ -64,11 +79,13 @@ describe("DeviceRoom relay", () => {
     const client = await join(stub, "client", "c1");
 
     client.send({ s: "rpc", k: "rpc" }, "ping-1");
-    await vi.waitFor(() => expect(host.frames).toHaveLength(1));
+    await until(() => host.frames.length >= 1);
+    expect(host.frames).toHaveLength(1);
     expect(host.frames[0]).toEqual({ header: { s: "rpc", k: "rpc", from: "c1" }, text: "ping-1" });
 
     host.send({ s: "rpc", k: "rpc", to: "c1" }, "pong-1");
-    await vi.waitFor(() => expect(client.frames).toHaveLength(1));
+    await until(() => client.frames.length >= 1);
+    expect(client.frames).toHaveLength(1);
     expect(client.frames[0]).toEqual({ header: { s: "rpc", k: "rpc" }, text: "pong-1" });
   });
 
@@ -81,21 +98,30 @@ describe("DeviceRoom relay", () => {
     const first = await join(stub, "host");
     const client = await join(stub, "client", "c1");
     client.send({ s: "rpc", k: "rpcx" }, "sealed-for-the-first-session");
-    await vi.waitFor(() => expect(first.frames).toHaveLength(1));
+    await until(() => first.frames.length >= 1);
+    expect(first.frames).toHaveLength(1);
     expect(relayErrors(client.frames)).toEqual([]);
 
     const second = await join(stub, "host");
 
-    await vi.waitFor(() => expect(relayErrors(client.frames)).toEqual(["host_closed"]));
-    await vi.waitFor(() => expect(first.closeCode()).toBe(4409));
+    await until(() => relayErrors(client.frames).length >= 1);
+    expect(relayErrors(client.frames)).toEqual(["host_closed"]);
+    await until(() => first.closeCode() !== undefined);
+    expect(first.closeCode()).toBe(4409);
     // The superseded socket closing announces nothing more: a link dialed to
-    // the successor meanwhile must not be knocked off.
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    // the successor meanwhile must not be knocked off. Barrier, not a wait:
+    // the room no longer lists the superseded socket (its close is handled),
+    // and a frame the new host sends the client after that reaches it after
+    // anything that close sent it (one socket out, in order).
+    await hostSocketsReach(stub, 1);
+    second.send({ s: "rpc", k: "rpc", to: "c1" }, "after-the-close");
+    await until(() => client.frames.some((f) => f.text === "after-the-close"));
     expect(relayErrors(client.frames)).toEqual(["host_closed"]);
 
     // The same client socket (as a redial would) now reaches the new host.
     client.send({ s: "noise", k: "noise" }, "hello-again");
-    await vi.waitFor(() => expect(second.frames).toHaveLength(1));
+    await until(() => second.frames.length >= 1);
+    expect(second.frames).toHaveLength(1);
     expect(second.frames[0]!.header.from).toBe("c1");
   });
 
@@ -105,12 +131,13 @@ describe("DeviceRoom relay", () => {
     // no host socket exists.
     const claim = await join(stub, "host");
     claim.close();
-    await vi.waitFor(async () => expect(await hostSockets(stub)).toBe(0));
+    await hostSocketsReach(stub, 0);
 
     const client = await join(stub, "client", "c1");
     const host = await join(stub, "host");
     client.send({ s: "rpc", k: "rpc" }, "first-call");
-    await vi.waitFor(() => expect(host.frames).toHaveLength(1));
+    await until(() => host.frames.length >= 1);
+    expect(host.frames).toHaveLength(1);
     expect(relayErrors(client.frames)).toEqual([]);
   });
 
@@ -120,9 +147,11 @@ describe("DeviceRoom relay", () => {
     const client = await join(stub, "client", "c1");
 
     host.close();
-    await vi.waitFor(() => expect(relayErrors(client.frames)).toEqual(["host_closed"]));
+    await until(() => relayErrors(client.frames).length >= 1);
+    expect(relayErrors(client.frames)).toEqual(["host_closed"]);
 
     client.send({ s: "rpc", k: "rpc" }, "anyone?");
-    await vi.waitFor(() => expect(relayErrors(client.frames)).toEqual(["host_closed", "host_offline"]));
+    await until(() => relayErrors(client.frames).length >= 2);
+    expect(relayErrors(client.frames)).toEqual(["host_closed", "host_offline"]);
   });
 });
