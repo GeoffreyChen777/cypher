@@ -163,6 +163,10 @@ struct WorkspaceHostInner {
     /// heartbeat of one that never left.
     presence_alive: Mutex<std::collections::HashSet<String>>,
     relay_probe_backoff: Mutex<std::collections::HashMap<String, RelayProbeRetry>>,
+    /// Test seam: runs when a row edit has been asked for, before the
+    /// registry lock is taken (where the old read-then-write code read).
+    #[cfg(test)]
+    edit_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     relay_probe_wake: Arc<tokio::sync::Notify>,
     /// Called with a device id when its presence heartbeats resume — wired to
     /// `LinkCache::reset_cooldown` so a peer that comes back is dialed
@@ -255,6 +259,8 @@ impl WorkspaceHost {
                 trust_hook: Mutex::new(None),
                 e2e_hook: Mutex::new(None),
                 presence_watch: Mutex::new(PresenceWatch::default()),
+                #[cfg(test)]
+                edit_hook: Mutex::new(None),
             }),
         };
         // Persist immediately: after this boot the migration source is never
@@ -555,7 +561,14 @@ impl WorkspaceHost {
             Some(cwd) => Some(self.space_for_path(cwd)?),
             None => None,
         };
-        self.mutate(|doc| doc.claim_chat(chat_id, cwd, space_id.as_deref(), Utc::now()));
+        // Checked again under the write's lock: a row created meanwhile (the
+        // run command's own create) is never claimed over.
+        self.mutate(|doc| -> Result<(), cypher_doc::DocError> {
+            if doc.chat(chat_id)?.is_none() {
+                doc.claim_chat(chat_id, cwd, space_id.as_deref(), Utc::now());
+            }
+            Ok(())
+        })?;
         Ok(())
     }
 

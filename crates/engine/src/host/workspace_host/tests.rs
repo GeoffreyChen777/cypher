@@ -621,3 +621,36 @@ fn the_latest_snapshot_is_stored_for_a_later_subscriber() {
     super::publish_if_changed(&tx, vec!["fresh".to_string()]);
     assert_eq!(*tx.subscribe().borrow(), vec!["fresh".to_string()]);
 }
+
+/// F2-2 (docs/development/flaky-tests.md): a row edit keeps a write that
+/// landed between the caller's request and the edit. The old code read the
+/// row, edited the copy and wrote the whole copy back in a second step, so a
+/// rename landing between the two was replaced by the stale title.
+#[tokio::test]
+async fn a_row_edit_keeps_a_write_that_landed_before_it() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let host = open_host(dir.path(), "local-device", false);
+    host.create_chat("c", None, Some("local-device"), None, None)
+        .unwrap();
+    let other = host.clone();
+    let fired = AtomicBool::new(false);
+    host.set_edit_hook(Arc::new(move || {
+        if !fired.swap(true, Ordering::SeqCst) {
+            assert!(other.rename_chat("c", "Named meanwhile").unwrap());
+        }
+    }));
+
+    assert!(
+        host.set_chat_activity("c", Some(1_700_000_000_000), None)
+            .unwrap()
+    );
+
+    let chat = host.chat("c").unwrap().unwrap();
+    assert_eq!(chat.title.as_deref(), Some("Named meanwhile"));
+    assert_eq!(
+        chat.last_message_at.map(|at| at.timestamp_millis()),
+        Some(1_700_000_000_000)
+    );
+}
