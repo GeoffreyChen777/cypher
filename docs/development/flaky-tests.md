@@ -813,8 +813,11 @@ tree; each reason was read off the code around the call.
 `-test-iterations` on the command line only, never in CI config):
 `WorkspaceDiffWebTests` (18 tests) × 20, `NavigationChromeTests` (2) × 20,
 `ChatRoomCatchUpTests` (7) × 20: **540 of 540 passed**
-(`target/ios-no-flakes/iter20.log`). The other touched classes and the full
-`CypherTests` run are recorded in the step's report.
+(`target/ios-no-flakes/iter20.log`). F3-6's classes × 20 —
+`NotificationNavigationTests` (4), `ContextRecoveryTests` (9), `BotDemoTests`
+(10), `SessionWindowTests` (6), `ComposerTextInputTests` (6),
+`ComposerDraftTests` (4): **780 of 780 passed** (`iter20b.log`). Full
+`CypherTests` once: **887 tests, 0 failures** (`full.log`).
 
 ## Guards (step 4)
 
@@ -840,3 +843,13 @@ tree; each reason was read off the code around the call.
   waiting for highlighted rows": it waits for the worker's **cache** count
   (`cachedFiles > 0`), not for highlighted rows in the DOM; that proxy is the
   reason the fix only narrowed the race.
+- Step 3 (iOS): F3-4's suggested fix ("drive the give-up from the test clock,
+  the backoff on `clock`") does not apply: the checkpoint fetch retries with no
+  backoff on any clock; the CI failure was an 11 s process stall against a
+  Date-based 10 s poll that never re-checked. F3-7's suggestion (turn animation
+  off) would remove what those tests test; kept. F3-2's mechanism did not
+  reproduce locally under four injected interleavings; the fix rests on
+  SwiftUI's own warning present in all four CI logs. The F3-1 brief placed the
+  rows' replacement on "highlighting arrives"; more precisely any forced render
+  rebuilds them (`innerHTML`), and a virtualized view applies the highlight a
+  frame or more after the worker's cache holds it.
