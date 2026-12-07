@@ -306,14 +306,25 @@ with `-test-iterations` locally only, never in CI).
     its pipe. No product race found: the sleeps covered fakes and timers, and
     `sendAndWait` registers for the reply before it queues the steer.
   - Edge: `device-room` (the superseded socket's close: wait until the room no
-    longer lists it, then a host→client frame as the marker), `e2e-chat-room`
+    longer lists it, then a host→client frame as the marker; and its 12
+    `vi.waitFor`, whose 1 s default budget failed 1 of 20 runs under load,
+    now wait on the sockets' frames and closes), `e2e-chat-room`
     (a fourth presence as the marker), `trust-e2e` (a `probe` on the trust-only
     socket as the marker), `trust-room` (its own poll loop gone; the retry
     test awaits the push's `waitUntil` instead of polling SQL).
-  - Evidence: each converted file 20× in a row, 0 failures, with the machine
-    at load average 14–86 (the Rust session building); the Edge workerd files
-    20× as a set; `npm --prefix pi-runtime test` and `npm --prefix apps/edge
-    test`/`typecheck` once each.
+    `hostSocketsReach` in `device-room` checks the room's `/status` once per
+    round trip (no test socket sees the room drop a closed socket); a 10 s
+    limit only names a count never reached.
+  - Evidence: each converted pi-runtime file 20× in a row, 0 failures, with the
+    machine at load average 14–86 (the Rust session building); the nine
+    claude-driver/tools/features files as 4 parallel copies, green; the two
+    process tests of `cypher-permissions` 20× by name (the file takes ~2 min)
+    and the whole file once. `npm --prefix pi-runtime test`: 644/644. Edge: the
+    four workerd files 20× as a set: first 2/20 failed at load ~80 (one
+    `vi.waitFor` 1 s budget, one vitest 5 s per-test timeout), then, with
+    `device-room`'s `vi.waitFor` converted, 0/20 and 3 parallel copies green;
+    `npm --prefix apps/edge test` (456 unit + 140 workerd) and `typecheck`
+    green; `node --check` on every changed `.mjs`.
   - Allowlist (step 4's starting list; it can only shrink):
     - `pi-runtime/test-support/waits.mjs:28`, `apps/edge/test/workerd/e2e-support.ts:45`:
       the failure limit of `until` (30 s / 10 s). It never decides a passing
@@ -340,7 +351,7 @@ with `-test-iterations` locally only, never in CI).
     `await tick()` (setImmediate) counting in `claude-driver/driver.test.mjs`
     (22) and `tools/subagent-host.test.mjs` (20) is turn-counting, not time,
     but brittle to any added await; Edge's `vi.waitFor` has a 1 s default
-    budget; and under this machine's load several unrelated Edge workerd tests
+    budget (now gone from the workerd tests); and under this machine's load several Edge workerd tests
     (canary-dump, orphan-sweep, trust-room vectors) hit vitest's 5 s per-test
     timeout, differently on each run — CI's runners have not shown it, but it
     is the same kind of wall-clock budget.
