@@ -247,11 +247,41 @@ with `-test-iterations` locally only, never in CI).
   `read(...)` → edit → `mutate(upsert…)` in `host/workspace_host/` and the bot
   stores, move the read into the mutate closure. Regression: one injected
   interleaving test for the shared helper.
+
+  *Fix & evidence (step 2).* The audit of `host/workspace_host/` found two
+  whole-row writers from a stale read (`set_chat_activity`, `set_chat_host`) and
+  three check-absent-then-create writers (`promote_side_chat`,
+  `create_fork_chat`, `claim_chat`). Bot work rows are read and written under
+  `edit_work`'s rows lock, which every local writer goes through; the other
+  bot stores were **not** audited in this step. The shared helper `WorkspaceHost::edit_chat` reads,
+  edits and upserts in one `mutate`; the three creators check inside theirs.
+  Regression `host::workspace_host::tests::a_row_edit_keeps_a_write_that_landed_before_it`
+  (a `cfg(test)` hook renames the chat between the edit request and the edit):
+  with the old read-then-write body it failed 1/1 (`left: None`,
+  `right: Some("Named meanwhile")`); with the fix it passes. Commit `8ad40311`.
 - **F2-3 Proxy waits in engine tests.** `28bfd8f0` fixed one; find the rest:
   every `wait_for(..)` followed by an `assert!` on a different field written by
   a later step. Rule: wait for the asserted condition itself. Also make
   `support::wait_for` failures print the last observed value (`wait_for_some`
   with a `Debug` probe), so a CI failure explains itself.
+
+  *Fix & evidence (step 2).* Found by listing every `wait_for*` in
+  `crates/engine/tests/it` followed within six lines by an `assert` on state
+  read afresh (54 candidates), then reading the product's write order for each.
+  Confirmed proxies, all converted to waits on the asserted condition: the bot
+  host writes a work/approval row and *then* logs its activity
+  (`bots/work/host.rs` settle/stop/level change, `bots/work.rs` approvals): 6
+  asserts in `bots/work.rs` and `bots/work/plan_level.rs`; the network pull
+  stores the question and *then* acknowledges the ask: 3 asserts in
+  `bots/network.rs` — `a_push_room_is_pulled_on_nudges_not_every_minute`
+  **failed this way in this step's own first full run** (`both acknowledged`,
+  left 1, right 0); `turns/e2e.rs` status after an applied interrupt command
+  and after a completed entry (2); `bots/routines.rs` the replaced manual
+  session's removal (1); `turns/commands_table.rs` the stored level after the
+  notice (1). Left as they were: asserts that something *still* holds (they
+  are F2-4's class) and asserts written by the same write as the waited value.
+  `support::wait_until`/`wait_eq` print the last value on timeout;
+  `wait_for`/`wait_for_some` print how long they waited. Commit `66be0926`.
 - **F2-4 Sleep-then-assert-absence.** Replace each "sleep N ms then assert nothing
   happened" in `crates/engine/tests/it/{turns/turn_quiesce,bots/work,bots/network,
   bots/routines}.rs`, `crates/sync/src/chat_client/tests*.rs`,
@@ -260,20 +290,55 @@ with `-test-iterations` locally only, never in CI).
   product timer is a tokio timer) or an explicit "processed up to X" barrier
   (wait until the engine has handled the later marker event, then assert the
   absence). Count before/after from `target/flakes/audit-rust-sleep-tests.txt`.
+
+  *Status (step 2): not converted.* Step 2's time went to the product races
+  (F2-1, F2-6, F2-2) and the proxy waits (F2-3); the only sleep removed is the
+  titling test's 400 ms (F2-1). Every Rust test sleep that remains is listed,
+  with its reason, in [Remaining Rust test sleeps](#remaining-rust-test-sleeps)
+  below, for step 4's allowlist.
 - **F2-5 Shared process state.** Move `CYPHER_GITHUB_CLIENT_ID` in
   `crates/engine/src/git/github/tests.rs:561-576` to an injected config (the
   engine lib tests share one process); check fixed ports and fixed temp names
   from `audit-ports.txt` / `audit-fixed-paths.txt` and make them ephemeral /
   `tempfile`.
+
+  *Fix (step 2).* `GithubConfig::detect_with(lookup)`; the test injects its
+  values, `detect()` reads the real environment. No `set_var`/`remove_var` is
+  left in the engine (lib or `it`). Remaining process-env writers:
+  `crates/env/src/lib.rs` tests (one key per test; Rust's `std::env` lock
+  serialises them and the crate links no C code reading the environment) and
+  `crates/harness/tests/shell_env_resolution.rs` (a single-test binary). Ports:
+  every Rust test binds port 0; the one fixed port in the audit is the product's
+  OAuth callback (`auth.rs:940`), which tests replace with port 0. Fixed temp
+  names: the only real one was `cypher-reap-test-<pid>` in
+  `crates/harness/src/claude/reap.rs` (now a `tempdir`); the other audit hits
+  are string literals, never touched on disk. Commit `a233ce81`.
 - **F2-6 Known open product gaps from PR #67.** `delete_routine`: a run queued
   but not started, and a delete issued on a non-host device; `RunLoop::finish`
   calls `remove_run` then an unguarded `set_status(final)` (a new run dispatched
   between them is marked Idle). Each: injected-interleaving test, then the fix.
+
+  *Fix & evidence (step 2), `RunLoop::finish` only.* Each dispatch claims the
+  chat's status row for its run (`Inner::status_owners`); a run's final status
+  is written only while it still owns the row, checked under the `statuses`
+  lock that the claim also takes. (Holding the runs lock across `set_status`
+  would invert the existing runs → held → statuses lock order.) Regression
+  `turns::run_handover::a_run_dispatched_while_the_last_one_finishes_keeps_its_status`
+  (a test-only finish hook holds the first run between its removal and its
+  final status while a second run is dispatched): with the ownership check
+  disabled it failed 3/3 (`left: Some(Idle)`, `right: Some(Working)`); with
+  it, 20/20 pass. Commit `a700eeb9`. **Not done:** the two `delete_routine`
+  gaps (a queued run not yet started; a delete issued on a non-host device):
+  no injected test or fix yet.
 - **F2-7 Hand-rolled rigs and waits.** Fold the 23 local `wait_*` helpers and the
   `rig`/`assemble` fixtures that skip `support::test_engine` into the shared
   support (one budget, one diagnostic format, nightly-pass hold, interrupt-ends-
   stream). Custom `impl Harness` fixtures (session_forks, session_migration,
   device_routing, context_recovery) get the interrupt-ends-stream behaviour.
+
+  *Status (step 2): not done.* `support` gained `wait_until`/`wait_eq` (one
+  budget, the last value in the failure); the local helpers still exist and are
+  marked "poll interval of a bounded wait loop" in the list below.
 - **F2-8 pi-runtime and Edge timers.** 49 `setTimeout`/sleeps in
   `pi-runtime/**/*.test.mjs` and 5 in `apps/edge/test/workerd/`: replace waits for
   "long enough" with awaiting the event or `node:test` mock timers
@@ -361,6 +426,210 @@ with `-test-iterations` locally only, never in CI).
 
   *Fix (step 2).* Done: `--no-fail-fast` on both `cargo test` lines; the stage
   still fails when any binary fails.
+
+#### Remaining Rust test sleeps
+
+Every `sleep(` call in Rust test code (files under `tests/`, `tests.rs`, and
+`#[cfg(test)]` modules) at the end of step 2, 2026-12-07: **170** (step 1's
+audit counted 179 matching lines including comments and the inline modules).
+Reasons: *legitimate* ones may stay on the allowlist; *convert* and *not yet
+converted* ones are the list that has to shrink. Generated by scanning the
+tree; each reason was read off the code around the call.
+
+**paused clock (virtual time; legitimate)** — 24
+
+- `crates/engine/src/device_trust/tests.rs:170` — paused clock (start_paused): advances virtual time
+- `crates/engine/src/device_trust/tests.rs:512` — paused clock (callers are start_paused): lets spawned tasks run
+- `crates/engine/src/device_trust/tests.rs:523` — paused clock (start_paused): advances virtual time
+- `crates/engine/src/device_trust/tests.rs:530` — paused clock (start_paused): advances virtual time
+- `crates/engine/src/device_trust/tests.rs:540` — paused clock (start_paused): advances virtual time
+- `crates/engine/src/device_trust/tests.rs:542` — paused clock (start_paused): advances virtual time
+- `crates/engine/src/device_trust/tests.rs:544` — paused clock (start_paused): advances virtual time
+- `crates/engine/src/device_trust/tests.rs:546` — paused clock (start_paused): advances virtual time
+- `crates/engine/src/device_trust/tests.rs:556` — paused clock (start_paused): advances virtual time
+- `crates/engine/src/device_trust/tests.rs:559` — paused clock (start_paused): advances virtual time
+- `crates/engine/src/device_trust/tests.rs:561` — paused clock (start_paused): advances virtual time
+- `crates/engine/src/device_trust/tests.rs:564` — paused clock (start_paused): advances virtual time
+- `crates/engine/src/device_trust/tests.rs:575` — paused clock (start_paused): advances virtual time
+- `crates/engine/src/device_trust/tests.rs:578` — paused clock (start_paused): advances virtual time
+- `crates/engine/src/device_trust/tests.rs:589` — paused clock (start_paused): advances virtual time
+- `crates/engine/src/device_trust/tests.rs:597` — paused clock (start_paused): advances virtual time
+- `crates/sync/src/chat_client/tests.rs:528` — paused clock (start_paused): advances virtual time
+- `crates/sync/src/chat_client/tests.rs:548` — paused clock (start_paused): advances virtual time
+- `crates/sync/src/chat_client/tests.rs:561` — paused clock (start_paused): advances virtual time
+- `crates/sync/src/chat_client/tests.rs:627` — paused clock (start_paused): advances virtual time
+- `crates/sync/src/chat_client/tests.rs:637` — paused clock (start_paused): advances virtual time
+- `crates/sync/src/chat_client/tests.rs:1458` — paused clock (start_paused): advances virtual time
+- `crates/sync/src/chat_client/tests/sealed.rs:164` — paused clock (start_paused): advances virtual time
+- `crates/sync/src/chat_client/tests/sealed.rs:209` — paused clock (start_paused): advances virtual time
+
+**poll interval of a bounded wait loop (legitimate interval; local helpers fold into `support` in F2-7)** — 45
+
+- `crates/engine/src/device_trust/tests.rs:71` — poll interval of a bounded wait loop
+- `crates/engine/src/git/github/tests.rs:201` — poll interval of a bounded wait loop
+- `crates/engine/src/host/doc_host.rs:1421` — poll interval of a bounded wait loop
+- `crates/engine/tests/it/bots/memory.rs:116` — poll interval of a bounded wait loop
+- `crates/engine/tests/it/bots/memory.rs:918` — poll interval of a bounded wait loop
+- `crates/engine/tests/it/bots/memory.rs:1027` — poll interval of a bounded wait loop
+- `crates/engine/tests/it/bots/memory.rs:1563` — poll interval of a bounded wait loop
+- `crates/engine/tests/it/bots/routines.rs:1170` — poll interval of a bounded wait loop
+- `crates/engine/tests/it/bots/topics.rs:1935` — poll interval of a bounded wait loop
+- `crates/engine/tests/it/bots/work.rs:1941` — poll interval of a bounded wait loop
+- `crates/engine/tests/it/e2e/encrypted_chats.rs:281` — poll interval of a bounded wait loop
+- `crates/engine/tests/it/repos/diff_sync_churn.rs:36` — poll interval of a bounded wait loop
+- `crates/engine/tests/it/repos/diff_sync_churn.rs:56` — poll interval of a bounded wait loop
+- `crates/engine/tests/it/sessions/session_migration.rs:284` — poll interval of a bounded wait loop
+- `crates/engine/tests/it/support.rs:471` — poll interval of a bounded wait loop
+- `crates/engine/tests/it/support.rs:487` — poll interval of a bounded wait loop
+- `crates/engine/tests/it/support.rs:510` — poll interval of a bounded wait loop
+- `crates/engine/tests/it/support.rs:556` — poll interval of a bounded wait loop
+- `crates/engine/tests/it/support/e2e_edge.rs:506` — the mock Edge proxy polls its delay line (2 ms tick of a fake)
+- `crates/engine/tests/it/sync/device_routing.rs:97` — poll interval of a bounded wait loop
+- `crates/engine/tests/it/sync/device_routing.rs:261` — poll interval of a bounded wait loop
+- `crates/engine/tests/it/sync/device_routing.rs:355` — poll interval of a bounded wait loop
+- `crates/engine/tests/it/sync/device_routing.rs:720` — poll interval of a bounded wait loop
+- `crates/engine/tests/it/sync/local_first.rs:416` — poll interval of a bounded wait loop
+- `crates/engine/tests/it/sync/local_first.rs:538` — poll interval of a bounded wait loop
+- `crates/engine/tests/it/sync/local_first.rs:581` — poll interval of a bounded wait loop
+- `crates/engine/tests/it/turns/crash_outbox_recovery.rs:193` — poll interval of a bounded wait loop
+- `crates/engine/tests/it/turns/e2e.rs:1851` — poll interval of a bounded wait loop
+- `crates/harness/src/claude/reap.rs:317` — poll interval waiting for a killed process group to go (bounded loop)
+- `crates/harness/tests/claude.rs:574` — poll interval of a bounded wait loop
+- `crates/rpc/tests/device_room.rs:346` — poll interval of a bounded wait loop
+- `crates/rpc/tests/device_room.rs:705` — poll interval of a bounded wait loop
+- `crates/rpc/tests/device_room.rs:1160` — poll interval of a bounded wait loop
+- `crates/rpc/tests/device_room.rs:1366` — poll interval of a bounded wait loop
+- `crates/sync/src/chat_client/tests.rs:179` — poll interval of a bounded wait loop
+- `crates/sync/src/chat_client/tests.rs:1747` — poll interval of a bounded wait loop
+- `crates/sync/src/chat_client/tests.rs:1793` — poll interval of a bounded wait loop
+- `crates/sync/src/chat_client/tests/recovery.rs:335` — poll interval of a bounded wait loop
+- `crates/sync/src/chat_client/tests/recovery.rs:346` — poll interval of a bounded wait loop
+- `crates/sync/tests/common/mod.rs:60` — poll interval of a bounded wait loop
+- `crates/ui/src/composer/send.rs:1982` — poll interval of a bounded wait loop
+- `crates/ui/src/settings/setup.rs:460` — poll interval of a bounded wait loop
+- `crates/ui/src/transcript/scroll/tests.rs:105` — frame pacing of a GPUI test loop (16 ms frame), bounded
+- `crates/ui/src/transcript/scroll/tests.rs:440` — frame pacing of a GPUI test loop (16 ms frame) next to advance_clock
+- `crates/update/src/tests.rs:611` — poll interval while a child process starts (bounded loop)
+
+**simulated slow or late peer/agent inside a fake (legitimate)** — 9
+
+- `crates/engine/src/host/doc_host/cache.rs:162` — a fake probe is slow while a lock is held (simulated slow call)
+- `crates/engine/src/registry.rs:1178` — a fake harness answers `models()` late (simulated slow peer)
+- `crates/engine/tests/it/sync/workspace_sync.rs:42` — scripted harness streams with a configured delay (simulated slow agent)
+- `crates/engine/tests/it/turns/e2e.rs:104` — scripted harness streams with a configured delay (simulated slow agent)
+- `crates/engine/tests/it/turns/e2e.rs:1303` — the harness asks its question a moment after starting (simulated agent timing)
+- `crates/engine/tests/it/turns/e2e.rs:2064` — the harness finishes its turn later (simulated slow agent)
+- `crates/engine/tests/it/turns/lost_runs.rs:104` — the harness child dies 2 s into the turn (simulated crash timing)
+- `crates/ui/src/shell/tests.rs:985` — the fake engine releases its IPC listener late (simulated slow shutdown)
+- `crates/ui/src/shell/tests.rs:1331` — the fake engine releases its lock late (simulated slow shutdown)
+
+**moves the wall clock for timestamps (convert: injected clock)** — 3
+
+- `crates/doc/src/registry/tests.rs:1133` — moves the wall clock so the next HLC stamp is later (convert: injected clock)
+- `crates/doc/src/registry/tests.rs:2209` — moves the wall clock so the next HLC stamp is later (convert: injected clock)
+- `crates/doc/src/registry/tests.rs:2213` — moves the wall clock so the next HLC stamp is later (convert: injected clock)
+
+**live test against a real service, `#[ignore]`d (legitimate)** — 5
+
+- `crates/engine/tests/it/e2e/live_edge.rs:305` — #[ignore]d live test against a real Edge: waits for remote persistence
+- `crates/engine/tests/it/e2e/live_edge.rs:308` — #[ignore]d live test against a real Edge: waits for remote persistence
+- `crates/engine/tests/it/e2e/live_edge.rs:396` — #[ignore]d live test against a real Edge: waits for remote persistence
+- `crates/engine/tests/it/e2e/live_edge.rs:464` — #[ignore]d live test against a real Edge: waits for remote persistence
+- `crates/rpc/tests/device_room.rs:811` — #[ignore]d live Edge relay test: poll interval while dialing
+
+**real time past a product timer (convert: paused clock)** — 9
+
+- `crates/engine/tests/it/bots/network.rs:1034` — counts pulls in a real-time window of the poll cadence (convert: paused clock)
+- `crates/engine/tests/it/turns/turn_quiesce.rs:119` — real time past the quiesce watchdog window (product timer; convert: paused clock)
+- `crates/engine/tests/it/turns/turn_quiesce.rs:316` — real time past the quiesce watchdog window (product timer; convert: paused clock)
+- `crates/engine/tests/it/turns/turn_quiesce.rs:357` — real time past the quiesce watchdog window (product timer; convert: paused clock)
+- `crates/engine/tests/it/turns/turn_quiesce.rs:402` — real time past the quiesce watchdog window (product timer; convert: paused clock)
+- `crates/rpc/tests/device_room.rs:623` — real time past the dial cooldown (product timer; convert: paused clock)
+- `crates/sync/tests/registry_transport.rs:346` — real time past the dial hedge (product timer; convert: paused clock)
+- `crates/sync/tests/registry_transport.rs:391` — real time past the 1.5 s hedge (convert: paused clock)
+- `crates/sync/tests/registry_transport.rs:416` — real time past the dial hedge (convert: paused clock)
+
+**sleep-then-assert-absence (not yet converted)** — 55
+
+- `crates/engine/tests/it/bots/agents.rs:617` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/bots/file_roots.rs:605` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/bots/network.rs:987` — settle, then counts pulls over a quiet window (not yet converted)
+- `crates/engine/tests/it/bots/network.rs:989` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/bots/network.rs:1008` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/bots/network.rs:1020` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/bots/network.rs:1032` — settle, then counts pulls over a quiet window (not yet converted)
+- `crates/engine/tests/it/bots/routines.rs:1077` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/bots/work.rs:770` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/bots/work.rs:1179` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/bots/work.rs:1486` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/bots/work.rs:1565` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/bots/work/plan_level.rs:308` — asserts the level did not change yet (not yet converted)
+- `crates/engine/tests/it/e2e/conversion.rs:457` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/e2e/encrypted_chats.rs:593` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/repos/turn_changes.rs:231` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/sessions/session_forks.rs:1490` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/subagents/child_bridge.rs:1338` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/subagents/subagent_status.rs:575` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/subagents/subagent_status.rs:722` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/sync/auth.rs:456` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/sync/local_first.rs:665` — asserts the Edge got no request after shutdown (not yet converted)
+- `crates/engine/tests/it/sync/local_profiles.rs:512` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/sync/workspace_sync.rs:405` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/sync/workspace_sync.rs:576` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/turns/claude_native.rs:253` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/turns/claude_native_phase3.rs:964` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/turns/context_recovery.rs:403` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/turns/context_recovery.rs:458` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/turns/goals.rs:305` — `settle()`: lets nothing happen for 600 ms before absence asserts (not yet converted)
+- `crates/engine/tests/it/turns/goals.rs:1052` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/turns/lost_runs.rs:735` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/turns/queue_first_attachments.rs:120` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/turns/queue_first_attachments.rs:429` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/turns/queue_first_attachments.rs:486` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/turns/restart_resume.rs:633` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/turns/steer_ledger.rs:172` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/turns/turn_quiesce.rs:245` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/turns/turn_quiesce.rs:327` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/turns/turn_quiesce.rs:425` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/turns/turn_quiesce.rs:501` — sleep then assert nothing happened (not yet converted)
+- `crates/engine/tests/it/turns/turn_quiesce.rs:654` — sleep then assert nothing happened (not yet converted)
+- `crates/sync/tests/registry_client.rs:179` — sleep then assert nothing happened (not yet converted)
+- `crates/sync/tests/registry_client.rs:306` — sleep then assert nothing happened (not yet converted)
+- `crates/sync/tests/registry_client.rs:527` — sleep then assert nothing happened (not yet converted)
+- `crates/sync/tests/registry_edge.rs:149` — sleep then assert nothing happened (not yet converted)
+- `crates/sync/tests/registry_transport.rs:143` — sleep then assert nothing happened (not yet converted)
+- `crates/sync/tests/registry_transport.rs:367` — real time past the dial hedge, then asserts no pull (convert: paused clock)
+- `crates/sync/tests/registry_transport.rs:385` — asserts no pull before the 1.5 s hedge on real time (convert: paused clock)
+- `crates/sync/tests/registry_transport.rs:397` — asserts no second pull after the hedge on real time (convert: paused clock)
+- `crates/update/src/tests.rs:97` — asserts the cooldown holds (not yet converted)
+- `crates/update/src/tests.rs:117` — asserts no release poll after an auth rotation (not yet converted)
+- `crates/update/src/tests.rs:132` — asserts no further fetch (not yet converted)
+- `crates/update/src/tests.rs:156` — asserts no further fetch (not yet converted)
+- `crates/update/src/tests.rs:178` — asserts the fetch count (not yet converted)
+
+**settle before the next step (not yet converted)** — 20
+
+- `crates/engine/tests/it/bots/routines.rs:809` — 5 ms so the next run gets a later millisecond timestamp (convert: injected clock)
+- `crates/engine/tests/it/bots/routines.rs:864` — 5 ms so the next run gets a later millisecond timestamp (convert: injected clock)
+- `crates/engine/tests/it/bots/routines.rs:1012` — 5 ms so the next run gets a later millisecond timestamp (convert: injected clock)
+- `crates/engine/tests/it/bots/work.rs:848` — lets the hand-over land before the next command (not yet converted)
+- `crates/engine/tests/it/bots/work.rs:891` — a spawned task stops the work 300 ms into a long wait (simulated owner timing)
+- `crates/engine/tests/it/e2e/conversion.rs:155` — lets the stopped engine release its store before the restart (convert: wait for shutdown)
+- `crates/engine/tests/it/repos/diff_sync_churn.rs:103` — settle before the next step (not yet converted)
+- `crates/engine/tests/it/repos/diff_sync_churn.rs:164` — settle before the next step (not yet converted)
+- `crates/engine/tests/it/turns/chat_permission_level.rs:167` — settle before waiting for park (likely unnecessary; not yet converted)
+- `crates/engine/tests/it/turns/follow_up_attachments.rs:134` — settle before waiting for park (likely unnecessary; not yet converted)
+- `crates/engine/tests/it/turns/model_switch.rs:114` — settle before waiting for park (likely unnecessary; not yet converted)
+- `crates/harness/tests/claude.rs:216` — lets the driver answer before the steer is dropped (not yet converted)
+- `crates/harness/tests/claude.rs:823` — lets the recorded group start before the sweep (not yet converted)
+- `crates/harness/tests/claude.rs:1079` — lets the level frame reach the driver (not yet converted)
+- `crates/harness/tests/pi.rs:3121` — lets the probe start before invalidating (not yet converted: needs a probe-started signal)
+- `crates/rpc/src/lib.rs:1334` — waits for the server to close the idle connection (convert: wait for the close)
+- `crates/rpc/tests/device_room.rs:480` — lets the rotated token reach the link (convert: wait for the rotation)
+- `crates/sync/src/chat_client/tests/recovery.rs:342` — settle before the next step (not yet converted)
+- `crates/sync/tests/registry_transport.rs:128` — settle before the next step (not yet converted)
+- `crates/ui/src/state/tests.rs:342` — lets the old engine go before the restart (not yet converted)
+
 
 ### Step 3 — iOS (apps/ios, including DiffRenderer)
 
@@ -539,6 +808,13 @@ with `-test-iterations` locally only, never in CI).
   What made them flaky was how they waited, fixed in F3-2/F3-6: waits are on
   UIKit's own state (`transitionCoordinator == nil`, controller count) plus a
   frame boundary before the next path write, never a time.
+
+*Step 3 proof runs* (local, iPhone 17 / iOS 27.2 simulator, Xcode 27.2,
+`-test-iterations` on the command line only, never in CI config):
+`WorkspaceDiffWebTests` (18 tests) × 20, `NavigationChromeTests` (2) × 20,
+`ChatRoomCatchUpTests` (7) × 20: **540 of 540 passed**
+(`target/ios-no-flakes/iter20.log`). The other touched classes and the full
+`CypherTests` run are recorded in the step's report.
 
 ## Guards (step 4)
 

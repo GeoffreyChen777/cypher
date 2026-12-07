@@ -95,7 +95,7 @@ final class ComposerTextInputTests: XCTestCase {
         // A parent render with stale text must not reset the active IME/caret.
         host.rootView = ComposerTextInput(text: .constant("stale"), focus: focus, editorID: "ime", enabled: true)
             .frame(width: 300, height: 100)
-        try await Task.sleep(for: .milliseconds(100))
+        await nextFrames()
         host.view.layoutIfNeeded()
         XCTAssertTrue(editor(host.view) === view)
         XCTAssertEqual(view.text, "拼")
