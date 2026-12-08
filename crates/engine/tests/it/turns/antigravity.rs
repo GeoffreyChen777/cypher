@@ -549,3 +549,24 @@ async fn a_row_rewritten_without_the_switch_keeps_the_chat_on_antigravity() {
     assert_eq!(config.model, None);
     assert_eq!(chat.runtime.as_deref(), Some("antigravity"));
 }
+
+/// §Q8 again, from the other side: a peer chat sent with an explicit agy
+/// pick (any client's) still runs on Pi and never becomes an Antigravity
+/// chat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_question_picked_on_antigravity_runs_on_pi() {
+    let rig = rig();
+    rig.create_chat("c-peer2", "pi", "openai/gpt-6").await;
+    let mut row = rig.chat("c-peer2");
+    row.bot = Some(cypher_proto::BotChat::new(
+        "bot-2",
+        cypher_proto::BotOrigin::Peer,
+    ));
+    rig.core.workspace.import_chat_row(&row).unwrap();
+    rig.send("c-peer2", "m-1", agy_send("m-1"));
+    let (harness, _) = rig.nth_run(0).await;
+    assert_eq!(harness, HarnessId::Pi);
+    let chat = rig.chat("c-peer2");
+    assert_eq!(chat.config.unwrap().harness, HarnessId::Pi);
+    assert_ne!(chat.runtime.as_deref(), Some("antigravity"));
+}
