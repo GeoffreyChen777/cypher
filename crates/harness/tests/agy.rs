@@ -1,0 +1,450 @@
+//! AgyHarness against the scripted driver in
+//! `tests/fixtures/fake-agy-driver.sh` (no Node, no agy): every driver line
+//! of protocol/vectors/agy-acp-v1.json replayed through a run, the start
+//! config's agy keys, the sign-in and plugin refusals, the probe driver
+//! (`listModels`, `signIn`, `signOut`), and the entitlement guard (§Q8).
+
+mod common;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use futures::StreamExt;
+use serde_json::Value;
+
+use common::{controls_answering, dones, request};
+use cypher_harness::agy::probe::ProbeReply;
+use cypher_harness::agy::{self, AgyHarness};
+use cypher_harness::{BotRunEnv, Harness, HarnessError, RunHostContext, RunProfile};
+use cypher_proto::{
+    AgentEvent, BotOrigin, DoneStatus, HarnessId, NoticeLevel, ReasoningLevel, SandboxLevel,
+};
+
+struct Rig {
+    dir: tempfile::TempDir,
+    harness: AgyHarness,
+}
+
+fn vectors(name: &str) -> Value {
+    let path = format!(
+        "{}/../../protocol/vectors/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap()
+}
+
+/// The permission kinds the vector's `requests` rows use that
+/// `cypher_proto::PermissionPromptKind` (`escalate|access|network|tool`) and
+/// every shipped client reject: a file ask is `access`. Recorded in
+/// docs/design/antigravity.md §7 for the driver; the replay maps them.
+const NOT_A_KIND: [&str; 2] = ["write", "read"];
+
+fn with_known_kinds(mut line: Value) -> Value {
+    if let Some(questions) = line.get_mut("questions").and_then(Value::as_array_mut) {
+        for question in questions {
+            if let Some(kind) = question.pointer_mut("/permission/kind")
+                && NOT_A_KIND.contains(&kind.as_str().unwrap_or(""))
+            {
+                *kind = Value::String("access".into());
+            }
+        }
+    }
+    line
+}
+
+#[test]
+fn the_vectors_write_and_read_kinds_are_not_permission_kinds() {
+    let root = vectors("agy-acp-v1.json");
+    let mut refused = 0;
+    for case in root["requests"].as_array().unwrap() {
+        for line in case["lines"].as_array().unwrap() {
+            let raw = cypher_harness::claude::wire::decode_frame(line.clone());
+            let kind = line
+                .pointer("/questions/0/permission/kind")
+                .and_then(Value::as_str);
+            if kind.is_some_and(|kind| NOT_A_KIND.contains(&kind)) {
+                assert!(raw.is_err(), "{line}");
+                refused += 1;
+            } else {
+                assert!(raw.is_ok(), "{line}");
+            }
+            assert!(
+                cypher_harness::claude::wire::decode_frame(with_known_kinds(line.clone())).is_ok()
+            );
+        }
+    }
+    assert_eq!(refused, 2);
+}
+
+/// The driver lines one replayed turn prints, in the vector file's order:
+/// the session start, every update and request case, then the plain
+/// `end_turn` turn (its Done ends the turn).
+fn replay_lines() -> Vec<Value> {
+    let root = vectors("agy-acp-v1.json");
+    let mut lines = Vec::new();
+    for section in ["handshake", "updates", "requests"] {
+        for case in root[section].as_array().unwrap() {
+            lines.extend(
+                case["lines"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .cloned()
+                    .map(with_known_kinds),
+            );
+        }
+    }
+    lines.extend(
+        root["turns"][0]["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .cloned(),
+    );
+    lines
+}
+
+impl Rig {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("driver.log");
+        let lines = dir.path().join("lines.jsonl");
+        let text: String = replay_lines()
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect();
+        std::fs::write(&lines, text).unwrap();
+        // A stand-in agy binary (never run by the fake driver).
+        let agy_bin = dir.path().join("agy");
+        std::fs::write(&agy_bin, "#!/bin/sh\necho 1.5.25\n").unwrap();
+        let harness = AgyHarness::new(dir.path().join("state"))
+            .with_command(
+                common::fixture("fake-agy-driver.sh"),
+                vec![log.display().to_string(), lines.display().to_string()],
+            )
+            .with_agent_dir(dir.path().join("agent"))
+            .with_agy(Some(agy_bin))
+            .with_graces(
+                Duration::from_millis(300),
+                Duration::from_millis(300),
+                Duration::from_millis(500),
+            );
+        Self { dir, harness }
+    }
+
+    fn frames_of(&self, kind: &str) -> Vec<Value> {
+        std::fs::read_to_string(self.dir.path().join("driver.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|frame| frame["type"] == kind)
+            .collect()
+    }
+}
+
+fn host(chat: &str) -> RunHostContext {
+    RunHostContext {
+        chat_id: Some(chat.into()),
+        task_id: Some(format!("chat:{chat}")),
+        ..Default::default()
+    }
+}
+
+async fn collect(harness: &AgyHarness, prompt: &str, chat: &str) -> Vec<AgentEvent> {
+    let (mut controls, steer, _token) = controls_answering("Allow once");
+    controls.host = host(chat);
+    drop(steer);
+    let mut req = request(prompt, Some("antigravity/gemini-4-hydrogen"));
+    req.reasoning = Some(ReasoningLevel::Minimal);
+    let stream = harness.run(req, controls).await.expect("run starts");
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        stream.map(|r| r.expect("stream event")).collect::<Vec<_>>(),
+    )
+    .await
+    .expect("run finished in time")
+}
+
+#[tokio::test]
+async fn every_vector_line_replays_through_a_run() {
+    let rig = Rig::new();
+    let (mut controls, steer, _token) = controls_answering("Allow once");
+    controls.host = host("chat-agy");
+    let stream = rig
+        .harness
+        .run(request("scenario:replay", None), controls)
+        .await
+        .expect("run starts");
+    let mut stream = Box::pin(stream);
+    let mut events = Vec::new();
+    while let Some(event) = tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("an event in time")
+    {
+        let event = event.expect("stream event");
+        let done = matches!(event, AgentEvent::Done { .. });
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    let expected: Vec<AgentEvent> = replay_lines()
+        .iter()
+        .filter(|line| line["type"] == "event")
+        .map(|line| serde_json::from_value(line["event"].clone()).unwrap())
+        .collect();
+    assert!(expected.len() >= 15, "{}", expected.len());
+    assert_eq!(events, expected);
+    assert!(matches!(
+        events.first(),
+        Some(AgentEvent::SessionStarted {
+            harness: HarnessId::Antigravity,
+            ..
+        })
+    ));
+    assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
+    // Each owner dialog (`policyAsk`) is answered by its request id while
+    // the driver stays parked.
+    let mut answered: Vec<String> = Vec::new();
+    for _ in 0..100 {
+        answered = rig
+            .frames_of("answer")
+            .iter()
+            .map(|frame| frame["requestId"].as_str().unwrap().to_owned())
+            .collect();
+        if answered.len() >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    answered.sort();
+    assert_eq!(answered, vec!["ask-1", "ask-2", "ask-3"]);
+    drop(steer);
+    while stream.next().await.is_some() {}
+    assert_eq!(rig.frames_of("close").len(), 1);
+}
+
+#[tokio::test]
+async fn the_start_frame_carries_the_agy_keys() {
+    let rig = Rig::new();
+    let events = collect(&rig.harness, "scenario:none", "chat-start").await;
+    assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
+    let start = rig.frames_of("start").remove(0);
+    let config = &start["config"];
+    assert_eq!(config["model"], "gemini-4-hydrogen");
+    // Cypher's Minimal is agy's `low` (§Q5).
+    assert_eq!(config["reasoning"], "low");
+    assert_eq!(config["sandbox"], "workspace-write");
+    assert_eq!(config["peerRun"], false);
+    assert_eq!(config["forkFrom"], Value::Null);
+    assert_eq!(config["nativeCommands"], serde_json::json!(["compact"]));
+    assert!(config["agyPath"].as_str().unwrap().ends_with("/agy"));
+    // Claude-only keys are not sent.
+    for key in ["fastMode", "configDir", "resumeSessionAt", "forkSession"] {
+        assert!(config.get(key).is_none(), "{key}");
+    }
+    let send = rig.frames_of("send").remove(0);
+    assert_eq!(send["text"], "scenario:none");
+}
+
+#[test]
+fn a_fork_sends_fork_from_instead_of_resume() {
+    let rig = Rig::new();
+    let mut req = request("hi", None);
+    req.resume = Some("parent-session".into());
+    let fork = RunHostContext {
+        native_fork: Some(cypher_harness::NativeFork::default()),
+        ..host("chat-fork")
+    };
+    let frame = rig.harness.start_frame(&req, &fork).unwrap();
+    assert_eq!(frame["config"]["forkFrom"], "parent-session");
+    assert_eq!(frame["config"]["resume"], Value::Null);
+    let frame = rig.harness.start_frame(&req, &host("chat-resume")).unwrap();
+    assert_eq!(frame["config"]["resume"], "parent-session");
+    assert_eq!(frame["config"]["forkFrom"], Value::Null);
+}
+
+#[test]
+fn effort_maps_onto_agys_thought_levels() {
+    use ReasoningLevel::*;
+    let cases = [
+        (Minimal, "low"),
+        (Low, "low"),
+        (Medium, "medium"),
+        (High, "high"),
+        (XHigh, "xhigh"),
+        (Max, "xhigh"),
+        (Ultra, "xhigh"),
+        (Ultracode, "xhigh"),
+        (Ultrathink, "xhigh"),
+    ];
+    for (level, want) in cases {
+        assert_eq!(agy::agy_level(level), want, "{level:?}");
+    }
+    assert_eq!(agy::agy_model(Some("antigravity/x")).as_deref(), Some("x"));
+    assert_eq!(agy::agy_model(Some("x")).as_deref(), Some("x"));
+    assert_eq!(agy::agy_model(Some("  ")), None);
+}
+
+#[tokio::test]
+async fn signed_out_and_a_stale_plugin_end_the_turn_with_fixed_texts() {
+    let rig = Rig::new();
+    for (scenario, text) in [
+        ("scenario:signedout", agy::AGY_NEEDS_SIGN_IN),
+        ("scenario:plugin", agy::AGY_RECONNECT),
+    ] {
+        let events = collect(&rig.harness, scenario, "chat-refused").await;
+        assert_eq!(
+            events,
+            vec![
+                AgentEvent::Notice {
+                    level: NoticeLevel::Warning,
+                    text: text.to_owned()
+                },
+                AgentEvent::Done {
+                    status: DoneStatus::Errored,
+                    result: None,
+                    error: Some(text.to_owned()),
+                    session_id: None,
+                }
+            ],
+            "{scenario}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_crash_mid_turn_is_an_error_with_the_stderr_tail() {
+    let rig = Rig::new();
+    let events = collect(&rig.harness, "scenario:crash", "chat-crash").await;
+    let done = dones(&events);
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].0, DoneStatus::Errored);
+    assert!(
+        done[0].1.as_deref().unwrap().contains("agy exited: boom"),
+        "{done:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_probe_driver_lists_models_and_signs_in_and_out() {
+    let rig = Rig::new();
+    let models = rig.harness.models().await.unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "gemini-4-hydrogen");
+    assert_eq!(models[0].label, "Gemini 4 Hydrogen");
+    assert_eq!(
+        models[0].reasoning_levels,
+        vec![
+            ReasoningLevel::Low,
+            ReasoningLevel::Medium,
+            ReasoningLevel::High,
+            ReasoningLevel::XHigh
+        ]
+    );
+    assert_eq!(
+        models[0].description.as_deref(),
+        Some("Antigravity · free-tier")
+    );
+    let probe = rig.frames_of("listModels").remove(0);
+    assert!(probe["agyPath"].as_str().unwrap().ends_with("/agy"));
+    // Cached: no second probe.
+    rig.harness.models().await.unwrap();
+    assert_eq!(rig.frames_of("listModels").len(), 1);
+
+    let reply = rig.harness.sign_in("oauth-personal").await.unwrap();
+    assert_eq!(reply.signed_in(), Some(true));
+    assert_eq!(rig.frames_of("signIn")[0]["method"], "oauth-personal");
+    let reply = rig.harness.sign_out().await.unwrap();
+    assert!(matches!(
+        reply,
+        ProbeReply::Auth {
+            signed_in: false,
+            ..
+        }
+    ));
+    // Signing in or out drops the cached list.
+    rig.harness.models().await.unwrap();
+    assert_eq!(rig.frames_of("listModels").len(), 2);
+}
+
+#[tokio::test]
+async fn a_signed_out_agy_lists_no_models_and_says_so() {
+    let rig = Rig::new();
+    // The fake driver answers a probe from a `signed-out` cwd as agy does
+    // when no one is signed in.
+    let reply = rig.harness.list_models("/tmp/signed-out").await.unwrap();
+    assert_eq!(
+        reply,
+        ProbeReply::Auth {
+            signed_in: false,
+            methods: vec![
+                "oauth-personal".into(),
+                "oauth-business".into(),
+                "gemini-api-key".into(),
+                "agent-platform".into()
+            ]
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_peer_question_never_reaches_agy() {
+    let rig = Rig::new();
+    let (mut controls, _steer, _token) = controls_answering("x");
+    controls.host = RunHostContext {
+        profile: RunProfile::Bot(BotRunEnv {
+            bot_id: "bot-1".into(),
+            origin: BotOrigin::Peer,
+            tools: vec!["read".into()],
+            system_prompt: "answer".into(),
+            workspace_roots: Vec::new(),
+        }),
+        ..host("chat-peer")
+    };
+    let Err(err) = rig.harness.run(request("hi", None), controls).await else {
+        panic!("a peer run started");
+    };
+    assert!(matches!(err, HarnessError::Unsupported(ref text) if text == agy::PEER_REFUSED));
+    // Nothing was spawned.
+    assert!(rig.frames_of("start").is_empty());
+    // The owner's own bot thread is the owner's entitlement.
+    let owner = RunHostContext {
+        profile: RunProfile::Bot(BotRunEnv {
+            bot_id: "bot-1".into(),
+            origin: BotOrigin::Owner,
+            tools: vec!["read".into()],
+            system_prompt: "work".into(),
+            workspace_roots: Vec::new(),
+        }),
+        ..host("chat-owner")
+    };
+    assert!(!agy::is_peer_run(&owner));
+    let frame = rig
+        .harness
+        .start_frame(&request("hi", None), &owner)
+        .unwrap();
+    assert_eq!(frame["config"]["peerRun"], false);
+}
+
+#[test]
+fn the_harness_names_itself_and_its_commands() {
+    let rig = Rig::new();
+    assert_eq!(rig.harness.id(), HarnessId::Antigravity);
+    assert_eq!(rig.harness.display_name(), "Antigravity");
+    assert!(rig.harness.installed());
+    assert_eq!(rig.harness.reasoning_levels(), &agy::AGY_LEVELS);
+    let commands = futures::executor::block_on(rig.harness.commands()).unwrap();
+    assert_eq!(
+        commands.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        vec!["compact"]
+    );
+    // Without a driver in the Runtime the harness is not installed.
+    let bare = AgyHarness::new(PathBuf::from("/nonexistent")).with_runtime(
+        PathBuf::from("/nonexistent/rt"),
+        PathBuf::from("/nonexistent/a"),
+    );
+    assert!(!bare.installed());
+    assert!(bare.plugin_bundle().unwrap().ends_with("rt/agy-plugin"));
+    let _ = SandboxLevel::ReadOnly;
+}

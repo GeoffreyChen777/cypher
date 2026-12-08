@@ -1,0 +1,231 @@
+//! The Antigravity driver's start config and the model/effort mapping
+//! (docs/design/antigravity.md §4, §Q5). Every other frame is the Claude
+//! driver's ([`crate::claude::wire`]).
+
+use serde_json::{Map, Value, json};
+
+use cypher_proto::{Model, ReasoningLevel, SandboxLevel};
+
+/// The levels agy's `thought_level` offers, as Cypher's (§Q5).
+pub const AGY_LEVELS: [ReasoningLevel; 4] = [
+    ReasoningLevel::Low,
+    ReasoningLevel::Medium,
+    ReasoningLevel::High,
+    ReasoningLevel::XHigh,
+];
+
+/// The model id prefix a client may put on an agy model (`antigravity/<id>`);
+/// the driver is given the bare id.
+pub const MODEL_PREFIX: &str = "antigravity/";
+
+/// Cypher's effort as agy's `thought_level` (§Q5): `Minimal` is `low`; `Max`,
+/// `Ultra` and the legacy levels are `xhigh` (ACP offers no `max`).
+pub fn agy_level(level: ReasoningLevel) -> &'static str {
+    match level {
+        ReasoningLevel::Minimal | ReasoningLevel::Low => "low",
+        ReasoningLevel::Medium => "medium",
+        ReasoningLevel::High => "high",
+        ReasoningLevel::XHigh
+        | ReasoningLevel::Max
+        | ReasoningLevel::Ultra
+        | ReasoningLevel::Ultracode
+        | ReasoningLevel::Ultrathink => "xhigh",
+    }
+}
+
+/// agy's `thought_level` value as Cypher's level (unknown: none).
+pub fn cypher_level(level: &str) -> Option<ReasoningLevel> {
+    match level {
+        "minimal" | "low" => Some(ReasoningLevel::Low),
+        "medium" => Some(ReasoningLevel::Medium),
+        "high" => Some(ReasoningLevel::High),
+        "xhigh" | "max" => Some(ReasoningLevel::XHigh),
+        _ => None,
+    }
+}
+
+/// The agy model a pick names: `antigravity/<id>` or a bare id; blank: none
+/// (agy's own default).
+pub fn agy_model(model: Option<&str>) -> Option<String> {
+    let model = model?.trim();
+    let model = model.strip_prefix(MODEL_PREFIX).unwrap_or(model);
+    (!model.is_empty()).then(|| model.to_owned())
+}
+
+/// The model catalogue from an `agyModels` frame
+/// (`{models:[{id,name,levels}], current, tier}`): one row per agy model,
+/// under its bare id, with the levels agy offers for it.
+pub fn models_from_frame(frame: &Value) -> Vec<Model> {
+    let tier = frame.get("tier").and_then(Value::as_str);
+    frame
+        .get("models")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|model| {
+            let id = model.get("id").and_then(Value::as_str)?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let mut levels: Vec<ReasoningLevel> = model
+                .get("levels")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter_map(cypher_level)
+                .collect();
+            levels.sort();
+            levels.dedup();
+            Some(Model {
+                id: id.to_owned(),
+                label: model
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or(id)
+                    .to_owned(),
+                description: Some(match tier {
+                    Some(tier) => format!("Antigravity · {tier}"),
+                    None => "Antigravity".to_owned(),
+                }),
+                reasoning_levels: levels,
+                options: Vec::new(),
+            })
+        })
+        .collect()
+}
+
+/// The `start` frame of an Antigravity run (camelCase; Claude-only keys are
+/// absent, agy-only keys per design §4).
+#[derive(Debug, Clone)]
+pub struct StartConfig {
+    pub cwd: String,
+    pub model: Option<String>,
+    /// agy's `thought_level` value ([`agy_level`]).
+    pub reasoning: Option<&'static str>,
+    pub sandbox: SandboxLevel,
+    pub resume: Option<String>,
+    /// The agy session to `session/fork` from (a fork's first run).
+    pub fork_from: Option<String>,
+    /// A locked profile's Cypher tools (Pi names); `None`: the chat's set.
+    pub tools: Option<Vec<String>>,
+    pub persist_session: bool,
+    pub append_system_prompt: Option<String>,
+    pub mcp_servers: Map<String, Value>,
+    pub bot_tools_module: Option<String>,
+    pub memory_tools_module: Option<String>,
+    pub chat_rendering_module: Option<String>,
+    /// The owner's agy (Rust's detection).
+    pub agy_path: String,
+    /// Always false for a run that reaches a driver (§Q8; the harness
+    /// refuses a peer run before spawning); the driver refuses `true`.
+    pub peer_run: bool,
+}
+
+impl StartConfig {
+    pub fn frame(&self) -> Value {
+        json!({
+            "type": "start",
+            "config": {
+                "cwd": self.cwd,
+                "model": self.model,
+                "reasoning": self.reasoning,
+                "sandbox": self.sandbox,
+                "resume": self.resume,
+                "forkFrom": self.fork_from,
+                "tools": self.tools,
+                "persistSession": self.persist_session,
+                "appendSystemPrompt": self.append_system_prompt,
+                "mcpServers": self.mcp_servers,
+                "botToolsModule": self.bot_tools_module,
+                "memoryToolsModule": self.memory_tools_module,
+                "chatRenderingModule": self.chat_rendering_module,
+                "agyPath": self.agy_path,
+                "peerRun": self.peer_run,
+                "nativeCommands": super::AGY_COMMANDS,
+            }
+        })
+    }
+}
+
+/// `listModels {cwd}`: the probe driver's catalogue request.
+pub fn list_models_frame(cwd: &str) -> Value {
+    json!({ "type": "listModels", "cwd": cwd })
+}
+
+/// `signIn {method}`: ACP `authenticate` through the probe driver (the
+/// headless fallback; agy opens the browser itself).
+pub fn sign_in_frame(method: &str) -> Value {
+    json!({ "type": "signIn", "method": method })
+}
+
+/// `signOut`: ACP `logout` through the probe driver.
+pub fn sign_out_frame() -> Value {
+    json!({ "type": "signOut" })
+}
+
+/// The `tool-kinds-v1.json` table for `runtime: "agy"`: agy's own tools by
+/// their recorded input names, `mcp_cypher_<tool>` as the Pi tool `<tool>`,
+/// `mcp_<server>_<tool>` of an owner's MCP server (`mcp_servers`, longest
+/// name first) as that server's tool with agy's `toolSummary` dropped, and
+/// everything else `Unknown`. As for Claude, the DRIVER maps live events;
+/// this is the Rust half of the same table (the parity check).
+pub fn agy_typed_call(name: &str, input: &Value, mcp_servers: &[String]) -> cypher_proto::ToolCall {
+    use cypher_proto::ToolCall;
+    let arg = |key: &str| -> Option<String> {
+        input
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    if let Some(bare) = name.strip_prefix("mcp_cypher_") {
+        return crate::pi::typed_call(bare, input, mcp_servers);
+    }
+    if let Some(rest) = name.strip_prefix("mcp_") {
+        let mut servers: Vec<&String> = mcp_servers.iter().collect();
+        servers.sort_by_key(|server| std::cmp::Reverse(server.len()));
+        for server in servers {
+            if let Some(tool) = rest
+                .strip_prefix(server.as_str())
+                .and_then(|tail| tail.strip_prefix('_'))
+                .filter(|tool| !tool.is_empty())
+            {
+                let input = match input {
+                    Value::Object(map) => Value::Object(
+                        map.iter()
+                            .filter(|(key, _)| key.as_str() != "toolSummary")
+                            .map(|(key, value)| (key.clone(), value.clone()))
+                            .collect(),
+                    ),
+                    other => other.clone(),
+                };
+                return ToolCall::Mcp {
+                    server: server.clone(),
+                    tool: tool.to_owned(),
+                    input: Some(input),
+                };
+            }
+        }
+    }
+    match name {
+        "run_command" if arg("CommandLine").is_some() => ToolCall::Exec {
+            command: arg("CommandLine").unwrap_or_default(),
+        },
+        "read_file" if arg("Path").is_some() => ToolCall::ReadFile {
+            path: arg("Path").unwrap_or_default(),
+        },
+        "write_file" if arg("Path").is_some() => ToolCall::WriteFile {
+            path: arg("Path").unwrap_or_default(),
+            content: input
+                .get("Content")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        },
+        _ => ToolCall::Unknown {
+            name: name.to_owned(),
+            input: Some(input.clone()),
+        },
+    }
+}

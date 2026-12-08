@@ -352,6 +352,7 @@ pub trait Harness: Send + Sync {
     }
 }
 
+pub mod agy;
 pub mod claude;
 pub mod mock;
 pub mod pi;
