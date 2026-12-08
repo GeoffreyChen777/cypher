@@ -10,6 +10,10 @@ use cypher_proto::{CommandChoice, CommandKind, HarnessId, SlashCommand};
 pub enum Runtime {
     Pi,
     Claude,
+    /// Antigravity (docs/design/antigravity.md §Q6). Not yet a column of
+    /// `commands-v1.json` (the clients' vector); its rows are pinned by
+    /// this crate's tests.
+    Agy,
 }
 
 impl Runtime {
@@ -19,6 +23,7 @@ impl Runtime {
         match harness {
             HarnessId::Pi => Some(Self::Pi),
             HarnessId::ClaudeCode => Some(Self::Claude),
+            HarnessId::Antigravity => Some(Self::Agy),
             _ => None,
         }
     }
@@ -27,6 +32,7 @@ impl Runtime {
         match self {
             Self::Pi => "pi",
             Self::Claude => "claude",
+            Self::Agy => "agy",
         }
     }
 }
@@ -106,6 +112,7 @@ pub struct CommandDef {
     pub client_note: Option<&'static str>,
     pub pi: Run,
     pub claude: Run,
+    pub agy: Run,
 }
 
 impl CommandDef {
@@ -113,6 +120,7 @@ impl CommandDef {
         match runtime {
             Runtime::Pi => self.pi,
             Runtime::Claude => self.claude,
+            Runtime::Agy => self.agy,
         }
     }
 
@@ -226,6 +234,9 @@ pub const PERMISSIONS: [ChoiceDef; 3] = [
 
 const PROVIDER: [ChoiceDef; 1] = [choice("add", "Add a provider in Settings")];
 
+/// Class 3 on Antigravity until ported (docs/design/antigravity.md §Q6).
+const NOT_ON_AGY_YET: &str = "Not on Antigravity chats yet";
+
 const OPENS_ON_THE_DESKTOP: &str = "Opens on the desktop";
 
 /// Why `/topic` is greyed outside a workspace's own chat
@@ -255,6 +266,7 @@ pub const TABLE: &[CommandDef] = &[
         client_note: None,
         pi: Run::Runtime("compact"),
         claude: Run::Runtime("compact"),
+        agy: Run::Runtime("compact"),
     },
     CommandDef {
         name: "export-html",
@@ -269,6 +281,7 @@ pub const TABLE: &[CommandDef] = &[
         client_note: None,
         pi: Run::Runtime("export-html"),
         claude: Run::Unavailable("Export runs in Pi chats only"),
+        agy: Run::Unavailable("Export runs in Pi chats only"),
     },
     CommandDef {
         name: "explain",
@@ -284,6 +297,7 @@ pub const TABLE: &[CommandDef] = &[
         pi: Run::Runtime("explain"),
         // The Claude driver runs the app's explain.ts (commands.md §1.2).
         claude: Run::Runtime("explain"),
+        agy: Run::Unavailable(NOT_ON_AGY_YET),
     },
     CommandDef {
         name: "memory",
@@ -298,6 +312,7 @@ pub const TABLE: &[CommandDef] = &[
         client_note: Some(OPENS_ON_THE_DESKTOP),
         pi: Run::Client { pass: false },
         claude: Run::Client { pass: false },
+        agy: Run::Client { pass: false },
     },
     CommandDef {
         name: "topic",
@@ -314,6 +329,7 @@ pub const TABLE: &[CommandDef] = &[
         // (docs/design/workspace-segments.md §3.2).
         pi: Run::Engine,
         claude: Run::Engine,
+        agy: Run::Engine,
     },
     CommandDef {
         name: "permissions",
@@ -328,6 +344,7 @@ pub const TABLE: &[CommandDef] = &[
         client_note: None,
         pi: Run::Engine,
         claude: Run::Engine,
+        agy: Run::Engine,
     },
     CommandDef {
         name: "goal",
@@ -344,6 +361,7 @@ pub const TABLE: &[CommandDef] = &[
         // host whose Runtime lacks the goal tools, Pi's pi-goal still does.
         pi: Run::Engine,
         claude: Run::Engine,
+        agy: Run::Engine,
     },
     CommandDef {
         name: "fast",
@@ -358,6 +376,7 @@ pub const TABLE: &[CommandDef] = &[
         client_note: None,
         pi: Run::Shared,
         claude: Run::Shared,
+        agy: Run::Unavailable("Fast mode is for Claude chats"),
     },
     CommandDef {
         name: "scripts",
@@ -373,6 +392,7 @@ pub const TABLE: &[CommandDef] = &[
         pi: Run::Runtime("codemode"),
         // Cypher's `codemode` tool on the Claude driver (tools/codemode.ts).
         claude: Run::Runtime("codemode"),
+        agy: Run::Unavailable(NOT_ON_AGY_YET),
     },
     CommandDef {
         name: "orchestrate",
@@ -387,6 +407,7 @@ pub const TABLE: &[CommandDef] = &[
         client_note: None,
         pi: Run::Shared,
         claude: Run::Shared,
+        agy: Run::Shared,
     },
     CommandDef {
         name: "subagents",
@@ -401,6 +422,7 @@ pub const TABLE: &[CommandDef] = &[
         client_note: None,
         pi: Run::Shared,
         claude: Run::Shared,
+        agy: Run::Shared,
     },
     CommandDef {
         name: "subagent-status",
@@ -415,6 +437,7 @@ pub const TABLE: &[CommandDef] = &[
         client_note: None,
         pi: Run::Shared,
         claude: Run::Shared,
+        agy: Run::Shared,
     },
     CommandDef {
         name: "subagent-retry",
@@ -429,6 +452,7 @@ pub const TABLE: &[CommandDef] = &[
         client_note: None,
         pi: Run::Shared,
         claude: Run::Shared,
+        agy: Run::Shared,
     },
     CommandDef {
         name: "subagent-config",
@@ -443,6 +467,7 @@ pub const TABLE: &[CommandDef] = &[
         client_note: None,
         pi: Run::Runtime("subagent-config"),
         claude: Run::Unavailable("Subagent settings open from a Pi chat or Settings → Agents"),
+        agy: Run::Unavailable("Subagent settings open from a Pi chat or Settings → Agents"),
     },
     CommandDef {
         name: "provider",
@@ -457,6 +482,7 @@ pub const TABLE: &[CommandDef] = &[
         client_note: Some(OPENS_SETTINGS),
         pi: Run::Client { pass: true },
         claude: Run::Client { pass: false },
+        agy: Run::Client { pass: false },
     },
     CommandDef {
         name: "login",
@@ -471,6 +497,7 @@ pub const TABLE: &[CommandDef] = &[
         client_note: Some(OPENS_SETTINGS),
         pi: Run::Client { pass: true },
         claude: Run::Client { pass: false },
+        agy: Run::Client { pass: false },
     },
     CommandDef {
         name: "logout",
@@ -485,6 +512,7 @@ pub const TABLE: &[CommandDef] = &[
         client_note: Some(OPENS_SETTINGS),
         pi: Run::Client { pass: true },
         claude: Run::Client { pass: false },
+        agy: Run::Client { pass: false },
     },
 ];
 

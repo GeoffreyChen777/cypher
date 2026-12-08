@@ -122,7 +122,7 @@ pub fn command_of(prompt: &str) -> Option<(&'static table::CommandDef, &str)> {
 /// change the chat, so only a person's message may run one).
 pub fn engine_command_name(prompt: &str) -> Option<&'static str> {
     let (def, _) = command_of(prompt)?;
-    [Runtime::Pi, Runtime::Claude]
+    [Runtime::Pi, Runtime::Claude, Runtime::Agy]
         .into_iter()
         .any(|runtime| def.run_on(runtime) == Run::Engine)
         .then_some(def.name)
@@ -217,5 +217,64 @@ mod tests {
         assert_eq!(row("goal").unavailable, None);
         assert_eq!(row("permissions").unavailable, None);
         assert_eq!(row("memory").unavailable, None);
+    }
+
+    /// docs/design/antigravity.md §Q6: agy's own `/compact` (class 2),
+    /// Cypher's engine and shared commands (class 1), and what isn't on
+    /// Antigravity yet (class 3). agy's other commands are never listed;
+    /// the driver refuses them when typed.
+    #[test]
+    fn the_antigravity_column_follows_the_design() {
+        use Runtime::Agy;
+        assert_eq!(Runtime::of(cypher_proto::HarnessId::Antigravity), Some(Agy));
+        let class = |name: &str| table::find(name).unwrap().class_on(Agy);
+        assert_eq!(class("compact"), 2);
+        for name in [
+            "goal",
+            "permissions",
+            "topic",
+            "memory",
+            "orchestrate",
+            "subagents",
+            "subagent-status",
+            "subagent-retry",
+            "provider",
+            "login",
+            "logout",
+        ] {
+            assert_eq!(class(name), 1, "{name}");
+        }
+        for name in [
+            "fast",
+            "explain",
+            "scripts",
+            "export-html",
+            "subagent-config",
+        ] {
+            assert_eq!(class(name), 3, "{name}");
+        }
+        assert_eq!(route(Agy, "/compact focus"), Route::Runtime);
+        assert!(matches!(route(Agy, "/fast on"), Route::Unavailable(_)));
+        assert!(matches!(
+            route(Agy, "/goal ship it"),
+            Route::Engine(EngineCommand::Goal(_))
+        ));
+        // Not a table row: to the driver, which refuses agy's own commands.
+        assert_eq!(route(Agy, "/schedule daily"), Route::Runtime);
+        let listed = vec![SlashCommand {
+            name: "compact".into(),
+            description: "Compact the conversation context (Antigravity built-in)".into(),
+            ..Default::default()
+        }];
+        let rows = table_listing(Agy, &listed, None, &[]);
+        assert_eq!(rows.len(), TABLE.len(), "no private rows");
+        let compact = rows.iter().find(|row| row.name == "compact").unwrap();
+        assert_eq!(compact.run.as_deref(), Some("agy:compact"));
+        assert_eq!(compact.unavailable, None);
+        let fast = rows.iter().find(|row| row.name == "fast").unwrap();
+        assert_eq!(
+            fast.unavailable.as_deref(),
+            Some("Fast mode is for Claude chats")
+        );
     }
 }
