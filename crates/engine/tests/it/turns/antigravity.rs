@@ -80,6 +80,12 @@ impl Rig {
             .await
             .expect("createChat");
         self.core.workspace.rename_chat(chat, "Titled").unwrap();
+        self.set_config(chat, harness, model).await;
+    }
+
+    /// A client's `setChatConfig`, as a picker that writes its pick to the
+    /// row straight away sends it.
+    async fn set_config(&self, chat: &str, harness: &str, model: &str) {
         self.client
             .call(
                 cypher_rpc::methods::MUTATE,
@@ -173,6 +179,8 @@ async fn an_old_clients_send_runs_an_antigravity_chat_on_antigravity() {
     assert_eq!(request.resume.as_deref(), Some("sess-Antigravity"));
     let chat = rig.chat("c-agy");
     assert_eq!(chat.config.unwrap().harness, HarnessId::Antigravity);
+    // A chat created as an Antigravity chat carries the marker too.
+    assert_eq!(chat.runtime.as_deref(), Some("antigravity"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -438,4 +446,106 @@ async fn a_rewind_restarts_agy_fresh_with_the_kept_transcript() {
     );
     assert!(request.prompt.contains("first"));
     assert!(!request.prompt.contains("second"));
+}
+
+/// A client that writes its pick to the row before the send (an older
+/// picker, or a third client) can't hide a hand-off: the host decides on
+/// the chat's runtime marker, not on its editable config.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pick_written_to_the_row_first_still_hands_a_pi_chat_to_antigravity() {
+    let rig = rig();
+    rig.create_chat("c-row", "pi", "openai/gpt-6").await;
+    rig.send(
+        "c-row",
+        "m-1",
+        RunRequest {
+            harness: Some(HarnessId::Pi),
+            model: Some("openai/gpt-6".into()),
+            ..run_request("remember the word teal")
+        },
+    );
+    assert_eq!(rig.nth_run(0).await.0, HarnessId::Pi);
+    rig.ran_once("c-row").await;
+    support::wait_for_within(
+        || support::complete_assistant_count(&rig.core, "c-row") == 1,
+        "turn 1 settled",
+        Duration::from_secs(20),
+    )
+    .await;
+    rig.set_config("c-row", "antigravity", "gemini-4-hydrogen")
+        .await;
+    rig.send("c-row", "m-2", agy_send("m-2"));
+    let (harness, request) = rig.nth_run(1).await;
+    assert_eq!(harness, HarnessId::Antigravity);
+    // Not Pi's session id: a fresh agy session, briefed.
+    assert_eq!(request.resume, None);
+    assert!(
+        request.prompt.contains("<cypher-handoff>") && request.prompt.contains("teal"),
+        "{}",
+        request.prompt
+    );
+    assert_eq!(rig.chat("c-row").runtime.as_deref(), Some("antigravity"));
+}
+
+/// The same the other way: an Antigravity chat whose row a client already
+/// set to Pi moves on `switchRuntime`, and the agy session it leaves is
+/// kept under agy's key (a later pick of agy resumes it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pick_written_to_the_row_first_still_hands_an_antigravity_chat_to_pi() {
+    let rig = rig();
+    two_turns(&rig, "c-back").await;
+    rig.set_config("c-back", "pi", "openai/gpt-6").await;
+    let mut switch = old_client_send("m-3");
+    switch.model = Some("openai/gpt-6".into());
+    switch
+        .model_options
+        .insert(SWITCH_RUNTIME_OPTION.into(), true.into());
+    rig.send("c-back", "m-3", switch);
+    let (harness, request) = rig.nth_run(2).await;
+    assert_eq!(harness, HarnessId::Pi);
+    assert_eq!(request.resume, None, "never agy's session id on Pi");
+    assert!(
+        request.prompt.contains("<cypher-handoff>"),
+        "{}",
+        request.prompt
+    );
+    assert_eq!(rig.chat("c-back").runtime.as_deref(), Some("pi"));
+    rig.ran_once("c-back").await;
+    support::wait_for_within(
+        || {
+            support::complete_assistant_count(&rig.core, "c-back") == 3
+                && support::status(&rig.core, "c-back")
+                    != Some(cypher_proto::SessionStatus::Working)
+        },
+        "turn 3 settled",
+        Duration::from_secs(20),
+    )
+    .await;
+    // Back to agy: its earlier session resumes, briefed with the Pi turn.
+    rig.send("c-back", "m-4", agy_send("m-4"));
+    let (harness, request) = rig.nth_run(3).await;
+    assert_eq!(harness, HarnessId::Antigravity);
+    assert_eq!(request.resume.as_deref(), Some("sess-Antigravity"));
+    assert!(request.prompt.contains("m-3"), "{}", request.prompt);
+}
+
+/// A row rewritten to Pi without `switchRuntime` (a client that writes its
+/// pick first and sends no flag) leaves the chat on agy, and the host puts
+/// the row back so every client reads where the chat really runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_rewritten_without_the_switch_keeps_the_chat_on_antigravity() {
+    let rig = rig();
+    two_turns(&rig, "c-stay").await;
+    rig.set_config("c-stay", "pi", "openai/gpt-6").await;
+    rig.send("c-stay", "m-3", old_client_send("m-3"));
+    let (harness, request) = rig.nth_run(2).await;
+    assert_eq!(harness, HarnessId::Antigravity);
+    assert_eq!(request.resume.as_deref(), Some("sess-Antigravity"));
+    // agy's default model, never the Pi model the row was given.
+    assert_eq!(request.model, None);
+    let chat = rig.chat("c-stay");
+    let config = chat.config.unwrap();
+    assert_eq!(config.harness, HarnessId::Antigravity);
+    assert_eq!(config.model, None);
+    assert_eq!(chat.runtime.as_deref(), Some("antigravity"));
 }

@@ -52,6 +52,40 @@ pub fn runtime_key(harness: HarnessId) -> &'static str {
     }
 }
 
+/// The harness a chat's conversation lives on: what [`runtime_switch`]
+/// compares a send with. Any client may rewrite the row's `config` before
+/// it sends (a picker that writes its pick straight to the row), so the
+/// config can't say where the chat's session is. The row's runtime marker
+/// does: it is written only by the host, when a chat first runs on (or is
+/// handed off to) Claude, Antigravity or Pi. An unmarked chat with history
+/// ran on Pi (or is a legacy `claude-code` chat, D1); one that never ran
+/// has nothing to hand off, so its config decides where it starts.
+pub fn chat_runtime(chat: &cypher_proto::Chat) -> Option<HarnessId> {
+    match chat.runtime.as_deref() {
+        Some(RUNTIME_CLAUDE) => return Some(HarnessId::ClaudeCode),
+        Some(RUNTIME_AGY) => return Some(HarnessId::Antigravity),
+        Some(RUNTIME_PI) => return Some(HarnessId::Pi),
+        _ => {}
+    }
+    let fresh = chat.harness_session_id.as_deref().is_none_or(str::is_empty);
+    match chat.config.as_ref().map(|config| config.harness) {
+        Some(HarnessId::Antigravity) if !fresh => Some(HarnessId::Pi),
+        other => other,
+    }
+}
+
+/// The runtime key ([`ChatRuntimeState::sessions`]) of the session a chat
+/// leaves on a hand-off ([`chat_runtime`]); `None` for a legacy chat whose
+/// old CLI session no runtime resumes.
+pub fn chat_runtime_key(chat: &cypher_proto::Chat) -> Option<&'static str> {
+    match chat_runtime(chat)? {
+        HarnessId::Pi => Some(RUNTIME_PI),
+        HarnessId::Antigravity => Some(RUNTIME_AGY),
+        HarnessId::ClaudeCode if chat.is_claude_native() => Some(RUNTIME_CLAUDE),
+        _ => None,
+    }
+}
+
 /// A runtime key as the user knows it.
 pub fn runtime_name(key: &str) -> &'static str {
     match key {
@@ -284,7 +318,8 @@ impl RuntimeSwitch {
 }
 
 /// Which switch a send makes. `native`: the row is a native Claude chat;
-/// `row_harness`: the row's harness; `fresh`: the chat has no session yet
+/// `row_harness`: the harness the chat's conversation lives on
+/// ([`chat_runtime`], never the client-editable config); `fresh`: the chat has no session yet
 /// (a first run is routed, never handed off); the request's harness and
 /// model; `switch_requested`: the request's `switchRuntime`
 /// ([`cypher_proto::SWITCH_RUNTIME_OPTION`]). Since phase 4b a
@@ -978,5 +1013,85 @@ mod agy_routing_tests {
             "Continued on Antigravity from the earlier conversation"
         );
         assert_eq!(RuntimeSwitch::ToAgy.target(), (RUNTIME_AGY, Antigravity));
+    }
+}
+
+#[cfg(test)]
+mod chat_runtime_tests {
+    use super::*;
+    use HarnessId::{Antigravity, ClaudeCode, Pi};
+
+    fn chat(harness: &str, runtime: Option<&str>, session: Option<&str>) -> cypher_proto::Chat {
+        serde_json::from_value(serde_json::json!({
+            "id": "c", "deviceId": "d", "title": null, "archived": false, "cwd": null,
+            "branch": null, "checkoutId": null,
+            "config": { "harness": harness, "model": null, "sandbox": "workspace-write" },
+            "lastMessagePreview": null, "lastMessageAt": null,
+            "createdAt": "2026-12-08T00:00:00Z",
+            "harnessSessionId": session, "runtime": runtime,
+        }))
+        .unwrap()
+    }
+
+    /// The marker decides, whatever a client wrote to the config.
+    #[test]
+    fn the_marker_says_where_a_chat_runs_not_its_config() {
+        for config in ["pi", "claude-code", "antigravity"] {
+            let sess = Some("s");
+            assert_eq!(
+                chat_runtime(&chat(config, Some("antigravity"), sess)),
+                Some(Antigravity)
+            );
+            assert_eq!(
+                chat_runtime(&chat(config, Some("claude-sdk"), sess)),
+                Some(ClaudeCode)
+            );
+            assert_eq!(chat_runtime(&chat(config, Some("pi"), sess)), Some(Pi));
+            assert_eq!(
+                chat_runtime_key(&chat(config, Some("antigravity"), sess)),
+                Some(RUNTIME_AGY)
+            );
+            assert_eq!(
+                chat_runtime_key(&chat(config, Some("claude-sdk"), sess)),
+                Some(RUNTIME_CLAUDE)
+            );
+            assert_eq!(
+                chat_runtime_key(&chat(config, Some("pi"), sess)),
+                Some(RUNTIME_PI)
+            );
+        }
+    }
+
+    #[test]
+    fn an_unmarked_chat_ran_on_pi_or_is_legacy() {
+        // History, unmarked: only the host marks an agy chat, so a config
+        // naming agy is a client's pick, not where the session is.
+        assert_eq!(
+            chat_runtime(&chat("antigravity", None, Some("/p.jsonl"))),
+            Some(Pi)
+        );
+        assert_eq!(
+            chat_runtime_key(&chat("antigravity", None, Some("/p.jsonl"))),
+            Some(RUNTIME_PI)
+        );
+        assert_eq!(chat_runtime(&chat("pi", None, Some("/p.jsonl"))), Some(Pi));
+        // A legacy claude-code chat: its CLI session is no runtime's.
+        assert_eq!(
+            chat_runtime(&chat("claude-code", None, Some("x"))),
+            Some(ClaudeCode)
+        );
+        assert_eq!(
+            chat_runtime_key(&chat("claude-code", None, Some("x"))),
+            None
+        );
+        // Never ran (or unbound by a rewind): the config says where it starts.
+        assert_eq!(
+            chat_runtime(&chat("antigravity", None, None)),
+            Some(Antigravity)
+        );
+        assert_eq!(
+            chat_runtime(&chat("antigravity", None, Some(""))),
+            Some(Antigravity)
+        );
     }
 }
