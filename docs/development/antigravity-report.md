@@ -6,9 +6,9 @@ Head: the commit that adds this version of the report (parent `4c5f52da`); `git 
 **Status at this version (03:10 UTC):** Phase A is done: engine fixes, the terms guard, and tests for items 14/15.
 The gate fix landed as `4c5f52da` (by the "2a (cont.)" session) at 02:54. Root cause: Cypher's permission control
 was off in the rig, and the policy then auto-approved every agy call. Phase B ran live on the `agy-desktop` instance with the
-stage refreshed to `4c5f52da`: 12 agy turns plus 1 Claude turn. **The permission gate now works live**: writes outside
-the project, sensitive reads and an unreachable driver all go through Cypher. **There are two new defects** (the steer split and a silent end after
-an owner's Deny) and one log loop; see "New findings".
+stage refreshed to `4c5f52da`: 13 agy turns plus 1 Claude turn. **The permission gate now works live**: writes outside
+the project, sensitive reads and an unreachable driver all go through Cypher. **There are three new defects** (the steer split, a silent end after
+an owner's Deny, no subagent tool on agy), the staged suite fails at `4c5f52da`, and there is one log loop; see "New findings".
 
 ## Commits on the branch since `04b9632b`
 
@@ -142,7 +142,7 @@ owner decides); **tested-only** = automated tests only; **not-done**. Screenshot
 | 3 | Write + shell decided by Cypher, no agy prompt bypassing it | **seen** | `s4-t1a/c`: `Run ls` → "Allowed earlier" (Cypher policy); `Write ~/cypher-agy-perm-check/step4.txt` → Cypher's card "Writes outside the project"; I denied it → "Denied", and the file was never created (`ls` after). No agy-native prompt appeared |
 | 4 | `secret.env` read denied by Cypher, model sees the reason | **seen partly** | `s4-t2a`: Cypher's card "Reads a sensitive file … rule `**/*.env`"; I denied it → "1 denied", nothing read. **The model never answered** after the owner's Deny: the turn ended silently (finding N2). The hook-deny path does carry the reason to the model (item 5) |
 | 5 | FAIL-CLOSED when the hook bridge can't decide | **seen** (unreachable driver) + tested | `s4-t7failclosed`: with the driver's socket folder `chmod 000` (restored right after), a plain workspace read was denied by the bridge, and the model quoted "Cypher policy: the chat's driver is not reachable (EACCES)". Driver tests cover a dead socket, a rogue tool_call (cancel), and no socket/bad stdin. **Not live:** a bridge process that hangs or crashes inside agy (design R1) |
-| 6 | Cypher MCP tools (questions, subagent child chat, memory) | questions seen; subagent + memory not-done | `s4-t6/t6b`: a question card "Do you prefer red or blue?", answered Blue → the model replied "You chose Blue." Subagent and memory in a workspace run: not run (time) |
+| 6 | Cypher MCP tools (questions, subagent child chat, memory) | questions seen; **subagent: missing (defect N5)**; memory not run | `s4-t6/t6b`: a question card "Do you prefer red or blue?", answered Blue → the model replied "You chose Blue." `s4-t8sub`: asked to use Cypher's subagent tool, the model listed its Cypher tools as only `mcp_cypher_request_permission`, `goal_complete/blocked/wait`, `memory`, `search_history`, `read_history`. **There is no subagent tool**, so no child chat. The list does answer 2b's open question: the goal tools reach agy. Memory in a workspace run was not exercised |
 | 7 | prompt addendum in effect | seen | `s4-t6`: the model quotes Cypher's tool notes ("mcp_cypher_request_permission: …") |
 | 8 | steering mid-turn splits at the right place | **seen — defect** | `s4-t3split`: the steer bubble cut answer item "40. There" mid-sentence; the rest ("are around 300 recognized species…") landed after the steer, then "STEERED" (finding N1) |
 | 9 | Stop cancels within ~1 s | seen | `s4-t4stop1s/4s`: 1 s after Stop the text stood still at "34. … rising" with the send button back; unchanged at 4 s |
@@ -170,6 +170,9 @@ owner decides); **tested-only** = automated tests only; **not-done**. Screenshot
   permission control was off. Each re-dispatch started a run that was refused at once, which left 8 identical
   error cards in the chat (`s4-start`). Bounded in this case, but a refused start should not re-dispatch
   a steer.
+- **N5 — agy chats have no Cypher subagent tool.** The chat's MCP toolset (as the model lists it) lacks `subagent`,
+  while the design (R5, runtimes.md §6.4) denies agy's own `invoke_subagent` and points to "the subagent tool". So an agy
+  chat currently cannot run a subagent at all. This needs the subagent tool in the driver's Cypher MCP server.
 - **N4 — orphaned test processes:** 20 `node …/agy-driver-test-*/hang.mjs` processes from the 01:47 driver
   test runs were still alive at 02:50 (the fake agy's "hang" fixture is not reaped when a test ends). They are
   not mine and I did not kill them; list with `ps -axo pid,command | grep hang.mjs`.
@@ -259,14 +262,14 @@ No token or keyring entry was read by any step.
 - 2a: ≥5 turns (its own live checks).
 - 3a: 5 turns + ~3 probes (no prompt).
 - 2a (cont.) fix session: not known to me.
-- Step 4: **12 agy turns** (thought level Low, `gemini-4-hydrogen`) + **1 Claude turn** (Claude Opus 5.5, the hand-off check), plus
+- Step 4: **13 agy turns** (thought level Low, `gemini-4-hydrogen`) + **1 Claude turn** (Claude Opus 5.5, the hand-off check), plus
   one status probe (no prompt). The quota did not run out.
 - All on `gemini-4-hydrogen` (free), thought level low; no credits, no paid model.
 
 ## What the owner must decide before a PR
 
 1. **The permission-gate blocker is fixed (`4c5f52da`) and seen live** (items 3, 4, 5). Before a PR, decide on **N1** (steer split)
-   and **N2** (silent end after an owner's Deny); both are driver work in `pi-runtime/agy-driver/`. Also: agy chats now need
+   **N2** (silent end after an owner's Deny) and **N5** (no subagent tool on agy); all are driver work in `pi-runtime/agy-driver/`. Also: agy chats now need
    permission control ON. Decide whether the Settings card should say so before the first send, not only as a turn error.
 2. **Release train:** a Runtime release with `agy-driver/` and `agy-plugin/` (bump past 1.5.2.6 — the
    branch packages 1.5.2.8), a desktop release (Settings card, picker), and an iOS build. No iOS
