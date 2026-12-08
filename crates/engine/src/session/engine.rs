@@ -407,6 +407,13 @@ pub struct SessionsEngine {
 }
 
 impl SessionsEngine {
+    /// Whether this host can run Pi (its Runtime is installed): where a
+    /// peer's question to an Antigravity workspace goes instead
+    /// (docs/design/antigravity.md §Q8).
+    pub(crate) fn pi_available(&self) -> bool {
+        self.inner.registry.installed(HarnessId::Pi)
+    }
+
     pub fn new(
         device_id: String,
         journal: Arc<RunJournal>,
@@ -539,6 +546,7 @@ impl SessionsEngine {
                 store.update(chat_id, |state| {
                     state.pending_handoff = Some(PendingHandoff {
                         to: RUNTIME_CLAUDE.into(),
+                        from: None,
                         since: 0,
                     })
                 });
@@ -557,12 +565,18 @@ impl SessionsEngine {
     ) -> Option<(String, String)> {
         use crate::session::native::{RUNTIME_CLAUDE, RUNTIME_PI};
         let store = self.inner.native.get()?.clone();
-        let (to, from) = if harness_id == HarnessId::ClaudeCode {
-            (RUNTIME_CLAUDE, RUNTIME_PI)
-        } else {
-            (RUNTIME_PI, RUNTIME_CLAUDE)
-        };
+        let to = crate::session::native::runtime_key(harness_id);
         let pending = store.load(chat_id).pending_handoff.filter(|h| h.to == to)?;
+        // States written before Antigravity name no source: the other of
+        // Pi and Claude.
+        let from_key = pending.from.clone().unwrap_or_else(|| {
+            if to == RUNTIME_PI {
+                RUNTIME_CLAUDE.to_owned()
+            } else {
+                RUNTIME_PI.to_owned()
+            }
+        });
+        let from = from_key.as_str();
         let entries = self
             .doc_handle(chat_id)
             .ok()

@@ -75,6 +75,7 @@ mod sync {
 /// attachments, restarts and recovery.
 mod turns {
     mod annotated_prompt;
+    mod antigravity;
     mod born_chat2_race;
     mod chat_permission_level;
     mod claude_native;

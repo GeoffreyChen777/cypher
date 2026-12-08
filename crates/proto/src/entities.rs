@@ -340,7 +340,7 @@ impl Chat {
             Some(HarnessId::Pi) => true,
             Some(HarnessId::ClaudeCode) => self.is_claude_native(),
             // docs/design/antigravity.md §Q1: a host of this release drives
-            // it (agy's own session/fork and /compact, §Q6).
+            // it (agy's own /compact, §Q6).
             Some(HarnessId::Antigravity) => true,
             _ => false,
         }
@@ -351,7 +351,11 @@ impl Chat {
     /// which the host forks through its CC session (docs/design/runtimes.md
     /// §9). Same vector, `fork`.
     pub fn is_forkable(&self) -> bool {
+        // An Antigravity chat: not yet (docs/design/antigravity.md §8,
+        // 2b): agy's `session/fork` has no cut point and the host's fork
+        // path is Pi's and Claude's.
         self.is_controllable()
+            && self.config.as_ref().map(|config| config.harness) != Some(HarnessId::Antigravity)
     }
 
     /// True for a chat whose composer offers Compact (the context ring's
