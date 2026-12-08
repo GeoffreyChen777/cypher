@@ -146,6 +146,7 @@ pub struct AntigravityControl {
     /// on (another device), or after a terminal failed to open.
     sign_in_hint: Option<String>,
     waiting_sign_in: bool,
+    auto_probed: bool,
     task: Option<Task<()>>,
     _target_observer: Subscription,
 }
@@ -166,6 +167,7 @@ impl AntigravityControl {
                 page.error = None;
                 page.sign_in_hint = None;
                 page.waiting_sign_in = false;
+                page.auto_probed = false;
                 page.task = None;
                 page.call(methods::GET_ANTIGRAVITY_STATUS, serde_json::json!({}), cx);
             }
@@ -180,6 +182,7 @@ impl AntigravityControl {
             error: None,
             sign_in_hint: None,
             waiting_sign_in: false,
+            auto_probed: false,
             task: None,
             _target_observer: target_observer,
         };
@@ -225,7 +228,29 @@ impl AntigravityControl {
                             &page.status,
                             Loadable::Ready(old) if old == &status
                         );
+                        // The sign-in state is only known from a probe (a
+                        // short-lived agy, no prompt, no quota): run it once
+                        // when the page first finds Antigravity on.
+                        let probe = (load || method == methods::SET_ANTIGRAVITY_ENABLED)
+                            && !page.auto_probed
+                            && status.enabled
+                            && status.installed
+                            && status.signed_in.is_none();
                         page.status = Loadable::Ready(status);
+                        if probe {
+                            page.auto_probed = true;
+                            cx.spawn(async move |this, cx| {
+                                this.update(cx, |page, cx| {
+                                    page.call(
+                                        methods::GET_ANTIGRAVITY_STATUS,
+                                        serde_json::json!({ "probe": true }),
+                                        cx,
+                                    )
+                                })
+                                .ok();
+                            })
+                            .detach();
+                        }
                         if changed && !load {
                             // The picker's Antigravity group follows the host.
                             crate::pickers::bump_harness_catalog(cx);
