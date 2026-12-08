@@ -118,6 +118,8 @@ async function toolCall(session, name, args, options = {}) {
   const kind = name.startsWith("mcp_") ? "other" : KIND[name] ?? "other";
   const base = { toolCallId: id, name, args, kind, title: name, rawInput: args };
   let decision = null;
+  // agy announces the call as it starts the hook, before any decision (probe 3's wire).
+  update(sessionId, { sessionUpdate: "tool_call", ...base, status: "in_progress" });
   if (!options.rogue) {
     const conversationId = options.sub ? "sub-conversation" : sessionId;
     decision = await runHook({ conversationId, rootConversationId: sessionId, hookEventName: "PreToolUse", cwd: session.cwd, workspacePaths: [session.cwd], toolCall: { id, name, args } });
@@ -137,8 +139,8 @@ async function toolCall(session, name, args, options = {}) {
     });
     log({ permission: { id, reply } });
     if (reply?.outcome?.optionId !== "allow") return fail("Permission denied by user.");
+    update(sessionId, { sessionUpdate: "tool_call_update", ...base, status: "in_progress" });
   }
-  update(sessionId, { sessionUpdate: "tool_call", ...base, status: "in_progress" });
   if (name.startsWith("mcp_cypher_")) {
     const server = session.mcpServers.find((item) => item.name === "cypher");
     const result = await mcpCall(server, name.slice("mcp_cypher_".length), args);

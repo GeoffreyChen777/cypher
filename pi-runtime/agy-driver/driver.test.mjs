@@ -157,7 +157,8 @@ function harness({ env = {}, hookBridge = HOOK, pluginsDir = plugins, cancelWait
   return h;
 }
 
-const ran = (h) => h.acp().filter((entry) => entry.out?.params?.update?.status === "in_progress" || entry.out?.params?.update?.status === "completed").map((entry) => entry.out.params.update.name);
+/** The calls agy ran to the end (agy says `in_progress` before the hook decides; only `completed` ran). */
+const ran = (h) => h.acp().filter((entry) => entry.out?.params?.update?.status === "completed").map((entry) => entry.out.params.update.name);
 
 test("start: agy acp --sandbox with the gate's env, the Cypher MCP bridge, the addendum, the level; sessionStarted", async () => {
   const h = harness();
@@ -233,7 +234,7 @@ test("owner question (force_ask): policyAsk, the owner allows, agy's request_per
   await h.done();
   assert.equal(h.acp().find((entry) => entry.hook).hook.decision.decision, "force_ask");
   assert.equal(h.acp().find((entry) => entry.permission).permission.reply.outcome.optionId, "allow");
-  assert.deepEqual(ran(h), ["write_file", "write_file"]);
+  assert.deepEqual(ran(h), ["write_file"]);
   await h.close();
 });
 

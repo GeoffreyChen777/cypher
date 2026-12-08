@@ -545,8 +545,11 @@ export class Driver {
     if (method !== "session/update") return;
     const update = params?.update;
     if (update?.sessionUpdate === "available_commands_update") for (const command of update.availableCommands ?? []) if (command?.name) this.agyCommands.add(String(command.name));
-    // §Q3 layer 4: a call running with no Cypher decision means the gate failed: stop the turn.
-    if ((update?.sessionUpdate === "tool_call" || update?.sessionUpdate === "tool_call_update") && (update.status === "in_progress" || update.status === "completed")) {
+    // §Q3 layer 4: a call that ran with no Cypher decision means the gate failed: stop the turn.
+    // Only `completed` proves it ran: agy announces `tool_call` in_progress as it STARTS the hook,
+    // before any decision (probe 3's wire: the hook's start and the in_progress frame share a
+    // millisecond; live smoke 2026-12-08), and a denied or rejected call ends `failed`.
+    if ((update?.sessionUpdate === "tool_call" || update?.sessionUpdate === "tool_call_update") && update.status === "completed") {
       const id = String(update.toolCallId ?? "");
       if (id && !this.policy!.has(id) && !this.broken) this.gateFailed(String(update.name ?? "a tool"));
     }

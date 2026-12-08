@@ -95,6 +95,17 @@ cp "$SPEC"/agents/*.md "$STAGE/agents/"
 mkdir -p "$STAGE/claude-driver"
 cp "$SPEC"/claude-driver/*.ts "$SPEC/claude-driver/main.mjs" "$SPEC/claude-driver/package.json" \
   "$SPEC/claude-driver/models.json" "$STAGE/claude-driver/"
+# The Antigravity runtime's driver (docs/design/antigravity.md §2, §5): the engine spawns
+# `node <runtime>/agy-driver/main.mjs`; it starts the owner's own `agy acp` (never bundled), with
+# the plugin's gate pointed at `agy-driver/hook-bridge.mjs` and Cypher's MCP server at
+# `agy-driver/mcp-bridge.mjs`. `agy-plugin/` is what Settings installs with
+# `agy plugin install <runtime>/agy-plugin` (the gate is inert outside Cypher). The fake agy is a
+# test fixture and does not ship.
+mkdir -p "$STAGE/agy-driver" "$STAGE/agy-plugin/scripts"
+cp "$SPEC"/agy-driver/*.ts "$SPEC/agy-driver/main.mjs" "$SPEC/agy-driver/hook-bridge.mjs" \
+  "$SPEC/agy-driver/mcp-bridge.mjs" "$SPEC/agy-driver/package.json" "$STAGE/agy-driver/"
+cp "$SPEC/agy-plugin/plugin.json" "$SPEC/agy-plugin/hooks.json" "$STAGE/agy-plugin/"
+cp "$SPEC/agy-plugin/scripts/gate.sh" "$STAGE/agy-plugin/scripts/"
 # Desktops up to 0.4.10 write a chat's live permission level only when the
 # Runtime has `extensions/cypher-permissions/level.ts` (harness spawn.rs
 # `follows_live_levels`), the library's old place. Keep that file, as a
@@ -301,6 +312,12 @@ CYPHER_PI_RUNTIME_STAGE="$STAGE" \
 # the driver against a fake query(), and the staged driver (ready from the bundle
 # alone, the real SDK adapter over every tool the Claude runtime offers).
 "$STAGE/bin/node" --test "$SPEC/claude-driver/mapper.test.mjs" "$SPEC/claude-driver/driver.test.mjs"
+# The Antigravity driver: its mapper against agy-acp-v1.json and tool-kinds-v1.json, the driver
+# against a fake `agy acp` running the real plugin gate and bridges (fail-closed cases included),
+# and the staged driver (ready, listModels against the fake, from the bundle alone).
+"$STAGE/bin/node" --test "$SPEC/agy-driver/mapper.test.mjs" "$SPEC/agy-driver/driver.test.mjs"
+CYPHER_PI_RUNTIME_STAGE="$STAGE" \
+  "$STAGE/bin/node" --test "$SPEC/agy-driver/driver.staged.test.mjs"
 # Subagents on a Claude chat (§15.16): the commands the host lists answered as Pi answers
 # them, /orchestrate from the next message, the messaging channel with a Pi and a Claude child.
 "$STAGE/bin/node" --test "$SPEC/claude-driver/subagents.test.mjs"
