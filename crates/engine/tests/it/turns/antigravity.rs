@@ -21,6 +21,8 @@ struct Rig {
     core: EngineCore,
     client: cypher_rpc::RpcClient,
     runs: Log,
+    /// Per agy run: whether the host asked for a fork (`native_fork`).
+    agy_forks: Arc<Mutex<Vec<bool>>>,
     _dir: tempfile::TempDir,
 }
 
@@ -28,14 +30,22 @@ struct Rig {
 fn rig() -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let runs: Log = Arc::default();
+    let agy_forks: Arc<Mutex<Vec<bool>>> = Arc::default();
     let recorder = |id: HarnessId| {
         let log = runs.clone();
+        let forks = agy_forks.clone();
         Arc::new(support::TestHarness::new(
             id,
             "Recorder",
-            move |request, _| {
+            move |request, controls| {
                 if !request.prompt.contains("concise 3-5 word title") {
                     log.lock().unwrap().push((id, request.clone()));
+                    if id == HarnessId::Antigravity {
+                        forks
+                            .lock()
+                            .unwrap()
+                            .push(controls.host.native_fork.is_some());
+                    }
                 }
                 support::reply(id, &request, &format!("sess-{id:?}"), "ok")
             },
@@ -55,6 +65,7 @@ fn rig() -> Rig {
         core,
         client,
         runs,
+        agy_forks,
         _dir: dir,
     }
 }
@@ -265,4 +276,166 @@ async fn a_peer_question_to_an_antigravity_workspace_runs_on_pi() {
         rig.chat("c-peer").config.unwrap().harness,
         HarnessId::Antigravity
     );
+}
+
+/// The entry ids of `chat`'s transcript, user and assistant in order.
+fn entry_ids(rig: &Rig, chat: &str) -> Vec<(cypher_doc::MessageRole, String)> {
+    support::entries(&rig.core, chat)
+        .into_iter()
+        .map(|entry| (entry.role, entry.id))
+        .collect()
+}
+
+/// Two settled turns on agy, the session id `sess-Antigravity` stored.
+async fn two_turns(rig: &Rig, chat: &str) {
+    rig.create_chat(chat, "antigravity", "gemini-4-hydrogen")
+        .await;
+    rig.send(chat, "u-1", agy_send("first"));
+    rig.nth_run(0).await;
+    rig.ran_once(chat).await;
+    support::wait_for_within(
+        || support::complete_assistant_count(&rig.core, chat) == 1,
+        "turn 1 settled",
+        Duration::from_secs(20),
+    )
+    .await;
+    rig.send(chat, "u-2", agy_send("second"));
+    rig.nth_run(1).await;
+    support::wait_for_within(
+        || {
+            support::complete_assistant_count(&rig.core, chat) == 2
+                && support::status(&rig.core, chat) != Some(cypher_proto::SessionStatus::Working)
+        },
+        "turn 2 settled",
+        Duration::from_secs(20),
+    )
+    .await;
+}
+
+fn fork_request(id: &str, source: &str, anchor: &str) -> cypher_proto::SessionForkRequest {
+    cypher_proto::SessionForkRequest {
+        request_id: id.into(),
+        source_chat_id: source.into(),
+        anchor_message_id: anchor.into(),
+    }
+}
+
+/// A fork after the newest answer is agy's own `session/fork` of the
+/// source's session (the harness's `forkFrom`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_after_the_newest_answer_forks_the_agy_session() {
+    let rig = rig();
+    two_turns(&rig, "c-src").await;
+    let last = entry_ids(&rig, "c-src").last().unwrap().1.clone();
+    let response = rig
+        .core
+        .session_forks
+        .fork(fork_request("c-fork", "c-src", &last))
+        .await
+        .unwrap();
+    let cypher_proto::SessionForkResponse::Created(created) = response else {
+        panic!("not forked: {response:?}");
+    };
+    assert_eq!(
+        created.chat.config.as_ref().unwrap().harness,
+        HarnessId::Antigravity
+    );
+    assert_eq!(created.chat.runtime.as_deref(), Some("antigravity"));
+    rig.send("c-fork", "f-1", agy_send("go on"));
+    let (harness, request) = rig.nth_run(2).await;
+    assert_eq!(harness, HarnessId::Antigravity);
+    assert_eq!(request.resume.as_deref(), Some("sess-Antigravity"));
+    assert!(!request.prompt.contains("<cypher-handoff>"));
+    assert_eq!(
+        rig.agy_forks.lock().unwrap().clone(),
+        vec![false, false, true]
+    );
+}
+
+/// agy's `session/fork` has no cut point: a fork from an earlier message
+/// starts a fresh agy session briefed with the kept transcript.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_from_an_earlier_message_starts_fresh_with_a_brief() {
+    let rig = rig();
+    two_turns(&rig, "c-src2").await;
+    let ids = entry_ids(&rig, "c-src2");
+    // The first answer: the second turn is cut.
+    let first_answer = ids
+        .iter()
+        .find(|(role, _)| *role == cypher_doc::MessageRole::Assistant)
+        .unwrap()
+        .1
+        .clone();
+    let response = rig
+        .core
+        .session_forks
+        .fork(fork_request("c-fork2", "c-src2", &first_answer))
+        .await
+        .unwrap();
+    assert!(
+        matches!(response, cypher_proto::SessionForkResponse::Created(_)),
+        "{response:?}"
+    );
+    rig.send("c-fork2", "f-1", agy_send("go on"));
+    let (harness, request) = rig.nth_run(2).await;
+    assert_eq!(harness, HarnessId::Antigravity);
+    assert_eq!(request.resume, None);
+    assert!(
+        request.prompt.contains("<cypher-handoff>"),
+        "{}",
+        request.prompt
+    );
+    assert!(request.prompt.contains("first"));
+    assert!(!request.prompt.contains("second"));
+    assert_eq!(
+        rig.agy_forks.lock().unwrap().clone(),
+        vec![false, false, false]
+    );
+}
+
+/// A rewind cuts in place: the next run is a fresh agy session briefed
+/// with what the chat kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rewind_restarts_agy_fresh_with_the_kept_transcript() {
+    let rig = rig();
+    two_turns(&rig, "c-rw").await;
+    let ids = entry_ids(&rig, "c-rw");
+    let second_user = ids
+        .iter()
+        .filter(|(role, _)| *role == cypher_doc::MessageRole::User)
+        .nth(1)
+        .unwrap()
+        .1
+        .clone();
+    let response = rig
+        .core
+        .session_forks
+        .rewind(cypher_proto::SessionRewindRequest {
+            chat_id: "c-rw".into(),
+            anchor_message_id: second_user,
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(response, cypher_proto::SessionRewindResponse::Rewound(_)),
+        "{response:?}"
+    );
+    // Unbound (the row keeps an empty id, as every rewind to fresh does).
+    assert!(
+        rig.chat("c-rw")
+            .harness_session_id
+            .unwrap_or_default()
+            .is_empty()
+    );
+    rig.send("c-rw", "r-1", agy_send("again"));
+    let (harness, request) = rig.nth_run(2).await;
+    assert_eq!(harness, HarnessId::Antigravity);
+    assert_eq!(request.resume, None);
+    assert!(
+        request.prompt.contains("<cypher-handoff>"),
+        "{}",
+        request.prompt
+    );
+    assert!(request.prompt.contains("first"));
+    assert!(!request.prompt.contains("second"));
 }

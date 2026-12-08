@@ -351,11 +351,10 @@ impl Chat {
     /// which the host forks through its CC session (docs/design/runtimes.md
     /// §9). Same vector, `fork`.
     pub fn is_forkable(&self) -> bool {
-        // An Antigravity chat: not yet (docs/design/antigravity.md §8,
-        // 2b): agy's `session/fork` has no cut point and the host's fork
-        // path is Pi's and Claude's.
+        // An Antigravity chat too (docs/design/antigravity.md §9): agy's
+        // `session/fork` after the newest answer, else a fresh session
+        // briefed with the kept transcript.
         self.is_controllable()
-            && self.config.as_ref().map(|config| config.harness) != Some(HarnessId::Antigravity)
     }
 
     /// True for a chat whose composer offers Compact (the context ring's

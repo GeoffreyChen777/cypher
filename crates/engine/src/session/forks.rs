@@ -231,7 +231,9 @@ impl SessionForks {
                      turn settles.",
                 ));
             }
-            Some(SessionStatus::Idle) if !source.is_claude_native() => {
+            // An Antigravity source is left parked too: its fork is agy's
+            // own `session/fork` (or a brief), never the source's session.
+            Some(SessionStatus::Idle) if !source.is_claude_native() && !is_agy(&source) => {
                 self.inner
                     .sessions
                     .quiesce_idle_for_fork(&source.id)
@@ -261,7 +263,7 @@ impl SessionForks {
         } else {
             None
         };
-        let new_session_path = if native_point.is_some() {
+        let new_session_path = if native_point.is_some() || is_agy(&source) {
             None
         } else {
             let pi_result = match self
@@ -359,6 +361,17 @@ impl SessionForks {
                     .workspace
                     .set_chat_runtime(&target_id, cypher_proto::CLAUDE_SDK_RUNTIME)?;
                 self.record_native_fork(&target_id, &source_session, point);
+            }
+            if is_agy(&source) {
+                self.inner
+                    .workspace
+                    .set_chat_runtime(&target_id, crate::session::native::RUNTIME_AGY)?;
+                self.record_agy_restart(
+                    &target_id,
+                    &source_session,
+                    plan.pi_boundary,
+                    to_copy.len(),
+                );
             }
             Ok(())
         })() {
@@ -498,7 +511,7 @@ impl SessionForks {
         } else {
             None
         };
-        let new_session_path = if native_point.is_some() {
+        let new_session_path = if native_point.is_some() || is_agy(&chat) {
             None
         } else {
             let pi_result = match self
@@ -572,10 +585,17 @@ impl SessionForks {
             // transcript stays (CC's store, and the fork reads it).
             self.record_native_fork(&chat.id, &source_session, point);
         }
+        if is_agy(&chat) {
+            // A rewind always cuts (the newest entry is refused above): a
+            // fresh agy session briefed with the kept transcript.
+            self.record_agy_restart(&chat.id, &source_session, plan.pi_boundary, kept.len());
+        }
         // Nothing resumes the pre-rewind session any more (its parked run was
         // quiesced above, and the new session is self-contained), so it
-        // goes rather than piling up on every restart.
+        // goes rather than piling up on every restart. (An agy session is
+        // agy's, never a file of ours.)
         if native_point.is_none()
+            && !is_agy(&chat)
             && !source_session.is_empty()
             && new_session_path.as_deref() != Some(&source_session)
         {
@@ -671,6 +691,38 @@ impl SessionForks {
         store.update(chat_id, |state| state.pending_fork = pending);
     }
 
+    /// Where an Antigravity chat's next run starts after a fork or a rewind
+    /// (docs/design/antigravity.md §3): agy's `session/fork` has no cut
+    /// point, so only a fork after the newest answer (`CloneLeaf`) forks the
+    /// source's agy session (`forkFrom`); any earlier anchor starts a fresh
+    /// agy session handed the kept transcript as a brief (as a runtime
+    /// handoff, §8). `kept`: how many entries the chat keeps; none (before
+    /// the first message) starts fresh with nothing pending.
+    fn record_agy_restart(
+        &self,
+        chat_id: &str,
+        parent: &str,
+        boundary: PiForkBoundary,
+        kept: usize,
+    ) {
+        use crate::session::native::{PendingFork, PendingHandoff, RUNTIME_AGY};
+        let Some(store) = self.inner.sessions.native_store() else {
+            return;
+        };
+        let whole = matches!(boundary, PiForkBoundary::CloneLeaf) && !parent.is_empty();
+        store.update(chat_id, |state| {
+            state.pending_fork = whole.then(|| PendingFork {
+                parent_session: parent.to_owned(),
+                resume_session_at: None,
+            });
+            state.pending_handoff = (!whole && kept > 0).then(|| PendingHandoff {
+                to: RUNTIME_AGY.to_owned(),
+                from: Some(RUNTIME_AGY.to_owned()),
+                since: 0,
+            });
+        });
+    }
+
     /// Validate the source chat against every prerequisite shared by a fork
     /// and an in-place rewind (both drive the same pi helper against the same
     /// session store, so the gate is identical — only the wording differs).
@@ -714,8 +766,9 @@ impl SessionForks {
             .config
             .as_ref()
             .is_some_and(|c| c.harness == cypher_proto::HarnessId::Pi);
-        // A native Claude chat forks through its CC session (§9).
-        if !is_pi && !chat.is_claude_native() {
+        // A native Claude chat forks through its CC session (§9); an
+        // Antigravity chat through agy's `session/fork` or a brief.
+        if !is_pi && !chat.is_claude_native() && !is_agy(&chat) {
             return Ok(Err(unavail(
                 SessionForkUnavailableReason::NonPi,
                 &format!("{} requires a Pi session (Pi only in v1).", op.noun()),
@@ -728,6 +781,7 @@ impl SessionForks {
             .as_deref()
             .is_some_and(|s| !s.is_empty())
             && (chat.is_claude_native()
+                || is_agy(&chat)
                 || chat.harness_session_cwd.as_deref().is_none_or(|c| {
                     // The stored session cwd is the harness's REAL directory, so the
                     // row's `~` must be expanded before the two can compare equal.
@@ -1142,6 +1196,13 @@ pub(crate) fn compute_boundary(
 }
 
 /// `<source title> — Fork`, bounded.
+/// An Antigravity chat (docs/design/antigravity.md).
+fn is_agy(chat: &Chat) -> bool {
+    chat.config
+        .as_ref()
+        .is_some_and(|config| config.harness == cypher_proto::HarnessId::Antigravity)
+}
+
 pub(crate) fn fork_title(source: &Chat) -> String {
     let base = source
         .title

@@ -38,6 +38,6 @@
     {"name": "a legacy codex chat", "harness": "codex", "expect": {"control": false, "fork": false, "compact": false}},
     {"name": "a mock chat", "harness": "mock", "expect": {"control": false, "fork": false, "compact": false}},
     {"name": "a row without a config", "harness": null, "expect": {"control": false, "fork": false, "compact": false}},
-    {"name": "an Antigravity chat (docs/design/antigravity.md §Q1: agy's own /compact; no fork or rewind yet, §8)", "harness": "antigravity", "expect": {"control": true, "fork": false, "compact": true}}
+    {"name": "an Antigravity chat (docs/design/antigravity.md §Q1, §9: agy's own /compact; fork and rewind through agy's session/fork or a brief)", "harness": "antigravity", "expect": {"control": true, "fork": true, "compact": true}}
   ]
 }

@@ -448,3 +448,29 @@ fn the_harness_names_itself_and_its_commands() {
     assert!(bare.plugin_bundle().unwrap().ends_with("rt/agy-plugin"));
     let _ = SandboxLevel::ReadOnly;
 }
+
+/// A fork's first run (the engine's `native_fork`): the live start frame
+/// asks the driver to `session/fork` the parent instead of resuming it.
+#[tokio::test]
+async fn a_fork_run_starts_the_driver_with_fork_from() {
+    let rig = Rig::new();
+    let (mut controls, steer, _token) = controls_answering("x");
+    controls.host = RunHostContext {
+        native_fork: Some(cypher_harness::NativeFork::default()),
+        ..host("chat-forked")
+    };
+    drop(steer);
+    let mut req = request("scenario:none", None);
+    req.resume = Some("a9e1c2d3-0001-4000-8000-000000000001".into());
+    let stream = rig.harness.run(req, controls).await.expect("run starts");
+    let events = tokio::time::timeout(
+        Duration::from_secs(15),
+        stream.map(|r| r.expect("stream event")).collect::<Vec<_>>(),
+    )
+    .await
+    .expect("run finished in time");
+    assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
+    let config = rig.frames_of("start").remove(0)["config"].clone();
+    assert_eq!(config["forkFrom"], "a9e1c2d3-0001-4000-8000-000000000001");
+    assert_eq!(config["resume"], Value::Null);
+}

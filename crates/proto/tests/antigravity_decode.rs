@@ -75,9 +75,7 @@ fn an_antigravity_chat_row_decodes_and_is_driven() {
         chat.config.as_ref().unwrap().harness,
         HarnessId::Antigravity
     );
-    assert!(chat.is_controllable() && chat.is_compactable());
-    // Not yet (docs/design/antigravity.md §8).
-    assert!(!chat.is_forkable());
+    assert!(chat.is_controllable() && chat.is_forkable() && chat.is_compactable());
     assert!(!chat.is_claude_native());
 }
 

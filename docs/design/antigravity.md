@@ -479,9 +479,13 @@ throwaway scratch folder, not in `~/.gemini` or any repo.
   enablement is a separate `harness-prefs.json` key `antigravity` (off by default) behind new RPCs
   (`GetAntigravityStatus`, `SetAntigravityEnabled`, `Connect/DisconnectAntigravity`,
   `AntigravitySignIn`, `AntigravitySignOut`), not `SetHarnessEnabled`.
-- **Fork/rewind of agy chats is not wired** (`chat-controls-v1.json`: `fork: false` for
-  `antigravity`): the host's fork path is Pi's and Claude's, and agy's `session/fork` has no cut
-  point. The harness already sends `forkFrom` when the engine asks for a fork.
+- **Fork and rewind of agy chats** (`chat-controls-v1.json`: `fork: true`): agy's `session/fork`
+  has no cut point, so a fork after the newest answer forks the source's agy session (engine
+  `pendingFork` → harness `forkFrom` → driver `session/fork`), and a fork from any earlier message,
+  like every rewind, starts a fresh agy session whose first prompt carries the kept transcript as a
+  brief (`pendingHandoff {to: antigravity, from: antigravity, since: 0}`, the §8 mechanism; the
+  chat's notice then reads "Continued on Antigravity from the earlier conversation"). The source
+  of a fork stays parked; a rewound chat's parked driver is ended.
 - **`effort` is mapped in Rust**: `start.config.reasoning` is agy's `thought_level` value
   (`low|medium|high|xhigh`), not Cypher's level word.
 - **Vector bug for 2a (`agy-acp-v1.json` `requests`)**: two `policyAsk` rows carry

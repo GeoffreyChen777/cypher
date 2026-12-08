@@ -506,7 +506,9 @@ impl SessionsEngine {
         request: &mut RunRequest,
     ) -> Option<cypher_harness::NativeFork> {
         use crate::session::native::{PendingHandoff, RUNTIME_CLAUDE};
-        if harness_id != HarnessId::ClaudeCode {
+        // Antigravity: a pending fork resumes the parent with agy's
+        // `session/fork` (whole session, no cut point; design §3).
+        if harness_id != HarnessId::ClaudeCode && harness_id != HarnessId::Antigravity {
             return None;
         }
         let store = self.inner.native.get()?.clone();
@@ -523,6 +525,9 @@ impl SessionsEngine {
                 });
             }
             store.update(chat_id, |state| state.pending_fork = None);
+        }
+        if harness_id == HarnessId::Antigravity {
+            return None;
         }
         let (session_id, session_cwd) = known?;
         if session_id.is_empty() || session_cwd.is_empty() || session_cwd == request.cwd {
