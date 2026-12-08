@@ -1,12 +1,14 @@
 # Antigravity (agy) as a third Cypher runtime — final report (step 4)
 
 Branch `cypher/antigravity` (worktree `cypher-antigravity`). Commit only: nothing pushed, no PR, no tag.
-Head: see `git log -1` (this report is updated as step 4 goes on; the version you are reading says its
-own time below).
+Head: the commit that adds this version of the report (parent `4c5f52da`); `git log -1` gives the sha.
 
-**Status at this version: 01:58 UTC — Phase A done (engine fixes, terms guard, items 14/15 tests);
-Phase B (live checklist) not started: the permission-gate blocker fix by the "2a (cont.)" session has
-not landed yet.**
+**Status at this version (03:10 UTC):** Phase A is done: engine fixes, the terms guard, and tests for items 14/15.
+The gate fix landed as `4c5f52da` (by the "2a (cont.)" session) at 02:54. Root cause: Cypher's permission control
+was off in the rig, and the policy then auto-approved every agy call. Phase B ran live on the `agy-desktop` instance with the
+stage refreshed to `4c5f52da`: 12 agy turns plus 1 Claude turn. **The permission gate now works live**: writes outside
+the project, sensitive reads and an unreachable driver all go through Cypher. **There are two new defects** (the steer split and a silent end after
+an owner's Deny) and one log loop; see "New findings".
 
 ## Commits on the branch since `04b9632b`
 
@@ -14,6 +16,8 @@ not landed yet.**
 
 | sha | subject |
 |---|---|
+| `4c5f52da` | agy driver: fail closed when Cypher's permission control is off; no 'allow' inside Cypher; decision logging; plugin 1.0.1 (2a cont.) |
+| ★ `f0cfdbc6` | Antigravity: step 4 report (first version) |
 | ★ `85cf053b` | Antigravity: an agy path that is no longer a file is not installed (a run says so before any driver starts) |
 | ★ `ce2b0eb3` | Antigravity tests: a peer chat sent with an explicit agy pick runs on Pi and is never marked |
 | ★ `0e5a5fd6` | Antigravity terms: a test that fails if any Cypher source names agy's token files, keyring reads or a ~/.gemini path beyond the plugin folder |
@@ -99,48 +103,77 @@ not landed yet.**
 
 | suite | result | when |
 |---|---|---|
-| cypher-engine lib, `session::native` | 10/0 | rerun now (step 4) |
-| cypher-engine `it`, `turns::` | 145 passed, 0 failed, 1 ignored | rerun now, after `36032667` |
-| cypher-engine `it`, `turns::antigravity` | 12/0 | rerun now, after `ce2b0eb3` |
-| cypher-harness `tests/agy.rs` | 13/0 | rerun now |
-| cypher-harness `tests/agy_never_names_credentials.rs` | 2/0 | new, now |
+| cypher-engine lib (full) | 539/0, 2 ignored | rerun now (02:00, after step 4's engine commits) |
+| cypher-engine `it` (full) | 436 passed, 6 failed in the sandbox, 5 ignored; the 6 (`repos_diffs_terminals` ×5, `terminal_stream_proxies_over_the_relay`) rerun outside the sandbox: 26/26 in their filter | rerun now |
+| cypher-engine `it`, `turns::antigravity` | 12/0 | rerun now (after `ce2b0eb3`) |
+| cypher-proto + cypher-harness (full) | 427/0 (proto 190, harness 237 incl. 3 new) | rerun now |
 | clippy engine + harness, all targets | clean | now |
 | `cargo fmt --all --check` | clean | now |
-| cypher-proto | 190/0 | 2b |
-| cypher-harness (full) | 234/0 | 2b addendum |
-| cypher-rpc | 46/0, 2 ignored | 2b |
-| cypher-doc | 157/0 | 2b |
-| cypher-engine lib (full) | 537/0, 2 ignored | 2b |
-| cypher-engine `it` (full) | 432 + 6 pty/relay tests that fail only in the sandbox (26/26 outside) | 2b |
-| cypher-ui (full) | 1367/0, 1 ignored | 3a |
-| iOS `CypherTests` | 898/0 | 3b |
-| pi-runtime agy driver | see 2a's commits; rerun pending | — |
+| pi-runtime agy suites (`agy-driver/driver.test.mjs` + `mapper.test.mjs`, fake agy) | 76/0 | rerun now at `4c5f52da`, `--test-timeout=120000`, 11.6 s |
+| pi-runtime `agy-driver/driver.staged.test.mjs` (stage, fake agy) | **1 pass, 1 fail, then hangs** (see below) | rerun now with `--test-timeout=120000` |
+| pi-runtime full `npm test` | **not rerun in step 4** | — |
+| cypher-rpc | 46/0, 2 ignored | 2b (not touched since) |
+| cypher-doc | 157/0 | 2b (not touched since) |
+| cypher-ui (full) | 1367/0, 1 ignored | 3a (crates/ui not touched since) |
+| iOS `CypherTests` | 898/0 | 3b (apps/ios not touched since) |
+
+**Staged suite:** the fix session reports that `driver.staged.test.mjs` hung for over an hour under
+`node --test-timeout=0` and was killed. Treat it as **not passing / unknown** unless the line below says otherwise.
+
+Rerun now (03:01, stage at `4c5f52da`, `--test-timeout=120000`): **1 pass, 1 FAIL, and then it hangs.** "ready, then
+listModels" passes. "a chat turn with the real policy, a read through the bundled gate, Cypher's tools over MCP" **fails**:
+the driver logs `policy: start … enforcing=false … available=false`. The test's scratch agent dir has no permission
+settings, so `4c5f52da`'s new fail-closed rule refuses the start, as designed; the test was not updated for it. The
+process then never exits ("Promise resolution is still pending"); I killed it after ~110 s. **The staged suite fails at
+`4c5f52da`.** The fix is in the test (give it permission settings with `enabled: true`); that is `pi-runtime/` work I
+did not do.
 
 ## The 16-item checklist
 
-Legend: **seen** = observed live on screen; **tested-only** = automated tests, not seen live;
-**not-done**.
+Legend: **seen** = observed live on screen in the `agy-desktop` dev instance (Antigravity 1.5.25, `gemini-4-hydrogen`,
+thought level Low, stage at `4c5f52da`, permission control ON, approvals "assisted" with no reviewer model, so the
+owner decides); **tested-only** = automated tests only; **not-done**. Screenshots are in
+`~/.cypher-development/local-ui-agy-desktop/capture/s4-*.png`.
 
 | # | item | state | evidence |
 |---|---|---|---|
-| 1 | Enable in Settings → Agents; detection + signed-in | seen (3a) | 3a screenshots `settings3/5.png`, `settings-dark-2.png`: off/on, `1.5.25 · /opt/homebrew/bin/agy`, Connected, Signed in |
-| 2 | New agy chat: streaming, thinking, title, usage ring | partly seen (3a) | 3a `turn1.png`: auto title, diff card; thinking/usage ring pending Phase B |
-| 3 | File write + shell decided by Cypher | **not-done — blocker open** | 3a: writes outside the project and in a read-only chat ran with no card; fix in progress by the 2a (cont.) session |
-| 4 | fake `secret.env` read denied, reason to model | tested-only | driver test "real policy: a sensitive read is refused and the reason reaches the model" |
-| 5 | fail-closed when the hook bridge dies/hangs | tested-only | driver tests "fail closed: a dead socket…", "rogue tool_call cancels…", "bridge alone: no socket … → deny" |
-| 6 | Cypher MCP tools | tested-only | driver test "Cypher's tools over MCP …"; live pending |
-| 7 | prompt addendum | tested-only | driver start test ("…the addendum…") |
-| 8 | steering split | tested-only | driver test "steering: …" |
-| 9 | Stop within ~1 s | tested-only | driver tests "interrupt …", "interrupt fallback …" |
-| 10 | engine restart → resume with context | tested-only | engine `it` resume pin (2b); driver "resume and fork" |
-| 11 | fork | tested-only | engine `it` fork/rewind tests (2b), driver `session/fork` test |
-| 12 | hand-off Pi → agy → Claude | tested-only | engine `it` hand-off tests incl. step 4's row-written-first tests |
-| 13 | phone sends + answers a card | not-done | pending |
-| 14 | peer question never on agy | tested-only | unit `a_peer_question_never_routes_to_antigravity`; `it` `a_peer_question_to_an_antigravity_workspace_runs_on_pi`, `a_peer_question_picked_on_antigravity_runs_on_pi`; harness `a_peer_question_never_reaches_agy`; driver "peerRun: refused before agy starts" |
-| 15 | agy missing / signed out → clear message | tested-only | harness `a_vanished_agy_is_not_installed_before_any_driver_starts`, `signed_out_and_a_stale_plugin_end_the_turn_with_fixed_texts`, `a_signed_out_agy_lists_no_models_and_says_so`; rpc `AGY_NOT_INSTALLED` on enable. Not live: `/opt/homebrew/bin/agy` is a fixed detection fallback, so no PATH trick hides it on this Mac, and signing out would change the owner's login |
-| 16 | no Cypher code names agy's tokens/keyring | tested | `agy_never_names_credentials.rs` (2/0) |
+| 1 | Enable in Settings → Agents; detection + signed-in | seen (3a) + RPC now | 3a screenshots; now `GetAntigravityStatus{probe}` → installed 1.5.25 at `/opt/homebrew/bin/agy`, plugin connected 1.0.1, signedIn true, tier null |
+| 2 | New agy chat: streaming, thinking, title, usage ring | seen, except thinking | `s4-t3stream`: text streaming with "Untangling… 3s"; auto title "Testing Tool Permission Bou…"; the usage ring shows at the composer's right edge (not inspected in detail). No thinking block appeared at level Low |
+| 3 | Write + shell decided by Cypher, no agy prompt bypassing it | **seen** | `s4-t1a/c`: `Run ls` → "Allowed earlier" (Cypher policy); `Write ~/cypher-agy-perm-check/step4.txt` → Cypher's card "Writes outside the project"; I denied it → "Denied", and the file was never created (`ls` after). No agy-native prompt appeared |
+| 4 | `secret.env` read denied by Cypher, model sees the reason | **seen partly** | `s4-t2a`: Cypher's card "Reads a sensitive file … rule `**/*.env`"; I denied it → "1 denied", nothing read. **The model never answered** after the owner's Deny: the turn ended silently (finding N2). The hook-deny path does carry the reason to the model (item 5) |
+| 5 | FAIL-CLOSED when the hook bridge can't decide | **seen** (unreachable driver) + tested | `s4-t7failclosed`: with the driver's socket folder `chmod 000` (restored right after), a plain workspace read was denied by the bridge, and the model quoted "Cypher policy: the chat's driver is not reachable (EACCES)". Driver tests cover a dead socket, a rogue tool_call (cancel), and no socket/bad stdin. **Not live:** a bridge process that hangs or crashes inside agy (design R1) |
+| 6 | Cypher MCP tools (questions, subagent child chat, memory) | questions seen; subagent + memory not-done | `s4-t6/t6b`: a question card "Do you prefer red or blue?", answered Blue → the model replied "You chose Blue." Subagent and memory in a workspace run: not run (time) |
+| 7 | prompt addendum in effect | seen | `s4-t6`: the model quotes Cypher's tool notes ("mcp_cypher_request_permission: …") |
+| 8 | steering mid-turn splits at the right place | **seen — defect** | `s4-t3split`: the steer bubble cut answer item "40. There" mid-sentence; the rest ("are around 300 recognized species…") landed after the steer, then "STEERED" (finding N1) |
+| 9 | Stop cancels within ~1 s | seen | `s4-t4stop1s/4s`: 1 s after Stop the text stood still at "34. … rising" with the send button back; unchanged at 4 s |
+| 10 | engine restart → resume with context | seen | engine + UI restarted (`stop all`/`start`); `s4-t5resume`: "The single word was STEERED, and the first list was about octopuses." |
+| 11 | fork | seen | fork icon under the newest answer → new chat; `s4-fork2`: "The second list was about squid." with no hand-off notice (agy `session/fork`) |
+| 12 | hand-off Pi → agy → Claude | seen as **agy → Claude → agy**; Pi leg not-done | `s4-h1`: "Continued on Claude Code from the earlier conversation", Claude Opus 5.5 recalls both lists (1 Claude turn); `s4-h2`: "Continued on Antigravity…", and agy recalls what Claude said. This dev instance has no Pi provider (the picker lists only Claude-subscription and Antigravity rows), so no Pi turn could run. Pi→agy and the row-written-first cases are engine-tested (step 4's tests) |
+| 13 | phone sends + answers a card | not-done | the agy-desktop instance runs in `local` mode with no Edge. A phone needs a dev-mode engine registered to a local wrangler Edge, a CypherDev build on simulator F6C6C50A… and a sign-in. That is well over the 20-minute budget on this loaded Mac, alongside the live checks. iOS is covered by 3b's 898 unit tests and fixture screenshots only |
+| 14 | peer question never on agy | tested-only | unit `a_peer_question_never_routes_to_antigravity`; `it` `a_peer_question_to_an_antigravity_workspace_runs_on_pi`, `a_peer_question_picked_on_antigravity_runs_on_pi` (new); harness `a_peer_question_never_reaches_agy`; driver "peerRun: refused before agy starts" |
+| 15 | agy missing / signed out → clear message, no crash | tested-only (+ the off-control refusal seen) | harness `a_vanished_agy_is_not_installed_before_any_driver_starts` (new), `signed_out_and_a_stale_plugin_end_the_turn_with_fixed_texts`, `a_signed_out_agy_lists_no_models_and_says_so`. Not live: `/opt/homebrew/bin/agy` is a fixed detection fallback, so PATH can't hide it, and signing out would change the owner's login. Seen instead: with permission control off, every send ended with the clear "Antigravity chats need Cypher's permission control… Turn it on in Settings → Permissions." (`s4-start`) |
+| 16 | no Cypher code names agy's tokens/keyring | tested | `agy_never_names_credentials.rs` 2/0 |
 
-(Phase B results replace this table when they land.)
+## New findings in step 4 (not fixed; for the owner / next step)
+
+- **N1 — the steer split falls where the steer arrived, not at agy's boundary.** agy finishes the first prompt's
+  text after the steer is queued. The chat shows the steer bubble mid-sentence and the first answer's tail
+  after it. The design's "the first prompt's early `end_turn` marks the Steered boundary" does not hold
+  live: the text that streams before agy's `end_turn` belongs to the first answer. Driver test "steering:"
+  passes because the fake agy does not stream across the steer.
+- **N2 — an owner's Deny on an agy permission card ends the turn with no model text.** This happened twice (the
+  write in turn 1, the `.env` read in turn 2). The rejected `request_permission` seems to end agy's turn, so
+  the model never says why and never goes on to the next step (turn 1's third step never ran). The hook-deny
+  path (item 5) keeps the turn going and carries the reason. Possible fix: the driver denies through the
+  hook (`force_ask` → answer the owner's Deny as a hook deny with a reason) rather than rejecting the request.
+- **N3 — "re-dispatching steer orphaned by a dying run" repeated 10× in 4 s** on the old chat at 02:03, while
+  permission control was off. Each re-dispatch started a run that was refused at once, which left 8 identical
+  error cards in the chat (`s4-start`). Bounded in this case, but a refused start should not re-dispatch
+  a steer.
+- **N4 — orphaned test processes:** 20 `node …/agy-driver-test-*/hang.mjs` processes from the 01:47 driver
+  test runs were still alive at 02:50 (the fake agy's "hang" fixture is not reaped when a test ends). They are
+  not mine and I did not kill them; list with `ps -axo pid,command | grep hang.mjs`.
+- `tier` is still `null` in `AgyStatus` (3a finding 2).
 
 ## ToS compliance notes
 
@@ -180,6 +213,14 @@ Legend: **seen** = observed live on screen; **tested-only** = automated tests, n
   (3b).
 - **Both clients write picks to the row before the send** — the brief's switch rule assumed the row
   still named the old runtime at send time; it didn't (3b). Fixed in the engine in step 4.
+- **The 3a blocker was not a gate bug in the hook path: Cypher's permission control was off in the rig.** With it off, the
+  policy library approves everything, so the hook said `auto_approve` to every call, read-only included (fixed in `4c5f52da`:
+  an agy chat now refuses to start unless the policy can enforce). 3a's brief and report assumed the gate was being bypassed.
+- **"The fix lands by ~02:40"**: it was committed at 02:54, and its staged suite hung for over an hour with no test timeout.
+- **"Writing the pick to the row first defeats the switch rule" was right, and it went further**: it also filed the session
+  being left under the wrong runtime key (the "from" side), not only the switch decision (fixed in `36032667`).
+- **"Handoff Pi → agy → Claude" can't run live on agy-desktop**: that instance has no Pi provider, so its picker lists only
+  Claude-subscription and Antigravity rows.
 - **"Verify item 15 on the dev instance with PATH lacking agy"**: impossible on this Mac without
   uninstalling — detection also checks the fixed `/opt/homebrew/bin/agy` (step 4).
 
@@ -187,10 +228,10 @@ Legend: **seen** = observed live on screen; **tested-only** = automated tests, n
 
 | change | by | undo |
 |---|---|---|
-| plugin `cypher-antigravity` installed (00:32 UTC) | 2a's live check | `agy plugin uninstall cypher-antigravity` |
+| plugin `cypher-antigravity` installed (00:32 UTC, 1.0.0), reinstalled as 1.0.1 by the fix session (~02:50) | 2a / 2a (cont.) | `agy plugin uninstall cypher-antigravity` |
 | plugin `cypher-agy-probe` installed twice | step 1 | already undone both times |
 | agy's own conversation records for every agy session of the plan | all live steps | `agy conversations clean` |
-| `~/cypher-agy-perm-check/hi.txt` (outside `~/.gemini`, written by agy in 3a's gate test) | 3a | `rm -r ~/cypher-agy-perm-check` |
+| `~/cypher-agy-perm-check/hi.txt` (outside `~/.gemini`, written by agy in 3a's gate test; step 4's `step4.txt` was denied and never written) | 3a | `rm -r ~/cypher-agy-perm-check` |
 
 No token or keyring entry was read by any step.
 
@@ -203,6 +244,13 @@ No token or keyring entry was read by any step.
   Project `target/agy-desktop-project`.
 - Simulator `agy-ios-3b` (UDID `F6C6C50A-EEC1-42D4-A063-15882700493A`), shut down, not deleted. Build
   products in `target/ios-unit-tests-agy/`.
+- In the `agy-desktop` dev instance (its own data only): **permission control turned ON** (`SetPiPermissionSettings`,
+  `enabled: true`; agy chats need it now). Two new chats in project `agy-scratch`: "Testing Tool Permission Bou…" and its
+  fork (agy → Claude → agy). The 3a chat `389a55d7…` is still at read-only and carries 8 refusal cards (N3).
+- `target/agy-desktop-project/secret.env` (fake key, written by step 4 for item 4; `target/` is not tracked).
+- The driver's socket folder (`$TMPDIR/cy-agy-cyw9lY`) was `chmod 000` for one turn and restored to 700.
+- Engine/UI of `agy-desktop` now run the step-4 build (`target/debug/cypher`, `development,dev-capture`) with the stage at `4c5f52da`.
+- Not mine, still running at 02:50: 20 orphaned `hang.mjs` fake-agy processes from the 01:47 driver tests (N4).
 - No extra worktrees from this step.
 
 ## Quota used across the plan
@@ -210,13 +258,16 @@ No token or keyring entry was read by any step.
 - Step 1: 3 turns, ~75k tokens (counting cached reads).
 - 2a: ≥5 turns (its own live checks).
 - 3a: 5 turns + ~3 probes (no prompt).
-- 2a (cont.) fix session: its own (see its commit/report).
-- Step 4: 0 live turns at this version.
+- 2a (cont.) fix session: not known to me.
+- Step 4: **12 agy turns** (thought level Low, `gemini-4-hydrogen`) + **1 Claude turn** (Claude Opus 5.5, the hand-off check), plus
+  one status probe (no prompt). The quota did not run out.
 - All on `gemini-4-hydrogen` (free), thought level low; no credits, no paid model.
 
 ## What the owner must decide before a PR
 
-1. **The permission-gate blocker** (3a finding 1) must be fixed and seen live before anything ships.
+1. **The permission-gate blocker is fixed (`4c5f52da`) and seen live** (items 3, 4, 5). Before a PR, decide on **N1** (steer split)
+   and **N2** (silent end after an owner's Deny); both are driver work in `pi-runtime/agy-driver/`. Also: agy chats now need
+   permission control ON. Decide whether the Settings card should say so before the first send, not only as a turn error.
 2. **Release train:** a Runtime release with `agy-driver/` and `agy-plugin/` (bump past 1.5.2.6 — the
    branch packages 1.5.2.8), a desktop release (Settings card, picker), and an iOS build. No iOS
    min-version gate exists; old clients show agy chats read-only.
