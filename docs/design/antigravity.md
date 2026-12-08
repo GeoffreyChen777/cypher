@@ -466,3 +466,33 @@ throwaway scratch folder, not in `~/.gemini` or any repo.
 - Hooks docs add two decisions the brief did not list: `ask` and `deny_unless_prior_grant`; and
   the plugin hook runs with the plugin root as cwd (variables like `${PLUGIN_ROOT}` are for MCP
   config only).
+
+## 9. Deviations in step 2b (Rust), and what 2a must know
+
+- **`switchRuntime` rides `RunRequest.modelOptions["switchRuntime"]: true`**
+  (`cypher_proto::SWITCH_RUNTIME_OPTION`), not a new `RunRequest` field: `RunRequest` has no
+  `Default` and `crates/ui` builds it literally, so a field would break the UI crate 2b does not own.
+  Old clients never set it; old hosts ignore it; the host strips it (`take_switch_runtime`) before
+  the options reach a chat's config or a harness.
+- **Antigravity is not in `ListHarnesses`** (its slot is hidden like Claude's): shipped clients
+  decode `HarnessDescriptor.id` strictly, so an unknown id would fail their whole catalog. Its
+  enablement is a separate `harness-prefs.json` key `antigravity` (off by default) behind new RPCs
+  (`GetAntigravityStatus`, `SetAntigravityEnabled`, `Connect/DisconnectAntigravity`,
+  `AntigravitySignIn`, `AntigravitySignOut`), not `SetHarnessEnabled`.
+- **Fork/rewind of agy chats is not wired** (`chat-controls-v1.json`: `fork: false` for
+  `antigravity`): the host's fork path is Pi's and Claude's, and agy's `session/fork` has no cut
+  point. The harness already sends `forkFrom` when the engine asks for a fork.
+- **`effort` is mapped in Rust**: `start.config.reasoning` is agy's `thought_level` value
+  (`low|medium|high|xhigh`), not Cypher's level word.
+- **Vector bug for 2a (`agy-acp-v1.json` `requests`)**: two `policyAsk` rows carry
+  `permission.kind` `"write"` and `"read"`, which `cypher_proto::PermissionPromptKind`
+  (`escalate|access|network|tool`) and every shipped client reject, so Rust turns such an ask into
+  a protocol error and the owner never sees it. The driver must send `access` for file asks
+  (`crates/harness/tests/agy.rs` `the_vectors_write_and_read_kinds_are_not_permission_kinds` pins
+  this; the replay test maps them to `access`).
+- **Probe driver frames**: a `listModels`/`signIn`/`signOut` driver gets no `start`; Rust adds
+  `agyPath` to the control frame and sets `CYPHER_AGY_PATH` in its env. Answers: `agyModels`,
+  `auth`, or `plugin`; an `event error` is taken as the probe's failure.
+- **Peer runs** are refused three times: the engine routes them to Pi (`route_peer_run`), the
+  harness refuses `BotOrigin::Peer` before spawning (`PEER_REFUSED`), and `peerRun` stays false in
+  every start frame that reaches the driver.
