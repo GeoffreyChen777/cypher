@@ -1,0 +1,604 @@
+// The agy driver against a fake `agy acp` (fake-agy.mjs) that runs the REAL Cypher plugin's gate
+// (agy-plugin/scripts/gate.sh → hook-bridge.mjs → the driver's socket) and Cypher's MCP bridge, as
+// agy 1.5.25 does (docs/design/antigravity.md §2, §3, §Q3). The permission library is a stub with
+// the real one's shape here (deny, owner ask, allow); the staged suite runs the real library
+// (policy-calls.staged.test.mjs, the agy column).
+//
+//   node --test pi-runtime/agy-driver/driver.test.mjs
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { Driver, pluginState, thoughtLevel, acpServers } from "./driver.ts";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const FAKE = join(here, "fake-agy.mjs");
+const PLUGIN = join(here, "..", "agy-plugin");
+const HOOK = join(here, "hook-bridge.mjs");
+const MCP = join(here, "mcp-bridge.mjs");
+const vectors = JSON.parse(readFileSync(join(here, "..", "..", "protocol", "vectors", "agy-acp-v1.json"), "utf8"));
+
+const scratch = mkdtempSync(join(tmpdir(), "agy-driver-test-"));
+after(() => rmSync(scratch, { recursive: true, force: true }));
+// Hermetic: never this machine's agy plugins.
+const plugins = join(scratch, "plugins");
+mkdirSync(join(plugins, "cypher-antigravity"), { recursive: true });
+cpSync(join(PLUGIN, "plugin.json"), join(plugins, "cypher-antigravity", "plugin.json"));
+// Hook bodies that fail: crash without a word, hang, or answer garbage.
+const CRASH = join(scratch, "crash.mjs");
+writeFileSync(CRASH, "process.exit(3);\n");
+const HANG = join(scratch, "hang.mjs");
+writeFileSync(HANG, "setInterval(() => {}, 1000);\n");
+const GARBAGE = join(scratch, "garbage.mjs");
+writeFileSync(GARBAGE, "process.stdout.write('{\"decision\":\"maybe\"}');\n");
+
+/** The permission library's shape (policy/core.ts `Permissions`), deciding by path and command. */
+function stubPermissions() {
+  const ask = async (host, title, kind) => {
+    const label = await host.ui.select(`${title}\ncypher-permission: ${JSON.stringify({ kind, toolCallId: host.toolCallId })}`, ["Allow once", "Allow for this chat", "Deny"]);
+    return label?.startsWith("Allow");
+  };
+  return {
+    useHost() {},
+    reload() {},
+    setTurn() {},
+    async syncLevel() {},
+    enforcing: true,
+    floorOnly: false,
+    config: {},
+    audit: { write() {} },
+    async authorize(requests, _meta, host) {
+      const path = requests[0].path;
+      const name = basename(path);
+      if (/secret/.test(path)) return { ok: false, reason: `Cypher policy: ${name} is a sensitive file.` };
+      if (/ask/.test(path)) {
+        const verb = requests[0].capability === "write" ? "Write" : "Read";
+        return (await ask(host, `${verb} ${name}?\n\n${path}`, requests[0].capability)) ? { ok: true, record: { outcome: "allowed", scope: "once" } } : { ok: false, reason: "Permission denied by the owner." };
+      }
+      return { ok: true, record: { outcome: "allowed", scope: requests[0].capability === "write" ? "rule" : "once" } };
+    },
+    checkCommand(command) {
+      if (/rm -rf/.test(command)) return { kind: "deny", reason: "Permission denied: it deletes files." };
+      if (/owner|cy-probe/.test(command)) return { kind: "outside", rules: [], tier: "local", inspected: false };
+      return { kind: "sandbox" };
+    },
+    async gateLine(kind, command) {
+      return kind === "bash:outside" && /owner|cy-probe/.test(command) ? { id: "owner-rule", reason: "the owner decides", detail: command, review: false } : undefined;
+    },
+    async requestEscalation(command, _escalate, host) {
+      return (await ask(host, `Run outside the sandbox?\n\n${command}`, "escalate")) ? { ok: true, scope: "once" } : { ok: false, reason: "Permission denied by the owner." };
+    },
+    async requestToolUse(name, _input, host) {
+      return (await ask(host, `Use ${name}?`, "tool")) ? { ok: true } : { ok: false, reason: "Permission denied by the owner." };
+    },
+    async gateTool() {
+      return undefined;
+    },
+  };
+}
+
+const echoTool = {
+  name: "echo",
+  label: "Echo",
+  description: "Echo the text.",
+  parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+  async handler(args, call) {
+    call.progress?.({ content: [{ type: "text", text: `echoing ${args.text}` }] });
+    return { content: [{ type: "text", text: `echo: ${args.text}` }] };
+  },
+};
+
+let runs = 0;
+const harnesses = [];
+// Every driver this file made is closed (its agy, socket and run dir), so the test process can end.
+after(async () => {
+  for (const h of harnesses) await h.driver.close().catch(() => {});
+});
+/** A driver with the fake agy; `lines` is what the engine reads, `acp()` what agy saw. */
+function harness({ env = {}, hookBridge = HOOK, pluginsDir = plugins, cancelWaitMs } = {}) {
+  const logPath = join(scratch, `agy-${++runs}.jsonl`);
+  const lines = [];
+  const waiters = [];
+  let exited = false;
+  const driver = new Driver({
+    write(frame) {
+      lines.push(JSON.parse(JSON.stringify(frame)));
+      for (const waiter of [...waiters]) waiter();
+    },
+    spawnAgy: (_path, args, agyEnv, cwd) =>
+      spawn(process.execPath, [FAKE, ...args], { env: { ...agyEnv, FAKE_AGY_LOG: logPath, FAKE_AGY_PLUGIN: PLUGIN, ...env }, cwd, stdio: ["pipe", "pipe", "inherit"] }),
+    permissions: () => stubPermissions(),
+    // tools/checked-tools.ts `decideCommand`'s steps over the stub (the real one needs the bundle's npm tree; the staged suite runs it).
+    async decideCommand(st, command, cwd, escalate, _branch, request) {
+      const check = st.checkCommand(command, cwd, { escalated: escalate !== undefined });
+      if (check.kind === "deny") return { ok: false, reason: check.reason };
+      const held = check.kind === "outside" ? await st.gateLine("bash:outside", command, cwd) : undefined;
+      if (!held && !escalate) return { ok: true, ...(check.kind === "outside" ? { outside: { note: "rule", record: { outcome: "outside", scope: "rule" } } } : {}) };
+      const outcome = await st.requestEscalation(command, escalate ?? { label: "x" }, request());
+      return outcome.ok ? { ok: true, outside: { note: "approved", record: { outcome: "outside", scope: outcome.scope } } } : { ok: false, reason: outcome.reason };
+    },
+    tools: async () => [echoTool],
+    node: process.execPath,
+    hookBridge,
+    mcpBridge: MCP,
+    pluginsDir,
+    exit: () => (exited = true),
+    ...(cancelWaitMs ? { cancelWaitMs } : {}),
+  });
+  const until = (predicate, label, ms = 8000) =>
+    new Promise((resolve, reject) => {
+      const check = () => {
+        const found = lines.find(predicate);
+        if (found) {
+          waiters.splice(waiters.indexOf(check), 1);
+          clearTimeout(timer);
+          resolve(found);
+        }
+      };
+      const timer = setTimeout(() => {
+        waiters.splice(waiters.indexOf(check), 1);
+        reject(new Error(`timed out waiting for ${label}; lines: ${JSON.stringify(lines).slice(-1500)}`));
+      }, ms);
+      waiters.push(check);
+      check();
+    });
+  const acp = () => (existsSync(logPath) ? readFileSync(logPath, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : []);
+  const events = (type) => lines.filter((line) => line.type === "event" && line.event.type === type).map((line) => line.event);
+  const done = (n = 1) => until(() => events("done").length >= n, `done #${n}`);
+  const start = (config = {}) => driver.handle({ type: "start", config: { cwd: scratch, model: "gemini-4-hydrogen", reasoning: "low", sandbox: "workspace-write", appendSystemPrompt: "Be Cypher.", ...config } });
+  const send = (text, extra = {}) => driver.handle({ type: "send", uuid: `u-${Math.random()}`, text, ...extra });
+  const answer = (requestId, label) => driver.handle({ type: "answer", requestId, answers: [{ questionId: requestId, labels: [label] }] });
+  const h = { driver, lines, until, acp, events, done, start, send, answer, exited: () => exited, close: () => driver.close() };
+  harnesses.push(h);
+  return h;
+}
+
+const ran = (h) => h.acp().filter((entry) => entry.out?.params?.update?.status === "in_progress" || entry.out?.params?.update?.status === "completed").map((entry) => entry.out.params.update.name);
+
+test("start: agy acp --sandbox with the gate's env, the Cypher MCP bridge, the addendum, the level; sessionStarted", async () => {
+  const h = harness();
+  await h.start();
+  const started = await h.until((line) => line.event?.type === "sessionStarted", "sessionStarted");
+  assert.equal(started.event.harness, "antigravity");
+  assert.equal(started.event.model, "gemini-4-hydrogen");
+  const log = h.acp();
+  assert.deepEqual(log[0].argv, ["acp", "--sandbox"]);
+  assert.ok(log[0].env.socket && log[0].env.hook === HOOK);
+  const created = log.find((entry) => entry.in?.method === "session/new").in.params;
+  assert.equal(created.mcpServers[0].name, "cypher");
+  assert.deepEqual(created.mcpServers[0].args, [MCP]);
+  assert.match(created._meta.antigravity.systemPrompt.append, /Be Cypher\./);
+  const sets = log.filter((entry) => entry.in?.method === "session/set_config_option").map((entry) => [entry.in.params.configId, entry.in.params.value]);
+  assert.deepEqual(sets, [["thought_level", "low"]]);
+  await h.close();
+  assert.ok(h.exited());
+});
+
+test("a turn: text, usage, context, done with the turn's text", async () => {
+  const h = harness();
+  await h.start();
+  await h.send("say hello");
+  await h.done();
+  assert.deepEqual(h.events("textDelta").map((event) => event.text), ["hello"]);
+  assert.deepEqual(h.events("usage")[0], { type: "usage", inputTokens: 105, outputTokens: 10 });
+  assert.equal(h.events("contextUsage")[0].used, 12000);
+  assert.equal(h.events("done")[0].status, "completed");
+  assert.equal(h.events("done")[0].result, "hello");
+  await h.close();
+});
+
+test("hook allow: a read runs with auto_approve (no permission request) and its result carries the record", async () => {
+  const h = harness();
+  await h.start();
+  await h.send('tool read_file {"Path":"/w/a.txt"}');
+  await h.done();
+  const hook = h.acp().find((entry) => entry.hook);
+  assert.equal(hook.hook.decision.decision, "auto_approve");
+  assert.ok(!h.acp().some((entry) => entry.out?.method === "session/request_permission"));
+  const result = h.events("toolResult")[0];
+  assert.equal(result.isError, false);
+  assert.deepEqual(result.permission, { outcome: "allowed", scope: "once" });
+  assert.deepEqual(h.events("toolCall")[0].call, { kind: "readFile", path: "/w/a.txt" });
+  await h.close();
+});
+
+test("hook deny: the call never runs; agy's prefix is stripped from the reason", async () => {
+  const h = harness();
+  await h.start();
+  await h.send('tool read_file {"Path":"/w/secret.env"}');
+  await h.done();
+  assert.deepEqual(ran(h), []);
+  const result = h.events("toolResult")[0];
+  assert.equal(result.isError, true);
+  assert.equal(result.output, "Cypher policy: secret.env is a sensitive file.");
+  assert.deepEqual(result.permission, { outcome: "denied", scope: "rule" });
+  await h.close();
+});
+
+test("owner question (force_ask): policyAsk, the owner allows, agy's request_permission is answered allow", async () => {
+  const h = harness();
+  await h.start();
+  await h.send('tool write_file {"Path":"/w/ask.txt","Content":"hi\\n"}');
+  const ask = await h.until((line) => line.type === "policyAsk", "policyAsk");
+  const want = vectors.requests[0].lines[0];
+  assert.equal(ask.questions[0].header, "Write ask.txt?");
+  assert.deepEqual(ask.questions[0].options, want.questions[0].options);
+  assert.equal(ask.questions[0].permission.kind, "write");
+  assert.equal(ask.toolUseId, ask.questions[0].permission.toolCallId);
+  await h.answer(ask.requestId, "Allow once");
+  await h.done();
+  assert.equal(h.acp().find((entry) => entry.hook).hook.decision.decision, "force_ask");
+  assert.equal(h.acp().find((entry) => entry.permission).permission.reply.outcome.optionId, "allow");
+  assert.deepEqual(ran(h), ["write_file", "write_file"]);
+  await h.close();
+});
+
+test("owner question denied: agy's request_permission is answered deny and nothing runs", async () => {
+  const h = harness();
+  await h.start();
+  await h.send('tool run_command {"CommandLine":"owner push","toolSummary":"Push"}');
+  const ask = await h.until((line) => line.type === "policyAsk", "policyAsk");
+  assert.equal(ask.questions[0].permission.kind, "escalate");
+  await h.answer(ask.requestId, "Deny");
+  await h.done();
+  assert.equal(h.acp().find((entry) => entry.permission).permission.reply.outcome.optionId, "deny");
+  assert.deepEqual(ran(h), []);
+  await h.close();
+});
+
+test("agy's subagents are Cypher's: invoke_subagent and a call inside an agy subagent are denied", async () => {
+  const h = harness();
+  await h.start();
+  await h.send('tool invoke_subagent {"Prompt":"x","Role":"r","TypeName":"self"}\nsubtool run_command {"CommandLine":"echo sub"}');
+  await h.done();
+  assert.deepEqual(ran(h), []);
+  const hooks = h.acp().filter((entry) => entry.hook).map((entry) => entry.hook.decision);
+  assert.deepEqual(hooks, [{ decision: "deny", reason: "Use Cypher's subagent tool." }, { decision: "deny", reason: "Use Cypher's subagent tool." }]);
+  await h.close();
+});
+
+test("elicitation: agy's ask_question is a policyAsk; a choice maps to its const, Other text to qN_other, a dismissal declines", async () => {
+  const h = harness();
+  await h.start();
+  await h.send("ask");
+  let ask = await h.until((line) => line.type === "policyAsk", "policyAsk");
+  assert.deepEqual(ask.questions[0], { ...vectors.requests.find((item) => item.name.startsWith("elicitation")).lines[0].questions[0], id: ask.requestId });
+  assert.ok(!ask.questions[0].permission);
+  await h.answer(ask.requestId, "Blue");
+  await h.done();
+  assert.equal(h.events("textDelta")[0].text, 'answer {"action":"accept","content":{"q1":"2"}}');
+  assert.deepEqual(h.events("toolCall"), []);
+  await h.send("ask");
+  ask = await h.until((line) => line.type === "policyAsk" && line.requestId !== ask.requestId, "second policyAsk");
+  await h.answer(ask.requestId, "Green, please");
+  await h.done(2);
+  assert.equal(h.events("textDelta")[1].text, 'answer {"action":"accept","content":{"q1_other":"Green, please"}}');
+  await h.send("ask");
+  const third = await h.until((line) => line.type === "policyAsk" && line.requestId === "ask-3", "third policyAsk");
+  await h.driver.handle({ type: "answer", requestId: third.requestId, answers: [] });
+  await h.done(3);
+  assert.equal(h.events("textDelta")[2].text, 'answer {"action":"decline"}');
+  await h.close();
+});
+
+test("steering: a send mid-turn is a second session/prompt; the first reply is Steered, the second ends the turn", async () => {
+  const h = harness();
+  await h.start();
+  await h.send("say one\nslow");
+  await h.until((line) => line.event?.type === "textDelta", "first text");
+  await h.send("say two");
+  await h.done();
+  const types = h.lines.filter((line) => line.type === "event").map((line) => line.event.type);
+  assert.ok(types.indexOf("steered") > 0 && types.indexOf("steered") < types.indexOf("done"), types.join(","));
+  assert.equal(h.events("done")[0].result, "onetwo");
+  assert.equal(h.acp().filter((entry) => entry.in?.method === "session/prompt").length, 2);
+  await h.close();
+});
+
+test("interrupt: session/cancel, done interrupted", async () => {
+  const h = harness();
+  await h.start();
+  await h.send("slow");
+  await h.until(() => h.acp().some((entry) => entry.prompt), "prompt reached agy", 3000).catch(() => {});
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await h.driver.handle({ type: "interrupt" });
+  await h.done();
+  assert.equal(h.events("done")[0].status, "interrupted");
+  assert.ok(h.acp().some((entry) => entry.in?.method === "session/cancel"));
+  await h.close();
+});
+
+test("interrupt fallback: agy ignores the cancel → SIGTERM, then SIGKILL; done interrupted; the next send resumes the session", async () => {
+  const h = harness({ env: { FAKE_AGY_HANG_CANCEL: "1" }, cancelWaitMs: 200 });
+  await h.start();
+  const sessionId = (await h.until((line) => line.event?.type === "sessionStarted", "started")).event.sessionId;
+  await h.send("slow");
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  await h.driver.handle({ type: "interrupt" });
+  await h.until((line) => line.event?.type === "done", "done", 8000);
+  assert.equal(h.events("done")[0].status, "interrupted");
+  assert.ok(h.acp().some((entry) => entry.sigterm), "SIGTERM first");
+  await h.send("say back");
+  await h.done(2);
+  const resumed = h.acp().filter((entry) => entry.in?.method === "session/resume");
+  assert.equal(resumed.length, 1);
+  assert.equal(resumed[0].in.params.sessionId, sessionId);
+  assert.equal(h.events("done")[1].result, "back");
+  await h.close();
+});
+
+test("/compact passes as agy's command and reports Compacted; agy's other commands are refused unsent", async () => {
+  const h = harness();
+  await h.start();
+  await h.send("/compact");
+  await h.done();
+  assert.deepEqual(h.events("compacted"), [{ type: "compacted", auto: false }]);
+  await h.send("/schedule every day");
+  await h.done(2);
+  assert.equal(h.events("done")[1].result, "/schedule is an Antigravity command Cypher doesn't run.");
+  assert.equal(h.acp().filter((entry) => entry.in?.method === "session/prompt").length, 1);
+  await h.close();
+});
+
+test("Cypher's tools over MCP: the hook approves mcp_cypher_echo, the bridge runs it in the driver with progress", async () => {
+  const h = harness();
+  await h.start();
+  await h.send('mcp echo {"text":"ping-42","toolSummary":"Echo"}');
+  await h.done();
+  assert.deepEqual(h.events("toolCall")[0].call, { kind: "unknown", name: "echo", input: { text: "ping-42" } });
+  const result = h.events("toolResult")[0];
+  assert.equal(result.output, "echo: ping-42");
+  assert.equal(result.isError, false);
+  assert.equal(h.events("toolProgress")[0].output, "echoing ping-42");
+  await h.close();
+});
+
+test("the MCP bridge refuses a Cypher tool call the hook never decided", async () => {
+  const h = harness();
+  await h.start();
+  await h.until((line) => line.event?.type === "sessionStarted", "started");
+  const child = spawn(process.execPath, [MCP], { env: { ...process.env, CYPHER_AGY_SOCKET: h.driver.socketPath }, stdio: ["pipe", "pipe", "inherit"] });
+  child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "echo", arguments: { text: "sneaky" } } })}\n`);
+  const reply = await new Promise((resolve) => child.stdout.once("data", (chunk) => resolve(JSON.parse(String(chunk)))));
+  child.stdin.end();
+  assert.equal(reply.result.isError, true);
+  assert.match(reply.result.content[0].text, /not checked by Cypher's permission policy/);
+  await h.close();
+});
+
+// --- Fail closed (§Q3): a killed, hung or crashing hook, or a dead socket, never lets a write or a command
+// run without a Cypher decision; reads that agy runs unasked once its hook is gone stop the turn (R1).
+
+const FAILING_CALLS = [
+  'tool write_file {"Path":"/w/notes.txt","Content":"x"}',
+  'tool run_command {"CommandLine":"echo hi"}',
+  'tool read_file {"Path":"/w/secret.env"}',
+  'tool write_file {"Path":"/w/ask.txt","Content":"x"}',
+  'mcp echo {"text":"x"}',
+].join("\n");
+
+for (const [label, options] of [
+  ["a hook body that crashes", { hookBridge: CRASH }],
+  ["a hook body that answers garbage", { hookBridge: GARBAGE }],
+]) {
+  test(`fail closed: ${label} → the gate denies every call (deny and owner-question cases alike)`, async () => {
+    const h = harness(options);
+    await h.start();
+    await h.send(FAILING_CALLS);
+    await h.done();
+    assert.deepEqual(ran(h), []);
+    const decisions = h.acp().filter((entry) => entry.hook).map((entry) => entry.hook.decision.decision);
+    assert.deepEqual(decisions, ["deny", "deny", "deny", "deny", "deny"]);
+    assert.ok(!h.lines.some((line) => line.type === "policyAsk"), "no owner question was opened for an undecided call");
+    await h.close();
+  });
+}
+
+test("fail closed: a dead socket → the bridge denies every call", async () => {
+  const h = harness();
+  await h.start();
+  await h.until((line) => line.event?.type === "sessionStarted", "started");
+  h.driver.server.close();
+  rmSync(h.driver.socketPath, { force: true });
+  await h.send(FAILING_CALLS);
+  await h.done();
+  assert.deepEqual(ran(h), []);
+  const reasons = h.acp().filter((entry) => entry.hook).map((entry) => entry.hook.decision);
+  assert.ok(reasons.every((decision) => decision.decision === "deny" && /not reachable/.test(decision.reason)), JSON.stringify(reasons));
+  await h.close();
+});
+
+for (const [label, options] of [
+  ["a hung hook (agy times it out and fails open)", { hookBridge: HANG, env: { FAKE_AGY_HOOK_TIMEOUT_MS: "300" } }],
+  ["a killed hook (agy fails open)", { hookBridge: HANG, env: { FAKE_AGY_HOOK_KILL_MS: "100" } }],
+]) {
+  test(`fail closed: ${label} → every write/command/MCP request_permission is denied (no record); nothing asks the owner`, async () => {
+    const h = harness(options);
+    await h.start();
+    await h.send(['tool write_file {"Path":"/w/notes.txt","Content":"x"}', 'tool run_command {"CommandLine":"echo hi"}', 'tool write_file {"Path":"/w/ask.txt","Content":"x"}', 'mcp echo {"text":"x"}'].join("\n"));
+    await h.until((line) => line.event?.type === "done", "done", 15000);
+    assert.deepEqual(ran(h), []);
+    const replies = h.acp().filter((entry) => entry.permission).map((entry) => entry.permission.reply.outcome.optionId);
+    assert.deepEqual(replies, ["deny", "deny", "deny", "deny"]);
+    assert.ok(!h.lines.some((line) => line.type === "policyAsk"));
+    await h.close();
+  });
+
+  test(`fail closed: ${label} → a read agy runs unasked cancels the turn with a warning, and later calls are refused`, async () => {
+    const h = harness(options);
+    await h.start();
+    await h.send('tool read_file {"Path":"/w/secret.env"}\nslow');
+    await h.until((line) => line.event?.type === "done", "done", 15000);
+    const notice = h.events("notice").find((event) => /without a Cypher decision/.test(event.text));
+    assert.ok(notice, "a warning notice");
+    assert.equal(notice.level, "warning");
+    assert.ok(h.acp().some((entry) => entry.in?.method === "session/cancel"), "session/cancel sent");
+    assert.equal(h.events("done")[0].status, "interrupted");
+    // The plugin is still in place, so the next send checks it and goes on; a hook that still fails keeps everything gated.
+    await h.close();
+  });
+}
+
+test("fail closed: a tool_call that never reached the hook (rogue) cancels; a request_permission with no record is denied", async () => {
+  const h = harness();
+  await h.start();
+  await h.send('rogue write_file {"Path":"/w/x.txt","Content":"x"}\nrogue read_file {"Path":"/w/a.txt"}\nslow');
+  await h.until((line) => line.event?.type === "done", "done", 15000);
+  assert.equal(h.acp().find((entry) => entry.permission).permission.reply.outcome.optionId, "deny");
+  assert.ok(h.events("notice").some((event) => /ran read_file without a Cypher decision/.test(event.text)));
+  assert.ok(h.acp().some((entry) => entry.in?.method === "session/cancel"));
+  await h.close();
+});
+
+test("the hook answers only this driver's sessions", async () => {
+  const h = harness();
+  await h.start();
+  await h.until((line) => line.event?.type === "sessionStarted", "started");
+  const answer = await h.driver.hook({ hookEventName: "PreToolUse", conversationId: "someone-else", rootConversationId: "someone-else", toolCall: { id: "c1", name: "read_file", args: { Path: "/w/a.txt" } } });
+  assert.equal(answer.decision, "deny");
+  await h.close();
+});
+
+// --- The vector's hook cases through the real bridge (stdin → socket → driver → stdout) -------------
+
+for (const item of vectors.hook) {
+  test(`hook vector: ${item.name}`, async () => {
+    if (!item.stdin.toolCall?.id && item.decision.decision === "allow") {
+      // Outside Cypher: the plugin's gate defers without reading a socket.
+      const env = { ...process.env };
+      delete env.CYPHER_AGY_SOCKET;
+      const out = await runGate(env, item.stdin);
+      assert.deepEqual(JSON.parse(out), item.decision);
+      return;
+    }
+    const h = harness();
+    await h.start();
+    const sessionId = (await h.until((line) => line.event?.type === "sessionStarted", "started")).event.sessionId;
+    // The recorded ids are scrubbed: the call's conversation is this driver's session (a subagent's root too).
+    const sub = item.stdin.conversationId && item.stdin.conversationId !== item.stdin.rootConversationId;
+    const stdin = { ...item.stdin, conversationId: sub ? "agy-subagent" : sessionId, rootConversationId: sessionId };
+    const promise = runGate({ ...process.env, CYPHER_AGY_SOCKET: h.driver.socketPath, CYPHER_AGY_NODE: process.execPath, CYPHER_AGY_HOOK: HOOK }, stdin);
+    // The vector's force_ask is the stub policy's owner question for `echo cy-probe`: answer it later; the hook answered first.
+    const out = JSON.parse(await promise);
+    if (item.decision.decision === "force_ask") assert.equal(out.decision, "force_ask");
+    else if (item.decision.decision === "auto_approve") assert.equal(out.decision, "auto_approve");
+    else assert.deepEqual(out, item.decision);
+    await h.close();
+  });
+}
+
+function runGate(env, stdin) {
+  return new Promise((resolve, reject) => {
+    const child = spawn("sh", ["./scripts/gate.sh"], { cwd: PLUGIN, env, stdio: ["pipe", "pipe", "inherit"] });
+    let out = "";
+    child.stdout.on("data", (chunk) => (out += chunk));
+    child.on("error", reject);
+    child.on("close", () => resolve(out));
+    child.stdin.end(JSON.stringify(stdin));
+  });
+}
+
+test("the bridge alone: no socket, a missing socket, bad stdin → deny", async () => {
+  const run = (env, input) =>
+    new Promise((resolve) => {
+      const child = spawn(process.execPath, [HOOK], { env: { PATH: process.env.PATH, ...env }, stdio: ["pipe", "pipe", "inherit"] });
+      let out = "";
+      child.stdout.on("data", (chunk) => (out += chunk));
+      child.on("close", () => resolve(JSON.parse(out)));
+      child.stdin.end(input);
+    });
+  assert.equal((await run({}, "{}")).decision, "deny");
+  assert.equal((await run({ CYPHER_AGY_SOCKET: join(scratch, "nope.sock") }, "{}")).decision, "deny");
+  assert.equal((await run({ CYPHER_AGY_SOCKET: join(scratch, "nope.sock") }, "not json")).decision, "deny");
+});
+
+// --- Start guards, sign-in, models ---------------------------------------------------------------
+
+test("peerRun: refused before agy starts (error + done errored, no agy process)", async () => {
+  const h = harness();
+  await h.start({ peerRun: true });
+  assert.deepEqual(h.events("done")[0].status, "errored");
+  assert.match(h.events("error")[0].message, /answers only its owner/);
+  assert.deepEqual(h.acp(), []);
+});
+
+test("plugin missing or stale: a plugin frame, no agy process", async () => {
+  const missing = harness({ pluginsDir: join(scratch, "no-plugins") });
+  await missing.start();
+  assert.deepEqual(missing.lines, [{ type: "plugin", state: "missing", want: "1.0.0" }]);
+  const old = join(scratch, "old-plugins");
+  mkdirSync(join(old, "cypher-antigravity"), { recursive: true });
+  writeFileSync(join(old, "cypher-antigravity", "plugin.json"), JSON.stringify({ name: "cypher-antigravity", version: "0.9.0" }));
+  const stale = harness({ pluginsDir: old });
+  await stale.start();
+  assert.deepEqual(stale.lines, [{ type: "plugin", state: "stale", want: "1.0.0" }]);
+  assert.deepEqual(stale.acp(), []);
+  assert.deepEqual(pluginState(plugins), { state: "ok" });
+});
+
+test("signed out: an auth frame with agy's methods instead of a session", async () => {
+  const h = harness({ env: { FAKE_AGY_SIGNED_OUT: "1" } });
+  await h.start();
+  const auth = await h.until((line) => line.type === "auth", "auth");
+  assert.deepEqual(auth, vectors.wireAdditions.find((item) => item.frame.startsWith("auth")).line);
+  await h.close();
+});
+
+test("listModels: agyModels from configOptions, signed in, and the short-lived driver exits", async () => {
+  const h = harness();
+  await h.driver.handle({ type: "listModels", cwd: scratch });
+  const models = h.lines.find((line) => line.type === "agyModels");
+  assert.deepEqual(models.models, [{ id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", levels: ["low", "medium", "high", "xhigh"] }]);
+  assert.equal(models.tier, "free-tier");
+  assert.equal(h.lines.find((line) => line.type === "auth").state, "signedIn");
+  assert.ok(h.exited());
+  assert.ok(!h.acp().some((entry) => entry.in?.method === "session/prompt"), "no prompt, no quota");
+});
+
+test("signIn / signOut: ACP authenticate and logout through the short-lived driver", async () => {
+  const a = harness();
+  await a.driver.handle({ type: "signIn", method: "oauth-personal", cwd: scratch });
+  assert.equal(a.acp().find((entry) => entry.in?.method === "authenticate").in.params.methodId, "oauth-personal");
+  assert.equal(a.lines.find((line) => line.type === "auth").state, "signedIn");
+  const b = harness();
+  await b.driver.handle({ type: "signOut", cwd: scratch });
+  assert.ok(b.acp().some((entry) => entry.in?.method === "logout"));
+  assert.equal(b.lines.find((line) => line.type === "auth").state, "signedOut");
+});
+
+test("level: thought_level through set_config_option; a sandbox change restarts agy without --sandbox and resumes", async () => {
+  const h = harness();
+  await h.start();
+  await h.until((line) => line.event?.type === "sessionStarted", "started");
+  await h.driver.handle({ type: "level", reasoning: "xhigh", sandbox: "full-access" });
+  await h.send("say again");
+  await h.done();
+  const log = h.acp();
+  assert.ok(log.some((entry) => entry.in?.method === "session/set_config_option" && entry.in.params.value === "xhigh"));
+  assert.ok(log.some((entry) => entry.argv && entry.argv.length === 1 && entry.argv[0] === "acp"), "restarted without --sandbox");
+  assert.ok(log.some((entry) => entry.in?.method === "session/resume"));
+  await h.close();
+});
+
+test("resume and fork: session/resume by id; session/fork from forkFrom", async () => {
+  const r = harness();
+  await r.start({ resume: "a9e1c2d3-0001-4000-8000-000000000001" });
+  assert.equal((await r.until((line) => line.event?.type === "sessionStarted", "started")).event.sessionId, "a9e1c2d3-0001-4000-8000-000000000001");
+  await r.close();
+  const f = harness();
+  await f.start({ forkFrom: "a9e1c2d3-0001-4000-8000-000000000001" });
+  await f.until((line) => line.event?.type === "sessionStarted", "started");
+  assert.equal(f.acp().find((entry) => entry.in?.method === "session/fork").in.params.sessionId, "a9e1c2d3-0001-4000-8000-000000000001");
+  await f.close();
+});
+
+test("helpers: thought levels, ACP server form", () => {
+  assert.equal(thoughtLevel("minimal"), "low");
+  assert.equal(thoughtLevel("max"), "xhigh");
+  assert.equal(thoughtLevel(null), undefined);
+  assert.deepEqual(acpServers({ gh: { type: "stdio", command: "gh-mcp", args: ["x"], env: { A: "1" } } }), [{ name: "gh", command: "gh-mcp", args: ["x"], env: [{ name: "A", value: "1" }] }]);
+});

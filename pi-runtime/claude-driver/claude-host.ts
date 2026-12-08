@@ -146,6 +146,11 @@ export class ClaudePolicy {
     };
   }
 
+  /** Whether PreToolUse decided (or is deciding) this call: the agy runtime's fail-closed checks read it. */
+  has(toolUseId: string): boolean {
+    return this.records.has(toolUseId);
+  }
+
   /** What the policy recorded for a call (ToolResult.permission), and a Cypher tool's own record from its result. */
   permissionOf(toolUseId: string): ToolPermission | undefined {
     return this.records.get(toolUseId)?.permission;
@@ -234,7 +239,7 @@ export class ClaudePolicy {
   }
 
   /** As tools/checked-tools.ts `guarded`, for a built-in that runs in CC (no checked operations after it). */
-  private async files(tool: string, requests: { capability: "read" | "write"; path: string }[], host: RequestHost): Promise<Decision> {
+  protected async files(tool: string, requests: { capability: "read" | "write"; path: string }[], host: RequestHost): Promise<Decision> {
     const st = this.init.permissions();
     await st.syncLevel();
     if (!st.enforcing) {
@@ -248,7 +253,7 @@ export class ClaudePolicy {
   }
 
   /** As the Pi adapter's `tool_call` gate for MCP and extension tools. */
-  private async tool(name: string, input: Record<string, unknown>, host: RequestHost): Promise<Decision> {
+  protected async tool(name: string, input: Record<string, unknown>, host: RequestHost): Promise<Decision> {
     const st = this.init.permissions();
     await st.syncLevel();
     if (!st.enforcing) {

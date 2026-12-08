@@ -1,0 +1,261 @@
+// A fake `agy acp` for the driver's tests: ACP over stdio with the frames recorded from agy 1.5.25
+// (protocol/vectors/agy-acp-v1.json) and agy's hook behaviour as the probes saw it:
+// - every tool call runs the PreToolUse hook of the plugin in $FAKE_AGY_PLUGIN (`sh ./scripts/gate.sh`,
+//   the plugin root as cwd, agy's env, the hook JSON on stdin, a timeout);
+// - auto_approve runs the call; deny fails it with agy's prefix; force_ask asks through
+//   session/request_permission; `allow` or a hook that failed, timed out or was killed (agy fails
+//   OPEN) falls back to agy's default policy: reads run unasked, everything else asks.
+// Prompt lines script the turn: `say <text>`, `tool <name> <json args>`, `mcp <tool> <json args>`
+// (Cypher's MCP server, spawned from session/new's mcpServers), `rogue <name> <json>` (a call that
+// never reaches the hook), `subtool <name> <json>` (a call inside an agy subagent), `ask`, `slow`.
+// Env: FAKE_AGY_LOG (JSONL of what it saw), FAKE_AGY_SIGNED_OUT, FAKE_AGY_HANG_CANCEL,
+// FAKE_AGY_HOOK_TIMEOUT_MS, FAKE_AGY_HOOK_KILL_MS (kill the hook process after N ms).
+import { spawn } from "node:child_process";
+import { appendFileSync } from "node:fs";
+
+const log = (entry) => process.env.FAKE_AGY_LOG && appendFileSync(process.env.FAKE_AGY_LOG, `${JSON.stringify(entry)}\n`);
+log({ argv: process.argv.slice(2), env: { socket: process.env.CYPHER_AGY_SOCKET ?? null, hook: process.env.CYPHER_AGY_HOOK ?? null } });
+
+const CONFIG = (model = "gemini-4-hydrogen", level = "high", mode = "default") => [
+  { id: "model", name: "Model", category: "model", type: "select", currentValue: model, options: [{ value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" }] },
+  { id: "thought_level", name: "Thinking Level", category: "thought_level", type: "select", currentValue: level, options: ["low", "medium", "high", "xhigh"].map((value) => ({ value, name: value })) },
+  { id: "mode", name: "Mode", category: "mode", type: "select", currentValue: mode, options: ["default", "accept-edits", "auto", "plan"].map((value) => ({ value, name: value })) },
+];
+const state = { model: "gemini-4-hydrogen", level: "high", mode: "default" };
+const sessions = new Map();
+let nextSession = 1;
+let nextCall = 1;
+let nextRequest = 1000;
+const waiting = new Map();
+let running; // { id, cancel(), steer() }
+
+const send = (frame) => {
+  log({ out: frame });
+  process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...frame })}\n`);
+};
+const update = (sessionId, body) => send({ method: "session/update", params: { sessionId, update: body } });
+const request = (method, params) =>
+  new Promise((resolve) => {
+    const id = String(nextRequest++);
+    waiting.set(id, resolve);
+    send({ id, method, params });
+  });
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const KIND = { read_file: "read", list_directory: "read", search_files: "read", view_file: "read", write_file: "edit", edit_file: "edit", run_command: "execute" };
+
+/** agy's PreToolUse hook: the plugin's command, fail-open on any failure (probe 2, H4/H5). */
+function runHook(input) {
+  const plugin = process.env.FAKE_AGY_PLUGIN;
+  if (!plugin) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const child = spawn("sh", ["./scripts/gate.sh"], { cwd: plugin, env: process.env, stdio: ["pipe", "pipe", "ignore"] });
+    let out = "";
+    let settled = false;
+    const settle = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(killer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      settle(null);
+    }, Number(process.env.FAKE_AGY_HOOK_TIMEOUT_MS || 600_000));
+    const killer = process.env.FAKE_AGY_HOOK_KILL_MS ? setTimeout(() => child.kill("SIGKILL"), Number(process.env.FAKE_AGY_HOOK_KILL_MS)) : undefined;
+    child.stdout.on("data", (chunk) => (out += chunk));
+    child.on("error", () => settle(null));
+    child.on("close", (code) => {
+      if (code !== 0) return settle(null);
+      try {
+        settle(JSON.parse(out));
+      } catch {
+        settle(null);
+      }
+    });
+    child.stdin.end(JSON.stringify(input));
+  });
+}
+
+/** One MCP call on the session's `cypher` server (spawned per call, as a minimal client). */
+async function mcpCall(server, name, args) {
+  const env = { ...process.env };
+  for (const pair of server.env ?? []) env[pair.name] = pair.value;
+  const child = spawn(server.command, server.args ?? [], { env, stdio: ["pipe", "pipe", "inherit"] });
+  let buffer = "";
+  const replies = new Map();
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    buffer += chunk;
+    let at;
+    while ((at = buffer.indexOf("\n")) >= 0) {
+      const frame = JSON.parse(buffer.slice(0, at));
+      buffer = buffer.slice(at + 1);
+      replies.get(frame.id)?.(frame);
+    }
+  });
+  const call = (id, method, params) =>
+    new Promise((resolve) => {
+      replies.set(id, resolve);
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    });
+  await call(1, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake-agy", version: "0" } });
+  const reply = await call(2, "tools/call", { name, arguments: args });
+  child.stdin.end();
+  return reply.result;
+}
+
+function output(name, args) {
+  if (name === "run_command") return { rawOutput: { output: `Command exited with code 0.\n\nCommand output:\nran: ${args.CommandLine}\r\n`, exit_code: 0 }, content: [{ type: "content", content: { type: "text", text: "ran" } }] };
+  if (name === "write_file") return { rawOutput: {}, content: [{ type: "diff", path: args.Path, newText: args.Content ?? "" }] };
+  return { rawOutput: "Showing lines 1-1 of 1\n1: fake", content: [{ type: "content", content: { type: "text", text: "Showing lines 1-1 of 1\n1: fake" } }] };
+}
+
+async function toolCall(session, name, args, options = {}) {
+  const id = `call_${nextCall++}`;
+  const sessionId = session.id;
+  const kind = name.startsWith("mcp_") ? "other" : KIND[name] ?? "other";
+  const base = { toolCallId: id, name, args, kind, title: name, rawInput: args };
+  let decision = null;
+  if (!options.rogue) {
+    const conversationId = options.sub ? "sub-conversation" : sessionId;
+    decision = await runHook({ conversationId, rootConversationId: sessionId, hookEventName: "PreToolUse", cwd: session.cwd, workspacePaths: [session.cwd], toolCall: { id, name, args } });
+    log({ hook: { id, name, decision } });
+  }
+  const fail = (text) => update(sessionId, { sessionUpdate: "tool_call_update", ...base, status: "failed", rawOutput: text, content: [{ type: "content", content: { type: "text", text } }] });
+  if (decision?.decision === "deny") return fail(`tool call denied by pre-tool hook: ${decision.reason ?? ""}`);
+  const asks = decision?.decision === "force_ask" || (decision?.decision !== "auto_approve" && kind !== "read");
+  if (asks) {
+    const reply = await request("session/request_permission", {
+      sessionId,
+      toolCall: { sessionUpdate: "tool_call", ...base, status: "pending" },
+      options: [
+        { optionId: "allow", name: "Allow", kind: "allow_once" },
+        { optionId: "deny", name: "Deny", kind: "reject_once" },
+      ],
+    });
+    log({ permission: { id, reply } });
+    if (reply?.outcome?.optionId !== "allow") return fail("Permission denied by user.");
+  }
+  update(sessionId, { sessionUpdate: "tool_call", ...base, status: "in_progress" });
+  if (name.startsWith("mcp_cypher_")) {
+    const server = session.mcpServers.find((item) => item.name === "cypher");
+    const result = await mcpCall(server, name.slice("mcp_cypher_".length), args);
+    const text = (result?.content ?? []).map((part) => part.text ?? "").join("\n");
+    return update(sessionId, { sessionUpdate: "tool_call_update", ...base, status: result?.isError ? "failed" : "completed", rawOutput: text, content: [{ type: "content", content: { type: "text", text } }] });
+  }
+  update(sessionId, { sessionUpdate: "tool_call_update", ...base, status: "completed", ...output(name, args) });
+}
+
+async function prompt(frame) {
+  const { sessionId, prompt: parts } = frame.params;
+  const session = sessions.get(sessionId);
+  const text = parts.filter((part) => part.type === "text").map((part) => part.text).join("");
+  log({ prompt: { text, images: parts.filter((part) => part.type === "image").length } });
+  if (running) {
+    // A second prompt mid-turn: the first resolves end_turn at once (verified ~11 ms), this one carries on.
+    running.steer();
+  }
+  let cancelled = false;
+  let steered = false;
+  let wake;
+  const turn = {
+    id: frame.id,
+    cancel: () => {
+      cancelled = true;
+      wake?.();
+    },
+    steer: () => {
+      steered = true;
+      wake?.();
+    },
+  };
+  running = turn;
+  const reply = (stopReason) => {
+    if (running === turn) running = undefined;
+    update(sessionId, { sessionUpdate: "usage_update", used: 12000, size: 1048576 });
+    send({ id: frame.id, result: { stopReason, usage: { inputTokens: 100, outputTokens: 10, cachedReadTokens: 5, cachedWriteTokens: 0, thoughtTokens: 2, totalTokens: 115 } } });
+  };
+  for (const line of text.split("\n")) {
+    if (cancelled) return reply("cancelled");
+    if (steered) return reply("end_turn");
+    const [word, ...rest] = line.trim().split(" ");
+    const tail = rest.join(" ");
+    const parse = () => {
+      const [name, ...json] = tail.split(" ");
+      return [name, json.length ? JSON.parse(json.join(" ")) : {}];
+    };
+    if (word === "say") update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: tail } });
+    else if (word === "tool") await toolCall(session, ...parse());
+    else if (word === "rogue") await toolCall(session, ...parse(), { rogue: true });
+    else if (word === "subtool") await toolCall(session, ...parse(), { sub: true });
+    else if (word === "mcp") {
+      const [name, args] = parse();
+      await toolCall(session, `mcp_cypher_${name}`, args);
+    } else if (word === "ask") {
+      const id = `call_${nextCall++}`;
+      update(sessionId, { sessionUpdate: "tool_call", toolCallId: id, name: "ask_question", args: {}, status: "in_progress", kind: "other" });
+      const answer = await request("elicitation/create", {
+        sessionId,
+        toolCallId: id,
+        mode: "form",
+        message: "The agent has a question.",
+        requestedSchema: { type: "object", properties: { q1: { type: "string", title: "Do you prefer red or blue?", oneOf: [{ const: "1", title: "Red" }, { const: "2", title: "Blue" }] }, q1_other: { type: "string", title: "Other" } } },
+      });
+      update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `answer ${JSON.stringify(answer)}` } });
+    } else if (word === "slow") {
+      if (!cancelled && !steered) await new Promise((resolve) => ((wake = resolve), setTimeout(resolve, 10_000)));
+    }
+  }
+  if (cancelled) return reply("cancelled");
+  reply("end_turn");
+}
+
+async function handle(frame) {
+  const method = frame.method;
+  const params = frame.params ?? {};
+  switch (method) {
+    case "initialize":
+      return send({ id: frame.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, promptCapabilities: { image: true }, sessionCapabilities: { resume: {}, close: {}, fork: {} }, auth: { logout: {} } }, agentInfo: { name: "Antigravity ACP Server", version: "1.5.25" }, authMethods: [{ id: "oauth-personal" }, { id: "oauth-business" }, { id: "gemini-api-key" }, { id: "agent-platform" }] } });
+    case "session/new":
+    case "session/resume":
+    case "session/fork": {
+      if (process.env.FAKE_AGY_SIGNED_OUT) return send({ id: frame.id, error: { code: -32000, message: "Authentication required" } });
+      const id = method === "session/resume" ? params.sessionId : `a9e1c2d3-000${nextSession++}-4000-8000-00000000000${nextSession}`;
+      sessions.set(id, { id, cwd: params.cwd, mcpServers: params.mcpServers ?? [] });
+      return send({ id: frame.id, result: { sessionId: id, configOptions: CONFIG(state.model, state.level, state.mode), _meta: { antigravity: { tier: "free-tier" } } } });
+    }
+    case "session/set_config_option":
+      state[params.configId === "thought_level" ? "level" : params.configId] = params.value;
+      send({ id: frame.id, result: { configOptions: CONFIG(state.model, state.level, state.mode) } });
+      return update(params.sessionId, { sessionUpdate: "config_option_update", configOptions: CONFIG(state.model, state.level, state.mode) });
+    case "session/prompt":
+      return void prompt(frame);
+    case "session/cancel":
+      if (!process.env.FAKE_AGY_HANG_CANCEL) running?.cancel();
+      return;
+    case "session/close":
+    case "authenticate":
+    case "logout":
+      return send({ id: frame.id, result: {} });
+    default:
+      if (frame.id !== undefined) send({ id: frame.id, error: { code: -32601, message: `no ${method}` } });
+  }
+}
+
+let buffer = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  let at;
+  while ((at = buffer.indexOf("\n")) >= 0) {
+    const frame = JSON.parse(buffer.slice(0, at));
+    buffer = buffer.slice(at + 1);
+    log({ in: frame });
+    if (frame.method) void handle(frame);
+    else waiting.get(String(frame.id))?.(frame.result), waiting.delete(String(frame.id));
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+if (process.env.FAKE_AGY_HANG_CANCEL) process.on("SIGTERM", () => log({ sigterm: true }));
