@@ -1,0 +1,268 @@
+/**
+ * ACP (agy → driver) → the driver's stdout lines: the same JSONL wire as the Claude driver
+ * (protocol/vectors/agent-events-v1.json) plus docs/design/antigravity.md §4's additions.
+ * Pinned by protocol/vectors/agy-acp-v1.json (`updates`, `turns`; the mapping table is §3).
+ *
+ * The mapper holds a turn's state (its text, the tool calls already shown, the steer in flight)
+ * and nothing about processes; the driver (driver.ts) feeds it ACP messages in arrival order.
+ */
+import { HIDDEN_TOOLS, agyToolCall } from "./tool-kinds.ts";
+
+type Json = Record<string, any>;
+export type Line = Record<string, unknown>;
+export type ToolPermission = { outcome: string; scope?: string; rule?: string; purpose?: string };
+
+const event = (body: Json): Line => ({ type: "event", event: body });
+
+/** agy's prefix on a hook-denied call's output (verified probe 2). */
+export const HOOK_DENY_PREFIX = "tool call denied by pre-tool hook: ";
+/** How much of a tool's output a result carries (Pi's bash/read cap: the last 50 KB). */
+export const OUTPUT_CAP = 50 * 1024;
+
+/** The commands of Cypher's shared table that agy implements, in the table's order (commands-v1.json). */
+export const AGY_SHARED_COMMANDS = ["compact", "goal"];
+
+export interface MapperOptions {
+  mint: () => string;
+  /** The owner's MCP servers' names (their tools' `mcp_<server>_` prefix). */
+  servers?: readonly string[];
+  /** What the policy recorded for a call (ToolResult.permission). */
+  permissionOf?: (toolCallId: string) => ToolPermission | undefined;
+}
+
+function capped(text: string): string {
+  if (Buffer.byteLength(text) <= OUTPUT_CAP) return text;
+  const tail = Buffer.from(text).subarray(-OUTPUT_CAP).toString("utf8");
+  return `[output truncated to the last ${OUTPUT_CAP / 1024} KB]\n${tail}`;
+}
+
+/** A command's output as Pi shows it: `exit <code>` then what agy's `Command output:` section holds (CRLF → LF). */
+export function commandOutput(raw: { output?: unknown; exit_code?: unknown }): string {
+  const text = String(raw.output ?? "").replace(/\r\n/g, "\n");
+  const kept: string[] = [];
+  for (const part of text.split("\n\n")) {
+    if (/^Command exited with code -?\d+\.$/.test(part.trim())) continue;
+    if (part.trim() === "No output from the command.") continue;
+    kept.push(part.startsWith("Command output:\n") ? part.slice("Command output:\n".length) : part);
+  }
+  return capped(`exit ${raw.exit_code ?? "?"}\n${kept.join("\n\n")}`);
+}
+
+/** A tool_call_update's text: the command form for commands, `content[].text` otherwise, else a string rawOutput. */
+function resultText(update: Json): string | null {
+  const raw = update.rawOutput;
+  if (raw && typeof raw === "object" && "exit_code" in raw) return commandOutput(raw);
+  const texts = (Array.isArray(update.content) ? update.content : [])
+    .filter((part: Json) => part?.type === "content" && part.content?.type === "text")
+    .map((part: Json) => String(part.content.text));
+  if (texts.length) return capped(texts.join("\n"));
+  if (typeof raw === "string" && raw) return capped(raw);
+  return null;
+}
+
+export class AgyMapper {
+  readonly options: MapperOptions;
+  sessionId: string | undefined;
+  /** The current assistant message id (minted by the driver, as the Claude driver's). */
+  current: string;
+  private shown = new Set<string>();
+  private hidden = new Set<string>();
+  private turnText = "";
+  /** The open turn's kind: a `/compact` turn holds its context reading until its reply (vector `turns`). */
+  private compacting = false;
+  private heldContext: Line[] = [];
+
+  constructor(options: MapperOptions) {
+    this.options = options;
+    this.current = options.mint();
+  }
+
+  private rotate(): string {
+    this.current = this.options.mint();
+    return this.current;
+  }
+
+  /** session/new, resume or fork answered: the session is Cypher's chat from here. */
+  started(init: { sessionId: string; model: string; cwd: string }): Line[] {
+    this.sessionId = init.sessionId;
+    return [event({ type: "sessionStarted", harness: "antigravity", model: init.model, tools: [], cwd: init.cwd, sessionId: init.sessionId, assistantMessageId: this.current })];
+  }
+
+  /** A prompt leaves for agy: a new turn (`compact` when it is exactly the native /compact command). */
+  beginTurn(options: { compact?: boolean } = {}): void {
+    this.turnText = "";
+    this.compacting = Boolean(options.compact);
+    this.heldContext = [];
+  }
+
+  /** Whether a call was shown (its id has a row) — the driver's layer-4 check reads the hook record, not this. */
+  isHidden(toolCallId: string): boolean {
+    return this.hidden.has(toolCallId);
+  }
+
+  /** One `session/update`'s `update`. */
+  update(update: Json): Line[] {
+    switch (update?.sessionUpdate) {
+      case "agent_message_chunk": {
+        const text = update.content?.type === "text" ? String(update.content.text ?? "") : "";
+        if (!text) return [];
+        this.turnText += text;
+        return [event({ type: "textDelta", text })];
+      }
+      case "agent_thought_chunk": {
+        const text = update.content?.type === "text" ? String(update.content.text ?? "") : "";
+        return text ? [event({ type: "reasoningDelta", text })] : [];
+      }
+      case "tool_call":
+        return this.toolCall(update);
+      case "tool_call_update": {
+        const lines = this.toolCall(update);
+        if (update.status === "completed" || update.status === "failed") lines.push(...this.toolResult(update));
+        return lines;
+      }
+      case "usage_update": {
+        if (!update.used) return [];
+        const line = event({ type: "contextUsage", used: update.used, size: update.size });
+        if (this.compacting) {
+          this.heldContext = [line];
+          return [];
+        }
+        return [line];
+      }
+      case "available_commands_update": {
+        const offered = new Map<string, string>();
+        for (const command of Array.isArray(update.availableCommands) ? update.availableCommands : []) offered.set(String(command?.name ?? ""), String(command?.description ?? ""));
+        const commands = AGY_SHARED_COMMANDS.filter((name) => offered.has(name)).map((name) => ({ name, description: offered.get(name)!, source: "agy" }));
+        return [event({ type: "availableCommands", commands })];
+      }
+      // Cypher titles chats itself; the config echo is the driver's own set_config_option.
+      case "session_info_update":
+      case "config_option_update":
+      case "current_mode_update":
+      case "user_message_chunk":
+      case "plan":
+      default:
+        return [];
+    }
+  }
+
+  /** The first sighting of a call: its row (agy's later pending/in_progress churn is dropped). */
+  private toolCall(update: Json): Line[] {
+    const id = String(update.toolCallId ?? "");
+    if (!id || this.shown.has(id) || this.hidden.has(id)) return [];
+    if (HIDDEN_TOOLS.has(String(update.name ?? ""))) {
+      this.hidden.add(id);
+      return [];
+    }
+    this.shown.add(id);
+    return [event({ type: "toolCall", id, call: agyToolCall(String(update.name ?? ""), update.args ?? update.rawInput, this.options.servers ?? []) })];
+  }
+
+  private toolResult(update: Json): Line[] {
+    const id = String(update.toolCallId ?? "");
+    if (this.hidden.has(id)) return [];
+    const failed = update.status === "failed";
+    let output = resultText(update);
+    if (failed && output?.startsWith(HOOK_DENY_PREFIX)) output = output.slice(HOOK_DENY_PREFIX.length);
+    const diffPart = (Array.isArray(update.content) ? update.content : []).find((part: Json) => part?.type === "diff");
+    const diff = diffPart ? { path: diffPart.path, ...(typeof diffPart.oldText === "string" ? { oldText: diffPart.oldText } : {}), newText: diffPart.newText } : undefined;
+    const permission = this.options.permissionOf?.(id);
+    return [event({ type: "toolResult", id, isError: failed, output, ...(diff ? { diff } : {}), ...(permission ? { permission } : {}) })];
+  }
+
+  /** The prompts sent and not yet answered, oldest first (a second one mid-turn is a steer). */
+  private inFlight: unknown[] = [];
+
+  /** Whether a turn is open (a prompt is waiting for its reply). */
+  get turnOpen(): boolean {
+    return this.inFlight.length > 0;
+  }
+
+  /**
+   * A `session/prompt` leaves with JSON-RPC id `id`. The first of a turn opens it (a `/compact`
+   * turn when `compact`); one sent while another is in flight is a steer (returns true).
+   */
+  prompt(id: unknown, options: { compact?: boolean } = {}): boolean {
+    const steer = this.inFlight.length > 0;
+    if (!steer) this.beginTurn(options);
+    this.inFlight.push(id);
+    return steer;
+  }
+
+  /**
+   * A prompt's reply. While a later prompt is still in flight it is the steer's boundary
+   * (`steered`; a cancelled one says nothing); the last one ends the turn.
+   */
+  reply(id: unknown, result: Json): Line[] {
+    const at = this.inFlight.indexOf(id);
+    if (at < 0) return [];
+    this.inFlight.splice(at, 1);
+    if (this.inFlight.length) return result?.stopReason === "cancelled" ? [] : this.steered(result);
+    return this.ended(result);
+  }
+
+  /** A prompt's JSON-RPC error: the turn fails unless a later prompt still carries it. */
+  replyError(id: unknown, message: string): Line[] {
+    const at = this.inFlight.indexOf(id);
+    if (at < 0) return [];
+    this.inFlight.splice(at, 1);
+    return this.inFlight.length ? [] : this.fail(message);
+  }
+
+  /** agy is gone (exit, interrupt fallback): no reply will come for what is in flight. */
+  abandon(): void {
+    this.inFlight = [];
+  }
+
+  /** A turn's token use from a prompt reply (input counts cached reads; output includes thought). */
+  usage(reply: Json): Line[] {
+    const usage = reply?.usage;
+    if (!usage) return [];
+    return [event({ type: "usage", inputTokens: (usage.inputTokens ?? 0) + (usage.cachedReadTokens ?? 0), outputTokens: usage.outputTokens ?? 0 })];
+  }
+
+  /** The reply of a prompt a steer interrupted: the boundary, not the end (vector `turns`, steering). */
+  steered(reply: Json): Line[] {
+    const prev = this.current;
+    return [...this.usage(reply), event({ type: "steered", assistantMessageId: prev, nextAssistantMessageId: this.rotate() })];
+  }
+
+  /** The reply of the turn's last prompt. */
+  ended(reply: Json): Line[] {
+    const stop = reply?.stopReason;
+    if (stop === "cancelled") return this.interrupted();
+    const lines: Line[] = [...this.usage(reply), ...this.heldContext];
+    if (this.compacting) lines.push(event({ type: "notice", level: "info", text: "Context compacted" }), event({ type: "compacted", auto: false }));
+    if (stop === "refusal") lines.push(event({ type: "error", message: "Antigravity refused to continue." }));
+    const errored = stop === "refusal";
+    const text = this.turnText;
+    this.endTurn();
+    lines.push(event({ type: "done", status: errored ? "errored" : "completed", result: text || null, error: errored ? "Antigravity refused to continue." : null, sessionId: this.sessionId ?? null }));
+    return lines;
+  }
+
+  /** The turn stopped by session/cancel (or the interrupt's fallback). */
+  interrupted(): Line[] {
+    this.endTurn();
+    return [event({ type: "done", status: "interrupted", result: null, error: null, sessionId: this.sessionId ?? null })];
+  }
+
+  /** The turn failed outside a prompt reply (an agy error or exit). */
+  fail(message: string): Line[] {
+    this.endTurn();
+    return [event({ type: "error", message }), event({ type: "done", status: "errored", result: null, error: message, sessionId: this.sessionId ?? null })];
+  }
+
+  private endTurn(): void {
+    this.inFlight = [];
+    this.turnText = "";
+    this.compacting = false;
+    this.heldContext = [];
+    this.rotate();
+  }
+
+  /** A Cypher tool's progress on the side channel (accumulated output so far). */
+  progress(toolCallId: string, output: string): Line {
+    return event({ type: "toolProgress", id: toolCallId, output });
+  }
+}
