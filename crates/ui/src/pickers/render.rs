@@ -532,6 +532,32 @@ impl Pickers {
             .into_any_element()
     }
 
+    /// An Antigravity chat whose host lists no agy models.
+    fn agy_unavailable_row(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let state = self.state.read(cx);
+        let Some(target_device) = self
+            .space_target(cx)
+            .or_else(|| state.local_device_id.clone())
+        else {
+            return popover::error_row(theme, "The engine is not connected.").into_any_element();
+        };
+        popover::error_row(
+            theme,
+            "Antigravity isn\u{2019}t ready on this chat\u{2019}s device. Turn it on and sign in under Settings → Agents → Antigravity.",
+        )
+        .child(
+            popover::btn_primary(theme, "Open Agents settings")
+                .id("model-open-agents-agy")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.close(cx);
+                    cx.emit(PickerEvent::OpenAgentSettings {
+                        target_device: target_device.clone(),
+                    });
+                })),
+        )
+        .into_any_element()
+    }
+
     pub(super) fn runtime_missing_row(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let state = self.state.read(cx);
         let target_device = self
@@ -1190,6 +1216,14 @@ impl Pickers {
                     } else {
                         self.retry_row("model-retry", &message, PickerKind::HarnessModel, theme, cx)
                     }
+                }
+                // The host refused Antigravity's list: off there, signed
+                // out, or the plugin needs reconnecting (its own page says
+                // which).
+                Some(Loadable::Ready(models))
+                    if models.is_empty() && effective == Some(HarnessId::Antigravity) =>
+                {
+                    self.agy_unavailable_row(theme, cx)
                 }
                 Some(Loadable::Ready(models)) if models.is_empty() => empty_list_note(
                     theme,

@@ -144,6 +144,8 @@ impl Pickers {
     pub(super) fn pick_provider(&mut self, provider: String, cx: &mut Context<Self>) {
         let harness = if provider == "mock" {
             HarnessId::Mock
+        } else if provider == ANTIGRAVITY_PROVIDER {
+            HarnessId::Antigravity
         } else if provider == CLAUDE_SUBSCRIPTION_PROVIDER
             && self.effective_harness(cx) == Some(HarnessId::ClaudeCode)
         {
@@ -217,6 +219,20 @@ impl Pickers {
     ) {
         self.selected_provider = Some(model_provider_id(harness, &model_id));
         self.animate_close(cx);
+        if let Some(row) = self.row_harness(cx)
+            && agy_crossing(row, harness)
+        {
+            // Held for the send, which carries it to the host as a hand-off
+            // (and `switchRuntime` out of agy, [`switch_runtime_needed`]).
+            self.config.harness = Some(harness);
+            self.config.model = Some(model_id);
+            self.config.reasoning = None;
+            self.config.model_options.clear();
+            self.ensure_models(harness, cx);
+            cx.notify();
+            return;
+        }
+        self.clear_chat_draft();
         self.update_chat_config(cx, move |config| {
             config.harness = harness;
             config.model = Some(model_id);
@@ -335,6 +351,14 @@ impl Pickers {
     /// (LWW workspace write — restarts and other devices see it). The written
     /// row always carries the CONCRETE resolved model/reasoning, with the
     /// reasoning re-clamped to the (possibly just-changed) model's ladder.
+    /// Drop a committed chat's draft pick (a crossing that was picked back).
+    fn clear_chat_draft(&mut self) {
+        self.config.harness = None;
+        self.config.model = None;
+        self.config.reasoning = None;
+        self.config.model_options.clear();
+    }
+
     fn update_chat_config(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut ChatConfig)) {
         let Some(chat_id) = self.state.read(cx).selected_chat.clone() else {
             return;
@@ -343,6 +367,23 @@ impl Pickers {
         let Some(mut config) = resolved.chat_config() else {
             return; // harness unknown (catalog + chat row both missing) — nothing safe to write
         };
+        if self.crossing_draft(cx) {
+            // A pending hand-off: the row keeps its runtime until the send.
+            config
+                .model_options
+                .remove(cypher_proto::SWITCH_RUNTIME_OPTION);
+            change(&mut config);
+            self.config.model = config.model;
+            self.config.reasoning = config.reasoning;
+            self.config.model_options = config.model_options;
+            return;
+        }
+        // The row now carries every pick; a draft left from a hand-off the
+        // host already made would shadow it.
+        self.clear_chat_draft();
+        config
+            .model_options
+            .remove(cypher_proto::SWITCH_RUNTIME_OPTION);
         // Preserve fields the pickers don't own.
         if let Some(existing) = self
             .state

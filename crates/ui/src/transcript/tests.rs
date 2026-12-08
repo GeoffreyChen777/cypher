@@ -3165,6 +3165,50 @@ fn tool_kinds_chip_vectors() {
     assert!(named >= 4, "{named} rows name their chip");
 }
 
+/// `protocol/vectors/tool-kinds-v1.json`'s `agy` rows on the desktop
+/// (docs/design/antigravity.md §3): each of Antigravity's tools, as the doc
+/// keeps it, shows the chip of its kind as a Pi or Claude call of that kind
+/// does: a command, a read, a write and an MCP call each get their own
+/// chip; a tool whose arguments are not recorded yet gets the generic chip,
+/// named.
+#[test]
+fn tool_kinds_chip_vectors_agy() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/tool-kinds-v1.json"
+    ))
+    .unwrap();
+    let cases = vectors["cases"].as_array().unwrap();
+    let call = |case: &serde_json::Value| -> ToolCall {
+        let call: ToolCall = serde_json::from_value(case["expect"].clone())
+            .unwrap_or_else(|err| panic!("{}: {err}", case["name"]));
+        cypher_doc::sanitize_tool_call(&call)
+    };
+    let mut agy = 0;
+    let mut shared = 0;
+    for case in cases.iter().filter(|case| case["runtime"] == "agy") {
+        agy += 1;
+        let name = case["name"].as_str().unwrap();
+        let chip = tool_chip_content(&call(case));
+        if let ToolCall::Unknown { name: tool, .. } = call(case) {
+            assert_eq!(chip, ("Tool", tool), "{name}: the generic chip, named");
+            continue;
+        }
+        assert!(
+            !matches!(chip.0, "Tool" | ""),
+            "{name}: its own kind's chip"
+        );
+        // The same kind from Pi reads with the same label.
+        if let Some(pi) = cases.iter().find(|other| {
+            other["runtime"] == "pi" && other["expect"]["kind"] == case["expect"]["kind"]
+        }) {
+            shared += 1;
+            assert_eq!(chip.0, tool_chip_content(&call(pi)).0, "{name}: Pi's label");
+        }
+    }
+    assert!(agy >= 11, "{agy} agy rows");
+    assert!(shared >= 3, "{shared} agy rows share a Pi kind");
+}
+
 /// `protocol/vectors/chat-controls-v1.json` `fork` on the desktop (cypher-proto
 /// `chat_controls` and iOS `ChatControlsTests` run the same file): the
 /// transcript's fork and restart affordances open exactly on the chats whose

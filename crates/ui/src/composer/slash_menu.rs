@@ -822,7 +822,7 @@ mod tests {
     #[test]
     fn topic_is_greyed_outside_a_workspace_chat() {
         let vector = commands_vector();
-        for name in ["table, Pi", "table, Claude"] {
+        for name in ["table, Pi", "table, Claude", "table, Antigravity"] {
             let commands = listing(&vector, name);
             let topic = commands
                 .iter()
@@ -841,6 +841,30 @@ mod tests {
                     .any(|row| matches!(row, Row::Command(ix) if commands[*ix].name == "topic")),
                 "{name}: typed, it is listed"
             );
+        }
+    }
+
+    /// docs/design/antigravity.md §Q6: an Antigravity chat's menu is the
+    /// engine's table with its agy column: agy's own `/compact` and the
+    /// engine's `/goal` and `/permissions` run; `/fast`, `/explain`,
+    /// `/scripts` are greyed with the reason the host gives.
+    #[test]
+    fn an_antigravity_chats_menu_follows_the_agy_column() {
+        let vector = commands_vector();
+        let commands = listing(&vector, "table, Antigravity");
+        assert!(is_table(&commands));
+        let row = |name: &str| {
+            commands
+                .iter()
+                .find(|c| c.name == name)
+                .unwrap_or_else(|| panic!("no /{name} row"))
+        };
+        for name in ["compact", "goal", "permissions"] {
+            assert!(row_enabled(row(name)), "/{name} runs on agy");
+        }
+        for name in ["fast", "explain", "scripts"] {
+            assert!(!row_enabled(row(name)), "/{name} is greyed on agy");
+            assert!(!row_detail(row(name)).is_empty(), "/{name} says why");
         }
     }
 

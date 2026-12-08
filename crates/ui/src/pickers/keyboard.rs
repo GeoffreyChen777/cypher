@@ -39,6 +39,14 @@ impl Pickers {
                 descriptors.insert(0, claude_chat_descriptor());
             }
         }
+        let row = self.row_harness(cx);
+        if (self.agy_offered()
+            || self.effective_harness(cx) == Some(HarnessId::Antigravity)
+            || row == Some(HarnessId::Antigravity))
+            && !descriptors.iter().any(|d| d.id == HarnessId::Antigravity)
+        {
+            descriptors.push(antigravity_descriptor());
+        }
         descriptors
     }
 
@@ -51,11 +59,22 @@ impl Pickers {
         let mut descriptors = self.rail_descriptors(cx);
         if self.harness_locked(cx) {
             let effective = self.effective_harness(cx);
-            let catalog = effective
+            // The row's runtime decides the catalog, not a crossing draft.
+            let own = self.row_harness(cx).or(effective);
+            let catalog = own
                 .map(super::loads::catalog_harness)
                 .filter(|catalog| descriptors.iter().any(|d| d.id == *catalog))
-                .or(effective);
-            descriptors.retain(|d| Some(d.id) == catalog);
+                .or(own);
+            // Antigravity and Pi/Claude chats can move to each other
+            // (docs/design/antigravity.md §Q1): an agy chat lists Pi's catalog
+            // (its Claude rows land on Claude, [`chat_pick`]), and every other
+            // chat lists the agy group while the host offers it.
+            let agy_chat = own == Some(HarnessId::Antigravity);
+            descriptors.retain(|d| {
+                Some(d.id) == catalog
+                    || (d.id == HarnessId::Antigravity && self.agy_offered())
+                    || (agy_chat && d.id == HarnessId::Pi)
+            });
         }
         descriptors
     }

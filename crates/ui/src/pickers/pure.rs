@@ -457,6 +457,45 @@ pub fn claude_chat_descriptor() -> HarnessDescriptor {
     }
 }
 
+/// The provider id an Antigravity chat's rows are grouped under: agy's
+/// model ids are bare (`gemini-4-hydrogen`), and the group is the harness
+/// itself (docs/design/antigravity.md §Q5).
+pub const ANTIGRAVITY_PROVIDER: &str = "antigravity";
+
+/// The rail's entry for Antigravity: the engine never lists that harness
+/// (its slot is hidden from `ListHarnesses`, docs/design/antigravity.md
+/// §9), so the picker offers it when the host's `ListModels {harness:
+/// "antigravity"}` answers with rows, which it does only while Antigravity
+/// is on there. Each model row carries its own ladder.
+pub fn antigravity_descriptor() -> HarnessDescriptor {
+    HarnessDescriptor {
+        id: HarnessId::Antigravity,
+        name: "Antigravity".into(),
+        supports_steering: true,
+        steering_mode: cypher_proto::SteeringMode::StepBoundary,
+        reasoning_levels: Vec::new(),
+        installed: true,
+        enabled: Some(true),
+    }
+}
+
+/// Whether a committed chat's pick moves it to another runtime class with
+/// Antigravity on one side: such a pick stays a draft until the send, which
+/// carries it (docs/design/antigravity.md §Q1, §9). Writing it to the row
+/// first would hide the switch from the host, which decides a hand-off by
+/// comparing the row's harness with the send's.
+pub fn agy_crossing(chat: HarnessId, picked: HarnessId) -> bool {
+    chat != picked && (chat == HarnessId::Antigravity || picked == HarnessId::Antigravity)
+}
+
+/// The send's `modelOptions` flag (`cypher_proto::SWITCH_RUNTIME_OPTION`):
+/// set when an Antigravity chat is sent to Pi or Claude. Without it the host
+/// runs the chat on agy with its own model (the rule that protects agy chats
+/// from older clients' sends).
+pub fn switch_runtime_needed(row: Option<HarnessId>, send: Option<HarnessId>) -> bool {
+    row == Some(HarnessId::Antigravity) && send.is_some_and(|h| h != HarnessId::Antigravity)
+}
+
 pub fn harness_brand_icon(harness: HarnessId) -> (&'static str, Option<gpui::Hsla>) {
     match harness {
         HarnessId::ClaudeCode | HarnessId::Mock => (
@@ -465,10 +504,10 @@ pub fn harness_brand_icon(harness: HarnessId) -> (&'static str, Option<gpui::Hsl
         ),
         HarnessId::Codex => (crate::kit::icons::OPENAI_MARK, None),
         // Retired harnesses without a brand asset (legacy chats only).
-        // Antigravity's own mark is step 3a's (docs/design/antigravity.md §5).
-        HarnessId::Cursor | HarnessId::Grok | HarnessId::Hermes | HarnessId::Antigravity => {
+        HarnessId::Cursor | HarnessId::Grok | HarnessId::Hermes => {
             (crate::kit::icons::GLOBAL, None)
         }
+        HarnessId::Antigravity => (crate::kit::icons::ANTIGRAVITY_MARK, None),
         HarnessId::Pi => (crate::kit::icons::PI_MARK, None),
     }
 }

@@ -263,6 +263,9 @@ icon_assets![
     (CLAUDE_MARK, "claude-mark"),
     (OPENAI_MARK, "openai-mark"),
     (PI_MARK, "pi-mark"),
+    // Antigravity: a plain hand-drawn glyph (a rising apex and a dot), not
+    // Google's artwork; monochrome like Pi's.
+    (ANTIGRAVITY_MARK, "antigravity-mark"),
 ];
 
 /// The Claude mark's brand orange (`#D97757`) — cypher keeps it even on the

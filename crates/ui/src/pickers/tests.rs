@@ -1095,3 +1095,157 @@ fn the_plain_model_list_is_headed_by_its_provider() {
     assert_eq!(model_list_heading(false, true, Some("claude-bridge")), None);
     assert_eq!(model_list_heading(false, false, None), None);
 }
+
+/// docs/design/antigravity.md §Q1, §9: a Pi chat lists the host's
+/// Antigravity group once the host answers with agy models, and a pick from
+/// it stays a draft (the row keeps Pi) that the send carries as
+/// `harness: "antigravity"`; an agy chat's pick of a Pi model is sent with
+/// `modelOptions.switchRuntime`, and picking agy again drops the draft.
+#[gpui::test]
+fn antigravity_picks_hand_off_on_the_send(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext;
+
+    cx.update(crate::widgets::text_input::init);
+    let chat_row = |id: &str, harness: &str, model: &str| -> cypher_proto::Chat {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "deviceId": "local-mac", "archived": false,
+            "createdAt": chrono::Utc::now(),
+            "config": {
+                "harness": harness, "model": model,
+                "reasoning": "low", "sandbox": "workspace-write",
+            },
+        }))
+        .unwrap()
+    };
+    let (state, pickers) = cx.update(|cx| {
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.local_device_id = Some("local-mac".into());
+            state.chats.push(chat_row("pi-1", "pi", "openai/gpt-5"));
+            state
+                .chats
+                .push(chat_row("agy-1", "antigravity", "gemini-4-hydrogen"));
+            state.selected_chat = Some("pi-1".into());
+            state
+        });
+        let pickers = cx.new(|cx| {
+            let mut pickers = Pickers::new(state.clone(), cx);
+            pickers.set_side_chat();
+            pickers
+        });
+        (state, pickers)
+    });
+    let row_harness = |cx: &mut gpui::TestAppContext| {
+        cx.update(|cx| {
+            state
+                .read(cx)
+                .selected_chat_row()
+                .and_then(|c| c.config.as_ref().map(|c| c.harness))
+        })
+    };
+    pickers.update(cx, |pickers, cx| {
+        pickers.harnesses = Loadable::Ready(vec![HarnessDescriptor {
+            id: HarnessId::Pi,
+            name: "Pi".into(),
+            supports_steering: true,
+            steering_mode: cypher_proto::SteeringMode::StepBoundary,
+            reasoning_levels: Vec::new(),
+            installed: true,
+            enabled: Some(true),
+        }]);
+        pickers.store_models(
+            HarnessId::Pi,
+            Loadable::Ready(vec![bare_model("openai/gpt-5", "GPT-5")]),
+        );
+        // Off on the host: no group.
+        pickers.store_models(HarnessId::Antigravity, Loadable::Ready(Vec::new()));
+        assert_eq!(pickers.provider_tabs(cx), vec!["openai"]);
+        let mut agy = bare_model("gemini-4-hydrogen", "Gemini 4 Hydrogen");
+        agy.reasoning_levels = vec![
+            ReasoningLevel::Low,
+            ReasoningLevel::Medium,
+            ReasoningLevel::High,
+            ReasoningLevel::XHigh,
+        ];
+        pickers.store_models(HarnessId::Antigravity, Loadable::Ready(vec![agy]));
+        assert_eq!(pickers.provider_tabs(cx), vec!["openai", "antigravity"]);
+        pickers.pick_provider("antigravity".into(), cx);
+        let rows = pickers.visible_model_rows(cx);
+        assert_eq!(
+            (rows[0].harness, rows[0].model.id.as_str()),
+            (HarnessId::Antigravity, "gemini-4-hydrogen")
+        );
+        pickers.activate_model_index(0, cx);
+        let run = pickers.resolved(cx);
+        assert_eq!(run.harness, Some(HarnessId::Antigravity));
+        assert_eq!(run.model.as_deref(), Some("gemini-4-hydrogen"));
+        assert!(
+            !run.model_options
+                .contains_key(cypher_proto::SWITCH_RUNTIME_OPTION)
+        );
+        // An effort pick before the send stays with the draft.
+        pickers.pick_reasoning(ReasoningLevel::High, cx);
+        assert_eq!(pickers.resolved(cx).reasoning, Some(ReasoningLevel::High));
+    });
+    assert_eq!(
+        row_harness(cx),
+        Some(HarnessId::Pi),
+        "the row waits for the send"
+    );
+
+    // An Antigravity chat moving to Pi.
+    pickers.update(cx, |pickers, cx| {
+        pickers
+            .state
+            .update(cx, |state, _| state.selected_chat = Some("agy-1".into()));
+        pickers.sync_draft_owner(Some("agy-1".into()));
+        assert_eq!(pickers.resolved(cx).harness, Some(HarnessId::Antigravity));
+        assert_eq!(pickers.provider_tabs(cx), vec!["openai", "antigravity"]);
+        pickers.pick_provider("openai".into(), cx);
+        pickers.activate_model_index(0, cx);
+        let run = pickers.resolved(cx);
+        assert_eq!(run.harness, Some(HarnessId::Pi));
+        assert_eq!(run.model.as_deref(), Some("openai/gpt-5"));
+        assert_eq!(
+            run.model_options.get(cypher_proto::SWITCH_RUNTIME_OPTION),
+            Some(&serde_json::Value::Bool(true))
+        );
+        // Picked back: no draft, no switch.
+        pickers.pick_provider("antigravity".into(), cx);
+        pickers.activate_model_index(0, cx);
+        let run = pickers.resolved(cx);
+        assert_eq!(run.harness, Some(HarnessId::Antigravity));
+        assert!(
+            !run.model_options
+                .contains_key(cypher_proto::SWITCH_RUNTIME_OPTION)
+        );
+    });
+    assert_eq!(row_harness(cx), Some(HarnessId::Antigravity));
+}
+
+#[test]
+fn antigravity_crossings_and_the_switch_flag() {
+    use HarnessId::{Antigravity, ClaudeCode, Pi};
+    assert!(agy_crossing(Pi, Antigravity));
+    assert!(agy_crossing(ClaudeCode, Antigravity));
+    assert!(agy_crossing(Antigravity, Pi));
+    assert!(!agy_crossing(Antigravity, Antigravity));
+    assert!(
+        !agy_crossing(ClaudeCode, Pi),
+        "Claude/Pi moves write the row as before"
+    );
+    assert!(switch_runtime_needed(Some(Antigravity), Some(Pi)));
+    assert!(switch_runtime_needed(Some(Antigravity), Some(ClaudeCode)));
+    assert!(!switch_runtime_needed(Some(Antigravity), Some(Antigravity)));
+    assert!(!switch_runtime_needed(Some(Pi), Some(Antigravity)));
+    assert!(!switch_runtime_needed(None, Some(Pi)));
+    assert_eq!(
+        model_provider_id(Antigravity, "gemini-4-hydrogen"),
+        "antigravity"
+    );
+    assert_eq!(provider_display_name("antigravity").as_ref(), "Antigravity");
+    assert_eq!(
+        harness_brand_icon(Antigravity).0,
+        crate::kit::icons::ANTIGRAVITY_MARK
+    );
+}
