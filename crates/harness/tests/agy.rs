@@ -474,3 +474,29 @@ async fn a_fork_run_starts_the_driver_with_fork_from() {
     assert_eq!(config["forkFrom"], "a9e1c2d3-0001-4000-8000-000000000001");
     assert_eq!(config["resume"], Value::Null);
 }
+
+/// Checklist 15: agy gone (uninstalled after Settings found it) is a clear
+/// "not installed" error before any driver starts, never a spawn failure.
+#[tokio::test]
+async fn a_vanished_agy_is_not_installed_before_any_driver_starts() {
+    let rig = Rig::new();
+    let gone = rig.dir.path().join("uninstalled/agy");
+    let harness = AgyHarness::new(rig.dir.path().join("state2"))
+        .with_command(
+            common::fixture("fake-agy-driver.sh"),
+            vec![rig.dir.path().join("driver2.log").display().to_string()],
+        )
+        .with_agy(Some(gone));
+    assert_eq!(harness.agy_path(), None);
+    let (mut controls, steer, _token) = controls_answering("Allow once");
+    controls.host = host("chat-gone");
+    drop(steer);
+    let Err(err) = harness
+        .run(request("hi", Some("gemini-4-hydrogen")), controls)
+        .await
+    else {
+        panic!("a run started without agy");
+    };
+    assert!(err.to_string().contains(agy::AGY_NOT_INSTALLED), "{err}");
+    assert!(!rig.dir.path().join("driver2.log").exists());
+}

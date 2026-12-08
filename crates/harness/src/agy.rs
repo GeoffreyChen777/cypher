@@ -176,11 +176,15 @@ impl AgyHarness {
     }
 
     /// The agy binary runs use: the override, else the owner's install.
+    /// A path that is no longer a file (agy uninstalled since it was found)
+    /// is none, so a run says agy is not installed instead of failing to
+    /// spawn it.
     pub fn agy_path(&self) -> Option<PathBuf> {
         match &self.agy_override {
             Some(path) => Some(path.clone()),
             None => detect::find_agy(),
         }
+        .filter(|path| path.is_file())
     }
 
     /// The Runtime's plugin bundle (`<runtime>/agy-plugin`), beside the
