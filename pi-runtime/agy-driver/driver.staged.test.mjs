@@ -25,11 +25,22 @@ mkdirSync(join(plugins, "cypher-antigravity"), { recursive: true });
 cpSync(join(stage, "agy-plugin", "plugin.json"), join(plugins, "cypher-antigravity", "plugin.json"));
 const agentDir = join(scratch, "agent");
 mkdirSync(agentDir, { recursive: true });
+// Cypher's permission control on: the driver refuses an agy chat its policy can't enforce.
+writeFileSync(join(agentDir, "permissions.json"), `${JSON.stringify({ enabled: true })}\n`);
+// Every driver this file starts is killed when the file ends, passed or not: a failed wait never
+// leaves a live child holding the event loop open.
+const children = new Set();
+after(() => {
+  for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+});
+/** Per test: a failure ends the test instead of hanging the file. */
+const BOUNDED = { timeout: 90_000 };
 
 function driver() {
   const env = { ...process.env, CYPHER_AGY_PLUGINS_DIR: plugins, PI_CODING_AGENT_DIR: agentDir };
   for (const key of Object.keys(env)) if (key.startsWith("CYPHER_") && !["CYPHER_AGY_PLUGINS_DIR"].includes(key)) delete env[key];
   const child = spawn(join(stage, "bin", "node"), [join(stage, "agy-driver", "main.mjs")], { env, cwd: scratch, stdio: ["pipe", "pipe", "inherit"] });
+  children.add(child);
   const lines = [];
   let buffer = "";
   const waiters = new Set();
@@ -61,7 +72,7 @@ function driver() {
   return { child, lines, until, send, exited };
 }
 
-test("staged agy driver: ready, then listModels against agy on the path, and it exits", async () => {
+test("staged agy driver: ready, then listModels against agy on the path, and it exits", BOUNDED, async () => {
   const d = driver();
   const ready = await d.until((line) => line.type === "ready", "ready");
   assert.deepEqual(ready, { type: "ready", wire: { major: 1, minor: 1 }, driver: "0.1.0", runtime: "agy" });
@@ -71,7 +82,7 @@ test("staged agy driver: ready, then listModels against agy on the path, and it 
   await d.exited;
 });
 
-test("staged agy driver: a chat turn with the real policy, a read through the bundled gate, Cypher's tools over MCP", async () => {
+test("staged agy driver: a chat turn with the real policy, a read through the bundled gate, Cypher's tools over MCP", BOUNDED, async () => {
   const d = driver();
   await d.until((line) => line.type === "ready", "ready");
   d.send({ type: "start", config: { cwd: scratch, model: "gemini-4-hydrogen", reasoning: "low", sandbox: "workspace-write", agyPath: agy } });

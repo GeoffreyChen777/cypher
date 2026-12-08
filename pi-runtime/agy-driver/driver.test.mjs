@@ -35,7 +35,10 @@ cpSync(join(PLUGIN, "plugin.json"), join(plugins, "cypher-antigravity", "plugin.
 const CRASH = join(scratch, "crash.mjs");
 writeFileSync(CRASH, "process.exit(3);\n");
 const HANG = join(scratch, "hang.mjs");
-writeFileSync(HANG, "setInterval(() => {}, 1000);\n");
+// It hangs far longer than any test waits (the fake agy's hook timeouts here are 100-300 ms), but
+// never outlives the run: when the fake agy dies with the test, the hook's `sh` is orphaned and
+// keeps waiting on this node, so it exits by itself after 10 s (or as soon as its parent changes).
+writeFileSync(HANG, "const parent = process.ppid;\nsetInterval(() => { if (process.ppid !== parent) process.exit(0); }, 100);\nsetTimeout(() => process.exit(0), 10_000);\n");
 const GARBAGE = join(scratch, "garbage.mjs");
 writeFileSync(GARBAGE, "process.stdout.write('{\"decision\":\"maybe\"}');\n");
 // A hook body that says agy's "no opinion" (agy's own policy would then run a workspace write unasked).
