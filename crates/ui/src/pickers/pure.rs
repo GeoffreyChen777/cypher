@@ -465,7 +465,8 @@ pub fn harness_brand_icon(harness: HarnessId) -> (&'static str, Option<gpui::Hsl
         ),
         HarnessId::Codex => (crate::kit::icons::OPENAI_MARK, None),
         // Retired harnesses without a brand asset (legacy chats only).
-        HarnessId::Cursor | HarnessId::Grok | HarnessId::Hermes => {
+        // Antigravity's own mark is step 3a's (docs/design/antigravity.md §5).
+        HarnessId::Cursor | HarnessId::Grok | HarnessId::Hermes | HarnessId::Antigravity => {
             (crate::kit::icons::GLOBAL, None)
         }
         HarnessId::Pi => (crate::kit::icons::PI_MARK, None),

@@ -17,7 +17,25 @@ pub enum HarnessId {
     Pi,
     /// Test harness; never shown in production pickers.
     Mock,
+    /// Google's Antigravity CLI (`agy acp`, the owner's own install), driven
+    /// over ACP by a Node driver in the Runtime bundle
+    /// (docs/design/antigravity.md, `crates/harness/src/agy/`). Off until
+    /// the owner turns it on (Settings → Agents → Antigravity). Shipped
+    /// clients (desktop 0.4.11, iOS b53) don't know the id: the chat row
+    /// still loads with `config: None` there and shows read-only (§Q1).
+    Antigravity,
 }
+
+/// `RunRequest.modelOptions` key a client sets (`true`) when the owner
+/// deliberately moves a chat to another runtime (docs/design/antigravity.md
+/// §Q1). Without it the host never hands an Antigravity chat off because a
+/// `Run`'s harness/model differ from the chat's: a shipped client sends its
+/// picker's default for a chat it can't read, which must not move the chat
+/// to Pi. Rides `modelOptions` rather than a new `RunRequest` field so
+/// every `RunRequest` literal (crates/ui among them) keeps compiling and old
+/// hosts ignore it; the host strips it before the options reach a chat's
+/// config.
+pub const SWITCH_RUNTIME_OPTION: &str = "switchRuntime";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -154,6 +172,26 @@ pub struct ModelOption {
 pub struct ModelOptionChoice {
     pub id: String,
     pub label: String,
+}
+
+impl RunRequest {
+    /// Whether the sender asked to move the chat to the picked runtime
+    /// ([`SWITCH_RUNTIME_OPTION`]).
+    pub fn switch_runtime(&self) -> bool {
+        self.model_options
+            .get(SWITCH_RUNTIME_OPTION)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    /// Take the switch flag out of the options (the host does, before the
+    /// options are recorded or reach a harness); returns whether it was set.
+    pub fn take_switch_runtime(&mut self) -> bool {
+        self.model_options
+            .remove(SWITCH_RUNTIME_OPTION)
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

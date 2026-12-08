@@ -38,7 +38,7 @@ fn retired_harness_name(id: HarnessId) -> Option<&'static str> {
         HarnessId::Cursor => Some("Cursor"),
         HarnessId::Grok => Some("Grok"),
         HarnessId::Hermes => Some("Hermes"),
-        HarnessId::Pi | HarnessId::Mock => None,
+        HarnessId::Pi | HarnessId::Mock | HarnessId::Antigravity => None,
     }
 }
 

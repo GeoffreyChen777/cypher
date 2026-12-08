@@ -339,6 +339,9 @@ impl Chat {
         match self.config.as_ref().map(|config| config.harness) {
             Some(HarnessId::Pi) => true,
             Some(HarnessId::ClaudeCode) => self.is_claude_native(),
+            // docs/design/antigravity.md §Q1: a host of this release drives
+            // it (agy's own session/fork and /compact, §Q6).
+            Some(HarnessId::Antigravity) => true,
             _ => false,
         }
     }
