@@ -21,6 +21,10 @@ struct ModelPickerSheet: View {
     let reasoning: String?
     var loading = false
     var onRefresh: (() -> Void)?
+    /// The host's Antigravity when it has no models to offer here
+    /// ("Sign in on the desktop"): a read-only line, never a button — the
+    /// phone doesn't sign agy in (docs/design/antigravity.md §Q7).
+    var antigravityNote: String? = nil
     let onSelect: (_ modelId: String, _ reasoning: String?) -> Void
 
     /// The provider whose models the list shows; nil = the current model's.
@@ -82,6 +86,11 @@ struct ModelPickerSheet: View {
                             modelCard(viewedGroup)
                         }
                     }
+                    if !loading, let antigravityNote,
+                        !groups.contains(where: { $0.id == HarnessCatalog.antigravity })
+                    {
+                        antigravityNoteRow(antigravityNote)
+                    }
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 8)
@@ -124,6 +133,32 @@ struct ModelPickerSheet: View {
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .presentationCornerRadius(32)
+    }
+
+    /// Antigravity's state on the host, read-only.
+    private func antigravityNoteRow(_ note: String) -> some View {
+        HStack(spacing: 10) {
+            HarnessBadge(harness: HarnessCatalog.antigravity, size: 14, neutral: Theme.textMuted)
+            Text("Antigravity")
+                .font(Theme.sans(15, weight: .medium))
+                .foregroundStyle(Theme.textMuted)
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            Text(note)
+                .font(Theme.sans(12.5))
+                .foregroundStyle(Theme.textMuted)
+                .lineLimit(2)
+                .multilineTextAlignment(.trailing)
+        }
+        .padding(.horizontal, 16)
+        .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
+        .background(SheetStyle.cardFill, in: RoundedRectangle(cornerRadius: SheetStyle.cardRadius))
+        .overlay(
+            RoundedRectangle(cornerRadius: SheetStyle.cardRadius)
+                .strokeBorder(whiteAlpha(0.06), lineWidth: 1)
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("model-antigravity-note")
     }
 
     // MARK: Providers

@@ -321,6 +321,31 @@ extension AppModel {
         return try await data.piModels(deviceId: deviceId)
     }
 
+    /// A session composer's models: the host's Pi catalog, then its
+    /// Antigravity models when it offers them (docs/design/antigravity.md
+    /// §Q5; best effort: a host that is off, signed out or too old for agy
+    /// leaves Pi's list as it is, and a signed-out one leaves a note).
+    func listChatModels(deviceId: String) async throws -> [ModelInfo] {
+        guard let data else { throw PiCatalogError.unavailable }
+        // Both asks at once; the agy one is never what fails the list.
+        let agy = Task { await data.antigravityModels(deviceId: deviceId) }
+        let pi: [ModelInfo]
+        do {
+            pi = try await data.piModels(deviceId: deviceId)
+        } catch {
+            agy.cancel()
+            throw error
+        }
+        let result = await agy.value
+        antigravityNotes[deviceId] = result.note
+        return pi + HarnessCatalog.antigravityRows(result.models)
+    }
+
+    /// The pick a chat's next send carries in place of its row's config.
+    func pendingRuntimePick(for chat: Chat) -> ChatConfig? {
+        HarnessCatalog.livePendingPick(pendingRuntimePicks[chat.id], row: chat.config)
+    }
+
     /// Refs of the space's repo (git spaces only).
     func listRefs(space: Space) async -> [RepoRef]? {
         await data?.listRefs(deviceId: space.deviceId, repoPath: space.path)

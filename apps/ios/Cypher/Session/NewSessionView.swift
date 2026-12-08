@@ -255,12 +255,13 @@ struct NewSessionView: View {
             }
             .task(id: catalogTaskKey) {
                 guard let targetDeviceId else { return }
-                await catalog.load(deviceId: targetDeviceId, fetch: model.listPiModels)
+                await catalog.load(deviceId: targetDeviceId, fetch: model.listChatModels)
             }
             .sheet(isPresented: $showPicker) {
                 ModelPickerSheet(
                     models: models, modelId: selectedModel?.id ?? "", reasoning: reasoning,
-                    loading: catalog.loading, onRefresh: { catalogRevision += 1 }
+                    loading: catalog.loading, onRefresh: { catalogRevision += 1 },
+                    antigravityNote: targetDeviceId.flatMap { model.antigravityNotes[$0] }
                 ) { id, level in
                     rememberModel(id)
                     storedReasoning = level ?? ""
@@ -512,9 +513,7 @@ struct NewSessionView: View {
         guard let space, canSend, let selectedModel else { return }
         let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         busy = true
-        let config = ChatConfig(
-            harness: harness, model: selectedModel.id,
-            reasoning: reasoning, sandbox: "workspace-write")
+        let config = HarnessCatalog.newChatConfig(selectedModel.id, harness: harness, reasoning: reasoning)
         Task { @MainActor in
             defer { busy = false }
             guard let sessions = await loadReferences(prompt) else { return }
@@ -562,9 +561,7 @@ struct NewSessionView: View {
         guard canSend, let selectedModel else { return }
         let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         busy = true
-        let config = ChatConfig(
-            harness: harness, model: selectedModel.id,
-            reasoning: reasoning, sandbox: "workspace-write")
+        let config = HarnessCatalog.newChatConfig(selectedModel.id, harness: harness, reasoning: reasoning)
         Task { @MainActor in
             defer { busy = false }
             guard let sessions = await loadReferences(prompt) else { return }

@@ -1,4 +1,4 @@
-// The tool chips of protocol/vectors/tool-kinds-v1.json's Claude rows
+// The tool chips of protocol/vectors/tool-kinds-v1.json's Claude and agy rows
 // (cypher-ui `tool_kinds_chip_vectors` in crates/ui/src/transcript/tests.rs
 // runs the same file): each call, read from a doc tool part as SessionStore
 // reads it, shows the chip of its Pi twin; a Claude-only tool shows its own
@@ -62,6 +62,42 @@ final class ToolKindsChipTests: XCTestCase {
         }
         XCTAssertGreaterThanOrEqual(claude, 27)
         XCTAssertGreaterThanOrEqual(twinned, 15)
+    }
+
+    /// Antigravity's tools (`runtime: "agy"` rows, docs/design/antigravity.md
+    /// §3): a call with a Pi row of the same ToolCall shows that row's chip;
+    /// an agy tool with no kind shows the generic chip with its name.
+    func testAgyToolsShowTheirChips() throws {
+        let url = try TestSupport.repoRoot().appendingPathComponent("protocol/vectors/tool-kinds-v1.json")
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let cases = try XCTUnwrap(root["cases"] as? [[String: Any]])
+        let canonical = { (value: Any) throws -> Data in
+            try JSONSerialization.data(withJSONObject: value, options: .sortedKeys)
+        }
+        var agy = 0
+        var twinned = 0
+        for (ix, vector) in cases.enumerated() where vector["runtime"] as? String == "agy" {
+            agy += 1
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let expect = try XCTUnwrap(vector["expect"] as? [String: Any])
+            let mine = try chip(expect, id: "g\(ix)")
+            let want = try canonical(expect)
+            let twin = try cases.first { row in
+                guard row["runtime"] as? String == "pi", let other = row["expect"] else { return false }
+                return try canonical(other) == want
+            }
+            if let twin {
+                twinned += 1
+                XCTAssertEqual(mine, try chip(try XCTUnwrap(twin["expect"]), id: "t\(ix)"), name)
+            } else if expect["kind"] as? String == "unknown" {
+                XCTAssertEqual(mine.label, "Tool", name)
+                XCTAssertEqual(mine.detail, expect["name"] as? String, name)
+            } else {
+                XCTAssertNotEqual(mine.label, "Tool", "\(name): its own kind's chip")
+            }
+        }
+        XCTAssertGreaterThanOrEqual(agy, 11)
+        XCTAssertGreaterThanOrEqual(twinned, 1)
     }
 
     /// Rows that name their chip read so (cypher-ui `tool_kinds_chip_vectors`

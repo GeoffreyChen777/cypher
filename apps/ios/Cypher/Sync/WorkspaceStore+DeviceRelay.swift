@@ -107,6 +107,19 @@ extension WorkspaceStore {
         return try await listModels(deviceId: deviceId, harness: "pi")
     }
 
+    /// The host's agy models; no group when it is off, not installed or
+    /// doesn't know agy (an older host rejects the id), a note when its
+    /// owner must sign in or reconnect on the desktop.
+    func antigravityModels(deviceId: String) async -> AntigravityModels {
+        guard deviceOnline(deviceId) else { return AntigravityModels() }
+        do {
+            return AntigravityModels(
+                models: try await listModels(deviceId: deviceId, harness: HarnessCatalog.antigravity))
+        } catch {
+            return AntigravityModels(note: HarnessCatalog.antigravityNote(forError: RemotePiCatalog.reason(for: error)))
+        }
+    }
+
     /// Raw RPC also used by the isolated mock E2E rig. Production UI calls
     /// listPiModels, which applies the installed/enabled Pi gate first.
     func listModels(deviceId: String, harness: String) async throws -> [ModelInfo] {

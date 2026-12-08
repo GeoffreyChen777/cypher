@@ -67,7 +67,7 @@ final class CommandsTableTests: XCTestCase {
     /// a workspace's own chat, saying where it works; typed, it is found.
     func testTopicIsGreyedOutsideAWorkspaceChat() throws {
         let root = try vector()
-        for listing in ["table, Pi", "table, Claude"] {
+        for listing in ["table, Pi", "table, Claude", "table, Antigravity"] {
             let rows = try commands(listing, in: root)
             let topic = try XCTUnwrap(rows.first { $0.name == "topic" }, listing)
             XCTAssertFalse(SlashMenu.enabled(topic), listing)
@@ -79,7 +79,7 @@ final class CommandsTableTests: XCTestCase {
 
     func testShippedDecoderReadsEveryTableRow() throws {
         let root = try vector()
-        for listing in ["table, Pi", "table, Claude", "table, Pi, your commands"] {
+        for listing in ["table, Pi", "table, Claude", "table, Antigravity", "table, Pi, your commands"] {
             let data = try reply(listing, in: root)
             let shipped = try JSONDecoder().decode([ShippedSlashCommand].self, from: data)
             let current = try JSONDecoder().decode([SlashCommand].self, from: data)
@@ -90,6 +90,30 @@ final class CommandsTableTests: XCTestCase {
                 XCTAssertEqual(old.inputHint, new.inputHint)
             }
         }
+    }
+
+    /// An Antigravity chat's menu (docs/design/antigravity.md §Q6): agy's own
+    /// `/compact` runs, `/fast` and the unported commands are greyed with the
+    /// table's reasons, and their choices never open.
+    func testAnAntigravityChatsMenu() throws {
+        let root = try vector()
+        let rows = try commands("table, Antigravity", in: root)
+        XCTAssertTrue(SlashMenu.isTable(rows))
+        let compact = try XCTUnwrap(rows.first { $0.name == "compact" })
+        XCTAssertTrue(SlashMenu.enabled(compact))
+        for name in ["fast", "explain", "scripts", "export-html", "subagent-config"] {
+            let row = try XCTUnwrap(rows.first { $0.name == name }, name)
+            XCTAssertFalse(SlashMenu.enabled(row), name)
+            XCTAssertNotNil(row.unavailable, name)
+        }
+        XCTAssertNil(SlashMenu.level(in: "/fast ", commands: rows))
+        XCTAssertEqual(SlashMenu.level(in: "/goal ", commands: rows), .choices(command: "goal", query: ""))
+        // The table has its own `/permissions`; nothing is added.
+        XCTAssertEqual(
+            SlashMenu.withComposerCommands(rows, permissions: true, fastMode: false).map(\.name), rows.map(\.name))
+        let cases = try XCTUnwrap(root["render"] as? [[String: Any]])
+        XCTAssertTrue(
+            cases.contains { $0["platform"] as? String == "ios" && $0["listing"] as? String == "table, Antigravity" })
     }
 
     func testChoicesComeFromTheRowAndGreyedRowsOpenNone() throws {

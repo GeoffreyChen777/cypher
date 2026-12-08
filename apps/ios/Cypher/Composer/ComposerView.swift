@@ -45,6 +45,14 @@ struct ComposerView: View {
 
     private var harness: String { chat.config?.harness ?? "" }
 
+    /// A pick that moves the chat between Antigravity and another runtime,
+    /// waiting for its send (HarnessCatalog.crossesRuntime); the chips show
+    /// it, the row keeps the runtime the chat runs on.
+    private var pendingPick: ChatConfig? { model.pendingRuntimePick(for: chat) }
+
+    /// The config the chips show and the next send carries.
+    private var shownConfig: ChatConfig? { pendingPick ?? chat.config }
+
     /// The host's whole Pi catalog, on a native Claude chat too: its
     /// Claude-subscription rows name its model (HarnessCatalog.chatModels),
     /// and any other row moves it to Pi when picked (`configPick`).
@@ -53,7 +61,7 @@ struct ComposerView: View {
     }
 
     private var currentModel: ModelInfo? {
-        let id = HarnessCatalog.catalogModelId(chat.config?.model, harness: harness)
+        let id = HarnessCatalog.catalogModelId(shownConfig?.model, harness: shownConfig?.harness ?? harness)
         return models.first { $0.id == id }
     }
 
@@ -127,7 +135,9 @@ struct ComposerView: View {
     /// composer/slash.rs `offers_permissions`: a Pi or native Claude chat's
     /// own composer (the policy is shared, so both have levels). A side chat
     /// runs at its parent's level.
-    private var offersPermissions: Bool { !sideChat && (harness == "pi" || chat.isClaudeNative) }
+    private var offersPermissions: Bool {
+        !sideChat && (harness == "pi" || chat.isClaudeNative || chat.isAntigravity)
+    }
 
     /// composer/slash.rs `offers_native_fast_mode`: a native Claude chat's own
     /// composer lists its own `/fast`, which switches the chat's Fast mode on
@@ -231,7 +241,7 @@ struct ComposerView: View {
     }
 
     private var currentReasoning: String? {
-        HarnessCatalog.chipReasoning(for: currentModel, chosen: chat.config?.reasoning)
+        HarnessCatalog.chipReasoning(for: currentModel, chosen: shownConfig?.reasoning)
     }
 
     var body: some View {
@@ -334,7 +344,7 @@ struct ComposerView: View {
                 if !sideChat {
                     ModelChip(
                         model: currentModel,
-                        fallbackLabel: chat.config?.model ?? "Select model",
+                        fallbackLabel: shownConfig?.model ?? "Select model",
                         reasoning: currentReasoning
                     ) {
                         showModelPicker = true
@@ -373,6 +383,7 @@ struct ComposerView: View {
                 reasoning: currentReasoning,
                 loading: catalog.loading,
                 onRefresh: { catalogRevision += 1 },
+                antigravityNote: model.antigravityNotes[chat.deviceId],
                 onSelect: { writeConfig(model: $0, reasoning: $1) }
             )
         }
@@ -383,7 +394,7 @@ struct ComposerView: View {
             guard showsCatalog else { return }
             // Prefetch, so the first `/` opens a filled menu.
             async let commandList: Void = canControl ? loadCommands() : ()
-            await catalog.load(deviceId: chat.deviceId, fetch: model.listPiModels)
+            await catalog.load(deviceId: chat.deviceId, fetch: model.listChatModels)
             await commandList
         }
         .task(id: "\(chat.id)/\(slashLevel != nil)") {
@@ -453,6 +464,15 @@ struct ComposerView: View {
             config.model = nil
         }
         config.reasoning = newReasoning.flatMap { selected.reasoningLevels.contains($0) ? $0 : nil }
+        // Onto or off Antigravity: held for the send, which hands the chat
+        // off (docs/design/antigravity.md §Q1); the row stays as it is.
+        if HarnessCatalog.crossesRuntime(from: chat.config?.harness, to: config.harness) {
+            // The other runtime's option picks don't apply there.
+            config.modelOptions = [:]
+            model.pendingRuntimePicks[chat.id] = config
+            return
+        }
+        model.pendingRuntimePicks.removeValue(forKey: chat.id)
         model.setChatConfig(chatId: chat.id, config: config)
     }
 
@@ -597,7 +617,7 @@ struct ComposerView: View {
             runLive
             ? store.sendSteer(prompt: content, agentPrompt: agentPrompt, knownCommands: knownCommands)
             : store.sendRun(
-                prompt: content, chat: chat, attachments: paths, agentPrompt: agentPrompt,
+                prompt: content, chat: sendingChat, attachments: paths, agentPrompt: agentPrompt,
                 knownCommands: knownCommands)
         if !queued {
             uploadError = "Couldn't queue the message. Your draft has been kept."
@@ -606,6 +626,14 @@ struct ComposerView: View {
             if let batch { commentDrafts?.consume(batch) }
         }
         return queued
+    }
+
+    /// The chat as a send sees it: a pending cross-runtime pick in place
+    /// of the row's config, with `switchRuntime` when it leaves Antigravity.
+    private var sendingChat: Chat {
+        var sending = chat
+        sending.config = HarnessCatalog.sendConfig(row: chat.config, pending: pendingPick)
+        return sending
     }
 
     private func clearDraft() {

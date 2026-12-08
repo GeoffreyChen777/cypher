@@ -50,6 +50,28 @@ struct SessionNotice: Hashable {
 
 /// proto notice.rs `compact_notice` / `strip_reply_notices`.
 enum NoticeText {
+    /// A failed Antigravity turn's reason as the phone says it (the host's
+    /// warning notice; cypher-harness `AGY_NEEDS_SIGN_IN`, `AGY_RECONNECT`,
+    /// engine `AGY_OFF`, agy `NEEDS_RUNTIME_UPDATE`). The host words them for
+    /// its own screen ("on this computer"); the fix is always on the
+    /// desktop, never on the phone (docs/design/antigravity.md §Q7). nil: not
+    /// one of these.
+    static func antigravityTurnError(_ text: String) -> String? {
+        if text.hasPrefix("Antigravity needs you to sign in") {
+            return "Antigravity needs you to sign in. Sign in on the desktop: Settings → Agents → Antigravity."
+        }
+        if text.hasPrefix("Reconnect Antigravity") {
+            return "Reconnect Antigravity on the desktop: Settings → Agents → Antigravity."
+        }
+        if text.hasPrefix("Antigravity is off on this computer") {
+            return "Antigravity is off on that computer. Turn it on there: Settings → Agents → Antigravity."
+        }
+        if text.hasPrefix("Antigravity chats need a newer Pi Runtime") {
+            return "Antigravity needs a newer Pi Runtime on that computer."
+        }
+        return nil
+    }
+
     /// The Claude runtime's warning (worded as the retired pi-claude-bridge's):
     /// `Claude rate limit warning: 58% used (seven_day)`.
     static let rateLimitPrefix = "Claude rate limit warning: "

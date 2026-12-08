@@ -113,28 +113,33 @@ struct Chat: Identifiable, Hashable {
     /// Claude runtime (a legacy `claude-code` chat is not).
     var isClaudeNative: Bool { runtime == "claude-sdk" }
 
+    /// An Antigravity chat (docs/design/antigravity.md §Q1): its host runs
+    /// it on agy through the Antigravity driver.
+    var isAntigravity: Bool { config?.harness == HarnessCatalog.antigravity }
+
     /// entities.rs `is_controllable`: a chat a runtime of this release
-    /// drives, a Pi chat or a native Claude chat. The phone may send to it,
-    /// steer and stop it, answer its questions, pick its model and effort
-    /// and comment on it; any other (legacy) chat is read-only here.
-    /// protocol/vectors/chat-controls-v1.json `control`.
+    /// drives, a Pi chat, a native Claude chat or an Antigravity chat. The
+    /// phone may send to it, steer and stop it, answer its questions, pick
+    /// its model and effort and comment on it; any other (legacy) chat is
+    /// read-only here. protocol/vectors/chat-controls-v1.json `control`.
     var isControllable: Bool {
         switch config?.harness {
-        case "pi": return true
+        case "pi", HarnessCatalog.antigravity: return true
         case "claude-code": return isClaudeNative
         default: return false
         }
     }
 
     /// entities.rs `is_forkable`: a chat its host can fork or restart from a
-    /// message, a Pi chat or a native Claude chat (its host forks the CC
-    /// session). Same vector, `fork`.
+    /// message, a Pi chat, a native Claude chat (its host forks the CC
+    /// session) or an Antigravity chat (agy's `session/fork`, or a fresh agy
+    /// session with a brief). Same vector, `fork`.
     var isForkable: Bool { isControllable }
 
     /// entities.rs `is_compactable`: a chat whose composer offers Compact
     /// (the context ring's button, which sends `/compact`), a Pi chat or a
     /// native Claude chat, whose `/compact` is Claude Code's own. Same
-    /// vector, `compact`.
+    /// vector, `compact`. An Antigravity chat's `/compact` is agy's own.
     var isCompactable: Bool { isControllable }
 
     /// entities.rs `is_bot`: any workspace marker.

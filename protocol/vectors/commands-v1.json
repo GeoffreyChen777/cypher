@@ -2071,6 +2071,75 @@
    ]
   },
   {
+   "name": "iOS, Antigravity chat, nothing typed (docs/design/antigravity.md §Q6: agy's own /compact; /fast, /explain, /scripts greyed with their reasons)",
+   "platform": "ios",
+   "listing": "table, Antigravity",
+   "query": "",
+   "shown": null,
+   "expect": [
+    {
+     "group": "Conversation",
+     "rows": [
+      {
+       "label": "/compact",
+       "enabled": true,
+       "detail": "Compact the conversation context · <custom instructions>"
+      },
+      {
+       "label": "/explain",
+       "enabled": false,
+       "detail": "Not on Antigravity chats yet"
+      },
+      {
+       "label": "/memory",
+       "enabled": false,
+       "detail": "Opens on the desktop"
+      }
+     ]
+    },
+    {
+     "group": "Agent modes",
+     "rows": [
+      {
+       "label": "/permissions",
+       "enabled": true,
+       "detail": "What the agent may do without asking in this chat"
+      },
+      {
+       "label": "/goal",
+       "enabled": true,
+       "detail": "Work toward one objective until it is done · <objective>"
+      },
+      {
+       "label": "/fast",
+       "enabled": false,
+       "detail": "Fast mode is for Claude chats"
+      },
+      {
+       "label": "/scripts",
+       "enabled": false,
+       "detail": "Not on Antigravity chats yet"
+      },
+      {
+       "label": "/orchestrate",
+       "enabled": true,
+       "detail": "Enable/disable adaptive subagent delegation (on|off|status, default off)"
+      }
+     ]
+    },
+    {
+     "group": "Subagents",
+     "rows": [
+      {
+       "label": "/subagent-status",
+       "enabled": true,
+       "detail": "Show live subagent tasks and current-branch task history"
+      }
+     ]
+    }
+   ]
+  },
+  {
    "name": "iOS, Pi chat, nothing typed",
    "platform": "ios",
    "listing": "table, Pi",

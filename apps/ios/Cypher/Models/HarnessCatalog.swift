@@ -17,7 +17,7 @@ struct ModelInfo: Identifiable, Hashable {
 enum HarnessCatalog {
     static let harnesses = [HarnessInfo(id: "pi", label: "Pi")]
     static func label(for harness: String) -> String {
-        ["pi": "Pi", "claude-code": "Claude Code", "codex": "Codex"][harness] ?? harness
+        ["pi": "Pi", "claude-code": "Claude Code", "codex": "Codex", antigravity: "Antigravity"][harness] ?? harness
     }
 
     static func defaultReasoning(for model: ModelInfo) -> String? {
@@ -78,6 +78,7 @@ enum HarnessCatalog {
         case claudeSubscriptionProvider: return "Claude subscription"
         case "openai-codex", "openai": return "ChatGPT"
         case "devin": return "Devin"
+        case antigravity: return "Antigravity"
         case "demo": return "Demo"
         case "other": return "Other"
         default: return id
@@ -89,6 +90,7 @@ enum HarnessCatalog {
         switch id {
         case "anthropic", "claude-code", "claude-bridge": return "claude-code"
         case "openai-codex", "openai": return "codex"
+        case antigravity: return antigravity
         default: return nil
         }
     }
@@ -117,8 +119,15 @@ enum HarnessCatalog {
     /// harness is `harness` (native-claude-models-v1.json `picks`): a
     /// `claude-code` chat keeps a Claude-subscription row as its own Claude
     /// Code id and hands off to Pi for any other (docs/design/runtimes.md
-    /// §8); any other chat keeps the row as listed.
+    /// §8); an Antigravity row makes any chat an `antigravity` one under the
+    /// bare agy id, and any other row moves an Antigravity chat to Pi
+    /// (docs/design/antigravity.md §Q1); any other chat keeps the row as
+    /// listed.
     static func configPick(_ catalogId: String, harness: String) -> (harness: String, model: String) {
+        if providerId(of: catalogId) == antigravity {
+            return (antigravity, configModelId(catalogId, harness: antigravity))
+        }
+        if harness == antigravity { return ("pi", catalogId) }
         guard harness == "claude-code" else { return (harness, catalogId) }
         guard providerId(of: catalogId) == claudeSubscriptionProvider else { return ("pi", catalogId) }
         return (harness, configModelId(catalogId, harness: harness))
@@ -126,15 +135,100 @@ enum HarnessCatalog {
 
     /// The catalog id of the model a chat's row names.
     static func catalogModelId(_ model: String?, harness: String) -> String? {
-        guard harness == "claude-code", let model, !model.isEmpty, !model.contains("/") else { return model }
-        return "\(claudeSubscriptionProvider)/\(model)"
+        guard let model, !model.isEmpty, !model.contains("/") else { return model }
+        switch harness {
+        case "claude-code": return "\(claudeSubscriptionProvider)/\(model)"
+        case antigravity: return "\(antigravityPrefix)\(model)"
+        default: return model
+        }
     }
 
     /// The id a pick writes to the chat's row (the inverse of `catalogModelId`).
     static func configModelId(_ catalogId: String, harness: String) -> String {
-        guard harness == "claude-code" else { return catalogId }
-        let prefix = "\(claudeSubscriptionProvider)/"
+        let prefix: String
+        switch harness {
+        case "claude-code": prefix = "\(claudeSubscriptionProvider)/"
+        case antigravity: prefix = antigravityPrefix
+        default: return catalogId
+        }
         return catalogId.hasPrefix(prefix) ? String(catalogId.dropFirst(prefix.count)) : catalogId
+    }
+
+    // MARK: Antigravity chats (docs/design/antigravity.md §Q1, §Q5, §9)
+
+    /// The Antigravity runtime's harness id (cypher-proto
+    /// `HarnessId::Antigravity`). Never in `ListHarnesses`: its models come
+    /// from `ListModels {harness: "antigravity"}`, its state from the host.
+    static let antigravity = "antigravity"
+
+    /// The catalog prefix of an agy model on the phone, the one the host
+    /// accepts in a send too (cypher-harness `agy::wire::MODEL_PREFIX`): the
+    /// host lists agy's bare ids, the phone files them under one provider.
+    static let antigravityPrefix = "antigravity/"
+
+    /// `RunRequest.modelOptions` key of a deliberate runtime switch (cypher-
+    /// proto `SWITCH_RUNTIME_OPTION`): only a send carrying it moves an
+    /// Antigravity chat to Pi or Claude; the host strips it.
+    static let switchRuntimeOption = "switchRuntime"
+
+    /// The host's agy rows as catalog rows (`antigravity/<id>`).
+    static func antigravityRows(_ wire: [ModelInfo]) -> [ModelInfo] {
+        wire.map {
+            ModelInfo(
+                id: $0.id.hasPrefix(antigravityPrefix) ? $0.id : "\(antigravityPrefix)\($0.id)",
+                label: $0.label, description: $0.description, reasoningLevels: $0.reasoningLevels)
+        }
+    }
+
+    /// Whether a pick moves a chat between Antigravity and another runtime.
+    /// Such a pick is not written to the chat's row: the host decides the
+    /// handoff from the row's own harness (engine `runtime_switch`), so the
+    /// row must still name the runtime the chat runs on when the send
+    /// arrives. The send carries the pick instead, and the host rewrites the
+    /// row as it hands off.
+    static func crossesRuntime(from rowHarness: String?, to pickHarness: String) -> Bool {
+        (rowHarness == antigravity) != (pickHarness == antigravity)
+    }
+
+    /// A cross-runtime pick still waiting for its send; nil once the row
+    /// names the picked runtime (the host has handed the chat off).
+    static func livePendingPick(_ pending: ChatConfig?, row: ChatConfig?) -> ChatConfig? {
+        guard let pending, crossesRuntime(from: row?.harness, to: pending.harness) else { return nil }
+        return pending
+    }
+
+    /// The config a send carries: a pending cross-runtime pick, else the
+    /// row's. Leaving Antigravity adds `switchRuntime: true` (only clients
+    /// that know agy send it; without it the host keeps the chat on agy).
+    static func sendConfig(row: ChatConfig?, pending: ChatConfig?) -> ChatConfig? {
+        guard var pick = livePendingPick(pending, row: row) else { return row }
+        if row?.harness == antigravity, pick.harness != antigravity {
+            pick.modelOptions[switchRuntimeOption] = .bool(true)
+        } else {
+            pick.modelOptions.removeValue(forKey: switchRuntimeOption)
+        }
+        return pick
+    }
+
+    /// The config a new chat is created with for a catalog pick: an agy row
+    /// makes an `antigravity` chat under the bare id.
+    static func newChatConfig(_ catalogId: String, harness: String, reasoning: String?) -> ChatConfig {
+        let pick =
+            providerId(of: catalogId) == antigravity ? configPick(catalogId, harness: harness) : (harness, catalogId)
+        return ChatConfig(harness: pick.0, model: pick.1, reasoning: reasoning, sandbox: "workspace-write")
+    }
+
+    /// What the phone says about the host's Antigravity when `ListModels
+    /// {harness: "antigravity"}` failed: sign-in and reconnecting happen on
+    /// the desktop (read-only here). nil = no Antigravity group at all (off
+    /// on that computer, not installed, or a host that doesn't know agy).
+    static func antigravityNote(forError text: String) -> String? {
+        if text.contains("needs you to sign in") { return "Sign in on the desktop" }
+        if text.hasPrefix("Reconnect Antigravity") { return "Reconnect on the desktop" }
+        if text.contains("Antigravity chats need a newer Pi Runtime") {
+            return "Needs a newer Pi Runtime on the desktop"
+        }
+        return nil
     }
 
     /// Whether the host's catalog offers the model a chat's row names (the

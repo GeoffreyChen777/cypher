@@ -85,6 +85,13 @@ final class AppModel {
     /// Bumped when a draft lands for a composer that is already open (a
     /// restart hands its prompt back to the session on screen).
     var draftOffers = 0
+    /// Model picks that move a chat between Antigravity and another runtime,
+    /// by chat id, until their send (HarnessCatalog.crossesRuntime): the
+    /// row keeps naming the runtime the chat runs on, so its host hands off.
+    var pendingRuntimePicks: [String: ChatConfig] = [:]
+    /// What the phone says about a host's Antigravity when its models
+    /// couldn't load (read-only: "Sign in on the desktop"), by device id.
+    var antigravityNotes: [String: String] = [:]
 
     func restore() {
         // Every window's root asks; the first restores (iPad windows share
