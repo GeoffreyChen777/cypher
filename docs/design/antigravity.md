@@ -7,10 +7,12 @@ model §3, tool kinds §4, policy service §5, Cypher tools §6, prompt addendum
 [commands.md](commands.md) (one command table, owner decision d-22766745f5).
 Vector file: [`protocol/vectors/agy-acp-v1.json`](../../protocol/vectors/agy-acp-v1.json).
 
-Evidence base: three probes against unmodified `agy acp` 1.5.25 (Homebrew cask, owner's free
+Evidence base: four probes against unmodified `agy acp` 1.5.25 (Homebrew cask, owner's free
 personal Google sign-in) on 2026-12-07. Probe 1 (`out1`, ~10 turns) and probe 2 (`out2`, 6
 turns, workspace `.agents/hooks.json` in a throwaway folder) came before this step; probe 3
-(`out3`, 1 turn, this step) installed a Cypher test plugin with a gated hook. The raw wires are
+(`out3`, 1 turn, this step) installed a Cypher test plugin with a gated hook; probe 4 (`out4`,
+2 turns, same plugin) checked a forced read ask and `/compact`. The probe kit is in
+`scripts/agy-probe/`. The raw wires are
 in the worktree's `target/agy-probe/` (not committed: unscrubbed paths); every frame in the vector
 file is a scrubbed copy of a recorded one. "Verified live" below means seen in those wires;
 "inferred" says from what.
@@ -66,16 +68,19 @@ Evidence at the shipped tag `f0bfcebe` (desktop/linux 0.4.11 b1, iOS 0.4.0 b53, 
 
 **Rule for 2b (host engine), because an old client may still send:** on an `antigravity`
 chat, the host never hands off or switches runtime because a `Run`'s `RunRequest.harness`/`model`
-differ from the chat's config (a 0.4.11 desktop resolves a `config: None` chat's picker to its
-defaults, `crates/ui/src/composer/send.rs:1811-1830` at the tag, and its legacy-chat send path
-hands off, `send.rs:97`). A runtime switch away from agy needs the new additive
-`RunRequest.switchRuntime: true` that only new clients set. Old clients' sends therefore run on
-agy with the chat's own config — or are refused if 2b finds the old send path is a handoff
-command rather than a `Run`; 2b decides after reading `send.rs` handoff at `f0bfcebe` and pins it
-in a test that decodes the 0.4.11 shapes (as `crates/doc/tests/old_client_decode.rs` does for Claude).
+differ from the chat's config. A 0.4.11 desktop sends `RunRequest.harness`/`model` from its
+resolved picker (`crates/ui/src/composer/send.rs:1811-1830` at the tag), which for a
+`config: None` chat is its default pick, and today's `runtime_switch`
+(`crates/engine/src/session/native.rs:249-269`) reads the request's harness/model to decide a
+handoff, so without a rule an old desktop's send would silently move an agy chat to Pi. A
+runtime switch away from agy therefore needs the new additive `RunRequest.switchRuntime: true`
+that only new clients set; old clients' sends run on agy with the chat's own config. 2b pins this
+in a test that feeds the 0.4.11 `Run` shape (as `crates/doc/tests/old_client_decode.rs` does
+for Claude).
 
-Inferred, to verify in 2b: `AgentEvent::SessionStarted{harness}` is not stored in the doc
-(old desktops decode doc parts, not raw events), so the new id never reaches an old decoder
+Inferred, to verify in 2b: `AgentEvent::SessionStarted{harness}` is not stored in the doc —
+the doc folder only uses it as a turn boundary (`crates/doc/src/parts.rs:299` at the tag), and
+old desktops decode doc parts, not raw events — so the new id never reaches an old decoder
 through the transcript. If it is stored, the driver emits it through the doc path as other
 events and 2b adds the old-decoder test.
 
@@ -142,7 +147,8 @@ Layers, in order:
    `pi-runtime/policy/` (`decide(tool, input)`) through a new agy host adapter and answers
    `auto_approve` (allowed: skips agy's own prompt), `deny` + reason (reaches the model,
    verified), or `force_ask` (owner decides: agy then sends `request_permission`, verified for
-   edit and execute). Cypher never answers `allow` (defer) or `ask` (agy's cached grants). The
+   edit, execute and — probe 4 — a workspace `read_file` that agy would otherwise run unasked,
+   `kind: "read"`). Cypher never answers `allow` (defer) or `ask` (agy's cached grants). The
    judge model call may run in the hook (timeout 600 s); owner waits never do — they run in
    `request_permission`, like canUseTool on Claude. The bridge prints `deny` itself on any
    socket/parse error, so the hook only fails open if `sh`/node cannot start or it is killed.
@@ -213,9 +219,12 @@ level through `set_config_option` (model, then thought_level) at start and on `l
 
 See §3. Commands follow commands.md §2.3's pattern for Claude:
 
-- `/compact` → class 2, agy's own `/compact` (sent as prompt text `/compact <instructions>`;
-  that agy expands slash commands typed into `session/prompt` is inferred from
-  `available_commands_update` + agy's `--disable-slash-commands` flag "in print mode", not probed).
+- `/compact` → class 2, agy's own `/compact` (sent as prompt text `/compact <instructions>`).
+  Probe 4 sent `/compact` as a prompt: `end_turn` with no message and no tool call, 1141 output
+  tokens (a summary, inferred) — but the next `usage_update` showed context `used` RISING
+  (10280 → 12954). So agy took it as a command (a plain prompt would have produced a reply), but
+  whether it compacted is **not settled**; 2a's live check repeats it on a longer session and
+  looks at the following turn's `used`.
 - `/goal` → class 1, Cypher's engine goal (commands.md §3). agy's own `goal` is never run (it would
   shadow Cypher's).
 - `/fast` → class 3 on agy ("Fast mode is for Claude chats"); `/explain`, `/scripts` → class 3
@@ -326,6 +335,7 @@ sequenceDiagram
 | `tool_call_update` `failed` | `event toolResult {isError:true}` | hook deny reason with agy's prefix stripped |
 | `usage_update {used,size}` | `event contextUsage {used,size}` | after every model call; `used:0` dropped |
 | `session_info_update {title}` | — | Cypher titles chats itself |
+| `config_option_update {configOptions}` | — | echo of the driver's own `set_config_option`/`set_model` (probe 4) |
 | `session/request_permission` | recorded `force_ask` → `policyAsk`; else answered at once | options only `allow`/`deny`; no record → deny |
 | `elicitation/create` (ask_question) | `policyAsk` without `permission` → `answer` → `{action:"accept", content:{qN:const}}` | verified schema; multi-select not recorded |
 | prompt reply `end_turn` (no steer in flight) | `event usage` + `event done {completed, result}` | usage.input = inputTokens + cachedReadTokens; output includes thought (inferred) |
@@ -435,17 +445,20 @@ desktop"). Vectors as 3a.
 
 | Change | When | Undo |
 |---|---|---|
-| Installed plugin `cypher-agy-probe` (one gated PreToolUse hook) to `~/.gemini/config/plugins/cypher-agy-probe/` | probe 3, 2026-12-07 ~23:55 UTC | **already undone**: `agy plugin uninstall cypher-agy-probe` (run; `agy plugin list` → "No plugins installed.") |
+| Installed plugin `cypher-agy-probe` (one gated PreToolUse hook) to `~/.gemini/config/plugins/cypher-agy-probe/` | probe 3 (2026-12-07 ~23:55 UTC) and again for probe 4 (2026-12-08 ~00:02 UTC) | **already undone** both times: `agy plugin uninstall cypher-agy-probe` (run; `agy plugin list` → "No plugins installed.") |
 | agy's own conversation records for the probe sessions (agy writes them for every session, under `~/.gemini/antigravity-cli/`) | probes 1–3 | agy's own `agy conversations clean` (not run; they are ordinary agy history and also show in `session/list`) |
 
-No token or keyring entry was opened. Probes 1–2's workspace `.agents/hooks.json` lived in a
+Quota spent in this step: 3 live turns (probe 3: 1 turn, 41,651 total tokens; probe 4: 2 turns,
+20,410 + 12,954), ~75k tokens counting cached reads, thought level low, free model only; no
+credits, no paid model. No token or keyring entry was opened. Probes 1–2's workspace `.agents/hooks.json` lived in a
 throwaway scratch folder, not in `~/.gemini` or any repo.
 
 ## 8. Facts in the step brief that did not hold (or were only partly right)
 
 - "Workspace reads/writes run with NO prompt" when the hook fails: **writes do prompt** in ACP
   `default` mode (probe 1 with no hook at all, probe 3 with a deferring hook); only reads run
-  unprompted. That narrows the residual gap to reads.
+  unprompted. That narrows the residual gap to reads, and the hook can make reads ask
+  (`force_ask`, probe 4), so the gap exists only when the hook process itself fails.
 - "ACP authenticate ids: … terminal-login": 1.5.25's `initialize` lists only `oauth-personal`,
   `oauth-business`, `gemini-api-key`, `agent-platform`. The terminal path is `agy acp --login`.
 - "`agy acp` has NO --settings flag": correct, but `agy acp` does have `--sandbox`, `--agent`,

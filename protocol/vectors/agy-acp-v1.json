@@ -965,6 +965,149 @@
       "notes": "Sent after every model call; `used: 0` at session start is dropped."
     },
     {
+      "name": "config_option_update -> nothing (the driver's own set_config_option echo)",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "a9e1c2d3-00ff-4000-8000-0000000000ff",
+            "update": {
+              "sessionUpdate": "config_option_update",
+              "configOptions": [
+                {
+                  "id": "model",
+                  "name": "Model",
+                  "category": "model",
+                  "type": "select",
+                  "currentValue": "gemini-4-hydrogen",
+                  "options": [
+                    {
+                      "value": "gemini-4-hydrogen",
+                      "name": "Gemini 4 Hydrogen"
+                    }
+                  ]
+                },
+                {
+                  "id": "thought_level",
+                  "name": "Thinking Level",
+                  "category": "thought_level",
+                  "type": "select",
+                  "currentValue": "low",
+                  "options": [
+                    {
+                      "value": "low",
+                      "name": "Low"
+                    },
+                    {
+                      "value": "medium",
+                      "name": "Medium"
+                    },
+                    {
+                      "value": "high",
+                      "name": "High"
+                    },
+                    {
+                      "value": "xhigh",
+                      "name": "Extra"
+                    }
+                  ]
+                },
+                {
+                  "id": "mode",
+                  "name": "Mode",
+                  "category": "mode",
+                  "type": "select",
+                  "currentValue": "default",
+                  "options": [
+                    {
+                      "value": "default",
+                      "name": "Default",
+                      "description": "Ask before edits and commands, per your permission settings."
+                    },
+                    {
+                      "value": "accept-edits",
+                      "name": "Accept edits",
+                      "description": "Approve file edits in the workspace without asking."
+                    },
+                    {
+                      "value": "auto",
+                      "name": "Auto",
+                      "description": "Approve edits and safe commands; ask before irreversible actions."
+                    },
+                    {
+                      "value": "plan",
+                      "name": "Plan",
+                      "description": "Plan carefully before executing a task."
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "lines": [],
+      "notes": "Sent after set_config_option/set_model (probe 4). Dropped; the driver already knows what it set."
+    },
+    {
+      "name": "tool_call_update completed read_file -> ToolResult",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "a9e1c2d3-00ff-4000-8000-0000000000ff",
+            "update": {
+              "sessionUpdate": "tool_call_update",
+              "toolCallId": "call_6282865647726381831",
+              "name": "read_file",
+              "args": {
+                "Path": "/Users/owner/src/app/a.txt"
+              },
+              "status": "completed",
+              "kind": "read",
+              "title": "File a.txt",
+              "locations": [
+                {
+                  "path": "/Users/owner/src/app/a.txt"
+                }
+              ],
+              "rawInput": {
+                "Path": "/Users/owner/src/app/a.txt"
+              },
+              "rawOutput": "Showing lines 1-1 of 1\n1: beta-88",
+              "content": [
+                {
+                  "type": "content",
+                  "content": {
+                    "type": "text",
+                    "text": "Showing lines 1-1 of 1\n1: beta-88"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "lines": [
+        {
+          "type": "event",
+          "event": {
+            "type": "toolResult",
+            "id": "call_6282865647726381831",
+            "isError": false,
+            "output": "Showing lines 1-1 of 1\n1: beta-88",
+            "permission": {
+              "outcome": "allowed",
+              "scope": "once"
+            }
+          }
+        }
+      ],
+      "notes": "read_file's rawOutput is agy's numbered view; passed through as text."
+    },
+    {
       "name": "session_info_update -> title side band",
       "acp": [
         {
@@ -1648,6 +1791,81 @@
       "notes": "Only when the hook recorded `ask` for this toolCallId. The owner's 'Allow for this chat' is remembered by Cypher's policy (agy only offers allow_once/reject_once). Question text comes from pi-runtime/policy, not from here."
     },
     {
+      "name": "request_permission read, hook said force_ask -> policyAsk (reads CAN be made to ask)",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "method": "session/request_permission",
+          "params": {
+            "sessionId": "a9e1c2d3-00ff-4000-8000-0000000000ff",
+            "toolCall": {
+              "sessionUpdate": "tool_call",
+              "toolCallId": "call_6282865647726381831",
+              "name": "read_file",
+              "args": {
+                "Path": "/Users/owner/src/app/a.txt"
+              },
+              "status": "pending",
+              "kind": "read",
+              "title": "File a.txt",
+              "locations": [
+                {
+                  "path": "/Users/owner/src/app/a.txt"
+                }
+              ],
+              "rawInput": {
+                "Path": "/Users/owner/src/app/a.txt"
+              }
+            },
+            "options": [
+              {
+                "optionId": "allow",
+                "name": "Allow",
+                "kind": "allow_once"
+              },
+              {
+                "optionId": "deny",
+                "name": "Deny",
+                "kind": "reject_once"
+              }
+            ]
+          },
+          "id": "1"
+        }
+      ],
+      "lines": [
+        {
+          "type": "policyAsk",
+          "requestId": "ask-3",
+          "toolUseId": "call_6282865647726381831",
+          "questions": [
+            {
+              "id": "ask-3",
+              "header": "Read a.txt?",
+              "question": "Read a.txt?\n\n/Users/owner/src/app/a.txt",
+              "options": [
+                "Allow once",
+                "Allow for this chat",
+                "Deny"
+              ],
+              "multiSelect": false,
+              "permission": {
+                "kind": "read",
+                "toolCallId": "call_6282865647726381831"
+              }
+            }
+          ]
+        }
+      ],
+      "reply": {
+        "outcome": {
+          "outcome": "selected",
+          "optionId": "allow"
+        }
+      },
+      "notes": "Verified probe 4: a workspace read that agy would run unasked goes through request_permission (kind read) when the hook says force_ask."
+    },
+    {
       "name": "request_permission execute with a recorded hook allow -> answered at once",
       "acp": [
         {
@@ -1855,6 +2073,96 @@
         }
       ],
       "notes": "Usage.input = inputTokens + cachedReadTokens (here 10843 + 0); thoughtTokens are part of output (466 includes 454 thought) — inferred from totals (total = input + cachedRead + output). One run spans many turns as on Claude: the run stays parked after Done."
+    },
+    {
+      "name": "/compact sent as prompt text (agy's own command): silent end_turn",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "id": 6,
+          "method": "session/prompt",
+          "params": {
+            "sessionId": "a9e1c2d3-00ff-4000-8000-0000000000ff",
+            "prompt": [
+              {
+                "type": "text",
+                "text": "/compact"
+              }
+            ]
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "a9e1c2d3-00ff-4000-8000-0000000000ff",
+            "update": {
+              "sessionUpdate": "usage_update",
+              "used": 12954,
+              "size": 1048576
+            }
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "result": {
+            "stopReason": "end_turn",
+            "usage": {
+              "inputTokens": 3696,
+              "outputTokens": 1141,
+              "cachedReadTokens": 8117,
+              "cachedWriteTokens": 0,
+              "thoughtTokens": 50,
+              "totalTokens": 12954
+            }
+          },
+          "id": 6
+        }
+      ],
+      "lines": [
+        {
+          "type": "event",
+          "event": {
+            "type": "usage",
+            "inputTokens": 11813,
+            "outputTokens": 1141
+          }
+        },
+        {
+          "type": "event",
+          "event": {
+            "type": "contextUsage",
+            "used": 12954,
+            "size": 1048576
+          }
+        },
+        {
+          "type": "event",
+          "event": {
+            "type": "notice",
+            "level": "info",
+            "text": "Context compacted"
+          }
+        },
+        {
+          "type": "event",
+          "event": {
+            "type": "compacted",
+            "auto": false
+          }
+        },
+        {
+          "type": "event",
+          "event": {
+            "type": "done",
+            "status": "completed",
+            "result": null,
+            "error": null,
+            "sessionId": "a9e1c2d3-00ff-4000-8000-0000000000ff"
+          }
+        }
+      ],
+      "notes": "Probe 4: no message, no tool call, 1141 output tokens (a summary, inferred), and context `used` ROSE 10280 -> 12954. Whether agy compacted is NOT settled; the driver reports Compacted only for a prompt that was exactly the native /compact command."
     },
     {
       "name": "prompt reply cancelled after session/cancel -> Done interrupted",
