@@ -8,7 +8,7 @@ The gate fix landed as `4c5f52da` (by the "2a (cont.)" session) at 02:54. Root c
 was off in the rig, and the policy then auto-approved every agy call. Phase B ran live on the `agy-desktop` instance with the
 stage refreshed to `4c5f52da`: 13 agy turns plus 1 Claude turn. **The permission gate now works live**: writes outside
 the project, sensitive reads and an unreachable driver all go through Cypher. **There are three new defects** (the steer split, a silent end after
-an owner's Deny, no subagent tool on agy), the staged suite fails at `4c5f52da`, and there is one log loop; see "New findings".
+an owner's Deny, no subagent tool on agy), and there is one log loop (the staged suite's failure and the test orphans are fixed in `2126e02b`); see "New findings".
 
 ## Commits on the branch since `04b9632b`
 
@@ -16,6 +16,8 @@ an owner's Deny, no subagent tool on agy), the staged suite fails at `4c5f52da`,
 
 | sha | subject |
 |---|---|
+| ★ `2126e02b` | agy driver tests: the staged suite turns Cypher's permission control on, bounds each test and kills its drivers; the hung-hook fixture exits by itself so runs leave no orphans |
+| ★ `68a9e834`, `54689322` | Antigravity: step 4 report (later versions) |
 | `4c5f52da` | agy driver: fail closed when Cypher's permission control is off; no 'allow' inside Cypher; decision logging; plugin 1.0.1 (2a cont.) |
 | ★ `f0cfdbc6` | Antigravity: step 4 report (first version) |
 | ★ `85cf053b` | Antigravity: an agy path that is no longer a file is not installed (a run says so before any driver starts) |
@@ -109,24 +111,23 @@ an owner's Deny, no subagent tool on agy), the staged suite fails at `4c5f52da`,
 | cypher-proto + cypher-harness (full) | 427/0 (proto 190, harness 237 incl. 3 new) | rerun now |
 | clippy engine + harness, all targets | clean | now |
 | `cargo fmt --all --check` | clean | now |
-| pi-runtime agy suites (`agy-driver/driver.test.mjs` + `mapper.test.mjs`, fake agy) | 76/0 | rerun now at `4c5f52da`, `--test-timeout=120000`, 11.6 s |
-| pi-runtime `agy-driver/driver.staged.test.mjs` (stage, fake agy) | **1 pass, 1 fail, then hangs** (see below) | rerun now with `--test-timeout=120000` |
+| pi-runtime agy suites (`agy-driver/driver.test.mjs` + `mapper.test.mjs`, fake agy) | 76/0 | rerun now at `2126e02b`, `--test-timeout=120000`, 11.7 s; no orphan `hang.mjs` left after the run |
+| pi-runtime `agy-driver/driver.staged.test.mjs` (stage at `4c5f52da`, fake agy) | **2/0**, 2.9 s | rerun now at `2126e02b` with `--test-timeout=120000` |
 | pi-runtime full `npm test` | **not rerun in step 4** | — |
 | cypher-rpc | 46/0, 2 ignored | 2b (not touched since) |
 | cypher-doc | 157/0 | 2b (not touched since) |
 | cypher-ui (full) | 1367/0, 1 ignored | 3a (crates/ui not touched since) |
 | iOS `CypherTests` | 898/0 | 3b (apps/ios not touched since) |
 
-**Staged suite:** the fix session reports that `driver.staged.test.mjs` hung for over an hour under
-`node --test-timeout=0` and was killed. Treat it as **not passing / unknown** unless the line below says otherwise.
+**Staged suite:** at `4c5f52da` it failed, then hung (the fix session saw it hang for over an hour under
+`--test-timeout=0`; my 03:01 rerun failed the chat-turn test and was killed after about 110 s). The cause: the test's
+scratch agent dir had no `permissions.json`, so 4c5f52da's (correct) fail-closed rule refused the start; the failed wait
+then left the spawned driver alive, holding the event loop open. Fixed in `2126e02b` (test only):
+- `{"enabled": true}` is written to the scratch agent dir;
+- every spawned driver is SIGKILLed in `after()`;
+- each test has a 90 s timeout.
 
-Rerun now (03:01, stage at `4c5f52da`, `--test-timeout=120000`): **1 pass, 1 FAIL, and then it hangs.** "ready, then
-listModels" passes. "a chat turn with the real policy, a read through the bundled gate, Cypher's tools over MCP" **fails**:
-the driver logs `policy: start … enforcing=false … available=false`. The test's scratch agent dir has no permission
-settings, so `4c5f52da`'s new fail-closed rule refuses the start, as designed; the test was not updated for it. The
-process then never exits ("Promise resolution is still pending"); I killed it after ~110 s. **The staged suite fails at
-`4c5f52da`.** The fix is in the test (give it permission settings with `enabled: true`); that is `pi-runtime/` work I
-did not do.
+Rerun: 2 pass, 0 fail; the driver logs `enforcing=true … available=true` and `hook call_1 read_file → auto_approve`.
 
 ## The 16-item checklist
 
@@ -173,9 +174,12 @@ owner decides); **tested-only** = automated tests only; **not-done**. Screenshot
 - **N5 — agy chats have no Cypher subagent tool.** The chat's MCP toolset (as the model lists it) lacks `subagent`,
   while the design (R5, runtimes.md §6.4) denies agy's own `invoke_subagent` and points to "the subagent tool". So an agy
   chat currently cannot run a subagent at all. This needs the subagent tool in the driver's Cypher MCP server.
-- **N4 — orphaned test processes:** 20 `node …/agy-driver-test-*/hang.mjs` processes from the 01:47 driver
-  test runs were still alive at 02:50 (the fake agy's "hang" fixture is not reaped when a test ends). They are
-  not mine and I did not kill them; list with `ps -axo pid,command | grep hang.mjs`.
+- **N4 — orphaned test processes: fixed in `2126e02b`.** Cause: when a test ends, the fake agy dies and leaves the
+  hook's `sh ./scripts/gate.sh` orphaned, still waiting on `node hang.mjs` (a bare `setInterval`), so each
+  `driver.test.mjs` run left 10 `sh` + `node` pairs behind. The fixture now exits by itself after 10 s, far longer
+  than the 100–300 ms the tests wait, or as soon as its parent changes. A run at 03:08 left no orphans (checked 12 s later).
+  Earlier orphans are still alive and were not killed, as instructed: 10 pairs from 02:54 (the fix session's run) and
+  10 pairs from my 03:00 rerun (old fixture). List them with `ps -axo pid,lstart,command | grep hang.mjs`.
 - `tier` is still `null` in `AgyStatus` (3a finding 2).
 
 ## ToS compliance notes
@@ -253,7 +257,7 @@ No token or keyring entry was read by any step.
 - `target/agy-desktop-project/secret.env` (fake key, written by step 4 for item 4; `target/` is not tracked).
 - The driver's socket folder (`$TMPDIR/cy-agy-cyw9lY`) was `chmod 000` for one turn and restored to 700.
 - Engine/UI of `agy-desktop` now run the step-4 build (`target/debug/cypher`, `development,dev-capture`) with the stage at `4c5f52da`.
-- Not mine, still running at 02:50: 20 orphaned `hang.mjs` fake-agy processes from the 01:47 driver tests (N4).
+- Orphaned `hang.mjs` + `gate.sh` pairs from earlier `driver.test.mjs` runs (N4): 10 from 02:54 (the fix session), 10 from my 03:00 rerun. Not killed.
 - No extra worktrees from this step.
 
 ## Quota used across the plan
