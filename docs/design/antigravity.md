@@ -500,8 +500,8 @@ throwaway scratch folder, not in `~/.gemini` or any repo.
 - **Peer runs** are refused three times: the engine routes them to Pi (`route_peer_run`), the
   harness refuses `BotOrigin::Peer` before spawning (`PEER_REFUSED`), and `peerRun` stays false in
   every start frame that reaches the driver.
-- **Command table**: `Runtime::Agy` is a column of the engine's table (`ListCommands {harness:
-  "antigravity", table: 1}` answers it; class 3 rows are answered by the engine when typed), but
-  `commands-v1.json` has no `agy` column yet: the clients' vector tests iterate its runtimes, so
-  adding one is 3a's/3b's step together with their menus. `/goal` is class 1 (engine) as on
-  Claude, greyed with "Needs a newer Pi Runtime" when the Runtime has no goal tools.
+- **Command table**: `Runtime::Agy` is a column of the engine's table and of `commands-v1.json`
+  (every row's `runtimes.agy`, and the listing `table, Antigravity` = the host's `ListCommands
+  {harness: "antigravity", table: 1}` reply; engine `it` `turns::commands_table` checks both).
+  Class 3 rows are answered by the engine when typed. `/goal` is class 1 (engine) as on Claude,
+  answered "Needs a newer Pi Runtime" when the Runtime has no goal tools.

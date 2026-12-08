@@ -51,6 +51,7 @@ fn table_matches_the_vector() {
                 "runtimes": {
                     "pi": availability(def.pi, Runtime::Pi, def.class_on(Runtime::Pi)),
                     "claude": availability(def.claude, Runtime::Claude, def.class_on(Runtime::Claude)),
+                    "agy": availability(def.agy, Runtime::Agy, def.class_on(Runtime::Agy)),
                 },
             });
             let object = row.as_object_mut().unwrap();
@@ -139,12 +140,30 @@ fn rig() -> Rig {
     )
     .steering()
     .commands(native);
+    // Antigravity lists agy's own `/compact` (docs/design/antigravity.md §Q6).
+    let agy_native: Vec<SlashCommand> = cypher_harness::agy::NATIVE_COMMANDS
+        .iter()
+        .map(|(name, description, hint)| SlashCommand {
+            name: (*name).into(),
+            description: (*description).into(),
+            input_hint: hint.map(str::to_owned),
+            ..SlashCommand::default()
+        })
+        .collect();
+    let agy = support::TestHarness::new(
+        HarnessId::Antigravity,
+        "Antigravity",
+        record(HarnessId::Antigravity),
+    )
+    .steering()
+    .commands(agy_native);
     let core = support::assemble_with(
         &dir.path().join("data"),
         HarnessId::Pi,
         vec![
             Arc::new(pi) as Arc<dyn cypher_harness::Harness>,
             Arc::new(claude),
+            Arc::new(agy),
         ],
     );
     let client = cypher_rpc::memory_client(core.rpc_service());
