@@ -142,6 +142,9 @@ export function acpServers(servers: Record<string, any>): any[] {
 }
 
 const IMAGE_TYPES: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" };
+/** The permission kinds the proto and every shipped client accept (cypher_proto::PermissionPromptKind); file asks are `access`. */
+export const PERMISSION_KINDS: Record<string, string> = { escalate: "escalate", access: "access", network: "network", tool: "tool", read: "access", write: "access" };
+
 const COMMAND = /^\/([A-Za-z0-9][\w:.-]*)(?:\s+([\s\S]*))?$/;
 
 type HookRecord = { name: string; args: string; used: boolean };
@@ -260,7 +263,8 @@ export class Driver {
           resolve(labels);
         },
       });
-      this.deps.write({ type: "policyAsk", requestId, toolUseId, questions: [{ ...question, id: requestId }] });
+      const permission = question.permission ? { ...question.permission, kind: PERMISSION_KINDS[question.permission.kind] ?? "tool" } : undefined;
+      this.deps.write({ type: "policyAsk", requestId, toolUseId, questions: [{ ...question, id: requestId, ...(permission ? { permission } : {}) }] });
     });
   };
 
@@ -333,7 +337,8 @@ export class Driver {
   /** Spawn agy for this chat (or a short-lived check) and initialize ACP. */
   private async launch(options: { chat: boolean }): Promise<any> {
     const config = this.config;
-    const path = config?.agyPath || "agy";
+    // Rust's detection: the start config's (or a probe frame's) `agyPath`, else CYPHER_AGY_PATH.
+    const path = config?.agyPath || process.env.CYPHER_AGY_PATH || "agy";
     const args = ["acp", ...(options.chat && config?.sandbox && config.sandbox !== "full-access" && config.sandbox !== "danger-full-access" ? ["--sandbox"] : [])];
     const env: NodeJS.ProcessEnv = { ...process.env };
     // The gate is inert without these (agy-plugin/scripts/gate.sh): a check never carries them.
@@ -602,7 +607,8 @@ export class Driver {
       const choices: any[] = (multi ? field?.items?.oneOf ?? field?.items?.anyOf : field?.oneOf ?? field?.anyOf) ?? [];
       const title = String(field?.title ?? field?.description ?? params?.message ?? "");
       const labels = await this.ask({ id: "", header: title, question: title, options: choices.map((choice) => String(choice.title ?? choice.const)), multiSelect: multi }, toolUseId, undefined);
-      if (!labels?.length) return { action: "decline" };
+      // Withdrawn by an interrupt: cancel; dismissed by the owner: decline (vector `requests`, elicitation notes).
+      if (!labels?.length) return { action: this.interruptTimer ? "cancel" : "decline" };
       const consts = labels.map((label) => choices.find((choice) => String(choice.title ?? choice.const) === label)?.const);
       const other = labels.filter((_, index) => consts[index] === undefined);
       const known = consts.filter((value) => value !== undefined);
@@ -778,7 +784,7 @@ export class Driver {
       await body(this.acp!);
     } catch (error) {
       if (isAuthError(error)) this.deps.write({ type: "auth", state: "signedOut", methods: authMethods(this.initResult) });
-      else this.deps.write({ type: "error", message: `Antigravity: ${error instanceof Error ? error.message : String(error)}` });
+      else this.deps.write({ type: "event", event: { type: "error", message: `Antigravity: ${error instanceof Error ? error.message : String(error)}` } });
     } finally {
       this.stopAgy();
       this.deps.exit?.(0);
@@ -798,7 +804,6 @@ export class Driver {
         current: { model: currentValue(options, "model") ?? null, level: currentValue(options, "thought_level") ?? null },
         tier: session?._meta?.antigravity?.tier ?? null,
       });
-      this.deps.write({ type: "auth", state: "signedIn", methods: authMethods(this.initResult) });
       if (session?.sessionId) await acp.request("session/close", { sessionId: session.sessionId }).catch(() => {});
     });
   }

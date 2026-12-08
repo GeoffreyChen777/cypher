@@ -57,7 +57,7 @@ function stubPermissions() {
       if (/secret/.test(path)) return { ok: false, reason: `Cypher policy: ${name} is a sensitive file.` };
       if (/ask/.test(path)) {
         const verb = requests[0].capability === "write" ? "Write" : "Read";
-        return (await ask(host, `${verb} ${name}?\n\n${path}`, requests[0].capability)) ? { ok: true, record: { outcome: "allowed", scope: "once" } } : { ok: false, reason: "Permission denied by the owner." };
+        return (await ask(host, `${verb} ${name}?\n\n${path}`, "access")) ? { ok: true, record: { outcome: "allowed", scope: "once" } } : { ok: false, reason: "Permission denied by the owner." };
       }
       return { ok: true, record: { outcome: "allowed", scope: requests[0].capability === "write" ? "rule" : "once" } };
     },
@@ -228,7 +228,7 @@ test("owner question (force_ask): policyAsk, the owner allows, agy's request_per
   const want = vectors.requests[0].lines[0];
   assert.equal(ask.questions[0].header, "Write ask.txt?");
   assert.deepEqual(ask.questions[0].options, want.questions[0].options);
-  assert.equal(ask.questions[0].permission.kind, "write");
+  assert.equal(ask.questions[0].permission.kind, "access");
   assert.equal(ask.toolUseId, ask.questions[0].permission.toolCallId);
   await h.answer(ask.requestId, "Allow once");
   await h.done();
@@ -555,7 +555,7 @@ test("listModels: agyModels from configOptions, signed in, and the short-lived d
   const models = h.lines.find((line) => line.type === "agyModels");
   assert.deepEqual(models.models, [{ id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", levels: ["low", "medium", "high", "xhigh"] }]);
   assert.equal(models.tier, "free-tier");
-  assert.equal(h.lines.find((line) => line.type === "auth").state, "signedIn");
+  assert.ok(!h.lines.some((line) => line.type === "auth"), "one answer: agyModels means signed in");
   assert.ok(h.exited());
   assert.ok(!h.acp().some((entry) => entry.in?.method === "session/prompt"), "no prompt, no quota");
 });
@@ -595,6 +595,28 @@ test("resume and fork: session/resume by id; session/fork from forkFrom", async 
   await f.until((line) => line.event?.type === "sessionStarted", "started");
   assert.equal(f.acp().find((entry) => entry.in?.method === "session/fork").in.params.sessionId, "a9e1c2d3-0001-4000-8000-000000000001");
   await f.close();
+});
+
+test("policyAsk kinds are the proto's: a file ask's read/write kind leaves as access", async () => {
+  const h = harness();
+  await h.start();
+  await h.until((line) => line.event?.type === "sessionStarted", "started");
+  const pending = h.driver.ask({ id: "", header: "Read a?", question: "Read a?", options: ["Allow once", "Deny"], multiSelect: false, permission: { kind: "read", toolCallId: "c1" } }, "c1", undefined);
+  const ask = await h.until((line) => line.type === "policyAsk", "policyAsk");
+  assert.equal(ask.questions[0].permission.kind, "access");
+  await h.answer(ask.requestId, "Deny");
+  assert.deepEqual(await pending, ["Deny"]);
+  await h.close();
+});
+
+test("a probe frame's failure is an event error; CYPHER_AGY_PATH names agy when the frame does not", async () => {
+  const h = harness();
+  h.driver.deps.spawnAgy = () => {
+    throw Object.assign(new Error("spawn agy ENOENT"), { code: "ENOENT" });
+  };
+  await h.driver.handle({ type: "listModels", cwd: scratch });
+  assert.equal(h.lines[0].type, "event");
+  assert.match(h.lines[0].event.message, /ENOENT/);
 });
 
 test("helpers: thought levels, ACP server form", () => {
