@@ -158,6 +158,8 @@ async fn an_old_clients_send_runs_an_antigravity_chat_on_antigravity() {
     // The chat's own model and effort, not the old picker's default.
     assert_eq!(request.model.as_deref(), Some("gemini-4-hydrogen"));
     assert_eq!(request.reasoning, Some(cypher_proto::ReasoningLevel::High));
+    // It resumes the chat's agy session.
+    assert_eq!(request.resume.as_deref(), Some("sess-Antigravity"));
     let chat = rig.chat("c-agy");
     assert_eq!(chat.config.unwrap().harness, HarnessId::Antigravity);
 }
@@ -230,6 +232,37 @@ async fn a_pi_chat_with_history_hands_off_to_antigravity() {
     assert_eq!(request.resume, None);
     assert_eq!(
         rig.chat("c-hand").config.unwrap().harness,
+        HarnessId::Antigravity
+    );
+}
+
+/// §Q8: a peer's question into a workspace whose agent runs on Antigravity
+/// runs on Pi, on the owner's default Pi model; agy never sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_question_to_an_antigravity_workspace_runs_on_pi() {
+    let rig = rig();
+    rig.create_chat("c-peer", "antigravity", "gemini-4-hydrogen")
+        .await;
+    let mut row = rig.chat("c-peer");
+    row.bot = Some(cypher_proto::BotChat::new(
+        "bot-1",
+        cypher_proto::BotOrigin::Peer,
+    ));
+    rig.core.workspace.import_chat_row(&row).unwrap();
+    rig.send("c-peer", "m-1", agy_send("m-1"));
+    let (harness, request) = rig.nth_run(0).await;
+    assert_eq!(harness, HarnessId::Pi);
+    assert_eq!(request.model, None);
+    assert!(
+        rig.runs
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(id, _)| *id != HarnessId::Antigravity)
+    );
+    // The workspace's own config is untouched.
+    assert_eq!(
+        rig.chat("c-peer").config.unwrap().harness,
         HarnessId::Antigravity
     );
 }
