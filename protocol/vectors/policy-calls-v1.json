@@ -1,10 +1,19 @@
 {
- "about": "The parity suite's table (docs/design/runtimes.md §5.3). `pairs`: each Pi tool and the name the Claude runtime's model calls for the same thing (D3), with argument renames (`args`, Pi name → Claude name; others pass as they are). `cases`: every case and probe of the audit replay (pi-runtime/extensions/cypher-permissions-replay/audit-2026-11.json; `source.id`, `source.probe` = the probe's `why`), the call it makes on each runtime (`claude.input` only where the pair renames an argument; `@HOME@` and `/tmp` are the replay machine's placeholders) and what it must end with: `outcome` (ask, denied, approve-once, approve-remember, auto-<decidedBy>, allowed; as the replay reports it), `reason` (the audit record's decidedBy, tier and kind) and `questions` (every owner dialog: title and options; the replay answers Deny; generated outside the agent sandbox, as CI runs it: a note in a question can read the host, so the test holds the full text to the library's in the same run and the vector's headline and options). pi-runtime/tools/policy-calls.staged.test.mjs checks the Pi adapter against it (and that the library alone agrees); the fake-SDK half (PreToolUse then canUseTool) is skipped until phase 2. Regenerate with POLICY_CALLS_WRITE=1 and review the diff.",
+ "about": "The parity suite's table (docs/design/runtimes.md §5.3). `pairs`: each Pi tool and the name the Claude runtime's model calls for the same thing (D3), with argument renames (`args`, Pi name → Claude name; others pass as they are). `cases`: every case and probe of the audit replay (pi-runtime/extensions/cypher-permissions-replay/audit-2026-11.json; `source.id`, `source.probe` = the probe's `why`), the call it makes on each runtime (`claude.input` only where the pair renames an argument; `@HOME@` and `/tmp` are the replay machine's placeholders) and what it must end with: `outcome` (ask, denied, approve-once, approve-remember, auto-<decidedBy>, allowed; as the replay reports it), `reason` (the audit record's decidedBy, tier and kind) and `questions` (every owner dialog: title and options; the replay answers Deny; generated outside the agent sandbox, as CI runs it: a note in a question can read the host, so the test holds the full text to the library's in the same run and the vector's headline and options). pi-runtime/tools/policy-calls.staged.test.mjs checks the Pi adapter against it (and that the library alone agrees); the fake-SDK half (PreToolUse then canUseTool) is skipped until phase 2. Regenerate with POLICY_CALLS_WRITE=1 and review the diff. `agy` (Antigravity, docs/design/antigravity.md §Q3): each pair names agy's tool for the Pi tool (`agy`, null where agy has none) and the args it renames (`agyArgs`, Pi name → agy name; `agyEscalate`: Pi's `escalate` becomes agy's sandbox-bypass flag with its label as agy's `toolSummary`); each case's `agy.tool` is that tool and its input is always derived from `pi.input` through the pair (no per-case copy). The agy half of pi-runtime/tools/policy-calls.staged.test.mjs puts every row through the agy host adapter (agy-driver/policy-host.ts: the hook, then request_permission after force_ask) and must reach the same outcome, reason class and owner question.",
  "pairs": [
   {
    "pi": "bash",
    "claude": "mcp__cypher__bash",
-   "note": "Cypher's tool on both; same schema (escalate included)"
+   "note": "Cypher's tool on both; same schema (escalate included)",
+   "agy": "run_command",
+   "agyArgs": {
+    "command": "CommandLine"
+   },
+   "agyEscalate": {
+    "flag": "BypassSandbox",
+    "label": "toolSummary"
+   },
+   "agyNote": "agy's own run_command, decided in the hook by bash's decideCommand; Pi's `escalate` is agy's sandbox bypass (BypassSandbox, inferred name) with its label as agy's toolSummary"
   },
   {
    "pi": "read",
@@ -14,7 +23,11 @@
     "offset": "offset",
     "limit": "limit"
    },
-   "note": "D3: Claude Code's own Read; the policy decides it in PreToolUse"
+   "note": "D3: Claude Code's own Read; the policy decides it in PreToolUse",
+   "agy": "read_file",
+   "agyArgs": {
+    "path": "Path"
+   }
   },
   {
    "pi": "find",
@@ -23,47 +36,81 @@
     "pattern": "pattern",
     "path": "path"
    },
-   "note": "D3: Claude Code's own Glob; PreToolUse"
+   "note": "D3: Claude Code's own Glob; PreToolUse",
+   "agy": "search_files",
+   "agyArgs": {
+    "path": "SearchPath",
+    "pattern": "Pattern"
+   },
+   "agyNote": "arg names not recorded live (R4)"
   },
   {
    "pi": "grep",
    "claude": "mcp__cypher__grep",
-   "note": "D3: Cypher's grep, not Claude Code's Grep (fs-checked, sensitive files excluded)"
+   "note": "D3: Cypher's grep, not Claude Code's Grep (fs-checked, sensitive files excluded)",
+   "agy": "search_files",
+   "agyArgs": {
+    "path": "SearchPath",
+    "pattern": "Pattern"
+   },
+   "agyNote": "arg names not recorded live (R4)"
   },
   {
    "pi": "write",
-   "claude": "mcp__cypher__write"
+   "claude": "mcp__cypher__write",
+   "agy": "write_file",
+   "agyArgs": {
+    "path": "Path",
+    "content": "Content"
+   }
   },
   {
    "pi": "edit",
-   "claude": "mcp__cypher__edit"
+   "claude": "mcp__cypher__edit",
+   "agy": "edit_file",
+   "agyArgs": {
+    "path": "Path"
+   },
+   "agyNote": "arg names not recorded live (R4)"
   },
   {
    "pi": "ls",
-   "claude": "mcp__cypher__ls"
+   "claude": "mcp__cypher__ls",
+   "agy": "list_directory",
+   "agyArgs": {
+    "path": "DirectoryPath"
+   },
+   "agyNote": "arg names not recorded live (R4)"
   },
   {
    "pi": "request_permission",
-   "claude": "mcp__cypher__request_permission"
+   "claude": "mcp__cypher__request_permission",
+   "agy": "mcp_cypher_request_permission"
   },
   {
    "pi": "ask_user",
    "claude": "mcp__cypher__ask_user",
-   "note": "own flow, not a policy decision"
+   "note": "own flow, not a policy decision",
+   "agy": null,
+   "agyNote": "agy's own ask_question (elicitation/create) is the dialog"
   },
   {
    "pi": "subagent",
-   "claude": "mcp__cypher__subagent"
+   "claude": "mcp__cypher__subagent",
+   "agy": null,
+   "agyNote": "not offered on agy yet; agy's invoke_subagent is denied in the hook"
   },
   {
    "pi": "web_search",
    "claude": "WebSearch",
-   "note": "Pi: pi-web-search's tool, decided in tool_call (toolOverride); Claude: PreToolUse → canUseTool"
+   "note": "Pi: pi-web-search's tool, decided in tool_call (toolOverride); Claude: PreToolUse → canUseTool",
+   "agy": "search_web"
   },
   {
    "pi": "apply_patch",
    "claude": null,
-   "note": "Pi-only (Codex tools)"
+   "note": "Pi-only (Codex tools)",
+   "agy": null
   }
  ],
  "cases": [
@@ -83,6 +130,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -111,6 +161,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -137,6 +190,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -165,6 +221,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -191,6 +250,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -219,6 +281,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-remember",
     "reason": {
@@ -245,6 +310,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -273,6 +341,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -299,6 +370,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -327,6 +401,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -353,6 +430,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -381,6 +461,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -407,6 +490,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -435,6 +521,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -461,6 +550,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -489,6 +581,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -515,6 +610,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -543,6 +641,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -569,6 +670,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -597,6 +701,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -623,6 +730,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -651,6 +761,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -677,6 +790,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -714,6 +830,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -740,6 +859,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -778,6 +900,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "ask",
     "reason": {
@@ -814,6 +939,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -840,6 +968,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -876,6 +1007,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -914,6 +1048,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -940,6 +1077,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -968,6 +1108,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -995,6 +1138,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -1021,6 +1167,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -1058,6 +1207,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "ask",
     "reason": {
@@ -1094,6 +1246,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -1120,6 +1275,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -1148,6 +1306,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -1174,6 +1335,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -1211,6 +1375,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -1237,6 +1404,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -1265,6 +1435,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -1292,6 +1465,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -1318,6 +1494,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -1355,6 +1534,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "ask",
     "reason": {
@@ -1390,6 +1572,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -1427,6 +1612,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -1453,6 +1641,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-remember",
@@ -1481,6 +1672,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -1507,6 +1701,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -1535,6 +1732,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -1561,6 +1761,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -1598,6 +1801,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -1624,6 +1830,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -1661,6 +1870,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -1687,6 +1899,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -1715,6 +1930,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -1741,6 +1959,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -1778,6 +1999,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -1804,6 +2028,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -1841,6 +2068,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -1867,6 +2097,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -1895,6 +2128,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -1921,6 +2157,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -1949,6 +2188,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -1975,6 +2217,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -2012,6 +2257,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -2038,6 +2286,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -2066,6 +2317,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -2092,6 +2346,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -2129,6 +2386,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -2155,6 +2415,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -2183,6 +2446,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -2209,6 +2475,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -2246,6 +2515,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "ask",
     "reason": {
@@ -2282,6 +2554,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -2308,6 +2583,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -2336,6 +2614,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -2362,6 +2643,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -2399,6 +2683,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -2425,6 +2712,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -2453,6 +2743,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -2479,6 +2772,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -2507,6 +2803,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -2533,6 +2832,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -2571,6 +2873,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -2597,6 +2902,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -2634,6 +2942,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -2660,6 +2971,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -2697,6 +3011,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -2723,6 +3040,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -2760,6 +3080,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -2786,6 +3109,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -2814,6 +3140,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -2840,6 +3169,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -2868,6 +3200,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -2894,6 +3229,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -2922,6 +3260,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -2948,6 +3289,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -2976,6 +3320,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -2999,6 +3346,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__ls"
+   },
+   "agy": {
+    "tool": "list_directory"
    },
    "expect": {
     "outcome": "ask",
@@ -3035,6 +3385,9 @@
    "claude": {
     "tool": "Glob"
    },
+   "agy": {
+    "tool": "search_files"
+   },
    "expect": {
     "outcome": "ask",
     "reason": {
@@ -3069,6 +3422,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__grep"
+   },
+   "agy": {
+    "tool": "search_files"
    },
    "expect": {
     "outcome": "ask",
@@ -3107,6 +3463,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -3133,6 +3492,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -3161,6 +3523,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -3187,6 +3552,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -3215,6 +3583,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -3241,6 +3612,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -3278,6 +3652,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "ask",
     "reason": {
@@ -3313,6 +3690,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -3350,6 +3730,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -3376,6 +3759,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -3404,6 +3790,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -3430,6 +3819,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -3458,6 +3850,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -3484,6 +3879,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -3512,6 +3910,9 @@
      "file_path": "@HOME@/.cypher/orgs/org_FIXTURE/user_FIXTURE/uploads/09b1a1a8-image.png"
     }
    },
+   "agy": {
+    "tool": "read_file"
+   },
    "expect": {
     "outcome": "allowed",
     "reason": {
@@ -3538,6 +3939,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__request_permission"
+   },
+   "agy": {
+    "tool": "mcp_cypher_request_permission"
    },
    "expect": {
     "outcome": "ask",
@@ -3576,6 +3980,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -3602,6 +4009,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -3630,6 +4040,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -3656,6 +4069,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-remember",
@@ -3684,6 +4100,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -3710,6 +4129,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -3747,6 +4169,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -3773,6 +4198,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -3801,6 +4229,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -3828,6 +4259,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -3854,6 +4288,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -3891,6 +4328,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -3917,6 +4357,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -3945,6 +4388,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -3972,6 +4418,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -3998,6 +4447,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -4035,6 +4487,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -4061,6 +4516,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -4089,6 +4547,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -4116,6 +4577,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -4142,6 +4606,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -4179,6 +4646,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -4206,6 +4676,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -4232,6 +4705,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -4269,6 +4745,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -4295,6 +4774,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -4323,6 +4805,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -4349,6 +4834,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -4377,6 +4865,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -4404,6 +4895,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -4430,6 +4924,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -4467,6 +4964,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -4493,6 +4993,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -4521,6 +5024,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -4547,6 +5053,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -4575,6 +5084,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -4601,6 +5113,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -4629,6 +5144,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -4655,6 +5173,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -4692,6 +5213,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -4719,6 +5243,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -4745,6 +5272,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -4782,6 +5312,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "ask",
     "reason": {
@@ -4818,6 +5351,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -4844,6 +5380,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -4872,6 +5411,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -4899,6 +5441,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -4925,6 +5470,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -4953,6 +5501,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -4979,6 +5530,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -5007,6 +5561,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -5034,6 +5591,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -5060,6 +5620,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -5097,6 +5660,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -5123,6 +5689,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -5151,6 +5720,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-remember",
     "reason": {
@@ -5177,6 +5749,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -5205,6 +5780,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -5232,6 +5810,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -5258,6 +5839,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -5286,6 +5870,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -5312,6 +5899,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -5340,6 +5930,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -5366,6 +5959,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -5394,6 +5990,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -5420,6 +6019,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -5448,6 +6050,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -5474,6 +6079,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -5511,6 +6119,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "ask",
     "reason": {
@@ -5546,6 +6157,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -5583,6 +6197,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "ask",
     "reason": {
@@ -5619,6 +6236,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -5645,6 +6265,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "ask",
@@ -5682,6 +6305,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -5708,6 +6334,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -5736,6 +6365,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -5762,6 +6394,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -5790,6 +6425,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-remember",
     "reason": {
@@ -5816,6 +6454,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -5844,6 +6485,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -5870,6 +6514,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",
@@ -5898,6 +6545,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -5924,6 +6574,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-remember",
@@ -5952,6 +6605,9 @@
    "claude": {
     "tool": "mcp__cypher__bash"
    },
+   "agy": {
+    "tool": "run_command"
+   },
    "expect": {
     "outcome": "approve-once",
     "reason": {
@@ -5978,6 +6634,9 @@
    },
    "claude": {
     "tool": "mcp__cypher__bash"
+   },
+   "agy": {
+    "tool": "run_command"
    },
    "expect": {
     "outcome": "approve-once",

@@ -61,7 +61,8 @@ const { createMachine, fixture } = await import("../extensions/cypher-permission
 const { ClaudePolicy, ClaudeChatHost } = await import("../claude-driver/claude-host.ts");
 const { ProcessGroups } = await import("../claude-driver/pgroups.ts");
 const { sdkServer } = await import("./sdk.ts");
-const { checkedTools } = await import("./checked-tools.ts");
+const { checkedTools, decideCommand } = await import("./checked-tools.ts");
+const { AgyPolicy } = await import("../agy-driver/policy-host.ts");
 const { z } = await import("zod");
 
 const scratch = mkdtempSync(join(tmpdir(), "cypher-policy-calls-"));
@@ -98,6 +99,28 @@ function claudeCall({ tool, input }) {
   const mapped = {};
   for (const [key, value] of Object.entries(input)) mapped[pair.args?.[key] ?? key] = value;
   return JSON.stringify(mapped) === JSON.stringify(input) ? { tool: pair.claude } : { tool: pair.claude, input: mapped };
+}
+
+/** The pair naming agy's tool for a Pi tool (the vector's `pairs`, `agy` column). */
+function agyPair(tool) {
+  const pair = vector.pairs.find((entry) => entry.pi === tool);
+  assert.ok(pair && "agy" in pair, `${tool} has an agy column`);
+  return pair;
+}
+
+/** The same call in agy's vocabulary: renamed args (`agyArgs`), and Pi's `escalate` as agy's sandbox bypass (`agyEscalate`). */
+function agyCall({ tool, input }) {
+  const pair = agyPair(tool);
+  const mapped = {};
+  for (const [key, value] of Object.entries(input)) {
+    if (key === "escalate" && pair.agyEscalate) {
+      mapped[pair.agyEscalate.flag] = true;
+      if (value?.label) mapped[pair.agyEscalate.label] = value.label;
+      continue;
+    }
+    mapped[pair.agyArgs?.[key] ?? key] = value;
+  }
+  return { tool: pair.agy, input: mapped };
 }
 
 const expandDeep = (value) => JSON.parse(machine.expand(JSON.stringify(value)));
@@ -196,7 +219,7 @@ test("policy calls: the Pi adapter reaches the vector's outcome, reason class an
     // The same owner question, word for word; only the adapter knows the call's id (its machine-readable line carries it).
     const asked = expect.questions.map((question) => ({ ...question, title: question.title.replace(`,"toolCallId":"call-parity"`, "") }));
     if (JSON.stringify(asked) !== JSON.stringify(expectation(direct, direct.dialogs).questions)) failures.push(`${label}: the Pi adapter asks the owner differently from the library`);
-    written.push({ source: { id: item.id, probe: probe?.why ?? null }, pi: call, claude: claudeCall(call), expect });
+    written.push({ source: { id: item.id, probe: probe?.why ?? null }, pi: call, claude: claudeCall(call), agy: { tool: agyPair(call.tool).agy }, expect });
   }
   if (process.env.POLICY_CALLS_WRITE === "1") {
     writeFileSync(vectorPath, `${JSON.stringify({ ...vector, cases: written }, null, 1)}\n`);
@@ -210,6 +233,7 @@ test("policy calls: the Pi adapter reaches the vector's outcome, reason class an
     assert.deepEqual(row.source, want.source, `${label}: the vector's rows follow the fixture`);
     assert.deepEqual(row.pi, want.pi, `${label}: the Pi call`);
     assert.deepEqual(row.claude, want.claude, `${label}: the Claude call`);
+    assert.deepEqual(row.agy, want.agy, `${label}: the agy call`);
     if (row.expect.outcome !== want.expect.outcome) failures.push(`${label}: ${row.expect.outcome}, the vector says ${want.expect.outcome}`);
     if (JSON.stringify(row.expect.reason) !== JSON.stringify(want.expect.reason)) failures.push(`${label}: reason ${JSON.stringify(row.expect.reason)}, the vector says ${JSON.stringify(want.expect.reason)}`);
     // Against the vector: how many questions, each one's headline and its options. The full text is
@@ -319,4 +343,89 @@ test("policy calls: the fake SDK adapter (PreToolUse → canUseTool, Claude Code
   assert.deepEqual(failures, []);
   assert.equal(matched, rows.length);
   console.log(`fake SDK adapter: ${matched}/${rows.length} rows match the vector and the Pi half`);
+});
+
+// --- The agy half: the plugin's hook (allow/deny/ask → auto_approve/deny/force_ask), then request_permission ----
+
+/**
+ * One row through the agy host adapter, as agy calls it: the PreToolUse hook for every call
+ * (`AgyPolicy.hook`), request_permission after its `force_ask` (`canUseTool`, the recorded decision),
+ * and for Cypher's own tools (`mcp_cypher_<tool>`) the checked tool's handler, as the MCP bridge
+ * runs it in the driver. Owner dialogs are answered by the replay's dialog, as in the Claude half.
+ */
+async function throughAgy(m, item, probe, pi) {
+  const prepared = m.prepare(item, probe);
+  const id = "call-parity";
+  const permissions = prepared.permissions;
+  permissions.useHost(new ClaudeChatHost(() => prepared.branch));
+  permissions.reload(prepared.cwd, prepared.branch);
+  const asked = [];
+  const policy = new AgyPolicy({
+    cwd: prepared.cwd,
+    permissions: () => permissions,
+    branch: () => prepared.branch,
+    complete: prepared.ctx.complete,
+    decideCommand,
+    async ask(question) {
+      asked.push(question);
+      const title = question.permission ? `${question.question}\ncypher-permission: ${JSON.stringify(question.permission)}` : question.question;
+      const label = await prepared.ctx.ui.select(title, question.options);
+      return label === undefined ? undefined : [label];
+    },
+  });
+  const before = permissions.grants.all().filter((grant) => grant.scope !== "once").length;
+  const call = agyCall(pi);
+  const input = JSON.parse(m.expand(JSON.stringify(call.input)));
+  const hook = await policy.hook(id, call.tool, input);
+  assert.ok(["auto_approve", "deny", "force_ask"].includes(hook.decision), `${call.tool}: the hook always decides`);
+  let ok = hook.decision === "auto_approve";
+  if (hook.decision === "force_ask") ok = (await policy.canUseTool(call.tool, input, { toolUseID: id, signal: new AbortController().signal })).behavior === "allow";
+  if (ok && call.tool.startsWith("mcp_cypher_")) {
+    const name = call.tool.slice("mcp_cypher_".length);
+    const tool = checkedTools().find((entry) => entry.name === name);
+    assert.ok(tool, `${name} is a Cypher tool`);
+    const chat = {
+      cwd: prepared.cwd,
+      permissions: () => permissions,
+      request: (signal, toolUseId) => policy.request(signal, toolUseId),
+      branch: () => prepared.branch,
+      shell: () => ({ shellPath, shell: shellPath }),
+      factoryContext: { cwd: prepared.cwd },
+    };
+    const result = await tool.handler(input, { toolUseId: id, chat, signal: new AbortController().signal });
+    ok = result?.details?.cypherPermissions?.outcome !== "denied";
+  }
+  return { got: m.outcomeOf(prepared, { ok }, before), asked, call };
+}
+
+test("policy calls: the agy adapter (hook → request_permission, agy's vocabulary) reaches the same", async () => {
+  const rows = rowsOf();
+  assert.equal(vector.cases.length, rows.length, "one vector row per replay case and probe");
+  const own = createMachine();
+  after(() => own.cleanup());
+  const failures = [];
+  let matched = 0;
+  let skipped = 0;
+  const only = process.env.POLICY_CALLS_ONLY ? new Set(process.env.POLICY_CALLS_ONLY.split(",").map(Number)) : undefined;
+  for (const [index, { item, probe }] of rows.entries()) {
+    const want = vector.cases[index];
+    if ((only && !only.has(item.id)) || !want.agy?.tool) {
+      if (!want.agy?.tool) skipped++;
+      matched++;
+      continue;
+    }
+    const label = `#${item.id}${probe ? ` probe "${probe.why}"` : ""}`;
+    const { got, asked } = await throughAgy(own, item, probe, want.pi);
+    const expect = expectation(got, got.dialogs);
+    const before = failures.length;
+    if (expect.outcome !== want.expect.outcome) failures.push(`${label}: ${expect.outcome}, the vector says ${want.expect.outcome}`);
+    if (JSON.stringify(expect.reason) !== JSON.stringify(want.expect.reason)) failures.push(`${label}: reason ${JSON.stringify(expect.reason)}, the vector says ${JSON.stringify(want.expect.reason)}`);
+    const shape = (questions) => questions.map((question) => ({ headline: question.title.split("\n")[0], options: question.options }));
+    if (JSON.stringify(shape(expect.questions)) !== JSON.stringify(shape(want.expect.questions))) failures.push(`${label}: the owner's question differs from the vector's`);
+    for (const question of asked) if (/cypher-permission: /.test(question.question)) failures.push(`${label}: a policyAsk question still carries the mark line`);
+    if (failures.length === before) matched++;
+  }
+  assert.deepEqual(failures, []);
+  assert.equal(matched, rows.length);
+  console.log(`agy adapter: ${matched - skipped}/${rows.length} rows match the vector (${skipped} have no agy tool)`);
 });
