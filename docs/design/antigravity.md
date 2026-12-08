@@ -1,0 +1,455 @@
+# Antigravity (`agy`) as a third Cypher runtime
+
+Status: step 1 of the plan "Antigravity (agy) as a third Cypher runtime over ACP, with Cypher's
+permission policy via agy hooks" (2026-12-07/08). Design + probes only; no code yet.
+Companion to [runtimes.md](runtimes.md) (Harness trait §2, Claude driver wire §2/§2.1, process
+model §3, tool kinds §4, policy service §5, Cypher tools §6, prompt addendum §7, handoff §8) and
+[commands.md](commands.md) (one command table, owner decision d-22766745f5).
+Vector file: [`protocol/vectors/agy-acp-v1.json`](../../protocol/vectors/agy-acp-v1.json).
+
+Evidence base: three probes against unmodified `agy acp` 1.5.25 (Homebrew cask, owner's free
+personal Google sign-in) on 2026-12-07. Probe 1 (`out1`, ~10 turns) and probe 2 (`out2`, 6
+turns, workspace `.agents/hooks.json` in a throwaway folder) came before this step; probe 3
+(`out3`, 1 turn, this step) installed a Cypher test plugin with a gated hook. The raw wires are
+in the worktree's `target/agy-probe/` (not committed: unscrubbed paths); every frame in the vector
+file is a scrubbed copy of a recorded one. "Verified live" below means seen in those wires;
+"inferred" says from what.
+
+## 0. Terms of service: the frame every decision sits in
+
+Antigravity Additional Terms clause 6 (rewritten ~2026-12-01) and the FAQ allow running the
+**unmodified** agy through its supported interfaces — a third-party UI over ACP (`agy acp`),
+calling it as a tool, headless `agy -p` — and configuring it through custom agents, MCP
+servers, skills, rules, **hooks, plugins** and prompt extensions. They forbid reading or using
+agy's credentials, patching or bypassing agy, using agy as a raw model proxy for another agent
+loop, and sharing one person's entitlement with other people. So:
+
+- Cypher is an ACP client UI; agy stays the agent with its own loop and tools. Cypher never
+  drives Pi's loop (or any other loop) through agy, never opens
+  `~/.gemini/antigravity-cli/antigravity-oauth-token` or the keyring entry, never bundles the
+  binary (it uses the owner's install on `PATH`, `/opt/homebrew/bin`, `~/.local/bin`).
+- Cypher's permission policy reaches agy only through a **plugin with a PreToolUse hook**
+  (a supported customization) and the ACP `session/request_permission` answers.
+- Cypher's tools reach agy only as a **stdio MCP server** passed in `session/new`.
+- Runs that answer other people (peer `ask_bot` questions into connected workspaces) never
+  run on agy (§8 below).
+- Google's Python SDK (`google-antigravity`) is out of scope (no Google-account sign-in).
+
+## 1. Decisions
+
+### Q1. Harness id: a new `antigravity` id; old clients degrade to read-only
+
+**Decision:** add `HarnessId::Antigravity` (serde `"antigravity"`). Not a revived retired id,
+not a version gate. On top, the host engine must not let an old client's send turn an agy chat
+into something else (rule below).
+
+Evidence at the shipped tag `f0bfcebe` (desktop/linux 0.4.11 b1, iOS 0.4.0 b53, Runtime 1.5.2.7):
+
+- Desktop 0.4.11 registry rows: `RawChat.config` is kept as raw JSON "so an unknown future
+  harness/config value does not make the entire chat row undecodable" (`crates/doc/src/registry/rows.rs:143-146`
+  at `f0bfcebe`); `Chat::from` maps it through `decode_chat_config` (`rows.rs:39`, used at
+  `rows.rs:194`), so an unknown harness gives `config: None` and the row still loads. Any row that
+  fails to decode is skipped with a warning, not a failed read (`crates/doc/src/registry.rs:976-988`,
+  `row_to` at `registry.rs:2280-2289`). No crash, no whole-registry failure.
+- `config: None` makes `Chat::is_controllable()` false (`crates/proto/src/entities.rs:339-343` at
+  `f0bfcebe`: only `pi` and marked `claude-code` are controllable), so 0.4.11 shows the chat
+  read-only, like a legacy chat. That is the right outcome: a 0.4.11 desktop cannot drive agy.
+- iOS b53: `ChatConfig.harness` is a `String` (`apps/ios/Cypher/Models/Entities.swift:36`), so any id
+  decodes; `isControllable` is `false` for anything but `pi` / native `claude-code`
+  (`Entities.swift:121-127`); brand mark nil for unknown ids (`apps/ios/Cypher/Theme/BrandMarks.swift:43`).
+  Read-only, no crash.
+- Why not revive `codex`/`cursor`/`grok`/`hermes` with a marker (D1's trick): those ids decode on
+  old clients and would show the wrong product's name (`retired_harness_name`,
+  `crates/engine/src/registry.rs` at the tag) and brand mark; old clients would still treat the
+  chat as legacy/read-only, so the trick buys nothing D1 needed (D1 needed Claude chats to be
+  drivable everywhere at once; agy chats being read-only on old clients is acceptable).
+
+**Rule for 2b (host engine), because an old client may still send:** on an `antigravity`
+chat, the host never hands off or switches runtime because a `Run`'s `RunRequest.harness`/`model`
+differ from the chat's config (a 0.4.11 desktop resolves a `config: None` chat's picker to its
+defaults, `crates/ui/src/composer/send.rs:1811-1830` at the tag, and its legacy-chat send path
+hands off, `send.rs:97`). A runtime switch away from agy needs the new additive
+`RunRequest.switchRuntime: true` that only new clients set. Old clients' sends therefore run on
+agy with the chat's own config — or are refused if 2b finds the old send path is a handoff
+command rather than a `Run`; 2b decides after reading `send.rs` handoff at `f0bfcebe` and pins it
+in a test that decodes the 0.4.11 shapes (as `crates/doc/tests/old_client_decode.rs` does for Claude).
+
+Inferred, to verify in 2b: `AgentEvent::SessionStarted{harness}` is not stored in the doc
+(old desktops decode doc parts, not raw events), so the new id never reaches an old decoder
+through the transcript. If it is stored, the driver emits it through the doc path as other
+events and 2b adds the old-decoder test.
+
+### Q2. Where the hook lives: a Cypher plugin, inert outside Cypher
+
+**Decision:** a Cypher-made agy plugin `cypher-antigravity`, shipped in the Runtime bundle at
+`pi-runtime/agy-plugin/` and installed with agy's own `agy plugin install <bundle>/agy-plugin`
+when the owner turns Antigravity on (Settings → Agents → Antigravity → "Connect"), removed with
+`agy plugin uninstall cypher-antigravity` ("Disconnect"). agy copies it to
+`~/.gemini/config/plugins/cypher-antigravity/`. Layout (validated with `agy plugin validate --strict`):
+
+```
+agy-plugin/
+  plugin.json        {"name":"cypher-antigravity","displayName":"Cypher","version":"<bundle>","description":"…inert unless Cypher starts agy…"}
+  hooks.json         {"cypher-gate":{"enabled":true,"PreToolUse":[{"matcher":".*","hooks":[{"type":"command","command":"sh ./scripts/gate.sh","timeout":600}]}]}}
+  scripts/gate.sh
+```
+
+`gate.sh` (hooks run with the plugin root as cwd, verified probe 3):
+
+```sh
+#!/bin/sh
+# Inert unless Cypher's agy driver started this agy (env inherited by the hook).
+if [ -z "$CYPHER_AGY_SOCKET" ]; then cat >/dev/null; printf '{"decision":"allow"}'; exit 0; fi
+exec "$CYPHER_AGY_NODE" "$CYPHER_AGY_HOOK" || printf '{"decision":"deny","reason":"Cypher policy bridge did not start."}'
+```
+
+`{"decision":"allow"}` means "defer to the next hook or agy's default policy" (hooks docs), so the
+owner's own agy use is unchanged. The bridge (`$CYPHER_AGY_HOOK`, in the Runtime bundle, absolute
+paths set by the driver in agy's env) forwards stdin to the driver's per-chat socket and prints
+the answer. Keeping the logic in the bundle means the installed plugin rarely changes; the driver
+checks `~/.gemini/config/plugins/cypher-antigravity/plugin.json`'s `version` (reading that file
+is fine; it is ours, not a credential) and refuses to start a chat if the plugin is missing or
+older than the bundle's minimum (`auth`-like frame `plugin: missing|stale`, §5), so a session
+never runs without the gate.
+
+Verified live (probe 3): `agy plugin validate`, `agy plugin install <local dir>`, the plugin's
+PreToolUse hook fires in `agy acp` for every tool, env gate works, `agy plugin uninstall` removes it.
+
+Rejected: `~/.gemini/config/hooks.json` (editing the owner's global file, merges with their
+hooks); a project's `.agents/hooks.json` (writes into user repos); `--agent <name>` (custom
+agents are markdown persona files, they carry no hooks — plugins docs); `_meta.antigravity`
+(initialize advertises only `tier`, `systemPrompt.append`, `autoReview`; binary strings show
+`systemPromptOverride`/`systemPromptSections`, nothing hook- or permission-shaped — inferred,
+not probed); `--app-data-dir`/`--cli_dir_name` for a Cypher-private agy config dir (would likely
+need a second sign-in, like D2's `CLAUDE_CONFIG_DIR` — not probed, not needed).
+
+### Q3. Fail closed although agy's hooks fail open
+
+Verified live: a hook timeout or non-zero exit is ignored and agy falls back to its default
+policy (probe 2, H4/H5). In ACP `default` mode agy's default is (probe 3, hook deferring with
+`allow`): **workspace `read_file` runs with no prompt; `write_file` (kind edit), `run_command`
+(execute) and client MCP tools ask through `session/request_permission`** (probes 1–3). The
+mode's own description says "Ask before edits and commands, per your permission settings".
+
+Verified live (probe 3): the hook's `toolCall.id` **equals** the ACP `toolCallId` of the same
+call (`call_3847…`, `call_4497…`, `call_9692…`), and the hook's `conversationId` equals the ACP
+`sessionId` (subagent calls carry their own `conversationId` and the parent's
+`rootConversationId`, probe 2). So decisions correlate exactly by id; no name/args matching.
+
+Layers, in order:
+
+1. **The hook decides every call.** The bridge asks the driver's socket; the driver runs
+   `pi-runtime/policy/` (`decide(tool, input)`) through a new agy host adapter and answers
+   `auto_approve` (allowed: skips agy's own prompt), `deny` + reason (reaches the model,
+   verified), or `force_ask` (owner decides: agy then sends `request_permission`, verified for
+   edit and execute). Cypher never answers `allow` (defer) or `ask` (agy's cached grants). The
+   judge model call may run in the hook (timeout 600 s); owner waits never do — they run in
+   `request_permission`, like canUseTool on Claude. The bridge prints `deny` itself on any
+   socket/parse error, so the hook only fails open if `sh`/node cannot start or it is killed.
+2. **Every `request_permission` is answered from the decision recorded for that
+   `toolCallId`:** recorded `auto_approve` → allow; recorded `force_ask` → `policyAsk` → the owner;
+   **no record → reject_once** (runtimes.md §5.2 step 3, same rule). This catches every
+   edit, command and MCP call whose hook failed.
+3. **The driver pins agy's mode to `default`** (never `accept-edits`, `auto`, `plan`; the mode
+   configOption is never offered and `--dangerously-skip-permissions` is never passed), so layer
+   2 sees every write/command/MCP call agy would run.
+4. **Residual gap, stated plainly:** if the hook process itself fails (not the policy — the
+   process), agy runs **workspace reads** (and probably the other read-only tools,
+   `list_directory`, `search_files`; not probed) with no prompt, so layer 2 never sees them. Cypher
+   cannot prevent that read: the only agy-side setting that makes reads ask,
+   `settings.json` `permissions.ask: ["read_file(...)"]`, is global to the owner's agy (and
+   `agy acp` has no `--settings`), so it would change the owner's own agy use. What bounds it:
+   the driver checks every `tool_call` it receives against the recorded hook decisions; a call
+   with **no** record means the gate failed, and the driver at once sends `session/cancel`, emits
+   a warning `Notice` ("Antigravity ran read_file without a Cypher decision; the turn was
+   stopped"), marks the chat's agy runtime broken until the plugin check passes again, and does not
+   resume the turn. Worst case: one in-workspace read whose content reaches the model before the
+   cancel lands (cancel takes ~0.5 s, verified). Sensitive files inside the workspace (`.env`)
+   are exactly this case; Cypher's existing Pi/Claude policy denies them in the hook, which is
+   why layer 1's bridge must be robust (fixed, tiny, no dependencies). Open risk R1.
+
+### Q4. Shell sandbox: agy's own `--sandbox`, Cypher's policy on top
+
+**Decision:** start `agy acp --sandbox` for Cypher sandbox levels `read-only` and
+`workspace-write`; without `--sandbox` for full access. Cypher's policy judges every call through
+the hook on every level. Verified: the flag exists on `agy acp` (`agy acp --help`). Not verified
+live: what the sandbox blocks. agy's own prompt text (binary strings) describes "Standard Sandbox
+Mode (BypassSandbox: false): full read/write access to your workspace, artifact and scratch
+directories, standard system binaries and /tmp, but no network access and no access to other
+files outside the workspace" — inferred to be agy's macOS `sandbox-exec` profile.
+
+- An agy "unsandboxed" request (a `run_command` asking to bypass the sandbox; the arg name is
+  probably `BypassSandbox`, inferred from strings) reaches the hook like any call; the policy
+  treats it as Cypher's `escalate` (owner ask via `force_ask`, permission kind `escalate`).
+- `read-only` cannot be enforced inside agy's sandbox (it allows workspace writes), so on
+  `read-only` the policy `force_ask`s every command and denies edits, as Pi's read-only does for
+  tools it cannot check.
+- What it leaves out versus Landstrip: no per-command network grant (Landstrip's escalate grants
+  are rules; agy's sandbox is all-or-nothing per process), reads outside the workspace are
+  blocked rather than judged, no Cypher re-check at execution (runtimes.md §5.2 step 4 —
+  agy's tools are agy's), and `cmd &` survival (D10) is agy's business.
+- Cypher's grants ("Allow for this chat", project rules) stay in Cypher's policy store and are
+  answered by the hook (`auto_approve`). They are **not** written as agy permission grants:
+  those live in the owner's global `settings.json` and would act outside Cypher.
+- `--sandbox` is per process: a level change mid-chat (`level` control frame) restarts agy and
+  resumes the session (resume verified in a new process; cost ~1 s, inferred).
+
+### Q5. Models and effort
+
+**Decision:** list models with a short-lived driver (`listModels` control frame: initialize +
+`session/new` + `session/close`, no prompt, no quota spent — `session/new` costs no model call,
+inferred from `usage_update used:0`), as the old ACP harness did. Cypher model = configOption
+`model` value (free tier: only `gemini-4-hydrogen`); effort = configOption `thought_level`:
+`low`, `medium`, `high`, `xhigh` ↔ `ReasoningLevel::{Low, Medium, High, XHigh}`; Cypher
+`Minimal` → `low`; `Max`, `Ultra` and the legacy levels → `xhigh`. agy's `--effort` also lists
+`max` (CLI help) but ACP does not offer it. Picker shows "Antigravity" as its own group.
+
+Verified live (probe 3): `session/set_config_option {configId: "thought_level", value: "low"}`
+returns the updated configOptions; `session/set_model {modelId: "gemini-4-hydrogen-low"}`
+returns `{}`. Not testable on the free tier: switching base models. The driver applies model and
+level through `set_config_option` (model, then thought_level) at start and on `level`.
+
+### Q6. Mapping (full table in §3), steering, cancel, fork, resume, usage, commands
+
+See §3. Commands follow commands.md §2.3's pattern for Claude:
+
+- `/compact` → class 2, agy's own `/compact` (sent as prompt text `/compact <instructions>`;
+  that agy expands slash commands typed into `session/prompt` is inferred from
+  `available_commands_update` + agy's `--disable-slash-commands` flag "in print mode", not probed).
+- `/goal` → class 1, Cypher's engine goal (commands.md §3). agy's own `goal` is never run (it would
+  shadow Cypher's).
+- `/fast` → class 3 on agy ("Fast mode is for Claude chats"); `/explain`, `/scripts` → class 3
+  until ported; `/permissions`, `/orchestrate`, `/subagents*`, `/memory`, custom commands → class 1
+  as on Claude; `/export-html`, `/subagent-config` → class 3.
+- agy-only commands (`schedule`, `browser`, `plan`, `grill-me`, `learn`, `agy-customizations`,
+  `antigravity-guide`, `run-workflow`, … from `available_commands_update`) are hidden from every
+  `/` menu and refused when typed: start config `nativeCommands: ["compact"]`; the driver answers
+  a prompt whose first token is `/x` with `x` in agy's command list and not in `nativeCommands`
+  with "`/schedule` is an Antigravity command Cypher doesn't run" (warning Notice), sending
+  nothing. Why: they change state behind Cypher (schedule runs turns later, plan/goal switch
+  agy's modes, browser opens agy's browser agent).
+
+### Q7. Sign-in
+
+- **Detect:** Rust looks for `agy` on `PATH`, then `/opt/homebrew/bin/agy`, `~/.local/bin/agy`;
+  version from `agy --version` (prints `1.5.25`; tested version 1.5.25; refuse below a minimum
+  the driver states in `ready`). Homebrew's wrapper sets `AGY_CLI_DISABLE_AUTO_UPDATE=true`.
+- **Signed-in check without tokens:** run the `listModels` driver: `session/new` succeeds →
+  signed in (and gives the tier, `_meta.antigravity.tier`); fails with ACP auth-required →
+  `auth {state: "signedOut", methods}`. `initialize`'s `authMethods` are listed even when signed
+  in (verified), so they are not a signal. Not verified: the exact error of `session/new` when
+  signed out (we did not sign out the owner) — 2a's fake agent uses ACP's standard
+  `-32000 Authentication required`; the live check (step 6) must confirm on a signed-out profile
+  only if the owner agrees. `agy usage` ("Show account quota usage") is a candidate quota display
+  (not run).
+- **Sign in:** desktop Settings → Agents → Antigravity → "Sign in" opens a terminal running
+  `agy acp --login` ("Log in with Google interactively, then exit (ACP terminal auth)", from
+  `agy acp --help`), then re-runs the check. ACP `authenticate {methodId}` is the fallback for
+  hosts with no terminal (headless Linux): the driver calls it and agy opens the browser itself.
+  Cypher never sees a credential. `initialize` in this probe listed `oauth-personal`,
+  `oauth-business`, `gemini-api-key`, `agent-platform` — **no `terminal-login`** (the brief said
+  it was offered; it is not in 1.5.25's list; `--login` is the terminal path).
+- **Sign out:** `initialize` advertises `auth.logout`; "Sign out" sends ACP `logout` through
+  the probe driver. The phone shows sign-in state read-only ("Sign in on the desktop").
+
+### Q8. Entitlement guard: peer questions never run on agy
+
+Two independent checks:
+
+1. **Engine routing (2b):** a run whose origin is another person — a peer `ask_bot` question into
+   one of the owner's connected workspaces, or any bot run answering a non-owner — is routed to
+   the bot's non-agy runtime; if the workspace's configured runtime is agy, the engine runs the
+   answer on Pi with the owner's default Pi model, or refuses with "This workspace's agent runs
+   on Antigravity, which answers only its owner" when no Pi model exists. The decision lives in
+   one function (`route_peer_run`) with a unit test per origin.
+2. **Driver refusal (2a):** start config carries `peerRun` (Rust sets it from the run's origin);
+   `peerRun: true` → the driver emits `error` + `done {errored}` before spawning agy. Belt and
+   braces: a routing bug cannot reach agy.
+
+Workspace runs for the owner themself (their own workspace chat, topics, routines) may run on
+agy: that is the owner using their own entitlement.
+
+## 2. Process model
+
+```mermaid
+sequenceDiagram
+  participant Eng as engine (Rust, crates/harness/src/agy)
+  participant Drv as agy driver (Node, per chat)
+  participant Agy as agy acp (owner's install)
+  participant Hook as plugin hook (gate.sh → bridge)
+  participant Mcp as Cypher MCP (stdio bridge)
+  Eng->>Drv: spawn, start {config}, send {uuid, text}
+  Drv->>Agy: initialize, session/new|resume|fork {mcpServers:[cypher], _meta.antigravity.systemPrompt.append}
+  Drv->>Agy: set_config_option model, thought_level; session/prompt
+  Agy-->>Drv: session/update (thought, message, tool_call …)
+  Drv-->>Eng: event lines (TextDelta, ToolCall …)
+  Agy->>Hook: PreToolUse {toolCall{id,name,args}, conversationId}
+  Hook->>Drv: socket: decide(id, tool, args)
+  Drv-->>Hook: auto_approve | deny + reason | force_ask
+  Agy->>Drv: session/request_permission (only after force_ask, or agy default)
+  Drv-->>Eng: policyAsk → request_input (owner, any device)
+  Eng-->>Drv: answer
+  Drv-->>Agy: allow_once | reject_once (no recorded decision → reject)
+  Agy->>Mcp: tools/call (Cypher tool)
+  Mcp->>Drv: socket: run tool (progress side channel)
+  Drv-->>Eng: ToolProgress
+  Agy-->>Drv: tool_call_update, usage_update, prompt reply {stopReason, usage}
+  Drv-->>Eng: ToolResult, ContextUsage, Usage, Done
+```
+
+- One driver per chat, parked between turns, reaped after `SESSION_IDLE` like Claude (D9); the
+  next send starts a new driver that `session/resume`s by id (verified in a new process).
+- One `agy acp` child per driver (not `--process-per-session`), so the per-chat env
+  (`CYPHER_AGY_SOCKET`, `CYPHER_AGY_HOOK`, `CYPHER_AGY_NODE`, `CYPHER_CHAT_ID`, …) reaches the
+  hook. The socket is a Unix socket in the chat's private run dir (0700); the bridge also checks
+  `conversationId`/`rootConversationId` against the session ids the driver created, so a stray
+  agy process with an inherited env cannot use it.
+- The Cypher MCP server is a **stdio bridge** (`pi-runtime/agy-driver/mcp-bridge.mjs`) agy spawns;
+  it proxies `tools/list`/`tools/call` to the same socket, so the tools run in-process in the
+  driver (one policy, one tool module, runtimes.md §6.1). Client MCP tools ask permission every
+  time in agy's default policy; the hook answers `auto_approve` for Cypher's own tools after policy.
+- Owner MCP servers (the chat's `mcpServers`) are passed in `session/new` too (array form, env
+  as `[{name, value}]`, verified).
+
+## 3. Mapping table
+
+| ACP (agy → driver) | Driver line (→ Rust) | Notes / evidence |
+|---|---|---|
+| `initialize` reply | `ready {wire, driver, runtime:"agy", agy, acp}` | verified fields; refuse protocolVersion ≠ 1 |
+| `session/new` / `resume` / `fork` reply | `event sessionStarted {harness:"antigravity", model, tools:[], cwd, sessionId}` | sessionId stored as `harness_session_id`; fork = `session/fork` (verified, new id, history kept) |
+| auth-required error on new/resume | `auth {state:"signedOut", methods}` | inferred error code (§Q7) |
+| `available_commands_update` | `event availableCommands` filtered to `nativeCommands` ∩ table | verified list |
+| `agent_thought_chunk` | `event reasoningDelta` | verified |
+| `agent_message_chunk` | `event textDelta` | verified; agy links files as `file://` markdown links |
+| first `tool_call` per `toolCallId` | `event toolCall {id: toolCallId, call}` (tool kinds table in the vector file) | later `pending`/`in_progress` churn dropped; `ask_question` not shown |
+| `tool_call_update` `completed` | `event toolResult {id, isError:false, output, diff?, permission}` | output from `rawOutput.output` (`exit_code`) for commands, `content[].text` otherwise; diff from `content[type=diff]`; permission from the hook record |
+| `tool_call_update` `failed` | `event toolResult {isError:true}` | hook deny reason with agy's prefix stripped |
+| `usage_update {used,size}` | `event contextUsage {used,size}` | after every model call; `used:0` dropped |
+| `session_info_update {title}` | — | Cypher titles chats itself |
+| `session/request_permission` | recorded `force_ask` → `policyAsk`; else answered at once | options only `allow`/`deny`; no record → deny |
+| `elicitation/create` (ask_question) | `policyAsk` without `permission` → `answer` → `{action:"accept", content:{qN:const}}` | verified schema; multi-select not recorded |
+| prompt reply `end_turn` (no steer in flight) | `event usage` + `event done {completed, result}` | usage.input = inputTokens + cachedReadTokens; output includes thought (inferred) |
+| prompt reply `end_turn` of the prompt a steer interrupted | `event usage` + `event steered` | verified: resolves ~11 ms after the 2nd `session/prompt`, before its tool ends |
+| prompt reply `cancelled` | `event done {interrupted}` | verified ~0.5 s after `session/cancel` |
+| prompt error / agy exit | `event error` + `event done {errored}` | next send resumes by id |
+| `tool_call` with no hook record | `session/cancel` + `event notice warning` | §Q3 layer 4 |
+
+Control frames (engine → driver), same as Claude's: `start {config}`, `send {uuid, text,
+attachments}` (parked → new `session/prompt`; mid-turn → a second `session/prompt` = steer),
+`interrupt` (→ `session/cancel`), `answer`, `level` (thought_level via `set_config_option`;
+sandbox change → restart + resume), `close` (→ `session/close`, then end agy). New: `listModels`.
+Images: `send.attachments` images → ACP `image` content blocks (promptCapabilities.image true,
+not probed).
+
+Usage accounting: agy's prompt `usage` is per turn and **cumulative within a turn across model
+calls** is not settled (out1 turn 2: input 4805 + cachedRead 18141 for two model calls, so the
+reply sums them — inferred). Each fresh session spends ~10.8k input tokens on agy's own prompt.
+
+## 4. The wire: exact additions (wire 1.1, additive to `agent-events-v1.json`)
+
+All lines are the Claude driver's (`protocol/vectors/agent-events-v1.json`) unless listed:
+
+| Frame | Direction | Fields | Rust handling |
+|---|---|---|---|
+| `ready` | out | `+runtime: "agy"`, `+agy: string`, `+acp: number`; `sdk`/`cli` absent | all but `type`,`wire`,`driver` optional |
+| `start.config` | in | `+agyPath`, `+forkFrom: string\|null`, `+peerRun: bool`, `+nativeCommands: string[]` | Claude-only keys ignored by agy driver |
+| `listModels {cwd}` | in | — | sent to a short-lived driver |
+| `agyModels {models:[{id,name,levels}], current:{model,level}, tier}` | out | — | answers `listModels`; feeds the model catalogue |
+| `auth {state:"signedOut"\|"signedIn", methods: string[]}` | out | — | → `HarnessError::NeedsSignIn` / sign-in state |
+| `plugin {state:"missing"\|"stale", want: string}` | out | — | → Notice "Reconnect Antigravity in Settings" + `done {errored}` |
+| `signIn {method}` / `signOut` | in | — | ACP `authenticate` / `logout` through the short-lived driver |
+
+No new `AgentEvent` variant and no new `ToolCall` kind: agy tools without an existing kind ride
+`Unknown {name, input}` (shipped desktops decode the tool part strictly, runtimes.md §9).
+`HarnessId::Antigravity` is the only proto addition (plus `RunRequest.switchRuntime`, additive,
+`skip_serializing_if` false).
+
+## 5. Build split (parallel in this worktree; each side touches only its own files)
+
+### Step 2a — Node driver (`pi-runtime/` only)
+
+Owns: `pi-runtime/agy-driver/` (new: `main.mjs`, `driver.ts`, `acp-client.ts`, `mapper.ts`,
+`hook-bridge.mjs`, `mcp-bridge.mjs`, `policy-host.ts` (the agy host adapter for
+`pi-runtime/policy/`), `tool-kinds.ts`, `fake-agy.mjs` for tests, `README.md`, tests),
+`pi-runtime/agy-plugin/` (plugin.json, hooks.json, scripts/gate.sh), additions to
+`pi-runtime/policy/` (agy tool vocabulary in the adapter only), `pi-runtime/release.json` bump,
+`protocol/vectors/tool-kinds-v1.json` (rows with `"runtime": "agy"` from the vector file's
+`toolKinds`), `protocol/vectors/policy-calls-v1.json` (agy column: `pairs` gain
+`"agy": "run_command" | "read_file" | "write_file" | "mcp_cypher_<tool>"`, cases gain an `agy`
+form where the tool exists — or, if that file's shape resists a third column, a sibling
+`protocol/vectors/policy-calls-agy-v1.json` with the same cases re-keyed; 2a decides and says so).
+Tests run against `protocol/vectors/agy-acp-v1.json` (every `updates`/`requests`/`turns` case
+through the mapper with a fake agy replaying `acp`; every `hook` case through bridge → policy),
+`agent-events-v1.json` (shared frames), `tool-kinds-v1.json`, `policy-calls-v1.json`,
+`commands-v1.json`, `slash-commands-v1.json`.
+
+### Step 2b — Rust harness, engine, proto (`crates/` except `crates/ui/`)
+
+Owns: `crates/proto/src/agent.rs` (`HarnessId::Antigravity`, `RunRequest.switchRuntime`),
+`crates/proto/src/entities.rs` (`is_controllable`/`is_forkable`/`is_compactable` for
+antigravity; vector `chat-controls-v1.json` rows), `crates/harness/src/agy/` (new: spawn,
+StderrTail, SIGTERM→SIGKILL, wire decode incl. the additions above, `listModels` client,
+detection + version), `crates/engine/` (registry slot, routing incl. `route_peer_run` (§Q8),
+the `switchRuntime` rule (§Q1), model catalogue group, sign-in RPCs), the old-client decode tests
+(`crates/proto/tests/`, `crates/doc/tests/`). Tests decode every `lines` entry of
+`agy-acp-v1.json`, plus `agent-events-v1.json`, `chat-controls-v1.json`, `commands-v1.json`.
+2b does not touch `pi-runtime/`; 2a does not touch `crates/`. Shared files: none (the vector file
+is frozen by this step; changes go through a one-line note in this doc's §7 and both re-run).
+
+### Step 3a — desktop (`crates/ui/`)
+
+Owns: `crates/ui/` only. Picker group "Antigravity" (models × levels from `agyModels`), Settings
+→ Agents → Antigravity (detected version, Connect/Disconnect = plugin install/uninstall,
+Sign in (terminal `agy acp --login`)/Sign out, tier), brand mark, slash menu classes per
+`commands-v1.json`, the permission card unchanged (`policyAsk` is the same shape). Vectors:
+`chat-controls-v1.json`, `commands-v1.json`, `slash-commands-v1.json`, `permission-card-v1.json`.
+
+### Step 3b — iOS (`apps/ios/`)
+
+Owns: `apps/ios/` only. `isControllable` etc. for `antigravity` (shared vector
+`chat-controls-v1.json`), model picker rows, brand mark, read-only sign-in state ("Sign in on the
+desktop"). Vectors as 3a.
+
+## 6. Open risks
+
+- **R1** (§Q3 layer 4): a failed hook process lets one workspace read run before the driver's
+  cancel. Mitigation is detection, not prevention.
+- **R2** agy updates: behaviour here is 1.5.25's; the Homebrew wrapper disables auto-update but
+  other installs may update under us. The driver states a tested range in `ready` and warns
+  outside it; ACP changes are absorbed in the driver.
+- **R3** Old clients' sends on agy chats (§Q1 rule) — must be pinned by 2b's test against
+  `f0bfcebe`'s send path.
+- **R4** Read-only tools besides `read_file` (names from strings: `list_directory`,
+  `search_files`, `view_file`, `read_url_content`, `search_web`) — args not recorded; they decode
+  as `Unknown` until a probe records them; the policy must treat an unknown agy tool as `force_ask`.
+- **R5** agy's own subagents (`invoke_subagent`, `send_message`) — the hook denies
+  `invoke_subagent` ("use the subagent tool") so subagents are Cypher child chats (runtimes.md
+  §6.4); hooks do fire inside agy subagents (verified), so a missed deny is still gated.
+- **R6** Free quota is weekly; each new session costs ~10.8k input tokens. Resume (not new) on
+  every send keeps that to once per chat.
+- **R7** `set_model` across base models and multi-select elicitation are untested (free tier,
+  not recorded).
+- **R8** Signed-out error shape unverified (§Q7).
+
+## 7. Changes to the owner's `~/.gemini` during this step
+
+| Change | When | Undo |
+|---|---|---|
+| Installed plugin `cypher-agy-probe` (one gated PreToolUse hook) to `~/.gemini/config/plugins/cypher-agy-probe/` | probe 3, 2026-12-07 ~23:55 UTC | **already undone**: `agy plugin uninstall cypher-agy-probe` (run; `agy plugin list` → "No plugins installed.") |
+| agy's own conversation records for the probe sessions (agy writes them for every session, under `~/.gemini/antigravity-cli/`) | probes 1–3 | agy's own `agy conversations clean` (not run; they are ordinary agy history and also show in `session/list`) |
+
+No token or keyring entry was opened. Probes 1–2's workspace `.agents/hooks.json` lived in a
+throwaway scratch folder, not in `~/.gemini` or any repo.
+
+## 8. Facts in the step brief that did not hold (or were only partly right)
+
+- "Workspace reads/writes run with NO prompt" when the hook fails: **writes do prompt** in ACP
+  `default` mode (probe 1 with no hook at all, probe 3 with a deferring hook); only reads run
+  unprompted. That narrows the residual gap to reads.
+- "ACP authenticate ids: … terminal-login": 1.5.25's `initialize` lists only `oauth-personal`,
+  `oauth-business`, `gemini-api-key`, `agent-platform`. The terminal path is `agy acp --login`.
+- "`agy acp` has NO --settings flag": correct, but `agy acp` does have `--sandbox`, `--agent`,
+  `--add-dir`, `--app-data-dir`, `--process-per-session`, `--disable-telemetry` (help text).
+- Hooks docs add two decisions the brief did not list: `ask` and `deny_unless_prior_grant`; and
+  the plugin hook runs with the plugin root as cwd (variables like `${PLUGIN_ROOT}` are for MCP
+  config only).

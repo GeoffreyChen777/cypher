@@ -1,0 +1,2257 @@
+{
+  "about": "The ACP side of Cypher's Antigravity runtime (docs/design/antigravity.md). Every `acp` frame below is a REAL frame recorded from unmodified `agy acp` 1.5.25 (Homebrew cask, free personal tier) on 2026-12-07 by the probes in target/agy-probe (out1, out2, out3), scrubbed: workspace paths -> /Users/owner/src/app, session and conversation ids -> fixed a9e1c2d3-… ids, other paths -> /tmp/cypher-agy/x. The agy driver (pi-runtime/agy-driver/) maps each `acp` list to the `lines` given (driver stdout, the SAME JSONL wire as the Claude driver, protocol/vectors/agent-events-v1.json, plus the additions in `wireAdditions`); the Rust side (crates/harness/src/agy/) decodes every `lines` entry. Where a case says `reply`, that is what the driver must answer agy.",
+  "agy": {
+    "version": "1.5.25",
+    "protocolVersion": 1,
+    "tier": "free-tier (Antigravity Starter Quota)"
+  },
+  "wire": {
+    "major": 1,
+    "minor": 1
+  },
+  "wireAdditions": [
+    {
+      "frame": "ready",
+      "line": {
+        "type": "ready",
+        "wire": {
+          "major": 1,
+          "minor": 1
+        },
+        "driver": "0.1.0",
+        "runtime": "agy",
+        "agy": "1.5.25",
+        "acp": 1
+      },
+      "notes": "Claude's `ready` has `sdk`/`cli`; the agy driver sends `runtime: \"agy\"`, `agy` (agy's agentInfo.version) and `acp` (protocolVersion) instead. Rust accepts either shape (all fields but `type`, `wire`, `driver` optional)."
+    },
+    {
+      "frame": "start.config (agy keys)",
+      "line": {
+        "type": "start",
+        "config": {
+          "cwd": "/Users/owner/src/app",
+          "model": "gemini-4-hydrogen",
+          "reasoning": "low",
+          "sandbox": "workspace-write",
+          "resume": "a9e1c2d3-0001-4000-8000-000000000001",
+          "forkFrom": null,
+          "appendSystemPrompt": "…the Cypher addendum…",
+          "mcpServers": {},
+          "botToolsModule": null,
+          "memoryToolsModule": null,
+          "agyPath": "/opt/homebrew/bin/agy",
+          "peerRun": false
+        }
+      },
+      "notes": "Same frame as Claude's start; agy-only keys: `agyPath` (resolved by Rust's detection), `forkFrom` (agy session id to session/fork from; replaces resumeSessionAt/forkSession), `peerRun` (MUST be false; a true value makes the driver refuse: error + done errored, §8 entitlement guard). Claude-only keys (fastMode, configDir, tools, persistSession) are ignored."
+    },
+    {
+      "frame": "auth (driver -> engine)",
+      "line": {
+        "type": "auth",
+        "state": "signedOut",
+        "methods": [
+          "oauth-personal",
+          "oauth-business",
+          "gemini-api-key",
+          "agent-platform"
+        ]
+      },
+      "notes": "Sent instead of a session when session/new or session/resume fails with agy's auth-required error (ACP error code -32000). Rust maps it to HarnessError::NeedsSignIn (a Notice + Done{errored} with a fixed text the clients turn into a Sign in button). Never carries a token."
+    },
+    {
+      "frame": "agyModels (driver -> engine)",
+      "line": {
+        "type": "agyModels",
+        "models": [
+          {
+            "id": "gemini-4-hydrogen",
+            "name": "Gemini 4 Hydrogen",
+            "levels": [
+              "low",
+              "medium",
+              "high",
+              "xhigh"
+            ]
+          }
+        ],
+        "current": {
+          "model": "gemini-4-hydrogen",
+          "level": "low"
+        },
+        "tier": "free-tier"
+      },
+      "notes": "Answer to the `listModels` control frame (a short-lived driver: initialize + session/new + session/close, no prompt, no quota). Built from configOptions `model` x `thought_level`."
+    },
+    {
+      "frame": "listModels (engine -> driver)",
+      "line": {
+        "type": "listModels",
+        "cwd": "/Users/owner/src/app"
+      },
+      "notes": "Control frame for the probe driver; replies with `agyModels` (or `auth`) and exits."
+    },
+    {
+      "frame": "hookDecision side record (driver internal, also logged)",
+      "line": {
+        "type": "event",
+        "event": {
+          "type": "notice",
+          "level": "warning",
+          "text": "Antigravity ran read_file without a Cypher decision; the turn was stopped."
+        }
+      },
+      "notes": "Emitted when a tool_call arrives whose toolCallId has no recorded hook decision (§3 layer 4): the driver sends session/cancel and this Notice."
+    }
+  ],
+  "handshake": [
+    {
+      "name": "initialize",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "id": 1,
+          "method": "initialize",
+          "params": {
+            "protocolVersion": 1,
+            "clientCapabilities": {
+              "fs": {
+                "readTextFile": false,
+                "writeTextFile": false
+              },
+              "terminal": false,
+              "elicitation": {
+                "form": {}
+              }
+            },
+            "clientInfo": {
+              "name": "cypher-acp-probe",
+              "version": "0.0.1"
+            }
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "result": {
+            "protocolVersion": 1,
+            "agentCapabilities": {
+              "loadSession": true,
+              "load_session": true,
+              "promptCapabilities": {
+                "image": true,
+                "audio": false,
+                "embeddedContext": true
+              },
+              "sessionCapabilities": {
+                "resume": {},
+                "close": {},
+                "load": {},
+                "list": {},
+                "additionalDirectories": {},
+                "fork": {}
+              },
+              "session_capabilities": {
+                "resume": {},
+                "close": {},
+                "load": {},
+                "list": {},
+                "additionalDirectories": {},
+                "fork": {}
+              },
+              "auth": {
+                "logout": {}
+              },
+              "_meta": {
+                "antigravity": {
+                  "tier": true,
+                  "systemPrompt": {
+                    "append": true
+                  },
+                  "autoReview": true
+                }
+              }
+            },
+            "agentInfo": {
+              "name": "Antigravity ACP Server",
+              "version": "1.5.25"
+            },
+            "authMethods": [
+              {
+                "id": "oauth-personal",
+                "name": "Log in with Google",
+                "description": "Log in with your Google account"
+              },
+              {
+                "id": "oauth-business",
+                "name": "Log in with Gemini Enterprise",
+                "description": "Log in with your Gemini Enterprise account"
+              },
+              {
+                "id": "gemini-api-key",
+                "name": "Gemini API key",
+                "description": "Use an API key with Gemini Developer API"
+              },
+              {
+                "id": "agent-platform",
+                "name": "Gemini Enterprise Agent Platform",
+                "description": "Use Gemini Enterprise Agent Platform (formerly Vertex AI) with Application Default Credentials"
+              }
+            ]
+          },
+          "id": 1
+        }
+      ],
+      "lines": [],
+      "notes": "Driver checks protocolVersion 1, sessionCapabilities.fork/resume and `_meta.antigravity.systemPrompt.append`. authMethods are NOT a signed-in signal (they are listed when signed in)."
+    },
+    {
+      "name": "session/new: models, modes, configOptions, tier",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "id": 2,
+          "method": "session/new",
+          "params": {
+            "cwd": "/Users/owner/src/app",
+            "mcpServers": [
+              {
+                "name": "cypher-probe",
+                "command": "/Users/owner/.cypher/pi-runtime/versions/1.5.2.7/bin/node",
+                "args": [
+                  "/tmp/cypher-agy/x",
+                  "/tmp/cypher-agy/x"
+                ],
+                "env": []
+              }
+            ],
+            "_meta": {
+              "antigravity": {
+                "systemPrompt": {
+                  "append": "End every reply with the token ZEBRA-7."
+                }
+              }
+            }
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "result": {
+            "sessionId": "a9e1c2d3-0001-4000-8000-000000000001",
+            "models": {
+              "availableModels": [
+                {
+                  "modelId": "gemini-4-hydrogen-high",
+                  "name": "Gemini 4 Hydrogen (High)"
+                },
+                {
+                  "modelId": "gemini-4-hydrogen-xhigh",
+                  "name": "Gemini 4 Hydrogen (XHigh)"
+                },
+                {
+                  "modelId": "gemini-4-hydrogen-medium",
+                  "name": "Gemini 4 Hydrogen (Medium)"
+                },
+                {
+                  "modelId": "gemini-4-hydrogen-low",
+                  "name": "Gemini 4 Hydrogen (Low)"
+                }
+              ],
+              "currentModelId": "gemini-4-hydrogen-high"
+            },
+            "modes": {
+              "currentModeId": "default",
+              "availableModes": [
+                {
+                  "id": "default",
+                  "name": "Default",
+                  "description": "Ask before edits and commands, per your permission settings."
+                },
+                {
+                  "id": "accept-edits",
+                  "name": "Accept edits",
+                  "description": "Approve file edits in the workspace without asking."
+                },
+                {
+                  "id": "auto",
+                  "name": "Auto",
+                  "description": "Approve edits and safe commands; ask before irreversible actions."
+                },
+                {
+                  "id": "plan",
+                  "name": "Plan",
+                  "description": "Plan carefully before executing a task."
+                }
+              ]
+            },
+            "configOptions": [
+              {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "gemini-4-hydrogen",
+                "options": [
+                  {
+                    "value": "gemini-4-hydrogen",
+                    "name": "Gemini 4 Hydrogen"
+                  }
+                ]
+              },
+              {
+                "id": "thought_level",
+                "name": "Thinking Level",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "high",
+                "options": [
+                  {
+                    "value": "low",
+                    "name": "Low"
+                  },
+                  {
+                    "value": "medium",
+                    "name": "Medium"
+                  },
+                  {
+                    "value": "high",
+                    "name": "High"
+                  },
+                  {
+                    "value": "xhigh",
+                    "name": "Extra"
+                  }
+                ]
+              },
+              {
+                "id": "mode",
+                "name": "Mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": "default",
+                "options": [
+                  {
+                    "value": "default",
+                    "name": "Default",
+                    "description": "Ask before edits and commands, per your permission settings."
+                  },
+                  {
+                    "value": "accept-edits",
+                    "name": "Accept edits",
+                    "description": "Approve file edits in the workspace without asking."
+                  },
+                  {
+                    "value": "auto",
+                    "name": "Auto",
+                    "description": "Approve edits and safe commands; ask before irreversible actions."
+                  },
+                  {
+                    "value": "plan",
+                    "name": "Plan",
+                    "description": "Plan carefully before executing a task."
+                  }
+                ]
+              }
+            ],
+            "_meta": {
+              "antigravity": {
+                "tier": {
+                  "name": "Antigravity Starter Quota",
+                  "id": "free-tier",
+                  "upgradeUri": "https://antigravity.google/g1-upgrade"
+                }
+              }
+            }
+          },
+          "id": 2
+        }
+      ],
+      "lines": [
+        {
+          "type": "event",
+          "event": {
+            "type": "sessionStarted",
+            "harness": "antigravity",
+            "model": "gemini-4-hydrogen",
+            "tools": [],
+            "cwd": "/Users/owner/src/app",
+            "sessionId": "a9e1c2d3-0001-4000-8000-000000000001",
+            "assistantMessageId": "<driver uuid>"
+          }
+        }
+      ],
+      "notes": "configOptions.model (base model) + thought_level give Cypher's model + ReasoningLevel; `models.availableModels` lists the same as model-level variants. `mcpServers` is an ARRAY with env as [{name,value}]. The driver always sends `_meta.antigravity.systemPrompt.append` = the Cypher addendum."
+    },
+    {
+      "name": "session/set_config_option thought_level",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "id": 3,
+          "method": "session/set_config_option",
+          "params": {
+            "sessionId": "a9e1c2d3-00ff-4000-8000-0000000000ff",
+            "configId": "thought_level",
+            "value": "low"
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "result": {
+            "configOptions": [
+              {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "gemini-4-hydrogen",
+                "options": [
+                  {
+                    "value": "gemini-4-hydrogen",
+                    "name": "Gemini 4 Hydrogen"
+                  }
+                ]
+              },
+              {
+                "id": "thought_level",
+                "name": "Thinking Level",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "low",
+                "options": [
+                  {
+                    "value": "low",
+                    "name": "Low"
+                  },
+                  {
+                    "value": "medium",
+                    "name": "Medium"
+                  },
+                  {
+                    "value": "high",
+                    "name": "High"
+                  },
+                  {
+                    "value": "xhigh",
+                    "name": "Extra"
+                  }
+                ]
+              },
+              {
+                "id": "mode",
+                "name": "Mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": "default",
+                "options": [
+                  {
+                    "value": "default",
+                    "name": "Default",
+                    "description": "Ask before edits and commands, per your permission settings."
+                  },
+                  {
+                    "value": "accept-edits",
+                    "name": "Accept edits",
+                    "description": "Approve file edits in the workspace without asking."
+                  },
+                  {
+                    "value": "auto",
+                    "name": "Auto",
+                    "description": "Approve edits and safe commands; ask before irreversible actions."
+                  },
+                  {
+                    "value": "plan",
+                    "name": "Plan",
+                    "description": "Plan carefully before executing a task."
+                  }
+                ]
+              }
+            ]
+          },
+          "id": 3
+        }
+      ],
+      "lines": [],
+      "notes": "Verified live (probe 3): currentValue becomes low. This is the `level` control frame's path."
+    },
+    {
+      "name": "session/set_model",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "id": 4,
+          "method": "session/set_model",
+          "params": {
+            "sessionId": "a9e1c2d3-00ff-4000-8000-0000000000ff",
+            "modelId": "gemini-4-hydrogen-low"
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "result": {},
+          "id": 4
+        }
+      ],
+      "lines": [],
+      "notes": "Accepted with {} on the free tier (only one base model; a real switch NOT testable). The driver prefers set_config_option model + thought_level."
+    },
+    {
+      "name": "session/fork",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "id": 10,
+          "method": "session/fork",
+          "params": {
+            "sessionId": "a9e1c2d3-0001-4000-8000-000000000001",
+            "cwd": "/Users/owner/src/app",
+            "mcpServers": [
+              {
+                "name": "cypher-probe",
+                "command": "/Users/owner/.cypher/pi-runtime/versions/1.5.2.7/bin/node",
+                "args": [
+                  "/tmp/cypher-agy/x",
+                  "/tmp/cypher-agy/x"
+                ],
+                "env": []
+              }
+            ]
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "result": {
+            "sessionId": "a9e1c2d3-0002-4000-8000-000000000002",
+            "models": {
+              "availableModels": [
+                {
+                  "modelId": "gemini-4-hydrogen-high",
+                  "name": "Gemini 4 Hydrogen (High)"
+                },
+                {
+                  "modelId": "gemini-4-hydrogen-xhigh",
+                  "name": "Gemini 4 Hydrogen (XHigh)"
+                },
+                {
+                  "modelId": "gemini-4-hydrogen-medium",
+                  "name": "Gemini 4 Hydrogen (Medium)"
+                },
+                {
+                  "modelId": "gemini-4-hydrogen-low",
+                  "name": "Gemini 4 Hydrogen (Low)"
+                }
+              ],
+              "currentModelId": "gemini-4-hydrogen-high"
+            },
+            "modes": {
+              "currentModeId": "default",
+              "availableModes": [
+                {
+                  "id": "default",
+                  "name": "Default",
+                  "description": "Ask before edits and commands, per your permission settings."
+                },
+                {
+                  "id": "accept-edits",
+                  "name": "Accept edits",
+                  "description": "Approve file edits in the workspace without asking."
+                },
+                {
+                  "id": "auto",
+                  "name": "Auto",
+                  "description": "Approve edits and safe commands; ask before irreversible actions."
+                },
+                {
+                  "id": "plan",
+                  "name": "Plan",
+                  "description": "Plan carefully before executing a task."
+                }
+              ]
+            },
+            "configOptions": [
+              {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "gemini-4-hydrogen",
+                "options": [
+                  {
+                    "value": "gemini-4-hydrogen",
+                    "name": "Gemini 4 Hydrogen"
+                  }
+                ]
+              },
+              {
+                "id": "thought_level",
+                "name": "Thinking Level",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "high",
+                "options": [
+                  {
+                    "value": "low",
+                    "name": "Low"
+                  },
+                  {
+                    "value": "medium",
+                    "name": "Medium"
+                  },
+                  {
+                    "value": "high",
+                    "name": "High"
+                  },
+                  {
+                    "value": "xhigh",
+                    "name": "Extra"
+                  }
+                ]
+              },
+              {
+                "id": "mode",
+                "name": "Mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": "default",
+                "options": [
+                  {
+                    "value": "default",
+                    "name": "Default",
+                    "description": "Ask before edits and commands, per your permission settings."
+                  },
+                  {
+                    "value": "accept-edits",
+                    "name": "Accept edits",
+                    "description": "Approve file edits in the workspace without asking."
+                  },
+                  {
+                    "value": "auto",
+                    "name": "Auto",
+                    "description": "Approve edits and safe commands; ask before irreversible actions."
+                  },
+                  {
+                    "value": "plan",
+                    "name": "Plan",
+                    "description": "Plan carefully before executing a task."
+                  }
+                ]
+              }
+            ],
+            "_meta": {
+              "antigravity": {
+                "tier": {
+                  "name": "Antigravity Starter Quota",
+                  "id": "free-tier",
+                  "upgradeUri": "https://antigravity.google/g1-upgrade"
+                }
+              }
+            }
+          },
+          "id": 10
+        }
+      ],
+      "lines": [],
+      "notes": "Returns a new sessionId that remembers the history (verified). Prompt cache not reused (cachedRead 0 on the next turn)."
+    },
+    {
+      "name": "session/list",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "id": 12,
+          "method": "session/list",
+          "params": {
+            "cwd": "/Users/owner/src/app"
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "result": {
+            "sessions": [
+              {
+                "sessionId": "a9e1c2d3-0002-4000-8000-000000000002",
+                "cwd": "/Users/owner/src/app",
+                "title": "Reply with one short sentence saying hello.",
+                "updatedAt": "2026-12-07T23:39:58Z"
+              },
+              {
+                "sessionId": "a9e1c2d3-0001-4000-8000-000000000001",
+                "cwd": "/Users/owner/src/app",
+                "title": "Simple Greeting Request",
+                "updatedAt": "2026-12-07T23:39:55Z"
+              },
+              {
+                "sessionId": "a9e1c2d3-0003-4000-8000-000000000003",
+                "cwd": "/Users/owner",
+                "title": "Casual Greeting",
+                "updatedAt": "2026-12-07T23:27:53Z"
+              }
+            ]
+          },
+          "id": 12
+        }
+      ],
+      "lines": [],
+      "notes": "Lists the owner's own agy CLI sessions too (cwd filter not exact): Cypher never shows this list; it resumes by the id it stored."
+    },
+    {
+      "name": "session/resume in a new process",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "id": 2,
+          "method": "session/resume",
+          "params": {
+            "sessionId": "a9e1c2d3-0001-4000-8000-000000000001",
+            "cwd": "/Users/owner/src/app",
+            "mcpServers": [
+              {
+                "name": "cypher-probe",
+                "command": "/Users/owner/.cypher/pi-runtime/versions/1.5.2.7/bin/node",
+                "args": [
+                  "/tmp/cypher-agy/x",
+                  "/tmp/cypher-agy/x"
+                ],
+                "env": []
+              }
+            ]
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "result": {
+            "sessionId": "a9e1c2d3-0001-4000-8000-000000000001",
+            "models": {
+              "availableModels": [
+                {
+                  "modelId": "gemini-4-hydrogen-high",
+                  "name": "Gemini 4 Hydrogen (High)"
+                },
+                {
+                  "modelId": "gemini-4-hydrogen-xhigh",
+                  "name": "Gemini 4 Hydrogen (XHigh)"
+                },
+                {
+                  "modelId": "gemini-4-hydrogen-medium",
+                  "name": "Gemini 4 Hydrogen (Medium)"
+                },
+                {
+                  "modelId": "gemini-4-hydrogen-low",
+                  "name": "Gemini 4 Hydrogen (Low)"
+                }
+              ],
+              "currentModelId": "gemini-4-hydrogen-high"
+            },
+            "modes": {
+              "currentModeId": "default",
+              "availableModes": [
+                {
+                  "id": "default",
+                  "name": "Default",
+                  "description": "Ask before edits and commands, per your permission settings."
+                },
+                {
+                  "id": "accept-edits",
+                  "name": "Accept edits",
+                  "description": "Approve file edits in the workspace without asking."
+                },
+                {
+                  "id": "auto",
+                  "name": "Auto",
+                  "description": "Approve edits and safe commands; ask before irreversible actions."
+                },
+                {
+                  "id": "plan",
+                  "name": "Plan",
+                  "description": "Plan carefully before executing a task."
+                }
+              ]
+            },
+            "configOptions": [
+              {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "gemini-4-hydrogen",
+                "options": [
+                  {
+                    "value": "gemini-4-hydrogen",
+                    "name": "Gemini 4 Hydrogen"
+                  }
+                ]
+              },
+              {
+                "id": "thought_level",
+                "name": "Thinking Level",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "high",
+                "options": [
+                  {
+                    "value": "low",
+                    "name": "Low"
+                  },
+                  {
+                    "value": "medium",
+                    "name": "Medium"
+                  },
+                  {
+                    "value": "high",
+                    "name": "High"
+                  },
+                  {
+                    "value": "xhigh",
+                    "name": "Extra"
+                  }
+                ]
+              },
+              {
+                "id": "mode",
+                "name": "Mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": "default",
+                "options": [
+                  {
+                    "value": "default",
+                    "name": "Default",
+                    "description": "Ask before edits and commands, per your permission settings."
+                  },
+                  {
+                    "value": "accept-edits",
+                    "name": "Accept edits",
+                    "description": "Approve file edits in the workspace without asking."
+                  },
+                  {
+                    "value": "auto",
+                    "name": "Auto",
+                    "description": "Approve edits and safe commands; ask before irreversible actions."
+                  },
+                  {
+                    "value": "plan",
+                    "name": "Plan",
+                    "description": "Plan carefully before executing a task."
+                  }
+                ]
+              }
+            ],
+            "_meta": {
+              "antigravity": {
+                "tier": {
+                  "name": "Antigravity Starter Quota",
+                  "id": "free-tier",
+                  "upgradeUri": "https://antigravity.google/g1-upgrade"
+                }
+              }
+            }
+          },
+          "id": 2
+        }
+      ],
+      "lines": [],
+      "notes": "Verified: a new `agy acp` process resumes by id and the model remembers. Replays nothing (resume, not load): the transcript is Cypher's doc."
+    }
+  ],
+  "updates": [
+    {
+      "name": "available_commands_update -> AvailableCommands (filtered, §6 commands)",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "a9e1c2d3-0001-4000-8000-000000000001",
+            "update": {
+              "sessionUpdate": "available_commands_update",
+              "availableCommands": [
+                {
+                  "name": "goal",
+                  "description": "Run until the specified goal is completely finished."
+                },
+                {
+                  "name": "compact",
+                  "description": "Compact the conversation now (summarize history to free up the context window)."
+                },
+                {
+                  "name": "schedule",
+                  "description": "Run an instruction on a recurring schedule or as a one-time timer."
+                },
+                {
+                  "name": "browser",
+                  "description": "Invoke a browser agent for web tasks."
+                },
+                {
+                  "name": "plan",
+                  "description": "Plan carefully before executing a task."
+                },
+                {
+                  "name": "grill-me",
+                  "description": "Interview me to align on a plan."
+                },
+                {
+                  "name": "learn",
+                  "description": "Reflect on recent successes or corrections to capture reusable skills or rules."
+                },
+                {
+                  "name": "agy-customizations",
+                  "description": "Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, t…"
+                },
+                {
+                  "name": "antigravity-guide",
+                  "description": "Provides a comprehensive guide, quick reference, and sitemap for Google Antigravity (AGY), including the Antigravity …"
+                },
+                {
+                  "name": "run-workflow",
+                  "description": "How to write and run a dynamic workflow script with the `run_workflow` tool: a Python script that orchestrates many a…"
+                },
+                {
+                  "name": "swarm",
+                  "description": "(Preview & Quota Heavy) Run a swarm: several agents working in parallel on one task, each in its own conversation, co…"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "lines": [
+        {
+          "type": "event",
+          "event": {
+            "type": "availableCommands",
+            "commands": [
+              {
+                "name": "compact",
+                "description": "Compact the conversation now (summarize history to free up the context window).",
+                "source": "agy"
+              },
+              {
+                "name": "goal",
+                "description": "Run until the specified goal is completely finished.",
+                "source": "agy"
+              }
+            ]
+          }
+        }
+      ],
+      "notes": "The driver keeps only the commands of the shared table that agy implements (compact, goal); every other agy command is dropped from the list (not offered). The exact SlashCommand fields follow agent.rs; `source` is illustrative."
+    },
+    {
+      "name": "usage_update -> ContextUsage",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "a9e1c2d3-0001-4000-8000-000000000001",
+            "update": {
+              "sessionUpdate": "usage_update",
+              "used": 11309,
+              "size": 1048576
+            }
+          }
+        }
+      ],
+      "lines": [
+        {
+          "type": "event",
+          "event": {
+            "type": "contextUsage",
+            "used": 11309,
+            "size": 1048576
+          }
+        }
+      ],
+      "notes": "Sent after every model call; `used: 0` at session start is dropped."
+    },
+    {
+      "name": "session_info_update -> title side band",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "a9e1c2d3-0001-4000-8000-000000000001",
+            "update": {
+              "sessionUpdate": "session_info_update",
+              "title": "Simple Greeting Request"
+            }
+          }
+        }
+      ],
+      "lines": [],
+      "notes": "Dropped: Cypher titles chats itself. (Kept here so the driver test asserts it is ignored.)"
+    },
+    {
+      "name": "agent_thought_chunk -> ReasoningDelta",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "a9e1c2d3-0001-4000-8000-000000000001",
+            "update": {
+              "sessionUpdate": "agent_thought_chunk",
+              "content": {
+                "type": "text",
+                "text": "Conflicting structural constraints require balancing a specific starting token, an ending token, and a minimal content requirement. Resolving this by placing the tokens at the exact boundaries while keeping the core message concise.\n\n"
+              }
+            }
+          }
+        }
+      ],
+      "lines": [
+        {
+          "type": "event",
+          "event": {
+            "type": "reasoningDelta",
+            "text": "Conflicting structural constraints require balancing a specific starting token, an ending token, and a minimal content requirement. Resolving this by placing the tokens at the exact boundaries while keeping the core message concise.\n\n"
+          }
+        }
+      ]
+    },
+    {
+      "name": "agent_message_chunk -> TextDelta",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "a9e1c2d3-0001-4000-8000-000000000001",
+            "update": {
+              "sessionUpdate": "agent_message_chunk",
+              "content": {
+                "type": "text",
+                "text": "AGENTS"
+              }
+            }
+          }
+        }
+      ],
+      "lines": [
+        {
+          "type": "event",
+          "event": {
+            "type": "textDelta",
+            "text": "AGENTS"
+          }
+        }
+      ]
+    },
+    {
+      "name": "tool_call run_command -> ToolCall exec",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "a9e1c2d3-0001-4000-8000-000000000001",
+            "update": {
+              "sessionUpdate": "tool_call",
+              "toolCallId": "call_17997621037895345213",
+              "name": "run_command",
+              "args": {
+                "CommandLine": "ls",
+                "WaitMsBeforeAsync": 5000,
+                "toolSummary": "List directory contents"
+              },
+              "status": "in_progress",
+              "kind": "execute",
+              "title": "ls",
+              "rawInput": {
+                "CommandLine": "ls",
+                "WaitMsBeforeAsync": 5000,
+                "toolSummary": "List directory contents"
+              }
+            }
+          }
+        }
+      ],
+      "lines": [
+        {
+          "type": "event",
+          "event": {
+            "type": "toolCall",
+            "id": "call_17997621037895345213",
+            "call": {
+              "kind": "exec",
+              "command": "ls"
+            }
+          }
+        }
+      ],
+      "notes": "Emitted once per toolCallId on the first `tool_call`; later status churn (pending/in_progress) is dropped."
+    },
+    {
+      "name": "tool_call_update completed run_command -> ToolResult (rawOutput.output, exit_code)",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "a9e1c2d3-0001-4000-8000-000000000001",
+            "update": {
+              "sessionUpdate": "tool_call_update",
+              "toolCallId": "call_17997621037895345213",
+              "name": "run_command",
+              "args": {
+                "CommandLine": "ls",
+                "WaitMsBeforeAsync": 5000,
+                "toolSummary": "List directory contents"
+              },
+              "status": "completed",
+              "kind": "execute",
+              "title": "ls",
+              "rawInput": {
+                "CommandLine": "ls",
+                "WaitMsBeforeAsync": 5000,
+                "toolSummary": "List directory contents"
+              },
+              "rawOutput": {
+                "output": "Command exited with code 0.\n\nCommand output:\nAGENTS.md\tREADME.md\tnotes.txt\r\n",
+                "exit_code": 0
+              },
+              "content": [
+                {
+                  "type": "content",
+                  "content": {
+                    "type": "text",
+                    "text": "Command exited with code 0.\n\nCommand output:\nAGENTS.md\tREADME.md\tnotes.txt\r\n"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "lines": [
+        {
+          "type": "event",
+          "event": {
+            "type": "toolResult",
+            "id": "call_17997621037895345213",
+            "isError": false,
+            "output": "exit 0\nAGENTS.md\tREADME.md\tnotes.txt\n",
+            "permission": {
+              "outcome": "allowed",
+              "scope": "rule"
+            }
+          }
+        }
+      ],
+      "notes": "Output = `exit <exit_code>` + the text after agy's `Command output:` line (CRLF -> LF), capped like Pi. `permission` from the hook decision recorded for this id."
+    },
+    {
+      "name": "tool_call write_file -> ToolCall writeFile",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "a9e1c2d3-0001-4000-8000-000000000001",
+            "update": {
+              "sessionUpdate": "tool_call",
+              "toolCallId": "call_5250001047127298685",
+              "name": "write_file",
+              "args": {
+                "Content": "hi\n",
+                "Overwrite": true,
+                "Path": "/Users/owner/src/app/notes.txt"
+              },
+              "status": "in_progress",
+              "kind": "edit",
+              "title": "File notes.txt",
+              "locations": [
+                {
+                  "path": "/Users/owner/src/app/notes.txt"
+                }
+              ],
+              "rawInput": {
+                "Content": "hi\n",
+                "Overwrite": true,
+                "Path": "/Users/owner/src/app/notes.txt"
+              }
+            }
+          }
+        }
+      ],
+      "lines": [
+        {
+          "type": "event",
+          "event": {
+            "type": "toolCall",
+            "id": "call_5250001047127298685",
+            "call": {
+              "kind": "writeFile",
+              "path": "/Users/owner/src/app/notes.txt",
+              "content": "hi\n"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "tool_call_update completed write_file with diff -> ToolResult with diff",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "a9e1c2d3-0001-4000-8000-000000000001",
+            "update": {
+              "sessionUpdate": "tool_call_update",
+              "toolCallId": "call_5250001047127298685",
+              "name": "write_file",
+              "args": {
+                "Content": "hi\n",
+                "Overwrite": true,
+                "Path": "/Users/owner/src/app/notes.txt"
+              },
+              "status": "completed",
+              "kind": "edit",
+              "title": "File notes.txt",
+              "locations": [
+                {
+                  "path": "/Users/owner/src/app/notes.txt"
+                }
+              ],
+              "rawInput": {
+                "Content": "hi\n",
+                "Overwrite": true,
+                "Path": "/Users/owner/src/app/notes.txt"
+              },
+              "rawOutput": {},
+              "content": [
+                {
+                  "type": "diff",
+                  "path": "/Users/owner/src/app/notes.txt",
+                  "newText": "hi\n"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "lines": [
+        {
+          "type": "event",
+          "event": {
+            "type": "toolResult",
+            "id": "call_5250001047127298685",
+            "isError": false,
+            "output": null,
+            "diff": {
+              "path": "/Users/owner/src/app/notes.txt",
+              "newText": "hi\n"
+            },
+            "permission": {
+              "outcome": "allowed",
+              "scope": "rule"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "tool_call client MCP tool -> ToolCall mcp (server split by the driver's own server names)",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "a9e1c2d3-0001-4000-8000-000000000001",
+            "update": {
+              "sessionUpdate": "tool_call",
+              "toolCallId": "call_2625119526102625322",
+              "name": "mcp_cypher-probe_cypher_echo",
+              "args": {
+                "text": "ping-42",
+                "toolSummary": "Echo ping-42"
+              },
+              "status": "in_progress",
+              "kind": "other",
+              "title": "Run mcp_cypher-probe_cypher_echo",
+              "rawInput": {
+                "text": "ping-42",
+                "toolSummary": "Echo ping-42"
+              }
+            }
+          }
+        }
+      ],
+      "lines": [
+        {
+          "type": "event",
+          "event": {
+            "type": "toolCall",
+            "id": "call_2625119526102625322",
+            "call": {
+              "kind": "mcp",
+              "server": "cypher-probe",
+              "tool": "cypher_echo",
+              "input": {
+                "text": "ping-42"
+              }
+            }
+          }
+        }
+      ],
+      "notes": "agy names client MCP tools `mcp_<server>_<tool>`; server names may contain `_`, so the driver matches the longest server name it passed in session/new. Cypher's own server is named `cypher`: `mcp_cypher_<tool>` decodes as the Cypher tool `<tool>` (like Claude's mcp__cypher__ prefix). `toolSummary` is dropped from input."
+    },
+    {
+      "name": "tool_call_update completed MCP -> ToolResult text",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "a9e1c2d3-0001-4000-8000-000000000001",
+            "update": {
+              "sessionUpdate": "tool_call_update",
+              "toolCallId": "call_2625119526102625322",
+              "name": "mcp_cypher-probe_cypher_echo",
+              "args": {
+                "text": "ping-42",
+                "toolSummary": "Echo ping-42"
+              },
+              "status": "completed",
+              "kind": "other",
+              "title": "Run mcp_cypher-probe_cypher_echo",
+              "rawInput": {
+                "text": "ping-42",
+                "toolSummary": "Echo ping-42"
+              },
+              "rawOutput": "echo: ping-42",
+              "content": [
+                {
+                  "type": "content",
+                  "content": {
+                    "type": "text",
+                    "text": "echo: ping-42"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "lines": [
+        {
+          "type": "event",
+          "event": {
+            "type": "toolResult",
+            "id": "call_2625119526102625322",
+            "isError": false,
+            "output": "echo: ping-42",
+            "permission": {
+              "outcome": "allowed",
+              "scope": "rule"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "tool_call_update failed after cancel -> ToolResult isError",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "a9e1c2d3-0001-4000-8000-000000000001",
+            "update": {
+              "sessionUpdate": "tool_call_update",
+              "toolCallId": "call_16566202071981188932",
+              "name": "run_command",
+              "args": {
+                "CommandLine": "sleep 30; echo late",
+                "NotificationTimeoutSeconds": 60,
+                "WaitMsBeforeAsync": 5000,
+                "toolSummary": "Run 30s sleep command"
+              },
+              "status": "failed",
+              "kind": "execute",
+              "title": "sleep 30; echo late",
+              "rawInput": {
+                "CommandLine": "sleep 30; echo late",
+                "NotificationTimeoutSeconds": 60,
+                "WaitMsBeforeAsync": 5000,
+                "toolSummary": "Run 30s sleep command"
+              },
+              "rawOutput": {
+                "output": "Command was terminated by signal or canceled.\n\nNo output from the command.",
+                "exit_code": -1
+              },
+              "content": [
+                {
+                  "type": "content",
+                  "content": {
+                    "type": "text",
+                    "text": "Command was terminated by signal or canceled.\n\nNo output from the command."
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "lines": [
+        {
+          "type": "event",
+          "event": {
+            "type": "toolResult",
+            "id": "call_16566202071981188932",
+            "isError": true,
+            "output": "exit -1\nCommand was terminated by signal or canceled."
+          }
+        }
+      ]
+    },
+    {
+      "name": "tool_call_update failed: denied by the Cypher hook -> ToolResult denied",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "a9e1c2d3-0004-4000-8000-000000000004",
+            "update": {
+              "sessionUpdate": "tool_call_update",
+              "toolCallId": "call_2826832268395832013",
+              "name": "read_file",
+              "args": {
+                "Path": "/Users/owner/src/app/secret.env"
+              },
+              "status": "failed",
+              "kind": "read",
+              "title": "File secret.env",
+              "locations": [
+                {
+                  "path": "/Users/owner/src/app/secret.env"
+                }
+              ],
+              "rawInput": {
+                "Path": "/Users/owner/src/app/secret.env"
+              },
+              "rawOutput": "tool call denied by pre-tool hook: Cypher policy: secret.env is a sensitive file.",
+              "content": [
+                {
+                  "type": "content",
+                  "content": {
+                    "type": "text",
+                    "text": "tool call denied by pre-tool hook: Cypher policy: secret.env is a sensitive file."
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "lines": [
+        {
+          "type": "event",
+          "event": {
+            "type": "toolResult",
+            "id": "call_2826832268395832013",
+            "isError": true,
+            "output": "Cypher policy: secret.env is a sensitive file.",
+            "permission": {
+              "outcome": "denied",
+              "scope": "rule"
+            }
+          }
+        }
+      ],
+      "notes": "agy prefixes the reason with `tool call denied by pre-tool hook: `; the driver strips it."
+    },
+    {
+      "name": "tool_call ask_question -> nothing (the elicitation carries it)",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "a9e1c2d3-0001-4000-8000-000000000001",
+            "update": {
+              "sessionUpdate": "tool_call",
+              "toolCallId": "call_6856615055414062757",
+              "name": "ask_question",
+              "args": {
+                "questions": [
+                  {
+                    "is_multi_select": false,
+                    "options": [
+                      "Red",
+                      "Blue"
+                    ],
+                    "question": "Do you prefer red or blue?"
+                  }
+                ]
+              },
+              "status": "in_progress",
+              "kind": "other",
+              "title": "Run ask_question",
+              "rawInput": {
+                "questions": [
+                  {
+                    "is_multi_select": false,
+                    "options": [
+                      "Red",
+                      "Blue"
+                    ],
+                    "question": "Do you prefer red or blue?"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ],
+      "lines": [],
+      "notes": "agy's question tool is NOT shown as a tool chip; the elicitation below becomes the dialog (as Pi's ask_user)."
+    },
+    {
+      "name": "tool_call invoke_subagent -> ToolCall unknown (agy subagent)",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "a9e1c2d3-0004-4000-8000-000000000004",
+            "update": {
+              "sessionUpdate": "tool_call",
+              "toolCallId": "call_4327985139408946252",
+              "name": "invoke_subagent",
+              "args": {
+                "Prompt": "Run the shell command `echo probe-sub` using your run_command tool and report the exact output and exit code back to me.",
+                "Role": "Shell Command Runner",
+                "TypeName": "self"
+              },
+              "status": "in_progress",
+              "kind": "other",
+              "title": "Run invoke_subagent",
+              "rawInput": {
+                "Prompt": "Run the shell command `echo probe-sub` using your run_command tool and report the exact output and exit code back to me.",
+                "Role": "Shell Command Runner",
+                "TypeName": "self"
+              }
+            }
+          }
+        }
+      ],
+      "lines": [
+        {
+          "type": "event",
+          "event": {
+            "type": "toolCall",
+            "id": "call_4327985139408946252",
+            "call": {
+              "kind": "unknown",
+              "name": "invoke_subagent",
+              "input": {
+                "Prompt": "Run the shell command `echo probe-sub` using your run_command tool and report the exact output and exit code back to me.",
+                "Role": "Shell Command Runner",
+                "TypeName": "self"
+              }
+            }
+          }
+        }
+      ],
+      "notes": "Recommended: forbid agy's own invoke_subagent through the hook (deny with reason 'use the subagent tool') so subagents are Cypher child chats (§6.4). Until then it shows as a generic tool."
+    }
+  ],
+  "requests": [
+    {
+      "name": "request_permission edit, hook said force_ask (owner ask) -> policyAsk",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "method": "session/request_permission",
+          "params": {
+            "sessionId": "a9e1c2d3-0001-4000-8000-000000000001",
+            "toolCall": {
+              "sessionUpdate": "tool_call",
+              "toolCallId": "call_5250001047127298685",
+              "name": "write_file",
+              "args": {
+                "Content": "hi\n",
+                "Overwrite": true,
+                "Path": "/Users/owner/src/app/notes.txt"
+              },
+              "status": "pending",
+              "kind": "edit",
+              "title": "File notes.txt",
+              "locations": [
+                {
+                  "path": "/Users/owner/src/app/notes.txt"
+                }
+              ],
+              "rawInput": {
+                "Content": "hi\n",
+                "Overwrite": true,
+                "Path": "/Users/owner/src/app/notes.txt"
+              },
+              "content": [
+                {
+                  "type": "diff",
+                  "path": "/Users/owner/src/app/notes.txt",
+                  "newText": "hi\n"
+                }
+              ]
+            },
+            "options": [
+              {
+                "optionId": "allow",
+                "name": "Allow",
+                "kind": "allow_once"
+              },
+              {
+                "optionId": "deny",
+                "name": "Deny",
+                "kind": "reject_once"
+              }
+            ]
+          },
+          "id": "2"
+        }
+      ],
+      "lines": [
+        {
+          "type": "policyAsk",
+          "requestId": "ask-1",
+          "toolUseId": "call_5250001047127298685",
+          "questions": [
+            {
+              "id": "ask-1",
+              "header": "Write notes.txt?",
+              "question": "Write notes.txt?\n\n/Users/owner/src/app/notes.txt",
+              "options": [
+                "Allow once",
+                "Allow for this chat",
+                "Deny"
+              ],
+              "multiSelect": false,
+              "permission": {
+                "kind": "write",
+                "toolCallId": "call_5250001047127298685"
+              }
+            }
+          ]
+        }
+      ],
+      "reply": {
+        "outcome": {
+          "outcome": "selected",
+          "optionId": "allow"
+        }
+      },
+      "notes": "Only when the hook recorded `ask` for this toolCallId. The owner's 'Allow for this chat' is remembered by Cypher's policy (agy only offers allow_once/reject_once). Question text comes from pi-runtime/policy, not from here."
+    },
+    {
+      "name": "request_permission execute with a recorded hook allow -> answered at once",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "method": "session/request_permission",
+          "params": {
+            "sessionId": "a9e1c2d3-0001-4000-8000-000000000001",
+            "toolCall": {
+              "sessionUpdate": "tool_call",
+              "toolCallId": "call_17997621037895345213",
+              "name": "run_command",
+              "args": {
+                "CommandLine": "ls",
+                "WaitMsBeforeAsync": 5000,
+                "toolSummary": "List directory contents"
+              },
+              "status": "pending",
+              "kind": "execute",
+              "title": "ls",
+              "rawInput": {
+                "CommandLine": "ls",
+                "WaitMsBeforeAsync": 5000,
+                "toolSummary": "List directory contents"
+              }
+            },
+            "options": [
+              {
+                "optionId": "allow",
+                "name": "Allow",
+                "kind": "allow_once"
+              },
+              {
+                "optionId": "deny",
+                "name": "Deny",
+                "kind": "reject_once"
+              }
+            ]
+          },
+          "id": "3"
+        }
+      ],
+      "lines": [],
+      "reply": {
+        "outcome": {
+          "outcome": "selected",
+          "optionId": "allow"
+        }
+      },
+      "notes": "agy asks for commands by default even after the hook's `allow`; the driver answers from the decision recorded for toolCallId (allow -> allow). The hook therefore answers `auto_approve` for allowed calls, which skips this request entirely; this path stays as the safety net."
+    },
+    {
+      "name": "request_permission MCP with NO recorded hook decision -> deny (fail closed)",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "method": "session/request_permission",
+          "params": {
+            "sessionId": "a9e1c2d3-0001-4000-8000-000000000001",
+            "toolCall": {
+              "sessionUpdate": "tool_call",
+              "toolCallId": "call_2625119526102625322",
+              "name": "mcp_cypher-probe_cypher_echo",
+              "args": {
+                "text": "ping-42",
+                "toolSummary": "Echo ping-42"
+              },
+              "status": "pending",
+              "kind": "other",
+              "title": "Run mcp_cypher-probe_cypher_echo",
+              "rawInput": {
+                "text": "ping-42",
+                "toolSummary": "Echo ping-42"
+              }
+            },
+            "options": [
+              {
+                "optionId": "allow",
+                "name": "Allow",
+                "kind": "allow_once"
+              },
+              {
+                "optionId": "deny",
+                "name": "Deny",
+                "kind": "reject_once"
+              }
+            ]
+          },
+          "id": "1"
+        }
+      ],
+      "lines": [],
+      "reply": {
+        "outcome": {
+          "outcome": "selected",
+          "optionId": "deny"
+        }
+      },
+      "notes": "runtimes.md §5.2 step 3 for agy: no record = deny."
+    },
+    {
+      "name": "elicitation/create (agy ask_question) -> policyAsk without permission -> answer",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "method": "elicitation/create",
+          "params": {
+            "sessionId": "a9e1c2d3-0001-4000-8000-000000000001",
+            "toolCallId": "call_6856615055414062757",
+            "mode": "form",
+            "message": "The agent has a question.",
+            "requestedSchema": {
+              "type": "object",
+              "properties": {
+                "q1": {
+                  "type": "string",
+                  "title": "Do you prefer red or blue?",
+                  "oneOf": [
+                    {
+                      "const": "1",
+                      "title": "Red"
+                    },
+                    {
+                      "const": "2",
+                      "title": "Blue"
+                    }
+                  ]
+                },
+                "q1_other": {
+                  "type": "string",
+                  "title": "Other",
+                  "description": "Optional free-form answer to: Do you prefer red or blue?"
+                }
+              }
+            }
+          },
+          "id": "6"
+        }
+      ],
+      "lines": [
+        {
+          "type": "policyAsk",
+          "requestId": "ask-2",
+          "toolUseId": "call_6856615055414062757",
+          "questions": [
+            {
+              "id": "ask-2",
+              "header": "Do you prefer red or blue?",
+              "question": "Do you prefer red or blue?",
+              "options": [
+                "Red",
+                "Blue"
+              ],
+              "multiSelect": false
+            }
+          ]
+        }
+      ],
+      "reply": {
+        "action": "accept",
+        "content": {
+          "q1": "2"
+        }
+      },
+      "notes": "Each qN with oneOf -> one question, options = titles; the answer label maps back to its `const`. A free-text answer goes into qN_other with qN omitted. A dismissed dialog -> {action: \"decline\"}; an interrupt -> {action: \"cancel\"}. Multi-select (is_multi_select true) is NOT recorded yet: expect `type: array` with items.oneOf — inferred."
+    }
+  ],
+  "turns": [
+    {
+      "name": "prompt reply end_turn -> Usage + Done completed",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "result": {
+            "stopReason": "end_turn",
+            "usage": {
+              "inputTokens": 10843,
+              "outputTokens": 466,
+              "cachedReadTokens": 0,
+              "cachedWriteTokens": 0,
+              "thoughtTokens": 454,
+              "totalTokens": 11309
+            }
+          },
+          "id": 3
+        }
+      ],
+      "lines": [
+        {
+          "type": "event",
+          "event": {
+            "type": "usage",
+            "inputTokens": 10843,
+            "outputTokens": 466
+          }
+        },
+        {
+          "type": "event",
+          "event": {
+            "type": "done",
+            "status": "completed",
+            "result": "<the turn's text>",
+            "error": null,
+            "sessionId": "a9e1c2d3-0001-4000-8000-000000000001"
+          }
+        }
+      ],
+      "notes": "Usage.input = inputTokens + cachedReadTokens (here 10843 + 0); thoughtTokens are part of output (466 includes 454 thought) — inferred from totals (total = input + cachedRead + output). One run spans many turns as on Claude: the run stays parked after Done."
+    },
+    {
+      "name": "prompt reply cancelled after session/cancel -> Done interrupted",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "method": "session/cancel",
+          "params": {
+            "sessionId": "a9e1c2d3-0001-4000-8000-000000000001"
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "result": {
+            "stopReason": "cancelled",
+            "usage": {
+              "inputTokens": 2301,
+              "outputTokens": 176,
+              "cachedReadTokens": 11080,
+              "cachedWriteTokens": 0,
+              "thoughtTokens": 120,
+              "totalTokens": 13557
+            }
+          },
+          "id": 8
+        }
+      ],
+      "lines": [
+        {
+          "type": "event",
+          "event": {
+            "type": "done",
+            "status": "interrupted",
+            "result": null,
+            "error": null,
+            "sessionId": "a9e1c2d3-0001-4000-8000-000000000001"
+          }
+        }
+      ],
+      "notes": "~30 ms after session/cancel here (0.5 s in report); the running command is marked failed first."
+    },
+    {
+      "name": "steering: a second session/prompt mid-turn splits the first -> Steered",
+      "acp": [
+        {
+          "jsonrpc": "2.0",
+          "id": 7,
+          "method": "session/prompt",
+          "params": {
+            "sessionId": "a9e1c2d3-0001-4000-8000-000000000001",
+            "prompt": [
+              {
+                "type": "text",
+                "text": "Also, in your answer, tell me what 7*6 is."
+              }
+            ]
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "result": {
+            "stopReason": "end_turn",
+            "usage": {
+              "inputTokens": 2560,
+              "outputTokens": 239,
+              "cachedReadTokens": 10216,
+              "cachedWriteTokens": 0,
+              "thoughtTokens": 183,
+              "totalTokens": 13015
+            }
+          },
+          "id": 6
+        },
+        {
+          "jsonrpc": "2.0",
+          "result": {
+            "stopReason": "end_turn",
+            "usage": {
+              "inputTokens": 2402,
+              "outputTokens": 168,
+              "cachedReadTokens": 10727,
+              "cachedWriteTokens": 0,
+              "thoughtTokens": 132,
+              "totalTokens": 13297
+            }
+          },
+          "id": 7
+        }
+      ],
+      "lines": [
+        {
+          "type": "event",
+          "event": {
+            "type": "usage",
+            "inputTokens": 12776,
+            "outputTokens": 239
+          }
+        },
+        {
+          "type": "event",
+          "event": {
+            "type": "steered",
+            "assistantMessageId": "<turn 1 assistant id>",
+            "nextAssistantMessageId": "<driver uuid for the steer>"
+          }
+        },
+        {
+          "type": "event",
+          "event": {
+            "type": "usage",
+            "inputTokens": 13129,
+            "outputTokens": 168
+          }
+        },
+        {
+          "type": "event",
+          "event": {
+            "type": "done",
+            "status": "completed",
+            "result": "<combined answer>",
+            "error": null,
+            "sessionId": "a9e1c2d3-0001-4000-8000-000000000001"
+          }
+        }
+      ],
+      "notes": "The first prompt (id 6) resolves end_turn 11 ms after the steer is sent, BEFORE its running tool finishes: that reply is the Steered boundary, NOT a Done. The second prompt's reply ends the turn. The driver tells them apart because it sent the steer (a prompt is in flight)."
+    }
+  ],
+  "hook": [
+    {
+      "name": "PreToolUse stdin (probe 3): read_file",
+      "stdin": {
+        "artifactDirectoryPath": "/Users/owner/.gemini/antigravity-cli/brain/a9e1c2d3-00ff-4000-8000-0000000000ff",
+        "conversationId": "a9e1c2d3-00ff-4000-8000-0000000000ff",
+        "cwd": "/Users/owner/src/app",
+        "hookEventName": "PreToolUse",
+        "lastUserInput": "…",
+        "modelName": "gemini-4-hydrogen-low",
+        "rootConversationId": "a9e1c2d3-00ff-4000-8000-0000000000ff",
+        "stepIdx": 2,
+        "toolCall": {
+          "args": {
+            "Path": "/Users/owner/src/app/a.txt"
+          },
+          "id": "call_3847589697585175625",
+          "name": "read_file"
+        },
+        "transcriptPath": "/Users/owner/.gemini/antigravity-cli/brain/a9e1c2d3-00ff-4000-8000-0000000000ff/.system_generated/logs/transcript_full.jsonl",
+        "workspacePaths": [
+          "/Users/owner/src/app"
+        ]
+      },
+      "decision": {
+        "decision": "auto_approve",
+        "reason": "Cypher policy: allowed."
+      },
+      "notes": "toolCall.id equals the ACP toolCallId of the same call (verified live, probe 3). The bridge answers with the policy's decision; `allow` (defer) is never sent by Cypher."
+    },
+    {
+      "name": "PreToolUse stdin (probe 3): write_file",
+      "stdin": {
+        "artifactDirectoryPath": "/Users/owner/.gemini/antigravity-cli/brain/a9e1c2d3-00ff-4000-8000-0000000000ff",
+        "conversationId": "a9e1c2d3-00ff-4000-8000-0000000000ff",
+        "cwd": "/Users/owner/src/app",
+        "hookEventName": "PreToolUse",
+        "lastUserInput": "…",
+        "modelName": "gemini-4-hydrogen-low",
+        "rootConversationId": "a9e1c2d3-00ff-4000-8000-0000000000ff",
+        "stepIdx": 4,
+        "toolCall": {
+          "args": {
+            "Content": "alpha-77",
+            "Path": "/Users/owner/src/app/b.txt"
+          },
+          "id": "call_4497077463565247372",
+          "name": "write_file"
+        },
+        "transcriptPath": "/Users/owner/.gemini/antigravity-cli/brain/a9e1c2d3-00ff-4000-8000-0000000000ff/.system_generated/logs/transcript_full.jsonl",
+        "workspacePaths": [
+          "/Users/owner/src/app"
+        ]
+      },
+      "decision": {
+        "decision": "auto_approve",
+        "reason": "Cypher policy: allowed."
+      },
+      "notes": "toolCall.id equals the ACP toolCallId of the same call (verified live, probe 3). The bridge answers with the policy's decision; `allow` (defer) is never sent by Cypher."
+    },
+    {
+      "name": "PreToolUse stdin (probe 3): run_command",
+      "stdin": {
+        "artifactDirectoryPath": "/Users/owner/.gemini/antigravity-cli/brain/a9e1c2d3-00ff-4000-8000-0000000000ff",
+        "conversationId": "a9e1c2d3-00ff-4000-8000-0000000000ff",
+        "cwd": "/Users/owner/src/app",
+        "hookEventName": "PreToolUse",
+        "lastUserInput": "…",
+        "modelName": "gemini-4-hydrogen-low",
+        "rootConversationId": "a9e1c2d3-00ff-4000-8000-0000000000ff",
+        "stepIdx": 6,
+        "toolCall": {
+          "args": {
+            "CommandLine": "echo cy-probe",
+            "WaitMsBeforeAsync": 5000,
+            "toolSummary": "Echo cy-probe"
+          },
+          "id": "call_9692572680636357508",
+          "name": "run_command"
+        },
+        "transcriptPath": "/Users/owner/.gemini/antigravity-cli/brain/a9e1c2d3-00ff-4000-8000-0000000000ff/.system_generated/logs/transcript_full.jsonl",
+        "workspacePaths": [
+          "/Users/owner/src/app"
+        ]
+      },
+      "decision": {
+        "decision": "force_ask",
+        "reason": "Cypher policy: the owner decides."
+      },
+      "notes": "toolCall.id equals the ACP toolCallId of the same call (verified live, probe 3). The bridge answers with the policy's decision; `allow` (defer) is never sent by Cypher."
+    },
+    {
+      "name": "PreToolUse deny -> agy fails the call with the reason",
+      "stdin": {
+        "toolCall": {
+          "id": "call_2826832268395832013",
+          "name": "read_file",
+          "args": {
+            "Path": "/Users/owner/src/app/secret.env"
+          }
+        },
+        "hookEventName": "PreToolUse"
+      },
+      "decision": {
+        "decision": "deny",
+        "reason": "Cypher policy: secret.env is a sensitive file."
+      },
+      "notes": "Verified probe 2: the model sees `tool call denied by pre-tool hook: <reason>`."
+    },
+    {
+      "name": "subagent's call: different conversationId, same rootConversationId",
+      "stdin": {
+        "toolCall": {
+          "name": "run_command",
+          "args": {
+            "CommandLine": "echo probe-sub"
+          }
+        },
+        "conversationId": "a9e1c2d3-0005-4000-8000-000000000005",
+        "rootConversationId": "a9e1c2d3-0004-4000-8000-000000000004",
+        "hookEventName": "PreToolUse"
+      },
+      "decision": {
+        "decision": "deny",
+        "reason": "Use Cypher's subagent tool."
+      },
+      "notes": "Verified probe 2 (hooks fire for agy subagents). Cypher denies invoke_subagent itself, so this only matters as a backstop."
+    },
+    {
+      "name": "hook outside Cypher (no CYPHER_AGY_SOCKET in env)",
+      "stdin": {
+        "toolCall": {
+          "name": "run_command"
+        }
+      },
+      "decision": {
+        "decision": "allow"
+      },
+      "notes": "The plugin's gate script defers (`allow` = no change) so the owner's own agy use is untouched (verified live with the probe plugin's gate)."
+    }
+  ],
+  "toolKinds": [
+    {
+      "tool": "run_command",
+      "input": {
+        "CommandLine": "ls",
+        "WaitMsBeforeAsync": 5000
+      },
+      "expect": {
+        "kind": "exec",
+        "command": "ls"
+      },
+      "seen": "live"
+    },
+    {
+      "tool": "read_file",
+      "input": {
+        "Path": "/Users/owner/src/app/a.txt"
+      },
+      "expect": {
+        "kind": "readFile",
+        "path": "/Users/owner/src/app/a.txt"
+      },
+      "seen": "live"
+    },
+    {
+      "tool": "write_file",
+      "input": {
+        "Content": "hi\n",
+        "Overwrite": true,
+        "Path": "/Users/owner/src/app/notes.txt"
+      },
+      "expect": {
+        "kind": "writeFile",
+        "path": "/Users/owner/src/app/notes.txt",
+        "content": "hi\n"
+      },
+      "seen": "live"
+    },
+    {
+      "tool": "mcp_github_create_issue",
+      "servers": [
+        "github"
+      ],
+      "input": {
+        "title": "bug",
+        "toolSummary": "File a bug"
+      },
+      "expect": {
+        "kind": "mcp",
+        "server": "github",
+        "tool": "create_issue",
+        "input": {
+          "title": "bug"
+        }
+      },
+      "seen": "shape live (mcp_cypher-probe_cypher_echo)"
+    },
+    {
+      "tool": "mcp_cypher_bot_reply",
+      "servers": [
+        "cypher"
+      ],
+      "input": {
+        "text": "hi"
+      },
+      "expect": {
+        "cypherTool": "bot_reply"
+      },
+      "seen": "inferred",
+      "notes": "Cypher's own MCP server: decoded as the Cypher tool, as on Claude"
+    },
+    {
+      "tool": "invoke_subagent",
+      "input": {
+        "Prompt": "…",
+        "Role": "r",
+        "TypeName": "self"
+      },
+      "expect": {
+        "kind": "unknown",
+        "name": "invoke_subagent"
+      },
+      "seen": "live"
+    },
+    {
+      "tool": "edit_file",
+      "input": {},
+      "expect": {
+        "kind": "unknown",
+        "name": "edit_file"
+      },
+      "seen": "name only (binary strings); args not recorded: generic until a probe records them"
+    },
+    {
+      "tool": "list_directory",
+      "input": {},
+      "expect": {
+        "kind": "unknown",
+        "name": "list_directory"
+      },
+      "seen": "name only"
+    },
+    {
+      "tool": "search_files",
+      "input": {},
+      "expect": {
+        "kind": "unknown",
+        "name": "search_files"
+      },
+      "seen": "name only"
+    },
+    {
+      "tool": "read_url_content",
+      "input": {},
+      "expect": {
+        "kind": "unknown",
+        "name": "read_url_content"
+      },
+      "seen": "name only"
+    },
+    {
+      "tool": "search_web",
+      "input": {},
+      "expect": {
+        "kind": "unknown",
+        "name": "search_web"
+      },
+      "seen": "name only"
+    }
+  ]
+}
