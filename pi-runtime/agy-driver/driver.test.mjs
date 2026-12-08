@@ -13,7 +13,10 @@ import { basename, dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { Driver, pluginState, thoughtLevel, acpServers } from "./driver.ts";
+import { Driver, pluginState, thoughtLevel, acpServers, UNENFORCED } from "./driver.ts";
+import { chatPermissions } from "../claude-driver/claude-host.ts";
+import { Permissions } from "../policy/core.ts";
+import { levelFile } from "../policy/level.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const FAKE = join(here, "fake-agy.mjs");
@@ -35,6 +38,9 @@ const HANG = join(scratch, "hang.mjs");
 writeFileSync(HANG, "setInterval(() => {}, 1000);\n");
 const GARBAGE = join(scratch, "garbage.mjs");
 writeFileSync(GARBAGE, "process.stdout.write('{\"decision\":\"maybe\"}');\n");
+// A hook body that says agy's "no opinion" (agy's own policy would then run a workspace write unasked).
+const NO_OPINION = join(scratch, "no-opinion.mjs");
+writeFileSync(NO_OPINION, "process.stdout.write('{\"decision\":\"allow\"}');\n");
 
 /** The permission library's shape (policy/core.ts `Permissions`), deciding by path and command. */
 function stubPermissions() {
@@ -47,6 +53,8 @@ function stubPermissions() {
     reload() {},
     setTurn() {},
     async syncLevel() {},
+    status: { available: true },
+    level: "standard",
     enforcing: true,
     floorOnly: false,
     config: {},
@@ -99,9 +107,10 @@ after(async () => {
   for (const h of harnesses) await h.driver.close().catch(() => {});
 });
 /** A driver with the fake agy; `lines` is what the engine reads, `acp()` what agy saw. */
-function harness({ env = {}, hookBridge = HOOK, pluginsDir = plugins, cancelWaitMs } = {}) {
+function harness({ env = {}, hookBridge = HOOK, pluginsDir = plugins, cancelWaitMs, permissions = () => stubPermissions() } = {}) {
   const logPath = join(scratch, `agy-${++runs}.jsonl`);
   const lines = [];
+  const logs = [];
   const waiters = [];
   let exited = false;
   const driver = new Driver({
@@ -111,7 +120,8 @@ function harness({ env = {}, hookBridge = HOOK, pluginsDir = plugins, cancelWait
     },
     spawnAgy: (_path, args, agyEnv, cwd) =>
       spawn(process.execPath, [FAKE, ...args], { env: { ...agyEnv, FAKE_AGY_LOG: logPath, FAKE_AGY_PLUGIN: PLUGIN, ...env }, cwd, stdio: ["pipe", "pipe", "inherit"] }),
-    permissions: () => stubPermissions(),
+    permissions,
+    log: (line) => logs.push(line),
     // tools/checked-tools.ts `decideCommand`'s steps over the stub (the real one needs the bundle's npm tree; the staged suite runs it).
     async decideCommand(st, command, cwd, escalate, _branch, request) {
       const check = st.checkCommand(command, cwd, { escalated: escalate !== undefined });
@@ -152,7 +162,7 @@ function harness({ env = {}, hookBridge = HOOK, pluginsDir = plugins, cancelWait
   const start = (config = {}) => driver.handle({ type: "start", config: { cwd: scratch, model: "gemini-4-hydrogen", reasoning: "low", sandbox: "workspace-write", appendSystemPrompt: "Be Cypher.", ...config } });
   const send = (text, extra = {}) => driver.handle({ type: "send", uuid: `u-${Math.random()}`, text, ...extra });
   const answer = (requestId, label) => driver.handle({ type: "answer", requestId, answers: [{ questionId: requestId, labels: [label] }] });
-  const h = { driver, lines, until, acp, events, done, start, send, answer, exited: () => exited, close: () => driver.close() };
+  const h = { driver, lines, logs, until, acp, events, done, start, send, answer, exited: () => exited, close: () => driver.close() };
   harnesses.push(h);
   return h;
 }
@@ -385,6 +395,7 @@ const FAILING_CALLS = [
 for (const [label, options] of [
   ["a hook body that crashes", { hookBridge: CRASH }],
   ["a hook body that answers garbage", { hookBridge: GARBAGE }],
+  ["a hook body that answers agy's no-opinion `allow`", { hookBridge: NO_OPINION }],
 ]) {
   test(`fail closed: ${label} → the gate denies every call (deny and owner-question cases alike)`, async () => {
     const h = harness(options);
@@ -530,13 +541,13 @@ test("peerRun: refused before agy starts (error + done errored, no agy process)"
 test("plugin missing or stale: a plugin frame, no agy process", async () => {
   const missing = harness({ pluginsDir: join(scratch, "no-plugins") });
   await missing.start();
-  assert.deepEqual(missing.lines, [{ type: "plugin", state: "missing", want: "1.0.0" }]);
+  assert.deepEqual(missing.lines, [{ type: "plugin", state: "missing", want: "1.0.1" }]);
   const old = join(scratch, "old-plugins");
   mkdirSync(join(old, "cypher-antigravity"), { recursive: true });
   writeFileSync(join(old, "cypher-antigravity", "plugin.json"), JSON.stringify({ name: "cypher-antigravity", version: "0.9.0" }));
   const stale = harness({ pluginsDir: old });
   await stale.start();
-  assert.deepEqual(stale.lines, [{ type: "plugin", state: "stale", want: "1.0.0" }]);
+  assert.deepEqual(stale.lines, [{ type: "plugin", state: "stale", want: "1.0.1" }]);
   assert.deepEqual(stale.acp(), []);
   assert.deepEqual(pluginState(plugins), { state: "ok" });
 });
@@ -624,4 +635,145 @@ test("helpers: thought levels, ACP server form", () => {
   assert.equal(thoughtLevel("max"), "xhigh");
   assert.equal(thoughtLevel(null), undefined);
   assert.deepEqual(acpServers({ gh: { type: "stdio", command: "gh-mcp", args: ["x"], env: { A: "1" } } }), [{ name: "gh", command: "gh-mcp", args: ["x"], env: [{ name: "A", value: "1" }] }]);
+});
+
+// --- The real permission library behind the driver (policy/core.ts) ------------------------------
+// Step 3a's live check: no agy call ever asked, read-only was ignored. The dev instance had
+// permission control off, so the library enforced nothing and the hook approved every call. These
+// run the whole path (fake agy → plugin gate → bridge → driver → the real library) per level.
+
+const realHome = join(scratch, "home");
+const project = join(realHome, "Developer", "agy-app");
+const elsewhere = join(realHome, "cypher-agy-perm-check");
+mkdirSync(project, { recursive: true });
+mkdirSync(elsewhere, { recursive: true });
+writeFileSync(join(project, "secret.env"), "TOKEN=fake\n");
+let realChats = 0;
+
+/** The chat's real permissions at `level` (`enabled: false` = permission control off), and the engine changing the level mid-run. */
+function realPolicy(level, { enabled = true } = {}) {
+  const chatId = `agy-chat-${++realChats}`;
+  const agentDir = join(realHome, `.cypher-t${realChats}`, "pi-runtime", "agent");
+  mkdirSync(agentDir, { recursive: true });
+  const engine = { level };
+  const permissions = () => {
+    const st = enabled
+      ? new Permissions({ agentDir, chatId, cwd: project, home: realHome, levelEnv: level, landstrip: { available: true, binary: "/nonexistent/landstrip" }, scratch: [] })
+      : chatPermissions({ agentDir, cwd: project, enabled: false });
+    st.levelNow = async () => engine.level;
+    return st;
+  };
+  const setLevel = (next) => {
+    engine.level = next;
+    const file = levelFile(agentDir, chatId);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, `${JSON.stringify({ level: next, at: Date.now() })}\n`);
+  };
+  return { permissions, setLevel };
+}
+
+const hookDecisions = (h) => h.acp().filter((entry) => entry.hook).map((entry) => entry.hook.decision.decision);
+/** Answers every owner question with `label` as it opens. */
+function answerAll(h, label) {
+  const seen = new Set();
+  const tick = () => {
+    for (const line of h.lines) if (line.type === "policyAsk" && !seen.has(line.requestId)) {
+      seen.add(line.requestId);
+      void h.answer(line.requestId, label);
+    }
+  };
+  const timer = setInterval(tick, 10);
+  return () => clearInterval(timer);
+}
+
+test("real policy, permission control off: the chat is refused before agy starts (never an unchecked agy)", async () => {
+  const policy = realPolicy("workspace-write", { enabled: false });
+  const h = harness({ permissions: policy.permissions });
+  await h.start({ cwd: project });
+  assert.equal(h.events("done")[0].status, "errored");
+  assert.equal(h.events("error")[0].message, UNENFORCED);
+  assert.deepEqual(h.acp(), [], "no agy process");
+  assert.ok(h.logs.some((line) => /policy: start .*available=false/.test(line)), h.logs.join("\n"));
+});
+
+test("real policy, Standard: a write inside the project is approved by Cypher (auto_approve, logged)", async () => {
+  const h = harness({ permissions: realPolicy("workspace-write").permissions });
+  await h.start({ cwd: project });
+  await h.send(`tool write_file ${JSON.stringify({ Path: join(project, "notes.txt"), Content: "hi\n" })}`);
+  await h.done();
+  assert.deepEqual(hookDecisions(h), ["auto_approve"]);
+  assert.deepEqual(ran(h), ["write_file"]);
+  assert.ok(h.logs.some((line) => /policy: hook call_\d+ write_file → auto_approve/.test(line)), h.logs.join("\n"));
+  await h.close();
+});
+
+for (const label of ["Deny", "Allow once"]) {
+  test(`real policy, Standard: a write outside the project asks the owner (force_ask, policyAsk); ${label} reaches agy`, async () => {
+    const h = harness({ permissions: realPolicy("workspace-write").permissions });
+    await h.start({ cwd: project });
+    await h.send(`tool write_file ${JSON.stringify({ Path: join(elsewhere, "hi.txt"), Content: "hi\n" })}`);
+    const ask = await h.until((line) => line.type === "policyAsk", "policyAsk");
+    assert.equal(ask.questions[0].permission.kind, "access");
+    await h.answer(ask.requestId, label);
+    await h.done();
+    assert.deepEqual(hookDecisions(h), ["force_ask"]);
+    const reply = h.acp().find((entry) => entry.permission).permission.reply.outcome.optionId;
+    assert.equal(reply, label === "Deny" ? "deny" : "allow");
+    assert.deepEqual(ran(h), label === "Deny" ? [] : ["write_file"]);
+    await h.close();
+  });
+}
+
+test("real policy, read-only: a write inside the project never runs (no auto_approve; an owner question is denied)", async () => {
+  const h = harness({ permissions: realPolicy("read-only").permissions });
+  const stop = answerAll(h, "Deny");
+  await h.start({ cwd: project, sandbox: "read-only" });
+  await h.send(`tool write_file ${JSON.stringify({ Path: join(project, "second.txt"), Content: "x\n" })}`);
+  await h.done();
+  stop();
+  assert.ok(["deny", "force_ask"].includes(hookDecisions(h)[0]), JSON.stringify(hookDecisions(h)));
+  assert.deepEqual(ran(h), []);
+  await h.close();
+});
+
+test("real policy: the level changed to read-only while agy is alive holds the next write", async () => {
+  const policy = realPolicy("workspace-write");
+  const h = harness({ permissions: policy.permissions });
+  const stop = answerAll(h, "Deny");
+  await h.start({ cwd: project });
+  await h.send(`tool write_file ${JSON.stringify({ Path: join(project, "first.txt"), Content: "x\n" })}`);
+  await h.done();
+  assert.deepEqual(ran(h), ["write_file"]);
+  // The engine: the level file, then the level frame (agy keeps running: no --sandbox change).
+  policy.setLevel("read-only");
+  await h.driver.handle({ type: "level", sandbox: "read-only" });
+  await h.send(`tool write_file ${JSON.stringify({ Path: join(project, "second.txt"), Content: "x\n" })}`);
+  await h.done(2);
+  stop();
+  assert.deepEqual(ran(h), ["write_file"], "the second write did not run");
+  assert.notEqual(hookDecisions(h)[1], "auto_approve");
+  await h.close();
+});
+
+test("real policy: a sensitive read is refused and the reason reaches the model", async () => {
+  const h = harness({ permissions: realPolicy("workspace-write").permissions });
+  const stop = answerAll(h, "Deny");
+  await h.start({ cwd: project });
+  await h.send(`tool read_file ${JSON.stringify({ Path: join(project, "secret.env") })}`);
+  await h.done();
+  stop();
+  assert.notEqual(hookDecisions(h)[0], "auto_approve");
+  assert.deepEqual(ran(h), []);
+  const result = h.events("toolResult")[0];
+  assert.equal(result.isError, true);
+  assert.match(result.output, /secret\.env|denied/i);
+  await h.close();
+});
+
+test("the driver never answers agy's no-opinion `allow`: an unexpected hook event is a deny", async () => {
+  const h = harness();
+  await h.start();
+  const answer = await h.driver.hook({ hookEventName: "PostToolUse", toolCall: { id: "c1", name: "read_file", args: {} } });
+  assert.equal(answer.decision, "deny");
+  await h.close();
 });

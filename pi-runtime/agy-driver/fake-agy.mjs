@@ -127,7 +127,11 @@ async function toolCall(session, name, args, options = {}) {
   }
   const fail = (text) => update(sessionId, { sessionUpdate: "tool_call_update", ...base, status: "failed", rawOutput: text, content: [{ type: "content", content: { type: "text", text } }] });
   if (decision?.decision === "deny") return fail(`tool call denied by pre-tool hook: ${decision.reason ?? ""}`);
-  const asks = decision?.decision === "force_ask" || (decision?.decision !== "auto_approve" && kind !== "read");
+  // agy's own policy (no hook, a failed hook, or the hook's no-opinion `allow`): reads and writes
+  // inside the workspace run unasked; anything else asks through request_permission.
+  const path = typeof args?.Path === "string" ? args.Path : undefined;
+  const ownPolicyRuns = kind === "read" || (kind === "edit" && path !== undefined && path.startsWith(`${session.cwd}/`));
+  const asks = decision?.decision === "force_ask" || (decision?.decision !== "auto_approve" && !ownPolicyRuns);
   if (asks) {
     const reply = await request("session/request_permission", {
       sessionId,

@@ -9,7 +9,8 @@
 import { connect } from "node:net";
 
 const DENY = (reason) => JSON.stringify({ decision: "deny", reason: `Cypher policy: ${reason}` });
-const DECISIONS = new Set(["auto_approve", "deny", "force_ask", "allow"]);
+// Never `allow` (agy's "no opinion", which runs workspace writes unasked): inside Cypher, Cypher decides.
+const DECISIONS = new Set(["auto_approve", "deny", "force_ask"]);
 // Under agy's own hook timeout (600 s in hooks.json): the judge may take minutes; the owner never waits here.
 const TIMEOUT_MS = Number(process.env.CYPHER_AGY_HOOK_TIMEOUT_MS || 590_000);
 
@@ -51,8 +52,7 @@ process.stdin.on("end", () => {
       return finish(DENY("the driver's answer is not JSON."));
     }
     socket.destroy();
-    // `allow` (defer to agy's own policy) only for a call the driver itself says is not its chat's
-    // business (a hook event other than PreToolUse); anything malformed is a deny.
+    // Anything but auto_approve / deny / force_ask (agy's `allow` included) is a deny.
     if (!reply || !DECISIONS.has(reply.decision)) return finish(DENY(reply?.error ? `the driver failed: ${reply.error}` : "no decision."));
     finish(JSON.stringify({ decision: reply.decision, ...(reply.reason ? { reason: String(reply.reason) } : {}) }));
   });

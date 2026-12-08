@@ -43,7 +43,7 @@ export const DRIVER_VERSION = "0.1.0";
 export const TESTED_AGY = ["1.5.25"];
 export const PLUGIN_NAME = "cypher-antigravity";
 /** The oldest installed plugin whose gate this driver trusts (the bundle's agy-plugin/plugin.json). */
-export const MIN_PLUGIN_VERSION = "1.0.0";
+export const MIN_PLUGIN_VERSION = "1.0.1";
 /** How long an interrupt waits for agy's cancelled reply before SIGTERM, then SIGKILL. */
 export const CANCEL_WAIT_MS = 5000;
 export const KILL_WAIT_MS = 2000;
@@ -103,10 +103,16 @@ export interface DriverDeps {
   acpFrame?(frame: any, direction: "in" | "out"): void;
   /** tools/checked-tools.ts `decideCommand` (tests without the bundle's npm tree pass their own). */
   decideCommand?: any;
+  /** One line per policy step (start state, every hook decision, every permission request, a call that ran undecided); stderr when left out. */
+  log?(line: string): void;
   /** Tests shorten the interrupt's waits. */
   cancelWaitMs?: number;
   killWaitMs?: number;
 }
+
+/** Why an agy chat does not start where Cypher's policy cannot enforce (permission control off, or no sandbox). */
+export const UNENFORCED =
+  "Antigravity chats need Cypher's permission control, which is off or cannot sandbox on this device: Cypher decides every Antigravity tool call. Turn it on in Settings → Permissions.";
 
 /** A newer-or-equal dotted version. */
 export function versionAtLeast(have: string, want: string): boolean {
@@ -166,11 +172,13 @@ export class Driver {
   private sessionId: string | undefined;
   private initResult: any;
   private permissionsMade: Permissions | undefined;
+  private permissionsReady = false;
   private tools: CypherTool<any, any>[] = [];
   private hookCalls = new Map<string, HookRecord>();
   private asks = new Map<string, { resolve: (labels: string[] | undefined) => void }>();
   private askSeq = 0;
   private agyCommands = new Set<string>(AGY_COMMANDS);
+  private log = (line: string): void => (this.deps.log ? this.deps.log(line) : void process.stderr.write(`agy-driver: ${line}\n`));
   private ownerServers: string[] = [];
   private closing = false;
   /** agy was stopped (interrupt fallback, exit, a sandbox change): the next send starts it again and resumes. */
@@ -237,8 +245,9 @@ export class Driver {
   }
 
   permissions(): Permissions {
-    if (!this.permissionsMade) {
-      this.permissionsMade = this.deps.permissions(this.config!);
+    if (!this.permissionsReady) {
+      this.permissionsReady = true;
+      this.permissionsMade ??= this.deps.permissions(this.config!);
       this.permissionsMade.useHost(this.chatHost!);
       this.permissionsMade.reload(this.config!.cwd, this.chatHost!.transcript() as never);
     }
@@ -301,6 +310,15 @@ export class Driver {
       this.deps.write({ type: "plugin", state: plugin.state, want: plugin.want });
       return;
     }
+    // Cypher decides every agy call (§Q3), so a chat whose policy cannot enforce on this device never
+    // starts agy: with permission control off (Settings → Permissions) or no sandbox here
+    // (`Permissions.status`), the library approves everything and the hook would approve every call
+    // unchecked, agy's own asks included (step 3a's live check: no ask at all, read-only ignored).
+    const made = this.deps.permissions(config);
+    const available = made.status?.available === true;
+    this.log(`policy: start chat=${this.deps.chatId ?? "-"} level=${made.level ?? "?"} enforcing=${made.enforcing === true} floorOnly=${made.floorOnly === true} available=${available}`);
+    if (!available) return this.failStart(UNENFORCED);
+    this.permissionsMade = made;
     this.config = config;
     this.ownerServers = Object.keys(config.mcpServers ?? {});
     this.chatHost = new ClaudeChatHost(() => this.conversation);
@@ -488,7 +506,19 @@ export class Driver {
    * tool runs subagents as child chats, R5).
    */
   async hook(input: any): Promise<{ decision: string; reason?: string }> {
-    if (input?.hookEventName && input.hookEventName !== "PreToolUse") return { decision: "allow" };
+    const answer = await this.hookDecision(input);
+    const call = input?.toolCall ?? {};
+    this.log(`policy: hook ${call.id ?? "-"} ${call.name ?? "-"} → ${answer.decision}${answer.reason ? ` (${answer.reason})` : ""}`);
+    return answer;
+  }
+
+  /**
+   * Inside Cypher the answer is always one of auto_approve / deny / force_ask, never agy's `allow`
+   * ("no opinion": agy's own policy, which runs workspace writes unasked).
+   */
+  private async hookDecision(input: any): Promise<{ decision: string; reason?: string }> {
+    // The plugin registers PreToolUse only: any other event is not one Cypher answers for.
+    if (input?.hookEventName && input.hookEventName !== "PreToolUse") return { decision: "deny", reason: `Cypher policy: unexpected hook event ${String(input.hookEventName)}.` };
     const conversation = String(input?.conversationId ?? "");
     const root = String(input?.rootConversationId ?? conversation);
     if (!this.sessions.has(conversation) && !this.sessions.has(root)) return { decision: "deny", reason: "Cypher policy: this agy session is not the chat's." };
@@ -563,6 +593,7 @@ export class Driver {
 
   /** agy ran a call the hook never decided: cancel the turn, warn, and refuse every call until the plugin is checked again. */
   private gateFailed(tool: string): void {
+    this.log(`policy: ${tool} ran with no Cypher decision → cancel`);
     this.broken = `Cypher policy: Antigravity ran ${tool} without a Cypher decision; nothing more runs in this chat until its plugin checks out.`;
     this.deps.write({ type: "event", event: { type: "notice", level: "warning", text: `Antigravity ran ${tool} without a Cypher decision; the turn was stopped.` } });
     if (this.sessionId) this.acp?.notify("session/cancel", { sessionId: this.sessionId });
@@ -590,10 +621,14 @@ export class Driver {
     const allow = pick(["allow_once"]) ?? pick(["allow_always"]);
     const reject = pick(["reject_once"]) ?? pick(["reject_always"]);
     const refuse = () => (reject ? { outcome: { outcome: "selected", optionId: reject } } : { outcome: { outcome: "cancelled" } });
-    if (!id || !this.policy?.has(id) || this.broken) return refuse();
+    if (!id || !this.policy?.has(id) || this.broken) {
+      this.log(`policy: request_permission ${id || "-"} → reject (${this.broken ? "gate broken" : "no Cypher decision recorded"})`);
+      return refuse();
+    }
     const verdict = await this.policy.canUseTool(String(call.name ?? ""), agyInput(call.args ?? call.rawInput), { toolUseID: id });
-    if (verdict.behavior === "allow" && allow) return { outcome: { outcome: "selected", optionId: allow } };
-    return refuse();
+    const allowed = verdict.behavior === "allow" && Boolean(allow);
+    this.log(`policy: request_permission ${id} → ${allowed ? "allow" : "reject"} (recorded)`);
+    return allowed ? { outcome: { outcome: "selected", optionId: allow } } : refuse();
   }
 
   /** agy's ask_question: one owner question per field, as ask_user's dialog (Other text supported). */
