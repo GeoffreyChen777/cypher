@@ -143,6 +143,7 @@ impl DocHost {
             e2e_cipher: Mutex::new(None),
             e2e_stubbed: AtomicBool::new(false),
             room_check: Arc::new(tokio::sync::Notify::new()),
+            room_slot: Mutex::new(None),
             _sub: sub,
         });
         {
@@ -227,6 +228,9 @@ impl DocHost {
                     }
                 }
             }
+            // This open's own doc ref goes before the join looks at the
+            // doc: held, it reads as a run writing into it (rooms.rs).
+            drop(doc);
             self.spawn_chat2_join(edge.clone(), &handle, chat2_cursor);
         }
         self.spawn_worker(chat_task(self.clone(), Arc::downgrade(&handle), changed_rx));
@@ -318,6 +322,7 @@ impl DocHost {
             e2e_cipher: Mutex::new(None),
             e2e_stubbed: AtomicBool::new(false),
             room_check: Arc::new(tokio::sync::Notify::new()),
+            room_slot: Mutex::new(None),
             _sub: sub,
         });
         {

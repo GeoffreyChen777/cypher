@@ -48,6 +48,7 @@ mod migration;
 mod open;
 mod owner_words;
 mod persist;
+mod rooms;
 mod topics;
 
 pub(crate) use owner_words::{ChatOrigin, plan_card};
@@ -222,6 +223,8 @@ struct DocHostInner {
     /// chat's room, keys and stub. Unset: every chat dials `chat2`.
     e2e: OnceLock<crate::e2e::E2e>,
     converter: Mutex<Option<crate::e2e::Converter>>,
+    /// How many chat rooms are joined at once (`rooms.rs`).
+    room_slots: Arc<rooms::RoomSlots>,
 }
 
 /// Device trust as the command plane uses it (the engine's `device_trust`
@@ -318,6 +321,9 @@ pub struct ChatDocHandle {
     /// it, docs/design/e2e-chats.md §9.3 step 4): the joined room's loop
     /// redials when the answer changed.
     room_check: Arc<tokio::sync::Notify>,
+    /// This chat's share of the room budget while its room is joined or
+    /// dialing (`rooms.rs`); taken back on eviction and purge.
+    room_slot: Mutex<Option<rooms::RoomSlot>>,
     /// Doc subscription (drop = unsubscribe) — bumps the change watch on every commit.
     _sub: loro::Subscription,
 }
@@ -356,6 +362,10 @@ impl ChatDocHandle {
         if let Some(chat2) = lock(&self.chat2).as_ref() {
             chat2.probe();
         }
+        // A join waiting for a room slot looks again: a watched chat
+        // never waits (rooms.rs). A joined room's loop just rechecks its
+        // room, which is unchanged.
+        self.room_check.notify_one();
         // Subscribe BEFORE the dirty check: a commit racing this attach then
         // sees a live receiver and publishes, instead of re-marking dirty
         // after our refresh and leaving the new watcher a cleared mirror.
@@ -570,6 +580,7 @@ impl DocHost {
                 command_trust: Mutex::new(None),
                 e2e: OnceLock::new(),
                 converter: Mutex::new(None),
+                room_slots: rooms::RoomSlots::new(),
             }),
         }
     }
@@ -907,6 +918,11 @@ impl DocHost {
     /// stream end; a racing writer keeps its orphaned doc until the run ends.
     pub fn purge_chat(&self, chat_id: &str) {
         let removed = lock(&self.inner.handles).remove(chat_id);
+        // Its room slot goes back now, even while a racing writer still
+        // holds the handle.
+        if let Some(handle) = &removed {
+            lock(&handle.room_slot).take();
+        }
         drop(removed);
         if let Err(err) = self.inner.store.delete_snapshot(chat_id) {
             tracing::warn!(chat = %chat_id, error = %err, "snapshot delete failed");
