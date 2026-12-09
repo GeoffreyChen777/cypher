@@ -1,4 +1,20 @@
 <!--
+2026-12-09, branch cypher/fd-burst: the entry below is for the next release
+(a 0.4.11 fix). Everything after it in this file is the draft written before
+0.4.11, which docs/releases/0.4.11.md superseded; whoever cuts the next
+release should drop that part.
+-->
+
+## Fixes
+
+- **Cypher starts again when you have hundreds of chats.** 0.4.11 connected
+  every chat to the server at startup, and with a few hundred chats the app
+  ran out of open files ("Too many open files"): the model list would not
+  load and the window could crash. Startup now connects only the chats that
+  need it, Cypher keeps at most 64 idle chats connected at once, and it
+  allows itself far more open files than before.
+
+<!--
 Draft for the release after 0.4.10 (branch cypher/runtime-refactor, docs/design/runtimes.md
 §13 phase 4, §15.13, §15.14, and refactor step 4's subagents, §15.15, §15.16). Rename to <version>.md when it is cut, and fill in the versions.
 Before it is cut: step 5's live run (docs/design/runtimes.md §15.11, §15.12's and §15.14's
