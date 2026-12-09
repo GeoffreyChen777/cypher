@@ -186,7 +186,7 @@ New file: `crates/engine/src/host/doc_host/rooms.rs`. Changes in `doc_host.rs`,
 
 ### Release note
 
-- Added at the top of `docs/releases/next.md` (commit below).
+- Added at the top of the release-notes draft, `next.md` (commit below); it became `docs/releases/0.4.12.md`.
 - That file was the leftover draft from **before** 0.4.11; 0.4.11 shipped
   with its own `docs/releases/0.4.11.md`.
 - I left the old draft as it was and added a comment saying whoever cuts the
@@ -376,7 +376,7 @@ Under EMFILE, origin/main logged roughly 100,000
 
 ## Where the brief was wrong
 
-- **"Add a short entry to `docs/releases/next.md` (create it if missing)".**
+- **"Add a short entry to `next.md` in `docs/releases/` (create it if missing)".**
   It was not missing, but it is the stale draft for the release after 0.4.10.
   0.4.11 shipped with its own `docs/releases/0.4.11.md` and nobody removed
   `next.md`. I added my entry on top, with a comment; the stale part should

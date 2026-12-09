@@ -1353,7 +1353,7 @@ stay (phase 4b, the next step).
     desktop). Older desktops never start the driver (their engine has no `claude-code` slot), so
     the driver itself does not need it raised; whether other Runtime changes on this branch do
     was not checked here (release checklist).
-  - The release notes draft says the same (`docs/releases/next.md`).
+  - The release-notes draft written before 0.4.11 said the same (that draft was dropped at 0.4.12).
 - **Tests.** Engine lib (registry units): `the_claude_slot_is_hidden_and_the_flag_persists`
   (default on, off persists, on again), `an_older_prefs_file_reads_as_the_default`,
   `the_flag_is_off_while_the_runtime_has_no_driver` (and on, without a restart, once the probe
