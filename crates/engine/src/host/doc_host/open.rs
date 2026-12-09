@@ -236,6 +236,46 @@ impl DocHost {
 }
 
 impl DocHost {
+    /// Read a chat's doc without opening it: the open handle's doc when
+    /// there is one, else a throwaway doc loaded from the stored snapshot
+    /// (base + deltas) and the outbox, as [`Self::open`] would load it.
+    /// Registers no handle, joins no room, starts no task and leaves the
+    /// warm-doc cache alone, so a pass over every chat (boot's goal
+    /// recovery) costs no socket per chat. `None` when this device stores
+    /// nothing for the chat, or only a pre-chat2 doc that an online open
+    /// would discard. Writes to the throwaway doc go nowhere: whoever finds
+    /// something to change opens the chat. Blocking (SQLite).
+    pub fn peek<T>(
+        &self,
+        chat_id: &str,
+        read: impl FnOnce(&SessionDoc) -> T,
+    ) -> Result<Option<T>, EngineError> {
+        let open = lock(&self.inner.handles).get(chat_id).cloned();
+        if let Some(handle) = open {
+            return Ok(Some(read(handle.doc())));
+        }
+        let raw = loro::LoroDoc::new();
+        let mut found = false;
+        if let Some(stored) = self.inner.store.load_doc(chat_id)? {
+            let discarded_on_open = stored.epoch < crate::host::chat2_host::CHAT2_DOC_EPOCH
+                && self.inner.config.edge.is_some();
+            if discarded_on_open {
+                return Ok(None);
+            }
+            persist::import_stored(&raw, &stored)?;
+            found = true;
+        }
+        for (_, bytes) in self.inner.store.load_outbox(chat_id)? {
+            raw.import(&bytes)
+                .map_err(|e| EngineError::Other(format!("outbox import failed: {e}")))?;
+            found = true;
+        }
+        if !found {
+            return Ok(None);
+        }
+        Ok(Some(read(&SessionDoc::from_doc(raw))))
+    }
+
     /// Open (or return) a temporary Side Chat doc: a FRESH
     /// in-memory [`SessionDoc`] with no snapshot load/save, no chat2/edge
     /// room, no maintenance and no LRU eviction — host-memory only until
