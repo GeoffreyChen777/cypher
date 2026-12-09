@@ -45,6 +45,15 @@ impl DocHost {
     /// doc opened (every `open()` touches it, including the one that queues
     /// a command), watched or given a live writer meanwhile stays.
     pub(super) fn evict_over_budget(&self) {
+        self.evict(false);
+    }
+
+    /// The eviction pass. With `for_rooms` (a join waits for a room slot,
+    /// `rooms.rs`) it also runs while the room budget is full, and then
+    /// evicts only docs that hold a room: an idle doc without one frees
+    /// nothing. The same guards hold either way: never a doc touched in the
+    /// last [`EVICT_MIN_IDLE_MS`], never a pinned one.
+    pub(super) fn evict(&self, for_rooms: bool) {
         let mut by_age: Vec<(i64, Arc<ChatDocHandle>)> = lock(&self.inner.handles)
             .values()
             .map(|h| (h.last_access.load(Ordering::Relaxed), h.clone()))
@@ -55,8 +64,13 @@ impl DocHost {
                 // Sorted oldest-first: everything after this is younger.
                 return;
             }
-            if !self.over_budget() {
+            let over = self.over_budget();
+            let rooms_short = for_rooms && self.inner.room_slots.full();
+            if !over && !rooms_short {
                 return;
+            }
+            if !over && lock(&candidate.room_slot).is_none() {
+                continue;
             }
             if candidate.ephemeral.load(Ordering::Acquire) || self.pinned(&candidate) {
                 continue;
@@ -75,6 +89,9 @@ impl DocHost {
                 }
             };
             if let Some(handle) = evicted {
+                // Its room slot goes back now: the next look at the budget
+                // (this pass's, a waiting join's) sees it free.
+                lock(&handle.room_slot).take();
                 // Final flush outside the map lock; ≤1s of changes could be
                 // pending in the snapshot debounce.
                 self.save_snapshot(&handle);
@@ -111,8 +128,8 @@ impl DocHost {
 
     /// Whether `handle` must stay open. Called without the `handles` lock
     /// and never takes it: the doc is read through `handle`, never through
-    /// `open()`.
-    fn pinned(&self, handle: &ChatDocHandle) -> bool {
+    /// `open()`. Also what makes a join urgent for the room budget.
+    pub(super) fn pinned(&self, handle: &ChatDocHandle) -> bool {
         if in_use(handle) {
             return true;
         }

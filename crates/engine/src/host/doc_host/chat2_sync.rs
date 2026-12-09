@@ -84,25 +84,32 @@ impl DocHost {
         }
         let preview = handle.preview.get().cloned();
         let chat = handle.chat_id.clone();
-        let doc = handle.doc.clone();
         let store = self.inner.store.clone();
-        let persister = handle.persister.clone();
+        // The sink holds only a Weak doc ref (a strong one made every chat2
+        // handle read as perma-pinned — LRU eviction dead). Built here, so
+        // the task never holds the doc either: a strong ref waiting for the
+        // task's first poll read as a live writer and made an idle join
+        // urgent to the room budget (rooms.rs).
+        let sink = Arc::new(
+            crate::host::chat2_host::EngineChatSink::new(&handle.doc, store.clone(), chat.clone())
+                .with_persister(handle.persister.clone())
+                .with_preview(preview),
+        );
         let http = self.inner.http.get().clone();
         let device = self.inner.config.device_id.clone();
         let weak = Arc::downgrade(handle);
+        let slot_check = handle.room_check.clone();
         let host = self.clone();
         let mut token_changes = edge.token_changes();
         let _ = cursor; // the room's own cursor is read per dial (§5.3)
+        // A room held without a client (a failed dial, a locked chat, signed
+        // out) gives its slot back.
+        let release_slot = |weak: &Weak<ChatDocHandle>| {
+            if let Some(handle) = weak.upgrade() {
+                lock(&handle.room_slot).take();
+            }
+        };
         self.spawn_worker(async move {
-            let sink = Arc::new(
-                crate::host::chat2_host::EngineChatSink::new(&doc, store.clone(), chat.clone())
-                    .with_persister(persister)
-                    .with_preview(preview),
-            );
-            // The sink holds only a Weak doc ref (a strong one made every
-            // chat2 handle read as perma-pinned — LRU eviction dead); this
-            // task's own strong ref dies when the join resolves.
-            drop(doc);
             let mut wake = cypher_net::wake::subscribe();
             let mut backoff = crate::host::workspace_host::JOIN_RETRY_BASE;
             'dial: loop {
@@ -120,6 +127,7 @@ impl DocHost {
                     ChatRoom::Locked => {
                         // Encrypted, but no key on this device yet: wait for
                         // the key ring (or a registry change) and look again.
+                        release_slot(&weak);
                         tracing::info!(chat = %chat, "e2e: no key for this encrypted chat yet; waiting");
                         let mut keys = host.e2e().map(|e2e| e2e.keyring.watch());
                         tokio::select! {
@@ -135,6 +143,12 @@ impl DocHost {
                         continue 'dial;
                     }
                 };
+                // A room slot before the dial (rooms.rs): a chat nobody is
+                // watching or running waits while the budget is full, and
+                // keeps working locally meanwhile.
+                if !host.wait_room_slot(&weak, &slot_check).await {
+                    return; // evicted or purged while waiting
+                }
                 let cursor = match store.switch_cursor_room(&chat, room_name) {
                     Ok(cursor) => cursor,
                     Err(err) => {
@@ -197,6 +211,7 @@ impl DocHost {
                 match dial {
                     Ok(Ok(client)) => {
                         if edge.bearer().await.is_none() {
+                            release_slot(&weak);
                             return;
                         }
                         let Some(handle) = weak.upgrade() else {
@@ -314,7 +329,10 @@ impl DocHost {
                             tokio::select! {
                                 event = lifecycle_events.recv() => match event {
                                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                        release_slot(&weak);
+                                        return;
+                                    }
                                 },
                                 _ = refresh.tick(), if cipher.is_some() => {
                                     if let Some(cipher) = &cipher {
@@ -369,6 +387,7 @@ impl DocHost {
                                         if let Some(handle) = weak.upgrade() {
                                             lock(&handle.chat2).take();
                                             lock(&handle.chat2_local_sub).take();
+                                            lock(&handle.room_slot).take();
                                         }
                                         tracing::info!(chat = %chat,
                                             "chat2 credentials removed; leaving room");
@@ -379,11 +398,13 @@ impl DocHost {
                         }
                     }
                     Ok(Err(err)) => {
+                        release_slot(&weak);
                         tracing::warn!(chat = %chat, error = %err,
                             backoff_ms = backoff.as_millis() as u64,
                             "chat2 join failed; retrying");
                     }
                     Err(_) => {
+                        release_slot(&weak);
                         tracing::warn!(chat = %chat,
                             backoff_ms = backoff.as_millis() as u64,
                             "chat2 join timed out; retrying");
