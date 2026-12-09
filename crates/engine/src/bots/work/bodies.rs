@@ -166,10 +166,29 @@ impl Bots {
             }
         };
         let mut removed = 0;
+        // Any row of the id counts, even one this engine can't decode.
+        let has_row = |id: &str| {
+            ws.record::<serde_json::Value>(p::KIND_BOT_WORK, id)
+                .is_some()
+        };
         for bot in bots
             .iter()
             .filter(|bot| bot.host_device_id == self.device_id())
         {
+            // Looked at without opening (an open joins the chat's room);
+            // opened only when there is something to remove.
+            let found = match self.inner.doc_host.peek(&bot.chat_id, |doc| {
+                orphans(&doc.plan_bodies(), has_row, now_ms)
+            }) {
+                Ok(found) => found.unwrap_or_default(),
+                Err(err) => {
+                    tracing::warn!(bot = %bot.id, error = %err, "plan body cleanup: chat unreadable");
+                    continue;
+                }
+            };
+            if found.is_empty() {
+                continue;
+            }
             let handle = match self.inner.doc_host.open(&bot.chat_id) {
                 Ok(handle) => handle,
                 Err(err) => {
@@ -177,16 +196,7 @@ impl Bots {
                     continue;
                 }
             };
-            let bodies = handle.doc().plan_bodies();
-            if bodies.is_empty() {
-                continue;
-            }
-            // Any row of the id counts, even one this engine can't decode.
-            let has_row = |id: &str| {
-                ws.record::<serde_json::Value>(p::KIND_BOT_WORK, id)
-                    .is_some()
-            };
-            for id in orphans(&bodies, has_row, now_ms) {
+            for id in found {
                 match handle.doc().delete_plan_body(&id) {
                     Ok(true) => removed += 1,
                     Ok(false) => {}
