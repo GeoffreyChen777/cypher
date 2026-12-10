@@ -532,6 +532,56 @@ impl Pickers {
             .into_any_element()
     }
 
+    /// The note under Antigravity's rows when the host's permission control
+    /// can't enforce: neutral ink, and the way to turn it on.
+    fn agy_control_row(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let line = self.agy_control_line(cx)?;
+        let target_device = self
+            .space_target(cx)
+            .or_else(|| self.state.read(cx).local_device_id.clone())?;
+        Some(
+            div()
+                .id("model-agy-permission-control")
+                .debug_selector(|| "model-agy-permission-control".into())
+                .flex_none()
+                .mx(px(6.0))
+                .mb(px(6.0))
+                .px(px(8.0))
+                .py(px(6.0))
+                .flex()
+                .items_start()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(11.5))
+                        .line_height(px(16.0))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(line)),
+                )
+                .child(
+                    div()
+                        .id("model-open-permissions")
+                        .debug_selector(|| "model-open-permissions".into())
+                        .flex_none()
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .line_height(px(16.0))
+                        .text_color(theme.text)
+                        .hover(|s| s.opacity(0.75))
+                        .child("Open Permissions")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.close(cx);
+                            cx.emit(PickerEvent::OpenPermissionSettings {
+                                target_device: target_device.clone(),
+                            });
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// An Antigravity chat whose host lists no agy models.
     fn agy_unavailable_row(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let state = self.state.read(cx);
@@ -853,6 +903,16 @@ impl Pickers {
                     .child(popover::menu_heading(&theme, &name))
             });
 
+        // Under Antigravity's list: its chats can't start while the host's
+        // permission control is off (said before the first send). Said once:
+        // a chat already on agy says it in its composer instead.
+        let agy_control = (!searching
+            && !favorites_view
+            && effective != Some(HarnessId::Antigravity)
+            && viewed_provider.as_deref() == Some(ANTIGRAVITY_PROVIDER))
+        .then(|| self.agy_control_row(&theme, cx))
+        .flatten();
+
         // ── rail: icons only — the favorites star, then one mark per
         //    provider. Hidden while a search is live.
         let rail: Option<AnyElement> = (!searching).then(|| {
@@ -897,7 +957,8 @@ impl Pickers {
                         .track_scroll(&model_scroll)
                         .children(list_children),
                 ),
-            );
+            )
+            .children(agy_control);
 
         div()
             .h(px(MODEL_POPOVER_HEIGHT))

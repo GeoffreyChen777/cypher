@@ -46,6 +46,26 @@ pub struct AgyStatus {
     pub sign_in_command: Option<Vec<String>>,
     /// What the last action or probe reported, if it failed.
     pub error: Option<String>,
+    /// Whether agy chats can start here at all ([`permission_control`]):
+    /// `on`, `off` or `unavailable`; `None` when this device has no Pi
+    /// Runtime to ask. Clients say so before the first send.
+    #[serde(default)]
+    pub permission_control: Option<String>,
+}
+
+/// The precondition the agy driver enforces before it starts agy
+/// (pi-runtime/agy-driver/driver.ts `start`: `permissions.status.available`):
+/// Cypher's permission control must be on (`permissions.json` `enabled`)
+/// and able to sandbox here (`landstrip doctor`). `off` when it is off,
+/// `unavailable` when it is on but can't enforce, else `on`.
+pub fn permission_control(snapshot: &crate::pi::permissions::PiPermissionSnapshot) -> &'static str {
+    if !snapshot.settings.enabled {
+        "off"
+    } else if !(snapshot.status.installed && snapshot.status.sandbox_available) {
+        "unavailable"
+    } else {
+        "on"
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -77,6 +97,17 @@ async fn status(rpc: &EngineRpc) -> AgyStatus {
         Some(path) => detect::agy_version(path).await,
         None => None,
     };
+    // `landstrip doctor` spawns a process: off the runtime threads.
+    let control = match rpc.pi_runtime() {
+        Ok(runtime) => {
+            let paths = runtime.paths().clone();
+            crate::util::off_runtime(move || crate::pi::permissions::load(&paths))
+                .await
+                .ok()
+                .map(|snapshot| permission_control(&snapshot).to_owned())
+        }
+        Err(_) => None,
+    };
     let plugin = detect::home_dir().map(|home| {
         detect::plugin_status(
             &home,
@@ -105,6 +136,7 @@ async fn status(rpc: &EngineRpc) -> AgyStatus {
             .as_ref()
             .map(|p| vec![p.display().to_string(), "acp".into(), "--login".into()]),
         error: None,
+        permission_control: control,
     }
 }
 
@@ -208,6 +240,39 @@ pub(super) async fn sign_out(rpc: &EngineRpc) -> Result<RpcReply, RpcError> {
 mod tests {
     use super::*;
 
+    /// agy chats start only where the policy can enforce (the driver's
+    /// rule): the status says which way that falls, before any send.
+    #[test]
+    fn permission_control_follows_the_drivers_start_rule() {
+        use crate::pi::permissions::{
+            PiPermissionSettings, PiPermissionSnapshot, PiPermissionStatus,
+        };
+        let snapshot = |enabled: bool, installed: bool, sandbox: bool| PiPermissionSnapshot {
+            settings: PiPermissionSettings {
+                enabled,
+                ..Default::default()
+            },
+            status: PiPermissionStatus {
+                installed,
+                sandbox_available: sandbox,
+                implementation: None,
+                error: None,
+            },
+            unreadable: false,
+        };
+        assert_eq!(permission_control(&snapshot(false, true, true)), "off");
+        assert_eq!(permission_control(&snapshot(false, false, false)), "off");
+        assert_eq!(
+            permission_control(&snapshot(true, true, false)),
+            "unavailable"
+        );
+        assert_eq!(
+            permission_control(&snapshot(true, false, false)),
+            "unavailable"
+        );
+        assert_eq!(permission_control(&snapshot(true, true, true)), "on");
+    }
+
     #[test]
     fn a_probe_answer_folds_into_the_status() {
         let mut status = AgyStatus::default();
@@ -261,6 +326,7 @@ mod tests {
             "methods",
             "signInCommand",
             "error",
+            "permissionControl",
         ] {
             assert!(wire.get(key).is_some(), "{key}");
         }

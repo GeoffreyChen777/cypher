@@ -135,6 +135,7 @@ impl SideChatPanel {
                 // Settings navigation is emitted only by the main composer.
                 ComposerEvent::OpenProviders { .. }
                 | ComposerEvent::OpenAgentSettings { .. }
+                | ComposerEvent::OpenPermissionSettings { .. }
                 | ComposerEvent::OpenGithubSettings { .. }
                 | ComposerEvent::OpenMemory { .. } => {}
                 ComposerEvent::Sent {

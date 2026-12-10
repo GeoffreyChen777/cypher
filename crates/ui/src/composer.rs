@@ -64,6 +64,11 @@ pub enum ComposerEvent {
     OpenAgentSettings {
         target_device: String,
     },
+    /// Settings → Permissions on that device: its Antigravity chats start
+    /// only while permission control is on there.
+    OpenPermissionSettings {
+        target_device: String,
+    },
     /// Settings → GitHub for the device that answers this project's `#`
     /// lookups.
     OpenGithubSettings {
@@ -994,6 +999,11 @@ impl Composer {
         let picker_events = cx.subscribe(&pickers, |_: &mut Self, _, event, cx| match event {
             crate::pickers::PickerEvent::OpenAgentSettings { target_device } => {
                 cx.emit(ComposerEvent::OpenAgentSettings {
+                    target_device: target_device.clone(),
+                });
+            }
+            crate::pickers::PickerEvent::OpenPermissionSettings { target_device } => {
+                cx.emit(ComposerEvent::OpenPermissionSettings {
                     target_device: target_device.clone(),
                 });
             }

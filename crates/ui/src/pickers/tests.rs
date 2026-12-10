@@ -65,8 +65,9 @@ fn missing_runtime_button_keeps_the_chat_device_and_refresh_clears_errors(
     let captured = emitted.clone();
     let _subscription = cx.update(|cx| {
         cx.subscribe(&pickers, move |_, event, _| {
-            let PickerEvent::OpenAgentSettings { target_device } = event;
-            *captured.borrow_mut() = Some(target_device.clone());
+            if let PickerEvent::OpenAgentSettings { target_device } = event {
+                *captured.borrow_mut() = Some(target_device.clone());
+            }
         })
     });
     let window = cx.open_window(gpui::size(px(600.0), px(400.0)), |_, _| {

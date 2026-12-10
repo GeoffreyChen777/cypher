@@ -73,7 +73,14 @@ pub fn bump_harness_catalog(cx: &mut App) {
 
 #[derive(Clone)]
 pub enum PickerEvent {
-    OpenAgentSettings { target_device: String },
+    OpenAgentSettings {
+        target_device: String,
+    },
+    /// Settings → Permissions on that device (its Antigravity chats need
+    /// permission control on).
+    OpenPermissionSettings {
+        target_device: String,
+    },
 }
 
 impl gpui::EventEmitter<PickerEvent> for Pickers {}
@@ -244,6 +251,10 @@ pub struct Pickers {
     models: HashMap<HarnessId, Loadable<Vec<Model>>>,
     /// Failed catalog loads and when each may run again on its own.
     retries: loads::CatalogRetries,
+    /// The catalog host's `AgyStatus.permissionControl` (by the target it
+    /// was asked of), fetched when its Antigravity rows load: the picker and
+    /// the composer say before the first send that agy chats can't start.
+    agy_control: Option<(Option<String>, String)>,
     model_generation: u64,
     catalog_owner: Option<String>,
     refs: Loadable<Vec<RepoRef>>,
@@ -394,6 +405,7 @@ impl Pickers {
             harnesses: Loadable::Idle,
             models: HashMap::new(),
             retries: loads::CatalogRetries::default(),
+            agy_control: None,
             model_generation: 0,
             catalog_owner: None,
             refs: Loadable::Idle,

@@ -252,6 +252,72 @@ impl Pickers {
         }
     }
 
+    /// Ask the catalog host whether its Antigravity chats can start
+    /// (`GetAntigravityStatus`, no probe: files and `landstrip doctor`).
+    /// A failed ask says nothing.
+    fn load_agy_control(&mut self, cx: &mut Context<Self>) {
+        let Some(engine) = self.engine(cx) else {
+            return;
+        };
+        let target = self.space_target(cx);
+        cx.spawn(async move |this, cx| {
+            let mut params = serde_json::Map::new();
+            if let Some(target) = &target {
+                params.insert(
+                    "targetDeviceId".into(),
+                    serde_json::Value::String(target.clone()),
+                );
+            }
+            let result = engine
+                .client()
+                .call(
+                    methods::GET_ANTIGRAVITY_STATUS,
+                    serde_json::Value::Object(params),
+                )
+                .await;
+            let control = result.ok().and_then(|value| {
+                value
+                    .get("permissionControl")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            });
+            this.update(cx, |pickers, cx| {
+                let next = control.map(|control| (target, control));
+                if pickers.agy_control != next {
+                    pickers.agy_control = next;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Why the catalog host's Antigravity chats can't start yet
+    /// ([`crate::settings::antigravity::control_line`]), for its current
+    /// target only.
+    pub fn agy_control_line(&self, cx: &App) -> Option<&'static str> {
+        let (target, control) = self.agy_control.as_ref()?;
+        if *target != self.space_target(cx) {
+            return None;
+        }
+        crate::settings::antigravity::control_line(Some(control))
+    }
+
+    /// The composer's line: [`Self::agy_control_line`] while the chat (or
+    /// the pick waiting for its send) is on Antigravity, with the device
+    /// whose Settings → Permissions turns it on.
+    pub fn agy_send_blocker(&self, cx: &App) -> Option<(&'static str, String)> {
+        if self.effective_harness(cx) != Some(HarnessId::Antigravity) {
+            return None;
+        }
+        let line = self.agy_control_line(cx)?;
+        let device = self
+            .space_target(cx)
+            .or_else(|| self.state.read(cx).local_device_id.clone())?;
+        Some((line, device))
+    }
+
     fn load_models(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
         let Some(engine) = self.engine(cx) else {
             return;
@@ -330,6 +396,11 @@ impl Pickers {
                             );
                         });
                     }
+                }
+                if harness == HarnessId::Antigravity
+                    && matches!(&loaded, Loadable::Ready(models) if !models.is_empty())
+                {
+                    pickers.load_agy_control(cx);
                 }
                 let previous = pickers.store_models(harness, loaded);
                 // A list that landed while its popover is open re-anchors the

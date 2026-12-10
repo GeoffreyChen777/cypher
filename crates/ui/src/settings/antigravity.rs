@@ -48,6 +48,27 @@ pub struct AgyStatus {
     pub sign_in_command: Option<Vec<String>>,
     #[serde(default)]
     pub error: Option<String>,
+    /// `on` | `off` | `unavailable`: whether agy chats can start here at
+    /// all (the host's permission control); `None` from an older host.
+    #[serde(default)]
+    pub permission_control: Option<String>,
+}
+
+/// Why this device's Antigravity chats can't start yet, said before the
+/// first send (the driver refuses every agy start while Cypher's permission
+/// control can't enforce; fail-closed): `None` when it can, or the host
+/// doesn't say. The phone says the same (HarnessCatalog.swift
+/// `antigravityControlNote`).
+pub fn control_line(permission_control: Option<&str>) -> Option<&'static str> {
+    match permission_control {
+        Some("off") => Some(
+            "Antigravity chats start only while permission control is on: Cypher decides every Antigravity tool call.",
+        ),
+        Some("unavailable") => Some(
+            "Antigravity chats can\u{2019}t start on this device: its permission control can\u{2019}t sandbox here.",
+        ),
+        _ => None,
+    }
 }
 
 /// How the install line reads: the detected binary, or how to get it.
@@ -465,6 +486,30 @@ impl Render for AntigravityControl {
                 )),
             };
             card = card.child(account);
+            // Said once, here, before any send: the way to turn it on is
+            // Settings → Permissions for this same device.
+            if let Some(line) = control_line(status.permission_control.as_deref()) {
+                card = card.child(
+                    Self::row(&theme)
+                        .id("agy-permission-control")
+                        .debug_selector(|| "agy-permission-control".into())
+                        .child(Self::line(&theme, "Permission control", line.into()))
+                        .child(
+                            widgets::ghost_action(&theme)
+                                .id("agy-open-permissions")
+                                .debug_selector(|| "agy-open-permissions".into())
+                                .text_color(theme.text)
+                                .hover(|s| widgets::ghost_hover(&theme, s))
+                                .child("Open Permissions")
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(
+                                        Box::new(crate::shell::menus::OpenPermissionSettings),
+                                        cx,
+                                    )
+                                }),
+                        ),
+                );
+            }
         }
         card.children(self.sign_in_hint.clone().map(|hint| {
             div()
@@ -525,6 +570,31 @@ mod tests {
         assert!(install_line(&s).contains("brew install --cask antigravity"));
         let s = status(serde_json::json!({"version": "1.4.0", "supported": false}));
         assert!(install_line(&s).starts_with("1.4.0 is older"));
+    }
+
+    /// agy chats can't start while permission control is off or can't
+    /// sandbox: the page says so (once) before any send; nothing when it is
+    /// on or an older host doesn't say.
+    #[test]
+    fn the_permission_control_line_shows_only_when_agy_cant_start() {
+        let s = status(serde_json::json!({"permissionControl": "off"}));
+        assert_eq!(
+            control_line(s.permission_control.as_deref()),
+            Some(
+                "Antigravity chats start only while permission control is on: Cypher decides every Antigravity tool call."
+            )
+        );
+        assert!(
+            control_line(Some("unavailable"))
+                .is_some_and(|line| line.contains("can\u{2019}t sandbox here"))
+        );
+        assert_eq!(control_line(Some("on")), None);
+        let old_host = status(serde_json::json!({}));
+        assert_eq!(old_host.permission_control, None);
+        assert_eq!(control_line(old_host.permission_control.as_deref()), None);
+        // The tier as the host now reports it (its name).
+        let s = status(serde_json::json!({"signedIn": true, "tier": "Antigravity Starter Quota"}));
+        assert_eq!(account_line(&s), "Signed in · Antigravity Starter Quota");
     }
 
     #[test]
