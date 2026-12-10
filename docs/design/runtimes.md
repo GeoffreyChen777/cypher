@@ -1900,3 +1900,60 @@ project's `~/.claude/projects/-Users-administrator--cypher-development-runtime-r
 `/private/tmp/claude-501/`, the published Artifact (deleted by the chat, asked), the local Edge's
 state (`apps/edge/.wrangler`) and its `node_modules` symlink, the earlier steps' `package-step*`,
 and this step's intermediate Runtime stages and copies.
+
+## 16. Runs refused at start; Antigravity's permission-control precondition (2026-12-10)
+
+Antigravity fixes, step 3 (branch `cypher/antigravity-fixes`). Antigravity's own design is
+`docs/design/antigravity.md`; this section records the runtime-wide rules this step added.
+
+### 16.1 A run refused before any turn began keeps its steers (N3)
+
+A run that ends **errored before any turn began** — no `SessionStarted`, no `Steered` boundary,
+no agent output, only an `Error`, a `Notice` and its errored `Done` (projections and the
+command list a runtime announces on launch don't count; `run_task.rs` `begins_turn`) — does
+**not** re-dispatch the steers it took in while starting. This covers every runtime's
+configuration or precondition refusal: Antigravity while permission control can't enforce, a
+signed-out runtime, a missing or stale plugin, a peer run refused by the agy driver.
+
+Why: the exit drain re-dispatched each orphaned steer as a fresh turn; the first re-dispatch was
+refused the same way and took the remaining steers in as *its* steers, which it orphaned in turn.
+Live (step 4, permission control off): ten re-dispatches and eight identical error cards in four
+seconds. Now the steers' messages stay in the chat above the one refusal, the chat ends Errored,
+and the owner resends once the cause is fixed.
+
+The engine can't tell a precondition refusal from a child that crashed before it started: both
+arrive as `Error` + `Done {errored}` with no `SessionStarted`. Both are treated alike. A transient
+pre-start crash is what the startup retry (`try_startup_retry`, once, resume kept) is for; its
+queued steers are no longer re-dispatched on their own. A run that started and then died mid-turn
+still re-dispatches every steer it never confirmed (`turns::refused_start` tests both sides).
+
+### 16.2 Antigravity says before the first send that it needs permission control
+
+The agy driver refuses to start agy while Cypher's policy can't enforce (fail-closed:
+`permissions.json` `enabled` and a working `landstrip doctor`). `GetAntigravityStatus` now
+reports that precondition as `permissionControl`: `on`, `off` or `unavailable` (on, but no
+sandbox here); absent from an older host, which clients read as "say nothing". The engine computes
+it from the same two facts the driver checks (`rpc/antigravity.rs` `permission_control`).
+
+Clients say it once, in neutral ink, with the way to turn it on (Settings → Permissions for that
+device), using the same text (desktop `settings::antigravity::control_line`, iOS
+`HarnessCatalog.antigravityControlNote`):
+
+| where | desktop | iOS |
+|---|---|---|
+| Settings → Agents → Antigravity | a "Permission control" row + Open Permissions | — (the phone has no Antigravity settings; §Q7) |
+| a chat on agy, or a pick onto agy | a status line above the composer + Open Permissions | a line above the composer + Permissions (new chats too) |
+| the picker's Antigravity group | a line under the list, only for a chat not yet on agy | a line under the group, likewise |
+
+The picker and the composer each fetch the status (no probe: files and `landstrip doctor`) when
+the host's Antigravity rows load; the phone asks through the relay (`GetAntigravityStatus` is
+forwardable and carries no chat content).
+
+### 16.3 The tier
+
+agy 1.5.25 sends the account tier with `session/new` as `_meta.antigravity.tier = {name, id,
+upgradeUri}`, and the driver forwards that object as `agyModels.tier`. Rust read it only as a
+string, so `AgyStatus.tier` was null on every real agy (the vector row and the fake agy both
+used the string `"free-tier"`, so no test noticed). `agy::agy_tier` reads both forms. Settings
+shows the name ("Signed in · Antigravity Starter Quota"); model rows keep the id
+("Antigravity · free-tier"), which is the phone's picker detail.
