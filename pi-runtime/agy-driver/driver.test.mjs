@@ -13,7 +13,7 @@ import { basename, dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { Driver, pluginState, thoughtLevel, acpServers, UNENFORCED } from "./driver.ts";
+import { Driver, pluginState, thoughtLevel, acpServers, hookBudget, UNENFORCED } from "./driver.ts";
 import { chatPermissions } from "../claude-driver/claude-host.ts";
 import { Permissions } from "../policy/core.ts";
 import { levelFile } from "../policy/level.ts";
@@ -233,7 +233,7 @@ test("hook deny: the call never runs; agy's prefix is stripped from the reason",
   await h.close();
 });
 
-test("owner question (force_ask): policyAsk, the owner allows, agy's request_permission is answered allow", async () => {
+test("owner question: the hook waits for the owner; Allow once is the hook's auto_approve (agy asks nothing more) and the call runs", async () => {
   const h = harness();
   await h.start();
   await h.send('tool write_file {"Path":"/w/ask.txt","Content":"hi\\n"}');
@@ -245,22 +245,82 @@ test("owner question (force_ask): policyAsk, the owner allows, agy's request_per
   assert.equal(ask.toolUseId, ask.questions[0].permission.toolCallId);
   await h.answer(ask.requestId, "Allow once");
   await h.done();
-  assert.equal(h.acp().find((entry) => entry.hook).hook.decision.decision, "force_ask");
-  assert.equal(h.acp().find((entry) => entry.permission).permission.reply.outcome.optionId, "allow");
+  assert.equal(h.acp().find((entry) => entry.hook).hook.decision.decision, "auto_approve");
+  assert.ok(!h.acp().some((entry) => entry.out?.method === "session/request_permission"), "agy asked nothing more");
   assert.deepEqual(ran(h), ["write_file"]);
+  assert.deepEqual(h.events("toolResult")[0].permission, { outcome: "allowed", scope: "once" });
   await h.close();
 });
 
-test("owner question denied: agy's request_permission is answered deny and nothing runs", async () => {
+// N2 (antigravity-report.md): a rejected session/request_permission is agy's "user rejected this step"
+// (binary: policyguardian.IsStepUserRejected) and ends agy's turn with no model text; a hook deny only
+// fails the call and its reason reaches the model, which goes on. The fake agy ends a turn on a reject.
+test("N2: the owner's Deny is a hook deny with the policy's reason; agy's turn goes on and nothing ran", async () => {
   const h = harness();
   await h.start();
-  await h.send('tool run_command {"CommandLine":"owner push","toolSummary":"Push"}');
+  await h.send('tool run_command {"CommandLine":"owner push","toolSummary":"Push"}\nsay The owner said no, so I stopped there.');
   const ask = await h.until((line) => line.type === "policyAsk", "policyAsk");
   assert.equal(ask.questions[0].permission.kind, "escalate");
   await h.answer(ask.requestId, "Deny");
   await h.done();
-  assert.equal(h.acp().find((entry) => entry.permission).permission.reply.outcome.optionId, "deny");
+  assert.deepEqual(h.acp().find((entry) => entry.hook).hook.decision, { decision: "deny", reason: "Permission denied by the owner." });
+  assert.ok(!h.acp().some((entry) => entry.out?.method === "session/request_permission"), "no rejected request_permission");
   assert.deepEqual(ran(h), []);
+  const result = h.events("toolResult")[0];
+  assert.equal(result.isError, true);
+  assert.equal(result.output, "Permission denied by the owner.");
+  assert.deepEqual(h.events("textDelta").map((event) => event.text), ["The owner said no, so I stopped there."]);
+  assert.equal(h.events("done")[0].status, "completed");
+  await h.close();
+});
+
+test("N2: an owner who does not answer within the plugin's hook timeout: the question is withdrawn and the hook denies (fail closed), the turn goes on", async () => {
+  // agy kills a hook after hooks.json's `timeout`; the driver reads it from the installed plugin and answers first.
+  const short = join(scratch, "plugins-short");
+  mkdirSync(join(short, "cypher-antigravity"), { recursive: true });
+  cpSync(join(PLUGIN, "plugin.json"), join(short, "cypher-antigravity", "plugin.json"));
+  const hooks = JSON.parse(readFileSync(join(PLUGIN, "hooks.json"), "utf8"));
+  hooks["cypher-gate"].PreToolUse[0].hooks[0].timeout = 2;
+  writeFileSync(join(short, "cypher-antigravity", "hooks.json"), JSON.stringify(hooks));
+  const h = harness({ pluginsDir: short, env: { FAKE_AGY_HOOK_TIMEOUT_MS: "2000" } });
+  await h.start();
+  await h.send('tool run_command {"CommandLine":"owner push"}\nsay went on');
+  const ask = await h.until((line) => line.type === "policyAsk", "policyAsk");
+  await h.until((line) => line.type === "askWithdrawn" && line.requestId === ask.requestId, "askWithdrawn", 5000);
+  await h.done();
+  const decision = h.acp().find((entry) => entry.hook).hook.decision;
+  assert.equal(decision.decision, "deny");
+  assert.match(decision.reason, /did not answer/);
+  assert.deepEqual(ran(h), []);
+  assert.deepEqual(h.events("textDelta").map((event) => event.text), ["went on"]);
+  await h.close();
+});
+
+test("N2: the hook budget comes from the installed plugin's hooks.json (the bundle's: 24 h); none → plugin 1.0.1's 600 s; the bridge answers before agy's timeout, the owner question ends before the bridge", () => {
+  const bundle = join(scratch, "plugins-bundle");
+  mkdirSync(join(bundle, "cypher-antigravity"), { recursive: true });
+  cpSync(join(PLUGIN, "hooks.json"), join(bundle, "cypher-antigravity", "hooks.json"));
+  const long = hookBudget(bundle);
+  assert.equal(long.timeoutS, 86400);
+  assert.ok(long.ownerMs < long.bridgeMs && long.bridgeMs < 86400_000, JSON.stringify(long));
+  const old = hookBudget(join(scratch, "no-such-plugins"));
+  assert.equal(old.timeoutS, 600);
+  assert.ok(old.ownerMs < old.bridgeMs && old.bridgeMs < 600_000, JSON.stringify(old));
+});
+
+test("N2: the hook's connection closing (agy killed the hook) withdraws the owner's question; the call stays denied", async () => {
+  const h = harness();
+  await h.start();
+  const sessionId = (await h.until((line) => line.event?.type === "sessionStarted", "started")).event.sessionId;
+  const stdin = { hookEventName: "PreToolUse", conversationId: sessionId, rootConversationId: sessionId, toolCall: { id: "call_k1", name: "run_command", args: { CommandLine: "owner push" } } };
+  const child = spawn(process.execPath, [HOOK], { env: { ...process.env, CYPHER_AGY_SOCKET: h.driver.socketPath }, stdio: ["pipe", "pipe", "inherit"] });
+  child.stdin.end(JSON.stringify(stdin));
+  const ask = await h.until((line) => line.type === "policyAsk", "policyAsk");
+  child.kill("SIGKILL");
+  await h.until((line) => line.type === "askWithdrawn" && line.requestId === ask.requestId, "askWithdrawn", 5000);
+  for (let i = 0; i < 100 && !h.logs.some((line) => line.includes("hook call_k1")); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(h.logs.some((line) => /hook call_k1 run_command → deny/.test(line)), h.logs.join("\n"));
+  assert.equal(h.driver.policy.permissionOf("call_k1")?.outcome, "denied");
   await h.close();
 });
 
@@ -451,8 +511,12 @@ for (const [label, options] of [
   test(`fail closed: ${label} → every write/command/MCP request_permission is denied (no record); nothing asks the owner`, async () => {
     const h = harness(options);
     await h.start();
-    await h.send(['tool write_file {"Path":"/w/notes.txt","Content":"x"}', 'tool run_command {"CommandLine":"echo hi"}', 'tool write_file {"Path":"/w/ask.txt","Content":"x"}', 'mcp echo {"text":"x"}'].join("\n"));
-    await h.until((line) => line.event?.type === "done", "done", 15000);
+    // A rejected request_permission ends agy's turn (N2), so each call is a turn of its own.
+    const calls = ['tool write_file {"Path":"/w/notes.txt","Content":"x"}', 'tool run_command {"CommandLine":"echo hi"}', 'tool write_file {"Path":"/w/ask.txt","Content":"x"}', 'mcp echo {"text":"x"}'];
+    for (const [index, call] of calls.entries()) {
+      await h.send(call);
+      await h.until(() => h.events("done").length > index, `done #${index + 1}`, 15000);
+    }
     assert.deepEqual(ran(h), []);
     const replies = h.acp().filter((entry) => entry.permission).map((entry) => entry.permission.reply.outcome.optionId);
     assert.deepEqual(replies, ["deny", "deny", "deny", "deny"]);
@@ -514,9 +578,14 @@ for (const item of vectors.hook) {
     const sub = item.stdin.conversationId && item.stdin.conversationId !== item.stdin.rootConversationId;
     const stdin = { ...item.stdin, conversationId: sub ? "agy-subagent" : sessionId, rootConversationId: sessionId };
     const promise = runGate({ ...process.env, CYPHER_AGY_SOCKET: h.driver.socketPath, CYPHER_AGY_NODE: process.execPath, CYPHER_AGY_HOOK: HOOK }, stdin);
-    // The vector's force_ask is the stub policy's owner question for `echo cy-probe`: answer it later; the hook answered first.
+    // The vector's force_ask (agy's recorded word) is the stub policy's owner question for `echo cy-probe`:
+    // the hook now waits for the owner (N2), so the owner's Allow once comes back as auto_approve.
+    if (item.decision.decision === "force_ask") {
+      const ask = await h.until((line) => line.type === "policyAsk", "policyAsk");
+      await h.answer(ask.requestId, "Allow once");
+    }
     const out = JSON.parse(await promise);
-    if (item.decision.decision === "force_ask") assert.equal(out.decision, "force_ask");
+    if (item.decision.decision === "force_ask") assert.equal(out.decision, "auto_approve");
     else if (item.decision.decision === "auto_approve") assert.equal(out.decision, "auto_approve");
     else assert.deepEqual(out, item.decision);
     await h.close();
@@ -728,18 +797,19 @@ test("real policy, Standard: a write inside the project is approved by Cypher (a
 });
 
 for (const label of ["Deny", "Allow once"]) {
-  test(`real policy, Standard: a write outside the project asks the owner (force_ask, policyAsk); ${label} reaches agy`, async () => {
+  test(`real policy, Standard: a write outside the project asks the owner inside the hook (policyAsk); ${label} reaches agy as the hook's answer and the turn goes on`, async () => {
     const h = harness({ permissions: realPolicy("workspace-write").permissions });
     await h.start({ cwd: project });
-    await h.send(`tool write_file ${JSON.stringify({ Path: join(elsewhere, "hi.txt"), Content: "hi\n" })}`);
+    await h.send(`tool write_file ${JSON.stringify({ Path: join(elsewhere, "hi.txt"), Content: "hi\n" })}\nsay next step`);
     const ask = await h.until((line) => line.type === "policyAsk", "policyAsk");
     assert.equal(ask.questions[0].permission.kind, "access");
     await h.answer(ask.requestId, label);
     await h.done();
-    assert.deepEqual(hookDecisions(h), ["force_ask"]);
-    const reply = h.acp().find((entry) => entry.permission).permission.reply.outcome.optionId;
-    assert.equal(reply, label === "Deny" ? "deny" : "allow");
+    assert.deepEqual(hookDecisions(h), [label === "Deny" ? "deny" : "auto_approve"]);
+    assert.ok(!h.acp().some((entry) => entry.permission), "no request_permission");
     assert.deepEqual(ran(h), label === "Deny" ? [] : ["write_file"]);
+    if (label === "Deny") assert.match(h.acp().find((entry) => entry.hook).hook.decision.reason, /denied/i);
+    assert.deepEqual(h.events("textDelta").map((event) => event.text), ["next step"]);
     await h.close();
   });
 }

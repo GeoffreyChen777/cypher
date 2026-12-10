@@ -1,6 +1,6 @@
 {
   "name": "cypher-antigravity",
   "displayName": "Cypher",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Cypher's permission gate for Antigravity chats. Inert unless Cypher starts agy: in your own agy sessions it changes nothing."
 }

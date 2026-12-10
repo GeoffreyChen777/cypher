@@ -11,7 +11,9 @@ import { connect } from "node:net";
 const DENY = (reason) => JSON.stringify({ decision: "deny", reason: `Cypher policy: ${reason}` });
 // Never `allow` (agy's "no opinion", which runs workspace writes unasked): inside Cypher, Cypher decides.
 const DECISIONS = new Set(["auto_approve", "deny", "force_ask"]);
-// Under agy's own hook timeout (600 s in hooks.json): the judge may take minutes; the owner never waits here.
+// Under agy's own hook timeout: the driver passes it from the installed plugin's hooks.json (driver.ts
+// `hookBudget`; 24 h since plugin 1.0.2), because the owner's question is answered inside the hook (N2).
+// Without it, plugin 1.0.1's 600 s less a margin.
 const TIMEOUT_MS = Number(process.env.CYPHER_AGY_HOOK_TIMEOUT_MS || 590_000);
 
 let done = false;

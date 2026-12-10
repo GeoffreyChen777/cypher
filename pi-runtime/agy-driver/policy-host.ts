@@ -59,6 +59,20 @@ export const AGY_POLICY_TOOLS: Record<string, AgyPolicyRow> = {
 export type HookAnswer = { decision: "auto_approve" | "deny" | "force_ask"; reason?: string };
 export const HOOK_ANSWERS: Record<"allow" | "deny" | "ask", HookAnswer["decision"]> = { allow: "auto_approve", deny: "deny", ask: "force_ask" };
 
+/** The hook's reason when the owner did not answer before agy's hook timeout (the question is withdrawn). */
+export function ownerTimeoutReason(waitMs: number): string {
+  const minutes = Math.round(waitMs / 60_000);
+  const span = minutes >= 120 ? `${Math.round(minutes / 60)} hours` : minutes >= 1 ? `${minutes} minute${minutes === 1 ? "" : "s"}` : `${Math.round(waitMs / 1000)} seconds`;
+  return `Permission denied: the user did not answer within ${span}, so the request was withdrawn. Ask again if it is still needed.`;
+}
+
+export type HookOptions = {
+  /** Aborted when the hook's connection closes (agy timed the hook out or killed it): the owner's question is withdrawn. */
+  signal?: AbortSignal;
+  /** How long the owner may take, from the installed plugin's hook timeout (the driver's `hookBudget`). */
+  ownerWaitMs?: number;
+};
+
 const first = (input: Input, keys: string[]): unknown => keys.map((key) => input[key]).find((value) => value !== undefined && value !== "");
 
 export interface AgyHostInit extends ClaudeHostInit {
@@ -75,15 +89,36 @@ export class AgyPolicy extends ClaudePolicy {
     super(init);
   }
 
-  /** One PreToolUse from agy's hook, answered in agy's words. */
-  async hook(toolCallId: string, name: string, args: unknown): Promise<HookAnswer> {
+  /**
+   * One PreToolUse from agy's hook, answered in agy's words. When the decision needs the owner, the
+   * hook WAITS for the owner and answers auto_approve or deny + the policy's reason (N2): agy takes a
+   * rejected `request_permission` as "the user rejected this step" and ends its turn with no model
+   * text (policyguardian), while a hook deny fails only the call and its reason reaches the model,
+   * which goes on — as a denial does on Pi and Claude. Fail closed: the owner's question withdrawn
+   * (interrupt, the hook's connection closed) or unanswered by `ownerWaitMs` is a deny.
+   */
+  async hook(toolCallId: string, name: string, args: unknown, options: HookOptions = {}): Promise<HookAnswer> {
     const out = await this.preToolUse({ hook_event_name: "PreToolUse", tool_name: name, tool_input: args ?? {} }, toolCallId);
     const verdict = (out as any)?.hookSpecificOutput;
     // The Claude adapter always decides; anything else is a refusal (fail closed).
     if (!verdict) return { decision: "deny", reason: "Cypher's permission policy gave no decision." };
-    const decision = HOOK_ANSWERS[verdict.permissionDecision as "allow" | "deny" | "ask"] ?? "deny";
+    if (verdict.permissionDecision === "ask") return this.ownerDecision(toolCallId, name, args, options);
+    const decision = HOOK_ANSWERS[verdict.permissionDecision as "allow" | "deny"] ?? "deny";
     return { decision, ...(decision === "deny" ? { reason: verdict.permissionDecisionReason ?? "Permission denied." } : {}) };
   }
+
+  /** The owner's answer to the question the decision opened, awaited through the record (canUseTool). */
+  private async ownerDecision(toolCallId: string, name: string, args: unknown, options: HookOptions): Promise<HookAnswer> {
+    const timeout = options.ownerWaitMs && options.ownerWaitMs > 0 ? AbortSignal.timeout(options.ownerWaitMs) : undefined;
+    const signals = [options.signal, timeout].filter((item): item is AbortSignal => Boolean(item));
+    const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
+    const answer = await this.canUseTool(name, agyInput(args), { toolUseID: toolCallId, ...(signal ? { signal } : {}) });
+    if (answer.behavior === "allow") return { decision: "auto_approve" };
+    if (answer.interrupt) this.init.abort?.();
+    const timedOut = Boolean(timeout?.aborted) && !options.signal?.aborted;
+    return { decision: "deny", reason: timedOut ? ownerTimeoutReason(options.ownerWaitMs!) : answer.message || "Permission denied." };
+  }
+
 
   /** One call's decision, by agy's table (see the header). */
   override async decide(name: string, rawInput: Record<string, unknown>, host: RequestHost): Promise<Decision> {

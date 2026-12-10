@@ -95,9 +95,11 @@ when the owner turns Antigravity on (Settings → Agents → Antigravity → "Co
 ```
 agy-plugin/
   plugin.json        {"name":"cypher-antigravity","displayName":"Cypher","version":"<bundle>","description":"…inert unless Cypher starts agy…"}
-  hooks.json         {"cypher-gate":{"enabled":true,"PreToolUse":[{"matcher":".*","hooks":[{"type":"command","command":"sh ./scripts/gate.sh","timeout":600}]}]}}
+  hooks.json         {"cypher-gate":{"enabled":true,"PreToolUse":[{"matcher":".*","hooks":[{"type":"command","command":"sh ./scripts/gate.sh","timeout":86400}]}]}}
   scripts/gate.sh
 ```
+
+(`timeout` was 600 up to plugin 1.0.1; 1.0.2 raises it to 24 h because the owner now answers inside the hook, §Q3 layer 1 / N2.)
 
 `gate.sh` (hooks run with the plugin root as cwd, verified probe 3):
 
@@ -146,14 +148,42 @@ Layers, in order:
 1. **The hook decides every call.** The bridge asks the driver's socket; the driver runs
    `pi-runtime/policy/` (`decide(tool, input)`) through a new agy host adapter and answers
    `auto_approve` (allowed: skips agy's own prompt), `deny` + reason (reaches the model,
-   verified), or `force_ask` (owner decides: agy then sends `request_permission`, verified for
-   edit, execute and — probe 4 — a workspace `read_file` that agy would otherwise run unasked,
-   `kind: "read"`). Cypher never answers `allow` (defer) or `ask` (agy's cached grants). The
-   judge model call may run in the hook (timeout 600 s); owner waits never do — they run in
-   `request_permission`, like canUseTool on Claude. The bridge prints `deny` itself on any
-   socket/parse error, so the hook only fails open if `sh`/node cannot start or it is killed.
+   verified), or `force_ask` (agy then sends `request_permission`, verified for edit, execute
+   and — probe 4 — a workspace `read_file` that agy would otherwise run unasked, `kind:
+   "read"`). Cypher never answers `allow` (defer) or `ask` (agy's cached grants). The bridge
+   prints `deny` itself on any socket/parse error, so the hook only fails open if `sh`/node
+   cannot start or it is killed.
+
+   **The owner decides inside the hook (N2, changed 2026-12-10).** Until then an owner question
+   was `force_ask` at once, then the owner's answer on agy's `request_permission`. Live (step 4,
+   twice) an owner's Deny there ended agy's turn with no model text and no next step. The
+   mechanism, from agy's binary: a rejected permission marks the step user-rejected
+   (`policyguardian.IsStepUserRejected`, "[PolicyGuardian] Step %d: step was user rejected",
+   "User rejected this step for execution.") and agy stops the run; a hook `deny` only fails the
+   call ("Tool call denied by pre-tool hook: %s") and the model reads the reason and goes on
+   (probe 2). Not re-probed live (no turn spent): the fake agy models it. Now the hook waits for the
+   owner (`AgyPolicy.hook` → `ownerDecision`, which awaits the same record `canUseTool` reads)
+   and answers `auto_approve`, or `deny` with the library's own reason ("The user denied this
+   request.", …, the same words Pi and Claude chats get). So an owner Deny reaches the model as
+   any hook deny does, and agy asks nothing more for that call. General, not per tool: every
+   decision that opens an owner question goes this way.
+   - **Timeouts, fail closed.** agy kills a hook after hooks.json's `timeout` (an int32 of
+     seconds, "hook timeout %d is out of int32 range") and then falls back to its own policy. The
+     driver reads that timeout from the INSTALLED plugin (`hookBudget`; 600 s when it has no
+     hooks.json, i.e. plugin 1.0.1), passes the bridge a deadline 5 % (≤ 5 s) under it
+     (`CYPHER_AGY_HOOK_TIMEOUT_MS`), and withdraws the owner's question 10 % (≤ 10 s) under it,
+     answering `deny` "the user did not answer within …, so the request was withdrawn". Plugin
+     1.0.2 sets 24 h. A hook connection that closes (agy killed the hook, the bridge died)
+     withdraws its question; the call stays denied. Interrupt withdraws every question (deny).
+   - **Layer 4 is stricter:** a `completed` call must have Cypher's allow (the hook's
+     `auto_approve`, or a `request_permission` answered allow); a record alone (a question still
+     open when agy killed the hook) is not enough.
+   - Plugin 1.0.1 still works (`MIN_PLUGIN_VERSION` unchanged): its owner gets ~9 minutes, then
+     the deny above. Settings offers the 1.0.2 update (the Rust `plugin_status` compares versions).
+   - Not verified live: that agy 1.5.25 accepts a 24 h hook timeout without another cap, and how
+     agy behaves while a hook waits that long (no model call is in flight; inferred harmless).
 2. **Every `request_permission` is answered from the decision recorded for that
-   `toolCallId`:** recorded `auto_approve` → allow; recorded `force_ask` → `policyAsk` → the owner;
+   `toolCallId`:** recorded allow → allow; a decision still open → it waits for it;
    **no record → reject_once** (runtimes.md §5.2 step 3, same rule). This catches every
    edit, command and MCP call whose hook failed.
 3. **The driver pins agy's mode to `default`** (never `accept-edits`, `auto`, `plan`; the mode
@@ -294,11 +324,11 @@ sequenceDiagram
   Drv-->>Eng: event lines (TextDelta, ToolCall …)
   Agy->>Hook: PreToolUse {toolCall{id,name,args}, conversationId}
   Hook->>Drv: socket: decide(id, tool, args)
-  Drv-->>Hook: auto_approve | deny + reason | force_ask
-  Agy->>Drv: session/request_permission (only after force_ask, or agy default)
-  Drv-->>Eng: policyAsk → request_input (owner, any device)
+  Drv-->>Eng: policyAsk → request_input (owner, any device), while the hook waits (N2)
   Eng-->>Drv: answer
-  Drv-->>Agy: allow_once | reject_once (no recorded decision → reject)
+  Drv-->>Hook: auto_approve | deny + reason
+  Agy->>Drv: session/request_permission (only when the hook failed: agy's default)
+  Drv-->>Agy: reject_once (no recorded allow)
   Agy->>Mcp: tools/call (Cypher tool)
   Mcp->>Drv: socket: run tool (progress side channel)
   Drv-->>Eng: ToolProgress
@@ -336,7 +366,7 @@ sequenceDiagram
 | `usage_update {used,size}` | `event contextUsage {used,size}` | after every model call; `used:0` dropped |
 | `session_info_update {title}` | — | Cypher titles chats itself |
 | `config_option_update {configOptions}` | — | echo of the driver's own `set_config_option`/`set_model` (probe 4) |
-| `session/request_permission` | recorded `force_ask` → `policyAsk`; else answered at once | options only `allow`/`deny`; no record → deny |
+| `session/request_permission` | answered from the hook's record (the owner was asked inside the hook, N2) | options only `allow`/`deny`; no record → deny; agy ends its turn on a reject |
 | `elicitation/create` (ask_question) | `policyAsk` without `permission` → `answer` → `{action:"accept", content:{qN:const}}` | verified schema; multi-select not recorded |
 | prompt reply `end_turn` (no steer in flight) | `event usage` + `event done {completed, result}` | usage.input = inputTokens + cachedReadTokens; output includes thought (inferred) |
 | prompt reply `end_turn` of the prompt a steer interrupted | `event usage` now; `event steered` at agy's next model call (below) | verified: resolves ~11 ms after the 2nd `session/prompt`, before its tool ends — and before the model call in progress ends (N1) |

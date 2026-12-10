@@ -122,6 +122,32 @@ export function versionAtLeast(have: string, want: string): boolean {
   return true;
 }
 
+/** agy's hook timeout when the installed plugin's hooks.json does not say (plugin 1.0.1's value), in seconds. */
+export const DEFAULT_HOOK_TIMEOUT_S = 600;
+
+/**
+ * How long one hook may take, from the installed plugin's own hooks.json (agy kills a hook after its
+ * `timeout`, in seconds, and then falls back to its own policy): the bridge answers `deny` a little
+ * before that (`bridgeMs`), and the owner's question is withdrawn a little before the bridge
+ * (`ownerMs`), so a timeout is always Cypher's deny, never agy's fail-open (N2).
+ */
+export function hookBudget(pluginsDir: string): { timeoutS: number; bridgeMs: number; ownerMs: number } {
+  let timeoutS = DEFAULT_HOOK_TIMEOUT_S;
+  try {
+    const hooks = JSON.parse(readFileSync(join(pluginsDir, PLUGIN_NAME, "hooks.json"), "utf8"));
+    const found = Object.values(hooks ?? {})
+      .flatMap((group: any) => (Array.isArray(group?.PreToolUse) ? group.PreToolUse : []))
+      .flatMap((entry: any) => (Array.isArray(entry?.hooks) ? entry.hooks : []))
+      .map((hook: any) => Number(hook?.timeout))
+      .filter((value: number) => Number.isFinite(value) && value > 0);
+    if (found.length) timeoutS = Math.min(...found);
+  } catch {
+    // No hooks.json (or unreadable): agy's own value for plugin 1.0.1.
+  }
+  const ms = timeoutS * 1000;
+  return { timeoutS, bridgeMs: Math.max(1, ms - Math.min(5_000, ms * 0.05)), ownerMs: Math.max(1, ms - Math.min(10_000, ms * 0.1)) };
+}
+
 /** The installed Cypher plugin's state: ours to read (§Q2), never agy's credentials. */
 export function pluginState(pluginsDir: string): { state: "ok" } | { state: "missing" | "stale"; want: string } {
   const manifest = join(pluginsDir, PLUGIN_NAME, "plugin.json");
@@ -175,6 +201,9 @@ export class Driver {
   private permissionsReady = false;
   private tools: CypherTool<any, any>[] = [];
   private hookCalls = new Map<string, HookRecord>();
+  /** Calls Cypher allowed (the hook's auto_approve, or a request_permission answered allow): the only ones that may complete (§Q3 layer 4). */
+  private allowedCalls = new Set<string>();
+  private budget: ReturnType<typeof hookBudget> | undefined;
   private asks = new Map<string, { resolve: (labels: string[] | undefined) => void }>();
   private askSeq = 0;
   private agyCommands = new Set<string>(AGY_COMMANDS);
@@ -361,7 +390,10 @@ export class Driver {
     const env: NodeJS.ProcessEnv = { ...process.env };
     // The gate is inert without these (agy-plugin/scripts/gate.sh): a check never carries them.
     for (const key of ["CYPHER_AGY_SOCKET", "CYPHER_AGY_HOOK", "CYPHER_AGY_NODE"]) delete env[key];
-    if (options.chat) Object.assign(env, { CYPHER_AGY_SOCKET: this.socketPath, CYPHER_AGY_HOOK: this.deps.hookBridge, CYPHER_AGY_NODE: this.deps.node });
+    if (options.chat) {
+      this.budget = hookBudget(this.pluginsDir);
+      Object.assign(env, { CYPHER_AGY_SOCKET: this.socketPath, CYPHER_AGY_HOOK: this.deps.hookBridge, CYPHER_AGY_NODE: this.deps.node, CYPHER_AGY_HOOK_TIMEOUT_MS: String(Math.round(this.budget.bridgeMs)) });
+    }
     const cwd = config?.cwd ?? process.cwd();
     const child = this.deps.spawnAgy ? this.deps.spawnAgy(path, args, env, cwd) : spawn(path, args, { env, cwd, stdio: ["pipe", "pipe", "pipe"] });
     this.child = child;
@@ -465,6 +497,9 @@ export class Driver {
 
   private connection(socket: Socket): void {
     let buffer = "";
+    // The hook's connection closing (agy timed the hook out or killed it, the bridge gave up) withdraws its owner question.
+    const closed = new AbortController();
+    socket.on("close", () => closed.abort());
     socket.setEncoding("utf8");
     socket.on("error", () => {});
     socket.on("data", (chunk: string) => {
@@ -479,7 +514,7 @@ export class Driver {
         } catch {
           continue;
         }
-        void this.socketRequest(message).then(
+        void this.socketRequest(message, closed.signal).then(
           (reply) => socket.writable && socket.write(`${JSON.stringify({ id: message.id, ...reply })}\n`),
           (error) => socket.writable && socket.write(`${JSON.stringify({ id: message.id, error: String(error?.message ?? error) })}\n`),
         );
@@ -487,10 +522,10 @@ export class Driver {
     });
   }
 
-  private async socketRequest(message: any): Promise<object> {
+  private async socketRequest(message: any, signal?: AbortSignal): Promise<object> {
     switch (message?.type) {
       case "hook":
-        return this.hook(message.input);
+        return this.hook(message.input, signal);
       case "tools/list":
         return { tools: this.tools.map((tool) => ({ name: tool.name, description: tool.description, inputSchema: JSON.parse(JSON.stringify(tool.parameters ?? { type: "object" })) })) };
       case "tools/call":
@@ -505,9 +540,10 @@ export class Driver {
    * sessions are answered; a call inside one of agy's own subagents is denied (Cypher's subagent
    * tool runs subagents as child chats, R5).
    */
-  async hook(input: any): Promise<{ decision: string; reason?: string }> {
-    const answer = await this.hookDecision(input);
+  async hook(input: any, signal?: AbortSignal): Promise<{ decision: string; reason?: string }> {
+    const answer = await this.hookDecision(input, signal);
     const call = input?.toolCall ?? {};
+    if (answer.decision === "auto_approve" && call.id) this.allowedCalls.add(String(call.id));
     this.log(`policy: hook ${call.id ?? "-"} ${call.name ?? "-"} → ${answer.decision}${answer.reason ? ` (${answer.reason})` : ""}`);
     return answer;
   }
@@ -516,7 +552,7 @@ export class Driver {
    * Inside Cypher the answer is always one of auto_approve / deny / force_ask, never agy's `allow`
    * ("no opinion": agy's own policy, which runs workspace writes unasked).
    */
-  private async hookDecision(input: any): Promise<{ decision: string; reason?: string }> {
+  private async hookDecision(input: any, signal?: AbortSignal): Promise<{ decision: string; reason?: string }> {
     // The plugin registers PreToolUse only: any other event is not one Cypher answers for.
     if (input?.hookEventName && input.hookEventName !== "PreToolUse") return { decision: "deny", reason: `Cypher policy: unexpected hook event ${String(input.hookEventName)}.` };
     const conversation = String(input?.conversationId ?? "");
@@ -529,7 +565,7 @@ export class Driver {
     if (!id || !name) return { decision: "deny", reason: "Cypher policy: the call has no id or name." };
     if (this.broken) return { decision: "deny", reason: this.broken };
     this.hookCalls.set(id, { name, args: canonical(agyInput(call.args)), used: false });
-    return this.policy!.hook(id, name, call.args ?? {});
+    return this.policy!.hook(id, name, call.args ?? {}, { ...(signal ? { signal } : {}), ownerWaitMs: (this.budget ?? hookBudget(this.pluginsDir)).ownerMs });
   }
 
   /** A Cypher tool agy calls through the MCP bridge: only one the hook decided (matched by name and args). */
@@ -580,13 +616,14 @@ export class Driver {
     if (method !== "session/update") return;
     const update = params?.update;
     if (update?.sessionUpdate === "available_commands_update") for (const command of update.availableCommands ?? []) if (command?.name) this.agyCommands.add(String(command.name));
-    // §Q3 layer 4: a call that ran with no Cypher decision means the gate failed: stop the turn.
+    // §Q3 layer 4: a call that ran without Cypher's allow means the gate failed: stop the turn.
     // Only `completed` proves it ran: agy announces `tool_call` in_progress as it STARTS the hook,
     // before any decision (probe 3's wire: the hook's start and the in_progress frame share a
-    // millisecond; live smoke 2026-12-08), and a denied or rejected call ends `failed`.
+    // millisecond; live smoke 2026-12-08), and a denied or rejected call ends `failed`. A record is
+    // not enough: a hook killed while the owner was still deciding leaves a record with no allow (N2).
     if ((update?.sessionUpdate === "tool_call" || update?.sessionUpdate === "tool_call_update") && update.status === "completed") {
       const id = String(update.toolCallId ?? "");
-      if (id && !this.policy!.has(id) && !this.broken) this.gateFailed(String(update.name ?? "a tool"));
+      if (id && !this.allowedCalls.has(id) && !this.broken) this.gateFailed(String(update.name ?? "a tool"));
     }
     this.emit(this.mapper!.update(update));
   }
@@ -627,6 +664,7 @@ export class Driver {
     }
     const verdict = await this.policy.canUseTool(String(call.name ?? ""), agyInput(call.args ?? call.rawInput), { toolUseID: id });
     const allowed = verdict.behavior === "allow" && Boolean(allow);
+    if (allowed) this.allowedCalls.add(id);
     this.log(`policy: request_permission ${id} → ${allowed ? "allow" : "reject"} (recorded)`);
     return allowed ? { outcome: { outcome: "selected", optionId: allow } } : refuse();
   }

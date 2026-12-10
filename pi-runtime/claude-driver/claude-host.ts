@@ -207,7 +207,9 @@ export class ClaudePolicy {
     if (!record) return { behavior: "deny", message: "Permission denied: this call was not checked by Cypher's permission policy." };
     if (record.pending) {
       const onAbort = () => record.controller.abort();
-      options.signal?.addEventListener("abort", onAbort, { once: true });
+      // A signal that is already aborted never fires its event: withdraw at once.
+      if (options.signal?.aborted) onAbort();
+      else options.signal?.addEventListener("abort", onAbort, { once: true });
       try {
         const decision = await record.pending;
         record.pending = undefined;

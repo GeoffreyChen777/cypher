@@ -51,12 +51,33 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const KIND = { read_file: "read", list_directory: "read", search_files: "read", view_file: "read", write_file: "edit", edit_file: "edit", run_command: "execute" };
 
+/** Hook process groups still running: stopped with this fake (agy ends its hooks when it ends). */
+const hooks = new Set();
+process.on("exit", () => {
+  for (const child of hooks) {
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch {}
+  }
+});
+
 /** agy's PreToolUse hook: the plugin's command, fail-open on any failure (probe 2, H4/H5). */
 function runHook(input) {
   const plugin = process.env.FAKE_AGY_PLUGIN;
   if (!plugin) return Promise.resolve(null);
   return new Promise((resolve) => {
-    const child = spawn("sh", ["./scripts/gate.sh"], { cwd: plugin, env: process.env, stdio: ["pipe", "pipe", "ignore"] });
+    // agy 1.5.25 stops a timed-out or cancelled hook's whole process group (its release notes:
+    // "stopping a hook now terminates its entire process group"): the hook runs in a group of its own.
+    const child = spawn("sh", ["./scripts/gate.sh"], { cwd: plugin, env: process.env, stdio: ["pipe", "pipe", "ignore"], detached: true });
+    hooks.add(child);
+    child.on("exit", () => hooks.delete(child));
+    const stop = () => {
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {
+        child.kill("SIGKILL");
+      }
+    };
     let out = "";
     let settled = false;
     const settle = (value) => {
@@ -67,10 +88,10 @@ function runHook(input) {
       resolve(value);
     };
     const timer = setTimeout(() => {
-      child.kill("SIGKILL");
+      stop();
       settle(null);
     }, Number(process.env.FAKE_AGY_HOOK_TIMEOUT_MS || 600_000));
-    const killer = process.env.FAKE_AGY_HOOK_KILL_MS ? setTimeout(() => child.kill("SIGKILL"), Number(process.env.FAKE_AGY_HOOK_KILL_MS)) : undefined;
+    const killer = process.env.FAKE_AGY_HOOK_KILL_MS ? setTimeout(stop, Number(process.env.FAKE_AGY_HOOK_KILL_MS)) : undefined;
     child.stdout.on("data", (chunk) => (out += chunk));
     child.on("error", () => settle(null));
     child.on("close", (code) => {
@@ -149,7 +170,13 @@ async function toolCall(session, name, args, options = {}) {
       ],
     });
     log({ permission: { id, reply } });
-    if (reply?.outcome?.optionId !== "allow") return fail("Permission denied by user.");
+    // A rejected permission is agy's "user rejected this step" (binary strings: policyguardian
+    // IsStepUserRejected, "User rejected this step for execution."): the run stops, the model never
+    // answers (step 4 live, twice). A hook deny only fails the call.
+    if (reply?.outcome?.optionId !== "allow") {
+      fail("User rejected this step for execution.");
+      return { rejected: true };
+    }
     update(sessionId, { sessionUpdate: "tool_call_update", ...base, status: "in_progress" });
   }
   if (name.startsWith("mcp_cypher_")) {
@@ -212,12 +239,14 @@ async function prompt(frame) {
       return [name, json.length ? JSON.parse(json.join(" ")) : {}];
     };
     if (word === "say") update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: tail } });
-    else if (word === "tool") await toolCall(session, ...parse());
+    else if (word === "tool") {
+      if ((await toolCall(session, ...parse()))?.rejected) break;
+    }
     else if (word === "rogue") await toolCall(session, ...parse(), { rogue: true });
     else if (word === "subtool") await toolCall(session, ...parse(), { sub: true });
     else if (word === "mcp") {
       const [name, args] = parse();
-      await toolCall(session, `mcp_cypher_${name}`, args);
+      if ((await toolCall(session, `mcp_cypher_${name}`, args))?.rejected) break;
     } else if (word === "ask") {
       const id = `call_${nextCall++}`;
       update(sessionId, { sessionUpdate: "tool_call", toolCallId: id, name: "ask_question", args: {}, status: "in_progress", kind: "other" });
