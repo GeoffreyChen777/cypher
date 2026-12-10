@@ -97,6 +97,7 @@ mod turns {
     mod model_switch;
     mod projectless;
     mod queue_first_attachments;
+    mod refused_start;
     mod restart_resume;
     mod steer_ledger;
     mod turn_quiesce;

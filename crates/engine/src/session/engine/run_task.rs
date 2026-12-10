@@ -263,6 +263,12 @@ struct RunLoop<'r> {
     interrupt_deadline: Option<tokio::time::Instant>,
     interrupted: bool,
     saw_session_started: bool,
+    /// A turn got under way: a session, a steer boundary or anything the
+    /// agent produced ([`begins_turn`]). A run that ends errored without
+    /// one was refused at start (permission control off for Antigravity, a
+    /// signed-out runtime, a missing plugin) or died before it could start:
+    /// the steers it took in are not re-dispatched ([`Self::finish`]).
+    turn_began: bool,
     /// `Some(when)` = parked idle since then (see [`SESSION_IDLE`]).
     idle_since: Option<tokio::time::Instant>,
     /// How long this run may stay parked: [`SESSION_IDLE`], shorter for a
@@ -445,6 +451,7 @@ impl<'r> RunLoop<'r> {
             interrupt_deadline: None,
             interrupted: false,
             saw_session_started: false,
+            turn_began: false,
             idle_since: None,
             quiesce,
             last_stream_activity: tokio::time::Instant::now(),
@@ -716,6 +723,7 @@ impl<'r> RunLoop<'r> {
         if self.should_drop(&event) {
             return Flow::Continue;
         }
+        self.turn_began |= begins_turn(&event);
         if self.try_startup_retry(&event) {
             return Flow::Retried;
         }
@@ -1241,10 +1249,42 @@ impl<'r> RunLoop<'r> {
         inner.fail_orphaned_subagents(chat_id, owner_reason);
         inner.remove_run(chat_id, run_id);
         inner.set_status(chat_id, final_status, false);
-        if !self.interrupted && !orphans.is_empty() {
-            redispatch_orphans(&self.scope, orphans);
+        if self.interrupted || orphans.is_empty() {
+            return;
         }
+        // A run refused before any turn began (a configuration or
+        // precondition refusal) would refuse each re-dispatch the same way,
+        // and each refused re-dispatch took the remaining steers in and
+        // orphaned them again: one error card per message (N3, live: ten
+        // re-dispatches in four seconds). The steers' messages stay in the
+        // chat, above the refusal, which answers them all once.
+        if !self.turn_began && final_status == SessionStatus::Errored {
+            tracing::info!(
+                chat = %chat_id,
+                steers = orphans.len(),
+                "run refused before any turn began; its steers are not re-dispatched"
+            );
+            return;
+        }
+        redispatch_orphans(&self.scope, orphans);
     }
+}
+
+/// Whether `event` shows a turn under way. A run refused at start sends only
+/// an error, a notice and its errored Done (plus projections and the command
+/// list a runtime announces on launch); anything else means it started.
+fn begins_turn(event: &AgentEvent) -> bool {
+    !matches!(
+        event,
+        AgentEvent::Error { .. }
+            | AgentEvent::Notice { .. }
+            | AgentEvent::Done { .. }
+            | AgentEvent::AvailableCommands { .. }
+            | AgentEvent::Usage { .. }
+            | AgentEvent::ContextUsage { .. }
+            | AgentEvent::SubagentStatus { .. }
+            | AgentEvent::Throughput { .. }
+    )
 }
 
 /// Live projections mirrored onto the chat's session row instead of being
