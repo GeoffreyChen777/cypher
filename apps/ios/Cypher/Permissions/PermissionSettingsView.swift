@@ -15,6 +15,12 @@ struct PermissionSettingsView: View {
     @State private var error: String?
     @State private var models: [ModelInfo] = []
 
+    /// `deviceId` opens on that device (an Antigravity chat's host, from
+    /// its composer); nil picks the first online one.
+    init(deviceId: String? = nil) {
+        _deviceId = State(initialValue: deviceId)
+    }
+
     var body: some View {
         NavigationStack {
             Form {

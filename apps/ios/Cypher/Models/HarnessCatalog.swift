@@ -231,6 +231,23 @@ enum HarnessCatalog {
         return nil
     }
 
+    /// What the phone says, before any send, when the host's Antigravity
+    /// can't start a chat because Cypher's permission control can't enforce
+    /// there (`AgyStatus.permissionControl`; the driver refuses every agy
+    /// start then, fail-closed). nil when it is on, or the host doesn't say.
+    /// The desktop says the same (crates/ui/src/settings/antigravity.rs
+    /// `control_line`).
+    static func antigravityControlNote(_ state: String?) -> String? {
+        switch state {
+        case "off":
+            return "Antigravity chats start only while permission control is on: Cypher decides every Antigravity tool call."
+        case "unavailable":
+            return "Antigravity chats can\u{2019}t start on this device: its permission control can\u{2019}t sandbox here."
+        default:
+            return nil
+        }
+    }
+
     /// Whether the host's catalog offers the model a chat's row names (the
     /// status row's "model unavailable" check), under the chat's own ids.
     static func chatModelAvailable(_ piModels: [ModelInfo], model: String?, harness: String) -> Bool {

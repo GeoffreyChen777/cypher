@@ -34,6 +34,8 @@ struct ComposerView: View {
     @State private var uploading = false
     @State private var uploadError: String?
     @State private var showModelPicker = false
+    /// The host's Settings → Permissions, from the Antigravity line.
+    @State private var showPermissions = false
     @State private var catalogRevision = 0
     @State private var commands = RemoteCommandCatalog()
     @State private var modes = SlashModesCatalog()
@@ -240,6 +242,15 @@ struct ComposerView: View {
             runningSubagents: sessionRow?.subagents.filter { $0.status == .running }.count ?? 0)
     }
 
+    /// Why this chat's next send can't start on Antigravity (the host's
+    /// permission control is off): said here, before the send, on an agy
+    /// chat or a pick onto agy. Never on a side chat (it runs on its
+    /// parent's runtime).
+    private var antigravityControlNote: String? {
+        guard !sideChat, canControl, shownConfig?.harness == HarnessCatalog.antigravity else { return nil }
+        return HarnessCatalog.antigravityControlNote(model.antigravityControl[chat.deviceId])
+    }
+
     private var currentReasoning: String? {
         HarnessCatalog.chipReasoning(for: currentModel, chosen: shownConfig?.reasoning)
     }
@@ -260,6 +271,10 @@ struct ComposerView: View {
                     .lineLimit(2)
                     .padding(.horizontal, 24)
                     .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if let antigravityControlNote {
+                AntigravityControlLine(note: antigravityControlNote) { showPermissions = true }
+                    .padding(.horizontal, 24)
             }
             if let commentDrafts {
                 PendingCommentsBar(drafts: commentDrafts)
@@ -384,8 +399,15 @@ struct ComposerView: View {
                 loading: catalog.loading,
                 onRefresh: { catalogRevision += 1 },
                 antigravityNote: model.antigravityNotes[chat.deviceId],
+                // Said once: a chat already on agy says it above its composer.
+                antigravityControlNote: antigravityControlNote == nil
+                    ? HarnessCatalog.antigravityControlNote(model.antigravityControl[chat.deviceId]) : nil,
+                permissionsDeviceId: chat.deviceId,
                 onSelect: { writeConfig(model: $0, reasoning: $1) }
             )
+        }
+        .sheet(isPresented: $showPermissions, onDismiss: { catalogRevision += 1 }) {
+            PermissionSettingsView(deviceId: chat.deviceId)
         }
         .task(
             id:

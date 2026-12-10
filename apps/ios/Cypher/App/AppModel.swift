@@ -92,6 +92,9 @@ final class AppModel {
     /// What the phone says about a host's Antigravity when its models
     /// couldn't load (read-only: "Sign in on the desktop"), by device id.
     var antigravityNotes: [String: String] = [:]
+    /// A host's `AgyStatus.permissionControl` when it offers Antigravity
+    /// models (HarnessCatalog.antigravityControlNote), by device id.
+    var antigravityControl: [String: String] = [:]
 
     func restore() {
         // Every window's root asks; the first restores (iPad windows share

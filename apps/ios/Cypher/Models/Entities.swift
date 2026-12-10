@@ -484,6 +484,10 @@ struct PermissionPrompt: Hashable, Codable {
     enum CodingKeys: String, CodingKey {
         case kind, toolCallId, card
     }
+
+    /// The kinds proto `PermissionPromptKind` has; a host sends only these
+    /// (the vectors are held to it in AntigravityTests).
+    static let kinds: Set<String> = ["escalate", "access", "network", "tool"]
 }
 
 extension PermissionPrompt {

@@ -113,8 +113,14 @@ extension WorkspaceStore {
     func antigravityModels(deviceId: String) async -> AntigravityModels {
         guard deviceOnline(deviceId) else { return AntigravityModels() }
         do {
-            return AntigravityModels(
-                models: try await listModels(deviceId: deviceId, harness: HarnessCatalog.antigravity))
+            let models = try await listModels(deviceId: deviceId, harness: HarnessCatalog.antigravity)
+            guard !models.isEmpty else { return AntigravityModels() }
+            // Whether its chats can start at all (permission control on):
+            // said before the first send, not as that send's error.
+            struct WireStatus: Decodable, Sendable { var permissionControl: String? }
+            let status: WireStatus? = try? await relayClient(for: deviceId)
+                .call(method: "GetAntigravityStatus", params: [:])
+            return AntigravityModels(models: models, permissionControl: status?.permissionControl)
         } catch {
             return AntigravityModels(note: HarnessCatalog.antigravityNote(forError: RemotePiCatalog.reason(for: error)))
         }

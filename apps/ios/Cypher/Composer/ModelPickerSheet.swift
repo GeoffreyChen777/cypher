@@ -25,11 +25,18 @@ struct ModelPickerSheet: View {
     /// ("Sign in on the desktop"): a read-only line, never a button — the
     /// phone doesn't sign agy in (docs/design/antigravity.md §Q7).
     var antigravityNote: String? = nil
+    /// Why the host's Antigravity chats can't start yet (permission control
+    /// off there; HarnessCatalog.antigravityControlNote), under its group.
+    var antigravityControlNote: String? = nil
+    /// The host whose Settings → Permissions the line opens (over this
+    /// sheet); nil offers no button.
+    var permissionsDeviceId: String? = nil
     let onSelect: (_ modelId: String, _ reasoning: String?) -> Void
 
     /// The provider whose models the list shows; nil = the current model's.
     @State private var pickedProvider: String?
     @Namespace private var thinkingSelection
+    @State private var showPermissions = false
 
     private var groups: [HarnessCatalog.ProviderGroup] { HarnessCatalog.providerGroups(models) }
     private var current: ModelInfo? { models.first { $0.id == modelId } }
@@ -84,6 +91,12 @@ struct ModelPickerSheet: View {
                         }
                         if let viewedGroup {
                             modelCard(viewedGroup)
+                            if viewedGroup.id == HarnessCatalog.antigravity, let antigravityControlNote {
+                                AntigravityControlLine(
+                                    note: antigravityControlNote,
+                                    onOpen: permissionsDeviceId == nil ? nil : { showPermissions = true })
+                                    .padding(.horizontal, 4)
+                            }
                         }
                     }
                     if !loading, let antigravityNote,
@@ -129,6 +142,9 @@ struct ModelPickerSheet: View {
                     .accessibilityLabel("Close")
                 }
             }
+        }
+        .sheet(isPresented: $showPermissions, onDismiss: { onRefresh?() }) {
+            PermissionSettingsView(deviceId: permissionsDeviceId)
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)

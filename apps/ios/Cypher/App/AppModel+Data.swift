@@ -338,6 +338,7 @@ extension AppModel {
         }
         let result = await agy.value
         antigravityNotes[deviceId] = result.note
+        antigravityControl[deviceId] = result.permissionControl
         return pi + HarnessCatalog.antigravityRows(result.models)
     }
 

@@ -129,6 +129,24 @@ final class AntigravityTests: XCTestCase {
         XCTAssertNil(NoticeText.antigravityTurnError("Claude rate limit warning: 58% used (seven_day)"))
     }
 
+    /// Antigravity chats start only while the host's permission control can
+    /// enforce: the picker and the composer say so before the first send,
+    /// from `AgyStatus.permissionControl`, and say nothing when it is on or
+    /// the host doesn't say (an older host).
+    func testThePermissionControlNoteShowsOnlyWhenAgyCantStart() {
+        let off = HarnessCatalog.antigravityControlNote("off")
+        XCTAssertEqual(
+            off,
+            "Antigravity chats start only while permission control is on: Cypher decides every Antigravity tool call.")
+        XCTAssertEqual(
+            HarnessCatalog.antigravityControlNote("unavailable"),
+            "Antigravity chats can\u{2019}t start on this device: its permission control can\u{2019}t sandbox here.")
+        XCTAssertNil(HarnessCatalog.antigravityControlNote("on"))
+        XCTAssertNil(HarnessCatalog.antigravityControlNote(nil))
+        XCTAssertNil(HarnessCatalog.antigravityControlNote("something-later"))
+        XCTAssertEqual(AntigravityModels(permissionControl: "off").permissionControl, "off")
+    }
+
     // MARK: Picks and sends
 
     /// Picks across runtimes (docs/design/antigravity.md §Q1): an agy row
@@ -250,6 +268,15 @@ final class AntigravityTests: XCTestCase {
         XCTAssertEqual(q.options, ["Red", "Blue"])
         XCTAssertGreaterThanOrEqual(asks.count, 2)
         XCTAssertTrue(asks.allSatisfy { $0.options.contains("Allow once") && $0.options.contains("Deny") })
+        // Every ask's kind is a proto kind (agy's file asks are `access`):
+        // the vector itself must never carry one a host can't send.
+        for ask in asks {
+            XCTAssertTrue(
+                PermissionPrompt.kinds.contains(ask.permission?.kind ?? ""),
+                "\(ask.header): kind \(ask.permission?.kind ?? "nil") is not a proto permission kind")
+        }
+        XCTAssertFalse(PermissionPrompt.kinds.contains("write"))
+        XCTAssertFalse(PermissionPrompt.kinds.contains("read"))
 
         var draft = QuestionAnswerDraft()
         draft.select("Blue", for: q)

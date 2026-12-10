@@ -174,6 +174,9 @@ struct AntigravityModels: Equatable, Sendable {
     var models: [ModelInfo] = []
     /// A read-only line for the picker (HarnessCatalog.antigravityNote).
     var note: String?
+    /// The host's `AgyStatus.permissionControl` (`on`, `off`,
+    /// `unavailable`); nil from a host that doesn't say.
+    var permissionControl: String? = nil
 }
 
 extension WorkspaceData {
