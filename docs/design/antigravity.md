@@ -339,10 +339,25 @@ sequenceDiagram
 | `session/request_permission` | recorded `force_ask` → `policyAsk`; else answered at once | options only `allow`/`deny`; no record → deny |
 | `elicitation/create` (ask_question) | `policyAsk` without `permission` → `answer` → `{action:"accept", content:{qN:const}}` | verified schema; multi-select not recorded |
 | prompt reply `end_turn` (no steer in flight) | `event usage` + `event done {completed, result}` | usage.input = inputTokens + cachedReadTokens; output includes thought (inferred) |
-| prompt reply `end_turn` of the prompt a steer interrupted | `event usage` + `event steered` | verified: resolves ~11 ms after the 2nd `session/prompt`, before its tool ends |
+| prompt reply `end_turn` of the prompt a steer interrupted | `event usage` now; `event steered` at agy's next model call (below) | verified: resolves ~11 ms after the 2nd `session/prompt`, before its tool ends — and before the model call in progress ends (N1) |
+| first output of agy's next model call after a steer (a message/thought chunk, or a non-zero `usage_update` of a call that streamed nothing); else the turn's end | `event steered` in front of it | N1 fix, see "Steering boundary" below |
 | prompt reply `cancelled` | `event done {interrupted}` | verified ~0.5 s after `session/cancel` |
 | prompt error / agy exit | `event error` + `event done {errored}` | next send resumes by id |
 | `tool_call` with no hook record | `session/cancel` + `event notice warning` | §Q3 layer 4 |
+
+**Steering boundary (N1, fixed 2026-12-10).** agy answers the interrupted prompt `end_turn` at once,
+but the model call in progress streams on to its end, and agy reads the queued steer at its NEXT
+model call (out1 turn 6/7; live in step 4: "40. There" | steer | "are around 300 species…"). A model
+call on the wire is `[thought][message chunks]`, then a non-zero `usage_update`, then its tool calls
+(out1). So the mapper (`mapper.ts`, `steers`) records, per steer, whether a model call was streaming
+when the steer left (`modelBusy`): if so it waits for that call's `usage_update`; then the first
+chunk, or a `usage_update` of a call that streamed nothing, is the boundary and gets `steered` in
+front of it. Tool calls of the ended call stay in the first answer. A turn that ends with no later
+model call gets its `steered` just before `done` (the engine retires the steer's ledger entry on
+it); a cancelled interrupted prompt drops its steer, as before. The engine writes the steer's user
+entry when it arrives and keeps folding into the open assistant entry until `Steered`, so the
+first answer's tail now stays before the steer bubble on both clients (read, not seen on screen).
+The fake agy (`fake-agy.mjs`) now streams across a steer the same way.
 
 Control frames (engine → driver), same as Claude's: `start {config}`, `send {uuid, text,
 attachments}` (parked → new `session/prompt`; mid-turn → a second `session/prompt` = steer),

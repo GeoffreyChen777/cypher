@@ -71,6 +71,20 @@ export class AgyMapper {
   /** The open turn's kind: a `/compact` turn holds its context reading until its reply (vector `turns`). */
   private compacting = false;
   private heldContext: Line[] = [];
+  /**
+   * Whether agy's model call is streaming (antigravity.md §3, "steering"): a model call is
+   * [thought][message chunks] then `usage_update`, then its tool calls (out1). A turn starts one;
+   * a non-zero `usage_update` ends it; a chunk after that starts the next.
+   */
+  private modelBusy = false;
+  /**
+   * One per steer sent, oldest first: where its Steered boundary is. agy answers the interrupted
+   * prompt end_turn at once while the model call in progress streams on, and reads the queued steer
+   * at its NEXT model call (N1). `wait` = "end" while the call that was streaming when the steer
+   * left has not ended, "next" until the next call's first output; `replied` once agy answered
+   * the interrupted prompt (the Steered line goes out when both hold).
+   */
+  private steers: { wait: "end" | "next"; replied: boolean; crossed: boolean }[] = [];
 
   constructor(options: MapperOptions) {
     this.options = options;
@@ -93,6 +107,8 @@ export class AgyMapper {
     this.turnText = "";
     this.compacting = Boolean(options.compact);
     this.heldContext = [];
+    this.modelBusy = true;
+    this.steers = [];
   }
 
   /** Whether a call was shown (its id has a row) — the driver's layer-4 check reads the hook record, not this. */
@@ -100,8 +116,42 @@ export class AgyMapper {
     return this.hidden.has(toolCallId);
   }
 
-  /** One `session/update`'s `update`. */
+  /** One `session/update`'s `update`, with any steer boundary it crosses in front of it. */
   update(update: Json): Line[] {
+    const kind = update?.sessionUpdate;
+    const chunk = kind === "agent_message_chunk" || kind === "agent_thought_chunk";
+    // `used: 0` is the session's opening reading (out1, before any model call), not a call's end.
+    const callEnd = kind === "usage_update" && Boolean(update.used);
+    const before: Line[] = [];
+    if (this.steers.length && (chunk || callEnd)) {
+      for (const steer of this.steers) {
+        if (steer.crossed) continue;
+        // A new model call's first output (a chunk, or the end of a call that streamed nothing): the steer is in it.
+        if (steer.wait === "next") steer.crossed = true;
+      }
+      before.push(...this.crossedSteers());
+    }
+    const lines = this.mapUpdate(update);
+    if (chunk) this.modelBusy = true;
+    if (callEnd) {
+      this.modelBusy = false;
+      // The call that was streaming when the steer left has ended: the next call reads the steer.
+      for (const steer of this.steers) if (steer.wait === "end") steer.wait = "next";
+    }
+    return [...before, ...lines];
+  }
+
+  /** The Steered lines of every steer whose boundary is crossed and whose interrupted prompt agy answered, in order. */
+  private crossedSteers(): Line[] {
+    const lines: Line[] = [];
+    while (this.steers[0]?.crossed && this.steers[0].replied) {
+      this.steers.shift();
+      lines.push(this.steeredLine());
+    }
+    return lines;
+  }
+
+  private mapUpdate(update: Json): Line[] {
     switch (update?.sessionUpdate) {
       case "agent_message_chunk": {
         const text = update.content?.type === "text" ? String(update.content.text ?? "") : "";
@@ -185,6 +235,7 @@ export class AgyMapper {
   prompt(id: unknown, options: { compact?: boolean } = {}): boolean {
     const steer = this.inFlight.length > 0;
     if (!steer) this.beginTurn(options);
+    else this.steers.push({ wait: this.modelBusy ? "end" : "next", replied: false, crossed: false });
     this.inFlight.push(id);
     return steer;
   }
@@ -197,8 +248,15 @@ export class AgyMapper {
     const at = this.inFlight.indexOf(id);
     if (at < 0) return [];
     this.inFlight.splice(at, 1);
-    if (this.inFlight.length) return result?.stopReason === "cancelled" ? [] : this.steered(result);
+    if (this.inFlight.length) return result?.stopReason === "cancelled" ? this.dropSteer() : this.steered(result);
     return this.ended(result);
+  }
+
+  /** A cancelled interrupted prompt: its steer was cancelled with it (no Steered, as before N1). */
+  private dropSteer(): Line[] {
+    const at = this.steers.findIndex((steer) => !steer.replied);
+    if (at >= 0) this.steers.splice(at, 1);
+    return this.crossedSteers();
   }
 
   /** A prompt's JSON-RPC error: the turn fails unless a later prompt still carries it. */
@@ -221,17 +279,33 @@ export class AgyMapper {
     return [event({ type: "usage", inputTokens: (usage.inputTokens ?? 0) + (usage.cachedReadTokens ?? 0), outputTokens: usage.outputTokens ?? 0 })];
   }
 
-  /** The reply of a prompt a steer interrupted: the boundary, not the end (vector `turns`, steering). */
+  /**
+   * The reply of a prompt a steer interrupted. It is not the boundary (N1): agy sends it at once and
+   * streams the first answer on; the Steered line goes out at agy's next model call (`update`).
+   */
   steered(reply: Json): Line[] {
+    const steer = this.steers.find((item) => !item.replied);
+    if (steer) steer.replied = true;
+    return [...this.usage(reply), ...(steer ? this.crossedSteers() : [this.steeredLine()])];
+  }
+
+  private steeredLine(): Line {
     const prev = this.current;
-    return [...this.usage(reply), event({ type: "steered", assistantMessageId: prev, nextAssistantMessageId: this.rotate() })];
+    return event({ type: "steered", assistantMessageId: prev, nextAssistantMessageId: this.rotate() });
+  }
+
+  /** At the turn's end, every steer agy took that has no boundary yet gets it now, before `done` (the engine retires it). */
+  private remainingSteers(): Line[] {
+    const lines = this.steers.filter((steer) => steer.replied).map(() => this.steeredLine());
+    this.steers = [];
+    return lines;
   }
 
   /** The reply of the turn's last prompt. */
   ended(reply: Json): Line[] {
     const stop = reply?.stopReason;
     if (stop === "cancelled") return this.interrupted();
-    const lines: Line[] = [...this.usage(reply), ...this.heldContext];
+    const lines: Line[] = [...this.remainingSteers(), ...this.usage(reply), ...this.heldContext];
     if (this.compacting) lines.push(event({ type: "notice", level: "info", text: "Context compacted" }), event({ type: "compacted", auto: false }));
     if (stop === "refusal") lines.push(event({ type: "error", message: "Antigravity refused to continue." }));
     const errored = stop === "refusal";
@@ -243,14 +317,16 @@ export class AgyMapper {
 
   /** The turn stopped by session/cancel (or the interrupt's fallback). */
   interrupted(): Line[] {
+    const steered = this.remainingSteers();
     this.endTurn();
-    return [event({ type: "done", status: "interrupted", result: null, error: null, sessionId: this.sessionId ?? null })];
+    return [...steered, event({ type: "done", status: "interrupted", result: null, error: null, sessionId: this.sessionId ?? null })];
   }
 
   /** The turn failed outside a prompt reply (an agy error or exit). */
   fail(message: string): Line[] {
+    const steered = this.remainingSteers();
     this.endTurn();
-    return [event({ type: "error", message }), event({ type: "done", status: "errored", result: null, error: message, sessionId: this.sessionId ?? null })];
+    return [...steered, event({ type: "error", message }), event({ type: "done", status: "errored", result: null, error: message, sessionId: this.sessionId ?? null })];
   }
 
   private endTurn(): void {
@@ -258,6 +334,8 @@ export class AgyMapper {
     this.turnText = "";
     this.compacting = false;
     this.heldContext = [];
+    this.steers = [];
+    this.modelBusy = false;
     this.rotate();
   }
 

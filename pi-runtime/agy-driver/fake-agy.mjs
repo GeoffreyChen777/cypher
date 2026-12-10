@@ -13,7 +13,13 @@
 import { spawn } from "node:child_process";
 import { appendFileSync } from "node:fs";
 
-const log = (entry) => process.env.FAKE_AGY_LOG && appendFileSync(process.env.FAKE_AGY_LOG, `${JSON.stringify(entry)}\n`);
+const log = (entry) => {
+  try {
+    if (process.env.FAKE_AGY_LOG) appendFileSync(process.env.FAKE_AGY_LOG, `${JSON.stringify(entry)}\n`);
+  } catch {
+    // The test that started this fake has ended and removed its scratch dir.
+  }
+};
 log({ argv: process.argv.slice(2), env: { socket: process.env.CYPHER_AGY_SOCKET ?? null, hook: process.env.CYPHER_AGY_HOOK ?? null } });
 
 const CONFIG = (model = "gemini-4-hydrogen", level = "high", mode = "default") => [
@@ -27,7 +33,8 @@ let nextSession = 1;
 let nextCall = 1;
 let nextRequest = 1000;
 const waiting = new Map();
-let running; // { id, cancel(), steer() }
+let running; // the newest prompt: { id, cancel(), steer(), finished }
+const active = new Set(); // every prompt whose lines still run (a steered one streams on)
 
 const send = (frame) => {
   log({ out: frame });
@@ -159,33 +166,45 @@ async function prompt(frame) {
   const session = sessions.get(sessionId);
   const text = parts.filter((part) => part.type === "text").map((part) => part.text).join("");
   log({ prompt: { text, images: parts.filter((part) => part.type === "image").length } });
-  if (running) {
-    // A second prompt mid-turn: the first resolves end_turn at once (verified ~11 ms), this one carries on.
-    running.steer();
-  }
+  // A second prompt mid-turn (out1 turn 6, live 2026-12-08): agy answers the FIRST prompt end_turn at
+  // once (~11 ms) while the model call in progress streams on to its end; the queued prompt is read
+  // at the next model call. Here: the first prompt's remaining lines are its model call, then its
+  // usage_update, then this prompt's lines.
+  const previous = running;
+  previous?.steer();
   let cancelled = false;
   let steered = false;
+  let replied = false;
   let wake;
+  let finish;
+  const usage = { inputTokens: 100, outputTokens: 10, cachedReadTokens: 5, cachedWriteTokens: 0, thoughtTokens: 2, totalTokens: 115 };
   const turn = {
     id: frame.id,
+    finished: new Promise((resolve) => (finish = resolve)),
     cancel: () => {
       cancelled = true;
       wake?.();
     },
     steer: () => {
+      if (steered) return;
       steered = true;
+      replied = true;
+      send({ id: frame.id, result: { stopReason: "end_turn", usage } });
       wake?.();
     },
   };
   running = turn;
+  active.add(turn);
   const reply = (stopReason) => {
     if (running === turn) running = undefined;
+    active.delete(turn);
     update(sessionId, { sessionUpdate: "usage_update", used: 12000, size: 1048576 });
-    send({ id: frame.id, result: { stopReason, usage: { inputTokens: 100, outputTokens: 10, cachedReadTokens: 5, cachedWriteTokens: 0, thoughtTokens: 2, totalTokens: 115 } } });
+    if (!replied) send({ id: frame.id, result: { stopReason, usage } });
+    finish();
   };
+  if (previous) await previous.finished;
   for (const line of text.split("\n")) {
     if (cancelled) return reply("cancelled");
-    if (steered) return reply("end_turn");
     const [word, ...rest] = line.trim().split(" ");
     const tail = rest.join(" ");
     const parse = () => {
@@ -239,7 +258,7 @@ async function handle(frame) {
     case "session/prompt":
       return void prompt(frame);
     case "session/cancel":
-      if (!process.env.FAKE_AGY_HANG_CANCEL) running?.cancel();
+      if (!process.env.FAKE_AGY_HANG_CANCEL) for (const turn of active) turn.cancel();
       return;
     case "session/close":
     case "authenticate":

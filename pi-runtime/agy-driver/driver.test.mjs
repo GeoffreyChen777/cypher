@@ -313,6 +313,23 @@ test("steering: a send mid-turn is a second session/prompt; the first reply is S
   await h.close();
 });
 
+test("steering (N1): agy streams the first answer on after the steer's early end_turn; Steered falls at agy's next model call", async () => {
+  const h = harness();
+  await h.start();
+  await h.send("say 40. There\nslow\nsay  are around 300 species.");
+  await h.until((line) => line.event?.type === "textDelta", "first text");
+  await h.send("say Squid: 3.");
+  await h.done();
+  const order = h.lines.filter((line) => line.type === "event" && ["textDelta", "steered", "done"].includes(line.event.type)).map((line) => (line.event.type === "textDelta" ? line.event.text : line.event.type));
+  assert.deepEqual(order, ["40. There", " are around 300 species.", "steered", "Squid: 3.", "done"]);
+  // agy answered the first prompt before its text ended (as live): the fake streams across the steer.
+  const log = h.acp();
+  const firstReply = log.findIndex((entry) => entry.out?.id !== undefined && entry.out?.result?.stopReason === "end_turn");
+  const tail = log.findIndex((entry) => entry.out?.params?.update?.content?.text === " are around 300 species.");
+  assert.ok(firstReply >= 0 && tail > firstReply, "the first prompt's end_turn came before its last text");
+  await h.close();
+});
+
 test("interrupt: session/cancel, done interrupted", async () => {
   const h = harness();
   await h.start();

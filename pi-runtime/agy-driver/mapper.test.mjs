@@ -97,14 +97,87 @@ test("agy turns: the steer's text is the whole turn's and the next message id is
   assert.equal(m.prompt(1), false);
   m.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "one " } });
   assert.equal(m.prompt(2), true);
-  const first = m.reply(1, { stopReason: "end_turn" });
+  // The interrupted prompt's early end_turn is not the boundary (N1): agy's model call streams on.
+  assert.deepEqual(m.reply(1, { stopReason: "end_turn" }), []);
+  m.update({ sessionUpdate: "usage_update", used: 10, size: 100 });
+  const first = m.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "two" } });
   assert.equal(first[0].event.type, "steered");
   assert.equal(first[0].event.assistantMessageId, "msg-1");
   assert.equal(first[0].event.nextAssistantMessageId, "msg-2");
-  m.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "two" } });
   const last = m.reply(2, { stopReason: "end_turn" });
   assert.equal(last.at(-1).event.result, "one two");
   assert.equal(m.turnOpen, false);
+});
+
+/** What a list of lines shows in order: text, steered, usage/context, tool rows. */
+const shape = (lines) =>
+  lines.map((line) => {
+    const body = line.event;
+    if (body.type === "textDelta") return `text:${body.text}`;
+    if (body.type === "toolCall") return `call:${body.id}`;
+    if (body.type === "toolResult") return `result:${body.id}`;
+    return body.type;
+  });
+
+// N1 (antigravity-report.md): agy answers the interrupted prompt's session/prompt with end_turn at once
+// (11 ms after the steer, out1 turn 6) while the model call in progress streams on; agy reads the
+// queued steer at its NEXT model call. A model call is [thought][message] then usage_update, then its
+// tool calls (out1). So the boundary is the first output of the first model call after the steer.
+test("N1 steer boundary: a steer mid-stream splits at agy's next model call, not where the steer arrived", () => {
+  const m = mapper();
+  m.started({ sessionId: "s", model: "m", cwd: "/w" });
+  const out = [];
+  m.prompt(1);
+  out.push(...m.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "40. There" } }));
+  m.prompt(2);
+  out.push(...m.reply(1, { stopReason: "end_turn" }));
+  out.push(...m.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: " are around 300 species." } }));
+  out.push(...m.update({ sessionUpdate: "usage_update", used: 13000, size: 1048576 }));
+  out.push(...m.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Squid: 3." } }));
+  out.push(...m.update({ sessionUpdate: "usage_update", used: 13300, size: 1048576 }));
+  out.push(...m.reply(2, { stopReason: "end_turn" }));
+  assert.deepEqual(shape(out).filter((item) => item !== "usage"), ["text:40. There", "text: are around 300 species.", "contextUsage", "steered", "text:Squid: 3.", "contextUsage", "done"]);
+  assert.equal(out.at(-1).event.result, "40. There are around 300 species.Squid: 3.");
+});
+
+test("N1 steer boundary: a steer while a tool runs splits before the next model call's text; the tool stays in the first answer", () => {
+  const m = mapper();
+  m.started({ sessionId: "s", model: "m", cwd: "/w" });
+  const out = [];
+  m.prompt(1);
+  out.push(...m.update({ sessionUpdate: "usage_update", used: 13015, size: 1048576 }));
+  out.push(...m.update({ sessionUpdate: "tool_call", toolCallId: "c1", name: "run_command", args: { CommandLine: "sleep 8" }, status: "in_progress" }));
+  m.prompt(2);
+  out.push(...m.reply(1, { stopReason: "end_turn" }));
+  out.push(...m.update({ sessionUpdate: "tool_call_update", toolCallId: "c1", name: "run_command", status: "completed", rawOutput: { output: "first-done", exit_code: 0 } }));
+  out.push(...m.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "7 * 6 = 42" } }));
+  out.push(...m.update({ sessionUpdate: "usage_update", used: 13297, size: 1048576 }));
+  out.push(...m.reply(2, { stopReason: "end_turn" }));
+  assert.deepEqual(shape(out).filter((item) => item !== "usage"), ["contextUsage", "call:c1", "result:c1", "steered", "text:7 * 6 = 42", "contextUsage", "done"]);
+});
+
+test("N1 steer boundary: a model call that ends right after the steer, with tool calls only, splits at its usage_update; a turn that ends first still gets its steered before done", () => {
+  const m = mapper();
+  m.started({ sessionId: "s", model: "m", cwd: "/w" });
+  let out = [];
+  m.prompt(1);
+  out.push(...m.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "a" } }));
+  m.prompt(2);
+  out.push(...m.reply(1, { stopReason: "end_turn" }));
+  out.push(...m.update({ sessionUpdate: "usage_update", used: 100, size: 1000 }));
+  out.push(...m.update({ sessionUpdate: "usage_update", used: 200, size: 1000 }));
+  out.push(...m.update({ sessionUpdate: "tool_call", toolCallId: "c2", name: "read_file", args: { Path: "/w/x" }, status: "in_progress" }));
+  out.push(...m.reply(2, { stopReason: "end_turn" }));
+  assert.deepEqual(shape(out).filter((item) => item !== "usage"), ["text:a", "contextUsage", "steered", "contextUsage", "call:c2", "done"]);
+  // No model call after the steer at all: the boundary is the turn's end, before done.
+  out = [];
+  m.prompt(3);
+  out.push(...m.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "b" } }));
+  m.prompt(4);
+  out.push(...m.reply(3, { stopReason: "end_turn" }));
+  out.push(...m.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "c" } }));
+  out.push(...m.reply(4, { stopReason: "end_turn" }));
+  assert.deepEqual(shape(out).filter((item) => item !== "usage"), ["text:b", "text:c", "steered", "done"]);
 });
 
 test("agy turns: a prompt error ends the turn errored; a stray reply says nothing", () => {
