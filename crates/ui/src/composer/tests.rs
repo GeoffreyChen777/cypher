@@ -2215,3 +2215,41 @@ fn a_question_card_yields_to_a_short_column() {
         "never below a couple of lines"
     );
 }
+
+/// The desktop reads agy's permission asks with the proto's types, so the
+/// recorded asks in `protocol/vectors/agy-acp-v1.json` must name proto kinds
+/// (`access` for agy's file asks, as the driver sends them); a kind outside
+/// the proto's never decodes.
+#[test]
+fn agy_permission_asks_in_the_vectors_decode_on_the_desktop() {
+    let root: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../protocol/vectors/agy-acp-v1.json")).unwrap();
+    let mut kinds = Vec::new();
+    for case in root["requests"].as_array().unwrap() {
+        for line in case["lines"].as_array().unwrap() {
+            if line["type"] != "policyAsk" {
+                continue;
+            }
+            let questions: Vec<cypher_proto::UserInputQuestion> =
+                serde_json::from_value(line["questions"].clone())
+                    .unwrap_or_else(|e| panic!("{}: {e}", case["name"]));
+            kinds.extend(
+                questions
+                    .into_iter()
+                    .filter_map(|q| q.permission.map(|p| p.kind)),
+            );
+        }
+    }
+    assert!(kinds.len() >= 2, "{kinds:?}");
+    assert!(
+        kinds
+            .iter()
+            .all(|k| *k == cypher_proto::PermissionPromptKind::Access),
+        "{kinds:?}"
+    );
+    let foreign = serde_json::json!({
+        "id": "q", "header": "h", "question": "q", "options": [],
+        "permission": { "kind": "write" }
+    });
+    assert!(serde_json::from_value::<cypher_proto::UserInputQuestion>(foreign).is_err());
+}

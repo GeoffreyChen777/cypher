@@ -131,3 +131,40 @@ fn every_agy_driver_event_decodes() {
         assert_eq!(&back, event, "{name}");
     }
 }
+
+/// Every `policyAsk` question in the vector file decodes as the proto's
+/// `UserInputQuestion` — so every permission ask names a proto kind
+/// (`escalate|access|network|tool`; agy's file asks are `access`, as the
+/// driver sends them). A vector carrying any other kind is wrong data that
+/// shipped clients would refuse.
+#[test]
+fn every_agy_permission_ask_names_a_proto_kind() {
+    let root = vectors("agy-acp-v1.json");
+    let mut asks = 0;
+    for section in ["handshake", "updates", "requests", "turns"] {
+        for case in root[section].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            for line in case["lines"].as_array().unwrap() {
+                if line["type"] != "policyAsk" {
+                    continue;
+                }
+                let questions: Vec<cypher_proto::UserInputQuestion> =
+                    serde_json::from_value(line["questions"].clone())
+                        .unwrap_or_else(|e| panic!("{name}: {e}"));
+                asks += questions.iter().filter(|q| q.permission.is_some()).count();
+            }
+        }
+    }
+    assert!(asks >= 2, "{asks}");
+    // The rule the vectors are held to: anything else is refused.
+    for bad in ["write", "read", "edit", ""] {
+        let question = json!({
+            "id": "q", "header": "h", "question": "q", "options": ["Allow once"],
+            "permission": { "kind": bad, "toolCallId": "call_1" }
+        });
+        assert!(
+            serde_json::from_value::<cypher_proto::UserInputQuestion>(question).is_err(),
+            "{bad:?} is not a permission kind"
+        );
+    }
+}

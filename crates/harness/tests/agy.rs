@@ -37,43 +37,35 @@ fn vectors(name: &str) -> Value {
 /// `cypher_proto::PermissionPromptKind` (`escalate|access|network|tool`) and
 /// every shipped client reject: a file ask is `access`. Recorded in
 /// docs/design/antigravity.md §7 for the driver; the replay maps them.
-const NOT_A_KIND: [&str; 2] = ["write", "read"];
-
-fn with_known_kinds(mut line: Value) -> Value {
-    if let Some(questions) = line.get_mut("questions").and_then(Value::as_array_mut) {
-        for question in questions {
-            if let Some(kind) = question.pointer_mut("/permission/kind")
-                && NOT_A_KIND.contains(&kind.as_str().unwrap_or(""))
-            {
-                *kind = Value::String("access".into());
-            }
-        }
-    }
-    line
-}
-
+/// Every driver line of the vector's `requests` decodes, permission asks
+/// included: their kinds are proto kinds (agy's file asks are `access`, as
+/// the driver sends them). The same ask with a kind outside the proto's is a
+/// protocol error, so wrong vector data can't pass unnoticed.
 #[test]
-fn the_vectors_write_and_read_kinds_are_not_permission_kinds() {
+fn every_vector_request_decodes_and_a_foreign_kind_is_refused() {
     let root = vectors("agy-acp-v1.json");
-    let mut refused = 0;
+    let mut asks = 0;
     for case in root["requests"].as_array().unwrap() {
         for line in case["lines"].as_array().unwrap() {
-            let raw = cypher_harness::claude::wire::decode_frame(line.clone());
-            let kind = line
-                .pointer("/questions/0/permission/kind")
-                .and_then(Value::as_str);
-            if kind.is_some_and(|kind| NOT_A_KIND.contains(&kind)) {
-                assert!(raw.is_err(), "{line}");
-                refused += 1;
-            } else {
-                assert!(raw.is_ok(), "{line}");
-            }
             assert!(
-                cypher_harness::claude::wire::decode_frame(with_known_kinds(line.clone())).is_ok()
+                cypher_harness::claude::wire::decode_frame(line.clone()).is_ok(),
+                "{line}"
             );
+            if line.pointer("/questions/0/permission/kind").is_some() {
+                asks += 1;
+                for bad in ["write", "read", "edit"] {
+                    let mut wrong = line.clone();
+                    *wrong.pointer_mut("/questions/0/permission/kind").unwrap() =
+                        Value::String(bad.into());
+                    assert!(
+                        cypher_harness::claude::wire::decode_frame(wrong).is_err(),
+                        "{bad}"
+                    );
+                }
+            }
         }
     }
-    assert_eq!(refused, 2);
+    assert!(asks >= 2, "{asks}");
 }
 
 /// The driver lines one replayed turn prints, in the vector file's order:
@@ -84,14 +76,7 @@ fn replay_lines() -> Vec<Value> {
     let mut lines = Vec::new();
     for section in ["handshake", "updates", "requests"] {
         for case in root[section].as_array().unwrap() {
-            lines.extend(
-                case["lines"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .cloned()
-                    .map(with_known_kinds),
-            );
+            lines.extend(case["lines"].as_array().unwrap().iter().cloned());
         }
     }
     lines.extend(
