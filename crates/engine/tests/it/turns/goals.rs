@@ -880,6 +880,85 @@ async fn a_goal_survives_an_engine_restart() {
     }
 }
 
+/// The 0.4.11 boot burst: recovering goals opened every hosted chat's doc
+/// to read its goal, and every open joined that chat's room — one socket
+/// per chat, all at once (233 chats ran a GUI app out of its 256 files).
+/// Boot reads the goals from the stored docs and opens only the chats that
+/// have one; the goal-less hundreds stay closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn boot_opens_only_the_chats_that_have_a_goal() {
+    const IDLE_CHATS: usize = 300;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    {
+        let rig = rig_at(&data, Arc::default());
+        for i in 0..IDLE_CHATS {
+            rig.client
+                .call(
+                    cypher_rpc::methods::MUTATE,
+                    json!({ "op": "createChat", "chatId": format!("idle-{i:03}"), "deviceId": rig.core.device_id }),
+                )
+                .await
+                .expect("createChat");
+        }
+        rig.create_chat("with-goal", "pi").await;
+        let goal: ChatGoal = serde_json::from_value(json!({
+            "id": "g-1",
+            "objective": "Migrate the database",
+            "status": "paused",
+            "startedAt": 1,
+            "updatedAt": 1,
+        }))
+        .unwrap();
+        let handle = rig.core.doc_host.open("with-goal").unwrap();
+        handle.doc().set_goal(Some(&goal)).unwrap();
+        drop(handle);
+        // Some of the idle chats have a stored doc, as real ones do.
+        for i in (0..IDLE_CHATS).step_by(10) {
+            drop(rig.core.doc_host.open(&format!("idle-{i:03}")).unwrap());
+        }
+        rig.core.shutdown().await;
+    }
+    let rig = rig_at(&data, Arc::default());
+    let open: Vec<String> = rig
+        .core
+        .doc_host
+        .sync_statuses()
+        .into_iter()
+        .map(|(chat, _)| chat)
+        .collect();
+    let idle_open: Vec<&String> = open.iter().filter(|c| c.starts_with("idle-")).collect();
+    assert!(
+        idle_open.is_empty(),
+        "boot opened {} goal-less chats (each one a room join): {:?}…",
+        idle_open.len(),
+        idle_open.iter().take(5).collect::<Vec<_>>()
+    );
+    assert!(
+        open.contains(&"with-goal".to_string()),
+        "the chat with a goal is recovered: {open:?}"
+    );
+    // §3.9's carry-over scans every hosted chat the same way: peeked,
+    // opened only to carry a goal in (none of these has a Pi session).
+    let sessions = rig.core.sessions.clone();
+    let carried = tokio::task::spawn_blocking(move || sessions.carry_over_pi_goals())
+        .await
+        .unwrap();
+    assert_eq!(carried, 0);
+    let idle_open = rig
+        .core
+        .doc_host
+        .sync_statuses()
+        .into_iter()
+        .filter(|(chat, _)| chat.starts_with("idle-"))
+        .count();
+    assert_eq!(idle_open, 0, "the carry-over scan opened goal-less chats");
+    let goal = rig
+        .goal("with-goal")
+        .expect("the goal survives the restart");
+    assert_eq!(goal.status, "paused");
+}
+
 /// `SetChatGoal` (the strip's buttons, plans) and the shipped badge.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn set_chat_goal_and_the_badge() {

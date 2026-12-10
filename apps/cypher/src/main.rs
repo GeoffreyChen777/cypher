@@ -8,6 +8,7 @@ mod auth_cli;
 mod daemon;
 mod dev_env;
 mod e2e_cli;
+mod fd_limit;
 mod onboarding;
 mod pair_cli;
 mod setup_cli;
@@ -201,6 +202,9 @@ fn main() -> anyhow::Result<()> {
             None => registry.init(),
         }
     }
+    // Before the engine dials any room and before gpui/Metal load: a Finder
+    // launch starts with a soft limit of 256 open files.
+    fd_limit::raise_and_log();
 
     match cli.command {
         Some(Command::Setup(options)) => {
