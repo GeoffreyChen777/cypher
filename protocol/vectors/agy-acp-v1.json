@@ -80,9 +80,13 @@
           "model": "gemini-4-hydrogen",
           "level": "low"
         },
-        "tier": "free-tier"
+        "tier": {
+          "name": "Antigravity Starter Quota",
+          "id": "free-tier",
+          "upgradeUri": "https://antigravity.google/g1-upgrade"
+        }
       },
-      "notes": "Answer to the `listModels` control frame (a short-lived driver: initialize + session/new + session/close, no prompt, no quota). Built from configOptions `model` x `thought_level`."
+      "notes": "Answer to the `listModels` control frame (a short-lived driver: initialize + session/new + session/close, no prompt, no quota). Built from configOptions `model` x `thought_level`. `tier` is session/new's `_meta.antigravity.tier` as agy 1.5.25 sends it (an object; Rust also reads a plain id string)."
     },
     {
       "frame": "listModels (engine -> driver)",

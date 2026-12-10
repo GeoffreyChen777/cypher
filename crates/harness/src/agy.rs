@@ -23,7 +23,9 @@ pub mod probe;
 pub mod wire;
 
 pub use crate::claude::session::{AGY_NEEDS_SIGN_IN, AGY_RECONNECT};
-pub use wire::{AGY_LEVELS, agy_level, agy_model, agy_typed_call, models_from_frame};
+pub use wire::{
+    AGY_LEVELS, AgyTier, agy_level, agy_model, agy_tier, agy_typed_call, models_from_frame,
+};
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -35,7 +35,8 @@ pub struct AgyStatus {
     pub plugin_want: Option<String>,
     /// agy's sign-in state; `None` until a probe asked.
     pub signed_in: Option<bool>,
-    /// agy's account tier (`free-tier`, …), from a probe.
+    /// agy's account tier from a probe: its name ("Antigravity Starter
+    /// Quota") or, when agy gives none, its id (`free-tier`).
     pub tier: Option<String>,
     /// The sign-in methods agy offers (ACP `authenticate` ids) when signed
     /// out.
@@ -112,7 +113,9 @@ fn apply(status: &mut AgyStatus, reply: Result<ProbeReply, cypher_harness::Harne
     match reply {
         Ok(ProbeReply::Models(frame)) => {
             status.signed_in = Some(true);
-            status.tier = frame.get("tier").and_then(Value::as_str).map(str::to_owned);
+            // Settings shows the tier's name when agy gives one.
+            status.tier =
+                cypher_harness::agy::agy_tier(&frame).map(|tier| tier.name.unwrap_or(tier.id));
         }
         Ok(ProbeReply::Auth { signed_in, methods }) => {
             status.signed_in = Some(signed_in);
@@ -216,6 +219,20 @@ mod tests {
         );
         assert_eq!(status.signed_in, Some(true));
         assert_eq!(status.tier.as_deref(), Some("free-tier"));
+        // What agy really sends (session/new `_meta.antigravity.tier`, which
+        // the driver forwards): Settings shows the tier's name.
+        let mut status = AgyStatus::default();
+        apply(
+            &mut status,
+            Ok(ProbeReply::Models(
+                serde_json::json!({"models": [], "tier": {
+                    "name": "Antigravity Starter Quota",
+                    "id": "free-tier",
+                    "upgradeUri": "https://antigravity.google/g1-upgrade"
+                }}),
+            )),
+        );
+        assert_eq!(status.tier.as_deref(), Some("Antigravity Starter Quota"));
         let mut status = AgyStatus::default();
         apply(
             &mut status,

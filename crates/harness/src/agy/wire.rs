@@ -52,11 +52,41 @@ pub fn agy_model(model: Option<&str>) -> Option<String> {
     (!model.is_empty()).then(|| model.to_owned())
 }
 
+/// agy's account tier: its id (`free-tier`) and, when agy names it, its
+/// display name ("Antigravity Starter Quota").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgyTier {
+    pub id: String,
+    pub name: Option<String>,
+}
+
+/// The tier in an `agyModels` frame. agy 1.5.25 sends it with `session/new`
+/// as `_meta.antigravity.tier = {name, id, upgradeUri}` and the driver
+/// forwards that object; a plain string (an older driver, the fake agy)
+/// reads as its id. Reading only the string form left the tier null on
+/// every real agy (3a finding 2).
+pub fn agy_tier(frame: &Value) -> Option<AgyTier> {
+    let non_empty = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let tier = frame.get("tier")?;
+    if let Some(id) = non_empty(Some(tier)) {
+        return Some(AgyTier { id, name: None });
+    }
+    let name = non_empty(tier.get("name"));
+    let id = non_empty(tier.get("id")).or_else(|| name.clone())?;
+    Some(AgyTier { id, name })
+}
+
 /// The model catalogue from an `agyModels` frame
 /// (`{models:[{id,name,levels}], current, tier}`): one row per agy model,
 /// under its bare id, with the levels agy offers for it.
 pub fn models_from_frame(frame: &Value) -> Vec<Model> {
-    let tier = frame.get("tier").and_then(Value::as_str);
+    let tier = agy_tier(frame).map(|tier| tier.id);
+    let tier = tier.as_deref();
     frame
         .get("models")
         .and_then(Value::as_array)

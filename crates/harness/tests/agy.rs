@@ -485,3 +485,50 @@ async fn a_vanished_agy_is_not_installed_before_any_driver_starts() {
     assert!(err.to_string().contains(agy::AGY_NOT_INSTALLED), "{err}");
     assert!(!rig.dir.path().join("driver2.log").exists());
 }
+
+/// agy's account tier, as agy really sends it: `session/new`'s
+/// `_meta.antigravity.tier` is an object (`{name, id, upgradeUri}`), which
+/// the driver forwards as the `agyModels` frame's `tier`. The vector's
+/// `agyModels` row carries exactly that object, and the model rows name the
+/// tier's id (a plain string from an older driver reads the same).
+#[test]
+fn the_tier_agy_sends_reaches_the_model_rows() {
+    let root = vectors("agy-acp-v1.json");
+    let recorded = root["handshake"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["name"].as_str().unwrap().starts_with("session/new"))
+        .unwrap()["acp"][1]["result"]["_meta"]["antigravity"]["tier"]
+        .clone();
+    assert_eq!(recorded["id"], "free-tier", "{recorded}");
+    let row = root["wireAdditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["line"]["type"] == "agyModels")
+        .unwrap()["line"]
+        .clone();
+    assert_eq!(
+        row["tier"], recorded,
+        "the vector shows what the driver forwards"
+    );
+    let models = cypher_harness::agy::models_from_frame(&row);
+    assert!(!models.is_empty());
+    for model in &models {
+        assert_eq!(
+            model.description.as_deref(),
+            Some("Antigravity · free-tier")
+        );
+    }
+    let tier = cypher_harness::agy::agy_tier(&row).unwrap();
+    assert_eq!(tier.id, "free-tier");
+    assert_eq!(tier.name.as_deref(), Some("Antigravity Starter Quota"));
+    // An older driver's (or a fake agy's) plain string.
+    let plain = serde_json::json!({ "models": row["models"].clone(), "tier": "free-tier" });
+    assert_eq!(
+        cypher_harness::agy::agy_tier(&plain).unwrap().id,
+        "free-tier"
+    );
+    assert!(cypher_harness::agy::agy_tier(&serde_json::json!({ "tier": null })).is_none());
+}
