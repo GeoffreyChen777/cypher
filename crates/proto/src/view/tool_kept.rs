@@ -134,7 +134,7 @@ pub fn forbidden_key(key: &str) -> bool {
         .map(|c| c.to_ascii_lowercase())
         .collect();
     let rules = &tool_catalogue().kept.forbidden;
-    rules.exact.iter().any(|word| norm == *word)
+    rules.exact.contains(&norm)
         || rules
             .contains
             .iter()

@@ -510,6 +510,11 @@ struct ToolChipRow: View {
                     .buttonStyle(PressWashButtonStyle(cornerRadius: Self.radius))
                     .accessibilityHint(open ? "Hides the script" : "Shows the script")
                     .accessibilityIdentifier("script-chip")
+            } else if tool.call.opensOntoKeptInput {
+                Button(action: toggle) { header(expandable: true) }
+                    .buttonStyle(PressWashButtonStyle(cornerRadius: Self.radius))
+                    .accessibilityHint(open ? "Hides the details" : "Shows the details")
+                    .accessibilityIdentifier("tool-chip")
             } else {
                 header(expandable: false)
             }
@@ -525,6 +530,9 @@ struct ToolChipRow: View {
                         .padding(.horizontal, MD.codePaddingX)
                         .padding(.bottom, MD.codePaddingY)
                 }
+            } else if open, tool.call.opensOntoKeptInput {
+                Rectangle().fill(whiteAlpha(0.05)).frame(height: 1)
+                KeptInputBody(lines: tool.call.keptLines)
             }
         }
         .background(whiteAlpha(0.03))
@@ -584,6 +592,40 @@ struct ToolChipRow: View {
             }
         }
         .allowsHitTesting(false)
+    }
+}
+
+/// transcript.rs `call_block` for an MCP or extension call: the fields the
+/// doc kept of its input, each under its label (the tool catalogue's, the
+/// desktop's), or the catalogue's calm line when it kept nothing.
+struct KeptInputBody: View {
+    let lines: [KeptLine]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if lines.isEmpty {
+                Text(RenderToolCall.keptNoneLine)
+                    .font(Theme.sans(12))
+                    .foregroundStyle(Theme.textFaint)
+            }
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(line.label)
+                        .font(Theme.sans(11))
+                        .foregroundStyle(Theme.textMuted)
+                    Text(line.text)
+                        .font(Theme.sans(12))
+                        .foregroundStyle(Theme.text.opacity(0.85))
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .accessibilityIdentifier("tool-kept-input")
     }
 }
 

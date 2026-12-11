@@ -1034,14 +1034,11 @@ final class SessionStore {
                 fields[RenderToolCall.todoDoneField] = Int64(
                     items.filter { $0.mapValue?["done"]?.boolValue == true }.count)
             }
-            // The one input field the doc keeps for some tools: Pi's codemode
-            // script and tool_search query, a decision's text, a decisions
-            // query, a topic's title (parts.rs `KEPT_INPUT`).
-            if tag == "unknown", let name = callMap["name"]?.stringValue,
-                let key = RenderToolCall.keptInputField(name),
-                let value = callMap["input"]?.mapValue?[key]?.stringValue
-            {
-                fields[key] = value
+            // What an MCP or extension call kept of its input (the tool
+            // catalogue's `keep` column; parts.rs `sanitize_tool_call`).
+            var input: [String: KeptValue] = [:]
+            if tag == "unknown" || tag == "mcp", let kept = callMap["input"]?.mapValue {
+                input = kept.compactMapValues(KeptValue.init)
             }
             // A saved routine's card reads the routine from the call's answer
             // (the doc keeps a tool's first lines, not its input), and a plan
@@ -1055,7 +1052,7 @@ final class SessionStore {
             }
             // isError presence IS the resolution marker (schema.rs:96).
             let isError = m["isError"]?.boolValue
-            var call = RenderToolCall(tag: tag, fields: fields)
+            var call = RenderToolCall(tag: tag, fields: fields, input: input)
             if tag == "unknown", callMap["name"]?.stringValue == "subagent",
                 let input = callMap["input"]?.mapValue,
                 let agent = input["agent"]?.stringValue, !agent.isEmpty

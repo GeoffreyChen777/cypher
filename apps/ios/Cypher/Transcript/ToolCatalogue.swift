@@ -29,6 +29,27 @@ struct ToolCatalogue: Decodable {
         let icon: String
         let detail: String?
         let group: String
+        /// The input fields a call of this row keeps in the chat doc, in the
+        /// order its expanded row shows them (tool_kept.rs).
+        let keep: [KeepSpec]?
+    }
+
+    /// One kept field (tool_kept.rs `KeepSpec`): the phone reads only what
+    /// names and shapes the lines; the host applies the rest.
+    struct KeepSpec: Decodable {
+        let field: String
+        let label: String
+        let from: [String]?
+        let type: String?
+        let keep: [KeepSpec]?
+
+        /// The input names it is read from: the kept name, then `from`.
+        var names: [String] { [field] + (from ?? []).filter { $0 != field } }
+    }
+
+    /// The catalogue's `kept` section: the line a row that kept nothing shows.
+    struct Kept: Decodable {
+        let none: String
     }
 
     struct FallbackCase: Decodable {
@@ -49,6 +70,7 @@ struct ToolCatalogue: Decodable {
     let groups: [Group]
     let tools: [Row]
     let fallback: Fallback
+    let kept: Kept
 
     // The data is generated from the vector and tested to parse.
     static let shared: ToolCatalogue = try! JSONDecoder().decode(
@@ -180,18 +202,20 @@ extension RenderToolCall {
     /// This call's catalogue display.
     var toolDisplay: ToolCatalogue.Display {
         ToolCatalogue.shared.display(
-            tag: tag, name: string("name"), command: string("command"), mcpTool: string("tool"),
-            server: string("server"))
+            tag: tag, name: string("name"), command: inputString("command") ?? string("command"),
+            mcpTool: string("tool"), server: string("server"))
     }
 
     /// The detail a catalogue row names for an `unknown` or `mcp` call: its
     /// `detail` field when the call carries it, else the MCP server its name
     /// carried (tool_catalogue.rs `catalogue_detail`).
     func catalogueDetail(_ display: ToolCatalogue.Display) -> String {
-        if tag == "unknown", let key = ToolCatalogue.shared.row(key: display.row)?.detail,
-            let value = string(key)?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty
-        {
-            return value
+        // The detail is one of the row's kept fields: read it as the doc keeps
+        // it, or (a call not yet kept) under any input name it is kept from.
+        if tag == "unknown", let row = ToolCatalogue.shared.row(key: display.row), let key = row.detail {
+            let names = (row.keep ?? []).first { $0.field == key }?.names ?? [key]
+            let raw = names.lazy.compactMap { inputString($0) }.first ?? string(key)
+            if let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty { return value }
         }
         return display.server ?? ""
     }

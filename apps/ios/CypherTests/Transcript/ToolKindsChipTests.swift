@@ -56,7 +56,7 @@ final class ToolKindsChipTests: XCTestCase {
             } else if expect["kind"] as? String == "unknown" {
                 try assertCatalogueChip(
                     mine, name: name, tool: try XCTUnwrap(expect["name"] as? String),
-                    spelled: vector["tool"] as? String ?? "")
+                    input: expect["input"], spelled: vector["tool"] as? String ?? "")
             } else {
                 XCTAssertNotEqual(mine.label, "Tool", "\(name): its own kind's chip")
             }
@@ -93,7 +93,7 @@ final class ToolKindsChipTests: XCTestCase {
             } else if expect["kind"] as? String == "unknown" {
                 try assertCatalogueChip(
                     mine, name: name, tool: try XCTUnwrap(expect["name"] as? String),
-                    spelled: vector["tool"] as? String ?? "")
+                    input: expect["input"], spelled: vector["tool"] as? String ?? "")
             } else {
                 XCTAssertNotEqual(mine.label, "Tool", "\(name): its own kind's chip")
             }
@@ -106,8 +106,13 @@ final class ToolKindsChipTests: XCTestCase {
     /// (protocol/vectors/tool-display-v1.json): never the raw name, never `_`.
     /// A runtime's own tool (not an `mcp_` example) must have a row: the
     /// catalogue is the inventory of what a transcript can show.
-    private func assertCatalogueChip(_ mine: Chip, name: String, tool: String, spelled: String) throws {
-        let call = RenderToolCall(tag: "unknown", fields: ["name": tool])
+    private func assertCatalogueChip(
+        _ mine: Chip, name: String, tool: String, input: Any?, spelled: String
+    ) throws {
+        // The call's input names its row too (a memory call by its command).
+        var kept: [String: KeptValue] = [:]
+        if case .object(let object) = input.flatMap({ KeptValue(json: $0) }) { kept = object }
+        let call = RenderToolCall(tag: "unknown", fields: ["name": tool], input: kept)
         XCTAssertTrue(call.toolDisplay.row != nil || spelled.hasPrefix("mcp_"), "\(name): \(tool) has a catalogue row")
         XCTAssertEqual(mine.label, call.toolDisplay.label, name)
         XCTAssertEqual(mine.symbol, ToolCatalogue.shared.icon(call.toolDisplay.icon).sfSymbol, name)

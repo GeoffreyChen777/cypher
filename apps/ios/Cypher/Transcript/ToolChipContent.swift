@@ -15,25 +15,11 @@ extension RenderToolCall {
     /// front (view.rs TOOL_SEARCH_TOOL).
     static let toolSearchTool = "tool_search"
 
-    /// The input field the doc keeps for an extension tool, if any: a
-    /// codemode call's script and a tool_search's query.
-    static func keptInputField(_ name: String) -> String? {
-        switch name {
-        case codemodeTool: return "code"
-        case toolSearchTool: return "query"
-        // The workspace tools whose chip names what they were about.
-        case "record_decision": return "decision"
-        case "list_decisions": return "query"
-        case "finish_topic": return "title"
-        default: return nil
-        }
-    }
-
     var isScript: Bool { tag == "unknown" && string("name") == Self.codemodeTool }
     var isToolSearch: Bool { tag == "unknown" && string("name") == Self.toolSearchTool }
 
     /// The script of a codemode call, when the transcript kept it.
-    var script: String? { isScript ? string("code") : nil }
+    var script: String? { isScript ? (inputString("code") ?? string("code")) : nil }
 
     /// The chip's label: the tool catalogue's (protocol/vectors/tool-display-v1.json).
     var chipLabel: String { toolDisplay.label }

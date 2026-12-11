@@ -177,14 +177,19 @@ extension RenderToolCall {
     /// The workspace tool this call is, when it is one.
     var botToolKind: BotToolKind? {
         guard tag == "unknown", let name = string("name") else { return nil }
-        return BotToolKind(name: name, command: string("command"))
+        return BotToolKind(name: name, command: inputString("command") ?? string("command"))
     }
 
     /// A workspace tool's chip detail.
     var botChipDetail: String? {
         guard let kind = botToolKind else { return nil }
-        let hours: Double? =
+        var hours: Double? =
             (fields["since_hours"] as? Double) ?? (fields["since_hours"] as? Int64).map(Double.init)
-        return kind.chipDetail(arg: { string($0) }, sinceHours: hours)
+        switch input["since_hours"] {
+        case .double(let v): hours = v
+        case .int(let v): hours = Double(v)
+        default: break
+        }
+        return kind.chipDetail(arg: { inputString($0) ?? string($0) }, sinceHours: hours)
     }
 }

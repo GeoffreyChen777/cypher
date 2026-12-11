@@ -540,6 +540,9 @@ struct RenderToolCall: Hashable, @unchecked Sendable {
     var tag: String
     /// Loose payload — only render-relevant fields survive in the doc.
     var fields: [String: AnyHashable]
+    /// What an `unknown` or `mcp` call kept of its input (the tool
+    /// catalogue's `keep` column; ToolKeptInput.swift).
+    var input: [String: KeptValue] = [:]
     var subagent: SubagentCallMetadata? = nil
     var progress: String? = nil
     /// How permission control treated the call (the part's `permission`).
