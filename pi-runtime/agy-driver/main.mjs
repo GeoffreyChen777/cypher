@@ -30,5 +30,21 @@ registerHooks({
 // Landstrip (the policy's sandbox status) is found through Pi's package dir: this Runtime's, always.
 process.env.PI_PACKAGE_DIR = join(runtime, "pi");
 
+// Diagnostics, default off: CYPHER_AGY_DRIVER_LOG=<file> appends every stderr line of this driver
+// (its `policy: …` and `trace: …` lines) to that file, pid-tagged, while the engine keeps only a tail.
+if (process.env.CYPHER_AGY_DRIVER_LOG) {
+  const { appendFileSync } = await import("node:fs");
+  const sink = process.env.CYPHER_AGY_DRIVER_LOG;
+  const write = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (chunk, ...rest) => {
+    try {
+      appendFileSync(sink, `${new Date().toISOString()} ${process.pid} ${String(chunk)}`);
+    } catch {
+      // A diagnostics file that cannot be written never stops the driver.
+    }
+    return write(chunk, ...rest);
+  };
+}
+
 const { runDriver } = await import("./runtime.ts");
 await runDriver({ runtime, here });

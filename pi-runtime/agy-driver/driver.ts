@@ -236,6 +236,34 @@ export class Driver {
   /** Engine `send` frames this run took (the first is the run's own prompt; the rest are ledgered steers). */
   private sends = 0;
   private log = (line: string): void => (this.deps.log ? this.deps.log(line) : void process.stderr.write(`agy-driver: ${line}\n`));
+  /** Diagnostics, default off (main.mjs `CYPHER_AGY_DRIVER_LOG`): each step of a Cypher tool call and what it awaits. */
+  private tracing = Boolean(process.env.CYPHER_AGY_DRIVER_LOG);
+  private trace = (line: string): void => {
+    if (this.tracing) this.log(`trace: ${line}`);
+  };
+  /** An object whose method calls (and their promises' outcome) are traced, when tracing. */
+  private traced<T extends object>(label: string, target: T): T {
+    if (!this.tracing) return target;
+    return new Proxy(target, {
+      get: (object, key, receiver) => {
+        const value = Reflect.get(object, key, receiver);
+        // A request host's dialogs (`ui.select`, the owner's question) are traced too.
+        if (key === "ui" && value && typeof value === "object") return this.traced(`${label}.ui`, value);
+        if (typeof value !== "function") return value;
+        return (...args: unknown[]) => {
+          this.trace(`${label}.${String(key)} →`);
+          const out = value.apply(object, args);
+          if (out && typeof (out as Promise<unknown>).then === "function") {
+            (out as Promise<unknown>).then(
+              () => this.trace(`${label}.${String(key)} ← settled`),
+              (error) => this.trace(`${label}.${String(key)} ← rejected ${String(error?.message ?? error)}`),
+            );
+          } else this.trace(`${label}.${String(key)} ← returned`);
+          return out;
+        };
+      },
+    });
+  }
   private ownerServers: string[] = [];
   private closing = false;
   /** agy was stopped (interrupt fallback, exit, a sandbox change): the next send starts it again and resumes. */
@@ -627,9 +655,11 @@ export class Driver {
   /** A Cypher tool agy calls through the MCP bridge: only one the hook decided (matched by name and args). */
   private async callTool(name: string, args: Record<string, unknown>): Promise<object> {
     const tool = this.tools.find((item) => item.name === name);
+    this.trace(`tools/call ${name} (offered: ${Boolean(tool)})`);
     if (!tool) return { content: [{ type: "text", text: `Unknown tool ${name}.` }], isError: true };
     const key = canonical(agyInput(args));
     const match = [...this.hookCalls.entries()].find(([, record]) => !record.used && record.name === `${AGY_CYPHER_PREFIX}${name}` && record.args === key);
+    this.trace(`tools/call ${name} matched hook call ${match?.[0] ?? "none"}`);
     if (!match) return { content: [{ type: "text", text: "Permission denied: this call was not checked by Cypher's permission policy." }], isError: true };
     match[1].used = true;
     const toolUseId = match[0];
@@ -646,6 +676,7 @@ export class Driver {
     } catch (error) {
       result = { content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], isError: true };
     }
+    this.trace(`tools/call ${name} handler done (isError: ${Boolean(result.isError)})`);
     this.policy!.recordResult(toolUseId, (result.details as { cypherPermissions?: any } | undefined)?.cypherPermissions);
     const content = (result.content ?? []).filter((part) => part.type === "text" || part.type === "image");
     return { content: content.length ? content : [{ type: "text", text: "" }], ...(result.isError ? { isError: true } : {}) };
@@ -656,12 +687,12 @@ export class Driver {
     const cwd = this.config!.cwd;
     return {
       cwd,
-      permissions: () => this.permissions(),
-      request: (signal: AbortSignal | undefined, toolUseId: string) => this.policy!.request(signal, toolUseId),
+      permissions: () => this.traced("permissions", this.permissions()),
+      request: (signal: AbortSignal | undefined, toolUseId: string) => this.traced("request", this.policy!.request(signal, toolUseId)),
       branch: () => this.conversation,
       shell: () => ({ shell: existsSync("/bin/bash") ? "/bin/bash" : "bash" }),
       // A call returns when its shell exits; what it started with `cmd &` keeps running (pgroups.ts).
-      bashOperations: (toolUseId: string) => this.groups.operations(toolUseId, existsSync("/bin/bash") ? "/bin/bash" : "bash"),
+      bashOperations: (toolUseId: string) => this.traced("bashOperations", this.groups.operations(toolUseId, existsSync("/bin/bash") ? "/bin/bash" : "bash")),
       factoryContext: { cwd, sessionManager: { getSessionId: () => this.sessionId ?? "", getSessionFile: () => undefined, getBranch: () => this.conversation }, thinkingLevel: this.config?.reasoning ?? undefined },
       dialogs: (toolUseId: string) => dialogUi(this.ask, toolUseId || null),
       agentDir: this.deps.agentDir,
