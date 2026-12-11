@@ -1900,3 +1900,39 @@ project's `~/.claude/projects/-Users-administrator--cypher-development-runtime-r
 `/private/tmp/claude-501/`, the published Artifact (deleted by the chat, asked), the local Edge's
 state (`apps/edge/.wrangler`) and its `node_modules` symlink, the earlier steps' `package-step*`,
 and this step's intermediate Runtime stages and copies.
+
+### 15.18 The background model service of helper completions (2026-12-11)
+
+On `cypher/progress-model-service` (commit only). The engine's helper completions — progress
+readings, automatic titles, Context recovery's summary and the handoff summary — were each a
+one-shot run of a harness: on Pi a whole agent process per request (extensions, packages, 13
+tools and a ~9K-character system prompt sent with every reading), on the Claude runtime a
+driver process plus the Agent SDK's query. They now go to one long-lived process.
+
+- **Service** (`pi-runtime/model-service.mjs`, packaged beside `provider-service.mjs`): loads
+  Pi's model runtime once (`claude-driver/models.ts` `piModelRegistry`: `auth.json`,
+  `models.json`, `models-store.json`, the bundled provider packages' registrations only), no
+  agent loop, no tools, no session files. stdin/stdout JSON lines
+  `{id, model, system, prompt, reasoning?, maxTokens?, timeoutMs?}` →
+  `{id, ok, text | error}`; many in flight, answered as they finish. `claude-bridge/<id>` runs
+  as the Agent SDK's one-off, tool-less `query()` (`features/claude-one-off.ts`, as the
+  permission judge does), never the login's token against the API. Errors are generic (a
+  provider's message is not passed on); loaded packages' console output is silenced. It exits
+  when stdin closes.
+- **Engine** (`crates/engine/src/session/model_service.rs`): owned by the registry
+  (`ModelService::for_runtime`, `<current>/bin/node <current>/model-service.mjs`, cwd the
+  Runtime root, the agent context's `CYPHER_*` variables removed). Started by the first request
+  in its own process group with `kill_on_drop`; a process that ended fails the requests it held
+  and the next request starts it again; stopped after 10 idle minutes; dropping the service
+  kills the group. A Runtime without the file reports it unavailable.
+- **Routing** (`crates/engine/src/session/helper_model.rs`): a Pi `provider/model` or a Claude
+  subscription model (`claude-bridge/<id>`, or a bare CC id on the Claude runtime) goes to the
+  service; no model (the harness default), the mock harness, any other harness, or a Runtime
+  without the service runs the one-shot run as before. So there is no version coupling: an
+  older Runtime keeps the old behaviour.
+- **Model** (owner's option 3): progress readings use this device's title model (Settings →
+  Agents → Automatic titles) when one is set, where it is served (`one_shot_route`); unset, the
+  default pick is unchanged (`progress::pick_model`: the run provider's small tier, else the
+  run's model). Titles keep their own default (`titles::cheapest_model`).
+
+Measurements and tests: `docs/development/progress-model-service.md`.
