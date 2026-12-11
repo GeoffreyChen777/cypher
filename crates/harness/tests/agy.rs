@@ -532,3 +532,48 @@ fn the_tier_agy_sends_reaches_the_model_rows() {
     );
     assert!(cypher_harness::agy::agy_tier(&serde_json::json!({ "tier": null })).is_none());
 }
+
+/// agy-fixes-3: a child run's start frame carries its profile's tool list
+/// in Pi's names, as Pi's `--tools` and the Claude driver's `tools` get it
+/// (`crate::pi::child_tools`): the messaging tools, `request_permission`
+/// beside file tools. The agy driver holds agy to it. A run with no list
+/// (an ordinary chat) sends none.
+#[test]
+fn a_childs_start_frame_carries_its_profile_tools() {
+    let rig = Rig::new();
+    let planner = RunHostContext {
+        profile: RunProfile::Child(cypher_harness::ChildRunEnv {
+            system_prompt: "You plan.".into(),
+            tools: vec!["read".into(), "bash".into(), "grep".into()],
+            model: None,
+            thinking: Some("xhigh".into()),
+            channel_root: None,
+            run_id: "run-1".into(),
+            agent: "planner".into(),
+            child_index: 0,
+        }),
+        ..host("chat-child")
+    };
+    let mut req = request("hi", None);
+    req.reasoning = Some(ReasoningLevel::Max);
+    let frame = rig.harness.start_frame(&req, &planner).unwrap();
+    assert_eq!(
+        frame["config"]["tools"],
+        serde_json::json!([
+            "read",
+            "bash",
+            "grep",
+            "send_message",
+            "read_inbox",
+            "reply_message",
+            "request_permission"
+        ])
+    );
+    // The actor profile's `max` is agy's `xhigh` (agy offers low..xhigh).
+    assert_eq!(frame["config"]["reasoning"], "xhigh");
+    let frame = rig
+        .harness
+        .start_frame(&request("hi", None), &host("chat-plain"))
+        .unwrap();
+    assert_eq!(frame["config"]["tools"], Value::Null);
+}

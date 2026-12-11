@@ -360,7 +360,10 @@ impl AgyHarness {
             sandbox: request.sandbox,
             resume: if fork_from.is_some() { None } else { resume },
             fork_from,
-            tools: locked.as_ref().map(|locked| locked.tools.clone()),
+            // The run's tool list in Pi's names (a bot thread's, a pass's or a
+            // child's profile): the driver holds agy to it (policy-host.ts
+            // `AGY_POLICY_TOOLS` `pi` names), as Pi's `--tools` does.
+            tools: crate::pi::run_tools(host),
             persist_session: !host.one_shot,
             append_system_prompt: host
                 .appended_prompt_with_owner(

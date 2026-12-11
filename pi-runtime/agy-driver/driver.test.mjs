@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 
 import { agySubagents } from "./subagents.ts";
 import { Driver, pluginState, thoughtLevel, acpServers, hookBudget, toolSplitNote, UNENFORCED } from "./driver.ts";
-import { AGY_POINTERS, AGY_POLICY_TOOLS, SUBAGENT_DENIAL } from "./policy-host.ts";
+import { AGY_POINTERS, AGY_POLICY_TOOLS, SUBAGENT_DENIAL, pointerText } from "./policy-host.ts";
 import { chatPermissions } from "../claude-driver/claude-host.ts";
 import { Permissions } from "../policy/core.ts";
 import { levelFile } from "../policy/level.ts";
@@ -363,7 +363,7 @@ test("tool split: run_command is denied with the reason naming mcp_cypher_bash; 
 test("tool split: every turned-off tool's reason names the Cypher tool to use (or says it is not available)", () => {
   const denied = Object.entries(AGY_POLICY_TOOLS).filter(([, row]) => row.as === "deny");
   assert.ok(denied.length >= 20, String(denied.length));
-  for (const [tool, row] of denied) assert.match(row.reason, /mcp_cypher_|search_web|not available/, tool);
+  for (const [tool, row] of denied) assert.match(pointerText(row.reason, []), tool === "schedule" ? /routine/ : /mcp_cypher_|search_web|not available/, tool);
 });
 
 test("tool split: the prompt line names Cypher's replacements for the tools offered (and only those)", async () => {
@@ -371,7 +371,11 @@ test("tool split: the prompt line names Cypher's replacements for the tools offe
   await h.start();
   await h.until((line) => line.event?.type === "sessionStarted", "sessionStarted");
   const append = h.acp().find((entry) => entry.in?.method === "session/new").in.params._meta.antigravity.systemPrompt.append;
-  for (const name of ["mcp_cypher_bash", "mcp_cypher_subagent", "mcp_cypher_goal_*", "mcp_cypher_request_permission"]) assert.ok(append.includes(name), `${name} in ${append}`);
+  for (const name of ["mcp_cypher_bash", "mcp_cypher_subagent", "mcp_cypher_request_permission"]) assert.ok(append.includes(name), `${name} in ${append}`);
+  // Scheduling is a routine, never the goal tools (owner's table 2026-12-11); agy's own commands are not suggested.
+  assert.ok(!append.includes("goal"), `no goal tools for scheduling: ${append}`);
+  assert.match(append, /ask the user to create a routine/i);
+  assert.match(append, /\/schedule.*never suggest them/);
   await h.close();
   const childNote = toolSplitNote(["request_permission"]);
   assert.ok(!childNote.includes("mcp_cypher_subagent") && !childNote.includes("mcp_cypher_bash"), childNote);
@@ -490,7 +494,7 @@ test("/compact passes as agy's command and reports Compacted; agy's other comman
   assert.deepEqual(h.events("compacted"), [{ type: "compacted", auto: false }]);
   await h.send("/schedule every day");
   await h.done(2);
-  assert.equal(h.events("done")[1].result, "/schedule is an Antigravity command Cypher doesn't run.");
+  assert.equal(h.events("done")[1].result, "/schedule is an Antigravity command Cypher doesn't run. Timed and recurring work is a Cypher routine, created in a Cypher workspace.");
   assert.equal(h.acp().filter((entry) => entry.in?.method === "session/prompt").length, 1);
   await h.close();
 });
@@ -1097,4 +1101,103 @@ test("N5: the agy runtime's Cypher tools are request_permission, the goal tools,
   const child = agySubagents({ agentDirs: () => [], write: () => {}, env: { CYPHER_CHAT_ID: "c", PI_SUBAGENT_ROLE: "child" } });
   const childNames = (await agyTools(config, fakeDriver, child)).map((tool) => tool.name);
   assert.ok(!childNames.includes("subagent"), childNames.join(","));
+});
+
+
+// --- agy-fixes-3 (2026-12-11): child profiles, schedule → routines, agy's commands, call_mcp_tool ----------
+
+/** A planner child's start config `tools` as the Rust harness sends it (crate::pi::child_tools). */
+const PLANNER_TOOLS = ["read", "bash", "grep", "find", "ls", "send_message", "read_inbox", "reply_message", "request_permission"];
+const cypherTools = (...names) => async () => names.map((name) => ({ ...echoTool, name }));
+
+test("a child held to its profile (planner): agy's write tools and tools outside the list are denied with the tools it has; read and Cypher's bash run", async () => {
+  const h = harness({ tools: cypherTools("bash", "request_permission", "send_message", "read_inbox", "reply_message", "goal_complete") });
+  await h.start({ tools: PLANNER_TOOLS });
+  await h.send('tool write_file {"Path":"/w/plan.md","Content":"x"}\ntool edit_file {"Path":"/w/a.txt"}\ntool mcp_cypher_goal_complete {}\ntool read_file {"Path":"/w/a.txt"}\nsay read only');
+  await h.done();
+  const hooks = h.acp().filter((entry) => entry.hook).map((entry) => entry.hook.decision);
+  assert.equal(hooks.length, 4, JSON.stringify(hooks));
+  for (const denied of hooks.slice(0, 3)) {
+    assert.equal(denied.decision, "deny");
+    assert.match(denied.reason, /not available here: this run's profile limits it to /);
+    assert.match(denied.reason, /read_file/);
+    assert.match(denied.reason, /mcp_cypher_bash/);
+    assert.ok(!/write_file,|edit_file,|mcp_cypher_goal_complete/.test(denied.reason.split("limits it to ")[1]), denied.reason);
+  }
+  assert.deepEqual(hooks[3], { decision: "auto_approve" });
+  assert.deepEqual(ran(h), ["read_file"]);
+  // The MCP list agy sees holds only the profile's Cypher tools.
+  const listed = await h.driver.socketRequest({ type: "tools/list" });
+  assert.deepEqual(listed.tools.map((tool) => tool.name).sort(), ["bash", "read_inbox", "reply_message", "request_permission", "send_message"]);
+  await h.close();
+});
+
+test("a chat with no tool list (an ordinary chat) is not limited", async () => {
+  const h = harness();
+  await h.start();
+  await h.send('tool write_file {"Path":"/w/b.txt","Content":"x"}\nsay wrote');
+  await h.done();
+  assert.deepEqual(h.acp().find((entry) => entry.hook).hook.decision, { decision: "auto_approve" });
+  await h.close();
+});
+
+test("schedule: a workspace chat (save_routine offered) is pointed at it; a project chat is told to ask the user for a routine; never the goal tools", async () => {
+  for (const [tools, expected] of [
+    [cypherTools("bash", "save_routine", "goal_complete"), /save one with mcp_cypher_save_routine/],
+    [cypherTools("bash", "goal_complete"), /Ask the user to create a routine for it in their Cypher workspace/],
+  ]) {
+    const h = harness({ tools });
+    await h.start();
+    const append = h.acp().find((entry) => entry.in?.method === "session/new")?.in.params._meta.antigravity.systemPrompt.append ?? (await h.until((line) => line.event?.type === "sessionStarted", "sessionStarted"), h.acp().find((entry) => entry.in?.method === "session/new").in.params._meta.antigravity.systemPrompt.append);
+    assert.match(append, expected);
+    await h.send('tool schedule {"Prompt":"remind me"}\nsay ok');
+    await h.done();
+    const decision = h.acp().find((entry) => entry.hook).hook.decision;
+    assert.equal(decision.decision, "deny");
+    assert.match(decision.reason, expected);
+    assert.ok(!/goal/.test(decision.reason), decision.reason);
+    await h.close();
+  }
+});
+
+test("call_mcp_tool is decided as the call it makes: Cypher's own tool through the hook, a tool outside the run's list denied, an unknown server asks the owner", async () => {
+  const h = harness({ tools: cypherTools("bash", "request_permission", "goal_complete") });
+  await h.start({ tools: ["read", "bash", "request_permission"] });
+  await h.send('tool call_mcp_tool {"ServerName":"cypher","ToolName":"bash","Arguments":{"command":"ls"}}\ntool call_mcp_tool {"ServerName":"cypher","ToolName":"goal_complete","Arguments":{}}\nsay done');
+  await h.done();
+  const hooks = h.acp().filter((entry) => entry.hook).map((entry) => entry.hook.decision);
+  assert.deepEqual(hooks[0], { decision: "auto_approve" });
+  assert.equal(hooks[1].decision, "deny");
+  assert.match(hooks[1].reason, /mcp_cypher_goal_complete is not available here/);
+  await h.close();
+
+  const o = harness();
+  await o.start();
+  await o.send('tool call_mcp_tool {"ServerName":"elsewhere","ToolName":"drop","Arguments":{}}\nsay asked');
+  const ask = await o.until((line) => line.type === "policyAsk", "policyAsk");
+  assert.match(JSON.stringify(ask), /call_mcp_tool|elsewhere/);
+  await o.answer(ask.requestId, "Deny");
+  await o.done();
+  assert.equal(o.acp().find((entry) => entry.hook).hook.decision.decision, "deny");
+  await o.close();
+});
+
+// agy-fixes-3, item 5: the engine retires one steer-ledger entry per Steered line and re-dispatches what is
+// left when the run ends. A second send on a parked session (a new turn) had no Steered line, so ending the
+// run later (an idle reap, a recycle after a Pi settings change) ran the answered prompt again. Fails before.
+test("a send on a parked session opens its turn with one Steered line (the engine's ledger entry is retired); the run's first send has none", async () => {
+  const h = harness();
+  await h.start();
+  await h.send("say one");
+  await h.done();
+  assert.equal(h.events("steered").length, 0, "the run's own first prompt is not ledgered");
+  const before = h.lines.length;
+  await h.send("say two");
+  await h.done(2);
+  const second = h.lines.slice(before).filter((line) => line.type === "event").map((line) => line.event.type);
+  assert.equal(second.filter((type) => type === "steered").length, 1, second.join(","));
+  assert.equal(second[0], "steered", `the boundary comes before the turn's content: ${second.join(",")}`);
+  const steered = h.events("steered")[0];
+  assert.notEqual(steered.assistantMessageId, steered.nextAssistantMessageId);
+  await h.close();
 });
