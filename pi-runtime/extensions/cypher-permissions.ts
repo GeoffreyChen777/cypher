@@ -149,6 +149,7 @@ export function installPermissions(pi: ExtensionAPI, create: (ctx: { cwd: string
     toolCallId,
     cwd: ctx.cwd,
     hasUI: ctx.hasUI,
+    requester: { runtime: "Pi", ...(typeof (ctx.model as { id?: unknown } | undefined)?.id === "string" ? { model: (ctx.model as { id: string }).id } : {}) },
     ui: ctx.ui,
     signal: signal ?? ctx.signal,
     branch: () => ctx.sessionManager.getBranch(),

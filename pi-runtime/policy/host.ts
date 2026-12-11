@@ -41,6 +41,8 @@ export interface RequestHost {
   abort?(): void;
   /** The tool call a dialog gates, so Cypher files the dialog under it. */
   toolCallId?: string;
+  /** Who asks, for the permission card's "Requested by" (what the host knows: runtime, model, session name). */
+  requester?: { runtime?: string; model?: string; session?: string };
 }
 
 /** What the chat's host provides for as long as the chat's process runs. */

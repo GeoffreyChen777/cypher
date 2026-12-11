@@ -104,6 +104,8 @@ export interface ClaudeHostInit {
   abort?: () => void;
   /** The owner's MCP servers' names (their tools' `mcp__<server>__` prefix). */
   servers?: readonly string[];
+  /** The chat's model now, for the permission card's "Requested by". */
+  model?: () => string | undefined;
 }
 
 export class ClaudePolicy {
@@ -127,6 +129,7 @@ export class ClaudePolicy {
       toolCallId: toolUseId,
       cwd: init.cwd,
       hasUI: true,
+      requester: { runtime: "Claude Code", ...(init.model?.() ? { model: init.model() } : {}) },
       signal,
       branch: () => init.branch(),
       complete: init.complete,

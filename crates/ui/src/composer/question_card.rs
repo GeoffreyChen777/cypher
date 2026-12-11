@@ -710,6 +710,8 @@ impl Composer {
             .child(div().mt(px(4.0)).child(permission_draw::card_head(
                 card,
                 true,
+                // The wizard header already says "Permission request".
+                false,
                 COMPOSER_SIZES,
                 Some((frame.scope, &key)),
                 theme,

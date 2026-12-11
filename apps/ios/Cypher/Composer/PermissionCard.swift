@@ -22,6 +22,9 @@ struct PermissionCard: Hashable, Codable {
     var floor: String?
     /// `asked`, `unavailable`, `paused`.
     var review: String?
+    /// Why no reviewing model decided (`unavailable`): `none`, `auth`,
+    /// `timeout`, `error`, `unreadable`.
+    var reviewCause: String?
     var concern: String?
     var text: Texts
     var targets: [Target] = []
@@ -38,13 +41,20 @@ struct PermissionCard: Hashable, Codable {
         var zh: CardText?
     }
 
-    /// One language's sections, in the order the card shows them.
+    /// One language's sections (docs/development/permission-card-2.md). With
+    /// `heading` (the formal layout) `relation` holds the fixed fields, each
+    /// row opening with its label segment, `why` the "Approval required"
+    /// line, and the fold holds the body under `bodyLabel`, then `more`.
+    /// Without it (an older Runtime) they are the earlier paragraphs.
     struct CardText: Hashable, Codable {
         var risk: String
         var title: [Segment]
         var why: [Segment]
         var relation: [[Segment]] = []
         var fold: [Segment]
+        var heading: String?
+        var bodyLabel: String?
+        var more: [[Segment]] = []
     }
 
     /// A run of text: plain, code, a muted label, or a marked target in the
@@ -96,8 +106,8 @@ struct PermissionCard: Hashable, Codable {
 
 extension PermissionCard {
     private enum CodingKeys: String, CodingKey {
-        case version, lang, category, floor, review, concern, text, targets, details, purpose, owner, judgeNote,
-            lasting
+        case version, lang, category, floor, review, reviewCause, concern, text, targets, details, purpose, owner,
+            judgeNote, lasting
     }
 
     init(from decoder: Decoder) throws {
@@ -107,6 +117,7 @@ extension PermissionCard {
         category = try c.decode(String.self, forKey: .category)
         floor = try c.decodeIfPresent(String.self, forKey: .floor)
         review = try c.decodeIfPresent(String.self, forKey: .review)
+        reviewCause = try c.decodeIfPresent(String.self, forKey: .reviewCause)
         concern = try c.decodeIfPresent(String.self, forKey: .concern)
         text = try c.decode(Texts.self, forKey: .text)
         targets = try c.decodeIfPresent([Target].self, forKey: .targets) ?? []
@@ -120,7 +131,7 @@ extension PermissionCard {
 
 extension PermissionCard.CardText {
     private enum CodingKeys: String, CodingKey {
-        case risk, title, why, relation, fold
+        case risk, title, why, relation, fold, heading, bodyLabel, more
     }
 
     init(from decoder: Decoder) throws {
@@ -130,6 +141,22 @@ extension PermissionCard.CardText {
         why = try c.decode([PermissionCard.Segment].self, forKey: .why)
         relation = try c.decodeIfPresent([[PermissionCard.Segment]].self, forKey: .relation) ?? []
         fold = try c.decode([PermissionCard.Segment].self, forKey: .fold)
+        heading = try c.decodeIfPresent(String.self, forKey: .heading)
+        bodyLabel = try c.decodeIfPresent(String.self, forKey: .bodyLabel)
+        more = try c.decodeIfPresent([[PermissionCard.Segment]].self, forKey: .more) ?? []
+    }
+
+    /// As agent.rs serialises it: the formal fields only when present.
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(risk, forKey: .risk)
+        try c.encode(title, forKey: .title)
+        try c.encode(why, forKey: .why)
+        try c.encode(relation, forKey: .relation)
+        try c.encode(fold, forKey: .fold)
+        try c.encodeIfPresent(heading, forKey: .heading)
+        try c.encodeIfPresent(bodyLabel, forKey: .bodyLabel)
+        if !more.isEmpty { try c.encode(more, forKey: .more) }
     }
 }
 
@@ -199,6 +226,8 @@ struct PermissionCardModel: Equatable {
 
     /// The risk line: "● " and the category's label.
     let risk: String
+    /// "Permission request", in the formal layout.
+    let heading: String?
     let tone: Tone
     /// The consequence.
     let title: [Span]
@@ -212,10 +241,17 @@ struct PermissionCardModel: Equatable {
     let details: [Span]
     /// A write's diff, as today's Change block.
     let change: String?
+    /// The label over the details, in the formal layout ("Command", "Path").
+    let bodyLabel: String?
+    /// Rows inside the fold after the details (formal layout).
+    let more: [[Span]]
 
     init(_ card: PermissionCard, lang: String? = nil) {
         let text = card.shown(lang: lang)
         risk = "● " + text.risk
+        heading = text.heading
+        bodyLabel = text.bodyLabel
+        more = text.more.map { $0.map(Self.span) }.filter { !$0.isEmpty }
         tone = card.floor == nil ? .neutral : .warning
         title = text.title.map(Self.span)
         why = text.why.map(Self.span)
@@ -235,6 +271,26 @@ struct PermissionCardModel: Equatable {
     /// `title_text`).
     var plainTitle: String { title.map(\.text).joined() }
 
+    /// Whether the card has the formal layout: its rows are label/value
+    /// fields (desktop `CardView::formal`).
+    var formal: Bool { heading != nil }
+
+    /// The header with its dot: "● Permission request · <category>", or the
+    /// risk line alone on an earlier card (desktop `CardView::header`).
+    var header: String {
+        guard let heading else { return risk }
+        return "● \(heading) · " + risk.dropFirst(2)
+    }
+
+    /// A field row as its label (without the trailing colon) and its value
+    /// (desktop `field_parts`).
+    static func field(_ row: [Span]) -> (label: String?, value: [Span]) {
+        guard let first = row.first, first.style == .label else { return (nil, row) }
+        var label = first.text
+        while let last = label.last, last == " " || last == ":" || last == "：" { label.removeLast() }
+        return (label, Array(row.dropFirst()))
+    }
+
     /// The vectors' flat form of a section: code in backticks, marked spans
     /// in brackets, labels as they read.
     static func flat(_ spans: [Span]) -> String {
@@ -250,19 +306,23 @@ struct PermissionCardModel: Equatable {
 
     /// Every section flattened (the vectors' `lines`).
     struct Lines: Equatable {
+        var heading: String?
         var risk: String
         var tone: String
         var title: String
-        var why: String
         var relation: [String]
+        var why: String
         var fold: String
+        var bodyLabel: String?
         var details: String
+        var more: [String]
     }
 
     var lines: Lines {
         Lines(
-            risk: risk, tone: tone.rawValue, title: Self.flat(title), why: Self.flat(why),
-            relation: relation.map(Self.flat), fold: Self.flat(fold), details: Self.flat(details))
+            heading: heading, risk: risk, tone: tone.rawValue, title: Self.flat(title),
+            relation: relation.map(Self.flat), why: Self.flat(why), fold: Self.flat(fold), bodyLabel: bodyLabel,
+            details: Self.flat(details), more: more.map(Self.flat))
     }
 
     /// What VoiceOver reads for a marked kind.
@@ -288,14 +348,19 @@ struct PermissionCardModel: Equatable {
     }
 }
 
-/// The card's sections (design §6.1) above the unchanged buttons: the risk,
-/// the consequence (left out where the card's head already says it), why,
-/// how it relates to the owner's request, and the folded details. System
-/// typography and colours, plates without borders.
+/// The card's sections above the unchanged buttons. The formal layout
+/// (docs/development/permission-card-2.md): the header, the title (left out
+/// where the card's head already says it), the fields, a thin rule, the
+/// required line, and the folded Details. An earlier card: the risk, the
+/// consequence, why, the relation, the fold. System typography and colours,
+/// plates without borders.
 struct PermissionCardSections: View {
     let model: PermissionCardModel
     /// The title is the Needs you card's own head.
     var showsTitle = true
+    /// The header says "Permission request" too; the composer panel's own
+    /// header already does, so it shows the category alone.
+    var showsHeading = false
     /// A size following Dynamic Type (in a card) or fixed (over the composer).
     let sans: (CGFloat, Font.Weight) -> Font
     /// The plate the details sit on, concentric with what holds it.
@@ -303,6 +368,106 @@ struct PermissionCardSections: View {
     @State private var expanded = false
 
     var body: some View {
+        if model.formal { formalBody } else { earlierBody }
+    }
+
+    private var formalBody: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(showsHeading ? model.header : model.risk)
+                .font(sans(12, .medium))
+                .foregroundStyle(model.tone == .warning ? Theme.warning : Theme.textMuted)
+                .accessibilityIdentifier("permission-card-risk")
+            if showsTitle {
+                Text(attributed(model.title, size: 16, weight: .medium))
+                    .foregroundStyle(Theme.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("permission-question")
+            }
+            fields(model.relation)
+                .accessibilityIdentifier("permission-card-fields")
+            Rectangle()
+                .fill(Theme.textMuted.opacity(0.25))
+                .frame(height: 0.5)
+            paragraph(model.why)
+                .accessibilityIdentifier("permission-card-why")
+            formalFold
+            changeBlock
+        }
+    }
+
+    /// Label/value rows: the label muted in its own column.
+    private func fields(_ rows: [[PermissionCardModel.Span]]) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                let parts = PermissionCardModel.field(row)
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    if let label = parts.label {
+                        Text(label)
+                            .font(sans(13, .regular))
+                            .foregroundStyle(Theme.textMuted)
+                            .frame(width: 96, alignment: .leading)
+                    }
+                    Text(attributed(parts.value, size: 13, weight: .regular))
+                        .foregroundStyle(Theme.text)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+    }
+
+    private var formalFold: some View {
+        DisclosureGroup(isExpanded: $expanded) {
+            VStack(alignment: .leading, spacing: 8) {
+                if let label = model.bodyLabel {
+                    Text(label)
+                        .font(sans(11, .medium))
+                        .foregroundStyle(Theme.textMuted)
+                }
+                plate(
+                    AnyView(
+                        Text(attributed(model.details, size: 12, weight: .regular, code: true))
+                            .foregroundStyle(Theme.text)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .accessibilityLabel(model.detailsSpoken)
+                            .accessibilityIdentifier("permission-card-details")))
+                if !model.more.isEmpty {
+                    fields(model.more)
+                        .accessibilityIdentifier("permission-card-more")
+                }
+            }
+            .padding(.top, 8)
+        } label: {
+            Text(attributed(model.fold, size: 13, weight: .regular, muted: true))
+                .foregroundStyle(Theme.textMuted)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .tint(Theme.textMuted)
+        .accessibilityIdentifier("permission-card-fold")
+    }
+
+    @ViewBuilder private var changeBlock: some View {
+        if let change = model.change {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Change")
+                    .font(sans(11, .medium))
+                    .foregroundStyle(Theme.textMuted)
+                plate(
+                    AnyView(
+                        Text(change)
+                            .font(Theme.mono(11.5))
+                            .foregroundStyle(Theme.text.opacity(0.9))
+                            .textSelection(.enabled)
+                            .lineLimit(24)
+                            .frame(maxWidth: .infinity, alignment: .leading)))
+            }
+        }
+    }
+
+    private var earlierBody: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(model.risk)
                 .font(sans(12, .medium))

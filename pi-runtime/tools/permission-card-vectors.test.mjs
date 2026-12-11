@@ -91,25 +91,37 @@ test("permission-card vectors: every row is well formed", () => {
       const text = card.text[lang];
       const where = `${row.name} ${lang}`;
       assert.ok(text.risk, `${where}: risk`);
+      assert.ok(text.heading && text.bodyLabel, `${where}: heading and body label`);
       for (const section of ["title", "why", "fold"]) segments(text[section], `${where} ${section}`);
-      assert.ok(Array.isArray(text.relation));
+      assert.ok(Array.isArray(text.relation) && Array.isArray(text.more));
       text.relation.forEach((line, at) => segments(line, `${where} relation ${at}`));
-      assert.equal(text.why[0].label, true, `${where}: why opens with its label`);
+      text.more.forEach((line, at) => segments(line, `${where} more ${at}`));
+      // The formal layout: five fixed fields, each opening with its label; the required line opens with its label too.
+      assert.equal(text.relation.length, 5, `${where}: the five fixed fields`);
+      for (const line of [...text.relation, ...text.more, text.why]) assert.equal(line[0].label, true, `${where}: a row opens with its label`);
       assert.ok(!text.title.some((segment) => segment.label || segment.mark), `${where}: the title has no labels or marks`);
+      // No full path in the title, and the details body's command or path appears nowhere above the fold.
+      assert.ok(!flatten(text.title).includes("/Users/") && !flatten(text.title).includes("~/"), `${where}: no full path in the title`);
+      const body = flatten(card.details.body).replace(/[[\]]/g, "");
+      if (body.length > 24) for (const line of [text.title, ...text.relation, text.why]) assert.ok(!flatten(line).includes(body), `${where}: the full ${text.bodyLabel} appears once`);
+      // Formal wording: none of the colloquial phrases the old card used.
+      const all = [text.title, ...text.relation, text.why, ...text.more].map(flatten).join("\n");
+      for (const phrase of ["为了", "允许后", "it wants to", "you decide", "由你决定", "so you decide"]) assert.ok(!all.includes(phrase), `${where}: no "${phrase}"`);
       const lines = row.lines[lang];
-      assert.deepEqual(
-        lines,
-        {
-          risk: `● ${text.risk}`,
-          tone: card.floor ? "warning" : "neutral",
-          title: flatten(text.title),
-          why: flatten(text.why),
-          relation: text.relation.map(flatten),
-          fold: flatten(text.fold),
-          details: flatten(card.details.body),
-        },
-        `${where}: lines are the card's text by the render rule`,
-      );
+      const want = {
+        heading: text.heading,
+        risk: `● ${text.risk}`,
+        tone: card.floor ? "warning" : "neutral",
+        title: flatten(text.title),
+        relation: text.relation.map(flatten),
+        why: flatten(text.why),
+        fold: flatten(text.fold),
+        bodyLabel: text.bodyLabel,
+        details: flatten(card.details.body),
+        more: text.more.map(flatten),
+        ...(card.details.change ? { change: card.details.change } : {}),
+      };
+      assert.deepEqual(lines, want, `${where}: lines are the card's text by the render rule`);
     }
     // The details are the command, paths or input as the request has them, only marked.
     assert.ok(card.details.body.every((segment) => !segment.code && !segment.label));
@@ -221,6 +233,8 @@ test("permission card: a tool's hosts come from its row, else the URLs in its in
   assert.deepEqual(urlHosts(["curl", "-fsS", "https://Edge.Example.app:8443/x?y", "git@github.com:a/b", "s3://bucket/key", "https://user@host.test/p"]), ["edge.example.app", "bucket", "host.test"]);
   assert.deepEqual(toolTargets("mcp__x__fetch", { url: "https://a.test/x", other: 3 }), [{ kind: "host", value: "a.test", action: "use", mark: "outside-host" }]);
   assert.deepEqual(toolTargets("Artifact", { file_path: "/tmp/a.html" }), [{ kind: "host", value: "claude.ai", action: "publish", mark: "outside-host" }]);
-  assert.deepEqual(toolCardRow("Artifact", { file_path: "/tmp/a.html" }).en, "Publish `/tmp/a.html` on claude.ai");
-  assert.deepEqual(toolCardRow("mcp__github__create_issue", {}), { category: "uses-tool", en: "Use `mcp__github__create_issue`", zh: "使用 `mcp__github__create_issue`" });
+  assert.deepEqual(toolCardRow("Artifact", { file_path: "/tmp/a.html" }).en, "Publish `a.html` on claude.ai", "a path reads by its name; the full path is in Details");
+  const mcp = toolCardRow("mcp__github__create_issue", {});
+  assert.equal(mcp.category, "uses-tool");
+  assert.equal(permissionCard({ kind: "tool", tool: "mcp__github__create_issue", toolInput: {}, toolRow: mcp }).text.en.title.map((s) => (s.code ? `\`${s.text}\`` : s.text)).join(""), "Use external tool `mcp__github__create_issue`");
 });

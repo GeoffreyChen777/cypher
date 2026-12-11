@@ -643,6 +643,10 @@ pub struct PermissionCard {
     /// How the reviewing model took part: `asked`, `unavailable`, `paused`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<String>,
+    /// Why no reviewing model decided, for `unavailable`: `none`, `auth`,
+    /// `timeout`, `error`, `unreadable` (the card's required line says it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_cause: Option<String>,
     /// The concern the reviewing model asked with (its closed list).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concern: Option<String>,
@@ -692,15 +696,31 @@ pub struct CardTexts {
     pub zh: Option<CardText>,
 }
 
-/// One language's sections, in the order a client shows them.
+/// One language's sections (docs/development/permission-card-2.md). A
+/// Runtime with the formal layout sends `heading`: then `relation` holds the
+/// fixed fields (each row opens with its label segment), `why` the
+/// "Approval required" line, `fold` the Details title over `details.body`
+/// (under `body_label`) and the `more` rows. Without `heading` (an older
+/// Runtime) the same keys are the earlier paragraphs, shown in order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CardText {
+    /// The category's label.
     pub risk: String,
     pub title: Vec<CardSegment>,
     pub why: Vec<CardSegment>,
     #[serde(default)]
     pub relation: Vec<Vec<CardSegment>>,
     pub fold: Vec<CardSegment>,
+    /// "Permission request": present in the formal layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heading: Option<String>,
+    /// The label over the details body ("Command", "Path", "Input").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_label: Option<String>,
+    /// Rows inside the fold after the body, each opening with its label.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more: Vec<Vec<CardSegment>>,
 }
 
 /// A run of text: plain, code (`code`), a muted label (`label`), or a marked

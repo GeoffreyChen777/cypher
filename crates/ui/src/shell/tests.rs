@@ -4438,7 +4438,10 @@ fn a_routine_question_of_every_kind_is_answered_in_its_needs_you_card(
     click(vcx, "ask-t1-fold");
     assert!(!shown(vcx, "ask-t1-details"), "folded again");
     let headline = shell.update(vcx, |shell, cx| shell.needs_card_headline("t1", cx));
-    assert_eq!(headline.as_deref(), Some("把 .env 发到 httpbin.org"));
+    assert_eq!(
+        headline.as_deref(),
+        Some("将凭据文件 .env 发送至 httpbin.org")
+    );
     // The fallback row: no card, the rows of today's parse.
     let fallback = vectors["cases"].as_array().unwrap().len() - 1;
     ask(vcx, "r10", vec![row(fallback)], false, vec![]);
