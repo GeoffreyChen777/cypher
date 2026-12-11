@@ -1384,8 +1384,14 @@ Writes seal in `write`/`put_record`/`update_record`/`write_session` (sizes measu
 after sealing); reads unseal in `overlay_row`, so every typed reader is unchanged. A
 row's key row is found in the replica (`chats` own / same id, `bots` by `botId`,
 `memoryStores` own); fields are sealed only when that row's `e2e.state` is `on`.
-Without a write key the sealed fields of a write to an encrypted row are dropped, never
-written plain. §6.2: reads flag plain writes newer than their sealed field;
+Without a write key (no sealer yet: the engine's boot recovery runs before the key ring is
+attached; or no key for the row) a sealed field is never written plain: a cleared one is
+written as `f: null, fSealed: null` (nothing to hide, and a stale sealed value must not
+outlive it); a value is held per row and field and written sealed as soon as a key opens
+(`set_sealer`, `write_held`, which the engine runs on every key-ring or registry change);
+a value that is its own stand-in, or whose stand-in is what the row shows for a field this
+device can't open (a read written back), is left out. Up to 0.4.12 every sealed field,
+clears included, was dropped (docs/development/boot-recovery-sealer.md). §6.2: reads flag plain writes newer than their sealed field;
 `reseal_due()` (run after every chats change) seals them again. New rows: `upsert_chat_with
 (chat, NewRow {from, encrypted})` asks the sealer when the row doesn't exist yet;
 inheritance = parent (`child`), `from` (fork, side chat), workspace (`bot` marker), topic

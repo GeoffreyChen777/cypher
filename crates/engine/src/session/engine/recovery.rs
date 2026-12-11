@@ -24,27 +24,89 @@ impl SessionsEngine {
     /// device rows are untouched: their owners may still be live. Pure
     /// projection fix — `status`/`started_at` never change. Called right after
     /// [`Self::recover_stale`] at engine assembly.
+    ///
+    /// A row of an encrypted chat whose sealed fields this device can't open
+    /// yet (the key ring is attached after boot recovery, or the key comes
+    /// late) is not rewritten from its stand-ins, which would replace every
+    /// run's task with the empty stand-in: it waits for
+    /// [`Self::recover_orphaned_subagents_held`].
     pub fn recover_orphaned_subagents(&self) -> Result<usize, EngineError> {
-        const REASON: &str = "Subagent owner ended before engine restart";
         let Some(ws) = self.inner.workspace() else {
             return Ok(0);
         };
         let rows = ws.read_sessions()?;
+        let fixed = self.fail_orphaned_rows(&ws, rows, |_| true);
+        if fixed > 0 {
+            tracing::info!(fixed, "orphaned subagent runs terminalized on boot");
+        }
+        Ok(fixed)
+    }
+
+    /// The rows [`Self::recover_orphaned_subagents`] left for want of a
+    /// key, where one opens now. A row this engine has written since (a
+    /// status change, a new run) carries its own subagent list and is
+    /// dropped from the wait. Returns the runs settled.
+    pub fn recover_orphaned_subagents_held(&self) -> usize {
+        let waiting: HashSet<String> = lock(&self.inner.orphans_unread).clone();
+        if waiting.is_empty() {
+            return 0;
+        }
+        let Some(ws) = self.inner.workspace() else {
+            return 0;
+        };
+        let Ok(rows) = ws.read_sessions() else {
+            return 0;
+        };
+        let fixed = self.fail_orphaned_rows(&ws, rows, |chat_id| {
+            if !waiting.contains(chat_id) {
+                return false;
+            }
+            let rewritten =
+                self.has_run(chat_id) || lock(&self.inner.statuses).contains_key(chat_id);
+            if rewritten {
+                lock(&self.inner.orphans_unread).remove(chat_id);
+            }
+            !rewritten
+        });
+        if fixed > 0 {
+            tracing::info!(
+                fixed,
+                "orphaned subagent runs terminalized once their key opened"
+            );
+        }
+        fixed
+    }
+
+    /// Settle the running subagents of this device's `rows` that `wanted`
+    /// picks; a row with a sealed field that doesn't open is remembered
+    /// instead. Returns the runs settled.
+    fn fail_orphaned_rows(
+        &self,
+        ws: &crate::host::workspace_host::WorkspaceHost,
+        rows: Vec<Session>,
+        wanted: impl Fn(&str) -> bool,
+    ) -> usize {
+        const REASON: &str = "Subagent owner ended before engine restart";
         let mut fixed = 0usize;
         for mut row in rows {
-            if row.device_id != self.inner.device_id {
+            if row.device_id != self.inner.device_id || !wanted(&row.chat_id) {
                 continue; // another device's row: its owner may still be live
             }
+            let unopened = ws.sealed_unopened("sessions", &row.chat_id);
+            // Any sealed field read as its stand-in would be written back
+            // as one (a progress line cleared, a question's text lost).
+            if !unopened.is_empty() {
+                lock(&self.inner.orphans_unread).insert(row.chat_id.clone());
+                continue;
+            }
+            lock(&self.inner.orphans_unread).remove(&row.chat_id);
             let failed = fail_running_subagents(&mut row.subagents, now_ms(), REASON);
             if failed > 0 {
                 ws.record_session(&row);
                 fixed += failed;
             }
         }
-        if fixed > 0 {
-            tracing::info!(fixed, "orphaned subagent runs terminalized on boot");
-        }
-        Ok(fixed)
+        fixed
     }
 }
 
