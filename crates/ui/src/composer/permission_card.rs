@@ -105,8 +105,9 @@ impl PermissionRequest {
     }
 }
 
-/// The risk line's tone: neutral ink, or the muted warning tone of a floor
-/// case (one the policy never approves automatically), the card's only colour.
+/// The card's tone: an ordinary request, or a floor case (one the policy
+/// never approves automatically). Only the header's icon shows it — a
+/// shield or a warning triangle, both in neutral ink; no text is coloured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardTone {
     Neutral,
@@ -123,9 +124,6 @@ impl CardTone {
     }
 }
 
-/// The dot ahead of the risk label.
-pub const RISK_DOT: &str = "● ";
-
 /// A permission card's sections in the order the desktop draws them.
 ///
 /// The formal layout (docs/development/permission-card-2.md; `heading` set):
@@ -140,7 +138,7 @@ pub struct CardView {
     pub tone: CardTone,
     /// "Permission request", in the formal layout.
     pub heading: Option<String>,
-    /// The risk label (the category), without the dot.
+    /// The category (the wire's `risk` label): the header's second half.
     pub risk: String,
     pub title: Vec<CardSegment>,
     /// The required line (formal) or the why paragraph (earlier).
@@ -162,8 +160,10 @@ impl CardView {
         self.heading.is_some()
     }
 
-    /// The header line, without the dot: "Permission request · <category>",
-    /// or the risk label alone on an earlier card.
+    /// The header line's words: "Permission request · <category>", or the
+    /// category alone on an earlier card (whose surfaces put their own
+    /// "Permission request" ahead of it). The vectors' `header`.
+    #[cfg(test)]
     pub fn header(&self) -> String {
         match &self.heading {
             Some(heading) => format!("{heading} · {}", self.risk),
@@ -482,7 +482,8 @@ mod tests {
                 let more: Vec<String> = view.more.iter().map(|p| flat(p)).collect();
                 let got = serde_json::json!({
                     "heading": view.heading,
-                    "risk": format!("{RISK_DOT}{}", view.risk),
+                    "category": view.risk,
+                    "header": view.header(),
                     "tone": view.tone.name(),
                     "title": flat(&view.title),
                     "relation": relation,
@@ -510,7 +511,7 @@ mod tests {
             );
             drawn += 1;
         }
-        assert_eq!(drawn, 14, "every card row");
+        assert_eq!(drawn, 15, "every card row");
     }
 
     #[test]
@@ -851,6 +852,12 @@ mod tests {
             shortcut_keys(&local),
             [Some("y"), Some("o"), Some("n"), Some("s")],
             "local work: kept for the project, or once"
+        );
+        let quick = labels(&["Always in this chat", "Once", "Deny", "Deny and stop"]);
+        assert_eq!(
+            shortcut_keys(&quick),
+            [Some("y"), Some("o"), Some("n"), Some("s")],
+            "a Quick chat's project reads \"this chat\": still the project's set"
         );
         let dangerous = labels(&["Allow for this task", "Deny", "Deny and stop"]);
         assert_eq!(shortcut_keys(&dangerous), [Some("y"), Some("n"), Some("s")]);

@@ -1532,15 +1532,17 @@ impl Shell {
                     .flex_col()
                     .child(
                         div()
-                            .mt(px(6.0))
+                            .mt(px(8.0))
                             .debug_selector({
                                 let key = format!("{key}-card");
                                 move || key
                             })
+                            // The header line under the card's title (its
+                            // head's), then the fields.
                             .child(permission_draw::card_head(
                                 &card,
-                                false,
                                 true,
+                                false,
                                 NEEDS_SIZES,
                                 None,
                                 theme,
@@ -1562,7 +1564,7 @@ impl Shell {
                             }),
                         )
                     })
-                    .child(buttons);
+                    .child(buttons.mt(px(NEEDS_SIZES.actions_above)));
                 return NeedContent {
                     title: asking_headline(&question),
                     body,
