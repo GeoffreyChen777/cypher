@@ -21,13 +21,26 @@ export const AGY_CYPHER_PREFIX = `mcp_${CYPHER_SERVER}_`;
 /** agy's own label on every call; never part of a call's input. */
 const AGY_LABEL_KEYS = ["toolSummary"];
 
-/** agy tool → ToolCall kind and the field each of its args fills. Tools not listed are `unknown`. */
-export const AGY_TOOL_KINDS: Record<string, { kind: string; fields: Record<string, string> }> = {
+/**
+ * agy tool → ToolCall kind and, per field, the args that may fill it (the first present wins; agy's
+ * names from live frames, else from its binary, R4). Tools not listed are `unknown`; a listing
+ * (`list_dir`) has no ToolCall kind, so it stays generic while the policy reads it as Pi's `ls`.
+ */
+export const AGY_TOOL_KINDS: Record<string, { kind: string; fields: Record<string, string | string[]> }> = {
   run_command: { kind: "exec", fields: { command: "CommandLine" } },
   read_file: { kind: "readFile", fields: { path: "Path" } },
-  view_file: { kind: "readFile", fields: { path: "Path" } },
+  view_file: { kind: "readFile", fields: { path: ["AbsolutePath", "Path"] } },
+  view_file_outline: { kind: "readFile", fields: { path: ["AbsolutePath", "Path", "File"] } },
+  view_code_item: { kind: "readFile", fields: { path: ["File", "AbsolutePath", "Path"] } },
+  grep_search: { kind: "search", fields: { pattern: ["Query", "Pattern"], path: ["SearchPath", "SearchDirectory", "Path"] } },
+  find_by_name: { kind: "glob", fields: { pattern: ["Pattern"] } },
   write_file: { kind: "writeFile", fields: { path: "Path", content: "Content" } },
 };
+
+/** Fields a ToolCall kind always carries (empty when no arg fills them). */
+const REQUIRED_FIELDS = new Set(["path", "command", "pattern"]);
+/** Fields that are optional for a kind (left out when no arg fills them). */
+const OPTIONAL_FIELDS: Record<string, string[]> = { search: ["path"] };
 
 /** A call's args without agy's own label keys. */
 export function agyInput(args: unknown): Json {
@@ -56,10 +69,10 @@ export function agyToolCall(name: string, args: unknown, servers: readonly strin
   const row = AGY_TOOL_KINDS[name];
   if (row) {
     const call: Json = { kind: row.kind };
-    for (const [field, arg] of Object.entries(row.fields)) {
-      const value = input[arg];
+    for (const [field, args] of Object.entries(row.fields)) {
+      const value = (Array.isArray(args) ? args : [args]).map((arg) => input[arg]).find((item) => typeof item === "string");
       if (typeof value === "string") call[field] = value;
-      else if (field === "path" || field === "command") call[field] = "";
+      else if (REQUIRED_FIELDS.has(field) && !OPTIONAL_FIELDS[row.kind]?.includes(field)) call[field] = "";
     }
     return call;
   }

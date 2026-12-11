@@ -2447,7 +2447,8 @@
         "kind": "exec",
         "command": "ls"
       },
-      "seen": "live"
+      "seen": "live",
+      "policy": "command"
     },
     {
       "tool": "read_file",
@@ -2458,7 +2459,8 @@
         "kind": "readFile",
         "path": "/Users/owner/src/app/a.txt"
       },
-      "seen": "live"
+      "seen": "live",
+      "policy": "read"
     },
     {
       "tool": "write_file",
@@ -2472,7 +2474,8 @@
         "path": "/Users/owner/src/app/notes.txt",
         "content": "hi\n"
       },
-      "seen": "live"
+      "seen": "live",
+      "policy": "write"
     },
     {
       "tool": "mcp_github_create_issue",
@@ -2491,7 +2494,8 @@
           "title": "bug"
         }
       },
-      "seen": "shape live (mcp_cypher-probe_cypher_echo)"
+      "seen": "shape live (mcp_cypher-probe_cypher_echo)",
+      "policy": "other"
     },
     {
       "tool": "mcp_cypher_bot_reply",
@@ -2505,7 +2509,8 @@
         "cypherTool": "bot_reply"
       },
       "seen": "inferred",
-      "notes": "Cypher's own MCP server: decoded as the Cypher tool, as on Claude"
+      "notes": "Cypher's own MCP server: decoded as the Cypher tool, as on Claude",
+      "policy": "other"
     },
     {
       "tool": "invoke_subagent",
@@ -2518,7 +2523,8 @@
         "kind": "unknown",
         "name": "invoke_subagent"
       },
-      "seen": "live"
+      "seen": "live",
+      "policy": "deny"
     },
     {
       "tool": "edit_file",
@@ -2527,7 +2533,8 @@
         "kind": "unknown",
         "name": "edit_file"
       },
-      "seen": "name only (binary strings); args not recorded: generic until a probe records them"
+      "seen": "name only (binary strings); args not recorded: generic until a probe records them",
+      "policy": "write"
     },
     {
       "tool": "list_directory",
@@ -2536,7 +2543,8 @@
         "kind": "unknown",
         "name": "list_directory"
       },
-      "seen": "name only"
+      "seen": "name only",
+      "policy": "read"
     },
     {
       "tool": "search_files",
@@ -2545,7 +2553,8 @@
         "kind": "unknown",
         "name": "search_files"
       },
-      "seen": "name only"
+      "seen": "name only",
+      "policy": "read"
     },
     {
       "tool": "read_url_content",
@@ -2554,7 +2563,8 @@
         "kind": "unknown",
         "name": "read_url_content"
       },
-      "seen": "name only"
+      "seen": "name only",
+      "policy": "tool"
     },
     {
       "tool": "search_web",
@@ -2563,7 +2573,112 @@
         "kind": "unknown",
         "name": "search_web"
       },
-      "seen": "name only"
+      "seen": "name only",
+      "policy": "tool"
+    },
+    {
+      "tool": "view_file",
+      "input": {
+        "AbsolutePath": "/Users/owner/src/app/a.txt",
+        "StartLine": 1,
+        "EndLine": 20,
+        "toolSummary": "Read a.txt"
+      },
+      "expect": {
+        "kind": "readFile",
+        "path": "/Users/owner/src/app/a.txt"
+      },
+      "policy": "read",
+      "seen": "name and args from agy 1.5.25's binary (tool schema structs / its own prompt text); not recorded live"
+    },
+    {
+      "tool": "view_file_outline",
+      "input": {
+        "AbsolutePath": "/Users/owner/src/app/a.rs"
+      },
+      "expect": {
+        "kind": "readFile",
+        "path": "/Users/owner/src/app/a.rs"
+      },
+      "policy": "read",
+      "seen": "name only (binary strings); arg as view_file's (AbsolutePath), not recorded"
+    },
+    {
+      "tool": "view_code_item",
+      "input": {
+        "File": "/Users/owner/src/app/a.rs",
+        "NodePaths": [
+          "main"
+        ]
+      },
+      "expect": {
+        "kind": "readFile",
+        "path": "/Users/owner/src/app/a.rs"
+      },
+      "policy": "read",
+      "seen": "name only (binary strings); File arg from its schema text, not recorded"
+    },
+    {
+      "tool": "list_dir",
+      "input": {
+        "DirectoryPath": "/Users/owner/src/app/src"
+      },
+      "expect": {
+        "kind": "unknown",
+        "name": "list_dir"
+      },
+      "policy": "read",
+      "seen": "name and args from agy 1.5.25's binary (tool schema structs / its own prompt text); not recorded live; the proto has no listing kind, so the row stays generic while the policy reads it as Pi's ls"
+    },
+    {
+      "tool": "grep_search",
+      "input": {
+        "SearchPath": "/Users/owner/src/app/src",
+        "Query": "TODO",
+        "MatchPerLine": true
+      },
+      "expect": {
+        "kind": "search",
+        "pattern": "TODO",
+        "path": "/Users/owner/src/app/src"
+      },
+      "policy": "read",
+      "seen": "name from binary strings (agy's prompt: 'use grep_search to find pattern matches'); args as agy's family of tools names them, not recorded"
+    },
+    {
+      "tool": "find_by_name",
+      "input": {
+        "SearchDirectory": "/Users/owner/src/app",
+        "Pattern": "*.rs"
+      },
+      "expect": {
+        "kind": "glob",
+        "pattern": "*.rs"
+      },
+      "policy": "read",
+      "seen": "name from binary strings ('Locate files and directories by name'; 'Pattern and Excludes both use the glob format'); SearchDirectory not recorded"
+    },
+    {
+      "tool": "code_search",
+      "input": {
+        "Query": "auth"
+      },
+      "expect": {
+        "kind": "unknown",
+        "name": "code_search"
+      },
+      "policy": "ask",
+      "seen": "name and Query from binary strings: searches remote (Piper) code, not the workspace, so the owner decides every call"
+    },
+    {
+      "tool": "read_terminal",
+      "input": {},
+      "expect": {
+        "kind": "unknown",
+        "name": "read_terminal"
+      },
+      "policy": "ask",
+      "seen": "name only: what it reads is not known, so the owner decides (fail closed)"
     }
   ]
 }

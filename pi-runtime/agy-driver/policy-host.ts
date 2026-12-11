@@ -41,11 +41,19 @@ export const SUBAGENT_DENIAL = "Use Cypher's subagent tool.";
  */
 export const AGY_POLICY_TOOLS: Record<string, AgyPolicyRow> = {
   read_file: { as: "files", pi: "read", capability: "read", path: ["Path", "AbsolutePath", "FilePath"] },
-  view_file: { as: "files", pi: "read", capability: "read", path: ["Path", "AbsolutePath", "FilePath"] },
+  view_file: { as: "files", pi: "read", capability: "read", path: ["AbsolutePath", "Path", "FilePath"] },
   write_file: { as: "files", pi: "write", capability: "write", path: ["Path", "TargetFile", "FilePath"] },
   edit_file: { as: "files", pi: "edit", capability: "write", path: ["Path", "TargetFile", "FilePath"] },
   list_directory: { as: "files", pi: "ls", capability: "read", path: ["DirectoryPath", "Path"], defaultPath: "." },
   search_files: { as: "files", pi: "grep", capability: "read", path: ["SearchPath", "DirectoryPath", "Path"], defaultPath: "." },
+  // R4 (2026-12-10): agy 1.5.25's own read-only tool names (its prompt: "use specialized tools such as
+  // grep_search, find_by_name, view_file, … and list_dir"; arg names from its schema structs where the
+  // binary has them, else candidates). No default path: a call whose path cannot be read asks the owner.
+  list_dir: { as: "files", pi: "ls", capability: "read", path: ["DirectoryPath", "Path"] },
+  grep_search: { as: "files", pi: "grep", capability: "read", path: ["SearchPath", "SearchDirectory", "Path"] },
+  find_by_name: { as: "files", pi: "find", capability: "read", path: ["SearchDirectory", "SearchPath", "Path"] },
+  view_file_outline: { as: "files", pi: "read", capability: "read", path: ["AbsolutePath", "Path", "File"] },
+  view_code_item: { as: "files", pi: "read", capability: "read", path: ["File", "AbsolutePath", "Path"] },
   run_command: { as: "command", command: ["CommandLine", "Command"], bypass: ["BypassSandbox"], label: ["toolSummary"] },
   search_web: { as: "tool", pi: "web_search" },
   read_url_content: { as: "tool", pi: "web_fetch" },

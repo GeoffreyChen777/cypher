@@ -205,7 +205,10 @@ test("agy tool kinds: every toolKinds case of the vector", () => {
 
 test("agy tool kinds: the runtime: agy rows of tool-kinds-v1.json", () => {
   const rows = kinds.cases.filter((row) => row.runtime === "agy");
-  assert.ok(rows.length >= agy.toolKinds.length, "every vector toolKinds case has a tool-kinds row");
+  // Every tool-kinds-v1 agy row has its agy-acp-v1 toolKinds case. The R4 rows (2026-12-10) are only in
+  // agy-acp-v1.json so far: tool-kinds-v1.json is shared with the Rust and iOS suites (another step's file).
+  const cases = new Set(agy.toolKinds.map((item) => item.tool));
+  for (const row of rows) assert.ok(cases.has(row.tool), `${row.tool}: a toolKinds case in agy-acp-v1.json`);
   for (const row of rows) assert.deepEqual(agyToolCall(row.tool, row.input, row.mcpServers ?? []), row.expect, row.name);
 });
 

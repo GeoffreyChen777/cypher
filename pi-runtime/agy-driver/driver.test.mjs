@@ -814,6 +814,40 @@ for (const label of ["Deny", "Allow once"]) {
   });
 }
 
+// R4: agy's read-only tools (vector toolKinds rows with `policy: "read"`) are decided as Pi's reads, from one
+// table: inside the project they run unasked; outside it, exactly as Pi's read of the same path (a sensitive
+// path is never approved unasked); a tool Cypher has no rule for (`policy: "ask"`) asks the owner every call.
+for (const row of vectors.toolKinds.filter((item) => item.policy === "read" || item.policy === "ask")) {
+  test(`R4 real policy: ${row.tool} (${row.policy}): inside the project ${row.policy === "read" ? "auto_approve" : "asks"}; outside as Pi's read; a sensitive path never auto_approve`, async () => {
+    const h = harness({ permissions: realPolicy("workspace-write").permissions });
+    const stop = answerAll(h, "Deny");
+    await h.start({ cwd: project });
+    const sessionId = (await h.until((line) => line.event?.type === "sessionStarted", "started")).event.sessionId;
+    const place = (dir) => JSON.parse(JSON.stringify(row.input).replaceAll("/Users/owner/src/app", dir));
+    let n = 0;
+    const call = (name, args) => h.driver.hook({ hookEventName: "PreToolUse", conversationId: sessionId, rootConversationId: sessionId, toolCall: { id: `r4-${++n}`, name, args } });
+    if (row.policy === "read") assert.deepEqual(await call(row.tool, place(project)), { decision: "auto_approve" });
+    else {
+      const asks = h.lines.filter((line) => line.type === "policyAsk").length;
+      assert.equal((await call(row.tool, place(project))).decision, "deny");
+      assert.ok(h.lines.filter((line) => line.type === "policyAsk").length > asks, "the owner was asked");
+    }
+    if (row.policy === "read" && JSON.stringify(row.input).includes("/Users/owner/src/app")) {
+      const outside = place(elsewhere);
+      const path = Object.values(outside).find((value) => typeof value === "string" && value.startsWith(elsewhere));
+      assert.equal((await call(row.tool, outside)).decision, (await call("read_file", { Path: path })).decision, "outside: as Pi's read");
+      // A sensitive file (the `**/*.env` rule): as Pi's read of it, which is never auto_approve.
+      const secret = join(project, "secret.env");
+      const sensitive = Object.fromEntries(Object.entries(row.input).map(([key, value]) => [key, typeof value === "string" && value.startsWith("/Users/owner/src/app") ? secret : value]));
+      const pi = (await call("read_file", { Path: secret })).decision;
+      assert.notEqual(pi, "auto_approve");
+      assert.equal((await call(row.tool, sensitive)).decision, pi, "a sensitive path: as Pi's read");
+    }
+    stop();
+    await h.close();
+  });
+}
+
 test("real policy, read-only: a write inside the project never runs (no auto_approve; an owner question is denied)", async () => {
   const h = harness({ permissions: realPolicy("read-only").permissions });
   const stop = answerAll(h, "Deny");
