@@ -9,19 +9,17 @@ use cypher_proto::{AgentEvent, BotPost, ToolCall, ToolDiff, ToolPermission, User
 /// imposing an arbitrary character limit on a single long line.
 pub(crate) const TOOL_OUTPUT_SUMMARY_MAX_LINES: usize = 5;
 
-/// Char cap for the `subagent` tool's `task` kept in the doc (privacy-safe
-/// persistence, [`sanitize_tool_call`]). Cut on a Unicode-char boundary, so
-/// the stored string is always valid UTF-8.
+/// Char cap for the `subagent` tool's `task` kept in the doc (the catalogue's
+/// `subagent` row; a test checks they agree).
+#[cfg(test)]
 pub(crate) const SUBAGENT_TASK_MAX_CHARS: usize = 500;
 
-/// Char cap for a Pi `codemode` script kept in the doc. The script is the
-/// call's whole invocation — what a `bash` command is to `Exec`, which the doc
-/// keeps uncut — so it stays, bounded: a model writes a few dozen lines, and
-/// a pathological one cannot grow a tool part without limit.
+/// Char cap for a Pi `codemode` script kept in the doc (the catalogue's
+/// `codemode` row; a test checks they agree). The script is the call's whole
+/// invocation — what a `bash` command is to `Exec`, which the doc keeps uncut —
+/// so it stays, bounded: a model writes a few dozen lines, and a pathological
+/// one cannot grow a tool part without limit.
 pub const CODEMODE_SCRIPT_MAX_CHARS: usize = 8_000;
-
-/// Char cap for a Pi `tool_search` query kept in the doc.
-pub(crate) const TOOL_SEARCH_QUERY_MAX_CHARS: usize = 500;
 
 /// The doc-resident form of a tool output (docs/design/chat2-sync.md A1). There is no
 /// sidecar, so this IS the whole record in the doc — the full text survives
@@ -523,36 +521,14 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
     }
 }
 
-/// The tools whose doc part keeps one input field, `(tool, field, char cap)`:
-/// Pi's `codemode` script and `tool_search` query, and the workspace tools
-/// whose chip names what they were about (a decision's text, a decisions
-/// query, a closed topic's title; docs/design/workspace-segments.md §6.4).
-/// The decision and the title are also in the registry rows the call writes.
-const KEPT_INPUT: &[(&str, &str, usize)] = &[
-    (
-        cypher_proto::view::CODEMODE_TOOL,
-        "code",
-        CODEMODE_SCRIPT_MAX_CHARS,
-    ),
-    (
-        cypher_proto::view::TOOL_SEARCH_TOOL,
-        "query",
-        TOOL_SEARCH_QUERY_MAX_CHARS,
-    ),
-    (
-        "record_decision",
-        "decision",
-        cypher_proto::DECISION_TEXT_MAX,
-    ),
-    ("list_decisions", "query", TOOL_SEARCH_QUERY_MAX_CHARS),
-    ("finish_topic", "title", cypher_proto::TOPIC_TITLE_MAX),
-];
-
 /// Render-only privacy policy — strip heavy/sensitive tool inputs before a call enters the doc.
 ///
-/// Keeps: command / path / pattern / url / query / todo items / server+tool names, and
-/// the one field of each [`KEPT_INPUT`] tool (capped).
-/// Drops: WriteFile content, EditFile old/new strings, WebFetch prompt, Mcp/Unknown input.
+/// Typed calls keep their typed fields (command / path / pattern / url / query / todo items)
+/// and drop WriteFile content, EditFile old/new strings and the WebFetch prompt. `Unknown` and
+/// `Mcp` calls keep only what their tool-catalogue row's `keep` column lists (capped on a char
+/// boundary), an MCP call without a row a short summary of its scalar arguments, a tool with no
+/// row nothing (cypher_proto `kept_input`; protocol/vectors/tool-display-v1.json,
+/// docs/development/tool-kept-input.md). The same rule holds for encrypted and plaintext chats.
 /// Full inputs remain only in the host's local run journal. Idempotent.
 pub fn sanitize_tool_call(call: &ToolCall) -> ToolCall {
     match call {
@@ -572,60 +548,11 @@ pub fn sanitize_tool_call(call: &ToolCall) -> ToolCall {
         ToolCall::Mcp { server, tool, .. } => ToolCall::Mcp {
             server: server.clone(),
             tool: tool.clone(),
-            input: None,
+            input: cypher_proto::view::kept_input(call),
         },
-        // The pi subagent tool (`extensions/subagents` registers `agent` /
-        // `task` / `cwd` / `async` / `timeoutSeconds`): keep ONLY the
-        // privacy-safe fields the transcript chip and the subagent panel need
-        // — agent, task (≤500 Unicode chars, cut on a char boundary so the
-        // stored string is always valid UTF-8), async. Everything else (cwd,
-        // timeoutSeconds, …) is dropped; the full input lives only in the
-        // run journal.
-        ToolCall::Unknown { name, input } if name == "subagent" => {
-            let args = input.as_ref().and_then(serde_json::Value::as_object);
-            let agent = args
-                .and_then(|a| a.get("agent"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let task: String = args
-                .and_then(|a| a.get("task"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .chars()
-                .take(SUBAGENT_TASK_MAX_CHARS)
-                .collect();
-            let is_async = args
-                .and_then(|a| a.get("async"))
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            let mut kept = serde_json::Map::new();
-            kept.insert("agent".into(), serde_json::Value::String(agent));
-            kept.insert("task".into(), serde_json::Value::String(task));
-            kept.insert("async".into(), serde_json::Value::Bool(is_async));
-            ToolCall::Unknown {
-                name: name.clone(),
-                input: Some(serde_json::Value::Object(kept)),
-            }
-        }
-        // The one field some tools' invocations are about (KEPT_INPUT),
-        // capped on a char boundary. Nothing else rides.
-        ToolCall::Unknown { name, input }
-            if let Some((_, key, cap)) = KEPT_INPUT.iter().find(|(tool, ..)| tool == name) =>
-        {
-            let value = input
-                .as_ref()
-                .and_then(|input| input.get(*key))
-                .and_then(serde_json::Value::as_str)
-                .map(|value| value.chars().take(*cap).collect::<String>());
-            ToolCall::Unknown {
-                name: name.clone(),
-                input: value.map(|value| serde_json::json!({ *key: value })),
-            }
-        }
         ToolCall::Unknown { name, .. } => ToolCall::Unknown {
             name: name.clone(),
-            input: None,
+            input: cypher_proto::view::kept_input(call),
         },
         other => other.clone(),
     }

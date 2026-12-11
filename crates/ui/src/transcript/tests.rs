@@ -2071,7 +2071,63 @@ fn script_invocation_is_the_code_itself() {
     }) else {
         panic!("expected an output block")
     };
-    assert_eq!(lines[0].as_ref(), "discord");
+    assert_eq!(lines[0].as_ref(), "Query: discord");
+}
+
+/// An MCP or extension call expands to the labelled fields the doc keeps of
+/// it (the catalogue's `keep` column; protocol/vectors/tool-kept-input-v1.json),
+/// never a JSON dump; a list or a long value sits indented under its label.
+#[test]
+fn kept_input_expands_to_labelled_lines() {
+    let block = |call: ToolCall| -> Vec<String> {
+        let Some(ToolDetail::Output { lines, .. }) =
+            call_block(&cypher_doc::sanitize_tool_call(&call))
+        else {
+            panic!("expected an output block")
+        };
+        lines.iter().map(|l| l.to_string()).collect()
+    };
+    assert_eq!(
+        block(ToolCall::Unknown {
+            name: "ask_user".into(),
+            input: Some(serde_json::json!({
+                "question": "Delete the old branch?",
+                "options": [{"title": "Yes"}, "No"],
+                "timeout": 30000
+            })),
+        }),
+        vec![
+            "Question: Delete the old branch?",
+            "Options:",
+            "  Yes",
+            "  No"
+        ]
+    );
+    assert_eq!(
+        block(ToolCall::Unknown {
+            name: "mcp__cypher__memory".into(),
+            input: Some(serde_json::json!({
+                "command": "str_replace", "path": "/project/MEMORY.md",
+                "old_str": "a", "new_str": "b"
+            })),
+        }),
+        vec!["Command: str_replace", "Path: /project/MEMORY.md"]
+    );
+    assert_eq!(
+        block(ToolCall::Unknown {
+            name: "subagent".into(),
+            input: Some(serde_json::json!({"agent": "planner", "task": "Plan it", "cwd": "/x"})),
+        }),
+        vec!["Agent: planner", "Task: Plan it"]
+    );
+    // A tool that keeps nothing says so calmly.
+    assert_eq!(
+        block(ToolCall::Unknown {
+            name: "list_projects".into(),
+            input: Some(serde_json::json!({})),
+        }),
+        vec![cypher_proto::view::kept_none_line().to_owned()]
+    );
 }
 
 #[test]
@@ -2101,7 +2157,7 @@ fn call_block_carries_the_full_invocation() {
     assert_eq!(lines.len(), 3);
     assert!(lines.iter().all(|l| l.chars().count() <= CALL_WRAP_COLS));
 
-    // MCP input pretty-prints under the `server · tool` line.
+    // An MCP call reads as its server, tool and arguments, one per line.
     let Some(ToolDetail::Output { lines, .. }) = call_block(&ToolCall::Mcp {
         server: "gh".into(),
         tool: "issues".into(),
@@ -2109,11 +2165,13 @@ fn call_block_carries_the_full_invocation() {
     }) else {
         panic!("expected an output block")
     };
-    assert_eq!(lines[0].as_ref(), "gh · issues");
-    assert!(lines.iter().any(|l| l.contains("\"repo\": \"cypher\"")));
+    assert_eq!(
+        lines.iter().map(|l| l.as_ref()).collect::<Vec<_>>(),
+        vec!["Server: gh", "Tool: issues", "repo: cypher"]
+    );
 
-    // A sanitized extension call explains why its full input is absent
-    // instead of expanding to a duplicate of the tool name.
+    // A call that kept nothing says so calmly, instead of expanding to a
+    // duplicate of the tool name.
     let Some(ToolDetail::Output { lines, .. }) = call_block(&ToolCall::Unknown {
         name: "apply_patch".into(),
         input: None,
@@ -2122,7 +2180,7 @@ fn call_block_carries_the_full_invocation() {
     };
     assert_eq!(
         lines.iter().map(|l| l.as_ref()).collect::<Vec<_>>(),
-        vec!["apply_patch", "Input details not retained in chat"]
+        vec![cypher_proto::view::kept_none_line()]
     );
 
     // Todos list one item per line with checkbox state.

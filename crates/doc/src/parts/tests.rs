@@ -258,8 +258,9 @@ fn sanitize_keeps_codemode_script_and_tool_search_query() {
 }
 
 /// The workspace tools whose chip names what they were about keep that
-/// one field: a decision's text (not the owner's quote), a decisions query,
-/// a closed topic's title (not its summary).
+/// field and what a reader needs beside it: a decision's text and the owner's
+/// words it rests on (not the ids it supersedes), a decisions query, a closed
+/// topic's title and summary.
 #[test]
 fn sanitize_keeps_the_field_a_decision_or_topic_chip_names() {
     let kept = |name: &str, input: serde_json::Value| match sanitize_tool_call(&ToolCall::Unknown {
@@ -274,21 +275,21 @@ fn sanitize_keeps_the_field_a_decision_or_topic_chip_names() {
             "record_decision",
             serde_json::json!({"decision": "Merge when green", "quote": "pr 给 main", "supersedes": ["d-1"]})
         ),
-        Some(serde_json::json!({"decision": "Merge when green"}))
+        Some(serde_json::json!({"decision": "Merge when green", "quote": "pr 给 main"}))
     );
     assert_eq!(
         kept(
             "list_decisions",
             serde_json::json!({"query": "merge", "includeInactive": true})
         ),
-        Some(serde_json::json!({"query": "merge"}))
+        Some(serde_json::json!({"query": "merge", "includeInactive": true}))
     );
     assert_eq!(
         kept(
             "finish_topic",
             serde_json::json!({"title": "Release prep", "summary": "long"})
         ),
-        Some(serde_json::json!({"title": "Release prep"}))
+        Some(serde_json::json!({"title": "Release prep", "summary": "long"}))
     );
     let long = "é".repeat(cypher_proto::DECISION_TEXT_MAX + 5);
     let decision = kept("record_decision", serde_json::json!({ "decision": long })).unwrap();
@@ -298,20 +299,155 @@ fn sanitize_keeps_the_field_a_decision_or_topic_chip_names() {
     );
 }
 
-/// Ordinary Unknown tools still clear their input wholesale.
+/// A tool with no catalogue row still clears its input wholesale.
 #[test]
-fn sanitize_other_unknown_still_clears_input() {
+fn sanitize_unlisted_unknown_still_clears_input() {
     let call = ToolCall::Unknown {
-        name: "send_message".into(),
+        name: "some_new_tool".into(),
         input: Some(serde_json::json!({ "to": "main", "content": "secret" })),
     };
     let clean = sanitize_tool_call(&call);
     assert_eq!(
         clean,
         ToolCall::Unknown {
-            name: "send_message".into(),
+            name: "some_new_tool".into(),
             input: None
         }
+    );
+}
+
+#[derive(serde::Deserialize)]
+struct KeptCase {
+    name: String,
+    call: ToolCall,
+    kept: ToolCall,
+}
+
+#[derive(serde::Deserialize)]
+struct KeptVector {
+    cases: Vec<KeptCase>,
+}
+
+/// The shared vector (protocol/vectors/tool-kept-input-v1.json): what the doc
+/// keeps of each call, typed and not; keeping twice keeps the same.
+#[test]
+fn kept_input_vectors() {
+    let vector: KeptVector = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/tool-kept-input-v1.json"
+    ))
+    .expect("vector parses");
+    for case in vector.cases {
+        let clean = sanitize_tool_call(&case.call);
+        assert_eq!(clean, case.kept, "{}", case.name);
+        assert_eq!(
+            sanitize_tool_call(&clean),
+            clean,
+            "{}: idempotent",
+            case.name
+        );
+    }
+}
+
+/// The typed rows of the catalogue document the fields a typed call keeps:
+/// a call with every field set keeps exactly those.
+#[test]
+fn typed_rows_document_the_typed_fields() {
+    let full = [
+        ToolCall::Exec {
+            command: "c".into(),
+        },
+        ToolCall::ReadFile { path: "p".into() },
+        ToolCall::WriteFile {
+            path: "p".into(),
+            content: Some("x".into()),
+        },
+        ToolCall::EditFile {
+            path: "p".into(),
+            old_string: Some("a".into()),
+            new_string: Some("b".into()),
+        },
+        ToolCall::ApplyPatch {
+            path: Some("p".into()),
+        },
+        ToolCall::Search {
+            pattern: "x".into(),
+            path: Some("p".into()),
+        },
+        ToolCall::Glob {
+            pattern: "x".into(),
+        },
+        ToolCall::WebFetch {
+            url: "u".into(),
+            prompt: Some("q".into()),
+        },
+        ToolCall::WebSearch { query: "q".into() },
+        ToolCall::Todo {
+            items: vec![cypher_proto::TodoItem {
+                text: "t".into(),
+                done: false,
+            }],
+        },
+        ToolCall::Mcp {
+            server: "s".into(),
+            tool: "t".into(),
+            input: Some(serde_json::json!({ "q": "x" })),
+        },
+    ];
+    let catalogue = cypher_proto::view::tool_catalogue();
+    let typed_rows = catalogue
+        .tools
+        .iter()
+        .filter(|row| row.kind.is_some())
+        .count();
+    assert_eq!(typed_rows, full.len(), "every typed row is checked");
+    for call in full {
+        let tag = cypher_proto::view::tool_kind_tag(&call);
+        let row = catalogue
+            .tools
+            .iter()
+            .find(|row| row.kind.as_deref() == Some(tag))
+            .expect("typed row");
+        let serde_json::Value::Object(kept) =
+            serde_json::to_value(sanitize_tool_call(&call)).unwrap()
+        else {
+            panic!("object");
+        };
+        let mut kept: Vec<&str> = kept
+            .keys()
+            .map(String::as_str)
+            .filter(|k| *k != "kind")
+            .collect();
+        kept.sort();
+        let mut documented: Vec<&str> = row.keep.iter().map(|spec| spec.field.as_str()).collect();
+        documented.sort();
+        assert_eq!(kept, documented, "{tag}");
+    }
+}
+
+/// The caps the code names are the table's.
+#[test]
+fn named_caps_are_the_tables() {
+    let cap = |key: &str, field: &str| {
+        cypher_proto::view::tool_catalogue()
+            .tools
+            .iter()
+            .find(|row| row.key == key)
+            .and_then(|row| row.keep.iter().find(|spec| spec.field == field))
+            .and_then(|spec| spec.cap)
+    };
+    assert_eq!(cap("codemode", "code"), Some(CODEMODE_SCRIPT_MAX_CHARS));
+    assert_eq!(cap("subagent", "task"), Some(SUBAGENT_TASK_MAX_CHARS));
+    assert_eq!(
+        cap("record_decision", "decision"),
+        Some(cypher_proto::DECISION_TEXT_MAX)
+    );
+    assert_eq!(
+        cap("record_decision", "quote"),
+        Some(cypher_proto::DECISION_WORDS_MAX)
+    );
+    assert_eq!(
+        cap("finish_topic", "title"),
+        Some(cypher_proto::TOPIC_TITLE_MAX)
     );
 }
 

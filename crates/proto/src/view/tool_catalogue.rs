@@ -52,6 +52,10 @@ pub struct ToolRow {
     pub group: String,
     #[serde(default)]
     pub runtimes: Vec<String>,
+    /// The input fields a call of this row keeps in the synced chat doc, in
+    /// the order its expanded row shows them (tool_kept.rs).
+    #[serde(default)]
+    pub keep: Vec<crate::view::KeepSpec>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -77,6 +81,7 @@ pub struct ToolCatalogue {
     pub groups: Vec<ToolGroup>,
     pub tools: Vec<ToolRow>,
     pub fallback: ToolFallback,
+    pub kept: crate::view::KeptRules,
 }
 
 /// The vector, as shipped.
@@ -321,12 +326,23 @@ pub fn catalogue_detail(call: &crate::ToolCall, display: &ToolDisplay) -> String
     let crate::ToolCall::Unknown { input, .. } = call else {
         return display.server.clone().unwrap_or_default();
     };
-    let field = display
-        .tool_row()
-        .and_then(|row| row.detail.as_deref())
-        .and_then(|key| input.as_ref()?.get(key)?.as_str())
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
+    // The detail is one of the row's kept fields: read it as the doc keeps it,
+    // or (a call not yet sanitized) under any input name it is kept from.
+    let field = display.tool_row().and_then(|row| {
+        let key = row.detail.as_deref()?;
+        let input = input.as_ref()?;
+        let names = row
+            .keep
+            .iter()
+            .find(|spec| spec.field == key)
+            .map(|spec| spec.names())
+            .unwrap_or_else(|| vec![key]);
+        names
+            .into_iter()
+            .find_map(|name| input.get(name)?.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    });
     match field {
         Some(value) => value.to_owned(),
         None => display.server.clone().unwrap_or_default(),

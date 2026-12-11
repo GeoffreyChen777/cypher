@@ -158,10 +158,32 @@ fn wrap_cols(line: &str, cols: usize) -> Vec<SharedString> {
         .collect()
 }
 
+/// An MCP or extension call's kept input as readable lines (cypher_proto
+/// `kept_lines`, the catalogue's `keep` column): `Label: value`, a value of
+/// several lines (a list, a long task) under its `Label:` line indented, or
+/// the catalogue's calm line when the call kept nothing.
+fn kept_text(call: &ToolCall) -> String {
+    let lines = cypher_proto::view::kept_lines(call);
+    if lines.is_empty() {
+        return cypher_proto::view::kept_none_line().to_owned();
+    }
+    let mut out = Vec::new();
+    for line in lines {
+        if line.text.contains('\n') {
+            out.push(format!("{}:", line.label));
+            out.extend(line.text.lines().map(|text| format!("  {text}")));
+        } else {
+            out.push(format!("{}: {}", line.label, line.text));
+        }
+    }
+    out.join("\n")
+}
+
 /// Build a chip's full-invocation block — the complete tool call the header
 /// truncates to one line: the whole command, pattern, or URL, todo items one
-/// per line, MCP/unknown input as pretty-printed JSON. Reuses the output
-/// code-block payload so rendering and height stay one implementation.
+/// per line, a script as its code, an MCP or extension call as the labelled
+/// fields the doc keeps of it. Reuses the output code-block payload so
+/// rendering and height stay one implementation.
 pub fn call_block(call: &ToolCall) -> Option<ToolDetail> {
     let text: String = match call {
         ToolCall::Exec { command } => command.clone(),
@@ -187,41 +209,13 @@ pub fn call_block(call: &ToolCall) -> Option<ToolDetail> {
             .map(|i| format!("{} {}", if i.done { "[x]" } else { "[ ]" }, i.text))
             .collect::<Vec<_>>()
             .join("\n"),
-        ToolCall::Mcp {
-            server,
-            tool,
-            input,
-        } => match input {
-            Some(input) => format!(
-                "{server} · {tool}\n{}",
-                serde_json::to_string_pretty(input).unwrap_or_default()
-            ),
-            None => format!("{server} · {tool}\nInput details not retained in chat"),
-        },
         // A script reads as the code it is, not as its JSON-escaped input.
-        ToolCall::Unknown { name, .. } if name == cypher_proto::view::CODEMODE_TOOL => {
-            match cypher_proto::view::codemode_script(call) {
-                Some(code) => code.to_owned(),
-                None => format!("{name}\nInput details not retained in chat"),
-            }
+        ToolCall::Unknown { .. } if cypher_proto::view::codemode_script(call).is_some() => {
+            cypher_proto::view::codemode_script(call)
+                .unwrap_or_default()
+                .to_owned()
         }
-        ToolCall::Unknown { name, input } if name == cypher_proto::view::TOOL_SEARCH_TOOL => {
-            match input
-                .as_ref()
-                .and_then(|input| input.get("query"))
-                .and_then(serde_json::Value::as_str)
-            {
-                Some(query) => query.to_owned(),
-                None => format!("{name}\nInput details not retained in chat"),
-            }
-        }
-        ToolCall::Unknown { name, input } => match input {
-            Some(input) => format!(
-                "{name}\n{}",
-                serde_json::to_string_pretty(input).unwrap_or_default()
-            ),
-            None => format!("{name}\nInput details not retained in chat"),
-        },
+        ToolCall::Mcp { .. } | ToolCall::Unknown { .. } => kept_text(call),
     };
     // Blank lines around the invocation are formatting, not content (a
     // model's script routinely opens with a newline).

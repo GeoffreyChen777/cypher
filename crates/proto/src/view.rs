@@ -20,6 +20,7 @@ mod grouping;
 mod plan_asks;
 mod tool_catalogue;
 mod tool_chips;
+mod tool_kept;
 
 pub use checkout::*;
 pub use gate::*;
@@ -27,6 +28,7 @@ pub use grouping::*;
 pub use plan_asks::*;
 pub use tool_catalogue::*;
 pub use tool_chips::*;
+pub use tool_kept::*;
 
 // ---------------------------------------------------------------------------
 // Connection + status
