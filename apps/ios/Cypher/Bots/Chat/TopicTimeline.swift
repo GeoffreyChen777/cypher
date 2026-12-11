@@ -2,8 +2,11 @@
 // §8.2): above the current topic's first message, its earlier topics as
 // quiet cards (oldest at the top) with a divider before each topic after
 // the first. A card rests on its date, its title, two lines of its summary
-// and the owner's decisions; a tap anywhere on it — its one gesture — opens
-// the rest in place: the whole summary and every decision. The cards come
+// and one faint line counting the owner's decisions; a tap anywhere on it —
+// its one gesture — opens the rest in place: the whole summary and every
+// decision. Everything a card shows of a summary, a decision or the owner's
+// words is plain text (TopicPlain.swift: no `###`, `**` or backticks). The
+// card's icon buttons are always there, so nothing reflows. The cards come
 // from the `botSegments` rows alone, so they show with nothing loaded; the
 // icon button at a card's trailing edge loads that topic's sealed doc once
 // (TopicDocCache) and reads it, read-only, on a page of its own. The
@@ -65,11 +68,11 @@ struct TopicLeadView: View {
 
 /// An earlier topic, quiet (docs/design/workspace-segments.md §8.2): its
 /// date and title on one line, two lines of its summary that end at a whole
-/// sentence, and the owner's decisions themselves behind a hairline. A tap
-/// anywhere on the card ("+N more" included: it is text, not a way of its
-/// own) opens it in place — the whole summary, every decision with its
-/// verbatim words, and what the topic was made of. The icon at its trailing
-/// edge opens the conversation.
+/// sentence, and — when it holds decisions — one faint line counting them
+/// ("5 decisions · open to read"). A tap anywhere on the card opens it in
+/// place — the whole summary, every decision with its verbatim words, and
+/// what the topic was made of. The icon at its trailing edge opens the
+/// conversation.
 ///
 /// The abstract is cut once, by the shared rule, to the columns this card
 /// really has: the width the layout gives the abstract and the size its
@@ -84,17 +87,34 @@ struct TopicCardView: View {
     /// The width the layout gives the abstract; nil until it has said.
     @State private var abstractWidth: CGFloat?
     @State private var abstractMemo = TopicAbstractMemo()
-    @ScaledMetric(relativeTo: .footnote) private var indent: CGFloat = 14
     /// The abstract's text size as drawn: `TopicAbstractLayout.fontPoints`
     /// through the `.footnote` metrics, as `Theme.sans(_:relativeTo:)` does.
     @ScaledMetric(relativeTo: .footnote) private var abstractFontPx: CGFloat = TopicAbstractLayout.fontPoints
+
+    /// `expanded`: whether the card starts open (a snapshot of the open
+    /// card; the timeline always starts it folded).
+    init(card: TopicCardModel, lead: TopicLeadContext, expanded: Bool = false) {
+        self.card = card
+        self.lead = lead
+        _expanded = State(initialValue: expanded)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             head
             summary
-            if card.decisions > 0 {
+            if !expanded, let count = card.countLine {
+                // The faintest ink on the card: the decisions are the open
+                // card's, and the card's own tap is the way to them.
+                Text(count)
+                    .font(Theme.sans(12, relativeTo: .caption))
+                    .foregroundStyle(Theme.textFaint)
+                    .lineLimit(1)
+                    .accessibilityIdentifier("topic-count-\(card.id)")
+            }
+            if expanded, card.decisions > 0 {
                 Rectangle().fill(Theme.border).frame(height: 0.5)
+                    .padding(.vertical, 2)
                 decisions
             }
             if expanded, !card.detail.isEmpty {
@@ -143,15 +163,18 @@ struct TopicCardView: View {
     /// Two lines of the summary at rest, all of it once open.
     @ViewBuilder private var summary: some View {
         if let whole = card.summary {
-            TopicAbstractText(text: expanded ? whole : abstract, lines: expanded ? nil : TopicLimits.abstractLines)
-                // The whole width the card gives its text, whatever the
-                // text in it: that is the width the abstract is cut to.
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .onGeometryChange(for: CGFloat.self) {
-                    $0.size.width
-                } action: {
-                    abstractWidth = $0
-                }
+            TopicAbstractText(
+                text: expanded ? (card.plainSummary ?? whole) : abstract,
+                lines: expanded ? nil : TopicLimits.abstractLines
+            )
+            // The whole width the card gives its text, whatever the
+            // text in it: that is the width the abstract is cut to.
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .onGeometryChange(for: CGFloat.self) {
+                $0.size.width
+            } action: {
+                abstractWidth = $0
+            }
         } else if card.summarizing {
             Text("Summarizing…")
                 .font(Theme.sans(13, relativeTo: .footnote))
@@ -175,40 +198,27 @@ struct TopicCardView: View {
         }
     }
 
-    /// The decisions themselves — the one thing on the card that lasts: the
-    /// first three at rest, every one of them once open.
+    /// The decisions themselves, on the open card only: every one of them,
+    /// each with the words the owner said it in, with room between them.
     private var decisions: some View {
-        let listed = card.listedDecisions(expanded: expanded)
-        return VStack(alignment: .leading, spacing: expanded ? 10 : 5) {
-            ForEach(listed.rows) { decision in
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(card.decisionRows) { decision in
                 decisionRow(decision)
-            }
-            if listed.more > 0 {
-                // Text, not a button: the card's own tap opens the rest.
-                Text("+\(listed.more) more")
-                    .font(Theme.sans(12, relativeTo: .caption))
-                    .foregroundStyle(Theme.textFaint)
-                    .padding(.leading, indent)
             }
         }
     }
 
-    /// One decision: a quiet mark and what it says; open, the owner's own
-    /// words behind a thin rule.
+    /// One decision as plain text (`topicPlainParagraph`), and the owner's
+    /// own words under it behind a thin rule.
     private func decisionRow(_ decision: TopicDecision) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text("◆")
-                    .font(Theme.sans(9, relativeTo: .caption2))
-                    .foregroundStyle(Theme.textFaint)
-                    .accessibilityHidden(true)
-                Text(decision.shownText)
-                    .font(Theme.sans(13, relativeTo: .footnote))
-                    .foregroundStyle(Theme.text)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if expanded, !decision.words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Text(decision.words)
+        let words = topicPlainParagraph(decision.words)
+        return VStack(alignment: .leading, spacing: 5) {
+            Text(topicPlainParagraph(decision.shownText))
+                .font(Theme.sans(13, relativeTo: .footnote))
+                .foregroundStyle(Theme.text)
+                .fixedSize(horizontal: false, vertical: true)
+            if !words.isEmpty {
+                Text(words)
                     .font(Theme.sans(12, relativeTo: .caption))
                     .foregroundStyle(Theme.textFaint)
                     .fixedSize(horizontal: false, vertical: true)
@@ -217,7 +227,6 @@ struct TopicCardView: View {
                     .overlay(alignment: .leading) {
                         Rectangle().fill(Theme.border).frame(width: 1.5)
                     }
-                    .padding(.leading, indent)
             }
         }
         .accessibilityElement(children: .combine)
