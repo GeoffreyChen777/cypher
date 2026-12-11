@@ -199,6 +199,41 @@ final class ChatRoomCatchUpTests: XCTestCase {
         return (frames(socket, ChatFrameType.rowsReq).last?.header["after"] as? NSNumber)?.uint64Value
     }
 
+    /// A room switch (`chat2` → `e2e1`) stops this client while its HTTPS
+    /// push is still out. What that request brings back belongs to the OLD
+    /// room: it must not move the cursor the delegate now keeps for the next
+    /// one (docs/development/e2e-sync-wedge.md).
+    func testAStoppedClientsHttpsAnswerLeavesTheNextRoomsCursorAlone() async {
+        CheckpointStub.reset([
+            .body(status: 200, data: Data(#"{"batchId":"b1","seq":1,"dup":false}"#.utf8), end: .hold)
+        ])
+        let doc = doc
+        let log = log
+        let delegate = ChatRoomClient.Delegate(
+            cursor: { doc.cursor },
+            containsFrontier: { _ in false },
+            applyCheckpoint: { _, _ in true },
+            applyRow: { _, seq in doc.cursor = max(doc.cursor, seq) },
+            advanceCursor: { doc.cursor = $0 },
+            clampCursor: { doc.cursor = $0 },
+            setCursor: { doc.cursor = $0 },
+            event: { log.append($0) })
+        let old = ChatRoomClient(
+            chatId: "chat", device: "phone",
+            urlProvider: { URL(string: "wss://edge.test/chat2/chat/ws") },
+            checkpointRequest: { nil },
+            rowsRequest: { _ in nil },
+            pushRequest: { _ in URLRequest(url: URL(string: "https://edge.test/chat2/chat/rows")!) },
+            delegate: delegate, transport: transport, clock: clock)
+        await old.enqueue(update: Data([1, 2, 3]))
+        let cycle = Task { await old.pullSync() }
+        await eventually("the push never went out") { CheckpointStub.holding }
+        await old.stop()
+        CheckpointStub.finish()
+        await cycle.value
+        XCTAssertEqual(doc.cursor, 0, "a stopped client's ACK moved the next room's cursor")
+    }
+
     func testABackfillThatKeepsDrainingOutlivesTheDeadline() async {
         doc.contains = true
         await client.start()
