@@ -10,7 +10,10 @@
 > with a concern from a closed list, and never about what the owner's turns already asked
 > for. The floor (§7.3.1, `floor.ts`) is the only thing that asks without it: a secret or
 > credential leaving this machine, a change to the permission system's own files, the
-> owner's own "ask" rule, and no reviewing model. Until round 2 a danger also needed a fact
+> owner's own "ask" rule, and no reviewing model. **Dangerous commands do not always ask**
+> (stated 2026-12, kept by the owner): the reviewing model approves a danger only when the
+> owner clearly asked for it in recent turns; otherwise the owner is asked. Agent-facing tool
+> text and Settings say the same. Until round 2 a danger also needed a fact
 > the code confirmed (§7.3.2, §7.3.3, §7.3.7, §7.3.8); those sections describe the checks,
 > which are evidence now. The earlier layering is in
 > [permission-friction.md](permission-friction.md).
@@ -172,8 +175,8 @@ reviewing model approves a write to these (`config.ts` `DEFAULT_PERMISSION_SYSTE
 `permissionSystemPatterns`, `PathContext.isPermissionSystem`), whatever the owner wrote.
 Reading them is ordinary work: a diagnosis reads the audit log.
 
-- the policy: `<agent-dir>/permissions.json`, any instance's
-  `~/.cypher*/**/pi-runtime/agent/permissions.json`, `~/.pi/agent/permissions.json`, and a
+- the policy: `<agent-dir>/permissions.json` (the running instance's), the installed app's
+  `~/.cypher/pi-runtime/agent/permissions.json`, `~/.pi/agent/permissions.json`, and a
   project's `**/.pi/permissions.json`;
 - the settings that say which extensions load: `…/agent/settings.json`;
 - the extension's own code: `…/agent/extensions/**` and
@@ -182,6 +185,21 @@ Reading them is ordinary work: a diagnosis reads the audit log.
   `…/agent/cypher-permissions/**`;
 - the session files an approval is restored from: `…/agent/sessions/**` (a chat grant and
   the record of what the task made live there, so a forged line would be a grant).
+- which provider and model review (`…/agent/models.json`): a base URL the agent set could
+  always approve.
+
+Only the running instance's agent directory (`permissionSystemPatterns(agentDir)`) and the
+installed app's (`~/.cypher/pi-runtime/agent/…`) are the permission system (fixes 2026-12,
+item 2). Another instance's (a development copy a task starts and configures) is
+`DEFAULT_PROTECTED`: a write there is guarded and goes to the reviewing model, which approves
+it when the owner asked for that work; another chat's instance is held by the other-task rule
+when the ledger records it. Until 2026-12 every `~/.cypher*/*/pi-runtime/agent` was on the
+floor, so a task configuring its own dev instance always waited for the owner.
+
+The owner's own answer on a `request_permission` card for exactly one of these files (write,
+"Allow for this task" or wider) covers the file tool's write to that file that follows: the
+floor asks the owner, and the owner already answered (`core.ts` `systemFloorPath`). A folder,
+a rule or the reviewing model never stands in for that answer.
 
 ## 4. Default permissions
 

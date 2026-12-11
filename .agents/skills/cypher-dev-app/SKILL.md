@@ -102,8 +102,9 @@ CYPHER_DEV_INSTANCE=<name> scripts/dev-instance.sh stop all
 
 ### Commands that ask the owner
 
-The first two rows are dangers to the classifier and always ask the owner
-(a `kill` only when the process is not known to be this chat's). The
+The first two rows are dangers to the classifier (a `kill` only when the process
+is not known to be this chat's): the reviewing model approves them only when the
+owner clearly asked for them in recent turns; otherwise the owner is asked. The
 subshell/redirection row leaves words or paths known only when the line runs,
 so no approval can be kept and the reviewing model judges (and may ask) every
 single time. The reviewer never approves other instances' data, and `/tmp`
