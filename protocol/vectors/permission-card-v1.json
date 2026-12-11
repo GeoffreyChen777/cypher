@@ -1854,6 +1854,9 @@
                   {
                     "text": "run.sh",
                     "code": true
+                  },
+                  {
+                    "text": " in claude-runtime/"
                   }
                 ],
                 [
@@ -1957,6 +1960,9 @@
                   {
                     "text": "run.sh",
                     "code": true
+                  },
+                  {
+                    "text": "，位于 claude-runtime/"
                   }
                 ],
                 [
@@ -2046,7 +2052,7 @@
           "title": "Run `run.sh` outside the sandbox",
           "relation": [
             "Requested by: Agent in this chat",
-            "Target: `run.sh`",
+            "Target: `run.sh` in claude-runtime/",
             "Purpose: Not stated",
             "Effect: Runs with your account's files, keys and network",
             "Reversibility: Depends on the command (see Details)"
@@ -2067,7 +2073,7 @@
           "title": "在沙盒外运行 `run.sh`",
           "relation": [
             "请求方：本聊天中的 agent",
-            "对象：`run.sh`",
+            "对象：`run.sh`，位于 claude-runtime/",
             "用途：未说明",
             "影响：以你的账户运行，可访问你的文件、密钥和网络",
             "可撤销性：取决于命令（见详情）"

@@ -199,7 +199,7 @@ test("card: local work kept for the project, no reviewing model, no owner words"
     title: "Run `git commit` outside the sandbox",
     relation: [
       "Requested by: Agent in this chat",
-      "Target: `git commit` in app/",
+      "Target: `git commit` in src/",
       "Purpose: Commit; the index is outside (stated by the agent)",
       "Effect: Runs with your account's files, keys and network",
       "Reversibility: Depends on the command (see Details)",
@@ -447,6 +447,14 @@ test("card-2: a package install escalates as its action, with the network it nee
   assert.equal(got.zh.title, "安装 npm 依赖（需网络访问）");
   assert.equal(got.en.relation[2], "Purpose: Install dependencies; the sandbox blocks the registry (stated by the agent)");
   assert.equal(got.en.relation[4], "Reversibility: Recoverable (remove the installed packages and restore the lock file)");
+});
+
+test("card-2: a bare command's target names the folder the line moves into, else its cwd", async () => {
+  const { permissionCard } = await import("../policy/card.ts");
+  const target = (facts) => permissionCard({ kind: "escalate", tool: "bash", ...facts }).text.en.relation[1].map((s) => (s.code ? `\`${s.text}\`` : s.text)).join("");
+  assert.equal(target({ command: "cd /tmp/x/demo && npm i", commands: ["cd /tmp/x/demo", "npm i"], cwd: "~/chat-1" }).replace("Target: ", ""), "`npm i` in demo/");
+  assert.equal(target({ command: "make", commands: ["make"], cwd: "~/Developer/app" }), "Target: `make` in app/");
+  assert.equal(target({ command: "cd $D && make", commands: ["cd $D", "make"], cwd: "~/Developer/app" }), "Target: `make` in app/", "a run-time folder is not named");
 });
 
 test("card-2: sizes and commit counts show when the ask site knows them, never otherwise", async () => {

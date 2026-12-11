@@ -661,6 +661,18 @@ function programOf(facts: CardFacts): string | undefined {
   return capped(sub && /^[a-z][a-z0-9-]*$/.test(sub) ? `${program} ${sub}` : program, 40);
 }
 
+/** Where the line's acting command runs: the last literal `cd` before it, else the request's cwd. */
+function workDir(facts: CardFacts): string | undefined {
+  let dir = facts.cwd;
+  for (const text of facts.commands ?? []) {
+    const words = text.trim().split(/\s+/);
+    if (!DIRECTORY_MOVES.has(words[0] ?? "")) break;
+    const to = words[1];
+    if (words[0] === "cd" && to && to !== "-" && !/[$`*?]/.test(to)) dir = to.replace(/^["']|["']$/g, "");
+  }
+  return dir;
+}
+
 function commandRow(facts: CardFacts): (CommandRow & { program: string }) | undefined {
   if (facts.kind !== "escalate") return undefined;
   for (const text of acting(facts)) {
@@ -763,7 +775,8 @@ function targetField(x: Ctx, lang: Lang): Segment[] {
   if (facts.kind === "tool") return host ? [c(host.value), sep, t(lang === "en" ? `via ${facts.tool}` : `经由 ${facts.tool}`)] : [c(facts.tool), sep, t(lang === "en" ? "external tool" : "外部工具")];
   if (host) return [c(host.value), sep, t(lang === "en" ? "network host" : "网络主机")];
   const program = programOf(facts) ?? facts.tool;
-  const cwd = facts.cwd ? baseName(facts.cwd) : undefined;
+  const dir = workDir(facts);
+  const cwd = dir ? baseName(dir) : undefined;
   return cwd ? [c(program), t(lang === "en" ? ` in ${cwd}/` : `，位于 ${cwd}/`)] : [c(program)];
 }
 
