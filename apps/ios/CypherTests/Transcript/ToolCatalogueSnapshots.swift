@@ -74,6 +74,30 @@ final class ToolCatalogueSnapshots: XCTestCase {
             open: true, userToggled: true, openChips: [], toggleChip: { _ in }, toggle: {})
     }
 
+    /// The header-repeat rule on an iPhone (docs/development/tool-kept-input.md):
+    /// a 61-char Edit path and a 48-char Bash command the header cuts are
+    /// repeated below it when open; a short path the header shows whole
+    /// opens onto nothing (no chevron).
+    func testAPhoneRowRepeatsWhatItsHeaderCuts() throws {
+        let path = "/Users/someone/Developer/project/crates/proto/src/view/mod.rs"
+        let command = "cargo test -p cypher-proto --lib view::tool_kept"
+        let calls = [
+            RenderToolCall(tag: "unknown", fields: ["name": "Edit"], input: ["path": .string(path)]),
+            RenderToolCall(tag: "unknown", fields: ["name": "Edit"], input: ["path": .string("/w/a.rs")]),
+            RenderToolCall(
+                tag: "unknown", fields: ["name": "Bash"],
+                input: ["command": .string(command), "description": .string("Run the kept-input tests")]),
+        ]
+        let view = ToolGroupView(
+            tools: calls.enumerated().map {
+                ToolItem(id: "h\($0.offset)", call: $0.element, isError: false, resolved: true)
+            },
+            open: true, userToggled: true, openChips: ["h0", "h1", "h2"], toggleChip: { _ in }, toggle: {})
+        try snapshot(
+            ScrollView { view.padding(.vertical, 60).padding(.horizontal, 16) }.background(Color(white: 0.09)),
+            size: CGSize(width: 402, height: 520), name: "ios-header-cut-repeated")
+    }
+
     func testToolRowsNamedByTheCatalogue() throws {
         let size = CGSize(width: 402, height: 1060)
         try snapshot(

@@ -48,10 +48,21 @@ struct ToolCatalogue: Decodable {
     }
 
     /// The catalogue's `kept` section: the line a row that kept nothing
-    /// shows, and how long a value the chip header shows whole may be.
+    /// shows, and per header width class how many chars of its detail a chip
+    /// header shows whole (`desktop`, `compact`; tool_kept.rs `KeptRules`).
     struct Kept: Decodable {
+        /// An iPhone in portrait: the budget a tool row uses until it has
+        /// measured its own header (tool_kept.rs `COMPACT_HEADER`).
+        static let compactHeader = "compact"
+        /// The desktop's header (tool_kept.rs `DESKTOP_HEADER`).
+        static let desktopHeader = "desktop"
+
         let none: String
-        let headerChars: Int
+        let headerChars: [String: Int]
+
+        /// A width class's budget; 0 (nothing shown whole) for a class the
+        /// table does not name, so the expansion repeats rather than hides.
+        func headerBudget(_ widthClass: String) -> Int { headerChars[widthClass] ?? 0 }
     }
 
     struct FallbackCase: Decodable {

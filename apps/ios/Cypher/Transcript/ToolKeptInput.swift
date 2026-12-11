@@ -79,25 +79,46 @@ extension RenderToolCall {
 
     /// Whether the chip opens onto its kept input: an MCP or extension call
     /// (a script opens onto its code; typed calls name everything in the chip)
-    /// with something the header does not already show, or that kept nothing
-    /// (it opens onto the calm none line).
-    var opensOntoKeptInput: Bool {
+    /// with something the header does not already show (`headerWhole`: the
+    /// header shows its detail uncut at this width), or that kept nothing (it
+    /// opens onto the calm none line).
+    func opensOntoKeptInput(headerWhole: Bool) -> Bool {
         guard (tag == "unknown" || tag == "mcp") && !isScript else { return false }
-        return keptLines.isEmpty || !shownLines.isEmpty
+        return keptLines.isEmpty || !shownLines(headerWhole: headerWhole).isEmpty
     }
 
-    /// Whether the chip header already shows `text` whole (tool_kept.rs
-    /// `header_shows`): it equals the header's one-line detail and is at most
-    /// `kept.headerChars` chars (a longer one may be cut in the header).
-    func headerShows(_ text: String) -> Bool {
-        let detail = chipDetail.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        return !detail.isEmpty && text == detail
-            && text.unicodeScalars.count <= ToolCatalogue.shared.kept.headerChars
+    /// The chip header's one-line detail, as the rule compares it.
+    private var headerDetail: String {
+        chipDetail.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    /// Whether a header with room for `chars` chars of its detail shows it
+    /// whole (tool_kept.rs `header_whole`). The row measures its own header
+    /// (`ToolChipRow`); this budget answers only until it has.
+    func headerWhole(chars: Int) -> Bool {
+        let detail = headerDetail
+        return !detail.isEmpty && detail.unicodeScalars.count <= chars
+    }
+
+    /// `headerWhole` at a width class's budget (`kept.headerChars`).
+    func headerWhole(widthClass: String) -> Bool {
+        headerWhole(chars: ToolCatalogue.shared.kept.headerBudget(widthClass))
+    }
+
+    /// Whether the chip header already shows `text` (tool_kept.rs
+    /// `header_shows`): it equals the header's one-line detail and the header
+    /// shows that detail whole (`headerWhole`); a detail the header cuts with
+    /// its ellipsis stays in the expansion.
+    func headerShows(_ text: String, headerWhole: Bool) -> Bool {
+        let detail = headerDetail
+        return headerWhole && !detail.isEmpty && text == detail
     }
 
     /// The lines the expanded row shows (tool_kept.rs `shown_lines`):
-    /// `keptLines` without the ones the chip header already shows whole.
-    var shownLines: [KeptLine] { keptLines.filter { !headerShows($0.text) } }
+    /// `keptLines` without the one the chip header already shows whole.
+    func shownLines(headerWhole: Bool) -> [KeptLine] {
+        keptLines.filter { !headerShows($0.text, headerWhole: headerWhole) }
+    }
 
     /// The expanded row's lines (tool_kept.rs `kept_lines`): each kept field
     /// as label + text in its row's order, a list one item per line, an
