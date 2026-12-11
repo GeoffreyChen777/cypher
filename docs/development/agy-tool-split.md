@@ -123,13 +123,52 @@ tests leaking handles — the N2 test's spawned hook child (its run_command no l
 before killing it) and later a failed assertion that skipped `answerAll`'s `clearInterval`. HEAD's suite exits
 cleanly (68/68, checked in a copy); after the test fixes this branch's does too. Every later run had a wall-clock limit.
 
-## Live check (seen) — driver level, not the desktop app
+## Live check on the desktop (seen) — own dev instance `agy-split`
 
-Rig: `target/agy-split/live/live.mjs` runs this worktree's **staged** driver (`main.mjs`) against the owner's
+Rig: dev instance `agy-split` from this worktree's `target/debug/cypher` (`development,dev-capture`), started as a
+one-shot launchd job `dev.cypher.agy-split` (RunAtLoad, KeepAlive false, AbandonProcessGroup true, clean env,
+`CYPHER_HARNESS=pi`, `CYPHER_PI_RUNTIME_DIR` = this worktree's stage `target/package/cypher-pi-runtime-1.5.2.8-macos-arm64`,
+plist `target/agy-split/dev.cypher.agy-split.plist`). Via `rpc_probe`: permission control ON with every approval
+`ask`, Antigravity enabled (status: plugin `connected`, installed 1.0.2 = wanted 1.0.2, signed in, permission control
+`on`), a Pi provider `mockpi` (a scratch OpenAI-compatible mock, `target/agy-split/live/mockllm.mjs`) for the subagent
+child, a project in this session's scratchpad (outside every repo) and one chat created as `antigravity` /
+`gemini-4-hydrogen` / low. Prompts queued over RPC; cards clicked through dev-capture. **3 prompts.** Started 14:06,
+stopped 14:12 UTC (`dev-instance.sh stop all`, `launchctl bootout`, mock stopped; nothing of mine left running).
+
+| Shot | What it shows | Status |
+|---|---|---|
+| [s2-turn1.png](agy-tool-split/s2-turn1.png) | The agy chat (agy mark on the tab) mid-turn: "Ran 1 command · edited 1 file · read 1 file · updated todos" and **Pi's own permission card** for Cypher's bash: "Data leaves this machine — Run `git push origin main` outside the sandbox", the agent's purpose, "Allow for this task would allow `git push …`", Deny / Deny and stop / Allow for this task | **seen** |
+| [s3-after-deny.png](agy-tool-split/s3-after-deny.png) | After clicking Deny: the turn goes on and the model reports the library's reason ("The user denied running this outside the sandbox …"); composer shows Gemini 4 Hydrogen · Low | **seen** |
+| [s4-group-open.png](agy-tool-split/s4-group-open.png) | The turn's rows: `Todo 2/3 done` (update_steps, no card), `Read …/notes.txt` ✓ and `Write …/check.txt` ✓ (**no card for in-project read/write**), `Run git push origin main — Denied` (Cypher's bash as an exec row) | **seen** |
+| [s5-turn2.png](agy-tool-split/s5-turn2.png) | Subagent + schedule request: the model called **`mcp_cypher_subagent`** (agent actor), a child chat started on Pi and its error came back as the tool's result; for the reminder it called no tool and said `schedule` is turned off in Cypher, pointing at the goal tools | **seen** (schedule steered); child answer **not seen** |
+| [s6-turn3.png](agy-tool-split/s6-turn3.png) | Third try with the mock served as a reasoning-capable model: the child again failed in Pi's setup | child answer **not seen** |
+
+Why the child's answer was not seen (rig, not the split): the bundled `actor` profile asks for `thinking: max`, and
+Pi's harness refuses a child whose model cannot run that level (`pi selected thinking level off/high instead of
+requested max`, `crates/harness/src/pi/session/setup.rs`). My mock model had no thinking levels (then only up to
+high). The path up to the child is seen: agy → hook allows `mcp_cypher_subagent` → Cypher's subagent tool →
+`StartSubagent` → a Pi child run → its result back into the agy turn. Note for later: a subagent run on a model
+that lacks the profile's thinking level fails outright instead of falling back; that is Pi's existing check and
+holds for Pi parents too.
+
+Also seen once, caused by the rig: after turn 2 had ended, I re-saved the Pi provider (to change the mock's
+model). The engine ended the chat's session ("ending session so the next turn loads updated Pi packages") and
+logged "re-dispatching steer orphaned by a dying run". Turn 2's prompt then ran a second time, so its answer appears
+twice in s6. That is the engine's steer re-dispatch, not the tool split. Worth a look (a finished prompt should not
+be re-dispatched), but not investigated here.
+
+Not seen on the desktop: generate_image, update_focus (not in agy's default toolset), the artifact-folder write,
+MCP resources, memory (this rig gives no memory module), a background `&` job (seen in the driver-level run below).
+The instance's Pi also listed the owner's Claude CLI provider as connected. It was never used: the subagent's
+model was always named explicitly as the mock.
+
+## Live check — driver level (seen, earlier)
+
+Rig: `target/agy-split/live/live.mjs` (not committed) runs this worktree's **staged** driver (`main.mjs`) against the owner's
 real agy 1.5.25 and its installed plugin 1.0.2 (untouched), the real permission library with permission control
 ON in a scratch agent dir, a scratch project in this session's scratchpad (outside every repo),
-`gemini-4-hydrogen` at thought level low. **2 prompts.** No engine and no UI (so no screenshots: the desktop app
-was not rebuilt for this; see "left"). Frames: scratchpad `live1/frames.jsonl`.
+`gemini-4-hydrogen` at thought level low. **2 prompts.** No engine and no UI (the desktop run above came later).
+Frames: scratchpad `live1/frames.jsonl` (not committed).
 
 Seen:
 - read_file and write_file inside the project: hook `auto_approve`, no card.
@@ -153,8 +192,8 @@ Seen:
 ## What is left
 
 1. Children of an agy chat on the agy model (see above; needs the profile allowlist in the hook first).
-2. Desktop live check with screenshots (permission card on desktop for an agy bash escalation, steps row, a
-   real subagent child via the engine). This rig checked the driver, not the UI.
+2. A subagent child's answer on screen (needs a real Pi model whose thinking levels cover the profile's, e.g.
+   `actor` = max). The desktop card, rows, Deny and schedule steering were seen (above).
 3. Whether agy has an MCP call timeout that a long owner wait inside Cypher's bash (a card left open) would hit —
    not tested (before, owner waits happened in the hook, whose 24 h timeout the plugin sets).
 4. agy memory: still no memory tool in 1.5.25; whether agy writes memories by itself (`MEMORY_WRITE_MODE_*`
