@@ -50,6 +50,8 @@ const request = (method, params) =>
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const KIND = { read_file: "read", list_directory: "read", search_files: "read", view_file: "read", write_file: "edit", edit_file: "edit", run_command: "execute" };
+/** Tools agy's own policy runs unasked whatever their kind (update_steps: recorded 2026-12-11, kind "other", no request_permission). */
+const UNASKED = new Set(["update_steps"]);
 
 /** Hook process groups still running: stopped with this fake (agy ends its hooks when it ends). */
 const hooks = new Set();
@@ -137,6 +139,8 @@ async function mcpCall(server, name, args) {
 function output(name, args) {
   if (name === "run_command") return { rawOutput: { output: `Command exited with code 0.\n\nCommand output:\nran: ${args.CommandLine}\r\n`, exit_code: 0 }, content: [{ type: "content", content: { type: "text", text: "ran" } }] };
   if (name === "write_file") return { rawOutput: {}, content: [{ type: "diff", path: args.Path, newText: args.Content ?? "" }] };
+  // update_steps completes with neither rawOutput nor content (recorded 2026-12-11).
+  if (UNASKED.has(name)) return {};
   return { rawOutput: "Showing lines 1-1 of 1\n1: fake", content: [{ type: "content", content: { type: "text", text: "Showing lines 1-1 of 1\n1: fake" } }] };
 }
 
@@ -158,7 +162,7 @@ async function toolCall(session, name, args, options = {}) {
   // agy's own policy (no hook, a failed hook, or the hook's no-opinion `allow`): reads and writes
   // inside the workspace run unasked; anything else asks through request_permission.
   const path = typeof args?.Path === "string" ? args.Path : undefined;
-  const ownPolicyRuns = kind === "read" || (kind === "edit" && path !== undefined && path.startsWith(`${session.cwd}/`));
+  const ownPolicyRuns = kind === "read" || UNASKED.has(name) || (kind === "edit" && path !== undefined && path.startsWith(`${session.cwd}/`));
   const asks = decision?.decision === "force_ask" || (decision?.decision !== "auto_approve" && !ownPolicyRuns);
   if (asks) {
     const reply = await request("session/request_permission", {

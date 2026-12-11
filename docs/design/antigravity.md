@@ -393,6 +393,8 @@ Differences from Claude, on purpose or open:
 | `agent_thought_chunk` | `event reasoningDelta` | verified |
 | `agent_message_chunk` | `event textDelta` | verified; agy links files as `file://` markdown links |
 | first `tool_call` per `toolCallId` | `event toolCall {id: toolCallId, call}` (tool kinds table in the vector file) | later `pending`/`in_progress` churn dropped; `ask_question` not shown |
+| first `tool_call` of `update_steps` (agy's step checklist) | `event toolCall {id: "acp-plan", call: {kind:"todo", items}}` | the live plan, as Claude's TodoWrite: one row the engine refreshes in place; its `tool_call_update` is never a `toolResult`; the policy allows it unasked. Table `AGY_PLAN_TOOLS` / `AGY_STEP_STATUS` (`tool-kinds.ts`); recorded 2026-12-11 (`protocol/vectors/agy-update-steps-v1.json`, `docs/development/agy-update-steps.md`) |
+| `plan` (ACP's own plan update) | — | agy 1.5.25 never sent one in the recording; the tool is the plan's one source |
 | `tool_call_update` `completed` | `event toolResult {id, isError:false, output, diff?, permission}` | output from `rawOutput.output` (`exit_code`) for commands, `content[].text` otherwise; diff from `content[type=diff]`; permission from the hook record |
 | `tool_call_update` `failed` | `event toolResult {isError:true}` | hook deny reason with agy's prefix stripped |
 | `usage_update {used,size}` | `event contextUsage {used,size}` | after every model call; `used:0` dropped |

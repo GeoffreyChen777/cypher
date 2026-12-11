@@ -854,6 +854,34 @@ for (const row of vectors.toolKinds.filter((item) => item.policy === "read" || i
   });
 }
 
+// agy's live plan (vector toolKinds rows with `policy: "allow"`: update_steps): bookkeeping, approved by
+// Cypher's hook without asking on every level (as Claude's TodoWrite), shown as the live plan under
+// acp-plan with no result row; the turn goes on.
+for (const level of ["workspace-write", "read-only"]) {
+  test(`real policy, ${level}: update_steps runs unasked and is the live plan (acp-plan, no result row)`, async () => {
+    const h = harness({ permissions: realPolicy(level).permissions });
+    const stop = answerAll(h, "Deny");
+    await h.start({ cwd: project, ...(level === "read-only" ? { sandbox: "read-only" } : {}) });
+    const first = { steps: [{ title: "Read the notes", status: "in_progress" }, { title: "Fix the bug", status: "pending" }, { title: "Run tests", status: "pending" }] };
+    const last = { steps: [{ title: "Read the notes", status: "done" }, { title: "Fix the bug", status: "skipped" }, { title: "Run tests", status: "failed" }] };
+    await h.send(`tool update_steps ${JSON.stringify(first)}\nsay working\ntool update_steps ${JSON.stringify(last)}\nsay done`);
+    await h.done();
+    stop();
+    assert.deepEqual(hookDecisions(h), ["auto_approve", "auto_approve"]);
+    assert.ok(!h.lines.some((line) => line.type === "policyAsk"), "no owner question");
+    assert.ok(!h.acp().some((entry) => entry.permission), "no request_permission");
+    assert.deepEqual(ran(h), ["update_steps", "update_steps"]);
+    const calls = h.events("toolCall");
+    assert.deepEqual(calls.map((call) => call.id), ["acp-plan", "acp-plan"]);
+    assert.deepEqual(calls[1].call, { kind: "todo", items: [{ text: "Read the notes", done: true }, { text: "Fix the bug (skipped)", done: false }, { text: "Run tests (failed)", done: false }] });
+    assert.deepEqual(h.events("toolResult"), [], "no result rows");
+    assert.equal(h.events("notice").length, 0, "the gate never tripped");
+    assert.deepEqual(h.events("textDelta").map((event) => event.text), ["working", "done"]);
+    assert.equal(h.events("done")[0].status, "completed");
+    await h.close();
+  });
+}
+
 test("real policy, read-only: a write inside the project never runs (no auto_approve; an owner question is denied)", async () => {
   const h = harness({ permissions: realPolicy("read-only").permissions });
   const stop = answerAll(h, "Deny");

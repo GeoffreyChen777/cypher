@@ -195,14 +195,62 @@ pub fn sign_out_frame() -> Value {
     json!({ "type": "signOut" })
 }
 
+/// agy tools that report the live plan: (tool, list arg, item text arg, item
+/// status arg). `update_steps` recorded live 2026-12-11
+/// (`protocol/vectors/agy-update-steps-v1.json`).
+pub const AGY_PLAN_TOOLS: &[(&str, &str, &str, &str)] =
+    &[("update_steps", "steps", "title", "status")];
+
+/// A plan step's status: (status, done, kept in the text). `TodoItem` has
+/// only `text` and `done`, so a status it cannot carry (skipped, failed, or
+/// one not listed) is kept as `<title> (<status>)` with the step open.
+pub const AGY_STEP_STATUS: &[(&str, bool, bool)] = &[
+    ("pending", false, false),
+    ("in_progress", false, false),
+    ("done", true, false),
+    ("skipped", false, true),
+    ("failed", false, true),
+];
+
 /// The `tool-kinds-v1.json` table for `runtime: "agy"`: agy's own tools by
 /// their recorded input names, `mcp_cypher_<tool>` as the Pi tool `<tool>`,
 /// `mcp_<server>_<tool>` of an owner's MCP server (`mcp_servers`, longest
 /// name first) as that server's tool with agy's `toolSummary` dropped, and
 /// everything else `Unknown`. As for Claude, the DRIVER maps live events;
 /// this is the Rust half of the same table (the parity check).
+///
+/// A plan tool ([`AGY_PLAN_TOOLS`]) is the live plan, as Claude's
+/// `TodoWrite`: `Todo` items, reported under `LIVE_PLAN_TOOL_ID` by the
+/// driver (agy-driver/tool-kinds.ts `AGY_PLAN_TOOLS`, `AGY_STEP_STATUS`).
 pub fn agy_typed_call(name: &str, input: &Value, mcp_servers: &[String]) -> cypher_proto::ToolCall {
     use cypher_proto::ToolCall;
+    if let Some((_, list, text, status)) = AGY_PLAN_TOOLS.iter().find(|row| row.0 == name) {
+        return ToolCall::Todo {
+            items: input
+                .get(*list)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|item| {
+                    let title = item.get(*text).and_then(Value::as_str).unwrap_or_default();
+                    let status = item
+                        .get(*status)
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let known = AGY_STEP_STATUS.iter().find(|row| row.0 == status);
+                    let shown = !status.is_empty() && known.is_none_or(|row| row.2);
+                    cypher_proto::TodoItem {
+                        text: if shown {
+                            format!("{title} ({})", status.replace('_', " "))
+                        } else {
+                            title.to_owned()
+                        },
+                        done: known.is_some_and(|row| row.1),
+                    }
+                })
+                .collect(),
+        };
+    }
     let arg = |key: &str| -> Option<String> {
         input
             .get(key)

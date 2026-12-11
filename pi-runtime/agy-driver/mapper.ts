@@ -6,7 +6,7 @@
  * The mapper holds a turn's state (its text, the tool calls already shown, the steer in flight)
  * and nothing about processes; the driver (driver.ts) feeds it ACP messages in arrival order.
  */
-import { HIDDEN_TOOLS, agyToolCall } from "./tool-kinds.ts";
+import { HIDDEN_TOOLS, agyToolRow } from "./tool-kinds.ts";
 
 type Json = Record<string, any>;
 export type Line = Record<string, unknown>;
@@ -67,6 +67,8 @@ export class AgyMapper {
   current: string;
   private shown = new Set<string>();
   private hidden = new Set<string>();
+  /** Calls shown as the live plan (LIVE_PLAN_TOOL_ID): their results are never rows, as TodoWrite's. */
+  private planCalls = new Set<string>();
   private turnText = "";
   /** The open turn's kind: a `/compact` turn holds its context reading until its reply (vector `turns`). */
   private compacting = false;
@@ -190,6 +192,8 @@ export class AgyMapper {
       case "config_option_update":
       case "current_mode_update":
       case "user_message_chunk":
+      // ACP's own plan update: agy 1.5.25 never sends one (its plan is the update_steps tool, recorded
+      // 2026-12-11); were it to, the live plan already has one source (AGY_PLAN_TOOLS), so it stays dropped.
       case "plan":
       default:
         return [];
@@ -205,12 +209,14 @@ export class AgyMapper {
       return [];
     }
     this.shown.add(id);
-    return [event({ type: "toolCall", id, call: agyToolCall(String(update.name ?? ""), update.args ?? update.rawInput, this.options.servers ?? []) })];
+    const row = agyToolRow(id, String(update.name ?? ""), update.args ?? update.rawInput, this.options.servers ?? []);
+    if (row.id !== id) this.planCalls.add(id);
+    return [event({ type: "toolCall", id: row.id, call: row.call })];
   }
 
   private toolResult(update: Json): Line[] {
     const id = String(update.toolCallId ?? "");
-    if (this.hidden.has(id)) return [];
+    if (this.hidden.has(id) || this.planCalls.has(id)) return [];
     const failed = update.status === "failed";
     let output = resultText(update);
     if (failed && output?.startsWith(HOOK_DENY_PREFIX)) output = output.slice(HOOK_DENY_PREFIX.length);

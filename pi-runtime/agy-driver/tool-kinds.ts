@@ -10,7 +10,7 @@
  * server the driver passed in session/new wins. Cypher's own server is `cypher`: its tools decode
  * exactly as the Pi harness decodes its twin (claude-driver/tool-kinds.ts `piTypedCall`).
  */
-import { piTypedCall } from "../claude-driver/tool-kinds.ts";
+import { LIVE_PLAN_TOOL_ID, piTypedCall } from "../claude-driver/tool-kinds.ts";
 
 type Json = Record<string, unknown>;
 
@@ -37,6 +37,47 @@ export const AGY_TOOL_KINDS: Record<string, { kind: string; fields: Record<strin
   write_file: { kind: "writeFile", fields: { path: "Path", content: "Content" } },
 };
 
+/**
+ * agy tools that report the live plan, as Claude's TodoWrite does: the call becomes the `todo`
+ * ToolCall under LIVE_PLAN_TOOL_ID (the engine refreshes that one row in place) and its result is
+ * never a row (mapper.ts). Per tool: the arg holding the full ordered list (each call replaces the
+ * previous one), and each item's text and status args. `update_steps` recorded live 2026-12-11
+ * (protocol/vectors/agy-update-steps-v1.json): `{steps: [{title, status}]}`, status one of
+ * pending, in_progress, done, skipped, failed (agy 1.5.25's schema: required, at most 12 steps).
+ */
+export const AGY_PLAN_TOOLS: Record<string, { list: string; text: string; status: string }> = {
+  update_steps: { list: "steps", text: "title", status: "status" },
+};
+
+/**
+ * A plan step's status → TodoItem (which has only `text` and `done`). `done` is the one finished
+ * state, as TodoWrite's `completed`; `pending` and `in_progress` are open steps (TodoWrite's
+ * in_progress is not shown either). A status TodoItem cannot carry is kept in the step's text
+ * (`<title> (<status>)`) and the step stays open: agy itself counts skipped and failed steps apart
+ * from done ones ("N/M steps, plus any skipped or failed count"). A status not in this table is
+ * kept the same way, so nothing agy says is dropped.
+ */
+export const AGY_STEP_STATUS: Record<string, { done: boolean; shown?: boolean }> = {
+  pending: { done: false },
+  in_progress: { done: false },
+  done: { done: true },
+  skipped: { done: false, shown: true },
+  failed: { done: false, shown: true },
+};
+
+/** A plan tool's items (`todo` ToolCall items) from its list arg. */
+function planItems(row: { list: string; text: string; status: string }, input: Json): { text: string; done: boolean }[] {
+  const list = Array.isArray(input[row.list]) ? (input[row.list] as unknown[]) : [];
+  return list.map((raw) => {
+    const item = (raw && typeof raw === "object" ? raw : {}) as Json;
+    const title = typeof item[row.text] === "string" ? (item[row.text] as string) : "";
+    const status = typeof item[row.status] === "string" ? (item[row.status] as string) : "";
+    const known = AGY_STEP_STATUS[status];
+    const shown = status !== "" && (!known || known.shown);
+    return { text: shown ? `${title} (${status.replaceAll("_", " ")})` : title, done: known?.done ?? false };
+  });
+}
+
 /** Fields a ToolCall kind always carries (empty when no arg fills them). */
 const REQUIRED_FIELDS = new Set(["path", "command", "pattern"]);
 /** Fields that are optional for a kind (left out when no arg fills them). */
@@ -60,9 +101,19 @@ export function agyMcpParts(name: string, servers: readonly string[]): { server:
   return best;
 }
 
+/**
+ * The transcript row id and ToolCall for an agy call: a plan tool reports under LIVE_PLAN_TOOL_ID
+ * (as TodoWrite on Claude), every other call under its own toolCallId.
+ */
+export function agyToolRow(id: string, name: string, args: unknown, servers: readonly string[]): { id: string; call: Json } {
+  return { id: AGY_PLAN_TOOLS[name] ? LIVE_PLAN_TOOL_ID : id, call: agyToolCall(name, args, servers) };
+}
+
 /** The ToolCall body (serde form) for an agy call. */
 export function agyToolCall(name: string, args: unknown, servers: readonly string[]): Json {
   const input = agyInput(args);
+  const plan = AGY_PLAN_TOOLS[name];
+  if (plan) return { kind: "todo", items: planItems(plan, input) };
   const parts = agyMcpParts(name, servers);
   if (parts?.server === CYPHER_SERVER) return piTypedCall(parts.tool, input, []);
   if (parts) return { kind: "mcp", server: parts.server, tool: parts.tool, input };

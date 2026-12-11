@@ -59,6 +59,9 @@ export const AGY_POLICY_TOOLS: Record<string, AgyPolicyRow> = {
   read_url_content: { as: "tool", pi: "web_fetch" },
   read_url: { as: "tool", pi: "web_fetch" },
   ask_question: { as: "allow" },
+  // The live plan (tool-kinds.ts AGY_PLAN_TOOLS): bookkeeping that touches nothing, allowed as
+  // Claude's TodoWrite is (claude-host.ts). agy's own policy runs it unasked too (recorded 2026-12-11).
+  update_steps: { as: "allow" },
   invoke_subagent: { as: "deny", reason: SUBAGENT_DENIAL },
   send_message: { as: "deny", reason: SUBAGENT_DENIAL },
 };

@@ -2679,6 +2679,44 @@
       },
       "policy": "ask",
       "seen": "name only: what it reads is not known, so the owner decides (fail closed)"
+    },
+    {
+      "tool": "update_steps",
+      "input": {
+        "steps": [
+          {
+            "status": "done",
+            "title": "Create one.txt containing 1"
+          },
+          {
+            "status": "in_progress",
+            "title": "Create two.txt containing 2"
+          },
+          {
+            "status": "pending",
+            "title": "Create three.txt"
+          }
+        ]
+      },
+      "expect": {
+        "kind": "todo",
+        "items": [
+          {
+            "text": "Create one.txt containing 1",
+            "done": true
+          },
+          {
+            "text": "Create two.txt containing 2",
+            "done": false
+          },
+          {
+            "text": "Create three.txt",
+            "done": false
+          }
+        ]
+      },
+      "seen": "live 2026-12-11 (agy-update-steps-v1.json): reported under LIVE_PLAN_TOOL_ID, its result never a row; runs unasked under agy's own default policy",
+      "policy": "allow"
     }
   ]
 }

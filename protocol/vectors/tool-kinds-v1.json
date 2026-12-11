@@ -1,5 +1,5 @@
 {
- "about": "What each tool call a runtime reports becomes in Cypher's transcript: (runtime, tool name, input) -> ToolCall (crates/proto/src/agent.rs, serde form, `kind`-tagged). docs/design/runtimes.md §4. `runtime: \"pi\"` rows are checked against `pi_typed_call` (crates/harness/src/pi/wire.rs) by cypher-harness (`tool_kinds_vectors` in crates/harness/src/pi/tests.rs). `runtime: \"claude\"` rows (phase 2a) pin the Claude runtime's decoding: CC built-ins `Read` (file_path), `Glob`, `WebSearch`, `WebFetch`, `TodoWrite` (todos -> items, done = status \"completed\"; emitted under LIVE_PLAN_TOOL_ID, given as `toolCallId`), and `Artifact`/`ArtifactComments`/`ArtifactData` or any other CC name -> Unknown with the input minus keys starting `__`; a name starting `mcp__cypher__` is stripped and then decodes exactly as the Pi row of the bare name (`pi_typed_call`); any other `mcp__` name decodes against the run's `mcpServers` as on Pi. Every `runtime: \"claude\"` row names its `piTwin`: the Pi row whose `expect` is the same ToolCall, so the Claude tool shows the same chip as on Pi; `null` for a CC-only tool (WebFetch, TodoWrite, Artifact*, a CC built-in outside the allowlist, a WebSearch without a query), which shows its own kind's chip (an `unknown` one the generic tool chip with its name). The chip checks run on both clients: cypher-ui `tool_kinds_chip_vectors` (crates/ui/src/transcript/tests.rs) and iOS `ToolKindsChipTests` (apps/ios/CypherTests/Transcript/ToolKindsChipTests.swift). `mcpServers` are the owner's configured MCP servers (default none). A row's optional `chip` is the chip both clients show for the call as the doc keeps it (`cypher_doc::sanitize_tool_call`): `label` and `detail` (cypher_proto::view::tool_chip_content; iOS `BotToolChips.swift`). `runtime: \"agy\"` rows (Antigravity, docs/design/antigravity.md §3) are the `toolKinds` of agy-acp-v1.json, checked by pi-runtime/agy-driver/mapper.test.mjs: agy's `toolSummary` label is never input; `mcp_cypher_<tool>` decodes as the Pi twin; `mcp_<server>_<tool>` splits by the longest server in `mcpServers`; agy tools with no kind are `unknown`.",
+ "about": "What each tool call a runtime reports becomes in Cypher's transcript: (runtime, tool name, input) -> ToolCall (crates/proto/src/agent.rs, serde form, `kind`-tagged). docs/design/runtimes.md §4. `runtime: \"pi\"` rows are checked against `pi_typed_call` (crates/harness/src/pi/wire.rs) by cypher-harness (`tool_kinds_vectors` in crates/harness/src/pi/tests.rs). `runtime: \"claude\"` rows (phase 2a) pin the Claude runtime's decoding: CC built-ins `Read` (file_path), `Glob`, `WebSearch`, `WebFetch`, `TodoWrite` (todos -> items, done = status \"completed\"; emitted under LIVE_PLAN_TOOL_ID, given as `toolCallId`), and `Artifact`/`ArtifactComments`/`ArtifactData` or any other CC name -> Unknown with the input minus keys starting `__`; a name starting `mcp__cypher__` is stripped and then decodes exactly as the Pi row of the bare name (`pi_typed_call`); any other `mcp__` name decodes against the run's `mcpServers` as on Pi. Every `runtime: \"claude\"` row names its `piTwin`: the Pi row whose `expect` is the same ToolCall, so the Claude tool shows the same chip as on Pi; `null` for a CC-only tool (WebFetch, TodoWrite, Artifact*, a CC built-in outside the allowlist, a WebSearch without a query), which shows its own kind's chip (an `unknown` one the generic tool chip with its name). The chip checks run on both clients: cypher-ui `tool_kinds_chip_vectors` (crates/ui/src/transcript/tests.rs) and iOS `ToolKindsChipTests` (apps/ios/CypherTests/Transcript/ToolKindsChipTests.swift). `mcpServers` are the owner's configured MCP servers (default none). A row's optional `chip` is the chip both clients show for the call as the doc keeps it (`cypher_doc::sanitize_tool_call`): `label` and `detail` (cypher_proto::view::tool_chip_content; iOS `BotToolChips.swift`). `runtime: \"agy\"` rows (Antigravity, docs/design/antigravity.md §3) are the `toolKinds` of agy-acp-v1.json, checked by pi-runtime/agy-driver/mapper.test.mjs: agy's `toolSummary` label is never input; `mcp_cypher_<tool>` decodes as the Pi twin; `mcp_<server>_<tool>` splits by the longest server in `mcpServers`; agy tools with no kind are `unknown`; `update_steps` (agy's step checklist, recorded in agy-update-steps-v1.json) is the live plan as TodoWrite is on Claude: `todo` items (done = status \"done\"; a status TodoItem cannot carry, skipped/failed or unlisted, stays open with ` (<status>)` after the title), emitted under LIVE_PLAN_TOOL_ID (given as `toolCallId`), `piTwin` null.",
  "cases": [
   {
    "name": "bash: the command",
@@ -1264,6 +1264,101 @@
     "name": "search_web",
     "input": {}
    }
+  },
+  {
+   "name": "agy update_steps: live (a mid-run list): the live plan, done = status done, in_progress and pending open (the call's id is LIVE_PLAN_TOOL_ID acp-plan)",
+   "runtime": "agy",
+   "tool": "update_steps",
+   "input": {
+    "steps": [
+     {
+      "status": "done",
+      "title": "Create one.txt containing 1"
+     },
+     {
+      "status": "in_progress",
+      "title": "Create two.txt containing 2"
+     },
+     {
+      "status": "pending",
+      "title": "Create three.txt"
+     }
+    ]
+   },
+   "toolCallId": "acp-plan",
+   "expect": {
+    "kind": "todo",
+    "items": [
+     {
+      "text": "Create one.txt containing 1",
+      "done": true
+     },
+     {
+      "text": "Create two.txt containing 2",
+      "done": false
+     },
+     {
+      "text": "Create three.txt",
+      "done": false
+     }
+    ]
+   },
+   "piTwin": null
+  },
+  {
+   "name": "agy update_steps: skipped (live) and failed (schema) stay open with the status kept in the text; a status agy's schema does not list is kept the same way",
+   "runtime": "agy",
+   "tool": "update_steps",
+   "input": {
+    "steps": [
+     {
+      "status": "done",
+      "title": "Merge branch"
+     },
+     {
+      "status": "skipped",
+      "title": "Create three.txt"
+     },
+     {
+      "status": "failed",
+      "title": "Run tests"
+     },
+     {
+      "status": "on_hold",
+      "title": "Ship"
+     },
+     {
+      "title": "No status"
+     }
+    ]
+   },
+   "toolCallId": "acp-plan",
+   "expect": {
+    "kind": "todo",
+    "items": [
+     {
+      "text": "Merge branch",
+      "done": true
+     },
+     {
+      "text": "Create three.txt (skipped)",
+      "done": false
+     },
+     {
+      "text": "Run tests (failed)",
+      "done": false
+     },
+     {
+      "text": "Ship (on hold)",
+      "done": false
+     },
+     {
+      "text": "No status",
+      "done": false
+     }
+    ]
+   },
+   "piTwin": null
   }
  ]
 }

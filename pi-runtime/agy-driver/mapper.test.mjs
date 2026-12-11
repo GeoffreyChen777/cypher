@@ -10,13 +10,15 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { AgyMapper, commandOutput } from "./mapper.ts";
-import { agyToolCall } from "./tool-kinds.ts";
-import { piTypedCall } from "../claude-driver/tool-kinds.ts";
+import { AGY_PLAN_TOOLS, agyToolCall, agyToolRow } from "./tool-kinds.ts";
+import { AGY_POLICY_TOOLS } from "./policy-host.ts";
+import { LIVE_PLAN_TOOL_ID, piTypedCall } from "../claude-driver/tool-kinds.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const vectors = join(here, "..", "..", "protocol", "vectors");
 const agy = JSON.parse(readFileSync(join(vectors, "agy-acp-v1.json"), "utf8"));
 const kinds = JSON.parse(readFileSync(join(vectors, "tool-kinds-v1.json"), "utf8"));
+const steps = JSON.parse(readFileSync(join(vectors, "agy-update-steps-v1.json"), "utf8"));
 
 /** A vector value: `<…>` placeholders match any string (or null), everything else exactly. */
 export function matches(got, want, path = "$") {
@@ -210,6 +212,37 @@ test("agy tool kinds: the runtime: agy rows of tool-kinds-v1.json", () => {
   const cases = new Set(agy.toolKinds.map((item) => item.tool));
   for (const row of rows) assert.ok(cases.has(row.tool), `${row.tool}: a toolKinds case in agy-acp-v1.json`);
   for (const row of rows) assert.deepEqual(agyToolCall(row.tool, row.input, row.mcpServers ?? []), row.expect, row.name);
+  // The row id: the call's own toolCallId, or the one the row names (the live plan's LIVE_PLAN_TOOL_ID).
+  for (const row of rows) assert.equal(agyToolRow("call_x", row.tool, row.input, row.mcpServers ?? []).id, row.toolCallId ?? "call_x", row.name);
+});
+
+test("agy update_steps: the recorded frames (agy-update-steps-v1.json) are the live plan, one row per call under acp-plan, no results", () => {
+  const m = mapper();
+  const lines = steps.frames.flatMap(({ frame }) => m.update(frame.params.update));
+  assert.deepEqual(lines, steps.expect);
+  assert.ok(lines.every((line) => line.event.id === LIVE_PLAN_TOOL_ID));
+  // agy sent no ACP `plan` update in the recording: the tool is the plan's one source.
+  assert.equal(steps.updateKinds.plan, undefined);
+});
+
+test("agy update_steps: an ACP `plan` update never adds a second plan (the tool is the one source)", () => {
+  const m = mapper();
+  assert.deepEqual(m.update({ sessionUpdate: "plan", entries: [{ content: "a", status: "pending", priority: "medium" }] }), []);
+});
+
+test("agy update_steps: a failed plan call is no result row either; other calls' results still are", () => {
+  const m = mapper();
+  const args = { steps: [{ title: "A", status: "in_progress" }] };
+  m.update({ sessionUpdate: "tool_call", toolCallId: "p1", name: "update_steps", args, status: "in_progress" });
+  assert.deepEqual(m.update({ sessionUpdate: "tool_call_update", toolCallId: "p1", name: "update_steps", args, status: "failed", rawOutput: "boom" }), []);
+  m.update({ sessionUpdate: "tool_call", toolCallId: "r1", name: "read_file", args: { Path: "/a" }, status: "in_progress" });
+  const result = m.update({ sessionUpdate: "tool_call_update", toolCallId: "r1", name: "read_file", args: { Path: "/a" }, status: "completed", rawOutput: "x" });
+  assert.deepEqual(result.map((line) => [line.event.type, line.event.id]), [["toolResult", "r1"]]);
+});
+
+test("agy update_steps: every plan tool is allowed by the policy table without asking (as Claude's TodoWrite)", () => {
+  for (const tool of Object.keys(AGY_PLAN_TOOLS)) assert.deepEqual(AGY_POLICY_TOOLS[tool], { as: "allow" }, tool);
+  for (const row of agy.toolKinds.filter((item) => AGY_PLAN_TOOLS[item.tool])) assert.equal(row.policy, "allow", row.tool);
 });
 
 test("agy tool kinds: a server name with `_` is split by the longest listed server", () => {
