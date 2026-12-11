@@ -25,6 +25,16 @@ macro_rules! icon_assets {
     ($(($const_name:ident, $path:literal)),+ $(,)?) => {
         $(pub const $const_name: &str = concat!("icons/", $path, ".svg");)+
 
+        /// A registered glyph by its SVG's base name (`"command"` →
+        /// `icons/command.svg`), for names that come from data (the tool
+        /// catalogue's `desktop` column).
+        pub fn by_name(name: &str) -> Option<&'static str> {
+            match name {
+                $($path => Some($const_name),)+
+                _ => None,
+            }
+        }
+
         /// The official Cypher app icon — raster brand artwork (served from the
         /// master `packaging/cypher.png`), not a glyph.
         pub const CYPHER_APP_ICON: &str = "images/cypher-app-icon.png";

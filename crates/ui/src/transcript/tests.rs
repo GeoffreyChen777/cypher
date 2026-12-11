@@ -1766,7 +1766,7 @@ fn tool_chip_labels_per_kind() {
             tool: "issues".into(),
             input: None
         }),
-        ("MCP", "gh · issues".to_string())
+        ("Issues", "gh".to_string())
     );
     let todo = ToolCall::Todo {
         items: vec![
@@ -1780,7 +1780,7 @@ fn tool_chip_labels_per_kind() {
             },
         ],
     };
-    assert_eq!(tool_chip_content(&todo), ("Todo", "1/2 done".to_string()));
+    assert_eq!(tool_chip_content(&todo), ("Tasks", "1/2 done".to_string()));
 }
 
 #[test]
@@ -1828,10 +1828,11 @@ fn tool_rows_show_name_parameter_and_status() {
         let (label, parameter) = tool_row_text(tool);
         (label, parameter, ToolStatus::of(tool))
     };
-    // A generic tool's name is its label; nothing repeats it.
+    // An extension tool is named by the tool catalogue, never by its raw
+    // name; nothing repeats it.
     assert_eq!(
         text(&tool),
-        ("apply_patch".into(), String::new(), ToolStatus::Completed)
+        ("Patch".into(), String::new(), ToolStatus::Completed)
     );
 
     // A known kind says its name once, then what it acted on.
@@ -1878,8 +1879,8 @@ fn tool_rows_show_name_parameter_and_status() {
     assert_eq!(
         text(&mcp),
         (
-            "MCP".into(),
-            "demo-notes · search_notes".into(),
+            "Search notes".into(),
+            "demo-notes".into(),
             ToolStatus::Running
         )
     );
@@ -3140,7 +3141,7 @@ fn tool_kinds_chip_vectors() {
             }
             None => {
                 if let ToolCall::Unknown { name: tool, .. } = call(case) {
-                    assert_eq!(chip, ("Tool", tool), "{name}: the generic chip, named");
+                    assert_catalogue_chip(case, &tool, &call(case), &chip);
                 } else {
                     assert!(
                         !matches!(chip.0, "Tool" | ""),
@@ -3163,6 +3164,67 @@ fn tool_kinds_chip_vectors() {
         assert_eq!(detail, case["chip"]["detail"], "{name}");
     }
     assert!(named >= 4, "{named} rows name their chip");
+}
+
+/// An `unknown` call's chip is its tool catalogue row's label
+/// (protocol/vectors/tool-display-v1.json), or its humanised name: never the
+/// raw name, never `_`.
+/// A runtime's own tool (not an `mcp_` example) must have a row: the
+/// catalogue is the inventory of what a transcript can show.
+fn assert_catalogue_chip(
+    case: &serde_json::Value,
+    tool: &str,
+    call: &ToolCall,
+    chip: &(&str, String),
+) {
+    let display = cypher_proto::view::tool_display(call);
+    let spelled = case["tool"].as_str().unwrap_or_default();
+    let case = case["name"].as_str().unwrap_or_default();
+    assert_eq!(chip.0, display.label, "{case}: the catalogue's label");
+    assert!(
+        display.row.is_some() || spelled.starts_with("mcp_"),
+        "{case}: {tool} has a catalogue row (tool-display-v1.json)"
+    );
+    assert!(
+        !chip.0.contains('_') && !chip.0.is_empty() && chip.0 != "Tool",
+        "{case}: {chip:?}"
+    );
+}
+
+/// Every catalogue icon id draws a registered desktop SVG, and every
+/// catalogue row's icon resolves through it.
+#[test]
+fn tool_display_icons_exist() {
+    let catalogue = cypher_proto::view::tool_catalogue();
+    for icon in &catalogue.icons {
+        assert!(
+            crate::kit::icons::by_name(&icon.desktop).is_some(),
+            "{}: icons/{}.svg is not registered in kit/icons.rs",
+            icon.id,
+            icon.desktop
+        );
+    }
+    for row in &catalogue.tools {
+        let icon = cypher_proto::view::tool_icon(&row.icon);
+        assert_eq!(icon.id, row.icon, "{}", row.key);
+    }
+    // The chip's glyph is the row's: agy's image tool draws the gallery.
+    let call = ToolCall::Unknown {
+        name: "generate_image".into(),
+        input: None,
+    };
+    assert_eq!(
+        super::render::tool_icon_path(&call),
+        crate::kit::icons::GALLERY
+    );
+    let call = ToolCall::Unknown {
+        name: "mcp__linear__list_issues".into(),
+        input: None,
+    };
+    assert_eq!(
+        super::render::tool_icon_path(&call),
+        crate::kit::icons::SERVER
+    );
 }
 
 /// `protocol/vectors/tool-kinds-v1.json`'s `agy` rows on the desktop
@@ -3190,7 +3252,7 @@ fn tool_kinds_chip_vectors_agy() {
         let name = case["name"].as_str().unwrap();
         let chip = tool_chip_content(&call(case));
         if let ToolCall::Unknown { name: tool, .. } = call(case) {
-            assert_eq!(chip, ("Tool", tool), "{name}: the generic chip, named");
+            assert_catalogue_chip(case, &tool, &call(case), &chip);
             continue;
         }
         assert!(
