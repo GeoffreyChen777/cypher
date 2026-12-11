@@ -49,9 +49,10 @@ after(() => {
   for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
 });
 
-function driver() {
+function driver(extra = {}) {
   const env = { ...process.env, CYPHER_AGY_PLUGINS_DIR: plugins, PI_CODING_AGENT_DIR: agentDir };
   for (const key of Object.keys(env)) if (key.startsWith("CYPHER_") && !["CYPHER_AGY_PLUGINS_DIR"].includes(key)) delete env[key];
+  Object.assign(env, extra);
   const child = spawn(join(stage, "bin", "node"), [join(stage, "agy-driver", "main.mjs")], { env, cwd: scratch, stdio: ["pipe", "pipe", "pipe"] });
   children.add(child);
   const lines = [];
@@ -90,9 +91,19 @@ function driver() {
   return { child, lines, errors, until, send };
 }
 
-for (const role of ["chat", "child"]) {
+// As the engine starts a project chat (live agy-round4: a chat id, its level file and env, the owner's words).
+const ENGINE_ENV = {
+  CYPHER_CHAT_ID: "agy-r4-chat",
+  CYPHER_PERMISSION_LEVEL: "workspace-write",
+  CYPHER_OWNER_WORDS: JSON.stringify({ messages: [{ text: "Run ls -la in this project with your bash tool." }] }),
+  CYPHER_MEMORY: "1",
+};
+mkdirSync(join(agentDir, "cypher-permissions", "levels"), { recursive: true });
+writeFileSync(join(agentDir, "cypher-permissions", "levels", "agy-r4-chat.json"), JSON.stringify({ level: "workspace-write", at: Date.now() }));
+
+for (const role of ["chat", "child", "engine-env"]) {
   test(`staged agy driver: Cypher's bash over MCP runs a plain in-project command (${role})`, { timeout: 90_000 }, async () => {
-    const d = driver();
+    const d = driver(role === "engine-env" ? ENGINE_ENV : {});
     await d.until((line) => line.type === "ready", "ready");
     const config = { cwd: project, model: "gemini-4-hydrogen", reasoning: "low", sandbox: "workspace-write", agyPath: agy };
     if (role === "child") config.tools = ["read", "grep", "find", "ls", "bash"];
