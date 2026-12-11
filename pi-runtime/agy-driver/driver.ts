@@ -818,14 +818,22 @@ export class Driver {
       }
     }
     let id: number | undefined;
-    const reply = this.acp!.request("session/prompt", { sessionId: this.sessionId, prompt }, (rpcId) => {
-      id = rpcId;
-      this.mapper!.prompt(rpcId, { compact });
-    });
-    void reply.then(
-      (result) => this.promptDone(() => this.mapper!.reply(id, result ?? {})),
-      (error) => this.promptDone(() => (this.interruptTimer ? [] : this.mapper!.replyError(id, error instanceof Error ? error.message : String(error)))),
+    // The reply in stream order (acp-client.ts `InOrder`): a steered prompt's end_turn and the next
+    // model call's first text often reach us in one read; the Steered line must fall between them.
+    const reply = this.acp!.request(
+      "session/prompt",
+      { sessionId: this.sessionId, prompt },
+      (rpcId) => {
+        id = rpcId;
+        this.mapper!.prompt(rpcId, { compact });
+      },
+      {
+        result: (result) => this.promptDone(() => this.mapper!.reply(id, result ?? {})),
+        error: (error) => this.promptDone(() => (this.interruptTimer ? [] : this.mapper!.replyError(id, error instanceof Error ? error.message : String(error)))),
+      },
     );
+    // Handled in order above; the promise only must not go unhandled.
+    reply.catch(() => {});
   }
 
   private promptDone(lines: () => Line[]): void {

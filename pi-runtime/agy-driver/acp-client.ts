@@ -24,7 +24,24 @@ export function isAuthError(error: unknown): boolean {
   return error.code === AUTH_REQUIRED || /auth/i.test(error.message);
 }
 
-type Pending = { resolve: (value: any) => void; reject: (error: Error) => void; method: string };
+/**
+ * A request's answer handled in stream order: called synchronously as the response line is read,
+ * before the next line (a notification right behind it) is dispatched. A promise's `.then` runs only
+ * after every line of the chunk that carried the response, so a reply and the updates agy wrote
+ * after it would be seen in the wrong order whenever agy's writes reach us in one read.
+ */
+export type InOrder = { result(value: any): void; error(error: Error): void };
+
+/** An in-order handler that throws must not stop the lines behind it (as a notification handler's error). */
+function settleInOrder(call: () => void): void {
+  try {
+    call();
+  } catch (error) {
+    process.stderr.write(`agy-driver: ${String((error as Error)?.stack ?? error)}\n`);
+  }
+}
+
+type Pending = { resolve: (value: any) => void; reject: (error: Error) => void; method: string; inOrder?: InOrder };
 
 export interface AcpHandlers {
   /** A request from agy: its result, or throw an RpcError. */
@@ -61,7 +78,11 @@ export class AcpClient {
       const end = () => {
         if (this.closed) return resolve();
         this.closed = true;
-        for (const [, pending] of this.pending) pending.reject(new RpcError(-32099, `Antigravity exited before answering ${pending.method}.`));
+        for (const [, pending] of this.pending) {
+          const error = new RpcError(-32099, `Antigravity exited before answering ${pending.method}.`);
+          settleInOrder(() => pending.inOrder?.error(error));
+          pending.reject(error);
+        }
         this.pending.clear();
         resolve();
       };
@@ -86,13 +107,20 @@ export class AcpClient {
     }
   }
 
-  /** A request; `onId` learns the JSON-RPC id before it leaves (the mapper keys prompts by it). */
-  request<T = any>(method: string, params: unknown, onId?: (id: number) => void): Promise<T> {
-    if (this.closed) return Promise.reject(new RpcError(-32099, `Antigravity is not running (${method}).`));
+  /**
+   * A request; `onId` learns the JSON-RPC id before it leaves (the mapper keys prompts by it);
+   * `inOrder` gets the answer in stream order (see `InOrder`), before the promise settles.
+   */
+  request<T = any>(method: string, params: unknown, onId?: (id: number) => void, inOrder?: InOrder): Promise<T> {
+    if (this.closed) {
+      const error = new RpcError(-32099, `Antigravity is not running (${method}).`);
+      inOrder?.error(error);
+      return Promise.reject(error);
+    }
     const id = this.nextId++;
     onId?.(id);
     return new Promise<T>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, method });
+      this.pending.set(id, { resolve, reject, method, ...(inOrder ? { inOrder } : {}) });
       this.write({ jsonrpc: "2.0", id, method, params });
     });
   }
@@ -131,7 +159,13 @@ export class AcpClient {
     const pending = this.pending.get(frame.id);
     if (!pending) return;
     this.pending.delete(frame.id);
-    if (frame.error) pending.reject(new RpcError(frame.error.code ?? -32603, String(frame.error.message ?? "error"), frame.error.data));
-    else pending.resolve(frame.result);
+    if (frame.error) {
+      const error = new RpcError(frame.error.code ?? -32603, String(frame.error.message ?? "error"), frame.error.data);
+      settleInOrder(() => pending.inOrder?.error(error));
+      pending.reject(error);
+    } else {
+      settleInOrder(() => pending.inOrder?.result(frame.result));
+      pending.resolve(frame.result);
+    }
   }
 }

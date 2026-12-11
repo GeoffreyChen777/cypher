@@ -13,6 +13,8 @@ import { basename, dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { PassThrough } from "node:stream";
+import { AcpClient } from "./acp-client.ts";
 import { agySubagents } from "./subagents.ts";
 import { Driver, pluginState, thoughtLevel, acpServers, hookBudget, toolSplitNote, UNENFORCED } from "./driver.ts";
 import { AGY_POINTERS, AGY_POLICY_TOOLS, SUBAGENT_DENIAL, pointerText } from "./policy-host.ts";
@@ -435,6 +437,36 @@ test("steering: a send mid-turn is a second session/prompt; the first reply is S
   assert.equal(h.events("done")[0].result, "onetwo");
   assert.equal(h.acp().filter((entry) => entry.in?.method === "session/prompt").length, 2);
   await h.close();
+});
+
+// The steering (N1) test below failed under load (npm test, agy-round-4: "Squid: 3." before
+// `steered`): agy's end_turn for the steered prompt and the next call's first text arrived in ONE
+// read, the notification was handled at once and the reply only in a later microtask. A reply's
+// in-order handler runs where the line stands in the stream, whatever the chunking.
+test("acp client: a reply and the update behind it in one read are handled in stream order (in-order handler)", async () => {
+  for (const chunks of [["R\nN\n"], ["R\n", "N\n"], ["R\nN", "\n"]]) {
+    const input = new PassThrough();
+    const order = [];
+    const client = new AcpClient(input, new PassThrough(), {
+      request: async () => null,
+      notification: (method) => order.push(method),
+    });
+    const settled = client.request("session/prompt", {}, undefined, { result: (value) => order.push(`reply ${value.stopReason}`), error: () => order.push("error") });
+    const reply = JSON.stringify({ jsonrpc: "2.0", id: 1, result: { stopReason: "end_turn" } });
+    const update = JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: {} });
+    for (const chunk of chunks) input.write(chunk.replace("R", reply).replace("N", update));
+    await settled;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(order, ["reply end_turn", "session/update"], JSON.stringify(chunks));
+  }
+  // agy gone with the request open: the in-order handler hears it too.
+  const input = new PassThrough();
+  const errors = [];
+  const client = new AcpClient(input, new PassThrough(), { request: async () => null, notification: () => {} });
+  const settled = client.request("session/prompt", {}, undefined, { result: () => errors.push("result"), error: (error) => errors.push(error.message) });
+  input.end();
+  await assert.rejects(settled);
+  assert.deepEqual(errors, ["Antigravity exited before answering session/prompt."]);
 });
 
 test("steering (N1): agy streams the first answer on after the steer's early end_turn; Steered falls at agy's next model call", async () => {
