@@ -248,3 +248,91 @@ composer's Stop button in the chat and in each child tab, or by stopping the ins
 4. Whether the doc should keep `ServerName` for an unresolved `call_mcp_tool` (privacy; the chip shows "MCP tool" without it).
 5. From agy-fixes-3, still open: read-only profiles keep bash; Pi children with a lower thinking level;
    `recycle_idle_sessions` ending Claude/agy runs.
+
+## Addendum (17:05 UTC) — the bash-over-MCP hang: root cause, not a regression, fixed
+
+### Answer to the regression question
+
+The hang was **not caused by this plan's changes**. It was already there at `b925c649`, from the moment the tool
+split routed agy's shell through Cypher's bash (`4ebb0812`). The faulty code is the permission library's
+sensitive-file walk, `pi-runtime/policy/discover.ts` `walkMatching`: synchronous, and with no time limit.
+- `git diff b925c649 ac73f7a9~1 -- pi-runtime/policy` is empty.
+- `discover.ts`' last change before the fix is `d80c1085` (2026-11-26, a pure move), an ancestor of `b925c649`.
+- The synchronous walk dates back to `fe702ff34` (2026-10-11).
+- None of agy-fixes-3's tool-list enforcement / `run_tools`, the parked-send Steered line, the `call_mcp_tool`
+  resolver or my in-order reply handler is on the path. The trace below shows the call passes all of them and stops
+  inside the library.
+
+### Cause (seen, with evidence)
+
+1. **Driver stderr made readable.** `CYPHER_AGY_DRIVER_LOG=<file>`, default off (`be460cb7`), appends the driver's
+   stderr to a file; when set, the driver also traces each Cypher tool call's steps (permission-object calls, the
+   request host, bash operations). I set it only in `agy-round4`'s plist (`target/agy-round4/driver.log`) and
+   restarted that instance, keeping its data.
+2. **Live trace, new agy chat `agy-r4-bash`, one `ls -la` prompt:** hook `mcp_cypher_bash → auto_approve` →
+   `tools/call bash` matched → `permissions.syncLevel` ✓ → `checkCommand` ✓ → `gateLine` ✓ → `proxyPort` ✓ →
+   `permissions.compile →` and nothing after it.
+3. **`sample` of the driver:** all 1556 samples of the **main thread** were in `fs.readdirSync` → `uv_fs_scandir`
+   → `__opendir2`, at 0 % CPU. The event loop was frozen. That also explains the children's hook bridges never being
+   answered: each child's driver was frozen the same way.
+4. **Why it walks:** `Permissions.compile` → `concretePaths` waits, on the first run ever for an agent dir, for the
+   home-folder index of sensitive files. No ripgrep was found, so `listMatching` fell back to `walkMatching`.
+   - Ripgrep is not on the driver's PATH, and nothing is in the agent dir's `bin/`: Pi downloads its managed `rg` there
+     only when a Pi chat runs, and this agent dir has never run one.
+   - The fallback walks the whole home folder with `readdirSync`, ignoring the `timeoutMs` the ripgrep path honours,
+     and goes into `~/Library` (only `Library/Caches` is skipped).
+5. **What blocks:** the TCC log (`tccd`) shows the walk's privacy requests at 16:54:57, all attributed to this
+   worktree's new `target/debug/cypher` binary (TCC identity `cypher-b2225795a46f1ff0`, a new identity with no
+   recorded decisions): `SystemPolicyAllFiles`, `MediaLibrary`, `AddressBook`, `Reminders`, `Calendar`. One
+   `opendir` never returned.
+   - Inferred, not proven: a consent decision the background launchd job can never get. I did not look at the Mac
+     mini's screen for a dialog.
+   - `agy-split`'s older binary finished the same walk once (its `home-index.json` was written at 14:25 with 9 files).
+     So whether it blocks depends on the binary's privacy history, which is why this showed up only now.
+
+### Fix (`ac73f7a9`), regression test, stage
+
+- `walkMatching` is now **asynchronous** (`fs/promises` readdir, which runs on libuv's worker pool) and **bounded**
+  by the caller's `timeoutMs`/`signal`, as the ripgrep path is (60 s for the home index, 15 s in a workspace). On
+  timeout it returns what it found so far, which is the same contract as a killed `rg`. What it searches and skips is
+  unchanged.
+- The cost that remains: a blocked `opendir` still occupies one libuv worker thread until the OS answers, and the
+  first sandboxed command of a fresh agent dir waits up to 60 s. The partial index is then cached, so later commands
+  don't wait (seen: `compile` 1 s).
+- Regression test `pi-runtime/policy/discover-walk.test.mjs` (added to `npm test`): the walk without ripgrep yields to
+  the event loop, and a directory whose listing never returns (injected `readdir`) costs only the timeout, with the
+  other directories' hits returned; an abort ends it too. **Before the fix: 0/2** (run against HEAD's `discover.ts`
+  exported to a scratch dir). **After: 2/2.**
+- Synced into the stage (`policy/discover.ts`, `agy-driver/main.mjs`, `agy-driver/driver.ts`). A `cmp` pass over
+  every overlapping stage file: identical to HEAD.
+
+### Seen live after the fix (`agy-round4`, restarted on the fixed stage, data kept)
+
+| What | Status | Shot |
+|---|---|---|
+| `ls -la` via Cypher's bash in an ordinary agy chat: `compile` settles after exactly the 60 s timeout (16:59:52 → 17:00:52); the blocked `opendir` is now on a worker thread (`uv__fs_work`), not the main thread; bash runs; answer "`ls -la` lists **4 entries**" (`.`, `..`, `calc.py`, `notes.txt`) | **seen** | `agy-round-4/08-bash-works-after-fix.png` |
+| Background read-only reviewer (`async: true`) on agy: the child runs bash (`compile` 0.3–1 s, index cached), `read_file`, `read_inbox`; **its findings come back into the parent chat** (median wrong for even-length input, inconsistent empty-input errors, `average` fails on generators) | **seen** | `agy-round-4/09-background-subagent-answer-returns.png` |
+| A synchronous subagent longer than agy's 3-minute MCP deadline | unchanged, owner decision (not touched) | — |
+
+Live prompts in this addendum: 3, all in the new chat `agy-r4-bash`: two `ls`, one with the frozen driver and one
+after the fix, then one background subagent. The old smoke chat's stuck turns ended when the instance restarted.
+
+### Gates after the fix
+
+| Gate | Result |
+|---|---|
+| pi-runtime `npm test` | 768 tests: **767 pass, 0 fail, 1 skipped** |
+| agy driver suite (`driver.test.mjs`) | 74/74 |
+| `discover-walk.test.mjs` | 2/2 (0/2 before the fix) |
+| staged `driver.staged` + `policy-calls.staged` on the fixed stage | 6/6 (agy adapter 201/204 rows, 3 have no agy tool; fake SDK 204/204) |
+| staged `bash.staged.test.mjs` (outside the sandbox) on the fixed stage | 3/3 |
+| Rust | untouched by this addendum (the gates above stand) |
+
+### Left as is
+
+- `agy-round4` keeps `CYPHER_AGY_DRIVER_LOG` set in its plist, so the owner's driver lines land in
+  `target/agy-round4/driver.log`. Remove that plist key and re-bootstrap to turn it off.
+- A macOS privacy dialog for the dev binary may be waiting on the Mac mini's screen. Not checked.
+- Not done, possible follow-ups (owner): give agy chats a ripgrep without a Pi run, so the index walk is fast and
+  complete, or decide whether the home index should skip `~/Library`'s privacy-protected folders. Both change what
+  the walk covers, so I did not make them unattended.
