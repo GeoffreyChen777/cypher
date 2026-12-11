@@ -258,6 +258,16 @@ pub fn agy_typed_call(name: &str, input: &Value, mcp_servers: &[String]) -> cyph
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     };
+    // agy's own label on every call is never part of a call's input (as the driver's `agyInput`).
+    let input = &match input {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| key.as_str() != "toolSummary")
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        ),
+        other => other.clone(),
+    };
     if let Some(bare) = name.strip_prefix("mcp_cypher_") {
         return crate::pi::typed_call(bare, input, mcp_servers);
     }
@@ -270,19 +280,10 @@ pub fn agy_typed_call(name: &str, input: &Value, mcp_servers: &[String]) -> cyph
                 .and_then(|tail| tail.strip_prefix('_'))
                 .filter(|tool| !tool.is_empty())
             {
-                let input = match input {
-                    Value::Object(map) => Value::Object(
-                        map.iter()
-                            .filter(|(key, _)| key.as_str() != "toolSummary")
-                            .map(|(key, value)| (key.clone(), value.clone()))
-                            .collect(),
-                    ),
-                    other => other.clone(),
-                };
                 return ToolCall::Mcp {
                     server: server.clone(),
                     tool: tool.to_owned(),
-                    input: Some(input),
+                    input: Some(input.clone()),
                 };
             }
         }

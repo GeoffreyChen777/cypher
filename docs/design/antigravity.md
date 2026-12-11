@@ -204,7 +204,58 @@ Layers, in order:
    are exactly this case; Cypher's existing Pi/Claude policy denies them in the hook, which is
    why layer 1's bridge must be robust (fixed, tiny, no dependencies). Open risk R1.
 
+### Q3a. The tool split (2026-12-11): every agy tool is agy's or Cypher's
+
+Owner decision 2026-12-11 ("就这样，再列一个表"): where Cypher has its own tool, agy's is turned off;
+where it has none, agy's runs and the hook decides it as Pi's twin. ONE table,
+`AGY_POLICY_TOOLS` in `pi-runtime/agy-driver/policy-host.ts`; the reasons are `AGY_POINTERS`.
+`pi-runtime/agy-driver/agy-tools.test.mjs` fails when a tool in the recorded tool list
+(`pi-runtime/agy-driver/fixtures/agy-<version>-tools.json`, its `rerecord` note says how) has no row.
+A tool with no row still asks the owner every call (fail closed).
+
+**No custom agent / `--agent`.** Step 1 (docs/development/agy-tool-split-probe.md) found a
+`tools:` whitelist also hides every client MCP tool (so Cypher's bash, subagent, memory, goal
+and request_permission tools would be gone), keeps manage_task/list_resources/read_resource
+anyway, and an unknown `--agent` name silently falls back to the default agent. So agy runs its
+default agent and the hook turns the built-ins off.
+
+| agy tool (1.5.25) | Owner | Decision | The model is told |
+|---|---|---|---|
+| read_file, view_file (alias) | agy | as Pi's `read` (path rules, sensitive files) | — |
+| write_file, edit_file | agy | as Pi's `write`/`edit`; the conversation's artifact folder `~/.gemini/antigravity-cli/brain/<session>/` is the chat's scratch (`Permissions.addScratch`), so agy's plans/walkthroughs need no card | — |
+| generate_image | agy | a write into that artifact folder + a read of each `ImagePaths` entry; no folder known → owner | — |
+| search_web | agy | as Pi's `web_search` (tool gate) | — |
+| read_url_content | agy | as Pi's `web_fetch` (retired in 1.5.25, kept harmless) | — |
+| list_resources, read_resource | agy | `ServerName` = `cypher` → allow; a server this chat passed → Pi's tool gate as `mcp__<server>__<tool>`; any other → owner | — |
+| `mcp_<server>_<tool>` | owner's server | Pi's tool gate as `mcp__<server>__<tool>` (unchanged) | — |
+| ask_question, update_steps, update_focus, finish | agy | allowed unasked (bookkeeping / the owner's own dialog) | — |
+| view_file_outline, view_code_item | agy | as Pi's `read` (not in 1.5.25's registry; harmless) | — |
+| run_command, command_status, send_command_input | Cypher | deny | "… Run shell commands with mcp_cypher_bash …" |
+| manage_task | Cypher | deny | "… use mcp_cypher_bash with `&` … `kill <pid>` …" |
+| invoke_subagent, define_subagent, manage_subagents, send_message, manage_inbox, swarm | Cypher | deny | "… Delegate with mcp_cypher_subagent …" |
+| run_workflow | Cypher | deny | "… Run scripts with mcp_cypher_bash; delegate … mcp_cypher_subagent" |
+| schedule | Cypher | deny | "… use Cypher's goal tools (mcp_cypher_goal_*); recurring work is a Cypher routine …" |
+| ask_permission, ask_custom_permission, list_permissions | Cypher | deny | "… mcp_cypher_request_permission … `escalate`" |
+| list_dir, grep_search, find_by_name | Cypher (bash) | deny (retired in 1.5.25 anyway) | "… with mcp_cypher_bash (`ls`, `find`, `rg`)" |
+| search_marketplace, list_plugin_accounts | — | deny | "not available in Cypher" |
+| browser, browser_subagent | — | deny | "… search_web, or `curl` through mcp_cypher_bash" |
+| anything else | ? | the owner, every call | — |
+
+Cypher's tools offered over the driver's MCP server (`cypher`, called `mcp_cypher_<tool>`):
+`bash` (Pi's checked bash, NEW: its handler decides as on Pi — same sandbox, cards, "allow for this
+chat" grants — and runs each command in a recorded process group, `CYPHER_AGY_PID_FILE`, so a
+`cmd &` call returns; groups are reaped on interrupt/close), `request_permission`, `goal_complete`,
+`goal_blocked`, `goal_wait`, `subagent` + its messaging tools (a child gets the messaging tools only),
+the app's bot tools (workspace bots) and memory/history tools when the engine passes their modules.
+The hook allows `mcp_cypher_*`; each handler decides at execution, as on Claude.
+The system-prompt append starts with one line naming these replacements (`toolSplitNote`).
+
 ### Q4. Shell sandbox: agy's own `--sandbox`, Cypher's policy on top
+
+**Since the tool split (§Q3a) agy runs no shell command of its own**: `run_command` is denied and
+every command goes through Cypher's `bash` (Landstrip, the filter proxy, `escalate`, the judge,
+the same grants as a Pi chat), run by the driver, outside agy's process. What follows still holds
+for agy's own file tools (write_file, edit_file), which agy runs inside its `--sandbox`.
 
 **Decision:** start `agy acp --sandbox` for Cypher sandbox levels `read-only` and
 `workspace-write`; without `--sandbox` for full access. Cypher's policy judges every call through
