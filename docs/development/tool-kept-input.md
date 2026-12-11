@@ -348,3 +348,104 @@ repeat their header.
 - One shared `headerChars` (80) serves both clients, but the iPhone header is narrower (~35–45 chars, middle-truncated).
   A path of 45–80 chars is therefore shown only middle-truncated on the phone and is no longer repeated in the
   expansion. If that bothers the owner, lower `headerChars`; it is one number in the table.
+
+## 2026-12-11, header-repeat rule
+
+Branch `cypher/kept-input-header` (stacked on `cypher/tool-kept-input` @ `b1c5c6f3`), commit only, nothing pushed.
+
+**Problem.** Follow-up 3 above left a kept line out of the expansion when it equals the header's detail and is at
+most `kept.headerChars` = 80 chars. An iPhone header holds far fewer chars than that, so a 40–80-char path or
+command was shown only middle-truncated in the header and never below it: the full value was not visible on the
+phone at all.
+
+**The rule now (one rule, both clients, in the table).** A kept line is left out only when it equals the header's
+detail **and that header shows the detail whole, uncut by its ellipsis, at the current width**. A detail the header
+cuts is always repeated below it. How a client knows "whole":
+
+- **iOS measures.** `ToolChipRow` compares the width SwiftUI gives the detail `Text` with the width of an unseen
+  uncut copy (`onGeometryChange` on both); cut ⇔ the copy is wider. The answer is per row and per width, so a 61-char
+  path is repeated on an iPhone in portrait and not on an iPad. Until its first layout the row uses its width class's
+  budget from the table (`compact`). The answer is stable: a cut detail makes the chip expandable, its chevron only
+  narrows the detail further; a whole one removes the chevron, which only widens it.
+- **Desktop uses its char budget.** Desktop rows (and their invocation blocks) are built once, cached by
+  fingerprint and sized analytically, independent of the pane's width, so measuring the gpui header per paint was
+  not practical. The desktop keeps the budget it had, 80 chars (`kept.headerChars.desktop`).
+- **The table:** `kept.headerChars` is now a map of header width classes, `{"desktop": 80, "compact": 36}`
+  (`protocol/vectors/tool-display-v1.json`, `about` text updated). `compact` is an iPhone in portrait.
+
+Code: proto `header_whole(call, chars)`, `header_shows(call, text, whole)`, `shown_lines(call, whole)`,
+`KeptRules::header_chars(class)`, `DESKTOP_HEADER`/`COMPACT_HEADER` (`crates/proto/src/view/tool_kept.rs`); desktop
+`header_whole` in `crates/ui/src/transcript/rows/tools.rs` (used by `kept_text` and `call_block`); iOS
+`headerWhole(chars:)`, `headerWhole(widthClass:)`, `headerShows(_:headerWhole:)`, `shownLines(headerWhole:)`,
+`opensOntoKeptInput(headerWhole:)` (`apps/ios/Cypher/Transcript/ToolKeptInput.swift`), `Kept.headerChars` map +
+`headerBudget(_:)` (`ToolCatalogue.swift`), the measurement in `ToolChipRow` (`TranscriptRowViews.swift`), and the
+regenerated `ToolCatalogue+Data.swift`.
+
+**Vector** (`protocol/vectors/tool-kept-input-v1.json`, 37 → 40 cases): `shown` is now per width class,
+`{"desktop": [...], "compact": [...]}` (the 20 existing `shown` values were all ≤ 24 chars, so both classes equal the
+old value). New cases: a 61-char Claude Edit path (desktop: no block; compact: `Path` repeated), a 49-char agy
+`edit_file` path (same), a 48-char Bash command with a description (desktop: only `Description`; compact: `Command`
+and `Description`). Short value: the existing Edit `/w/b.rs` and agy `/w/a.rs` cases (not repeated on either). Long
+value: the existing 93-char Edit path case (repeated on both, cap unchanged). The command cap
+(`kept.caps.command` = 2000) is unchanged.
+
+**Why measure on iOS and not just lower the number.** One smaller shared number would be wrong for the iPad, for
+landscape, for long labels ("Searched history" leaves fewer chars than "Edit") and for Dynamic Type. The row's own
+layout already knows whether SwiftUI cut the text, so the phone asks it. Measured on the simulator (iPhone 17,
+iOS 27.2) with the transcript's 16 pt sides: an Edit header holds **36 chars** of a path whole at 393 pt and **37 at
+402 pt**. `compact` = 36 is that measurement. `testTheCompactBudgetIsWithinWhatAPhoneHeaderShows` fails if the
+budget ever claims more than a 393/402 pt header really shows.
+
+**Tests.**
+
+| Suite | Result |
+|---|---|
+| cypher-proto lib | 161 passed, 0 failed (`header_shows_only_short_equal_details` replaced by `header_shows_only_equal_details_it_shows_whole`; `kept_lines_vectors` checks `shown` at every width class, for the kept and the raw call) |
+| cypher-doc lib | 152 passed, 0 failed (reads the same vector) |
+| cypher-ui lib (full) | 1373 passed, 0 failed, 1 ignored (`kept_input_vector_shown_lines` drives every Unknown/MCP case through `call_block` at the `desktop` class, the three new cases included) |
+| iOS targeted (own simulator `5B60E279-3331-4EB2-9F96-3DF596E5461D`, iPhone 17, iOS 27.2): ToolKeptInputTests, ToolChipHeaderFitTests, ToolCatalogueTests, ToolKindsChipTests, ToolCatalogueSnapshots | 19 executed, 0 failures |
+| iOS CypherTests (full, same simulator, test-without-building) | 915 executed, 5 skipped (4 as before + the new snapshot test without its env var), 0 failures |
+| cargo fmt --check (proto, doc, ui) | clean |
+| clippy --all-targets -D warnings (proto, doc, ui) | clean |
+| swift-format lint --strict (the 6 touched Swift files, the regenerated data file included, + the new test file) | clean |
+
+New iOS tests: `testAPathThePhoneHeaderCutsIsRepeatedBelowIt` (61-char path: cut at `compact`, whole at `desktop`, exact
+boundaries of both budgets), `ToolChipHeaderFitTests.testAPhoneHeaderCutsAPathTheDesktopShowsWhole` (the real
+`ToolChipRow` in a window: the 61-char path is cut at 393, 402 and 440 pt, `/w/a.rs` is whole, the same path is
+whole at 1024 pt), `testTheCompactBudgetIsWithinWhatAPhoneHeaderShows`, and `testKeptCallsReadAsTheVectorsLines` now
+checks `shown` and the chip's expandability at both width classes.
+
+**Seen vs tested only.**
+- **Seen (rendered, not the running app):** `ToolCatalogueSnapshots.testAPhoneRowRepeatsWhatItsHeaderCuts` renders
+  the real `ToolGroupView` in a 402 pt window on the simulator. Screenshot:
+  `target/kept-input-header/ios-header-cut-repeated.png` in this worktree. The 61-char Edit path shows as
+  `/Users/someone/D…oto/src/view/mod.rs` in the header and in full under **Path** below it. The 48-char Bash command is
+  cut in the header and repeated under **Command**, above its **Description**. The short `/w/a.rs` Edit has no chevron
+  and no body, even though the test asked for it to be open.
+- **Tested only:** everything on the desktop (no Dev App built or looked at for this change; desktop behaviour is
+  unchanged at 80 chars), the iPad/landscape answer (measured in a 1024 pt test window, not seen), Dynamic Type sizes,
+  and the running iOS app with a real chat.
+
+**Open / left.**
+- **iOS typed rows are not covered, and never were.** Pi's and agy's built-ins decode to *typed* calls (`exec`,
+  `readFile`, `editFile`, `search`, …). On iOS a typed chip is not expandable at all (`opensOntoKeptInput` is only for
+  MCP/extension calls), and a typed file row's header shows only the last two path components. So a long Pi command or
+  path is still not fully visible on the phone. Making typed iOS chips open onto their full value under the same rule
+  is a UX change (new chevrons on typed rows), so it is left for the owner to decide. On the desktop, typed rows already
+  expand onto their full value.
+- **Desktop narrow panes.** The desktop still uses a fixed 80-char budget, so in a narrow transcript pane a 50–80-char
+  value can be cut in the header and still not repeated. Measuring there would need width-dependent row building (rows
+  are cached by fingerprint and sized analytically). I did not measure how many chars a desktop header really holds.
+- **One-frame fallback.** Before its first layout an iOS row uses `compact` = 36. On a 375 pt phone (≈ 33 chars), a
+  34–36-char value is hidden for one layout pass, until the measurement adds its chevron. On an iPad, a 37+-char value
+  shows a chevron for one pass, until the measurement removes it. Not seen on screen.
+- The old "Not verified" bullet above (one shared 80 for both clients) is resolved by this section.
+- My simulator `kept-input-header-ios` (`5B60E279-3331-4EB2-9F96-3DF596E5461D`): deleted at the end. Left in this worktree:
+  `target/ios-unit-tests` (iOS derived data), `target/debug` (cargo), `target/kept-input-header/` (the screenshot).
+
+**Where the brief was wrong.**
+- "The full value is never visible on iPhone": true for MCP/extension rows (Claude's Bash/Edit/Write, agy's
+  `edit_file`, the Cypher workspace tools), which this fixes. It was already true, for every length, for typed rows
+  (see Open). Those are not caused by the 80-char rule, and this change does not touch them.
+- "An iPhone tool-row header fits only ~35–45 characters": measured 36–37 for an Edit path on 393–402 pt. Fewer with a
+  longer label.
