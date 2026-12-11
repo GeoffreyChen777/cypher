@@ -184,6 +184,10 @@ struct Inner {
     /// Root chats showing as awaiting input for a forwarded question, with
     /// the status their own run last set (see [`Inner::set_status`]).
     held_statuses: Mutex<HashMap<String, SessionStatus>>,
+    /// This device's session rows of encrypted chats boot recovery could not
+    /// read (no key yet): their orphaned subagent runs are settled once the
+    /// key opens ([`SessionsEngine::recover_orphaned_subagents_held`]).
+    orphans_unread: Mutex<HashSet<String>>,
     /// Questions open in each chat, oldest first: its own run's input
     /// requests and the subagent questions mirrored into it. The newest is
     /// the row's [`Session::asking`] (docs/design/plan-asks.md). Host
@@ -428,6 +432,7 @@ impl SessionsEngine {
                 spent_child_channels: Mutex::new(HashMap::new()),
                 forwarded: Mutex::new(HashMap::new()),
                 held_statuses: Mutex::new(HashMap::new()),
+                orphans_unread: Mutex::new(HashSet::new()),
                 open_asks: Mutex::new(HashMap::new()),
                 goal_asks: Mutex::new(HashMap::new()),
                 done_seqs: Mutex::new(HashMap::new()),

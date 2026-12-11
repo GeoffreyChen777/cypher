@@ -107,45 +107,95 @@ pub(crate) fn key_target(
     }
 }
 
+/// Whether a write to a row keyed by `key_row` can go out now: the row is
+/// plaintext (or not switched yet), or this device holds its write key.
+pub(crate) fn can_write(key_row: Option<&KeyRow>, sealer: Option<&Arc<dyn Sealer>>) -> bool {
+    let Some(key_row) = key_row.filter(|key_row| key_row.sealing()) else {
+        return true;
+    };
+    sealer
+        .and_then(|sealer| sealer.keys(key_row.kind, &key_row.id, &key_row.e2e).write)
+        .is_some()
+}
+
+/// A write as it goes to the room, and what of it had to wait.
+#[derive(Debug, Default)]
+pub(crate) struct SealedSet {
+    /// The fields written now: plain ones, sealed ones under the row's key,
+    /// and cleared sealed fields (`f: null, fSealed: null`).
+    pub(crate) set: BTreeMap<String, Value>,
+    /// Sealed fields with a value this device can't seal yet (no sealer,
+    /// or no write key for the row): written once a key opens
+    /// ([`super::RegistryDoc::write_held`]).
+    pub(crate) held: BTreeMap<String, Value>,
+}
+
 /// Seal `set`, a write of `kind/id`, under `keys` when the key row is
-/// switched. Without a write key the sealed fields are dropped from the
-/// write: an encrypted row never gets plaintext in a sealed field from a
-/// current client.
+/// switched. An encrypted row never gets plaintext in a sealed field from a
+/// current client. Without a write key:
+/// - a cleared field (`null`) is written as it is, with `fSealed: null`:
+///   there is nothing to hide, and a stale sealed value must not outlive
+///   it (a dead question's card on every other device);
+/// - a value is held for when the key opens;
+/// - a value that is its own stand-in is dropped: it is what a read without
+///   the key gives, and writing it later would replace the real value.
 pub(crate) fn seal_set(
     kind: &str,
     id: &str,
     set: BTreeMap<String, Value>,
     key_row: Option<&KeyRow>,
     sealer: Option<&Arc<dyn Sealer>>,
-) -> BTreeMap<String, Value> {
+) -> SealedSet {
     let (Some(key_row), Some(rule)) = (key_row, fields::rule(kind)) else {
-        return set;
+        return SealedSet {
+            set,
+            ..SealedSet::default()
+        };
     };
     if !key_row.sealing() || !set.keys().any(|f| rule.sealed_field(f).is_some()) {
-        return set;
+        return SealedSet {
+            set,
+            ..SealedSet::default()
+        };
     }
     let write =
         sealer.and_then(|sealer| sealer.keys(key_row.kind, &key_row.id, &key_row.e2e).write);
-    let Some(key) = write else {
-        let dropped: Vec<&String> = set
-            .keys()
-            .filter(|f| rule.sealed_field(f).is_some())
-            .collect();
+    if let Some(key) = write {
+        let map: Map<String, Value> = set.into_iter().collect();
+        return SealedSet {
+            set: fields::seal_fields(kind, id, &map, &key)
+                .into_iter()
+                .collect(),
+            ..SealedSet::default()
+        };
+    }
+    let mut out = SealedSet::default();
+    let mut dropped = Vec::new();
+    for (field, value) in set {
+        let Some(sealed) = rule.sealed_field(&field) else {
+            out.set.insert(field, value);
+            continue;
+        };
+        if value.is_null() {
+            out.set.insert(fields::sealed_name(&field), Value::Null);
+            out.set.insert(field, Value::Null);
+        } else if sealed.stand_in.is_stand_in(Some(&value)) {
+            dropped.push(field);
+        } else {
+            out.held.insert(field, value);
+        }
+    }
+    if !out.held.is_empty() || !dropped.is_empty() {
+        let held: Vec<&String> = out.held.keys().collect();
         tracing::warn!(
             kind,
             row = id,
+            ?held,
             ?dropped,
-            "e2e: no key for an encrypted row; its sealed fields are not written"
+            "e2e: no key for an encrypted row yet; its sealed values wait for it"
         );
-        return set
-            .into_iter()
-            .filter(|(field, _)| rule.sealed_field(field).is_none())
-            .collect();
-    };
-    let map: Map<String, Value> = set.into_iter().collect();
-    fields::seal_fields(kind, id, &map, &key)
-        .into_iter()
-        .collect()
+    }
+    out
 }
 
 /// What reading one row gives: plaintext fields, and whether a sealed field
@@ -153,6 +203,8 @@ pub(crate) fn seal_set(
 pub(crate) struct Opened {
     pub(crate) fields: BTreeMap<String, Value>,
     pub(crate) reseal: Vec<String>,
+    /// Sealed fields that didn't open: `fields` holds their stand-ins.
+    pub(crate) unopened: Vec<String>,
 }
 
 /// Unseal a row read from the replica. Rows of a kind with no sealed
@@ -202,6 +254,11 @@ pub(crate) fn open_row(
     Some(Opened {
         fields: unsealed.fields.into_iter().collect(),
         reseal: unsealed.reseal,
+        unopened: unsealed
+            .failed
+            .into_iter()
+            .map(|(field, _)| field)
+            .collect(),
     })
 }
 

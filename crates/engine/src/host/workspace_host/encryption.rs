@@ -126,6 +126,35 @@ impl WorkspaceHost {
         self.mutate(|doc| doc.reseal_due())
     }
 
+    /// The row of `kind/id` as it travels (sealed fields sealed): what the
+    /// Edge stores, for tests and diagnostics.
+    pub fn raw_row(&self, kind: &str, id: &str) -> Option<cypher_doc::RegistryRow> {
+        self.read(|doc| doc.raw_row(kind, id))
+    }
+
+    /// Write, sealed, what this device wrote to encrypted rows before it
+    /// could seal it (the boot recovery before the key ring is attached, a
+    /// key that arrives late), where a key opens now. Returns the rows
+    /// written.
+    pub fn write_held(&self) -> usize {
+        if !self.read(|doc| doc.has_held()) {
+            return 0;
+        }
+        self.mutate(|doc| doc.write_held())
+    }
+
+    /// The sealed fields of `kind/id` waiting for a key (see
+    /// [`Self::write_held`]).
+    pub fn held_fields(&self, kind: &str, id: &str) -> Vec<String> {
+        self.read(|doc| doc.held_fields(kind, id))
+    }
+
+    /// The sealed fields of `kind/id` this device can't open now (a read
+    /// shows their stand-ins).
+    pub fn sealed_unopened(&self, kind: &str, id: &str) -> Vec<String> {
+        self.read(|doc| doc.sealed_unopened(kind, id))
+    }
+
     /// Called on every chain or key-head report of the registry session.
     pub fn set_e2e_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
         *lock(&self.inner.e2e_hook) = Some(hook);
