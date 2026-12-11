@@ -1,0 +1,109 @@
+// The staged agy driver runs Cypher's bash over its MCP server with permission control ON (the
+// owner's settings shape, every approval `ask`, no judge model): a plain in-project command must
+// run and return, not wait. Live check agy-round-4 (docs/development/agy-round-4.md) saw
+// `mcp_cypher_bash` hang with no card and no process.
+//
+//   CYPHER_PI_RUNTIME_STAGE=<stage> <stage>/bin/node --test pi-runtime/agy-driver/bash.staged.test.mjs
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const stage = process.env.CYPHER_PI_RUNTIME_STAGE;
+assert.ok(stage, "CYPHER_PI_RUNTIME_STAGE must point at a staged Pi runtime");
+const here = dirname(fileURLToPath(import.meta.url));
+const scratch = realpathSync(mkdtempSync(join(tmpdir(), "agy-bash-staged-")));
+after(() => rmSync(scratch, { recursive: true, force: true }));
+const agy = join(scratch, "agy");
+writeFileSync(agy, `#!/bin/sh\nFAKE_AGY_PLUGIN='${join(stage, "agy-plugin")}' exec '${process.execPath}' '${join(here, "fake-agy.mjs")}' "$@"\n`);
+chmodSync(agy, 0o755);
+const plugins = join(scratch, "plugins");
+mkdirSync(join(plugins, "cypher-antigravity"), { recursive: true });
+cpSync(join(stage, "agy-plugin", "plugin.json"), join(plugins, "cypher-antigravity", "plugin.json"));
+const agentDir = join(scratch, "agent");
+mkdirSync(agentDir, { recursive: true });
+const project = join(scratch, "project");
+mkdirSync(project);
+writeFileSync(join(project, "calc.py"), "print(1)\n");
+// The live instance's permissions.json (SetPiPermissionSettings with every approval `ask`).
+const SETTINGS = {
+  version: 1,
+  enabled: true,
+  approval: { "external.write": "ask", "protected.write": "ask", "sensitive.read": "ask", "sensitive.write": "ask", network: "ask", tools: "ask", escalate: "ask" },
+  judge: { model: null },
+  tools: { mcp: "allow", overrides: {} },
+  sensitive: { add: [], remove: [] },
+  protected: { add: [], remove: [] },
+  writableSupport: { add: [], remove: [] },
+  network: { localBinding: true, unixSockets: [], mode: "open", allowDomains: { add: [], remove: [] } },
+  rules: [],
+  commands: [],
+  rulesVersion: 2,
+};
+writeFileSync(join(agentDir, "permissions.json"), `${JSON.stringify(SETTINGS)}\n`);
+const children = new Set();
+after(() => {
+  for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+});
+
+function driver() {
+  const env = { ...process.env, CYPHER_AGY_PLUGINS_DIR: plugins, PI_CODING_AGENT_DIR: agentDir };
+  for (const key of Object.keys(env)) if (key.startsWith("CYPHER_") && !["CYPHER_AGY_PLUGINS_DIR"].includes(key)) delete env[key];
+  const child = spawn(join(stage, "bin", "node"), [join(stage, "agy-driver", "main.mjs")], { env, cwd: scratch, stdio: ["pipe", "pipe", "pipe"] });
+  children.add(child);
+  const lines = [];
+  const errors = [];
+  let buffer = "";
+  const waiters = new Set();
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk) => errors.push(chunk));
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    buffer += chunk;
+    let at;
+    while ((at = buffer.indexOf("\n")) >= 0) {
+      lines.push(JSON.parse(buffer.slice(0, at)));
+      buffer = buffer.slice(at + 1);
+      for (const waiter of waiters) waiter();
+    }
+  });
+  const until = (predicate, label, ms = 20_000) =>
+    new Promise((resolve, reject) => {
+      const check = () => {
+        const found = lines.find(predicate);
+        if (!found) return;
+        waiters.delete(check);
+        clearTimeout(timer);
+        resolve(found);
+      };
+      const timer = setTimeout(() => {
+        waiters.delete(check);
+        reject(new Error(`timed out waiting for ${label}:\nframes ${JSON.stringify(lines).slice(-2500)}\nstderr ${errors.join("").slice(-2500)}`));
+      }, ms);
+      waiters.add(check);
+      check();
+    });
+  const send = (frame) => child.stdin.write(`${JSON.stringify(frame)}\n`);
+  return { child, lines, errors, until, send };
+}
+
+for (const role of ["chat", "child"]) {
+  test(`staged agy driver: Cypher's bash over MCP runs a plain in-project command (${role})`, { timeout: 90_000 }, async () => {
+    const d = driver();
+    await d.until((line) => line.type === "ready", "ready");
+    const config = { cwd: project, model: "gemini-4-hydrogen", reasoning: "low", sandbox: "workspace-write", agyPath: agy };
+    if (role === "child") config.tools = ["read", "grep", "find", "ls", "bash"];
+    d.send({ type: "start", config });
+    await d.until((line) => line.event?.type === "sessionStarted", "sessionStarted");
+    d.send({ type: "send", uuid: "u1", text: `mcp bash {"command":"ls -la"}\nsay ok` });
+    const done = await d.until((line) => line.event?.type === "done", "done", 60_000);
+    const result = d.lines.find((line) => line.event?.type === "toolResult");
+    assert.ok(result, `the bash call has a result; frames ${JSON.stringify(d.lines).slice(-1500)}`);
+    assert.match(JSON.stringify(result), /calc\.py/, "ls listed the project");
+    assert.equal(done.event.status, "completed");
+    d.send({ type: "close" });
+  });
+}
