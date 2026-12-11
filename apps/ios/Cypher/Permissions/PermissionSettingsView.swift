@@ -130,7 +130,10 @@ struct PermissionSettingsView: View {
         case let other?: mechanism = other
         case nil: mechanism = "the OS sandbox"
         }
-        return "Shell commands run in \(mechanism). Each chat's level is set with /permissions in the composer."
+        let base = "Shell commands run in \(mechanism). Each chat's level is set with /permissions in the composer."
+        // No working reviewing model (fixes 2026-12, item 3): what the Runtime last found.
+        if let reviewer = status.reviewer, !reviewer.isEmpty { return "\(base) \(reviewer)" }
+        return base
     }
 
     private static let approvalRows: [(key: String, title: String, detail: String)] = [
