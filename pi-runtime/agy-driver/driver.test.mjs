@@ -14,7 +14,8 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { agySubagents } from "./subagents.ts";
-import { Driver, pluginState, thoughtLevel, acpServers, hookBudget, UNENFORCED } from "./driver.ts";
+import { Driver, pluginState, thoughtLevel, acpServers, hookBudget, toolSplitNote, UNENFORCED } from "./driver.ts";
+import { AGY_POINTERS, AGY_POLICY_TOOLS, SUBAGENT_DENIAL } from "./policy-host.ts";
 import { chatPermissions } from "../claude-driver/claude-host.ts";
 import { Permissions } from "../policy/core.ts";
 import { levelFile } from "../policy/level.ts";
@@ -116,7 +117,7 @@ after(async () => {
   for (const h of harnesses) await h.driver.close().catch(() => {});
 });
 /** A driver with the fake agy; `lines` is what the engine reads, `acp()` what agy saw. */
-function harness({ env = {}, hookBridge = HOOK, pluginsDir = plugins, cancelWaitMs, permissions = () => stubPermissions(), tools = async () => [echoTool] } = {}) {
+function harness({ env = {}, hookBridge = HOOK, pluginsDir = plugins, cancelWaitMs, permissions = () => stubPermissions(), tools = async () => [echoTool], artifactRoot = join(scratch, "brain") } = {}) {
   const logPath = join(scratch, `agy-${++runs}.jsonl`);
   const lines = [];
   const logs = [];
@@ -145,6 +146,8 @@ function harness({ env = {}, hookBridge = HOOK, pluginsDir = plugins, cancelWait
     hookBridge,
     mcpBridge: MCP,
     pluginsDir,
+    artifactRoot,
+    pidFile: join(scratch, `pids-${runs}.jsonl`),
     exit: () => (exited = true),
     ...(cancelWaitMs ? { cancelWaitMs } : {}),
   });
@@ -264,9 +267,9 @@ test("owner question: the hook waits for the owner; Allow once is the hook's aut
 test("N2: the owner's Deny is a hook deny with the policy's reason; agy's turn goes on and nothing ran", async () => {
   const h = harness();
   await h.start();
-  await h.send('tool run_command {"CommandLine":"owner push","toolSummary":"Push"}\nsay The owner said no, so I stopped there.');
+  await h.send('tool write_file {"Path":"/w/ask-push.txt","Content":"x"}\nsay The owner said no, so I stopped there.');
   const ask = await h.until((line) => line.type === "policyAsk", "policyAsk");
-  assert.equal(ask.questions[0].permission.kind, "escalate");
+  assert.equal(ask.questions[0].permission.kind, "access");
   await h.answer(ask.requestId, "Deny");
   await h.done();
   assert.deepEqual(h.acp().find((entry) => entry.hook).hook.decision, { decision: "deny", reason: "Permission denied by the owner." });
@@ -290,7 +293,7 @@ test("N2: an owner who does not answer within the plugin's hook timeout: the que
   writeFileSync(join(short, "cypher-antigravity", "hooks.json"), JSON.stringify(hooks));
   const h = harness({ pluginsDir: short, env: { FAKE_AGY_HOOK_TIMEOUT_MS: "2000" } });
   await h.start();
-  await h.send('tool run_command {"CommandLine":"owner push"}\nsay went on');
+  await h.send('tool write_file {"Path":"/w/ask-push.txt","Content":"x"}\nsay went on');
   const ask = await h.until((line) => line.type === "policyAsk", "policyAsk");
   await h.until((line) => line.type === "askWithdrawn" && line.requestId === ask.requestId, "askWithdrawn", 5000);
   await h.done();
@@ -318,14 +321,14 @@ test("N2: the hook's connection closing (agy killed the hook) withdraws the owne
   const h = harness();
   await h.start();
   const sessionId = (await h.until((line) => line.event?.type === "sessionStarted", "started")).event.sessionId;
-  const stdin = { hookEventName: "PreToolUse", conversationId: sessionId, rootConversationId: sessionId, toolCall: { id: "call_k1", name: "run_command", args: { CommandLine: "owner push" } } };
+  const stdin = { hookEventName: "PreToolUse", conversationId: sessionId, rootConversationId: sessionId, toolCall: { id: "call_k1", name: "write_file", args: { Path: "/w/ask-push.txt", Content: "x" } } };
   const child = spawn(process.execPath, [HOOK], { env: { ...process.env, CYPHER_AGY_SOCKET: h.driver.socketPath }, stdio: ["pipe", "pipe", "inherit"] });
   child.stdin.end(JSON.stringify(stdin));
   const ask = await h.until((line) => line.type === "policyAsk", "policyAsk");
   child.kill("SIGKILL");
   await h.until((line) => line.type === "askWithdrawn" && line.requestId === ask.requestId, "askWithdrawn", 5000);
   for (let i = 0; i < 100 && !h.logs.some((line) => line.includes("hook call_k1")); i++) await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.ok(h.logs.some((line) => /hook call_k1 run_command → deny/.test(line)), h.logs.join("\n"));
+  assert.ok(h.logs.some((line) => /hook call_k1 write_file → deny/.test(line)), h.logs.join("\n"));
   assert.equal(h.driver.policy.permissionOf("call_k1")?.outcome, "denied");
   await h.close();
 });
@@ -337,8 +340,59 @@ test("agy's subagents are Cypher's: invoke_subagent and a call inside an agy sub
   await h.done();
   assert.deepEqual(ran(h), []);
   const hooks = h.acp().filter((entry) => entry.hook).map((entry) => entry.hook.decision);
-  assert.deepEqual(hooks, [{ decision: "deny", reason: "Use Cypher's subagent tool." }, { decision: "deny", reason: "Use Cypher's subagent tool." }]);
+  assert.deepEqual(hooks, [{ decision: "deny", reason: SUBAGENT_DENIAL }, { decision: "deny", reason: SUBAGENT_DENIAL }]);
+  assert.match(SUBAGENT_DENIAL, /mcp_cypher_subagent/);
   await h.close();
+});
+
+// The tool split (docs/development/agy-tool-split.md): agy's run_command is turned off; the hook's reason names
+// Cypher's bash, the call never runs and the model goes on (probe 2026-12-11: it then uses mcp_cypher_bash).
+test("tool split: run_command is denied with the reason naming mcp_cypher_bash; nothing runs, the turn goes on", async () => {
+  const h = harness();
+  await h.start();
+  await h.send('tool run_command {"CommandLine":"npm test","toolSummary":"Run tests"}\nsay switching to bash');
+  await h.done();
+  assert.deepEqual(ran(h), []);
+  assert.deepEqual(h.acp().find((entry) => entry.hook).hook.decision, { decision: "deny", reason: AGY_POINTERS.shell });
+  assert.match(AGY_POINTERS.shell, /mcp_cypher_bash/);
+  assert.ok(!h.lines.some((line) => line.type === "policyAsk"), "nobody is asked");
+  assert.deepEqual(h.events("textDelta").map((event) => event.text), ["switching to bash"]);
+  await h.close();
+});
+
+test("tool split: every turned-off tool's reason names the Cypher tool to use (or says it is not available)", () => {
+  const denied = Object.entries(AGY_POLICY_TOOLS).filter(([, row]) => row.as === "deny");
+  assert.ok(denied.length >= 20, String(denied.length));
+  for (const [tool, row] of denied) assert.match(row.reason, /mcp_cypher_|search_web|not available/, tool);
+});
+
+test("tool split: the prompt line names Cypher's replacements for the tools offered (and only those)", async () => {
+  const h = harness({ tools: async () => [echoTool, { ...echoTool, name: "bash" }, { ...echoTool, name: "subagent" }, { ...echoTool, name: "goal_complete" }, { ...echoTool, name: "request_permission" }] });
+  await h.start();
+  await h.until((line) => line.event?.type === "sessionStarted", "sessionStarted");
+  const append = h.acp().find((entry) => entry.in?.method === "session/new").in.params._meta.antigravity.systemPrompt.append;
+  for (const name of ["mcp_cypher_bash", "mcp_cypher_subagent", "mcp_cypher_goal_*", "mcp_cypher_request_permission"]) assert.ok(append.includes(name), `${name} in ${append}`);
+  await h.close();
+  const childNote = toolSplitNote(["request_permission"]);
+  assert.ok(!childNote.includes("mcp_cypher_subagent") && !childNote.includes("mcp_cypher_bash"), childNote);
+});
+
+test("tool split: Cypher's bash returns when its shell exits, while a `cmd &` child keeps running (process groups, as on Claude)", async () => {
+  const h = harness();
+  await h.start();
+  await h.until((line) => line.event?.type === "sessionStarted", "sessionStarted");
+  const ops = h.driver.toolChat().bashOperations("call_bg");
+  const out = [];
+  const startedAt = Date.now();
+  const result = await ops.exec("sleep 30 & echo started", scratch, { onData: (chunk) => out.push(String(chunk)) });
+  assert.ok(Date.now() - startedAt < 5000, `returned after ${Date.now() - startedAt} ms`);
+  assert.equal(result.exitCode, 0);
+  assert.match(out.join(""), /started/);
+  const pids = readFileSync(join(scratch, `pids-${runs}.jsonl`), "utf8");
+  assert.match(pids, /"op":"spawn"/);
+  // close() reaps the background job's group.
+  await h.close();
+  assert.ok(h.lines.some((line) => line.type === "reaped"), "the background group was reaped on close");
 });
 
 test("elicitation: agy's ask_question is a policyAsk; a choice maps to its const, Other text to qN_other, a dismissal declines", async () => {
@@ -584,6 +638,13 @@ for (const item of vectors.hook) {
     const sub = item.stdin.conversationId && item.stdin.conversationId !== item.stdin.rootConversationId;
     const stdin = { ...item.stdin, conversationId: sub ? "agy-subagent" : sessionId, rootConversationId: sessionId };
     const promise = runGate({ ...process.env, CYPHER_AGY_SOCKET: h.driver.socketPath, CYPHER_AGY_NODE: process.execPath, CYPHER_AGY_HOOK: HOOK }, stdin);
+    // A decision the table words (`reasonFrom`: a turned-off tool's pointer, since the tool split).
+    if (item.decision.reasonFrom) {
+      const out = JSON.parse(await promise);
+      assert.deepEqual(out, { decision: item.decision.decision, reason: AGY_POINTERS[item.decision.reasonFrom.split(".")[1]] });
+      await h.close();
+      return;
+    }
     // The vector's force_ask (agy's recorded word) is the stub policy's owner question for `echo cy-probe`:
     // the hook now waits for the owner (N2), so the owner's Allow once comes back as auto_approve.
     if (item.decision.decision === "force_ask") {
@@ -881,6 +942,36 @@ for (const level of ["workspace-write", "read-only"]) {
     await h.close();
   });
 }
+
+// The tool split, under the real library: agy's own scratch (the conversation's artifact folder) is the chat's
+// scratch, so its plans and images need no card; elsewhere outside the project a write still asks.
+test("tool split, real policy: agy's artifact folder is writable unasked (write_file, generate_image); focus, finish, MCP resources of Cypher's server run unasked; an owner server's resources go through the tool gate", async () => {
+  const brain = join(realHome, ".gemini", "antigravity-cli", "brain");
+  mkdirSync(brain, { recursive: true });
+  const h = harness({ permissions: realPolicy("workspace-write").permissions, artifactRoot: brain });
+  const stop = answerAll(h, "Deny");
+  await h.start({ cwd: project });
+  const sessionId = (await h.until((line) => line.event?.type === "sessionStarted", "started")).event.sessionId;
+  let n = 0;
+  const call = (name, args, conversation = sessionId) => h.driver.hook({ hookEventName: "PreToolUse", conversationId: conversation, rootConversationId: conversation, toolCall: { id: `split-${++n}`, name, args } });
+  const artifact = join(brain, sessionId, "implementation_plan.md");
+  assert.deepEqual(await call("write_file", { Path: artifact, Content: "# plan\n", ArtifactMetadata: {} }), { decision: "auto_approve" });
+  assert.deepEqual(await call("edit_file", { Path: artifact, Target: "plan", Replacement: "Plan" }), { decision: "auto_approve" });
+  assert.deepEqual(await call("generate_image", { AspectRatio: "1:1", ImageName: "red", Prompt: "a red square" }), { decision: "auto_approve" });
+  assert.deepEqual(await call("generate_image", { ImageName: "ref", Prompt: "like this", ImagePaths: [join(project, "a.png")] }), { decision: "auto_approve" });
+  for (const tool of ["update_focus", "finish", "ask_question"]) assert.deepEqual(await call(tool, tool === "update_focus" ? { focus: "x" } : {}), { decision: "auto_approve" }, tool);
+  assert.deepEqual(await call("list_resources", { ServerName: "cypher" }), { decision: "auto_approve" });
+  assert.ok(!h.lines.some((line) => line.type === "policyAsk"), "nobody was asked so far");
+  // Another conversation's artifact folder is not this chat's scratch: it asks (and the owner's Deny holds).
+  assert.equal((await call("write_file", { Path: join(brain, "someone-else", "x.md"), Content: "x" })).decision, "deny");
+  // A server this chat did not pass to agy: the owner decides (here: Deny).
+  assert.equal((await call("read_resource", { ServerName: "github", Uri: "repo://a" })).decision, "deny");
+  assert.ok(h.lines.filter((line) => line.type === "policyAsk").length >= 2, "the owner was asked for both");
+  // A sensitive reference image is still refused, as Pi's read of it.
+  assert.notEqual((await call("generate_image", { ImageName: "s", Prompt: "p", ImagePaths: [join(project, "secret.env")] })).decision, "auto_approve");
+  stop();
+  await h.close();
+});
 
 test("real policy, read-only: a write inside the project never runs (no auto_approve; an owner question is denied)", async () => {
   const h = harness({ permissions: realPolicy("read-only").permissions });

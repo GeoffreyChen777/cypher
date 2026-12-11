@@ -13,7 +13,7 @@ import { pathToFileURL } from "node:url";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
 import { permissionControlEnabled } from "../policy/config.ts";
-import { checkedTools, decideCommand } from "../tools/checked-tools.ts";
+import { checkedTools } from "../tools/checked-tools.ts";
 import { goalTools } from "../tools/goal.ts";
 import type { CypherTool } from "../tools/tool.ts";
 import { chatPermissions } from "../claude-driver/claude-host.ts";
@@ -35,14 +35,19 @@ async function descriptorsFrom(module: string | null | undefined, name: string):
 }
 
 /**
- * Cypher's tools on agy: runtimes.md §6 minus the file and shell tools (agy's own read_file,
- * write_file, run_command run them, decided by the hook) and minus ask_user (agy's ask_question is
- * the dialog). `request_permission` stays: its grants are the ones the hook's decisions read. The
- * subagent tool and its messaging tools (N5) are the shared ones; agy's own invoke_subagent is denied.
+ * Cypher's tools on agy (the tool split, docs/development/agy-tool-split.md): runtimes.md §6 minus
+ * the file tools (agy's own read_file, write_file, edit_file, decided by the hook as Pi's), minus
+ * ls/grep/find (bash does them; agy 1.5.25 retired its own) and minus ask_user (agy's ask_question
+ * is the dialog). `bash` replaces agy's run_command (denied by the hook with a pointer here): the
+ * very tool Pi's chats run, so the same sandbox, cards and "allow for this chat" grants.
+ * `request_permission` stays: its grants are the ones the hook's decisions read. The subagent tool
+ * and its messaging tools (N5) are the shared ones; agy's own subagents are denied.
  */
+export const AGY_CHECKED_TOOLS = ["bash", "request_permission"];
+
 export async function agyTools(config: StartConfig, driver?: Driver, subagents?: AgySubagents): Promise<CypherTool<any, any>[]> {
   return [
-    ...checkedTools().filter((tool) => tool.name === "request_permission"),
+    ...checkedTools().filter((tool) => AGY_CHECKED_TOOLS.includes(tool.name)),
     ...goalTools({ terminate: false }),
     // Cypher's subagent tool (N5): the shared definition, child chats on the engine (agy-driver/subagents.ts).
     ...(subagents && driver ? subagents.tools(config, driver) : []),
@@ -100,7 +105,6 @@ export async function runDriver({ runtime, here }: { runtime: string; here: stri
       const agentDir = getAgentDir();
       return chatPermissions({ agentDir, cwd: config.cwd, enabled: permissionControlEnabled(agentDir) });
     },
-    decideCommand,
     complete: judge(
       runtime,
       () => driver.config?.cwd ?? process.cwd(),

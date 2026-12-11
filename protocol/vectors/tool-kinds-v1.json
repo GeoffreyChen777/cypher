@@ -1211,36 +1211,22 @@
    }
   },
   {
-   "name": "agy edit_file: name only (binary strings); args not recorded: generic until a probe records them",
+   "name": "agy edit_file: arg names live (fixture listing); generic until every client has an edit kind for it",
    "runtime": "agy",
    "tool": "edit_file",
-   "input": {},
+   "input": {
+    "Path": "/Users/owner/src/app/a.txt",
+    "Target": "old",
+    "Replacement": "new"
+   },
    "expect": {
     "kind": "unknown",
     "name": "edit_file",
-    "input": {}
-   }
-  },
-  {
-   "name": "agy list_directory: name only",
-   "runtime": "agy",
-   "tool": "list_directory",
-   "input": {},
-   "expect": {
-    "kind": "unknown",
-    "name": "list_directory",
-    "input": {}
-   }
-  },
-  {
-   "name": "agy search_files: name only",
-   "runtime": "agy",
-   "tool": "search_files",
-   "input": {},
-   "expect": {
-    "kind": "unknown",
-    "name": "search_files",
-    "input": {}
+    "input": {
+     "Path": "/Users/owner/src/app/a.txt",
+     "Target": "old",
+     "Replacement": "new"
+    }
    }
   },
   {
@@ -1359,6 +1345,403 @@
     ]
    },
    "piTwin": null
+  },
+  {
+   "name": "agy list_dir: registry name (tool split 2026-12-11): generic",
+   "runtime": "agy",
+   "tool": "list_dir",
+   "input": {
+    "DirectoryPath": "/Users/owner/src/app/src"
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "list_dir",
+    "input": {
+     "DirectoryPath": "/Users/owner/src/app/src"
+    }
+   }
+  },
+  {
+   "name": "agy code_search: registry name (tool split 2026-12-11): generic",
+   "runtime": "agy",
+   "tool": "code_search",
+   "input": {
+    "Query": "auth"
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "code_search",
+    "input": {
+     "Query": "auth"
+    }
+   }
+  },
+  {
+   "name": "agy read_terminal: registry name (tool split 2026-12-11): generic",
+   "runtime": "agy",
+   "tool": "read_terminal",
+   "input": {},
+   "expect": {
+    "kind": "unknown",
+    "name": "read_terminal",
+    "input": {}
+   }
+  },
+  {
+   "name": "agy manage_task: live (tool split 2026-12-11): generic",
+   "runtime": "agy",
+   "tool": "manage_task",
+   "input": {
+    "Action": "list"
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "manage_task",
+    "input": {
+     "Action": "list"
+    }
+   }
+  },
+  {
+   "name": "agy define_subagent: live (tool split 2026-12-11): generic",
+   "runtime": "agy",
+   "tool": "define_subagent",
+   "input": {
+    "Name": "helper",
+    "Description": "d",
+    "SystemPrompt": "p"
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "define_subagent",
+    "input": {
+     "Name": "helper",
+     "Description": "d",
+     "SystemPrompt": "p"
+    }
+   }
+  },
+  {
+   "name": "agy manage_subagents: live (tool split 2026-12-11): generic",
+   "runtime": "agy",
+   "tool": "manage_subagents",
+   "input": {
+    "Action": "list"
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "manage_subagents",
+    "input": {
+     "Action": "list"
+    }
+   }
+  },
+  {
+   "name": "agy send_message: live (tool split 2026-12-11): generic",
+   "runtime": "agy",
+   "tool": "send_message",
+   "input": {
+    "Recipient": "helper",
+    "Message": "hi"
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "send_message",
+    "input": {
+     "Recipient": "helper",
+     "Message": "hi"
+    }
+   }
+  },
+  {
+   "name": "agy schedule: live (tool split 2026-12-11): generic",
+   "runtime": "agy",
+   "tool": "schedule",
+   "input": {
+    "Prompt": "check",
+    "DurationSeconds": 60
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "schedule",
+    "input": {
+     "Prompt": "check",
+     "DurationSeconds": 60
+    }
+   }
+  },
+  {
+   "name": "agy run_workflow: live (tool split 2026-12-11): generic",
+   "runtime": "agy",
+   "tool": "run_workflow",
+   "input": {
+    "Script": "echo hi"
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "run_workflow",
+    "input": {
+     "Script": "echo hi"
+    }
+   }
+  },
+  {
+   "name": "agy swarm: live (tool split 2026-12-11): generic",
+   "runtime": "agy",
+   "tool": "swarm",
+   "input": {
+    "action": "start",
+    "tasks": [
+     "a"
+    ]
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "swarm",
+    "input": {
+     "action": "start",
+     "tasks": [
+      "a"
+     ]
+    }
+   }
+  },
+  {
+   "name": "agy update_focus: live (tool split 2026-12-11): generic",
+   "runtime": "agy",
+   "tool": "update_focus",
+   "input": {
+    "focus": "Fixing the parser"
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "update_focus",
+    "input": {
+     "focus": "Fixing the parser"
+    }
+   }
+  },
+  {
+   "name": "agy generate_image: live (tool split 2026-12-11): generic",
+   "runtime": "agy",
+   "tool": "generate_image",
+   "input": {
+    "AspectRatio": "1:1",
+    "ImageName": "red-square",
+    "Prompt": "a red square",
+    "toolSummary": "Make an image"
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "generate_image",
+    "input": {
+     "AspectRatio": "1:1",
+     "ImageName": "red-square",
+     "Prompt": "a red square"
+    }
+   }
+  },
+  {
+   "name": "agy finish: live (tool split 2026-12-11): generic",
+   "runtime": "agy",
+   "tool": "finish",
+   "input": {},
+   "expect": {
+    "kind": "unknown",
+    "name": "finish",
+    "input": {}
+   }
+  },
+  {
+   "name": "agy list_resources: live (tool split 2026-12-11): generic",
+   "runtime": "agy",
+   "tool": "list_resources",
+   "input": {
+    "ServerName": "github"
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "list_resources",
+    "input": {
+     "ServerName": "github"
+    }
+   }
+  },
+  {
+   "name": "agy read_resource: live (tool split 2026-12-11): generic",
+   "runtime": "agy",
+   "tool": "read_resource",
+   "input": {
+    "ServerName": "github",
+    "Uri": "repo://a/b"
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "read_resource",
+    "input": {
+     "ServerName": "github",
+     "Uri": "repo://a/b"
+    }
+   }
+  },
+  {
+   "name": "agy command_status: registry name (tool split 2026-12-11): generic",
+   "runtime": "agy",
+   "tool": "command_status",
+   "input": {},
+   "expect": {
+    "kind": "unknown",
+    "name": "command_status",
+    "input": {}
+   }
+  },
+  {
+   "name": "agy send_command_input: registry name (tool split 2026-12-11): generic",
+   "runtime": "agy",
+   "tool": "send_command_input",
+   "input": {},
+   "expect": {
+    "kind": "unknown",
+    "name": "send_command_input",
+    "input": {}
+   }
+  },
+  {
+   "name": "agy ask_permission: registry name (tool split 2026-12-11): generic",
+   "runtime": "agy",
+   "tool": "ask_permission",
+   "input": {},
+   "expect": {
+    "kind": "unknown",
+    "name": "ask_permission",
+    "input": {}
+   }
+  },
+  {
+   "name": "agy ask_custom_permission: registry name (tool split 2026-12-11): generic",
+   "runtime": "agy",
+   "tool": "ask_custom_permission",
+   "input": {},
+   "expect": {
+    "kind": "unknown",
+    "name": "ask_custom_permission",
+    "input": {}
+   }
+  },
+  {
+   "name": "agy list_permissions: registry name (tool split 2026-12-11): generic",
+   "runtime": "agy",
+   "tool": "list_permissions",
+   "input": {},
+   "expect": {
+    "kind": "unknown",
+    "name": "list_permissions",
+    "input": {}
+   }
+  },
+  {
+   "name": "agy search_marketplace: registry name (tool split 2026-12-11): generic",
+   "runtime": "agy",
+   "tool": "search_marketplace",
+   "input": {},
+   "expect": {
+    "kind": "unknown",
+    "name": "search_marketplace",
+    "input": {}
+   }
+  },
+  {
+   "name": "agy list_plugin_accounts: registry name (tool split 2026-12-11): generic",
+   "runtime": "agy",
+   "tool": "list_plugin_accounts",
+   "input": {},
+   "expect": {
+    "kind": "unknown",
+    "name": "list_plugin_accounts",
+    "input": {}
+   }
+  },
+  {
+   "name": "agy manage_inbox: registry name (tool split 2026-12-11): generic",
+   "runtime": "agy",
+   "tool": "manage_inbox",
+   "input": {},
+   "expect": {
+    "kind": "unknown",
+    "name": "manage_inbox",
+    "input": {}
+   }
+  },
+  {
+   "name": "agy browser: registry name (tool split 2026-12-11): generic",
+   "runtime": "agy",
+   "tool": "browser",
+   "input": {},
+   "expect": {
+    "kind": "unknown",
+    "name": "browser",
+    "input": {}
+   }
+  },
+  {
+   "name": "agy browser_subagent: registry name (tool split 2026-12-11): generic",
+   "runtime": "agy",
+   "tool": "browser_subagent",
+   "input": {},
+   "expect": {
+    "kind": "unknown",
+    "name": "browser_subagent",
+    "input": {}
+   }
+  },
+  {
+   "name": "agy ask_question: live (tool split 2026-12-11): generic",
+   "runtime": "agy",
+   "tool": "ask_question",
+   "input": {
+    "questions": [
+     {
+      "question": "Delete a.txt?",
+      "options": [
+       "Yes",
+       "No"
+      ],
+      "is_multi_select": false
+     }
+    ]
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "ask_question",
+    "input": {
+     "questions": [
+      {
+       "question": "Delete a.txt?",
+       "options": [
+        "Yes",
+        "No"
+       ],
+       "is_multi_select": false
+      }
+     ]
+    }
+   }
+  },
+  {
+   "name": "agy mcp_cypher_bash: Cypher's bash over MCP (replaces run_command since the tool split): the command",
+   "runtime": "agy",
+   "tool": "mcp_cypher_bash",
+   "input": {
+    "command": "npm test",
+    "toolSummary": "Run tests"
+   },
+   "mcpServers": [
+    "cypher"
+   ],
+   "expect": {
+    "kind": "exec",
+    "command": "npm test"
+   }
   }
  ]
 }

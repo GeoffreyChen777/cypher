@@ -2381,10 +2381,10 @@
         ]
       },
       "decision": {
-        "decision": "force_ask",
-        "reason": "Cypher policy: the owner decides."
+        "decision": "deny",
+        "reasonFrom": "AGY_POINTERS.shell"
       },
-      "notes": "toolCall.id equals the ACP toolCallId of the same call (verified live, probe 3). The bridge answers with the policy's decision; `allow` (defer) is never sent by Cypher."
+      "notes": "toolCall.id equals the ACP toolCallId of the same call (verified live, probe 3). The bridge answers with the policy's decision; `allow` (defer) is never sent by Cypher. Since the tool split (2026-12-11): run_command is turned off, the hook denies it with the reason that names Cypher's bash (policy-host.ts AGY_POINTERS.shell)."
     },
     {
       "name": "PreToolUse deny -> agy fails the call with the reason",
@@ -2419,7 +2419,7 @@
       },
       "decision": {
         "decision": "deny",
-        "reason": "Use Cypher's subagent tool."
+        "reasonFrom": "AGY_POINTERS.subagent"
       },
       "notes": "Verified probe 2 (hooks fire for agy subagents). Cypher denies invoke_subagent itself, so this only matters as a backstop."
     },
@@ -2448,7 +2448,7 @@
         "command": "ls"
       },
       "seen": "live",
-      "policy": "command"
+      "policy": "deny"
     },
     {
       "tool": "read_file",
@@ -2528,33 +2528,17 @@
     },
     {
       "tool": "edit_file",
-      "input": {},
+      "input": {
+        "Path": "/Users/owner/src/app/a.txt",
+        "Target": "old",
+        "Replacement": "new"
+      },
       "expect": {
         "kind": "unknown",
         "name": "edit_file"
       },
-      "seen": "name only (binary strings); args not recorded: generic until a probe records them",
+      "seen": "arg names live (fixture listing: ArtifactMetadata, Edits, Path, Replacement, Target); not a typed kind on every client yet, so generic",
       "policy": "write"
-    },
-    {
-      "tool": "list_directory",
-      "input": {},
-      "expect": {
-        "kind": "unknown",
-        "name": "list_directory"
-      },
-      "seen": "name only",
-      "policy": "read"
-    },
-    {
-      "tool": "search_files",
-      "input": {},
-      "expect": {
-        "kind": "unknown",
-        "name": "search_files"
-      },
-      "seen": "name only",
-      "policy": "read"
     },
     {
       "tool": "read_url_content",
@@ -2627,7 +2611,7 @@
         "kind": "unknown",
         "name": "list_dir"
       },
-      "policy": "read",
+      "policy": "deny",
       "seen": "name and args from agy 1.5.25's binary (tool schema structs / its own prompt text); not recorded live; the proto has no listing kind, so the row stays generic while the policy reads it as Pi's ls"
     },
     {
@@ -2642,7 +2626,7 @@
         "pattern": "TODO",
         "path": "/Users/owner/src/app/src"
       },
-      "policy": "read",
+      "policy": "deny",
       "seen": "name from binary strings (agy's prompt: 'use grep_search to find pattern matches'); args as agy's family of tools names them, not recorded"
     },
     {
@@ -2655,7 +2639,7 @@
         "kind": "glob",
         "pattern": "*.rs"
       },
-      "policy": "read",
+      "policy": "deny",
       "seen": "name from binary strings ('Locate files and directories by name'; 'Pattern and Excludes both use the glob format'); SearchDirectory not recorded"
     },
     {
@@ -2717,6 +2701,295 @@
       },
       "seen": "live 2026-12-11 (agy-update-steps-v1.json): reported under LIVE_PLAN_TOOL_ID, its result has no output and only resolves the plan row; runs unasked under agy's own default policy",
       "policy": "allow"
+    },
+    {
+      "tool": "manage_task",
+      "input": {
+        "Action": "list"
+      },
+      "expect": {
+        "kind": "unknown",
+        "name": "manage_task"
+      },
+      "policy": "deny",
+      "seen": "live (fixtures/agy-1.5.25-tools.json: the default agent's own listing, 2026-12-11)"
+    },
+    {
+      "tool": "define_subagent",
+      "input": {
+        "Name": "helper",
+        "Description": "d",
+        "SystemPrompt": "p"
+      },
+      "expect": {
+        "kind": "unknown",
+        "name": "define_subagent"
+      },
+      "policy": "deny",
+      "seen": "live (fixtures/agy-1.5.25-tools.json: the default agent's own listing, 2026-12-11)"
+    },
+    {
+      "tool": "manage_subagents",
+      "input": {
+        "Action": "list"
+      },
+      "expect": {
+        "kind": "unknown",
+        "name": "manage_subagents"
+      },
+      "policy": "deny",
+      "seen": "live (fixtures/agy-1.5.25-tools.json: the default agent's own listing, 2026-12-11)"
+    },
+    {
+      "tool": "send_message",
+      "input": {
+        "Recipient": "helper",
+        "Message": "hi"
+      },
+      "expect": {
+        "kind": "unknown",
+        "name": "send_message"
+      },
+      "policy": "deny",
+      "seen": "live (fixtures/agy-1.5.25-tools.json: the default agent's own listing, 2026-12-11)"
+    },
+    {
+      "tool": "schedule",
+      "input": {
+        "Prompt": "check",
+        "DurationSeconds": 60
+      },
+      "expect": {
+        "kind": "unknown",
+        "name": "schedule"
+      },
+      "policy": "deny",
+      "seen": "live (fixtures/agy-1.5.25-tools.json: the default agent's own listing, 2026-12-11)"
+    },
+    {
+      "tool": "run_workflow",
+      "input": {
+        "Script": "echo hi"
+      },
+      "expect": {
+        "kind": "unknown",
+        "name": "run_workflow"
+      },
+      "policy": "deny",
+      "seen": "live (fixtures/agy-1.5.25-tools.json: the default agent's own listing, 2026-12-11)"
+    },
+    {
+      "tool": "swarm",
+      "input": {
+        "action": "start",
+        "tasks": [
+          "a"
+        ]
+      },
+      "expect": {
+        "kind": "unknown",
+        "name": "swarm"
+      },
+      "policy": "deny",
+      "seen": "live (fixtures/agy-1.5.25-tools.json: the default agent's own listing, 2026-12-11)"
+    },
+    {
+      "tool": "update_focus",
+      "input": {
+        "focus": "Fixing the parser"
+      },
+      "expect": {
+        "kind": "unknown",
+        "name": "update_focus"
+      },
+      "policy": "allow",
+      "seen": "live (fixtures/agy-1.5.25-tools.json: the default agent's own listing, 2026-12-11)"
+    },
+    {
+      "tool": "generate_image",
+      "input": {
+        "AspectRatio": "1:1",
+        "ImageName": "red-square",
+        "Prompt": "a red square",
+        "toolSummary": "Make an image"
+      },
+      "expect": {
+        "kind": "unknown",
+        "name": "generate_image"
+      },
+      "policy": "image",
+      "seen": "live (fixtures/agy-1.5.25-tools.json: the default agent's own listing, 2026-12-11)"
+    },
+    {
+      "tool": "finish",
+      "input": {},
+      "expect": {
+        "kind": "unknown",
+        "name": "finish"
+      },
+      "policy": "allow",
+      "seen": "live (fixtures/agy-1.5.25-tools.json: the default agent's own listing, 2026-12-11)"
+    },
+    {
+      "tool": "list_resources",
+      "input": {
+        "ServerName": "github"
+      },
+      "expect": {
+        "kind": "unknown",
+        "name": "list_resources"
+      },
+      "policy": "resource",
+      "seen": "live (fixtures/agy-1.5.25-tools.json: the default agent's own listing, 2026-12-11)"
+    },
+    {
+      "tool": "read_resource",
+      "input": {
+        "ServerName": "github",
+        "Uri": "repo://a/b"
+      },
+      "expect": {
+        "kind": "unknown",
+        "name": "read_resource"
+      },
+      "policy": "resource",
+      "seen": "live (fixtures/agy-1.5.25-tools.json: the default agent's own listing, 2026-12-11)"
+    },
+    {
+      "tool": "command_status",
+      "input": {},
+      "expect": {
+        "kind": "unknown",
+        "name": "command_status"
+      },
+      "policy": "deny",
+      "seen": "registry name only (accepted / deprecated / unknown in 1.5.25's registry); denied with a pointer should it appear"
+    },
+    {
+      "tool": "send_command_input",
+      "input": {},
+      "expect": {
+        "kind": "unknown",
+        "name": "send_command_input"
+      },
+      "policy": "deny",
+      "seen": "registry name only (accepted / deprecated / unknown in 1.5.25's registry); denied with a pointer should it appear"
+    },
+    {
+      "tool": "ask_permission",
+      "input": {},
+      "expect": {
+        "kind": "unknown",
+        "name": "ask_permission"
+      },
+      "policy": "deny",
+      "seen": "registry name only (accepted / deprecated / unknown in 1.5.25's registry); denied with a pointer should it appear"
+    },
+    {
+      "tool": "ask_custom_permission",
+      "input": {},
+      "expect": {
+        "kind": "unknown",
+        "name": "ask_custom_permission"
+      },
+      "policy": "deny",
+      "seen": "registry name only (accepted / deprecated / unknown in 1.5.25's registry); denied with a pointer should it appear"
+    },
+    {
+      "tool": "list_permissions",
+      "input": {},
+      "expect": {
+        "kind": "unknown",
+        "name": "list_permissions"
+      },
+      "policy": "deny",
+      "seen": "registry name only (accepted / deprecated / unknown in 1.5.25's registry); denied with a pointer should it appear"
+    },
+    {
+      "tool": "search_marketplace",
+      "input": {},
+      "expect": {
+        "kind": "unknown",
+        "name": "search_marketplace"
+      },
+      "policy": "deny",
+      "seen": "registry name only (accepted / deprecated / unknown in 1.5.25's registry); denied with a pointer should it appear"
+    },
+    {
+      "tool": "list_plugin_accounts",
+      "input": {},
+      "expect": {
+        "kind": "unknown",
+        "name": "list_plugin_accounts"
+      },
+      "policy": "deny",
+      "seen": "registry name only (accepted / deprecated / unknown in 1.5.25's registry); denied with a pointer should it appear"
+    },
+    {
+      "tool": "manage_inbox",
+      "input": {},
+      "expect": {
+        "kind": "unknown",
+        "name": "manage_inbox"
+      },
+      "policy": "deny",
+      "seen": "registry name only (accepted / deprecated / unknown in 1.5.25's registry); denied with a pointer should it appear"
+    },
+    {
+      "tool": "browser",
+      "input": {},
+      "expect": {
+        "kind": "unknown",
+        "name": "browser"
+      },
+      "policy": "deny",
+      "seen": "registry name only (accepted / deprecated / unknown in 1.5.25's registry); denied with a pointer should it appear"
+    },
+    {
+      "tool": "browser_subagent",
+      "input": {},
+      "expect": {
+        "kind": "unknown",
+        "name": "browser_subagent"
+      },
+      "policy": "deny",
+      "seen": "registry name only (accepted / deprecated / unknown in 1.5.25's registry); denied with a pointer should it appear"
+    },
+    {
+      "tool": "ask_question",
+      "input": {
+        "questions": [
+          {
+            "question": "Delete a.txt?",
+            "options": [
+              "Yes",
+              "No"
+            ],
+            "is_multi_select": false
+          }
+        ]
+      },
+      "expect": {
+        "kind": "unknown",
+        "name": "ask_question"
+      },
+      "policy": "allow",
+      "seen": "live (rawInput + hook args, 2026-12-11)"
+    },
+    {
+      "tool": "mcp_cypher_bash",
+      "servers": [
+        "cypher"
+      ],
+      "input": {
+        "command": "npm test",
+        "toolSummary": "Run tests"
+      },
+      "expect": {
+        "cypherTool": "bash"
+      },
+      "policy": "other",
+      "seen": "shape live (probe: mcp_cyprobe_bash, rawInput {command, toolSummary}); Cypher's own MCP tool, decided at execution as Pi's bash"
     }
   ]
 }

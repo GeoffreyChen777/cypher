@@ -7,11 +7,15 @@
  * - The plugin's PreToolUse hook (hook-bridge.mjs → the driver's socket) is `preToolUse`; its
  *   allow / deny / ask become agy's `auto_approve` / `deny` / `force_ask` (`hookAnswer`).
  * - ACP `session/request_permission` is `canUseTool` (the decision recorded for that toolCallId).
- * - Each agy tool is decided as its Pi twin by ONE table (`AGY_POLICY_TOOLS`): a file tool as Pi's
- *   file tool (`authorize`), `run_command` as Pi's bash (`decideCommand`, the same function Pi's
- *   bash runs), web tools as Pi's tool gate, agy's own subagents denied (Cypher's subagent tool
- *   instead), the question tool allowed (its elicitation is the owner's dialog). A tool the table
- *   does not know asks the owner every call (R4): Cypher cannot check what it cannot read.
+ * - Each agy tool is decided by ONE table (`AGY_POLICY_TOOLS`, the tool split of 2026-12-11,
+ *   docs/development/agy-tool-split.md): agy's file tools as Pi's file tools (`authorize`), web
+ *   tools as Pi's tool gate, MCP resources by their server, its bookkeeping (steps, focus, finish,
+ *   question) allowed, its images as a write into the conversation's own artifact folder; every
+ *   tool Cypher has its own of (run_command → bash, agy's subagents, schedule, its permission
+ *   tools, …) is denied with a reason that names Cypher's tool, so the model moves over after one
+ *   call. A tool the table does not know asks the owner every call (R4): Cypher cannot check what
+ *   it cannot read. `pi-runtime/agy-driver/fixtures/agy-<version>-tools.json` lists what agy
+ *   offers; agy-tools.test.mjs fails when one of those has no row.
  * - Cypher's own MCP tools (`mcp_cypher_<tool>`) are allowed here; their handlers decide at
  *   execution, as on Claude. Owner MCP tools (`mcp_<server>_<tool>`) go through Pi's tool gate
  *   under their Claude name (`mcp__<server>__<tool>`), so settings name them once for both.
@@ -20,7 +24,7 @@ import { ClaudePolicy } from "../claude-driver/claude-host.ts";
 import type { ClaudeHostInit } from "../claude-driver/claude-host.ts";
 import type { FloorHit } from "../policy/floor.ts";
 import type { RequestHost } from "../policy/host.ts";
-import { AGY_CYPHER_PREFIX, agyInput, agyMcpParts } from "./tool-kinds.ts";
+import { AGY_CYPHER_PREFIX, CYPHER_SERVER, agyInput, agyMcpParts } from "./tool-kinds.ts";
 
 type Decision = Awaited<ReturnType<ClaudePolicy["decide"]>>;
 type Input = Record<string, unknown>;
@@ -28,42 +32,86 @@ type Input = Record<string, unknown>;
 /** How the policy decides one agy tool: as which Pi tool, from which args (first key present wins). */
 export type AgyPolicyRow =
   | { as: "files"; pi: string; capability: "read" | "write"; path: string[]; defaultPath?: string }
-  | { as: "command"; command: string[]; bypass: string[]; label: string[] }
+  | { as: "image"; reads: string[] }
+  | { as: "resource"; server: string[] }
   | { as: "tool"; pi: string }
   | { as: "allow" }
   | { as: "deny"; reason: string };
 
-export const SUBAGENT_DENIAL = "Use Cypher's subagent tool.";
+/** Cypher's tools as agy's model calls them (Cypher's MCP server `cypher`, tool-kinds.ts). */
+const BASH = "mcp_cypher_bash";
+const SUBAGENT = "mcp_cypher_subagent";
+
+/** The reasons a turned-off agy tool is denied with: each names the Cypher tool that does it here. */
+export const AGY_POINTERS = {
+  shell: `run_command is turned off in Cypher. Run shell commands with ${BASH} (Cypher's bash: same sandbox and approvals as the rest of this chat).`,
+  task: `Background tasks are turned off in Cypher. Start a long-running command with ${BASH} using \`&\` (it returns at once) and stop it with \`kill <pid>\` through ${BASH}.`,
+  subagent: `Antigravity's own subagents are turned off in Cypher. Delegate with ${SUBAGENT} (Cypher's subagents run as their own chats; their messaging tools come with it).`,
+  workflow: `run_workflow is turned off in Cypher. Run scripts with ${BASH}; delegate parallel work with ${SUBAGENT}.`,
+  schedule: `schedule is turned off in Cypher. To keep working until a goal is met use Cypher's goal tools (mcp_cypher_goal_*); recurring or timed work is set up by the user as a Cypher routine.`,
+  permission: `Antigravity's permission tools are turned off in Cypher. Ask for file access with mcp_cypher_request_permission; a command that needs more runs again through ${BASH} with \`escalate\`.`,
+  listing: `This tool is turned off in Cypher. List, find and search files with ${BASH} (\`ls\`, \`find\`, \`rg\`).`,
+  marketplace: "The plugin marketplace and plugin accounts are not available in Cypher.",
+  browser: `There is no browser in Cypher's Antigravity chats. Use search_web, or fetch a page with \`curl\` through ${BASH}.`,
+} as const;
+
+/** Kept for the hook's answer to a call inside one of agy's own subagents (driver.ts). */
+export const SUBAGENT_DENIAL = AGY_POINTERS.subagent;
 
 /**
- * agy's tool vocabulary (1.5.25; names from the probes and agy's binary strings, R4). Arg names
- * not recorded live are listed as candidates; a file tool whose path cannot be read asks the owner.
+ * agy's tool vocabulary: every tool agy 1.5.25 offers (fixtures/agy-1.5.25-tools.json, recorded
+ * 2026-12-11) and the names its registry knows, with the decision the owner agreed (2026-12-11):
+ * agy's own where Cypher has none, Cypher's where it has one (agy's denied with a pointer).
  */
 export const AGY_POLICY_TOOLS: Record<string, AgyPolicyRow> = {
+  // --- agy's own, decided as Pi's twin --------------------------------------------------------------
   read_file: { as: "files", pi: "read", capability: "read", path: ["Path", "AbsolutePath", "FilePath"] },
+  // An alias of read_file in agy's registry (listing both is a name conflict).
   view_file: { as: "files", pi: "read", capability: "read", path: ["AbsolutePath", "Path", "FilePath"] },
   write_file: { as: "files", pi: "write", capability: "write", path: ["Path", "TargetFile", "FilePath"] },
   edit_file: { as: "files", pi: "edit", capability: "write", path: ["Path", "TargetFile", "FilePath"] },
-  list_directory: { as: "files", pi: "ls", capability: "read", path: ["DirectoryPath", "Path"], defaultPath: "." },
-  search_files: { as: "files", pi: "grep", capability: "read", path: ["SearchPath", "DirectoryPath", "Path"], defaultPath: "." },
-  // R4 (2026-12-10): agy 1.5.25's own read-only tool names (its prompt: "use specialized tools such as
-  // grep_search, find_by_name, view_file, … and list_dir"; arg names from its schema structs where the
-  // binary has them, else candidates). No default path: a call whose path cannot be read asks the owner.
-  list_dir: { as: "files", pi: "ls", capability: "read", path: ["DirectoryPath", "Path"] },
-  grep_search: { as: "files", pi: "grep", capability: "read", path: ["SearchPath", "SearchDirectory", "Path"] },
-  find_by_name: { as: "files", pi: "find", capability: "read", path: ["SearchDirectory", "SearchPath", "Path"] },
+  // Not in 1.5.25's registry ("unknown component"); harmless reads kept for older agy versions (R4).
   view_file_outline: { as: "files", pi: "read", capability: "read", path: ["AbsolutePath", "Path", "File"] },
   view_code_item: { as: "files", pi: "read", capability: "read", path: ["File", "AbsolutePath", "Path"] },
-  run_command: { as: "command", command: ["CommandLine", "Command"], bypass: ["BypassSandbox"], label: ["toolSummary"] },
   search_web: { as: "tool", pi: "web_search" },
+  // "Deprecated and has no effect" in 1.5.25's registry; decided as Pi's web_fetch should it come back.
   read_url_content: { as: "tool", pi: "web_fetch" },
-  read_url: { as: "tool", pi: "web_fetch" },
+  // Images land in the conversation's artifact folder (agy's own scratch, writable like the
+  // workspace: driver.ts `artifactDir`); the reference images it is given are reads.
+  generate_image: { as: "image", reads: ["ImagePaths"] },
+  // MCP resources: Cypher's own server has none; an owner server's go through Pi's tool gate.
+  list_resources: { as: "resource", server: ["ServerName"] },
+  read_resource: { as: "resource", server: ["ServerName"] },
+  // Bookkeeping that touches nothing: the question (its elicitation is the owner's dialog), the live
+  // plan (tool-kinds.ts AGY_PLAN_TOOLS, allowed as Claude's TodoWrite), the focus line, the end of a task.
   ask_question: { as: "allow" },
-  // The live plan (tool-kinds.ts AGY_PLAN_TOOLS): bookkeeping that touches nothing, allowed as
-  // Claude's TodoWrite is (claude-host.ts). agy's own policy runs it unasked too (recorded 2026-12-11).
   update_steps: { as: "allow" },
-  invoke_subagent: { as: "deny", reason: SUBAGENT_DENIAL },
-  send_message: { as: "deny", reason: SUBAGENT_DENIAL },
+  update_focus: { as: "allow" },
+  finish: { as: "allow" },
+  // --- Cypher's: agy's own turned off, the reason names Cypher's tool ------------------------------
+  run_command: { as: "deny", reason: AGY_POINTERS.shell },
+  command_status: { as: "deny", reason: AGY_POINTERS.shell },
+  send_command_input: { as: "deny", reason: AGY_POINTERS.shell },
+  manage_task: { as: "deny", reason: AGY_POINTERS.task },
+  invoke_subagent: { as: "deny", reason: AGY_POINTERS.subagent },
+  define_subagent: { as: "deny", reason: AGY_POINTERS.subagent },
+  manage_subagents: { as: "deny", reason: AGY_POINTERS.subagent },
+  send_message: { as: "deny", reason: AGY_POINTERS.subagent },
+  manage_inbox: { as: "deny", reason: AGY_POINTERS.subagent },
+  swarm: { as: "deny", reason: AGY_POINTERS.subagent },
+  run_workflow: { as: "deny", reason: AGY_POINTERS.workflow },
+  schedule: { as: "deny", reason: AGY_POINTERS.schedule },
+  ask_permission: { as: "deny", reason: AGY_POINTERS.permission },
+  ask_custom_permission: { as: "deny", reason: AGY_POINTERS.permission },
+  list_permissions: { as: "deny", reason: AGY_POINTERS.permission },
+  // Retired in 1.5.25 ("deprecated and has no effect"): bash does it, so the model is pointed there.
+  list_dir: { as: "deny", reason: AGY_POINTERS.listing },
+  grep_search: { as: "deny", reason: AGY_POINTERS.listing },
+  find_by_name: { as: "deny", reason: AGY_POINTERS.listing },
+  search_marketplace: { as: "deny", reason: AGY_POINTERS.marketplace },
+  list_plugin_accounts: { as: "deny", reason: AGY_POINTERS.marketplace },
+  browser: { as: "deny", reason: AGY_POINTERS.browser },
+  browser_subagent: { as: "deny", reason: AGY_POINTERS.browser },
 };
 
 /** The hook's answer for a library decision (agy hooks: auto_approve, deny, force_ask). */
@@ -87,10 +135,8 @@ export type HookOptions = {
 const first = (input: Input, keys: string[]): unknown => keys.map((key) => input[key]).find((value) => value !== undefined && value !== "");
 
 export interface AgyHostInit extends ClaudeHostInit {
-  /** tools/checked-tools.ts `decideCommand` (loaded on first use when left out: it pulls in Pi's tool factories). */
-  decideCommand?: typeof import("../tools/checked-tools.ts").decideCommand;
-  /** The chat's sandbox level (start config `sandbox`): agy's own sandbox cannot hold a command to read-only. */
-  sandbox?: () => string | null | undefined;
+  /** The current conversation's artifact folder (agy's own scratch; generate_image writes there). */
+  artifactDir?: () => string | undefined;
 }
 
 export class AgyPolicy extends ClaudePolicy {
@@ -160,38 +206,31 @@ export class AgyPolicy extends ClaudePolicy {
         if (typeof path !== "string") return this.owner(name, input, host, "Cypher cannot read which file it touches");
         return this.files(row.pi, [{ capability: row.capability, path }], host);
       }
-      case "command":
-        return this.command(row, rawInput, host);
+      case "image":
+        return this.image(row, name, input, host);
+      case "resource": {
+        const server = first(input, row.server);
+        if (typeof server !== "string") return this.owner(name, input, host, "Cypher cannot read which MCP server it reaches");
+        // Cypher's own server publishes no resources: nothing to read there.
+        if (server === CYPHER_SERVER) return { ok: true };
+        // A server this chat did not pass to agy: Cypher has no rule for it, the owner decides.
+        if (!(this.init.servers ?? []).includes(server)) return this.owner(name, input, host, `it reaches the MCP server ${server}, which is not one of this chat's`);
+        return this.tool(`mcp__${server}__${name}`, input, host);
+      }
     }
   }
 
   /**
-   * agy's `run_command` as Pi's bash: in agy's sandbox unless it asks to bypass it (Pi's `escalate`),
-   * decided by the very function Pi's bash runs. On `read-only` agy's sandbox still lets the command
-   * write, so every command is reviewed as an escalation there (antigravity.md §Q4).
+   * generate_image: a write of the new image into the conversation's artifact folder (agy's own
+   * scratch, writable like the workspace) and a read of every reference image it is given. With no
+   * artifact folder known, Cypher cannot tell where it writes: the owner decides.
    */
-  private async command(row: Extract<AgyPolicyRow, { as: "command" }>, input: Input, host: RequestHost): Promise<Decision> {
-    const st = this.init.permissions();
-    await st.syncLevel();
-    const command = String(first(input, row.command) ?? "");
-    if (!st.enforcing) {
-      if (!st.floorOnly) return { ok: true };
-      const held = await st.fullAccessCommand(command, this.init.cwd, host);
-      return held.ok ? { ok: true } : { ok: false, reason: held.reason, permission: { outcome: "denied" } };
-    }
-    const bypass = first(input, row.bypass) === true;
-    const label = String(first(input, row.label) ?? "").trim();
-    const readOnly = (this.init.sandbox?.() ?? undefined) === "read-only";
-    const escalate = bypass
-      ? { label: label || "Antigravity asks to run this outside its sandbox" }
-      : readOnly
-        ? { label: label || "a command in a read-only chat", reason: "Antigravity's sandbox cannot keep a command from writing" }
-        : undefined;
-    // Loaded on first use: the checked tools pull in Pi's tool factories (the bundle's npm tree).
-    const decideCommand = this.init.decideCommand ?? (await import("../tools/checked-tools.ts")).decideCommand;
-    const decided = await decideCommand(st, command, this.init.cwd, escalate, this.init.branch(), () => host);
-    if (!decided.ok) return { ok: false, reason: decided.reason, permission: { outcome: "denied" } };
-    return { ok: true, permission: decided.outside ? (decided.outside.record as never) : { outcome: "allowed", scope: "rule" } };
+  private async image(row: Extract<AgyPolicyRow, { as: "image" }>, name: string, input: Input, host: RequestHost): Promise<Decision> {
+    const dir = this.init.artifactDir?.();
+    if (!dir) return this.owner(name, input, host, "Cypher cannot tell where it writes the image");
+    const reads = row.reads.flatMap((key) => (Array.isArray(input[key]) ? (input[key] as unknown[]) : typeof input[key] === "string" ? [input[key]] : []));
+    if (reads.some((path) => typeof path !== "string" || !path)) return this.owner(name, input, host, "Cypher cannot read which file it touches");
+    return this.files("write", [{ capability: "write", path: dir }, ...(reads as string[]).map((path) => ({ capability: "read" as const, path }))], host);
   }
 
   /** The owner decides every call of a tool Cypher cannot check (an unknown agy tool, an unreadable path). */

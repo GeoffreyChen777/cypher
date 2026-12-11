@@ -353,6 +353,8 @@ test("policy calls: the fake SDK adapter (PreToolUse → canUseTool, Claude Code
  * and for Cypher's own tools (`mcp_cypher_<tool>`) the checked tool's handler, as the MCP bridge
  * runs it in the driver. Owner dialogs are answered by the replay's dialog, as in the Claude half.
  */
+const agyGroups = new ProcessGroups({ pidFile: join(scratch, "agy-pids.jsonl"), onReaped() {} });
+
 async function throughAgy(m, item, probe, pi) {
   const prepared = m.prepare(item, probe);
   const id = "call-parity";
@@ -390,7 +392,9 @@ async function throughAgy(m, item, probe, pi) {
       request: (signal, toolUseId) => policy.request(signal, toolUseId),
       branch: () => prepared.branch,
       shell: () => ({ shellPath, shell: shellPath }),
-      factoryContext: { cwd: prepared.cwd },
+      factoryContext: { cwd: prepared.cwd, sessionManager: { getSessionId: () => "parity", getSessionFile: () => undefined, getBranch: () => prepared.branch } },
+      // As the agy driver's chat (driver.ts toolChat): bash in a recorded process group, here the shell that runs nothing.
+      bashOperations: (toolUseId) => agyGroups.operations(toolUseId, shellPath),
     };
     const result = await tool.handler(input, { toolUseId: id, chat, signal: new AbortController().signal });
     ok = result?.details?.cypherPermissions?.outcome !== "denied";

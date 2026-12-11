@@ -30,6 +30,7 @@ import type { HostEntry } from "../policy/host.ts";
 import type { CypherTool, ToolResult } from "../tools/tool.ts";
 import { promptAddendum } from "../tools/sdk.ts";
 import { ClaudeChatHost, dialogUi } from "../claude-driver/claude-host.ts";
+import { ProcessGroups } from "../claude-driver/pgroups.ts";
 import type { Question } from "../claude-driver/claude-host.ts";
 import { AcpClient, RpcError, isAuthError } from "./acp-client.ts";
 import { AgyMapper } from "./mapper.ts";
@@ -101,13 +102,35 @@ export interface DriverDeps {
   exit?(code: number): void;
   /** Every ACP frame (tests). */
   acpFrame?(frame: any, direction: "in" | "out"): void;
-  /** tools/checked-tools.ts `decideCommand` (tests without the bundle's npm tree pass their own). */
-  decideCommand?: any;
   /** One line per policy step (start state, every hook decision, every permission request, a call that ran undecided); stderr when left out. */
   log?(line: string): void;
   /** Tests shorten the interrupt's waits. */
   cancelWaitMs?: number;
   killWaitMs?: number;
+  /** Where agy keeps each conversation's artifacts (`~/.gemini/antigravity-cli/brain`; tests pass their own). */
+  artifactRoot?: string;
+  /** The chat's process-group record for Cypher's bash (CYPHER_AGY_PID_FILE, set by Rust per chat). */
+  pidFile?: string;
+}
+
+/** agy's artifact folders, one per conversation (generate_image and agy's plans land there; probe 2026-12-11). */
+export const AGY_ARTIFACT_ROOT = join(homedir(), ".gemini", "antigravity-cli", "brain");
+
+/**
+ * The prompt line that names Cypher's tools for agy's turned-off ones (policy-host.ts
+ * AGY_POINTERS), so the model does not spend a denied call finding out. Names only tools offered.
+ */
+export function toolSplitNote(offered: readonly string[]): string {
+  const has = (name: string) => offered.includes(name);
+  const tool = (name: string) => `${AGY_CYPHER_PREFIX}${name}`;
+  const parts = [
+    has("bash") ? `run shell commands with ${tool("bash")} (Antigravity's run_command and manage_task are turned off; for a background job use \`&\` and \`kill\`)` : "",
+    has("subagent") ? `delegate with ${tool("subagent")}, not Antigravity's subagents, swarm or run_workflow` : "",
+    offered.some((name) => name.startsWith("goal_")) ? `schedule is turned off: use Cypher's goal tools (${tool("goal_*")})` : "schedule is turned off",
+    has("request_permission") ? `ask for file access with ${tool("request_permission")}` : "",
+    offered.some((name) => /memory|history/.test(name)) ? `memory and past conversations are Cypher's tools (${offered.filter((name) => /memory|history/.test(name)).map(tool).join(", ")})` : "",
+  ].filter(Boolean);
+  return `In Cypher: ${parts.join("; ")}.`;
 }
 
 /** Why an agy chat does not start where Cypher's policy cannot enforce (permission control off, or no sandbox). */
@@ -216,9 +239,32 @@ export class Driver {
   private broken: string | undefined;
   private assistantText = "";
   private assistantCalls: any[] = [];
+  /** Cypher's bash runs each command in its own recorded process group (as on Claude, runtimes.md §6.3). */
+  private groupsMade: ProcessGroups | undefined;
 
   constructor(deps: DriverDeps) {
     this.deps = deps;
+  }
+
+  private get groups(): ProcessGroups {
+    this.groupsMade ??= new ProcessGroups({
+      pidFile: this.deps.pidFile || process.env.CYPHER_AGY_PID_FILE || join(tmpdir(), `cypher-agy-${process.pid}.pids.jsonl`),
+      ...(this.deps.chatId ? { chatId: this.deps.chatId } : {}),
+      onReaped: (groups) => this.deps.write({ type: "reaped", groups }),
+    });
+    return this.groupsMade;
+  }
+
+  /** The current conversation's artifact folder: agy's own scratch, writable like the workspace. */
+  artifactDir(): string | undefined {
+    return this.sessionId ? join(this.deps.artifactRoot ?? AGY_ARTIFACT_ROOT, this.sessionId) : undefined;
+  }
+
+  /** A session of this chat: the hook answers for it, and its artifact folder is the chat's scratch. */
+  private ownSession(sessionId: string): void {
+    this.sessions.add(sessionId);
+    const dir = join(this.deps.artifactRoot ?? AGY_ARTIFACT_ROOT, sessionId);
+    (this.permissions() as Partial<Permissions>).addScratch?.(dir);
   }
 
   ready(): void {
@@ -360,8 +406,7 @@ export class Driver {
       complete: this.deps.complete,
       abort: () => void this.interrupt(),
       servers: this.ownerServers,
-      sandbox: () => this.config?.sandbox,
-      ...(this.deps.decideCommand ? { decideCommand: this.deps.decideCommand } : {}),
+      artifactDir: () => this.artifactDir(),
     });
     this.mapper = new AgyMapper({ mint: this.deps.mint ?? (() => randomUUID()), servers: this.ownerServers, permissionOf: (id) => this.policy!.permissionOf(id) as never });
     try {
@@ -435,7 +480,7 @@ export class Driver {
       else result = await this.acp!.request("session/new", { ...base, ...(append ? { _meta: { antigravity: { systemPrompt: { append } } } } : {}) });
       const sessionId = String(result?.sessionId ?? options.resume ?? "");
       this.sessionId = sessionId;
-      this.sessions.add(sessionId);
+      this.ownSession(sessionId);
       await this.applyConfig(result?.configOptions);
       const model = config.model ?? currentValue(result?.configOptions, "model") ?? "";
       const first = !this.mapper!.sessionId;
@@ -477,7 +522,7 @@ export class Driver {
 
   private addendum(): string {
     const notes = promptAddendum(this.tools).replaceAll("mcp__cypher__", AGY_CYPHER_PREFIX);
-    return [this.config?.appendSystemPrompt ?? "", notes].filter((part) => part.trim()).join("\n\n");
+    return [this.config?.appendSystemPrompt ?? "", toolSplitNote(this.tools.map((tool) => tool.name)), notes].filter((part) => part.trim()).join("\n\n");
   }
 
   // --- The socket: the plugin's hook and the MCP bridge -----------------------------------------
@@ -604,6 +649,8 @@ export class Driver {
       request: (signal: AbortSignal | undefined, toolUseId: string) => this.policy!.request(signal, toolUseId),
       branch: () => this.conversation,
       shell: () => ({ shell: existsSync("/bin/bash") ? "/bin/bash" : "bash" }),
+      // A call returns when its shell exits; what it started with `cmd &` keeps running (pgroups.ts).
+      bashOperations: (toolUseId: string) => this.groups.operations(toolUseId, existsSync("/bin/bash") ? "/bin/bash" : "bash"),
       factoryContext: { cwd, sessionManager: { getSessionId: () => this.sessionId ?? "", getSessionFile: () => undefined, getBranch: () => this.conversation }, thinkingLevel: this.config?.reasoning ?? undefined },
       dialogs: (toolUseId: string) => dialogUi(this.ask, toolUseId || null),
       agentDir: this.deps.agentDir,
@@ -786,6 +833,8 @@ export class Driver {
 
   async interrupt(): Promise<void> {
     this.withdrawAll();
+    // The running bash calls' groups; background jobs (`cmd &`) stay until the driver closes (§6.3).
+    this.groupsMade?.reapRunning();
     if (!this.mapper?.turnOpen || this.interruptTimer) return;
     if (this.sessionId) this.acp?.notify("session/cancel", { sessionId: this.sessionId });
     // agy answers a cancel in ~0.5 s; one that hangs is stopped (SIGTERM, then SIGKILL) and resumed on the next send.
@@ -857,6 +906,7 @@ export class Driver {
       await Promise.race([this.acp.request("session/close", { sessionId: this.sessionId }).catch(() => {}), new Promise((resolve) => setTimeout(resolve, 2000).unref())]);
     }
     this.stopAgy();
+    this.groupsMade?.reapAll();
     this.server?.close();
     if (this.runDir) rmSync(this.runDir, { recursive: true, force: true });
     this.deps.exit?.(0);

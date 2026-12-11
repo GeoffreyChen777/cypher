@@ -781,7 +781,7 @@ export class Permissions {
    * working directory.
    */
   project = "";
-  private readonly scratchDirs: readonly string[];
+  private scratchDirs: readonly string[];
   /** The user's file as last read, to notice another process's edits. */
   private configStamp = "";
   private readonly homeIndex: HomeIndexCache;
@@ -864,6 +864,27 @@ export class Permissions {
 
   get roots(): readonly string[] {
     return this.paths.roots;
+  }
+
+  /**
+   * More scratch space (writable like the workspace, `PermissionsInit.scratch`) learned after the
+   * start: a runtime's own working folder it names later, e.g. an Antigravity conversation's
+   * artifact folder (agy-driver/driver.ts `artifactDir`). Canonical where it exists (or its parent).
+   */
+  addScratch(dir: string): void {
+    let canonical = resolvePath(dir);
+    try {
+      canonical = realpathSync.native(canonical);
+    } catch {
+      try {
+        canonical = join(realpathSync.native(dirname(canonical)), basename(canonical));
+      } catch {
+        // Neither exists yet: kept as given (a later realpath that differs falls to the owner).
+      }
+    }
+    if (this.scratchDirs.includes(canonical)) return;
+    this.scratchDirs = [...this.scratchDirs, canonical];
+    if (this.paths) this.loadConfigFor([...this.paths.roots]);
   }
 
   /** Re-read the configuration and the session's grants and roots. */

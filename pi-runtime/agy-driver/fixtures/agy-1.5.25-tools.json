@@ -2,6 +2,7 @@
   "agy": "1.5.25",
   "recorded": "2026-12-11",
   "source": "docs/development/agy-tool-split-probe.md",
+  "rerecord": "For a new agy version: copy this file to agy-<version>-tools.json and redo its three sources with scripts/agy-probe/tool-split/ (probe.mjs; see docs/development/agy-tool-split-probe.md §Method): (1) ask the free model in `agy acp` (no --agent, once without and once with one client MCP server) to list every tool with parameter names → defaultAgent / addedWhenClientHasMcpServers; (2) put candidate names into a throwaway workspace agent's `tools:` — unknown names fail before the model (no tokens) → registry.accepted / deprecatedNoEffect / unknown; (3) optionally the whitelist listing. Add the version to driver.ts TESTED_AGY; agy-tools.test.mjs then names every tool without a row in policy-host.ts AGY_POLICY_TOOLS.",
   "how": [
     "defaultAgent: the free model (gemini-4-hydrogen, thought level low) was asked to list every tool it can call, with parameter names, in `agy acp` sessions with no --agent (twice: no MCP servers, and with one client MCP server). Both listings agree. Seen live.",
     "registry: a workspace custom agent (.agents/agents/<name>.md) whose `tools:` lists a name agy does not know fails every prompt with `failed to construct executor: ... unknown component: tool \"<name>\" not found in registry` before the model is called (no tokens spent). Names agy knows but has retired log `Tool \"<name>\" is deprecated and has no effect`. Seen live.",
