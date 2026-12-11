@@ -466,6 +466,150 @@ async fn a_conversion_survives_a_crash_after_every_state_and_leaves_no_plaintext
     );
 }
 
+/// The batches `device` still has queued for `chat` (`chat_outbox`), read
+/// from its store on disk.
+fn outbox(device: &Device, chat: &str) -> Vec<String> {
+    fn find(dir: &Path) -> Option<PathBuf> {
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.file_name().is_some_and(|name| name == "docs.sqlite3") {
+                return Some(path);
+            }
+            if path.is_dir()
+                && let Some(found) = find(&path)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+    let path = find(&device.root).expect("the device's store");
+    let sql =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let mut query = sql
+        .prepare("SELECT batch_id FROM chat_outbox WHERE doc_id = ?1 ORDER BY rowid")
+        .unwrap();
+    query
+        .query_map([chat], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// The 0.4.12 encrypted-chat sync wedge (docs/development/e2e-sync-wedge.md):
+/// the conversion's switch drops the host's `chat2` client while its HTTPS
+/// push of the queue is still in flight and starts the `e2e1` client over
+/// the same outbox. The dropped client's HTTPS task used to live on, take
+/// the `chat2` ACK and retire the row the `e2e1` client had just loaded;
+/// that client's own ACK then failed to persist ("ACK does not name this
+/// document's queued batch"), it redialed, resent, failed again — forever,
+/// and nothing the host wrote reached the other devices again. The rooms'
+/// holds order the two ACKs the way they landed on the owner's devices.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_room_switch_with_a_push_in_flight_keeps_the_chat_syncing() {
+    let edge = MockEdge::start().await;
+    let (a, b, _rig) = pair(&edge, fast(None)).await;
+    let chat = "c-wedge";
+    let plain = format!("chat2/{chat}");
+    let sealed = format!("e2e1/{chat}");
+    // A reaches `chat2` over HTTPS only.
+    edge.refuse_sockets(&plain);
+    a.core
+        .workspace
+        .create_chat(chat, Some("sp"), None, None, None)
+        .unwrap();
+    a.core
+        .doc_host
+        .open(chat)
+        .unwrap()
+        .write_user_message("m0", "ZERO-from-a", 500)
+        .unwrap();
+    // Caught up over HTTPS (the conversion's seed waits for that) ...
+    wait_for(
+        || outbox(&a, chat).is_empty() && edge.room_rows(&plain) > 0,
+        "A's first write reached chat2",
+    )
+    .await;
+    // ... then both rooms hold pushes, and A's next write waits in chat2.
+    let plain_hold = edge.hold_pushes(&plain);
+    let sealed_hold = edge.hold_pushes(&sealed);
+    a.core
+        .doc_host
+        .open(chat)
+        .unwrap()
+        .write_user_message("m1", "FIRST-from-a", 1_000)
+        .unwrap();
+    wait_for(|| plain_hold.waiting() > 0, "A's push into chat2 waits").await;
+    let queued = outbox(&a, chat);
+    assert!(!queued.is_empty(), "A has a queue");
+
+    // The switch moves A to `e2e1` while that push still waits.
+    a.core
+        .workspace
+        .set_chat_encrypt_requested(chat, Some(1))
+        .unwrap();
+    a.core.doc_host.converter().unwrap().wake();
+    wait_for(
+        || sealed_hold.waiting() > 0,
+        "A's e2e1 client pushes the queue",
+    )
+    .await;
+    // `chat2` answers the old push first. A dropped client that still took
+    // that ACK retires the queued row now; give it its chance.
+    let plain_rows = edge.room_rows(&plain);
+    plain_hold.release();
+    wait_for(
+        || edge.room_rows(&plain) > plain_rows,
+        "chat2 took the old push",
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while outbox(&a, chat) == queued && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let after_old_ack = outbox(&a, chat);
+    sealed_hold.release();
+
+    // The chat keeps syncing both ways.
+    wait_for(|| no_conversions(&a), "the conversion finished").await;
+    wait_for_within(
+        || outbox(&a, chat).is_empty(),
+        &format!("A's queue drains (was {queued:?}, after the old ACK {after_old_ack:?})"),
+        Duration::from_secs(30),
+    )
+    .await;
+    a.core
+        .doc_host
+        .open(chat)
+        .unwrap()
+        .write_user_message("m2", "LATER-from-a", 3_000)
+        .unwrap();
+    wait_for(
+        || b.core.workspace.chat_encrypted(chat),
+        "B sees the switch",
+    )
+    .await;
+    b.core.doc_host.open(chat).unwrap();
+    wait_for(
+        || transcript(&b.core, chat).contains("LATER-from-a"),
+        "B reads what A wrote after the switch",
+    )
+    .await;
+    b.core
+        .doc_host
+        .open(chat)
+        .unwrap()
+        .write_user_message("m3", "ANSWER-from-b", 4_000)
+        .unwrap();
+    wait_for(
+        || transcript(&a.core, chat).contains("ANSWER-from-b"),
+        "A applies B's sealed row",
+    )
+    .await;
+    wait_for(|| outbox(&a, chat).is_empty(), "A's queue stays drained").await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn cancelling_before_the_switch_leaves_the_chat_plaintext_and_e2e1_empty() {
     cancel_before_the_switch(None).await;
