@@ -3,7 +3,7 @@
 // them, and the card rides the dialog's mark line beside today's question and buttons, unchanged. Driven the way
 // the Pi adapter drives the library (a host whose `ui.select` is Pi's), and once through the Claude adapter.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -510,4 +510,45 @@ test("card-2: the Claude adapter names its runtime and model as the requester", 
   const card = asked[0].permission.card;
   assert.deepEqual(card.text.en.relation[0], [{ text: "Requested by: ", label: true }, { text: "Claude Code · claude-sonnet-5-5" }]);
   assert.deepEqual(card.text.zh.relation[0], [{ text: "请求方：", label: true }, { text: "Claude Code · claude-sonnet-5-5" }]);
+});
+
+// permission-card-3: a Quick chat's project is its scratch folder (`<temp>/cypher-scratch/<chat id>`), whose own
+// name is the chat's id. The kept option and the card name it "this chat"; the rule it keeps is the same one.
+test("card-3: in a Quick chat's scratch folder the kept option reads \"Always in this chat\", and keeps the same rule", async () => {
+  const { scratchChatId } = await import("../policy/scratch.ts");
+  const table = JSON.parse(readFileSync(new URL("../../protocol/vectors/scratch-folder-v1.json", import.meta.url), "utf8"));
+  for (const row of table.cases) assert.equal(scratchChatId(row.path) ?? null, row.chatId, row.path);
+
+  const id = "493bfeab-0d04-43d1-b6b0-3eb7dae1cac0";
+  const quick = join(scratch, "T", "cypher-scratch", id);
+  const plain = join(scratch, "projects", id);
+  mkdirSync(quick, { recursive: true });
+  mkdirSync(plain, { recursive: true });
+  const at = (cwd, chatId) => {
+    const permissions = new Permissions({ agentDir: mkdtempSync(join(scratch, "agent-")), chatId, cwd, home, landstrip: { available: true, binary: "/nonexistent/landstrip" }, scratch: [] });
+    permissions.appendEntry = () => {};
+    return permissions;
+  };
+  const permissions = at(quick, id);
+  assert.equal(permissions.projectName, "this chat");
+  assert.equal(permissions.projectIsChat, true);
+  const asked = { ...ctx({ choice: "Always in this chat" }), cwd: quick };
+  assert.deepEqual(await permissions.requestEscalation("git commit -m wip", { label: "Commit" }, asked), { ok: true, scope: "project", by: "user" });
+  assert.deepEqual(asked.asked[0].options, ["Always in this chat", "Once", "Deny", "Deny and stop"]);
+  const card = JSON.parse(asked.asked[0].title.split("\n").at(-1).replace(/^cypher-permission: /, "")).card;
+  assert.deepEqual(card.lasting, { option: "Always in this chat", scope: "project", patterns: ["git commit …"] }, "the wire's lasting option, unchanged in shape");
+  const flat = (segments) => segments.map((segment) => (segment.code ? `\`${segment.text}\`` : segment.text)).join("");
+  assert.equal(flat(card.text.en.more.at(-1)), "Lasting approval: “Always in this chat” allows `git commit …` in this chat");
+  assert.equal(flat(card.text.zh.more.at(-1)), "持续授权：选择“Always in this chat”将在本聊天内允许 `git commit …`");
+  assert.ok(!JSON.stringify(card.text).includes(id.slice(0, 8)) || JSON.stringify(card.text.en.more).includes(quick), "the id shows only in the working directory's full path");
+  // The same rule as anywhere else: kept for the project (the scratch folder), so the next commit there runs outside.
+  assert.equal(permissions.checkCommand("git commit --amend", quick).kind, "outside");
+  // A subagent runs in its parent's scratch folder under its own chat id: still that chat's folder.
+  assert.equal(at(quick, "child-1").projectName, "this chat");
+  // An ordinary folder that happens to be named like an id keeps its name.
+  const other = at(plain, id);
+  assert.equal(other.projectName, id);
+  const asked2 = { ...ctx({ choice: "Deny" }), cwd: plain };
+  await other.requestEscalation("git commit -m wip", { label: "Commit" }, asked2);
+  assert.deepEqual(asked2.asked[0].options, [`Always in ${id}`, "Once", "Deny", "Deny and stop"]);
 });
