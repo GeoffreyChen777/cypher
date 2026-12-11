@@ -1,16 +1,25 @@
 /**
- * The permission card (docs/design/permission-card.md): what a client shows above the unchanged
- * buttons of a permission dialog, built from the facts the policy's ask site established.
+ * The permission card (docs/design/permission-card.md, formal layout of docs/development/permission-card-2.md):
+ * what a client shows above the unchanged buttons of a permission dialog, built from the facts the policy's ask
+ * site established.
  *
- * `permissionCard(facts)` is pure. Every sentence is a template from the tables below (§4, §5),
- * written in English and Chinese; the only model text is the agent's stated purpose and the
- * reviewing model's note, each verbatim behind a label saying whose words they are. Clients
- * render `card.text[card.lang]` and hold no templates. Pinned by
- * `protocol/vectors/permission-card-v1.json`.
+ * `permissionCard(facts)` is pure. Every sentence comes from the tables below, written in English and Chinese:
+ * `ACTIONS` (title, effect, reversibility by action kind), `PLACES` (where a path is), `REQUIRED_*` (the one rule
+ * that made it ask), `CATEGORIES` (the header). The only model text is the agent's stated purpose and the
+ * reviewing model's note, each verbatim behind a label saying whose words they are. Clients render
+ * `card.text[card.lang]` and hold no templates. Pinned by `protocol/vectors/permission-card-v1.json`.
+ *
+ * Layout per language (`CardText`): `heading` ("Permission request") and `risk` (the category) head the card;
+ * `title` is a noun phrase "action + object" (no tool name, no full path); `relation` holds the fixed fields, each
+ * a row that opens with its label segment (Requested by, Target, Purpose, Effect, Reversibility); `why` is the
+ * "Approval required: …" line under a rule; `fold` titles the folded details, which hold `details.body` under
+ * `bodyLabel` and then the `more` rows (working directory, the lasting option's reach, the reviewer's note).
+ * An older client that knows only risk/title/why/relation/fold still shows every field as a paragraph.
  */
 
 import { answeredByConsent, CONCERNS } from "./judge.ts";
 import type { Concern } from "./judge.ts";
+import { globToRegExp } from "./glob.ts";
 
 /** The card's payload (§3). Strings, not enums, on the wire: an older client accepts a newer value. */
 export interface PermissionCard {
@@ -19,6 +28,8 @@ export interface PermissionCard {
   category: string;
   floor?: string;
   review?: "asked" | "unavailable" | "paused";
+  /** Why no reviewing model decided (`unavailable`): none, auth, timeout, error, unreadable. */
+  reviewCause?: string;
   concern?: string;
   text: { en: CardText; zh: CardText };
   targets: { kind: string; value: string; mark?: string }[];
@@ -30,11 +41,21 @@ export interface PermissionCard {
 }
 
 export interface CardText {
+  /** The category's label (the header's second part). */
   risk: string;
   title: Segment[];
+  /** "Approval required: <the rule>" (label segment first). */
   why: Segment[];
+  /** The fixed fields, one row each, every row opening with its label segment. */
   relation: Segment[][];
+  /** The fold's title ("Details"). */
   fold: Segment[];
+  /** "Permission request": its presence says `relation` rows are label/value fields (formal layout). */
+  heading: string;
+  /** The label over `details.body` ("Command", "Path", "Input"). */
+  bodyLabel: string;
+  /** Rows inside the fold after the body, each opening with its label segment. */
+  more: Segment[][];
 }
 
 export interface Segment {
@@ -62,6 +83,12 @@ export interface CardTarget {
   isDir?: boolean;
   remote?: string;
   mark?: string;
+  /** `project` when the path is in the chat's project folders (the ask site knows; `PLACES` reads the rest). */
+  place?: string;
+  /** Bytes, when cheaply known at ask time (never walked for). */
+  size?: number;
+  /** Commits a push carries, when cheaply known. */
+  commits?: number;
 }
 
 /** What an ask site knows (the vectors' `facts`; §8.1). */
@@ -71,14 +98,18 @@ export interface CardFacts {
   command?: string;
   /** The line's simple commands, as written. */
   commands?: string[];
+  /** Where a command runs (the home directory as `~`). */
+  cwd?: string;
   capability?: string;
-  paths?: { path: string; zone?: string; guard?: string; match?: string; isDir?: boolean }[];
+  paths?: { path: string; zone?: string; guard?: string; match?: string; isDir?: boolean; exists?: boolean; place?: string }[];
   domain?: string;
   toolInput?: unknown;
   diff?: string;
   dangerous?: boolean;
   /** The classifier's finding: its words and the category its kind reads as (risk.ts `categoryOf`). */
   finding?: { kind?: string; category?: string };
+  /** The grade actions of what the line does (grades.ts `gradesOf`: push-default, force-push, release …). */
+  grades?: string[];
   floor?: { id: string; detail?: string };
   secret?: { name: string; pattern?: string; sink?: string; host?: string };
   targets?: CardTarget[];
@@ -90,8 +121,12 @@ export interface CardFacts {
    * "timeout", "error", "unreadable" (its answer could not be read). Absent: an older producer.
    */
   review?: { state: string; concern?: string; note?: string; cause?: string };
+  /** Who asks: the runtime, its model, the session's name (what the host knows). */
+  requester?: { runtime?: string; model?: string; session?: string };
   purpose?: string;
   reason?: string;
+  /** The current plan step's words, when the session runs one (the purpose's last source). */
+  step?: string;
   owner?: { words: { text: string; source: string }[]; checked: boolean; consent: { quote: string; source: string } | null };
   lasting?: CardLasting;
   /** The floor holds it on every call: no kept option is ever used (§5.4). */
@@ -105,27 +140,27 @@ export interface CardFacts {
 type Lang = "en" | "zh";
 type Words = Record<Lang, string>;
 
-// --- §4 categories ------------------------------------------------------------------
+// --- Categories (the header) ------------------------------------------------------------
 
-/** Each category: its label, and the noun of "doesn't ask for …" (§4.1). */
-export const CATEGORIES: Readonly<Record<string, { en: string; zh: string; noun: Words }>> = {
-  "leaves-machine": { zh: "内容离开本机", en: "Data leaves this machine", noun: { zh: "上传", en: "this upload" } },
-  "new-site": { zh: "连接新的网站", en: "Reaches a new site", noun: { zh: "连接这个网站", en: "reaching this site" } },
-  "deletes-outside": { zh: "删除项目以外的文件", en: "Deletes files outside the project", noun: { zh: "删除", en: "this deletion" } },
-  "deletes-remote": { zh: "删除远程的内容", en: "Deletes something remote", noun: { zh: "删除", en: "this deletion" } },
-  deletes: { zh: "删除或覆盖数据", en: "Deletes or overwrites data", noun: { zh: "删除", en: "this deletion" } },
-  "permission-system": { zh: "改动权限系统", en: "Changes the permission system", noun: { zh: "改动权限设置", en: "a permission change" } },
-  "sensitive-read": { zh: "读取敏感文件", en: "Reads a sensitive file", noun: { zh: "读取它", en: "this read" } },
-  "sensitive-write": { zh: "写入敏感文件", en: "Writes a sensitive file", noun: { zh: "写入它", en: "this write" } },
-  "outside-read": { zh: "读取项目以外的文件", en: "Reads outside the project", noun: { zh: "读取它", en: "this read" } },
-  "outside-write": { zh: "写入项目以外的文件", en: "Writes outside the project", noun: { zh: "写入它", en: "this write" } },
-  "runs-later": { zh: "改动会自动运行的文件", en: "Changes a file that runs code later", noun: { zh: "改动它", en: "this change" } },
-  "cypher-data": { zh: "改动 Cypher 自己的数据", en: "Changes Cypher's own data", noun: { zh: "改动它", en: "this change" } },
-  "machine-setup": { zh: "改动这台机器的设置", en: "Changes this machine's setup", noun: { zh: "改动这台机器", en: "this change" } },
-  "other-task": { zh: "动到别的聊天的东西", en: "Touches another chat's work", noun: { zh: "动别的聊天的东西", en: "touching that work" } },
-  unreadable: { zh: "运行读不懂的代码", en: "Runs code Cypher can't read", noun: { zh: "运行这条命令", en: "this command" } },
-  "outside-sandbox": { zh: "在沙盒外运行", en: "Runs outside the sandbox", noun: { zh: "运行这条命令", en: "this command" } },
-  "uses-tool": { zh: "使用工具", en: "Uses a tool", noun: { zh: "使用这个工具", en: "this tool" } },
+/** Each category's label: the header's second part. */
+export const CATEGORIES: Readonly<Record<string, Words>> = {
+  "leaves-machine": { en: "Data leaves this machine", zh: "数据离开本机" },
+  "new-site": { en: "Network access", zh: "网络访问" },
+  "deletes-outside": { en: "Delete outside project", zh: "项目外删除" },
+  "deletes-remote": { en: "Remote deletion", zh: "远程删除" },
+  deletes: { en: "Delete or overwrite", zh: "删除或覆盖" },
+  "permission-system": { en: "Permission system change", zh: "权限系统变更" },
+  "sensitive-read": { en: "Sensitive file read", zh: "敏感文件读取" },
+  "sensitive-write": { en: "Sensitive file write", zh: "敏感文件写入" },
+  "outside-read": { en: "Read outside project", zh: "项目外读取" },
+  "outside-write": { en: "Write outside project", zh: "项目外写入" },
+  "runs-later": { en: "Auto-run file change", zh: "自动运行文件变更" },
+  "cypher-data": { en: "Cypher data change", zh: "Cypher 数据变更" },
+  "machine-setup": { en: "System change", zh: "系统变更" },
+  "other-task": { en: "Another task's resources", zh: "其他任务的资源" },
+  unreadable: { en: "Unreadable code", zh: "无法解析的代码" },
+  "outside-sandbox": { en: "Run outside sandbox", zh: "沙盒外运行" },
+  "uses-tool": { en: "External tool", zh: "外部工具" },
 };
 
 /** §4.2 rule 1: the floor rows that say what a request is (the others say why it asks). */
@@ -166,7 +201,7 @@ function known(category: string | undefined): string | undefined {
   return category !== undefined && category in CATEGORIES ? category : undefined;
 }
 
-/** The card's category (§4.2), and the one its fact sentence is about (rule 3's concern never gives a fact). */
+/** The card's category (§4.2), and the one its facts are about (rule 3's concern never gives a fact). */
 export function categoriesOf(facts: CardFacts): { shown: string; fact: string } {
   const floor = known(FLOOR_CATEGORIES[facts.floor?.id ?? ""]);
   const finding = known(facts.finding?.category);
@@ -194,10 +229,29 @@ function merged(list: readonly Segment[]): Segment[] {
   return out;
 }
 
-/** A template's backticked spans as code (`Publish \`{file_path}\` on claude.ai`). */
-function templated(text: string): Segment[] {
-  return text.split("`").map((part, at) => (at % 2 === 1 ? c(part) : t(part)));
+/** A template's `{name}` slots filled: a slot whose value is code becomes a code segment; backticks mark code too. */
+function fill(template: string, slots: Readonly<Record<string, Slot>>): Segment[] {
+  const out: Segment[] = [];
+  template.split("`").forEach((part, at) => {
+    if (at % 2 === 1) {
+      out.push(c(part));
+      return;
+    }
+    for (const piece of part.split(/(\{\w+\})/)) {
+      const key = /^\{(\w+)\}$/.exec(piece)?.[1];
+      if (key === undefined) out.push(t(piece));
+      else {
+        const slot = slots[key];
+        if (slot === undefined) out.push(t(piece));
+        else if (typeof slot === "string") out.push(t(slot));
+        else out.push(...slot);
+      }
+    }
+  });
+  return merged(out);
 }
+
+type Slot = string | Segment[];
 
 /** At most `max` characters, the last an ellipsis. */
 export function capped(text: string, max: number): string {
@@ -205,7 +259,390 @@ export function capped(text: string, max: number): string {
   return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : text;
 }
 
-// --- §5.1 the title -----------------------------------------------------------------
+// --- Places (a path's location class) ---------------------------------------------------
+
+/**
+ * Where a path is, by its `~` form, first row that matches. `in` reads in a title ("Create file in …"),
+ * the label in the Target field. A path the ask site marks `project` is in the project; a path no row
+ * names is outside it. Agent scratch rows name the agent whose scratch it is.
+ */
+export const PLACES: readonly { id: string; globs: readonly string[]; label: Words; in: Words }[] = [
+  {
+    id: "agent-scratch",
+    globs: ["~/.gemini/antigravity-cli/brain/**", "~/.gemini/antigravity/brain/**"],
+    label: { en: "Antigravity scratch folder", zh: "Antigravity 临时目录" },
+    in: { en: "in Antigravity scratch folder", zh: "在 Antigravity 临时目录中" },
+  },
+  {
+    id: "agent-scratch",
+    globs: ["/private/tmp/claude-*/**", "/tmp/claude-*/**"],
+    label: { en: "Claude Code scratch folder", zh: "Claude Code 临时目录" },
+    in: { en: "in Claude Code scratch folder", zh: "在 Claude Code 临时目录中" },
+  },
+  {
+    id: "temporary",
+    globs: ["/tmp/**", "/private/tmp/**", "/var/folders/**", "/private/var/folders/**"],
+    label: { en: "temporary folder", zh: "临时目录" },
+    in: { en: "in temporary folder", zh: "在临时目录中" },
+  },
+  {
+    id: "worktree",
+    globs: ["~/.cypher/worktrees/**", "**/.worktrees/**", "**/worktrees/**"],
+    label: { en: "another worktree", zh: "其他 worktree" },
+    in: { en: "in another worktree", zh: "在其他 worktree 中" },
+  },
+];
+
+const PROJECT_PLACE = { id: "project", label: { en: "in project", zh: "项目内" }, in: { en: "in project", zh: "在项目中" } } as const;
+const OUTSIDE_PLACE = { id: "outside", label: { en: "outside project", zh: "项目外" }, in: { en: "outside project", zh: "在项目外" } } as const;
+const MIXED_PLACE = { id: "mixed", label: { en: "several locations", zh: "多个位置" }, in: { en: "in several locations", zh: "在多个位置" } } as const;
+
+type Place = { id: string; label: Words; in: Words };
+
+const PLACE_PATTERNS = PLACES.map((row) => ({ row, patterns: row.globs.map((glob) => globToRegExp(glob, false)) }));
+
+/** A path's place: the ask site's `project`, else the first `PLACES` row, else outside the project. */
+export function placeOf(value: string, place?: string): Place {
+  if (place === "project") return PROJECT_PLACE;
+  const row = PLACE_PATTERNS.find((item) => item.patterns.some((pattern) => pattern.test(value)));
+  return row?.row ?? OUTSIDE_PLACE;
+}
+
+/** The one place of several paths, or "several locations". */
+function commonPlace(places: readonly Place[]): Place {
+  const first = places[0] ?? OUTSIDE_PLACE;
+  return places.every((place) => place.label.en === first.label.en) ? first : MIXED_PLACE;
+}
+
+// --- What the request does: action kinds ------------------------------------------------
+
+/** Folder names that hold build output: deleting them loses nothing the next build doesn't make again. */
+const BUILD_OUTPUT: ReadonlySet<string> = new Set(["target", "node_modules", "dist", "build", ".build", "DerivedData", ".next", "__pycache__", ".gradle", "out"]);
+
+/** The last path component (a folder's without its slash). */
+function baseName(value: string): string {
+  const parts = value.replace(/\/+$/, "").split("/");
+  return parts.at(-1) || value;
+}
+
+interface PathInfo {
+  value: string;
+  name: string;
+  isDir?: boolean;
+  place: Place;
+  size?: number;
+}
+
+/** What the action rows read. */
+interface Ctx {
+  facts: Facts;
+  category: string;
+  paths: PathInfo[];
+  deleted: PathInfo[];
+  branch?: CardTarget;
+  remoteDelete?: CardTarget;
+  grades: string[];
+  command?: CommandRow & { program: string };
+}
+
+type Facts = CardFacts & { targets: CardTarget[] };
+
+/** Package and fetch commands a line's first acting command may be (program and subcommand), as data. */
+interface CommandRow {
+  match: RegExp;
+  title: Words;
+  effect: Words;
+  undo: Undo;
+}
+
+const COMMAND_ROWS: readonly CommandRow[] = [
+  {
+    match: /^(npm|pnpm|yarn|bun)\s+(install|i|ci|add)\b/,
+    title: { en: "Install {program} dependencies (network access)", zh: "安装 {program} 依赖（需网络访问）" },
+    effect: { en: "Downloads packages and updates the project's dependency folder and lock file", zh: "下载软件包，并更新项目的依赖目录和锁文件" },
+    undo: { level: "recoverable", how: { en: "remove the installed packages and restore the lock file", zh: "删除已安装的软件包并恢复锁文件" } },
+  },
+  {
+    match: /^(pip3?|uv|poetry|pipenv)\s+(install|sync|add)\b/,
+    title: { en: "Install Python packages (network access)", zh: "安装 Python 软件包（需网络访问）" },
+    effect: { en: "Downloads packages into the active Python environment", zh: "下载软件包到当前 Python 环境" },
+    undo: { level: "recoverable", how: { en: "uninstall the packages", zh: "卸载这些软件包" } },
+  },
+  {
+    match: /^(cargo)\s+(fetch|install|update|add)\b/,
+    title: { en: "Fetch Rust crates (network access)", zh: "获取 Rust crate（需网络访问）" },
+    effect: { en: "Downloads crates and may update Cargo.lock", zh: "下载 crate，可能更新 Cargo.lock" },
+    undo: { level: "recoverable", how: { en: "restore Cargo.lock", zh: "恢复 Cargo.lock" } },
+  },
+  {
+    match: /^(brew)\s+(install|upgrade|reinstall)\b/,
+    title: { en: "Install Homebrew packages (network access)", zh: "安装 Homebrew 软件包（需网络访问）" },
+    effect: { en: "Installs software for every user of this machine", zh: "为本机所有用户安装软件" },
+    undo: { level: "recoverable", how: { en: "brew uninstall", zh: "brew uninstall" } },
+  },
+  {
+    match: /^(git)\s+(clone|fetch|pull)\b/,
+    title: { en: "Fetch from a Git remote (network access)", zh: "从 Git 远程获取（需网络访问）" },
+    effect: { en: "Downloads commits; pull also merges them into the current branch", zh: "下载提交；pull 还会将其合并到当前分支" },
+    undo: { level: "recoverable", how: { en: "reset the branch to its previous commit", zh: "将分支重置到之前的提交" } },
+  },
+];
+
+/** How a change can be undone: the level is the field's first words, `how` goes in brackets. */
+interface Undo {
+  level: "reversible" | "recoverable" | "irreversible" | "none" | "depends";
+  how?: Words;
+}
+
+const UNDO_LEVELS: Readonly<Record<Undo["level"], Words>> = {
+  reversible: { en: "Reversible", zh: "可撤销" },
+  recoverable: { en: "Recoverable", zh: "可恢复" },
+  irreversible: { en: "Not reversible", zh: "不可撤销" },
+  none: { en: "Not applicable", zh: "不适用" },
+  depends: { en: "Depends on the command", zh: "取决于命令" },
+};
+
+/**
+ * Each action kind's title, effect and reversibility, en and zh: the first row whose `when` holds. Templates
+ * fill `{slots}` from `slots(x)`; a slot holding segments (a name in the code face) stays code. `header`
+ * overrides the category's label where the action names it better (a push reads "Publish").
+ */
+interface ActionRow {
+  id: string;
+  when: (x: Ctx) => boolean;
+  header?: Words;
+  title: Words | ((x: Ctx) => Words);
+  effect: Words | ((x: Ctx) => Words);
+  undo: Undo | ((x: Ctx) => Undo);
+  slots?: (x: Ctx, lang: Lang) => Record<string, Slot>;
+}
+
+const PUBLISH: Words = { en: "Publish", zh: "发布" };
+const IRRECALLABLE: Undo = { level: "irreversible", how: { en: "data sent cannot be recalled", zh: "已发送的数据无法收回" } };
+const READ_ONLY: Undo = { level: "none", how: { en: "read only; nothing on disk changes", zh: "只读，不改动磁盘" } };
+
+function pushSlots(x: Ctx): Record<string, Slot> {
+  const branch = x.branch!;
+  return { branch: [c(branch.value)], remote: branch.remote ?? "the remote" };
+}
+
+/** The deleted paths as an object phrase: one name, n same-named folders, n build-output folders, n items. */
+function deletedObject(x: Ctx, lang: Lang): Segment[] {
+  const list = x.deleted;
+  const first = list[0];
+  const dirs = list.every((item) => item.isDir === true);
+  const files = list.every((item) => item.isDir === false);
+  if (list.length === 1) {
+    if (dirs && BUILD_OUTPUT.has(first.name)) return lang === "en" ? [t("build output "), c(`${first.name}/`)] : [t("编译产物 "), c(`${first.name}/`)];
+    const noun = dirs ? { en: "folder ", zh: "文件夹 " } : files ? { en: "file ", zh: "文件 " } : { en: "", zh: "" };
+    return [t(noun[lang]), c(dirs ? `${first.name}/` : first.name)];
+  }
+  const sameName = list.every((item) => item.name === first.name);
+  if (sameName && BUILD_OUTPUT.has(first.name)) {
+    const holders = commonPlace(list.map((item) => item.place)).id === "worktree" ? { en: "worktrees", zh: "个 worktree " } : { en: "folders", zh: "个文件夹" };
+    return lang === "en" ? [t(`build output of ${list.length} ${holders.en}`)] : [t(`${list.length} ${holders.zh}的编译产物`)];
+  }
+  if (sameName) return lang === "en" ? [t(`${list.length} `), c(`${first.name}${dirs ? "/" : ""}`), t(dirs ? " folders" : " items")] : [t(`${list.length} 个 `), c(`${first.name}${dirs ? "/" : ""}`), t(dirs ? " 文件夹" : " 项")];
+  const noun = dirs ? { en: "folders", zh: "个文件夹" } : files ? { en: "files", zh: "个文件" } : { en: "items", zh: "项" };
+  return [t(lang === "en" ? `${list.length} ${noun.en}` : `${list.length} ${noun.zh}`)];
+}
+
+/** What a file tool does to its path, by tool (else by capability). */
+const FILE_VERBS: Readonly<Record<string, { file: Words; folder: Words }>> = {
+  read: { file: { en: "Read file", zh: "读取文件" }, folder: { en: "Read folder", zh: "读取文件夹" } },
+  ls: { file: { en: "List", zh: "列出" }, folder: { en: "List folder", zh: "列出文件夹" } },
+  find: { file: { en: "Search", zh: "查找" }, folder: { en: "Search folder", zh: "查找文件夹" } },
+  grep: { file: { en: "Search file", zh: "搜索文件" }, folder: { en: "Search folder", zh: "搜索文件夹" } },
+  request_permission: { file: { en: "Access", zh: "访问" }, folder: { en: "Access folder", zh: "访问文件夹" } },
+};
+
+function readVerb(x: Ctx): Words {
+  const row = FILE_VERBS[x.facts.tool] ?? FILE_VERBS.read;
+  return x.paths[0]?.isDir === true ? row.folder : row.file;
+}
+
+/** The object of a file request: the first path's name, with "and N more". */
+function pathObject(x: Ctx, lang: Lang): Segment[] {
+  const first = x.paths[0];
+  if (!first) return [];
+  const more = x.paths.length - 1;
+  return [c(first.isDir ? `${first.name}/` : first.name), t(more > 0 ? (lang === "en" ? ` and ${more} more` : ` 等 ${x.paths.length} 项`) : "")];
+}
+
+const writes = (x: Ctx) => x.facts.kind === "access" && x.facts.capability === "write";
+const sensitive = (x: Ctx) => (x.facts.paths ?? []).some((item) => item.zone === "sensitive");
+
+export const ACTIONS: readonly ActionRow[] = [
+  {
+    id: "send-secret",
+    when: (x) => x.facts.secret !== undefined,
+    title: (x) =>
+      x.facts.secret!.host
+        ? { en: "Send credentials file {secret} to {host}", zh: "将凭据文件 {secret} 发送至 {host}" }
+        : { en: "Send credentials file {secret} off this machine", zh: "将凭据文件 {secret} 发送出本机" },
+    effect: (x) =>
+      x.facts.secret!.host
+        ? { en: "The contents of {secret} reach {host}", zh: "{secret} 的内容将到达 {host}" }
+        : { en: "The contents of {secret} leave this machine through {sink}", zh: "{secret} 的内容将经由 {sink} 离开本机" },
+    undo: IRRECALLABLE,
+    slots: (x) => ({ secret: [c(x.facts.secret!.name)], host: x.facts.secret!.host ?? "", sink: [c(x.facts.secret!.sink ?? "")] }),
+  },
+  {
+    id: "delete-remote-branch",
+    when: (x) => x.remoteDelete !== undefined,
+    title: { en: "Delete remote branch {branch} on {remote}", zh: "删除 {remote} 上的远程分支 {branch}" },
+    effect: { en: "Removes the branch for everyone who uses {remote}", zh: "所有使用 {remote} 的人都将失去该分支" },
+    undo: { level: "recoverable", how: { en: "push the branch again from a local copy", zh: "从本地副本重新推送该分支" } },
+    slots: (x) => ({ branch: [c(x.remoteDelete!.value)], remote: x.remoteDelete!.remote ?? "the remote" }),
+  },
+  {
+    id: "force-push",
+    when: (x) => x.branch !== undefined && x.grades.includes("force-push"),
+    header: PUBLISH,
+    title: { en: "Force-push to {remote} {branch} branch", zh: "强制推送至 {remote} 的 {branch} 分支" },
+    effect: { en: "Replaces {branch} on {remote}; commits missing from this push are dropped from it", zh: "替换 {remote} 上的 {branch}；本次推送中没有的提交将从该分支移除" },
+    undo: { level: "irreversible", how: { en: "overwritten commits may be lost", zh: "被覆盖的提交可能丢失" } },
+    slots: (x) => pushSlots(x),
+  },
+  {
+    id: "push-default",
+    when: (x) => x.branch !== undefined && (x.grades.includes("push-default") || /^(main|master)$/.test(x.branch.value)),
+    header: PUBLISH,
+    title: { en: "Push commits to {remote} {branch} branch", zh: "推送提交至 {remote} 的 {branch} 分支" },
+    effect: { en: "Updates {branch} on {remote} for everyone with access; may start CI or a deployment", zh: "为所有有权限的人更新 {remote} 上的 {branch}；可能触发 CI 或部署" },
+    undo: { level: "recoverable", how: { en: "revert with a new commit", zh: "通过新的提交回退" } },
+    slots: (x) => pushSlots(x),
+  },
+  {
+    id: "push-branch",
+    when: (x) => x.branch !== undefined,
+    header: PUBLISH,
+    title: { en: "Push commits to {remote} {branch} branch", zh: "推送提交至 {remote} 的 {branch} 分支" },
+    effect: { en: "Updates {branch} on {remote}, visible to everyone with access", zh: "更新 {remote} 上的 {branch}，所有有权限的人可见" },
+    undo: { level: "reversible", how: { en: "delete or reset the remote branch", zh: "删除或重置该远程分支" } },
+    slots: (x) => pushSlots(x),
+  },
+  {
+    id: "tag",
+    when: (x) => x.grades.includes("tag") || x.facts.targets.some((target) => target.kind === "tag" && target.action === "push"),
+    header: PUBLISH,
+    title: { en: "Push tag {tag}", zh: "推送标签 {tag}" },
+    effect: { en: "Publishes the tag; a release workflow may start from it", zh: "发布该标签；可能由此触发发布流程" },
+    undo: { level: "irreversible", how: { en: "anything it started has run", zh: "已触发的流程无法撤回" } },
+    slots: (x) => ({ tag: [c(x.facts.targets.find((target) => target.kind === "tag")?.value ?? "")] }),
+  },
+  {
+    id: "release",
+    when: (x) => x.grades.includes("release") || x.grades.includes("deploy"),
+    header: PUBLISH,
+    title: (x) => (x.grades.includes("release") ? { en: "Publish a release", zh: "发布版本" } : { en: "Deploy", zh: "部署" }),
+    effect: { en: "Makes this version available to its users", zh: "向用户提供此版本" },
+    undo: (x) => (x.grades.includes("release") ? { level: "irreversible", how: { en: "a published version stays published", zh: "已发布的版本无法收回" } } : { level: "recoverable", how: { en: "deploy the previous version", zh: "重新部署上一版本" } }),
+  },
+  {
+    id: "delete-paths",
+    when: (x) => x.deleted.length > 0,
+    title: { en: "Delete {object}", zh: "删除{object}" },
+    effect: (x) =>
+      x.deleted.every((item) => BUILD_OUTPUT.has(item.name))
+        ? { en: "Removes build output from disk; the next build makes it again", zh: "从磁盘删除编译产物；下次编译时会重新生成" }
+        : x.deleted.length === 1
+          ? { en: "Removes it from disk", zh: "从磁盘删除" }
+          : { en: "Removes {count} items from disk", zh: "从磁盘删除 {count} 项" },
+    undo: (x) =>
+      x.deleted.every((item) => BUILD_OUTPUT.has(item.name))
+        ? { level: "recoverable", how: { en: "the next build makes it again", zh: "下次编译会重新生成" } }
+        : x.facts.undoable === true
+          ? { level: "recoverable" }
+          : { level: "irreversible", how: { en: "no copy is kept", zh: "不保留副本" } },
+    // Chinese runs the verb into its object, with a space only before a number or a name in the code face.
+    slots: (x, lang) => {
+      const object = deletedObject(x, lang);
+      const spaced = lang === "zh" && (object[0]?.code === true || /^\d/.test(object[0]?.text ?? ""));
+      return { object: spaced ? [t(" "), ...object] : object, count: String(x.deleted.length) };
+    },
+  },
+  {
+    id: "permission-system",
+    when: (x) => x.category === "permission-system",
+    title: { en: "Change permission settings file {name}", zh: "修改权限设置文件 {name}" },
+    effect: { en: "Changes what agents may do without asking", zh: "改变 agent 无需询问即可执行的操作" },
+    undo: { level: "reversible", how: { en: "restore the previous file", zh: "恢复原文件" } },
+    slots: (x) => ({ name: [c(x.facts.targets.find((target) => target.mark === "permission-system")?.value.split("/").at(-1) ?? x.paths[0]?.name ?? "")] }),
+  },
+  {
+    id: "read-sensitive",
+    when: (x) => x.facts.kind === "access" && !writes(x) && sensitive(x),
+    title: (x) => (x.paths[0]?.isDir === true ? { en: `${readVerb(x).en} {object} (sensitive)`, zh: `${readVerb(x).zh} {object}（敏感）` } : { en: "Read credentials file {object}", zh: "读取凭据文件 {object}" }),
+    effect: { en: "The contents are sent to the model provider", zh: "内容将发送给模型服务商" },
+    undo: { level: "irreversible", how: { en: "the contents leave this machine once read", zh: "内容一经读取即离开本机" } },
+    slots: (x, lang) => ({ object: pathObject(x, lang) }),
+  },
+  {
+    id: "write-sensitive",
+    when: (x) => writes(x) && sensitive(x),
+    title: { en: "Write credentials file {object}", zh: "写入凭据文件 {object}" },
+    effect: { en: "Changes the stored credentials", zh: "改变已保存的凭据" },
+    undo: { level: "irreversible", how: { en: "the previous contents are replaced", zh: "原内容将被替换" } },
+    slots: (x, lang) => ({ object: pathObject(x, lang) }),
+  },
+  {
+    id: "create-file",
+    when: (x) => writes(x) && x.paths.length > 0 && (x.facts.paths ?? []).every((item) => item.exists === false),
+    title: { en: "Create file {place}", zh: "{place}创建文件" },
+    effect: { en: "Adds a new file {object}", zh: "新增文件 {object}" },
+    undo: { level: "reversible", how: { en: "delete the new file", zh: "删除新文件" } },
+    slots: (x, lang) => ({ place: commonPlace(x.paths.map((item) => item.place)).in[lang], object: pathObject(x, lang) }),
+  },
+  {
+    id: "modify-file",
+    when: (x) => writes(x),
+    title: { en: "Modify file {object} {place}", zh: "{place}修改文件 {object}" },
+    effect: (x) => (x.facts.diff ? { en: "Changes the file as shown in Details", zh: "按详情中所示修改该文件" } : { en: "Replaces the file's contents", zh: "替换该文件的内容" }),
+    undo: (x) => (x.facts.diff ? { level: "reversible", how: { en: "apply the change in Details in reverse", zh: "反向应用详情中的改动" } } : { level: "irreversible", how: { en: "the previous contents are not kept", zh: "不保留原内容" } }),
+    slots: (x, lang) => ({ place: commonPlace(x.paths.map((item) => item.place)).in[lang], object: pathObject(x, lang) }),
+  },
+  {
+    id: "read-outside",
+    when: (x) => x.facts.kind === "access",
+    title: (x) => ({ en: `${readVerb(x).en} {object} {place}`, zh: `{place}${readVerb(x).zh} {object}` }),
+    effect: { en: "The contents are sent to the model provider", zh: "内容将发送给模型服务商" },
+    undo: READ_ONLY,
+    slots: (x, lang) => ({ place: commonPlace(x.paths.map((item) => item.place)).in[lang], object: pathObject(x, lang) }),
+  },
+  {
+    id: "reach-site",
+    when: (x) => x.facts.kind === "network" && x.facts.domain !== undefined,
+    title: { en: "Connect to {domain}", zh: "连接 {domain}" },
+    effect: { en: "Commands may send data to and receive data from {domain}", zh: "命令可向 {domain} 发送和接收数据" },
+    undo: { level: "none", how: { en: "nothing on this machine changes", zh: "不改动本机" } },
+    slots: (x) => ({ domain: x.facts.domain! }),
+  },
+  {
+    id: "tool",
+    when: (x) => x.facts.kind === "tool",
+    title: (x) => ({ en: x.facts.toolRow?.en ?? TOOL_DEFAULT.en, zh: x.facts.toolRow?.zh ?? TOOL_DEFAULT.zh }),
+    effect: (x) => x.facts.toolRow?.effect ?? TOOL_DEFAULT.effect,
+    undo: (x) => x.facts.toolRow?.undo ?? TOOL_DEFAULT.undo,
+    slots: (x) => ({ tool: [c(x.facts.tool)] }),
+  },
+  {
+    id: "package-command",
+    when: (x) => x.command !== undefined,
+    title: (x) => x.command!.title,
+    effect: (x) => x.command!.effect,
+    undo: (x) => x.command!.undo,
+    slots: (x) => ({ program: x.command!.program }),
+  },
+  {
+    id: "run-command",
+    when: () => true,
+    title: { en: "Run {program} outside the sandbox", zh: "在沙盒外运行 {program}" },
+    effect: { en: "Runs with your account's files, keys and network", zh: "以你的账户运行，可访问你的文件、密钥和网络" },
+    undo: { level: "depends", how: { en: "see Details", zh: "见详情" } },
+    slots: (x) => ({ program: [c(programOf(x.facts) ?? x.facts.tool)] }),
+  },
+];
 
 const DIRECTORY_MOVES: ReadonlySet<string> = new Set(["cd", "pushd", "popd"]);
 
@@ -214,308 +651,201 @@ function acting(facts: CardFacts): string[] {
   return (facts.commands ?? []).filter((text) => !DIRECTORY_MOVES.has(text.trim().split(/\s+/)[0] ?? ""));
 }
 
-/** What a file tool does to a path, by tool (else by capability). */
-const FILE_VERBS: Readonly<Record<string, Words>> = {
-  read: { en: "Read", zh: "读取" },
-  ls: { en: "List", zh: "列出" },
-  find: { en: "Search", zh: "查找" },
-  grep: { en: "Search", zh: "搜索" },
-  request_permission: { en: "Access", zh: "访问" },
-  write: { en: "Write", zh: "写入" },
-};
-
-/** Folders, files, or both (or unknown). */
-function pathNoun(targets: readonly CardTarget[]): "folder" | "file" | "item" {
-  if (targets.length && targets.every((target) => target.isDir === true)) return "folder";
-  if (targets.length && targets.every((target) => target.isDir === false)) return "file";
-  return "item";
+/** A command's short name: its program, and its subcommand when the next word is one (no options, no paths). */
+function programOf(facts: CardFacts): string | undefined {
+  const first = acting(facts)[0] ?? facts.command;
+  if (!first) return undefined;
+  const words = first.trim().split(/\s+/).filter((word) => !/^[A-Z_][A-Z0-9_]*=/.test(word));
+  const program = (words[0] ?? "").split("/").at(-1) ?? "";
+  const sub = words[1];
+  return capped(sub && /^[a-z][a-z0-9-]*$/.test(sub) ? `${program} ${sub}` : program, 40);
 }
 
-const NOUNS = {
-  one: { folder: { en: "This folder is", zh: "这个文件夹" }, file: { en: "This file is", zh: "这个文件" }, item: { en: "This item is", zh: "这一项" } },
-  many: { folder: { en: "These folders are", zh: "这些文件夹" }, file: { en: "These files are", zh: "这些文件" }, item: { en: "These items are", zh: "这些项" } },
-  count: { folder: { en: "folders", zh: "个文件夹" }, file: { en: "files", zh: "个文件" }, item: { en: "items", zh: "项" } },
+function commandRow(facts: CardFacts): (CommandRow & { program: string }) | undefined {
+  if (facts.kind !== "escalate") return undefined;
+  for (const text of acting(facts)) {
+    const words = text.trim().split(/\s+/).filter((word) => !/^[A-Z_][A-Z0-9_]*=/.test(word)).join(" ");
+    const row = COMMAND_ROWS.find((item) => item.match.test(words));
+    if (row) return { ...row, program: words.split(/\s+/)[0] };
+  }
+  return undefined;
+}
+
+// --- The fixed fields ---------------------------------------------------------------------
+
+const FIELD_LABELS = {
+  requester: { en: "Requested by: ", zh: "请求方：" },
+  target: { en: "Target: ", zh: "对象：" },
+  purpose: { en: "Purpose: ", zh: "用途：" },
+  effect: { en: "Effect: ", zh: "影响：" },
+  undo: { en: "Reversibility: ", zh: "可撤销性：" },
+  required: { en: "Approval required: ", zh: "需确认原因：" },
+  cwd: { en: "Working directory: ", zh: "工作目录：" },
+  lasting: { en: "Lasting approval: ", zh: "持续授权：" },
+  note: { en: "Reviewer note: ", zh: "审核模型意见：" },
 } as const;
 
-/** The deepest folder holding every path (by `/` components of their parents). */
-function commonParent(paths: readonly string[]): string {
-  const parents = paths.map((path) => path.split("/").slice(0, -1));
-  const first = parents[0] ?? [];
-  let n = 0;
-  while (n < first.length && parents.every((parts) => parts[n] === first[n])) n++;
-  const common = first.slice(0, n).join("/");
-  return common === "" && first[0] === "" && n > 0 ? "/" : common;
-}
-
-type Facts = CardFacts & { targets: CardTarget[] };
-
-/** What the title rows read. */
-interface TitleContext {
-  facts: Facts;
-  category: string;
-  deleted: CardTarget[];
-}
-
-const TITLES: readonly { when: (x: TitleContext) => boolean; en: (x: TitleContext) => Segment[]; zh: (x: TitleContext) => Segment[] }[] = [
-  {
-    when: (x) => x.category === "leaves-machine" && x.facts.secret?.host !== undefined,
-    en: (x) => [t("Send "), c(x.facts.secret!.name), t(` to ${x.facts.secret!.host}`)],
-    zh: (x) => [t("把 "), c(x.facts.secret!.name), t(` 发到 ${x.facts.secret!.host}`)],
-  },
-  {
-    when: (x) => x.category === "leaves-machine" && x.facts.secret?.sink !== undefined,
-    en: (x) => [t("Send "), c(x.facts.secret!.name), t(" off this machine with "), c(x.facts.secret!.sink!)],
-    zh: (x) => [t("用 "), c(x.facts.secret!.sink!), t(" 把 "), c(x.facts.secret!.name), t(" 发出本机")],
-  },
-  {
-    when: (x) => remoteBranch(x) !== undefined,
-    en: (x) => [t("Delete the remote branch "), c(remoteBranch(x)!.value), t(` on ${remoteBranch(x)!.remote}`)],
-    zh: (x) => [t("删除远程分支 "), c(remoteBranch(x)!.value), t(`（${remoteBranch(x)!.remote}）`)],
-  },
-  {
-    when: (x) => deletedPaths(x).length === 1,
-    en: (x) => [t("Delete "), c(deletedPaths(x)[0].value)],
-    zh: (x) => [t("删除 "), c(deletedPaths(x)[0].value)],
-  },
-  {
-    when: (x) => deletedPaths(x).length > 1 && commonParent(deletedPaths(x).map((target) => target.value)) !== "",
-    en: (x) => [t(`Delete ${deletedPaths(x).length} ${NOUNS.count[pathNoun(deletedPaths(x))].en} in `), c(commonParent(deletedPaths(x).map((target) => target.value)))],
-    zh: (x) => [t("删除 "), c(commonParent(deletedPaths(x).map((target) => target.value))), t(` 里的 ${deletedPaths(x).length} ${NOUNS.count[pathNoun(deletedPaths(x))].zh}`)],
-  },
-  {
-    when: (x) => x.category === "permission-system" && systemPath(x.facts) !== undefined,
-    en: (x) => [t("Change "), c(systemPath(x.facts)!)],
-    zh: (x) => [t("改动 "), c(systemPath(x.facts)!)],
-  },
-  {
-    when: (x) => x.facts.kind === "network" && x.facts.domain !== undefined,
-    en: (x) => [t(`Reach ${x.facts.domain}`)],
-    zh: (x) => [t(`连接 ${x.facts.domain}`)],
-  },
-  {
-    when: (x) => x.facts.kind === "access" && (x.facts.paths?.length ?? 0) > 0,
-    en: (x) => [t(`${fileVerb(x.facts).en} `), c(x.facts.paths![0].path), t(x.facts.paths!.length > 1 ? ` and ${x.facts.paths!.length - 1} more` : "")],
-    zh: (x) => [t(`${fileVerb(x.facts).zh} `), c(x.facts.paths![0].path), t(x.facts.paths!.length > 1 ? ` 等 ${x.facts.paths!.length} 个路径` : "")],
-  },
-  {
-    when: (x) => x.facts.kind === "tool" && x.facts.toolRow !== undefined,
-    en: (x) => templated(x.facts.toolRow!.en),
-    zh: (x) => templated(x.facts.toolRow!.zh),
-  },
-  {
-    when: (x) => acting(x.facts).length > 0,
-    en: (x) => {
-      const commands = acting(x.facts);
-      const more = commands.length - 1;
-      return [t("Run "), c(capped(commands[0], 80)), t(more > 0 ? ` and ${more} more command${more === 1 ? "" : "s"} outside the sandbox` : " outside the sandbox")];
-    },
-    zh: (x) => {
-      const commands = acting(x.facts);
-      return [t("在沙盒外运行 "), c(capped(commands[0], 80)), t(commands.length > 1 ? ` 等 ${commands.length} 条命令` : "")];
-    },
-  },
-  {
-    when: () => true,
-    en: (x) => [t(x.facts.kind === "tool" ? "Use " : "Run "), c(capped(x.facts.kind === "tool" ? x.facts.tool : (x.facts.command ?? x.facts.tool), 80))],
-    zh: (x) => [t(x.facts.kind === "tool" ? "使用 " : "在沙盒外运行 "), c(capped(x.facts.kind === "tool" ? x.facts.tool : (x.facts.command ?? x.facts.tool), 80))],
-  },
-];
-
-function deletedPaths(x: TitleContext): CardTarget[] {
-  return x.deleted.filter((target) => target.kind === "path");
-}
-
-function remoteBranch(x: TitleContext): CardTarget | undefined {
-  return x.deleted.find((target) => target.kind === "branch" && target.remote !== undefined);
-}
-
-function systemPath(facts: Facts): string | undefined {
-  return facts.targets.find((target) => target.mark === "permission-system")?.value ?? (facts.kind === "access" ? facts.paths?.[0]?.path : undefined);
-}
-
-function fileVerb(facts: CardFacts): Words {
-  return FILE_VERBS[facts.tool] ?? (facts.capability === "write" ? FILE_VERBS.write : FILE_VERBS.read);
-}
-
-// --- §5.2 why -------------------------------------------------------------------------
-
-const ESCALATE_FACT: Record<Lang, Segment[]> = {
-  en: [t("Outside the sandbox it runs as you, with your files, keys and network.")],
-  zh: [t("沙盒外的命令以你的身份运行，能用到你的文件、密钥和网络。")],
+const HEADING: Words = { en: "Permission request", zh: "权限请求" };
+const DETAILS: Words = { en: "Details", zh: "详情" };
+const BODY_LABELS: Readonly<Record<CardFacts["kind"], Words>> = {
+  escalate: { en: "Command", zh: "命令" },
+  network: { en: "Command", zh: "命令" },
+  access: { en: "Path", zh: "路径" },
+  tool: { en: "Input", zh: "输入" },
 };
 
-const TOOL_FACT = (tool: string): Record<Lang, Segment[]> => ({
-  en: [c(tool), t(" comes from outside Cypher, so Cypher can't tell what it does.")],
-  zh: [c(tool), t(" 不是 Cypher 自带的工具，Cypher 看不出它会做什么。")],
-});
+const REQUESTER_FALLBACK: Words = { en: "Agent in this chat", zh: "本聊天中的 agent" };
 
-/** The fact sentence: the first row for the request's kind and fact category, else the kind's own. */
-const FACTS: readonly { kinds: readonly CardFacts["kind"][]; category: string; when?: (facts: Facts) => boolean; text: (facts: Facts, deleted: CardTarget[]) => Record<Lang, Segment[]> }[] = [
-  {
-    kinds: ["escalate"],
-    category: "leaves-machine",
-    when: (facts) => facts.secret !== undefined && (facts.secret.host !== undefined || facts.secret.sink !== undefined),
-    text: ({ secret }) => {
-      const { name, pattern, host, sink } = secret!;
-      const what = pattern ? { en: [c(name), t(" is a secret file (it matches "), c(pattern), t(")")], zh: [c(name), t(" 是密钥文件（匹配 "), c(pattern), t("）")] } : { en: [c(name), t(" is a secret")], zh: [c(name), t(" 是密钥")] };
-      return host
-        ? { en: [...what.en, t(`, and this command sends it to ${host}.`)], zh: [...what.zh, t(`，这条命令会把它发到 ${host}。`)] }
-        : { en: [...what.en, t(", and this command sends it off this machine with "), c(sink!), t(".")], zh: [...what.zh, t("，这条命令会用 "), c(sink!), t(" 把它发出本机。")] };
-    },
-  },
-  {
-    kinds: ["escalate"],
-    category: "deletes-outside",
-    when: (facts) => facts.targets.some((target) => target.kind === "path" && target.action === "delete"),
-    text: (facts, deleted) => {
-      const paths = deleted.filter((target) => target.kind === "path");
-      const many = paths.length > 1;
-      const noun = NOUNS[many ? "many" : "one"][pathNoun(paths)];
-      const lost = facts.undoable === false;
-      return {
-        en: [t(`${noun.en} outside the current project${lost ? `, and deleting ${many ? "them" : "it"} can't be undone` : ""}.`)],
-        zh: [t(`${noun.zh}不在当前项目里${lost ? "，删除后无法恢复" : ""}。`)],
-      };
-    },
-  },
-  {
-    kinds: ["escalate"],
-    category: "deletes-remote",
-    text: () => ({ en: [t("This changes something beyond this machine that others can see.")], zh: [t("这会改动本机以外、别人也能看到的内容。")] }),
-  },
-  {
-    kinds: ["escalate", "access", "tool"],
-    category: "permission-system",
-    text: (facts) => {
-      const path = systemPath(facts);
-      return path ? { en: [c(path), t(" is part of the permission system itself.")], zh: [c(path), t(" 属于权限系统本身。")] } : { en: [t("It changes the permission system itself.")], zh: [t("它会改动权限系统本身。")] };
-    },
-  },
-  {
-    kinds: ["network"],
-    category: "new-site",
-    text: (facts) => ({ en: [t(`${facts.domain} isn't on the list of sites commands may reach.`)], zh: [t(`${facts.domain} 不在允许连接的网站里。`)] }),
-  },
-  {
-    kinds: ["access"],
-    category: "sensitive-read",
-    text: (facts) => ({
-      en: [t("It matches the sensitive-file rule "), c(matchOf(facts)), t(", and what it reads goes to the model provider.")],
-      zh: [t("它匹配敏感文件规则 "), c(matchOf(facts)), t("，读到的内容会发给模型服务商。")],
-    }),
-  },
-  {
-    kinds: ["access"],
-    category: "sensitive-write",
-    text: (facts) => ({ en: [t("It matches the sensitive-file rule "), c(matchOf(facts)), t(".")], zh: [t("它匹配敏感文件规则 "), c(matchOf(facts)), t("。")] }),
-  },
-  {
-    kinds: ["access"],
-    category: "outside-read",
-    text: (facts) => ({ en: [c(firstPath(facts)), t(" is outside the project folders, and what it reads goes to the model provider.")], zh: [c(firstPath(facts)), t(" 不在项目文件夹里，读到的内容会发给模型服务商。")] }),
-  },
-  {
-    kinds: ["access"],
-    category: "outside-write",
-    text: (facts) => ({ en: [c(firstPath(facts)), t(" is outside the project folders.")], zh: [c(firstPath(facts)), t(" 不在项目文件夹里。")] }),
-  },
-  {
-    kinds: ["access"],
-    category: "runs-later",
-    text: (facts) => ({ en: [c(firstPath(facts)), t(" holds code that runs later by itself (it matches "), c(matchOf(facts)), t(").")], zh: [c(firstPath(facts)), t(" 里的代码之后会自动运行（匹配 "), c(matchOf(facts)), t("）。")] }),
-  },
-  {
-    kinds: ["access"],
-    category: "cypher-data",
-    text: (facts) => ({ en: [c(firstPath(facts)), t(" is the installed Cypher app's own data.")], zh: [c(firstPath(facts)), t(" 是已安装的 Cypher 自己的数据。")] }),
-  },
-];
+/** The purpose's source tags. */
+const PURPOSE_SOURCES = {
+  agent: { en: "stated by the agent", zh: "agent 说明" },
+  owner: { en: "from your request", zh: "依据你的请求" },
+  step: { en: "current step", zh: "当前步骤" },
+} as const;
+const NOT_STATED: Words = { en: "Not stated", zh: "未说明" };
 
-function firstPath(facts: CardFacts): string {
-  return facts.paths?.[0]?.path ?? "";
+const QUOTE_MAX = 80;
+
+function purposeField(facts: CardFacts, purpose: string | undefined, lang: Lang): Segment[] {
+  const tagged = (text: string, source: Words) => [t(text), l(lang === "en" ? ` (${source.en})` : `（${source.zh}）`)];
+  if (purpose) {
+    const reason = facts.reason?.trim();
+    return tagged(reason ? (lang === "en" ? `${purpose}; ${reason}` : `${purpose}；${reason}`) : purpose, PURPOSE_SOURCES.agent);
+  }
+  const consent = facts.owner?.consent;
+  if (consent?.quote.trim()) return tagged(lang === "en" ? `“${capped(consent.quote.trim().split("\n")[0], QUOTE_MAX)}”` : `「${capped(consent.quote.trim().split("\n")[0], QUOTE_MAX)}」`, PURPOSE_SOURCES.owner);
+  if (facts.step?.trim()) return tagged(capped(facts.step.trim(), PURPOSE_MAX), PURPOSE_SOURCES.step);
+  return [t(NOT_STATED[lang])];
 }
 
-function matchOf(facts: CardFacts): string {
-  return facts.paths?.find((item) => item.match)?.match ?? firstPath(facts);
+/** A size in the largest unit that keeps it at least 1 ("about 37 GB"). */
+function sizeText(bytes: number, lang: Lang): string {
+  const units = ["bytes", "KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
+  }
+  const shown = value >= 10 || unit === 0 ? Math.round(value).toString() : value.toFixed(1);
+  return lang === "en" ? `about ${shown} ${units[unit]}` : `约 ${shown} ${units[unit]}`;
 }
 
-function factSentence(facts: Facts, category: string, deleted: CardTarget[]): Record<Lang, Segment[]> {
-  const row = FACTS.find((item) => item.kinds.includes(facts.kind) && item.category === category && (item.when?.(facts) ?? true));
-  if (row) return row.text(facts, deleted);
-  if (facts.kind === "tool") return facts.toolRow?.why ? { en: templated(facts.toolRow.why.en), zh: templated(facts.toolRow.why.zh) } : TOOL_FACT(facts.tool);
-  if (facts.kind === "network") return FACTS.find((item) => item.category === "new-site")!.text(facts, deleted);
-  if (facts.kind === "access") return FACTS.find((item) => item.kinds.includes("access") && item.category === requestCategory(facts))!.text(facts, deleted);
-  return ESCALATE_FACT;
+function targetField(x: Ctx, lang: Lang): Segment[] {
+  const { facts } = x;
+  const sep = t(" · ");
+  if (facts.secret) {
+    const file = x.paths[0];
+    const where = file ? [sep, t(file.place.label[lang])] : [];
+    const host = facts.secret.host ? [t(lang === "en" ? `; destination ${facts.secret.host}` : `；目标 ${facts.secret.host}`)] : [];
+    return [c(facts.secret.name), ...where, ...host];
+  }
+  const branch = x.remoteDelete ?? x.branch;
+  if (branch) {
+    const commits = branch.commits !== undefined ? (lang === "en" ? ` (${branch.commits} commit${branch.commits === 1 ? "" : "s"})` : `（${branch.commits} 个提交）`) : "";
+    const remote = branch.remote ?? (lang === "en" ? "remote" : "远程");
+    return lang === "en" ? [c(`${remote}/${branch.value}`), t(`${commits} · remote branch`)] : [c(`${remote}/${branch.value}`), t(`${commits} · 远程分支`)];
+  }
+  const list = x.deleted.length ? x.deleted : x.paths;
+  if (list.length) {
+    const place = commonPlace(list.map((item) => item.place)).label[lang];
+    const sizes = list.map((item) => item.size);
+    const size = sizes.every((value) => value !== undefined) ? `${lang === "en" ? ", " : "，"}${sizeText(sizes.reduce<number>((sum, value) => sum + (value ?? 0), 0), lang)}` : "";
+    if (list.length === 1) return [c(list[0].isDir ? `${list[0].name}/` : list[0].name), t(`${size}`), sep, t(place)];
+    const first = list[0];
+    const dirs = list.every((item) => item.isDir === true);
+    if (list.every((item) => item.name === first.name))
+      return lang === "en" ? [t(`${list.length} `), c(`${first.name}${dirs ? "/" : ""}`), t(`${dirs ? " folders" : " items"}${size}`), sep, t(place)] : [t(`${list.length} 个 `), c(`${first.name}${dirs ? "/" : ""}`), t(`${dirs ? " 文件夹" : " 项"}${size}`), sep, t(place)];
+    return [t(lang === "en" ? `${list.length} ${dirs ? "folders" : "items"}${size}` : `${list.length} ${dirs ? "个文件夹" : "项"}${size}`), sep, t(place)];
+  }
+  const host = facts.targets.find((target) => target.kind === "host");
+  if (facts.kind === "network" && facts.domain) return [c(facts.domain), sep, t(lang === "en" ? "network host" : "网络主机")];
+  if (facts.kind === "tool") return host ? [c(host.value), sep, t(lang === "en" ? `via ${facts.tool}` : `经由 ${facts.tool}`)] : [c(facts.tool), sep, t(lang === "en" ? "external tool" : "外部工具")];
+  if (host) return [c(host.value), sep, t(lang === "en" ? "network host" : "网络主机")];
+  const program = programOf(facts) ?? facts.tool;
+  const cwd = facts.cwd ? baseName(facts.cwd) : undefined;
+  return cwd ? [c(program), t(lang === "en" ? ` in ${cwd}/` : `，位于 ${cwd}/`)] : [c(program)];
 }
 
-/** The reason sentence, by floor row, else by how the review went (§5.2). */
-const FLOOR_REASONS: Readonly<Record<string, Words>> = {
-  "secret-off-machine": { en: "This is a floor rule: it is never approved automatically.", zh: "这条属于底线规则，不会自动放行。" },
-  "permission-system": { en: "This is a floor rule: it is never approved automatically.", zh: "这条属于底线规则，不会自动放行。" },
-  "owner-rule": { en: "Your rules say to ask about this kind of request every time; it is never approved automatically.", zh: "按你的规则，这类请求每次都先问你，不会自动放行。" },
-  "owner-denied": { en: "You denied a request like it in this chat and haven't asked for it since, so it is never approved automatically.", zh: "你在这个聊天里拒绝过类似的请求，之后没再要求，所以不会自动放行。" },
-  "other-task": { en: "It touches another chat's or task's work that your words don't name, so it is never approved automatically.", zh: "它动到别的聊天或任务的东西，你的话里没有提到，所以不会自动放行。" },
+// --- The rule that made it ask ----------------------------------------------------------
+
+/** By floor row (the floor holds it whatever the reviewing model would say). */
+export const REQUIRED_FLOOR: Readonly<Record<string, Words>> = {
+  "secret-off-machine": { en: "A credentials file would leave this machine; this is never approved automatically.", zh: "凭据文件将离开本机；此类请求从不自动批准。" },
+  "permission-system": { en: "Changes to the permission system are never approved automatically.", zh: "对权限系统的修改从不自动批准。" },
+  "owner-rule": { en: "A rule you set requires confirmation for this kind of request.", zh: "你设置的规则要求此类请求须经确认。" },
+  "owner-denied": { en: "A similar request was denied earlier in this chat.", zh: "本聊天中此前已拒绝过类似请求。" },
+  "other-task": { en: "It affects another chat's or task's resources; this is never approved automatically.", zh: "涉及其他聊天或任务的资源；此类请求从不自动批准。" },
 };
 
-const REVIEW_REASONS: Readonly<Record<string, Words>> = {
-  unavailable: { en: "The reviewing model couldn't decide this time, so you decide.", zh: "判断模型这次没能给出结论，所以由你决定。" },
-  paused: { en: "Automatic review is paused, so you decide.", zh: "自动审核已暂停，所以由你决定。" },
-  // Why no reviewing model decided (`review.cause`, fixes 2026-12 item 3): a failure is no indecision.
-  "unavailable:none": { en: "No working reviewing model is set up here, so you decide.", zh: "这里没有可用的判断模型，所以由你决定。" },
-  "unavailable:auth": { en: "The reviewing model couldn't sign in or is out of quota, so you decide.", zh: "判断模型无法登录或额度已用完，所以由你决定。" },
-  "unavailable:timeout": { en: "The reviewing model didn't answer in time, so you decide.", zh: "判断模型没有及时回应，所以由你决定。" },
-  "unavailable:error": { en: "The reviewing model failed with an error, so you decide.", zh: "判断模型出错了，所以由你决定。" },
-  "unavailable:unreadable": { en: "The reviewing model's answer couldn't be read, so you decide.", zh: "判断模型的回答无法读取，所以由你决定。" },
+/** By how the review went, `state:cause` first (fixes 2026-12 item 3: a broken reviewer is named as such). */
+export const REQUIRED_REVIEW: Readonly<Record<string, Words>> = {
+  unavailable: { en: "Automatic review unavailable (the reviewing model gave no decision).", zh: "自动审核不可用（审核模型未给出结论）。" },
+  "unavailable:none": { en: "Automatic review unavailable (no working reviewing model is configured).", zh: "自动审核不可用（未配置可用的审核模型）。" },
+  "unavailable:auth": { en: "Automatic review unavailable (the reviewing model cannot sign in or is out of quota).", zh: "自动审核不可用（审核模型无法登录或额度已用尽）。" },
+  "unavailable:timeout": { en: "Automatic review unavailable (the reviewing model did not respond in time).", zh: "自动审核不可用（审核模型未在时限内响应）。" },
+  "unavailable:error": { en: "Automatic review unavailable (the reviewing model returned an error).", zh: "自动审核不可用（审核模型返回错误）。" },
+  "unavailable:unreadable": { en: "Automatic review unavailable (the reviewing model's answer could not be read).", zh: "自动审核不可用（无法解析审核模型的回答）。" },
+  paused: { en: "Automatic review is paused.", zh: "自动审核已暂停。" },
 };
 
-/** The causes `REVIEW_REASONS` has a row for: what a producer may put in `review.cause`. */
+/** The causes `REQUIRED_REVIEW` has a row for: what a producer may put in `review.cause`. */
 export const REVIEW_CAUSES = ["none", "auth", "timeout", "error", "unreadable"] as const;
 
-const JUDGE_LABEL: Words = { en: "The reviewing model says: ", zh: "判断模型说：" };
+/** By the concern the reviewing model asked with (judge.ts `CONCERN_TABLE`). */
+export const REQUIRED_CONCERN: Readonly<Record<Concern, Words>> = {
+  retracted: { en: "you withdrew or postponed this request", zh: "你已撤回或推迟此请求" },
+  "other-target": { en: "its target differs from the one you named", zh: "其对象与你指定的不同" },
+  "not-owner": { en: "the request does not come from you", zh: "该请求并非来自你" },
+  "other-task": { en: "it affects another chat's or task's resources", zh: "涉及其他聊天或任务的资源" },
+  "destroys-data": { en: "it deletes or overwrites data outside this task", zh: "会删除或覆盖本任务以外的数据" },
+  "outside-audience": { en: "it publishes or sends something beyond this machine", zh: "会向本机以外发布或发送内容" },
+  "installed-app": { en: "it reads the installed Cypher app's private data", zh: "会读取已安装 Cypher 的私有数据" },
+  secret: { en: "it reads or uses a credentials file you did not mention", zh: "会读取或使用你未提及的凭据文件" },
+  "opaque-code": { en: "it runs code Cypher cannot read", zh: "会运行 Cypher 无法解析的代码" },
+  "system-change": { en: "it changes this machine beyond this task", zh: "会改动本任务以外的系统设置" },
+};
 
-function reasonSentence(facts: CardFacts, note: string | undefined): Record<Lang, Segment[]> {
-  const floor = FLOOR_REASONS[facts.floor?.id ?? ""];
-  if (floor) return { en: [t(floor.en)], zh: [t(floor.zh)] };
-  const review = REVIEW_REASONS[`${facts.review?.state ?? ""}:${facts.review?.cause ?? ""}`] ?? REVIEW_REASONS[facts.review?.state ?? ""];
-  if (review) return { en: [t(review.en)], zh: [t(review.zh)] };
-  if (note) return { en: [l(JUDGE_LABEL.en), t(note)], zh: [l(JUDGE_LABEL.zh), t(note)] };
-  return { en: [t(REVIEW_REASONS.unavailable.en)], zh: [t(REVIEW_REASONS.unavailable.zh)] };
+const FLAGGED: Words = { en: "The reviewing model flagged it: ", zh: "审核模型指出：" };
+const ASKED: Words = { en: "The reviewing model asked for confirmation.", zh: "审核模型要求确认。" };
+const NO_RULE: Words = { en: "No rule allows this request automatically.", zh: "没有规则自动允许此请求。" };
+
+function requiredText(facts: CardFacts, lang: Lang): string {
+  const floor = REQUIRED_FLOOR[facts.floor?.id ?? ""];
+  if (floor) return floor[lang];
+  const state = facts.review?.state ?? "";
+  const review = REQUIRED_REVIEW[`${state}:${facts.review?.cause ?? ""}`] ?? REQUIRED_REVIEW[state];
+  if (review) return review[lang];
+  if (state === "asked") {
+    const concern = facts.review?.concern;
+    const row = concern && (CONCERNS as readonly string[]).includes(concern) ? REQUIRED_CONCERN[concern as Concern] : undefined;
+    return row ? `${FLAGGED[lang]}${row[lang]}${lang === "en" ? "." : "。"}` : ASKED[lang];
+  }
+  return NO_RULE[lang];
 }
 
-// --- §5.3 relation, §5.4 fold, §5.5 details -----------------------------------------
+// --- Details --------------------------------------------------------------------------------
 
-const LABELS = {
-  why: { en: "Why it asks: ", zh: "为什么问你：" },
-  purpose: { en: "The agent says it's for: ", zh: "agent 说用途：" },
-  owner: { en: "Your request: ", zh: "你的要求：" },
-} as const;
-
-const FOLDS: Readonly<Record<CardFacts["kind"], Words>> = {
-  escalate: { en: "Full command", zh: "完整命令" },
-  network: { en: "Full command", zh: "完整命令" },
-  access: { en: "Full path", zh: "完整路径" },
-  tool: { en: "Full input", zh: "完整输入" },
+/** What the lasting option would allow, by scope: the words after the pattern. */
+const SCOPES: Readonly<Record<CardLasting["scope"], Words>> = {
+  project: { en: "in this project", zh: "在本项目内" },
+  task: { en: "until your next message", zh: "在你发出下一条消息之前" },
+  chat: { en: "in this chat", zh: "在本聊天中" },
+  always: { en: "everywhere, from now on", zh: "此后在所有位置" },
 };
 
-/** What the broadest kept option would allow (§5.4): the words before and after the pattern. */
-const SCOPES: Readonly<Record<CardLasting["scope"], { en: [string, string]; zh: [string, string] }>> = {
-  project: { en: ["would keep allowing ", " in this project"], zh: ["会在这个项目里一直允许 ", ""] },
-  task: { en: ["would allow ", " until your next message"], zh: ["会在你下一条消息前允许 ", ""] },
-  chat: { en: ["would allow ", " in this chat"], zh: ["会在这个聊天里允许 ", ""] },
-  always: { en: ["would always allow ", ""], zh: ["会一直允许 ", ""] },
-};
+const NOT_OFFERED: Words = { en: "Not offered", zh: "不提供" };
+const EVERY_CALL: Words = { en: "Not offered (this request is confirmed every time)", zh: "不提供（此类请求每次都须确认）" };
 
-const EVERY_CALL: Words = { en: "asks every time", zh: "每次都会问你" };
-
-function fold(facts: CardFacts, lang: Lang): Segment[] {
-  const title = FOLDS[facts.kind][lang];
-  if (facts.asksEveryCall) return [t(`${title} · ${EVERY_CALL[lang]}`)];
+function lastingRow(facts: CardFacts, lang: Lang): Segment[] {
+  if (facts.asksEveryCall) return [t(EVERY_CALL[lang])];
   const lasting = facts.lasting;
-  if (!lasting || lasting.patterns.length === 0) return [t(title)];
-  const [before, after] = SCOPES[lasting.scope][lang];
+  if (!lasting || lasting.patterns.length === 0) return [t(NOT_OFFERED[lang])];
   const more = lasting.patterns.length - 1;
   const extra = more > 0 ? (lang === "en" ? ` and ${more} more` : ` 等 ${lasting.patterns.length} 条`) : "";
-  return [t(`${title} · ${lasting.option} ${before}`), c(capped(lasting.patterns[0], 60)), t(`${extra}${after}`)];
+  return lang === "en"
+    ? [t(`“${lasting.option}” allows `), c(capped(lasting.patterns[0], 60)), t(`${extra} ${SCOPES[lasting.scope].en}`)]
+    : [t(`选择“${lasting.option}”将${SCOPES[lasting.scope].zh}允许 `), c(capped(lasting.patterns[0], 60)), t(extra)];
 }
 
 /** The language the owner writes in (§5.6): Chinese when their latest words have at least two Han characters and more than Latin words. */
@@ -572,29 +902,68 @@ function marked(body: string, targets: readonly CardTarget[]): Segment[] {
 // --- The card -------------------------------------------------------------------------
 
 const PURPOSE_MAX = 200;
-const QUOTE_MAX = 60;
 const NOTE_MAX = 400;
+
+/** What the action rows read, from the facts. */
+function context(facts: Facts, category: string): Ctx {
+  const fromPaths: PathInfo[] = (facts.paths ?? []).map((item) => {
+    const target = facts.targets.find((other) => other.kind === "path" && other.value === item.path);
+    return { value: item.path, name: baseName(item.path), isDir: item.isDir ?? target?.isDir, place: placeOf(item.path, item.place ?? target?.place), ...(target?.size !== undefined ? { size: target.size } : {}) };
+  });
+  const pathTargets: PathInfo[] = facts.targets
+    .filter((target) => target.kind === "path")
+    .map((target) => ({ value: target.value, name: baseName(target.value), isDir: target.isDir, place: placeOf(target.value, target.place), ...(target.size !== undefined ? { size: target.size } : {}) }));
+  const paths = fromPaths.length ? fromPaths : pathTargets;
+  const deleted = facts.targets.filter((target) => target.kind === "path" && target.action === "delete").map((target) => pathTargets.find((item) => item.value === target.value)!);
+  const remoteDelete = facts.targets.find((target) => target.kind === "branch" && target.action === "delete" && target.remote !== undefined);
+  const branch = facts.targets.find((target) => target.kind === "branch" && /push/.test(target.action ?? ""));
+  return { facts, category, paths, deleted, ...(branch ? { branch } : {}), ...(remoteDelete ? { remoteDelete } : {}), grades: facts.grades ?? [], ...(commandRow(facts) ? { command: commandRow(facts) } : {}) };
+}
+
+function resolve<T>(value: T | ((x: Ctx) => T), x: Ctx): T {
+  return typeof value === "function" ? (value as (x: Ctx) => T)(x) : value;
+}
+
+function undoField(undo: Undo, lang: Lang): string {
+  const level = UNDO_LEVELS[undo.level][lang];
+  if (!undo.how) return level;
+  return lang === "en" ? `${level} (${undo.how.en})` : `${level}（${undo.how.zh}）`;
+}
 
 export function permissionCard(input: CardFacts): PermissionCard {
   const facts: Facts = { ...input, targets: input.targets ?? [] };
-  const { shown, fact } = categoriesOf(facts);
-  const label = CATEGORIES[shown];
-  const deleted = facts.targets.filter((target) => target.action === "delete");
-  const x: TitleContext = { facts, category: shown, deleted };
-  const title = TITLES.find((row) => row.when(x))!;
+  const { shown } = categoriesOf(facts);
+  const x = context(facts, shown);
+  const row = ACTIONS.find((item) => item.when(x))!;
   const note = facts.review?.state === "asked" && facts.review.note ? capped(facts.review.note, NOTE_MAX) : undefined;
-  const factText = factSentence(facts, fact, deleted);
-  const reasonText = reasonSentence(facts, note);
   const lang = cardLanguage(facts.owner?.words);
   const purpose = facts.purpose?.trim() ? capped(facts.purpose.trim(), PURPOSE_MAX) : undefined;
   const owner = ownerLine(facts);
+  const requester = [facts.requester?.runtime, facts.requester?.model, facts.requester?.session].filter((part): part is string => Boolean(part?.trim()));
   const text = (lang: Lang): CardText => {
-    const relation: Segment[][] = [];
-    if (purpose) relation.push([l(LABELS.purpose[lang]), t(facts.reason?.trim() ? (lang === "en" ? `${purpose} (${facts.reason.trim()})` : `${purpose}（${facts.reason.trim()}）`) : purpose)]);
-    if (owner) relation.push([l(LABELS.owner[lang]), t(ownerSentence(owner, label.noun, lang))]);
-    // The fact and the reason are one paragraph: an English sentence ends with a space before the next.
-    const why = [l(LABELS.why[lang]), ...factText[lang], ...(lang === "en" ? [t(" ")] : []), ...reasonText[lang]];
-    return { risk: label[lang], title: merged(title[lang](x)), why: merged(why), relation: relation.map(merged), fold: merged(fold(facts, lang)) };
+    const slots = row.slots?.(x, lang) ?? {};
+    const header = row.header ?? CATEGORIES[shown];
+    const fields: Segment[][] = [
+      [l(FIELD_LABELS.requester[lang]), t(requester.length ? requester.join(" · ") : REQUESTER_FALLBACK[lang])],
+      [l(FIELD_LABELS.target[lang]), ...targetField(x, lang)],
+      [l(FIELD_LABELS.purpose[lang]), ...purposeField(facts, purpose, lang)],
+      [l(FIELD_LABELS.effect[lang]), ...fill(resolve(row.effect, x)[lang], slots)],
+      [l(FIELD_LABELS.undo[lang]), t(undoField(resolve(row.undo, x), lang))],
+    ];
+    const more: Segment[][] = [];
+    if (facts.cwd && facts.kind !== "access") more.push([l(FIELD_LABELS.cwd[lang]), c(facts.cwd)]);
+    more.push([l(FIELD_LABELS.lasting[lang]), ...lastingRow(facts, lang)]);
+    if (note) more.push([l(FIELD_LABELS.note[lang]), t(note)]);
+    return {
+      risk: header[lang],
+      title: fill(resolve(row.title, x)[lang], slots),
+      why: merged([l(FIELD_LABELS.required[lang]), t(requiredText(facts, lang))]),
+      relation: fields.map(merged),
+      fold: [t(DETAILS[lang])],
+      heading: HEADING[lang],
+      bodyLabel: (facts.kind === "access" && (facts.paths?.length ?? 0) > 1 ? { en: "Paths", zh: "路径" } : BODY_LABELS[facts.kind])[lang],
+      more: more.map(merged),
+    };
   };
   const card: PermissionCard = {
     version: 1,
@@ -602,6 +971,7 @@ export function permissionCard(input: CardFacts): PermissionCard {
     category: shown,
     ...(facts.floor && CARD_FLOORS.has(facts.floor.id) ? { floor: facts.floor.id } : {}),
     ...(facts.review && facts.review.state in { asked: 1, unavailable: 1, paused: 1 } ? { review: facts.review.state as PermissionCard["review"] } : {}),
+    ...(facts.review?.state === "unavailable" && facts.review.cause ? { reviewCause: facts.review.cause } : {}),
     ...(facts.review?.concern ? { concern: facts.review.concern } : {}),
     text: { en: text("en"), zh: text("zh") },
     targets: facts.targets.map((target) => ({ kind: target.kind, value: target.value, ...(target.mark ? { mark: target.mark } : {}) })),
@@ -620,8 +990,8 @@ function ownerLine(facts: CardFacts): PermissionCard["owner"] | undefined {
   if (!latest) return undefined;
   const consent = facts.owner?.consent ?? undefined;
   const said = consent ?? { quote: latest.text, source: latest.source };
-  const quote = capped(said.quote.trim().split("\n")[0].trim(), QUOTE_MAX);
-  // "It doesn't ask for this" only on a judgement of intent (fixes 2026-12, item 8): the reviewing model asked on a
+  const quote = capped(said.quote.trim().split("\n")[0].trim(), 60);
+  // "Not mentioned" only on a judgement of intent (fixes 2026-12, item 8): the reviewing model asked on a
   // concern that means "the owner didn't ask for that" (judge.ts `answeredByConsent`). Literal matching of the
   // owner's words is no such judgement, so without one the card asserts nothing either way.
   const concern = facts.review?.state === "asked" ? facts.review.concern : undefined;
@@ -629,34 +999,31 @@ function ownerLine(facts: CardFacts): PermissionCard["owner"] | undefined {
   return { quote, source: said.source, match: consent ? "covered" : notAsked ? "not-mentioned" : "unknown" };
 }
 
-function ownerSentence(owner: NonNullable<PermissionCard["owner"]>, noun: Words, lang: Lang): string {
-  if (lang === "en") return `“${owner.quote}”.${owner.match === "covered" ? " This step matches it." : owner.match === "not-mentioned" ? ` It doesn't ask for ${noun.en}.` : ""}`;
-  return `「${owner.quote}」${owner.match === "covered" ? "，和这一步一致。" : owner.match === "not-mentioned" ? `，没有要求${noun.zh}。` : "。"}`;
-}
+// --- Tools (the tool table) ------------------------------------------------------------
 
-// --- Tools (§5.1 tool table) ------------------------------------------------------------
-
-/** A tool request's row: its category, title and fact sentence, placeholders filled from the input. */
+/** A tool request's row: its category, title, effect and reversibility, placeholders filled from the input. */
 export interface ToolRow {
   category: string;
   en: string;
   zh: string;
-  why?: Words;
+  effect?: Words;
+  undo?: Undo;
 }
 
 /**
  * Claude Code's built-ins the policy asks about, and the default for an MCP or extension tool (data).
- * `{key}` is the input's value at that key (capped), `{tool}` the tool's name; backticks mark code.
- * `host`: where the tool acts, when its input names no URL.
+ * `{key}` is the input's value at that key (capped; a path's last component), `{tool}` the tool's name;
+ * backticks mark code. `host`: where the tool acts, when its input names no URL.
  */
-export const TOOL_CARDS: readonly { tool: string; when?: (input: Record<string, unknown>) => boolean; category: string; en: string; zh: string; why?: Words; host?: string; action: string }[] = [
+export const TOOL_CARDS: readonly { tool: string; when?: (input: Record<string, unknown>) => boolean; category: string; en: string; zh: string; effect: Words; undo: Undo; host?: string; action: string }[] = [
   {
     tool: "Artifact",
     when: (input) => input.action === "delete",
     category: "deletes-remote",
-    en: "Delete a published artifact on claude.ai",
+    en: "Delete published artifact on claude.ai",
     zh: "删除 claude.ai 上已发布的 Artifact",
-    why: { en: "Once deleted, the link stops working.", zh: "删除后这个链接就失效了。" },
+    effect: { en: "The artifact's link stops working for everyone", zh: "该 Artifact 的链接对所有人失效" },
+    undo: { level: "irreversible", how: { en: "a deleted artifact cannot be restored", zh: "已删除的 Artifact 无法恢复" } },
     host: "claude.ai",
     action: "delete",
   },
@@ -664,38 +1031,50 @@ export const TOOL_CARDS: readonly { tool: string; when?: (input: Record<string, 
     tool: "Artifact",
     category: "leaves-machine",
     en: "Publish `{file_path}` on claude.ai",
-    zh: "把 `{file_path}` 发布到 claude.ai",
-    why: { en: "Once published, anyone with its link can open it.", zh: "发布后，拿到链接的人都能打开它。" },
+    zh: "在 claude.ai 上发布 `{file_path}`",
+    effect: { en: "Anyone with the link can open the page", zh: "持有链接的人均可打开该页面" },
+    undo: { level: "recoverable", how: { en: "delete the artifact; copies already made remain", zh: "删除该 Artifact；已产生的副本仍会保留" } },
     host: "claude.ai",
     action: "publish",
   },
   {
     tool: "WebFetch",
     category: "new-site",
-    en: "Fetch {url}",
-    zh: "读取网页 {url}",
-    why: { en: "It fetches this page from the internet, and what it reads goes to the model provider.", zh: "它会从网上读取这个网页，读到的内容会发给模型服务商。" },
+    en: "Fetch web page from {url}",
+    zh: "获取网页 {url}",
+    effect: { en: "The page's contents are sent to the model provider", zh: "页面内容将发送给模型服务商" },
+    undo: { level: "none", how: { en: "nothing on this machine changes", zh: "不改动本机" } },
     action: "reach",
   },
   {
     tool: "WebSearch",
     category: "new-site",
     en: "Search the web for `{query}`",
-    zh: "搜索网页 `{query}`",
-    why: { en: "It sends this query to a web search.", zh: "它会把这个查询发给网页搜索。" },
+    zh: "网页搜索 `{query}`",
+    effect: { en: "The query is sent to a web search service", zh: "查询内容将发送给网页搜索服务" },
+    undo: IRRECALLABLE,
     action: "send",
   },
 ];
 
-const TOOL_DEFAULT = { category: "uses-tool", en: "Use `{tool}`", zh: "使用 `{tool}`", action: "use" } as const;
+const TOOL_DEFAULT = {
+  category: "uses-tool",
+  en: "Use external tool {tool}",
+  zh: "使用外部工具 {tool}",
+  effect: { en: "Unknown: the tool is not part of Cypher, so its effect cannot be checked", zh: "未知：该工具不属于 Cypher，无法核实其影响" },
+  undo: { level: "depends", how: { en: "see Details", zh: "见详情" } } as Undo,
+  action: "use",
+} as const;
 
 const PLACEHOLDER_MAX = 80;
 
 function filled(template: string, tool: string, input: Record<string, unknown>): string {
   return template.replace(/\{(\w+)\}/g, (_, key: string) => {
-    if (key === "tool") return tool;
+    if (key === "tool") return `{tool}`;
     const value = input[key];
-    return typeof value === "string" && value.trim() ? capped(value.trim(), PLACEHOLDER_MAX) : "…";
+    if (typeof value !== "string" || !value.trim()) return "…";
+    // A path reads by its name: the full path is in Details.
+    return capped(key.endsWith("path") ? baseName(value.trim()) : value.trim(), PLACEHOLDER_MAX);
   });
 }
 
@@ -706,9 +1085,8 @@ function tableRow(tool: string, input: Record<string, unknown>) {
 /** The tool table's row for a call (`TOOL_CARDS`, else the MCP default), filled from its input. */
 export function toolCardRow(tool: string, input: unknown): ToolRow {
   const values = input && typeof input === "object" ? (input as Record<string, unknown>) : {};
-  const row = tableRow(tool, values);
-  if (!row) return { category: TOOL_DEFAULT.category, en: filled(TOOL_DEFAULT.en, tool, values), zh: filled(TOOL_DEFAULT.zh, tool, values) };
-  return { category: row.category, en: filled(row.en, tool, values), zh: filled(row.zh, tool, values), ...(row.why ? { why: { en: filled(row.why.en, tool, values), zh: filled(row.why.zh, tool, values) } } : {}) };
+  const row = tableRow(tool, values) ?? TOOL_DEFAULT;
+  return { category: row.category, en: filled(row.en, tool, values), zh: filled(row.zh, tool, values), effect: row.effect, undo: row.undo };
 }
 
 /** The hosts a tool call acts on: its row's, else the hosts of the URLs in its input (each once). */

@@ -1614,7 +1614,8 @@ export class Permissions {
     } catch {
       isDir = undefined;
     }
-    return { kind: "path", value, ...(written !== undefined && written !== value ? { written } : {}), action, ...(isDir !== undefined ? { isDir } : {}), ...(mark ? { mark } : {}) };
+    const place = this.paths.inWorkspace(canonical) ? { place: "project" } : {};
+    return { kind: "path", value, ...(written !== undefined && written !== value ? { written } : {}), action, ...(isDir !== undefined ? { isDir } : {}), ...(mark ? { mark } : {}), ...place };
   }
 
   /** A file, domain or tool request's card (`elevate`): its facts, then card.ts's wording. */
@@ -1627,6 +1628,7 @@ export class Permissions {
       // The owner's words as they have written them by now (the card quotes them).
       await this.refreshOwnerWords();
       const facts: CardFacts = { kind: at.kind, tool: request.tool, dangerous: at.tier === "danger" };
+      if (ctx.requester) facts.requester = ctx.requester;
       if (at.floor) facts.floor = { id: at.floor.id, detail: at.floor.detail };
       if (at.review) facts.review = at.review;
       if (request.justification?.trim()) facts.purpose = request.justification;
@@ -1635,6 +1637,7 @@ export class Permissions {
         if (request.command) {
           facts.command = request.command;
           facts.commands = this.commandTexts(request.command, ctx.cwd);
+          facts.cwd = displayPath(ctx.cwd, this.home);
         }
         const host = targetOf({ kind: "host", name: request.domain! } as never, "reach", undefined);
         facts.targets = [{ kind: "host", value: request.domain!, action: "reach", mark: "outside-host" }];
@@ -1658,6 +1661,9 @@ export class Permissions {
           ...(item.guard ? { guard: item.guard } : {}),
           ...(item.match ? { match: item.match } : {}),
           ...(targets[index].isDir !== undefined ? { isDir: targets[index].isDir } : {}),
+          // Whether the path is there yet (pathCardTarget's stat found it): a write to a missing path creates it.
+          exists: targets[index].isDir !== undefined,
+          ...(targets[index].place ? { place: targets[index].place } : {}),
         }));
         facts.targets = targets;
         if (request.diff) facts.diff = request.diff;
@@ -1681,7 +1687,8 @@ export class Permissions {
   ): Promise<PermissionCard | undefined> {
     try {
       await this.refreshOwnerWords();
-      const facts: CardFacts = { kind: "escalate", tool: "bash", command, dangerous: line.tier === "danger" };
+      const facts: CardFacts = { kind: "escalate", tool: "bash", command, cwd: displayPath(cwd, this.home), dangerous: line.tier === "danger" };
+      if (ctx.requester) facts.requester = ctx.requester;
       const commands = this.commandTexts(command, cwd);
       if (commands) facts.commands = commands;
       if (line.kind) facts.finding = { kind: homeRelative(line.kind, this.home), ...(line.category ? { category: line.category } : {}) };
@@ -1737,6 +1744,9 @@ export class Permissions {
       // Whether what it destroys can be undone (grades.ts): said only when the grades say.
       const destroying = known.filter((target) => DESTROYING_ACTIONS.test(target.action));
       if (destroying.length) facts.undoable = !gradesOf(destroying, read?.attributes ?? []).some((grade) => grade.reversible === "irreversible");
+      // The grade of what the line does (push-default, force-push, release …): the card's action row reads it.
+      const grades = known.length ? gradesOf(known, read?.attributes ?? []).map((grade) => grade.action) : [];
+      if (grades.length) facts.grades = grades;
       facts.owner = this.ownerCardFacts(read, ctx);
       return cardOf(facts);
     } catch {

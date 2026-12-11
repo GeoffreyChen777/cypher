@@ -389,6 +389,7 @@ export class Driver {
       complete: this.deps.complete,
       abort: () => void this.interrupt(),
       servers: this.ownerServers,
+      model: () => this.mapper?.initModel ?? config.model ?? undefined,
     });
     this.mapper = new Mapper({
       mint: this.deps.mint ?? (() => randomUUID()),
