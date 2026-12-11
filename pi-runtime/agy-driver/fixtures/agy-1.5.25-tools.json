@@ -1,0 +1,58 @@
+{
+  "agy": "1.5.25",
+  "recorded": "2026-12-11",
+  "source": "docs/development/agy-tool-split-probe.md",
+  "how": [
+    "defaultAgent: the free model (gemini-4-hydrogen, thought level low) was asked to list every tool it can call, with parameter names, in `agy acp` sessions with no --agent (twice: no MCP servers, and with one client MCP server). Both listings agree. Seen live.",
+    "registry: a workspace custom agent (.agents/agents/<name>.md) whose `tools:` lists a name agy does not know fails every prompt with `failed to construct executor: ... unknown component: tool \"<name>\" not found in registry` before the model is called (no tokens spent). Names agy knows but has retired log `Tool \"<name>\" is deprecated and has no effect`. Seen live.",
+    "whitelistAgent: the same listing question asked of a custom agent with `tools: [read_file, write_file, edit_file, search_web, ask_question, update_steps, update_focus, generate_image, finish]`. Seen live."
+  ],
+  "defaultAgent": {
+    "read_file": ["ByteOffset", "EndLine", "Path", "StartLine"],
+    "write_file": ["Append", "ArtifactMetadata", "Content", "Overwrite", "Path"],
+    "edit_file": ["ArtifactMetadata", "Edits", "Path", "Replacement", "Target"],
+    "run_command": ["CommandLine", "IsDaemon", "NotificationTimeoutSeconds", "WaitMsBeforeAsync", "toolSummary"],
+    "manage_task": ["Action", "Input", "TaskId"],
+    "ask_question": ["questions"],
+    "update_steps": ["steps"],
+    "search_web": ["domain", "query"],
+    "define_subagent": ["Description", "EnableMCPTools", "EnableSubagentTools", "EnableWriteTools", "Name", "SystemPrompt"],
+    "invoke_subagent": ["Model", "Prompt", "Role", "TypeName", "Workspace"],
+    "manage_subagents": ["Action", "ConversationIds"],
+    "send_message": ["Message", "Recipient"],
+    "schedule": ["CronExpression", "DurationSeconds", "ExactTiming", "IsDaemon", "MaxIterations", "Prompt", "TimerCondition"],
+    "run_workflow": ["Args", "Cwd", "Description", "Script", "ScriptPath", "WaitMsBeforeAsync"],
+    "swarm": ["action", "all", "brief", "fork", "model", "n", "name", "tasks", "title", "workspace"]
+  },
+  "addedWhenClientHasMcpServers": {
+    "list_resources": ["ServerName"],
+    "read_resource": ["ServerName", "Uri"],
+    "mcp_<server>_<tool>": ["<the tool's own inputSchema properties>", "toolSummary"]
+  },
+  "whitelistAgent": {
+    "listed": ["read_file", "write_file", "edit_file", "search_web", "ask_question", "update_steps", "update_focus", "generate_image", "finish"],
+    "got": {
+      "read_file": ["ByteOffset", "EndLine", "Path", "StartLine"],
+      "write_file": ["Append", "ArtifactMetadata", "Content", "Overwrite", "Path"],
+      "edit_file": ["ArtifactMetadata", "Edits", "Path", "Replacement", "Target"],
+      "search_web": ["domain", "query"],
+      "ask_question": ["questions"],
+      "update_steps": ["steps"],
+      "update_focus": ["focus"],
+      "generate_image": ["AspectRatio", "ImageName", "ImagePaths", "Prompt"],
+      "finish": [],
+      "manage_task": ["Action", "Input", "TaskId"],
+      "list_resources": ["ServerName"],
+      "read_resource": ["ServerName", "Uri"]
+    },
+    "notListedButPresent": ["manage_task", "list_resources", "read_resource"],
+    "notes": "manage_task stays even with excludeDefaultComponents: true; list_resources/read_resource appear whenever the session has client MCP servers, but the servers' own tools (mcp_<server>_<tool>) do NOT."
+  },
+  "registry": {
+    "accepted": ["read_file", "write_file", "edit_file", "search_web", "ask_question", "update_steps", "update_focus", "generate_image", "finish", "run_command", "manage_task", "invoke_subagent", "define_subagent", "manage_subagents", "send_message", "schedule", "ask_custom_permission", "search_marketplace", "run_workflow", "list_plugin_accounts", "command_status", "send_command_input"],
+    "aliases": { "view_file": "read_file (listing both fails: `tool name conflict: multiple tools resolved with name \"read_file\"`)" },
+    "deprecatedNoEffect": ["read_url_content", "grep_search", "find_by_name", "list_dir", "ask_permission"],
+    "unknown": ["sed", "call_mcp_tool", "list_resources", "read_resource", "mcp_app_tool", "view_file_outline", "view_code_item", "manage_inbox", "list_permissions", "browser", "swarm", "memory", "write_memory", "notebook", "code", "read_terminal", "browser_subagent", "mcp", "mcp_cyprobe_bash", "mcp(cyprobe/bash)", "cyprobe/bash"],
+    "note": "`accepted` only means the name did not raise an error; names outside the whitelist test (ask_custom_permission, search_marketplace, list_plugin_accounts, command_status, send_command_input, run_workflow) were not checked for what the model then receives."
+  }
+}
