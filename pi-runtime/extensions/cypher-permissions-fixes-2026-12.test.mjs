@@ -73,3 +73,19 @@ test("item 5: a push names the branch its refspec names, even where Cypher can't
   // With facts, as before: the repository's own default is publishing.
   assert.match(engine().assess("git push origin main", workspace).kind ?? "", /^publishes to main$/);
 });
+
+test("item 3: the last review that found no working reviewing model is kept for Settings, and cleared by the next answer", async () => {
+  const { readFileSync, existsSync } = await import("node:fs");
+  const dir = join(scratch, "agent-health");
+  mkdirSync(dir, { recursive: true });
+  const permissions = new Permissions({ agentDir: dir, chatId: "fix12-health", cwd: workspace, home, landstrip: { available: true, binary: "/nonexistent/landstrip" }, scratch: [] });
+  permissions.appendEntry = () => {};
+  const health = join(dir, "cypher-permissions", "judge-health.json");
+  const ctxWith = (complete) => ({ asked: [], cwd: workspace, hasUI: true, ui: { async select() { return "Deny"; }, notify() {} }, branch: () => [], complete, abort() {} });
+  await permissions.requestEscalation("git commit -m wip", { label: "x" }, ctxWith(async () => { throw new Error("socket hang up"); }));
+  const failed = JSON.parse(readFileSync(health, "utf8"));
+  assert.equal(failed.lastFailure.cause, "error");
+  assert.match(failed.lastFailure.says, /failed with an error/);
+  await permissions.requestEscalation("git commit -m wip2", { label: "x" }, ctxWith(async () => '{"decision":"approve","reason":"fits"}'));
+  assert.ok(!existsSync(health) || JSON.parse(readFileSync(health, "utf8")).lastFailure === undefined, "a working review clears it");
+});

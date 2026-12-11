@@ -242,6 +242,27 @@ export const PROCESS_MARKER = "CYPHER_AGENT_CHAT";
 /** How long an approval lasts: a grant's scope, or a rule for this project, or an existing grant or rule. */
 export type Scope = GrantScope | "project" | "rule";
 
+/**
+ * The reviewing model's health file (`<agentDir>/cypher-permissions/judge-health.json`): a pause after failures,
+ * and the last time no reviewing model decided (`lastFailure`, cleared by the next answer). The engine reads
+ * `lastFailure.says` for Settings → Permissions (crates/engine/src/pi/permissions.rs `reviewer_problem`).
+ */
+interface ReviewHealth {
+  pausedUntil?: number;
+  reason?: string;
+  timeouts?: number;
+  lastFailure?: { at: string; cause: NonNullable<Review["cause"]>; says: string };
+}
+
+/** What Settings says when the last review found no working reviewing model, by cause (fixes 2026-12, item 3). */
+export const REVIEW_FAILURE_SAYS: Readonly<Record<NonNullable<Review["cause"]>, string>> = {
+  none: "No working reviewing model: requests the reviewing model would decide go to you. Choose one under Reviewing model.",
+  auth: "The reviewing model couldn't sign in or is out of quota, so requests go to you. Sign in again or choose another model.",
+  timeout: "The reviewing model didn't answer in time, so requests went to you.",
+  error: "The reviewing model failed with an error, so requests went to you.",
+  unreadable: "The reviewing model's answers couldn't be read, so requests went to you.",
+};
+
 /** How a review went: the decision, whether an approval keeps nothing, and the model's answer for the audit. */
 interface Review {
   decision: "approve" | "ask-user";
@@ -1230,7 +1251,7 @@ export class Permissions {
     return `Automatic review is paused until ${until}: ${health.reason ?? "the reviewing model kept failing"}.`;
   }
 
-  private readHealth(): { pausedUntil?: number; reason?: string; timeouts?: number } {
+  private readHealth(): ReviewHealth {
     try {
       return JSON.parse(readFileSync(this.healthPath, "utf8"));
     } catch {
@@ -1238,7 +1259,7 @@ export class Permissions {
     }
   }
 
-  private writeHealth(health: { pausedUntil?: number; reason?: string; timeouts?: number }): void {
+  private writeHealth(health: ReviewHealth): void {
     try {
       mkdirSync(dirname(this.healthPath), { recursive: true });
       writeFileSync(this.healthPath, JSON.stringify(health), { mode: 0o600 });
@@ -1254,7 +1275,8 @@ export class Permissions {
    */
   private noteReview(result: "ok" | "timeout" | "auth" | "error", why?: string): void {
     if (result === "ok") {
-      if (this.readHealth().timeouts || this.readHealth().pausedUntil) this.writeHealth({});
+      const health = this.readHealth();
+      if (health.timeouts || health.pausedUntil || health.lastFailure) this.writeHealth({});
       return;
     }
     if (result === "auth") {
@@ -1276,6 +1298,19 @@ export class Permissions {
    * the owner is asked, with the reason.
    */
   private async review(
+    request: Omit<JudgeRequest, "level" | "workspaceRoots" | "userMessages" | "recentToolCalls">,
+    ctx: RequestContext,
+  ): Promise<Review> {
+    const review = await this.reviewOnce(request, ctx);
+    // No reviewing model decided: kept with the health file for Settings → Permissions (fixes 2026-12, item 3).
+    if (review.state === "unavailable" && review.cause && !ctx.signal?.aborted) {
+      const health = this.readHealth();
+      this.writeHealth({ ...health, lastFailure: { at: new Date().toISOString(), cause: review.cause, says: REVIEW_FAILURE_SAYS[review.cause] } });
+    }
+    return review;
+  }
+
+  private async reviewOnce(
     request: Omit<JudgeRequest, "level" | "workspaceRoots" | "userMessages" | "recentToolCalls">,
     ctx: RequestContext,
   ): Promise<Review> {
