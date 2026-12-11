@@ -106,6 +106,9 @@ printf '%s\n' \
   'export * from "../../policy/level.ts";' \
   > "$STAGE/extensions/cypher-permissions/level.ts"
 cp "$SPEC/provider-service.mjs" "$STAGE/"
+# The background model service of the engine's helper completions (progress
+# readings, titles, summaries; docs/design/runtimes.md §15.18).
+cp "$SPEC/model-service.mjs" "$STAGE/"
 
 # A private production dependency tree: Pi and every Cypher-curated extension
 # are exact-version locked. npm runs only at build time, never on first launch.
@@ -245,6 +248,9 @@ PI_PACKAGE_DIR="$STAGE/pi" CYPHER_PROVIDER_HELPER="$STAGE/provider-service.mjs" 
   "$STAGE/bin/node" --test "$SPEC/provider-service.test.mjs"
 PI_PACKAGE_DIR="$STAGE/pi" \
   "$STAGE/bin/node" --test "$ROOT/crates/harness/src/pi/engine-client.test.mjs"
+"$STAGE/bin/node" --test "$SPEC/model-service.test.mjs"
+CYPHER_PI_RUNTIME_STAGE="$STAGE" \
+  "$STAGE/bin/node" --test "$SPEC/model-service.staged.test.mjs"
 # Subagents on the shared Cypher tool (docs/design/runtimes.md §6.4, §15.15): the
 # tool, its host, the board, the outbox and the messaging channel against a fake
 # engine, then the bundled extension in a real Pi parent (what Pi receives is the
