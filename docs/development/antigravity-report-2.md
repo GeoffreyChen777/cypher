@@ -290,5 +290,5 @@ The scratch stage is at
     as the project);
   - simulator F6C6C50A (still booted; not deleted);
   - 4a's `agy-phone`;
-  - step 2's uncommitted `scripts/package-pi-runtime.sh` and
-    `pi-runtime/extensions/cypher-permissions.staged.test.mjs`.
+  - step 2's `scripts/package-pi-runtime.sh` and `pi-runtime/extensions/cypher-permissions.staged.test.mjs`.
+    Both are committed in `dce729e8`, and `git status` is clean.
