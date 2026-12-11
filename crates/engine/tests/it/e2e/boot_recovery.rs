@@ -10,7 +10,6 @@ use crate::support;
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use chrono::Utc;
 use cypher_e2e::Switch;
@@ -141,7 +140,6 @@ async fn restart(edge: &MockEdge, device: Device, keys: &DeviceKeys, sync_keys: 
     let root = device.root.clone();
     device.core.shutdown().await;
     drop(device);
-    tokio::time::sleep(Duration::from_millis(100)).await;
     device_at(edge, keys, &root, sync_keys).await
 }
 
@@ -274,7 +272,6 @@ async fn a_key_that_opens_late_writes_what_waited_for_it() {
         .join(USER)
         .join("e2e-keys.json");
     std::fs::remove_file(&ring_file).expect("the stored key ring");
-    tokio::time::sleep(Duration::from_millis(100)).await;
     let a = device_at(&edge, &rig.keys[0], &root, false).await;
     assert!(!a.keyring.holds_key(), "A boots without its key");
 
