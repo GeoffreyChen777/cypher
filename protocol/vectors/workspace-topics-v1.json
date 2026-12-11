@@ -1,6 +1,6 @@
 {
  "version": 1,
- "about": "Workspace chat topics (docs/design/workspace-segments.md): rows, timeline, decisions, search hits, the migration cut, quote matching. `rows`: registry rows as written (kind + fields) and what a reader derives (`cardTitle` = cypher_proto::card_title, `state`/`reason`/`summaryState` as decoded, unknown values read `unknown`; `shownText` = BotDecision::shown_text, `active` = is_active). `threads`: a chat row's `bot` marker (`shippedReadsAs`: what desktop 0.4.10 / iOS 52 decode it as). `posts`: a `post` part whose `from` is a topic post: new clients draw a divider for `divider` and not the text. `timeline`: cypher_proto::timeline over `bot` and `segments` (`[kind, id]` items: card, divider, current). `decisionsOrder`: active_decisions ids. `searchHits`: one SearchWorkspaceHistory hit and where a client opens it (`open`: the chat to load; `range`: the legacy range's entry bounds when the topic is one, from its row in `rows`; `scrollTo`: the entry). `cut`: cut_ranges over `entries` (epoch-ms `at`, `owner`, `bytes`) with `idleMinutes`, as inclusive `[from, to]` entry indexes. `quotes`: find_quote over `messages` (oldest first): the index of the newest message holding `quote` after normalize_quote_text (whitespace collapsed, full-width ASCII and the ideographic space as ASCII, no space beside a CJK character), or null. `labels`: the words a card and a divider say, in the owner's time zone (`utcOffsetMinutes`): `quiet` = topic_quiet_words, `spans` = topic_span (first, last), `dividers` = topic_divider_label, `reasons` = topic_divider_reason (the topic's row and the one before it, or null), `counts` = topic_messages_label (`messages`; null = no size shown) and topic_decisions_label (`decisions`). The quiet card (option A) reads five more rules, in the owner's time zone (`utcOffsetMinutes`): `cardDate` = topic_card_date (`at` on the card, `now` the client's clock: the year shows only when it differs from `now`'s; empty for `at` ≤ 0), `abstractCols` = topic_abstract_cols (`widthPx` of text drawn at `fontPx`: how many columns one line of a card holds, floor(2 × width ÷ font), 0 for a width or size that is not positive — a column is half an em, so a Latin character costs 1 and a CJK or full-width one 2), `summaryAbstract` = topic_summary_abstract over `summary` (null = the row has none) for `lines` lines of `cols` columns each — the columns the card drawing it really has, from `abstractCols`; 92 is a wide desktop card and about 51 an iPhone's, and the budget is `lines` × `cols` columns with a CJK or full-width character costing 2 and every other 1. `expect` is the abstract and `cut` whether anything was left out: it is cut at the last whole sentence that fits, else at the budget (never inside a Latin word or between a character and the punctuation trailing it), and a cut abstract ends in '…' unless it already ends on a sentence's own mark (.!? ．。！？；… under any closing quote or bracket), which no '…' follows. A client passing a wide card's columns on a phone is what made the abstract cut twice, the second time mid-word. `cardDetail` = topic_card_detail over `segment` and a count of `decisions` (the expanded card's line; `expectTitle` = card_title where the vector names it), `cardDecisions` = topic_card_decisions over `decisions` for `bot` and `segmentId` (`expect`: every active one oldest first, ties by id; `shown`: the first TOPIC_CARD_DECISIONS = 3 a card lists, `rest`: how many it counts beyond them). Readers: crates/proto/tests/topics_vectors.rs (every section, plus the shipped decoders), the desktop's topics_vectors test, iOS TopicsVectorTests.",
+ "about": "Workspace chat topics (docs/design/workspace-segments.md): rows, timeline, decisions, search hits, the migration cut, quote matching. `rows`: registry rows as written (kind + fields) and what a reader derives (`cardTitle` = cypher_proto::card_title, `state`/`reason`/`summaryState` as decoded, unknown values read `unknown`; `shownText` = BotDecision::shown_text, `active` = is_active). `threads`: a chat row's `bot` marker (`shippedReadsAs`: what desktop 0.4.10 / iOS 52 decode it as). `posts`: a `post` part whose `from` is a topic post: new clients draw a divider for `divider` and not the text. `timeline`: cypher_proto::timeline over `bot` and `segments` (`[kind, id]` items: card, divider, current). `decisionsOrder`: active_decisions ids. `searchHits`: one SearchWorkspaceHistory hit and where a client opens it (`open`: the chat to load; `range`: the legacy range's entry bounds when the topic is one, from its row in `rows`; `scrollTo`: the entry). `cut`: cut_ranges over `entries` (epoch-ms `at`, `owner`, `bytes`) with `idleMinutes`, as inclusive `[from, to]` entry indexes. `quotes`: find_quote over `messages` (oldest first): the index of the newest message holding `quote` after normalize_quote_text (whitespace collapsed, full-width ASCII and the ideographic space as ASCII, no space beside a CJK character), or null. `labels`: the words a card and a divider say, in the owner's time zone (`utcOffsetMinutes`): `quiet` = topic_quiet_words, `spans` = topic_span (first, last), `dividers` = topic_divider_label, `reasons` = topic_divider_reason (the topic's row and the one before it, or null), `counts` = topic_messages_label (`messages`; null = no size shown) and topic_decisions_label (`decisions`). The quiet card (option A) reads five more rules, in the owner's time zone (`utcOffsetMinutes`): `cardDate` = topic_card_date (`at` on the card, `now` the client's clock: the year shows only when it differs from `now`'s; empty for `at` ≤ 0), `abstractCols` = topic_abstract_cols (`widthPx` of text drawn at `fontPx`: how many columns one line of a card holds, floor(2 × width ÷ font), 0 for a width or size that is not positive — a column is half an em, so a Latin character costs 1 and a CJK or full-width one 2), `summaryAbstract` = topic_summary_abstract over `summary` (null = the row has none) for `lines` lines of `cols` columns each — the columns the card drawing it really has, from `abstractCols`; 92 is a wide desktop card and about 51 an iPhone's, and the budget is `lines` × `cols` columns with a CJK or full-width character costing 2 and every other 1. `expect` is the abstract and `cut` whether anything was left out: it is cut at the last whole sentence that fits, else at the budget (never inside a Latin word or between a character and the punctuation trailing it), and a cut abstract ends in '…' unless it already ends on a sentence's own mark (.!? ．。！？；… under any closing quote or bracket), which no '…' follows. A client passing a wide card's columns on a phone is what made the abstract cut twice, the second time mid-word. `cardDetail` = topic_card_detail over `segment` and a count of `decisions` (the expanded card's line; `expectTitle` = card_title where the vector names it), `cardDecisions` = topic_card_decisions over `decisions` for `bot` and `segmentId` (`expect`: every active one oldest first, ties by id — the list the expanded card shows; a resting card lists none). `summaryAbstract`'s `summary` is markdown: the abstract is cut from topic_plain_paragraph of it. `plainText` = markdown as card text: `text` = topic_plain_text (one line per line that says something: what an expanded card shows of a summary), `paragraph` = topic_plain_paragraph (those lines as one paragraph, no space after CJK punctuation or between two CJK characters, a heading without its own punctuation taking ':' or '：'; what an abstract is cut from and how a decision and the owner's words show). Markers dropped: fences (their lines kept verbatim), blank lines, thematic breaks, setext underlines, table alignment rows, leading > # - * + 1. 1) [ ] [x]; table cells joined with ' · '; escapes, code spans (text kept), links/images/autolinks (text kept), and emphasis * ** *** _ __ ___ ~~ only where an opening run meets a closing run of the same length and is not between two word-or-path characters (ASCII letters/digits / . _ -), an `_` run never with a letter or digit on its outer side. `cardLanguage` = topic_text_is_chinese (a Han character and no fewer Han characters than Latin words). `countLine` = topic_card_count_line(decisions, chinese): a resting card's last, faintest line, none for 0. `restingCard` = the whole resting shape from a row's `title`, `summary` and `decisions` ({text, words}) at `cols`: `abstract` (2 lines), `chinese` = topic_text_is_chinese of title, summary and every decision's text, joined by newlines, `countLine`, and `decisions` = each decision's text and words as topic_plain_paragraph (what the expanded card lists). Readers: crates/proto/tests/topics_vectors.rs (every section, plus the shipped decoders), the desktop's topics_vectors test, iOS TopicsVectorTests.",
  "rows": [
   {
    "name": "closed topic with summary",
@@ -1599,7 +1599,7 @@
    "summary": "你定下的事：\n\n- 卡片只留标题、日期和摘要。\n- 消息数和时间范围移到展开后。\n\n其余照旧。",
    "lines": 2,
    "cols": 92,
-   "expect": "你定下的事： - 卡片只留标题、日期和摘要。 - 消息数和时间范围移到展开后。 其余照旧。",
+   "expect": "你定下的事：卡片只留标题、日期和摘要。消息数和时间范围移到展开后。其余照旧。",
    "cut": false
   },
   {
@@ -1697,6 +1697,46 @@
    "cols": 0,
    "expect": "",
    "cut": true
+  },
+  {
+   "cols": 92,
+   "cut": true,
+   "expect": "/dev/shm 耗尽：训练第 3 步 DataLoader worker 把 /dev/shm 写满，任务崩溃。改成 --shm-size=64g 后跑通。谱取证与数据配比：ViT 谱取证：权重的奇异值谱和公开的 SigLIP 一致。",
+   "lines": 2,
+   "name": "markdown CJK summary on a wide card",
+   "summary": "### 1. `/dev/shm` 耗尽\n\n训练第 3 步 DataLoader worker 把 `/dev/shm` 写满，任务崩溃。改成 `--shm-size=64g` 后跑通。\n\n### 2. 谱取证与数据配比\n\n1. **ViT 谱取证**：权重的奇异值谱和公开的 SigLIP 一致。\n2. **数据配比**：`data/rank_*.pt` 每个 rank 的样本数相差不到 1%。"
+  },
+  {
+   "cols": 51,
+   "cut": true,
+   "expect": "/dev/shm 耗尽：训练第 3 步 DataLoader worker 把 /dev/shm 写满，任务崩溃。改成 --shm-size=64g 后跑通。",
+   "lines": 2,
+   "name": "markdown CJK summary on a phone",
+   "summary": "### 1. `/dev/shm` 耗尽\n\n训练第 3 步 DataLoader worker 把 `/dev/shm` 写满，任务崩溃。改成 `--shm-size=64g` 后跑通。\n\n### 2. 谱取证与数据配比\n\n1. **ViT 谱取证**：权重的奇异值谱和公开的 SigLIP 一致。\n2. **数据配比**：`data/rank_*.pt` 每个 rank 的样本数相差不到 1%。"
+  },
+  {
+   "cols": 92,
+   "cut": true,
+   "expect": "结论：根因是 num_workers_per_rank 设得太大：每个 worker 都在 /dev/shm 里留一份 data/rank_*.pt 的副本。我们把它降到 4，并在启动脚本里加了 --shm-size=64g。",
+   "lines": 2,
+   "name": "markdown CJK summary, bold list and a link, wide",
+   "summary": "## 结论\n\n**根因**是 `num_workers_per_rank` 设得太大：每个 worker 都在 `/dev/shm` 里留一份 `data/rank_*.pt` 的副本。我们把它降到 4，并在启动脚本里加了 `--shm-size=64g`。\n\n- 第一轮 1024 卡任务已经稳定跑过 2000 步；\n- [吞吐看板](https://hw:8090/d/train) 上 MFU 回到 41%。"
+  },
+  {
+   "cols": 51,
+   "cut": true,
+   "expect": "结论：根因是 num_workers_per_rank 设得太大：每个 worker 都在 /dev/shm 里留一份 data/rank_*.pt 的副本。",
+   "lines": 2,
+   "name": "markdown CJK summary, bold list and a link, phone",
+   "summary": "## 结论\n\n**根因**是 `num_workers_per_rank` 设得太大：每个 worker 都在 `/dev/shm` 里留一份 `data/rank_*.pt` 的副本。我们把它降到 4，并在启动脚本里加了 `--shm-size=64g`。\n\n- 第一轮 1024 卡任务已经稳定跑过 2000 步；\n- [吞吐看板](https://hw:8090/d/train) 上 MFU 回到 41%。"
+  },
+  {
+   "cols": 60,
+   "cut": true,
+   "expect": "Root cause: The idle bill came from alarms the rooms kept setting for themselves.",
+   "lines": 2,
+   "name": "Latin markdown: heading and emphasis",
+   "summary": "## Root cause\n\nThe idle bill came from **alarms** the rooms kept setting for themselves. The `heartbeat` each device sent made up the rest."
   }
  ],
  "cardDetail": [
@@ -1837,9 +1877,7 @@
    "bot": "b",
    "segmentId": "c1",
    "decisions": [],
-   "expect": [],
-   "shown": [],
-   "rest": 0
+   "expect": []
   },
   {
    "name": "one decision",
@@ -1859,11 +1897,7 @@
    ],
    "expect": [
     "d1"
-   ],
-   "shown": [
-    "d1"
-   ],
-   "rest": 0
+   ]
   },
   {
    "name": "five, oldest first; the card shows three",
@@ -1927,13 +1961,7 @@
     "d3",
     "d4",
     "d5"
-   ],
-   "shown": [
-    "d1",
-    "d2",
-    "d3"
-   ],
-   "rest": 2
+   ]
   },
   {
    "name": "an undone and a superseded one are left out",
@@ -2007,13 +2035,7 @@
     "d1",
     "d4",
     "d5"
-   ],
-   "shown": [
-    "d1",
-    "d4",
-    "d5"
-   ],
-   "rest": 0
+   ]
   },
   {
    "name": "another topic's and another workspace's are left out",
@@ -2053,11 +2075,7 @@
    ],
    "expect": [
     "d1"
-   ],
-   "shown": [
-    "d1"
-   ],
-   "rest": 0
+   ]
   },
   {
    "name": "ties by id",
@@ -2088,12 +2106,274 @@
    "expect": [
     "d6",
     "d7"
+   ]
+  }
+ ],
+ "plainText": [
+  {
+   "markdown": "### 1. `/dev/shm` 耗尽\n\n训练第 3 步 DataLoader worker 把 `/dev/shm` 写满，任务崩溃。改成 `--shm-size=64g` 后跑通。\n\n### 2. 谱取证与数据配比\n\n1. **ViT 谱取证**：权重的奇异值谱和公开的 SigLIP 一致。\n2. **数据配比**：`data/rank_*.pt` 每个 rank 的样本数相差不到 1%。",
+   "name": "CJK heading over a paragraph, a path in backticks",
+   "paragraph": "/dev/shm 耗尽：训练第 3 步 DataLoader worker 把 /dev/shm 写满，任务崩溃。改成 --shm-size=64g 后跑通。谱取证与数据配比：ViT 谱取证：权重的奇异值谱和公开的 SigLIP 一致。数据配比：data/rank_*.pt 每个 rank 的样本数相差不到 1%。",
+   "text": "/dev/shm 耗尽\n训练第 3 步 DataLoader worker 把 /dev/shm 写满，任务崩溃。改成 --shm-size=64g 后跑通。\n谱取证与数据配比\nViT 谱取证：权重的奇异值谱和公开的 SigLIP 一致。\n数据配比：data/rank_*.pt 每个 rank 的样本数相差不到 1%。"
+  },
+  {
+   "markdown": "1. **ViT 谱取证**：权重的奇异值谱和公开的 SigLIP 一致。\n2. **数据配比**：`data/rank_*.pt` 里每个 rank 的样本数相差不到 1%。",
+   "name": "numbered list with bold lead-ins",
+   "paragraph": "ViT 谱取证：权重的奇异值谱和公开的 SigLIP 一致。数据配比：data/rank_*.pt 里每个 rank 的样本数相差不到 1%。",
+   "text": "ViT 谱取证：权重的奇异值谱和公开的 SigLIP 一致。\n数据配比：data/rank_*.pt 里每个 rank 的样本数相差不到 1%。"
+  },
+  {
+   "markdown": "Kept data/rank_*.pt as is; num_workers_per_rank stays, so does src/**/*.rs, and 2 * 3 * 4 is not emphasis.",
+   "name": "paths, identifiers and arithmetic keep their marks",
+   "paragraph": "Kept data/rank_*.pt as is; num_workers_per_rank stays, so does src/**/*.rs, and 2 * 3 * 4 is not emphasis.",
+   "text": "Kept data/rank_*.pt as is; num_workers_per_rank stays, so does src/**/*.rs, and 2 * 3 * 4 is not emphasis."
+  },
+  {
+   "markdown": "**Bold**, *italic*, ***both***, __under__, _it_, ~~gone~~ and `code`.",
+   "name": "every emphasis mark",
+   "paragraph": "Bold, italic, both, under, it, gone and code.",
+   "text": "Bold, italic, both, under, it, gone and code."
+  },
+  {
+   "markdown": "See [the report](https://x.y/r.md), ![chart](c.png) and <https://example.com/a_b>. Ref [docs][1], and [1] alone.",
+   "name": "links, images, autolinks, references",
+   "paragraph": "See the report, chart and https://example.com/a_b. Ref docs, and [1] alone.",
+   "text": "See the report, chart and https://example.com/a_b. Ref docs, and [1] alone."
+  },
+  {
+   "markdown": "Ran:\n```bash\nexport A=1 **not bold**\n```\nDone.",
+   "name": "a fenced block keeps its lines as written",
+   "paragraph": "Ran: export A=1 **not bold** Done.",
+   "text": "Ran:\nexport A=1 **not bold**\nDone."
+  },
+  {
+   "markdown": "> Note: **keep** it\n- [x] merged\n* item two\n+ item three",
+   "name": "quote, bullets, a task box",
+   "paragraph": "Note: keep it merged item two item three",
+   "text": "Note: keep it\nmerged\nitem two\nitem three"
+  },
+  {
+   "markdown": "| Step | Time |\n|---|:--:|\n| `load` | 3 s |",
+   "name": "a table",
+   "paragraph": "Step · Time load · 3 s",
+   "text": "Step · Time\nload · 3 s"
+  },
+  {
+   "markdown": "Use \\*literal\\* stars, a lone ** and an `unclosed tick.",
+   "name": "escapes and unmatched marks stay",
+   "paragraph": "Use *literal* stars, a lone ** and an `unclosed tick.",
+   "text": "Use *literal* stars, a lone ** and an `unclosed tick."
+  },
+  {
+   "markdown": "## Root cause ##\nThe bill came from alarms.",
+   "name": "Latin heading with closing hashes",
+   "paragraph": "Root cause: The bill came from alarms.",
+   "text": "Root cause\nThe bill came from alarms."
+  },
+  {
+   "markdown": "我们用**ViT**模型做了**谱分析**。",
+   "name": "CJK bold between CJK and Latin",
+   "paragraph": "我们用ViT模型做了谱分析。",
+   "text": "我们用ViT模型做了谱分析。"
+  },
+  {
+   "markdown": "Title\n===\n---\ntext",
+   "name": "setext underline and a thematic break",
+   "paragraph": "Title text",
+   "text": "Title\ntext"
+  },
+  {
+   "markdown": "Nothing to strip here. 0.4.11 shipped.",
+   "name": "plain text is unchanged",
+   "paragraph": "Nothing to strip here. 0.4.11 shipped.",
+   "text": "Nothing to strip here. 0.4.11 shipped."
+  },
+  {
+   "markdown": "### 结论：\n先合并。\n### Done.\nShipped.",
+   "name": "a heading that ends on its own mark takes no colon",
+   "paragraph": "结论：先合并。Done. Shipped.",
+   "text": "结论：\n先合并。\nDone.\nShipped."
+  },
+  {
+   "markdown": "set _private_ and __init__ and my_var_name",
+   "name": "dunder and private names",
+   "paragraph": "set private and init and my_var_name",
+   "text": "set private and init and my_var_name"
+  },
+  {
+   "markdown": "Run `rm *.tmp` and `a_b_c` then ``x ` y``.",
+   "name": "a code span keeps its own marks",
+   "paragraph": "Run rm *.tmp and a_b_c then x ` y.",
+   "text": "Run rm *.tmp and a_b_c then x ` y."
+  },
+  {
+   "markdown": "# 只有标题",
+   "name": "a heading alone",
+   "paragraph": "只有标题",
+   "text": "只有标题"
+  },
+  {
+   "markdown": "",
+   "name": "empty",
+   "paragraph": "",
+   "text": ""
+  }
+ ],
+ "cardLanguage": [
+  {
+   "name": "Chinese with Latin terms",
+   "text": "训练中 DataLoader 把共享内存写满",
+   "expect": true
+  },
+  {
+   "name": "English with one Chinese name",
+   "text": "We named it 星火 for the demo",
+   "expect": false
+  },
+  {
+   "name": "a tie reads as Chinese",
+   "text": "用 ViT",
+   "expect": true
+  },
+  {
+   "name": "kana alone is not Chinese",
+   "text": "ひらがな only",
+   "expect": false
+  },
+  {
+   "name": "English",
+   "text": "Idle billing",
+   "expect": false
+  },
+  {
+   "name": "empty",
+   "text": "",
+   "expect": false
+  }
+ ],
+ "countLine": [
+  {
+   "decisions": 0,
+   "chinese": false,
+   "expect": null
+  },
+  {
+   "decisions": 0,
+   "chinese": true,
+   "expect": null
+  },
+  {
+   "decisions": 1,
+   "chinese": false,
+   "expect": "1 decision · open to read"
+  },
+  {
+   "decisions": 5,
+   "chinese": false,
+   "expect": "5 decisions · open to read"
+  },
+  {
+   "decisions": 1,
+   "chinese": true,
+   "expect": "1 项决定 · 展开查看"
+  },
+  {
+   "decisions": 12,
+   "chinese": true,
+   "expect": "12 项决定 · 展开查看"
+  }
+ ],
+ "restingCard": [
+  {
+   "cols": 92,
+   "decisions": [],
+   "expect": {
+    "abstract": "/dev/shm 耗尽：训练第 3 步 DataLoader worker 把 /dev/shm 写满，任务崩溃。改成 --shm-size=64g 后跑通。谱取证与数据配比：ViT 谱取证：权重的奇异值谱和公开的 SigLIP 一致。",
+    "chinese": true,
+    "countLine": null,
+    "decisions": []
+   },
+   "name": "Chinese markdown, no decisions: no count line",
+   "summary": "### 1. `/dev/shm` 耗尽\n\n训练第 3 步 DataLoader worker 把 `/dev/shm` 写满，任务崩溃。改成 `--shm-size=64g` 后跑通。\n\n### 2. 谱取证与数据配比\n\n1. **ViT 谱取证**：权重的奇异值谱和公开的 SigLIP 一致。\n2. **数据配比**：`data/rank_*.pt` 每个 rank 的样本数相差不到 1%。",
+   "title": "共享内存与谱取证"
+  },
+  {
+   "cols": 92,
+   "decisions": [
+    {
+     "text": "Drop the per-room alarm; poll from the phone only while it is open.",
+     "words": "just **drop** the alarm"
+    }
    ],
-   "shown": [
-    "d6",
-    "d7"
+   "expect": {
+    "abstract": "Root cause: The idle bill came from alarms the rooms kept setting for themselves.",
+    "chinese": false,
+    "countLine": "1 decision · open to read",
+    "decisions": [
+     {
+      "text": "Drop the per-room alarm; poll from the phone only while it is open.",
+      "words": "just drop the alarm"
+     }
+    ]
+   },
+   "name": "English, one decision",
+   "summary": "## Root cause\n\nThe idle bill came from **alarms** the rooms kept setting for themselves.",
+   "title": "Idle billing"
+  },
+  {
+   "cols": 51,
+   "decisions": [
+    {
+     "text": "`num_workers_per_rank` 降到 4，**不要**再往上调。",
+     "words": "worker 降到 4，别再加了"
+    },
+    {
+     "text": "启动脚本统一加 `--shm-size=64g`。",
+     "words": "shm 给 64g"
+    },
+    {
+     "text": "先用 `data/rank_*.pt` 的现有切分，不重新打包。",
+     "words": "先别重新打包"
+    },
+    {
+     "text": "看板放在 hw:8090，不对外。",
+     "words": "看板别对外"
+    },
+    {
+     "text": "2 T 训练按原计划周一开始。",
+     "words": "周一开训"
+    }
    ],
-   "rest": 0
+   "expect": {
+    "abstract": "结论：根因是 num_workers_per_rank 设得太大：每个 worker 都在 /dev/shm 里留一份 data/rank_*.pt 的副本。",
+    "chinese": true,
+    "countLine": "5 项决定 · 展开查看",
+    "decisions": [
+     {
+      "text": "num_workers_per_rank 降到 4，不要再往上调。",
+      "words": "worker 降到 4，别再加了"
+     },
+     {
+      "text": "启动脚本统一加 --shm-size=64g。",
+      "words": "shm 给 64g"
+     },
+     {
+      "text": "先用 data/rank_*.pt 的现有切分，不重新打包。",
+      "words": "先别重新打包"
+     },
+     {
+      "text": "看板放在 hw:8090，不对外。",
+      "words": "看板别对外"
+     },
+     {
+      "text": "2 T 训练按原计划周一开始。",
+      "words": "周一开训"
+     }
+    ]
+   },
+   "name": "Chinese markdown, many decisions",
+   "summary": "## 结论\n\n**根因**是 `num_workers_per_rank` 设得太大：每个 worker 都在 `/dev/shm` 里留一份 `data/rank_*.pt` 的副本。我们把它降到 4，并在启动脚本里加了 `--shm-size=64g`。\n\n- 第一轮 1024 卡任务已经稳定跑过 2000 步；\n- [吞吐看板](https://hw:8090/d/train) 上 MFU 回到 41%。",
+   "title": "1024 卡任务"
   }
  ]
 }
