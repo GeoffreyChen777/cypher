@@ -176,7 +176,8 @@ export function agyProfileAllows(name: string, only: readonly string[], servers:
 
 /** The agy tools a run held to `only` may call, as the model names them (the deny reason lists them). */
 export function agyProfileTools(only: readonly string[], cypherTools: readonly string[]): string[] {
-  const agy = Object.keys(AGY_POLICY_TOOLS).filter((name) => AGY_POLICY_TOOLS[name]!.as !== "deny" && agyProfileAllows(name, only));
+  // Not listed: the turned-off tools (their own pointer) and call_mcp_tool (decided as the call it makes).
+  const agy = Object.keys(AGY_POLICY_TOOLS).filter((name) => !["deny", "mcp-call"].includes(AGY_POLICY_TOOLS[name]!.as) && agyProfileAllows(name, only));
   const cypher = cypherTools.filter((name) => only.includes(name)).map((name) => `${AGY_CYPHER_PREFIX}${name}`);
   return [...agy, ...cypher];
 }
