@@ -2068,7 +2068,12 @@ fn script_invocation_is_the_code_itself() {
     // the header already shows whole has no block.
     let query =
         "discord tools for posting a message to a channel and reading every reply back again";
-    assert!(query.chars().count() > cypher_proto::view::tool_catalogue().kept.header_chars);
+    assert!(
+        query.chars().count()
+            > cypher_proto::view::tool_catalogue()
+                .kept
+                .header_chars(cypher_proto::view::DESKTOP_HEADER)
+    );
     let Some(ToolDetail::Output { lines, .. }) = call_block(&ToolCall::Unknown {
         name: "tool_search".into(),
         input: Some(serde_json::json!({ "query": query })),
@@ -2098,7 +2103,7 @@ fn kept_input_vector_shown_lines() {
         kept: ToolCall,
         lines: Vec<(String, String)>,
         #[serde(default)]
-        shown: Option<Vec<(String, String)>>,
+        shown: Option<std::collections::BTreeMap<String, Vec<(String, String)>>>,
     }
     #[derive(serde::Deserialize)]
     struct Vector {
@@ -2114,7 +2119,15 @@ fn kept_input_vector_shown_lines() {
         {
             continue;
         }
-        let shown = case.shown.unwrap_or_else(|| case.lines.clone());
+        // The desktop's width class: its header's char budget.
+        let shown = case
+            .shown
+            .map(|mut shown| {
+                shown
+                    .remove(cypher_proto::view::DESKTOP_HEADER)
+                    .expect("`shown` names the desktop width class")
+            })
+            .unwrap_or_else(|| case.lines.clone());
         let want: Option<Vec<String>> = if case.lines.is_empty() {
             Some(vec![cypher_proto::view::kept_none_line().to_owned()])
         } else if shown.is_empty() {

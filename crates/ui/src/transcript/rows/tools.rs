@@ -168,7 +168,7 @@ fn kept_text(call: &ToolCall) -> Option<String> {
     if cypher_proto::view::kept_lines(call).is_empty() {
         return Some(cypher_proto::view::kept_none_line().to_owned());
     }
-    let lines = cypher_proto::view::shown_lines(call);
+    let lines = cypher_proto::view::shown_lines(call, header_whole(call));
     if lines.is_empty() {
         return None;
     }
@@ -182,6 +182,15 @@ fn kept_text(call: &ToolCall) -> Option<String> {
         }
     }
     Some(out.join("\n"))
+}
+
+/// Whether the desktop chip header shows its detail whole. Rows are built
+/// (and cached, with analytic heights) independent of the pane's width, so
+/// the desktop decides by its width class's char budget in the shared table
+/// (`kept.headerChars.desktop`), not by measuring; iOS measures its own.
+fn header_whole(call: &ToolCall) -> bool {
+    let rules = &cypher_proto::view::tool_catalogue().kept;
+    cypher_proto::view::header_whole(call, rules.header_chars(cypher_proto::view::DESKTOP_HEADER))
 }
 
 /// Build a chip's full-invocation block — the complete tool call the header
@@ -224,7 +233,7 @@ pub fn call_block(call: &ToolCall) -> Option<ToolDetail> {
         }
         ToolCall::Mcp { .. } | ToolCall::Unknown { .. } => kept_text(call)?,
     };
-    if cypher_proto::view::header_shows(call, text.trim()) {
+    if cypher_proto::view::header_shows(call, text.trim(), header_whole(call)) {
         return None;
     }
     // Blank lines around the invocation are formatting, not content (a

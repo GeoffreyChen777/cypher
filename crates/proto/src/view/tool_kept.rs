@@ -150,10 +150,30 @@ pub struct KeptRules {
     /// Shared caps a spec names instead of a number (`command`).
     #[serde(default)]
     pub caps: std::collections::BTreeMap<String, usize>,
-    /// A kept line equal to the chip header's detail and at most this many
-    /// chars is not shown again in the expanded row: the header shows it
-    /// whole. A longer one may be cut there, so the expansion keeps it.
-    pub header_chars: usize,
+    /// How many chars of its detail a chip header shows whole, per width
+    /// class ([`DESKTOP_HEADER`], [`COMPACT_HEADER`]). A kept line equal to
+    /// the header's detail is left out of the expanded row only when the
+    /// header shows that detail whole ([`header_whole`]); a client that
+    /// measures its own header (iOS) uses its measurement instead, and its
+    /// class's number only until it has one.
+    pub header_chars: std::collections::BTreeMap<String, usize>,
+}
+
+/// The desktop's chip header (rows are built width-independent, so the
+/// desktop decides by this class's char budget).
+pub const DESKTOP_HEADER: &str = "desktop";
+/// A phone in portrait (iOS compact width): the iOS header measures itself
+/// and uses this class's budget only before its first layout.
+pub const COMPACT_HEADER: &str = "compact";
+
+impl KeptRules {
+    /// The char budget of a width class's chip header (`kept.headerChars`).
+    pub fn header_chars(&self, class: &str) -> usize {
+        self.header_chars
+            .get(class)
+            .copied()
+            .unwrap_or_else(|| panic!("kept.headerChars has no {class:?} width class"))
+    }
 }
 
 /// One line of an expanded row: a label and its text (may span lines).
@@ -514,25 +534,34 @@ pub fn kept_lines(call: &crate::ToolCall) -> Vec<KeptLine> {
     lines
 }
 
-/// Whether the chip header already shows `text` whole: it equals the
-/// header's detail ([`super::tool_chip_content`]) and is at most
-/// `kept.headerChars` chars (a longer detail may be cut by the header's
-/// ellipsis). An expanded row does not show such a value again.
-pub fn header_shows(call: &crate::ToolCall, text: &str) -> bool {
+/// Whether a chip header with room for `chars` chars of its detail shows
+/// the detail ([`super::tool_chip_content`]) whole, uncut by its ellipsis.
+/// A client that does not measure its header passes its width class's
+/// budget ([`KeptRules::header_chars`]).
+pub fn header_whole(call: &crate::ToolCall, chars: usize) -> bool {
     let (_, detail) = super::tool_chip_content(call);
     let detail = detail.trim();
-    !detail.is_empty()
-        && text == detail
-        && text.chars().count() <= tool_catalogue().kept.header_chars
+    !detail.is_empty() && detail.chars().count() <= chars
 }
 
-/// The lines an expanded row shows: [`kept_lines`] without the ones the
-/// chip header already shows whole ([`header_shows`]). Empty with a
+/// Whether the chip header already shows `text`: it equals the header's
+/// detail and the header shows that detail whole (`whole`: the client's
+/// own measurement, or [`header_whole`] at its budget). An expanded row
+/// does not show such a value again; a detail the header cuts stays.
+pub fn header_shows(call: &crate::ToolCall, text: &str, whole: bool) -> bool {
+    let (_, detail) = super::tool_chip_content(call);
+    let detail = detail.trim();
+    whole && !detail.is_empty() && text == detail
+}
+
+/// The lines an expanded row shows: [`kept_lines`] without the one the
+/// chip header already shows whole ([`header_shows`]; `whole` says whether
+/// the header shows its detail uncut at this width). Empty with a
 /// non-empty [`kept_lines`] means the header said it all: the row has no
 /// input block (not the [`kept_none_line`]).
-pub fn shown_lines(call: &crate::ToolCall) -> Vec<KeptLine> {
+pub fn shown_lines(call: &crate::ToolCall, whole: bool) -> Vec<KeptLine> {
     let mut lines = kept_lines(call);
-    lines.retain(|line| !header_shows(call, &line.text));
+    lines.retain(|line| !header_shows(call, &line.text, whole));
     lines
 }
 

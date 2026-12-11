@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::*;
 use crate::ToolCall;
 use crate::view::{tool_catalogue, tool_display};
@@ -8,10 +10,11 @@ struct Case {
     call: ToolCall,
     kept: ToolCall,
     lines: Vec<(String, String)>,
-    /// The lines the expanded row shows (`shown_lines`), when the header
-    /// already shows some of `lines` whole; absent, all of `lines`.
+    /// The lines the expanded row shows (`shown_lines`) per header width
+    /// class (`kept.headerChars`), when some header already shows one of
+    /// `lines` whole; absent, all of `lines` at every width.
     #[serde(default)]
-    shown: Option<Vec<(String, String)>>,
+    shown: Option<BTreeMap<String, Vec<(String, String)>>>,
 }
 
 #[derive(Deserialize)]
@@ -35,8 +38,10 @@ fn lines(call: &ToolCall) -> Vec<(String, String)> {
         .collect()
 }
 
-fn shown(call: &ToolCall) -> Vec<(String, String)> {
-    shown_lines(call)
+/// What the expanded row shows on a header of `class`'s budget.
+fn shown(call: &ToolCall, class: &str) -> Vec<(String, String)> {
+    let whole = header_whole(call, tool_catalogue().kept.header_chars(class));
+    shown_lines(call, whole)
         .into_iter()
         .map(|line| (line.label, line.text))
         .collect()
@@ -69,9 +74,32 @@ fn kept_lines_vectors() {
     for case in cases() {
         assert_eq!(lines(&case.kept), case.lines, "{}: kept call", case.name);
         assert_eq!(lines(&case.call), case.lines, "{}: raw call", case.name);
-        let want_shown = case.shown.clone().unwrap_or_else(|| case.lines.clone());
-        assert_eq!(shown(&case.kept), want_shown, "{}: shown", case.name);
-        assert_eq!(shown(&case.call), want_shown, "{}: raw shown", case.name);
+        let classes = &tool_catalogue().kept.header_chars;
+        if let Some(shown) = &case.shown {
+            assert!(
+                shown.keys().eq(classes.keys()),
+                "{}: `shown` names every width class of kept.headerChars",
+                case.name
+            );
+        }
+        for class in classes.keys() {
+            let want_shown = case
+                .shown
+                .as_ref()
+                .map_or_else(|| case.lines.clone(), |shown| shown[class].clone());
+            assert_eq!(
+                shown(&case.kept, class),
+                want_shown,
+                "{}: shown at {class}",
+                case.name
+            );
+            assert_eq!(
+                shown(&case.call, class),
+                want_shown,
+                "{}: raw shown at {class}",
+                case.name
+            );
+        }
         let want = match &case.kept {
             ToolCall::Unknown { input, .. } | ToolCall::Mcp { input, .. } => input.clone(),
             _ => continue,
@@ -227,28 +255,60 @@ fn every_command_shares_one_cap() {
     assert_eq!(bash["command"].as_str(), Some(command.as_str()));
 }
 
-/// The header shows a value whole only when it is its detail and short; a
-/// longer one (cut by the header's ellipsis) stays in the expansion.
+/// The header shows a value only when it is its detail and the header shows
+/// that detail whole at this width; a detail the header cuts (longer than
+/// the width class's budget) stays in the expansion. Each class's boundary
+/// is exact, and the phone's budget is the smaller one.
 #[test]
-fn header_shows_only_short_equal_details() {
-    let limit = tool_catalogue().kept.header_chars;
+fn header_shows_only_equal_details_it_shows_whole() {
+    let rules = &tool_catalogue().kept;
+    let desktop = rules.header_chars(DESKTOP_HEADER);
+    let compact = rules.header_chars(COMPACT_HEADER);
+    assert!(
+        compact < desktop,
+        "a phone's header shows fewer chars than the desktop's"
+    );
+    assert_eq!(
+        rules.header_chars.keys().collect::<Vec<_>>(),
+        [COMPACT_HEADER, DESKTOP_HEADER]
+    );
     let edit = |path: &str| ToolCall::Unknown {
         name: "Edit".into(),
         input: Some(serde_json::json!({ "file_path": path })),
     };
     let short = "/w/a.rs";
-    assert!(header_shows(&edit(short), short));
-    assert!(shown_lines(&edit(short)).is_empty());
+    for chars in [compact, desktop] {
+        assert!(header_whole(&edit(short), chars));
+        assert!(shown_lines(&edit(short), header_whole(&edit(short), chars)).is_empty());
+    }
+    assert!(header_shows(&edit(short), short, true));
     assert!(!kept_lines(&edit(short)).is_empty());
-    let long = format!("/{}", "d".repeat(limit));
-    assert!(!header_shows(&edit(&long), &long));
-    assert_eq!(shown_lines(&edit(&long)).len(), 1);
+    // A header that cuts its detail shows nothing whole.
+    assert!(!header_shows(&edit(short), short, false));
+    assert_eq!(shown_lines(&edit(short), false).len(), 1);
+    for chars in [compact, desktop] {
+        let fits = format!("/{}", "d".repeat(chars - 1));
+        let cut = format!("/{}", "d".repeat(chars));
+        assert!(header_whole(&edit(&fits), chars), "{chars}: fits");
+        assert!(!header_whole(&edit(&cut), chars), "{chars}: cut");
+        assert_eq!(shown_lines(&edit(&cut), false).len(), 1);
+    }
+    // Between the two budgets: whole on the desktop, cut on the phone.
+    let middle = format!("/{}", "d".repeat(compact + 5));
+    assert!(header_whole(&edit(&middle), desktop));
+    assert!(!header_whole(&edit(&middle), compact));
     // Typed calls too: a short one-line command is the header.
     let exec = ToolCall::Exec {
         command: "ls -la".into(),
     };
-    assert!(header_shows(&exec, "ls -la"));
-    assert!(!header_shows(&exec, "ls"));
+    assert!(header_shows(&exec, "ls -la", true));
+    assert!(!header_shows(&exec, "ls", true));
+    // No detail, nothing whole.
+    let none = ToolCall::Unknown {
+        name: "list_projects".into(),
+        input: None,
+    };
+    assert!(!header_whole(&none, desktop));
 }
 
 /// Every kept string has a cap and every list a count cap (typed rows
