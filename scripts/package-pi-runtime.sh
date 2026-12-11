@@ -11,6 +11,12 @@
 # Optional:
 #   PI_RUNTIME_VERSION=1.0.1.4
 #   OUT_DIR=target/package
+#   KEEP_STAGE=1   keep the unpacked stage beside the archive (a dev instance's
+#                  CYPHER_PI_RUNTIME_DIR), instead of removing it at the end
+#
+# It reads and writes only this checkout, OUT_DIR, the temp directory and the
+# toolchain's own caches (npm's): every staged suite gets its scratch there
+# (CYPHER_STAGED_SCRATCH), never the home folder or another checkout.
 
 set -euo pipefail
 
@@ -294,7 +300,7 @@ CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/extensions/cypher-file-references.staged.test.mjs"
 # A real Pi with the patched tools, a scripted model and the real Landstrip:
 # the sandbox, the grep and apply_patch hooks and the approval dialogs.
-CYPHER_PI_RUNTIME_STAGE="$STAGE" \
+CYPHER_PI_RUNTIME_STAGE="$STAGE" CYPHER_STAGED_SCRATCH="$OUT_DIR" \
   "$STAGE/bin/node" --test "$SPEC/extensions/cypher-permissions.staged.test.mjs"
 # What Pi receives from Cypher's tool extensions is byte-identical to before the
 # shared tool module (fixtures/pi-registrations-4e75fcf9.json).
@@ -367,6 +373,10 @@ fs.writeFileSync(process.argv[3], JSON.stringify({
 }, null, 2) + "\n");
 NODE
 
-rm -rf "$STAGE"
+if [[ "${KEEP_STAGE:-}" == "1" ]]; then
+  echo "stage: $STAGE"
+else
+  rm -rf "$STAGE"
+fi
 echo "packaged: $ARCHIVE"
 echo "metadata: $META"

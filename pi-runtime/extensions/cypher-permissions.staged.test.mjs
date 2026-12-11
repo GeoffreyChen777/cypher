@@ -35,8 +35,10 @@ const sandboxed = doctor.status === 0 && doctor.stdout.includes('"ok":true');
 const skip = sandboxed ? false : `Landstrip cannot sandbox on this host: ${doctor.stdout || doctor.stderr}`;
 
 // Not under the temp directory: every sandboxed command may write /tmp, and
-// the fake home must be "outside the workspace" for real.
-const scratch = realpathSync(mkdtempSync(join(homedir(), ".cypher-permissions-e2e-")));
+// the fake home must be "outside the workspace" for real. The packaging script
+// passes its own output folder (CYPHER_STAGED_SCRATCH) so a packaging run
+// writes nothing outside its checkout; run by hand it defaults to the home folder.
+const scratch = realpathSync(mkdtempSync(join(process.env.CYPHER_STAGED_SCRATCH || homedir(), ".cypher-permissions-e2e-")));
 after(() => rmSync(scratch, { recursive: true, force: true }));
 
 const home = join(scratch, "home");
