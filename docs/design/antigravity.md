@@ -350,6 +350,38 @@ sequenceDiagram
 - Owner MCP servers (the chat's `mcpServers`) are passed in `session/new` too (array form, env
   as `[{name, value}]`, verified).
 
+### Cypher's tools on agy (N5, 2026-12-10)
+
+The driver's Cypher MCP server (`mcp_cypher_<tool>`) now offers the **shared `subagent` tool** and
+its messaging tools (`send_message`, `reply_message`), the one definition in `tools/subagent.ts` that
+Pi's extension and the Claude driver use, through `agy-driver/subagents.ts` (agy's host wiring).
+A call starts a Cypher child chat over the engine's socket (`StartSubagent`, then the child's
+journal), as on Claude. **No Rust change was needed:** the agy spawn (`crates/harness/src/agy.rs`)
+already sets `CYPHER_ENGINE_SOCKET`, `CYPHER_CHAT_ID` and, through `pi::apply_profile_env`,
+`CYPHER_ENGINE_CLIENT_MODULE` and the profile env (`PI_SUBAGENT_ROLE` for a child), the same
+variables the Claude spawn sets; the engine serves `StartSubagent` for any parent chat id (not
+exercised end to end on a real engine in this step: the test uses a fake engine). The driver
+gained `deliver(text)` (a background result or a child's message as a prompt of its own, a
+steer when a turn is open). agy's own `invoke_subagent`/`send_message` stay denied by the hook (R5).
+
+Differences from Claude, on purpose or open:
+- no parent model is passed to `StartSubagent` (agy's model is not one a child can run on): a
+  child runs on its profile's model, else the engine's default;
+- the background outbox is in the driver's memory (no sidecar file on agy): a background result
+  that lands after the driver closed is not re-delivered on resume (open);
+- `/orchestrate`, `/subagents*` and the delegation prompt section are not wired on agy (open).
+
+| Cypher tool | Pi | Claude | agy | why not on agy |
+|---|---|---|---|---|
+| read, write, edit, ls, find, grep, bash | yes | yes (`mcp__cypher__*`) | no | agy's own tools run them, decided by the hook as their Pi twins |
+| request_permission | yes | yes | yes | |
+| ask_user | yes | yes | no | agy's `ask_question` is the dialog (elicitation → policyAsk) |
+| goal_complete / goal_blocked / goal_wait | yes | yes | yes | |
+| subagent, send_message, reply_message | yes | yes | **yes (N5)** | (a child: messaging only, everywhere) |
+| bot tools, memory tools (app modules) | yes | yes | yes | |
+| codemode (scripts) | Pi's | yes | no | it runs Cypher's checked file/shell tools in its own sandbox; on agy those tools are agy's, so a script would bypass agy's loop and the hook. Not added |
+| web search / fetch | pi-web-search | CC's WebSearch/WebFetch | agy's `search_web`/`read_url_content` | agy's own, gated as Pi's web tools |
+
 ## 3. Mapping table
 
 | ACP (agy → driver) | Driver line (→ Rust) | Notes / evidence |

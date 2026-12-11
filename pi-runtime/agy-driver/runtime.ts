@@ -19,7 +19,10 @@ import type { CypherTool } from "../tools/tool.ts";
 import { chatPermissions } from "../claude-driver/claude-host.ts";
 import { piModelRegistry } from "../claude-driver/models.ts";
 import { CLAUDE_BRIDGE, oneOffDir, oneOffEnv, sdkStream } from "../features/claude-one-off.ts";
+import { bundledAgentsDir } from "../tools/subagent.ts";
 import { Driver } from "./driver.ts";
+import { agySubagents } from "./subagents.ts";
+import type { AgySubagents } from "./subagents.ts";
 import type { StartConfig } from "./driver.ts";
 
 /** Descriptors an app-shipped file exports (`BOT_TOOL_DESCRIPTORS`, `MEMORY_TOOL_DESCRIPTORS`, runtimes.md §6.1). */
@@ -34,12 +37,15 @@ async function descriptorsFrom(module: string | null | undefined, name: string):
 /**
  * Cypher's tools on agy: runtimes.md §6 minus the file and shell tools (agy's own read_file,
  * write_file, run_command run them, decided by the hook) and minus ask_user (agy's ask_question is
- * the dialog). `request_permission` stays: its grants are the ones the hook's decisions read.
+ * the dialog). `request_permission` stays: its grants are the ones the hook's decisions read. The
+ * subagent tool and its messaging tools (N5) are the shared ones; agy's own invoke_subagent is denied.
  */
-export async function agyTools(config: StartConfig): Promise<CypherTool<any, any>[]> {
+export async function agyTools(config: StartConfig, driver?: Driver, subagents?: AgySubagents): Promise<CypherTool<any, any>[]> {
   return [
     ...checkedTools().filter((tool) => tool.name === "request_permission"),
     ...goalTools({ terminate: false }),
+    // Cypher's subagent tool (N5): the shared definition, child chats on the engine (agy-driver/subagents.ts).
+    ...(subagents && driver ? subagents.tools(config, driver) : []),
     ...(await descriptorsFrom(config.botToolsModule, "BOT_TOOL_DESCRIPTORS")),
     ...(await descriptorsFrom(config.memoryToolsModule, "MEMORY_TOOL_DESCRIPTORS")),
   ];
@@ -83,12 +89,13 @@ function judge(runtime: string, cwd: () => string, model: () => string | undefin
 export async function runDriver({ runtime, here }: { runtime: string; here: string }): Promise<void> {
   const write = (frame: object) => process.stdout.write(`${JSON.stringify(frame)}\n`);
   let driver: Driver;
+  const subagents = agySubagents({ agentDirs: () => [bundledAgentsDir(), join(getAgentDir(), "agents")], write });
   driver = new Driver({
     write,
     node: process.execPath,
     hookBridge: join(here, "hook-bridge.mjs"),
     mcpBridge: join(here, "mcp-bridge.mjs"),
-    tools: (config) => agyTools(config),
+    tools: (config, self) => agyTools(config, self, subagents),
     permissions(config: StartConfig) {
       const agentDir = getAgentDir();
       return chatPermissions({ agentDir, cwd: config.cwd, enabled: permissionControlEnabled(agentDir) });
@@ -101,7 +108,11 @@ export async function runDriver({ runtime, here }: { runtime: string; here: stri
     ),
     agentDir: getAgentDir(),
     chatId: process.env.CYPHER_CHAT_ID || undefined,
-    exit: (code) => process.stdout.write("", () => process.exit(code)),
+    exit: (code) => {
+      // The subagents' channel and board end with the chat's driver.
+      subagents.closed();
+      process.stdout.write("", () => process.exit(code));
+    },
   });
   driver.ready();
 

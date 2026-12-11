@@ -728,9 +728,24 @@ export class Driver {
       if (this.needsRestart) return;
     }
     if (!this.acp || this.acp.isClosed) return void this.emit(this.mapper.fail("Antigravity is not running."));
+    this.prompt(text, frame.attachments ?? [], Boolean(command && command[1] === "compact" && native.includes("compact")));
+  }
+
+  /**
+   * A message the driver itself puts into the chat (a background subagent's result, a child's
+   * message): a prompt of its own, a steer when a turn is open, as the Claude driver's `deliver`.
+   * False when agy is not running (the caller keeps it owed).
+   */
+  deliver(text: string): boolean {
+    if (!this.mapper || !this.acp || this.acp.isClosed || this.closing || this.needsRestart) return false;
+    this.prompt(text, [], false);
+    return true;
+  }
+
+  private prompt(text: string, attachments: string[], compact: boolean): void {
     this.conversation.push({ type: "message", message: { role: "user", content: text } });
     const prompt: any[] = [{ type: "text", text }];
-    for (const path of frame.attachments ?? []) {
+    for (const path of attachments) {
       const mimeType = IMAGE_TYPES[extname(path).toLowerCase()];
       if (!mimeType) continue;
       try {
@@ -739,9 +754,8 @@ export class Driver {
         process.stderr.write(`agy-driver: an attachment could not be read: ${String(error)}\n`);
       }
     }
-    const compact = Boolean(command && command[1] === "compact" && native.includes("compact"));
     let id: number | undefined;
-    const reply = this.acp.request("session/prompt", { sessionId: this.sessionId, prompt }, (rpcId) => {
+    const reply = this.acp!.request("session/prompt", { sessionId: this.sessionId, prompt }, (rpcId) => {
       id = rpcId;
       this.mapper!.prompt(rpcId, { compact });
     });

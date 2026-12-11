@@ -13,6 +13,7 @@ import { basename, dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { agySubagents } from "./subagents.ts";
 import { Driver, pluginState, thoughtLevel, acpServers, hookBudget, UNENFORCED } from "./driver.ts";
 import { chatPermissions } from "../claude-driver/claude-host.ts";
 import { Permissions } from "../policy/core.ts";
@@ -110,7 +111,7 @@ after(async () => {
   for (const h of harnesses) await h.driver.close().catch(() => {});
 });
 /** A driver with the fake agy; `lines` is what the engine reads, `acp()` what agy saw. */
-function harness({ env = {}, hookBridge = HOOK, pluginsDir = plugins, cancelWaitMs, permissions = () => stubPermissions() } = {}) {
+function harness({ env = {}, hookBridge = HOOK, pluginsDir = plugins, cancelWaitMs, permissions = () => stubPermissions(), tools = async () => [echoTool] } = {}) {
   const logPath = join(scratch, `agy-${++runs}.jsonl`);
   const lines = [];
   const logs = [];
@@ -134,7 +135,7 @@ function harness({ env = {}, hookBridge = HOOK, pluginsDir = plugins, cancelWait
       const outcome = await st.requestEscalation(command, escalate ?? { label: "x" }, request());
       return outcome.ok ? { ok: true, outside: { note: "approved", record: { outcome: "outside", scope: outcome.scope } } } : { ok: false, reason: outcome.reason };
     },
-    tools: async () => [echoTool],
+    tools,
     node: process.execPath,
     hookBridge,
     mcpBridge: MCP,
@@ -900,4 +901,76 @@ test("the driver never answers agy's no-opinion `allow`: an unexpected hook even
   const answer = await h.driver.hook({ hookEventName: "PostToolUse", toolCall: { id: "c1", name: "read_file", args: {} } });
   assert.equal(answer.decision, "deny");
   await h.close();
+});
+
+// --- N5: Cypher's subagent tool on agy (the shared tools/subagent.ts definition, child chats on the engine) ---
+
+function subagentEngine() {
+  const engine = { started: [], journals: new Map() };
+  engine.emit = (childChatId, ...events) => {
+    const journal = engine.journals.get(childChatId);
+    journal.events.push(...events);
+    for (const wake of journal.wakers.splice(0)) wake();
+  };
+  engine.connect = async () => ({
+    async call(method, params) {
+      if (method !== "StartSubagent") throw new Error(`unexpected ${method}`);
+      engine.started.push(params);
+      const childChatId = `child-${engine.started.length}`;
+      engine.journals.set(childChatId, { events: [], wakers: [] });
+      return { childChatId };
+    },
+    async *subscribe(_method, params, options) {
+      const journal = engine.journals.get(params.chatId);
+      let at = 0;
+      while (!options?.signal?.aborted) {
+        while (at < journal.events.length) yield journal.events[at++];
+        await new Promise((resolve) => {
+          journal.wakers.push(resolve);
+          options?.signal?.addEventListener("abort", resolve, { once: true });
+        });
+      }
+    },
+    close() {},
+  });
+  return engine;
+}
+
+test("N5: an agy chat runs Cypher's subagent tool through its MCP bridge: a child chat on the engine, its answer is the tool's result, and the turn goes on", async () => {
+  const agents = join(scratch, "agents-n5");
+  mkdirSync(agents, { recursive: true });
+  writeFileSync(join(agents, "planner.md"), "---\nname: planner\ndescription: Plans\nreadonly: true\ntools: read, grep\n---\nYou plan.\n");
+  const engine = subagentEngine();
+  const subs = agySubagents({ agentDirs: () => [agents], write: () => {}, env: { CYPHER_CHAT_ID: "parent-1" }, connect: engine.connect, messageRoot: join(scratch, "n5-messages") });
+  const h = harness({ tools: async (config, driver) => [echoTool, ...subs.tools(config, driver)] });
+  await h.start();
+  await h.send('mcp subagent {"agent":"planner","task":"plan A"}\nsay after the plan');
+  for (let i = 0; i < 400 && engine.started.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(engine.started.length, 1, "StartSubagent");
+  const started = engine.started[0];
+  assert.deepEqual({ agent: started.agent, task: started.task, parent: started.parentChatId, model: started.model, mode: started.mode }, { agent: "planner", task: "plan A", parent: "parent-1", model: undefined, mode: "sync" });
+  engine.emit("child-1", { type: "sessionStarted", harness: "pi", model: "openai/gpt-6", tools: [], cwd: "/", sessionId: "s", assistantMessageId: "a" }, { type: "textDelta", text: "the plan" }, { type: "done", status: "completed", result: "the plan", error: null, sessionId: "s" });
+  await h.done();
+  const call = h.events("toolCall").find((event) => event.call?.name === "subagent" || event.call?.kind === "subagent" || JSON.stringify(event.call).includes("planner"));
+  assert.ok(call, JSON.stringify(h.events("toolCall")));
+  const result = h.events("toolResult").find((event) => event.id === call.id);
+  assert.equal(result.isError, false, JSON.stringify(result));
+  assert.match(result.output, /the plan/);
+  assert.deepEqual(h.events("textDelta").map((event) => event.text), ["after the plan"]);
+  assert.equal(h.acp().find((entry) => entry.hook?.name === "mcp_cypher_subagent").hook.decision.decision, "auto_approve");
+  subs.closed();
+  await h.close();
+});
+
+test("N5: the agy runtime's Cypher tools are request_permission, the goal tools, subagent and its messaging tools (+ the app's bot and memory tools); a child run gets the messaging channel only", async () => {
+  const { agyTools } = await import("./runtime.ts");
+  const config = { cwd: scratch };
+  const fakeDriver = { deliver: () => true, chatHost: undefined };
+  const parent = agySubagents({ agentDirs: () => [], write: () => {}, env: { CYPHER_CHAT_ID: "p" }, connect: subagentEngine().connect, messageRoot: join(scratch, "n5-list") });
+  const names = (await agyTools(config, fakeDriver, parent)).map((tool) => tool.name);
+  parent.closed();
+  for (const name of ["request_permission", "goal_complete", "goal_blocked", "goal_wait", "subagent"]) assert.ok(names.includes(name), `${name} in ${names.join(",")}`);
+  const child = agySubagents({ agentDirs: () => [], write: () => {}, env: { CYPHER_CHAT_ID: "c", PI_SUBAGENT_ROLE: "child" } });
+  const childNames = (await agyTools(config, fakeDriver, child)).map((tool) => tool.name);
+  assert.ok(!childNames.includes("subagent"), childNames.join(","));
 });
