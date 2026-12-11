@@ -14,7 +14,7 @@ use gpui::{
     TextRun, Window, div, prelude::*, px,
 };
 
-use super::permission_card::{CardTone, CardView, RISK_DOT, mark_label};
+use super::permission_card::{CardTone, CardView, RISK_DOT, field_parts, mark_label};
 use crate::kit::theme::{MonoStyled, Theme};
 use crate::markdown::selection::SelectionScope;
 
@@ -151,11 +151,65 @@ fn segments_element(
     }
 }
 
-/// The sections above the fold: the risk line, the title (where the
-/// surface doesn't title the card itself), why it asks, and the relation.
+/// Label/value rows (the formal layout's fields, and the rows inside its
+/// fold): the label muted in a column sized by the body text, the value
+/// wrapping beside it.
+fn field_rows(
+    id: &str,
+    rows: &[Vec<CardSegment>],
+    sizes: CardSizes,
+    select: &Select<'_>,
+    theme: &Theme,
+) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .children(rows.iter().enumerate().map(|(ix, row)| {
+            let (label, value) = field_parts(row);
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(10.0))
+                .text_size(px(sizes.body))
+                .line_height(px(sizes.line))
+                .children(label.map(|label| {
+                    div()
+                        .flex_none()
+                        .w(px(sizes.body * 7.6))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(label))
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .cursor_text()
+                        .child(segments_element(
+                            &format!("{id}{ix}"),
+                            value,
+                            theme.text,
+                            FontWeight::NORMAL,
+                            false,
+                            select,
+                            theme,
+                        )),
+                )
+        }))
+}
+
+/// The sections above the fold. The formal layout: the header
+/// ("Permission request · <category>"), the title (where the surface doesn't
+/// title the card itself), the fields, a thin rule and the required line. An
+/// earlier card: the risk line, the title, why it asks, and the relation.
+///
+/// `with_heading`: the header line says "Permission request" too; a surface
+/// whose own header already says it (the composer's) shows the category alone.
 pub(crate) fn card_head(
     view: &CardView,
     with_title: bool,
+    with_heading: bool,
     sizes: CardSizes,
     select: Select<'_>,
     theme: &Theme,
@@ -168,7 +222,11 @@ pub(crate) fn card_head(
         .text_size(px(sizes.risk))
         .line_height(px(sizes.line))
         .text_color(tint)
-        .child(SharedString::from(format!("{RISK_DOT}{}", view.risk)));
+        .child(SharedString::from(if with_heading {
+            format!("{RISK_DOT}{}", view.header())
+        } else {
+            format!("{RISK_DOT}{}", view.risk)
+        }));
     let paragraph = |id: &str, segments: &[CardSegment], color: Hsla| {
         div()
             .min_w_0()
@@ -185,6 +243,7 @@ pub(crate) fn card_head(
                 theme,
             ))
     };
+    let formal = view.formal();
     div()
         .flex()
         .flex_col()
@@ -208,12 +267,29 @@ pub(crate) fn card_head(
                     )),
             )
         })
-        .child(
-            div()
-                .mt(px(6.0))
-                .child(paragraph("card-why", &view.why, theme.text)),
-        )
-        .when(!view.relation.is_empty(), |el| {
+        .when(formal, |el| {
+            el.child(div().mt(px(8.0)).child(field_rows(
+                "card-field",
+                &view.relation,
+                sizes,
+                &select,
+                theme,
+            )))
+            .child(div().mt(px(8.0)).h(px(1.0)).bg(theme.border))
+            .child(
+                div()
+                    .mt(px(8.0))
+                    .child(paragraph("card-why", &view.why, theme.text)),
+            )
+        })
+        .when(!formal, |el| {
+            el.child(
+                div()
+                    .mt(px(6.0))
+                    .child(paragraph("card-why", &view.why, theme.text)),
+            )
+        })
+        .when(!formal && !view.relation.is_empty(), |el| {
             el.child(div().mt(px(6.0)).flex().flex_col().gap(px(3.0)).children(
                 view.relation.iter().enumerate().map(|(ix, segments)| {
                     paragraph(&format!("card-relation{ix}"), segments, theme.text)
@@ -309,11 +385,19 @@ pub(crate) fn fold_body(
         let keep = max_lines.unwrap_or(usize::MAX).min(lines.len());
         (lines[..keep].join("\n"), lines.len() - keep)
     });
+    let caption = |text: String| {
+        div()
+            .px(px(2.0))
+            .text_size(px(sizes.body - 1.0))
+            .text_color(theme.text_faint)
+            .child(SharedString::from(text))
+    };
     div()
         .mt(px(6.0))
         .flex()
         .flex_col()
         .gap(px(6.0))
+        .children(view.body_label.clone().map(caption))
         .child(block(
             "details",
             segments_element(
@@ -356,6 +440,15 @@ pub(crate) fn fold_body(
                 )
                 .when(hidden > 0, |el| el.child(more(hidden)))
         }))
+        .when(!view.more.is_empty(), |el| {
+            el.child(div().mt(px(2.0)).child(field_rows(
+                "card-more",
+                &view.more,
+                sizes,
+                &select,
+                theme,
+            )))
+        })
 }
 
 /// The segments up to `max_lines` lines, and how many lines were left out.

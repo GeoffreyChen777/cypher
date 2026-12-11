@@ -767,12 +767,12 @@ mod tests {
     #[test]
     fn the_vector_demo_asks_every_row_each_its_own_call() {
         let prompts = vector_prompts();
-        assert_eq!(prompts.len(), 10);
+        assert_eq!(prompts.len(), 15);
         let carded = prompts
             .iter()
             .filter(|(_, _, q)| q.permission.as_ref().is_some_and(|p| p.card.is_some()))
             .count();
-        assert_eq!(carded, 9, "and the fallback row without one");
+        assert_eq!(carded, 14, "and the fallback row without one");
         for (call, command, question) in &prompts {
             let permission = question.permission.as_ref().unwrap();
             assert_eq!(permission.tool_call_id.as_deref(), Some(call.as_str()));
