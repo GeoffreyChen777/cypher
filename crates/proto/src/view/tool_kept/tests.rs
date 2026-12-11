@@ -195,7 +195,7 @@ fn caps_cut_on_char_boundaries() {
     let options = kept["options"].as_array().expect("options");
     assert_eq!(options.len(), 8);
     for option in options {
-        assert_eq!(option.as_str().unwrap().chars().count(), 120);
+        assert_eq!(option.as_str().unwrap().chars().count(), 80);
     }
 }
 
