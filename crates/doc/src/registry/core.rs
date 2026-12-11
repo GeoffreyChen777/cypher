@@ -37,6 +37,17 @@ pub(crate) struct HlcClock {
 }
 
 impl HlcClock {
+    /// A clock whose next stamp is after every stamp at or before `ms`
+    /// (tests: order a fresh replica's writes after rows it was given,
+    /// without depending on the wall clock).
+    #[cfg(test)]
+    pub(crate) fn starting_at(ms: i64) -> Self {
+        Self {
+            last_ms: ms,
+            counter: 0,
+        }
+    }
+
     pub(crate) fn next(&mut self, now_ms: i64, device: &str) -> String {
         if now_ms > self.last_ms {
             self.last_ms = now_ms;

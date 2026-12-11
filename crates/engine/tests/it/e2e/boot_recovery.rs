@@ -18,9 +18,7 @@ use cypher_e2e::recovery::KdfParams;
 use cypher_engine::device_trust::DeviceTrust;
 use cypher_engine::e2e::{E2e, Keyring};
 use cypher_engine::{EdgeConfig, EngineCore, HarnessRegistry};
-use cypher_proto::{
-    HarnessId, Session, SessionAsk, SessionStatus, SubagentRun, SubagentRunStatus,
-};
+use cypher_proto::{HarnessId, Session, SessionAsk, SessionStatus, SubagentRun, SubagentRunStatus};
 use cypher_trust::{DeviceKeys, TrustChain};
 
 use support::e2e_edge::MockEdge;
@@ -224,7 +222,10 @@ async fn boot_recovery_clears_an_encrypted_chats_question_progress_and_notice_ev
         "B sees the open question",
     )
     .await;
-    assert!(!wire(&b).contains("QUESTION-CANARY-1"), "sealed on the wire");
+    assert!(
+        !wire(&b).contains("QUESTION-CANARY-1"),
+        "sealed on the wire"
+    );
 
     let a = restart(&edge, a, &rig.keys[0], true).await;
     let _ = &a;
@@ -282,7 +283,11 @@ async fn a_key_that_opens_late_writes_what_waited_for_it() {
         "B sees the recovered row",
     )
     .await;
-    assert_eq!(session(&b).unwrap().asking, None, "the dead question is gone");
+    assert_eq!(
+        session(&b).unwrap().asking,
+        None,
+        "the dead question is gone"
+    );
 
     // A question while the key is still shut: B neither sees it nor any
     // plaintext of it.

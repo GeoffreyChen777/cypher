@@ -2194,6 +2194,164 @@ mod sealed {
         assert_eq!(raw.fields["archived"], true);
     }
 
+    fn detailed_ask(id: &str, by: &str) -> cypher_proto::SessionAsk {
+        cypher_proto::SessionAsk {
+            request_id: id.into(),
+            asked_at: 9,
+            permission: None,
+            asked_by: Some(by.into()),
+            from_chat_id: None,
+            goal: None,
+        }
+    }
+
+    /// Clock starts (ms) past any wall-clock stamp, in this order: the
+    /// restarted replica, then a device that writes after it.
+    const RESTARTED_AT: i64 = 5_000_000_000_000;
+    const LATER_WRITER_AT: i64 = 6_000_000_000_000;
+
+    /// `dev-a` after a restart: its rows of encrypted chat `c1` (session
+    /// asking `q1`), and no sealer yet.
+    fn restarted_without_sealer() -> (RegistryDoc, Arc<dyn Sealer>) {
+        let (ak, sealer) = ring();
+        let mut before = RegistryDoc::new("dev-a");
+        before.set_sealer(sealer.clone());
+        encrypted_chat(&mut before, &ak, "c1");
+        let mut s = session("c1", "dev-a", SessionStatus::AwaitingInput);
+        s.asking = Some(detailed_ask("q1", "SECRET-ASKER"));
+        before.upsert_session(&s).unwrap();
+        let mut after = RegistryDoc::new("dev-a");
+        copy_rows(&before, &["chats", "sessions"], &mut after);
+        // The restarted replica's writes come after the copied rows (the
+        // engine's clock persists with its snapshot): its clock starts
+        // past any wall-clock stamp `before` made, the ordering fixed by
+        // construction rather than by elapsed time.
+        after.set_clock_for_tests(RESTARTED_AT);
+        (after, sealer)
+    }
+
+    #[test]
+    fn without_a_key_a_cleared_sealed_field_is_still_written() {
+        let (mut doc, sealer) = restarted_without_sealer();
+        assert_eq!(doc.sealed_unopened("sessions", "c1"), vec!["asking"]);
+        doc.upsert_session(&session("c1", "dev-a", SessionStatus::Idle))
+            .unwrap();
+        assert!(doc.held_fields("sessions", "c1").is_empty());
+        let raw = doc.raw_row("sessions", "c1").unwrap();
+        // A null write deletes the field (a clocked write).
+        assert!(
+            raw.fields.get("asking").is_none_or(Value::is_null),
+            "{raw:?}"
+        );
+        assert!(
+            raw.fields.get("askingSealed").is_none_or(Value::is_null),
+            "{raw:?}"
+        );
+        // Every reader, with the key or without, sees no question.
+        assert_eq!(doc.read_sessions().unwrap()[0].asking, None);
+        doc.set_sealer(sealer);
+        assert_eq!(doc.read_sessions().unwrap()[0].asking, None);
+        assert!(doc.sealed_unopened("sessions", "c1").is_empty());
+    }
+
+    #[test]
+    fn without_a_key_a_value_waits_for_it_and_is_written_sealed() {
+        let (mut doc, sealer) = restarted_without_sealer();
+        let mut s = session("c1", "dev-a", SessionStatus::AwaitingInput);
+        s.asking = Some(detailed_ask("q2", "LATE-ASKER"));
+        doc.upsert_session(&s).unwrap();
+        assert_eq!(doc.held_fields("sessions", "c1"), vec!["asking"]);
+        let wire = serde_json::to_string(&doc.raw_row("sessions", "c1").unwrap()).unwrap();
+        assert!(!wire.contains("LATE-ASKER"), "{wire}");
+        // No key yet: nothing is written, and it stays held.
+        assert_eq!(doc.write_held(), 0);
+        assert_eq!(doc.held_fields("sessions", "c1"), vec!["asking"]);
+
+        doc.set_sealer(sealer);
+        assert!(doc.held_fields("sessions", "c1").is_empty());
+        let raw = doc.raw_row("sessions", "c1").unwrap();
+        assert!(
+            raw.fields["askingSealed"]
+                .as_str()
+                .unwrap()
+                .starts_with("e2e1:")
+        );
+        assert!(!serde_json::to_string(&raw).unwrap().contains("LATE-ASKER"));
+        let asking = doc.read_sessions().unwrap()[0].asking.clone().unwrap();
+        assert_eq!(asking.request_id, "q2");
+        assert_eq!(asking.asked_by.as_deref(), Some("LATE-ASKER"));
+    }
+
+    #[test]
+    fn a_later_write_of_the_field_replaces_what_was_held() {
+        let (mut doc, sealer) = restarted_without_sealer();
+        let mut s = session("c1", "dev-a", SessionStatus::AwaitingInput);
+        s.asking = Some(detailed_ask("q2", "LATE-ASKER"));
+        doc.upsert_session(&s).unwrap();
+        s.asking = None;
+        doc.upsert_session(&s).unwrap();
+        assert!(doc.held_fields("sessions", "c1").is_empty());
+        doc.set_sealer(sealer);
+        assert_eq!(doc.read_sessions().unwrap()[0].asking, None);
+    }
+
+    #[test]
+    fn a_held_value_loses_to_another_devices_newer_write() {
+        let (mut doc, sealer) = restarted_without_sealer();
+        let mut s = session("c1", "dev-a", SessionStatus::AwaitingInput);
+        s.asking = Some(detailed_ask("q2", "LATE-ASKER"));
+        doc.upsert_session(&s).unwrap();
+        doc.settle_pending_locally();
+        // A device with the key writes the field after the hold.
+        let mut other = RegistryDoc::new("dev-b");
+        other.set_sealer(sealer.clone());
+        copy_rows(&doc, &["chats", "sessions"], &mut other);
+        other.set_clock_for_tests(LATER_WRITER_AT);
+        s.asking = Some(detailed_ask("q3", "NEWER-ASKER"));
+        other.upsert_session(&s).unwrap();
+        doc.apply_rows(2, vec![other.raw_row("sessions", "c1").unwrap()]);
+
+        doc.set_sealer(sealer);
+        assert!(doc.held_fields("sessions", "c1").is_empty());
+        let asking = doc.read_sessions().unwrap()[0].asking.clone().unwrap();
+        assert_eq!(asking.request_id, "q3");
+    }
+
+    #[test]
+    fn a_row_written_back_as_read_without_the_key_keeps_its_sealed_values() {
+        // A typed read-modify-write while the key is shut: the read gave
+        // the question's stand-in; writing it back must not replace the
+        // real question, now or once the key opens.
+        let (mut doc, sealer) = restarted_without_sealer();
+        let mut read = doc.read_sessions().unwrap().remove(0);
+        assert_eq!(read.asking.as_ref().unwrap().asked_by, None, "a stand-in");
+        read.status = SessionStatus::Idle;
+        doc.upsert_session(&read).unwrap();
+        assert!(doc.held_fields("sessions", "c1").is_empty());
+        doc.set_sealer(sealer);
+        let session = doc.read_sessions().unwrap().remove(0);
+        assert_eq!(session.status, SessionStatus::Idle);
+        let asking = session.asking.unwrap();
+        assert_eq!(asking.asked_by.as_deref(), Some("SECRET-ASKER"));
+    }
+
+    #[test]
+    fn a_value_that_is_its_own_stand_in_is_not_held() {
+        // What a read without the key gives (a title's placeholder): held
+        // and written later, it would replace the real title.
+        let (mut doc, sealer) = restarted_without_sealer();
+        doc.rename_chat("c1", cypher_e2e::fields::CHAT_TITLE)
+            .unwrap();
+        assert!(doc.held_fields("chats", "c1").is_empty());
+        doc.rename_chat("c1", "A real title").unwrap();
+        assert_eq!(doc.held_fields("chats", "c1"), vec!["title"]);
+        doc.set_sealer(sealer);
+        assert_eq!(
+            doc.chat("c1").unwrap().unwrap().title.as_deref(),
+            Some("A real title")
+        );
+    }
+
     #[test]
     fn a_shipped_clients_rename_shows_and_is_sealed_again() {
         let (ak, sealer) = ring();
