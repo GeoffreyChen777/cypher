@@ -287,8 +287,11 @@ struct PermissionPanel: View {
         question.permission?.card.map { PermissionCardModel($0) }
     }
 
-    /// The header's shield: the card's tone, else the question's guess.
-    private var warns: Bool { card.map { $0.tone == .warning } ?? request.serious }
+    /// The header's icon: the card's tone, else the question's guess. Only
+    /// the icon shows it, in neutral ink.
+    private var tone: PermissionCardModel.Tone {
+        card?.tone ?? (request.serious ? .warning : .neutral)
+    }
 
     private func cardSections(_ card: PermissionCardModel, showsTitle: Bool) -> some View {
         // The panel's own header says "Permission request"; the embedded
@@ -373,11 +376,18 @@ struct PermissionPanel: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            LineIconView(.shieldCheck, size: 15, color: warns ? Theme.warning : Theme.textMuted)
+            LineIconView(tone.icon, size: 15, color: Theme.textMuted)
                 .accessibilityHidden(true)
-            Text(question.askedBy.map { "Permission request from \($0)" } ?? "Permission request")
-                .font(Theme.sans(13, weight: .medium))
-                .foregroundStyle(Theme.textMuted)
+            // The card's header line (option A, permission-card-3):
+            // "Permission request · <category>".
+            Text(
+                PermissionCardModel.headerText(
+                    heading: card?.heading ?? PermissionCardModel.defaultHeading, askedBy: question.askedBy,
+                    category: card?.category, font: { Theme.sans(13, weight: $0) })
+            )
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .accessibilityIdentifier("permission-card-header")
             Spacer(minLength: 8)
         }
         .frame(height: 48)

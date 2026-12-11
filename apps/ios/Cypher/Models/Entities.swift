@@ -162,11 +162,24 @@ struct Chat: Identifiable, Hashable {
     /// host's `…/cypher-scratch/<chat id>` folder. The folder shape IS the
     /// identity — there is no flag on the row.
     var isScratch: Bool {
-        guard spaceId == nil, var path = cwd else { return false }
-        while path.hasSuffix("/") { path.removeLast() }
+        guard spaceId == nil, let cwd else { return false }
+        return Self.scratchChatId(cwd) == id
+    }
+
+    /// The chat id a scratch folder was minted for, when `path` has the
+    /// shape `…/cypher-scratch/<chat id>`; nil otherwise. The same rule on
+    /// every side (proto scratch.rs `scratch_chat_id`, the policy's
+    /// scratch.ts): protocol/vectors/scratch-folder-v1.json.
+    static func scratchChatId(_ path: String) -> String? {
+        var path = path
+        while path.hasSuffix("/") || path.hasSuffix("\\") { path.removeLast() }
         let parts = path.split(separator: "/", omittingEmptySubsequences: false)
-        return parts.count >= 2 && parts[parts.count - 1] == Substring(id)
-            && parts[parts.count - 2] == "cypher-scratch"
+        guard parts.count >= 3, parts[parts.count - 2] == "cypher-scratch" else { return nil }
+        let id = parts[parts.count - 1]
+        guard !id.isEmpty, id.count <= 64,
+            id.unicodeScalars.allSatisfy({ $0.isASCII && (CharacterSet.alphanumerics.contains($0) || $0 == "-") })
+        else { return nil }
+        return String(id)
     }
 
     var displayTitle: String {

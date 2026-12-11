@@ -40,6 +40,20 @@ final class ChatActionsTests: XCTestCase {
         XCTAssertFalse(chat("abc-1", cwd: nil).isScratch)
     }
 
+    /// The scratch folder rule is the shared table's
+    /// (protocol/vectors/scratch-folder-v1.json): the proto crate and the
+    /// policy read the same rows.
+    func testScratchFoldersReadByTheSharedVectors() throws {
+        let url = try TestSupport.repoRoot().appendingPathComponent("protocol/vectors/scratch-folder-v1.json")
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let cases = try XCTUnwrap(root["cases"] as? [[String: Any]])
+        XCTAssertGreaterThanOrEqual(cases.count, 10)
+        for row in cases {
+            let path = try XCTUnwrap(row["path"] as? String)
+            XCTAssertEqual(Chat.scratchChatId(path), row["chatId"] as? String, path)
+        }
+    }
+
     func testQuickChatsAndProjectlessSessionsAreListedApart() async throws {
         let model = AppModel()
         model.enterDemoMode()
