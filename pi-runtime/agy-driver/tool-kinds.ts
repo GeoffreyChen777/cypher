@@ -39,8 +39,8 @@ export const AGY_TOOL_KINDS: Record<string, { kind: string; fields: Record<strin
 
 /**
  * agy tools that report the live plan, as Claude's TodoWrite does: the call becomes the `todo`
- * ToolCall under LIVE_PLAN_TOOL_ID (the engine refreshes that one row in place) and its result is
- * never a row (mapper.ts). Per tool: the arg holding the full ordered list (each call replaces the
+ * ToolCall under LIVE_PLAN_TOOL_ID (the engine refreshes that one row in place) and its result has
+ * no output, it only resolves that row (mapper.ts). Per tool: the arg holding the full ordered list (each call replaces the
  * previous one), and each item's text and status args. `update_steps` recorded live 2026-12-11
  * (protocol/vectors/agy-update-steps-v1.json): `{steps: [{title, status}]}`, status one of
  * pending, in_progress, done, skipped, failed (agy 1.5.25's schema: required, at most 12 steps).

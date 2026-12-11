@@ -7,6 +7,7 @@
  * and nothing about processes; the driver (driver.ts) feeds it ACP messages in arrival order.
  */
 import { HIDDEN_TOOLS, agyToolRow } from "./tool-kinds.ts";
+import { LIVE_PLAN_TOOL_ID } from "../claude-driver/tool-kinds.ts";
 
 type Json = Record<string, any>;
 export type Line = Record<string, unknown>;
@@ -67,7 +68,11 @@ export class AgyMapper {
   current: string;
   private shown = new Set<string>();
   private hidden = new Set<string>();
-  /** Calls shown as the live plan (LIVE_PLAN_TOOL_ID): their results are never rows, as TodoWrite's. */
+  /**
+   * Calls shown as the live plan (LIVE_PLAN_TOOL_ID): their result carries no output (never an output
+   * row) and only resolves the plan row, as the mock harness's plan does (harness/src/mock/progress.rs).
+   * Without it the row stays unresolved, a spinner after the turn has ended (seen live 2026-12-11).
+   */
   private planCalls = new Set<string>();
   private turnText = "";
   /** The open turn's kind: a `/compact` turn holds its context reading until its reply (vector `turns`). */
@@ -216,7 +221,8 @@ export class AgyMapper {
 
   private toolResult(update: Json): Line[] {
     const id = String(update.toolCallId ?? "");
-    if (this.hidden.has(id) || this.planCalls.has(id)) return [];
+    if (this.hidden.has(id)) return [];
+    if (this.planCalls.has(id)) return [event({ type: "toolResult", id: LIVE_PLAN_TOOL_ID, isError: update.status === "failed", output: null })];
     const failed = update.status === "failed";
     let output = resultText(update);
     if (failed && output?.startsWith(HOOK_DENY_PREFIX)) output = output.slice(HOOK_DENY_PREFIX.length);

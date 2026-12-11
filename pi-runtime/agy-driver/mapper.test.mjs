@@ -216,7 +216,7 @@ test("agy tool kinds: the runtime: agy rows of tool-kinds-v1.json", () => {
   for (const row of rows) assert.equal(agyToolRow("call_x", row.tool, row.input, row.mcpServers ?? []).id, row.toolCallId ?? "call_x", row.name);
 });
 
-test("agy update_steps: the recorded frames (agy-update-steps-v1.json) are the live plan, one row per call under acp-plan, no results", () => {
+test("agy update_steps: the recorded frames (agy-update-steps-v1.json) are the live plan: one row under acp-plan, each call refreshing it, each result only resolving it (no output)", () => {
   const m = mapper();
   const lines = steps.frames.flatMap(({ frame }) => m.update(frame.params.update));
   assert.deepEqual(lines, steps.expect);
@@ -230,11 +230,14 @@ test("agy update_steps: an ACP `plan` update never adds a second plan (the tool 
   assert.deepEqual(m.update({ sessionUpdate: "plan", entries: [{ content: "a", status: "pending", priority: "medium" }] }), []);
 });
 
-test("agy update_steps: a failed plan call is no result row either; other calls' results still are", () => {
+test("agy update_steps: a failed plan call resolves the plan row as failed with no output; other calls' results are their own", () => {
   const m = mapper();
   const args = { steps: [{ title: "A", status: "in_progress" }] };
   m.update({ sessionUpdate: "tool_call", toolCallId: "p1", name: "update_steps", args, status: "in_progress" });
-  assert.deepEqual(m.update({ sessionUpdate: "tool_call_update", toolCallId: "p1", name: "update_steps", args, status: "failed", rawOutput: "boom" }), []);
+  assert.deepEqual(
+    m.update({ sessionUpdate: "tool_call_update", toolCallId: "p1", name: "update_steps", args, status: "failed", rawOutput: "boom" }).map((line) => line.event),
+    [{ type: "toolResult", id: LIVE_PLAN_TOOL_ID, isError: true, output: null }],
+  );
   m.update({ sessionUpdate: "tool_call", toolCallId: "r1", name: "read_file", args: { Path: "/a" }, status: "in_progress" });
   const result = m.update({ sessionUpdate: "tool_call_update", toolCallId: "r1", name: "read_file", args: { Path: "/a" }, status: "completed", rawOutput: "x" });
   assert.deepEqual(result.map((line) => [line.event.type, line.event.id]), [["toolResult", "r1"]]);

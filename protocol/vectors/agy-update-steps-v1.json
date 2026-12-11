@@ -1,5 +1,5 @@
 {
-  "about": "agy 1.5.25 update_steps, recorded live 2026-12-11 (one prompt, gemini-4-hydrogen low, `agy acp --sandbox`, a 4-step task with step 3 to be skipped; scratch probe in docs/development/agy-update-steps.md). `frames`: every session/update agy sent for update_steps, in arrival order (`t` = ms since spawn); the write_file calls between them are left out (they map as before). `updateKinds`: how many session/update frames of each kind the whole prompt sent: agy sent NO ACP `plan` update, so the live plan has one source, the tool. update_steps ran without session/request_permission under agy default mode (the three request_permission frames were for write_file). Its completed tool_call_update has no rawOutput or content. Schema (agy binary strings, update_steps.go): {steps: [{title (required, 2-6 words), status (required, enum pending|in_progress|done|skipped|failed)}]}, at most 12 steps, each call replaces the previous list. `expect`: what pi-runtime/agy-driver/mapper.test.mjs requires the mapper to emit for these frames: one toolCall per update_steps call, under LIVE_PLAN_TOOL_ID, items mapped by tool-kinds.ts AGY_STEP_STATUS, no toolResult.",
+  "about": "agy 1.5.25 update_steps, recorded live 2026-12-11 (one prompt, gemini-4-hydrogen low, `agy acp --sandbox`, a 4-step task with step 3 to be skipped; scratch probe in docs/development/agy-update-steps.md). `frames`: every session/update agy sent for update_steps, in arrival order (`t` = ms since spawn); the write_file calls between them are left out (they map as before). `updateKinds`: how many session/update frames of each kind the whole prompt sent: agy sent NO ACP `plan` update, so the live plan has one source, the tool. update_steps ran without session/request_permission under agy default mode (the three request_permission frames were for write_file). Its completed tool_call_update has no rawOutput or content. Schema (agy binary strings, update_steps.go): {steps: [{title (required, 2-6 words), status (required, enum pending|in_progress|done|skipped|failed)}]}, at most 12 steps, each call replaces the previous list. `expect`: what pi-runtime/agy-driver/mapper.test.mjs requires the mapper to emit for these frames: per update_steps call one toolCall under LIVE_PLAN_TOOL_ID (items mapped by tool-kinds.ts AGY_STEP_STATUS), then, on its completed update, a toolResult under LIVE_PLAN_TOOL_ID with no output (it only resolves the plan row, as the mock harness's plan does; the doc fold keeps the row resolved when the next call refreshes its items).",
   "schema": {
     "tool": "update_steps",
     "args": {
@@ -519,6 +519,15 @@
     {
       "type": "event",
       "event": {
+        "type": "toolResult",
+        "id": "acp-plan",
+        "isError": false,
+        "output": null
+      }
+    },
+    {
+      "type": "event",
+      "event": {
         "type": "toolCall",
         "id": "acp-plan",
         "call": {
@@ -547,6 +556,15 @@
     {
       "type": "event",
       "event": {
+        "type": "toolResult",
+        "id": "acp-plan",
+        "isError": false,
+        "output": null
+      }
+    },
+    {
+      "type": "event",
+      "event": {
         "type": "toolCall",
         "id": "acp-plan",
         "call": {
@@ -575,6 +593,15 @@
     {
       "type": "event",
       "event": {
+        "type": "toolResult",
+        "id": "acp-plan",
+        "isError": false,
+        "output": null
+      }
+    },
+    {
+      "type": "event",
+      "event": {
         "type": "toolCall",
         "id": "acp-plan",
         "call": {
@@ -598,6 +625,15 @@
             }
           ]
         }
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "toolResult",
+        "id": "acp-plan",
+        "isError": false,
+        "output": null
       }
     }
   ]

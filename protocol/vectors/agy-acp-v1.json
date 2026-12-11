@@ -2715,7 +2715,7 @@
           }
         ]
       },
-      "seen": "live 2026-12-11 (agy-update-steps-v1.json): reported under LIVE_PLAN_TOOL_ID, its result never a row; runs unasked under agy's own default policy",
+      "seen": "live 2026-12-11 (agy-update-steps-v1.json): reported under LIVE_PLAN_TOOL_ID, its result has no output and only resolves the plan row; runs unasked under agy's own default policy",
       "policy": "allow"
     }
   ]

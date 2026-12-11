@@ -856,9 +856,9 @@ for (const row of vectors.toolKinds.filter((item) => item.policy === "read" || i
 
 // agy's live plan (vector toolKinds rows with `policy: "allow"`: update_steps): bookkeeping, approved by
 // Cypher's hook without asking on every level (as Claude's TodoWrite), shown as the live plan under
-// acp-plan with no result row; the turn goes on.
+// acp-plan, each result only resolving that row (no output); the turn goes on.
 for (const level of ["workspace-write", "read-only"]) {
-  test(`real policy, ${level}: update_steps runs unasked and is the live plan (acp-plan, no result row)`, async () => {
+  test(`real policy, ${level}: update_steps runs unasked and is the live plan (acp-plan, results without output)`, async () => {
     const h = harness({ permissions: realPolicy(level).permissions });
     const stop = answerAll(h, "Deny");
     await h.start({ cwd: project, ...(level === "read-only" ? { sandbox: "read-only" } : {}) });
@@ -874,7 +874,7 @@ for (const level of ["workspace-write", "read-only"]) {
     const calls = h.events("toolCall");
     assert.deepEqual(calls.map((call) => call.id), ["acp-plan", "acp-plan"]);
     assert.deepEqual(calls[1].call, { kind: "todo", items: [{ text: "Read the notes", done: true }, { text: "Fix the bug (skipped)", done: false }, { text: "Run tests (failed)", done: false }] });
-    assert.deepEqual(h.events("toolResult"), [], "no result rows");
+    assert.deepEqual(h.events("toolResult"), [0, 1].map(() => ({ type: "toolResult", id: "acp-plan", isError: false, output: null })), "results only resolve the plan row");
     assert.equal(h.events("notice").length, 0, "the gate never tripped");
     assert.deepEqual(h.events("textDelta").map((event) => event.text), ["working", "done"]);
     assert.equal(h.events("done")[0].status, "completed");
