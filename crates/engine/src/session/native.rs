@@ -93,10 +93,11 @@ pub trait HandoffSummarizer: Send + Sync {
     async fn summarize(&self, older: &str, cwd: &str) -> Option<String>;
 }
 
-/// The production summarizer: one bounded one-shot run on the Context
+/// The production summarizer: one bounded completion of the Context
 /// recovery model (Settings → Context recovery), like its own "already done"
-/// summary; a Claude-subscription model runs on the Claude runtime
-/// ([`crate::registry::one_shot_route`]). No model configured: `None`.
+/// summary, from the background model service when that serves the model
+/// ([`crate::session::helper_model`]), else a one-shot run where the model is
+/// served ([`crate::registry::one_shot_route`]). No model configured: `None`.
 pub struct RecoveryModelSummarizer {
     pub registry: Arc<crate::registry::HarnessRegistry>,
     pub settings: crate::session::context_recovery::ContextRecoverySettingsStore,
@@ -112,27 +113,16 @@ impl HandoffSummarizer for RecoveryModelSummarizer {
             return None;
         }
         let (harness_id, model) = self.registry.one_shot_route(&model);
-        let harness = self.registry.resolve(harness_id).ok()?;
-        let request = cypher_proto::RunRequest {
-            prompt: format!("{SUMMARY_INSTRUCTION}\n\n<conversation>\n{older}</conversation>"),
-            harness: Some(harness_id),
-            model: Some(model),
-            reasoning: None,
-            model_options: serde_json::Map::new(),
-            cwd: cwd.to_owned(),
-            sandbox: cypher_proto::SandboxLevel::ReadOnly,
-            auto_approve: true,
-            attachments: Vec::new(),
-            pending_attachments: Vec::new(),
-            resume: None,
-            worktree: None,
-        };
-        let text = tokio::time::timeout(
+        let text = crate::session::helper_model::complete(
+            &self.registry,
+            harness_id,
+            Some(&model),
+            format!("{SUMMARY_INSTRUCTION}\n\n<conversation>\n{older}</conversation>"),
+            cwd,
+            None,
             std::time::Duration::from_secs(180),
-            crate::session::titles::collect_text(harness.as_ref(), request),
         )
         .await
-        .ok()?
         .ok()?;
         Some(text)
     }

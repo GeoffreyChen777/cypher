@@ -6,10 +6,12 @@
 //! 1. skip when the chat already has a title (or has no workspace row);
 //! 2. use this device's selected Pi title model; otherwise pick the run
 //!    harness's cheapest model (small-tier name heuristic, else the last);
-//! 3. run a one-shot, non-streaming-collected titling prompt through the
-//!    [`Harness`] trait (read-only sandbox, minimal reasoning, auto-approve),
-//!    retrying on cypher's short backoff ladder; fall back to the prompt's first
-//!    words when every attempt produces nothing;
+//! 3. ask the background model service for a title (one long-lived process
+//!    for every helper completion, [`crate::session::helper_model`]) — or,
+//!    for a model it does not serve, run a one-shot titling prompt through
+//!    the [`Harness`] trait (read-only sandbox, minimal reasoning,
+//!    auto-approve) — retrying on cypher's short backoff ladder; fall back to
+//!    the prompt's first words when every attempt produces nothing;
 //! 4. re-check the title (a user rename during generation wins);
 //! 5. when the chat sits in a cypher worktree (`cypher/<name>` branch), rename
 //!    the branch from the title and update the chat's branch row;
@@ -21,8 +23,8 @@ use futures::StreamExt;
 
 use cypher_harness::{CancellationToken, RunControls, SteerMessage};
 use cypher_proto::{
-    AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SandboxLevel,
-    UserInputAnswer, UserInputQuestion,
+    AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, UserInputAnswer,
+    UserInputQuestion,
 };
 
 use crate::EngineError;
@@ -33,6 +35,8 @@ use crate::registry::HarnessRegistry;
 /// Throwaway title runs are cheap but still cross a process boundary — retry a
 /// couple of times with a short backoff before falling back (zeron's ladder).
 const RETRY_DELAYS_MS: &[u64] = &[250, 1_000];
+/// One attempt, a start of the model service or a one-shot run included.
+const ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 struct Inner {
     workspace: WorkspaceHost,
@@ -66,6 +70,18 @@ impl TitleGenerator {
             .expect("configure before sharing")
             .settings = Some(settings);
         self
+    }
+
+    /// This device's title model (Settings → Titles), which progress
+    /// readings share; `None` when unset or unreadable (logged).
+    pub(crate) fn configured_model(&self) -> Option<String> {
+        match self.inner.settings.as_ref()?.load() {
+            Ok(settings) => settings.model,
+            Err(error) => {
+                tracing::warn!(%error, "title preferences unavailable");
+                None
+            }
+        }
     }
 
     /// Fire-and-forget: title `chat_id` if it's still untitled. Called by the run
@@ -201,21 +217,17 @@ impl TitleGenerator {
             // Only Automatic may use the default on its last retry. Explicit
             // choices stay pinned even if unavailable or removed from catalog.
             let model = title_model_for_attempt(configured.as_deref(), cheap.as_deref(), attempt);
-            let request = RunRequest {
-                prompt: title_prompt.clone(),
-                harness: Some(harness_id),
-                model: model.clone(),
-                reasoning: Some(ReasoningLevel::Minimal),
-                model_options: serde_json::Map::new(),
-                cwd: cwd.to_string(),
-                sandbox: SandboxLevel::ReadOnly,
-                auto_approve: true,
-                attachments: Vec::new(),
-                pending_attachments: Vec::new(),
-                resume: None,
-                worktree: None,
-            };
-            match collect_text(harness.as_ref(), request).await {
+            let answer = crate::session::helper_model::complete(
+                &self.inner.registry,
+                harness_id,
+                model.as_deref(),
+                title_prompt.clone(),
+                cwd,
+                Some(ReasoningLevel::Minimal),
+                ATTEMPT_TIMEOUT,
+            )
+            .await;
+            match answer {
                 Ok(raw) => {
                     let candidate = clean_title(&raw);
                     if !candidate.is_empty() {
@@ -491,6 +503,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(requests.lock().unwrap().len(), 5);
+        core.shutdown().await;
+    }
+
+    /// A title model the background service serves goes there, never to a
+    /// one-shot run: one service process names every chat.
+    #[tokio::test]
+    async fn a_served_title_model_answers_from_the_model_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let registry = Arc::new(HarnessRegistry::new());
+        registry.register(Arc::new(RecordingTitleHarness {
+            requests: requests.clone(),
+        }));
+        let fake =
+            crate::session::model_service::fake::service(crate::session::model_service::IDLE_AFTER);
+        registry.set_model_service(fake.service.clone());
+        let core =
+            crate::EngineCore::assemble(dir.path(), registry.clone(), HarnessId::Pi, None).unwrap();
+        core.memory.shutdown().await;
+        let generator = TitleGenerator::new(core.workspace.clone(), registry, core.repos.clone())
+            .with_settings(core.title_settings.clone());
+        core.title_settings
+            .save(&cypher_proto::TitleModelSettings {
+                model: Some("provider/first".into()),
+            })
+            .unwrap();
+        for id in ["one", "two", "three"] {
+            core.workspace
+                .create_chat(
+                    id,
+                    None,
+                    Some(&core.device_id),
+                    None,
+                    Some(dir.path().to_string_lossy().into()),
+                )
+                .unwrap();
+            generator
+                .generate(id, HarnessId::Mock, "Fix the title picker", "")
+                .await
+                .unwrap();
+            let title = core.workspace.chat(id).unwrap().unwrap().title.unwrap();
+            // The fake answers `<model>|<reasoning>|<prompt>`.
+            assert!(title.starts_with("provider/first|minimal|Reply"), "{title}");
+        }
+        assert!(requests.lock().unwrap().is_empty());
+        assert_eq!(fake.starts(), 1);
         core.shutdown().await;
     }
 

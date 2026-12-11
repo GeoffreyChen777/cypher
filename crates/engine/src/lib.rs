@@ -61,3 +61,10 @@ pub use session::journal::RunJournal;
 pub use session::side_chats::bounded_transcript_context;
 pub use terminals::Terminals;
 pub use uploads::Uploads;
+
+/// Measurement seam (`examples/progress_reading_bench.rs`): one progress
+/// reading exactly as a run's narration clock asks for it.
+#[doc(hidden)]
+pub mod bench {
+    pub use crate::session::progress::ask as progress_reading;
+}
