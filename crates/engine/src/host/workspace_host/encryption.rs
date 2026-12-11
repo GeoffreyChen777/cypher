@@ -126,6 +126,12 @@ impl WorkspaceHost {
         self.mutate(|doc| doc.reseal_due())
     }
 
+    /// The row of `kind/id` as it travels (sealed fields sealed): what the
+    /// Edge stores, for tests and diagnostics.
+    pub fn raw_row(&self, kind: &str, id: &str) -> Option<cypher_doc::RegistryRow> {
+        self.read(|doc| doc.raw_row(kind, id))
+    }
+
     /// Called on every chain or key-head report of the registry session.
     pub fn set_e2e_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
         *lock(&self.inner.e2e_hook) = Some(hook);
