@@ -2498,6 +2498,65 @@
       "policy": "other"
     },
     {
+      "tool": "call_mcp_tool",
+      "servers": [
+        "github"
+      ],
+      "input": {
+        "ServerName": "github",
+        "ToolName": "create_issue",
+        "Arguments": {
+          "title": "bug"
+        },
+        "toolSummary": "File a bug"
+      },
+      "expect": {
+        "kind": "mcp",
+        "server": "github",
+        "tool": "create_issue",
+        "input": {
+          "title": "bug"
+        }
+      },
+      "seen": "inferred: agy 1.5.25's binary schema strings (callMcpToolTool {ServerName, ToolName, Arguments}); never used live (agy loads client servers eagerly)",
+      "notes": "agy's lazy MCP call shows as the call it makes: the same ToolCall as mcp_github_create_issue",
+      "policy": "mcp-call"
+    },
+    {
+      "tool": "call_mcp_tool",
+      "servers": [],
+      "input": {
+        "ServerName": "cypher",
+        "ToolName": "bash",
+        "Arguments": "{\"command\": \"npm test\"}"
+      },
+      "expect": {
+        "kind": "exec",
+        "command": "npm test"
+      },
+      "seen": "inferred: agy 1.5.25's binary schema strings (callMcpToolTool {ServerName, ToolName, Arguments}); never used live (agy loads client servers eagerly)",
+      "notes": "Cypher's own server, Arguments as a JSON string: decoded as the Pi twin, as mcp_cypher_bash",
+      "policy": "mcp-call"
+    },
+    {
+      "tool": "call_mcp_tool",
+      "servers": [
+        "github"
+      ],
+      "input": {
+        "ServerName": "linear",
+        "ToolName": "list_issues",
+        "Arguments": {}
+      },
+      "expect": {
+        "kind": "unknown",
+        "name": "call_mcp_tool"
+      },
+      "seen": "inferred: agy 1.5.25's binary schema strings (callMcpToolTool {ServerName, ToolName, Arguments}); never used live (agy loads client servers eagerly)",
+      "notes": "a server this chat did not pass: stays call_mcp_tool (the owner decides the call); the catalogue's row names it",
+      "policy": "mcp-call"
+    },
+    {
       "tool": "mcp_cypher_bot_reply",
       "servers": [
         "cypher"

@@ -212,6 +212,32 @@ pub const AGY_STEP_STATUS: &[(&str, bool, bool)] = &[
     ("failed", false, true),
 ];
 
+/// agy's lazy MCP calls: (tool, server arg, tool arg, arguments arg)
+/// (`call_mcp_tool`, read from agy 1.5.25's binary; the driver's
+/// agy-driver/tool-kinds.ts `AGY_MCP_CALLS`).
+pub const AGY_MCP_CALLS: &[(&str, &str, &str, &str)] =
+    &[("call_mcp_tool", "ServerName", "ToolName", "Arguments")];
+
+/// The call a lazy MCP call makes, `(server, tool, arguments)`: when the
+/// server is Cypher's or one of `mcp_servers` and both names are readable;
+/// the arguments an object or a JSON string of one (else `{}`). The driver's
+/// `agyMcpCall`, which the policy decides by too.
+fn agy_mcp_call(name: &str, input: &Value, mcp_servers: &[String]) -> Option<(String, String, Value)> {
+    let (_, server_key, tool_key, args_key) = AGY_MCP_CALLS.iter().find(|row| row.0 == name)?;
+    let server = input.get(*server_key)?.as_str().filter(|s| !s.is_empty())?;
+    let tool = input.get(*tool_key)?.as_str().filter(|s| !s.is_empty())?;
+    if server != "cypher" && !mcp_servers.iter().any(|known| known == server) {
+        return None;
+    }
+    let args = match input.get(*args_key) {
+        Some(Value::String(text)) => serde_json::from_str(text).ok(),
+        other => other.cloned(),
+    }
+    .filter(Value::is_object)
+    .unwrap_or_else(|| Value::Object(Default::default()));
+    Some((server.to_owned(), tool.to_owned(), args))
+}
+
 /// The `tool-kinds-v1.json` table for `runtime: "agy"`: agy's own tools by
 /// their recorded input names, `mcp_cypher_<tool>` as the Pi tool `<tool>`,
 /// `mcp_<server>_<tool>` of an owner's MCP server (`mcp_servers`, longest
@@ -268,6 +294,18 @@ pub fn agy_typed_call(name: &str, input: &Value, mcp_servers: &[String]) -> cyph
         ),
         other => other.clone(),
     };
+    // A lazy MCP call is the call it makes, as its eager `mcp_<server>_<tool>` form.
+    if let Some((server, tool, args)) = agy_mcp_call(name, input, mcp_servers) {
+        return if server == "cypher" {
+            crate::pi::typed_call(&tool, &args, mcp_servers)
+        } else {
+            ToolCall::Mcp {
+                server,
+                tool,
+                input: Some(args),
+            }
+        };
+    }
     if let Some(bare) = name.strip_prefix("mcp_cypher_") {
         return crate::pi::typed_call(bare, input, mcp_servers);
     }

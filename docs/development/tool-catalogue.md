@@ -119,6 +119,7 @@ input in the doc (a privacy decision, not made here).
 | `finish` | agy | Finished | `finish` | `check.svg` | `checkmark.circle` | — | called 1 tool |
 | `list_resources`, `ListMcpResourcesTool` | agy, claude | Listed resources | `resource` | `database.svg` | `cylinder` | `ServerName` | called 1 tool |
 | `read_resource`, `ReadMcpResourceTool` | agy, claude | Read resource | `resource` | `database.svg` | `cylinder` | `ServerName` | called 1 tool |
+| `call_mcp_tool` (only when it cannot be decoded as the MCP call it makes; added in `agy-round-4`) | agy | MCP tool | `mcp` | `server.svg` | `server.rack` | `ServerName` | called 1 tool |
 | `search_marketplace` | agy | Searched marketplace | `marketplace` | `cart-large-minimalistic.svg` | `cart` | — | searched 1 time |
 | `list_plugin_accounts` | agy | Checked accounts | `accounts` | `users.svg` | `person.crop.circle` | — | called 1 tool |
 | `browser` | agy | Browser | `browser` | `global.svg` | `safari` | — | called 1 tool |

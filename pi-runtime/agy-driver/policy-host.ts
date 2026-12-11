@@ -24,7 +24,7 @@ import { ClaudePolicy } from "../claude-driver/claude-host.ts";
 import type { ClaudeHostInit } from "../claude-driver/claude-host.ts";
 import type { FloorHit } from "../policy/floor.ts";
 import type { RequestHost } from "../policy/host.ts";
-import { AGY_CYPHER_PREFIX, CYPHER_SERVER, agyInput, agyMcpParts } from "./tool-kinds.ts";
+import { AGY_CYPHER_PREFIX, AGY_MCP_CALLS, CYPHER_SERVER, agyInput, agyMcpCall, agyMcpParts } from "./tool-kinds.ts";
 
 type Decision = Awaited<ReturnType<ClaudePolicy["decide"]>>;
 type Input = Record<string, unknown>;
@@ -110,7 +110,7 @@ export const AGY_POLICY_TOOLS: Record<string, AgyPolicyRow> = {
   // read with `strings` 2026-12-11): decided as the call it makes, `mcp_<ServerName>_<ToolName>`
   // with `Arguments` as its input, through the same gate (Cypher's own tool, an owner server's
   // through Pi's tool gate, a run's tool list). A server this chat did not pass asks the owner.
-  call_mcp_tool: { as: "mcp-call", server: ["ServerName"], tool: ["ToolName"], args: ["Arguments"] },
+  call_mcp_tool: { as: "mcp-call", ...AGY_MCP_CALLS.call_mcp_tool! },
   // Bookkeeping that touches nothing: the question (its elicitation is the owner's dialog), the live
   // plan (tool-kinds.ts AGY_PLAN_TOOLS, allowed as Claude's TodoWrite), the focus line, the end of a task.
   // A run held to a list (a child, a workspace thread) asks the owner only when it names ask_user.
@@ -206,14 +206,6 @@ export type HookOptions = {
   ownerWaitMs?: number;
 };
 
-const safeJson = (text: string): unknown => {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return undefined;
-  }
-};
-
 const first = (input: Input, keys: string[]): unknown => keys.map((key) => input[key]).find((value) => value !== undefined && value !== "");
 
 export interface AgyHostInit extends ClaudeHostInit {
@@ -281,15 +273,9 @@ export class AgyPolicy extends ClaudePolicy {
   private resolveCall(name: string, rawInput: Record<string, unknown>): [string, Record<string, unknown>] {
     const row = AGY_POLICY_TOOLS[name];
     if (row?.as !== "mcp-call") return [name, rawInput];
-    const input = agyInput(rawInput);
-    const server = first(input, row.server);
-    const tool = first(input, row.tool);
-    if (typeof server !== "string" || typeof tool !== "string" || !tool) return [name, rawInput];
-    if (server !== CYPHER_SERVER && !(this.init.servers ?? []).includes(server)) return [name, rawInput];
-    const args = first(input, row.args);
-    const parsed = typeof args === "string" ? safeJson(args) : args;
-    const callInput = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Input) : {};
-    return [`mcp_${server}_${tool}`, callInput];
+    // The same resolution as the transcript's (tool-kinds.ts agyMcpCall).
+    const call = agyMcpCall(row, rawInput, this.init.servers ?? []);
+    return call ? [`mcp_${call.server}_${call.tool}`, call.input as Input] : [name, rawInput];
   }
 
   private async decideAgy(name: string, rawInput: Record<string, unknown>, host: RequestHost): Promise<Decision> {

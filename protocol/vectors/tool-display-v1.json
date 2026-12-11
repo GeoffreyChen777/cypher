@@ -138,6 +138,7 @@
   {"key": "finish", "names": ["finish"], "label": "Finished", "icon": "finish", "detail": null, "group": "other", "runtimes": ["agy"]},
   {"key": "list_resources", "names": ["list_resources", "ListMcpResourcesTool"], "label": "Listed resources", "icon": "resource", "detail": "ServerName", "group": "other", "runtimes": ["agy", "claude"]},
   {"key": "read_resource", "names": ["read_resource", "ReadMcpResourceTool"], "label": "Read resource", "icon": "resource", "detail": "ServerName", "group": "other", "runtimes": ["agy", "claude"]},
+  {"key": "call_mcp_tool", "names": ["call_mcp_tool"], "label": "MCP tool", "icon": "mcp", "detail": "ServerName", "group": "other", "runtimes": ["agy"]},
   {"key": "search_marketplace", "names": ["search_marketplace"], "label": "Searched marketplace", "icon": "marketplace", "detail": null, "group": "search", "runtimes": ["agy"]},
   {"key": "list_plugin_accounts", "names": ["list_plugin_accounts"], "label": "Checked accounts", "icon": "accounts", "detail": null, "group": "other", "runtimes": ["agy"]},
   {"key": "browser", "names": ["browser"], "label": "Browser", "icon": "browser", "detail": null, "group": "other", "runtimes": ["agy"]},

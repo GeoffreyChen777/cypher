@@ -102,6 +102,44 @@ export function agyMcpParts(name: string, servers: readonly string[]): { server:
 }
 
 /**
+ * agy's lazy MCP calls: a built-in tool that names the server, the tool and its arguments
+ * (`call_mcp_tool {ServerName, ToolName, Arguments}`, json tags read from agy 1.5.25's binary).
+ * Per field, the args that may fill it (the first present wins). One table for the transcript
+ * (agyToolCall) and the policy (policy-host.ts `AGY_POLICY_TOOLS`, `as: "mcp-call"`).
+ */
+export const AGY_MCP_CALLS: Record<string, { server: string[]; tool: string[]; args: string[] }> = {
+  call_mcp_tool: { server: ["ServerName"], tool: ["ToolName"], args: ["Arguments"] },
+};
+
+const firstArg = (input: Json, keys: readonly string[]): unknown => keys.map((key) => input[key]).find((value) => value !== undefined && value !== "");
+
+/**
+ * The call a lazy MCP call makes: its server, tool and arguments (an object, or a JSON string of
+ * one), when the server is Cypher's or one this chat passed and both names are readable; else
+ * undefined (the call stays itself: the owner decides, the transcript shows `call_mcp_tool`).
+ */
+export function agyMcpCall(
+  row: { server: readonly string[]; tool: readonly string[]; args: readonly string[] },
+  args: unknown,
+  servers: readonly string[],
+): { server: string; tool: string; input: Json } | undefined {
+  const input = agyInput(args);
+  const server = firstArg(input, row.server);
+  const tool = firstArg(input, row.tool);
+  if (typeof server !== "string" || typeof tool !== "string" || !tool) return undefined;
+  if (server !== CYPHER_SERVER && !servers.includes(server)) return undefined;
+  let inner = firstArg(input, row.args);
+  if (typeof inner === "string") {
+    try {
+      inner = JSON.parse(inner);
+    } catch {
+      inner = undefined;
+    }
+  }
+  return { server, tool, input: inner && typeof inner === "object" && !Array.isArray(inner) ? (inner as Json) : {} };
+}
+
+/**
  * The transcript row id and ToolCall for an agy call: a plan tool reports under LIVE_PLAN_TOOL_ID
  * (as TodoWrite on Claude), every other call under its own toolCallId.
  */
@@ -114,6 +152,10 @@ export function agyToolCall(name: string, args: unknown, servers: readonly strin
   const input = agyInput(args);
   const plan = AGY_PLAN_TOOLS[name];
   if (plan) return { kind: "todo", items: planItems(plan, input) };
+  // A lazy MCP call shows as the call it makes, exactly as the eager `mcp_<server>_<tool>` form.
+  const lazy = AGY_MCP_CALLS[name] ? agyMcpCall(AGY_MCP_CALLS[name], input, servers) : undefined;
+  if (lazy?.server === CYPHER_SERVER) return piTypedCall(lazy.tool, lazy.input, []);
+  if (lazy) return { kind: "mcp", server: lazy.server, tool: lazy.tool, input: lazy.input };
   const parts = agyMcpParts(name, servers);
   if (parts?.server === CYPHER_SERVER) return piTypedCall(parts.tool, input, []);
   if (parts) return { kind: "mcp", server: parts.server, tool: parts.tool, input };

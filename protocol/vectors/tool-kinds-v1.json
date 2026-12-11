@@ -1,5 +1,5 @@
 {
- "about": "What each tool call a runtime reports becomes in Cypher's transcript: (runtime, tool name, input) -> ToolCall (crates/proto/src/agent.rs, serde form, `kind`-tagged). docs/design/runtimes.md §4. `runtime: \"pi\"` rows are checked against `pi_typed_call` (crates/harness/src/pi/wire.rs) by cypher-harness (`tool_kinds_vectors` in crates/harness/src/pi/tests.rs). `runtime: \"claude\"` rows (phase 2a) pin the Claude runtime's decoding: CC built-ins `Read` (file_path), `Glob`, `WebSearch`, `WebFetch`, `TodoWrite` (todos -> items, done = status \"completed\"; emitted under LIVE_PLAN_TOOL_ID, given as `toolCallId`), and `Artifact`/`ArtifactComments`/`ArtifactData` or any other CC name -> Unknown with the input minus keys starting `__`; a name starting `mcp__cypher__` is stripped and then decodes exactly as the Pi row of the bare name (`pi_typed_call`); any other `mcp__` name decodes against the run's `mcpServers` as on Pi. Every `runtime: \"claude\"` row names its `piTwin`: the Pi row whose `expect` is the same ToolCall, so the Claude tool shows the same chip as on Pi; `null` for a CC-only tool (WebFetch, TodoWrite, Artifact*, a CC built-in outside the allowlist, a WebSearch without a query), which shows its own kind's chip (an `unknown` one the generic tool chip with its name). The chip checks run on both clients: cypher-ui `tool_kinds_chip_vectors` (crates/ui/src/transcript/tests.rs) and iOS `ToolKindsChipTests` (apps/ios/CypherTests/Transcript/ToolKindsChipTests.swift). `mcpServers` are the owner's configured MCP servers (default none). A row's optional `chip` is the chip both clients show for the call as the doc keeps it (`cypher_doc::sanitize_tool_call`): `label` and `detail` (cypher_proto::view::tool_chip_content; iOS `BotToolChips.swift`). `runtime: \"agy\"` rows (Antigravity, docs/design/antigravity.md §3) are the `toolKinds` of agy-acp-v1.json, checked by pi-runtime/agy-driver/mapper.test.mjs: agy's `toolSummary` label is never input; `mcp_cypher_<tool>` decodes as the Pi twin; `mcp_<server>_<tool>` splits by the longest server in `mcpServers`; agy tools with no kind are `unknown`; `update_steps` (agy's step checklist, recorded in agy-update-steps-v1.json) is the live plan as TodoWrite is on Claude: `todo` items (done = status \"done\"; a status TodoItem cannot carry, skipped/failed or unlisted, stays open with ` (<status>)` after the title), emitted under LIVE_PLAN_TOOL_ID (given as `toolCallId`), `piTwin` null.",
+ "about": "What each tool call a runtime reports becomes in Cypher's transcript: (runtime, tool name, input) -> ToolCall (crates/proto/src/agent.rs, serde form, `kind`-tagged). docs/design/runtimes.md §4. `runtime: \"pi\"` rows are checked against `pi_typed_call` (crates/harness/src/pi/wire.rs) by cypher-harness (`tool_kinds_vectors` in crates/harness/src/pi/tests.rs). `runtime: \"claude\"` rows (phase 2a) pin the Claude runtime's decoding: CC built-ins `Read` (file_path), `Glob`, `WebSearch`, `WebFetch`, `TodoWrite` (todos -> items, done = status \"completed\"; emitted under LIVE_PLAN_TOOL_ID, given as `toolCallId`), and `Artifact`/`ArtifactComments`/`ArtifactData` or any other CC name -> Unknown with the input minus keys starting `__`; a name starting `mcp__cypher__` is stripped and then decodes exactly as the Pi row of the bare name (`pi_typed_call`); any other `mcp__` name decodes against the run's `mcpServers` as on Pi. Every `runtime: \"claude\"` row names its `piTwin`: the Pi row whose `expect` is the same ToolCall, so the Claude tool shows the same chip as on Pi; `null` for a CC-only tool (WebFetch, TodoWrite, Artifact*, a CC built-in outside the allowlist, a WebSearch without a query), which shows its own kind's chip (an `unknown` one named by its tool-display-v1.json row, or by that catalogue's humanised fallback: never the raw name). The chip checks run on both clients: cypher-ui `tool_kinds_chip_vectors` (crates/ui/src/transcript/tests.rs) and iOS `ToolKindsChipTests` (apps/ios/CypherTests/Transcript/ToolKindsChipTests.swift). `mcpServers` are the owner's configured MCP servers (default none). A row's optional `chip` is the chip both clients show for the call as the doc keeps it (`cypher_doc::sanitize_tool_call`): `label` and `detail` (cypher_proto::view::tool_chip_content; iOS `ToolChipContent.swift`, both from tool-display-v1.json). `runtime: \"agy\"` rows (Antigravity, docs/design/antigravity.md §3) are the `toolKinds` of agy-acp-v1.json, checked by pi-runtime/agy-driver/mapper.test.mjs: agy's `toolSummary` label is never input; `mcp_cypher_<tool>` decodes as the Pi twin; `mcp_<server>_<tool>` splits by the longest server in `mcpServers`; agy's lazy MCP call `call_mcp_tool {ServerName, ToolName, Arguments}` decodes as the call it makes (`mcp_<ServerName>_<ToolName>` with `Arguments`, an object or a JSON string of one) when the server is `cypher` or in `mcpServers`, else stays `unknown`; agy tools with no kind are `unknown`; `update_steps` (agy's step checklist, recorded in agy-update-steps-v1.json) is the live plan as TodoWrite is on Claude: `todo` items (done = status \"done\"; a status TodoItem cannot carry, skipped/failed or unlisted, stays open with ` (<status>)` after the title), emitted under LIVE_PLAN_TOOL_ID (given as `toolCallId`), `piTwin` null.",
  "cases": [
   {
    "name": "bash: the command",
@@ -1171,6 +1171,74 @@
     "input": {
      "title": "bug"
     }
+   }
+  },
+  {
+   "name": "agy call_mcp_tool: the lazy MCP call to an owner server shows as that server's tool",
+   "runtime": "agy",
+   "tool": "call_mcp_tool",
+   "input": {
+    "ServerName": "github",
+    "ToolName": "create_issue",
+    "Arguments": {
+     "title": "bug"
+    },
+    "toolSummary": "File a bug"
+   },
+   "mcpServers": [
+    "github"
+   ],
+   "expect": {
+    "kind": "mcp",
+    "server": "github",
+    "tool": "create_issue",
+    "input": {
+     "title": "bug"
+    }
+   },
+   "chip": {
+    "label": "Create issue",
+    "detail": "github"
+   }
+  },
+  {
+   "name": "agy call_mcp_tool: the lazy MCP call to Cypher's own server decodes as the Pi twin",
+   "runtime": "agy",
+   "tool": "call_mcp_tool",
+   "input": {
+    "ServerName": "cypher",
+    "ToolName": "bash",
+    "Arguments": "{\"command\": \"npm test\"}"
+   },
+   "expect": {
+    "kind": "exec",
+    "command": "npm test"
+   }
+  },
+  {
+   "name": "agy call_mcp_tool: a server the chat did not pass stays call_mcp_tool",
+   "runtime": "agy",
+   "tool": "call_mcp_tool",
+   "input": {
+    "ServerName": "linear",
+    "ToolName": "list_issues",
+    "Arguments": {}
+   },
+   "mcpServers": [
+    "github"
+   ],
+   "expect": {
+    "kind": "unknown",
+    "name": "call_mcp_tool",
+    "input": {
+     "ServerName": "linear",
+     "ToolName": "list_issues",
+     "Arguments": {}
+    }
+   },
+   "chip": {
+    "label": "MCP tool",
+    "detail": ""
    }
   },
   {
