@@ -56,6 +56,10 @@ pub struct ToolRow {
     /// the order its expanded row shows them (tool_kept.rs).
     #[serde(default)]
     pub keep: Vec<crate::view::KeepSpec>,
+    /// Forbidden names (`kept.forbidden`) this row's specs may still read:
+    /// a narrow, explicit exception (the message tools' capped text).
+    #[serde(default)]
+    pub allow: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -89,7 +93,13 @@ pub const TOOL_DISPLAY_JSON: &str =
     include_str!("../../../../protocol/vectors/tool-display-v1.json");
 
 static CATALOGUE: LazyLock<ToolCatalogue> = LazyLock::new(|| {
-    serde_json::from_str(TOOL_DISPLAY_JSON).expect("protocol/vectors/tool-display-v1.json parses")
+    let mut catalogue: ToolCatalogue = serde_json::from_str(TOOL_DISPLAY_JSON)
+        .expect("protocol/vectors/tool-display-v1.json parses");
+    let caps = catalogue.kept.caps.clone();
+    for row in &mut catalogue.tools {
+        crate::view::KeepSpec::resolve_caps(&mut row.keep, &caps);
+    }
+    catalogue
 });
 
 /// The catalogue every viewport names tools from.

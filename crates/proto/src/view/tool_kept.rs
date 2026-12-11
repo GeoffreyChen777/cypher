@@ -51,8 +51,12 @@ pub struct KeepSpec {
     /// kept name itself is always read first, so keeping is idempotent.
     #[serde(default)]
     pub from: Vec<String>,
-    /// Char cap of a kept string (each item's, for a list).
-    #[serde(default)]
+    /// Char cap of a kept string (each item's, for a list), as the table
+    /// writes it: a number, or the name of a shared cap (`kept.caps`).
+    #[serde(default, rename = "cap")]
+    pub cap_ref: Option<CapRef>,
+    /// [`Self::cap_ref`] resolved to chars (set when the catalogue loads).
+    #[serde(skip)]
     pub cap: Option<usize>,
     #[serde(default, rename = "type")]
     pub kind: KeepType,
@@ -67,7 +71,34 @@ pub struct KeepSpec {
     pub keep: Vec<KeepSpec>,
 }
 
+/// A spec's cap as the table writes it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum CapRef {
+    Chars(usize),
+    /// A shared cap of `kept.caps` (`command`: every shell command).
+    Named(String),
+}
+
 impl KeepSpec {
+    /// Resolve every cap of `specs` (nested ones too) against `caps`.
+    /// Panics on a name `kept.caps` lacks: the vector is shipped with the
+    /// binary and checked by the tests.
+    pub(crate) fn resolve_caps(
+        specs: &mut [KeepSpec],
+        caps: &std::collections::BTreeMap<String, usize>,
+    ) {
+        for spec in specs {
+            spec.cap = spec.cap_ref.as_ref().map(|cap| match cap {
+                CapRef::Chars(chars) => *chars,
+                CapRef::Named(name) => *caps
+                    .get(name)
+                    .unwrap_or_else(|| panic!("kept.caps has no {name}")),
+            });
+            Self::resolve_caps(&mut spec.keep, caps);
+        }
+    }
+
     /// The input names this field is read from: the kept name, then `from`.
     pub fn names(&self) -> Vec<&str> {
         let mut names = vec![self.field.as_str()];
@@ -110,11 +141,19 @@ pub struct ArgsRule {
 
 /// The catalogue's `kept` section.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct KeptRules {
     /// The line an expanded row shows when the call kept nothing.
     pub none: String,
     pub forbidden: ForbiddenKeys,
     pub args: ArgsRule,
+    /// Shared caps a spec names instead of a number (`command`).
+    #[serde(default)]
+    pub caps: std::collections::BTreeMap<String, usize>,
+    /// A kept line equal to the chip header's detail and at most this many
+    /// chars is not shown again in the expanded row: the header shows it
+    /// whole. A longer one may be cut there, so the expansion keeps it.
+    pub header_chars: usize,
 }
 
 /// One line of an expanded row: a label and its text (may span lines).
@@ -124,15 +163,20 @@ pub struct KeptLine {
     pub text: String,
 }
 
+/// A key as the forbidden rule matches it: lower-cased, letters and digits
+/// only (`old_string` → `oldstring`).
+pub fn normalize_key(key: &str) -> String {
+    key.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
 /// A key the doc never keeps (`kept.forbidden`): file contents, edit
 /// strings, env, and anything named like a token, secret, password, key or
 /// credential.
 pub fn forbidden_key(key: &str) -> bool {
-    let norm: String = key
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
+    let norm = normalize_key(key);
     let rules = &tool_catalogue().kept.forbidden;
     rules.exact.contains(&norm)
         || rules
@@ -171,7 +215,16 @@ fn keep_scalar(value: &Value, cap: Option<usize>) -> Option<Value> {
     }
 }
 
-fn keep_value(spec: &KeepSpec, value: &Value) -> Option<Value> {
+/// A key a row may not keep: forbidden, and not in the row's own `allow`
+/// (the message tools' text).
+pub fn blocked_key(key: &str, allow: &[String]) -> bool {
+    forbidden_key(key)
+        && !allow
+            .iter()
+            .any(|name| normalize_key(name) == normalize_key(key))
+}
+
+fn keep_value(spec: &KeepSpec, value: &Value, allow: &[String]) -> Option<Value> {
     match spec.kind {
         KeepType::Text => keep_scalar(value, spec.cap),
         KeepType::Bool => value.is_boolean().then(|| value.clone()),
@@ -182,7 +235,7 @@ fn keep_value(spec: &KeepSpec, value: &Value) -> Option<Value> {
                 .iter()
                 .filter_map(|item| match item {
                     Value::Object(object) if !spec.keep.is_empty() => {
-                        let kept = keep_fields(&spec.keep, object);
+                        let kept = keep_fields_allowing(&spec.keep, object, allow);
                         (!kept.is_empty()).then_some(Value::Object(kept))
                     }
                     Value::Object(object) => spec
@@ -197,7 +250,7 @@ fn keep_value(spec: &KeepSpec, value: &Value) -> Option<Value> {
             (!items.is_empty()).then_some(Value::Array(items))
         }
         KeepType::Object => {
-            let kept = keep_fields(&spec.keep, value.as_object()?);
+            let kept = keep_fields_allowing(&spec.keep, value.as_object()?, allow);
             (!kept.is_empty()).then_some(Value::Object(kept))
         }
         KeepType::Args => kept_args(value),
@@ -208,16 +261,26 @@ fn keep_value(spec: &KeepSpec, value: &Value) -> Option<Value> {
 /// name (or any name it reads) is forbidden keeps nothing, whatever the
 /// table says.
 pub fn keep_fields(specs: &[KeepSpec], input: &Map<String, Value>) -> Map<String, Value> {
+    keep_fields_allowing(specs, input, &[])
+}
+
+/// [`keep_fields`] for a row with an `allow` list: its specs may read
+/// those forbidden names (and only those).
+pub fn keep_fields_allowing(
+    specs: &[KeepSpec],
+    input: &Map<String, Value>,
+    allow: &[String],
+) -> Map<String, Value> {
     let mut kept = Map::new();
     for spec in specs {
         let names = spec.names();
-        if names.iter().any(|name| forbidden_key(name)) {
+        if names.iter().any(|name| blocked_key(name, allow)) {
             continue;
         }
         let value = names
             .iter()
             .filter_map(|name| input.get(*name))
-            .find_map(|value| keep_value(spec, value));
+            .find_map(|value| keep_value(spec, value, allow));
         if let Some(value) = value {
             kept.insert(spec.field.clone(), value);
         }
@@ -299,7 +362,7 @@ pub fn kept_input(call: &crate::ToolCall) -> Option<Value> {
             let input = input.as_ref()?;
             match tool_display(call).tool_row() {
                 Some(row) => {
-                    let kept = keep_fields(&row.keep, input.as_object()?);
+                    let kept = keep_fields_allowing(&row.keep, input.as_object()?, &row.allow);
                     (!kept.is_empty()).then_some(Value::Object(kept))
                 }
                 None if split_tool_name(name).2 => kept_args(input),
@@ -308,6 +371,46 @@ pub fn kept_input(call: &crate::ToolCall) -> Option<Value> {
         }
         _ => None,
     }
+}
+
+/// A typed call as the doc keeps it, as far as its row caps a typed field
+/// (`exec`'s command, `kept.caps.command`): each capped text field of the
+/// row cut on a char boundary. Other typed fields are kept as they are; a
+/// call whose row caps nothing comes back unchanged. `Unknown` and `Mcp`
+/// calls keep [`kept_input`] instead.
+pub fn kept_typed(call: &crate::ToolCall) -> crate::ToolCall {
+    use crate::ToolCall;
+    if matches!(call, ToolCall::Unknown { .. } | ToolCall::Mcp { .. }) {
+        return call.clone();
+    }
+    let Some(row) = tool_display(call).tool_row() else {
+        return call.clone();
+    };
+    let capped: Vec<(&str, usize)> = row
+        .keep
+        .iter()
+        .filter(|spec| spec.kind == KeepType::Text)
+        .filter_map(|spec| Some((spec.field.as_str(), spec.cap?)))
+        .collect();
+    if capped.is_empty() {
+        return call.clone();
+    }
+    let Ok(Value::Object(mut object)) = serde_json::to_value(call) else {
+        return call.clone();
+    };
+    let mut changed = false;
+    for (field, cap) in capped {
+        if let Some(Value::String(text)) = object.get_mut(field)
+            && text.chars().count() > cap
+        {
+            *text = cap_chars(text, cap);
+            changed = true;
+        }
+    }
+    if !changed {
+        return call.clone();
+    }
+    serde_json::from_value(Value::Object(object)).unwrap_or_else(|_| call.clone())
 }
 
 /// A kept scalar as a line reads it: text as is, `yes`/`no`, a number as
@@ -408,6 +511,28 @@ pub fn kept_lines(call: &crate::ToolCall) -> Vec<KeptLine> {
         },
         _ => {}
     }
+    lines
+}
+
+/// Whether the chip header already shows `text` whole: it equals the
+/// header's detail ([`super::tool_chip_content`]) and is at most
+/// `kept.headerChars` chars (a longer detail may be cut by the header's
+/// ellipsis). An expanded row does not show such a value again.
+pub fn header_shows(call: &crate::ToolCall, text: &str) -> bool {
+    let (_, detail) = super::tool_chip_content(call);
+    let detail = detail.trim();
+    !detail.is_empty()
+        && text == detail
+        && text.chars().count() <= tool_catalogue().kept.header_chars
+}
+
+/// The lines an expanded row shows: [`kept_lines`] without the ones the
+/// chip header already shows whole ([`header_shows`]). Empty with a
+/// non-empty [`kept_lines`] means the header said it all: the row has no
+/// input block (not the [`kept_none_line`]).
+pub fn shown_lines(call: &crate::ToolCall) -> Vec<KeptLine> {
+    let mut lines = kept_lines(call);
+    lines.retain(|line| !header_shows(call, &line.text));
     lines
 }
 

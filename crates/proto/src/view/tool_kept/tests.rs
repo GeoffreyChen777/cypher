@@ -8,6 +8,10 @@ struct Case {
     call: ToolCall,
     kept: ToolCall,
     lines: Vec<(String, String)>,
+    /// The lines the expanded row shows (`shown_lines`), when the header
+    /// already shows some of `lines` whole; absent, all of `lines`.
+    #[serde(default)]
+    shown: Option<Vec<(String, String)>>,
 }
 
 #[derive(Deserialize)]
@@ -31,22 +35,28 @@ fn lines(call: &ToolCall) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Every spec of every row, nested ones included, with its row's key.
-fn all_specs() -> Vec<(&'static str, bool, &'static KeepSpec)> {
+fn shown(call: &ToolCall) -> Vec<(String, String)> {
+    shown_lines(call)
+        .into_iter()
+        .map(|line| (line.label, line.text))
+        .collect()
+}
+
+/// Every spec of every row, nested ones included, with its row.
+fn all_specs() -> Vec<(&'static crate::view::ToolRow, &'static KeepSpec)> {
     fn walk<'a>(
-        key: &'a str,
-        typed: bool,
+        row: &'a crate::view::ToolRow,
         specs: &'a [KeepSpec],
-        out: &mut Vec<(&'a str, bool, &'a KeepSpec)>,
+        out: &mut Vec<(&'a crate::view::ToolRow, &'a KeepSpec)>,
     ) {
         for spec in specs {
-            out.push((key, typed, spec));
-            walk(key, typed, &spec.keep, out);
+            out.push((row, spec));
+            walk(row, &spec.keep, out);
         }
     }
     let mut out = Vec::new();
     for row in &tool_catalogue().tools {
-        walk(&row.key, row.kind.is_some(), &row.keep, &mut out);
+        walk(row, &row.keep, &mut out);
     }
     out
 }
@@ -59,6 +69,9 @@ fn kept_lines_vectors() {
     for case in cases() {
         assert_eq!(lines(&case.kept), case.lines, "{}: kept call", case.name);
         assert_eq!(lines(&case.call), case.lines, "{}: raw call", case.name);
+        let want_shown = case.shown.clone().unwrap_or_else(|| case.lines.clone());
+        assert_eq!(shown(&case.kept), want_shown, "{}: shown", case.name);
+        assert_eq!(shown(&case.call), want_shown, "{}: raw shown", case.name);
         let want = match &case.kept {
             ToolCall::Unknown { input, .. } | ToolCall::Mcp { input, .. } => input.clone(),
             _ => continue,
@@ -75,7 +88,9 @@ fn kept_lines_vectors() {
     }
 }
 
-/// No row keeps a forbidden field, under its kept name or any name it reads.
+/// No row keeps a forbidden field, under its kept name or any name it reads,
+/// unless the row names it in its own `allow`: only the two message tools do,
+/// only for `content` (their message text), and only capped short.
 #[test]
 fn no_row_keeps_a_forbidden_field() {
     for name in [
@@ -106,21 +121,145 @@ fn no_row_keeps_a_forbidden_field() {
     for name in ["path", "query", "question", "agent", "keyword", "title"] {
         assert!(!forbidden_key(name), "{name} is allowed");
     }
-    for (row, _, spec) in all_specs() {
+    for (row, spec) in all_specs() {
         for name in spec.names() {
-            assert!(!forbidden_key(name), "{row}: keeps forbidden {name}");
+            if !forbidden_key(name) {
+                continue;
+            }
+            assert!(
+                !blocked_key(name, &row.allow),
+                "{}: keeps forbidden {name}",
+                row.key
+            );
+            // An allowed forbidden name is short text, never bulk.
+            assert_eq!(spec.kind, KeepType::Text, "{}.{}", row.key, spec.field);
+            assert!(
+                spec.cap.is_some_and(|cap| cap <= 200),
+                "{}.{}: an allowed forbidden name is capped at 200",
+                row.key,
+                spec.field
+            );
         }
     }
+    // The allowance is narrow and explicit: these two rows, this one name.
+    let allowing: Vec<(&str, &[String])> = tool_catalogue()
+        .tools
+        .iter()
+        .filter(|row| !row.allow.is_empty())
+        .map(|row| (row.key.as_str(), row.allow.as_slice()))
+        .collect();
+    let content = ["content".to_owned()];
+    assert_eq!(
+        allowing,
+        vec![
+            ("send_message", &content[..]),
+            ("reply_message", &content[..])
+        ]
+    );
+    // `content` stays forbidden for everyone else, at runtime too: a spec
+    // reading it keeps nothing without the row's allowance.
+    let mut spec: KeepSpec = serde_json::from_value(
+        serde_json::json!({"field": "content", "label": "Text", "cap": 200}),
+    )
+    .unwrap();
+    spec.cap = Some(200);
+    let input = serde_json::json!({ "content": "hello" });
+    let input = input.as_object().unwrap();
+    assert!(keep_fields(std::slice::from_ref(&spec), input).is_empty());
+    assert_eq!(
+        keep_fields_allowing(std::slice::from_ref(&spec), input, &content)["content"],
+        "hello"
+    );
+    for name in ["Write", "write_file", "Edit", "mcp__cypher__memory"] {
+        let call = ToolCall::Unknown {
+            name: name.into(),
+            input: Some(serde_json::json!({
+                "command": "create", "path": "/p", "content": "secret body", "Content": "x"
+            })),
+        };
+        let kept = kept_input(&call).unwrap_or_default();
+        assert!(kept.get("content").is_none(), "{name} keeps no content");
+        assert!(kept.get("Content").is_none(), "{name} keeps no Content");
+    }
+}
+
+/// One cap for every shell command: each `command` row (typed `exec`,
+/// Claude's `Bash`) caps its command by the shared `kept.caps.command`.
+#[test]
+fn every_command_shares_one_cap() {
+    let cap = tool_catalogue().kept.caps["command"];
+    let rows: Vec<&str> = tool_catalogue()
+        .tools
+        .iter()
+        .filter(|row| row.group == "command")
+        .map(|row| {
+            let spec = row
+                .keep
+                .iter()
+                .find(|spec| spec.field == "command")
+                .unwrap_or_else(|| panic!("{}: keeps its command", row.key));
+            assert_eq!(
+                spec.cap_ref,
+                Some(CapRef::Named("command".into())),
+                "{}: names the shared cap",
+                row.key
+            );
+            assert_eq!(spec.cap, Some(cap), "{}", row.key);
+            row.key.as_str()
+        })
+        .collect();
+    assert_eq!(rows, vec!["exec", "bash"]);
+    // Both cut at the same length, on a char boundary.
+    let long = format!("echo {}", "é".repeat(cap + 50));
+    let typed = kept_typed(&ToolCall::Exec {
+        command: long.clone(),
+    });
+    let ToolCall::Exec { command } = &typed else {
+        panic!("exec")
+    };
+    assert_eq!(command.chars().count(), cap);
+    assert_eq!(kept_typed(&typed), typed, "idempotent");
+    let bash = kept_input(&ToolCall::Unknown {
+        name: "Bash".into(),
+        input: Some(serde_json::json!({ "command": long })),
+    })
+    .expect("kept");
+    assert_eq!(bash["command"].as_str(), Some(command.as_str()));
+}
+
+/// The header shows a value whole only when it is its detail and short; a
+/// longer one (cut by the header's ellipsis) stays in the expansion.
+#[test]
+fn header_shows_only_short_equal_details() {
+    let limit = tool_catalogue().kept.header_chars;
+    let edit = |path: &str| ToolCall::Unknown {
+        name: "Edit".into(),
+        input: Some(serde_json::json!({ "file_path": path })),
+    };
+    let short = "/w/a.rs";
+    assert!(header_shows(&edit(short), short));
+    assert!(shown_lines(&edit(short)).is_empty());
+    assert!(!kept_lines(&edit(short)).is_empty());
+    let long = format!("/{}", "d".repeat(limit));
+    assert!(!header_shows(&edit(&long), &long));
+    assert_eq!(shown_lines(&edit(&long)).len(), 1);
+    // Typed calls too: a short one-line command is the header.
+    let exec = ToolCall::Exec {
+        command: "ls -la".into(),
+    };
+    assert!(header_shows(&exec, "ls -la"));
+    assert!(!header_shows(&exec, "ls"));
 }
 
 /// Every kept string has a cap and every list a count cap (typed rows
 /// document the typed fields, kept as they always were).
 #[test]
 fn every_kept_string_is_capped() {
-    for (row, typed, spec) in all_specs() {
-        if typed {
+    for (row, spec) in all_specs() {
+        if row.kind.is_some() {
             continue;
         }
+        let row = row.key.as_str();
         match spec.kind {
             KeepType::Text => assert!(spec.cap.is_some(), "{row}.{}: no cap", spec.field),
             KeepType::List => {

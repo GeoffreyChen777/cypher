@@ -16,8 +16,8 @@ pub(crate) const SUBAGENT_TASK_MAX_CHARS: usize = 500;
 
 /// Char cap for a Pi `codemode` script kept in the doc (the catalogue's
 /// `codemode` row; a test checks they agree). The script is the call's whole
-/// invocation — what a `bash` command is to `Exec`, which the doc keeps uncut —
-/// so it stays, bounded: a model writes a few dozen lines, and a pathological
+/// invocation — what a shell command is to `Exec` (kept up to the table's
+/// `kept.caps.command`) — so it stays, bounded: a model writes a few dozen lines, and a pathological
 /// one cannot grow a tool part without limit.
 pub const CODEMODE_SCRIPT_MAX_CHARS: usize = 8_000;
 
@@ -523,15 +523,16 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
 
 /// Render-only privacy policy — strip heavy/sensitive tool inputs before a call enters the doc.
 ///
-/// Typed calls keep their typed fields (command / path / pattern / url / query / todo items)
-/// and drop WriteFile content, EditFile old/new strings and the WebFetch prompt. `Unknown` and
+/// Typed calls keep their typed fields (command / path / pattern / url / query / todo items),
+/// cut where their row names a cap (`exec`'s command: `kept.caps.command`, cypher_proto
+/// `kept_typed`), and drop WriteFile content, EditFile old/new strings and the WebFetch prompt. `Unknown` and
 /// `Mcp` calls keep only what their tool-catalogue row's `keep` column lists (capped on a char
 /// boundary), an MCP call without a row a short summary of its scalar arguments, a tool with no
 /// row nothing (cypher_proto `kept_input`; protocol/vectors/tool-display-v1.json,
 /// docs/development/tool-kept-input.md). The same rule holds for encrypted and plaintext chats.
 /// Full inputs remain only in the host's local run journal. Idempotent.
 pub fn sanitize_tool_call(call: &ToolCall) -> ToolCall {
-    match call {
+    let typed = match call {
         ToolCall::WriteFile { path, .. } => ToolCall::WriteFile {
             path: path.clone(),
             content: None,
@@ -545,17 +546,22 @@ pub fn sanitize_tool_call(call: &ToolCall) -> ToolCall {
             url: url.clone(),
             prompt: None,
         },
-        ToolCall::Mcp { server, tool, .. } => ToolCall::Mcp {
-            server: server.clone(),
-            tool: tool.clone(),
-            input: cypher_proto::view::kept_input(call),
-        },
-        ToolCall::Unknown { name, .. } => ToolCall::Unknown {
-            name: name.clone(),
-            input: cypher_proto::view::kept_input(call),
-        },
+        ToolCall::Mcp { server, tool, .. } => {
+            return ToolCall::Mcp {
+                server: server.clone(),
+                tool: tool.clone(),
+                input: cypher_proto::view::kept_input(call),
+            };
+        }
+        ToolCall::Unknown { name, .. } => {
+            return ToolCall::Unknown {
+                name: name.clone(),
+                input: cypher_proto::view::kept_input(call),
+            };
+        }
         other => other.clone(),
-    }
+    };
+    cypher_proto::view::kept_typed(&typed)
 }
 
 #[cfg(test)]

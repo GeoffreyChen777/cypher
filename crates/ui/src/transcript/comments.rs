@@ -698,8 +698,9 @@ impl Transcript {
             .iter()
             .map(|tool| self.effective_detail(tool))
             .collect();
-        // Full-invocation blocks — with them, EVERY chip expands: the click
-        // always answers "what exactly was this call?", output or not.
+        // Full-invocation blocks — with them, a chip expands even without
+        // output: the click answers "what exactly was this call?" (a call
+        // whose header already shows all of it has none).
         let invocations: Vec<Option<Arc<ToolDetail>>> =
             tools.iter().map(|tool| tool.invocation.clone()).collect();
         let affordances: Vec<Option<(SharedString, SharedString)>> = tools

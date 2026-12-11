@@ -2064,14 +2064,122 @@ fn script_invocation_is_the_code_itself() {
     };
     assert_eq!(lines.len(), SCRIPT_DETAIL_MAX_LINES);
     assert_eq!(truncated_by, 100 - SCRIPT_DETAIL_MAX_LINES);
-    // tool_search shows its query.
+    // tool_search's query is its header: a long one expands, a short one
+    // the header already shows whole has no block.
+    let query =
+        "discord tools for posting a message to a channel and reading every reply back again";
+    assert!(query.chars().count() > cypher_proto::view::tool_catalogue().kept.header_chars);
     let Some(ToolDetail::Output { lines, .. }) = call_block(&ToolCall::Unknown {
         name: "tool_search".into(),
-        input: Some(serde_json::json!({ "query": "discord" })),
+        input: Some(serde_json::json!({ "query": query })),
     }) else {
         panic!("expected an output block")
     };
-    assert_eq!(lines[0].as_ref(), "Query: discord");
+    let text: String = lines.iter().map(|l| l.as_ref()).collect();
+    assert_eq!(text, format!("Query: {query}"));
+    assert_eq!(
+        call_block(&ToolCall::Unknown {
+            name: "tool_search".into(),
+            input: Some(serde_json::json!({ "query": "discord" })),
+        }),
+        None
+    );
+}
+
+/// The shared vector's `shown` lines are what an expanded MCP or extension
+/// row shows on desktop: `Label: value` (a multi-line value indented under
+/// its label), the calm none line when nothing was kept, and no block when
+/// the header already shows everything kept.
+#[test]
+fn kept_input_vector_shown_lines() {
+    #[derive(serde::Deserialize)]
+    struct Case {
+        name: String,
+        kept: ToolCall,
+        lines: Vec<(String, String)>,
+        #[serde(default)]
+        shown: Option<Vec<(String, String)>>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Vector {
+        cases: Vec<Case>,
+    }
+    let vector: Vector = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/tool-kept-input-v1.json"
+    ))
+    .expect("vector parses");
+    for case in vector.cases {
+        if !matches!(case.kept, ToolCall::Unknown { .. } | ToolCall::Mcp { .. })
+            || cypher_proto::view::codemode_script(&case.kept).is_some()
+        {
+            continue;
+        }
+        let shown = case.shown.unwrap_or_else(|| case.lines.clone());
+        let want: Option<Vec<String>> = if case.lines.is_empty() {
+            Some(vec![cypher_proto::view::kept_none_line().to_owned()])
+        } else if shown.is_empty() {
+            None
+        } else {
+            Some(
+                shown
+                    .iter()
+                    .flat_map(|(label, text)| {
+                        if text.contains('\n') {
+                            std::iter::once(format!("{label}:"))
+                                .chain(text.lines().map(|line| format!("  {line}")))
+                                .collect::<Vec<_>>()
+                        } else {
+                            vec![format!("{label}: {text}")]
+                        }
+                    })
+                    .flat_map(|line| {
+                        line.chars()
+                            .collect::<Vec<_>>()
+                            .chunks(CALL_WRAP_COLS)
+                            .map(|chunk| chunk.iter().collect::<String>())
+                            .collect::<Vec<_>>()
+                    })
+                    .take(OUTPUT_DETAIL_MAX_LINES)
+                    .collect(),
+            )
+        };
+        let got = call_block(&case.kept).map(|block| match block {
+            ToolDetail::Output { lines, .. } => lines.iter().map(|l| l.to_string()).collect(),
+            other => panic!("{}: {other:?}", case.name),
+        });
+        assert_eq!(got, want, "{}", case.name);
+    }
+}
+
+/// An expanded Edit (and any row) does not repeat what its header shows:
+/// Claude's Edit, agy's edit_file and Pi's typed edit expand to no input
+/// block when the path is the header; a short typed command likewise.
+#[test]
+fn expansion_does_not_repeat_the_header() {
+    for call in [
+        ToolCall::Unknown {
+            name: "Edit".into(),
+            input: Some(
+                serde_json::json!({"file_path": "/w/a.rs", "old_string": "a", "new_string": "b"}),
+            ),
+        },
+        ToolCall::Unknown {
+            name: "edit_file".into(),
+            input: Some(serde_json::json!({"Path": "/w/a.rs", "Edits": []})),
+        },
+        ToolCall::EditFile {
+            path: "/w/a.rs".into(),
+            old_string: None,
+            new_string: None,
+        },
+        ToolCall::Exec {
+            command: "ls -la".into(),
+        },
+    ] {
+        let clean = cypher_doc::sanitize_tool_call(&call);
+        assert_eq!(call_block(&clean), None, "{clean:?}");
+        assert_eq!(call_block(&call), None, "{call:?}");
+    }
 }
 
 /// An MCP or extension call expands to the labelled fields the doc keeps of
@@ -2096,12 +2204,8 @@ fn kept_input_expands_to_labelled_lines() {
                 "timeout": 30000
             })),
         }),
-        vec![
-            "Question: Delete the old branch?",
-            "Options:",
-            "  Yes",
-            "  No"
-        ]
+        // The question is the chip's header: not repeated.
+        vec!["Options:", "  Yes", "  No"]
     );
     assert_eq!(
         block(ToolCall::Unknown {
@@ -2118,7 +2222,8 @@ fn kept_input_expands_to_labelled_lines() {
             name: "subagent".into(),
             input: Some(serde_json::json!({"agent": "planner", "task": "Plan it", "cwd": "/x"})),
         }),
-        vec!["Agent: planner", "Task: Plan it"]
+        // The agent is the chip's header: not repeated.
+        vec!["Task: Plan it"]
     );
     // A tool that keeps nothing says so calmly.
     assert_eq!(
@@ -2157,7 +2262,8 @@ fn call_block_carries_the_full_invocation() {
     assert_eq!(lines.len(), 3);
     assert!(lines.iter().all(|l| l.chars().count() <= CALL_WRAP_COLS));
 
-    // An MCP call reads as its server, tool and arguments, one per line.
+    // An MCP call reads as its tool and arguments, one per line (the server
+    // is the chip's header).
     let Some(ToolDetail::Output { lines, .. }) = call_block(&ToolCall::Mcp {
         server: "gh".into(),
         tool: "issues".into(),
@@ -2167,7 +2273,7 @@ fn call_block_carries_the_full_invocation() {
     };
     assert_eq!(
         lines.iter().map(|l| l.as_ref()).collect::<Vec<_>>(),
-        vec!["Server: gh", "Tool: issues", "repo: cypher"]
+        vec!["Tool: issues", "repo: cypher"]
     );
 
     // A call that kept nothing says so calmly, instead of expanding to a
