@@ -26,6 +26,11 @@ const HOOK = join(here, "hook-bridge.mjs");
 const MCP = join(here, "mcp-bridge.mjs");
 const vectors = JSON.parse(readFileSync(join(here, "..", "..", "protocol", "vectors", "agy-acp-v1.json"), "utf8"));
 
+// Hermetic: never the env of the Cypher chat that runs this suite. Its CYPHER_ENGINE_SOCKET + CYPHER_CHAT_ID
+// would make the policy ask the REAL engine for that chat's level (2026-12-11: the running chat was at
+// danger-full-access, so a test chat at workspace-write decided at full access).
+for (const key of Object.keys(process.env)) if (key.startsWith("CYPHER_") || key.startsWith("PI_")) delete process.env[key];
+
 const scratch = mkdtempSync(join(tmpdir(), "agy-driver-test-"));
 after(() => rmSync(scratch, { recursive: true, force: true }));
 // Hermetic: never this machine's agy plugins.
