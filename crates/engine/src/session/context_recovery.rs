@@ -41,9 +41,9 @@ use cypher_proto::agent_prompt::{
     PromptComment, already_done_block, comments_block, recovery_block, wrap,
 };
 use cypher_proto::{
-    ContextRecovery, FailedRecoveryAttempt, HarnessId, RecoveryProgress, RecoveryStage, RunRequest,
-    SandboxLevel, SessionRewindRequest, SessionRewindResponse, SessionStatus, TriggerMatch,
-    attachment_refs, find_trigger,
+    ContextRecovery, FailedRecoveryAttempt, HarnessId, RecoveryProgress, RecoveryStage,
+    SessionRewindRequest, SessionRewindResponse, SessionStatus, TriggerMatch, attachment_refs,
+    find_trigger,
 };
 
 use crate::EngineError;
@@ -965,41 +965,37 @@ impl ContextRecoveryService {
         }
     }
 
-    /// One bounded one-shot run on the recovery model, like the auto-titler's.
+    /// One bounded completion of the recovery model, like the auto-titler's
+    /// ([`crate::session::helper_model`]).
     async fn ask_model(
         &self,
         model: &str,
         prompt: String,
         cwd: &str,
     ) -> Result<String, EngineError> {
-        // A Claude-subscription model runs on the Claude runtime.
+        // A Claude-subscription model runs on the Claude runtime; either
+        // answers through the background model service when that serves it.
         let (harness_id, model) = self.inner.registry.one_shot_route(model);
-        let harness = self.inner.registry.resolve(harness_id)?;
-        let request = RunRequest {
+        // Its "did not answer" wording is the recovery notice's.
+        let raw = crate::session::helper_model::complete(
+            &self.inner.registry,
+            harness_id,
+            Some(&model),
             prompt,
-            harness: Some(harness_id),
-            model: Some(model),
-            reasoning: None,
-            model_options: serde_json::Map::new(),
-            cwd: cwd.to_owned(),
-            sandbox: SandboxLevel::ReadOnly,
-            auto_approve: true,
-            attachments: Vec::new(),
-            pending_attachments: Vec::new(),
-            resume: None,
-            worktree: None,
-        };
-        let raw = tokio::time::timeout(
+            cwd,
+            None,
             GENERATION_TIMEOUT,
-            crate::session::titles::collect_text(harness.as_ref(), request),
         )
         .await
-        .map_err(|_| {
-            EngineError::Other(format!(
-                "the recovery model did not answer within {}s",
-                GENERATION_TIMEOUT.as_secs()
-            ))
-        })??;
+        .map_err(|err| match err {
+            EngineError::Other(message) if message.starts_with("no answer within") => {
+                EngineError::Other(format!(
+                    "the recovery model did not answer within {}s",
+                    GENERATION_TIMEOUT.as_secs()
+                ))
+            }
+            other => other,
+        })?;
         Ok(raw)
     }
 

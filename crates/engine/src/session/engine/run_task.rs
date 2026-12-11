@@ -548,8 +548,10 @@ impl<'r> RunLoop<'r> {
         let harness_id = self.scope.harness_id;
         let cwd = self.scope.run_cwd.to_string();
         tokio::spawn(async move {
+            let title_model = inner.titles.get().and_then(|t| t.configured_model());
             let progress = crate::session::progress::ask(
                 &inner.registry,
+                title_model.as_deref(),
                 harness_id,
                 run_model.as_deref(),
                 &cwd,
