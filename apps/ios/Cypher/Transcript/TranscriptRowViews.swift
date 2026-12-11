@@ -532,7 +532,7 @@ struct ToolChipRow: View {
                 }
             } else if open, tool.call.opensOntoKeptInput {
                 Rectangle().fill(whiteAlpha(0.05)).frame(height: 1)
-                KeptInputBody(lines: tool.call.keptLines)
+                KeptInputBody(lines: tool.call.shownLines)
             }
         }
         .background(whiteAlpha(0.03))

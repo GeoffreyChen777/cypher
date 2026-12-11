@@ -47,9 +47,11 @@ struct ToolCatalogue: Decodable {
         var names: [String] { [field] + (from ?? []).filter { $0 != field } }
     }
 
-    /// The catalogue's `kept` section: the line a row that kept nothing shows.
+    /// The catalogue's `kept` section: the line a row that kept nothing
+    /// shows, and how long a value the chip header shows whole may be.
     struct Kept: Decodable {
         let none: String
+        let headerChars: Int
     }
 
     struct FallbackCase: Decodable {

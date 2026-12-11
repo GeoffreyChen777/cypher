@@ -78,8 +78,26 @@ extension RenderToolCall {
     static var keptNoneLine: String { ToolCatalogue.shared.kept.none }
 
     /// Whether the chip opens onto its kept input: an MCP or extension call
-    /// (a script opens onto its code; typed calls name everything in the chip).
-    var opensOntoKeptInput: Bool { (tag == "unknown" || tag == "mcp") && !isScript }
+    /// (a script opens onto its code; typed calls name everything in the chip)
+    /// with something the header does not already show, or that kept nothing
+    /// (it opens onto the calm none line).
+    var opensOntoKeptInput: Bool {
+        guard (tag == "unknown" || tag == "mcp") && !isScript else { return false }
+        return keptLines.isEmpty || !shownLines.isEmpty
+    }
+
+    /// Whether the chip header already shows `text` whole (tool_kept.rs
+    /// `header_shows`): it equals the header's one-line detail and is at most
+    /// `kept.headerChars` chars (a longer one may be cut in the header).
+    func headerShows(_ text: String) -> Bool {
+        let detail = chipDetail.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return !detail.isEmpty && text == detail
+            && text.unicodeScalars.count <= ToolCatalogue.shared.kept.headerChars
+    }
+
+    /// The lines the expanded row shows (tool_kept.rs `shown_lines`):
+    /// `keptLines` without the ones the chip header already shows whole.
+    var shownLines: [KeptLine] { keptLines.filter { !headerShows($0.text) } }
 
     /// The expanded row's lines (tool_kept.rs `kept_lines`): each kept field
     /// as label + text in its row's order, a list one item per line, an

@@ -46,9 +46,45 @@ final class ToolKeptInputTests: XCTestCase {
             if case .object(let object) = kept["input"].flatMap({ KeptValue(json: $0) }) { input = object }
             let call = RenderToolCall(tag: kept["kind"] as? String ?? "", fields: fields, input: input)
             XCTAssertEqual(call.keptLines, want, name)
+            // What the expanded row shows: the lines the header does not
+            // already show whole (absent `shown`: all of them).
+            let shown = (vector["shown"] as? [[String]]).map { $0.map { KeptLine(label: $0[0], text: $0[1]) } }
+            XCTAssertEqual(call.shownLines, shown ?? want, "\(name): shown")
+            if call.tag == "unknown" || call.tag == "mcp", !call.isScript {
+                // A chip opens onto its lines, or onto the calm none line;
+                // not when its header already said everything it kept.
+                XCTAssertEqual(call.opensOntoKeptInput, want.isEmpty || !(shown ?? want).isEmpty, name)
+            }
             if call.opensOntoKeptInput { checked += 1 }
         }
         XCTAssertGreaterThanOrEqual(checked, 20)
+    }
+
+    func testAnEditDoesNotRepeatItsHeadersPath() throws {
+        let edit = try decoded(
+            ["kind": "unknown", "name": "Edit", "input": ["path": "/w/a.rs"]] as [String: Any], id: "ed")
+        XCTAssertEqual(edit.chipDetail, "/w/a.rs")
+        XCTAssertEqual(edit.keptLines, [KeptLine(label: "Path", text: "/w/a.rs")])
+        XCTAssertEqual(edit.shownLines, [])
+        XCTAssertFalse(edit.opensOntoKeptInput, "the header already shows all it kept")
+        // A path too long for the header to show whole stays in the expansion.
+        let long = "/" + String(repeating: "d", count: ToolCatalogue.shared.kept.headerChars)
+        let longEdit = try decoded(
+            ["kind": "unknown", "name": "Edit", "input": ["path": long]] as [String: Any], id: "el")
+        XCTAssertEqual(longEdit.shownLines, [KeptLine(label: "Path", text: long)])
+        XCTAssertTrue(longEdit.opensOntoKeptInput)
+    }
+
+    func testAMessageToolShowsItsKeptMessage() throws {
+        let send = try decoded(
+            [
+                "kind": "unknown", "name": "mcp__cypher__send_message",
+                "input": ["to": "planner", "content": "Ship it", "wait": true],
+            ] as [String: Any], id: "sm")
+        XCTAssertEqual(send.chipDetail, "planner")
+        XCTAssertEqual(
+            send.shownLines,
+            [KeptLine(label: "Message", text: "Ship it"), KeptLine(label: "Waits for a reply", text: "yes")])
     }
 
     func testAKeptCallsChipNamesItsKeptDetail() throws {
