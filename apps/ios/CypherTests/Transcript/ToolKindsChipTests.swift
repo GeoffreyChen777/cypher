@@ -2,7 +2,7 @@
 // (cypher-ui `tool_kinds_chip_vectors` in crates/ui/src/transcript/tests.rs
 // runs the same file): each call, read from a doc tool part as SessionStore
 // reads it, shows the chip of its Pi twin; a Claude-only tool shows its own
-// kind's chip, an unknown one the generic chip with its name.
+// kind's chip, an unknown one its tool catalogue row's (tool-display-v1.json).
 
 import Loro
 import XCTest
@@ -54,8 +54,9 @@ final class ToolKindsChipTests: XCTestCase {
                 XCTAssertEqual(twin["runtime"] as? String, "pi", "\(name): the twin is a Pi row")
                 XCTAssertEqual(mine, try chip(try XCTUnwrap(twin["expect"]), id: "p\(ix)"), name)
             } else if expect["kind"] as? String == "unknown" {
-                XCTAssertEqual(mine.label, "Tool", name)
-                XCTAssertEqual(mine.detail, expect["name"] as? String, name)
+                try assertCatalogueChip(
+                    mine, name: name, tool: try XCTUnwrap(expect["name"] as? String),
+                    spelled: vector["tool"] as? String ?? "")
             } else {
                 XCTAssertNotEqual(mine.label, "Tool", "\(name): its own kind's chip")
             }
@@ -90,14 +91,27 @@ final class ToolKindsChipTests: XCTestCase {
                 twinned += 1
                 XCTAssertEqual(mine, try chip(try XCTUnwrap(twin["expect"]), id: "t\(ix)"), name)
             } else if expect["kind"] as? String == "unknown" {
-                XCTAssertEqual(mine.label, "Tool", name)
-                XCTAssertEqual(mine.detail, expect["name"] as? String, name)
+                try assertCatalogueChip(
+                    mine, name: name, tool: try XCTUnwrap(expect["name"] as? String),
+                    spelled: vector["tool"] as? String ?? "")
             } else {
                 XCTAssertNotEqual(mine.label, "Tool", "\(name): its own kind's chip")
             }
         }
         XCTAssertGreaterThanOrEqual(agy, 11)
         XCTAssertGreaterThanOrEqual(twinned, 1)
+    }
+
+    /// An `unknown` call's chip is its tool catalogue row's label and icon
+    /// (protocol/vectors/tool-display-v1.json): never the raw name, never `_`.
+    /// A runtime's own tool (not an `mcp_` example) must have a row: the
+    /// catalogue is the inventory of what a transcript can show.
+    private func assertCatalogueChip(_ mine: Chip, name: String, tool: String, spelled: String) throws {
+        let call = RenderToolCall(tag: "unknown", fields: ["name": tool])
+        XCTAssertTrue(call.toolDisplay.row != nil || spelled.hasPrefix("mcp_"), "\(name): \(tool) has a catalogue row")
+        XCTAssertEqual(mine.label, call.toolDisplay.label, name)
+        XCTAssertEqual(mine.symbol, ToolCatalogue.shared.icon(call.toolDisplay.icon).sfSymbol, name)
+        XCTAssertFalse(mine.label.contains("_") || mine.label.isEmpty || mine.label == "Tool", "\(name): \(mine.label)")
     }
 
     /// Rows that name their chip read so (cypher-ui `tool_kinds_chip_vectors`

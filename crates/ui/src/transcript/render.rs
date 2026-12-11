@@ -1539,67 +1539,12 @@ fn input_chip(header: SharedString, resolved: bool, permission: bool, theme: &Th
         .into_any_element()
 }
 
-/// A small glyph standing in for the tool's icon (zeron uses an icon set; a
-/// quiet monochrome character keeps the tile without shipping SVGs).
-/// The glyph for a tool call (zeron tool-chip.tsx `toolIcon`, Solar set).
-fn tool_icon_path(call: &ToolCall) -> &'static str {
-    if let Some(kind) = cypher_proto::view::bot_tool_kind(call) {
-        use cypher_proto::view::BotToolKind;
-        return match kind {
-            BotToolKind::ListProjects => crate::kit::icons::FOLDER,
-            BotToolKind::ListSessions => crate::kit::icons::CHECKLIST,
-            BotToolKind::SessionActivity => crate::kit::icons::PULSE,
-            BotToolKind::SearchSessions => crate::kit::icons::MAGNIFER,
-            BotToolKind::ReadSession => crate::kit::icons::CHAT_ROUND_LINE,
-            BotToolKind::ProjectGit | BotToolKind::CreateWorktree => crate::kit::icons::GIT_BRANCH,
-            BotToolKind::ProposePlan
-            | BotToolKind::ListWork
-            | BotToolKind::GetWork
-            | BotToolKind::StopWork => crate::kit::icons::CHECKLIST,
-            BotToolKind::UpdateStep | BotToolKind::FinishWork => crate::kit::icons::CHECKLIST,
-            BotToolKind::StartSession
-            | BotToolKind::WaitForSession
-            | BotToolKind::AnswerSession
-            | BotToolKind::SteerSession
-            | BotToolKind::StopSession => crate::kit::icons::CHAT_ROUND_LINE,
-            BotToolKind::ReadMemory | BotToolKind::Memory => crate::kit::icons::BOOK,
-            BotToolKind::CreateMemory
-            | BotToolKind::UpdateMemory
-            | BotToolKind::DeleteMemory
-            | BotToolKind::RenameMemory => crate::kit::icons::PEN,
-            BotToolKind::SearchMemory | BotToolKind::SearchHistory => crate::kit::icons::MAGNIFER,
-            BotToolKind::ReadHistory => crate::kit::icons::CHAT_ROUND_LINE,
-            BotToolKind::ListRoutines
-            | BotToolKind::SaveRoutine
-            | BotToolKind::RunRoutine
-            | BotToolKind::DeleteRoutine
-            | BotToolKind::SaveProjectTask => crate::kit::icons::PULSE,
-            BotToolKind::ListShortcuts
-            | BotToolKind::SaveShortcut
-            | BotToolKind::DeleteShortcut => crate::kit::icons::BOLT,
-            BotToolKind::ListConnections | BotToolKind::AskBot => crate::kit::icons::BOT,
-            BotToolKind::ListActivity => crate::kit::icons::PULSE,
-            BotToolKind::RecordDecision | BotToolKind::ListDecisions => crate::kit::icons::FLAG,
-            BotToolKind::FinishTopic => crate::kit::icons::DOCUMENT,
-        };
-    }
-    match call {
-        ToolCall::Exec { .. } => crate::kit::icons::COMMAND,
-        ToolCall::ReadFile { .. } | ToolCall::ApplyPatch { .. } => crate::kit::icons::DOCUMENT,
-        ToolCall::WriteFile { .. } => crate::kit::icons::DOCUMENT_ADD,
-        ToolCall::EditFile { .. } => crate::kit::icons::PEN,
-        ToolCall::Search { .. } => crate::kit::icons::MAGNIFER,
-        ToolCall::Glob { .. } => crate::kit::icons::FOLDER_WITH_FILES,
-        ToolCall::WebFetch { .. } | ToolCall::WebSearch { .. } => crate::kit::icons::GLOBAL,
-        ToolCall::Todo { .. } => crate::kit::icons::CHECKLIST,
-        ToolCall::Unknown { name, .. } if name == cypher_proto::view::CODEMODE_TOOL => {
-            crate::kit::icons::CODE
-        }
-        ToolCall::Unknown { name, .. } if name == cypher_proto::view::TOOL_SEARCH_TOOL => {
-            crate::kit::icons::MAGNIFER
-        }
-        ToolCall::Mcp { .. } | ToolCall::Unknown { .. } => crate::kit::icons::WIDGET,
-    }
+/// The glyph for a tool call: its tool catalogue row's icon
+/// (protocol/vectors/tool-display-v1.json), the generic tool glyph when the
+/// id has no registered SVG.
+pub(super) fn tool_icon_path(call: &ToolCall) -> &'static str {
+    let icon = cypher_proto::view::tool_icon(cypher_proto::view::tool_display(call).icon);
+    crate::kit::icons::by_name(&icon.desktop).unwrap_or(crate::kit::icons::WIDGET)
 }
 
 /// The box a fold toggle's chevron sits in, flush with the text column's
@@ -1854,11 +1799,7 @@ pub(super) fn tool_row_text(tool: &ToolItem) -> (String, String) {
     {
         parameter = title;
     }
-    if label == "Tool" {
-        (parameter, String::new())
-    } else {
-        (label.to_owned(), parameter)
-    }
+    (label.to_owned(), parameter)
 }
 
 /// The title in a bot `read_session` result's first line:

@@ -1028,6 +1028,12 @@ final class SessionStore {
                     fields[k] = list.map { "\($0.jsonObject)" }
                 }
             }
+            // A todo's chip says how many of its items are done ("1/2 done").
+            if tag == "todo", let items = callMap["items"]?.listValue {
+                fields[RenderToolCall.todoTotalField] = Int64(items.count)
+                fields[RenderToolCall.todoDoneField] = Int64(
+                    items.filter { $0.mapValue?["done"]?.boolValue == true }.count)
+            }
             // The one input field the doc keeps for some tools: Pi's codemode
             // script and tool_search query, a decision's text, a decisions
             // query, a topic's title (parts.rs `KEPT_INPUT`).
@@ -1054,6 +1060,8 @@ final class SessionStore {
                 let input = callMap["input"]?.mapValue,
                 let agent = input["agent"]?.stringValue, !agent.isEmpty
             {
+                // The chip's detail names the agent (tool catalogue `subagent`).
+                call.fields["agent"] = String(agent.prefix(120))
                 call.subagent = SubagentCallMetadata(
                     agent: String(agent.prefix(120)),
                     task: String((input["task"]?.stringValue ?? "").prefix(500)),

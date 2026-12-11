@@ -1119,29 +1119,24 @@ enum TranscriptRowBuilder {
 /// tool_group_summary). A work run counts its thoughts before any failures
 /// (view.rs `work_summary`).
 func toolGroupSummary(_ tools: [ToolItem], thoughts: Int = 0) -> String {
-    // A workspace's acts lead, reading as what it did ("Proposed a plan ·
-    // read 2 sessions"; view.rs `work_summary`).
-    let bot = BotToolSummary(tools.map(\.call))
-    var segments: [String] = bot.acts
-    let runs = tools.filter { $0.call.tag == "exec" }.count
-    let scripts = tools.filter(\.call.isScript).count
-    // Commands and scripts share one verb: "ran 2 commands and 1 script".
-    var ran: [String] = []
-    if runs > 0 { ran.append(runs == 1 ? "1 command" : "\(runs) commands") }
-    if scripts > 0 { ran.append(scripts == 1 ? "1 script" : "\(scripts) scripts") }
-    if !ran.isEmpty { segments.append("ran " + ran.joined(separator: " and ")) }
-    let edits = tools.filter { ["editFile", "writeFile", "applyPatch"].contains($0.call.tag) }.count
-    if edits > 0 { segments.append(edits == 1 ? "edited 1 file" : "edited \(edits) files") }
-    let reads = tools.filter { $0.call.tag == "readFile" }.count
-    if reads > 0 { segments.append(reads == 1 ? "read 1 file" : "read \(reads) files") }
-    segments += bot.reads
-    let toolSearches = tools.filter {
-        ["search", "glob", "webSearch", "webFetch"].contains($0.call.tag) || $0.call.isToolSearch
-    }.count
-    let searches = toolSearches + bot.searches
-    if searches > 0 { segments.append(searches == 1 ? "1 search" : "\(searches) searches") }
-    let other = tools.count - runs - scripts - edits - reads - toolSearches - bot.counted
-    if other > 0 { segments.append(other == 1 ? "1 tool" : "\(other) tools") }
+    // Each call counts under its tool catalogue group, in the catalogue's
+    // order (a workspace's acts lead: "Proposed a plan · read 2 sessions");
+    // an edit group counts distinct paths (view.rs `work_summary`).
+    let catalogue = ToolCatalogue.shared
+    var counts: [String: Int] = [:]
+    var seen: Set<String> = []
+    for tool in tools {
+        let group = tool.call.toolDisplay.group
+        if catalogue.group(group)?.distinctBy == "path",
+            ["writeFile", "editFile", "applyPatch"].contains(tool.call.tag),
+            let path = tool.call.string("path")
+        {
+            guard seen.insert("\(group)\u{0}\(path)").inserted else { continue }
+        }
+        counts[group, default: 0] += 1
+    }
+    var segments = catalogue.segments(counts)
+    if segments.isEmpty { segments.append(tools.count == 1 ? "1 tool" : "\(tools.count) tools") }
     if thoughts > 0 { segments.append(thoughts == 1 ? "1 thought" : "\(thoughts) thoughts") }
     // A call permission control held back is not a failure; calls that ran
     // outside the sandbox and the held ones count on their own (chips.rs

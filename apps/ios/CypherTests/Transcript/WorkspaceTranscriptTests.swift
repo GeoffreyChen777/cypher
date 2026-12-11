@@ -43,12 +43,20 @@ final class WorkspaceTranscriptTests: XCTestCase {
         XCTAssertNil(RenderToolCall(tag: "exec", fields: ["name": "propose_plan"]).botToolKind)
     }
 
-    func testEveryWorkspaceToolEitherActsOrReads() {
-        for kind in BotToolKind.allCases {
-            // Waiting on a session is neither: it counts as a tool.
-            XCTAssertTrue((kind.action != nil) != (kind.read != nil) || kind == .waitForSession, "\(kind) counts once")
-            XCTAssertFalse(kind.chipContent(arg: { _ in nil }).label.isEmpty)
+    func testEveryWorkspaceToolHasACatalogueRow() {
+        var kinds: Set<BotToolKind> = []
+        for row in ToolCatalogue.shared.tools {
+            for name in row.names ?? [] {
+                let command = row.commands?.first
+                guard let kind = BotToolKind(name: name, command: command) else { continue }
+                kinds.insert(kind)
+                var fields: [String: AnyHashable] = [:]
+                if let command { fields["command"] = command }
+                XCTAssertEqual(call(name, fields).toolDisplay.row, row.key, name)
+                XCTAssertFalse(call(name, fields).chipLabel.isEmpty, name)
+            }
         }
+        XCTAssertEqual(kinds.count, BotToolKind.allCases.count, "every workspace tool is in the catalogue")
     }
 
     func testTurnSummariesLeadWithTheWorkspacesActs() {
@@ -71,11 +79,11 @@ final class WorkspaceTranscriptTests: XCTestCase {
                 item("a", call("list_projects")), item("b", call("search_sessions")),
                 item("c", RenderToolCall(tag: "search", fields: [:])),
             ]),
-            "Looked over your work · 2 searches")
+            "Looked over your work · searched 2 times")
         XCTAssertEqual(toolGroupSummary([item("a", call("memory"))]), "Read memory")
         XCTAssertEqual(
             toolGroupSummary([item("a", call("start_session")), item("b", call("wait_for_session"))]),
-            "Started a session · 1 tool")
+            "Started a session · called 1 tool")
     }
 
     // MARK: Plan card
