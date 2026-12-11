@@ -513,9 +513,7 @@ impl WorkspaceHost {
                     profile,
                 }),
                 bot: None,
-                runtime: launch
-                    .native
-                    .then(|| cypher_proto::CLAUDE_SDK_RUNTIME.to_string()),
+                runtime: launch.runtime.map(str::to_string),
                 encryption: None,
             })
         })?;
@@ -644,42 +642,48 @@ impl WorkspaceHost {
 pub(crate) struct ChildLaunch {
     pub harness: HarnessId,
     pub model: Option<String>,
-    /// A native Claude chat from its first run (the row's runtime marker).
-    pub native: bool,
+    /// The row's runtime marker from its first run (`claude-sdk` for a
+    /// native Claude chat, `antigravity` for an agy chat), none on Pi.
+    pub runtime: Option<&'static str>,
 }
 
 /// A child's runtime and model: the model the call or its profile names
-/// (`named`), routed by that model like any chat's first run (a
-/// `claude-bridge/*` model becomes a native chat, anything
-/// else stays on Pi); with none, its parent's, as its effort and level are
-/// the parent's. A native Claude parent's child is a native chat on the
-/// parent's CC model; a Pi parent's runs the parent's Pi model, never Pi's
-/// default. A parent on another (retired) harness passes no model on.
+/// (`named`) runs on Pi, as before; with none, the child runs where its
+/// parent's conversation lives (the parent's runtime marker,
+/// [`crate::session::native::chat_runtime`]) on the parent's model, as its
+/// effort and level are the parent's. One rule for every runtime: a native
+/// Claude parent's child is a native chat, an Antigravity parent's child an
+/// Antigravity chat (the agy driver holds it to its profile's tools), a Pi
+/// parent's runs the parent's Pi model, never Pi's default. A parent on
+/// another (retired) harness passes no model on and its child runs on Pi.
+/// The parent's model is passed only when the parent's config is on that
+/// same runtime (a picker may have rewritten the row before a send).
 pub(crate) fn child_launch(
     named: Option<&str>,
     parent: &Chat,
     parent_config: Option<&ChatConfig>,
 ) -> ChildLaunch {
+    use crate::session::native::{RUNTIME_AGY, RUNTIME_CLAUDE, chat_runtime};
     if let Some(model) = named.map(str::trim).filter(|model| !model.is_empty()) {
         return ChildLaunch {
             harness: HarnessId::Pi,
             model: Some(model.to_owned()),
-            native: false,
+            runtime: None,
         };
     }
-    if parent.is_claude_native() {
-        return ChildLaunch {
-            harness: HarnessId::ClaudeCode,
-            model: parent_config.and_then(|config| config.model.clone()),
-            native: true,
-        };
-    }
+    let (harness, runtime) = match chat_runtime(parent) {
+        Some(HarnessId::ClaudeCode) if parent.is_claude_native() => {
+            (HarnessId::ClaudeCode, Some(RUNTIME_CLAUDE))
+        }
+        Some(HarnessId::Antigravity) => (HarnessId::Antigravity, Some(RUNTIME_AGY)),
+        _ => (HarnessId::Pi, None),
+    };
     ChildLaunch {
-        harness: HarnessId::Pi,
+        harness,
         model: parent_config
-            .filter(|config| config.harness == HarnessId::Pi)
+            .filter(|config| config.harness == harness)
             .and_then(|config| config.model.clone()),
-        native: false,
+        runtime,
     }
 }
 

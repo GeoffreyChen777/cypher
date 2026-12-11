@@ -570,3 +570,93 @@ async fn a_peer_question_picked_on_antigravity_runs_on_pi() {
     assert_eq!(chat.config.unwrap().harness, HarnessId::Pi);
     assert_ne!(chat.runtime.as_deref(), Some("antigravity"));
 }
+
+/// agy-fixes-3 (§6.4): a child whose call and profile name no model runs
+/// where its parent's conversation lives: an Antigravity parent's child is
+/// an Antigravity chat on the parent's agy model (it ran on Pi with Pi's
+/// default before), marked `antigravity` from its first run. The driver
+/// holds it to its profile's tools (agy-driver/profiles.test.mjs).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_with_no_model_runs_on_its_antigravity_parents_runtime_and_model() {
+    let rig = rig();
+    rig.create_chat("parent", "antigravity", "gemini-4-hydrogen")
+        .await;
+    rig.send("parent", "m-1", agy_send("m-1"));
+    rig.ran_once("parent").await;
+    assert_eq!(rig.chat("parent").runtime.as_deref(), Some("antigravity"));
+    let reply = rig
+        .client
+        .call(
+            cypher_rpc::methods::START_SUBAGENT,
+            serde_json::json!({
+                "parentChatId": "parent",
+                "runId": "run-agy",
+                "agent": "planner",
+                "task": "Plan it",
+                "mode": "async",
+                "systemPrompt": "You plan.",
+                "tools": ["read", "bash"],
+                "thinking": "xhigh",
+                "messageRoot": "/tmp/pi-subagents-messages/agy",
+                "childIndex": 0,
+            }),
+        )
+        .await
+        .expect("StartSubagent");
+    let child = reply["childChatId"].as_str().unwrap().to_owned();
+    let (harness, request) = rig.nth_run(1).await;
+    assert_eq!(harness, HarnessId::Antigravity, "the parent's runtime");
+    assert_eq!(request.model.as_deref(), Some("gemini-4-hydrogen"));
+    assert_eq!(
+        request.reasoning,
+        Some(cypher_proto::ReasoningLevel::XHigh),
+        "the profile's level"
+    );
+    let row = rig.chat(&child);
+    assert_eq!(row.runtime.as_deref(), Some("antigravity"));
+    let config = row.config.unwrap();
+    assert_eq!(
+        (config.harness, config.model.as_deref()),
+        (HarnessId::Antigravity, Some("gemini-4-hydrogen"))
+    );
+}
+
+/// The same rule's Pi case: a Pi parent's child runs on Pi with the
+/// parent's model, and a model the profile names still runs on Pi.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pi_parents_child_and_a_named_model_stay_on_pi() {
+    let rig = rig();
+    rig.create_chat("pi-parent", "pi", "openai/gpt-6").await;
+    for (n, (run, model)) in [("run-a", None), ("run-b", Some("anthropic/claude-x"))]
+        .into_iter()
+        .enumerate()
+    {
+        let mut params = serde_json::json!({
+            "parentChatId": "pi-parent",
+            "runId": run,
+            "agent": "actor",
+            "task": "Do it",
+            "mode": "async",
+            "systemPrompt": "You act.",
+            "tools": [],
+            "messageRoot": "/tmp/pi-subagents-messages/pi",
+            "childIndex": n,
+        });
+        if let Some(model) = model {
+            params["model"] = serde_json::json!(model);
+        }
+        let reply = rig
+            .client
+            .call(cypher_rpc::methods::START_SUBAGENT, params)
+            .await
+            .expect("StartSubagent");
+        let child = reply["childChatId"].as_str().unwrap().to_owned();
+        let (harness, request) = rig.nth_run(n).await;
+        assert_eq!(harness, HarnessId::Pi);
+        assert_eq!(
+            request.model.as_deref(),
+            Some(model.unwrap_or("openai/gpt-6"))
+        );
+        assert_eq!(rig.chat(&child).runtime, None);
+    }
+}
