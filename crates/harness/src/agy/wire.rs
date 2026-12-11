@@ -222,7 +222,11 @@ pub const AGY_MCP_CALLS: &[(&str, &str, &str, &str)] =
 /// server is Cypher's or one of `mcp_servers` and both names are readable;
 /// the arguments an object or a JSON string of one (else `{}`). The driver's
 /// `agyMcpCall`, which the policy decides by too.
-fn agy_mcp_call(name: &str, input: &Value, mcp_servers: &[String]) -> Option<(String, String, Value)> {
+fn agy_mcp_call(
+    name: &str,
+    input: &Value,
+    mcp_servers: &[String],
+) -> Option<(String, String, Value)> {
     let (_, server_key, tool_key, args_key) = AGY_MCP_CALLS.iter().find(|row| row.0 == name)?;
     let server = input.get(*server_key)?.as_str().filter(|s| !s.is_empty())?;
     let tool = input.get(*tool_key)?.as_str().filter(|s| !s.is_empty())?;
