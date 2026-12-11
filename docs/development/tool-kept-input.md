@@ -278,3 +278,73 @@ and its launchd job removed.
   the server.
 - Disk: the brief's 8.9 GB went to 2.3–2.5 GB during the iOS test run. After that I deleted my own iOS derived data
   and `target/debug`; 2.0 GB free at the end. clippy alone took 1.4 GB.
+
+## Follow-ups 2026-12-11
+
+The owner decided four follow-ups. Commits: `b3f5ad08` (table, proto, doc, desktop, vector) and `fdb39c20` (iOS,
+regenerated catalogue copy). Rows in the full table above for `exec`, `bash`, `send_message` and `reply_message` are
+superseded by this section.
+
+1. **send_message / reply_message keep up to 200 chars of their message.** The rule is in the table: each of the two
+   rows has `"allow": ["content"]` and a `{"field": "content", "label": "Message", "cap": 200}` spec (send_message also
+   reads agy's `Message`, from agy's tool listing in `pi-runtime/agy-driver/fixtures/agy-1.5.25-tools.json`).
+   `content` stays in `kept.forbidden`. `keep_fields_allowing` (proto) lets a spec read a forbidden name only when its
+   row's `allow` lists it. `no_row_keeps_a_forbidden_field` now proves: exactly these two rows have an `allow`, it is
+   exactly `["content"]`, an allowed spec is text capped ≤ 200, and with no allowance a `content` spec keeps nothing
+   (Write, write_file, Edit and memory calls carrying `content`/`Content` keep none of it).
+2. **Generic MCP args summary unchanged.** `kept.args` and every MCP case's `kept` in the vector are byte-identical.
+   The one visible MCP change comes from point 3: the `Server` line is not shown again when the chip header already
+   shows the server.
+3. **An expanded row does not repeat its header.** This is one generic rule, with no Edit branch: a kept line whose
+   text equals the chip header's detail (`tool_chip_content`, one line) is left out of the expansion. It lives in proto
+   (`header_shows`, `shown_lines`), and iOS mirrors it as `headerShows`/`shownLines`. **Deviation from the brief:** the
+   line is left out only when it is at most `kept.headerChars` = **80** chars. The header cuts a longer value with an
+   ellipsis (desktop at the end, iOS in the middle), so hiding it would make a long single-line Bash command or a long
+   path unreadable. When everything kept is in the header, the row has no input block (desktop `call_block` → `None`,
+   iOS chip not expandable for its input); "No details kept" stays only for calls that kept nothing. On desktop the
+   rule also covers typed calls: a short single-line `exec` command, and a Pi `editFile` path, no longer repeat in the
+   expansion. Vector: a `shown` field on 20 cases (Question, Agent, Path, Command, Server, Reason, … lines the header
+   already shows).
+4. **One cap for commands: `kept.caps.command` = 2000 chars.** A spec's `cap` may name a shared cap. Both `command`
+   rows (typed `exec`, Claude's `Bash`) say `"cap": "command"`, and the doc cuts the typed exec command
+   (`kept_typed`, called from `sanitize_tool_call`). `every_command_shares_one_cap` checks that every row in the
+   `command` group names it and that both cut at the same length. **Why 2000:** the desktop expansion shows at most
+   24 lines × 80 columns ≈ 1920 chars before its counted tail, so text past ~2000 was never visible. Realistic commands
+   (pipelines, a heredoc commit message) fit. Longer ones are almost always heredocs that write a file body, which is
+   bulk the table already refuses for Write. The cap halves Bash's old 4000 worst case and bounds `exec`, which was
+   uncut. Codemode scripts stay at 8000 (their own row).
+
+New vector cases (`tool-kept-input-v1.json`, 31 → 37): send_message 252 → 200 chars, agy send_message
+(Recipient/Message), reply_message 252 → 200 chars, Claude Write with `content` keeps only its path, an Edit path
+longer than 80 chars stays in the expansion, Bash and typed exec of 2114 chars both cut to the same 2000. The
+existing Edit, Bash and MCP cases carry `shown`.
+
+Size: a message call keeps up to +200 chars (×1–3 bytes in UTF-8). The command worst case drops from 4000 (Bash) or
+unbounded (exec) to 2000.
+
+| Suite | Result |
+|---|---|
+| cypher-proto lib | 161 passed, 0 failed |
+| cypher-doc lib | 152 passed, 0 failed |
+| cypher-ui lib, `transcript` filter | 184 passed, 0 failed |
+| cypher-ui lib (full) | 1373 passed, 0 failed, 1 ignored |
+| cypher-harness lib / cypher-engine lib | 121 passed / 544 passed, 2 ignored, 0 failed |
+| iOS CypherTests (own simulator 8384068B-6BC4-49C8-8FCF-AFCA31B2081C, iPhone 17, iOS 27.2) | 911 executed, 4 skipped, 0 failures; ToolKeptInputTests 5/5, ToolCatalogueTests 6/6, ToolKindsChipTests 3/3 |
+| cargo fmt --check (proto, doc, ui) | clean |
+| clippy --all-targets -D warnings (proto, doc, ui) | clean |
+| swift-format lint --strict (the 5 touched Swift files) | clean |
+
+New tests: proto `every_command_shares_one_cap`, `header_shows_only_short_equal_details`, the extended
+`no_row_keeps_a_forbidden_field`, and the `shown` check in `kept_lines_vectors`. Desktop `kept_input_vector_shown_lines`
+(drives every Unknown/MCP vector case through `call_block`) and `expansion_does_not_repeat_the_header`. iOS
+`testAnEditDoesNotRepeatItsHeadersPath`, `testAMessageToolShowsItsKeptMessage`, and the `shown`/expandability check in
+`testKeptCallsReadAsTheVectorsLines`. Updated desktop expectations: ask_user, subagent, MCP and tool_search no longer
+repeat their header.
+
+**Not verified:**
+- **No live on-screen check**, desktop or iOS. Nothing was built into a Dev App or seen on a screen.
+- agy's `Message` spelling comes from the tool-listing fixture, not from a live agy call.
+- Engine `it` and node suites were not run (no TS changed).
+- One shared `headerChars` (80) serves both clients, but the iPhone header is narrower (~35–45 chars, middle-truncated).
+  A path of 45–80 chars is therefore shown only middle-truncated on the phone and is no longer repeated in the
+  expansion. If that bothers the owner, lower `headerChars`; it is one number in the table.
