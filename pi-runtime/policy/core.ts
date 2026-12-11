@@ -19,7 +19,7 @@ import type { CreationFacts, CreationPlan } from "./created.ts";
 import type { CatalogueFacts } from "./catalogue.ts";
 import { genericDestroyer, targetsOf } from "./catalogue.ts";
 import { readTool, remoteEffect } from "./tools.ts";
-import { entryCovers, Ledger, ledgerFile, ledgerKind, OTHER_TASK_FLOOR, taintFile, taskRelation } from "./ledger.ts";
+import { entryCovers, entryGone, Ledger, ledgerFile, ledgerKind, OTHER_TASK_FLOOR, taintFile, taskRelation } from "./ledger.ts";
 import type { LedgerEntity, LedgerEntry } from "./ledger.ts";
 import { Denials, denialsFile, forRecord } from "./denials.ts";
 import type { ActionClass, DenialRecord, DenialScope } from "./denials.ts";
@@ -231,6 +231,10 @@ const UNANSWERED = "Not run: the owner closed the permission prompt without answ
 
 /** A reviewing model that failed to sign in (an expired session, a missing key). */
 const AUTH_FAILURE = /authenticat|unauthori[sz]ed|\b401\b|\b403\b|expired|log ?in|sign ?in|credential|api key|forbidden/i;
+/** A failure of the account rather than the request (the card's "auth" cause; it does not pause review like a sign-in). */
+const QUOTA_FAILURE = /\b402\b|\b429\b|quota|rate.?limit|billing|insufficient (credit|balance|funds)/i;
+/** A failure that means no reviewing model is set up at all (no provider, no model, no key): not an error of one. */
+const NO_MODEL_FAILURE = /no (reviewing |title |helper )?model|no provider|not configured|no api key|model not found|unknown model|no models? (is |are )?(available|configured)/i;
 
 /** The variable each command the agent runs carries (`ownsProcesses`). */
 export const PROCESS_MARKER = "CYPHER_AGENT_CHAT";
@@ -244,6 +248,8 @@ interface Review {
   once: boolean;
   reason: string;
   state: "approved" | "asked" | "unavailable" | "paused";
+  /** Why no reviewing model decided, for `unavailable` (card.ts `REVIEW_REASONS`, fixes 2026-12 item 3). */
+  cause?: "none" | "auth" | "timeout" | "error" | "unreadable";
   audit?: Pick<AuditRecord, "judgeVerdict">;
   /** What the model quoted and named, for a danger (explicit.ts checks it). */
   claim?: ExplicitClaim;
@@ -980,7 +986,22 @@ export class Permissions {
    */
   private fileGrant(capability: Capability, path: string): Grant | undefined {
     if (!this.systemWrite(capability, path)) return this.grants.findForFile(capability, path);
+    return this.ownerSystemGrant(path);
+  }
+
+  /** The owner's own grant for writing exactly this file of the permission system (request_permission's card). */
+  private ownerSystemGrant(path: string): Grant | undefined {
     return this.grants.all().find((grant) => grant.pattern === undefined && grant.capability === "write" && grant.approvedBy === "user" && grant.paths.includes(path));
+  }
+
+  /**
+   * The permission-system file this write would hold on the floor: none when the owner themself just
+   * granted writing exactly that file (fixes 2026-12, item 1: the floor asks the owner, and the owner
+   * already answered; a folder, a rule or the reviewing model never stands in for that answer).
+   */
+  private systemFloorPath(capability: Capability, path: string): string | undefined {
+    if (!this.systemWrite(capability, path)) return undefined;
+    return this.ownerSystemGrant(path) ? undefined : path;
   }
 
   /**
@@ -1040,7 +1061,7 @@ export class Permissions {
       const canonical = classification.path;
       const verdict = this.verdict(request.capability, classification);
       // Every allow below consults the owner's denials and the floor first (round 6, W1, `gate`): held, it is reviewed.
-      const held = verdict.kind === "deny" ? undefined : await this.gate(verdict.kind === "allow" ? "file:policy" : this.fileGrant(request.capability, canonical) ? "file:grant" : "file:rule", this.fileClass(call.tool, request.capability, [canonical], request.op), { permissionSystemPath: request.capability === "write" && this.paths.isPermissionSystem(canonical) !== undefined ? canonical : undefined });
+      const held = verdict.kind === "deny" ? undefined : await this.gate(verdict.kind === "allow" ? "file:policy" : this.fileGrant(request.capability, canonical) ? "file:grant" : "file:rule", this.fileClass(call.tool, request.capability, [canonical], request.op), { permissionSystemPath: this.systemFloorPath(request.capability, canonical) });
       if (verdict.kind === "allow" && !held) continue;
       if (verdict.kind === "deny") {
         this.audit.write({ tool: call.tool, capability: request.capability, zone: classification.zone, guard: classification.guard, paths: [canonical], decision: "deny", decidedBy: "policy", reason: verdict.reason });
@@ -1258,7 +1279,7 @@ export class Permissions {
     request: Omit<JudgeRequest, "level" | "workspaceRoots" | "userMessages" | "recentToolCalls">,
     ctx: RequestContext,
   ): Promise<Review> {
-    if (!ctx.complete) return { decision: "ask-user", once: false, reason: "No reviewing model is available here.", state: "unavailable" };
+    if (!ctx.complete) return { decision: "ask-user", once: false, reason: "No reviewing model is available here.", state: "unavailable", cause: "none" };
     const paused = this.judgePaused();
     if (paused) return { decision: "ask-user", once: false, reason: paused, state: "paused" };
     const { userMessages, recentToolCalls } = conversationContext(ctx.branch());
@@ -1293,17 +1314,17 @@ export class Permissions {
     if (text === undefined) {
       if (timedOut) {
         this.noteReview("timeout");
-        return { decision: "ask-user", once: false, reason: `The reviewing model did not answer within ${Math.round(this.config.judge.timeoutMs / 1000)} seconds, twice.`, state: "unavailable" };
+        return { decision: "ask-user", once: false, reason: `The reviewing model did not answer within ${Math.round(this.config.judge.timeoutMs / 1000)} seconds, twice.`, state: "unavailable", cause: "timeout" };
       }
       const short = failure && failure.length > 200 ? `${failure.slice(0, 200)}…` : failure;
       if (failure && AUTH_FAILURE.test(failure)) this.noteReview("auth", short);
       const why = short ? `: ${short}` : ".";
-      return { decision: "ask-user", once: false, reason: `The reviewing model failed${why}`, state: "unavailable" };
+      return { decision: "ask-user", once: false, reason: `The reviewing model failed${why}`, state: "unavailable", cause: failure && (AUTH_FAILURE.test(failure) || QUOTA_FAILURE.test(failure)) ? "auth" : failure && NO_MODEL_FAILURE.test(failure) ? "none" : "error" };
     }
     this.noteReview("ok");
     verdict ??= parseVerdict(text);
     // No readable verdict, twice: no judge decided.
-    if (verdict.kind === "unreadable") return { decision: "ask-user", once: false, reason: `${verdict.reason} (twice)`, state: "unavailable", audit: { judgeVerdict: "unreadable" } };
+    if (verdict.kind === "unreadable") return { decision: "ask-user", once: false, reason: `${verdict.reason} (twice)`, state: "unavailable", cause: "unreadable", audit: { judgeVerdict: "unreadable" } };
     // An ask with no concern from the closed list runs once: caution without a concrete concern is no reason to interrupt the owner.
     if (verdict.kind === "ask-user" && verdict.concern === undefined) {
       return {
@@ -1450,7 +1471,7 @@ export class Permissions {
       const verdict = this.answered(reviewed, evidence);
       base.judge = verdict.state;
       Object.assign(base, verdict.audit);
-      reviewedCard = { state: verdict.state, ...(verdict.concern ? { concern: verdict.concern } : {}), note: verdict.reason };
+      reviewedCard = { state: verdict.state, ...(verdict.concern ? { concern: verdict.concern } : {}), ...(verdict.cause ? { cause: verdict.cause } : {}), note: verdict.reason };
       if (verdict.decision === "approve") {
         // Remembered for the chat, so the same access is not reviewed again; a secret, a danger, the installed app's data, or an approval of this call alone, only once.
         // Held for review (another chat's work, a deferred lift; `gate`): once, as the bash path runs it.
@@ -3446,7 +3467,7 @@ export class Permissions {
         }
         review = verdict.reason;
         audit.reviewer = review;
-        reviewedCard = { state: verdict.state, ...(verdict.concern ? { concern: verdict.concern } : {}), note: verdict.reason };
+        reviewedCard = { state: verdict.state, ...(verdict.concern ? { concern: verdict.concern } : {}), ...(verdict.cause ? { cause: verdict.cause } : {}), note: verdict.reason };
       }
       if (!ctx.hasUI) {
         const reason = "Permission denied: running outside the sandbox needs approval and no one is here to approve it.";
@@ -4046,7 +4067,7 @@ export class Permissions {
       if (request.capability !== "write") continue;
       const canonical = this.classify(request.path, ctx.cwd).path;
       const cls = this.fileClass(call.tool, request.capability, [canonical], request.op);
-      const held = await this.gate("file:policy", cls, { permissionSystemPath: this.paths.isPermissionSystem(canonical) !== undefined ? canonical : undefined });
+      const held = await this.gate("file:policy", cls, { permissionSystemPath: this.systemFloorPath(request.capability, canonical) });
       if (!held || held.review) continue;
       const shown = displayPath(canonical, this.home);
       const outcome = await this.askAtFullAccess({ kind: "access", tool: call.tool, paths: [canonical], ...(request.diff ? { diff: request.diff } : {}), lines: [fact("Path", shown), ...(request.diff ? [fact("Change", request.diff.slice(0, 2000))] : [])], cls: () => cls, what: `${call.tool} ${shown}` }, held, ctx);
@@ -4324,7 +4345,8 @@ export class Permissions {
             const entry = JSON.parse(line) as LedgerEntry;
             const kind = entry && typeof entry.kind === "string" ? ledgerKind(entry.kind) : undefined;
             // One task's chats (a workspace and its threads, a plan's sessions) are no other task (round 6, W3).
-            if (kind && typeof entry.name === "string" && (entry.action ?? "create") !== "merge" && taskRelation(this.taskId, entry.task) !== "same") entries.push({ ...entry, kind, chatId: entry.chatId ?? name.replace(/\.jsonl$/, "") });
+            // A place that is gone (a removed worktree, a deleted file) is nobody's work (fixes 2026-12, item 4).
+            if (kind && typeof entry.name === "string" && (entry.action ?? "create") !== "merge" && taskRelation(this.taskId, entry.task) !== "same" && !entryGone({ kind, name: entry.name })) entries.push({ ...entry, kind, chatId: entry.chatId ?? name.replace(/\.jsonl$/, "") });
           } catch {
             // A torn line: skipped.
           }

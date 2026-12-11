@@ -416,6 +416,8 @@ test("W3 narrowing: another chat's file or folder inside this chat's working tre
       { kind: "branch", name: `sib-${name}`, ...(task ? { task } : {}) },
       { kind: "worktree", name: join(workspace, "wt", `tree-${seed}`), ...(task ? { task } : {}) },
     ]);
+    // The sibling's worktree exists (a gone one is nobody's work: fixes 2026-12 item 4, ledger.ts `entryGone`).
+    mkdirSync(join(workspace, "wt", `tree-${seed}`), { recursive: true });
     ledger(undefined);
     // Two chats sharing one worktree, no task ids: rm, find -delete, a glob, xargs, a parent folder, relative and absolute.
     const inside = [

@@ -9,6 +9,9 @@
  * `protocol/vectors/permission-card-v1.json`.
  */
 
+import { answeredByConsent, CONCERNS } from "./judge.ts";
+import type { Concern } from "./judge.ts";
+
 /** The card's payload (§3). Strings, not enums, on the wire: an older client accepts a newer value. */
 export interface PermissionCard {
   version: 1;
@@ -81,7 +84,12 @@ export interface CardFacts {
   targets?: CardTarget[];
   /** The grades say whether what it destroys can be undone (grades.ts); undefined: they don't say. */
   undoable?: boolean;
-  review?: { state: string; concern?: string; note?: string };
+  /**
+   * How the review went. `cause` (fixes 2026-12, item 3) says why no reviewing model decided, for an
+   * `unavailable` state: "none" (no reviewing model set up or reachable here), "auth" (sign-in or quota),
+   * "timeout", "error", "unreadable" (its answer could not be read). Absent: an older producer.
+   */
+  review?: { state: string; concern?: string; note?: string; cause?: string };
   purpose?: string;
   reason?: string;
   owner?: { words: { text: string; source: string }[]; checked: boolean; consent: { quote: string; source: string } | null };
@@ -452,14 +460,23 @@ const FLOOR_REASONS: Readonly<Record<string, Words>> = {
 const REVIEW_REASONS: Readonly<Record<string, Words>> = {
   unavailable: { en: "The reviewing model couldn't decide this time, so you decide.", zh: "判断模型这次没能给出结论，所以由你决定。" },
   paused: { en: "Automatic review is paused, so you decide.", zh: "自动审核已暂停，所以由你决定。" },
+  // Why no reviewing model decided (`review.cause`, fixes 2026-12 item 3): a failure is no indecision.
+  "unavailable:none": { en: "No working reviewing model is set up here, so you decide.", zh: "这里没有可用的判断模型，所以由你决定。" },
+  "unavailable:auth": { en: "The reviewing model couldn't sign in or is out of quota, so you decide.", zh: "判断模型无法登录或额度已用完，所以由你决定。" },
+  "unavailable:timeout": { en: "The reviewing model didn't answer in time, so you decide.", zh: "判断模型没有及时回应，所以由你决定。" },
+  "unavailable:error": { en: "The reviewing model failed with an error, so you decide.", zh: "判断模型出错了，所以由你决定。" },
+  "unavailable:unreadable": { en: "The reviewing model's answer couldn't be read, so you decide.", zh: "判断模型的回答无法读取，所以由你决定。" },
 };
+
+/** The causes `REVIEW_REASONS` has a row for: what a producer may put in `review.cause`. */
+export const REVIEW_CAUSES = ["none", "auth", "timeout", "error", "unreadable"] as const;
 
 const JUDGE_LABEL: Words = { en: "The reviewing model says: ", zh: "判断模型说：" };
 
 function reasonSentence(facts: CardFacts, note: string | undefined): Record<Lang, Segment[]> {
   const floor = FLOOR_REASONS[facts.floor?.id ?? ""];
   if (floor) return { en: [t(floor.en)], zh: [t(floor.zh)] };
-  const review = REVIEW_REASONS[facts.review?.state ?? ""];
+  const review = REVIEW_REASONS[`${facts.review?.state ?? ""}:${facts.review?.cause ?? ""}`] ?? REVIEW_REASONS[facts.review?.state ?? ""];
   if (review) return { en: [t(review.en)], zh: [t(review.zh)] };
   if (note) return { en: [l(JUDGE_LABEL.en), t(note)], zh: [l(JUDGE_LABEL.zh), t(note)] };
   return { en: [t(REVIEW_REASONS.unavailable.en)], zh: [t(REVIEW_REASONS.unavailable.zh)] };
@@ -604,7 +621,12 @@ function ownerLine(facts: CardFacts): PermissionCard["owner"] | undefined {
   const consent = facts.owner?.consent ?? undefined;
   const said = consent ?? { quote: latest.text, source: latest.source };
   const quote = capped(said.quote.trim().split("\n")[0].trim(), QUOTE_MAX);
-  return { quote, source: said.source, match: consent ? "covered" : facts.owner?.checked ? "not-mentioned" : "unknown" };
+  // "It doesn't ask for this" only on a judgement of intent (fixes 2026-12, item 8): the reviewing model asked on a
+  // concern that means "the owner didn't ask for that" (judge.ts `answeredByConsent`). Literal matching of the
+  // owner's words is no such judgement, so without one the card asserts nothing either way.
+  const concern = facts.review?.state === "asked" ? facts.review.concern : undefined;
+  const notAsked = concern !== undefined && (CONCERNS as readonly string[]).includes(concern) && answeredByConsent(concern as Concern);
+  return { quote, source: said.source, match: consent ? "covered" : notAsked ? "not-mentioned" : "unknown" };
 }
 
 function ownerSentence(owner: NonNullable<PermissionCard["owner"]>, noun: Words, lang: Lang): string {

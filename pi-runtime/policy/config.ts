@@ -209,6 +209,14 @@ export const DEFAULT_PROTECTED: readonly string[] = [
   "~/.cypher*/*/pi-runtime/agent/settings.json",
   "~/.cypher*/pi-runtime/agent/extensions/**",
   "~/.cypher*/*/pi-runtime/agent/extensions/**",
+  // Its reviewing model's provider, its audit log and its sessions (the running instance's and the
+  // installed app's are the permission system itself, `DEFAULT_PERMISSION_SYSTEM`).
+  "~/.cypher*/pi-runtime/agent/models.json",
+  "~/.cypher*/*/pi-runtime/agent/models.json",
+  "~/.cypher*/pi-runtime/agent/permission-audit.jsonl",
+  "~/.cypher*/*/pi-runtime/agent/permission-audit.jsonl",
+  "~/.cypher*/pi-runtime/agent/sessions/**",
+  "~/.cypher*/*/pi-runtime/agent/sessions/**",
   "~/.cypher*/pi-runtime/versions/**",
   "~/.cypher*/*/pi-runtime/versions/**",
   // The permission system's own state: what each chat made (ledger.ts), the judge's health.
@@ -285,22 +293,18 @@ export const DEFAULT_PERMISSION_SYSTEM: readonly string[] = [
   // The checked tools the library enforces through (the shared tool module, `<runtime>/tools/`).
   "~/.cypher/pi-runtime/current/tools/**",
   "~/.cypher/pi-runtime/versions/*/tools/**",
-  // Any Cypher instance's or Pi's policy, settings, extensions, audit and sessions.
-  "~/.cypher*/pi-runtime/agent/permissions.json",
-  "~/.cypher*/*/pi-runtime/agent/permissions.json",
-  "~/.cypher*/pi-runtime/agent/settings.json",
-  "~/.cypher*/*/pi-runtime/agent/settings.json",
-  "~/.cypher*/pi-runtime/agent/extensions/**",
-  "~/.cypher*/*/pi-runtime/agent/extensions/**",
-  "~/.cypher*/pi-runtime/agent/sessions/**",
-  "~/.cypher*/*/pi-runtime/agent/sessions/**",
-  "~/.cypher*/pi-runtime/agent/permission-audit.jsonl",
-  "~/.cypher*/*/pi-runtime/agent/permission-audit.jsonl",
-  "~/.cypher*/pi-runtime/agent/cypher-permissions/**",
-  "~/.cypher*/*/pi-runtime/agent/cypher-permissions/**",
-  // Which provider and model answer as the reviewing model (a base URL the agent set could always approve).
-  "~/.cypher*/pi-runtime/agent/models.json",
-  "~/.cypher*/*/pi-runtime/agent/models.json",
+  // The installed app's policy, settings, extensions, audit and sessions, and its reviewing model's
+  // provider (a base URL the agent set could always approve). The running instance's own agent
+  // directory is added by `permissionSystemPatterns`. Another instance's (a development copy a task
+  // starts and tests) is `DEFAULT_PROTECTED`: guarded, for the reviewing model, not the owner-only
+  // floor (fixes 2026-12, item 2).
+  "~/.cypher/pi-runtime/agent/permissions.json",
+  "~/.cypher/pi-runtime/agent/settings.json",
+  "~/.cypher/pi-runtime/agent/extensions/**",
+  "~/.cypher/pi-runtime/agent/sessions/**",
+  "~/.cypher/pi-runtime/agent/permission-audit.jsonl",
+  "~/.cypher/pi-runtime/agent/cypher-permissions/**",
+  "~/.cypher/pi-runtime/agent/models.json",
   "~/.pi/agent/permissions.json",
   "~/.pi/agent/settings.json",
   "~/.pi/agent/models.json",
@@ -308,15 +312,9 @@ export const DEFAULT_PERMISSION_SYSTEM: readonly string[] = [
   "~/.pi/agent/sessions/**",
   "~/.pi/agent/permission-audit.jsonl",
   "~/.pi/agent/cypher-permissions/**",
-  // The extension's code in an installed Runtime.
-  "~/.cypher*/pi-runtime/versions/*/extensions/cypher-permissions*",
-  "~/.cypher*/pi-runtime/versions/*/extensions/cypher-permissions/**",
-  "~/.cypher*/*/pi-runtime/versions/*/extensions/cypher-permissions*",
-  "~/.cypher*/*/pi-runtime/versions/*/extensions/cypher-permissions/**",
-  "~/.cypher*/pi-runtime/versions/*/policy/**",
-  "~/.cypher*/*/pi-runtime/versions/*/policy/**",
-  "~/.cypher*/pi-runtime/versions/*/tools/**",
-  "~/.cypher*/*/pi-runtime/versions/*/tools/**",
+  // The extension's code in the installed Runtime (another instance's Runtime is `DEFAULT_PROTECTED`).
+  "~/.cypher/pi-runtime/versions/*/extensions/cypher-permissions*",
+  "~/.cypher/pi-runtime/versions/*/extensions/cypher-permissions/**",
   // A project's own rules, settings and the code Pi loads from it, in any checkout (Pi reads
   // `<cwd>/.pi/settings.json` and loads `<cwd>/.pi/extensions/` and the packages it installs under
   // `.pi/npm`, `.pi/git` in a trusted project).
