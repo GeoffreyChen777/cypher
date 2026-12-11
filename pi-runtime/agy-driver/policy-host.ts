@@ -34,9 +34,27 @@ export type AgyPolicyRow =
   | { as: "files"; pi: string; capability: "read" | "write"; path: string[]; defaultPath?: string }
   | { as: "image"; reads: string[] }
   | { as: "resource"; server: string[] }
+  | { as: "mcp-call"; server: string[]; tool: string[]; args: string[] }
   | { as: "tool"; pi: string }
-  | { as: "allow" }
-  | { as: "deny"; reason: string };
+  | { as: "allow"; pi?: string }
+  | { as: "deny"; reason: Pointer };
+
+/** A deny row's reason: fixed, or worded from the Cypher tools this chat offers (bare names). */
+export type Pointer = string | ((cypherTools: readonly string[]) => string);
+
+/** A deny row's reason for this chat. */
+export function pointerText(reason: Pointer, cypherTools: readonly string[]): string {
+  return typeof reason === "function" ? reason(cypherTools) : reason;
+}
+
+/** Cypher's routine tool (a workspace chat's, docs/design: bots `save_routine`). */
+const SAVE_ROUTINE = "save_routine";
+
+/**
+ * Pi's tools that reach owner MCP servers (Pi offers MCP only through them; the harness's
+ * `reaches_mcp`): a run held to a list without one gets no owner MCP tool or resource.
+ */
+export const MCP_REACH = ["codemode", "tool_search"];
 
 /** Cypher's tools as agy's model calls them (Cypher's MCP server `cypher`, tool-kinds.ts). */
 const BASH = "mcp_cypher_bash";
@@ -48,7 +66,12 @@ export const AGY_POINTERS = {
   task: `Background tasks are turned off in Cypher. Start a long-running command with ${BASH} using \`&\` (it returns at once) and stop it with \`kill <pid>\` through ${BASH}.`,
   subagent: `Antigravity's own subagents are turned off in Cypher. Delegate with ${SUBAGENT} (Cypher's subagents run as their own chats; their messaging tools come with it).`,
   workflow: `run_workflow is turned off in Cypher. Run scripts with ${BASH}; delegate parallel work with ${SUBAGENT}.`,
-  schedule: `schedule is turned off in Cypher. To keep working until a goal is met use Cypher's goal tools (mcp_cypher_goal_*); recurring or timed work is set up by the user as a Cypher routine.`,
+  // Timed and recurring work is a Cypher routine (the owner's table, 2026-12-11): a workspace chat
+  // saves one itself; any other chat has no routine tools, so the user is asked to create one.
+  schedule: (cypherTools: readonly string[]) =>
+    cypherTools.includes(SAVE_ROUTINE)
+      ? `schedule is turned off in Cypher. Timed, recurring or reminder work is a Cypher routine: save one with ${AGY_CYPHER_PREFIX}${SAVE_ROUTINE}.`
+      : "schedule is turned off in Cypher, and this chat cannot set up timed or recurring work. Ask the user to create a routine for it in their Cypher workspace.",
   permission: `Antigravity's permission tools are turned off in Cypher. Ask for file access with mcp_cypher_request_permission; a command that needs more runs again through ${BASH} with \`escalate\`.`,
   listing: `This tool is turned off in Cypher. List, find and search files with ${BASH} (\`ls\`, \`find\`, \`rg\`).`,
   marketplace: "The plugin marketplace and plugin accounts are not available in Cypher.",
@@ -82,9 +105,16 @@ export const AGY_POLICY_TOOLS: Record<string, AgyPolicyRow> = {
   // MCP resources: Cypher's own server has none; an owner server's go through Pi's tool gate.
   list_resources: { as: "resource", server: ["ServerName"] },
   read_resource: { as: "resource", server: ["ServerName"] },
+  // agy's lazy MCP call (unknown to 1.5.25's registry as a component name, but a built-in tool:
+  // the binary's callMcpToolTool schema is {ServerName, ToolName, Arguments}, json tags verbatim,
+  // read with `strings` 2026-12-11): decided as the call it makes, `mcp_<ServerName>_<ToolName>`
+  // with `Arguments` as its input, through the same gate (Cypher's own tool, an owner server's
+  // through Pi's tool gate, a run's tool list). A server this chat did not pass asks the owner.
+  call_mcp_tool: { as: "mcp-call", server: ["ServerName"], tool: ["ToolName"], args: ["Arguments"] },
   // Bookkeeping that touches nothing: the question (its elicitation is the owner's dialog), the live
   // plan (tool-kinds.ts AGY_PLAN_TOOLS, allowed as Claude's TodoWrite), the focus line, the end of a task.
-  ask_question: { as: "allow" },
+  // A run held to a list (a child, a workspace thread) asks the owner only when it names ask_user.
+  ask_question: { as: "allow", pi: "ask_user" },
   update_steps: { as: "allow" },
   update_focus: { as: "allow" },
   finish: { as: "allow" },
@@ -114,6 +144,49 @@ export const AGY_POLICY_TOOLS: Record<string, AgyPolicyRow> = {
   browser_subagent: { as: "deny", reason: AGY_POINTERS.browser },
 };
 
+/**
+ * Whether a run held to `only` (Pi tool names: a child's profile, a workspace thread's list; the
+ * start config's `tools`, which Pi gets as `--tools`) may call this agy tool: the table's Pi twin
+ * must be listed (`pi` of a files/tool/allow row; an image is a `write`; Cypher's `mcp_cypher_<x>`
+ * is `<x>`; an owner MCP tool or resource needs one of `MCP_REACH`). Bookkeeping with no twin
+ * (steps, focus, finish) every run has. A deny row keeps its own reason. A tool the table does
+ * not know is outside every list.
+ */
+export function agyProfileAllows(name: string, only: readonly string[], servers: readonly string[] = []): boolean {
+  if (name.startsWith(AGY_CYPHER_PREFIX)) return only.includes(name.slice(AGY_CYPHER_PREFIX.length));
+  const row = AGY_POLICY_TOOLS[name];
+  if (!row) return Boolean(agyMcpParts(name, servers)) && MCP_REACH.some((tool) => only.includes(tool));
+  switch (row.as) {
+    case "files":
+    case "tool":
+      return only.includes(row.pi);
+    case "allow":
+      return row.pi === undefined || only.includes(row.pi);
+    case "image":
+      return only.includes("write");
+    case "resource":
+      return MCP_REACH.some((tool) => only.includes(tool));
+    // Decided as the call it makes (AgyPolicy.decide resolves it before this check).
+    case "mcp-call":
+      return true;
+    case "deny":
+      return true;
+  }
+}
+
+/** The agy tools a run held to `only` may call, as the model names them (the deny reason lists them). */
+export function agyProfileTools(only: readonly string[], cypherTools: readonly string[]): string[] {
+  const agy = Object.keys(AGY_POLICY_TOOLS).filter((name) => AGY_POLICY_TOOLS[name]!.as !== "deny" && agyProfileAllows(name, only));
+  const cypher = cypherTools.filter((name) => only.includes(name)).map((name) => `${AGY_CYPHER_PREFIX}${name}`);
+  return [...agy, ...cypher];
+}
+
+/** Why a run held to a list may not call `name`: what the model reads, with the tools it does have. */
+export function outsideProfileReason(name: string, allowed: readonly string[], agent?: string): string {
+  const who = agent ? `the ${agent} subagent's profile` : "this run's profile";
+  return `${name} is not available here: ${who} limits it to ${allowed.length ? allowed.join(", ") : "no tools"}. Do the task with those tools, or say in your answer what you could not do and why.`;
+}
+
 /** The hook's answer for a library decision (agy hooks: auto_approve, deny, force_ask). */
 export type HookAnswer = { decision: "auto_approve" | "deny" | "force_ask"; reason?: string };
 export const HOOK_ANSWERS: Record<"allow" | "deny" | "ask", HookAnswer["decision"]> = { allow: "auto_approve", deny: "deny", ask: "force_ask" };
@@ -132,11 +205,25 @@ export type HookOptions = {
   ownerWaitMs?: number;
 };
 
+const safeJson = (text: string): unknown => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+};
+
 const first = (input: Input, keys: string[]): unknown => keys.map((key) => input[key]).find((value) => value !== undefined && value !== "");
 
 export interface AgyHostInit extends ClaudeHostInit {
   /** The current conversation's artifact folder (agy's own scratch; generate_image writes there). */
   artifactDir?: () => string | undefined;
+  /** The run's tool list in Pi's names (start config `tools`: a child's profile, a workspace thread's list); none = the whole set. */
+  only?: readonly string[];
+  /** The Cypher tools this chat offers over MCP (bare names), for the reason that lists what is left. */
+  cypherTools?: () => readonly string[];
+  /** The subagent profile's name (a child run: PI_SUBAGENT_AGENT, set by the harness), for that reason. */
+  agent?: string;
 }
 
 export class AgyPolicy extends ClaudePolicy {
@@ -179,14 +266,40 @@ export class AgyPolicy extends ClaudePolicy {
 
   /** One call's decision, by agy's table (see the header). */
   override async decide(name: string, rawInput: Record<string, unknown>, host: RequestHost): Promise<Decision> {
-    const decision = await this.decideAgy(name, rawInput, host);
+    const decision = await this.decideAgy(...this.resolveCall(name, rawInput), host);
     // A refusal is the policy's rule, as agy's failed call shows it (vector: permission {denied, rule}).
     if (!decision.ok) return { ...decision, permission: { scope: "rule", ...(decision.permission ?? {}), outcome: "denied" } };
     return decision;
   }
 
+  /**
+   * agy's lazy MCP call as the call it makes: `call_mcp_tool {ServerName, ToolName, Arguments}` is
+   * `mcp_<ServerName>_<ToolName>` with `Arguments`, when the server is Cypher's or one this chat
+   * passed and both names are readable; anything else stays `call_mcp_tool` (the owner decides).
+   */
+  private resolveCall(name: string, rawInput: Record<string, unknown>): [string, Record<string, unknown>] {
+    const row = AGY_POLICY_TOOLS[name];
+    if (row?.as !== "mcp-call") return [name, rawInput];
+    const input = agyInput(rawInput);
+    const server = first(input, row.server);
+    const tool = first(input, row.tool);
+    if (typeof server !== "string" || typeof tool !== "string" || !tool) return [name, rawInput];
+    if (server !== CYPHER_SERVER && !(this.init.servers ?? []).includes(server)) return [name, rawInput];
+    const args = first(input, row.args);
+    const parsed = typeof args === "string" ? safeJson(args) : args;
+    const callInput = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Input) : {};
+    return [`mcp_${server}_${tool}`, callInput];
+  }
+
   private async decideAgy(name: string, rawInput: Record<string, unknown>, host: RequestHost): Promise<Decision> {
     const input = agyInput(rawInput);
+    // A run held to a list (a child's profile, a workspace thread's tools) gets nothing outside it,
+    // as Pi's `--tools` gives it nothing else: denied with the tools it does have.
+    const only = this.init.only;
+    if (only && !agyProfileAllows(name, only, this.init.servers ?? [])) {
+      const reason = outsideProfileReason(name, agyProfileTools(only, this.init.cypherTools?.() ?? []), this.init.agent);
+      return { ok: false, reason, permission: { outcome: "denied", scope: "rule" } };
+    }
     if (name.startsWith(AGY_CYPHER_PREFIX)) return { ok: true };
     const row = AGY_POLICY_TOOLS[name];
     if (!row) {
@@ -198,7 +311,7 @@ export class AgyPolicy extends ClaudePolicy {
       case "allow":
         return { ok: true };
       case "deny":
-        return { ok: false, reason: row.reason, permission: { outcome: "denied", scope: "rule" } };
+        return { ok: false, reason: pointerText(row.reason, this.init.cypherTools?.() ?? []), permission: { outcome: "denied", scope: "rule" } };
       case "tool":
         return this.tool(row.pi, input, host);
       case "files": {
@@ -208,6 +321,12 @@ export class AgyPolicy extends ClaudePolicy {
       }
       case "image":
         return this.image(row, name, input, host);
+      case "mcp-call": {
+        // Not resolved (resolveCall): an unreadable call or a server this chat did not pass.
+        const server = first(input, row.server);
+        const why = typeof server === "string" && first(input, row.tool) ? `it calls a tool on the MCP server ${server}, which is not one of this chat's` : "Cypher cannot read which MCP tool it calls";
+        return this.owner(name, input, host, why);
+      }
       case "resource": {
         const server = first(input, row.server);
         if (typeof server !== "string") return this.owner(name, input, host, "Cypher cannot read which MCP server it reaches");

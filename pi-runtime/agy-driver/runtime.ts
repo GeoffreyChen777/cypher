@@ -112,6 +112,7 @@ export async function runDriver({ runtime, here }: { runtime: string; here: stri
     ),
     agentDir: getAgentDir(),
     chatId: process.env.CYPHER_CHAT_ID || undefined,
+    ...(process.env.PI_SUBAGENT_AGENT ? { agent: process.env.PI_SUBAGENT_AGENT } : {}),
     exit: (code) => {
       // The subagents' channel and board end with the chat's driver.
       subagents.closed();

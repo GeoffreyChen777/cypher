@@ -20,8 +20,9 @@ export const HOOK_DENY_PREFIX = "tool call denied by pre-tool hook: ";
 /** How much of a tool's output a result carries (Pi's bash/read cap: the last 50 KB). */
 export const OUTPUT_CAP = 50 * 1024;
 
-/** The commands of Cypher's shared table that agy implements, in the table's order (commands-v1.json). */
-export const AGY_SHARED_COMMANDS = ["compact", "goal"];
+/** The commands of Cypher's shared table that agy implements, in the table's order (commands-v1.json; commands.ts `shared`). */
+export { AGY_SHARED_COMMANDS } from "./commands.ts";
+import { AGY_SHARED_COMMANDS } from "./commands.ts";
 
 export interface MapperOptions {
   mint: () => string;
@@ -299,6 +300,17 @@ export class AgyMapper {
     const steer = this.steers.find((item) => !item.replied);
     if (steer) steer.replied = true;
     return [...this.usage(reply), ...(steer ? this.crossedSteers() : [this.steeredLine()])];
+  }
+
+  /**
+   * The boundary of an engine send that opens a turn on a parked session (agy-fixes-3): the engine
+   * routes every send after a run's first through its steer ledger and retires one entry per
+   * Steered line; an entry never retired is re-dispatched when the run ends (an idle reap, a
+   * recycle after a Pi settings change), so an answered prompt ran twice. The Claude driver's
+   * mapper sends the same line for a parked send (claude-driver/mapper.ts `steer`).
+   */
+  parkedSend(): Line[] {
+    return [this.steeredLine()];
   }
 
   private steeredLine(): Line {

@@ -8,8 +8,10 @@
  * CYPHER_ENGINE_CLIENT_MODULE). A child run gets the child's messaging tools, as on Pi and Claude.
  *
  * Differences from the Claude adapter (claude-driver/subagents.ts), stated plainly:
- * - No parent model is passed: agy's model is not a model the engine can start a child on, so a
- *   child runs on its profile's model, else the engine's default (as a Pi child with none).
+ * - No parent model is passed from here: the engine starts a child whose call and profile name no
+ *   model where its parent runs (agy-fixes-3, engine `child_launch`): an agy chat's child is an agy
+ *   chat on the parent's model, held by this driver to its profile's tools (start config `tools`,
+ *   policy-host.ts `agyProfileAllows`). A model the profile names runs on Pi, as before.
  * - The background runs' outbox lives in the driver's memory (ClaudeChatHost with no sidecar):
  *   a background result that finishes after this driver closed is not delivered on resume.
  * - `/orchestrate`, `/subagents` and the delegation prompt section are not wired (agy chats

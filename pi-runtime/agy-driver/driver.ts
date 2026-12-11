@@ -35,7 +35,8 @@ import type { Question } from "../claude-driver/claude-host.ts";
 import { AcpClient, RpcError, isAuthError } from "./acp-client.ts";
 import { AgyMapper } from "./mapper.ts";
 import type { Line } from "./mapper.ts";
-import { AgyPolicy, SUBAGENT_DENIAL } from "./policy-host.ts";
+import { AGY_POINTERS, AgyPolicy, SUBAGENT_DENIAL, pointerText } from "./policy-host.ts";
+import { AGY_COMMANDS, commandsNote, refusedCommandText } from "./commands.ts";
 import { AGY_CYPHER_PREFIX, CYPHER_SERVER, agyInput } from "./tool-kinds.ts";
 
 export const WIRE = { major: 1, minor: 1 };
@@ -50,14 +51,12 @@ export const CANCEL_WAIT_MS = 5000;
 export const KILL_WAIT_MS = 2000;
 
 /**
- * agy's own commands (1.5.25 `available_commands_update`, §Q6): refused when typed unless the
- * start config's `nativeCommands` passes them; agy's later list is added when it comes.
+ * agy's own commands (1.5.25 `available_commands_update`, §Q6): one table (commands.ts
+ * `AGY_COMMAND_TABLE`: offered / shared with Cypher's table / what Cypher has instead). Refused
+ * when typed unless the start config's `nativeCommands` passes them; agy's later list is added
+ * when it comes.
  */
-export const AGY_COMMANDS = ["goal", "compact", "schedule", "browser", "plan", "grill-me", "learn", "agy-customizations", "antigravity-guide", "run-workflow", "swarm"];
-
-export function refusedCommandText(name: string): string {
-  return `/${name} is an Antigravity command Cypher doesn't run.`;
-}
+export { AGY_COMMANDS, refusedCommandText } from "./commands.ts";
 
 /** Cypher ReasoningLevel → agy's thought_level (§Q5). */
 export function thoughtLevel(reasoning: string | null | undefined): string | undefined {
@@ -80,6 +79,8 @@ export type StartConfig = {
   agyPath?: string | null;
   peerRun?: boolean | null;
   nativeCommands?: string[] | null;
+  /** The run's tool list in Pi's names (a child's profile, a workspace thread's list; Pi's `--tools`): agy is held to it. */
+  tools?: string[] | null;
 };
 
 export interface DriverDeps {
@@ -111,6 +112,8 @@ export interface DriverDeps {
   artifactRoot?: string;
   /** The chat's process-group record for Cypher's bash (CYPHER_AGY_PID_FILE, set by Rust per chat). */
   pidFile?: string;
+  /** A child run's subagent profile (PI_SUBAGENT_AGENT), named in the reason a call outside it is denied with. */
+  agent?: string;
 }
 
 /** agy's artifact folders, one per conversation (generate_image and agy's plans land there; probe 2026-12-11). */
@@ -126,11 +129,11 @@ export function toolSplitNote(offered: readonly string[]): string {
   const parts = [
     has("bash") ? `run shell commands with ${tool("bash")} (Antigravity's run_command and manage_task are turned off; for a background job use \`&\` and \`kill\`)` : "",
     has("subagent") ? `delegate with ${tool("subagent")}, not Antigravity's subagents, swarm or run_workflow` : "",
-    offered.some((name) => name.startsWith("goal_")) ? `schedule is turned off: use Cypher's goal tools (${tool("goal_*")})` : "schedule is turned off",
     has("request_permission") ? `ask for file access with ${tool("request_permission")}` : "",
     offered.some((name) => /memory|history/.test(name)) ? `memory and past conversations are Cypher's tools (${offered.filter((name) => /memory|history/.test(name)).map(tool).join(", ")})` : "",
   ].filter(Boolean);
-  return `In Cypher: ${parts.join("; ")}.`;
+  // The same words as the schedule deny reason (policy-host.ts AGY_POINTERS.schedule): routines, never goal tools.
+  return `In Cypher: ${parts.join("; ")}. ${pointerText(AGY_POINTERS.schedule, offered)}`;
 }
 
 /** Why an agy chat does not start where Cypher's policy cannot enforce (permission control off, or no sandbox). */
@@ -230,6 +233,8 @@ export class Driver {
   private asks = new Map<string, { resolve: (labels: string[] | undefined) => void }>();
   private askSeq = 0;
   private agyCommands = new Set<string>(AGY_COMMANDS);
+  /** Engine `send` frames this run took (the first is the run's own prompt; the rest are ledgered steers). */
+  private sends = 0;
   private log = (line: string): void => (this.deps.log ? this.deps.log(line) : void process.stderr.write(`agy-driver: ${line}\n`));
   private ownerServers: string[] = [];
   private closing = false;
@@ -407,10 +412,16 @@ export class Driver {
       abort: () => void this.interrupt(),
       servers: this.ownerServers,
       artifactDir: () => this.artifactDir(),
+      ...(Array.isArray(config.tools) ? { only: config.tools } : {}),
+      cypherTools: () => this.tools.map((tool) => tool.name),
+      ...(this.deps.agent ? { agent: this.deps.agent } : {}),
     });
     this.mapper = new AgyMapper({ mint: this.deps.mint ?? (() => randomUUID()), servers: this.ownerServers, permissionOf: (id) => this.policy!.permissionOf(id) as never });
     try {
-      this.tools = (await this.deps.tools?.(config, this)) ?? [];
+      const tools = (await this.deps.tools?.(config, this)) ?? [];
+      // A run held to a list (a child's profile, a workspace thread's tools: Pi's `--tools`) is
+      // offered only the Cypher tools it names; the hook denies the rest too (policy-host.ts `agyProfileAllows`).
+      this.tools = Array.isArray(config.tools) ? tools.filter((tool) => config.tools!.includes(tool.name)) : tools;
     } catch (error) {
       return this.failStart(`Cypher's tools could not be set up: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -522,7 +533,7 @@ export class Driver {
 
   private addendum(): string {
     const notes = promptAddendum(this.tools).replaceAll("mcp__cypher__", AGY_CYPHER_PREFIX);
-    return [this.config?.appendSystemPrompt ?? "", toolSplitNote(this.tools.map((tool) => tool.name)), notes].filter((part) => part.trim()).join("\n\n");
+    return [this.config?.appendSystemPrompt ?? "", toolSplitNote(this.tools.map((tool) => tool.name)), commandsNote(this.agyCommands), notes].filter((part) => part.trim()).join("\n\n");
   }
 
   // --- The socket: the plugin's hook and the MCP bridge -----------------------------------------
@@ -760,6 +771,11 @@ export class Driver {
 
   private async send(frame: { uuid?: string; text?: string; attachments?: string[] }): Promise<void> {
     if (!this.config || !this.mapper) return;
+    // Every engine send after the run's first went through the engine's steer ledger, which retires
+    // one entry per Steered line. Mid-turn, agy's own boundary is that line (N1); on a parked
+    // session the send opens a turn and its line goes out now, else the answered prompt is
+    // re-dispatched when this run ends (live 2026-12-11: turn 2 ran twice after a Pi settings change).
+    if (this.sends++ > 0 && !this.mapper.turnOpen) this.emit(this.mapper.parkedSend());
     const text = frame.text ?? "";
     const command = COMMAND.exec(text.trim());
     const native = this.config.nativeCommands ?? ["compact"];
