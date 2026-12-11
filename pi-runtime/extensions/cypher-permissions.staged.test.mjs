@@ -576,7 +576,7 @@ test("ssh: fails in the sandbox; approving the key files doesn't change that; es
       assert.ok(card.text.en.title.length && card.text.zh.title.length, "both languages");
     }
     const card = (at) => JSON.parse(dialogs[at].title.split("\n").at(-1).slice("cypher-permission: ".length)).card;
-    assert.deepEqual([card(0).category, card(0).text.en.title.map((segment) => segment.text).join("")], ["sensitive-read", "Access ~/.ssh"]);
+    assert.deepEqual([card(0).category, card(0).text.en.title.map((segment) => segment.text).join("")], ["sensitive-read", "Access folder .ssh/ (sensitive)"]);
     assert.equal(card(1).text.en.title[0].text, "Run ");
     assert.deepEqual(card(1).lasting, { option: "Always in app", scope: "project", patterns: ["ssh …"] });
   } finally {

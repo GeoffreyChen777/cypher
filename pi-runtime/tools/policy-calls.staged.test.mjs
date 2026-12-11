@@ -29,6 +29,11 @@ import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+
+/** A dialog's title with the card's "Requested by" value blanked: the adapter names its runtime, the library alone none (card.ts). */
+function anyRequester(title) {
+  return title.replace(/(\{"text":"(?:Requested by: |请求方：)","label":true\},\{"text":)"[^"]*"/g, '$1"…"');
+}
 const stage = process.env.CYPHER_PI_RUNTIME_STAGE;
 assert.ok(stage, "CYPHER_PI_RUNTIME_STAGE must point at a staged Pi runtime");
 // Hermetic: run from inside a Cypher chat, the adapter would ask that chat's engine for the
@@ -193,9 +198,11 @@ test("policy calls: the Pi adapter reaches the vector's outcome, reason class an
     if (direct.outcome !== got.outcome || direct.tier !== got.tier || direct.kind !== got.kind || direct.audit.decidedBy !== got.audit.decidedBy) {
       failures.push(`${label}: Pi adapter ${got.outcome}/${got.tier}/${got.kind}, library ${direct.outcome}/${direct.tier}/${direct.kind}`);
     }
-    // The same owner question, word for word; only the adapter knows the call's id (its machine-readable line carries it).
-    const asked = expect.questions.map((question) => ({ ...question, title: question.title.replace(`,"toolCallId":"call-parity"`, "") }));
-    if (JSON.stringify(asked) !== JSON.stringify(expectation(direct, direct.dialogs).questions)) failures.push(`${label}: the Pi adapter asks the owner differently from the library`);
+    // The same owner question, word for word; only the adapter knows the call's id (its machine-readable line carries it)
+    // and who asks (the card's "Requested by" row: its runtime and model).
+    const asked = expect.questions.map((question) => ({ ...question, title: anyRequester(question.title.replace(`,"toolCallId":"call-parity"`, "")) }));
+    const library = expectation(direct, direct.dialogs).questions.map((question) => ({ ...question, title: anyRequester(question.title) }));
+    if (JSON.stringify(asked) !== JSON.stringify(library)) failures.push(`${label}: the Pi adapter asks the owner differently from the library`);
     written.push({ source: { id: item.id, probe: probe?.why ?? null }, pi: call, claude: claudeCall(call), expect });
   }
   if (process.env.POLICY_CALLS_WRITE === "1") {
@@ -310,8 +317,8 @@ test("policy calls: the fake SDK adapter (PreToolUse → canUseTool, Claude Code
     if (JSON.stringify(shape(expect.questions)) !== JSON.stringify(shape(want.expect.questions))) failures.push(`${label}: the owner's question differs from the vector's`);
     // Word for word with the library alone, in this run (as the Pi half).
     const direct = await own.replay(item, probe);
-    const strip = (questions) => questions.map((question) => ({ ...question, title: question.title.replace(`,"toolCallId":"call-parity"`, "") }));
-    if (JSON.stringify(strip(expect.questions)) !== JSON.stringify(expectation(direct, direct.dialogs).questions)) failures.push(`${label}: the Claude adapter asks the owner differently from the library`);
+    const strip = (questions) => questions.map((question) => ({ ...question, title: anyRequester(question.title.replace(`,"toolCallId":"call-parity"`, "")) }));
+    if (JSON.stringify(strip(expect.questions)) !== JSON.stringify(strip(expectation(direct, direct.dialogs).questions))) failures.push(`${label}: the Claude adapter asks the owner differently from the library`);
     // What leaves for the engine: one policyAsk question per dialog, the mark line gone, permission filled in.
     for (const question of asked) if (/cypher-permission: /.test(question.question)) failures.push(`${label}: a policyAsk question still carries the mark line`);
     if (failures.length === before) matched++;
