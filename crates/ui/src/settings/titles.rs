@@ -1,4 +1,5 @@
-//! Device-scoped automatic title model. Selection is acknowledged by the host,
+//! Device-scoped automatic title model, which the progress estimates of long
+//! turns share (engine `session/progress.rs`). Selection is acknowledged by the host,
 //! not stored in client preferences; late replies cannot affect another device.
 use cypher_proto::{Model, TitleModelSettings};
 use cypher_rpc::methods;
@@ -207,7 +208,7 @@ impl TitlesPage {
                         Ok(settings) => {
                             page.settings = Loadable::Ready(settings);
                             page.notice = Some(format!(
-                                "Saved on {}. Applies to new title generations.",
+                                "Saved on {}. Applies to new titles and progress estimates.",
                                 ticket.label
                             ));
                         }
@@ -427,7 +428,7 @@ impl Render for TitlesPage {
                                             .text_size(px(12.0))
                                             .text_color(theme.text_muted)
                                             .child(SharedString::from(
-                                                "Model used for new session titles",
+                                                "Names new sessions and estimates progress on long turns",
                                             )),
                                     )
                                     .when(missing, |el| {
@@ -490,7 +491,7 @@ impl Render for TitlesPage {
                 el.child(widgets::page_header(&theme, "Automatic titles", None))
                     .child(widgets::page_subtitle(
                         &theme,
-                        "Choose the model used for new session titles.",
+                        "Choose the model that names new sessions and estimates progress on long turns.",
                     ))
             })
             .children(
