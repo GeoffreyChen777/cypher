@@ -133,6 +133,12 @@ function globLiteral(path: string): string {
   return path.replace(/[\\*?[\]{}!]/g, (char) => `\\${char}`);
 }
 
+/** A glob relative to `root` as ripgrep matches it whatever its working directory: `**<root>/<glob>`. */
+export function rootedGlob(root: string, glob: string): string {
+  const base = globLiteral(root.endsWith(sep) ? root.slice(0, -1) : root);
+  return `**${base}/${glob.startsWith("/") ? glob.slice(1) : glob}`;
+}
+
 export interface ListOptions {
   rg?: string;
   /** Directory names never walked into, wherever they appear (no `/`), e.g. `node_modules`. */
@@ -158,11 +164,16 @@ export async function listMatching(globs: readonly string[], roots: readonly str
   if (walked.length === 0) return [];
   if (!options.rg) return walkMatching(globs, walked, new Set(skipDirs), options);
   const args = ["--files", "--hidden", "--no-ignore", "--no-messages", "--no-config", "--null"];
-  for (const glob of globs) args.push("--glob", glob);
-  for (const glob of options.exclude ?? []) args.push("--glob", `!${glob}`);
   // ripgrep anchors a glob with a `/` to its working directory, not to the roots given to it (so a
   // root-relative `Library/Caches` matched nothing), and an absolute one too unless it starts
-  // with `**`. A matching directory is not even opened.
+  // with `**`. So a glob with a `/` (relative to each root, as the walk without ripgrep reads it)
+  // goes in once per root, absolute behind `**`: a deferred `<base>/*/keys/**` matched nothing.
+  for (const glob of globs) {
+    if (!glob.includes("/")) args.push("--glob", glob);
+    else for (const root of walked) args.push("--glob", rootedGlob(root, glob));
+  }
+  for (const glob of options.exclude ?? []) args.push("--glob", `!${glob}`);
+  // A matching directory is not even opened.
   for (const dir of skipDirs) args.push("--glob", `!**${globLiteral(dir)}`);
   args.push("--", ...walked);
   return new Promise((resolvePaths) => {
