@@ -549,10 +549,14 @@ current topic's first message reaches the newest card first. The cards come from
   and the owner's words are markdown. The resting abstract, the decisions and the words are
   drawn as plain text (`topic_plain_paragraph`, which also drops the spaces that only set a
   removed code span, link or emphasis apart from CJK text); the expanded card draws the
-  whole summary as markdown with each client's transcript renderer. The decisions, the
+  whole summary as markdown with each client's transcript renderer, in its muted tone (the
+  card's size and secondary ink, neutral list markers, no accent, link or syntax colour;
+  desktop `RenderOptions::muted`, iOS `MarkdownTone.card`). The decisions, the
   size and time range (`topic_card_detail`) belong to the expanded card alone, which a
   tap/click opens in place: the whole summary, every decision with its verbatim words,
   and that line last. **Open** and, on a fallback summary, "Summarize again" show on hover
+  or keyboard focus (on the card or on one of them; Tab walks card → actions → next card,
+  Shift-Tab the same way back)
   as an overlay that takes no part in layout: the title always spans the whole row, and
   under the shown actions its end fades out (desktop) / as icon buttons that are always
   there (iOS).
