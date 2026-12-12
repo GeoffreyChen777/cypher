@@ -1138,7 +1138,7 @@ test("the driver never answers agy's no-opinion `allow`: an unexpected hook even
 // --- N5: Cypher's subagent tool on agy (the shared tools/subagent.ts definition, child chats on the engine) ---
 
 function subagentEngine() {
-  const engine = { started: [], journals: new Map() };
+  const engine = { started: [], journals: new Map(), commands: [] };
   engine.emit = (childChatId, ...events) => {
     const journal = engine.journals.get(childChatId);
     journal.events.push(...events);
@@ -1146,6 +1146,11 @@ function subagentEngine() {
   };
   engine.connect = async () => ({
     async call(method, params) {
+      if (method === "QueueCommand") {
+        engine.commands.push(params);
+        if (params.command?.kind === "interrupt") engine.emit(params.chatId, { type: "done", status: "interrupted", result: null, error: null, sessionId: "s" });
+        return {};
+      }
       if (method !== "StartSubagent") throw new Error(`unexpected ${method}`);
       engine.started.push(params);
       const childChatId = `child-${engine.started.length}`;
@@ -1176,7 +1181,7 @@ test("N5: an agy chat runs Cypher's subagent tool through its MCP bridge: a chil
   const subs = agySubagents({ agentDirs: () => [agents], write: () => {}, env: { CYPHER_CHAT_ID: "parent-1" }, connect: engine.connect, messageRoot: join(scratch, "n5-messages") });
   const h = harness({ tools: async (config, driver) => [echoTool, ...subs.tools(config, driver)] });
   await h.start();
-  await h.send('mcp subagent {"agent":"planner","task":"plan A"}\nsay after the plan');
+  await h.send('mcp subagent {"agent":"planner","task":"plan A","async":false}\nsay after the plan');
   for (let i = 0; i < 400 && engine.started.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(engine.started.length, 1, "StartSubagent");
   const started = engine.started[0];
@@ -1193,6 +1198,79 @@ test("N5: an agy chat runs Cypher's subagent tool through its MCP bridge: a chil
   subs.closed();
   await h.close();
 });
+
+// --- Round 5 item 1 (owner, 12 Dec): background by default on agy; an abandoned sync child is cancelled ---
+
+const writeAgents = (name) => {
+  const agents = join(scratch, name);
+  mkdirSync(agents, { recursive: true });
+  writeFileSync(join(agents, "reviewer.md"), "---\nname: reviewer\ndescription: Reviews\nreadonly: true\ntools: read, bash\n---\nYou review.\n");
+  return agents;
+};
+const waitFor = async (predicate, label) => {
+  for (let i = 0; i < 500 && !predicate(); i++) await new Promise((resolve) => setImmediate(resolve));
+  for (let i = 0; i < 400 && !predicate(); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(predicate(), label);
+};
+
+test("agy subagents run in the background by default: the call returns the run id at once, the turn goes on, and the child's result arrives in the parent as a prompt of its own", async () => {
+  const engine = subagentEngine();
+  const subs = agySubagents({ agentDirs: () => [writeAgents("agents-bg")], write: () => {}, env: { CYPHER_CHAT_ID: "parent-bg" }, connect: engine.connect, messageRoot: join(scratch, "bg-messages") });
+  const h = harness({ tools: async (config, driver) => [echoTool, ...subs.tools(config, driver)] });
+  await h.start();
+  await h.send('mcp subagent {"agent":"reviewer","task":"review B"}\nsay goes on');
+  await h.done();
+  assert.equal(engine.started.length, 1);
+  assert.equal(engine.started[0].mode, "async");
+  const call = h.events("toolCall").find((event) => JSON.stringify(event.call).includes("reviewer"));
+  const result = h.events("toolResult").find((event) => event.id === call.id);
+  assert.equal(result.isError, false, JSON.stringify(result));
+  assert.match(result.output, /Started background subagent reviewer/);
+  assert.deepEqual(h.events("textDelta").map((event) => event.text), ["goes on"]);
+  // The child finishes later (the parent is idle): its result is handed to agy as a new prompt.
+  engine.emit("child-1", { type: "sessionStarted", harness: "antigravity", model: "m", tools: [], cwd: "/", sessionId: "s", assistantMessageId: "a" }, { type: "textDelta", text: "review B: two findings" }, { type: "done", status: "completed", result: "review B: two findings", error: null, sessionId: "s" });
+  await waitFor(() => h.acp().some((entry) => entry.prompt?.text.includes("review B: two findings")), "the background result reached agy as a prompt");
+  assert.equal(engine.commands.length, 0, "nothing cancelled");
+  subs.closed();
+  await h.close();
+});
+
+test("agy's subagent tool says background is its default; Pi's and Claude's keep the synchronous default", async () => {
+  const { subagents, SUBAGENT_DESCRIPTION } = await import("../tools/subagent.ts");
+  const subs = agySubagents({ agentDirs: () => [], write: () => {}, env: { CYPHER_CHAT_ID: "p-desc" }, connect: subagentEngine().connect, messageRoot: join(scratch, "desc") });
+  const [tool] = subs.tools({ cwd: scratch }, { deliver: () => true, chatHost: undefined });
+  assert.match(tool.description, /async: default true here/);
+  assert.match(tool.description, /cuts a tool call there, and an abandoned synchronous subagent is cancelled/);
+  assert.match(tool.parameters.properties.async.description, /default true/);
+  subs.closed();
+  const pi = subagents({ agentDirs: () => [], deliver: () => true, connect: subagentEngine().connect, messageRoot: join(scratch, "desc-pi") });
+  assert.equal(pi.tool.description, SUBAGENT_DESCRIPTION);
+  assert.match(pi.tool.parameters.properties.async.description, /default false/);
+});
+
+for (const [label, env, why] of [
+  ["agy cancels the MCP request and closes the server (its 3-minute cut)", { FAKE_AGY_MCP_TIMEOUT_MS: "300" }, /abandoned/],
+  ["agy only marks the call failed (no MCP cancel, the server stays)", { FAKE_AGY_MCP_TIMEOUT_MS: "300", FAKE_AGY_MCP_TIMEOUT_QUIET: "1" }, /abandoned \((agy marked the call failed|the turn ended)\)/],
+]) {
+  test(`a sync subagent whose parent call agy abandoned is cancelled: ${label}`, async () => {
+    const engine = subagentEngine();
+    const subs = agySubagents({ agentDirs: () => [writeAgents("agents-abandon")], write: () => {}, env: { CYPHER_CHAT_ID: "parent-ab" }, connect: engine.connect, messageRoot: join(scratch, `ab-${label.length}`) });
+    const h = harness({ env, tools: async (config, driver) => [echoTool, ...subs.tools(config, driver)] });
+    await h.start();
+    await h.send('mcp subagent {"agent":"reviewer","task":"a long review","async":false}\nsay after the cut');
+    await h.done();
+    assert.equal(engine.started[0].mode, "sync");
+    await waitFor(() => engine.commands.some((command) => command.chatId === "child-1" && command.command?.kind === "interrupt"), "the child was interrupted");
+    const call = h.events("toolCall").find((event) => JSON.stringify(event.call).includes("reviewer"));
+    const result = h.events("toolResult").find((event) => event.id === call.id);
+    assert.equal(result.isError, true);
+    assert.match(result.output, /timed out after 3m0s/);
+    assert.deepEqual(h.events("textDelta").map((event) => event.text), ["after the cut"]);
+    assert.ok(h.logs.some((line) => why.test(line)), h.logs.join("\n"));
+    subs.closed();
+    await h.close();
+  });
+}
 
 test("N5: the agy runtime's Cypher tools are request_permission, the goal tools, subagent and its messaging tools (+ the app's bot and memory tools); a child run gets the messaging channel only", async () => {
   const { agyTools } = await import("./runtime.ts");

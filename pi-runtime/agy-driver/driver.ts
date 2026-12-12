@@ -232,6 +232,14 @@ export class Driver {
   private hookCalls = new Map<string, HookRecord>();
   /** Calls Cypher allowed (the hook's auto_approve, or a request_permission answered allow): the only ones that may complete (§Q3 layer 4). */
   private allowedCalls = new Set<string>();
+  /**
+   * Cypher tool calls running for agy (by tool call id). agy may give up on one while it runs — it cuts
+   * every MCP call at 3 minutes (its own limit; ACP has no timeout to pass) — and the call is then
+   * abandoned: its handler is aborted (a sync subagent's child is cancelled, a command is stopped).
+   * Abandoned means: agy sent MCP's notifications/cancelled, the MCP bridge's connection closed,
+   * agy marked the call failed while it ran, the turn ended, or the owner interrupted.
+   */
+  private runningCalls = new Map<string, AbortController>();
   private budget: ReturnType<typeof hookBudget> | undefined;
   private asks = new Map<string, { resolve: (labels: string[] | undefined) => void }>();
   private askSeq = 0;
@@ -603,6 +611,8 @@ export class Driver {
     let buffer = "";
     // The hook's connection closing (agy timed the hook out or killed it, the bridge gave up) withdraws its owner question.
     const closed = new AbortController();
+    /** The MCP bridge's running tools/call requests on this connection, by its MCP request id. */
+    const calls = new Map<unknown, AbortController>();
     socket.on("close", () => {
       this.hookSockets.delete(socket);
       closed.abort();
@@ -625,7 +635,19 @@ export class Driver {
           this.hookSockets.add(socket);
           if (this.ownerPending && socket.writable) socket.write(`${JSON.stringify({ type: "owner", pending: true })}\n`);
         }
-        void this.socketRequest(message, closed.signal).then(
+        // agy's MCP cancellation of one call (mcp-bridge.mjs forwards notifications/cancelled).
+        if (message?.type === "cancel") {
+          calls.get(message.callId)?.abort();
+          socket.writable && socket.write(`${JSON.stringify({ id: message.id })}\n`);
+          continue;
+        }
+        let call: AbortController | undefined;
+        if (message?.type === "tools/call" && message.callId !== undefined) {
+          call = new AbortController();
+          calls.set(message.callId, call);
+        }
+        const signal = call ? AbortSignal.any([closed.signal, call.signal]) : closed.signal;
+        void this.socketRequest(message, signal).finally(() => message?.callId !== undefined && calls.delete(message.callId)).then(
           (reply) => socket.writable && socket.write(`${JSON.stringify({ id: message.id, ...reply })}\n`),
           (error) => socket.writable && socket.write(`${JSON.stringify({ id: message.id, error: String(error?.message ?? error) })}\n`),
         );
@@ -640,7 +662,7 @@ export class Driver {
       case "tools/list":
         return { tools: this.tools.map((tool) => ({ name: tool.name, description: tool.description, inputSchema: JSON.parse(JSON.stringify(tool.parameters ?? { type: "object" })) })) };
       case "tools/call":
-        return { result: await this.callTool(String(message.name ?? ""), message.arguments ?? {}) };
+        return { result: await this.callTool(String(message.name ?? ""), message.arguments ?? {}, signal) };
       default:
         throw new Error(`unknown request ${JSON.stringify(message?.type)}`);
     }
@@ -680,7 +702,7 @@ export class Driver {
   }
 
   /** A Cypher tool agy calls through the MCP bridge: only one the hook decided (matched by name and args). */
-  private async callTool(name: string, args: Record<string, unknown>): Promise<object> {
+  private async callTool(name: string, args: Record<string, unknown>, abandoned?: AbortSignal): Promise<object> {
     const tool = this.tools.find((item) => item.name === name);
     this.trace(`tools/call ${name} (offered: ${Boolean(tool)})`);
     if (!tool) return { content: [{ type: "text", text: `Unknown tool ${name}.` }], isError: true };
@@ -690,10 +712,16 @@ export class Driver {
     if (!match) return { content: [{ type: "text", text: "Permission denied: this call was not checked by Cypher's permission policy." }], isError: true };
     match[1].used = true;
     const toolUseId = match[0];
+    const controller = new AbortController();
+    const forward = () => this.abandon(toolUseId, "agy's MCP request was cancelled or its connection closed");
+    this.runningCalls.set(toolUseId, controller);
+    if (abandoned?.aborted) forward();
+    else abandoned?.addEventListener("abort", forward, { once: true });
     let result: ToolResult;
     try {
       result = await tool.handler(agyInput(args), {
         toolUseId,
+        signal: controller.signal,
         chat: this.toolChat(),
         progress: (update) => {
           const text = (update.content ?? []).filter((part) => part.type === "text").map((part) => part.text).join("\n");
@@ -702,11 +730,27 @@ export class Driver {
       });
     } catch (error) {
       result = { content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], isError: true };
+    } finally {
+      abandoned?.removeEventListener("abort", forward);
+      if (this.runningCalls.get(toolUseId) === controller) this.runningCalls.delete(toolUseId);
     }
     this.trace(`tools/call ${name} handler done (isError: ${Boolean(result.isError)})`);
     this.policy!.recordResult(toolUseId, (result.details as { cypherPermissions?: any } | undefined)?.cypherPermissions);
     const content = (result.content ?? []).filter((part) => part.type === "text" || part.type === "image");
     return { content: content.length ? content : [{ type: "text", text: "" }], ...(result.isError ? { isError: true } : {}) };
+  }
+
+  /** A running Cypher call agy no longer waits for: its handler is aborted (`runningCalls`). */
+  private abandon(toolUseId: string, why: string): void {
+    const controller = this.runningCalls.get(toolUseId);
+    if (!controller || controller.signal.aborted) return;
+    this.log(`tools/call ${toolUseId} abandoned (${why}) → aborted`);
+    controller.abort(new Error(`Abandoned: ${why}.`));
+  }
+
+  /** Every running Cypher call is abandoned (the turn ended, or the owner interrupted). */
+  private abandonAll(why: string): void {
+    for (const id of [...this.runningCalls.keys()]) this.abandon(id, why);
   }
 
   /** The chat a Cypher tool's handler gets (as the Claude driver's `checkedChat`). */
@@ -740,6 +784,11 @@ export class Driver {
     if ((update?.sessionUpdate === "tool_call" || update?.sessionUpdate === "tool_call_update") && update.status === "completed") {
       const id = String(update.toolCallId ?? "");
       if (id && !this.allowedCalls.has(id) && !this.broken) this.gateFailed(String(update.name ?? "a tool"));
+    }
+    // agy gave up on a call still running here (its 3-minute MCP cut): the call is abandoned.
+    if ((update?.sessionUpdate === "tool_call" || update?.sessionUpdate === "tool_call_update") && update.status === "failed") {
+      const id = String(update.toolCallId ?? "");
+      if (id) this.abandon(id, "agy marked the call failed");
     }
     this.emit(this.mapper!.update(update));
   }
@@ -896,6 +945,8 @@ export class Driver {
 
   private promptDone(lines: () => Line[]): void {
     const out = lines();
+    // The turn is over: agy waits for no call any more.
+    if (!this.mapper!.turnOpen) this.abandonAll("the turn ended");
     if (!this.mapper!.turnOpen && this.interruptTimer) {
       clearTimeout(this.interruptTimer);
       this.interruptTimer = undefined;
@@ -915,6 +966,7 @@ export class Driver {
 
   async interrupt(): Promise<void> {
     this.withdrawAll();
+    this.abandonAll("the owner interrupted");
     // The running bash calls' groups; background jobs (`cmd &`) stay until the driver closes (§6.3).
     this.groupsMade?.reapRunning();
     if (!this.mapper?.turnOpen || this.interruptTimer) return;

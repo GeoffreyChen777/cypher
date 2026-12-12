@@ -61,6 +61,9 @@ export function agySubagents(options: AgySubagentsOptions): AgySubagents {
         cwd: () => config.cwd,
         // A background result: into the chat as a prompt of its own (a steer when a turn is open).
         deliver: (text) => driver.deliver(text),
+        // agy cuts every MCP call at 3 minutes (its own limit; ACP has no timeout field and agy is not
+        // modified): a subagent runs in the background unless the call says async=false (owner, 12 Dec).
+        backgroundByDefault: true,
         inject: (message) => {
           if (!driver.deliver(message.content)) throw new Error("The parent chat is closing.");
         },

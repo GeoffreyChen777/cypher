@@ -131,7 +131,20 @@ async function mcpCall(server, name, args) {
       child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
     });
   await call(1, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake-agy", version: "0" } });
-  const reply = await call(2, "tools/call", { name, arguments: args });
+  // agy cuts every MCP call at 3 minutes (live, agy-round-4 shot 03): FAKE_AGY_MCP_TIMEOUT_MS is that
+  // cut. It cancels the request (notifications/cancelled) and closes the server, unless
+  // FAKE_AGY_MCP_TIMEOUT_QUIET, which only fails the call (the server stays until agy exits).
+  const limit = Number(process.env.FAKE_AGY_MCP_TIMEOUT_MS || 0);
+  const pending = call(2, "tools/call", { name, arguments: args });
+  const reply = limit ? await Promise.race([pending, new Promise((resolve) => setTimeout(() => resolve(undefined), limit))]) : await pending;
+  if (!reply) {
+    log({ mcpTimeout: { name } });
+    if (!process.env.FAKE_AGY_MCP_TIMEOUT_QUIET) {
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 2, reason: "context deadline exceeded" } })}\n`);
+      child.stdin.end();
+    }
+    return { content: [{ type: "text", text: 'MCP tool call to server "cypher" timed out after 3m0s: context deadline exceeded' }], isError: true };
+  }
   child.stdin.end();
   return reply.result;
 }

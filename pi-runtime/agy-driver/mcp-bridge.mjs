@@ -50,6 +50,8 @@ function driver(message) {
 }
 
 const write = (frame) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...frame })}\n`);
+// agy went away (it gave up on a call and closed our pipes): a late reply has no reader; just end.
+process.stdout.on("error", () => process.exit(0));
 
 async function handle(frame) {
   switch (frame.method) {
@@ -61,7 +63,8 @@ async function handle(frame) {
       return { tools: (await driver({ type: "tools/list" })).tools };
     case "tools/call": {
       try {
-        return (await driver({ type: "tools/call", name: frame.params?.name, arguments: frame.params?.arguments ?? {} })).result;
+        // `callId`: the MCP request id, which agy's notifications/cancelled names.
+        return (await driver({ type: "tools/call", callId: frame.id, name: frame.params?.name, arguments: frame.params?.arguments ?? {} })).result;
       } catch (error) {
         return { content: [{ type: "text", text: `Cypher's tool failed: ${error.message}` }], isError: true };
       }
@@ -89,7 +92,11 @@ process.stdin.on("data", (chunk) => {
     } catch {
       continue;
     }
-    if (frame.id === undefined || frame.id === null) continue; // notifications (initialized, cancelled)
+    if (frame.id === undefined || frame.id === null) {
+      // agy gave up on a call (e.g. its 3-minute MCP cut): the driver abandons it (a sync subagent's child is cancelled).
+      if (frame.method === "notifications/cancelled" && frame.params?.requestId !== undefined) driver({ type: "cancel", callId: frame.params.requestId }).catch(() => {});
+      continue; // other notifications (initialized)
+    }
     handle(frame).then(
       (result) => write({ id: frame.id, result }),
       (error) => write({ id: frame.id, error: { code: error.code ?? -32603, message: error.message } }),

@@ -484,6 +484,22 @@ const MESSAGING_SENTENCE = "While running, a subagent may send_message (to=main)
 export const SUBAGENT_DESCRIPTION = DESCRIPTION.join(" ");
 export const SUBAGENT_DESCRIPTION_WITH_MESSAGING = [...DESCRIPTION, MESSAGING_SENTENCE].join(" ");
 
+/**
+ * A runtime whose tool calls cannot wait long (Antigravity cuts every MCP call at 3 minutes, its own
+ * limit) runs subagents in the background unless the call says `async: false` (`backgroundByDefault`).
+ */
+const BACKGROUND_DEFAULT_LINES: readonly [string, string] = [
+  "async: default true here: the subagent runs in the background, this call returns its runId at once, and its result is delivered to this conversation as a message when it finishes (non-blocking);",
+  "async=false: wait for the result, only for a task sure to finish within 3 minutes — this runtime cuts a tool call there, and an abandoned synchronous subagent is cancelled.",
+];
+const backgroundDescription = (lines: readonly string[]): string[] => lines.map((line) => (line.startsWith("async=true") ? BACKGROUND_DEFAULT_LINES[0] : line.startsWith("async=false") ? BACKGROUND_DEFAULT_LINES[1] : line));
+export const SUBAGENT_DESCRIPTION_BACKGROUND = backgroundDescription(DESCRIPTION).join(" ");
+export const SUBAGENT_DESCRIPTION_BACKGROUND_WITH_MESSAGING = [...backgroundDescription(DESCRIPTION), MESSAGING_SENTENCE].join(" ");
+export const SUBAGENT_PARAMETERS_BACKGROUND = {
+  ...SUBAGENT_PARAMETERS,
+  properties: { ...SUBAGENT_PARAMETERS.properties, async: { type: "boolean", description: "false=wait for the result (at most 3 minutes on this runtime); default true: run in the background and deliver the result later" } },
+};
+
 /** A child's message to the parent, as pi-agent-squad injected it. */
 export interface IncomingMessage {
   customType: typeof INCOMING_MESSAGE_TYPE;
@@ -515,6 +531,11 @@ export interface SubagentDeps {
    * not be handed over (the driver is closing), so it stays owed.
    */
   deliver(text: string, message: BackgroundMessage): boolean | void;
+  /**
+   * A call with no `async` runs in the background (Antigravity: agy cuts every MCP call at 3 minutes).
+   * Absent: it waits for the result (Pi, Claude).
+   */
+  backgroundByDefault?: boolean;
   /** A running child's message to the parent (the messaging channel). Absent: this parent has no channel. */
   inject?(message: IncomingMessage): void;
   /** The chat's durable entries, where background runs are recorded so that their results outlive the process (the outbox). */
@@ -1004,8 +1025,14 @@ export function subagents(deps: SubagentDeps): Subagents {
   const tool: CypherTool<SubagentArgs, unknown> = {
     name: "subagent",
     label: "Subagent",
-    description: deps.inject ? SUBAGENT_DESCRIPTION_WITH_MESSAGING : SUBAGENT_DESCRIPTION,
-    parameters: SUBAGENT_PARAMETERS,
+    description: deps.backgroundByDefault
+      ? deps.inject
+        ? SUBAGENT_DESCRIPTION_BACKGROUND_WITH_MESSAGING
+        : SUBAGENT_DESCRIPTION_BACKGROUND
+      : deps.inject
+        ? SUBAGENT_DESCRIPTION_WITH_MESSAGING
+        : SUBAGENT_DESCRIPTION,
+    parameters: deps.backgroundByDefault ? SUBAGENT_PARAMETERS_BACKGROUND : SUBAGENT_PARAMETERS,
     readOnly: true,
     async handler(args, call) {
       return await run(args, call);
@@ -1138,7 +1165,7 @@ export function subagents(deps: SubagentDeps): Subagents {
     const timeoutMs = timeoutSeconds * 1000;
     const readOnly = args.readonly ?? agent.readOnly === true;
 
-    if (args.async) {
+    if (args.async ?? deps.backgroundByDefault === true) {
       try {
         const { runId, address } = launchBackground(agent, args.task, context, args.cwd, timeoutMs, args.as, readOnly, undefined, toolUseId || undefined);
         return text(
