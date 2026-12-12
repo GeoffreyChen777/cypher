@@ -124,19 +124,33 @@ The base is `d993d48e`; step 1's numbers on it are in its report §6.
 | `artifacts.test.mjs` + `driver.test.mjs` | 28/28 | |
 | same, with `declare_capabilities` set back to allowed | 25/28: 3 fail as intended (§3.3) | |
 | `npm run test:staged` on the hand-built stage (Node 24.24.0), in the sandbox | **43: 42 pass, 1 fail**. `cypher-permissions.staged` cannot `mkdtemp` under `$HOME` in the sandbox (EPERM) | the same failure as the base (step 1 §6) |
-| `cypher-permissions.staged` outside the sandbox, real HOME | (pending at this commit) | |
+| `cypher-permissions.staged` outside the sandbox, real HOME, on the stage | **17/17 pass** (30 s, run at 22:51 UTC, load ~3) | step 1 did not run it outside; now green |
 | `driver.staged` + `artifacts.test` on the stage's Node | 15/15 | |
 | `scripts/ci/pi-runtime-smoke.mjs` on the stage | passed | |
 | `python3 -m unittest test_release test_changed_areas` | 90/90 | as base |
 | `python3 scripts/ci/test_release.py` | 73/73 | as base |
 | `cargo fmt --all --check` | clean | |
-| `cypher-engine` lib | (running at this commit) | |
-| `cargo clippy -p cypher-harness -p cypher-engine --all-targets -- -D warnings` | (running at this commit) | |
+| `cypher-engine` lib | **547 pass, 0 fail, 2 ignored** | same as the base |
+| `cargo clippy -p cypher-harness -p cypher-engine --all-targets -- -D warnings` | clean | |
 | iOS unit tests | **skipped**: nothing iOS reads changed (§1) | |
 | `scripts/package-pi-runtime.sh` | **not run**; the stage was hand-built as in step 1 (§5) | |
 
 No Rust source changed in this step, so the engine/clippy runs only confirm that the branch builds
 and stays clean on this base.
+
+**About the permission suite's first run.** The first run outside the sandbox (22:16 UTC, load
+~50) failed its first 8 tests. Each failed after about 62 s on the suite's own 60 s per-turn
+timeout (`turn timed out`, `cypher-permissions.staged.test.mjs:137`). Then my tool call was
+interrupted and the process was gone (`target/csa2/staged-permissions.log`). The cargo gates
+running at that moment died with it.
+
+Rerun at load ~3, in the background (`target/csa2/perm-suite.sh`): 17/17 in 30 s
+(`staged-permissions-2.log`). So those failures came from the load, not from this change. This
+fits what was measured live: the staged driver took about 55 s just to start.
+
+The cargo gates were rerun too: fmt, engine lib and clippy are all green (`target/csa2/gates.log`).
+The machine-wide lock dir still names `pc3c` with no cargo process behind it, so I ran without the
+lock.
 
 ## 5. Live
 
