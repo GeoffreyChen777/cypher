@@ -167,6 +167,11 @@ export function discoverAgents(dirs: readonly string[]): AgentProfile[] {
 }
 
 /** `/subagents`' text (pi-agent-squad's). */
+/** The profile a run starts with: read-only when the profile or the call says so (a call only tightens it). */
+export function withAccess(agent: AgentProfile, readOnly: boolean): AgentProfile {
+  return readOnly && agent.readOnly !== true ? { ...agent, readOnly: true } : agent;
+}
+
 export function agentsText(agents: readonly AgentProfile[]): string {
   const lines = agents.map(
     (a) =>
@@ -453,7 +458,7 @@ export const SUBAGENT_PARAMETERS = {
     task: { type: "string", maxLength: TASK_STATE_LIMITS.task, description: "Task description for the subagent" },
     cwd: { type: "string", maxLength: TASK_STATE_LIMITS.cwd, description: "Working directory for the subagent" },
     as: { type: "string", maxLength: TASK_STATE_LIMITS.address, description: "Optional unique runtime address for this run (for example actor-a); identity still comes from agent" },
-    readonly: { type: "boolean", description: "Declare whether this run is read-only; used as orchestration metadata, not as a write sandbox" },
+    readonly: { type: "boolean", description: "true: this run may not write project files (its bash runs in a read-only sandbox; temp dirs stay writable). A read-only profile is always read-only." },
     async: { type: "boolean", description: "true=run in background without blocking (default false)" },
     timeoutSeconds: {
       type: "integer",
@@ -797,7 +802,9 @@ export function subagents(deps: SubagentDeps): Subagents {
     );
 
   /** pi-agent-squad's `launchBackground`. */
-  function launchBackground(agent: AgentProfile, taskText: string, context: SubagentContext, cwdOverride: string | undefined, timeoutMs: number, requestedAddress: string | undefined, readOnly: boolean, retryOf?: string, toolCallId?: string): { runId: string; address: string } {
+  function launchBackground(profile: AgentProfile, taskText: string, context: SubagentContext, cwdOverride: string | undefined, timeoutMs: number, requestedAddress: string | undefined, readOnly: boolean, retryOf?: string, toolCallId?: string): { runId: string; address: string } {
+    // A retried read-only run stays read-only, whatever its profile says now.
+    const agent = withAccess(profile, readOnly);
     if (!accepting) throw new Error("This Pi session is shutting down and cannot accept new subagent tasks.");
     validateLaunchText("agent", agent.name);
     validateLaunchText("task", taskText, { allowEmpty: true });
@@ -1160,10 +1167,12 @@ export function subagents(deps: SubagentDeps): Subagents {
     if (!defined) return text(`Unknown subagent "${args.agent}". Available: ${agents.map((agent) => agent.name).join(", ") || "none"}`);
     const launch = resolveLaunchAgent(defined, args, context);
     if ("error" in launch) return text(launch.error);
-    const agent = launch.agent;
+    // Read-only is the profile's (`readonly: true`) or the call's; a call only tightens it (owner, 12 Dec 2026):
+    // the child's bash then runs in a read-only sandbox on every runtime (StartSubagent `readOnly`).
+    const readOnly = args.readonly === true || launch.agent.readOnly === true;
+    const agent = withAccess(launch.agent, readOnly);
     const timeoutSeconds = Math.min(MAX_SUBAGENT_TIMEOUT_SECONDS, Math.max(MIN_SUBAGENT_TIMEOUT_SECONDS, args.timeoutSeconds ?? DEFAULT_SUBAGENT_TIMEOUT_SECONDS));
     const timeoutMs = timeoutSeconds * 1000;
-    const readOnly = args.readonly ?? agent.readOnly === true;
 
     if (args.async ?? deps.backgroundByDefault === true) {
       try {

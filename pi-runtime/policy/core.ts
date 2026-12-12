@@ -13,7 +13,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve as resolvePath } from "node:path";
 import { AuditLog } from "./audit.ts";
 import type { AuditRecord } from "./audit.ts";
-import { appendCommandRule, appendRule, approvalMode as approvalModeFor, CONFIG_FILE, editUserConfig, loadConfig, ownFolders, readUserConfig, resolveLevel } from "./config.ts";
+import { ACCESS_CAPS, ACCESS_ENV, accessName, appendCommandRule, appendRule, approvalMode as approvalModeFor, capAccess, capLevel, CONFIG_FILE, editUserConfig, loadConfig, ownFolders, readUserConfig, resolveLevel } from "./config.ts";
 import { CREATED_ENTRY, CreatedStore, creationsOf } from "./created.ts";
 import type { CreationFacts, CreationPlan } from "./created.ts";
 import type { CatalogueFacts } from "./catalogue.ts";
@@ -34,7 +34,7 @@ import type { RuntimeOperand } from "./flow.ts";
 import type { EffectClass } from "./effects.ts";
 import type { LifecycleFacts } from "./lifecycle.ts";
 import type { PullRequestFact } from "./entities.ts";
-import type { Capability, LevelName, PermissionsConfig } from "./config.ts";
+import type { AccessName, Capability, LevelName, PermissionsConfig } from "./config.ts";
 import {
   anchorDirectories,
   dropExceptions,
@@ -664,6 +664,8 @@ export interface PermissionsInit {
   taskId?: string;
   /** The chat's live level file (level.ts); by default the one the engine writes for `chatId`. */
   levelFile?: string;
+  /** A read-only subagent's access (config.ts `ACCESS_CAPS`); by default `CYPHER_SUBAGENT_ACCESS`, as the engine passes it. */
+  access?: AccessName;
 }
 
 /**
@@ -773,6 +775,8 @@ export class Permissions {
   /** A command prefix from the settings runs before every command (it may export variables). */
   shellPrefix = false;
   private readonly levelEnv: string | undefined;
+  /** A read-only subagent's access: every level tightened, the level capped (config.ts `ACCESS_CAPS`). */
+  readonly access: AccessName | undefined;
   /**
    * The owner's own words (explicit.ts): what a person typed in this chat,
    * and the instruction a plan carries out. The only text a danger may run
@@ -827,6 +831,7 @@ export class Permissions {
     this.chatId = init.chatId;
     this.home = init.home ?? homedir();
     this.levelEnv = init.levelEnv;
+    this.access = init.access ?? accessName(process.env[ACCESS_ENV]);
     this.levelPath = init.levelFile ?? levelFile(init.agentDir, init.chatId);
     this.ownerWords = init.ownerWords;
     this.cwd = init.cwd;
@@ -877,6 +882,7 @@ export class Permissions {
       }
     }
     if (confirmed) next = confirmed;
+    next = capLevel(next, this.access);
     // The engine says otherwise than the file (forged, or written a moment before the engine held the run to
     // it): asked again at the next decision, not taken from the file.
     if (confirmed !== written) this.levelSeen = "";
@@ -946,9 +952,9 @@ export class Permissions {
   private loadConfigFor(roots: string[]): void {
     this.configStamp = this.readStamp();
     const loaded = loadConfig(this.agentDir, roots);
-    this.config = loaded.config;
+    this.config = capAccess(loaded.config, this.access);
     this.warnings = loaded.warnings;
-    this.level = this.liveLevel ?? resolveLevel(this.levelEnv, this.config);
+    this.level = capLevel(this.liveLevel ?? resolveLevel(this.levelEnv, this.config), this.access);
     this.paths = new PathContext({
       roots,
       sensitive: this.config.sensitive,
@@ -3310,6 +3316,8 @@ export class Permissions {
         needed ||= assessment.outside === true;
       } else outside = false;
     }
+    // A read-only subagent: a command rule does not take a command out of the sandbox (inspections still may).
+    if (this.access && !ACCESS_CAPS[this.access].outsideByRule && used.length > 0) outside = false;
     // Inspections the sandbox runs as well stay in it: nothing to leave for.
     if (outside && needed) return { kind: "outside", rules: used, inspected, tier: line.tier, why: line.kind };
     return { kind: "sandbox", tier: line.tier, why: line.kind };
@@ -3341,7 +3349,9 @@ export class Permissions {
     const audit: AuditRecord = { tool: "bash", command, capability: "escalate", decision: "deny", decidedBy: "policy", tier: line.tier, kind: line.kind };
     const finish = (record: Partial<AuditRecord>) => this.audit.write({ ...audit, latencyMs: Date.now() - started, ...record } as AuditRecord);
     if (mode === "deny") {
-      const reason = "Permission denied: running commands outside the sandbox is set to always deny.";
+      const reason = this.access
+        ? `Permission denied: this command may not run outside the sandbox — ${ACCESS_CAPS[this.access].reason}.`
+        : "Permission denied: running commands outside the sandbox is set to always deny.";
       finish({ reason });
       return { ok: false, reason };
     }
@@ -5237,7 +5247,9 @@ export class Permissions {
   /** The Landstrip policy for one bash command or one ripgrep run. */
   async compile(options: { readOnly?: boolean; signal?: AbortSignal; proxyPort?: number }): Promise<CompiledPolicy> {
     const paths = await this.concretePaths(options.signal);
-    const grants = this.grants.forSandbox();
+    // A read-only subagent's sandbox: no grant or rule makes a place writable (config.ts `ACCESS_CAPS`).
+    const writable = (grant: { capability: string }) => !this.access || grant.capability !== "write";
+    const grants = this.grants.forSandbox().filter(writable);
     return compilePolicy({
       config: this.config,
       level: this.level,
@@ -5250,7 +5262,8 @@ export class Permissions {
         // Persistent rules count as unbound non-sensitive grants.
         ...this.config.rules
           .filter((rule) => this.ruleApplies(rule))
-          .map((rule) => newGrant({ capability: rule.capability, paths: [rule.path], scope: "always", approvedBy: "rule" })),
+          .map((rule) => newGrant({ capability: rule.capability, paths: [rule.path], scope: "always", approvedBy: "rule" }))
+          .filter(writable),
       ],
       gitWritable: options.readOnly ? [] : this.gitWritable(),
       readOnly: options.readOnly,

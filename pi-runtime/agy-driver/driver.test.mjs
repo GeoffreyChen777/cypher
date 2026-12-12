@@ -1235,6 +1235,18 @@ test("agy subagents run in the background by default: the call returns the run i
   await h.close();
 });
 
+test("StartSubagent carries readOnly for a read-only profile or a call that asks for it, never for a writer (a call only tightens)", async () => {
+  const agents = writeAgents("agents-ro");
+  writeFileSync(join(agents, "actor.md"), "---\nname: actor\ndescription: Acts\nreadonly: false\ntools: read, write, bash\n---\nYou act.\n");
+  const engine = subagentEngine();
+  const { subagents } = await import("../tools/subagent.ts");
+  const feature = subagents({ agentDirs: () => [agents], deliver: () => true, connect: engine.connect, messageRoot: join(scratch, "ro-messages"), env: { CYPHER_CHAT_ID: "p-ro" }, backgroundByDefault: true });
+  feature.start({ id: "p-ro" });
+  for (const args of [{ agent: "reviewer", task: "a" }, { agent: "reviewer", task: "b", readonly: false }, { agent: "actor", task: "c" }, { agent: "actor", task: "d", readonly: true }]) await feature.tool.handler(args, { toolUseId: "" });
+  assert.deepEqual(engine.started.map((params) => params.readOnly === true), [true, true, false, true]);
+  feature.shutdown();
+});
+
 test("agy's subagent tool says background is its default; Pi's and Claude's keep the synchronous default", async () => {
   const { subagents, SUBAGENT_DESCRIPTION } = await import("../tools/subagent.ts");
   const subs = agySubagents({ agentDirs: () => [], write: () => {}, env: { CYPHER_CHAT_ID: "p-desc" }, connect: subagentEngine().connect, messageRoot: join(scratch, "desc") });

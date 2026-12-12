@@ -39,6 +39,8 @@ export interface PermissionsConfig {
   levels: Record<LevelName, LevelMatrix>;
   /** Keyed `<zone>.<capability>`, `protected.write`, `network`, `tools`, `escalate`. */
   approval: Record<string, ApprovalMode>;
+  /** The run's subagent access (`ACCESS_CAPS`), applied by `capAccess`; never read from a file. */
+  access?: AccessName;
   judge: { model: string | null; timeoutMs: number };
   ask: { timeoutMs: number | null };
   sensitive: string[];
@@ -498,6 +500,56 @@ const STANDARD: LevelMatrix = {
   external: { read: "allow", write: "elevate" },
   sensitive: { read: "elevate", write: "elevate" },
 };
+
+/**
+ * A subagent profile's access (owner decision 2026-12-12): what a run of a read-only profile
+ * (`readonly: true`; the engine passes `CYPHER_SUBAGENT_ACCESS`) may do, on top of whatever level
+ * its chat runs at, on every runtime. Each row tightens the levels' matrices (never loosens), caps
+ * the level, and sets approval modes. `read-only`: bash and reads as the level allows, no write
+ * anywhere (project, outside, sensitive) except scratch space (temp dirs: the sandbox keeps them
+ * writable), never outside the sandbox (an escalation is refused, a command rule does not take a
+ * command out of it), and no level above standard (full access would skip the sandbox).
+ */
+export type AccessName = "read-only";
+export const ACCESS_ENV = "CYPHER_SUBAGENT_ACCESS";
+export const ACCESS_CAPS: Record<AccessName, { matrix: Partial<Record<Zone, Partial<Record<Capability, Decision>>>>; maxLevel: LevelName; approval: Record<string, ApprovalMode>; scratchWrite: boolean; outsideByRule: boolean; reason: string }> = {
+  "read-only": {
+    matrix: { workspace: { write: "deny" }, external: { write: "deny" }, sensitive: { write: "deny" } },
+    maxLevel: "standard",
+    approval: { escalate: "deny" },
+    scratchWrite: true,
+    outsideByRule: false,
+    reason: "this is a read-only subagent: it may read and run commands in the sandbox, but write only in temp dirs",
+  },
+};
+
+/** The access a run was started with (`CYPHER_SUBAGENT_ACCESS`); undefined for any other value. */
+export function accessName(value: string | undefined): AccessName | undefined {
+  return value !== undefined && Object.hasOwn(ACCESS_CAPS, value) ? (value as AccessName) : undefined;
+}
+
+/** The configuration with an access row applied: every level's matrix tightened, the approval modes set. */
+export function capAccess(config: PermissionsConfig, access: AccessName | undefined): PermissionsConfig {
+  if (!access) return config;
+  const cap = ACCESS_CAPS[access];
+  const levels = structuredClone(config.levels);
+  for (const level of Object.keys(levels) as LevelName[]) {
+    for (const [zone, row] of Object.entries(cap.matrix) as [Zone, Partial<Record<Capability, Decision>>][]) {
+      for (const [capability, decision] of Object.entries(row) as [Capability, Decision][]) {
+        const current = levels[level][zone][capability];
+        if (DECISION_RANK[decision] > DECISION_RANK[current]) levels[level][zone][capability] = decision;
+      }
+    }
+  }
+  return { ...config, levels, approval: { ...config.approval, ...cap.approval }, access };
+}
+
+/** The level an access row allows at most (a stricter one stands). */
+export function capLevel(level: LevelName, access: AccessName | undefined): LevelName {
+  if (!access) return level;
+  const max = ACCESS_CAPS[access].maxLevel;
+  return LEVELS.indexOf(level) > LEVELS.indexOf(max) ? max : level;
+}
 
 export const DEFAULT_LEVELS: Record<LevelName, LevelMatrix> = {
   "read-only": {
