@@ -636,6 +636,16 @@ fn is_trailing(c: char) -> bool {
 //   a letter or digit on its outer side — so `data/rank_*.pt`,
 //   `snake_case_name` and `2 * 3` stay as written, while CJK
 //   `用**ViT**模型` loses its marks.
+// - where those marks went (a code span's backticks, a link's or image's
+//   brackets and target, an autolink's angle brackets, a pair of emphasis
+//   or strikethrough runs), the spaces the writer put around them to set the
+//   span apart go too where, without the marks, they would stand between two
+//   characters Chinese or Japanese sets with no space ([`sets_tight`]), or
+//   beside CJK or full-width punctuation ([`tighten`]): "讨论了 `磁盘空间` 和
+//   `target/`" reads "讨论了磁盘空间和 target/" — a Latin word beside Chinese
+//   keeps its space, as it does unmarked ("第 3 步 DataLoader 把"), and
+//   "Run `cargo test` now" keeps all of them. Escapes and block markers are
+//   not spans: nothing is tightened for them.
 
 /// One line of a summary as card text, and whether it was a heading.
 struct PlainLine {
@@ -725,11 +735,44 @@ fn strip_block_markers(line: &str) -> (&str, bool) {
 }
 
 /// One character of a line on its way to plain text: `lit` ones came out of
-/// a code span or an escape, and are never a mark.
+/// a code span or an escape, and are never a mark. `opens`/`closes`: the
+/// first/last character of what a removed mark held (a code span's text, a
+/// link's, an emphasised run), which [`tighten`] reads.
 #[derive(Clone, Copy)]
 struct Tok {
     c: char,
     lit: bool,
+    opens: bool,
+    closes: bool,
+}
+
+impl Tok {
+    fn text(c: char) -> Self {
+        Tok {
+            c,
+            lit: false,
+            opens: false,
+            closes: false,
+        }
+    }
+
+    fn lit(c: char) -> Self {
+        Tok {
+            lit: true,
+            ..Tok::text(c)
+        }
+    }
+}
+
+/// Mark `toks` as what a removed mark held: its first character opens the
+/// span, its last closes it. Nothing for an empty span.
+fn mark_span(toks: &mut [Tok]) {
+    if let Some(first) = toks.first_mut() {
+        first.opens = true;
+    }
+    if let Some(last) = toks.last_mut() {
+        last.closes = true;
+    }
 }
 
 /// The index just past the `close` that matches the `open` at `at`
@@ -762,10 +805,7 @@ fn inline_tokens(chars: &[char]) -> Vec<Tok> {
     while n < chars.len() {
         let c = chars[n];
         if c == '\\' && chars.get(n + 1).is_some_and(char::is_ascii_punctuation) {
-            out.push(Tok {
-                c: chars[n + 1],
-                lit: true,
-            });
+            out.push(Tok::lit(chars[n + 1]));
             n += 2;
             continue;
         }
@@ -796,11 +836,13 @@ fn inline_tokens(chars: &[char]) -> Vec<Tok> {
                     {
                         body = &body[1..body.len() - 1];
                     }
-                    out.extend(body.iter().map(|&c| Tok { c, lit: true }));
+                    let mut span: Vec<Tok> = body.iter().map(|&c| Tok::lit(c)).collect();
+                    mark_span(&mut span);
+                    out.extend(span);
                     n = end + run;
                 }
                 None => {
-                    out.extend(chars[n..n + run].iter().map(|&c| Tok { c, lit: true }));
+                    out.extend(chars[n..n + run].iter().map(|&c| Tok::lit(c)));
                     n += run;
                 }
             }
@@ -817,7 +859,9 @@ fn inline_tokens(chars: &[char]) -> Vec<Tok> {
                     _ => None,
                 };
                 if let Some(end) = target {
-                    out.extend(inline_tokens(text));
+                    let mut span = inline_tokens(text);
+                    mark_span(&mut span);
+                    out.extend(span);
                     n = end;
                     continue;
                 }
@@ -831,13 +875,15 @@ fn inline_tokens(chars: &[char]) -> Vec<Tok> {
                     .iter()
                     .any(|scheme| inner.starts_with(scheme));
                 if url && !inner.contains(char::is_whitespace) {
-                    out.extend(inner.chars().map(|c| Tok { c, lit: true }));
+                    let mut span: Vec<Tok> = inner.chars().map(Tok::lit).collect();
+                    mark_span(&mut span);
+                    out.extend(span);
                     n += close + 2;
                     continue;
                 }
             }
         }
-        out.push(Tok { c, lit: false });
+        out.push(Tok::text(c));
         n += 1;
     }
     out
@@ -912,6 +958,7 @@ fn strip_emphasis(mut toks: Vec<Tok>) -> Vec<Tok> {
                 Some(m) => {
                     toks.drain(m..m + len);
                     toks.drain(n..n + len);
+                    mark_span(&mut toks[n..m - len]);
                     n = m - len;
                 }
                 None => n += len,
@@ -921,10 +968,64 @@ fn strip_emphasis(mut toks: Vec<Tok>) -> Vec<Tok> {
     toks
 }
 
+/// A character Chinese and Japanese set with no space between it and the
+/// next such one: an ideograph, kana, bopomofo, CJK punctuation, a full- or
+/// half-width form. Not hangul: Korean spaces its words.
+fn sets_tight(c: char) -> bool {
+    matches!(c as u32,
+        0x2E80..=0x2FFF
+        | 0x3001..=0x303F
+        | 0x3040..=0x30FF
+        | 0x3100..=0x31FF
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE4F
+        | 0xFF01..=0xFF9F
+        | 0x20000..=0x2FA1F)
+}
+
+/// Whether `a` and `b` meet with no space between them: two characters
+/// that both [`sets_tight`], or either one CJK or full-width punctuation
+/// ([`is_wide_punct`]), which carries its own space.
+fn meets_tight(a: char, b: char) -> bool {
+    (sets_tight(a) && sets_tight(b)) || is_wide_punct(a) || is_wide_punct(b)
+}
+
+/// `toks` without the spaces that only set a removed mark's span apart: a
+/// run of (unescaped) whitespace with a span starting right after it or
+/// ending right before it goes when the two characters it stands between
+/// [`meets_tight`]. Spaces beside a Latin word, spaces where no mark was
+/// removed, and a code span's own spaces stay.
+fn tighten(toks: Vec<Tok>) -> Vec<Tok> {
+    let space = |t: &Tok| !t.lit && t.c.is_whitespace();
+    let mut out: Vec<Tok> = Vec::with_capacity(toks.len());
+    let mut n = 0;
+    while n < toks.len() {
+        if !space(&toks[n]) {
+            out.push(toks[n]);
+            n += 1;
+            continue;
+        }
+        let end = n + toks[n..].iter().take_while(|t| space(t)).count();
+        let stray = match (n.checked_sub(1).map(|b| toks[b]), toks.get(end)) {
+            (Some(before), Some(after)) => {
+                (before.closes || after.opens) && meets_tight(before.c, after.c)
+            }
+            _ => false,
+        };
+        if !stray {
+            out.extend_from_slice(&toks[n..end]);
+        }
+        n = end;
+    }
+    out
+}
+
 /// One line's inline marks resolved, as text.
 fn plain_inline(line: &str) -> String {
     let chars: Vec<char> = line.chars().collect();
-    strip_emphasis(inline_tokens(&chars))
+    tighten(strip_emphasis(inline_tokens(&chars)))
         .into_iter()
         .map(|t| t.c)
         .collect::<String>()
