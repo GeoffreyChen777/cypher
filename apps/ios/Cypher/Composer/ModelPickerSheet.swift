@@ -94,8 +94,9 @@ struct ModelPickerSheet: View {
                             if viewedGroup.id == HarnessCatalog.antigravity, let antigravityControlNote {
                                 AntigravityControlLine(
                                     note: antigravityControlNote,
-                                    onOpen: permissionsDeviceId == nil ? nil : { showPermissions = true })
-                                    .padding(.horizontal, 4)
+                                    onOpen: permissionsDeviceId == nil ? nil : { showPermissions = true }
+                                )
+                                .padding(.horizontal, 4)
                             }
                         }
                     }

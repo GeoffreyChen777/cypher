@@ -240,9 +240,11 @@ enum HarnessCatalog {
     static func antigravityControlNote(_ state: String?) -> String? {
         switch state {
         case "off":
-            return "Antigravity chats start only while permission control is on: Cypher decides every Antigravity tool call."
+            return
+                "Antigravity chats start only while permission control is on: Cypher decides every Antigravity tool call."
         case "unavailable":
-            return "Antigravity chats can\u{2019}t start on this device: its permission control can\u{2019}t sandbox here."
+            return
+                "Antigravity chats can\u{2019}t start on this device: its permission control can\u{2019}t sandbox here."
         default:
             return nil
         }
