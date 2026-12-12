@@ -382,7 +382,7 @@ struct PermissionPanel: View {
             // "Permission request · <category>".
             Text(
                 PermissionCardModel.headerText(
-                    heading: card?.heading ?? PermissionCardModel.defaultHeading, askedBy: question.askedBy,
+                    heading: card?.heading ?? PermissionCardModel.defaultHeading,
                     category: card?.category, font: { Theme.sans(13, weight: $0) })
             )
             .lineLimit(1)

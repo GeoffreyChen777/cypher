@@ -208,8 +208,22 @@ struct PermissionCardModel: Equatable {
         /// (docs/development/permission-card-3.md).
         case warning
 
-        /// The header's icon (desktop `permission_draw::tone_icon`).
+        /// The header's icon (desktop `permission_draw::tone_icon`); the
+        /// Needs you item for the request draws the same one, in the same
+        /// neutral ink.
         var icon: LineIcon { self == .warning ? .dangerTriangle : .shieldCheck }
+
+        /// A card's tone: a floor row holds it, or not (agent.rs
+        /// `PermissionCard::tone`; the vectors' `tone`).
+        init(_ card: PermissionCard) { self = card.floor == nil ? .neutral : .warning }
+
+        /// A session's ask as Needs you draws it (entities.rs
+        /// `SessionAsk::tone`): nil for a question or a blocked goal; a
+        /// permission prompt from an engine before the tone is neutral.
+        init?(_ ask: SessionAsk) {
+            guard ask.permission != nil, ask.goal == nil else { return nil }
+            self = ask.tone.flatMap(Tone.init(rawValue:)) ?? .neutral
+        }
     }
 
     enum Style: Equatable {
@@ -256,7 +270,7 @@ struct PermissionCardModel: Equatable {
         heading = text.heading
         bodyLabel = text.bodyLabel
         more = text.more.map { $0.map(Self.span) }.filter { !$0.isEmpty }
-        tone = card.floor == nil ? .neutral : .warning
+        tone = Tone(card)
         title = text.title.map(Self.span)
         why = text.why.map(Self.span)
         relation = text.relation.map { $0.map(Self.span) }.filter { !$0.isEmpty }
@@ -292,14 +306,15 @@ struct PermissionCardModel: Equatable {
         return "\(heading) · \(category)"
     }
 
-    /// The header as drawn: "Permission request" (with who asks, when another
-    /// agent does) in the muted header ink, a thin middle dot lighter still,
-    /// the category in the body ink and semibold (desktop
-    /// `permission_draw::header_text`).
+    /// The header as drawn: "Permission request" in the muted header ink, a
+    /// thin middle dot lighter still, the category in the body ink and
+    /// semibold (desktop `permission_draw::header_text`). Never who asks: a
+    /// subagent's request names it in the card's "Requested by" field only
+    /// (docs/development/permission-card-3b.md).
     static func headerText(
-        heading: String, askedBy: String?, category: String?, font: (Font.Weight) -> Font
+        heading: String, category: String?, font: (Font.Weight) -> Font
     ) -> AttributedString {
-        var out = AttributedString(askedBy.map { "\(heading) (\($0))" } ?? heading)
+        var out = AttributedString(heading)
         out.font = font(.medium)
         out.foregroundColor = Theme.textMuted
         if let category, !category.isEmpty {
@@ -439,7 +454,7 @@ struct PermissionCardSections: View {
                 .accessibilityHidden(true)
             Text(
                 PermissionCardModel.headerText(
-                    heading: model.heading ?? PermissionCardModel.defaultHeading, askedBy: nil,
+                    heading: model.heading ?? PermissionCardModel.defaultHeading,
                     category: model.category, font: { sans(12, $0) })
             )
             .fixedSize(horizontal: false, vertical: true)

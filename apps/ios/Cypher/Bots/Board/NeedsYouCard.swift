@@ -95,6 +95,9 @@ struct NeedsYouCard<Content: View, Actions: View>: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     let symbol: String
     var tint: Color = Theme.warning
+    /// Drawn instead of `symbol`: a permission request's card header icon
+    /// (`PermissionCardModel.Tone.icon`), in `tint`.
+    var lineIcon: LineIcon? = nil
     let source: String
     var at: Int64?
     let title: String
@@ -139,10 +142,16 @@ struct NeedsYouCard<Content: View, Actions: View>: View {
     private func headLabel(opens: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Image(systemName: symbol)
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(tint)
-                    .accessibilityHidden(true)
+                if let lineIcon {
+                    LineIconView(lineIcon, size: 14, color: tint)
+                        .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 2 }
+                        .accessibilityHidden(true)
+                } else {
+                    Image(systemName: symbol)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(tint)
+                        .accessibilityHidden(true)
+                }
                 Text(source)
                     .font(Theme.sans(13, relativeTo: .footnote))
                     .foregroundStyle(Theme.textMuted)
@@ -175,13 +184,13 @@ struct NeedsYouCard<Content: View, Actions: View>: View {
 
 extension NeedsYouCard where Actions == EmptyView {
     init(
-        symbol: String, tint: Color = Theme.warning, source: String, at: Int64? = nil, title: String,
-        titleLines: Int? = 3, link: NeedsCardLink? = nil, linkId: String? = nil,
+        symbol: String, tint: Color = Theme.warning, lineIcon: LineIcon? = nil, source: String, at: Int64? = nil,
+        title: String, titleLines: Int? = 3, link: NeedsCardLink? = nil, linkId: String? = nil,
         @ViewBuilder content: () -> Content
     ) {
         self.init(
-            symbol: symbol, tint: tint, source: source, at: at, title: title, titleLines: titleLines, link: link,
-            linkId: linkId, content: content, actions: { EmptyView() })
+            symbol: symbol, tint: tint, lineIcon: lineIcon, source: source, at: at, title: title,
+            titleLines: titleLines, link: link, linkId: linkId, content: content, actions: { EmptyView() })
     }
 }
 

@@ -280,6 +280,10 @@ struct SessionAsk: Hashable {
     var askedAt: Int64
     /// What a permission prompt asks to do; nil for a question.
     var permission: String? = nil
+    /// A permission prompt's tone (entities.rs `SessionAsk::tone`, the card
+    /// header's rule): `neutral` or `warning`; nil for a question, and from
+    /// an engine before it.
+    var tone: String? = nil
     /// The subagent that asked, when the question was forwarded from one.
     var askedBy: String? = nil
     /// The child chat the question was asked in, when this row mirrors it.
@@ -297,18 +301,20 @@ struct SessionAsk: Hashable {
         self.requestId = requestId
         askedAt = object["askedAt"]?.int64Value ?? 0
         permission = object["permission"]?.stringValue
+        tone = object["tone"]?.stringValue
         askedBy = object["askedBy"]?.stringValue
         fromChatId = object["fromChatId"]?.stringValue
         goal = GoalAsk(object["goal"])
     }
 
     init(
-        requestId: String, askedAt: Int64, permission: String? = nil, askedBy: String? = nil,
-        fromChatId: String? = nil, goal: GoalAsk? = nil
+        requestId: String, askedAt: Int64, permission: String? = nil, tone: String? = nil,
+        askedBy: String? = nil, fromChatId: String? = nil, goal: GoalAsk? = nil
     ) {
         self.requestId = requestId
         self.askedAt = askedAt
         self.permission = permission
+        self.tone = tone
         self.askedBy = askedBy
         self.fromChatId = fromChatId
         self.goal = goal

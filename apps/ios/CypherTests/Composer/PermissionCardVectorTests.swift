@@ -99,6 +99,46 @@ final class PermissionCardVectorTests: XCTestCase {
         XCTAssertNil(PermissionCardModel.field([.init(text: "x", style: .plain)]).label)
     }
 
+    /// One tone rule for the card header and the Needs you item
+    /// (permission-card-3b): every row's card reads as its `tone`, the
+    /// Needs you card of a permission prompt draws that icon, and a session
+    /// row's ask carries it (`SessionAsk.tone`, as the engine writes it).
+    func testTheNeedsYouGlyphFollowsTheCardHeadersToneRule() throws {
+        for row in try cases() {
+            let name = try XCTUnwrap(row["name"] as? String)
+            let prompt = try question(row)
+            guard let card = prompt.permission?.card else {
+                XCTAssertEqual(AskingCard.permissionTone(prompt), .neutral, "\(name): no card, neutral")
+                continue
+            }
+            let lines = try XCTUnwrap(row["lines"] as? [String: [String: Any]])
+            let want = try XCTUnwrap(lines["en"]?["tone"] as? String)
+            XCTAssertEqual(PermissionCardModel.Tone(card).rawValue, want, name)
+            XCTAssertEqual(AskingCard.permissionTone(prompt), PermissionCardModel(card).tone, name)
+        }
+        func ask(_ json: String) throws -> PermissionCardModel.Tone? {
+            PermissionCardModel.Tone(try XCTUnwrap(SessionAsk(try jsonFixture(json))))
+        }
+        XCTAssertEqual(try ask(#"{"requestId":"r","askedAt":1,"permission":"escalate","tone":"warning"}"#), .warning)
+        XCTAssertEqual(try ask(#"{"requestId":"r","askedAt":1,"permission":"escalate","tone":"neutral"}"#), .neutral)
+        XCTAssertEqual(
+            try ask(#"{"requestId":"r","askedAt":1,"permission":"escalate"}"#), .neutral, "an engine before the tone")
+        XCTAssertEqual(
+            try ask(#"{"requestId":"r","askedAt":1,"permission":"escalate","tone":"critical"}"#), .neutral,
+            "a newer tone reads as neutral")
+        XCTAssertNil(try ask(#"{"requestId":"r","askedAt":1}"#), "a question")
+        XCTAssertNil(
+            try ask(#"{"requestId":"goal:g","askedAt":1,"goal":{"goalId":"g","objective":"o"}}"#), "a blocked goal")
+    }
+
+    /// The header never names who asks (permission-card-3b): a subagent's
+    /// request reads "Permission request · <category>" like any other.
+    func testTheHeaderNeverNamesTheAgent() {
+        let text = PermissionCardModel.headerText(
+            heading: "Permission request", category: "Publish", font: { Theme.sans(13, weight: $0) })
+        XCTAssertEqual(String(text.characters), "Permission request · Publish")
+    }
+
     func testAMissingLanguageFallsBackToEnglish() throws {
         let row = try XCTUnwrap(try cases().first { ($0["permission"] as? [String: Any])?["card"] != nil })
         var card = try XCTUnwrap(try question(row).permission?.card)
