@@ -1993,3 +1993,49 @@ string, so `AgyStatus.tier` was null on every real agy (the vector row and the f
 used the string `"free-tier"`, so no test noticed). `agy::agy_tier` reads both forms. Settings
 shows the name ("Signed in · Antigravity Starter Quota"); model rows keep the id
 ("Antigravity · free-tier"), which is the phone's picker detail.
+
+## 17. Owner decisions of 2026-12-12 (agy round 5)
+
+### 17.1 Antigravity runs subagents in the background by default
+
+agy cuts every MCP tool call at 3 minutes (its own `callToolTimeout`; ACP's `McpServer` has no
+timeout field, and agy is used unmodified). On an agy chat the shared `subagent` tool therefore
+starts a call with no `async` in the background (`SubagentDeps.backgroundByDefault`, set only by
+`agy-driver/subagents.ts`): it returns the run id at once, and the child's result reaches the
+parent through the existing outbox — a prompt of its own when the parent is idle, a steer when a
+turn is open. Its description and `async` parameter say so. `async: false` still waits; Pi and
+Claude keep the synchronous default.
+
+A Cypher call agy no longer waits for is **abandoned** and its handler aborted (`Driver.abandon`):
+agy's `notifications/cancelled` (forwarded by `mcp-bridge.mjs` as `{type: "cancel", callId}`), the
+MCP bridge's connection closing, agy marking the call `failed` while it runs, the turn ending, or
+an interrupt. A sync subagent's abort interrupts its child chat (`QueueCommand interrupt`); a
+running command is stopped.
+
+### 17.2 Read-only subagent profiles keep bash, in a read-only sandbox (every runtime)
+
+`readonly: true` on a profile (or `readonly: true` on the call; a call only tightens) reaches the
+child as `StartSubagent.readOnly` → `ChildAgentProfile.readOnly` (on the row) →
+`ChildRunEnv.read_only` → `CYPHER_SUBAGENT_ACCESS=read-only` in every runtime's profile env. The
+policy library reads it (`policy/config.ts` `ACCESS_CAPS`, one row): every level's matrix gets
+`write: deny` in all three zones, the level is capped at standard (full access would skip the
+sandbox), `escalate` is `deny`, scratch space (temp dirs) stays writable, no command rule takes a
+command out of the sandbox, and no write grant or rule widens the sandbox. Reads and sandboxed bash
+are as the level allows. A profile with no flag is a writer (as before).
+
+### 17.3 Steers back to the composer
+
+§16.1's refused run no longer just leaves its steers in the transcript: their text rides the
+chat's session notice (`SessionNotice.draft`, `returned_steers_notice`), and each client puts it
+into that chat's composer once per notice while the notice is live (`restore_draft`: an empty
+composer takes it; typed text stays and the draft follows a blank line; never twice). Vector:
+`protocol/vectors/returned-steers-v1.json`. Attachments of returned steers are not restored.
+
+### 17.4 The agy hook watchdog
+
+The hook may wait up to 24 h for the owner (plugin 1.0.2), but a hook bridge that hears nothing
+back while **no owner card is pending** fails the call (deny) after 2 minutes
+(`agy-driver/hook-watchdog.mjs`, `CYPHER_AGY_HOOK_STALL_MS`). The driver tells every waiting hook
+connection when an owner card opens and when none is left (`{"type":"owner","pending":…}`); the
+bridge's clock stops meanwhile. A driver too hung to say so is timed from the request on. Note: a
+reviewing-model decision counts toward the 2 minutes (only owner time is excluded).
