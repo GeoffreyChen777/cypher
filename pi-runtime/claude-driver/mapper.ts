@@ -97,6 +97,12 @@ export class Mapper {
   private commandsKey: string | undefined;
   private steered = new Set<string>();
   private sent = new Set<string>();
+  /**
+   * TodoWrite calls, shown as the live plan (LIVE_PLAN_TOOL_ID): each result only resolves that row,
+   * with no output (CC's bookkeeping text is never shown), so it stops spinning once the update has
+   * landed; a failed update marks it failed until the next good one. Without the result the row
+   * stayed unresolved, a spinner after the turn had ended (docs/development/scan-and-todo.md).
+   */
   private todoIds = new Set<string>();
   /** Cypher `codemode` calls: their result's status block is dropped (wire.rs `without_codemode_header`). */
   private scriptIds = new Set<string>();
@@ -279,8 +285,11 @@ export class Mapper {
     for (const block of content) {
       if (block?.type !== "tool_result") continue;
       const id = block.tool_use_id;
-      if (this.todoIds.has(id)) continue;
       const isError = block.is_error === true;
+      if (this.todoIds.has(id)) {
+        lines.push(event({ type: "toolResult", id: LIVE_PLAN_TOOL_ID, isError }));
+        continue;
+      }
       let output = resultText(this.scriptIds.has(id) ? withoutCodemodeHeader(block.content) : block.content);
       let permission = this.options.permissionOf?.(id);
       const denied = isError ? HOOK_DENIED.exec(output) : null;
