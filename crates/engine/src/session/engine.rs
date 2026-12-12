@@ -70,12 +70,6 @@ pub struct JournaledEvent {
 
 type PendingInputs = Arc<Mutex<HashMap<String, oneshot::Sender<Vec<UserInputAnswer>>>>>;
 
-/// The settings a run's harness process was launched with: the model, and
-/// the permission level (Pi's permission extension reads it from the
-/// process environment). A parked (persistent) process keeps them for its
-/// whole life, so a turn asking for different ones must not be routed into
-/// it — see [`SessionsEngine::retire_stale_run`].
-#[derive(Debug, Clone, PartialEq)]
 /// What changed, for [`SessionsEngine::recycle_idle_sessions`]: which
 /// runtimes' parked runs must restart to read it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +92,12 @@ impl Recycle {
     }
 }
 
+/// The settings a run's harness process was launched with: the model, and
+/// the permission level (Pi's permission extension reads it from the
+/// process environment). A parked (persistent) process keeps them for its
+/// whole life, so a turn asking for different ones must not be routed into
+/// it — see [`SessionsEngine::retire_stale_run`].
+#[derive(Debug, Clone, PartialEq)]
 pub struct LaunchConfig {
     pub harness: HarnessId,
     pub model: Option<String>,
