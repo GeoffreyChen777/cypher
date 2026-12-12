@@ -123,6 +123,15 @@ const recording = {
   recorded: new Date().toISOString().slice(0, 10),
   server: { name: status.name, source: status.source, status: status.status },
   initTools: init?.tools ?? [],
+  // The signed-out init cannot be recorded here (it needs no keychain access): kept from the last recording.
+  ...(() => {
+    try {
+      const { signedOutInitTools, signedOutNote } = JSON.parse(readFileSync(join(here, "claude-artifacts-tools.json"), "utf8"));
+      return signedOutInitTools ? { signedOutInitTools, signedOutNote } : {};
+    } catch {
+      return {};
+    }
+  })(),
   tools: (status.tools ?? []).map((tool) => {
     const model = sent.find((entry) => entry.name === `${ARTIFACTS_PREFIX}${tool.name}`);
     return { name: tool.name, inInit: inInit.has(`${ARTIFACTS_PREFIX}${tool.name}`), annotations: tool.annotations ?? {}, description: model?.description ?? null, inputKeys: model ? Object.keys(model.input_schema?.properties ?? {}).sort() : null };

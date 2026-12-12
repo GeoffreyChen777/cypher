@@ -55,6 +55,16 @@
   "mcp__claude-artifacts__upload_asset",
   "mcp__claude-artifacts__watch"
  ],
+ "signedOutInitTools": [
+  "Artifact",
+  "ArtifactComments",
+  "ArtifactData",
+  "Glob",
+  "Read",
+  "WebFetch",
+  "WebSearch"
+ ],
+ "signedOutNote": "init of the same options without a claude.ai sign-in (CLI 2.1.346, recorded 2026-12-12 with no keychain access): no server, and 2.1.321's built-ins come back. Not written by record-artifacts.mjs.",
  "tools": [
   {
    "name": "authorize_upload",

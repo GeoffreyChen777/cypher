@@ -33,7 +33,7 @@ import { Mapper } from "./mapper.ts";
 import type { Line } from "./mapper.ts";
 import { ProcessGroups } from "./pgroups.ts";
 import { CYPHER_PREFIX } from "./tool-kinds.ts";
-import { ARTIFACT_ALLOWED, ARTIFACT_DISALLOWED, ARTIFACTS_SWITCH } from "../policy/claude-artifacts.ts";
+import { ARTIFACT_ALLOWED, ARTIFACT_BUILTINS_OFF, ARTIFACT_DISALLOWED, ARTIFACTS_SWITCH } from "../policy/claude-artifacts.ts";
 
 export const WIRE = { major: 1, minor: 0 };
 export const DRIVER_VERSION = "0.1.0";
@@ -42,8 +42,9 @@ export const DRIVER_VERSION = "0.1.0";
  *  switches on CC's `claude-artifacts` server (CLI 2.1.341+), whose tools come from policy/claude-artifacts.ts. */
 export const BUILTIN_TOOLS = ["Read", "Glob", "WebSearch", "WebFetch", "TodoWrite", ARTIFACTS_SWITCH];
 /** What CC would add unasked, or must never run here (D3, D4): the Artifacts tools the table keeps off
- *  (comments, the database, watch) are removed from the model's list here, so they never ask. */
-export const DISALLOWED_TOOLS = ["Bash", "BashOutput", "KillShell", "Edit", "MultiEdit", "Write", "NotebookEdit", "Grep", "LS", "Agent", "Task", "ExitPlanMode", "EnterPlanMode", "Skill", "SlashCommand", ...ARTIFACT_DISALLOWED];
+ *  (comments, the database, watch) are removed from the model's list here, so they never ask; signed out,
+ *  CC offers the old comment and data built-ins instead, also removed. */
+export const DISALLOWED_TOOLS = [...ARTIFACT_BUILTINS_OFF, "Bash", "BashOutput", "KillShell", "Edit", "MultiEdit", "Write", "NotebookEdit", "Grep", "LS", "Agent", "Task", "ExitPlanMode", "EnterPlanMode", "Skill", "SlashCommand", ...ARTIFACT_DISALLOWED];
 /** The tools CC's init may list for the built-ins the driver asked for (beyond their own names). */
 export function builtinOffers(builtins: readonly string[]): string[] {
   return builtins.includes(ARTIFACTS_SWITCH) ? [...ARTIFACT_ALLOWED] : [];

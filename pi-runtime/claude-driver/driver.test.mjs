@@ -139,7 +139,8 @@ test("ready, then start sets the options §3 asks for", async () => {
   const options = sdk.state.options;
   assert.deepEqual(options.tools, ["Read", "Glob", "WebSearch", "WebFetch", "TodoWrite", "Artifact"]);
   for (const name of ["Bash", "Edit", "Write", "Grep", "Agent", "Task", "mcp__claude-artifacts__db_write", "mcp__claude-artifacts__read_comments", "mcp__claude-artifacts__watch"]) assert.ok(options.disallowedTools.includes(name), name);
-  for (const name of ["ArtifactComments", "ArtifactData", "mcp__claude-artifacts__publish_files"]) assert.ok(!options.disallowedTools.includes(name), name);
+  for (const name of ["ArtifactComments", "ArtifactData"]) assert.ok(options.disallowedTools.includes(name), `${name}: CLI 2.1.346 still offers it signed out`);
+  assert.ok(!options.disallowedTools.includes("mcp__claude-artifacts__publish_files"));
   assert.deepEqual(Object.keys(options.mcpServers).sort(), ["cypher", "github"]);
   assert.deepEqual(options.settingSources, []);
   assert.deepEqual(options.settings, { disableClaudeAiConnectors: true, fastMode: false });

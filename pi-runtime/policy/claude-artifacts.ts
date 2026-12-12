@@ -20,6 +20,12 @@ export const ARTIFACTS_SERVER = "claude-artifacts";
 export const ARTIFACTS_PREFIX = `mcp__${ARTIFACTS_SERVER}__`;
 /** The built-in that switches the server on (the `tools` option; ask rules also name it so). */
 export const ARTIFACTS_SWITCH = "Artifact";
+/**
+ * 2.1.321's comment and data built-ins. CLI 2.1.346 still offers them beside `Artifact` when the server
+ * is not there (signed out: init `Artifact, ArtifactComments, ArtifactData, …`, recorded in the
+ * fixture's `signedOutInitTools`), so they stay in `disallowedTools`, refused as before (D4).
+ */
+export const ARTIFACT_BUILTINS_OFF: readonly string[] = ["ArtifactComments", "ArtifactData"];
 
 /**
  * How an allowed tool is decided:

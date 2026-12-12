@@ -14,7 +14,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { ARTIFACT_ALLOWED, ARTIFACT_DISALLOWED, ARTIFACT_TOOLS, ARTIFACTS_PREFIX, ARTIFACTS_SWITCH, asksEveryCall } from "../policy/claude-artifacts.ts";
+import { ARTIFACT_ALLOWED, ARTIFACT_BUILTINS_OFF, ARTIFACT_DISALLOWED, ARTIFACT_TOOLS, ARTIFACTS_PREFIX, ARTIFACTS_SWITCH, asksEveryCall } from "../policy/claude-artifacts.ts";
 import { TOOL_CARDS, toolCardRow, toolTargets } from "../policy/card.ts";
 import { chatPermissions } from "./claude-host.ts";
 import { BUILTIN_TOOLS, DISALLOWED_TOOLS, Driver } from "./driver.ts";
@@ -62,10 +62,10 @@ test("the SDK still has the built-ins the driver asks for, Artifact (the server'
   assert.ok(BUILTIN_TOOLS.includes(ARTIFACTS_SWITCH));
 });
 
-test("the driver removes every off tool and offers none of them; ArtifactComments/ArtifactData are gone", () => {
-  for (const name of ARTIFACT_DISALLOWED) assert.ok(DISALLOWED_TOOLS.includes(name), name);
+test("the driver removes every off tool and offers none of them; signed out, the old comment and data built-ins too", () => {
+  for (const name of [...ARTIFACT_DISALLOWED, ...ARTIFACT_BUILTINS_OFF]) assert.ok(DISALLOWED_TOOLS.includes(name), name);
+  for (const name of ARTIFACT_ALLOWED) assert.ok(!DISALLOWED_TOOLS.includes(name), name);
   assert.equal(ARTIFACT_ALLOWED.length + ARTIFACT_DISALLOWED.length, ARTIFACT_TOOLS.length);
-  assert.ok(!DISALLOWED_TOOLS.includes("ArtifactComments") && !DISALLOWED_TOOLS.includes("ArtifactData"));
   assert.deepEqual(
     ARTIFACT_TOOLS.filter((row) => row.use).map((row) => row.name).sort(),
     ["copy_asset", "copy_file", "create_from_type", "declare_capabilities", "delete_artifact", "delete_asset", "describe_capabilities", "describe_type", "edit_version", "get_artifact", "guide", "list_artifacts", "list_assets", "list_files", "list_types", "pin_artifact", "publish_files", "publish_version", "read_artifact", "read_asset", "read_declaration", "read_file", "read_shared_artifact", "unpin_artifact", "upload_asset"],
@@ -154,6 +154,27 @@ test("a signed-in init as recorded, minus what disallowedTools removes, starts t
   await tick();
   assert.ok(!events().some((event) => event.type === "error" || event.type === "done"), JSON.stringify(events()));
   assert.ok(events().some((event) => event.type === "sessionStarted"));
+  await driver.close();
+});
+
+test("a signed-out init as recorded (no server; 2.1.321's built-ins), minus what disallowedTools removes, starts the chat", async () => {
+  const { driver, state, events } = harness();
+  await driver.handle({ type: "start", config: { cwd: scratch } });
+  const offered = recorded.signedOutInitTools.filter((name) => !state.options.disallowedTools.includes(name));
+  assert.deepEqual(offered, ["Artifact", "Glob", "Read", "WebFetch", "WebSearch"]);
+  await driver.handle({ type: "send", uuid: "u-1", text: "hi" });
+  state.feed(init(offered));
+  await tick();
+  await tick();
+  assert.ok(!events().some((event) => event.type === "error" || event.type === "done"), JSON.stringify(events()));
+  // Without the two names in disallowedTools the chat would not start (the 2.1.346 signed-out init above).
+  const { driver: bare, state: bareState, events: bareEvents } = harness();
+  await bare.handle({ type: "start", config: { cwd: scratch } });
+  await bare.handle({ type: "send", uuid: "u-1", text: "hi" });
+  bareState.feed(init(recorded.signedOutInitTools));
+  await tick();
+  await tick();
+  assert.deepEqual(bareEvents().map((event) => event.type), ["error", "done"]);
   await driver.close();
 });
 
