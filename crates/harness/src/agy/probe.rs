@@ -50,9 +50,22 @@ impl ProbeReply {
     }
 }
 
-/// Spawn a driver command in its own process group, stderr into a tail.
+/// The tracing target of the agy driver's stderr lines (with the chat's id).
+/// Every line goes to the engine log at debug for as long as the driver runs
+/// (a chat's whole run, not only a probe): the long-running default filter
+/// enables this target ([`STDERR_LOG_DIRECTIVE`]). The tail is kept as well,
+/// for the crash message.
+pub const STDERR_TARGET: &str = "agy_driver_stderr";
+
+/// The filter directive that keeps [`STDERR_TARGET`] at debug in the engine
+/// log under an `info` default (apps/cypher `main.rs`).
+pub const STDERR_LOG_DIRECTIVE: &str = "agy_driver_stderr=debug";
+
+/// Spawn a driver command in its own process group: stderr to the engine log
+/// ([`STDERR_TARGET`], tagged with `chat` when it runs one) and into a tail.
 pub(crate) fn spawn(
     mut cmd: Command,
+    chat: Option<&str>,
 ) -> Result<(Child, StderrTail, Option<JoinHandle<()>>), HarnessError> {
     let program = cmd.as_std().get_program().to_string_lossy().into_owned();
     cmd.stdin(Stdio::piped())
@@ -72,10 +85,11 @@ pub(crate) fn spawn(
     let mut reader = None;
     if let Some(stderr) = child.stderr.take() {
         let tail = tail.clone();
+        let chat = chat.unwrap_or("-").to_owned();
         reader = Some(tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                tracing::debug!(%line, "agy driver stderr");
+                tracing::debug!(target: STDERR_TARGET, chat = %chat, %line, "agy driver stderr");
                 tail.push(&line);
             }
         }));
@@ -121,7 +135,7 @@ impl AgyHarness {
         let mut cmd = self.spawn_command(cwd, SandboxLevel::ReadOnly, None)?;
         // The probe has no start frame: it learns agy's path from here.
         cmd.env("CYPHER_AGY_PATH", &agy);
-        let (mut child, tail, _reader) = spawn(cmd)?;
+        let (mut child, tail, _reader) = spawn(cmd, None)?;
         let pid_file = self.pid_file(Some("_probe"));
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             return Err(HarnessError::Protocol(
@@ -191,5 +205,97 @@ impl AgyHarness {
         .await;
         writer.abort();
         outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// One logged event: target, level, `chat`, `line`.
+    type Logged = (String, tracing::Level, String, String);
+
+    /// A subscriber that keeps every event.
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<Logged>>>);
+
+    #[derive(Default)]
+    struct Fields {
+        chat: String,
+        line: String,
+    }
+
+    impl tracing::field::Visit for Fields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            match field.name() {
+                "chat" => self.chat = format!("{value:?}"),
+                "line" => self.line = format!("{value:?}"),
+                _ => {}
+            }
+        }
+    }
+
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = Fields::default();
+            event.record(&mut fields);
+            self.0.lock().unwrap().push((
+                event.metadata().target().to_owned(),
+                *event.metadata().level(),
+                fields.chat,
+                fields.line,
+            ));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// Every stderr line of a running driver reaches the log at debug under
+    /// its own target, tagged with the chat, for as long as it runs (lines
+    /// spread over the process's life); the tail still keeps the last lines
+    /// for the crash message.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_chats_driver_stderr_goes_to_the_log_and_its_tail_is_kept() {
+        let capture = Capture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg("for i in 1 2 3 4 5 6 7 8; do echo line$i >&2; sleep 0.05; done");
+        let (mut child, tail, reader) = spawn(cmd, Some("chat-1")).unwrap();
+        child.wait().await.unwrap();
+        reader.expect("a stderr reader").await.unwrap();
+        let logged: Vec<Logged> = capture
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(target, ..)| target == STDERR_TARGET)
+            .cloned()
+            .collect();
+        let lines: Vec<&str> = logged.iter().map(|(.., line)| line.as_str()).collect();
+        assert_eq!(
+            lines,
+            ["line1", "line2", "line3", "line4", "line5", "line6", "line7", "line8"]
+        );
+        assert!(
+            logged
+                .iter()
+                .all(|(_, level, chat, _)| *level == tracing::Level::DEBUG && chat == "chat-1"),
+            "{logged:?}"
+        );
+        assert_eq!(
+            tail.snapshot().as_deref(),
+            Some("line3\nline4\nline5\nline6\nline7\nline8")
+        );
+        assert_eq!(STDERR_LOG_DIRECTIVE, format!("{STDERR_TARGET}=debug"));
     }
 }

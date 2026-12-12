@@ -56,6 +56,9 @@ pub use registry::{
 pub use runtime::{Engine, EngineConfig, EngineRuntime, serve_ipc, shutdown_signal};
 pub use session::context_recovery::{ContextRecoveryService, ContextRecoverySettingsStore};
 pub use session::engine::{QuiesceWindows, Recycle, SessionsEngine, SteerOutcome, TurnEvent};
+/// Log filter directives the long-running engine adds to its `info` default:
+/// the agy driver's stderr at debug for as long as a chat runs.
+pub const LOG_DIRECTIVES: &[&str] = &[cypher_harness::agy::probe::STDERR_LOG_DIRECTIVE];
 pub use session::forks::SessionForks;
 pub use session::journal::RunJournal;
 pub use session::side_chats::bounded_transcript_context;

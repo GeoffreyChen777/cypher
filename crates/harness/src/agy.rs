@@ -415,7 +415,7 @@ impl AgyHarness {
         {
             tracing::warn!(chat = %chat, error = %err, "could not write the live level file");
         }
-        probe::spawn(cmd)
+        probe::spawn(cmd, host.chat_id.as_deref())
     }
 }
 

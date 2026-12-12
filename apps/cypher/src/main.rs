@@ -163,10 +163,15 @@ fn main() -> anyhow::Result<()> {
     // overrides the whole filter).
     let long_running = matches!(&cli.command, Some(Command::Headless))
         || (cfg!(feature = "ui") && cli.command.is_none());
+    // The engine's own directives (the agy driver's stderr at debug) join
+    // the long-running default.
     let default_filter = if long_running {
-        "info,loro_internal=warn,loro=warn"
+        std::iter::once("info,loro_internal=warn,loro=warn")
+            .chain(cypher_engine::LOG_DIRECTIVES.iter().copied())
+            .collect::<Vec<_>>()
+            .join(",")
     } else {
-        "warn"
+        "warn".to_owned()
     };
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| default_filter.into());
