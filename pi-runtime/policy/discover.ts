@@ -17,7 +17,8 @@ import { existsSync, readdirSync, readFileSync, statSync, writeFileSync, mkdirSy
 import type { Dirent } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { homedir } from "node:os";
-import { delimiter, dirname, join, relative, sep } from "node:path";
+import { delimiter, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 import { globBase, globToRegExp, hasGlob } from "./glob.ts";
 import { expandPattern, isUnder, matchPatterns, compilePatterns } from "./paths.ts";
 import { PROTECTED_HOME_FOLDERS } from "./protected-home.ts";
@@ -107,6 +108,68 @@ export function findRipgrep(agentDir: string | undefined): string | undefined {
 /** For testing. */
 export function resetRipgrepCache(): void {
   cachedRg = undefined;
+}
+
+/** Fetches ripgrep when none is found; resolves to its path, or undefined when it could not be had. */
+export type RipgrepFetch = () => Promise<string | undefined>;
+
+/**
+ * Pi's own tool fetch: `ensureTool("rg")` from Pi's tool manager (`dist/utils/tools-manager.js` in Pi's
+ * package dir, `PI_PACKAGE_DIR`), the one Pi's `grep` tool calls on first use. Its source (ripgrep's
+ * GitHub releases), its offline switch (`PI_OFFLINE`) and its install dir (`<agentDir>/bin`, where
+ * `findRipgrep` looks first) are Pi's. Undefined when the package dir has no such module.
+ */
+export function piRipgrepFetch(packageDir: string | undefined = process.env.PI_PACKAGE_DIR): RipgrepFetch | undefined {
+  if (!packageDir) return undefined;
+  const module = join(packageDir, "dist", "utils", "tools-manager.js");
+  if (!existsSync(module)) return undefined;
+  return async () => {
+    const { ensureTool } = (await import(pathToFileURL(module).href)) as {
+      ensureTool(tool: "rg", onStatus?: (status: { type: string; message: string }) => void): Promise<string | undefined>;
+    };
+    return ensureTool("rg", (status) => process.stderr.write(`cypher-permissions: ${status.message}\n`));
+  };
+}
+
+/** One fetch per agent dir and process: a failed one (offline) is not retried until the next process. */
+const ripgrepFetches = new Map<string, Promise<string | undefined>>();
+
+/**
+ * ripgrep for the sensitive-file discovery: the one `findRipgrep` finds, else `fetch`'s (once per
+ * process), waited for at most `waitMs`; past that the fetch goes on and a later call gets it. On a
+ * fresh agent dir with no ripgrep on PATH (an engine started by launchd) the first home index was
+ * built by the walk without ripgrep, where some listings block until its 60 s cap
+ * (docs/development/scan-and-todo-2.md).
+ */
+export async function ripgrepFor(agentDir: string, fetch: RipgrepFetch | undefined, waitMs: number): Promise<string | undefined> {
+  const found = findRipgrep(agentDir);
+  if (found || !fetch) return found;
+  let pending = ripgrepFetches.get(agentDir);
+  if (!pending) {
+    pending = fetch()
+      .catch(() => undefined)
+      .then((path) => {
+        resetRipgrepCache();
+        return findRipgrep(agentDir) ?? (path && isAbsolute(path) && existsSync(path) ? path : undefined);
+      });
+    ripgrepFetches.set(agentDir, pending);
+  }
+  if (waitMs <= 0) return undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const waited = new Promise<undefined>((resolve) => {
+    timer = setTimeout(resolve, waitMs);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([pending, waited]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** For testing. */
+export function resetRipgrepFetches(): void {
+  ripgrepFetches.clear();
 }
 
 /**

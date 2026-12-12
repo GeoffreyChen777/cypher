@@ -26,6 +26,7 @@ import type { FloorHit } from "../policy/floor.ts";
 import type { PermissionCard } from "../policy/card.ts";
 import type { ChatHost, HostEntry, RequestHost } from "../policy/host.ts";
 import { parseOwnerWords } from "../policy/explicit.ts";
+import { piRipgrepFetch } from "../policy/discover.ts";
 import type { DialogUi } from "../tools/ask-user.ts";
 import { CYPHER_PREFIX } from "./tool-kinds.ts";
 import type { ToolPermission } from "./mapper.ts";
@@ -417,6 +418,8 @@ export function chatPermissions(init: { agentDir: string; cwd: string; enabled: 
     cwd: init.cwd,
     levelEnv: process.env.CYPHER_PERMISSION_LEVEL,
     ownerWords: parseOwnerWords(process.env.CYPHER_OWNER_WORDS),
+    // A fresh agent dir gets Pi's ripgrep before the first sensitive-file index (as on Pi).
+    fetchRipgrep: piRipgrepFetch(),
     ...(init.enabled ? {} : { landstrip: { available: false } }),
   } as never);
 }

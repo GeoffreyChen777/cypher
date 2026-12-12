@@ -39,12 +39,13 @@ import {
   anchorDirectories,
   dropExceptions,
   expandAbsolute,
-  findRipgrep,
   HomeIndexCache,
   listMatching,
+  ripgrepFor,
   ripgrepGlobs,
   splitPatterns,
 } from "./discover.ts";
+import type { RipgrepFetch } from "./discover.ts";
 import { globBase, hasGlob } from "./glob.ts";
 import { GRANT_ENTRY, GrantStore, newGrant, REVOKE_ENTRY, ROOT_ENTRY, SEED_ENV, seedGrants } from "./grants.ts";
 import type { Grant, GrantScope } from "./grants.ts";
@@ -664,7 +665,15 @@ export interface PermissionsInit {
   taskId?: string;
   /** The chat's live level file (level.ts); by default the one the engine writes for `chatId`. */
   levelFile?: string;
+  /**
+   * How ripgrep is fetched when neither the agent dir nor PATH has one (discover.ts `ripgrepFor`): the hosts
+   * pass Pi's own (`piRipgrepFetch`), started at once and waited for before the first index. Tests pass none.
+   */
+  fetchRipgrep?: RipgrepFetch;
 }
+
+/** How long the sensitive-file discovery waits for a ripgrep fetch before it walks without one. */
+const RIPGREP_FETCH_WAIT_MS = 20_000;
 
 /**
  * Every way a request can be allowed (round 6, W1). Each goes through `Permissions.gate` before it allows:
@@ -812,6 +821,7 @@ export class Permissions {
   /** The user's file as last read, to notice another process's edits. */
   private configStamp = "";
   private readonly homeIndex: HomeIndexCache;
+  private readonly fetchRipgrep: RipgrepFetch | undefined;
   private approvalQueue: Promise<unknown> = Promise.resolve();
   /** Approvals of in-flight calls the Runtime patch hooks consult (apply_patch). */
   readonly inflight = new Map<string, Approved>();
@@ -839,6 +849,9 @@ export class Permissions {
     this.denials = new Denials(denialsFile(init.agentDir, init.chatId), init.chatId);
     this.status = init.landstrip ?? landstripStatus();
     this.homeIndex = new HomeIndexCache(join(init.agentDir, "cypher-permissions", "home-index.json"), this.home);
+    this.fetchRipgrep = init.fetchRipgrep;
+    // Started now, so it is usually there by the first sandboxed command (`concretePaths` waits for it).
+    if (this.fetchRipgrep && this.status.available) void ripgrepFor(this.agentDir, this.fetchRipgrep, 0);
     this.reload(init.cwd, []);
   }
 
@@ -5128,7 +5141,8 @@ export class Permissions {
     if (this.sensitiveCache && this.sensitiveCache.key === key && Date.now() - this.sensitiveCache.at < 1500) {
       return this.sensitiveCache.paths;
     }
-    const rg = findRipgrep(this.agentDir);
+    // A fresh agent dir gets Pi's ripgrep before its first index, not the walk without it.
+    const rg = await ripgrepFor(this.agentDir, this.fetchRipgrep, RIPGREP_FETCH_WAIT_MS);
     const roots = this.roots;
     const sensitive = splitPatterns(this.config.sensitive, roots, this.home);
     const sensitiveRead: string[] = [];
