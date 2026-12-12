@@ -14,6 +14,8 @@
 
 import { spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync, mkdirSync, renameSync } from "node:fs";
+import type { Dirent } from "node:fs";
+import { readdir } from "node:fs/promises";
 import { delimiter, dirname, join, relative, sep } from "node:path";
 import { globBase, globToRegExp, hasGlob } from "./glob.ts";
 import { expandPattern, isUnder, matchPatterns, compilePatterns } from "./paths.ts";
@@ -113,13 +115,15 @@ export interface ListOptions {
   exclude?: readonly string[];
   signal?: AbortSignal;
   timeoutMs?: number;
+  /** For tests: how the walk without ripgrep lists one directory (default `fs/promises` readdir). */
+  readdir?: (dir: string) => Promise<Dirent[]>;
 }
 
 /** Files under `roots` matching any of `globs` (gitignore-style, relative to each root). */
 export async function listMatching(globs: readonly string[], roots: readonly string[], options: ListOptions): Promise<string[]> {
   const existing = roots.filter(exists);
   if (globs.length === 0 || existing.length === 0) return [];
-  if (!options.rg) return walkMatching(globs, existing, options.exclude ?? []);
+  if (!options.rg) return walkMatching(globs, existing, options);
   const args = ["--files", "--hidden", "--no-ignore", "--no-messages", "--no-config", "--null"];
   for (const glob of globs) args.push("--glob", glob);
   for (const glob of options.exclude ?? []) args.push("--glob", `!${glob}`);
@@ -141,33 +145,55 @@ export async function listMatching(globs: readonly string[], roots: readonly str
   });
 }
 
-/** Fallback without ripgrep: a bounded recursive walk. */
-function walkMatching(globs: readonly string[], roots: readonly string[], exclude: readonly string[]): string[] {
+/**
+ * Fallback without ripgrep: a bounded recursive walk, bounded in time as ripgrep is (`timeoutMs`,
+ * `signal`: what was found so far). Asynchronous on purpose: a directory whose listing blocks in
+ * the kernel (macOS privacy consent for ~/Library's protected folders, a stalled mount) must not
+ * freeze the process. The synchronous walk it replaces froze the agy driver's event loop for
+ * good on a fresh agent dir with no ripgrep (live agy-round4, docs/development/agy-round-4.md).
+ */
+async function walkMatching(globs: readonly string[], roots: readonly string[], options: ListOptions): Promise<string[]> {
   const matchers = globs.map((glob) => globToRegExp(glob.includes("/") ? `/${glob}` : `/**/${glob}`));
-  const skips = exclude.map((glob) => globToRegExp(`/${glob}`));
+  const skips = (options.exclude ?? []).map((glob) => globToRegExp(`/${glob}`));
+  const list = options.readdir ?? ((dir: string) => readdir(dir, { withFileTypes: true }));
   const found: string[] = [];
   let budget = 200_000;
-  for (const root of roots) {
-    const stack = [root];
-    while (stack.length > 0 && budget > 0) {
-      const dir = stack.pop()!;
-      let entries;
-      try {
-        entries = readdirSync(dir, { withFileTypes: true });
-      } catch {
-        continue;
-      }
-      for (const entry of entries) {
-        if (--budget <= 0) break;
-        const path = join(dir, entry.name);
-        const rel = `/${relative(root, path)}`;
-        if (skips.some((skip) => skip.test(rel))) continue;
-        if (entry.isDirectory()) stack.push(path);
-        else if (matchers.some((matcher) => matcher.test(rel))) found.push(path);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  const STOP = Symbol("stop");
+  const stopped = new Promise<typeof STOP>((resolve) => {
+    onAbort = () => resolve(STOP);
+    if (options.timeoutMs) timer = setTimeout(onAbort, options.timeoutMs);
+    if (options.signal?.aborted) onAbort();
+    else options.signal?.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    for (const root of roots) {
+      const stack = [root];
+      while (stack.length > 0 && budget > 0) {
+        const dir = stack.pop()!;
+        let entries: Dirent[] | typeof STOP;
+        try {
+          entries = await Promise.race([list(dir), stopped]);
+        } catch {
+          continue;
+        }
+        if (entries === STOP) return found;
+        for (const entry of entries) {
+          if (--budget <= 0) break;
+          const path = join(dir, entry.name);
+          const rel = `/${relative(root, path)}`;
+          if (skips.some((skip) => skip.test(rel))) continue;
+          if (entry.isDirectory()) stack.push(path);
+          else if (matchers.some((matcher) => matcher.test(rel))) found.push(path);
+        }
       }
     }
+    return found;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (onAbort) options.signal?.removeEventListener("abort", onAbort);
   }
-  return found;
 }
 
 /**
