@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { PassThrough } from "node:stream";
 import { AcpClient } from "./acp-client.ts";
 import { agySubagents } from "./subagents.ts";
-import { Driver, pluginState, thoughtLevel, acpServers, hookBudget, toolSplitNote, UNENFORCED } from "./driver.ts";
+import { Driver, MIN_PLUGIN_VERSION, pluginState, thoughtLevel, acpServers, hookBudget, toolSplitNote, UNENFORCED } from "./driver.ts";
 import { AGY_POINTERS, AGY_POLICY_TOOLS, SUBAGENT_DENIAL, pointerText } from "./policy-host.ts";
 import { chatPermissions } from "../claude-driver/claude-host.ts";
 import { Permissions } from "../policy/core.ts";
@@ -733,14 +733,21 @@ test("peerRun: refused before agy starts (error + done errored, no agy process)"
 test("plugin missing or stale: a plugin frame, no agy process", async () => {
   const missing = harness({ pluginsDir: join(scratch, "no-plugins") });
   await missing.start();
-  assert.deepEqual(missing.lines, [{ type: "plugin", state: "missing", want: "1.0.1" }]);
+  assert.deepEqual(missing.lines, [{ type: "plugin", state: "missing", want: "1.0.2" }]);
   const old = join(scratch, "old-plugins");
   mkdirSync(join(old, "cypher-antigravity"), { recursive: true });
   writeFileSync(join(old, "cypher-antigravity", "plugin.json"), JSON.stringify({ name: "cypher-antigravity", version: "0.9.0" }));
   const stale = harness({ pluginsDir: old });
   await stale.start();
-  assert.deepEqual(stale.lines, [{ type: "plugin", state: "stale", want: "1.0.1" }]);
+  assert.deepEqual(stale.lines, [{ type: "plugin", state: "stale", want: "1.0.2" }]);
   assert.deepEqual(stale.acp(), []);
+  // 1.0.1 (600 s hook timeout) is stale too since the owner's 2026-12-12 decision: N2 needs 1.0.2's 24 h.
+  const previous = join(scratch, "plugins-1.0.1");
+  mkdirSync(join(previous, "cypher-antigravity"), { recursive: true });
+  writeFileSync(join(previous, "cypher-antigravity", "plugin.json"), JSON.stringify({ name: "cypher-antigravity", version: "1.0.1" }));
+  assert.deepEqual(pluginState(previous), { state: "stale", want: "1.0.2" });
+  const bundled = JSON.parse(readFileSync(join(here, "..", "agy-plugin", "plugin.json"), "utf8"));
+  assert.equal(bundled.version, MIN_PLUGIN_VERSION, "the bundle ships the minimum the driver accepts");
   assert.deepEqual(pluginState(plugins), { state: "ok" });
 });
 

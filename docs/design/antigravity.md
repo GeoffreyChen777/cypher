@@ -178,8 +178,10 @@ Layers, in order:
    - **Layer 4 is stricter:** a `completed` call must have Cypher's allow (the hook's
      `auto_approve`, or a `request_permission` answered allow); a record alone (a question still
      open when agy killed the hook) is not enough.
-   - Plugin 1.0.1 still works (`MIN_PLUGIN_VERSION` unchanged): its owner gets ~9 minutes, then
-     the deny above. Settings offers the 1.0.2 update (the Rust `plugin_status` compares versions).
+   - `MIN_PLUGIN_VERSION` is 1.0.2 (owner decision 2026-12-12, agy round 5): plugin 1.0.1 is
+     stale and the driver refuses to start agy with it (a `plugin` frame, `want: "1.0.2"`); Settings
+     offers the update (the Rust `plugin_status` compares versions). The 600 s fallback above
+     stays only for a plugin folder without a readable hooks.json.
    - Not verified live: that agy 1.5.25 accepts a 24 h hook timeout without another cap, and how
      agy behaves while a hook waits that long (no model call is in flight; inferred harmless).
 2. **Every `request_permission` is answered from the decision recorded for that

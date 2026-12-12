@@ -44,8 +44,11 @@ export const DRIVER_VERSION = "0.1.0";
 /** The agy versions this driver was tested with (R2): others start with a warning Notice. */
 export const TESTED_AGY = ["1.5.25"];
 export const PLUGIN_NAME = "cypher-antigravity";
-/** The oldest installed plugin whose gate this driver trusts (the bundle's agy-plugin/plugin.json). */
-export const MIN_PLUGIN_VERSION = "1.0.1";
+/**
+ * The oldest installed plugin whose gate this driver trusts (the bundle's agy-plugin/plugin.json): 1.0.2, the
+ * first with the 24 h hook timeout N2 needs (the owner answers inside the hook; 1.0.1's 600 s cut that short).
+ */
+export const MIN_PLUGIN_VERSION = "1.0.2";
 /** How long an interrupt waits for agy's cancelled reply before SIGTERM, then SIGKILL. */
 export const CANCEL_WAIT_MS = 5000;
 export const KILL_WAIT_MS = 2000;
