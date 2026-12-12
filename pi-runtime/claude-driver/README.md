@@ -10,7 +10,7 @@ is `protocol/vectors/agent-events-v1.json`.
   `main.mjs`, a `package.json` that marks them ES modules). Spawn: `<runtime>/bin/node
   <runtime>/claude-driver/main.mjs`, no arguments, the env a Pi child gets, its own process group.
 - The bundle's Node (24.24, type stripping on) runs the TypeScript as is; `main.mjs` resolves
-  every bare import (`@anthropic-ai/claude-agent-sdk` 0.3.341, `zod` 4.6.7 — both direct
+  every bare import (`@anthropic-ai/claude-agent-sdk` 0.3.321, `zod` 4.6.7 — both direct
   dependencies of `pi-runtime/package.json` — Pi's tool factories, `typebox`) from
   `<runtime>/npm/node_modules`, also for the app-shipped bot/memory descriptor files.
   `PI_PACKAGE_DIR` defaults to `<runtime>/pi` (Landstrip).

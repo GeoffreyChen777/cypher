@@ -51,7 +51,7 @@ test("staged driver: ready (wire 1.0, the bundle's SDK and CLI), close exits 0",
   });
   const ready = JSON.parse(first);
   assert.deepEqual(ready, { type: "ready", wire: { major: 1, minor: 0 }, driver: "0.1.0", sdk: sdkManifest.version, cli: sdkManifest.claudeCodeVersion });
-  assert.equal(ready.sdk, "0.3.341");
+  assert.equal(ready.sdk, "0.3.321");
   child.stdin.write(`${JSON.stringify({ type: "close" })}\n`);
   const code = await new Promise((resolve) => child.once("exit", resolve));
   assert.equal(code, 0, stderr);
