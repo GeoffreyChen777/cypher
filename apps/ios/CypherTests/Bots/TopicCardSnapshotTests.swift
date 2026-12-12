@@ -50,7 +50,9 @@ final class TopicCardSnapshotTests: XCTestCase {
                 "c1", "共享内存写满与缓存目录",
                 "### 1. `/dev/shm` 写满\n\n第 3 步数据加载进程把 `/dev/shm` 写满，构建中断。原因是 `num_workers_per_rank` 设得太大，"
                     + "每个进程都缓存了一份 `data/rank_*.pt`。改成 4 并加上 `--shm-size=64g` 后恢复正常。\n\n"
-                    + "1. **缓存目录**：统一放到 `cache/shared/`，按日期清理。", five),
+                    + "1. **缓存目录**：统一放到 `cache/shared/`，按日期清理。\n2. **构建看板**：只在内网访问，见 [构建看板](https://example.com/board)。\n\n"
+                    + "- 启动脚本加 `--shm-size=64g`\n- 看板不对外\n\n"
+                    + "> 旧模板再保留一个版本。\n\n```bash\ndocker run --shm-size=64g ...\n```", five),
             card(
                 "c2", "发布说明改由脚本生成",
                 "## 结论\n\n**发布说明**改由脚本生成：`scripts/release_notes.py` 读取合并记录，按模块分组。手写部分只保留开头一段。",

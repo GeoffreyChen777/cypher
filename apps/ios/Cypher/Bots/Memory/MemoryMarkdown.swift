@@ -10,8 +10,11 @@ struct MemoryMarkdown: View {
     /// Distinguishes highlight caches of different rows.
     var cacheKey = "memory-md"
 
+    /// The transcript's unless the surface sets its own (`MarkdownTone`).
+    @Environment(\.markdownTone) private var tone
+
     var body: some View {
-        VStack(alignment: .leading, spacing: MD.blockGap) {
+        VStack(alignment: .leading, spacing: tone.blockGap) {
             ForEach(Array(MarkdownCache.blocks(text).enumerated()), id: \.offset) { ix, top in
                 MarkdownBlockView(block: top.block, cacheKey: "\(cacheKey)/\(ix)")
             }

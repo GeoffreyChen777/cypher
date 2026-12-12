@@ -162,11 +162,13 @@ struct TopicCardView: View {
     }
 
     /// Two lines of the summary at rest, as plain text; all of it once open,
-    /// as markdown (headings, lists, emphasis, code and links drawn as the
-    /// transcript draws them).
+    /// as markdown (headings, lists, emphasis, code and links laid out as the
+    /// transcript lays them out) at the card's 13 pt, in its muted ink.
     @ViewBuilder private var summary: some View {
         if let whole = card.summary, expanded {
             MemoryMarkdown(text: whole, cacheKey: "topic-md/\(card.id)")
+                // The card's own size and its quiet, neutral ink.
+                .environment(\.markdownTone, .card(size: abstractFontPx))
                 .accessibilityIdentifier("topic-summary-\(card.id)")
         } else if card.summary != nil {
             TopicAbstractText(text: abstract, lines: TopicLimits.abstractLines)
