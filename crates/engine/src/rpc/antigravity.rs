@@ -257,6 +257,7 @@ mod tests {
                 sandbox_available: sandbox,
                 implementation: None,
                 error: None,
+                reviewer: None,
             },
             unreadable: false,
         };
