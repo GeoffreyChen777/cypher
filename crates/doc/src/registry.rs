@@ -190,6 +190,28 @@ pub struct RegistryDoc {
     /// one (a shipped client's rename, §6.2), found by reads; a key holder
     /// seals them again ([`Self::reseal_due`]).
     reseal: std::sync::Mutex<std::collections::BTreeSet<(String, String)>>,
+    /// Sealed values this device wrote while it couldn't seal them (no
+    /// sealer yet at boot, or no write key for the row): kind/id → field →
+    /// value. Written sealed as soon as a key opens ([`Self::write_held`]);
+    /// a later write of the field replaces its entry. Memory only: a
+    /// restarted engine writes its state again.
+    held: BTreeMap<(String, String), BTreeMap<String, HeldValue>>,
+}
+
+/// A sealed value waiting for its row's key.
+#[derive(Debug, Clone)]
+struct HeldValue {
+    value: Value,
+    /// The field's clock on the row when it was held. Another writer's
+    /// newer write of the field wins over the held value.
+    clock: Option<String>,
+}
+
+/// The newest clock of `field` on `row`, plain or sealed.
+fn field_clock(row: &RegistryRow, field: &str) -> Option<String> {
+    let plain = row.clocks.get(field);
+    let sealed = row.clocks.get(&cypher_e2e::fields::sealed_name(field));
+    plain.max(sealed).cloned()
 }
 
 impl RegistryDoc {
@@ -205,15 +227,18 @@ impl RegistryDoc {
             held_back: Default::default(),
             sealer: None,
             reseal: Default::default(),
+            held: BTreeMap::new(),
         }
     }
 
     /// Give the replica the engine's key opener: from now on encrypted rows
     /// read as plaintext (when this device holds their keys) and writes to
     /// them are sealed.
+    /// Sealed values written before it are written now, where a key opens.
     pub fn set_sealer(&mut self, sealer: std::sync::Arc<dyn Sealer>) {
         self.sealer = Some(sealer);
         self.generation += 1;
+        self.write_held();
     }
 
     /// Whether a sealer is set.
@@ -708,20 +733,213 @@ impl RegistryDoc {
     }
 
     /// `set` as it goes to the room: sealed when `kind/id` belongs to an
-    /// encrypted chat or workspace.
+    /// encrypted chat or workspace. Without a key (no sealer yet, or none
+    /// for the row) a cleared sealed field is still written and a value is
+    /// held until a key opens ([`sealing::seal_set`], [`Self::write_held`]).
     fn seal_for_write(
-        &self,
+        &mut self,
         kind: &str,
         id: &str,
         set: BTreeMap<String, Value>,
     ) -> BTreeMap<String, Value> {
-        // Kinds with nothing sealed skip the key lookup. Without a sealer
-        // a write to an encrypted row still loses its sealed fields.
-        if cypher_e2e::fields::rule(kind).is_none_or(|rule| rule.sealed.is_empty()) {
+        // Kinds with nothing sealed skip the key lookup.
+        let Some(rule) = cypher_e2e::fields::rule(kind).filter(|rule| !rule.sealed.is_empty())
+        else {
+            return set;
+        };
+        let key_row = self.key_row(kind, id, &set);
+        let set = self.drop_unopened_write_backs(kind, id, set, key_row.as_ref());
+        let written: Vec<String> = set
+            .keys()
+            .filter(|field| rule.sealed_field(field).is_some())
+            .cloned()
+            .collect();
+        let sealed = sealing::seal_set(kind, id, set, key_row.as_ref(), self.sealer.as_ref());
+        self.note_held(kind, id, &written, sealed.held);
+        sealed.set
+    }
+
+    /// Without a write key, a value for a sealed field this device can't
+    /// open, whose stand-in is the one the row shows, is what a read gave
+    /// written back (a typed read-modify-write of the row; re-encoding may
+    /// add defaults, so it needn't equal the stand-in byte for byte). It
+    /// carries nothing new, and held and sealed later it would replace the
+    /// real value: it is left out. A new value (a new question's id) still
+    /// differs in its stand-in and waits for the key.
+    fn drop_unopened_write_backs(
+        &self,
+        kind: &str,
+        id: &str,
+        mut set: BTreeMap<String, Value>,
+        key_row: Option<&sealing::KeyRow>,
+    ) -> BTreeMap<String, Value> {
+        if sealing::can_write(key_row, self.sealer.as_ref()) {
             return set;
         }
-        let key_row = self.key_row(kind, id, &set);
-        sealing::seal_set(kind, id, set, key_row.as_ref(), self.sealer.as_ref())
+        let (Some(rule), Some(raw)) = (
+            cypher_e2e::fields::rule(kind),
+            self.overlay_row_raw(kind, id),
+        ) else {
+            return set;
+        };
+        let Some(opened) = sealing::open_row(
+            kind,
+            id,
+            &raw.fields,
+            &raw.clocks,
+            key_row,
+            self.sealer.as_ref(),
+        ) else {
+            return set;
+        };
+        for field in &opened.unopened {
+            let (Some(sealed), Some(value)) = (rule.sealed_field(field), set.get(field)) else {
+                continue;
+            };
+            let shown = opened.fields.get(field).cloned().unwrap_or(Value::Null);
+            if !value.is_null() && sealed.stand_in.of(value) == sealed.stand_in.of(&shown) {
+                tracing::debug!(
+                    kind,
+                    row = id,
+                    field,
+                    "e2e: a sealed field written back as read without its key is left out"
+                );
+                set.remove(field);
+            }
+        }
+        set
+    }
+
+    /// A write of `written` (sealed fields) to `kind/id` replaces what was
+    /// held for them; `held` is what of it waits for a key now.
+    fn note_held(
+        &mut self,
+        kind: &str,
+        id: &str,
+        written: &[String],
+        held: BTreeMap<String, Value>,
+    ) {
+        let row = (kind.to_string(), id.to_string());
+        if held.is_empty() && !self.held.contains_key(&row) {
+            return;
+        }
+        let raw = self.overlay_row_raw(kind, id);
+        let entry = self.held.entry(row.clone()).or_default();
+        for field in written {
+            entry.remove(field);
+        }
+        for (field, value) in held {
+            let clock = raw.as_ref().and_then(|raw| field_clock(raw, &field));
+            entry.insert(field, HeldValue { value, clock });
+        }
+        if entry.is_empty() {
+            self.held.remove(&row);
+        }
+    }
+
+    /// Write, sealed, the values held for want of a key (see
+    /// [`Self::seal_for_write`]) whose rows now have one. A held value
+    /// another device's write of the field has replaced since is dropped;
+    /// rows still without a key keep theirs. Returns the rows written.
+    pub fn write_held(&mut self) -> usize {
+        let rows: Vec<(String, String)> = self.held.keys().cloned().collect();
+        let mut written = 0;
+        for row in rows {
+            let (kind, id) = (row.0.as_str(), row.1.as_str());
+            let Some(raw) = self.overlay_row_raw(kind, id) else {
+                self.held.remove(&row);
+                continue;
+            };
+            let set: BTreeMap<String, Value> = self
+                .held
+                .get(&row)
+                .into_iter()
+                .flatten()
+                .filter(|(field, held)| field_clock(&raw, field) == held.clock)
+                .map(|(field, held)| (field.clone(), held.value.clone()))
+                .collect();
+            if set.is_empty() {
+                self.held.remove(&row);
+                continue;
+            }
+            let key_row = self.key_row(kind, id, &raw.fields);
+            if !sealing::can_write(key_row.as_ref(), self.sealer.as_ref()) {
+                continue;
+            }
+            let mut sealed = sealing::seal_set(
+                kind,
+                id,
+                set.clone(),
+                key_row.as_ref(),
+                self.sealer.as_ref(),
+            );
+            if !sealed.held.is_empty() {
+                continue;
+            }
+            // A session's subagent list is fitted to the record cap as its
+            // full writes are (`write_session`).
+            if kind == KIND_SESSIONS
+                && let Some(runs) = set
+                    .get("subagents")
+                    .and_then(|runs| serde_json::from_value::<Vec<SubagentRun>>(runs.clone()).ok())
+                && let (Ok(units), Ok(list)) = (json_units(&sealed.set), json_units(&runs))
+                && units > RECORD_MAX_BYTES
+            {
+                let fitted = fit_subagents(&runs, RECORD_MAX_BYTES.saturating_sub(units - list));
+                let mut set = set;
+                if let Ok(fitted) = serde_json::to_value(fitted) {
+                    set.insert("subagents".into(), fitted);
+                }
+                sealed = sealing::seal_set(kind, id, set, key_row.as_ref(), self.sealer.as_ref());
+            }
+            self.held.remove(&row);
+            self.write_raw(kind, id, OpKind::Update, sealed.set);
+            written += 1;
+        }
+        if written > 0 {
+            tracing::info!(rows = written, "e2e: sealed values held for a key written");
+        }
+        written
+    }
+
+    /// Start this replica's clock at `ms` (see [`HlcClock::starting_at`]).
+    #[cfg(test)]
+    pub(crate) fn set_clock_for_tests(&mut self, ms: i64) {
+        self.clock = self::core::HlcClock::starting_at(ms);
+    }
+
+    /// Whether any sealed value waits for a key.
+    pub fn has_held(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    /// The sealed fields of `kind/id` this device wrote but holds for want
+    /// of a key (see [`Self::write_held`]).
+    pub fn held_fields(&self, kind: &str, id: &str) -> Vec<String> {
+        self.held
+            .get(&(kind.to_string(), id.to_string()))
+            .map(|fields| fields.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// The sealed fields of `kind/id` this device can't open now: a read
+    /// gives their stand-ins, so a read-modify-write of the row would
+    /// replace the real values with them.
+    pub fn sealed_unopened(&self, kind: &str, id: &str) -> Vec<String> {
+        let Some(raw) = self.overlay_row_raw(kind, id) else {
+            return Vec::new();
+        };
+        let key_row = self.key_row(kind, id, &raw.fields);
+        sealing::open_row(
+            kind,
+            id,
+            &raw.fields,
+            &raw.clocks,
+            key_row.as_ref(),
+            self.sealer.as_ref(),
+        )
+        .map(|opened| opened.unopened)
+        .unwrap_or_default()
     }
 
     /// Seal again the encrypted rows whose plain fields hold a newer write
@@ -773,7 +991,7 @@ impl RegistryDoc {
         if set.is_empty() {
             return false;
         }
-        let sealed = sealing::seal_set(kind, id, set, key_row.as_ref(), self.sealer.as_ref());
+        let sealed = sealing::seal_set(kind, id, set, key_row.as_ref(), self.sealer.as_ref()).set;
         if sealed.keys().any(|field| field.ends_with("Sealed")) {
             self.write_raw(kind, id, OpKind::Update, sealed);
             return true;

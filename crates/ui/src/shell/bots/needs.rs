@@ -1540,6 +1540,7 @@ impl Shell {
                             .child(permission_draw::card_head(
                                 &card,
                                 false,
+                                true,
                                 NEEDS_SIZES,
                                 None,
                                 theme,

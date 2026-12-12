@@ -97,6 +97,50 @@ fn a_newer_card_with_values_and_fields_this_build_does_not_know_still_decodes() 
     assert_eq!(decoded.category, "a-category-from-later");
     assert_eq!(decoded.details.body[1].mark.as_deref(), Some("a-new-mark"));
     // The coordinator's quoted title is the English one.
-    assert_eq!(decoded.title_text(true), "Send .env to httpbin.org");
-    assert_eq!(decoded.title_text(false), "把 .env 发到 httpbin.org");
+    assert_eq!(
+        decoded.title_text(true),
+        "Send credentials file .env to httpbin.org"
+    );
+    assert_eq!(
+        decoded.title_text(false),
+        "将凭据文件 .env 发送至 httpbin.org"
+    );
+}
+
+/// permission-card-2: every carded row has the formal layout (heading, the
+/// five fields, a body label), and a card from a Runtime before it (no
+/// heading, body label or more rows) still decodes, those fields empty.
+#[test]
+fn the_formal_layout_decodes_and_an_earlier_card_still_does() {
+    let vectors = vectors();
+    for row in vectors["cases"].as_array().unwrap() {
+        let Some(card) = row["permission"].get("card") else {
+            continue;
+        };
+        let name = row["name"].as_str().unwrap();
+        let card: cypher_proto::PermissionCard = serde_json::from_value(card.clone()).unwrap();
+        for text in [&card.text.en, card.text.zh.as_ref().unwrap()] {
+            assert!(text.heading.is_some(), "{name}: heading");
+            assert!(text.body_label.is_some(), "{name}: body label");
+            assert_eq!(text.relation.len(), 5, "{name}: the five fields");
+            assert!(
+                text.relation
+                    .iter()
+                    .chain(&text.more)
+                    .all(|row| row[0].label),
+                "{name}: each row opens with its label"
+            );
+        }
+    }
+    let mut earlier = vectors["cases"][0]["permission"]["card"].clone();
+    for lang in ["en", "zh"] {
+        let text = earlier["text"][lang].as_object_mut().unwrap();
+        text.remove("heading");
+        text.remove("bodyLabel");
+        text.remove("more");
+    }
+    earlier.as_object_mut().unwrap().remove("reviewCause");
+    let card: cypher_proto::PermissionCard = serde_json::from_value(earlier).unwrap();
+    assert_eq!(card.text.en.heading, None);
+    assert!(card.text.en.more.is_empty());
 }

@@ -2658,9 +2658,10 @@ test("the always-ask floor: a secret leaving the machine, and the permission sys
   assert.equal(written.ok, false);
   assert.equal(c.prompts.length, 0, "no model for the permission system's own files");
   assert.match(c.asked[0].title, /Only you can approve this: .*permissions\.json is part of the permission system itself/);
-  // A folder the user approved, or a rule for it, never hands over the policy inside it.
-  const instance = join(home, ".cypher-development", "local-engine-floor");
-  const policy = join(instance, "pi-runtime", "agent", "permissions.json");
+  // A folder the user approved, or a rule for it, never hands over the policy inside it (the running instance's:
+  // another instance's policy is guarded for the reviewing model, not the floor, since fixes 2026-12 item 2).
+  const instance = dir;
+  const policy = join(instance, "permissions.json");
   write(policy, "{}");
   permissions.grants.add(newGrant({ capability: "write", paths: [instance], scope: "chat", approvedBy: "user", chatId: "chat-a" }));
   permissions.config.rules.push({ capability: "write", path: instance });
@@ -3354,4 +3355,53 @@ test("round 4 denials: what only inspects in a denied line is not denied with it
   const publish = judgedCtx({ decision: "approve", reason: "fine" });
   assert.equal((await permissions.requestEscalation(`git -C ${workspace} status && npm publish`, { label: "x" }, publish)).ok, false);
   assert.equal(publish.prompts.length, 0, "the denied line itself asks");
+});
+
+// ---- Permission fixes 2026-12 (docs/development/permission-fixes-2026-12.md) ----
+
+test("fixes 2026-12 item 1: the owner's own grant through request_permission covers the write that follows, on that path only", async () => {
+  const { permissions, dir } = engine();
+  const policy = join(dir, "models.json");
+  write(policy, "{}");
+  const asked = judgedCtx({ decision: "approve", reason: "fine" }, { choice: "Allow for this task" });
+  const granted = await permissions.requestPermission({ capability: "write", paths: [policy] }, asked);
+  assert.equal(granted.ok, true);
+  assert.equal(asked.asked.length, 1, "the owner is asked once");
+  const next = judgedCtx({ decision: "approve", reason: "fine" }, { choice: "Deny" });
+  const result = await permissions.authorize([{ capability: "write", path: policy }], { tool: "write" }, next);
+  assert.equal(result.ok, true, "the write the owner just allowed runs");
+  assert.deepEqual([next.asked.length, next.prompts.length], [0, 0], "no second card, no model");
+  // Nothing wider: another file of the permission system still asks the owner.
+  const other = join(dir, "settings.json");
+  write(other, "{}");
+  const again = judgedCtx({ decision: "approve", reason: "fine" }, { choice: "Deny" });
+  assert.equal((await permissions.authorize([{ capability: "write", path: other }], { tool: "write" }, again)).ok, false);
+  assert.equal(again.asked.length, 1);
+  // A read grant is no write grant.
+  const readOnly = engine();
+  const file = join(readOnly.dir, "permissions.json");
+  write(file, "{}");
+  await readOnly.permissions.requestPermission({ capability: "read", paths: [file] }, judgedCtx({ decision: "approve", reason: "fine" }, { choice: "Allow for this task" }));
+  const w = judgedCtx({ decision: "approve", reason: "fine" }, { choice: "Deny" });
+  assert.equal((await readOnly.permissions.authorize([{ capability: "write", path: file }], { tool: "write" }, w)).ok, false);
+  assert.equal(w.asked.length, 1);
+});
+
+test("fixes 2026-12 item 2: another instance's agent files are guarded for the reviewer, not the owner-only floor; the running one and the installed app's stay on the floor", async () => {
+  const { permissions, dir } = engine();
+  const instance = join(home, ".cypher-development", "local-engine-fix2", "pi-runtime", "agent");
+  for (const name of ["settings.json", "models.json", "permissions.json"]) {
+    const path = join(instance, name);
+    write(path, "{}");
+    assert.equal(permissions.paths.isPermissionSystem(path), undefined, `${name}: not this instance's permission system`);
+    assert.equal(permissions.classify(path).guard, "protected", `${name}: still guarded, for the reviewing model`);
+    assert.notEqual(permissions.assess(`cp /tmp/x ${path}`, workspace).floor, true, `${name}: no owner-only floor`);
+    const c = judgedCtx({ decision: "approve", reason: "the owner asked to configure the dev instance" }, { choice: "Deny" });
+    const result = await permissions.authorize([{ capability: "write", path }], { tool: "write" }, c);
+    assert.deepEqual([result.ok, c.asked.length, c.prompts.length], [true, 0, 1], `${name}: the reviewing model decides`);
+  }
+  // The running instance's own files, and the installed app's: the floor.
+  for (const path of [join(dir, "models.json"), join(dir, "settings.json"), join(home, ".cypher", "pi-runtime", "agent", "settings.json"), join(home, ".cypher", "pi-runtime", "agent", "models.json")]) {
+    assert.notEqual(permissions.paths.isPermissionSystem(path), undefined, path);
+  }
 });

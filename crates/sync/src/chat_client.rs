@@ -46,6 +46,13 @@ const PROBE_DEADLINE: Duration = Duration::from_secs(10);
 const PUSH_ACK_DEADLINE: Duration = Duration::from_secs(30);
 const BACKOFF_BASE: Duration = Duration::from_millis(250);
 const BACKOFF_CAP: Duration = Duration::from_secs(30);
+/// A joined session must stay up this long before its end resets the dial
+/// backoff. A session that dies right after joining (a fault that repeats
+/// on every join) otherwise redialed every [`BACKOFF_BASE`] forever.
+const HEALTHY_SESSION: Duration = Duration::from_secs(30);
+/// First retry of an ACK whose local write failed; doubles per failure up to
+/// [`BACKOFF_CAP`].
+const ACK_RETRY_BASE: Duration = Duration::from_secs(1);
 /// Quiet-room probe cadence default (matches the registry's fleet math).
 const PROBE_QUIET_DEFAULT: Duration = Duration::from_secs(900);
 /// A checkpoint fetch that hasn't finished by now is treated as a dead link
@@ -147,6 +154,14 @@ pub trait ChatDocSink: Send + Sync + 'static {
     fn update_outbox(&self, _batch_id: &str, _bytes: &[u8]) -> Result<(), String> {
         Ok(())
     }
+    /// The lease registry and key of this document's outbox, when the sink
+    /// keeps one. The client takes the lease before [`Self::load_outbox`]
+    /// and holds it until every task of it has stopped, so a second client
+    /// for the same document (a room switch, a reopened handle) waits for
+    /// the first instead of racing it over the same rows.
+    fn outbox_owner(&self) -> Option<(Arc<crate::OutboxLeases>, String)> {
+        None
+    }
     /// One payload carrying exactly the ops of `older` followed by `newer`,
     /// or `None` to keep them as separate batches. The default can only merge
     /// self-contained updates; a sink backed by the live doc should re-export
@@ -155,8 +170,10 @@ pub trait ChatDocSink: Send + Sync + 'static {
         merge_loro_updates(&[older.to_vec(), newer.to_vec()])
     }
     /// Persist the current document/cursor BEFORE retiring this exact batch.
-    /// A failed commit leaves it pending for retry on either transport.
-    fn acknowledge_outbox(&self, _batch_id: &str, cursor: u64) -> Result<(), String> {
+    /// A batch the outbox no longer holds for this document is retired
+    /// already: that is success, not an error. See [`AckError`] for what a
+    /// failure does.
+    fn acknowledge_outbox(&self, _batch_id: &str, cursor: u64) -> Result<(), AckError> {
         self.advance_cursor(cursor);
         Ok(())
     }
@@ -172,6 +189,51 @@ pub trait ChatDocSink: Send + Sync + 'static {
     fn contains_frontier(&self, frontier: &[u8]) -> bool;
     /// An own-write ack advanced the cursor with no content change.
     fn advance_cursor(&self, cursor: u64);
+}
+
+/// Why [`ChatDocSink::acknowledge_outbox`] could not retire a batch.
+///
+/// Either way the room has the batch (that is what its ACK says), so the
+/// client's cursor moves on and the session continues: a retire failure
+/// never stops a chat from applying rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AckError {
+    /// The local write failed (disk). The batch stays queued and is pushed
+    /// again on a bounded backoff; the room dedupes the replay.
+    Retry(String),
+    /// The batch id is queued under another document. Nothing was written
+    /// and that row is kept; the batch leaves this client's queue.
+    Foreign(String),
+}
+
+impl std::fmt::Display for AckError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Retry(reason) => write!(f, "{reason}"),
+            Self::Foreign(reason) => write!(f, "{reason}"),
+        }
+    }
+}
+
+impl From<String> for AckError {
+    fn from(reason: String) -> Self {
+        Self::Retry(reason)
+    }
+}
+
+impl From<&str> for AckError {
+    fn from(reason: &str) -> Self {
+        Self::Retry(reason.to_string())
+    }
+}
+
+impl From<crate::StoreError> for AckError {
+    fn from(err: crate::StoreError) -> Self {
+        match err {
+            crate::StoreError::ForeignBatch { .. } => Self::Foreign(err.to_string()),
+            other => Self::Retry(other.to_string()),
+        }
+    }
 }
 
 /// `GET /chat2/{chatId}/checkpoint` over HTTP. Implementations should resume
@@ -457,6 +519,9 @@ struct Shared {
     gap_repair: bool,
     flush_at: Option<tokio::time::Instant>,
     force_flush: bool,
+    /// The wait before the next retry of an ACK whose local write failed
+    /// (zero: none failed since the last success).
+    ack_retry: Duration,
 }
 
 impl Shared {
@@ -487,8 +552,16 @@ impl Shared {
 }
 
 /// Retire `batch_id` after the server acknowledged it at `seq`, persisting
-/// the cursor through the sink FIRST (a failed persist leaves the batch
-/// pending for retry on either transport).
+/// the cursor through the sink FIRST.
+///
+/// The ACK proves the room holds the batch, so the in-memory cursor moves
+/// whatever the sink says: the batch's ops are in the local document (it
+/// produced them), and a cursor held back by a local write failure only
+/// replayed the same failure on every redial — the 0.4.12 wedge. On
+/// [`AckError::Retry`] the batch stays queued (its outbox row is the
+/// replay evidence) and is pushed again after a bounded backoff; on
+/// [`AckError::Foreign`] it leaves the queue. Returning an error never asks
+/// the caller to end the session.
 ///
 /// The sink runs with `shared` UNLOCKED. The engine's sink exports the Loro
 /// document to persist it, and a Loro export runs the doc's commit hooks
@@ -504,17 +577,17 @@ fn acknowledge_durable(
     sink: &dyn ChatDocSink,
     batch_id: &str,
     seq: u64,
-) -> Result<(), String> {
+) -> Result<(), AckFailure> {
     let cursor = {
         let shared = lock(shared);
         let Some(push) = shared.pending.iter().find(|p| p.batch_id == batch_id) else {
             return Ok(());
         };
         if !push.persisted || !push.sent {
-            return Err("ACK for an unsent/unpersisted batch".into());
+            return Err(AckFailure::Protocol("ACK for an unsent/unpersisted batch"));
         }
         if seq == 0 {
-            return Err("invalid ACK sequence".into());
+            return Err(AckFailure::Protocol("invalid ACK sequence"));
         }
         if seq <= shared.cursor.saturating_add(1) {
             shared.cursor.max(seq)
@@ -522,14 +595,60 @@ fn acknowledge_durable(
             shared.cursor
         }
     };
-    sink.acknowledge_outbox(batch_id, cursor)?;
+    let result = sink.acknowledge_outbox(batch_id, cursor);
     let mut shared = lock(shared);
     shared.gap_repair |= seq > shared.cursor.saturating_add(1);
     if seq <= shared.cursor.saturating_add(1) {
         shared.cursor = shared.cursor.max(seq);
     }
-    shared.acknowledge(batch_id);
-    Ok(())
+    match result {
+        Ok(()) => {
+            shared.ack_retry = Duration::ZERO;
+            shared.acknowledge(batch_id);
+            Ok(())
+        }
+        Err(err @ AckError::Foreign(_)) => {
+            shared.acknowledge(batch_id);
+            Err(AckFailure::Sink(err))
+        }
+        Err(err @ AckError::Retry(_)) => {
+            // Keep it queued; the head goes out again after the backoff.
+            if shared
+                .in_flight
+                .as_ref()
+                .is_some_and(|(id, _)| id == batch_id)
+            {
+                shared.in_flight = None;
+            }
+            let wait = if shared.ack_retry.is_zero() {
+                ACK_RETRY_BASE
+            } else {
+                (shared.ack_retry * 2).min(BACKOFF_CAP)
+            };
+            shared.ack_retry = wait;
+            shared.retry_at = Some(tokio::time::Instant::now() + wait);
+            Err(AckFailure::Sink(err))
+        }
+    }
+}
+
+/// Why [`acknowledge_durable`] did not retire a batch cleanly.
+#[derive(Debug)]
+pub(crate) enum AckFailure {
+    /// The ACK itself makes no sense for this client's queue.
+    Protocol(&'static str),
+    /// The sink could not retire it (see [`AckError`]); the cursor moved
+    /// anyway and the session goes on.
+    Sink(AckError),
+}
+
+impl std::fmt::Display for AckFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Protocol(reason) => write!(f, "{reason}"),
+            Self::Sink(err) => write!(f, "{err}"),
+        }
+    }
 }
 
 /// `cypher sync` surface (plan: cursor / headSeq / floorLag / pendingPushes).
@@ -755,6 +874,22 @@ impl ChatClient {
         let (probe_tx, probe_rx) = mpsc::channel(1);
         let (redial_tx, redial_rx) = mpsc::channel(1);
         let (sync_tx, sync_rx) = mpsc::channel(1);
+        // One live client per document's outbox: wait for a previous client
+        // of this document (and every task of it) to stop BEFORE loading
+        // the queue it was pushing and retiring.
+        let lease = match sink.outbox_owner() {
+            Some((leases, doc_id)) => Some(Arc::new(match leases.try_acquire(&doc_id) {
+                Some(lease) => lease,
+                None => {
+                    tracing::info!(
+                        doc = %doc_id,
+                        "chat2: waiting for this chat's previous client to stop before taking its outbox"
+                    );
+                    leases.acquire(&doc_id).await
+                }
+            })),
+            None => None,
+        };
         let mut restored = Shared {
             cursor: initial_cursor,
             ..Shared::default()
@@ -800,6 +935,7 @@ impl ChatClient {
             hedge: crate::hedge::Hedge::default(),
             stalled: false,
             cipher,
+            lease,
         };
         let task = tokio::spawn(actor.run(ready_tx));
 

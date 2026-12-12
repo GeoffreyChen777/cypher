@@ -47,6 +47,22 @@ pub(super) struct Actor {
     pub(super) stalled: bool,
     /// The encrypted chat's sealing hook; `None` in a plaintext room.
     pub(super) cipher: Option<Arc<RoomCipher>>,
+    /// This client's hold on its document's outbox. The actor and every
+    /// HTTPS cycle it spawns keep a clone, so the next client of the same
+    /// document loads the outbox only once all of them have stopped.
+    pub(super) lease: Option<Arc<crate::OutboxLease>>,
+}
+
+/// Resolves once the client is shut down or dropped (its sender gone).
+async fn stopped(mut shutdown: watch::Receiver<bool>) {
+    loop {
+        if *shutdown.borrow_and_update() {
+            return;
+        }
+        if shutdown.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 /// What the HTTPS path needs to seal and open an encrypted chat's frames.
@@ -123,8 +139,12 @@ enum SessionEnd {
 /// How a backoff wait ended.
 enum Waited {
     Elapsed,
-    /// System wake or a sibling dial succeeded: redial NOW on fresh backoff.
+    /// System wake: redial NOW on fresh backoff.
     Woke,
+    /// A sibling socket dialed after this one failed to: the network is
+    /// back, so redial now, but on the backoff this client has earned — a
+    /// sibling's success says nothing about why THIS room's session ends.
+    Online,
     /// A local write requested HTTPS sync while the socket was offline.
     Nudge,
     Shutdown,
@@ -191,11 +211,16 @@ impl Actor {
                     }
                     tracing::warn!(error = %err, "chat2 dial failed; backing off");
                     self.hedged_sync();
-                    match self.wait_backoff(&mut wake, &mut online, backoff).await {
+                    match self
+                        .wait_backoff(&mut wake, &mut online, backoff, true)
+                        .await
+                    {
                         Waited::Shutdown => return,
                         Waited::Nudge => self.hedged_sync(),
                         Waited::Woke => backoff = BACKOFF_BASE,
-                        Waited::Elapsed => backoff = (backoff * 2).min(BACKOFF_CAP),
+                        Waited::Online | Waited::Elapsed => {
+                            backoff = (backoff * 2).min(BACKOFF_CAP)
+                        }
                     }
                     continue;
                 }
@@ -206,16 +231,22 @@ impl Actor {
                     }
                     tracing::warn!("chat2 dial timed out; backing off");
                     self.hedged_sync();
-                    match self.wait_backoff(&mut wake, &mut online, backoff).await {
+                    match self
+                        .wait_backoff(&mut wake, &mut online, backoff, true)
+                        .await
+                    {
                         Waited::Shutdown => return,
                         Waited::Nudge => self.hedged_sync(),
                         Waited::Woke => backoff = BACKOFF_BASE,
-                        Waited::Elapsed => backoff = (backoff * 2).min(BACKOFF_CAP),
+                        Waited::Online | Waited::Elapsed => {
+                            backoff = (backoff * 2).min(BACKOFF_CAP)
+                        }
                     }
                     continue;
                 }
             };
 
+            let session_started = tokio::time::Instant::now();
             match self.run_session(pipe, &mut ready).await {
                 SessionEnd::Stop => {
                     if let Some(preview) = self.sink.preview() {
@@ -242,7 +273,11 @@ impl Actor {
                         return;
                     }
                     let stalled = std::mem::take(&mut self.stalled);
-                    if joined {
+                    // Only a session that stayed up resets the backoff. One
+                    // that ends right after every join (a fault that repeats
+                    // per session) otherwise redialed every 250 ms forever —
+                    // the 0.4.12 ACK wedge ran at ~2/s exactly so.
+                    if joined && session_started.elapsed() >= HEALTHY_SESSION {
                         backoff = BACKOFF_BASE;
                     }
                     if joined && !stalled {
@@ -254,11 +289,16 @@ impl Actor {
                         // whose socket stalled recovers over HTTPS at once.
                         self.hedged_sync();
                     }
-                    match self.wait_backoff(&mut wake, &mut online, backoff).await {
+                    match self
+                        .wait_backoff(&mut wake, &mut online, backoff, !joined)
+                        .await
+                    {
                         Waited::Shutdown => return,
                         Waited::Nudge => self.hedged_sync(),
                         Waited::Woke => backoff = BACKOFF_BASE,
-                        Waited::Elapsed => backoff = (backoff * 2).min(BACKOFF_CAP),
+                        Waited::Online | Waited::Elapsed => {
+                            backoff = (backoff * 2).min(BACKOFF_CAP)
+                        }
                     }
                 }
             }
@@ -310,13 +350,20 @@ impl Actor {
         let cipher = self.cipher.clone();
         let device = self.device_id.clone();
         let flags = self.flags.clone();
+        // The cycle is part of this client: it stops when the client is shut
+        // down or dropped, and holds the outbox lease while it runs. In
+        // 0.4.12 a cycle outlived its dropped client and retired the rows a
+        // room switch's new client had just loaded.
+        let shutdown = self.shutdown.clone();
+        let lease = self.lease.clone();
         tokio::spawn(async move {
+            let _lease = lease;
             let sealing = cipher.as_deref().map(|cipher| Sealing {
                 cipher,
                 device: &device,
                 flags: &flags,
             });
-            let result = tokio::time::timeout(
+            let cycle = tokio::time::timeout(
                 http_timeout,
                 http_sync_once_with(
                     transport.as_ref(),
@@ -327,10 +374,14 @@ impl Actor {
                     sealing.as_ref(),
                     &flags,
                 ),
-            )
-            .await
-            .map_err(|_| SyncError::Protocol("chat HTTPS sync timed out".into()))
-            .and_then(|result| result);
+            );
+            let result = tokio::select! {
+                result = cycle => result,
+                _ = stopped(shutdown) => return,
+            };
+            let result = result
+                .map_err(|_| SyncError::Protocol("chat HTTPS sync timed out".into()))
+                .and_then(|result| result);
             let more_pending = result.is_ok() && !lock(&shared).pending.is_empty();
             if let Err(err) = result {
                 tracing::debug!(error = %err, "chat2 HTTPS sync failed; WS/retry will continue");
@@ -342,13 +393,17 @@ impl Actor {
         });
     }
 
-    /// Sleep out one backoff, cut short by system wake, a sibling dial
-    /// success, or shutdown.
+    /// Sleep out one backoff, cut short by system wake, shutdown, or — only
+    /// when this client's own dial failed (`dial_failed`) — a sibling dial
+    /// success. A session that joined and then ended did not fail for lack
+    /// of network, so another socket's dial is no reason to redial it: in
+    /// 0.4.12 every wedged chat's 2/s redials woke every waiting client.
     async fn wait_backoff(
         &mut self,
         wake: &mut tokio::sync::broadcast::Receiver<()>,
         online: &mut tokio::sync::broadcast::Receiver<()>,
         wait: Duration,
+        dial_failed: bool,
     ) -> Waited {
         // Drain stale events: only wakes/successes DURING this wait count,
         // or our own last dial would cut every wait to zero.
@@ -357,7 +412,7 @@ impl Actor {
         tokio::select! {
             _ = tokio::time::sleep(wait) => Waited::Elapsed,
             _ = wake.recv() => Waited::Woke,
-            _ = online.recv() => Waited::Woke,
+            _ = online.recv(), if dial_failed => Waited::Online,
             _ = self.nudge_rx.recv() => Waited::Nudge,
             _ = self.http_sync_rx.recv() => Waited::Nudge,
             _ = self.shutdown.changed() => {
@@ -1028,11 +1083,24 @@ impl Actor {
                 let Ok(ack) = serde_json::from_value::<wire::AckHeader>(frame.header) else {
                     return false;
                 };
-                if let Err(err) =
-                    acknowledge_durable(&self.shared, self.sink.as_ref(), &ack.batch_id, ack.seq)
+                match acknowledge_durable(&self.shared, self.sink.as_ref(), &ack.batch_id, ack.seq)
                 {
-                    tracing::error!(error = %err, "chat2: ACK persistence failed; retaining batch");
-                    return false;
+                    Ok(()) => {}
+                    Err(AckFailure::Protocol(reason)) => {
+                        tracing::error!(reason, "chat2: ACK does not fit the queue; redialing");
+                        return false;
+                    }
+                    // The room has the batch and the cursor moved: the
+                    // session goes on (no redial — a redial only replayed
+                    // the same failure, forever, in 0.4.12).
+                    Err(AckFailure::Sink(err @ AckError::Retry(_))) => {
+                        tracing::warn!(error = %err, batch_id = %ack.batch_id,
+                            "chat2: ACK not stored locally; batch kept for a retry");
+                    }
+                    Err(AckFailure::Sink(err @ AckError::Foreign(_))) => {
+                        tracing::error!(error = %err, batch_id = %ack.batch_id,
+                            "chat2: ACK names a batch of another document; dropped from this queue, its row kept");
+                    }
                 }
                 let _ = self.events.send(ChatEvent::Applied);
             }
@@ -1157,7 +1225,9 @@ pub(super) async fn http_sync_once_with(
 ) -> Result<(), SyncError> {
     // POST pending rows first. A successful ACK retires only that batch; its
     // sequence number is not allowed to jump the receive cursor over
-    // interleaved remote rows (the Chat2 P0 invariant).
+    // interleaved remote rows (the Chat2 P0 invariant). A batch whose ACK
+    // could not be stored stops the pushes (order), never the pull: the
+    // rows still come in, and the cycle then reports the failure.
     let pending: Vec<(String, Vec<u8>)> = {
         let mut shared = lock(shared);
         for push in shared.pending.iter_mut() {
@@ -1174,6 +1244,7 @@ pub(super) async fn http_sync_once_with(
             .map(|push| (push.batch_id.clone(), push.bytes.clone()))
             .collect()
     };
+    let mut retire_failed: Option<SyncError> = None;
     for (batch_id, bytes) in pending {
         let bytes = match sealing {
             None => bytes,
@@ -1192,7 +1263,22 @@ pub(super) async fn http_sync_once_with(
             if ack_batch != batch_id {
                 return Err(SyncError::Protocol("chat push ack batchId mismatch".into()));
             }
-            acknowledge_durable(shared, sink, ack_batch, seq).map_err(SyncError::Protocol)?;
+            match acknowledge_durable(shared, sink, ack_batch, seq) {
+                Ok(()) => {}
+                Err(AckFailure::Protocol(reason)) => {
+                    return Err(SyncError::Protocol(reason.into()));
+                }
+                Err(AckFailure::Sink(err @ AckError::Foreign(_))) => {
+                    tracing::error!(error = %err, batch_id = %ack_batch,
+                        "chat2: ACK names a batch of another document; dropped from this queue, its row kept");
+                }
+                Err(AckFailure::Sink(err @ AckError::Retry(_))) => {
+                    tracing::warn!(error = %err, batch_id = %ack_batch,
+                        "chat2: ACK not stored locally; batch kept for a retry");
+                    retire_failed = Some(SyncError::Protocol(err.to_string()));
+                    break;
+                }
+            }
         } else {
             return Err(SyncError::Protocol("chat push ack missing seq".into()));
         }
@@ -1327,5 +1413,8 @@ pub(super) async fn http_sync_once_with(
     if applied {
         let _ = events.send(ChatEvent::Applied);
     }
-    Ok(())
+    match retire_failed {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }

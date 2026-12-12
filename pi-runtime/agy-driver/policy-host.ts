@@ -223,7 +223,8 @@ export class AgyPolicy extends ClaudePolicy {
   declare readonly init: AgyHostInit;
 
   constructor(init: AgyHostInit) {
-    super(init);
+    // The card's "Requested by" names this runtime, not the Claude adapter it reuses.
+    super({ runtime: "Antigravity", ...init });
   }
 
   /**

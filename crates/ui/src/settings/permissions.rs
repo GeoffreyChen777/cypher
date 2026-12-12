@@ -625,9 +625,15 @@ impl PermissionsPage {
             };
             (
                 "Permission control is on",
-                format!(
-                    "Shell commands run in {mechanism}. Each chat's level is set with /permissions in the composer."
-                ),
+                match status.reviewer.as_deref() {
+                    // No working reviewing model (fixes 2026-12, item 3): what the Runtime last found.
+                    Some(problem) => format!(
+                        "Shell commands run in {mechanism}. Each chat's level is set with /permissions in the composer. {problem}"
+                    ),
+                    None => format!(
+                        "Shell commands run in {mechanism}. Each chat's level is set with /permissions in the composer."
+                    ),
+                },
                 None,
             )
         };

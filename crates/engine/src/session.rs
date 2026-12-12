@@ -4,8 +4,10 @@
 pub mod context_recovery;
 pub(crate) mod engine;
 pub mod forks;
+pub(crate) mod helper_model;
 pub mod journal;
 pub mod migrations;
+pub mod model_service;
 pub mod native;
 pub(crate) mod progress;
 pub(crate) mod scratch;

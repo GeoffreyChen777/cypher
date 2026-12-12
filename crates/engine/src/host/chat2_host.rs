@@ -12,8 +12,8 @@
 use std::sync::Arc;
 
 use cypher_doc::SessionDoc;
-use cypher_sync::chat_client::{ChatDocSink, ChatTransport, CheckpointFetcher};
-use cypher_sync::{DocsStore, SyncError};
+use cypher_sync::chat_client::{AckError, ChatDocSink, ChatTransport, CheckpointFetcher};
+use cypher_sync::{DocsStore, OutboxLeases, SyncError};
 use futures::future::BoxFuture;
 
 use crate::host::doc_host::{DocPersister, EdgeConfig};
@@ -83,6 +83,12 @@ impl EngineChatSink {
 }
 
 impl ChatDocSink for EngineChatSink {
+    /// One live client per chat's outbox, per store: a room switch or a
+    /// reopened handle waits for the previous client to stop.
+    fn outbox_owner(&self) -> Option<(Arc<OutboxLeases>, String)> {
+        Some((self.store.outbox_leases().clone(), self.chat_id.clone()))
+    }
+
     fn load_outbox(&self) -> Result<Vec<(String, Vec<u8>)>, String> {
         let batches = self
             .store
@@ -114,12 +120,15 @@ impl ChatDocSink for EngineChatSink {
         cypher_sync::chat_client::coalesce_from_doc(doc.doc(), older, newer)
     }
 
-    fn acknowledge_outbox(&self, batch_id: &str, cursor: u64) -> Result<(), String> {
-        let doc = self.doc.upgrade().ok_or("doc evicted")?;
+    fn acknowledge_outbox(&self, batch_id: &str, cursor: u64) -> Result<(), AckError> {
+        let doc = self
+            .doc
+            .upgrade()
+            .ok_or_else(|| AckError::Retry("doc evicted".into()))?;
         self.persister
             .acknowledge(doc.doc(), batch_id, cursor)
             .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(AckError::from)
     }
     fn preview(&self) -> Option<Arc<cypher_sync::preview_link::PreviewLink>> {
         self.preview.clone()

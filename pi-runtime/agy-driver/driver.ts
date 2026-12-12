@@ -442,6 +442,8 @@ export class Driver {
       artifactDir: () => this.artifactDir(),
       ...(Array.isArray(config.tools) ? { only: config.tools } : {}),
       cypherTools: () => this.tools.map((tool) => tool.name),
+      // The card's "Requested by": Antigravity (AgyPolicy) and the chat's model.
+      model: () => this.config?.model || undefined,
       ...(this.deps.agent ? { agent: this.deps.agent } : {}),
     });
     this.mapper = new AgyMapper({ mint: this.deps.mint ?? (() => randomUUID()), servers: this.ownerServers, permissionOf: (id) => this.policy!.permissionOf(id) as never });

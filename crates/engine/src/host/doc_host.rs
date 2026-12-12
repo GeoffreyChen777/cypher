@@ -922,6 +922,9 @@ impl DocHost {
         // holds the handle.
         if let Some(handle) = &removed {
             lock(&handle.room_slot).take();
+            // The chat is gone; its client must not hold the outbox for a
+            // racing writer's orphaned doc.
+            lock(&handle.chat2).take();
         }
         drop(removed);
         if let Err(err) = self.inner.store.delete_snapshot(chat_id) {

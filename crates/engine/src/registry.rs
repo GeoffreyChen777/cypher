@@ -213,6 +213,9 @@ pub struct HarnessRegistry {
     /// The Antigravity harness, when this host has a Runtime: its slot's
     /// instance, kept typed for Settings (status, sign-in, plugin).
     agy: Mutex<Option<Arc<cypher_harness::agy::AgyHarness>>>,
+    /// The background model service of helper completions (progress
+    /// readings, titles, summaries); `None` without a Runtime.
+    model_service: Mutex<Option<crate::session::model_service::ModelService>>,
 }
 
 /// Ids whose slot is never listed nor offered (see the module docs).
@@ -237,7 +240,18 @@ impl HarnessRegistry {
             prefs: Mutex::new(HarnessPrefsFile::default()),
             prefs_path: Mutex::new(None),
             agy: Mutex::new(None),
+            model_service: Mutex::new(None),
         }
+    }
+
+    /// Serve helper completions from `service` ([`crate::session::helper_model`]).
+    pub fn set_model_service(&self, service: crate::session::model_service::ModelService) {
+        *lock(&self.model_service) = Some(service);
+    }
+
+    /// The background model service, when this registry has one.
+    pub fn model_service(&self) -> Option<crate::session::model_service::ModelService> {
+        lock(&self.model_service).clone()
     }
 
     /// Install the Antigravity harness in its hidden slot.
@@ -606,6 +620,9 @@ pub fn default_registry_with_bridge_and_runtime(
     if let Some(runtime) = &runtime {
         register_claude(&registry, runtime, engine_socket.clone());
         register_agy(&registry, runtime, engine_socket.clone());
+        registry.set_model_service(crate::session::model_service::ModelService::for_runtime(
+            runtime,
+        ));
     }
     if let Some(url) = engine_socket {
         // Re-arm the plain Pi slot IN PLACE with a bridge-aware PiHarness:

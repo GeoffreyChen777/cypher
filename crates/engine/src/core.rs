@@ -463,13 +463,35 @@ impl EngineCore {
                 });
             }
         }));
+        // Boot recovery ran before the sealer: what it wrote to encrypted
+        // rows without a key was held (`set_sealer` wrote it where a key
+        // opens), and rows it couldn't read were left; finish those now.
+        self.sessions.recover_orphaned_subagents_held();
         // The registry replica flags shipped clients' plain writes over
         // sealed fields as it reads them; seal them again after each change.
+        // A key that opens late (a key sync, a row's key arriving with the
+        // registry) writes what was held for it.
         let workspace = self.workspace.clone();
+        let sessions = self.sessions.clone();
         let mut chats = self.workspace.watch_chats();
+        let mut keys = keyring.watch();
         let task = tokio::spawn(async move {
-            while chats.changed().await.is_ok() {
+            loop {
+                tokio::select! {
+                    changed = chats.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    changed = keys.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                }
                 workspace.reseal_due();
+                workspace.write_held();
+                sessions.recover_orphaned_subagents_held();
             }
         });
         if let Some(previous) = lock(&self.e2e_reseal).replace(task) {

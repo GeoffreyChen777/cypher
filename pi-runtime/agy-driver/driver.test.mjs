@@ -906,6 +906,11 @@ for (const label of ["Deny", "Allow once"]) {
     await h.send(`tool write_file ${JSON.stringify({ Path: join(elsewhere, "hi.txt"), Content: "hi\n" })}\nsay next step`);
     const ask = await h.until((line) => line.type === "policyAsk", "policyAsk");
     assert.equal(ask.questions[0].permission.kind, "access");
+    // The formal card's "Requested by" (card.ts FIELD_LABELS) names this runtime, not the Claude adapter it reuses.
+    const card = ask.questions[0].permission.card;
+    assert.equal(card.text.en.relation[0][0].text, "Requested by: ");
+    assert.match(card.text.en.relation[0][1].text, /^Antigravity( · \S+)?$/);
+    assert.equal(card.text.en.heading, "Permission request");
     await h.answer(ask.requestId, label);
     await h.done();
     assert.deepEqual(hookDecisions(h), [label === "Deny" ? "deny" : "auto_approve"]);

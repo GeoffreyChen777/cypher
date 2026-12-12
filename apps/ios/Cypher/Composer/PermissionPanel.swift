@@ -291,8 +291,10 @@ struct PermissionPanel: View {
     private var warns: Bool { card.map { $0.tone == .warning } ?? request.serious }
 
     private func cardSections(_ card: PermissionCardModel, showsTitle: Bool) -> some View {
+        // The panel's own header says "Permission request"; the embedded
+        // (Needs you) card's header line says it instead.
         PermissionCardSections(
-            model: card, showsTitle: showsTitle, sans: { sans($0, weight: $1) },
+            model: card, showsTitle: showsTitle, showsHeading: !showsTitle, sans: { sans($0, weight: $1) },
             plate: { view in
                 AnyView(view.plate(style, padding: 10, panelRadius: Theme.panelRadius, panelFill: whiteAlpha(0.04)))
             })

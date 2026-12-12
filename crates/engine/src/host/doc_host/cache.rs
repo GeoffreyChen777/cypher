@@ -92,6 +92,11 @@ impl DocHost {
                 // Its room slot goes back now: the next look at the budget
                 // (this pass's, a waiting join's) sees it free.
                 lock(&handle.room_slot).take();
+                // And its client stops with it: a holder may keep the
+                // evicted handle alive, and a reopen's client waits for the
+                // chat's outbox until this one is gone (one client per
+                // outbox, `OutboxLeases`).
+                lock(&handle.chat2).take();
                 // Final flush outside the map lock; ≤1s of changes could be
                 // pending in the snapshot debounce.
                 self.save_snapshot(&handle);

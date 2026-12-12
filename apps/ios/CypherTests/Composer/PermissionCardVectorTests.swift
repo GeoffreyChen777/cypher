@@ -44,11 +44,15 @@ final class PermissionCardVectorTests: XCTestCase {
             for (lang, expect) in lines {
                 let shown = PermissionCardModel(card, lang: lang).lines
                 let want = PermissionCardModel.Lines(
+                    heading: expect["heading"] as? String,
                     risk: try XCTUnwrap(expect["risk"] as? String), tone: try XCTUnwrap(expect["tone"] as? String),
-                    title: try XCTUnwrap(expect["title"] as? String), why: try XCTUnwrap(expect["why"] as? String),
+                    title: try XCTUnwrap(expect["title"] as? String),
                     relation: try XCTUnwrap(expect["relation"] as? [String]),
+                    why: try XCTUnwrap(expect["why"] as? String),
                     fold: try XCTUnwrap(expect["fold"] as? String),
-                    details: try XCTUnwrap(expect["details"] as? String))
+                    bodyLabel: expect["bodyLabel"] as? String,
+                    details: try XCTUnwrap(expect["details"] as? String),
+                    more: try XCTUnwrap(expect["more"] as? [String]))
                 XCTAssertEqual(shown, want, "\(name) [\(lang)]")
                 rendered += 1
             }
@@ -63,7 +67,30 @@ final class PermissionCardVectorTests: XCTestCase {
             XCTAssertEqual(
                 PermissionRequest.shownOptions(prompt.options).map(\.label).sorted(), prompt.options.sorted(), name)
         }
-        XCTAssertEqual(rendered, 18, "nine card rows, two languages each")
+        XCTAssertEqual(rendered, 28, "fourteen card rows, two languages each")
+    }
+
+    /// The formal layout's rows split into label and value, as the desktop's
+    /// `field_parts`; the header joins the heading and the category; a card
+    /// from an earlier Runtime (no heading) keeps the earlier layout.
+    func testFieldsSplitAndAnEarlierCardKeepsItsLayout() throws {
+        let row = try XCTUnwrap(try cases().first { ($0["permission"] as? [String: Any])?["card"] != nil })
+        var card = try XCTUnwrap(try question(row).permission?.card)
+        let model = PermissionCardModel(card, lang: "en")
+        XCTAssertTrue(model.formal)
+        XCTAssertEqual(model.header, "● Permission request · Data leaves this machine")
+        XCTAssertEqual(
+            model.relation.map { PermissionCardModel.field($0).label },
+            ["Requested by", "Target", "Purpose", "Effect", "Reversibility"])
+        XCTAssertEqual(PermissionCardModel.field(PermissionCardModel(card, lang: "zh").relation[0]).label, "请求方")
+        XCTAssertEqual(PermissionCardModel(card, lang: "zh").header, "● 权限请求 · 数据离开本机")
+        card.text.en.heading = nil
+        card.text.en.bodyLabel = nil
+        card.text.en.more = []
+        let earlier = PermissionCardModel(card, lang: "en")
+        XCTAssertFalse(earlier.formal)
+        XCTAssertEqual(earlier.header, earlier.risk)
+        XCTAssertNil(PermissionCardModel.field([.init(text: "x", style: .plain)]).label)
     }
 
     func testAMissingLanguageFallsBackToEnglish() throws {

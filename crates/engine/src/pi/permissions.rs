@@ -379,6 +379,11 @@ pub struct PiPermissionStatus {
     /// `seatbelt`, `landlock+seccomp`, …
     pub implementation: Option<String>,
     pub error: Option<String>,
+    /// The last review found no working reviewing model (none set up, sign-in or quota, a timeout,
+    /// an error): what Settings says, as the Runtime worded it (`reviewer_problem`). Cleared by the
+    /// next review that answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -703,6 +708,7 @@ pub fn status(paths: &PiRuntimePaths) -> PiPermissionStatus {
             sandbox_available: false,
             implementation: None,
             error: Some("This device's Pi Runtime has no permission control; update it.".into()),
+            reviewer: None,
         };
     }
     let binary = landstrip_binary(paths);
@@ -712,6 +718,7 @@ pub fn status(paths: &PiRuntimePaths) -> PiPermissionStatus {
             sandbox_available: false,
             implementation: None,
             error: Some(format!("Landstrip is missing ({}).", binary.display())),
+            reviewer: reviewer_problem(&paths.agent_dir),
         };
     }
     let (sandbox_available, implementation, error) = doctor(&binary);
@@ -720,7 +727,23 @@ pub fn status(paths: &PiRuntimePaths) -> PiPermissionStatus {
         sandbox_available,
         implementation,
         error,
+        reviewer: reviewer_problem(&paths.agent_dir),
     }
+}
+
+/// What the Runtime kept about the last review that found no working reviewing model
+/// (`<agent-dir>/cypher-permissions/judge-health.json` `lastFailure.says`, pi-runtime/policy/core.ts
+/// `REVIEW_FAILURE_SAYS`). None when the last review answered, or nothing was kept.
+pub fn reviewer_problem(agent_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(
+        agent_dir
+            .join("cypher-permissions")
+            .join("judge-health.json"),
+    )
+    .ok()?;
+    let health: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let says = health.get("lastFailure")?.get("says")?.as_str()?.trim();
+    (!says.is_empty()).then(|| says.chars().take(300).collect())
 }
 
 fn doctor(binary: &Path) -> (bool, Option<String>, Option<String>) {
@@ -1027,5 +1050,33 @@ mod tests {
         assert!(status.installed);
         assert!(!status.sandbox_available);
         assert!(status.error.unwrap().contains("Landstrip is missing"));
+        assert_eq!(status.reviewer, None);
+    }
+
+    #[test]
+    fn the_last_review_without_a_working_model_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        std::fs::create_dir_all(paths.current.join("extensions")).unwrap();
+        std::fs::write(paths.current.join(EXTENSION), "").unwrap();
+        let health = paths.agent_dir.join("cypher-permissions");
+        std::fs::create_dir_all(&health).unwrap();
+        std::fs::write(
+            health.join("judge-health.json"),
+            r#"{"lastFailure":{"at":"2026-12-11T20:00:00Z","cause":"none","says":"No working reviewing model: requests go to you."}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            status(&paths).reviewer.as_deref(),
+            Some("No working reviewing model: requests go to you.")
+        );
+        // A review that answered clears it (the Runtime writes `{}`); garbage reads as nothing.
+        std::fs::write(health.join("judge-health.json"), "{}").unwrap();
+        assert_eq!(status(&paths).reviewer, None);
+        std::fs::write(health.join("judge-health.json"), "not json").unwrap();
+        assert_eq!(reviewer_problem(&paths.agent_dir), None);
+        // Older clients: the field is left out when there is nothing to say.
+        let json = serde_json::to_value(status(&paths)).unwrap();
+        assert!(json.get("reviewer").is_none());
     }
 }

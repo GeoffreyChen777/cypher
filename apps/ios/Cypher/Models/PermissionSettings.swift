@@ -19,6 +19,9 @@ struct PermissionSnapshot: Decodable, Equatable, Sendable {
         var sandboxAvailable: Bool
         var implementation: String?
         var error: String?
+        /// The last review found no working reviewing model: what Settings says (engine
+        /// `PiPermissionStatus.reviewer`). Absent from older engines.
+        var reviewer: String? = nil
     }
 }
 

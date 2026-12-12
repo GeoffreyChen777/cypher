@@ -208,6 +208,12 @@ actor ChatRoomClient {
     /// HTTPS fallback/parallel convergence path. Pushes are retried
     /// idempotently by batch id, then the framed pull is applied through the
     /// same state/row/checkpoint rules as the WebSocket path.
+    ///
+    /// A cycle can still be waiting on the network when the client is
+    /// stopped (a room switch: `chat2` → `e2e1`). The delegate's cursor and
+    /// ledger then belong to the NEXT room, so nothing a stopped client's
+    /// request brings back may touch them: every network await below is
+    /// followed by a `closed` check (docs/development/e2e-sync-wedge.md).
     func pullSync() async {
         guard !life.closed else { return }
         for push in pending {
@@ -217,6 +223,7 @@ actor ChatRoomClient {
             guard let (data, response) = try? await URLSession.shared.data(for: request),
                 let http = response as? HTTPURLResponse
             else { break }
+            guard !life.closed else { return }
             if http.statusCode == 200,
                 let ack = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                 let seq = (ack["seq"] as? NSNumber)?.uint64Value
@@ -248,6 +255,7 @@ actor ChatRoomClient {
             let (body, response) = try? await URLSession.shared.data(for: request),
             (response as? HTTPURLResponse)?.statusCode == 200
         else { return }
+        guard !life.closed else { return }
         var frames: [ChatWireFrame] = []
         var offset = 0
         while offset + 4 <= body.count {
@@ -290,6 +298,7 @@ actor ChatRoomClient {
         case .rowsOnly(let cursor):
             plannedAfter = cursor
         }
+        guard !life.closed else { return }
         if plannedAfter != after {
             await delegate.setCursor(plannedAfter)
         }
