@@ -107,11 +107,13 @@ extension RenderToolCall {
 
     /// Whether the chip header already shows `text` (tool_kept.rs
     /// `header_shows`): it equals the header's one-line detail and the header
-    /// shows that detail whole (`headerWhole`); a detail the header cuts with
-    /// its ellipsis stays in the expansion.
+    /// shows that detail whole (`headerWhole`), or it heads the label
+    /// (`labelHead`); a detail the header cuts with its ellipsis stays in the
+    /// expansion.
     func headerShows(_ text: String, headerWhole: Bool) -> Bool {
         let detail = headerDetail
-        return headerWhole && !detail.isEmpty && text == detail
+        // Or the text that heads the label (`linear · MCP tool`).
+        return (headerWhole && !detail.isEmpty && text == detail) || labelHead == text
     }
 
     /// The lines the expanded row shows (tool_kept.rs `shown_lines`):

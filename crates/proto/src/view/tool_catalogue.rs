@@ -49,6 +49,11 @@ pub struct ToolRow {
     pub icon: String,
     #[serde(default)]
     pub detail: Option<String>,
+    /// A kept input field whose text heads the label: the chip reads
+    /// `<that field> · <label>` when the call carries it, else `<label>`
+    /// (an unresolved `call_mcp_tool`: `linear · MCP tool`).
+    #[serde(default, rename = "labelWith")]
+    pub label_with: Option<String>,
     pub group: String,
     #[serde(default)]
     pub runtimes: Vec<String>,
@@ -286,6 +291,10 @@ pub fn tool_display(call: &crate::ToolCall) -> ToolDisplay {
                 } else {
                     label
                 };
+                let label = match row_label_head(row, input.as_ref()) {
+                    Some(head) => intern(format!("{head} · {label}")),
+                    None => label,
+                };
                 return from_row(row, label, server.map(str::to_owned));
             }
             let icon = if via_mcp {
@@ -336,27 +345,50 @@ pub fn catalogue_detail(call: &crate::ToolCall, display: &ToolDisplay) -> String
     let crate::ToolCall::Unknown { input, .. } = call else {
         return display.server.clone().unwrap_or_default();
     };
-    // The detail is one of the row's kept fields: read it as the doc keeps it,
-    // or (a call not yet sanitized) under any input name it is kept from.
-    let field = display.tool_row().and_then(|row| {
-        let key = row.detail.as_deref()?;
-        let input = input.as_ref()?;
-        let names = row
-            .keep
-            .iter()
-            .find(|spec| spec.field == key)
-            .map(|spec| spec.names())
-            .unwrap_or_else(|| vec![key]);
-        names
-            .into_iter()
-            .find_map(|name| input.get(name)?.as_str())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-    });
+    let field = display
+        .tool_row()
+        .and_then(|row| kept_text(row, row.detail.as_deref()?, input.as_ref()));
     match field {
         Some(value) => value.to_owned(),
         None => display.server.clone().unwrap_or_default(),
     }
+}
+
+/// The text that heads a call's chip label (its row's `labelWith` field, on
+/// one line): an unresolved `call_mcp_tool`'s server. `None` when the row
+/// has no `labelWith` or the call does not carry it.
+pub fn label_head(call: &crate::ToolCall) -> Option<String> {
+    let crate::ToolCall::Unknown { input, .. } = call else {
+        return None;
+    };
+    row_label_head(tool_display(call).tool_row()?, input.as_ref())
+}
+
+fn row_label_head(row: &ToolRow, input: Option<&serde_json::Value>) -> Option<String> {
+    let head = kept_text(row, row.label_with.as_deref()?, input)?;
+    Some(super::single_line(head))
+}
+
+/// A row's kept field `key` as text, read as the doc keeps it or (a call not
+/// yet sanitized) under any input name it is kept from; `None` when absent
+/// or blank.
+fn kept_text<'a>(
+    row: &ToolRow,
+    key: &str,
+    input: Option<&'a serde_json::Value>,
+) -> Option<&'a str> {
+    let input = input?;
+    let names = row
+        .keep
+        .iter()
+        .find(|spec| spec.field == key)
+        .map(|spec| spec.names())
+        .unwrap_or_else(|| vec![key]);
+    names
+        .into_iter()
+        .find_map(|name| input.get(name)?.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
 }
 
 /// One counted summary group: its row and its count.

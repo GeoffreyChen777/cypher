@@ -1237,8 +1237,8 @@
     }
    },
    "chip": {
-    "label": "MCP tool",
-    "detail": "linear"
+    "label": "linear · MCP tool",
+    "detail": ""
    }
   },
   {

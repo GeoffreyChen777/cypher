@@ -28,6 +28,9 @@ struct ToolCatalogue: Decodable {
         let label: String?
         let icon: String
         let detail: String?
+        /// A kept field whose text heads the label, `<text> · <label>`
+        /// (tool_catalogue.rs `ToolRow::label_with`).
+        let labelWith: String?
         let group: String
         /// The input fields a call of this row keeps in the chat doc, in the
         /// order its expanded row shows them (tool_kept.rs).
@@ -212,11 +215,41 @@ struct ToolCatalogue: Decodable {
 }
 
 extension RenderToolCall {
-    /// This call's catalogue display.
+    /// This call's catalogue display; a row's `labelWith` text heads the
+    /// label (`linear · MCP tool`, tool_catalogue.rs `tool_display`).
     var toolDisplay: ToolCatalogue.Display {
+        let display = rowDisplay
+        guard let head = labelHead(display) else { return display }
+        return ToolCatalogue.Display(
+            row: display.row, label: "\(head) · \(display.label)", icon: display.icon, group: display.group,
+            server: display.server)
+    }
+
+    /// The display its row gives, before any label head.
+    private var rowDisplay: ToolCatalogue.Display {
         ToolCatalogue.shared.display(
             tag: tag, name: string("name"), command: inputString("command") ?? string("command"),
             mcpTool: string("tool"), server: string("server"))
+    }
+
+    /// The text that heads the chip label, on one line (tool_catalogue.rs
+    /// `label_head`): the row's `labelWith` field when the call carries it.
+    var labelHead: String? { labelHead(rowDisplay) }
+
+    private func labelHead(_ display: ToolCatalogue.Display) -> String? {
+        guard tag == "unknown", let row = ToolCatalogue.shared.row(key: display.row), let key = row.labelWith,
+            let text = keptText(row, key)
+        else { return nil }
+        return text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    /// A row's kept field `key` as text, read as the doc keeps it or (a call
+    /// not yet kept) under any input name it is kept from; nil when blank.
+    private func keptText(_ row: ToolCatalogue.Row, _ key: String) -> String? {
+        let names = (row.keep ?? []).first { $0.field == key }?.names ?? [key]
+        let raw = names.lazy.compactMap { inputString($0) }.first ?? string(key)
+        guard let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+        return value
     }
 
     /// The detail a catalogue row names for an `unknown` or `mcp` call: its
@@ -225,10 +258,10 @@ extension RenderToolCall {
     func catalogueDetail(_ display: ToolCatalogue.Display) -> String {
         // The detail is one of the row's kept fields: read it as the doc keeps
         // it, or (a call not yet kept) under any input name it is kept from.
-        if tag == "unknown", let row = ToolCatalogue.shared.row(key: display.row), let key = row.detail {
-            let names = (row.keep ?? []).first { $0.field == key }?.names ?? [key]
-            let raw = names.lazy.compactMap { inputString($0) }.first ?? string(key)
-            if let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty { return value }
+        if tag == "unknown", let row = ToolCatalogue.shared.row(key: display.row), let key = row.detail,
+            let value = keptText(row, key)
+        {
+            return value
         }
         return display.server ?? ""
     }

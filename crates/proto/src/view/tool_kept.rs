@@ -546,12 +546,15 @@ pub fn header_whole(call: &crate::ToolCall, chars: usize) -> bool {
 
 /// Whether the chip header already shows `text`: it equals the header's
 /// detail and the header shows that detail whole (`whole`: the client's
-/// own measurement, or [`header_whole`] at its budget). An expanded row
-/// does not show such a value again; a detail the header cuts stays.
+/// own measurement, or [`header_whole`] at its budget), or it is the text
+/// that heads the label ([`super::label_head`]: `linear · MCP tool`). An
+/// expanded row does not show such a value again; a detail the header cuts
+/// stays.
 pub fn header_shows(call: &crate::ToolCall, text: &str, whole: bool) -> bool {
     let (_, detail) = super::tool_chip_content(call);
     let detail = detail.trim();
-    whole && !detail.is_empty() && text == detail
+    (whole && !detail.is_empty() && text == detail)
+        || super::label_head(call).is_some_and(|head| head == text)
 }
 
 /// The lines an expanded row shows: [`kept_lines`] without the one the
