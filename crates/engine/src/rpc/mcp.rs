@@ -22,7 +22,8 @@ pub(super) async fn add_mcp_servers(rpc: &EngineRpc, params: Value) -> Result<Rp
         .await
         .and_then(|result| result)
         .map_err(RpcError::Failed)?;
-    rpc.reload_pi_runtime(crate::session::engine::Recycle::AllRuntimes).await;
+    rpc.reload_pi_runtime(crate::session::engine::Recycle::AllRuntimes)
+        .await;
     RpcReply::value(&snapshot)
 }
 
@@ -36,7 +37,8 @@ pub(super) async fn set_mcp_server_enabled(
         .await
         .and_then(|result| result)
         .map_err(RpcError::Failed)?;
-    rpc.reload_pi_runtime(crate::session::engine::Recycle::AllRuntimes).await;
+    rpc.reload_pi_runtime(crate::session::engine::Recycle::AllRuntimes)
+        .await;
     RpcReply::value(&snapshot)
 }
 
@@ -99,7 +101,8 @@ pub(super) async fn mcp_login(
     }
     .map_err(RpcError::Failed)?;
     if status.phase == "succeeded" {
-        rpc.reload_pi_runtime(crate::session::engine::Recycle::AllRuntimes).await;
+        rpc.reload_pi_runtime(crate::session::engine::Recycle::AllRuntimes)
+            .await;
     }
     RpcReply::value(&status)
 }
@@ -113,7 +116,8 @@ pub(super) async fn start_mcp_auth(rpc: &EngineRpc, params: Value) -> Result<Rpc
     let snapshot = crate::mcp::authenticate(rpc.pi_runtime()?.paths(), &p.name, harness.as_ref())
         .await
         .map_err(RpcError::Failed)?;
-    rpc.reload_pi_runtime(crate::session::engine::Recycle::AllRuntimes).await;
+    rpc.reload_pi_runtime(crate::session::engine::Recycle::AllRuntimes)
+        .await;
     RpcReply::value(&snapshot)
 }
 
@@ -127,6 +131,7 @@ pub(super) async fn logout_mcp_server(
         .await
         .and_then(|result| result)
         .map_err(RpcError::Failed)?;
-    rpc.reload_pi_runtime(crate::session::engine::Recycle::AllRuntimes).await;
+    rpc.reload_pi_runtime(crate::session::engine::Recycle::AllRuntimes)
+        .await;
     RpcReply::value(&snapshot)
 }

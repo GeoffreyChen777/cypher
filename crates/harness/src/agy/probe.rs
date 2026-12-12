@@ -284,7 +284,9 @@ mod tests {
         let lines: Vec<&str> = logged.iter().map(|(.., line)| line.as_str()).collect();
         assert_eq!(
             lines,
-            ["line1", "line2", "line3", "line4", "line5", "line6", "line7", "line8"]
+            [
+                "line1", "line2", "line3", "line4", "line5", "line6", "line7", "line8"
+            ]
         );
         assert!(
             logged

@@ -157,7 +157,11 @@ mod tests {
             (HarnessId::Mock, "mock/model", None),
             (HarnessId::ClaudeCode, "openai/gpt-5", None),
             (HarnessId::Pi, "antigravity/gemini-4-hydrogen", None),
-            (HarnessId::Antigravity, "antigravity/gemini-4-hydrogen", None),
+            (
+                HarnessId::Antigravity,
+                "antigravity/gemini-4-hydrogen",
+                None,
+            ),
             (HarnessId::Antigravity, "gemini-4-hydrogen", None),
         ];
         for (harness, model, expected) in cases {

@@ -118,9 +118,9 @@ fn names_a_forbidden_gemini_path(line: &str) -> bool {
         let after = &rest[at + ".gemini".len()..];
         let segments: Vec<&str> = after.split(separates).filter(|s| !s.is_empty()).collect();
         let allowed = ALLOWED_GEMINI_FOLDERS.iter().any(|(spellings, _)| {
-            spellings
-                .iter()
-                .any(|folder| segments.len() >= folder.len() && segments[..folder.len()] == **folder)
+            spellings.iter().any(|folder| {
+                segments.len() >= folder.len() && segments[..folder.len()] == **folder
+            })
         });
         if !allowed {
             return true;
@@ -240,8 +240,14 @@ fn the_rule_catches_credential_names_and_lets_the_plugin_folder_through() {
     // Every other agy path is still caught: its token and credential files
     // (in or beside the artifact folder), its folder itself, a look-alike.
     let still_bad = [
-        format!(r#"join(homedir(), ".gemini", "antigravity-cli", "{}.json")"#, names[0]),
-        format!(r#"read("~/.gemini/antigravity-cli/brain/{}.json")"#, names[5]),
+        format!(
+            r#"join(homedir(), ".gemini", "antigravity-cli", "{}.json")"#,
+            names[0]
+        ),
+        format!(
+            r#"read("~/.gemini/antigravity-cli/brain/{}.json")"#,
+            names[5]
+        ),
         r#"join(homedir(), ".gemini", "antigravity-cli", "token.json")"#.to_owned(),
         r#"read("~/.gemini/antigravity-cli/installation_id")"#.to_owned(),
         r#"read("~/.gemini/antigravity-cli/brainstate.db")"#.to_owned(),

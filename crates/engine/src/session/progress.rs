@@ -781,7 +781,9 @@ mod tests {
             cypher_harness::HarnessError,
         > {
             self.runs.fetch_add(1, Ordering::SeqCst);
-            Err(cypher_harness::HarnessError::Unsupported("an agy run".into()))
+            Err(cypher_harness::HarnessError::Unsupported(
+                "an agy run".into(),
+            ))
         }
     }
 
