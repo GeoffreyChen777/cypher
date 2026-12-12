@@ -16,9 +16,11 @@ import { spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync, mkdirSync, renameSync } from "node:fs";
 import type { Dirent } from "node:fs";
 import { readdir } from "node:fs/promises";
+import { homedir } from "node:os";
 import { delimiter, dirname, join, relative, sep } from "node:path";
 import { globBase, globToRegExp, hasGlob } from "./glob.ts";
 import { expandPattern, isUnder, matchPatterns, compilePatterns } from "./paths.ts";
+import { PROTECTED_HOME_FOLDERS } from "./protected-home.ts";
 
 export interface SplitPatterns {
   /** Anywhere patterns without the leading `**` and `/`. */
@@ -107,12 +109,39 @@ export function resetRipgrepCache(): void {
   cachedRg = undefined;
 }
 
-const SKIP_IN_HOME = ["Library/Caches", ".Trash", "node_modules", ".npm", ".cache", ".cargo/registry", ".rustup", "go/pkg/mod", ".gradle/caches", ".pnpm-store"];
+/**
+ * What the home index leaves out besides the protected folders: caches, by directory name wherever
+ * it appears (`names`) or as one folder of the home directory (`folders`, relative to it).
+ */
+const HOME_CACHES = {
+  names: ["node_modules", ".npm", ".cache", ".rustup", ".pnpm-store"],
+  folders: ["Library/Caches", ".Trash", ".cargo/registry", "go/pkg/mod", ".gradle/caches"],
+} as const;
+
+/** The protected folders (`protected-home.ts`) of a home directory, as absolute paths. */
+export function protectedHomeDirs(home: string): string[] {
+  return PROTECTED_HOME_FOLDERS.map((row) => join(home, row.path));
+}
+
+/** How the home index is walked: the protected folders and the caches left out. */
+export function homeWalkSkips(home: string): { exclude: string[]; skipDirs: string[] } {
+  return { exclude: [...HOME_CACHES.names], skipDirs: [...protectedHomeDirs(home), ...HOME_CACHES.folders.map((folder) => join(home, folder))] };
+}
+
+/** A path as a literal ripgrep glob. */
+function globLiteral(path: string): string {
+  return path.replace(/[\\*?[\]{}!]/g, (char) => `\\${char}`);
+}
 
 export interface ListOptions {
   rg?: string;
-  /** Extra exclusion globs, e.g. caches when indexing the home directory. */
+  /** Directory names never walked into, wherever they appear (no `/`), e.g. `node_modules`. */
   exclude?: readonly string[];
+  /**
+   * Absolute directories never walked into, by either walk. Default: the home directory's
+   * protected folders (`protected-home.ts`), so no walk under it ever lists them.
+   */
+  skipDirs?: readonly string[];
   signal?: AbortSignal;
   timeoutMs?: number;
   /** For tests: how the walk without ripgrep lists one directory (default `fs/promises` readdir). */
@@ -123,11 +152,19 @@ export interface ListOptions {
 export async function listMatching(globs: readonly string[], roots: readonly string[], options: ListOptions): Promise<string[]> {
   const existing = roots.filter(exists);
   if (globs.length === 0 || existing.length === 0) return [];
-  if (!options.rg) return walkMatching(globs, existing, options);
+  // Only the skipped directories inside a walked root matter (and a root inside one is not walked).
+  const skipDirs = (options.skipDirs ?? protectedHomeDirs(homedir())).filter((dir) => existing.some((root) => isUnder(dir, root)));
+  const walked = existing.filter((root) => !skipDirs.some((dir) => isUnder(root, dir)));
+  if (walked.length === 0) return [];
+  if (!options.rg) return walkMatching(globs, walked, new Set(skipDirs), options);
   const args = ["--files", "--hidden", "--no-ignore", "--no-messages", "--no-config", "--null"];
   for (const glob of globs) args.push("--glob", glob);
   for (const glob of options.exclude ?? []) args.push("--glob", `!${glob}`);
-  args.push("--", ...existing);
+  // ripgrep anchors a glob with a `/` to its working directory, not to the roots given to it (so a
+  // root-relative `Library/Caches` matched nothing), and an absolute one too unless it starts
+  // with `**`. A matching directory is not even opened.
+  for (const dir of skipDirs) args.push("--glob", `!**${globLiteral(dir)}`);
+  args.push("--", ...walked);
   return new Promise((resolvePaths) => {
     const child = spawn(options.rg!, args, { stdio: ["ignore", "pipe", "ignore"] });
     const chunks: Buffer[] = [];
@@ -152,9 +189,10 @@ export async function listMatching(globs: readonly string[], roots: readonly str
  * freeze the process. The synchronous walk it replaces froze the agy driver's event loop for
  * good on a fresh agent dir with no ripgrep (live agy-round4, docs/development/agy-round-4.md).
  */
-async function walkMatching(globs: readonly string[], roots: readonly string[], options: ListOptions): Promise<string[]> {
+async function walkMatching(globs: readonly string[], roots: readonly string[], skipDirs: ReadonlySet<string>, options: ListOptions): Promise<string[]> {
   const matchers = globs.map((glob) => globToRegExp(glob.includes("/") ? `/${glob}` : `/**/${glob}`));
-  const skips = (options.exclude ?? []).map((glob) => globToRegExp(`/${glob}`));
+  // As ripgrep reads an exclusion without `/`: that name wherever it appears.
+  const skips = (options.exclude ?? []).map((glob) => globToRegExp(glob.includes("/") ? `/${glob}` : `/**/${glob}`));
   const list = options.readdir ?? ((dir: string) => readdir(dir, { withFileTypes: true }));
   const found: string[] = [];
   let budget = 200_000;
@@ -183,7 +221,7 @@ async function walkMatching(globs: readonly string[], roots: readonly string[], 
           if (--budget <= 0) break;
           const path = join(dir, entry.name);
           const rel = `/${relative(root, path)}`;
-          if (skips.some((skip) => skip.test(rel))) continue;
+          if (skipDirs.has(path) || skips.some((skip) => skip.test(rel))) continue;
           if (entry.isDirectory()) stack.push(path);
           else if (matchers.some((matcher) => matcher.test(rel))) found.push(path);
         }
@@ -264,7 +302,7 @@ export class HomeIndexCache {
 
   refresh(key: string, globs: readonly string[], rg: string | undefined): Promise<void> {
     this.refreshing ??= (async () => {
-      const files = await listMatching(globs, [this.home], { rg, exclude: SKIP_IN_HOME, timeoutMs: 60_000 });
+      const files = await listMatching(globs, [this.home], { rg, ...homeWalkSkips(this.home), timeoutMs: 60_000 });
       const index: HomeIndex = { createdAt: Date.now(), key, files };
       try {
         mkdirSync(dirname(this.file), { recursive: true });
