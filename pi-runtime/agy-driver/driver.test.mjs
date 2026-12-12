@@ -720,6 +720,66 @@ test("the bridge alone: no socket, a missing socket, bad stdin → deny", async 
   assert.equal((await run({ CYPHER_AGY_SOCKET: join(scratch, "nope.sock") }, "not json")).decision, "deny");
 });
 
+// --- The hook watchdog (round 5 item 4): hung with no owner card pending → deny after the stall ------
+
+test("watchdog: a hung bridge (the driver's socket takes the request and never answers) fails the call with a deny, not after 24 h", async () => {
+  const { createServer } = await import("node:net");
+  const path = join(scratch, "hung.sock");
+  const held = [];
+  const server = createServer((socket) => held.push(socket));
+  await new Promise((resolve) => server.listen(path, resolve));
+  const out = await new Promise((resolve) => {
+    const child = spawn(process.execPath, [HOOK], { env: { PATH: process.env.PATH, CYPHER_AGY_SOCKET: path, CYPHER_AGY_HOOK_STALL_MS: "150", CYPHER_AGY_HOOK_TIMEOUT_MS: "86000000" }, stdio: ["pipe", "pipe", "inherit"] });
+    let text = "";
+    child.stdout.on("data", (chunk) => (text += chunk));
+    child.on("close", () => resolve(JSON.parse(text)));
+    child.stdin.end(JSON.stringify({ hookEventName: "PreToolUse", toolCall: { id: "c1", name: "run_command", args: { CommandLine: "ls" } } }));
+  });
+  for (const socket of held) socket.destroy();
+  server.close();
+  assert.equal(out.decision, "deny");
+  assert.match(out.reason, /no answer for 0 seconds while no question was waiting for the user/);
+});
+
+test("watchdog: the packager ships every module the hook bridge imports (a missing one would deny every call)", () => {
+  const script = readFileSync(join(here, "..", "..", "scripts", "package-pi-runtime.sh"), "utf8");
+  const imports = [...readFileSync(HOOK, "utf8").matchAll(/from "\.\/([^"]+)"/g)].map((match) => match[1]);
+  assert.deepEqual(imports, ["hook-watchdog.mjs"]);
+  for (const file of imports) assert.ok(script.includes(`"$SPEC/agy-driver/${file}"`), file);
+});
+
+test("watchdog: the driver tells a waiting hook when an owner card opens and when none is left, before its answer", async () => {
+  const { connect } = await import("node:net");
+  const h = harness();
+  await h.start();
+  const sessionId = (await h.until((line) => line.event?.type === "sessionStarted", "started")).event.sessionId;
+  const socket = connect(h.driver.socketPath);
+  socket.setEncoding("utf8");
+  const frames = [];
+  let buffer = "";
+  const closed = new Promise((resolve) => socket.on("close", resolve));
+  socket.on("data", (chunk) => {
+    buffer += chunk;
+    let at;
+    while ((at = buffer.indexOf("\n")) >= 0) {
+      frames.push(JSON.parse(buffer.slice(0, at)));
+      buffer = buffer.slice(at + 1);
+      if (frames.at(-1).id === 7) socket.end();
+    }
+  });
+  socket.write(`${JSON.stringify({ id: 7, type: "hook", input: { hookEventName: "PreToolUse", conversationId: sessionId, rootConversationId: sessionId, toolCall: { id: "wd-1", name: "write_file", args: { Path: "/w/ask.txt", Content: "x" } } } })}\n`);
+  const ask = await h.until((line) => line.type === "policyAsk", "policyAsk");
+  await new Promise((resolve) => {
+    const check = () => (frames.length >= 1 ? resolve() : setImmediate(check));
+    check();
+  });
+  assert.deepEqual(frames[0], { type: "owner", pending: true });
+  await h.answer(ask.requestId, "Allow once");
+  await closed;
+  assert.deepEqual(frames.slice(1).map((frame) => (frame.type === "owner" ? `owner:${frame.pending}` : frame.decision)), ["owner:false", "auto_approve"]);
+  await h.close();
+});
+
 // --- Start guards, sign-in, models ---------------------------------------------------------------
 
 test("peerRun: refused before agy starts (error + done errored, no agy process)", async () => {

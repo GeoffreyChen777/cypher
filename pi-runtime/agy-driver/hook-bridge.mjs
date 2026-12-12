@@ -7,6 +7,7 @@
 // is not a decision, bad stdin) prints `deny`, never `allow`. agy treats a hook that cannot run at
 // all as "no opinion" (it fails open), which the driver's own layers 2 and 4 catch.
 import { connect } from "node:net";
+import { HOOK_STALL_MS, hookWatchdog } from "./hook-watchdog.mjs";
 
 const DENY = (reason) => JSON.stringify({ decision: "deny", reason: `Cypher policy: ${reason}` });
 // Never `allow` (agy's "no opinion", which runs workspace writes unasked): inside Cypher, Cypher decides.
@@ -22,6 +23,9 @@ function finish(text) {
   done = true;
   process.stdout.write(text, () => process.exit(0));
 }
+
+// Hung while no owner card is pending (hook-watchdog.mjs): fail the call after 2 minutes.
+const STALL_MS = Number(process.env.CYPHER_AGY_HOOK_STALL_MS || HOOK_STALL_MS);
 
 const timer = setTimeout(() => finish(DENY("the permission check timed out.")), TIMEOUT_MS);
 timer.unref?.();
@@ -42,17 +46,41 @@ process.stdin.on("end", () => {
   const socket = connect(path);
   let buffer = "";
   socket.setEncoding("utf8");
-  socket.on("connect", () => socket.write(`${JSON.stringify({ id: 1, type: "hook", input })}\n`));
+  let watchdog;
+  socket.on("connect", () => {
+    socket.write(`${JSON.stringify({ id: 1, type: "hook", input })}\n`);
+    watchdog = hookWatchdog({
+      stallMs: STALL_MS,
+      onStall: () => {
+        socket.destroy();
+        finish(DENY(`the permission check got no answer for ${Math.round(STALL_MS / 1000)} seconds while no question was waiting for the user, so the call was failed. Try it again.`));
+      },
+    });
+  });
   socket.on("data", (chunk) => {
     buffer += chunk;
-    const at = buffer.indexOf("\n");
-    if (at < 0) return;
+    let at;
     let reply;
-    try {
-      reply = JSON.parse(buffer.slice(0, at));
-    } catch {
-      return finish(DENY("the driver's answer is not JSON."));
+    while ((at = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, at);
+      buffer = buffer.slice(at + 1);
+      let frame;
+      try {
+        frame = JSON.parse(line);
+      } catch {
+        watchdog?.stop();
+        return finish(DENY("the driver's answer is not JSON."));
+      }
+      // The driver's owner-card state: the watchdog's clock stops while a card is pending.
+      if (frame?.type === "owner") {
+        watchdog?.owner(frame.pending === true);
+        continue;
+      }
+      reply = frame;
+      break;
     }
+    if (reply === undefined) return;
+    watchdog?.stop();
     socket.destroy();
     // Anything but auto_approve / deny / force_ask (agy's `allow` included) is a deny.
     if (!reply || !DECISIONS.has(reply.decision)) return finish(DENY(reply?.error ? `the driver failed: ${reply.error}` : "no decision."));

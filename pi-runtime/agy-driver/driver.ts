@@ -235,6 +235,9 @@ export class Driver {
   private budget: ReturnType<typeof hookBudget> | undefined;
   private asks = new Map<string, { resolve: (labels: string[] | undefined) => void }>();
   private askSeq = 0;
+  /** Hook connections waiting for a decision: each is told when an owner card opens or none is left (hook-watchdog.mjs). */
+  private hookSockets = new Set<Socket>();
+  private ownerPending = false;
   private agyCommands = new Set<string>(AGY_COMMANDS);
   /** Engine `send` frames this run took (the first is the run's own prompt; the rest are ledgered steers). */
   private sends = 0;
@@ -373,6 +376,7 @@ export class Driver {
       if (signal?.aborted) return resolve(undefined);
       const onAbort = () => {
         if (!this.asks.delete(requestId)) return;
+        this.ownerChanged();
         this.deps.write({ type: "askWithdrawn", requestId });
         resolve(undefined);
       };
@@ -383,6 +387,7 @@ export class Driver {
           resolve(labels);
         },
       });
+      this.ownerChanged();
       const permission = question.permission ? { ...question.permission, kind: PERMISSION_KINDS[question.permission.kind] ?? "tool" } : undefined;
       this.deps.write({ type: "policyAsk", requestId, toolUseId, questions: [{ ...question, id: requestId, ...(permission ? { permission } : {}) }] });
     });
@@ -392,6 +397,7 @@ export class Driver {
     const pending = this.asks.get(requestId);
     if (!pending) return;
     this.asks.delete(requestId);
+    this.ownerChanged();
     const labels = answers.flatMap((answer) => answer.labels ?? []);
     pending.resolve(labels.length ? labels : undefined);
   }
@@ -403,6 +409,15 @@ export class Driver {
       this.deps.write({ type: "askWithdrawn", requestId });
       pending.resolve(undefined);
     }
+    this.ownerChanged();
+  }
+
+  /** Whether an owner card is pending, told to every waiting hook when it changes (the bridge's stall clock stops meanwhile). */
+  private ownerChanged(): void {
+    const pending = this.asks.size > 0;
+    if (pending === this.ownerPending) return;
+    this.ownerPending = pending;
+    for (const socket of this.hookSockets) if (socket.writable) socket.write(`${JSON.stringify({ type: "owner", pending })}\n`);
   }
 
   // --- Start ----------------------------------------------------------------------------------
@@ -588,7 +603,10 @@ export class Driver {
     let buffer = "";
     // The hook's connection closing (agy timed the hook out or killed it, the bridge gave up) withdraws its owner question.
     const closed = new AbortController();
-    socket.on("close", () => closed.abort());
+    socket.on("close", () => {
+      this.hookSockets.delete(socket);
+      closed.abort();
+    });
     socket.setEncoding("utf8");
     socket.on("error", () => {});
     socket.on("data", (chunk: string) => {
@@ -602,6 +620,10 @@ export class Driver {
           message = JSON.parse(line);
         } catch {
           continue;
+        }
+        if (message?.type === "hook") {
+          this.hookSockets.add(socket);
+          if (this.ownerPending && socket.writable) socket.write(`${JSON.stringify({ type: "owner", pending: true })}\n`);
         }
         void this.socketRequest(message, closed.signal).then(
           (reply) => socket.writable && socket.write(`${JSON.stringify({ id: message.id, ...reply })}\n`),

@@ -108,7 +108,7 @@ cp "$SPEC"/claude-driver/*.ts "$SPEC/claude-driver/main.mjs" "$SPEC/claude-drive
 # `agy plugin install <runtime>/agy-plugin` (the gate is inert outside Cypher). The fake agy is a
 # test fixture and does not ship.
 mkdir -p "$STAGE/agy-driver" "$STAGE/agy-plugin/scripts"
-cp "$SPEC"/agy-driver/*.ts "$SPEC/agy-driver/main.mjs" "$SPEC/agy-driver/hook-bridge.mjs" \
+cp "$SPEC"/agy-driver/*.ts "$SPEC/agy-driver/main.mjs" "$SPEC/agy-driver/hook-bridge.mjs" "$SPEC/agy-driver/hook-watchdog.mjs" \
   "$SPEC/agy-driver/mcp-bridge.mjs" "$SPEC/agy-driver/package.json" "$STAGE/agy-driver/"
 cp "$SPEC/agy-plugin/plugin.json" "$SPEC/agy-plugin/hooks.json" "$STAGE/agy-plugin/"
 cp "$SPEC/agy-plugin/scripts/gate.sh" "$STAGE/agy-plugin/scripts/"
