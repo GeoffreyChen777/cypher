@@ -688,7 +688,9 @@ async fn a_runtime_replace_leaves_an_asking_run_answerable() {
     start_asking_run(&core);
     let request_id = live_question(&core).await;
 
-    core.sessions.recycle_idle_sessions().await;
+    core.sessions
+        .recycle_idle_sessions(cypher_engine::Recycle::AllRuntimes)
+        .await;
     assert!(core.sessions.has_run(CHAT));
     assert_eq!(asking(&core).as_deref(), Some(request_id.as_str()));
 

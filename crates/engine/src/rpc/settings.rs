@@ -21,7 +21,9 @@ pub(super) async fn set_append_system_prompt(
         .map_err(RpcError::Failed)?;
     // Pi reads the file at process start: drop parked children so each
     // chat's next message picks it up. Running turns finish untouched.
-    rpc.sessions.recycle_idle_sessions().await;
+    rpc.sessions
+        .recycle_idle_sessions(crate::session::engine::Recycle::AllRuntimes)
+        .await;
     RpcReply::value(&saved)
 }
 

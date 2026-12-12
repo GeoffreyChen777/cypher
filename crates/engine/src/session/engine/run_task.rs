@@ -334,9 +334,9 @@ pub(super) async fn drive_run(
     resume_state: RunResumeState,
 ) {
     let device_id = inner.device_id.clone();
-    let plugin_epoch = inner.plugin_epoch.load(Ordering::SeqCst);
     // Captured for post-run auto-titling (the request moves into the harness).
     let harness_id = harness.id();
+    let plugin_epoch = inner.recycle_epoch(harness_id);
     let user_prompt = request.prompt.clone();
     let run_cwd = request.cwd.clone();
     let retry_request = RunRequest {
@@ -1175,10 +1175,10 @@ impl<'r> RunLoop<'r> {
         // PERSISTENT SESSION: a cleanly completed turn on a steerable
         // harness PARKS instead of ending — child + mailbox stay warm for
         // the next routed dispatch; per-turn state resets for it.
-        // A Pi-package change mid-turn bumps `plugin_epoch`: skip the park
-        // so the next send respawns against the new settings.json.
+        // A recycle mid-turn that affects this run's runtime (`recycle_epoch`):
+        // skip the park so the next send respawns against the new settings.
         if status == DoneStatus::Completed && scope.steerable && !self.interrupted {
-            if inner.plugin_epoch.load(Ordering::SeqCst) != scope.plugin_epoch {
+            if inner.recycle_epoch(scope.harness_id) != scope.plugin_epoch {
                 tracing::info!(
                     chat = %chat_id,
                     "ending session so the next turn loads updated Pi packages"

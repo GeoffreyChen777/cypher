@@ -76,6 +76,28 @@ type PendingInputs = Arc<Mutex<HashMap<String, oneshot::Sender<Vec<UserInputAnsw
 /// whole life, so a turn asking for different ones must not be routed into
 /// it — see [`SessionsEngine::retire_stale_run`].
 #[derive(Debug, Clone, PartialEq)]
+/// What changed, for [`SessionsEngine::recycle_idle_sessions`]: which
+/// runtimes' parked runs must restart to read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recycle {
+    /// Pi's packages (Settings → Packages): only Pi loads them, so only Pi
+    /// runs restart (owner decision 2026-12-12).
+    PiPackages,
+    /// Something every runtime reads when it starts: the Runtime itself, the
+    /// appended system prompt, the MCP servers.
+    AllRuntimes,
+}
+
+impl Recycle {
+    /// Whether a run on `harness` must restart for this change.
+    pub fn ends(self, harness: HarnessId) -> bool {
+        match self {
+            Recycle::PiPackages => harness == HarnessId::Pi,
+            Recycle::AllRuntimes => true,
+        }
+    }
+}
+
 pub struct LaunchConfig {
     pub harness: HarnessId,
     pub model: Option<String>,
@@ -236,9 +258,13 @@ struct Inner {
     /// The Sender is retained here so late subscribers still see the last
     /// transition; entries are removed on promote/dispose.
     ephemeral_tx: Mutex<HashMap<String, watch::Sender<Option<Session>>>>,
-    /// Bumped when Pi packages change. A live turn that started on an older
-    /// epoch does not park: the next send respawns against the new config.
+    /// Bumped by every [`SessionsEngine::recycle_idle_sessions`]. A live turn
+    /// that started on an older epoch ([`Inner::recycle_epoch`]) does not
+    /// park: the next send respawns against the new config.
     plugin_epoch: AtomicU64,
+    /// Bumped by a [`Recycle::PiPackages`] recycle only: it ends Pi turns'
+    /// parking, not the other runtimes'.
+    pi_package_epoch: AtomicU64,
     /// Fixed watchdog windows; unset reads [`QuiesceWindows::from_env`] per run.
     quiesce: OnceLock<QuiesceWindows>,
     /// The native Claude runtime's per-chat fork/handoff state (§8, §9).
@@ -452,6 +478,7 @@ impl SessionsEngine {
                 ephemeral: Mutex::new(HashSet::new()),
                 ephemeral_tx: Mutex::new(HashMap::new()),
                 plugin_epoch: AtomicU64::new(0),
+                pi_package_epoch: AtomicU64::new(0),
                 quiesce: OnceLock::new(),
                 native: OnceLock::new(),
                 native_child_idle: OnceLock::new(),
@@ -1484,14 +1511,20 @@ impl SessionsEngine {
         )))
     }
 
-    /// Pi package enablement changed: drop parked children so the next send
-    /// respawns against the new settings, and mark live turns so they do not
-    /// park when they finish. Clean end — no aborted stamp on the transcript.
-    pub async fn recycle_idle_sessions(&self) {
-        self.inner.plugin_epoch.fetch_add(1, Ordering::SeqCst);
+    /// Something runs read at start changed (`what`): drop the parked
+    /// children it affects so their next send respawns against the new
+    /// settings, and mark live turns so they do not park when they finish.
+    /// Other runtimes' parked runs stay (a Pi package change leaves Claude
+    /// and Antigravity alone). Clean end — no aborted stamp on the transcript.
+    pub async fn recycle_idle_sessions(&self, what: Recycle) {
+        match what {
+            Recycle::PiPackages => self.inner.pi_package_epoch.fetch_add(1, Ordering::SeqCst),
+            Recycle::AllRuntimes => self.inner.plugin_epoch.fetch_add(1, Ordering::SeqCst),
+        };
         let idle: Vec<(String, CancellationToken, String)> = {
             lock(&self.inner.runs)
                 .iter()
+                .filter(|&(_id, handle)| what.ends(handle.launch.harness))
                 .filter(|&(id, _handle)| self.inner.run_status(id) == Some(SessionStatus::Idle))
                 .map(|(id, handle)| {
                     (
@@ -1660,6 +1693,17 @@ fn unattended_input(
 }
 
 impl Inner {
+    /// The recycle epoch a run on `harness` watches: every recycle, plus the
+    /// Pi-package ones for a Pi run. A turn parks only while it is unchanged.
+    fn recycle_epoch(&self, harness: HarnessId) -> u64 {
+        let all = self.plugin_epoch.load(Ordering::SeqCst);
+        if Recycle::PiPackages.ends(harness) {
+            all + self.pi_package_epoch.load(Ordering::SeqCst)
+        } else {
+            all
+        }
+    }
+
     /// Whether nobody watches this chat's runs
     /// ([`crate::bots::profile::is_unattended`]).
     fn is_unattended(&self, chat_id: &str) -> bool {

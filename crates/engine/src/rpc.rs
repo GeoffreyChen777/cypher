@@ -308,11 +308,13 @@ impl EngineRpc {
             .ok_or_else(|| RpcError::Failed("Pi Runtime unavailable".into()))
     }
 
-    /// Pi packages changed: rediscover slash commands/models and recycle
-    /// parked sessions so the next turn loads the new settings.json.
-    async fn reload_pi_runtime(&self) {
+    /// Pi's settings changed (`what`: its packages, or something every
+    /// runtime reads such as MCP servers, providers, subagent profiles):
+    /// rediscover slash commands/models and recycle the parked sessions it
+    /// affects so their next turn loads the new settings.
+    async fn reload_pi_runtime(&self, what: crate::session::engine::Recycle) {
         self.registry.invalidate_discovery(HarnessId::Pi);
-        self.sessions.recycle_idle_sessions().await;
+        self.sessions.recycle_idle_sessions(what).await;
     }
 
     /// Reject a selection naming a model outside THIS device's Pi catalog.
