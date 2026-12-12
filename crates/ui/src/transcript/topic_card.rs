@@ -377,6 +377,21 @@ pub enum TopicDigest {
     Failed(String),
 }
 
+/// A card's action focus handles, kept for the card's life so Tab order and
+/// focus survive the actions coming and going.
+pub(super) struct CardActionFocus {
+    open: gpui::FocusHandle,
+    again: gpui::FocusHandle,
+    /// The card draws Summarize again too.
+    fallback: bool,
+}
+
+impl CardActionFocus {
+    fn shown(&self) -> impl Iterator<Item = &gpui::FocusHandle> {
+        std::iter::once(&self.open).chain(self.fallback.then_some(&self.again))
+    }
+}
+
 /// The transcript's own topic state: which cards show their whole summary,
 /// which dividers their digest, and the digests fetched.
 #[derive(Default)]
@@ -390,6 +405,11 @@ pub(super) struct TopicUi {
     /// Each card's focus handle (a tab stop): keyboard focus on a card, or
     /// on one of its actions, shows the actions as hovering it does.
     focus: HashMap<String, gpui::FocusHandle>,
+    /// Each card's action handles (tab stops while the actions show) and
+    /// how many of them it draws: Open, then Summarize again on a fallback
+    /// summary. Shift-Tab onto a card from outside it goes on to the last
+    /// one (`reach_back_into_card`).
+    action_focus: HashMap<String, CardActionFocus>,
     /// The width a card's text had when one was last painted (px): every
     /// card fills the same column, so one number serves them all. `None`
     /// until a card has been painted.
@@ -599,11 +619,43 @@ impl Transcript {
             return;
         }
         if mods.shift {
+            let before = window.focused(cx);
             window.focus_prev(cx);
+            self.reach_back_into_card(before, window, cx);
         } else {
             window.focus_next(cx);
         }
         cx.stop_propagation();
+    }
+
+    /// Shift-Tab landed on a card from outside it, whose actions were not
+    /// drawn (they show only while it is hovered, focused or open): go on to
+    /// its last action, as Tab coming forward would have left it there. A
+    /// focused action shows the actions, so it is drawn from the next frame.
+    fn reach_back_into_card(
+        &mut self,
+        before: Option<gpui::FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((segment, _)) = self
+            .topics
+            .focus
+            .iter()
+            .find(|(_, handle)| handle.is_focused(window))
+        else {
+            return;
+        };
+        let Some(actions) = self.topics.action_focus.get(segment) else {
+            return;
+        };
+        if before.is_some_and(|before| actions.shown().any(|handle| *handle == before)) {
+            // Back from one of its own actions: the card is the right stop.
+            return;
+        }
+        if let Some(last) = actions.shown().last() {
+            window.focus(last, cx);
+        }
     }
 
     fn toggle_summary(&mut self, segment_id: &str, cx: &mut Context<Self>) {
@@ -699,7 +751,23 @@ impl Transcript {
         // Keyboard focus on the card or on one of its actions shows them as
         // hover does (focus-visible: a click's focus doesn't, and the mouse
         // moving on hands them back to hover).
-        let focused = focus.contains_focused(window, cx) && window.last_input_was_keyboard();
+        let action_focus = self
+            .topics
+            .action_focus
+            .entry(card.segment_id.clone())
+            .or_insert_with(|| CardActionFocus {
+                open: cx.focus_handle().tab_index(0).tab_stop(true),
+                again: cx.focus_handle().tab_index(0).tab_stop(true),
+                fallback: card.fallback,
+            });
+        action_focus.fallback = card.fallback;
+        let (open_focus, again_focus) = (action_focus.open.clone(), action_focus.again.clone());
+        // An action focused before it was drawn (Shift-Tab reaching back
+        // into the card) counts too: is_focused needs no drawn frame.
+        let focused = (focus.contains_focused(window, cx)
+            || open_focus.is_focused(window)
+            || (card.fallback && again_focus.is_focused(window)))
+            && window.last_input_was_keyboard();
         // What one line of the abstract holds at this card's width.
         let cols = self.topic_abstract_cols(cx);
         let summary = match (&card.summary, card.summarizing) {
@@ -806,7 +874,7 @@ impl Transcript {
                     .w(px(OPEN_ACTION_W))
                     .role(gpui::Role::Button)
                     .aria_label("Open this topic")
-                    .tab_index(0)
+                    .track_focus(&open_focus)
                     .debug_selector({
                         let key = format!("topic-open-{}", card.segment_id);
                         move || key.clone()
@@ -827,7 +895,7 @@ impl Transcript {
                         .w(px(AGAIN_ACTION_W))
                         .role(gpui::Role::Button)
                         .aria_label("Summarize again")
-                        .tab_index(0)
+                        .track_focus(&again_focus)
                         .on_click(cx.listener(move |_, _, _, cx| {
                             cx.stop_propagation();
                             cx.emit(TranscriptEvent::RetryTopicSummary {
@@ -1961,6 +2029,59 @@ mod tests {
             assert!(
                 rig.visual.debug_bounds("topic-actions-c1").is_none(),
                 "{actions} action(s): a mouse move hands the actions back to hover"
+            );
+            // Shift-Tab onto the card from outside it (the history: the
+            // card is the last stop while its actions are hidden) goes on to
+            // its last action, where Tab coming forward would have left it.
+            rig.visual.update(|window, cx| window.focus(&history, cx));
+            rig.frames(2);
+            rig.visual.simulate_keystrokes("shift-tab");
+            rig.frames(2);
+            let inside = rig
+                .visual
+                .update(|window, cx| card.contains_focused(window, cx) && !card.is_focused(window));
+            assert!(
+                inside,
+                "{actions} action(s): Shift-Tab from outside reaches the last action"
+            );
+            assert!(rig.visual.debug_bounds("topic-actions-c1").is_some());
+            press_enter(&mut rig);
+            rig.frames(2);
+            let last = if actions == 2 { "again c1" } else { "open c1" };
+            assert_eq!(
+                events.borrow().last().map(String::as_str),
+                Some(last),
+                "{actions} action(s): Enter there is the last action's click"
+            );
+            // Shift-Tab from there: back on the card, not on to a stop
+            // before it.
+            rig.visual.simulate_keystrokes("shift-tab");
+            rig.frames(2);
+            if actions == 2 {
+                rig.visual.simulate_keystrokes("shift-tab");
+                rig.frames(2);
+            }
+            let on_card = rig.visual.update(|window, _| card.is_focused(window));
+            assert!(
+                on_card,
+                "{actions} action(s): Shift-Tab walks back to the card"
+            );
+            // Enter on the card is its own click: it unfolds, and folds again.
+            let unfolded = |rig: &mut CardRig| {
+                rig.transcript
+                    .read_with(&rig.visual, |t, _| t.topics.open_summaries.contains("c1"))
+            };
+            press_enter(&mut rig);
+            rig.frames(2);
+            assert!(
+                unfolded(&mut rig),
+                "{actions} action(s): Enter unfolds the card"
+            );
+            press_enter(&mut rig);
+            rig.frames(2);
+            assert!(
+                !unfolded(&mut rig),
+                "{actions} action(s): Enter folds it again"
             );
         }
     }
