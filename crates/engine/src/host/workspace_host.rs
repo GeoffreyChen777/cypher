@@ -449,6 +449,11 @@ impl WorkspaceHost {
         Ok(self.read(|doc| doc.space(space_id))?)
     }
 
+    /// The chat's row is deleted (its tombstone, this device's or another's).
+    pub fn chat_is_tombstoned(&self, chat_id: &str) -> bool {
+        self.read(|doc| doc.chat_is_tombstoned(chat_id))
+    }
+
     pub fn read_chats(&self) -> Result<Vec<Chat>, EngineError> {
         Ok(self.read(|doc| doc.read_chats())?)
     }

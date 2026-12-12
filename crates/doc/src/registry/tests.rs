@@ -990,6 +990,49 @@ fn delete_chat_tombstones_row_and_session() {
     assert!(!ws.delete_chat("chat-1").unwrap());
 }
 
+/// A chat deleted on another device reaches its host only as the row's
+/// tombstone; the host's cleanup of the chat's permission files keys on it
+/// (crates/engine/src/pi/forget.rs). Live, never-seen and revived rows are
+/// not tombstoned.
+#[test]
+fn a_chat_deleted_elsewhere_reads_as_tombstoned_on_its_host() {
+    let mut host = RegistryDoc::new("dev-a");
+    let mut phone = RegistryDoc::new("dev-b");
+    host.upsert_chat(&chat("chat-1", "dev-a")).unwrap();
+    host.upsert_chat(&chat("chat-2", "dev-a")).unwrap();
+    let mut server = HashMap::new();
+    let mut seq = 0u64;
+    server_round(&mut server, &mut seq, &mut [&mut host, &mut phone]);
+    assert!(!host.chat_is_tombstoned("chat-1"), "live");
+    assert!(!host.chat_is_tombstoned("never-seen"));
+
+    // This device's own delete counts before the server has it.
+    let mut local = RegistryDoc::new("dev-a");
+    local.upsert_chat(&chat("chat-9", "dev-a")).unwrap();
+    local.delete_chat("chat-9").unwrap();
+    assert!(local.chat_is_tombstoned("chat-9"));
+
+    phone.delete_chat("chat-1").unwrap();
+    assert!(!host.chat_is_tombstoned("chat-1"), "not synced yet");
+    server_round(&mut server, &mut seq, &mut [&mut host, &mut phone]);
+    assert!(host.chat_is_tombstoned("chat-1"));
+    assert!(!host.chat_is_tombstoned("chat-2"), "the other chat stays");
+    assert_eq!(
+        host.read_chats()
+            .unwrap()
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect::<Vec<_>>(),
+        ["chat-2"]
+    );
+
+    // An upsert newer than the delete revives it: no longer deleted.
+    phone.upsert_chat(&chat("chat-1", "dev-a")).unwrap();
+    server_round(&mut server, &mut seq, &mut [&mut host, &mut phone]);
+    assert!(!host.chat_is_tombstoned("chat-1"));
+    assert!(host.chat("chat-1").unwrap().is_some());
+}
+
 #[test]
 fn spaces_round_trip_and_mutate() {
     let mut ws = RegistryDoc::new("dev-a");
