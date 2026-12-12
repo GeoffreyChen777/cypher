@@ -1783,6 +1783,27 @@ fn tool_chip_labels_per_kind() {
     assert_eq!(tool_chip_content(&todo), ("Todo", "1/2 done".to_string()));
 }
 
+/// The desktop's todo chip reads `protocol/vectors/todo-chip-v1.json` (iOS
+/// `TodoChipTests` runs the same cases): each case's list, as the doc keeps
+/// it, shows the case's text.
+#[test]
+fn todo_chip_vectors_on_the_desktop_chip() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/todo-chip-v1.json"
+    ))
+    .unwrap();
+    let cases = vectors["cases"].as_array().unwrap();
+    assert!(cases.len() >= 4);
+    for case in cases {
+        let call: ToolCall =
+            serde_json::from_value(serde_json::json!({"kind": "todo", "items": case["items"]}))
+                .unwrap();
+        let (label, detail) = tool_chip_content(&cypher_doc::sanitize_tool_call(&call));
+        assert_eq!(label, "Todo", "{}", case["name"]);
+        assert_eq!(detail, case["text"].as_str().unwrap(), "{}", case["name"]);
+    }
+}
+
 #[test]
 fn multiline_command_flattens_to_one_chip_line() {
     // The user's breaker: a multi-line script in a Run chip. The detail

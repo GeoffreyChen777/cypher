@@ -1024,8 +1024,9 @@ final class SessionStore {
                 } else if let i = v.i64Value {
                     fields[k] = i
                 } else if let list = v.listValue {
-                    // ApplyPatch changes / Todo items — keep a JSON echo.
-                    fields[k] = list.map { "\($0.jsonObject)" }
+                    // ApplyPatch changes / Todo items: the values themselves
+                    // (a todo item's `done` counts on its chip, TodoChip.swift).
+                    fields[k] = list.map(\.hashableValue)
                 }
             }
             // The one input field the doc keeps for some tools: Pi's codemode

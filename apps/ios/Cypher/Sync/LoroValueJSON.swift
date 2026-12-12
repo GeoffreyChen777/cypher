@@ -49,6 +49,21 @@ extension LoroValue {
         }
     }
 
+    /// The same projection as `jsonObject`, hashable, for a render model's
+    /// fields (a tool call's list of todo items or patch changes).
+    var hashableValue: AnyHashable {
+        switch self {
+        case .null, .container: return NSNull()
+        case .bool(let v): return v
+        case .double(let v): return v
+        case .i64(let v): return v
+        case .binary(let v): return v
+        case .string(let v): return v
+        case .list(let v): return v.map(\.hashableValue)
+        case .map(let v): return v.mapValues(\.hashableValue)
+        }
+    }
+
     /// The value as command signing encodes it (CommandSignature.swift).
     var commandValue: CommandValue {
         switch self {
