@@ -17,7 +17,12 @@
 // and emphasis/strikethrough runs lose their marks only where an opening run
 // meets a closing run of the same length — never between two word-or-path
 // characters (`data/rank_*.pt`, `snake_case`), nor an `_` run with a letter
-// or digit on its outer side.
+// or digit on its outer side. Where a span's marks went (code span, link or
+// image text, autolink, a pair of emphasis/strikethrough runs) the spaces
+// around it go too where they would stand between two characters Chinese or
+// Japanese sets with no space, or beside CJK/full-width punctuation
+// (`tighten`): "讨论了 `磁盘空间` 和 `target/`" reads "讨论了磁盘空间和 target/";
+// a Latin word keeps its spaces.
 
 import Foundation
 
@@ -70,6 +75,24 @@ enum TopicPlain {
         default:
             return false
         }
+    }
+
+    /// `sets_tight`: an ideograph, kana, bopomofo, CJK punctuation, a full- or
+    /// half-width form — set with no space beside another one. Not hangul.
+    static func setsTight(_ c: Unicode.Scalar) -> Bool {
+        switch c.value {
+        case 0x2E80...0x2FFF, 0x3001...0x303F, 0x3040...0x30FF, 0x3100...0x31FF, 0x3400...0x4DBF,
+            0x4E00...0x9FFF, 0xF900...0xFAFF, 0xFE30...0xFE4F, 0xFF01...0xFF9F, 0x20000...0x2FA1F:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// `meets_tight`: two `setsTight` characters, or either one CJK or
+    /// full-width punctuation.
+    static func meetsTight(_ a: Unicode.Scalar, _ b: Unicode.Scalar) -> Bool {
+        (setsTight(a) && setsTight(b)) || isWidePunct(a) || isWidePunct(b)
     }
 
     static func trimStart(_ s: ArraySlice<Unicode.Scalar>) -> ArraySlice<Unicode.Scalar> {
@@ -166,9 +189,26 @@ enum TopicPlain {
 
     // MARK: Inline
 
+    /// `Tok`: `opens`/`closes` mark the first/last character of what a
+    /// removed mark held, which `tighten` reads.
     struct Tok {
         var c: Unicode.Scalar
         var lit: Bool
+        var opens = false
+        var closes = false
+    }
+
+    /// `mark_span`: the first token opens the span, the last closes it.
+    static func markSpan(_ toks: inout [Tok], _ range: Range<Int>) {
+        guard !range.isEmpty else { return }
+        toks[range.lowerBound].opens = true
+        toks[range.upperBound - 1].closes = true
+    }
+
+    static func spanned(_ toks: [Tok]) -> [Tok] {
+        var toks = toks
+        markSpan(&toks, 0..<toks.count)
+        return toks
     }
 
     /// `matching`: the index just past the `close` matching the `open` at `at`.
@@ -223,7 +263,7 @@ enum TopicPlain {
                     if body.count >= 2, body.first == " ", body.last == " ", body.contains(where: { $0 != " " }) {
                         body = body.dropFirst().dropLast()
                     }
-                    out.append(contentsOf: body.map { Tok(c: $0, lit: true) })
+                    out.append(contentsOf: spanned(body.map { Tok(c: $0, lit: true) }))
                     n = end + run
                 } else {
                     out.append(contentsOf: chars[n..<(n + run)].map { Tok(c: $0, lit: true) })
@@ -245,7 +285,7 @@ enum TopicPlain {
                         }
                     }
                     if let end = target {
-                        out.append(contentsOf: inlineTokens(text))
+                        out.append(contentsOf: spanned(inlineTokens(text)))
                         n = end
                         continue
                     }
@@ -259,7 +299,7 @@ enum TopicPlain {
                         inner.unicodeScalars.starts(with: $0.unicodeScalars)
                     }
                     if url, !inner.unicodeScalars.contains(where: isSpace) {
-                        out.append(contentsOf: inner.unicodeScalars.map { Tok(c: $0, lit: true) })
+                        out.append(contentsOf: spanned(inner.unicodeScalars.map { Tok(c: $0, lit: true) }))
                         n = close + 1
                         continue
                     }
@@ -319,6 +359,7 @@ enum TopicPlain {
                 if let m = close {
                     toks.removeSubrange(m..<(m + len))
                     toks.removeSubrange(n..<(n + len))
+                    markSpan(&toks, n..<(m - len))
                     n = m - len
                 } else {
                     n += len
@@ -328,9 +369,35 @@ enum TopicPlain {
         return toks
     }
 
+    /// `tighten`: a run of unescaped whitespace with a span starting right
+    /// after it or ending right before it goes when the two characters it
+    /// stands between `meetsTight`.
+    static func tighten(_ toks: [Tok]) -> [Tok] {
+        func space(_ t: Tok) -> Bool { !t.lit && isSpace(t.c) }
+        var out: [Tok] = []
+        out.reserveCapacity(toks.count)
+        var n = 0
+        while n < toks.count {
+            if !space(toks[n]) {
+                out.append(toks[n])
+                n += 1
+                continue
+            }
+            let end = n + toks[n...].prefix(while: space).count
+            var stray = false
+            if n > 0, end < toks.count {
+                let (before, after) = (toks[n - 1], toks[end])
+                stray = (before.closes || after.opens) && meetsTight(before.c, after.c)
+            }
+            if !stray { out.append(contentsOf: toks[n..<end]) }
+            n = end
+        }
+        return out
+    }
+
     /// `plain_inline`: one line's inline marks resolved, trimmed.
     static func plainInline(_ line: ArraySlice<Unicode.Scalar>) -> Scalars {
-        let toks = stripEmphasis(inlineTokens(Array(line)))
+        let toks = tighten(stripEmphasis(inlineTokens(Array(line))))
         return Array(trimEnd(trimStart(ArraySlice(toks.map(\.c)))))
     }
 

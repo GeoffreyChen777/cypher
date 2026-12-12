@@ -4,8 +4,9 @@
 // the first. A card rests on its date, its title, two lines of its summary
 // and one faint line counting the owner's decisions; a tap anywhere on it —
 // its one gesture — opens the rest in place: the whole summary and every
-// decision. Everything a card shows of a summary, a decision or the owner's
-// words is plain text (TopicPlain.swift: no `###`, `**` or backticks). The
+// decision. The resting abstract, a decision and the owner's words are plain
+// text (TopicPlain.swift: no `###`, `**` or backticks); the open card draws
+// the whole summary as markdown, in the transcript's own blocks. The
 // card's icon buttons are always there, so nothing reflows. The cards come
 // from the `botSegments` rows alone, so they show with nothing loaded; the
 // icon button at a card's trailing edge loads that topic's sealed doc once
@@ -160,21 +161,23 @@ struct TopicCardView: View {
         }
     }
 
-    /// Two lines of the summary at rest, all of it once open.
+    /// Two lines of the summary at rest, as plain text; all of it once open,
+    /// as markdown (headings, lists, emphasis, code and links drawn as the
+    /// transcript draws them).
     @ViewBuilder private var summary: some View {
-        if let whole = card.summary {
-            TopicAbstractText(
-                text: expanded ? (card.plainSummary ?? whole) : abstract,
-                lines: expanded ? nil : TopicLimits.abstractLines
-            )
-            // The whole width the card gives its text, whatever the
-            // text in it: that is the width the abstract is cut to.
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .onGeometryChange(for: CGFloat.self) {
-                $0.size.width
-            } action: {
-                abstractWidth = $0
-            }
+        if let whole = card.summary, expanded {
+            MemoryMarkdown(text: whole, cacheKey: "topic-md/\(card.id)")
+                .accessibilityIdentifier("topic-summary-\(card.id)")
+        } else if card.summary != nil {
+            TopicAbstractText(text: abstract, lines: TopicLimits.abstractLines)
+                // The whole width the card gives its text, whatever the
+                // text in it: that is the width the abstract is cut to.
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onGeometryChange(for: CGFloat.self) {
+                    $0.size.width
+                } action: {
+                    abstractWidth = $0
+                }
         } else if card.summarizing {
             Text("Summarizing…")
                 .font(Theme.sans(13, relativeTo: .footnote))

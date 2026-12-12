@@ -641,9 +641,6 @@ struct TopicCardModel: Hashable, Identifiable, Sendable {
     /// 展开查看"; nil with no decisions (bot_topics.rs `topic_card_count_line`).
     /// The decisions themselves are the open card's.
     var countLine: String? { topicCardCountLine(decisions, chinese: chinese) }
-    /// The whole summary as the open card shows it: plain text, one line per
-    /// line (`topicPlainText`).
-    var plainSummary: String? { summary.map(topicPlainText) }
 
     /// The summary as the resting card's abstract, on a card whose lines
     /// hold `cols` columns (`TopicLimits.abstractCols(width:fontPx:)`), and
