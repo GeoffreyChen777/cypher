@@ -42,10 +42,25 @@ test("without ripgrep a directory whose listing never returns costs the timeout,
   };
   const readdir = (dir) => (tree[dir] === "hang" ? new Promise(() => {}) : Promise.resolve(tree[dir] ?? []));
   const started = Date.now();
-  // The walk is depth-first from the end: `work` first, then the hanging `Library`.
   const found = await listMatching([".env", "id_rsa"], [root], { timeoutMs: 300, readdir });
   assert.deepEqual(found.sort(), [join(root, "work", ".env"), join(root, "work", "keys", "id_rsa")]);
   assert.ok(Date.now() - started < 5_000, `gave up at its timeout (${Date.now() - started} ms)`);
+  // A blocked listing holds its own slot only: what comes after it in the walk is still found.
+  // Seen live (docs/development/scan-and-todo.md): depth-first and one listing at a time, a launchd
+  // dev instance's home index came back empty, the walk waiting out its timeout on one folder
+  // before it ever reached ~/.ssh.
+  const home = {
+    [root]: [dirent(".ssh", true), dirent("Desktop", true), dirent("Documents", true), dirent("Library", true)],
+    [join(root, ".ssh")]: [dirent("id_ed25519", false)],
+    [join(root, "Desktop")]: "hang",
+    [join(root, "Documents")]: "hang",
+    [join(root, "Library")]: [dirent("Application Support", true)],
+    [join(root, "Library", "Application Support")]: [dirent("tool", true)],
+    [join(root, "Library", "Application Support", "tool")]: [dirent(".env", false)],
+  };
+  const homeReaddir = (dir) => (home[dir] === "hang" ? new Promise(() => {}) : Promise.resolve(home[dir] ?? []));
+  const atHome = await listMatching([".env", "id_ed25519"], [root], { timeoutMs: 300, readdir: homeReaddir });
+  assert.deepEqual(atHome.sort(), [join(root, ".ssh", "id_ed25519"), join(root, "Library", "Application Support", "tool", ".env")]);
   // An abort ends it as well.
   const controller = new AbortController();
   const pending = listMatching(["id_rsa"], [root], { readdir: () => new Promise(() => {}), signal: controller.signal });

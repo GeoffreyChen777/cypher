@@ -188,7 +188,15 @@ export async function listMatching(globs: readonly string[], roots: readonly str
  * the kernel (macOS privacy consent for ~/Library's protected folders, a stalled mount) must not
  * freeze the process. The synchronous walk it replaces froze the agy driver's event loop for
  * good on a fresh agent dir with no ripgrep (live agy-round4, docs/development/agy-round-4.md).
+ *
+ * Breadth-first, with WALK_PARALLEL listings in flight: one listing that blocks (a consent prompt
+ * nobody answers for Desktop or Documents) holds one slot until the timeout, not the walk, and
+ * the shallow places where keys live (~/.ssh, ~/.aws, a project's .env) come first. Depth-first
+ * and one listing at a time, a launchd-run dev instance's home index came back empty: the walk
+ * waited out its timeout on one folder before reaching ~/.ssh (docs/development/scan-and-todo.md).
  */
+const WALK_PARALLEL = 8;
+
 async function walkMatching(globs: readonly string[], roots: readonly string[], skipDirs: ReadonlySet<string>, options: ListOptions): Promise<string[]> {
   const matchers = globs.map((glob) => globToRegExp(glob.includes("/") ? `/${glob}` : `/**/${glob}`));
   // As ripgrep reads an exclusion without `/`: that name wherever it appears.
@@ -205,29 +213,54 @@ async function walkMatching(globs: readonly string[], roots: readonly string[], 
     if (options.signal?.aborted) onAbort();
     else options.signal?.addEventListener("abort", onAbort, { once: true });
   });
-  try {
-    for (const root of roots) {
-      const stack = [root];
-      while (stack.length > 0 && budget > 0) {
-        const dir = stack.pop()!;
-        let entries: Dirent[] | typeof STOP;
-        try {
-          entries = await Promise.race([list(dir), stopped]);
-        } catch {
-          continue;
-        }
-        if (entries === STOP) return found;
-        for (const entry of entries) {
-          if (--budget <= 0) break;
-          const path = join(dir, entry.name);
-          const rel = `/${relative(root, path)}`;
-          if (skipDirs.has(path) || skips.some((skip) => skip.test(rel))) continue;
-          if (entry.isDirectory()) stack.push(path);
-          else if (matchers.some((matcher) => matcher.test(rel))) found.push(path);
-        }
+  const queue = roots.map((root) => ({ dir: root, root }));
+  let head = 0;
+  let inFlight = 0;
+  let done = false;
+  let waiting: (() => void)[] = [];
+  const wake = () => {
+    const all = waiting;
+    waiting = [];
+    for (const resolve of all) resolve();
+  };
+  void stopped.then(() => {
+    done = true;
+    wake();
+  });
+  const worker = async () => {
+    while (!done && budget > 0) {
+      if (head >= queue.length) {
+        if (inFlight === 0) break;
+        await new Promise<void>((resolve) => waiting.push(resolve));
+        continue;
       }
+      const { dir, root } = queue[head++];
+      inFlight++;
+      let entries: Dirent[] | typeof STOP;
+      try {
+        entries = await Promise.race([list(dir), stopped]);
+      } catch {
+        entries = [];
+      } finally {
+        inFlight--;
+      }
+      if (entries === STOP) break;
+      for (const entry of entries) {
+        if (--budget <= 0) break;
+        const path = join(dir, entry.name);
+        const rel = `/${relative(root, path)}`;
+        if (skipDirs.has(path) || skips.some((skip) => skip.test(rel))) continue;
+        if (entry.isDirectory()) queue.push({ dir: path, root });
+        else if (matchers.some((matcher) => matcher.test(rel))) found.push(path);
+      }
+      wake();
     }
-    return found;
+    done = done || (head >= queue.length && inFlight === 0) || budget <= 0;
+    wake();
+  };
+  try {
+    await Promise.all(Array.from({ length: WALK_PARALLEL }, worker));
+    return [...found];
   } finally {
     if (timer) clearTimeout(timer);
     if (onAbort) options.signal?.removeEventListener("abort", onAbort);
