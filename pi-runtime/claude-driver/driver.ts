@@ -498,6 +498,10 @@ export class Driver {
         ENABLE_CLAUDEAI_MCP_SERVERS: "false",
         CLAUDE_CODE_ARTIFACT: "1",
         CLAUDE_CODE_ARTIFACT_DELETE: "1",
+        // The CLI offers its Task tools (TaskCreate/TaskUpdate/…) instead of TodoWrite unless this is
+        // false, and only TodoWrite feeds the live plan row (`acp-plan`, mapper.ts); with Tasks on, a
+        // Claude chat had no plan at all (docs/development/scan-and-todo.md, owner decision 12 Dec).
+        CLAUDE_CODE_ENABLE_TASKS: "false",
         CLAUDE_AGENT_SDK_CLIENT_APP: `cypher-claude-driver/${DRIVER_VERSION}`,
         ...(config.configDir ? { CLAUDE_CONFIG_DIR: config.configDir } : {}),
       },
