@@ -68,9 +68,13 @@ test("the driver removes every off tool and offers none of them; signed out, the
   assert.equal(ARTIFACT_ALLOWED.length + ARTIFACT_DISALLOWED.length, ARTIFACT_TOOLS.length);
   assert.deepEqual(
     ARTIFACT_TOOLS.filter((row) => row.use).map((row) => row.name).sort(),
-    ["copy_asset", "copy_file", "create_from_type", "declare_capabilities", "delete_artifact", "delete_asset", "describe_capabilities", "describe_type", "edit_version", "get_artifact", "guide", "list_artifacts", "list_assets", "list_files", "list_types", "pin_artifact", "publish_files", "publish_version", "read_artifact", "read_asset", "read_declaration", "read_file", "read_shared_artifact", "unpin_artifact", "upload_asset"],
-    "the owner's decision (2026-12-12): what an old Artifact call could do",
+    ["copy_asset", "copy_file", "create_from_type", "delete_artifact", "delete_asset", "describe_capabilities", "describe_type", "edit_version", "get_artifact", "guide", "list_artifacts", "list_assets", "list_files", "list_types", "pin_artifact", "publish_files", "publish_version", "read_artifact", "read_asset", "read_declaration", "read_file", "read_shared_artifact", "unpin_artifact", "upload_asset"],
+    "the owner's decision (2026-12-12): what an old Artifact call could do, without declare_capabilities",
   );
+  assert.deepEqual([ARTIFACT_ALLOWED.length, ARTIFACT_DISALLOWED.length], [24, 18]);
+  // Owner, 2026-12-12: a page's connectors, uploads and database are wider than the old tool.
+  assert.ok(DISALLOWED_TOOLS.includes(`${ARTIFACTS_PREFIX}declare_capabilities`));
+  assert.ok(!ARTIFACT_ALLOWED.includes(`${ARTIFACTS_PREFIX}declare_capabilities`));
 });
 
 test("card: every allowed tool has its row (claude.ai), titled from its input", () => {
@@ -85,6 +89,7 @@ test("card: every allowed tool has its row (claude.ai), titled from its input", 
   assert.equal(toolCardRow(`${ARTIFACTS_PREFIX}delete_artifact`, { slug: "UeHA", artifact_title: "Old page" }).en, "Delete published artifact `Old page` on claude.ai");
   assert.equal(toolCardRow(`${ARTIFACTS_PREFIX}list_artifacts`, {}).zh, "列出 claude.ai 上的 Artifact");
   assert.equal(toolCardRow(`${ARTIFACTS_PREFIX}db_write`, {}).category, "uses-tool", "an off tool has no row of its own");
+  assert.ok(!TOOL_CARDS.some((card) => card.tool === `${ARTIFACTS_PREFIX}declare_capabilities`), "declare_capabilities is off: no row");
 });
 
 // --- The driver over a fake query() ---------------------------------------------------------

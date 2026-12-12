@@ -13,7 +13,9 @@
  * `ArtifactData`, which the driver refused (D4). From 2.1.341 the built-in `Artifact` in the
  * `tools` option switches on a dynamic MCP server, `claude-artifacts`, with one tool per
  * operation. Owner decision 2026-12-12: only the tools an old `Artifact` call could stand for are
- * offered; the rest are never offered to the model (`disallowedTools`), so they never ask.
+ * offered; the rest are never offered to the model (`disallowedTools`), so they never ask. Owner
+ * decision 2026-12-12 (second round): `declare_capabilities` is off too, though old publish took
+ * `capabilities` (docs/development/claude-sdk-artifacts-2.md).
  */
 
 export const ARTIFACTS_SERVER = "claude-artifacts";
@@ -29,7 +31,7 @@ export const ARTIFACT_BUILTINS_OFF: readonly string[] = ["ArtifactComments", "Ar
 
 /**
  * How an allowed tool is decided:
- *   - `publish`: sends content to claude.ai, or changes what an artifact holds or may use;
+ *   - `publish`: sends content to claude.ai, or changes what an artifact holds;
  *   - `delete`: removes something published, for everyone;
  *   - `read-other`: reads a page another person wrote (Claude Code itself asks before each one);
  *     these three ask the owner on every call, at every level (D4);
@@ -65,7 +67,6 @@ export const ARTIFACT_TOOLS: readonly ArtifactTool[] = [
   { name: "upload_asset", was: "publish with asset: true", use: "publish", en: `Upload files to ${SUBJECT} on claude.ai`, zh: `向 claude.ai 上的 ${SUBJECT} 上传文件` },
   { name: "copy_asset", was: "publish with asset: true, from_url and asset_ids", use: "publish", en: `Copy assets into ${SUBJECT} on claude.ai`, zh: `将资源复制到 claude.ai 上的 ${SUBJECT}` },
   { name: "copy_file", was: "publish with files copied from another artifact", use: "publish", en: `Copy files into ${SUBJECT} on claude.ai`, zh: `将文件复制到 claude.ai 上的 ${SUBJECT}` },
-  { name: "declare_capabilities", was: "publish with capabilities", use: "publish", en: `Change what ${SUBJECT} may use on claude.ai`, zh: `更改 claude.ai 上 ${SUBJECT} 可使用的能力` },
   // Deleting: `Artifact` delete (CLAUDE_CODE_ARTIFACT_DELETE).
   { name: "delete_artifact", was: "delete", use: "delete", en: `Delete published artifact ${SUBJECT} on claude.ai`, zh: `删除 claude.ai 上已发布的 Artifact ${SUBJECT}` },
   { name: "delete_asset", was: "delete with path (an asset id)", use: "delete", en: `Delete an asset of ${SUBJECT} on claude.ai`, zh: `删除 claude.ai 上 ${SUBJECT} 的资源` },
@@ -93,6 +94,9 @@ export const ARTIFACT_TOOLS: readonly ArtifactTool[] = [
   ...["read_comments", "read_all_comments", "reply_comment", "reply_shared_comment", "resolve_comment"].map((name) => ({ name, was: "ArtifactComments (refused)", off: "comments: ArtifactComments was never offered" })),
   { name: "watch", was: "ArtifactComments (refused)", off: "wakes a chat on comments, which are off; only a cloud session can be woken" },
   { name: "unwatch", was: "ArtifactComments (refused)", off: "the other half of watch" },
+  // Off (owner, 2026-12-12): what a page may use. Old publish took `capabilities`, but this lets a
+  // page use connectors, uploads and its own database, wider than the old Artifact tool.
+  { name: "declare_capabilities", was: "publish with capabilities", off: "lets a page use connectors, uploads and its own database: wider than the old Artifact tool (owner, 2026-12-12)" },
   // Off: listed by the server but never offered to the model by Claude Code itself.
   { name: "authorize_upload", was: "none (Claude Code's own; not in init)", off: "not a model tool: Claude Code keeps it out of the model's list" },
 ];
