@@ -42,7 +42,7 @@ export const DRIVER_VERSION = "0.1.0";
  *  switches on CC's `claude-artifacts` server (CLI 2.1.341+), whose tools come from policy/claude-artifacts.ts. */
 export const BUILTIN_TOOLS = ["Read", "Glob", "WebSearch", "WebFetch", "TodoWrite", ARTIFACTS_SWITCH];
 /** What CC would add unasked, or must never run here (D3, D4): the Artifacts tools the table keeps off
- *  (comments, the database, watch) are removed from the model's list here, so they never ask; signed out,
+ *  (comments, the database, watch, declare_capabilities) are removed from the model's list here, so they never ask; signed out,
  *  CC offers the old comment and data built-ins instead, also removed. */
 export const DISALLOWED_TOOLS = [...ARTIFACT_BUILTINS_OFF, "Bash", "BashOutput", "KillShell", "Edit", "MultiEdit", "Write", "NotebookEdit", "Grep", "LS", "Agent", "Task", "ExitPlanMode", "EnterPlanMode", "Skill", "SlashCommand", ...ARTIFACT_DISALLOWED];
 /** The tools CC's init may list for the built-ins the driver asked for (beyond their own names). */

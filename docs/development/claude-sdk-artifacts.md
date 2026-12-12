@@ -3,6 +3,11 @@
 Branch `cypher/claude-sdk-artifacts`, from `cypher/runtime-upgrade` @ `60b2690d` (Pi 1.10.0,
 Landstrip 0.23.1, Runtime 1.10.0.1). Commit only, 2026-12-12.
 
+> **Updated by step 2 (`cypher/claude-sdk-artifacts-2`, owner's answers of 12 Dec):**
+> `declare_capabilities` is now **off**, so **24 allowed, 18 off**. The tool table and counts below
+> are updated; the gates and live check in §6–§7 are this step's (25/17) and stay as recorded.
+> Step 2's changes, gates and live check: `docs/development/claude-sdk-artifacts-2.md`.
+
 ## Result in one paragraph
 
 The Agent SDK is at **0.3.346** (CLI 2.1.346), and a signed-in Claude-runtime chat **starts,
@@ -104,7 +109,7 @@ Tools that stand for the refused `ArtifactComments`/`ArtifactData` stay off.
 | `db_usage` | How many documents the database holds, and its limit. | off | ArtifactData (refused) | an artifact's database: ArtifactData was never offered |
 | `db_whoami` | The user's id in this artifact's data (the id per-user documents are keyed on) and the role this call ran at. | off | ArtifactData (refused) | an artifact's database: ArtifactData was never offered |
 | `db_write` | Write documents. | off | ArtifactData (refused) | an artifact's database: ArtifactData was never offered |
-| `declare_capabilities` | Set what an artifact's page may use, such as a connector or an upload: | **allowed: asks every call** | publish with capabilities |  |
+| `declare_capabilities` | Set what an artifact's page may use, such as a connector or an upload: | off (owner, 12 Dec, step 2) | publish with capabilities | lets a page use connectors, uploads and its own database: wider than the old Artifact tool |
 | `delete_artifact` | Permanently delete an artifact the user owns. | **allowed: asks every call** | delete |  |
 | `delete_asset` | Delete one asset from an artifact of yours that nobody else can open, or whose 'read' value is 'users', 'org' or 'public' and is given in shared_live, with the artifact's title in artifact_title. | **allowed: asks every call** | delete with path (an asset id) |  |
 | `describe_capabilities` | What an artifact's page can do beyond static HTML for the user: | **allowed: as an MCP tool** | quickstart (the capabilities a page may declare) |  |
@@ -134,12 +139,14 @@ Tools that stand for the refused `ArtifactComments`/`ArtifactData` stay off.
 | `upload_asset` | Add local files to an artifact as assets, which its page loads by url. | **allowed: asks every call** | publish with asset: true |  |
 | `watch` | Wake this chat when the user sends a comment to Claude on an artifact the user can edit. | off | ArtifactComments (refused) | wakes a chat on comments, which are off; only a cloud session can be woken |
 
-Counts: 8 publish, 2 delete, 1 read-other, 12 read, 2 pin (**25 allowed**); 9 database, 5 comments,
-watch, unwatch, authorize_upload (**17 off**). Full descriptions and input keys: the fixture.
+Counts (after step 2): 7 publish, 2 delete, 1 read-other, 12 read, 2 pin (**24 allowed**); 9 database,
+5 comments, watch, unwatch, `declare_capabilities`, authorize_upload (**18 off**). Before step 2:
+25 allowed, 17 off (`declare_capabilities` was a publish tool). Full descriptions and input keys:
+the fixture.
 
 Calls I would flag to the owner (see open questions): `publish_version` and `edit_version` are
-allowed as republishes (the old tool republished only from a file); `declare_capabilities` is
-allowed because old `publish` took `capabilities`; the 14 read/pin tools no longer ask by default
+allowed as republishes (the old tool republished only from a file); `declare_capabilities` was
+allowed because old `publish` took `capabilities` (owner turned it off in step 2); the 14 read/pin tools no longer ask by default
 (the old single tool asked on every action, reads included).
 
 ## 3. How the off tools are kept from the model
@@ -188,7 +195,8 @@ What can and cannot be read without a sign-in:
   3. the SDK's `BUILTIN_TOOL_NAMES` still has every built-in the driver asks for, `Artifact` among
      them;
   4. every off tool and the old built-ins are in `disallowedTools`, no allowed tool is; the allowed
-     set is exactly the owner's 25;
+     set is exactly the owner's 25 (24 since step 2, which also asserts the 24/18 counts and that
+     `declare_capabilities` is disallowed);
   5. every allowed tool has a card row on claude.ai with filled titles;
   6. the **recorded signed-in init**, minus `disallowedTools`, starts a driver;
   7. the **recorded signed-out init** starts one, and without the two old names it does not;
@@ -273,6 +281,10 @@ What can and cannot be read without a sign-in:
   split (reads and pins as MCP tools) is less strict than before. See the open questions.
 
 ## 9. Open questions for the owner
+
+Owner's answers (12 Dec, carried out in step 2): 1 keep as is (reads and pins on the MCP setting);
+2 keep both republish tools; 3 **turn `declare_capabilities` off** (done: 24 allowed, 18 off);
+4 keep the Always/This-chat buttons; 6 the signed-in re-record is accepted.
 
 1. **Reads and pins without a card.** Should the 12 read tools and pin/unpin ask on every call, as
    the old `Artifact` did? Today they follow the MCP tool setting (`tools.mcp`, default allow), so
