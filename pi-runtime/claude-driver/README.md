@@ -10,7 +10,7 @@ is `protocol/vectors/agent-events-v1.json`.
   `main.mjs`, a `package.json` that marks them ES modules). Spawn: `<runtime>/bin/node
   <runtime>/claude-driver/main.mjs`, no arguments, the env a Pi child gets, its own process group.
 - The bundle's Node (24.24, type stripping on) runs the TypeScript as is; `main.mjs` resolves
-  every bare import (`@anthropic-ai/claude-agent-sdk` 0.3.321, `zod` 4.6.7 — both direct
+  every bare import (`@anthropic-ai/claude-agent-sdk` 0.3.346, `zod` 4.6.7 — both direct
   dependencies of `pi-runtime/package.json` — Pi's tool factories, `typebox`) from
   `<runtime>/npm/node_modules`, also for the app-shipped bot/memory descriptor files.
   `PI_PACKAGE_DIR` defaults to `<runtime>/pi` (Landstrip).
@@ -57,6 +57,11 @@ transcript; held in memory until the first `system/init` names the session, read
 ## Tests
 
 - `mapper.test.mjs`, `driver.test.mjs` (fake `query()`): `npm --prefix pi-runtime test`.
+- `artifacts.test.mjs`: Claude Code's `claude-artifacts` tools (CLI 2.1.341+). The table
+  `../policy/claude-artifacts.ts` (allowed or off, per tool) must equal the server recorded signed in,
+  `fixtures/claude-artifacts-tools.json`, and that recording must be of the installed CLI. After an
+  SDK bump it fails until someone signed in to claude.ai runs
+  `node pi-runtime/claude-driver/fixtures/record-artifacts.mjs` and gives each new tool a row.
 - `driver.staged.test.mjs`: the staged driver boots from the bundle alone; the real SDK adapter
   converts every Claude tool's schema; Cypher's `codemode` runs in pi-codemode's real sandbox.
 - `chat-modes.test.mjs` (fake `query()`): the exact appended prompt, `/explain`, `/scripts`,

@@ -138,7 +138,8 @@ test("ready, then start sets the options §3 asks for", async () => {
   await driver.handle({ type: "start", config: { cwd: "/w", model: "claude-haiku-5-5", reasoning: "high", fastMode: false, appendSystemPrompt: "ADDENDUM", mcpServers: { github: { type: "stdio", command: "gh-mcp" } } } });
   const options = sdk.state.options;
   assert.deepEqual(options.tools, ["Read", "Glob", "WebSearch", "WebFetch", "TodoWrite", "Artifact"]);
-  for (const name of ["ArtifactComments", "ArtifactData", "Bash", "Edit", "Write", "Grep", "Agent", "Task"]) assert.ok(options.disallowedTools.includes(name), name);
+  for (const name of ["Bash", "Edit", "Write", "Grep", "Agent", "Task", "mcp__claude-artifacts__db_write", "mcp__claude-artifacts__read_comments", "mcp__claude-artifacts__watch"]) assert.ok(options.disallowedTools.includes(name), name);
+  for (const name of ["ArtifactComments", "ArtifactData", "mcp__claude-artifacts__publish_files"]) assert.ok(!options.disallowedTools.includes(name), name);
   assert.deepEqual(Object.keys(options.mcpServers).sort(), ["cypher", "github"]);
   assert.deepEqual(options.settingSources, []);
   assert.deepEqual(options.settings, { disableClaudeAiConnectors: true, fastMode: false });

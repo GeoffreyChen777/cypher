@@ -275,7 +275,7 @@ class Validation(Fixture):
     def test_a_library_listed_as_a_plugin_or_a_missing_plugin_is_refused(self):
         dependencies = json.loads(self.spec.read_text())["dependencies"]
         for plugins in (dict(self.plugins, zod=dependencies["zod"]),
-                        dict(self.plugins, **{"@anthropic-ai/claude-agent-sdk": "0.3.321"}),
+                        dict(self.plugins, **{"@anthropic-ai/claude-agent-sdk": dependencies["@anthropic-ai/claude-agent-sdk"]}),
                         {k: v for k, v in self.plugins.items() if k != "pi-web-search"}):
             self.build_runtime(plugins=plugins)
             with self.assertRaisesRegex(release.ReleaseError, "pinned package spec"):

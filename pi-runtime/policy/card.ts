@@ -17,6 +17,8 @@
  * An older client that knows only risk/title/why/relation/fold still shows every field as a paragraph.
  */
 
+import { ARTIFACT_TOOLS, ARTIFACTS_PREFIX } from "./claude-artifacts.ts";
+import type { ArtifactUse } from "./claude-artifacts.ts";
 import { answeredByConsent, CONCERNS } from "./judge.ts";
 import type { Concern } from "./judge.ts";
 import { globToRegExp } from "./glob.ts";
@@ -1068,7 +1070,45 @@ export const TOOL_CARDS: readonly { tool: string; when?: (input: Record<string, 
     undo: IRRECALLABLE,
     action: "send",
   },
+  ...artifactCards(),
 ];
+
+/** What each use of a Claude Artifacts tool does, for the card (claude-artifacts.ts). */
+function artifactCards() {
+  const uses: Record<ArtifactUse, { category: string; effect: Words; undo: Undo; action: string }> = {
+    publish: {
+      category: "leaves-machine",
+      effect: { en: "The content leaves this machine and is kept on claude.ai", zh: "内容将离开本机并保存在 claude.ai" },
+      undo: { level: "recoverable", how: { en: "publish an earlier version or delete the artifact; copies already made remain", zh: "发布较早的版本或删除该 Artifact；已产生的副本仍会保留" } },
+      action: "publish",
+    },
+    delete: {
+      category: "deletes-remote",
+      effect: { en: "It stops working for everyone who can open the artifact", zh: "所有能打开该 Artifact 的人都将无法再使用它" },
+      undo: { level: "irreversible", how: { en: "a deleted artifact or asset cannot be restored", zh: "已删除的 Artifact 或资源无法恢复" } },
+      action: "delete",
+    },
+    "read-other": {
+      category: "new-site",
+      effect: { en: "A page another person wrote is read into the chat", zh: "他人编写的页面内容将被读入对话" },
+      undo: READ_ONLY,
+      action: "read",
+    },
+    read: {
+      category: "new-site",
+      effect: { en: "Your artifacts on claude.ai are read into the chat", zh: "你在 claude.ai 上的 Artifact 将被读入对话" },
+      undo: READ_ONLY,
+      action: "read",
+    },
+    pin: {
+      category: "uses-tool",
+      effect: { en: "Only your own claude.ai sidebar changes", zh: "只改动你自己的 claude.ai 侧边栏" },
+      undo: { level: "recoverable", how: { en: "pin or unpin it again", zh: "再次固定或取消固定即可" } },
+      action: "use",
+    },
+  };
+  return ARTIFACT_TOOLS.filter((row) => row.use).map((row) => ({ tool: `${ARTIFACTS_PREFIX}${row.name}`, en: row.en!, zh: row.zh!, host: "claude.ai", ...uses[row.use!] }));
+}
 
 const TOOL_DEFAULT = {
   category: "uses-tool",
@@ -1082,12 +1122,16 @@ const TOOL_DEFAULT = {
 const PLACEHOLDER_MAX = 80;
 
 function filled(template: string, tool: string, input: Record<string, unknown>): string {
-  return template.replace(/\{(\w+)\}/g, (_, key: string) => {
-    if (key === "tool") return `{tool}`;
-    const value = input[key];
-    if (typeof value !== "string" || !value.trim()) return "…";
-    // A path reads by its name: the full path is in Details.
-    return capped(key.endsWith("path") ? baseName(value.trim()) : value.trim(), PLACEHOLDER_MAX);
+  // `{a|b}`: the first of those keys that has a value; `a.0.b`: a value inside the input.
+  return template.replace(/\{([\w.|]+)\}/g, (_, keys: string) => {
+    if (keys === "tool") return `{tool}`;
+    for (const key of keys.split("|")) {
+      const value = key.split(".").reduce<unknown>((at, part) => (at && typeof at === "object" ? (at as Record<string, unknown>)[part] : undefined), input);
+      if (typeof value !== "string" || !value.trim()) continue;
+      // A path reads by its name: the full path is in Details.
+      return capped(key.endsWith("path") ? baseName(value.trim()) : value.trim(), PLACEHOLDER_MAX);
+    }
+    return "…";
   });
 }
 
