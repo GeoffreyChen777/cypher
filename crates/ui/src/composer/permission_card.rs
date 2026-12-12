@@ -108,21 +108,9 @@ impl PermissionRequest {
 /// The card's tone: an ordinary request, or a floor case (one the policy
 /// never approves automatically). Only the header's icon shows it — a
 /// shield or a warning triangle, both in neutral ink; no text is coloured.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CardTone {
-    Neutral,
-    Warning,
-}
-
-impl CardTone {
-    #[cfg(test)]
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Neutral => "neutral",
-            Self::Warning => "warning",
-        }
-    }
-}
+/// The rule is the shared one ([`cypher_proto::PermissionCard::tone`]): the
+/// Needs you item for the request draws the same icon from it.
+pub use cypher_proto::PermissionTone as CardTone;
 
 /// A permission card's sections in the order the desktop draws them.
 ///
@@ -204,11 +192,7 @@ pub fn card_view_in(card: &PermissionCard, lang: &str) -> CardView {
         _ => &card.text.en,
     };
     CardView {
-        tone: if card.floor.is_some() {
-            CardTone::Warning
-        } else {
-            CardTone::Neutral
-        },
+        tone: card.tone(),
         heading: text.heading.clone(),
         risk: text.risk.clone(),
         title: text.title.clone(),

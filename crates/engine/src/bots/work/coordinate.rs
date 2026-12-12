@@ -2404,6 +2404,7 @@ mod state_tests {
             request_id: "req-1".into(),
             asked_at: 10_500,
             permission: Some(PermissionPromptKind::Escalate),
+            tone: None,
             asked_by: None,
             from_chat_id: None,
             goal: None,
@@ -2538,6 +2539,7 @@ mod state_tests {
             request_id: "goal:g1".into(),
             asked_at: 900,
             permission: None,
+            tone: None,
             asked_by: None,
             from_chat_id: None,
             goal: Some(p::GoalAsk {

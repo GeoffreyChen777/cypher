@@ -98,19 +98,12 @@ pub(crate) fn tone_icon(tone: CardTone) -> &'static str {
 }
 
 /// The header's words as one text: "Permission request" in the muted header
-/// ink (with who asks, when another agent does), a thin middle dot in a
-/// lighter ink, the category in the body ink and semibold. `category` is
-/// `None` for a request without a card.
-pub(crate) fn header_text(
-    heading: &str,
-    asked_by: Option<&str>,
-    category: Option<&str>,
-    theme: &Theme,
-) -> StyledText {
-    let heading = match asked_by {
-        Some(agent) => format!("{heading} ({agent})"),
-        None => heading.to_owned(),
-    };
+/// ink, a thin middle dot in a lighter ink, the category in the body ink and
+/// semibold. `category` is `None` for a request without a card. Never who
+/// asks: a subagent's request names it in the card's "Requested by" field
+/// only (docs/development/permission-card-3b.md).
+pub(crate) fn header_text(heading: &str, category: Option<&str>, theme: &Theme) -> StyledText {
+    let heading = heading.to_owned();
     let run = |text: &str, color: Hsla, weight: FontWeight| {
         let mut font = gpui::font(theme.font_sans.clone());
         font.weight = weight;
@@ -158,7 +151,7 @@ pub(crate) fn header_line(view: &CardView, sizes: CardSizes, theme: &Theme) -> g
             div()
                 .flex_1()
                 .min_w_0()
-                .child(header_text(heading, None, Some(&view.risk), theme)),
+                .child(header_text(heading, Some(&view.risk), theme)),
         )
 }
 

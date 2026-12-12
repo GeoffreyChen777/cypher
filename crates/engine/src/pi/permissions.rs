@@ -669,6 +669,60 @@ pub fn save(
     Ok(load(paths))
 }
 
+/// The file's lists whose entries can be kept for one project (their
+/// `project`: the repository, else the working directory, as the Runtime's
+/// `projectIdentity` names it) — what "Always in <project>" writes
+/// (`pi-runtime/policy/config.ts` `appendRule` / `appendCommandRule`). The
+/// lists [`forget_chat`] prunes.
+const PROJECT_KEYED: &[&str] = &["rules", "commands"];
+
+/// A deleted Quick chat's lasting rules go with its folder (`DeleteScratchDir`,
+/// which every client sends the chat's host when it deletes one): every entry of the
+/// [`PROJECT_KEYED`] lists whose project is `chat_id`'s own Quick-chat
+/// folder (`…/cypher-scratch/<chat id>`, by the shared rule
+/// [`cypher_proto::scratch::scratch_chat_id`],
+/// `protocol/vectors/scratch-folder-v1.json`) — "Always in this chat". Rules
+/// of other chats, of real projects and of every project stay, as does
+/// everything else in the file; a chat that is no Quick chat owns no such
+/// folder, so nothing of it matches. Returns how many entries went; with none,
+/// nothing is written. An unreadable file is left alone.
+pub fn forget_chat(paths: &PiRuntimePaths, chat_id: &str) -> Result<usize, String> {
+    let path = settings_path(paths);
+    let (mut root, unreadable) = read_root(&path);
+    if unreadable {
+        return Ok(0);
+    }
+    let gone = forget_chat_in(&mut root, chat_id);
+    if gone == 0 {
+        return Ok(0);
+    }
+    let bytes = serde_json::to_vec_pretty(&Value::Object(root)).map_err(|err| err.to_string())?;
+    let temporary = path.with_extension("json.forget.tmp");
+    write_private(&temporary, &bytes)?;
+    std::fs::rename(&temporary, &path).map_err(|err| err.to_string())?;
+    Ok(gone)
+}
+
+/// [`forget_chat`] on the file's root object.
+fn forget_chat_in(root: &mut Map<String, Value>, chat_id: &str) -> usize {
+    let owned = |entry: &Value| {
+        entry
+            .get("project")
+            .and_then(Value::as_str)
+            .and_then(cypher_proto::scratch::scratch_chat_id)
+            == Some(chat_id)
+    };
+    let mut gone = 0;
+    for key in PROJECT_KEYED {
+        if let Some(Value::Array(list)) = root.get_mut(*key) {
+            let before = list.len();
+            list.retain(|entry| !owned(entry));
+            gone += before - list.len();
+        }
+    }
+    gone
+}
+
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     #[cfg(unix)]
@@ -799,6 +853,89 @@ mod tests {
             package_dir: dir.join("pi-runtime/current/pi"),
             agent_dir: dir.join("pi-runtime/agent"),
         }
+    }
+
+    /// Owner's answer, 12 Dec (permission-card-3b): deleting a Quick chat
+    /// deletes its "Always in this chat" rules; nothing else goes.
+    #[test]
+    fn a_deleted_quick_chat_takes_its_lasting_rules_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        std::fs::create_dir_all(&paths.agent_dir).unwrap();
+        let scratch = |id: &str| format!("/private/var/folders/x/T/cypher-scratch/{id}");
+        let file = serde_json::json!({
+            "enabled": true,
+            "custom": { "kept": 1 },
+            "rules": [
+                { "capability": "write", "path": "/tmp/a", "createdAt": "t", "project": scratch("chat-gone") },
+                { "capability": "write", "path": "/tmp/b", "createdAt": "t", "project": scratch("chat-other") },
+                { "capability": "read", "path": "/tmp/c", "createdAt": "t" },
+                { "capability": "read", "path": "/tmp/d", "createdAt": "t", "project": "/Users/me/chat-gone" },
+                { "capability": "read", "path": "/tmp/e", "createdAt": "t", "project": format!("{}/sub", scratch("chat-gone")) }
+            ],
+            "commands": [
+                { "match": ["git", "commit", "**"], "decision": "allow", "project": scratch("chat-gone") },
+                { "match": ["npm", "install"], "decision": "allow", "project": scratch("chat-other") },
+                { "match": ["make"], "decision": "allow" }
+            ]
+        });
+        std::fs::write(settings_path(&paths), file.to_string()).unwrap();
+
+        assert_eq!(forget_chat(&paths, "chat-gone").unwrap(), 2);
+        let root: Value =
+            serde_json::from_slice(&std::fs::read(settings_path(&paths)).unwrap()).unwrap();
+        let kept = |key: &str, field: &str| -> Vec<String> {
+            root[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry[field].to_string())
+                .collect()
+        };
+        assert_eq!(
+            kept("rules", "path"),
+            [r#""/tmp/b""#, r#""/tmp/c""#, r#""/tmp/d""#, r#""/tmp/e""#],
+            "another chat's, a global, a same-named real project and a folder under it stay"
+        );
+        assert_eq!(
+            kept("commands", "match"),
+            [r#"["npm","install"]"#, r#"["make"]"#]
+        );
+        assert_eq!(root["custom"]["kept"], 1, "the rest of the file as written");
+        assert_eq!(root["enabled"], true);
+        // The settings view reads the same rules.
+        assert_eq!(load(&paths).settings.rules.len(), 4);
+
+        // Again, or for a chat with none: nothing to do, nothing written.
+        let stamp = std::fs::metadata(settings_path(&paths))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(forget_chat(&paths, "chat-gone").unwrap(), 0);
+        assert_eq!(forget_chat(&paths, "chat-none").unwrap(), 0);
+        assert_eq!(
+            std::fs::metadata(settings_path(&paths))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            stamp
+        );
+        // A missing or unreadable file is left alone.
+        std::fs::write(settings_path(&paths), "{ not json").unwrap();
+        assert_eq!(forget_chat(&paths, "chat-other").unwrap(), 0);
+        assert_eq!(
+            std::fs::read_to_string(settings_path(&paths)).unwrap(),
+            "{ not json"
+        );
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(
+            forget_chat(&paths_of(empty.path()), "chat-other").unwrap(),
+            0
+        );
+    }
+
+    fn paths_of(dir: &Path) -> PiRuntimePaths {
+        paths(dir)
     }
 
     #[test]

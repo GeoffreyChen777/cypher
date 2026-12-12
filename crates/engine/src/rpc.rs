@@ -925,6 +925,27 @@ impl RpcService for EngineRpc {
                 let p: DeleteScratchDirParams = parse_params(params)?;
                 let removed = crate::session::scratch::delete(&p.chat_id, &p.path)
                     .map_err(RpcError::Failed)?;
+                // The folder's lasting rules ("Always in this chat") go with
+                // it. This is the one place every client's Quick-chat delete
+                // reaches on the chat's host (the desktop forwards it there,
+                // the phone sends it after its Mutate); a chat that is no
+                // Quick chat owns no such folder.
+                if let Some(runtime) = self.pi_runtime.as_ref() {
+                    let paths = runtime.paths().clone();
+                    let chat_id = p.chat_id.clone();
+                    match crate::util::off_runtime(move || {
+                        crate::pi::permissions::forget_chat(&paths, &chat_id)
+                    })
+                    .await
+                    .and_then(|result| result)
+                    {
+                        Ok(0) => {}
+                        Ok(gone) => tracing::info!(chat = %p.chat_id, gone,
+                            "deleted Quick chat's lasting permission rules removed"),
+                        Err(err) => tracing::warn!(chat = %p.chat_id, error = %err,
+                            "deleted Quick chat's lasting permission rules kept"),
+                    }
+                }
                 RpcReply::value(&serde_json::json!({ "ok": true, "removed": removed }))
             }
             methods::OPEN_TERMINAL => terminals::open_terminal(self, params),

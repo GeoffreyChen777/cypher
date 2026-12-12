@@ -167,7 +167,6 @@ impl Composer {
                     permission_draw::tone_icon(tone),
                     permission_draw::header_text(
                         heading,
-                        frame.question.asked_by.as_deref(),
                         frame.card.as_ref().map(|card| card.risk.as_str()),
                         theme,
                     )
