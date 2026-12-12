@@ -2137,6 +2137,11 @@ impl Transcript {
             .key_context(KEY_CONTEXT)
             .on_action(cx.listener(|this, _: &PrevPrompt, _, cx| this.step_prompt(false, cx)))
             .on_action(cx.listener(|this, _: &NextPrompt, _, cx| this.step_prompt(true, cx)))
+            // Tab / Shift-Tab walk the window's tab stops while focus is in
+            // the chat history: a topic card, its actions, the next card.
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                this.tab_key(event, window, cx)
+            }))
             // The main/side-chat rounded card owns the background. Keeping
             // this viewport transparent preserves that card's corner cutouts.
             // FIRST child ⇒ paints first: clears the frame's TRANSCRIPT

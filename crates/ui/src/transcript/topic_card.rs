@@ -105,8 +105,10 @@ fn title_fade_inset(fallback: bool) -> f32 {
 }
 
 /// The expanded card's summary as the transcript's markdown, at the card's
-/// own size and in its muted ink: headings, lists, emphasis, code and links
-/// drawn as a reply draws them. `link` takes a clicked link first.
+/// own size and in the renderer's muted tone: headings, lists, emphasis,
+/// code and links laid out as a reply lays them out, all in the card's
+/// secondary ink with neutral markers and no accent or syntax colour.
+/// `link` takes a clicked link first.
 fn summary_markdown(
     tree: &crate::markdown::parser::BlockTree,
     key: SharedString,
@@ -122,9 +124,9 @@ fn summary_markdown(
         code_line_height: 16.0,
         block_gap: 6.0,
     };
-    card.text = theme.text_muted;
     let mut opts = crate::markdown::render::RenderOptions::settled(key);
     opts.link = link;
+    opts.muted = true;
     crate::markdown::render::render_tree(tree, &opts, &card, window, &|_| None)
 }
 
@@ -385,6 +387,9 @@ pub(super) struct TopicUi {
     /// Each opened card's summary, parsed once: the markdown it was parsed
     /// from, and the tree.
     summary_trees: HashMap<String, (String, Arc<crate::markdown::parser::BlockTree>)>,
+    /// Each card's focus handle (a tab stop): keyboard focus on a card, or
+    /// on one of its actions, shows the actions as hovering it does.
+    focus: HashMap<String, gpui::FocusHandle>,
     /// The width a card's text had when one was last painted (px): every
     /// card fills the same column, so one number serves them all. `None`
     /// until a card has been painted.
@@ -572,6 +577,35 @@ impl Transcript {
         self.sync(cx);
     }
 
+    /// Tab and Shift-Tab, pressed while focus is in the chat history: the
+    /// window's next (previous) tab stop, so the keyboard walks a topic card,
+    /// then its actions, then the next card. With a modifier other than
+    /// Shift, or while an image fills the view, the key goes on as before.
+    pub(super) fn tab_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keys = &event.keystroke;
+        let mods = keys.modifiers;
+        if keys.key != "tab"
+            || mods.control
+            || mods.alt
+            || mods.platform
+            || mods.function
+            || self.attachment_preview.is_some()
+        {
+            return;
+        }
+        if mods.shift {
+            window.focus_prev(cx);
+        } else {
+            window.focus_next(cx);
+        }
+        cx.stop_propagation();
+    }
+
     fn toggle_summary(&mut self, segment_id: &str, cx: &mut Context<Self>) {
         if !self.topics.open_summaries.remove(segment_id) {
             self.topics.open_summaries.insert(segment_id.to_string());
@@ -656,6 +690,16 @@ impl Transcript {
             .hovered_entry
             .as_ref()
             .is_some_and(|(row, _)| row == row_id);
+        let focus = self
+            .topics
+            .focus
+            .entry(card.segment_id.clone())
+            .or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true))
+            .clone();
+        // Keyboard focus on the card or on one of its actions shows them as
+        // hover does (focus-visible: a click's focus doesn't, and the mouse
+        // moving on hands them back to hover).
+        let focused = focus.contains_focused(window, cx) && window.last_input_was_keyboard();
         // What one line of the abstract holds at this card's width.
         let cols = self.topic_abstract_cols(cx);
         let summary = match (&card.summary, card.summarizing) {
@@ -749,10 +793,13 @@ impl Transcript {
                     crate::kit::theme::wash(0.08),
                 ))
                 .on_hover(motion::hover_listener(key.clone()))
+                // Keyboard focus on an action reads as the pointer over it:
+                // the same wash, so Tab shows which one Enter presses.
+                .focus_visible(|style| style.bg(crate::kit::theme::wash(0.08)))
                 .child(SharedString::from(label))
         };
         let mut actions: Vec<AnyElement> = Vec::new();
-        if hovered || open {
+        if hovered || focused || open {
             let segment = card.segment_id.clone();
             actions.push(
                 link(format!("{row_id}-open"), "Open".into(), theme)
@@ -942,7 +989,7 @@ impl Transcript {
             } else {
                 "Unfold this topic"
             })
-            .tab_index(0)
+            .track_focus(&focus)
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_summary(&segment, cx)))
             .w_full()
@@ -1783,6 +1830,138 @@ mod tests {
             // And they sit on the title's line.
             assert!(drawn.origin.y < header.origin.y + header.size.height);
             assert!(drawn.origin.y + drawn.size.height > header.origin.y);
+        }
+    }
+
+    /// Enter pressed and released: gpui's keyboard click on the focused
+    /// element.
+    fn press_enter(rig: &mut CardRig) {
+        use gpui::InputEvent as _;
+        let keystroke = gpui::Keystroke::parse("enter").unwrap();
+        rig.visual.simulate_keystrokes("enter");
+        rig.visual.update(|window, cx| {
+            window.dispatch_event(gpui::KeyUpEvent { keystroke }.to_platform_input(), cx);
+        });
+        rig.visual.run_until_parked();
+    }
+
+    /// Keyboard focus on a resting card shows its actions exactly as hover
+    /// does: the same overlay at the same bounds, nothing else moved. Tab
+    /// goes on to each action (Enter there is the action's click) and
+    /// Shift-Tab comes back to the card; once the mouse moves, focus alone
+    /// no longer shows them.
+    #[gpui::test]
+    fn keyboard_focus_shows_the_actions_as_hover_does(cx: &mut gpui::TestAppContext) {
+        let long = "A long title that runs well past the width of the card so that it \
+                    has to be truncated somewhere near the actions at its right end";
+        for (summary_state, actions) in [(SummaryState::Done, 1), (SummaryState::Fallback, 2)] {
+            let keys = [
+                "topic-header-c1",
+                "topic-title-c1",
+                "topic-abstract-c1",
+                "topic-actions-c1",
+                "topic-open-c1",
+            ];
+            let bounds = |rig: &mut CardRig| keys.map(|key| rig.visual.debug_bounds(key));
+            // Hovered, in a rig of its own.
+            let mut hover = CardRig::with(cx, 900.0, summary_state, Some(long), SUMMARY);
+            let resting = bounds(&mut hover);
+            assert!(resting[3].is_none(), "{actions} action(s): none at rest");
+            let header = hover.visual.debug_bounds("topic-header-c1").unwrap();
+            hover
+                .visual
+                .simulate_mouse_move(header.center(), None, gpui::Modifiers::none());
+            hover.frames(2);
+            let hovered = bounds(&mut hover);
+            assert!(
+                hovered[3].is_some(),
+                "{actions} action(s): hover shows them"
+            );
+
+            // Focused from the keyboard, with the pointer nowhere near.
+            let mut rig = CardRig::with(cx, 900.0, summary_state, Some(long), SUMMARY);
+            let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+            rig.visual.update(|_, cx| {
+                let events = events.clone();
+                cx.subscribe(&rig.transcript, move |_, event: &TranscriptEvent, _| {
+                    events.borrow_mut().push(match event {
+                        TranscriptEvent::OpenTopic { segment_id } => format!("open {segment_id}"),
+                        TranscriptEvent::RetryTopicSummary { segment_id } => {
+                            format!("again {segment_id}")
+                        }
+                        _ => "other".into(),
+                    })
+                })
+                .detach();
+            });
+            let (history, card) = rig.transcript.read_with(&rig.visual, |t, _| {
+                (t.focus.clone(), t.topics.focus.get("c1").cloned())
+            });
+            let card = card.expect("the card has its focus handle");
+            // A click in the history focuses it; Tab goes on from there.
+            rig.visual.update(|window, cx| window.focus(&history, cx));
+            rig.visual.simulate_keystrokes("tab");
+            rig.frames(2);
+            let on_card = rig.visual.update(|window, _| card.is_focused(window));
+            assert!(on_card, "{actions} action(s): Tab reaches the card");
+            assert_eq!(
+                bounds(&mut rig),
+                hovered,
+                "{actions} action(s): focus draws what hover draws, where hover draws it"
+            );
+            assert_eq!(
+                bounds(&mut rig)[..3],
+                resting[..3],
+                "{actions} action(s): nothing moved"
+            );
+            let open = rig
+                .transcript
+                .read_with(&rig.visual, |t, _| t.topics.open_summaries.contains("c1"));
+            assert!(!open, "focus doesn't unfold the card");
+
+            // Tab: Open, then (on a fallback summary) Summarize again, each
+            // inside the card, with the actions still shown.
+            rig.visual.simulate_keystrokes("tab");
+            rig.frames(2);
+            let inside = rig
+                .visual
+                .update(|window, cx| card.contains_focused(window, cx) && !card.is_focused(window));
+            assert!(inside, "{actions} action(s): Tab reaches Open");
+            assert!(rig.visual.debug_bounds("topic-actions-c1").is_some());
+            press_enter(&mut rig);
+            rig.frames(2);
+            assert_eq!(*events.borrow(), vec!["open c1".to_string()]);
+            if actions == 2 {
+                rig.visual.simulate_keystrokes("tab");
+                rig.frames(2);
+                assert!(rig.visual.debug_bounds("topic-actions-c1").is_some());
+                press_enter(&mut rig);
+                rig.frames(2);
+                assert_eq!(
+                    *events.borrow(),
+                    vec!["open c1".to_string(), "again c1".to_string()],
+                    "Tab reaches Summarize again"
+                );
+                rig.visual.simulate_keystrokes("shift-tab");
+                rig.frames(2);
+            }
+            // Shift-Tab: back on the card.
+            rig.visual.simulate_keystrokes("shift-tab");
+            rig.frames(2);
+            let on_card = rig.visual.update(|window, _| card.is_focused(window));
+            assert!(on_card, "{actions} action(s): Shift-Tab comes back");
+            assert!(rig.visual.debug_bounds("topic-actions-c1").is_some());
+            // The mouse moves, away from the card: hover decides again.
+            rig.visual.simulate_mouse_move(
+                gpui::point(px(450.0), px(590.0)),
+                None,
+                gpui::Modifiers::none(),
+            );
+            rig.frames(2);
+            assert!(
+                rig.visual.debug_bounds("topic-actions-c1").is_none(),
+                "{actions} action(s): a mouse move hands the actions back to hover"
+            );
         }
     }
 
