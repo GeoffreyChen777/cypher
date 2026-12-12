@@ -19,6 +19,9 @@ struct SessionNotice: Hashable {
     var text: String
     /// When the host received it, Unix ms.
     var at: Int64
+    /// The steers a run refused before its first turn handed back
+    /// (`SessionNotice::draft`, ReturnedSteers.swift); nil on every other notice.
+    var draft: String? = nil
 
     /// `NOTICE_TTL_SECS`: how long it shows after it arrived.
     static let ttlMs: Int64 = 90 * 1000
@@ -30,10 +33,11 @@ struct SessionNotice: Hashable {
     /// What the strip shows (`display_text`).
     var displayText: String { NoticeText.compact(text) }
 
-    init(level: NoticeLevel, text: String, at: Int64) {
+    init(level: NoticeLevel, text: String, at: Int64, draft: String? = nil) {
         self.level = level
         self.text = text
         self.at = at
+        self.draft = draft
     }
 
     /// rows.rs: lenient — a malformed value drops the notice, never the row.
@@ -44,7 +48,7 @@ struct SessionNotice: Hashable {
             let text = object["text"]?.stringValue,
             let at = object["at"]?.stringValue.flatMap(RecoveryProgress.rfc3339Ms)
         else { return nil }
-        self.init(level: level, text: text, at: at)
+        self.init(level: level, text: text, at: at, draft: object["draft"]?.stringValue)
     }
 }
 

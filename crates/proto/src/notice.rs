@@ -33,6 +33,55 @@ pub struct SessionNotice {
     /// When the host received it: the clients stop showing it
     /// [`NOTICE_TTL_SECS`] later.
     pub at: DateTime<Utc>,
+    /// Messages handed back to the owner (agy round 5, owner 2026-12-12): a
+    /// run that errored before its first turn began does not re-dispatch the
+    /// steers it took in (runtimes.md §16.1), so their text comes back here
+    /// and each client puts it into that chat's composer once (keyed by
+    /// `at`; [`restore_draft`]). Absent on every other notice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<String>,
+}
+
+/// The notice that hands a refused run's steers back ([`SessionNotice::draft`]):
+/// the steers' own text, oldest first, one blank line apart; `None` when
+/// there is no text to return. Shared with the iPhone through
+/// `protocol/vectors/returned-steers-v1.json`.
+pub fn returned_steers_notice(steers: &[String], at: DateTime<Utc>) -> Option<SessionNotice> {
+    let texts: Vec<&str> = steers
+        .iter()
+        .map(|text| text.trim())
+        .filter(|text| !text.is_empty())
+        .collect();
+    if texts.is_empty() {
+        return None;
+    }
+    let text = if texts.len() == 1 {
+        "Not sent: your message is back in the composer.".to_string()
+    } else {
+        format!("Not sent: your {} messages are back in the composer.", texts.len())
+    };
+    Some(SessionNotice {
+        level: NoticeLevel::Warning,
+        text,
+        at,
+        draft: Some(texts.join("\n\n")),
+    })
+}
+
+/// The composer's text once a returned draft is put back: the draft when the
+/// composer is empty; what is there, unchanged, when it already holds the
+/// draft; else what is there, then a blank line, then the draft (nothing
+/// the owner typed is replaced). Shared with the iPhone through
+/// `protocol/vectors/returned-steers-v1.json`.
+pub fn restore_draft(existing: &str, draft: &str) -> String {
+    let draft = draft.trim();
+    if draft.is_empty() || existing.contains(draft) {
+        return existing.to_string();
+    }
+    if existing.trim().is_empty() {
+        return draft.to_string();
+    }
+    format!("{}\n\n{draft}", existing.trim_end())
 }
 
 /// How long a notice shows after it arrived (clients), and after which the
@@ -317,6 +366,7 @@ mod tests {
     fn notice_expires() {
         let at = Utc::now();
         let notice = SessionNotice {
+draft: None,
             level: NoticeLevel::Warning,
             text: "x".into(),
             at,

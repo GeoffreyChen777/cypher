@@ -2953,6 +2953,7 @@ fn notice_shows_while_live_until_dismissed_and_a_newer_one_shows_again() {
     let mut state = AppState::new();
     let at = Utc::now();
     let notice = |text: &str, at| cypher_proto::SessionNotice {
+draft: None,
         level: cypher_proto::NoticeLevel::Warning,
         text: text.into(),
         at,

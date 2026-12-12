@@ -624,6 +624,9 @@ pub struct Composer {
     pickers: Entity<Pickers>,
     /// Draft text per chat key ("" = new-chat canvas), surviving navigation.
     drafts: HashMap<String, String>,
+    /// Returned drafts already put back ([`Self::restore_returned_drafts`]),
+    /// by chat and notice time: each is applied once.
+    returned_drafts: HashSet<(String, chrono::DateTime<chrono::Utc>)>,
     /// Staged-but-unsent attachments per chat key (use-attachments.ts `stash`):
     /// navigating away and back restores them; memory-only, like the original.
     attachments: HashMap<String, Vec<StagedAttachment>>,
@@ -1109,6 +1112,7 @@ impl Composer {
             input,
             pickers,
             drafts: HashMap::new(),
+            returned_drafts: HashSet::new(),
             attachments: HashMap::new(),
             preview: None,
             preview_focus: cx.focus_handle(),

@@ -82,6 +82,9 @@ final class AppModel {
     /// Drafts waiting for a session's composer (a fork's or a restart's
     /// edited prompt).
     @ObservationIgnored var pendingDrafts: [String: String] = [:]
+    /// Returned drafts already put into a composer (`takeReturnedDraft`), by
+    /// chat id and notice time.
+    @ObservationIgnored var returnedDrafts: Set<String> = []
     /// Bumped when a draft lands for a composer that is already open (a
     /// restart hands its prompt back to the session on screen).
     var draftOffers = 0

@@ -122,6 +122,16 @@ extension AppModel {
         pendingDrafts.removeValue(forKey: chatId)
     }
 
+    /// The steers a refused run handed back to this chat's composer
+    /// (ReturnedSteers.swift): the live notice's draft, once per notice.
+    func takeReturnedDraft(chatId: String, now: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> String? {
+        guard let notice = sessionRow(chatId: chatId)?.notice, let draft = notice.draft, notice.isLive(now: now) else { return nil }
+        let key = "\(chatId)#\(notice.at)"
+        guard !returnedDrafts.contains(key) else { return nil }
+        returnedDrafts.insert(key)
+        return draft
+    }
+
     /// A side chat about `quote`, on the parent's host.
     func sideChat(parent: Chat, quote: String, anchorEntryId: String?) -> SideChatStore? {
         data?.sideChat(parent: parent, quote: quote, anchorEntryId: anchorEntryId, config: config)

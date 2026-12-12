@@ -1986,6 +1986,27 @@ impl Inner {
         self.publish_session(chat_id, &session);
     }
 
+    /// A run refused before its first turn began hands the steers it took in
+    /// back to the owner (agy round 5, owner 2026-12-12; runtimes.md §16.1):
+    /// they are not re-dispatched, so their text rides the chat's session
+    /// notice ([`cypher_proto::returned_steers_notice`]) and every client puts
+    /// it into that chat's composer once. Replaces the refusal's own notice on
+    /// the row (its error card stays in the transcript).
+    fn return_steers(&self, chat_id: &str, steers: &[String]) {
+        let Some(notice) = cypher_proto::returned_steers_notice(steers, Utc::now()) else {
+            return;
+        };
+        let session = {
+            let mut statuses = lock(&self.statuses);
+            let Some(entry) = statuses.get_mut(chat_id) else {
+                return;
+            };
+            entry.notice = Some(notice);
+            entry.clone()
+        };
+        self.publish_session(chat_id, &session);
+    }
+
     /// An extension notice ([`AgentEvent::Notice`]): the chat's latest one
     /// replaces the one before on its session row, the same notice again
     /// is dropped (a bridge re-stating its warning must not refresh the
@@ -2007,6 +2028,7 @@ impl Inner {
                 return;
             }
             entry.notice = Some(cypher_proto::SessionNotice {
+draft: None,
                 level,
                 text: text.to_owned(),
                 at: Utc::now(),

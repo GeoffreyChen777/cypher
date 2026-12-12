@@ -1259,13 +1259,16 @@ impl<'r> RunLoop<'r> {
         // and each refused re-dispatch took the remaining steers in and
         // orphaned them again: one error card per message (N3, live: ten
         // re-dispatches in four seconds). The steers' messages stay in the
-        // chat, above the refusal, which answers them all once.
+        // chat, above the refusal, which answers them all once, and their
+        // text goes back into the owner's composer as a draft (round 5).
         if !self.turn_began && final_status == SessionStatus::Errored {
             tracing::info!(
                 chat = %chat_id,
                 steers = orphans.len(),
-                "run refused before any turn began; its steers are not re-dispatched"
+                "run refused before any turn began; its steers are not re-dispatched, they go back to the composer"
             );
+            let texts: Vec<String> = orphans.into_iter().map(|steer| steer.prompt).collect();
+            inner.return_steers(chat_id, &texts);
             return;
         }
         redispatch_orphans(&self.scope, orphans);

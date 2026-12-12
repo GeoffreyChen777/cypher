@@ -450,10 +450,14 @@ struct ComposerView: View {
             if draftState.text.isEmpty, let seeded = model.takePendingDraft(chatId: chat.id) {
                 draftState.replace(with: seeded)
             }
+            restoreReturnedDraft()
             if model.launchSheet == "config" {
                 model.launchSheet = nil
                 showModelPicker = true
             }
+        }
+        .onChange(of: model.sessionRow(chatId: chat.id)?.notice?.at) {
+            restoreReturnedDraft()
         }
         .onChange(of: model.draftOffers) {
             // A restart hands its prompt back while this composer is open;
@@ -465,6 +469,14 @@ struct ComposerView: View {
             // Either way the reply is the next thing to write.
             focusRequests += 1
         }
+    }
+
+    /// A refused run's steers come back (ReturnedSteers.swift): into this
+    /// composer once, after anything typed.
+    private func restoreReturnedDraft() {
+        guard let returned = model.takeReturnedDraft(chatId: chat.id) else { return }
+        let next = ReturnedSteers.restore(existing: draftState.text, draft: returned)
+        if next != draftState.text { draftState.replace(with: next) }
     }
 
     /// Merge a model/effort change into the chat's config row (LWW; the host

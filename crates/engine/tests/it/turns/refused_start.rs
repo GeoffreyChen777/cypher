@@ -164,6 +164,25 @@ async fn a_run_refused_at_start_never_re_dispatches_its_steers() {
     for prompt in ["first", "second", "third"] {
         assert!(users.iter().any(|t| t == prompt), "{prompt} in {users:?}");
     }
+    // Round 5 (owner, 2026-12-12): the steers are not lost either: their
+    // text goes back to the owner's composer, by the chat's session notice
+    // (every client puts its draft into the composer once).
+    let notice = |core: &EngineCore| {
+        core.sessions
+            .session_status(CHAT)
+            .and_then(|session| session.notice)
+    };
+    wait_for(
+        || notice(&rig.core).is_some_and(|n| n.draft.is_some()),
+        "the returned steers' notice",
+    )
+    .await;
+    let notice = notice(&rig.core).unwrap();
+    assert_eq!(notice.draft.as_deref(), Some("second\n\nthird"));
+    assert_eq!(
+        notice.text,
+        "Not sent: your 2 messages are back in the composer."
+    );
     rig.core.sessions.shutdown().await;
 }
 
@@ -218,5 +237,13 @@ async fn a_run_dying_mid_turn_still_re_dispatches_its_unconfirmed_steer() {
     )
     .await;
     assert_eq!(redispatches.load(Ordering::SeqCst), 1);
+    // Re-dispatched, so nothing goes back to the composer.
+    assert!(
+        rig.core
+            .sessions
+            .session_status(CHAT)
+            .and_then(|session| session.notice)
+            .is_none_or(|notice| notice.draft.is_none())
+    );
     rig.core.sessions.shutdown().await;
 }

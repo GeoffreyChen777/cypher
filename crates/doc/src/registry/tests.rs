@@ -720,6 +720,7 @@ fn session_progress_syncs_and_clears_with_the_turn() {
 #[test]
 fn session_notice_syncs_and_reads_leniently() {
     let notice = cypher_proto::SessionNotice {
+draft: None,
         level: cypher_proto::NoticeLevel::Warning,
         text: "Claude rate limit warning: 58% used (seven_day)".into(),
         at: ts(3_400),
