@@ -33,7 +33,7 @@ const packageDir = packageDirArg("pi-coding-agent-grep-spawn-hook.mjs <pi-coding
 
 const MARKER = "CYPHER-RUNTIME-PATCH: grep-spawn-hook";
 const NAME = "pi-coding-agent";
-requireVersion(packageDir, { name: NAME, expected: "1.5.2", script: "pi-coding-agent-grep-spawn-hook.mjs" });
+requireVersion(packageDir, { name: NAME, expected: "1.10.0", script: "pi-coding-agent-grep-spawn-hook.mjs" });
 
 const patchedJs = patchFile(packageDir, "dist/core/tools/grep.js", {
   name: NAME,

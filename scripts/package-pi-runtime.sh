@@ -291,6 +291,10 @@ CYPHER_PI_RUNTIME_STAGE="$STAGE" \
 # the sandbox, the grep and apply_patch hooks and the approval dialogs.
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/extensions/cypher-permissions.staged.test.mjs"
+# The filtered network's proxy (@landstrip/landstrip-api) never reaches a private or
+# loopback destination, even for an approved host (policy/sandbox.ts).
+CYPHER_PI_RUNTIME_STAGE="$STAGE" \
+  "$STAGE/bin/node" --test "$SPEC/extensions/cypher-permissions-proxy.staged.test.mjs"
 # What Pi receives from Cypher's tool extensions is byte-identical to before the
 # shared tool module (fixtures/pi-registrations-4e75fcf9.json).
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
