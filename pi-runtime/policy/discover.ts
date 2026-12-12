@@ -226,7 +226,11 @@ export async function listMatching(globs: readonly string[], roots: readonly str
   const walked = existing.filter((root) => !skipDirs.some((dir) => isUnder(root, dir)));
   if (walked.length === 0) return [];
   if (!options.rg) return walkMatching(globs, walked, new Set(skipDirs), options);
-  const args = ["--files", "--hidden", "--no-ignore", "--no-messages", "--no-config", "--null"];
+  // `--line-buffered`: each path reaches the pipe as it is found. Block-buffered (ripgrep's default on a
+  // pipe) a run that is stopped at the timeout, behind one listing that never returns (a consent prompt
+  // nobody answers, under launchd), lost every match it had: a launchd dev instance's first home index
+  // came back empty (docs/development/scan-and-todo-2.md). What was found is kept, as the walk keeps it.
+  const args = ["--files", "--hidden", "--no-ignore", "--no-messages", "--no-config", "--null", "--line-buffered"];
   // ripgrep anchors a glob with a `/` to its working directory, not to the roots given to it (so a
   // root-relative `Library/Caches` matched nothing), and an absolute one too unless it starts
   // with `**`. So a glob with a `/` (relative to each root, as the walk without ripgrep reads it)

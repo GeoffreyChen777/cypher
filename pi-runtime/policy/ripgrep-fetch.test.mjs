@@ -9,7 +9,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, afterEach, test } from "node:test";
-import { findRipgrep, piRipgrepFetch, resetRipgrepCache, resetRipgrepFetches, ripgrepFor } from "./discover.ts";
+import { findRipgrep, listMatching, piRipgrepFetch, resetRipgrepCache, resetRipgrepFetches, ripgrepFor } from "./discover.ts";
 import { Permissions } from "./core.ts";
 
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "ripgrep-fetch-")));
@@ -144,6 +144,20 @@ test("no fetch without a sandbox (permission control off): nothing is downloaded
   const calls = [];
   new Permissions({ agentDir: c.agentDir, chatId: "chat-a", cwd: c.workspace, home: c.home, landstrip: { available: false }, scratch: [], fetchRipgrep: async () => calls.push(1) });
   assert.equal(calls.length, 0);
+});
+
+test("a ripgrep that never exits (a listing that blocks): the paths it printed are kept at the timeout, line-buffered", async (t) => {
+  if (!realRg) return t.skip("no ripgrep on this machine to wrap");
+  const c = fresh();
+  // Real ripgrep, then a process that holds the pipe open as a blocked ripgrep does, until the timeout stops it.
+  const wrapper = join(c.dir, "rg-then-hang");
+  writeFileSync(wrapper, `#!/bin/sh\nprintf '%s\\n' "$*" >> '${c.log}'\n'${realRg}' "$@"\nexec sleep 30\n`);
+  chmodSync(wrapper, 0o755);
+  const started = Date.now();
+  const found = await listMatching(["id_ed25519*", ".env"], [c.home], { rg: wrapper, skipDirs: [], timeoutMs: 1500 });
+  assert.ok(Date.now() - started < 10_000, "stopped at the timeout");
+  assert.deepEqual(found.sort(), [join(c.home, ".ssh", "id_ed25519"), join(c.home, "proj", ".env")]);
+  assert.match(readFileSync(c.log, "utf8"), /(^| )--line-buffered( |$)/, "each path reaches the pipe as it is found");
 });
 
 test("piRipgrepFetch: Pi's tool manager in the package dir, ensureTool(\"rg\"); none without one", async () => {
