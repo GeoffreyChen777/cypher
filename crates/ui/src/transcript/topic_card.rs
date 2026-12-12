@@ -11,14 +11,16 @@
 //! line counting them (the quiet card, `cypher_proto::bot_topics`). The
 //! decisions themselves, with the owner's verbatim words, and the topic's
 //! size and time range belong to the expanded card, which a click opens.
-//! Everything the card shows of a summary, a decision or the words is plain
-//! text (`topic_plain_text` / `topic_plain_paragraph`: no `###`, `**` or
-//! backticks).
+//! The resting abstract, a decision and the words are plain text
+//! (`topic_plain_paragraph`: no `###`, `**` or backticks); the expanded
+//! card draws the whole summary as markdown, with the transcript's own
+//! renderer at the card's size.
 //!
-//! Actions show on hover alone, as an overlay at the card's top-right that
-//! takes no part in layout: the title always keeps clear of the room they
-//! would take ([`actions_reserve`]), so the pointer entering a card moves
-//! nothing.
+//! Actions show on hover (and on an opened card) as an overlay at the
+//! card's top-right that takes no part in layout: the title spans the whole
+//! row at all times, and while the actions show, its end fades out under
+//! them ([`title_fade_inset`]), so the pointer entering a card moves nothing
+//! and a long title reads whole when they don't show.
 //!
 //! The abstract is cut for the card's own width: each card measures the
 //! text width its layout really has when it is painted, and the shared rule
@@ -37,7 +39,7 @@ use cypher_proto::{
     Bot, BotDecision, BotSegment, SegmentReason, SummaryState, TOPIC_ABSTRACT_COLS, TimelineItem,
     card_title, segments_of, timeline, topic_abstract_cols, topic_card_count_line, topic_card_date,
     topic_card_decisions, topic_card_detail, topic_divider_label, topic_divider_reason,
-    topic_plain_paragraph, topic_plain_text, topic_summary_abstract, topic_text_is_chinese,
+    topic_plain_paragraph, topic_summary_abstract, topic_text_is_chinese,
 };
 
 /// How many lines of its summary a resting card shows: the abstract is cut
@@ -84,16 +86,46 @@ const ACTION_GAP: f32 = 2.0;
 /// their own inner padding, so their labels line up with the text.
 const ACTION_OUTSET: f32 = 8.0;
 
-/// The room a card's title keeps clear on its right for the actions it can
-/// show (Open, and Summarize again on a fallback summary), whether or not
-/// they show: what makes a hover move nothing.
-fn actions_reserve(fallback: bool) -> f32 {
+/// How far before the actions a covered title starts to fade: the ramp
+/// from full ink to none.
+const TITLE_FADE_PX: f32 = 32.0;
+
+/// How far in from the text's right edge the actions reach (Open, and
+/// Summarize again on a fallback summary): where a title they cover is
+/// faded out by ([`TITLE_FADE_PX`] before it), and stays out past. The
+/// title row itself never gives this room up — the fade is paint, not
+/// layout.
+fn title_fade_inset(fallback: bool) -> f32 {
     let width = if fallback {
         OPEN_ACTION_W + ACTION_GAP + AGAIN_ACTION_W
     } else {
         OPEN_ACTION_W
     };
-    width - ACTION_OUTSET + 4.0
+    width - ACTION_OUTSET
+}
+
+/// The expanded card's summary as the transcript's markdown, at the card's
+/// own size and in its muted ink: headings, lists, emphasis, code and links
+/// drawn as a reply draws them. `link` takes a clicked link first.
+fn summary_markdown(
+    tree: &crate::markdown::parser::BlockTree,
+    key: SharedString,
+    link: Option<crate::markdown::render::LinkHandler>,
+    theme: &Theme,
+    window: &Window,
+) -> AnyElement {
+    let mut card = theme.clone();
+    card.markdown = crate::kit::theme::MarkdownMetrics {
+        body_size: ABSTRACT_FONT_PX,
+        body_line_height: 18.0,
+        code_size: ABSTRACT_FONT_PX - 1.0,
+        code_line_height: 16.0,
+        block_gap: 6.0,
+    };
+    card.text = theme.text_muted;
+    let mut opts = crate::markdown::render::RenderOptions::settled(key);
+    opts.link = link;
+    crate::markdown::render::render_tree(tree, &opts, &card, window, &|_| None)
 }
 
 /// What a divider's digest disclosure is called, on its one row.
@@ -122,11 +154,8 @@ pub struct TopicCard {
     pub detail: String,
     /// Its whole summary as written (markdown). The resting card shows an
     /// abstract of it cut for its own width ([`TopicCard::resting_abstract`]),
-    /// the expanded card [`TopicCard::summary_text`].
+    /// as plain text; the expanded card draws all of it as markdown.
     pub summary: Option<String>,
-    /// The whole summary as plain text, one line per line
-    /// ([`topic_plain_text`]): what the expanded card shows.
-    pub summary_text: Option<String>,
     /// The resting card's last, faintest line: "5 decisions · open to read",
     /// "5 项决定 · 展开查看" ([`topic_card_count_line`]); `None` with no decisions.
     pub count_line: Option<String>,
@@ -210,7 +239,6 @@ where
         title,
         date: topic_card_date(first, now, tz),
         detail: topic_card_detail(segment, mine.len(), tz),
-        summary_text: summary.as_deref().map(topic_plain_text),
         count_line: topic_card_count_line(mine.len(), topic_text_is_chinese(&own)),
         summary,
         summarizing: matches!(
@@ -354,6 +382,9 @@ pub(super) struct TopicUi {
     open_summaries: std::collections::HashSet<String>,
     open_digests: std::collections::HashSet<String>,
     digests: HashMap<String, TopicDigest>,
+    /// Each opened card's summary, parsed once: the markdown it was parsed
+    /// from, and the tree.
+    summary_trees: HashMap<String, (String, Arc<crate::markdown::parser::BlockTree>)>,
     /// The width a card's text had when one was last painted (px): every
     /// card fills the same column, so one number serves them all. `None`
     /// until a card has been painted.
@@ -591,10 +622,11 @@ impl Transcript {
         row_id: &SharedString,
         lead: &TopicLead,
         theme: &Theme,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match lead {
-            TopicLead::Card(card) => self.render_topic_card(row_id, card, theme, cx),
+            TopicLead::Card(card) => self.render_topic_card(row_id, card, theme, window, cx),
             TopicLead::Divider(divider) => self.render_topic_divider(row_id, divider, theme, cx),
         }
     }
@@ -608,13 +640,15 @@ impl Transcript {
     /// click, the count line included.
     ///
     /// The actions are an overlay at the card's top-right, out of the
-    /// layout, and the header keeps [`actions_reserve`] clear for them at all
-    /// times: showing them moves and re-truncates nothing.
+    /// layout. The title spans the whole row whether they show or not; while
+    /// they do, its end fades out under them ([`title_fade_inset`]), so
+    /// showing them moves and re-truncates nothing.
     fn render_topic_card(
         &mut self,
         row_id: &SharedString,
         card: &TopicCard,
         theme: &Theme,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let open = self.topics.open_summaries.contains(&card.segment_id);
@@ -625,12 +659,46 @@ impl Transcript {
         // What one line of the abstract holds at this card's width.
         let cols = self.topic_abstract_cols(cx);
         let summary = match (&card.summary, card.summarizing) {
-            (Some(_), _) => {
-                let text = if open {
-                    card.summary_text.clone().filter(|text| !text.is_empty())
-                } else {
-                    card.resting_abstract(cols)
+            (Some(markdown), _) if open => {
+                let tree = match self.topics.summary_trees.get(&card.segment_id) {
+                    Some((parsed, tree)) if parsed == markdown => tree.clone(),
+                    _ => {
+                        let tree = Arc::new(crate::markdown::parser::parse_full(markdown));
+                        self.topics
+                            .summary_trees
+                            .insert(card.segment_id.clone(), (markdown.clone(), tree.clone()));
+                        tree
+                    }
                 };
+                // A link opens where the transcript's links do, and is not
+                // a click on the card: it doesn't fold it.
+                let through = self.link_handler.clone();
+                let link: crate::markdown::render::LinkHandler =
+                    std::rc::Rc::new(move |url: &str, window: &mut Window, cx: &mut App| {
+                        cx.stop_propagation();
+                        through
+                            .as_ref()
+                            .is_some_and(|handler| handler(url, window, cx))
+                    });
+                Some(
+                    div()
+                        .w_full()
+                        .debug_selector({
+                            let key = format!("topic-summary-{}", card.segment_id);
+                            move || key.clone()
+                        })
+                        .child(summary_markdown(
+                            &tree,
+                            format!("{row_id}-summary").into(),
+                            Some(link),
+                            theme,
+                            window,
+                        ))
+                        .into_any_element(),
+                )
+            }
+            (Some(_), _) => {
+                let text = card.resting_abstract(cols);
                 text.map(|text| {
                     div()
                         .text_size(px(ABSTRACT_FONT_PX))
@@ -642,7 +710,8 @@ impl Transcript {
                         // it, and says so with an ellipsis (without one, a
                         // narrow window cut the second line off at the card's
                         // edge mid-character).
-                        .when(!open, |el| el.line_clamp(ABSTRACT_LINES).text_ellipsis())
+                        .line_clamp(ABSTRACT_LINES)
+                        .text_ellipsis()
                         .debug_selector({
                             let key = format!("topic-abstract-{}", card.segment_id);
                             move || key.clone()
@@ -820,6 +889,50 @@ impl Transcript {
                 .text_color(theme.text_faint)
                 .child(SharedString::from(card.detail.clone()))
         });
+        // Date and title, across the whole row whether the actions show or
+        // not. While they show, the row fades out before them and stays out
+        // under them: paint only (the enclosing scroll fade kept), so the
+        // title neither moves nor re-truncates.
+        let header = div()
+            .relative()
+            .w_full()
+            .child(measure)
+            .flex()
+            .flex_row()
+            .items_baseline()
+            .gap(px(8.0))
+            .debug_selector({
+                let key = format!("topic-header-{}", card.segment_id);
+                move || key.clone()
+            })
+            .when(!card.date.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.5))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(card.date.clone())),
+                )
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .text_size(px(13.0))
+                    .line_height(px(TITLE_LINE_PX))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.text)
+                    .debug_selector({
+                        let key = format!("topic-title-{}", card.segment_id);
+                        move || key.clone()
+                    })
+                    .child(SharedString::from(card.title.clone())),
+            );
+        let header = crate::kit::edge_fade::edge_faded(TITLE_FADE_PX, false, false, header)
+            .fade_right(!actions.is_empty())
+            .right_inset(title_fade_inset(card.fallback))
+            .within_enclosing();
         let segment = card.segment_id.clone();
         div()
             .id(SharedString::from(format!("{row_id}-card")))
@@ -843,51 +956,12 @@ impl Transcript {
             .flex()
             .flex_col()
             .gap(px(4.0))
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .child(measure)
-                    .flex()
-                    .flex_row()
-                    .items_baseline()
-                    .gap(px(8.0))
-                    // Clear of the actions at all times, shown or not.
-                    .pr(px(actions_reserve(card.fallback)))
-                    .debug_selector({
-                        let key = format!("topic-header-{}", card.segment_id);
-                        move || key.clone()
-                    })
-                    .when(!card.date.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .flex_none()
-                                .text_size(px(11.5))
-                                .text_color(theme.text_muted)
-                                .child(SharedString::from(card.date.clone())),
-                        )
-                    })
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .text_size(px(13.0))
-                            .line_height(px(TITLE_LINE_PX))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.text)
-                            .debug_selector({
-                                let key = format!("topic-title-{}", card.segment_id);
-                                move || key.clone()
-                            })
-                            .child(SharedString::from(card.title.clone())),
-                    ),
-            )
+            .child(header)
             .children(summary)
             .children(count)
             .children(decisions)
             .children(detail)
-            // The actions, over the header's reserved right end: out of the
+            // The actions, over the title row's faded right end: out of the
             // layout, centred on the title's line, their labels' right edge
             // on the text's.
             .when(!actions.is_empty(), |el| {
@@ -1367,17 +1441,17 @@ mod tests {
             // Resting, it only counts them — and says nothing with none.
             assert_eq!(card.count_line.is_none(), texts.is_empty(), "{name}");
         }
-        // Markdown as card text: the open card's summary lines.
+        // Markdown as card text: what a resting card cuts its abstract
+        // from (the opened card draws the markdown itself).
         for case in vector["plainText"].as_array().unwrap() {
             let name = case["name"].as_str().unwrap();
             let mut row = segment("c1", 1, "closed", "idle", 1);
             row.summary = case["markdown"].as_str().map(str::to_owned);
             let card = topic_card(&row, &[], NOW, &Utc);
-            let want = case["text"].as_str().unwrap();
-            match card.summary_text.as_deref() {
-                Some(text) => assert_eq!(text, want, "{name}"),
-                None => assert_eq!(want, "", "{name}"),
-            }
+            let want = case["paragraph"].as_str().unwrap();
+            // A budget that holds the whole paragraph: the abstract is it.
+            let whole = card.resting_abstract(4 * want.chars().count() + 8);
+            assert_eq!(whole.as_deref().unwrap_or(""), want, "{name}");
         }
         // The whole resting shape, as iOS reads it too.
         for case in vector["restingCard"].as_array().unwrap() {
@@ -1472,7 +1546,7 @@ mod tests {
 
     impl CardRig {
         fn new(cx: &mut gpui::TestAppContext, width: f32) -> Self {
-            Self::with(cx, width, SummaryState::Done, None)
+            Self::with(cx, width, SummaryState::Done, None, SUMMARY)
         }
 
         /// A rig whose card's summary is in `state` (`Fallback` offers
@@ -1482,13 +1556,14 @@ mod tests {
             width: f32,
             summary_state: SummaryState,
             title: Option<&str>,
+            summary: &str,
         ) -> Self {
             let state = cx.update(|cx| {
                 cx.set_global(Theme::for_appearance(crate::kit::theme::Appearance::Dark));
                 let state = cx.new(|_| AppState::new());
                 state.update(cx, |s, _| {
                     let mut closed = segment("c1", 1, "closed", "first", 1_764_230_400_000);
-                    closed.summary = Some(SUMMARY.into());
+                    closed.summary = Some(summary.into());
                     closed.summary_state = summary_state;
                     closed.title = title.map(str::to_owned);
                     s.bots = vec![bot("b", "c2")];
@@ -1640,16 +1715,19 @@ mod tests {
         assert!(rig.visual.debug_bounds("topic-open-c1").is_some());
     }
 
-    /// Hovering a card draws its actions over the header's reserved end and
+    /// Hovering a card draws its actions over the end of its title row and
     /// moves nothing: the header, the title and the abstract keep their
     /// bounds to the pixel, with one action (Open) and with two (Open and
-    /// Summarize again), and the actions stay clear of the title.
+    /// Summarize again). The title spans the whole row, hovered or not —
+    /// nothing is held back for the actions — and they cover its end, where
+    /// the title has faded out by the time they begin.
     #[gpui::test]
     fn hovering_a_card_moves_nothing(cx: &mut gpui::TestAppContext) {
         let long = "A long title that runs well past the width of the card so that it \
                     has to be truncated somewhere near the actions at its right end";
         for (summary_state, actions) in [(SummaryState::Done, 1), (SummaryState::Fallback, 2)] {
-            let mut rig = CardRig::with(cx, 900.0, summary_state, Some(long));
+            let fallback = actions == 2;
+            let mut rig = CardRig::with(cx, 900.0, summary_state, Some(long), SUMMARY);
             let bounds = |rig: &mut CardRig| {
                 ["topic-header-c1", "topic-title-c1", "topic-abstract-c1"]
                     .map(|key| rig.visual.debug_bounds(key).expect(key))
@@ -1681,17 +1759,88 @@ mod tests {
                 resting,
                 "{actions} action(s): nothing moved"
             );
-            // The title ends before the actions begin.
-            let title = resting[1];
+            let [header, title, _] = resting;
+            let right = |b: gpui::Bounds<gpui::Pixels>| f32::from(b.origin.x + b.size.width);
+            // The title runs to the row's end: no room is kept for the
+            // actions.
+            assert_eq!(
+                right(title),
+                right(header),
+                "{actions} action(s): the title spans the row"
+            );
+            // The actions cover the title's end, and the title is faded out
+            // exactly where they begin.
+            let start = f32::from(drawn.origin.x);
             assert!(
-                title.origin.x + title.size.width <= drawn.origin.x,
-                "{actions} action(s): {title:?} runs under {drawn:?}"
+                start < right(title) && right(drawn) >= right(title),
+                "{actions} action(s): {drawn:?} covers the end of {title:?}"
+            );
+            assert!(
+                (right(header) - title_fade_inset(fallback) - start).abs() < 0.5,
+                "{actions} action(s): the fade ends at {}, the actions start at {start}",
+                right(header) - title_fade_inset(fallback)
             );
             // And they sit on the title's line.
-            let header = resting[0];
             assert!(drawn.origin.y < header.origin.y + header.size.height);
             assert!(drawn.origin.y + drawn.size.height > header.origin.y);
         }
+    }
+
+    /// The opened card draws its summary as markdown, and a link in it is
+    /// the link's click, not the card's: it opens (through the transcript's
+    /// own link handler) and the card stays open.
+    #[gpui::test]
+    fn an_opened_summary_is_markdown_and_its_links_are_their_own(cx: &mut gpui::TestAppContext) {
+        let summary = "[Report](https://example.com/r) ends it.\n\n### Next\n\n- one\n- `two`";
+        let mut rig = CardRig::with(cx, 900.0, SummaryState::Done, None, summary);
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        rig.transcript.update(&mut rig.visual, |t, _| {
+            let opened = opened.clone();
+            t.set_link_handler(std::rc::Rc::new(move |url, _, _| {
+                opened.borrow_mut().push(url.to_string());
+                true
+            }));
+        });
+        // Resting: the plain abstract, no markdown.
+        assert!(rig.visual.debug_bounds("topic-summary-c1").is_none());
+        let abstract_ = rig.visual.debug_bounds("topic-abstract-c1").unwrap();
+        rig.visual
+            .simulate_click(abstract_.center(), gpui::Modifiers::none());
+        rig.frames(2);
+        let is_open = |rig: &mut CardRig| {
+            rig.transcript
+                .read_with(&rig.visual, |t, _| t.topics.open_summaries.contains("c1"))
+        };
+        assert!(is_open(&mut rig), "a click unfolds the card");
+        assert!(rig.visual.debug_bounds("topic-abstract-c1").is_none());
+        let drawn = rig
+            .visual
+            .debug_bounds("topic-summary-c1")
+            .expect("opened: the summary, as markdown");
+        // Four blocks (a paragraph, a heading, a list of two) stand taller
+        // than the two lines the abstract had.
+        assert!(
+            drawn.size.height > abstract_.size.height + px(30.0),
+            "{drawn:?} vs {abstract_:?}"
+        );
+        let parsed = rig.transcript.read_with(&rig.visual, |t, _| {
+            t.topics
+                .summary_trees
+                .get("c1")
+                .map(|(_, tree)| tree.blocks.len())
+        });
+        assert_eq!(parsed, Some(3), "paragraph, heading, list");
+        // The link is the summary's first word.
+        let on_link = drawn.origin + gpui::point(px(12.0), px(9.0));
+        rig.visual.simulate_click(on_link, gpui::Modifiers::none());
+        rig.frames(2);
+        assert_eq!(*opened.borrow(), vec!["https://example.com/r".to_string()]);
+        assert!(is_open(&mut rig), "a link doesn't fold the card");
+        // Anywhere else on it, a click still folds it.
+        let below = rig.visual.debug_bounds("topic-header-c1").unwrap().center();
+        rig.visual.simulate_click(below, gpui::Modifiers::none());
+        rig.frames(2);
+        assert!(!is_open(&mut rig), "the card's own click folds it");
     }
 
     /// The vector's `labels` as the desktop shows them: the span and size in
