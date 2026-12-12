@@ -309,6 +309,10 @@ pub(super) struct StartSubagentParams {
     /// like the channel it names, so it is never written to the synced row.
     #[serde(default)]
     pub(super) address: Option<String>,
+    /// A read-only profile (or call): the child's bash runs in a read-only
+    /// sandbox (`ChildAgentProfile::read_only`). Absent from older Runtimes: false.
+    #[serde(default)]
+    pub(super) read_only: bool,
 }
 
 /// `SavePiSubagent` params: the edited profile, plus the name the editor was

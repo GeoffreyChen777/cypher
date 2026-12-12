@@ -15,6 +15,9 @@ const ENV_CHANNEL_ROOT: &str = "PI_SUBAGENT_CHANNEL_ROOT";
 const ENV_RUN_ID: &str = "PI_SUBAGENT_RUN_ID";
 const ENV_AGENT: &str = "PI_SUBAGENT_AGENT";
 const ENV_CHILD_INDEX: &str = "PI_SUBAGENT_CHILD_INDEX";
+/// A read-only subagent profile's access, read by the policy library on
+/// every runtime (`pi-runtime/policy/config.ts` `ACCESS_CAPS`).
+pub(crate) const ENV_ACCESS: &str = "CYPHER_SUBAGENT_ACCESS";
 /// The chat id this pi process belongs to (parent or child) — injected by the
 /// harness as `CYPHER_CHAT_ID`, consumed by the subagents extension for the
 /// Cypher bridge.
@@ -167,7 +170,8 @@ pub(crate) fn run_tools(host: &RunHostContext) -> Option<Vec<String>> {
 }
 
 /// Every env var a [`RunProfile`] sets; each spawn clears them all first.
-const PROFILE_ENV: [&str; 9] = [
+const PROFILE_ENV: [&str; 10] = [
+    ENV_ACCESS,
     ENV_CYPHER_MEMORY,
     ENV_PERMISSION_SEED,
     ENV_ROLE,
@@ -238,6 +242,10 @@ fn profile_launch(
             env.push((ENV_RUN_ID, child.run_id.clone()));
             env.push((ENV_AGENT, child.agent.clone()));
             env.push((ENV_CHILD_INDEX, child.child_index.to_string()));
+            // A read-only profile's bash runs in a read-only sandbox (owner, 2026-12-12).
+            if child.read_only {
+                env.push((ENV_ACCESS, "read-only".to_string()));
+            }
         }
         // A bot run: its allowlist above (no shell or file access unless
         // the engine lists them, no subagents, MCP only through codemode or

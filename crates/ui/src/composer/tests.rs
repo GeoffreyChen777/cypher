@@ -499,6 +499,7 @@ fn child_chat_row(id: &str) -> Chat {
         mode: cypher_proto::SubagentRunMode::Sync,
         tool_call_id: None,
         profile: cypher_proto::ChildAgentProfile {
+read_only: false,
             system_prompt: String::new(),
             tools: Vec::new(),
             model: None,

@@ -2330,6 +2330,7 @@ fn child_chats_hidden_from_root_but_selected_row_works() {
         mode: cypher_proto::SubagentRunMode::Async,
         tool_call_id: None,
         profile: cypher_proto::ChildAgentProfile {
+read_only: false,
             system_prompt: "You are the planner.".into(),
             tools: vec![],
             model: None,

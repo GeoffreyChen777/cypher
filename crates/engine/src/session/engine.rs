@@ -2441,6 +2441,7 @@ impl Inner {
             None => (None, 0, None),
         };
         ChildRunEnv {
+            read_only: child.profile.read_only,
             system_prompt: child.profile.system_prompt,
             tools: child.profile.tools,
             model: child.profile.model,

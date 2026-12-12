@@ -214,6 +214,7 @@ fn child_of(parent: &Chat, id: &str) -> Chat {
             mode: SubagentRunMode::Sync,
             tool_call_id: None,
             profile: ChildAgentProfile {
+read_only: false,
                 system_prompt: "plan".into(),
                 tools: vec![],
                 model: None,

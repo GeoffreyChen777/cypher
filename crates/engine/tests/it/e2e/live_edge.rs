@@ -229,6 +229,7 @@ async fn a_canary_session_leaves_no_plaintext_on_a_real_edge() {
             cypher_proto::SubagentRunMode::Sync,
             None,
             cypher_proto::ChildAgentProfile {
+read_only: false,
                 system_prompt: "be brief".into(),
                 tools: vec![],
                 model: None,

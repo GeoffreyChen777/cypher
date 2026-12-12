@@ -543,6 +543,7 @@ fn a_childs_start_frame_carries_its_profile_tools() {
     let rig = Rig::new();
     let planner = RunHostContext {
         profile: RunProfile::Child(cypher_harness::ChildRunEnv {
+            read_only: true,
             system_prompt: "You plan.".into(),
             tools: vec!["read".into(), "bash".into(), "grep".into()],
             model: None,
@@ -571,6 +572,17 @@ fn a_childs_start_frame_carries_its_profile_tools() {
     );
     // The actor profile's `max` is agy's `xhigh` (agy offers low..xhigh).
     assert_eq!(frame["config"]["reasoning"], "xhigh");
+    // A read-only profile: the driver's policy holds bash to a read-only sandbox.
+    let cmd = rig
+        .harness
+        .spawn_command("", SandboxLevel::DangerFullAccess, Some(&planner))
+        .unwrap();
+    let access = cmd
+        .as_std()
+        .get_envs()
+        .find(|(key, _)| *key == "CYPHER_SUBAGENT_ACCESS")
+        .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()));
+    assert_eq!(access.as_deref(), Some("read-only"));
     let frame = rig
         .harness
         .start_frame(&request("hi", None), &host("chat-plain"))

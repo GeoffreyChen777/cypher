@@ -78,6 +78,12 @@ pub struct ChildAgentProfile {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
+    /// A read-only profile (`readonly: true`, or the call asked for one): the
+    /// child's bash runs in a read-only sandbox on every runtime (project
+    /// files not writable, temp dirs writable; the runtime's policy refuses
+    /// writes and running outside the sandbox). Absent on older rows: false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 /// A synced (device, folder) pair — the unit of organization in the sidebar.
@@ -1070,6 +1076,19 @@ pub enum TerminalEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An older row has no `readOnly` (a writer); a writer's row never gains one.
+    #[test]
+    fn a_child_profile_is_read_only_only_when_it_says_so() {
+        let old: ChildAgentProfile =
+            serde_json::from_str(r#"{"systemPrompt":"p","tools":["bash"]}"#).unwrap();
+        assert!(!old.read_only);
+        assert!(!serde_json::to_string(&old).unwrap().contains("readOnly"));
+        let reviewer: ChildAgentProfile =
+            serde_json::from_str(r#"{"systemPrompt":"p","readOnly":true}"#).unwrap();
+        assert!(reviewer.read_only);
+        assert!(serde_json::to_string(&reviewer).unwrap().contains("\"readOnly\":true"));
+    }
 
     #[test]
     fn the_encryption_mark_reads_the_row_and_survives_a_newer_state() {

@@ -905,6 +905,7 @@ fn clicking_a_running_child_row_opens_its_session(cx: &mut gpui::TestAppContext)
                 mode: SubagentRunMode::Sync,
                 tool_call_id: Some("planner-1".into()),
                 profile: cypher_proto::ChildAgentProfile {
+read_only: false,
                     system_prompt: "x".into(),
                     tools: vec![],
                     model: None,

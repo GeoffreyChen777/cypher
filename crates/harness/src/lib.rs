@@ -250,6 +250,9 @@ pub struct ChildRunEnv {
     pub run_id: String,
     pub agent: String,
     pub child_index: u32,
+    /// A read-only profile: the run's policy gets `CYPHER_SUBAGENT_ACCESS=read-only`
+    /// (every runtime; `pi::spawn::profile_launch`).
+    pub read_only: bool,
 }
 
 /// Host-side controls handed to a run: input-request bridge + steering mailbox.

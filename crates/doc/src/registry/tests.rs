@@ -1036,6 +1036,7 @@ fn child_chat_metadata_round_trips_through_registry() {
         mode: SubagentRunMode::Async,
         tool_call_id: None,
         profile: ChildAgentProfile {
+read_only: false,
             system_prompt: "You are the planner.".into(),
             tools: vec!["read".into(), "bash".into()],
             model: None,
