@@ -244,6 +244,10 @@ export class Driver {
    * agy marked the call failed while it ran, the turn ended, or the owner interrupted.
    */
   private runningCalls = new Map<string, AbortController>();
+  /** agy's model ids → the names its model list gives them (session/new's configOptions), for the card. */
+  private modelNames = new Map<string, string>();
+  /** The session's model when the start config names none (agy's current one). */
+  private sessionModel: string | undefined;
   /** The owner stopped a turn: the next prompt tells agy not to go back to it (STOPPED_NOTE). */
   private stoppedByOwner = false;
   private budget: ReturnType<typeof hookBudget> | undefined;
@@ -474,8 +478,12 @@ export class Driver {
       artifactDir: () => this.artifactDir(),
       ...(Array.isArray(config.tools) ? { only: config.tools } : {}),
       cypherTools: () => this.tools.map((tool) => tool.name),
-      // The card's "Requested by": Antigravity (AgyPolicy) and the chat's model.
-      model: () => this.config?.model || undefined,
+      // The card's "Requested by": Antigravity (AgyPolicy) and the chat's model, by the name agy's
+      // own model list gives it ("Gemini 4 Hydrogen", as the picker says), not its id (audit A12).
+      model: () => {
+        const id = this.config?.model || this.sessionModel;
+        return id ? (this.modelNames.get(id) ?? id) : undefined;
+      },
       ...(this.deps.agent ? { agent: this.deps.agent } : {}),
     });
     this.mapper = new AgyMapper({ mint: this.deps.mint ?? (() => randomUUID()), servers: this.ownerServers, permissionOf: (id) => this.policy!.permissionOf(id) as never });
@@ -556,6 +564,8 @@ export class Driver {
       this.ownSession(sessionId);
       await this.applyConfig(result?.configOptions);
       const model = config.model ?? currentValue(result?.configOptions, "model") ?? "";
+      for (const option of optionValues(result?.configOptions ?? [], "model")) if (option.name) this.modelNames.set(option.value, option.name);
+      this.sessionModel = model || undefined;
       const first = !this.mapper!.sessionId;
       this.mapper!.sessionId = sessionId;
       if (first) this.emit(this.mapper!.started({ sessionId, model, cwd: config.cwd }));

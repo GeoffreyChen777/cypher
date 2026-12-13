@@ -978,7 +978,8 @@ for (const label of ["Deny", "Allow once"]) {
     // The formal card's "Requested by" (card.ts FIELD_LABELS) names this runtime, not the Claude adapter it reuses.
     const card = ask.questions[0].permission.card;
     assert.equal(card.text.en.relation[0][0].text, "Requested by: ");
-    assert.match(card.text.en.relation[0][1].text, /^Antigravity( · \S+)?$/);
+    // The model by the name agy's own list gives it, as the picker shows it, not its id (audit A12).
+    assert.equal(card.text.en.relation[0][1].text, "Antigravity · Gemini 4 Hydrogen");
     assert.equal(card.text.en.heading, "Permission request");
     await h.answer(ask.requestId, label);
     await h.done();
