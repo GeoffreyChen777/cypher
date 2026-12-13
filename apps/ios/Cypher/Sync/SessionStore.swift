@@ -68,6 +68,8 @@ final class SessionStore {
     /// The prompts above a long session's window are being read, after the
     /// window itself was shown.
     @ObservationIgnored private var outlineReading = false
+    /// How many outline reads this store started (tests).
+    @ObservationIgnored private(set) var outlineReads = 0
     /// The chat's named artifacts over the whole doc (ArtifactOutline.swift),
     /// and the shelf its cards and open pages read.
     @ObservationIgnored private var artifactOutline = ArtifactOutline()
@@ -688,6 +690,9 @@ final class SessionStore {
     /// In-flight guard + trailing re-run for the off-main projection below.
     @ObservationIgnored private var projecting = false
     @ObservationIgnored private var projectPending = false
+    /// Test hook: how long each projection's background read takes at
+    /// least, so a test can order it against the outline's own read.
+    @ObservationIgnored var projectionPause: Duration?
 
     /// Re-derive `entries` from the window on the doc, off the main thread.
     ///
@@ -715,8 +720,10 @@ final class SessionStore {
         let outline = outlineReading ? nil : self.outline
         let artifacts = artifactsReading ? nil : self.artifactOutline
         let bodyIds = Set(planBodyWatches.keys)
+        let pause = projectionPause
         Task { @MainActor [weak self] in
             let (read, bodies) = await Task.detached(priority: .userInitiated) {
+                if let pause { try? await Task.sleep(for: pause) }
                 let read = Self.readWindow(of: doc, held: held)
                 // Up to a page of prompts inline; a long history's outline
                 // must not hold up its first page (`readOutline`).
@@ -735,16 +742,21 @@ final class SessionStore {
             self.adoptCommandOutcomes(read.0.inputOutcomes)
             let strip = GoalStrip.from(metaJSON: read.0.goal)
             if self.goal != strip { self.goal = strip }
+            // A projection that started while a read was on its way (`nil`
+            // captured) leaves the rounds to that read: it projects again when
+            // it lands, and this one's re-run picks them up. Reading again
+            // here instead started a read that its own re-run raced, over and
+            // over, so the rounds could fail to land for many seconds (N7).
             if let rounds = read.1 {
                 self.outline = rounds
                 if self.earlierRounds != rounds.rounds { self.earlierRounds = rounds.rounds }
-            } else if !self.outlineReading {
+            } else if outline != nil, !self.outlineReading {
                 self.readOutline(to: read.0.start, steers: read.0.steers)
             }
             if let pages = read.3 {
                 self.artifactOutline = pages
                 self.artifactShelf.update(pages.pages)
-            } else if !self.artifactsReading {
+            } else if artifacts != nil, !self.artifactsReading {
                 self.readArtifacts()
             }
             // A page requested meanwhile stays requested (the re-run below
@@ -792,6 +804,7 @@ final class SessionStore {
     /// reading its last page (3,000 messages: ~100ms on the simulator).
     private func readOutline(to start: Int, steers: Set<String>) {
         outlineReading = true
+        outlineReads += 1
         let doc = self.doc
         let outline = self.outline
         Task { @MainActor [weak self] in
