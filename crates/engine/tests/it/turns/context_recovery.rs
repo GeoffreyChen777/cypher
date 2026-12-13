@@ -90,6 +90,7 @@ impl Harness for RecoveryHarness {
         Ok(["model-x", "p/fixer"]
             .into_iter()
             .map(|id| Model {
+                group_detail: None,
                 id: id.into(),
                 label: id.into(),
                 description: None,

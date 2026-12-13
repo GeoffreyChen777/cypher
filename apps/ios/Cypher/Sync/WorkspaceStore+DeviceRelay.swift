@@ -144,6 +144,7 @@ extension WorkspaceStore {
             var label: String
             var description: String?
             var reasoningLevels: [String]?
+            var groupDetail: String?
         }
         // A host with no cached catalog starts Pi and waits for its providers:
         // up to 10s by its own bound (crates/harness/src/pi/discovery.rs), so
@@ -156,7 +157,7 @@ extension WorkspaceStore {
         return wire.filter { !$0.id.isEmpty && seen.insert($0.id).inserted }.map {
             ModelInfo(
                 id: $0.id, label: $0.label, description: $0.description,
-                reasoningLevels: $0.reasoningLevels ?? [])
+                reasoningLevels: $0.reasoningLevels ?? [], groupDetail: $0.groupDetail)
         }
     }
 

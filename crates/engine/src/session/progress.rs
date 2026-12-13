@@ -565,6 +565,7 @@ mod tests {
 
     fn model(id: &str) -> Model {
         Model {
+            group_detail: None,
             id: id.into(),
             label: id.into(),
             description: None,

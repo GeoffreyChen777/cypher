@@ -561,14 +561,35 @@ pub(super) fn offered_harnesses_impl(
 /// (the rail shows marks only), so a native Claude chat's one group reads
 /// "Claude subscription" as on iOS, whose single-provider card is headed by
 /// the group's name. A search or the favorites mixes providers and names
-/// each row's in its subline instead.
+/// each row's in its subline instead. A group whose rows carry a
+/// `group_detail` (agy: the account tier, audit A16c) says it once here:
+/// "Antigravity · Google AI Ultra" (protocol/vectors/model-group-headers-v1.json).
 pub fn model_list_heading(
     searching: bool,
     favorites_view: bool,
     viewed_provider: Option<&str>,
+    group_detail: Option<&str>,
 ) -> Option<SharedString> {
     if searching || favorites_view {
         return None;
     }
-    viewed_provider.map(provider_display_name)
+    let name = provider_display_name(viewed_provider?);
+    Some(
+        match group_detail.map(str::trim).filter(|d| !d.is_empty()) {
+            Some(detail) => format!("{name} · {detail}").into(),
+            None => name,
+        },
+    )
+}
+
+/// The detail a group header says once: the first of the group's rows that
+/// carries one.
+pub fn group_detail<'a>(rows: impl IntoIterator<Item = &'a Model>) -> Option<&'a str> {
+    rows.into_iter().find_map(|model| {
+        model
+            .group_detail
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+    })
 }

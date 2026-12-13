@@ -1,0 +1,11 @@
+{
+  "about": "The model picker's group header (round 7, audit A16c): a runtime group's name, then the group's one detail when its rows carry one (`ListModels` row field `groupDetail`; agy sends its account tier's name), said once there and never on the rows. Clients read the first row of the viewed group that has a detail. Checked by cypher-ui `pickers::tests::model_group_header_vectors` (model_list_heading) and iOS `ModelPickerTests.testGroupHeadersFollowTheSharedCases` (HarnessCatalog.groupHeading).",
+  "cases": [
+    {"name": "agy with a named tier", "provider": "antigravity", "details": [null, "Google AI Ultra", "Google AI Ultra"], "heading": "Antigravity · Google AI Ultra"},
+    {"name": "agy free quota", "provider": "antigravity", "details": ["Antigravity Starter Quota"], "heading": "Antigravity · Antigravity Starter Quota"},
+    {"name": "agy before a tier is known (an older host)", "provider": "antigravity", "details": [null, null], "heading": "Antigravity"},
+    {"name": "a blank detail says nothing", "provider": "antigravity", "details": ["  "], "heading": "Antigravity"},
+    {"name": "Claude subscription, no detail", "provider": "claude-bridge", "details": [null], "heading": "Claude subscription"},
+    {"name": "a group with no rows", "provider": "openai-codex", "details": [], "heading": "ChatGPT"}
+  ]
+}

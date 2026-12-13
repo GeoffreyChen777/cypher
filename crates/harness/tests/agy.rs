@@ -327,8 +327,10 @@ async fn the_probe_driver_lists_models_and_signs_in_and_out() {
             ReasoningLevel::XHigh
         ]
     );
-    // The fake agy sends a bare tier id: no name, so no tier on the row.
-    assert_eq!(models[0].description.as_deref(), Some("Antigravity"));
+    // The fake agy sends a bare tier id: no name, so no tier in the group
+    // header, and never one on the row (A16c, round 7).
+    assert_eq!(models[0].description, None);
+    assert_eq!(models[0].group_detail, None);
     let probe = rig.frames_of("listModels").remove(0);
     assert!(probe["agyPath"].as_str().unwrap().ends_with("/agy"));
     // Cached: no second probe.
@@ -514,12 +516,17 @@ fn the_tier_agy_sends_reaches_the_model_rows() {
     let models = cypher_harness::agy::models_from_frame(&row);
     assert!(!models.is_empty());
     for model in &models {
-        // agy's own name for the tier, never its id (audit A16c).
+        // agy's own name for the tier, never its id, said once in the
+        // group header and not on the rows (audit A16c, round 7).
+        assert_eq!(model.description, None);
         assert_eq!(
-            model.description.as_deref(),
-            Some("Antigravity · Antigravity Starter Quota")
+            model.group_detail.as_deref(),
+            Some("Antigravity Starter Quota")
         );
     }
+    // The wire field the clients read for the header.
+    let wire = serde_json::to_value(&models[0]).unwrap();
+    assert_eq!(wire["groupDetail"], "Antigravity Starter Quota");
     let tier = cypher_harness::agy::agy_tier(&row).unwrap();
     assert_eq!(tier.id, "free-tier");
     assert_eq!(tier.name.as_deref(), Some("Antigravity Starter Quota"));
@@ -587,4 +594,52 @@ fn a_childs_start_frame_carries_its_profile_tools() {
         .start_frame(&request("hi", None), &host("chat-plain"))
         .unwrap();
     assert_eq!(frame["config"]["tools"], Value::Null);
+}
+
+/// Round 7 (owner decision A16b): a new agy chat starts on the free quota's
+/// model on a free tier and on the flagship on a paid one. Every client
+/// takes the catalogue's first row as the default, so that row leads; a
+/// tier whose pick agy doesn't list keeps agy's order, and so does no tier.
+#[test]
+fn the_tiers_default_model_leads_the_catalogue() {
+    use cypher_harness::agy::{AGY_DEFAULT_MODELS, AgyTierClass, models_from_frame};
+    let rows = serde_json::json!([
+        {"id": "gemini-4-neon", "name": "Gemini 4 Neon", "levels": ["high"]},
+        {"id": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen", "levels": ["low"]},
+        {"id": "claude-opus-5-5", "name": "Claude Opus 5.5", "levels": []},
+    ]);
+    let first = |tier: serde_json::Value| {
+        let frame = serde_json::json!({"models": rows.clone(), "tier": tier});
+        let models = models_from_frame(&frame);
+        assert_eq!(models.len(), 3, "no row is lost: {models:?}");
+        models[0].id.clone()
+    };
+    let pick = |class| {
+        AGY_DEFAULT_MODELS
+            .iter()
+            .find(|(c, _)| *c == class)
+            .unwrap()
+            .1
+    };
+    assert_eq!(pick(AgyTierClass::Free), "gemini-4-hydrogen");
+    assert_eq!(pick(AgyTierClass::Paid), "gemini-4-neon");
+    // Free quota: Hydrogen first, though agy listed Neon first.
+    assert_eq!(
+        first(serde_json::json!({"id": "free-tier", "name": "Antigravity Starter Quota"})),
+        "gemini-4-hydrogen"
+    );
+    assert_eq!(first(serde_json::json!("free-tier")), "gemini-4-hydrogen");
+    // The owner's account (a paid plan): Neon.
+    assert_eq!(
+        first(serde_json::json!({"id": "g1-ultra-tier", "name": "Google AI Ultra"})),
+        "gemini-4-neon"
+    );
+    // No tier: agy's own order.
+    assert_eq!(first(serde_json::Value::Null), "gemini-4-neon");
+    // A paid tier whose flagship agy doesn't list keeps agy's order.
+    let frame = serde_json::json!({
+        "models": [{"id": "gemini-4-hydrogen"}, {"id": "other"}],
+        "tier": {"id": "g1-ultra-tier"},
+    });
+    assert_eq!(models_from_frame(&frame)[0].id, "gemini-4-hydrogen");
 }

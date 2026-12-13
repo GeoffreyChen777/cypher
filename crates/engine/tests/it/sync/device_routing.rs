@@ -473,6 +473,7 @@ impl Harness for DeviceCatalog {
     }
     async fn models(&self) -> Result<Vec<Model>, HarnessError> {
         Ok(vec![Model {
+            group_detail: None,
             id: format!("{}/model", self.0),
             label: self.0.into(),
             description: None,

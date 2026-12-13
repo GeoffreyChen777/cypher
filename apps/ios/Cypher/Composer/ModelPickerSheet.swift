@@ -234,11 +234,12 @@ struct ModelPickerSheet: View {
 
     /// The viewed provider's models in one card, a line each: the name, its
     /// context size, and a check on the current one. With a single provider
-    /// there's no rail, so the card is headed by its name.
+    /// there's no rail, so the card is headed by its name; a group with a
+    /// detail (agy's tier) is headed by name and detail, said once here.
     private func modelCard(_ group: HarnessCatalog.ProviderGroup) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            if groups.count == 1 {
-                SheetLabel(group.name)
+            if groups.count == 1 || group.hasDetail {
+                SheetLabel(group.heading)
             }
             VStack(spacing: 0) {
                 ForEach(Array(group.models.enumerated()), id: \.element.id) { ix, m in

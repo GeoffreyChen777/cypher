@@ -1321,6 +1321,7 @@ mod tests {
 
     fn row(id: &str, label: &str) -> cypher_proto::Model {
         cypher_proto::Model {
+            group_detail: None,
             id: id.into(),
             label: label.into(),
             description: None,

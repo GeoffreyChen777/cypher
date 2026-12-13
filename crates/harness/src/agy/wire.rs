@@ -81,16 +81,50 @@ pub fn agy_tier(frame: &Value) -> Option<AgyTier> {
     Some(AgyTier { id, name })
 }
 
+/// The model a new agy chat starts on, by the account's tier class (owner
+/// decision A16b, round 7): the free quota's model on a free tier, the
+/// flagship on a paid one. Every client's default is the catalogue's first
+/// row (desktop `pickers::pure::default_model`, iOS the group's first row),
+/// so [`models_from_frame`] leads with this row. A tier whose pick agy does
+/// not list (or no tier at all) keeps agy's own order.
+pub const AGY_DEFAULT_MODELS: &[(AgyTierClass, &str)] = &[
+    (AgyTierClass::Free, "gemini-4-hydrogen"),
+    (AgyTierClass::Paid, "gemini-4-neon"),
+];
+
+/// agy's tier ids that are a free quota; any other tier is a paid plan
+/// (agy 1.5.25 names `free-tier`; the owner's account reports `g1-ultra-tier`).
+pub const AGY_FREE_TIER_IDS: &[&str] = &["free-tier"];
+
+/// Free quota or a paid plan: what picks the default model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgyTierClass {
+    Free,
+    Paid,
+}
+
+impl AgyTier {
+    pub fn class(&self) -> AgyTierClass {
+        if AGY_FREE_TIER_IDS.contains(&self.id.as_str()) {
+            AgyTierClass::Free
+        } else {
+            AgyTierClass::Paid
+        }
+    }
+}
+
 /// The model catalogue from an `agyModels` frame
 /// (`{models:[{id,name,levels}], current, tier}`): one row per agy model,
-/// under its bare id, with the levels agy offers for it. A row's subtitle
-/// names the tier only by the name agy gives it ("Antigravity Starter
-/// Quota"); a bare tier id (`g1-ultra-tier`) means nothing to the owner, so
-/// it is left out (audit A16c).
+/// under its bare id, with the levels agy offers for it. The tier is said
+/// once, in the picker's Antigravity group header (`Model::group_detail`),
+/// by the name agy gives it ("Antigravity Starter Quota"); a bare tier id
+/// (`g1-ultra-tier`) means nothing to the owner, so it is left out (audit
+/// A16c). The row for the tier's default model ([`AGY_DEFAULT_MODELS`])
+/// comes first (A16b).
 pub fn models_from_frame(frame: &Value) -> Vec<Model> {
-    let tier = agy_tier(frame).and_then(|tier| tier.name);
-    let tier = tier.as_deref();
-    frame
+    let tier = agy_tier(frame);
+    let group_detail = tier.as_ref().and_then(|tier| tier.name.clone());
+    let mut models: Vec<Model> = frame
         .get("models")
         .and_then(Value::as_array)
         .into_iter()
@@ -118,15 +152,25 @@ pub fn models_from_frame(frame: &Value) -> Vec<Model> {
                     .filter(|name| !name.trim().is_empty())
                     .unwrap_or(id)
                     .to_owned(),
-                description: Some(match tier {
-                    Some(tier) => format!("Antigravity · {tier}"),
-                    None => "Antigravity".to_owned(),
-                }),
+                // The picker names the runtime under each row.
+                description: None,
                 reasoning_levels: levels,
                 options: Vec::new(),
+                group_detail: group_detail.clone(),
             })
         })
-        .collect()
+        .collect();
+    let default = tier.map(|tier| tier.class()).and_then(|class| {
+        AGY_DEFAULT_MODELS
+            .iter()
+            .find(|(c, _)| *c == class)
+            .map(|(_, id)| *id)
+    });
+    if let Some(ix) = default.and_then(|id| models.iter().position(|m| m.id == id)) {
+        let row = models.remove(ix);
+        models.insert(0, row);
+    }
+    models
 }
 
 /// The `start` frame of an Antigravity run (camelCase; Claude-only keys are

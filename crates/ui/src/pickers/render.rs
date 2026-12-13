@@ -896,12 +896,18 @@ impl Pickers {
 
         // The viewed provider's name, in the menus' section heading, outside
         // the scroll list so rows stay its direct children.
-        let heading = model_list_heading(searching, favorites_view, viewed_provider.as_deref())
-            .map(|name| {
-                div()
-                    .px(px(6.0))
-                    .child(popover::menu_heading(&theme, &name))
-            });
+        let detail = group_detail(rows.iter().map(|row| &row.model)).map(str::to_owned);
+        let heading = model_list_heading(
+            searching,
+            favorites_view,
+            viewed_provider.as_deref(),
+            detail.as_deref(),
+        )
+        .map(|name| {
+            div()
+                .px(px(6.0))
+                .child(popover::menu_heading(&theme, &name))
+        });
 
         // Under Antigravity's list: its chats can't start while the host's
         // permission control is off (said before the first send). Said once:

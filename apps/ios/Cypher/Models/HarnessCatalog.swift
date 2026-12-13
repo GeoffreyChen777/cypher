@@ -12,6 +12,9 @@ struct ModelInfo: Identifiable, Hashable {
     let label: String
     let description: String?
     let reasoningLevels: [String]
+    /// The row's group detail, said once in the picker's group header (the
+    /// host's `groupDetail`; agy: the account tier's name, audit A16c).
+    var groupDetail: String? = nil
 }
 
 enum HarnessCatalog {
@@ -61,6 +64,22 @@ enum HarnessCatalog {
         let id: String
         let name: String
         let models: [ModelInfo]
+
+        /// The header over this group's card: its name, then its one detail
+        /// when its rows carry one ("Antigravity · Google AI Ultra").
+        var heading: String { HarnessCatalog.groupHeading(provider: id, details: models.map(\.groupDetail)) }
+        /// Whether the header says more than the rail chip's name.
+        var hasDetail: Bool { heading != name }
+    }
+
+    /// A model group's header (protocol/vectors/model-group-headers-v1.json,
+    /// desktop `pickers::pure::model_list_heading`): the provider's name, then
+    /// the first non-blank detail of its rows.
+    static func groupHeading(provider: String, details: [String?]) -> String {
+        let name = providerName(provider)
+        let detail = details.lazy.compactMap { $0?.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty }
+        guard let detail else { return name }
+        return "\(name) · \(detail)"
     }
 
     /// Model ids are `provider/model` (the engine prefixes them); a bare or
@@ -176,7 +195,8 @@ enum HarnessCatalog {
         wire.map {
             ModelInfo(
                 id: $0.id.hasPrefix(antigravityPrefix) ? $0.id : "\(antigravityPrefix)\($0.id)",
-                label: $0.label, description: $0.description, reasoningLevels: $0.reasoningLevels)
+                label: $0.label, description: $0.description, reasoningLevels: $0.reasoningLevels,
+                groupDetail: $0.groupDetail)
         }
     }
 

@@ -147,6 +147,7 @@ fn side_chat_picks_stamp_the_fork_row(cx: &mut gpui::TestAppContext) {
 
 fn bare_model(id: &str, label: &str) -> Model {
     Model {
+        group_detail: None,
         id: id.into(),
         label: label.into(),
         description: None,
@@ -230,6 +231,7 @@ fn normalize_drops_default_alias_and_folds_orphan_1m_rows() {
 #[test]
 fn traits_summary_formats_non_defaults() {
     let model = Model {
+        group_detail: None,
         id: "opus".into(),
         label: "Opus".into(),
         description: None,
@@ -465,6 +467,7 @@ fn permission_levels_are_labeled_strictest_first() {
 fn default_model_is_first_catalog_row() {
     let models = vec![
         Model {
+            group_detail: None,
             id: "flagship".into(),
             label: "Flagship".into(),
             description: None,
@@ -472,6 +475,7 @@ fn default_model_is_first_catalog_row() {
             options: vec![],
         },
         Model {
+            group_detail: None,
             id: "fast".into(),
             label: "Fast".into(),
             description: None,
@@ -844,7 +848,7 @@ fn native_claude_model_vectors(cx: &mut gpui::TestAppContext) {
                 // The plain list opens on the chat's own group, headed by
                 // its name.
                 let heading =
-                    model_list_heading(false, false, pickers.viewed_provider(cx).as_deref());
+                    model_list_heading(false, false, pickers.viewed_provider(cx).as_deref(), None);
                 assert_eq!(
                     heading.as_deref(),
                     vectors["providerNames"][expect["provider"].as_str().unwrap()].as_str(),
@@ -1085,16 +1089,47 @@ fn native_claude_chat_picks_round_trip_into_the_run(cx: &mut gpui::TestAppContex
 #[test]
 fn the_plain_model_list_is_headed_by_its_provider() {
     assert_eq!(
-        model_list_heading(false, false, Some("claude-bridge")).as_deref(),
+        model_list_heading(false, false, Some("claude-bridge"), None).as_deref(),
         Some("Claude subscription")
     );
     assert_eq!(
-        model_list_heading(false, false, Some("openai-codex")).as_deref(),
+        model_list_heading(false, false, Some("openai-codex"), None).as_deref(),
         Some("ChatGPT")
     );
-    assert_eq!(model_list_heading(true, false, Some("claude-bridge")), None);
-    assert_eq!(model_list_heading(false, true, Some("claude-bridge")), None);
-    assert_eq!(model_list_heading(false, false, None), None);
+    assert_eq!(
+        model_list_heading(true, false, Some("claude-bridge"), None),
+        None
+    );
+    assert_eq!(
+        model_list_heading(false, true, Some("claude-bridge"), None),
+        None
+    );
+    assert_eq!(model_list_heading(false, false, None, None), None);
+}
+
+/// protocol/vectors/model-group-headers-v1.json: a group's one detail (agy's
+/// tier) is said once, in its header (audit A16c, round 7).
+#[test]
+fn model_group_header_vectors() {
+    let root: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/model-group-headers-v1.json"
+    ))
+    .unwrap();
+    for case in root["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let rows: Vec<Model> = case["details"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|detail| Model {
+                group_detail: detail.as_str().map(str::to_owned),
+                ..bare_model("m", "M")
+            })
+            .collect();
+        let heading =
+            model_list_heading(false, false, case["provider"].as_str(), group_detail(&rows));
+        assert_eq!(heading.as_deref(), case["heading"].as_str(), "{name}");
+    }
 }
 
 /// docs/design/antigravity.md §Q1, §9: a Pi chat lists the host's

@@ -24,7 +24,8 @@ pub mod wire;
 
 pub use crate::claude::session::{AGY_NEEDS_SIGN_IN, AGY_RECONNECT};
 pub use wire::{
-    AGY_LEVELS, AgyTier, agy_level, agy_model, agy_tier, agy_typed_call, models_from_frame,
+    AGY_DEFAULT_MODELS, AGY_FREE_TIER_IDS, AGY_LEVELS, AgyTier, AgyTierClass, agy_level, agy_model,
+    agy_tier, agy_typed_call, models_from_frame,
 };
 
 use std::path::{Path, PathBuf};

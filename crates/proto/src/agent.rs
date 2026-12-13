@@ -156,6 +156,13 @@ pub struct Model {
     pub reasoning_levels: Vec<ReasoningLevel>,
     #[serde(default)]
     pub options: Vec<ModelOption>,
+    /// A word about the row's whole runtime group, said once in the picker's
+    /// group header, not on every row (agy: the account tier's name,
+    /// "Google AI Ultra"; audit A16c). Every row of a group carries the same
+    /// value; clients read the first row that has one. Absent: no header
+    /// detail (older hosts, and runtimes with nothing to say).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_detail: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
