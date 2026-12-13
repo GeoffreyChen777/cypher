@@ -634,6 +634,18 @@ fn object_at<'a>(root: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<Str
     entry.as_object_mut().expect("object")
 }
 
+/// The engine's two writers of the file — [`save`] (Settings) and
+/// [`forget_rules`] (the host's sweep after a chat is deleted, on another
+/// thread) — each read, edit and replace the whole file; one at a time, so
+/// neither writes back a copy that misses the other's change. (The
+/// Runtime's own appends are another process: `editUserConfig`.)
+fn write_lock() -> std::sync::MutexGuard<'static, ()> {
+    static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    WRITE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn read_root(path: &Path) -> (Map<String, Value>, bool) {
     match std::fs::read(path) {
         Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
@@ -660,6 +672,7 @@ pub fn save(
     settings.validate()?;
     std::fs::create_dir_all(&paths.agent_dir).map_err(|err| err.to_string())?;
     let path = settings_path(paths);
+    let _writing = write_lock();
     let (mut root, _) = read_root(&path);
     settings.apply(&mut root);
     let bytes = serde_json::to_vec_pretty(&Value::Object(root)).map_err(|err| err.to_string())?;
@@ -803,6 +816,7 @@ pub fn forget_chat(paths: &PiRuntimePaths, chat_id: &str) -> Result<Forgotten, S
 /// nothing is written. An unreadable file is left alone.
 fn forget_rules(paths: &PiRuntimePaths, chat_id: &str) -> Result<usize, String> {
     let path = settings_path(paths);
+    let _writing = write_lock();
     let (mut root, unreadable) = read_root(&path);
     if unreadable {
         return Ok(0);
@@ -1514,5 +1528,63 @@ mod tests {
         // Older clients: the field is left out when there is nothing to say.
         let json = serde_json::to_value(status(&paths)).unwrap();
         assert!(json.get("reviewer").is_none());
+    }
+
+    /// Settings' save and the sweep's rule pruning run on different threads
+    /// and each rewrite the whole file: neither may write back a copy that
+    /// misses the other's change. Both start together on every round; whatever
+    /// the order, the save's switch and the pruning both land. (Without the
+    /// lock, a pruning that read before the save wrote puts the old switch
+    /// back; this catches that order when it happens, it cannot force it.)
+    #[test]
+    fn save_and_rule_pruning_never_drop_each_others_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        std::fs::create_dir_all(&paths.agent_dir).unwrap();
+        let quick = "/private/var/folders/x/T/cypher-scratch/chat-quick";
+        let project = "/Users/me/src/app";
+        for round in 0..200 {
+            std::fs::write(
+                settings_path(&paths),
+                serde_json::json!({
+                    "enabled": false,
+                    "rules": [
+                        { "capability": "write", "path": "/tmp/q", "createdAt": "t", "project": quick },
+                        { "capability": "write", "path": "/tmp/p", "createdAt": "t", "project": project }
+                    ]
+                })
+                .to_string(),
+            )
+            .unwrap();
+            // What Settings saves: the switch on, the Quick chat's rule
+            // already gone from its view (so either order ends the same).
+            let mut settings = load(&paths).settings;
+            settings.enabled = true;
+            settings
+                .rules
+                .retain(|rule| rule.project.as_deref() != Some(quick));
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let pruning = scope.spawn(|| {
+                    start.wait();
+                    forget_rules(&paths, "chat-quick").unwrap()
+                });
+                start.wait();
+                save(&paths, settings).unwrap();
+                assert!(pruning.join().unwrap() <= 1);
+            });
+            let root: Value =
+                serde_json::from_slice(&std::fs::read(settings_path(&paths)).unwrap()).unwrap();
+            assert_eq!(
+                root["enabled"], true,
+                "round {round}: the save's switch kept"
+            );
+            assert_eq!(
+                root["rules"].as_array().unwrap().len(),
+                1,
+                "round {round}: only the project rule left"
+            );
+            assert_eq!(root["rules"][0]["project"], project);
+        }
     }
 }
