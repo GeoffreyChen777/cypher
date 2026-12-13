@@ -40,10 +40,12 @@ enum SessionEnd {
 /// How a backoff wait ended.
 enum Waited {
     Elapsed,
-    /// System wake or a sibling dial succeeded: redial NOW on fresh backoff.
+    /// System wake: redial NOW on fresh backoff.
     Woke,
-    /// A local write requested an HTTPS sync while the socket was offline.
-    Nudge,
+    /// A sibling socket dialed: the network may be back, so redial now, but
+    /// on the backoff this client has earned (as the chat2 client does) — a
+    /// sibling that flaps must not pace this room's dials.
+    Online,
     Shutdown,
 }
 
@@ -103,9 +105,10 @@ impl Actor {
                     self.hedged_sync();
                     match self.wait_backoff(&mut wake, &mut online, backoff).await {
                         Waited::Shutdown => return,
-                        Waited::Nudge => self.hedged_sync(),
                         Waited::Woke => backoff = BACKOFF_BASE,
-                        Waited::Elapsed => backoff = (backoff * 2).min(BACKOFF_CAP),
+                        Waited::Online | Waited::Elapsed => {
+                            backoff = (backoff * 2).min(BACKOFF_CAP)
+                        }
                     }
                     continue;
                 }
@@ -118,9 +121,10 @@ impl Actor {
                     self.hedged_sync();
                     match self.wait_backoff(&mut wake, &mut online, backoff).await {
                         Waited::Shutdown => return,
-                        Waited::Nudge => self.hedged_sync(),
                         Waited::Woke => backoff = BACKOFF_BASE,
-                        Waited::Elapsed => backoff = (backoff * 2).min(BACKOFF_CAP),
+                        Waited::Online | Waited::Elapsed => {
+                            backoff = (backoff * 2).min(BACKOFF_CAP)
+                        }
                     }
                     continue;
                 }
@@ -167,9 +171,10 @@ impl Actor {
                     }
                     match self.wait_backoff(&mut wake, &mut online, backoff).await {
                         Waited::Shutdown => return,
-                        Waited::Nudge => self.hedged_sync(),
                         Waited::Woke => backoff = BACKOFF_BASE,
-                        Waited::Elapsed => backoff = (backoff * 2).min(BACKOFF_CAP),
+                        Waited::Online | Waited::Elapsed => {
+                            backoff = (backoff * 2).min(BACKOFF_CAP)
+                        }
                     }
                 }
             }
@@ -314,7 +319,16 @@ impl Actor {
     }
 
     /// Sleep out one backoff, cut short by system wake, a sibling dial
-    /// success, or shutdown.
+    /// success, or shutdown — never by a nudge.
+    ///
+    /// A local write (`nudge`) or an HTTPS cycle asking to run again
+    /// (`sync_rx`) is served HERE, over HTTPS, and the wait goes on to its
+    /// deadline. Both used to END the wait, and the loop then redialed at
+    /// once without growing the backoff: with the Edge refusing, a dial that
+    /// fails faster than the HTTPS cycle finds that cycle still running, sets
+    /// `sync_again`, the cycle's end signals `sync_rx`, the wait ends, and
+    /// the next dial does the same — hundreds of dials a second (agy round 8,
+    /// step 2b), each registry write re-arming it.
     async fn wait_backoff(
         &mut self,
         wake: &mut tokio::sync::broadcast::Receiver<()>,
@@ -325,17 +339,19 @@ impl Actor {
         // or our own last dial would cut every wait to zero.
         while wake.try_recv().is_ok() {}
         while online.try_recv().is_ok() {}
-        tokio::select! {
-            _ = tokio::time::sleep(wait) => Waited::Elapsed,
-            _ = wake.recv() => Waited::Woke,
-            _ = online.recv() => Waited::Woke,
-            _ = self.nudge_rx.recv() => Waited::Nudge,
-            _ = self.sync_rx.recv() => Waited::Nudge,
-            _ = self.shutdown.changed() => {
-                if *self.shutdown.borrow() {
-                    Waited::Shutdown
-                } else {
-                    Waited::Elapsed
+        let deadline = tokio::time::sleep(wait);
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => return Waited::Elapsed,
+                _ = wake.recv() => return Waited::Woke,
+                _ = online.recv() => return Waited::Online,
+                Some(()) = self.nudge_rx.recv() => self.hedged_sync(),
+                Some(()) = self.sync_rx.recv() => self.hedged_sync(),
+                changed = self.shutdown.changed() => {
+                    if changed.is_err() || *self.shutdown.borrow() {
+                        return Waited::Shutdown;
+                    }
                 }
             }
         }

@@ -276,7 +276,7 @@ a chat already being titled") and passes after. After the restart, one helper ca
 ### Findings not fixed (open)
 
 - **R8-2. `cypher-update` (and three more crates): root cause traced to a dial storm on this Mac, product cause not found.** See the
-  gates section.
+  gates section. *Fixed in step 2b below* (a nudge ended the backoff wait; both registry and chat2).
 - **R8-3. On a fresh engine dir, ripgrep is downloaded twice at once.** The chat's driver and the title helper's driver both logged
   "ripgrep not found. Downloading…" at 18:43:04. The chat's attempt **failed at 10 s** ("The operation was aborted due to timeout"),
   and the helper's finished after 22.5 s, which made the first agy title take 26 s. It is a Runtime matter (two driver processes, one
@@ -388,8 +388,9 @@ subagent `isError`, sandbox DNS socket, and the rest).
 > - **iOS:** the same command, tool-summary, todo-chip and status vectors; read-only Settings → Antigravity; a `SessionStore`
 >   projection livelock fixed (N7).
 > - **Ship order:** desktop + iOS, then the Runtime above 1.10.0.1. Old clients are safe (new fields are optional).
-> - **Known open:** a dial storm when the Edge is unreachable (R8-2, found on a dev engine: hundreds of registry redials a second);
->   duplicate first ripgrep download (R8-3). Reports: `docs/development/agy-round-{5a,5,6,7,8}.md`.
+> - **Sync:** a local write or a re-run HTTPS cycle no longer ends a reconnect backoff (registry and chat2): with the Edge refusing,
+>   that redialed hundreds of times a second (R8-2, step 2b). Main has the same bug.
+> - **Known open:** duplicate first ripgrep download (R8-3). Reports: `docs/development/agy-round-{5a,5,6,7,8}.md`.
 
 ### End state
 
@@ -406,3 +407,96 @@ subagent `isError`, sandbox DNS socket, and the rest).
 - The test file `~/.cypher-development/agy8-outside-a1.txt` was never written (A1 denied).
 - Left on disk: `target/agy-round8/` (rig, logs, captures, `loopprobe.sh`/`.log`, `net-rerun.sh`, gate logs), `target/agy8/`
   (stage, `staged.sh` now using `pgalarm.pl`), `target/ios-unit-tests/` (derived data). Nothing pushed, no PR, no tag, no version bump.
+
+## Step 2b — registry dial storm (R8-2), fixed
+
+Follow-up session (Opus 5.5, `PI_MODEL=claude-opus-5-5`), 19:30–19:45 UTC, on `cypher/agy-round-8` from `769c5a20`. Commit only.
+
+### Evidence (read-only, the owner's `agy-round7` engine, pid 18047)
+
+- `~/.cypher-development/dev-engine-agy-round7/logs/cypher-headless.log`: 288,460 lines of
+  `WARN cypher_sync::registry::actor: registry dial failed; backing off error=… 127.0.0.1:27691: Connection refused` by 19:39 UTC.
+  Consecutive lines are **~1.3 ms apart**. They come in **bursts of 70–330 dials inside ~100 ms, about once a second** (19:30:40.9:
+  248, 19:30:42.0: 167, 19:30:43.2: 160, 19:30:43.8: 145, …), with quiet gaps between.
+- Nothing else is interleaved inside a burst: no other registry line (only six "registry dial timed out" in the whole log, at 16:01–
+  16:02), no client re-creation. Between bursts only `chat2 dial failed` (a few per second, many "Operation timed out") and
+  `device-room: host session failed` every ~5 s — those two pace correctly.
+- So one registry client redials without waiting. In `crates/sync/src/registry/actor.rs`, `wait_backoff` returned
+  `Waited::Nudge` on **`nudge_rx`** (a registry write — `WorkspaceHost::mutate` nudges on every write) **or `sync_rx`** (the HTTPS
+  cycle asking to run again), and every caller then fell through to `continue`/the loop head: **an immediate redial, with the backoff
+  neither waited nor doubled**.
+
+### Cause
+
+A self-feeding loop between the dial and the HTTPS fallback (`hedged_sync`), live whenever the dial fails faster than the HTTPS cycle
+(a dead loopback Edge: the dial is refused in the kernel, the HTTPS request goes through the HTTP client first):
+
+1. the dial is refused → `hedged_sync()` → the previous HTTPS cycle is still running, so `sync_again = true`;
+2. `wait_backoff` starts; the running cycle ends, sees `sync_again`, sends on `sync_tx`;
+3. the wait ends as `Nudge` → `hedged_sync()` starts a new cycle → **redial at once** → back to 1.
+
+One iteration per HTTPS cycle — milliseconds. A burst stops when, by chance, the cycle finishes before the dial fails (no
+`sync_again`, so a real wait follows); the next registry write (a nudge) ends that wait and starts the next burst — hence the ~1 s
+bursts. Step 2's isolated `registry_transport` variants could not show it: their `FakeTransport` answers at once, so the cycle never
+outlives the dial.
+
+The chat2 client (`crates/sync/src/chat_client/actor.rs`) has the **same shape** (`Waited::Nudge` on `nudge_rx`/`http_sync_rx`,
+plus the cycle re-signals while rows stay pending). It did not storm on `agy-round7` only because its dials there mostly *time out*
+(slower than its HTTPS cycle); with a refusing Edge it storms the same way (test below: 800 dials in 4 s). `cypher_rpc`'s device-room
+relay has no nudge in its wait and paces at its retry — not affected.
+
+**Main has the bug.** `origin/main` = `585199ac` carries the identical `Waited::Nudge` arms in both actors (5 occurrences each; the
+registry one dates from the initial commit). So the fix should also go to main on its own, ahead of the agy branch, if the agy PR is
+not imminent: any user whose Edge is unreachable (offline Mac with a refusing proxy, a dev engine whose Edge died) gets it.
+
+### Fix (one rule in both actors)
+
+A backoff ends **only** on its deadline, a system wake, a sibling dial success, or shutdown — **never on a nudge**. `wait_backoff`
+now pins one deadline and loops: a local write or a re-run request is served **inside** the wait (`hedged_sync()`, i.e. over HTTPS at
+once, as before) and the wait goes on. `Waited::Nudge` is gone from both actors.
+
+- A genuine wake still redials once: `Woke` (system resume) resets to the base backoff, as before.
+- Registry, aligned with chat2: a sibling dial success (`subscribe_online`) is now `Waited::Online` — redial now but **keep the
+  earned backoff** (it used to reset to 250 ms, so a sibling that flaps could pace the registry; chat2 learned this in 0.4.12).
+- Closed channels can no longer spin the wait: the nudge arms match `Some(())`, and a closed shutdown watch counts as shutdown.
+- No retries, no longer timeouts.
+
+Writes made during an offline backoff still reach the server at once over HTTPS (asserted below); only the WebSocket redial waits.
+
+### Fail-before tests (paused clock, refusing counting connector, HTTPS that fails 5 ms later)
+
+- `crates/sync/src/registry/backoff_tests.rs` (new, `#[cfg(test)]` in `registry.rs`):
+  `a_refused_dial_backs_off_while_its_https_cycle_reruns`, `local_writes_during_a_backoff_go_over_https_without_redialing`.
+- `crates/sync/src/chat_client/tests/recovery.rs`: the same two for chat2.
+- **Before the fix (actor files reverted, tests kept): all 4 FAIL** — registry 800 and 828 dials in 4 s, chat2 800 and 831 dials in
+  4 s, where the backoff allows 5. **After: all 4 pass**; the write test also asserts ≥ 30 HTTPS cycles (each write served).
+
+### Gates (this step)
+
+| Gate | Result |
+|---|---|
+| `cargo fmt --all --check` | pass |
+| `cargo test -p cypher-sync --features cypher-sync/mock-server` | pass — lib 93, registry_client 12, registry_edge 0 (2 ignored), registry_transport 11, shipped_decoders 4 |
+| headless clippy (`scripts/check.sh` set, `--no-default-features --all-targets -D warnings`) | pass |
+| workspace clippy (`--workspace --all-targets -D warnings`) | pass |
+| `cypher-net` lib + `cypher-update` | pass (15 + 27) |
+| `cypher-rpc --test device_room` | **fails intermittently: 1, then 6 of 26**, a different set each run, all on loopback (5 s "host connected" waits, a 3-attempt ladder seeing 2). The test from the first failure passes 3/3 alone. cypher-rpc does not depend on cypher-sync. |
+| `cypher-engine --lib` | 569 pass, **3 fail** (`auth::tests`, loopback `Operation timed out` (errno 60) connecting to a *listening* test server); `auth::tests` alone: 27/27 twice |
+
+The loopback failures are the environment step 2 traced: the owner's **`agy-round7` engine (old binary, pid 18047) is still storming**
+(about 180–330 refused dials per burst at 19:35) and these failures will keep appearing on this Mac until that engine is stopped or
+rebuilt with this fix. Not stopped here (not mine). A closed-port probe at 19:37 was fast (40 connects, max 2.4 ms), so the hangs are
+intermittent, as in step 2's probe (3 s hangs at 19:11).
+
+For the owner, from the agy-round-7 worktree:
+
+    CYPHER_DEV_MODE=dev CYPHER_DEV_INSTANCE=agy-round7 target/agy-round7/dev-instance.sh stop all
+
+### Not done / not verified
+
+- **Not reproduced live** on a rebuilt engine: that needs a launchd restart of my `agy-round8` instance in dev mode and stopping its
+  Edge, both approval paths in an unattended run. The mechanism is proved by the deterministic tests, which reproduce the storm's
+  shape exactly (one dial per HTTPS cycle); that the *live* bursts are this loop is inferred from the line timing (the HTTPS cycle's
+  own failures log at debug, so they are not in the warn-level log).
+- Why chat2 dials on agy-round7 sometimes *time out* on a dead loopback port (instead of being refused) was not investigated; it
+  fits the machine-wide loopback trouble the storm causes.
