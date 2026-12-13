@@ -107,10 +107,11 @@ rig's attach mode (`ATTACH=1 target/agy-round7/rig.sh`, the app started once wit
 | A12 on iPhone | agy answers' footers read "Gemini 4 Hydrogen" | `p06-denied.png` |
 | A16b/A16c on iPhone | model sheet, Antigravity tab: "ANTIGRAVITY · GOOGLE AI ULTRA", Gemini 4 Neon first | `p08-picker.png` |
 | A8 on iPhone | Settings → Antigravity (account menu): read-only rows (On, App 1.5.25, plugin Connected, Account, Permission control, Check sign-in) and "Change it there, in Settings → Agents" | `p10-agy-settings.png` |
-| A13 on iPhone | the session list shows the generated title "Average Function Implementation Lo…" | `p08-picker.png` is the sheet; list in `target/agy-round7/ios-shots/p01-home.png` |
+| A13 on iPhone | the session list shows the generated title "Average Function Implementation Lo…" | `p01-home.png` |
+| Needs you on the phone | a new agy chat waiting on a sensitive-read card: the list header reads "1 needs input · 2 done", and the chat sits under "Now" with a neutral dot | `p12-needs-you.png` |
 
-**Not seen on the phone:** "Needs you" in the session list while a card is pending (the one list capture taken while the card
-waited was made while the Edge was down, so the list was stale); A5 (dim Send with control off) on iOS; A18 and N2/N5 on iOS.
+**Not seen on the phone:** A5 (dim Send with control off) on iOS; A18 and N2/N5 on iOS. The card in "Needs you check" was left pending
+for the owner to see (its agy turn waits on it).
 
 **Rig trouble, not a product finding as far as I can tell:** the local Edge (`wrangler dev`, apps/edge's pinned wrangler) died twice
 with an empty `✘ [ERROR]` and nothing in its debug log: at 15:47 (about when the first rig run launched the app) and at 16:03, about
@@ -146,12 +147,12 @@ in the rebuilt app: one clean line, "On · Cypher decides every Antigravity tool
 | A14a background "Started" / A14c header | not re-checked |
 | A14b "1 subagents" | **seen** (pill) |
 | A15 Read chip file name | not re-checked |
-| A16a browsing the rail | not re-checked |
+| A16a browsing the rail | **seen on desktop**: still Gemini 4 Neon after browsing the Claude rail and closing the picker (`r7-29-a16a-after.png`) |
 | A16b default Neon | **seen on desktop and iPhone** (Neon first in the catalogue) |
 | A16c tier header | **seen on desktop and iPhone** |
 | A17 Settings → Agents | **seen on desktop** (system prompt text, permission-control row) |
 | A18 slash menu | **seen on desktop**; iOS tested only |
-| A19 image/schedule wording | not re-checked |
+| A19 image/schedule wording | **seen on desktop**: "…use Cypher's **Routines** feature…" (`r7-30-a19.png`) |
 | A20 blank transcript behind a card | **not reproduced** (desktop, the round-6 repro on a freshly focused tab after a UI restart); no fix, as no failing shape exists |
 | A21a denied counted as read | **seen on iPhone** ("1 denied") |
 | A21b hook plumbing in the model's words | **seen on iPhone** |
@@ -182,7 +183,7 @@ Run at `c270055c` (code = `e94aead0`; `2c60fd71` after it touches only one iOS v
 | `cargo clippy -p cypher-ui -p cypher --features cypher/dev-capture -D warnings` | clean |
 | `cargo test -p cypher-ui --lib` | **1398 passed, 0 failed, 1 ignored** |
 | `xcrun swift-format lint --strict -r apps/ios/Cypher apps/ios/CypherTests` (at `2c60fd71`) | clean |
-| iOS CypherTests, full (`-scheme Cypher`, `test-without-building -only-testing:CypherTests`, simulator `agy7s3`, Xcode 27.2) at `2c60fd71` | running since 16:20 UTC; result in the next commit of this file |
+| iOS CypherTests, full (`-scheme Cypher`, `test-without-building -only-testing:CypherTests`, simulator `agy7s3`, Xcode 27.2) at `2c60fd71` | **949 tests, 6 skipped, 0 failures** (136.5 s) |
 | `python3 scripts/tests/check-doc-links.py` | documentation links verified |
 | not run: `shellcheck.sh` (refused by policy in step 1 too), the Linux CI job (runs on the PR) | — |
 
@@ -200,7 +201,6 @@ Run at `c270055c` (code = `e94aead0`; `2c60fd71` after it touches only one iOS v
   (as round 6 found) nor to Gemini 4 Neon (asked in step 3). And per step 1, with the default config it would not ask at all.
 - **This brief: "first sandboxed command on a fresh agent dir and a fresh engine dir (time it)"**: the first command is bounded by the
   3 s first-index wait either way (3.1–4.2 s with Pi's ripgrep download); what the fix changes is whether the index behind it is whole.
-- **This brief: "Needs you and permission cards on the phone"**: the card was seen, Needs you was not (Edge outage at the one moment).
 - **This brief's rig**: the phone-leg doc's `rig.sh` launch path doesn't work on this loaded Mac (XCUITest launch timeout); attach mode
   does. A wrangler started outside the sandbox hangs; one inside works but died twice.
 - **Step 2's "A20: step 3 must catch it live"**: it did not reproduce live either, in the exact round-6 shape.
@@ -237,6 +237,13 @@ Old clients are safe: every new doc field is optional (step 2).
 - Rig scripts (all in `target/agy-round7/`): `drive.sh` (desktop clicks/captures), `send.py`/`send-claude.py`, `setup.sh`
   (`perms-on|perms-off|ask|agy|status|get`), `rig.sh` (iPhone, attach mode), `a3/` (the launchd probes and their plists).
 - Approvals were left at "Ask me" for every kind on this instance (fresh instances start at "Model first").
+- **Simulator `agy7s3` `13606832-0C9E-4A29-A42B-7191E10F6257`: shut down and deleted** (16:28 UTC). No other simulator was created.
+- Left on disk: `target/agy-round7/` (rig, logs, captures, launchd probes), `target/agy7/stage` (622 MB Runtime stage the instance
+  runs from; keep it while the instance runs), `target/agy7s3/` (iOS derived data, `.xcresult`), `apps/edge/node_modules` (ignored),
+  one scratch `.env` with a dummy value under this session's scratchpad (the A20/phone card target). The test file
+  `~/.cypher-development/agy7-outside-a1.txt` was never written (A1 denied).
+- Not touched: `agy-round4/5/6`, `perm-cards`, the installed app, `~/.cypher` data. The one-shot launchd probe jobs
+  (`dev.cypher.agy-round7-a3probe`, `-a3first`, `-a3deep`) were all booted out after use (none is loaded).
 
 ## Step 1 — Runtime + policy
 
