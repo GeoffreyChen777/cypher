@@ -122,8 +122,10 @@ final class ToolCatalogueTests: XCTestCase {
         let todo = RenderToolCall(
             tag: "todo",
             fields: [
-                "items": [["text": "Read", "done": true] as [String: AnyHashable], ["text": "Fix", "done": false]]
-                    as [AnyHashable]
+                "items": [
+                    ["text": "Read", "done": true] as [String: AnyHashable],
+                    ["text": "Fix", "done": false] as [String: AnyHashable],
+                ] as [AnyHashable]
             ])
         XCTAssertEqual(todo.chipLabel, "Tasks")
         XCTAssertEqual(todo.chipDetail, "1/2 done")

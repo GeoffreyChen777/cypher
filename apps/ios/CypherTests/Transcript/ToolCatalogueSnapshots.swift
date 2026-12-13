@@ -52,7 +52,8 @@ final class ToolCatalogueSnapshots: XCTestCase {
                 "todo",
                 [
                     "items": [
-                        ["text": "Read", "done": true] as [String: AnyHashable], ["text": "Fix", "done": false],
+                        ["text": "Read", "done": true] as [String: AnyHashable],
+                        ["text": "Fix", "done": false] as [String: AnyHashable],
                     ] as [AnyHashable]
                 ]),
             call("mcp", ["server": "github", "tool": "create_issue"]),
