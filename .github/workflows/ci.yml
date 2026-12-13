@@ -106,6 +106,12 @@ jobs:
           npm install --no-save --no-package-lock --ignore-scripts \
             --prefix "$RUNNER_TEMP/landstrip" "@landstrip/landstrip@$version"
 
+      # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor, so
+      # Landstrip's probe fails with "deny namespace setgroups: Permission
+      # denied" on the hosted runner. Lift it for this job's VM only.
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: Test nested write roots under Landstrip
         env:
           CYPHER_REQUIRE_SANDBOX: "1"
