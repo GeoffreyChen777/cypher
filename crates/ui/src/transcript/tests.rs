@@ -475,9 +475,11 @@ fn a_thought_is_live_only_while_it_is_the_streaming_tail() {
 
 #[test]
 fn a_reply_that_ended_thinking_keeps_its_timestamp_on_the_toggle() {
+    // Complete: a stopped one ends with its "Stopped" rule instead
+    // (a_stopped_turn_ends_with_the_shared_mark).
     let entry = assistant(
         "m1",
-        MessageStatus::Aborted,
+        MessageStatus::Complete,
         vec![text_part("t0", "Partial"), thought_part("r1", "Then…")],
     );
     let rows = rows_for_entry(&entry, false, &mut parse);
@@ -3583,5 +3585,53 @@ fn tool_summary_vectors_on_the_desktop_header() {
             "{}",
             case["name"]
         );
+    }
+}
+
+/// protocol/vectors/turn-end-marks-v1.json (round 6 N5): a segment the
+/// owner stopped ends with a quiet "Stopped" rule, which carries the
+/// timestamp strip; one whose error part says why it ended gets none.
+#[test]
+fn a_stopped_turn_ends_with_the_shared_mark() {
+    let root: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/turn-end-marks-v1.json"
+    ))
+    .unwrap();
+    for case in root["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let status = match case["status"].as_str().unwrap() {
+            "streaming" => MessageStatus::Streaming,
+            "complete" => MessageStatus::Complete,
+            _ => MessageStatus::Aborted,
+        };
+        let parts: Vec<MessagePart> = case["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(ix, kind)| match kind.as_str().unwrap() {
+                "tool" => tool_part(&format!("p{ix}"), "ls"),
+                "error" => MessagePart::Error {
+                    id: format!("p{ix}"),
+                    message: "Run interrupted by engine restart".into(),
+                },
+                _ => text_part(&format!("p{ix}"), "Partial"),
+            })
+            .collect();
+        let rows = rows_for_entry(&assistant("m9", status, parts), false, &mut parse);
+        let mark = rows.iter().find(|row| row.id.as_ref() == "m9#stopped");
+        match case["mark"].as_str() {
+            Some(words) => {
+                let row = mark.unwrap_or_else(|| panic!("{name}: no mark"));
+                let RowKind::Worked { label } = &row.kind else {
+                    panic!("{name}: the mark is a quiet rule")
+                };
+                assert_eq!(label.as_ref(), words, "{name}");
+                // The segment's last row, so the strip rides under it.
+                assert_eq!(rows.last().unwrap().id, row.id, "{name}");
+                assert!(row.timestamp.is_some(), "{name}");
+            }
+            None => assert!(mark.is_none(), "{name}"),
+        }
     }
 }

@@ -1019,6 +1019,31 @@ pub(super) fn entry_rows(
         );
     }
 
+    // A turn the owner stopped ends with a quiet "Stopped" rule, the work
+    // rule's look, on every runtime (round 6 N5; the shared rule,
+    // protocol/vectors/turn-end-marks-v1.json). A segment with an error part
+    // already says why it ended.
+    if entry.role == MessageRole::Assistant {
+        let status = entry.status.map(|status| match status {
+            MessageStatus::Streaming => "streaming",
+            MessageStatus::Complete => "complete",
+            MessageStatus::Aborted => "aborted",
+        });
+        let has_error = entry
+            .parts
+            .iter()
+            .any(|part| matches!(part, MessagePart::Error { .. }));
+        if let Some(mark) = cypher_proto::view::turn_end_mark(status, has_error) {
+            rows.push(cx.row(
+                format!("{}#stopped", entry.id),
+                fnv1a(mark.as_bytes()),
+                RowKind::Worked {
+                    label: SharedString::from(mark),
+                },
+            ));
+        }
+    }
+
     // The round's changed files close its last answer; the hover strip
     // rides under them.
     if !cx.streaming

@@ -55,6 +55,9 @@ enum RowKind {
     /// a card listing them, each opening the round's diff at that file
     /// (transcript.rs `TurnChanges`).
     case turnChanges(TurnChanges)
+    /// The quiet rule that closes a turn the owner stopped ("Stopped",
+    /// round 6 N5; `TurnEndMark`, rows.rs's `#stopped` work rule).
+    case endMark(label: String)
     /// A workspace's `propose_plan` call: the plan card, drawn from the
     /// plan's record (transcript/bot_plan.rs). `resolved`: the call ended,
     /// so a missing record is gone rather than still being written.
@@ -751,6 +754,17 @@ enum TranscriptRowBuilder {
         // Still the tail of a streaming reply: open, like a live tool group.
         closeRun(autoOpen: streaming)
 
+        // A turn the owner stopped ends with a quiet "Stopped" rule, on every
+        // runtime (round 6 N5). A segment with an error part already says
+        // why it ended.
+        if entry.role == .assistant, let mark = TurnEndMark.mark(status: entry.status, parts: entry.parts) {
+            rows.append(
+                TranscriptRow(
+                    id: "\(entry.id)#stopped", version: fnv1a(mark), turnStart: first,
+                    kind: .endMark(label: mark), entryId: entry.id, timestamp: nil, partKey: nil))
+            first = false
+        }
+
         // The round's changed files close its last answer; the strip rides
         // under them.
         if !streaming, let changes = entry.turnChanges {
@@ -1155,4 +1169,21 @@ func toolGroupSummary(_ tools: [ToolItem], thoughts: Int = 0) -> String {
     guard var summary = segments.first else { return "\(tools.count) tools" }
     summary = summary.prefix(1).uppercased() + summary.dropFirst()
     return ([summary] + segments.dropFirst()).joined(separator: " · ")
+}
+
+/// The mark that closes an assistant segment (protocol/vectors/
+/// turn-end-marks-v1.json; cypher-proto `view::turn_end_mark`): a Stop ends
+/// the run interrupted on every runtime, written as the segment's `aborted`
+/// status; an error part already says why a segment ended.
+enum TurnEndMark {
+    static let stopped = "Stopped"
+
+    static func mark(status: MessageStatus?, parts: [MessagePart]) -> String? {
+        guard status == .aborted else { return nil }
+        let hasError = parts.contains { part in
+            if case .error = part { return true }
+            return false
+        }
+        return hasError ? nil : stopped
+    }
 }

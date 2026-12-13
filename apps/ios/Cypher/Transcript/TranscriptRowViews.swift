@@ -760,6 +760,27 @@ struct StatusGlyph: Shape {
 
 // MARK: - Chips (transcript.rs ErrorChip / InputChip)
 
+/// The quiet rule that closes a stopped turn: its word, then a hairline to
+/// the column's edge, in neutral ink (desktop `worked_rule`).
+struct EndMarkRule: View {
+    let label: String
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(label)
+                .font(Theme.sans(12))
+                .foregroundStyle(Theme.textMuted)
+                .lineLimit(1)
+            Rectangle()
+                .fill(Theme.textMuted.opacity(0.25))
+                .frame(height: 1)
+        }
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("turn-end-mark")
+    }
+}
+
 struct ErrorChipView: View {
     let message: String
 

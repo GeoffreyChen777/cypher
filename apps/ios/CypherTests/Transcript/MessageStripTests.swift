@@ -86,7 +86,7 @@ final class MessageStripTests: XCTestCase {
         let entry = MessageEntry.fixture(
             "a1",
             parts: [.text(id: "t0", text: "Partial"), .reasoning(id: "r1", text: "Then…")],
-            status: .aborted)
+            status: .complete)
         var withModel = entry
         withModel.models = [AnsweredModel(model: "m")]
         let folded = TranscriptRowBuilder.foldClosedToggles(buildRows([withModel]), pins: [:])

@@ -69,7 +69,7 @@ final class ThoughtFoldTests: XCTestCase {
         let built = buildRows([
             entry(
                 [.text(id: "t0", text: "Partial"), .reasoning(id: "r1", text: "Then…")],
-                status: .aborted)
+                status: .complete)
         ])
         XCTAssertEqual(built.last?.timestamp, 7)
         let folded = TranscriptRowBuilder.foldClosedToggles(built, pins: [:])

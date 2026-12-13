@@ -936,6 +936,9 @@ struct TranscriptView: View {
             case .errorChip(let message):
                 ErrorChipView(message: message)
 
+            case .endMark(let label):
+                EndMarkRule(label: label)
+
             case .translationOriginal:
                 let open = TranscriptRowBuilder.isOpen(row, pins: togglePins)
                 FoldToggle(
