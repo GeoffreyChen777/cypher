@@ -384,16 +384,6 @@ export function anchorDirectories(files: readonly string[], anywhere: readonly s
   return [...out];
 }
 
-/**
- * The home's sensitive anywhere patterns as absolute globs the sandbox denies by pattern, while the home
- * index is missing or partial (audit A3): `.env` becomes `<home>` + `/**` + `/.env`; `secrets/**` the
- * directory `secrets` anywhere under the home (what is beneath goes with it). `!` exceptions are not applied: until the index is
- * complete an excepted name (`.env.example`) is denied too, which fails closed.
- */
-export function sensitiveHomeGlobs(anywhere: readonly string[], home: string): string[] {
-  return [...new Set(anywhere.filter((glob) => !glob.startsWith("!")).map((glob) => `${home}/**/${glob.endsWith("/**") ? glob.slice(0, -3) : glob}`))];
-}
-
 /** Turn anywhere patterns into ripgrep globs: a `/**` suffix lists the files beneath. */
 export function ripgrepGlobs(anywhere: readonly string[]): string[] {
   return anywhere.map((glob) => (glob.includes("/") ? `**/${glob}` : glob));
@@ -412,9 +402,9 @@ const HOME_INDEX_MAX_AGE_MS = 10 * 60 * 1000;
 const HOME_INDEX_TIMEOUT_MS = 60_000;
 /**
  * How long the first compile of an agent dir waits for its first home index. It used to wait the whole
- * walk (60 s on a large home, audit A3) before the first command ran; past this it goes on with what it
- * has, and the profile denies the home's sensitive patterns by glob until a complete index is in
- * (core.ts `concretePaths`, `sensitiveGlobs`).
+ * walk (60 s on a large home, audit A3) before the first command ran; past this it goes on with the
+ * files it has (core.ts `concretePaths`), never with a home-wide pattern: Landstrip would walk that at every
+ * launch.
  */
 export const FIRST_INDEX_WAIT_MS = 3_000;
 

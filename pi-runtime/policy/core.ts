@@ -44,7 +44,6 @@ import {
   listMatching,
   ripgrepFor,
   ripgrepGlobs,
-  sensitiveHomeGlobs,
   splitPatterns,
 } from "./discover.ts";
 import type { RipgrepFetch } from "./discover.ts";
@@ -5239,9 +5238,9 @@ export class Permissions {
         homeIndex = this.homeIndex.read(indexKey);
       }
     }
-    // Until a complete index is in (none yet, or a walk cut by its timeout), the home's sensitive names are
-    // denied by pattern: a secret the walk has not reached is no more readable than one it found.
-    const homeGuard = !homeIndex || homeIndex.partial ? sensitiveHomeGlobs(sensitive.anywhere, this.home) : [];
+    // A missing or partial index gives the files it has. It is never stood in for by a home-wide `**` pattern:
+    // Landstrip expands a deny pattern by walking it at every launch, so `<home>/**/.env` cost each command the
+    // very walk this index exists to do once (30 s and more on a large home; round 6 step 4).
     const [workspaceHits, ...deferredHits] = await Promise.all([
       listMatching(globs, roots, { rg, signal, timeoutMs: 15_000 }),
       ...deferred.map((item) => listMatching([item.glob], [item.base], { rg, signal, timeoutMs: 15_000 })),
@@ -5286,7 +5285,6 @@ export class Permissions {
       protectedPaths: dropExceptions([...new Set(protectedPaths)], guarded.exceptions, roots, this.home),
       selfRoots: [...new Set(selfRoots)],
       selfExceptions: [...self.exceptions, ...own],
-      ...(homeGuard.length ? { sensitiveGlobs: homeGuard } : {}),
     };
     this.sensitiveCache = { at: Date.now(), key, paths };
     return paths;

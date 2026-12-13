@@ -123,26 +123,34 @@ test("A3: the home walk never opens a repository's object store or build output 
   }
 });
 
-test("A3: the first compile does not wait out the home walk; meanwhile the home's sensitive names are denied by pattern", async () => {
-  const { HomeIndexCache, sensitiveHomeGlobs } = await import("./discover.ts");
+// Round 6 step 4, live: the stand-in this test used to ask for (`<home>/**/.env` and the like in the profile while
+// the index was partial) made Landstrip walk the whole home at every launch: `/usr/bin/true` took 30.6 s under one
+// such pattern against 0.5 s without (target/agy6/a3/glob-probe.sh), and a bash call sat over a minute. The
+// home index is always partial on a home its walk can't finish in 60 s, so every command paid it.
+test("A3: the first compile does not wait out the home walk, takes the files a cut walk found, and never asks Landstrip to walk the home", async () => {
+  const { HomeIndexCache } = await import("./discover.ts");
   const { Permissions } = await import("./core.ts");
   const { compilePolicy } = await import("./sandbox.ts");
   const { defaultConfig } = await import("./config.ts");
-  assert.deepEqual(sensitiveHomeGlobs([".env", "secrets/**", "!.env.example"], "/h"), ["/h/**/.env", "/h/**/secrets"]);
   const home = join(root, "a3-first");
   const workspace = join(home, "Developer", "app");
   const agentDir = join(home, ".cypher", "pi-runtime", "agent");
   mkdirSync(workspace, { recursive: true });
   mkdirSync(agentDir, { recursive: true });
   const permissions = new Permissions({ agentDir, chatId: "a3-first", cwd: workspace, home, landstrip: { available: true, binary: "/nonexistent/landstrip" }, scratch: [] });
-  // A walk that never finishes (a listing under ~/Library waiting on consent, a huge home).
-  permissions.homeIndex = new HomeIndexCache(join(agentDir, "a3-home-index.json"), home, { rg: undefined, readdir: () => new Promise(() => {}), timeoutMs: 1_500 });
-  permissions.firstIndexWaitMs = 100;
+  // A walk that finds one secret, then never finishes (a listing under ~/Library waiting on consent, a huge home).
+  const tree = { [home]: [dirent(".ssh", true), dirent("Library", true)], [join(home, ".ssh")]: [dirent("id_ed25519", false)], [join(home, "Library")]: "hang" };
+  const readdir = (dir) => (tree[dir] === "hang" ? new Promise(() => {}) : Promise.resolve(tree[dir] ?? []));
+  permissions.homeIndex = new HomeIndexCache(join(agentDir, "a3-home-index.json"), home, { rg: undefined, readdir, timeoutMs: 300 });
+  permissions.firstIndexWaitMs = 2_000;
   const started = Date.now();
   const paths = await permissions.concretePaths();
   assert.ok(Date.now() - started < 5_000, `the first compile went on (${Date.now() - started} ms)`);
-  assert.ok(paths.sensitiveGlobs?.includes(`${home}/**/.env`), JSON.stringify(paths.sensitiveGlobs));
   const { policy } = compilePolicy({ config: defaultConfig(), level: "standard", grants: [], roots: [workspace], supportDirs: [], tempDirs: [], paths });
-  assert.ok(policy.filesystem.denyRead.includes(`${home}/**/.env`), "bash can't read a home .env the walk has not reached yet");
-  assert.ok(policy.filesystem.denyWrite.includes(`${home}/**/.env`));
+  const secret = join(home, ".ssh", "id_ed25519");
+  assert.ok(policy.filesystem.denyRead.some((entry) => secret === entry || secret.startsWith(`${entry}/`)), `the partial index's find is denied: ${JSON.stringify(policy.filesystem.denyRead)}`);
+  for (const list of ["denyRead", "denyWrite", "allowRead", "allowWrite"]) {
+    const walked = policy.filesystem[list].filter((entry) => entry.includes("**"));
+    assert.deepEqual(walked, [], `${list}: no pattern Landstrip would have to walk at each launch`);
+  }
 });
