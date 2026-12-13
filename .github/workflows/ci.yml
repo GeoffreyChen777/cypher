@@ -80,6 +80,39 @@ jobs:
       - name: Test the Pi runtime
         run: bash scripts/check.sh runtime
 
+  # The permission policy under a real Landstrip on Linux: nested write roots
+  # are folded so files beside a nested project stay writable while secrets
+  # and every ancestor's rename stay refused (agy round 6 A1; proven on macOS
+  # by the staged suite). Needs no staged Runtime, only Landstrip itself, at
+  # the version pi-runtime pins. A host that cannot sandbox fails the job.
+  runtime-sandbox-linux:
+    name: Runtime sandbox (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version-file: .node-version
+
+      - name: Install Landstrip alone
+        run: |
+          version="$(node -p 'require("./pi-runtime/package.json").dependencies["@landstrip/landstrip"]')"
+          npm install --no-save --no-package-lock --ignore-scripts \
+            --prefix "$RUNNER_TEMP/landstrip" "@landstrip/landstrip@$version"
+
+      - name: Test nested write roots under Landstrip
+        env:
+          CYPHER_REQUIRE_SANDBOX: "1"
+        run: |
+          CYPHER_LANDSTRIP_MODULES="$RUNNER_TEMP/landstrip/node_modules" \
+            node --test --test-timeout=60000 pi-runtime/policy/nested-roots.sandbox.test.mjs
+
   edge:
     name: Edge
     runs-on: ubuntu-24.04
