@@ -43,6 +43,27 @@ struct Inner {
     registry: Arc<HarnessRegistry>,
     repos: Repos,
     settings: Option<crate::session::title_settings::TitleSettingsStore>,
+    /// Chats a generation is running for. A chat is titled at send time and
+    /// again when its first turn completes untitled; a turn that ends before
+    /// the first title lands must not start a second helper run for it (on
+    /// an Antigravity chat with no title model, a whole second agy session).
+    in_flight: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+/// Holds a chat in [`Inner::in_flight`] until its generation ends.
+struct InFlightTitle {
+    inner: Arc<Inner>,
+    chat_id: String,
+}
+
+impl Drop for InFlightTitle {
+    fn drop(&mut self) {
+        self.inner
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.chat_id);
+    }
 }
 
 #[derive(Clone)]
@@ -58,6 +79,7 @@ impl TitleGenerator {
                 registry,
                 repos,
                 settings: None,
+                in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
             }),
         }
     }
@@ -86,6 +108,8 @@ impl TitleGenerator {
 
     /// Fire-and-forget: title `chat_id` if it's still untitled. Called by the run
     /// task after a completed exchange; runs detached so it never delays anything.
+    /// A chat whose generation is still running is left to it (the later call is
+    /// the retry for a generation that failed, not a second one).
     pub fn maybe_generate(
         &self,
         chat_id: &str,
@@ -94,12 +118,27 @@ impl TitleGenerator {
         prompt: &str,
         cwd: &str,
     ) {
+        let started = self
+            .inner
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(chat_id.to_owned());
+        if !started {
+            tracing::debug!(chat = %chat_id, "chat auto-titling already running");
+            return;
+        }
+        let held = InFlightTitle {
+            inner: self.inner.clone(),
+            chat_id: chat_id.to_owned(),
+        };
         let this = self.clone();
         let model = model.map(str::to_owned);
         let chat_id = chat_id.to_string();
         let prompt = prompt.to_string();
         let cwd = cwd.to_string();
         tokio::spawn(async move {
+            let _held = held;
             if let Err(err) = this
                 .generate(&chat_id, harness, model.as_deref(), &prompt, &cwd)
                 .await
@@ -548,6 +587,138 @@ mod tests {
         }
         assert!(requests.lock().unwrap().is_empty());
         assert_eq!(fake.starts(), 1);
+        core.shutdown().await;
+    }
+
+    /// A title run that waits at a gate the test opens: counts the runs that
+    /// reached it.
+    struct GatedTitleHarness {
+        runs: Arc<std::sync::atomic::AtomicUsize>,
+        gate: Arc<tokio::sync::Semaphore>,
+    }
+
+    #[async_trait::async_trait]
+    impl cypher_harness::Harness for GatedTitleHarness {
+        fn id(&self) -> HarnessId {
+            HarnessId::Pi
+        }
+        fn display_name(&self) -> &str {
+            "Gated title fixture"
+        }
+        fn supports_steering(&self) -> bool {
+            false
+        }
+        fn steering_mode(&self) -> cypher_proto::SteeringMode {
+            cypher_proto::SteeringMode::TurnBoundary
+        }
+        fn reasoning_levels(&self) -> &[ReasoningLevel] {
+            &[]
+        }
+        async fn models(&self) -> Result<Vec<Model>, cypher_harness::HarnessError> {
+            Ok(Vec::new())
+        }
+        async fn run(
+            &self,
+            _: RunRequest,
+            _: RunControls,
+        ) -> Result<
+            futures::stream::BoxStream<'static, Result<AgentEvent, cypher_harness::HarnessError>>,
+            cypher_harness::HarnessError,
+        > {
+            self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.gate.acquire().await.unwrap().forget();
+            Ok(futures::stream::iter(vec![
+                Ok(AgentEvent::TextDelta {
+                    text: "Gated Title".into(),
+                }),
+                Ok(AgentEvent::Done {
+                    status: DoneStatus::Completed,
+                    result: None,
+                    error: None,
+                    session_id: None,
+                }),
+            ])
+            .boxed())
+        }
+    }
+
+    /// Agy round 8 step 2 (seen live): a chat is titled at send time and
+    /// again when its first turn completes untitled. A turn that ends before
+    /// the first title lands must not start a second helper run for the same
+    /// chat (on agy with no title model, a second whole agy session). Time is
+    /// paused, so "the second never ran" is the runtime going idle, not a
+    /// wall-clock wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_chat_being_titled_is_not_titled_twice_at_once() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let registry = Arc::new(HarnessRegistry::new());
+        registry.register(Arc::new(GatedTitleHarness {
+            runs: runs.clone(),
+            gate: gate.clone(),
+        }));
+        let core =
+            crate::EngineCore::assemble(dir.path(), registry.clone(), HarnessId::Pi, None).unwrap();
+        core.memory.shutdown().await;
+        let generator = TitleGenerator::new(core.workspace.clone(), registry, core.repos.clone())
+            .with_settings(core.title_settings.clone());
+        core.title_settings
+            .save(&cypher_proto::TitleModelSettings {
+                model: Some("provider/slow".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        core.workspace
+            .create_chat(
+                "one",
+                None,
+                Some(&core.device_id),
+                None,
+                Some(dir.path().to_string_lossy().into()),
+            )
+            .unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let reached = |n: usize| {
+            let runs = runs.clone();
+            async move {
+                while runs.load(Ordering::SeqCst) < n {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }
+        };
+        // Send time: the first generation reaches its run and waits there.
+        generator.maybe_generate("one", HarnessId::Mock, None, "Fix the picker", cwd);
+        tokio::time::timeout(std::time::Duration::from_secs(5), reached(1))
+            .await
+            .expect("the first title run starts");
+        // The turn completes while the chat is still untitled.
+        generator.maybe_generate("one", HarnessId::Mock, None, "Fix the picker", cwd);
+        let second = tokio::time::timeout(std::time::Duration::from_secs(5), reached(2)).await;
+        assert!(
+            second.is_err(),
+            "a second title run started for a chat already being titled"
+        );
+        gate.add_permits(8);
+        let titled = async {
+            while core.workspace.chat("one").unwrap().unwrap().title.is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), titled)
+            .await
+            .expect("the first run names the chat");
+        assert_eq!(
+            core.workspace
+                .chat("one")
+                .unwrap()
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("Gated Title")
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
         core.shutdown().await;
     }
 
