@@ -146,7 +146,7 @@ its own chat id, and that folder is still "this chat" to the owner.
 WebContent process that renders the diagram. Run alone minutes later it took 1.5 s. Cause: the
 Mermaid renderer's time limit is a wall-clock deadline that a starved WebContent process misses.
 Not touched by this change, not retried away: it belongs on the "no more flaky tests" list
-(`docs/development/flaky-tests.md`) as a load-only failure.
+(the flaky-test list on the unmerged `cypher/no-flakes` branch) as a load-only failure.
 
 Not run: the staged suites (`npm run test:staged`), the engine `it` binary (incl. `child_bridge`,
 which reads one vector row by name — the rows it reads are unchanged), the agy suites.
