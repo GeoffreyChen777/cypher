@@ -1385,3 +1385,87 @@ fn chip_boxes_snap_to_device_pixels() {
     };
     assert_eq!(snapped, rect(10.0, 2.0, 85.0, 18.0));
 }
+
+/// A muted tree is one neutral tone: prose, bold, links, inline code and
+/// fenced code all in the theme's secondary ink, even under a chat theme
+/// that colours links and code; list markers in faint neutral ink, never the
+/// accent. Its runs lay out exactly as the default tone's do, and the
+/// default stays what every other surface draws.
+#[test]
+fn a_muted_tree_is_one_neutral_ink() {
+    assert!(!RenderOptions::settled("default".into()).muted);
+    let run = |text: &str, style: InlineStyle| InlineRun {
+        text: text.into(),
+        style,
+    };
+    let runs = [
+        run("Plain ", InlineStyle::default()),
+        run(
+            "bold ",
+            InlineStyle {
+                bold: true,
+                ..Default::default()
+            },
+        ),
+        run(
+            "link",
+            InlineStyle {
+                link: Some("https://example.com".into()),
+                ..Default::default()
+            },
+        ),
+        run(
+            "code",
+            InlineStyle {
+                code: true,
+                ..Default::default()
+            },
+        ),
+    ];
+    for mut theme in [Theme::light(), Theme::dark()] {
+        theme.markdown_link = Some(gpui::rgb(0x3366ff).into());
+        theme.inline_code_text = Some(gpui::rgb(0xffcc88).into());
+        theme.inline_code_background = Some(gpui::rgb(0x332200).into());
+        theme.code_block_text = Some(gpui::rgb(0x6655aa).into());
+        theme.code_block_background = Some(gpui::rgb(0x112233).into());
+        let muted = muted_theme(&theme);
+        let flat = flatten_runs(&runs, &muted, false);
+        for text_run in &flat.runs {
+            assert_eq!(
+                text_run.color, theme.text_muted,
+                "every run in the secondary ink"
+            );
+        }
+        let link = flat
+            .runs
+            .iter()
+            .find_map(|r| r.underline)
+            .expect("the link is underlined");
+        assert_eq!(link.color, Some(theme.text_muted));
+        // Washes and fences fall back to the neutral defaults.
+        assert_eq!(inline_code_wash(&muted).s, 0.0, "no hue behind inline code");
+        assert_ne!(
+            code_block_background(&muted),
+            theme.code_block_background.unwrap()
+        );
+        assert_eq!(code_block_theme(&muted).text, theme.text_muted);
+        // Markers: faint and neutral muted, the accent otherwise.
+        assert_eq!(list_marker_color(&theme, true), theme.text_faint);
+        assert_eq!(list_marker_color(&theme, false), theme.accent.opacity(0.85));
+        // Same text, same fonts, same lengths: only the colours differ.
+        let plain = flatten_runs(&runs, &theme, false);
+        assert_eq!(plain.text, flat.text);
+        assert_eq!(plain.code_ranges, flat.code_ranges);
+        let shape = |f: &FlatText| {
+            f.runs
+                .iter()
+                .map(|r| (r.len, r.font.clone(), r.font_size))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shape(&plain), shape(&flat));
+        assert_ne!(
+            plain.runs[2].color, flat.runs[2].color,
+            "the link loses its colour"
+        );
+    }
+}

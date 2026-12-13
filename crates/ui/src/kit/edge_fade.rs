@@ -9,7 +9,7 @@ use std::cell::RefCell;
 
 use gpui::{
     AnyElement, App, Bounds, EdgeFade, Element, GlobalElementId, InspectorElementId, IntoElement,
-    LayoutId, Pixels, ScrollHandle, Window, px,
+    LayoutId, Pixels, ScrollHandle, Window, point, px,
 };
 
 thread_local! {
@@ -37,8 +37,41 @@ pub fn edge_faded(band: f32, top: bool, bottom: bool, child: impl IntoElement) -
         bottom,
         left: false,
         right: false,
+        right_inset: 0.0,
+        within_enclosing: false,
         scroll_x: None,
         child: child.into_any_element(),
+    }
+}
+
+/// `inner` as one scope with the fade it is painted inside: gpui applies a
+/// single scope (the innermost), so a wrapper that fades its own sides would
+/// otherwise switch off the enclosing scroll fade at its top and bottom. Each
+/// edge comes from the scope that turns it on, `inner` first; the left and
+/// right edges come as a pair, and share one band.
+pub fn composed(inner: EdgeFade, outer: Option<EdgeFade>) -> EdgeFade {
+    let Some(outer) = outer else {
+        return inner;
+    };
+    let sides = if inner.left || inner.right {
+        &inner
+    } else {
+        &outer
+    };
+    let top = if inner.top { &inner } else { &outer };
+    let bottom = if inner.bottom { &inner } else { &outer };
+    EdgeFade {
+        bounds: Bounds::from_corners(
+            point(sides.bounds.left(), top.bounds.top()),
+            point(sides.bounds.right(), bottom.bounds.bottom()),
+        ),
+        band: sides.band,
+        band_top: Some(top.band_top.unwrap_or(top.band)),
+        band_bottom: Some(bottom.band_bottom.unwrap_or(bottom.band)),
+        top: top.top,
+        bottom: bottom.bottom,
+        left: sides.left,
+        right: sides.right,
     }
 }
 
@@ -50,6 +83,8 @@ pub struct EdgeFaded {
     bottom: bool,
     left: bool,
     right: bool,
+    right_inset: f32,
+    within_enclosing: bool,
     scroll_x: Option<ScrollHandle>,
     child: AnyElement,
 }
@@ -62,6 +97,22 @@ impl EdgeFaded {
 
     pub fn fade_right(mut self, on: bool) -> Self {
         self.right = on;
+        self
+    }
+
+    /// Put the right fade's edge `inset` px in from the wrapper's right
+    /// edge: content is gone by there, and stays gone past it — a mask for
+    /// whatever overlays the wrapper's right end, which leaves the layout
+    /// alone.
+    pub fn right_inset(mut self, inset: f32) -> Self {
+        self.right_inset = inset.max(0.0);
+        self
+    }
+
+    /// Keep the fade this wrapper paints inside ([`composed`]) instead of
+    /// replacing it.
+    pub fn within_enclosing(mut self) -> Self {
+        self.within_enclosing = true;
         self
     }
 
@@ -145,8 +196,12 @@ impl Element for EdgeFaded {
             left &= scrolled > 1.0;
             right &= scrolled < max_scroll - 1.0;
         }
+        let mut faded = bounds;
+        if right {
+            faded.size.width = px((f32::from(faded.size.width) - self.right_inset).max(0.0));
+        }
         let fade = (top || bottom || left || right).then(|| EdgeFade {
-            bounds,
+            bounds: faded,
             band: px(self.band),
             band_top: self.band_top.map(px),
             band_bottom: self.band_bottom.map(px),
@@ -155,10 +210,13 @@ impl Element for EdgeFaded {
             left,
             right,
         });
-        let Some(fade) = fade else {
+        let Some(mut fade) = fade else {
             self.child.paint(window, cx);
             return;
         };
+        if self.within_enclosing {
+            fade = composed(fade, current());
+        }
         PAINTING.with(|painting| painting.borrow_mut().push(fade));
         window.with_edge_fade(Some(fade), |window| self.child.paint(window, cx));
         PAINTING.with(|painting| painting.borrow_mut().pop());
@@ -170,5 +228,54 @@ impl IntoElement for EdgeFaded {
 
     fn into_element(self) -> Self::Element {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::size;
+
+    fn fade(x: f32, y: f32, w: f32, h: f32) -> EdgeFade {
+        EdgeFade {
+            bounds: Bounds::new(point(px(x), px(y)), size(px(w), px(h))),
+            band: px(32.0),
+            band_top: None,
+            band_bottom: None,
+            top: false,
+            bottom: false,
+            left: false,
+            right: false,
+        }
+    }
+
+    /// A side fade inside a scroll fade keeps the scroll fade's top and
+    /// bottom (edges, bands) and brings its own right edge.
+    #[test]
+    fn a_side_fade_keeps_the_scroll_fade_around_it() {
+        let scroll = EdgeFade {
+            top: true,
+            bottom: true,
+            band: px(24.0),
+            band_bottom: Some(px(60.0)),
+            ..fade(0.0, 40.0, 800.0, 500.0)
+        };
+        let side = EdgeFade {
+            right: true,
+            ..fade(100.0, 200.0, 300.0, 17.0)
+        };
+        let both = composed(side, Some(scroll));
+        assert_eq!(both.bounds.left(), px(100.0));
+        assert_eq!(both.bounds.right(), px(400.0));
+        assert_eq!(both.bounds.top(), px(40.0));
+        assert_eq!(both.bounds.bottom(), px(540.0));
+        assert!(both.top && both.bottom && both.right && !both.left);
+        assert_eq!(both.band, px(32.0));
+        assert_eq!(both.band_top, Some(px(24.0)));
+        assert_eq!(both.band_bottom, Some(px(60.0)));
+        // Alone, it is itself.
+        let alone = composed(side, None);
+        assert_eq!(alone.bounds, side.bounds);
+        assert!(alone.right && !alone.top && !alone.bottom);
     }
 }

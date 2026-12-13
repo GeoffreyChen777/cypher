@@ -442,15 +442,51 @@ pub fn topic_decisions_label(n: usize) -> String {
 }
 
 // ── The quiet card (vector sections `cardDate`, `abstractCols`,
-// `summaryAbstract`, `cardDetail`, `cardDecisions`; iOS BotTopics.swift) ──
+// `summaryAbstract`, `cardDetail`, `cardDecisions`, `plainText`,
+// `cardLanguage`, `countLine`, `restingCard`; iOS BotTopics.swift) ──
 //
-// A folded topic card rests on three things: its title, one date, and an
-// abstract of its summary that ends at a sentence. Its size, its time range
-// and its decision count are forensics: they belong to the expanded card
-// ([`topic_card_detail`]), not the resting one.
+// A folded topic card rests on its date and title, an abstract of its
+// summary that ends at a sentence, and — when the topic holds decisions —
+// one faint line that counts them and says that opening the card reads them
+// ([`topic_card_count_line`]). The decisions themselves, the topic's size
+// and its time range belong to the expanded card ([`topic_card_detail`]).
+// Everything a card shows of a summary, a decision or the owner's words is
+// plain text ([`topic_plain_text`], [`topic_plain_paragraph`]).
 
-/// How many of a topic's decisions a card lists before it counts the rest.
-pub const TOPIC_CARD_DECISIONS: usize = 3;
+/// Whether a card's own text reads as Chinese, which is the language its
+/// count line is worded in: at least one Han character, and no fewer Han
+/// characters than Latin words (runs of ASCII letters). So "训练中 DataLoader
+/// 把共享内存写满" is Chinese and "We named it 星火 for the demo" is not.
+pub fn topic_text_is_chinese(text: &str) -> bool {
+    let mut han = 0usize;
+    let mut words = 0usize;
+    let mut in_word = false;
+    for c in text.chars() {
+        if matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3FFFD)
+        {
+            han += 1;
+        }
+        let letter = c.is_ascii_alphabetic();
+        if letter && !in_word {
+            words += 1;
+        }
+        in_word = letter;
+    }
+    han > 0 && han >= words
+}
+
+/// A resting card's last line, when its topic holds decisions: how many,
+/// and that opening the card reads them — "5 decisions · open to read",
+/// "1 decision · open to read", "5 项决定 · 展开查看" in a card whose text is
+/// Chinese ([`topic_text_is_chinese`]). `None` for no decisions: the card
+/// then has no such line at all.
+pub fn topic_card_count_line(decisions: usize, chinese: bool) -> Option<String> {
+    match (decisions, chinese) {
+        (0, _) => None,
+        (n, true) => Some(format!("{n} 项决定 · 展开查看")),
+        (n, false) => Some(format!("{} · open to read", topic_decisions_label(n))),
+    }
+}
 
 /// A card's one date, in `tz`: "5 Dec", and "5 Dec 2025" when its year is
 /// not the year `now` falls in. Empty for no time (`at` ≤ 0). `now` is the
@@ -566,6 +602,541 @@ fn is_trailing(c: char) -> bool {
     is_sentence_end(c) || is_closer(c) || matches!(c, ',' | ':' | ';' | '，' | '、' | '：' | '·')
 }
 
+// ── Markdown as card text (vector section `plainText`; iOS BotTopics.swift
+// `TopicPlain`) ──
+//
+// A summary, a decision and the owner's words are markdown, and a card draws
+// them as plain text: the markers go, the words stay. The rule is a tiny
+// tokenizer, not a markdown renderer — it has to be ported to Swift and
+// agree with it to the character — so it reads lines and a handful of
+// inline marks, and leaves anything it doesn't recognise as written.
+//
+// Per line (outside a code fence):
+// - a fence line (```` ``` ````/`~~~`) is dropped, and the lines inside the
+//   fence are kept exactly as written (no inline rule runs on code);
+// - a blank line, a thematic break (`---`, `***`, `___`), a setext
+//   underline (`===`) and a table's alignment row (`|---|:--:|`) are
+//   dropped;
+// - the line's leading markers are dropped, repeatedly: block quote `>`,
+//   heading `#`–`######` (with any closing `#`s), bullet `-`/`*`/`+`,
+//   ordered `1.`/`1)`, and a task box `[ ]`/`[x]` after a bullet — so
+//   "### 1. **结论**" is "结论";
+// - a table row's cells are joined with " · ".
+// Inline, over what is left:
+// - `\` before ASCII punctuation keeps that character, as text;
+// - a code span keeps its text and loses its backticks (unmatched
+//   backticks stay as written);
+// - `[text](url)`, `![alt](url)` and `[text][ref]` keep the text; `<url>`
+//   keeps the url;
+// - emphasis `*`, `**`, `***`, `_`, `__`, `___` and strikethrough `~~` lose
+//   their marks when an opening run (not followed by a space) meets a
+//   closing run of the same character and length (not preceded by a space)
+//   further on. A run between two "word or path" characters (ASCII letters
+//   and digits, `/`, `.`, `_`, `-`) is never a mark, nor is an `_` run with
+//   a letter or digit on its outer side — so `data/rank_*.pt`,
+//   `snake_case_name` and `2 * 3` stay as written, while CJK
+//   `用**ViT**模型` loses its marks.
+// - where those marks went (a code span's backticks, a link's or image's
+//   brackets and target, an autolink's angle brackets, a pair of emphasis
+//   or strikethrough runs), the spaces the writer put around them to set the
+//   span apart go too where, without the marks, they would stand between two
+//   characters Chinese or Japanese sets with no space ([`sets_tight`]), or
+//   beside CJK or full-width punctuation ([`tighten`]): "讨论了 `磁盘空间` 和
+//   `target/`" reads "讨论了磁盘空间和 target/" — a Latin word beside Chinese
+//   keeps its space, as it does unmarked ("第 3 步 DataLoader 把"), and
+//   "Run `cargo test` now" keeps all of them. Escapes and block markers are
+//   not spans: nothing is tightened for them.
+
+/// One line of a summary as card text, and whether it was a heading.
+struct PlainLine {
+    text: String,
+    heading: bool,
+}
+
+/// A fence's opening run: three or more backticks or tildes.
+fn fence_of(line: &str) -> Option<(char, usize)> {
+    let first = line.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let n = line.chars().take_while(|c| *c == first).count();
+    (n >= 3).then_some((first, n))
+}
+
+/// A thematic break: three or more of one of `-*_`, spaces between.
+fn is_thematic_break(line: &str) -> bool {
+    let marks: Vec<char> = line.chars().filter(|c| !c.is_whitespace()).collect();
+    marks.len() >= 3 && matches!(marks[0], '-' | '*' | '_') && marks.iter().all(|c| *c == marks[0])
+}
+
+/// A table's alignment row: pipes, dashes, colons and spaces, with a pipe
+/// and a dash among them.
+fn is_table_rule(line: &str) -> bool {
+    line.contains('|')
+        && line.contains('-')
+        && line
+            .chars()
+            .all(|c| matches!(c, '|' | '-' | ':') || c.is_whitespace())
+}
+
+/// `line` without its leading block markers, and whether one was a heading.
+fn strip_block_markers(line: &str) -> (&str, bool) {
+    let mut rest = line.trim_start();
+    let mut heading = false;
+    let mut bullet = false;
+    loop {
+        let before = rest;
+        if let Some(after) = rest.strip_prefix('>') {
+            rest = after.trim_start();
+        }
+        let hashes = rest.chars().take_while(|c| *c == '#').count();
+        if (1..=6).contains(&hashes) {
+            let after = &rest[hashes..];
+            if after.is_empty() || after.starts_with(char::is_whitespace) {
+                heading = true;
+                rest = after.trim_start();
+                // A closing sequence: spaces, then only '#'s.
+                let body = rest.trim_end();
+                let closing = body.trim_end_matches('#');
+                if closing.len() < body.len()
+                    && (closing.is_empty() || closing.ends_with(char::is_whitespace))
+                {
+                    rest = closing;
+                }
+            }
+        }
+        for mark in ['-', '*', '+'] {
+            if let Some(after) = rest.strip_prefix(mark)
+                && (after.is_empty() || after.starts_with(char::is_whitespace))
+            {
+                rest = after.trim_start();
+                bullet = true;
+            }
+        }
+        let digits = rest.chars().take_while(char::is_ascii_digit).count();
+        if (1..=9).contains(&digits) {
+            let after = &rest[digits..];
+            if let Some(after) = after.strip_prefix(['.', ')'])
+                && (after.is_empty() || after.starts_with(char::is_whitespace))
+            {
+                rest = after.trim_start();
+            }
+        }
+        if bullet {
+            for boxed in ["[ ]", "[x]", "[X]"] {
+                if let Some(after) = rest.strip_prefix(boxed)
+                    && (after.is_empty() || after.starts_with(char::is_whitespace))
+                {
+                    rest = after.trim_start();
+                }
+            }
+        }
+        if rest == before {
+            return (rest, heading);
+        }
+    }
+}
+
+/// One character of a line on its way to plain text: `lit` ones came out of
+/// a code span or an escape, and are never a mark. `opens`/`closes`: the
+/// first/last character of what a removed mark held (a code span's text, a
+/// link's, an emphasised run), which [`tighten`] reads.
+#[derive(Clone, Copy)]
+struct Tok {
+    c: char,
+    lit: bool,
+    opens: bool,
+    closes: bool,
+}
+
+impl Tok {
+    fn text(c: char) -> Self {
+        Tok {
+            c,
+            lit: false,
+            opens: false,
+            closes: false,
+        }
+    }
+
+    fn lit(c: char) -> Self {
+        Tok {
+            lit: true,
+            ..Tok::text(c)
+        }
+    }
+}
+
+/// Mark `toks` as what a removed mark held: its first character opens the
+/// span, its last closes it. Nothing for an empty span.
+fn mark_span(toks: &mut [Tok]) {
+    if let Some(first) = toks.first_mut() {
+        first.opens = true;
+    }
+    if let Some(last) = toks.last_mut() {
+        last.closes = true;
+    }
+}
+
+/// The index just past the `close` that matches the `open` at `at`
+/// (nesting counted, escapes skipped), if there is one.
+fn matching(chars: &[char], at: usize, open: char, close: char) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut n = at;
+    while n < chars.len() {
+        match chars[n] {
+            '\\' => n += 1,
+            c if c == open => depth += 1,
+            c if c == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(n + 1);
+                }
+            }
+            _ => {}
+        }
+        n += 1;
+    }
+    None
+}
+
+/// A line's characters with code spans, escapes, links and autolinks
+/// resolved ([`strip_emphasis`] does the rest).
+fn inline_tokens(chars: &[char]) -> Vec<Tok> {
+    let mut out = Vec::with_capacity(chars.len());
+    let mut n = 0;
+    while n < chars.len() {
+        let c = chars[n];
+        if c == '\\' && chars.get(n + 1).is_some_and(char::is_ascii_punctuation) {
+            out.push(Tok::lit(chars[n + 1]));
+            n += 2;
+            continue;
+        }
+        if c == '`' {
+            let run = chars[n..].iter().take_while(|c| **c == '`').count();
+            // The next run of exactly as many backticks closes it.
+            let mut m = n + run;
+            let mut close = None;
+            while m < chars.len() {
+                if chars[m] == '`' {
+                    let other = chars[m..].iter().take_while(|c| **c == '`').count();
+                    if other == run {
+                        close = Some(m);
+                        break;
+                    }
+                    m += other;
+                } else {
+                    m += 1;
+                }
+            }
+            match close {
+                Some(end) => {
+                    let mut body = &chars[n + run..end];
+                    if body.len() >= 2
+                        && body[0] == ' '
+                        && body[body.len() - 1] == ' '
+                        && body.iter().any(|c| *c != ' ')
+                    {
+                        body = &body[1..body.len() - 1];
+                    }
+                    let mut span: Vec<Tok> = body.iter().map(|&c| Tok::lit(c)).collect();
+                    mark_span(&mut span);
+                    out.extend(span);
+                    n = end + run;
+                }
+                None => {
+                    out.extend(chars[n..n + run].iter().map(|&c| Tok::lit(c)));
+                    n += run;
+                }
+            }
+            continue;
+        }
+        let image = c == '!' && chars.get(n + 1) == Some(&'[');
+        if c == '[' || image {
+            let open = if image { n + 1 } else { n };
+            if let Some(after) = matching(chars, open, '[', ']') {
+                let text = &chars[open + 1..after - 1];
+                let target = match chars.get(after) {
+                    Some('(') => matching(chars, after, '(', ')'),
+                    Some('[') => matching(chars, after, '[', ']'),
+                    _ => None,
+                };
+                if let Some(end) = target {
+                    let mut span = inline_tokens(text);
+                    mark_span(&mut span);
+                    out.extend(span);
+                    n = end;
+                    continue;
+                }
+            }
+        }
+        if c == '<' {
+            let rest = &chars[n + 1..];
+            if let Some(close) = rest.iter().position(|c| *c == '>') {
+                let inner: String = rest[..close].iter().collect();
+                let url = ["http://", "https://", "mailto:"]
+                    .iter()
+                    .any(|scheme| inner.starts_with(scheme));
+                if url && !inner.contains(char::is_whitespace) {
+                    let mut span: Vec<Tok> = inner.chars().map(Tok::lit).collect();
+                    mark_span(&mut span);
+                    out.extend(span);
+                    n += close + 2;
+                    continue;
+                }
+            }
+        }
+        out.push(Tok::text(c));
+        n += 1;
+    }
+    out
+}
+
+/// A character of a file path or an identifier: a mark between two of
+/// these is part of the name, not emphasis.
+fn is_word_or_path(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-')
+}
+
+/// The emphasis passes, in order: the longest runs first, so `***` and `**`
+/// pair before the `*`s inside them.
+const EMPHASIS_RUNS: [(char, usize); 7] = [
+    ('*', 3),
+    ('_', 3),
+    ('*', 2),
+    ('_', 2),
+    ('~', 2),
+    ('*', 1),
+    ('_', 1),
+];
+
+/// `toks` without the emphasis and strikethrough marks that pair up.
+fn strip_emphasis(mut toks: Vec<Tok>) -> Vec<Tok> {
+    // The run of `mark` that starts at `at`, if one does (its length).
+    let run_at = |toks: &[Tok], at: usize, mark: char| -> usize {
+        if at > 0 && !toks[at - 1].lit && toks[at - 1].c == mark {
+            return 0;
+        }
+        toks[at..]
+            .iter()
+            .take_while(|t| !t.lit && t.c == mark)
+            .count()
+    };
+    for (mark, len) in EMPHASIS_RUNS {
+        let side = |toks: &[Tok], at: usize, end: usize| {
+            let prev = at.checked_sub(1).map(|n| toks[n].c);
+            let next = toks.get(end).map(|t| t.c);
+            let inside = prev.is_some_and(is_word_or_path) && next.is_some_and(is_word_or_path);
+            (prev, next, inside)
+        };
+        let opens = |toks: &[Tok], at: usize| {
+            let (prev, next, inside) = side(toks, at, at + len);
+            next.is_some_and(|c| !c.is_whitespace())
+                && !inside
+                && !(mark == '_' && prev.is_some_and(char::is_alphanumeric))
+        };
+        let closes = |toks: &[Tok], at: usize| {
+            let (prev, next, inside) = side(toks, at, at + len);
+            prev.is_some_and(|c| !c.is_whitespace())
+                && !inside
+                && !(mark == '_' && next.is_some_and(char::is_alphanumeric))
+        };
+        let mut n = 0;
+        while n < toks.len() {
+            if run_at(&toks, n, mark) != len || !opens(&toks, n) {
+                n += 1;
+                continue;
+            }
+            let mut close = None;
+            let mut m = n + len + 1;
+            while m < toks.len() {
+                let run = run_at(&toks, m, mark);
+                if run == len && closes(&toks, m) {
+                    close = Some(m);
+                    break;
+                }
+                m += run.max(1);
+            }
+            match close {
+                Some(m) => {
+                    toks.drain(m..m + len);
+                    toks.drain(n..n + len);
+                    mark_span(&mut toks[n..m - len]);
+                    n = m - len;
+                }
+                None => n += len,
+            }
+        }
+    }
+    toks
+}
+
+/// A character Chinese and Japanese set with no space between it and the
+/// next such one: an ideograph, kana, bopomofo, CJK punctuation, a full- or
+/// half-width form. Not hangul: Korean spaces its words.
+fn sets_tight(c: char) -> bool {
+    matches!(c as u32,
+        0x2E80..=0x2FFF
+        | 0x3001..=0x303F
+        | 0x3040..=0x30FF
+        | 0x3100..=0x31FF
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE4F
+        | 0xFF01..=0xFF9F
+        | 0x20000..=0x2FA1F)
+}
+
+/// Whether `a` and `b` meet with no space between them: two characters
+/// that both [`sets_tight`], or either one CJK or full-width punctuation
+/// ([`is_wide_punct`]), which carries its own space.
+fn meets_tight(a: char, b: char) -> bool {
+    (sets_tight(a) && sets_tight(b)) || is_wide_punct(a) || is_wide_punct(b)
+}
+
+/// `toks` without the spaces that only set a removed mark's span apart: a
+/// run of (unescaped) whitespace with a span starting right after it or
+/// ending right before it goes when the two characters it stands between
+/// [`meets_tight`]. Spaces beside a Latin word, spaces where no mark was
+/// removed, and a code span's own spaces stay.
+fn tighten(toks: Vec<Tok>) -> Vec<Tok> {
+    let space = |t: &Tok| !t.lit && t.c.is_whitespace();
+    let mut out: Vec<Tok> = Vec::with_capacity(toks.len());
+    let mut n = 0;
+    while n < toks.len() {
+        if !space(&toks[n]) {
+            out.push(toks[n]);
+            n += 1;
+            continue;
+        }
+        let end = n + toks[n..].iter().take_while(|t| space(t)).count();
+        let stray = match (n.checked_sub(1).map(|b| toks[b]), toks.get(end)) {
+            (Some(before), Some(after)) => {
+                (before.closes || after.opens) && meets_tight(before.c, after.c)
+            }
+            _ => false,
+        };
+        if !stray {
+            out.extend_from_slice(&toks[n..end]);
+        }
+        n = end;
+    }
+    out
+}
+
+/// One line's inline marks resolved, as text.
+fn plain_inline(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    tighten(strip_emphasis(inline_tokens(&chars)))
+        .into_iter()
+        .map(|t| t.c)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// A summary's lines as card text (the rule above), blank ones left out.
+fn plain_lines(markdown: &str) -> Vec<PlainLine> {
+    let mut out = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    for raw in markdown.lines() {
+        let line = raw.trim_end();
+        let trimmed = line.trim_start();
+        if let Some((mark, n)) = fence {
+            let closes = fence_of(trimmed)
+                .is_some_and(|(m, k)| m == mark && k >= n && trimmed[k..].trim().is_empty());
+            if closes {
+                fence = None;
+            } else if !trimmed.is_empty() {
+                out.push(PlainLine {
+                    text: line.to_string(),
+                    heading: false,
+                });
+            }
+            continue;
+        }
+        if let Some(opened) = fence_of(trimmed) {
+            fence = Some(opened);
+            continue;
+        }
+        // A setext heading's underline says nothing either.
+        let underline = trimmed.chars().all(|c| c == '=');
+        if trimmed.is_empty() || underline || is_thematic_break(trimmed) || is_table_rule(trimmed) {
+            continue;
+        }
+        let (body, heading) = strip_block_markers(trimmed);
+        let text = if body.starts_with('|') {
+            body.trim_matches('|')
+                .split('|')
+                .map(plain_inline)
+                .filter(|cell| !cell.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ")
+        } else {
+            plain_inline(body)
+        };
+        if !text.is_empty() {
+            out.push(PlainLine { text, heading });
+        }
+    }
+    out
+}
+
+/// Markdown as a card's plain text, one line per line that says something
+/// (the rule above this function's section): what an expanded card shows of
+/// a summary.
+pub fn topic_plain_text(markdown: &str) -> String {
+    plain_lines(markdown)
+        .into_iter()
+        .map(|line| line.text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// CJK and full-width punctuation (`。，：「」…` and the like): no space follows
+/// it where two lines are joined.
+fn is_wide_punct(c: char) -> bool {
+    matches!(c as u32,
+        0x3000..=0x303F
+        | 0xFE30..=0xFE4F
+        | 0xFF01..=0xFF0F
+        | 0xFF1A..=0xFF20
+        | 0xFF3B..=0xFF40
+        | 0xFF5B..=0xFF65)
+}
+
+/// Markdown as one paragraph of plain text: [`topic_plain_text`]'s lines
+/// joined by single spaces (every whitespace run one space) — except after
+/// CJK or full-width punctuation, or between two CJK characters, where
+/// Chinese takes no space ("一致。数据配比", not "一致。 数据配比"). A heading
+/// introduces what follows it, so one that doesn't end on punctuation of
+/// its own takes a colon — `：` after a CJK character, `:` otherwise — and
+/// "### 1. `/dev/shm` 耗尽" over its paragraph reads "/dev/shm 耗尽：…". What a
+/// resting card's abstract is cut from, and how a decision and the owner's
+/// words are shown.
+pub fn topic_plain_paragraph(markdown: &str) -> String {
+    let lines = plain_lines(markdown);
+    let count = lines.len();
+    let mut joined = String::new();
+    for (n, line) in lines.into_iter().enumerate() {
+        let last = joined.chars().last();
+        let first = line.text.chars().next();
+        let tight =
+            last.is_some_and(|c| is_wide_punct(c) || (is_wide(c) && first.is_some_and(is_wide)));
+        if n > 0 && !tight {
+            joined.push(' ');
+        }
+        joined.push_str(&line.text);
+        let last = line.text.chars().last();
+        if line.heading && n + 1 < count && !last.is_some_and(is_trailing) {
+            joined.push(if last.is_some_and(is_wide) {
+                '：'
+            } else {
+                ':'
+            });
+        }
+    }
+    one_paragraph(&joined)
+}
+
 /// A summary as one paragraph: every whitespace run (line breaks and the
 /// blank lines between a summary's bullets included) becomes one space, and
 /// the ends are trimmed. Nothing else is touched: this text is shown.
@@ -585,7 +1156,8 @@ fn one_paragraph(summary: &str) -> String {
 
 /// A topic's summary as a card's abstract, and whether anything was cut.
 ///
-/// The summary is read as one paragraph ([`one_paragraph`]) and measured in
+/// The summary is markdown, and is read as one paragraph of plain text
+/// ([`topic_plain_paragraph`]: no `###`, `**` or backticks) measured in
 /// columns — `cols` of them per line, `lines` lines, a CJK or full-width
 /// character costing two and every other one ([`char_cols`]) — and the
 /// abstract is the longest run of whole sentences that fits that budget. A
@@ -612,7 +1184,7 @@ fn one_paragraph(summary: &str) -> String {
 /// Nothing here measures layout: the clients still clamp what they draw,
 /// with an ellipsis, so an overshooting budget still ends in one.
 pub fn topic_summary_abstract(summary: &str, lines: usize, cols: usize) -> (String, bool) {
-    let text = one_paragraph(summary);
+    let text = topic_plain_paragraph(summary);
     if text.is_empty() {
         return (String::new(), false);
     }
@@ -757,8 +1329,8 @@ where
 
 /// The decisions a topic's card stands for: `segment_id`'s active ones
 /// (neither undone nor superseded, like [`active_decisions`]), oldest first,
-/// ties by id. The whole list, so the caller can show the first
-/// [`TOPIC_CARD_DECISIONS`] and count the rest from its length.
+/// ties by id. The whole list: the expanded card lists every one, and the
+/// resting card counts them ([`topic_card_count_line`]).
 pub fn topic_card_decisions<'a>(
     decisions: &'a [BotDecision],
     bot_id: &str,
@@ -1125,6 +1697,48 @@ mod tests {
         // Mid-sentence, the cut says so — once.
         let (text, cut) = topic_summary_abstract(two, 1, 12);
         assert_eq!((text.as_str(), cut), ("We ship it…", true));
+    }
+
+    /// The owner's screenshot: "### 1. `/dev/shm` 耗尽…" and "1. **ViT 谱取证…**"
+    /// read as prose, the paths and identifiers in them untouched.
+    #[test]
+    fn a_cards_text_has_no_markdown_markers() {
+        let summary = "### 1. `/dev/shm` 耗尽\n\nDataLoader 把共享内存写满。\n\n\
+                       1. **ViT 谱取证**：`data/rank_*.pt` 里的 num_workers_per_rank 不变。";
+        assert_eq!(
+            topic_plain_text(summary),
+            "/dev/shm 耗尽\nDataLoader 把共享内存写满。\nViT 谱取证：data/rank_*.pt 里的 num_workers_per_rank 不变。"
+        );
+        assert_eq!(
+            topic_plain_paragraph(summary),
+            "/dev/shm 耗尽：DataLoader 把共享内存写满。ViT 谱取证：data/rank_*.pt 里的 num_workers_per_rank 不变。"
+        );
+        // Still cut at a sentence, from the prose.
+        assert_eq!(
+            topic_summary_abstract(summary, 1, 42),
+            ("/dev/shm 耗尽：DataLoader 把共享内存写满。".into(), true)
+        );
+        // An unpaired or in-word mark is text.
+        assert_eq!(
+            topic_plain_paragraph("rank_*.pt and 2 * 3"),
+            "rank_*.pt and 2 * 3"
+        );
+        assert_eq!(topic_plain_paragraph("a **b** c"), "a b c");
+    }
+
+    #[test]
+    fn the_count_line_counts_in_the_cards_language() {
+        assert_eq!(topic_card_count_line(0, false), None);
+        assert_eq!(
+            topic_card_count_line(1, false).as_deref(),
+            Some("1 decision · open to read")
+        );
+        assert_eq!(
+            topic_card_count_line(5, true).as_deref(),
+            Some("5 项决定 · 展开查看")
+        );
+        assert!(topic_text_is_chinese("训练中 DataLoader 把共享内存写满"));
+        assert!(!topic_text_is_chinese("We named it 星火 for the demo"));
     }
 
     #[test]

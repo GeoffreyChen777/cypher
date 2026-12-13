@@ -6,12 +6,21 @@
 //! card's **Open** asks the shell to open that topic (loaded then,
 //! read-only, in the detail panel).
 //!
-//! A card rests on three things (the quiet card, `cypher_proto::bot_topics`):
-//! its date and title on one line, two lines of its summary that end at a
-//! sentence, and the owner's decisions themselves. Its size, time range and
-//! decision count are forensics — they belong to the expanded card, which a
-//! click opens together with the decisions' verbatim words. Actions show on
-//! hover alone.
+//! A card rests on its date and title on one line, two lines of its summary
+//! that end at a sentence, and — when the topic holds decisions — one faint
+//! line counting them (the quiet card, `cypher_proto::bot_topics`). The
+//! decisions themselves, with the owner's verbatim words, and the topic's
+//! size and time range belong to the expanded card, which a click opens.
+//! The resting abstract, a decision and the words are plain text
+//! (`topic_plain_paragraph`: no `###`, `**` or backticks); the expanded
+//! card draws the whole summary as markdown, with the transcript's own
+//! renderer at the card's size.
+//!
+//! Actions show on hover (and on an opened card) as an overlay at the
+//! card's top-right that takes no part in layout: the title spans the whole
+//! row at all times, and while the actions show, its end fades out under
+//! them ([`title_fade_inset`]), so the pointer entering a card moves nothing
+//! and a long title reads whole when they don't show.
 //!
 //! The abstract is cut for the card's own width: each card measures the
 //! text width its layout really has when it is painted, and the shared rule
@@ -27,10 +36,10 @@ use super::*;
 
 use chrono::TimeZone;
 use cypher_proto::{
-    Bot, BotDecision, BotSegment, SegmentReason, SummaryState, TOPIC_ABSTRACT_COLS,
-    TOPIC_CARD_DECISIONS, TimelineItem, card_title, segments_of, timeline, topic_abstract_cols,
-    topic_card_date, topic_card_decisions, topic_card_detail, topic_divider_label,
-    topic_divider_reason, topic_summary_abstract,
+    Bot, BotDecision, BotSegment, SegmentReason, SummaryState, TOPIC_ABSTRACT_COLS, TimelineItem,
+    card_title, segments_of, timeline, topic_abstract_cols, topic_card_count_line, topic_card_date,
+    topic_card_decisions, topic_card_detail, topic_divider_label, topic_divider_reason,
+    topic_plain_paragraph, topic_summary_abstract, topic_text_is_chinese,
 };
 
 /// How many lines of its summary a resting card shows: the abstract is cut
@@ -45,6 +54,9 @@ const ABSTRACT_FONT_PX: f32 = 12.5;
 /// that much narrower than the reply column the card fills.
 const CARD_PAD_X: f32 = 12.0;
 const CARD_BORDER: f32 = 1.0;
+/// Its padding above and below, and the title's line height.
+const CARD_PAD_Y: f32 = 9.0;
+const TITLE_LINE_PX: f32 = 17.0;
 
 /// The width a card leaves its text in a reply column `column` px wide.
 /// Only the estimate for a card that has not been painted yet: a painted
@@ -63,6 +75,59 @@ fn abstract_width(column: f32) -> f32 {
 /// 575 px of text the width is the limit, and the abstract shortens with it.
 fn abstract_cols(width: f32) -> usize {
     topic_abstract_cols(f64::from(width), f64::from(ABSTRACT_FONT_PX)).min(TOPIC_ABSTRACT_COLS)
+}
+
+/// The hover actions' widths: each is a fixed width, so the room the title
+/// keeps clear of them is known before they are drawn.
+const OPEN_ACTION_W: f32 = 48.0;
+const AGAIN_ACTION_W: f32 = 112.0;
+const ACTION_GAP: f32 = 2.0;
+/// How far the actions reach past the card's text edge into its padding:
+/// their own inner padding, so their labels line up with the text.
+const ACTION_OUTSET: f32 = 8.0;
+
+/// How far before the actions a covered title starts to fade: the ramp
+/// from full ink to none.
+const TITLE_FADE_PX: f32 = 32.0;
+
+/// How far in from the text's right edge the actions reach (Open, and
+/// Summarize again on a fallback summary): where a title they cover is
+/// faded out by ([`TITLE_FADE_PX`] before it), and stays out past. The
+/// title row itself never gives this room up — the fade is paint, not
+/// layout.
+fn title_fade_inset(fallback: bool) -> f32 {
+    let width = if fallback {
+        OPEN_ACTION_W + ACTION_GAP + AGAIN_ACTION_W
+    } else {
+        OPEN_ACTION_W
+    };
+    width - ACTION_OUTSET
+}
+
+/// The expanded card's summary as the transcript's markdown, at the card's
+/// own size and in the renderer's muted tone: headings, lists, emphasis,
+/// code and links laid out as a reply lays them out, all in the card's
+/// secondary ink with neutral markers and no accent or syntax colour.
+/// `link` takes a clicked link first.
+fn summary_markdown(
+    tree: &crate::markdown::parser::BlockTree,
+    key: SharedString,
+    link: Option<crate::markdown::render::LinkHandler>,
+    theme: &Theme,
+    window: &Window,
+) -> AnyElement {
+    let mut card = theme.clone();
+    card.markdown = crate::kit::theme::MarkdownMetrics {
+        body_size: ABSTRACT_FONT_PX,
+        body_line_height: 18.0,
+        code_size: ABSTRACT_FONT_PX - 1.0,
+        code_line_height: 16.0,
+        block_gap: 6.0,
+    };
+    let mut opts = crate::markdown::render::RenderOptions::settled(key);
+    opts.link = link;
+    opts.muted = true;
+    crate::markdown::render::render_tree(tree, &opts, &card, window, &|_| None)
 }
 
 /// What a divider's digest disclosure is called, on its one row.
@@ -89,16 +154,19 @@ pub struct TopicCard {
     /// "120 messages · 08:40–22:05 · 1 decision" ([`topic_card_detail`]):
     /// the expanded card's last line, and nothing the resting one shows.
     pub detail: String,
-    /// Its whole summary, which the expanded card shows. The resting card
-    /// shows an abstract of it cut for its own width
-    /// ([`TopicCard::resting_abstract`]).
+    /// Its whole summary as written (markdown). The resting card shows an
+    /// abstract of it cut for its own width ([`TopicCard::resting_abstract`]),
+    /// as plain text; the expanded card draws all of it as markdown.
     pub summary: Option<String>,
+    /// The resting card's last, faintest line: "5 decisions · open to read",
+    /// "5 项决定 · 展开查看" ([`topic_card_count_line`]); `None` with no decisions.
+    pub count_line: Option<String>,
     /// Its close pass is queued or running.
     pub summarizing: bool,
     /// The summary is the engine's fallback: "Summarize again" is offered.
     pub fallback: bool,
-    /// Its active decisions, oldest first — the whole list. The resting card
-    /// shows [`TOPIC_CARD_DECISIONS`] of them and counts the rest.
+    /// Its active decisions, oldest first — the whole list, which the
+    /// expanded card shows. The resting card only counts them.
     pub decisions: Vec<TopicCardDecision>,
 }
 
@@ -115,13 +183,13 @@ impl TopicCard {
     }
 }
 
-/// One decision as a card lists it (§8.2 "Folded card").
+/// One decision as the expanded card lists it (§8.2 "Folded card").
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TopicCardDecision {
     /// What it says: the owner's edit, else what was recorded
-    /// ([`BotDecision::shown_text`]).
+    /// ([`BotDecision::shown_text`]), as plain text.
     pub text: String,
-    /// The words the owner said it in, which the expanded card quotes.
+    /// The words the owner said it in, as plain text.
     pub words: String,
 }
 
@@ -157,25 +225,36 @@ where
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let mine = topic_card_decisions(decisions, &segment.bot_id, &segment.id);
+    let title = single_line(&card_title(segment));
+    // The card's own text, which says what language its count line is in.
+    let mut own = format!(
+        "{title}\n{}",
+        segment.summary.as_deref().unwrap_or_default()
+    );
+    for decision in &mine {
+        own.push('\n');
+        own.push_str(decision.shown_text());
+    }
     TopicCard {
         segment_id: segment.id.clone(),
         chat_id: segment.chat_id.clone(),
-        title: single_line(&card_title(segment)),
+        title,
         date: topic_card_date(first, now, tz),
         detail: topic_card_detail(segment, mine.len(), tz),
+        count_line: topic_card_count_line(mine.len(), topic_text_is_chinese(&own)),
         summary,
         summarizing: matches!(
             segment.summary_state,
             SummaryState::Pending | SummaryState::Running
         ),
         fallback: segment.summary_state == SummaryState::Fallback,
-        // One line each: a decision is a sentence, and the words are quoted
-        // as a fragment, not as the message's own layout.
+        // One paragraph each, as plain text: a decision is a sentence, and
+        // the words are quoted as a fragment, not as the message's layout.
         decisions: mine
             .into_iter()
             .map(|d| TopicCardDecision {
-                text: single_line(d.shown_text()),
-                words: single_line(&d.words),
+                text: topic_plain_paragraph(d.shown_text()),
+                words: topic_plain_paragraph(&d.words),
             })
             .collect(),
     }
@@ -298,6 +377,21 @@ pub enum TopicDigest {
     Failed(String),
 }
 
+/// A card's action focus handles, kept for the card's life so Tab order and
+/// focus survive the actions coming and going.
+pub(super) struct CardActionFocus {
+    open: gpui::FocusHandle,
+    again: gpui::FocusHandle,
+    /// The card draws Summarize again too.
+    fallback: bool,
+}
+
+impl CardActionFocus {
+    fn shown(&self) -> impl Iterator<Item = &gpui::FocusHandle> {
+        std::iter::once(&self.open).chain(self.fallback.then_some(&self.again))
+    }
+}
+
 /// The transcript's own topic state: which cards show their whole summary,
 /// which dividers their digest, and the digests fetched.
 #[derive(Default)]
@@ -305,6 +399,17 @@ pub(super) struct TopicUi {
     open_summaries: std::collections::HashSet<String>,
     open_digests: std::collections::HashSet<String>,
     digests: HashMap<String, TopicDigest>,
+    /// Each opened card's summary, parsed once: the markdown it was parsed
+    /// from, and the tree.
+    summary_trees: HashMap<String, (String, Arc<crate::markdown::parser::BlockTree>)>,
+    /// Each card's focus handle (a tab stop): keyboard focus on a card, or
+    /// on one of its actions, shows the actions as hovering it does.
+    focus: HashMap<String, gpui::FocusHandle>,
+    /// Each card's action handles (tab stops while the actions show) and
+    /// how many of them it draws: Open, then Summarize again on a fallback
+    /// summary. Shift-Tab onto a card from outside it goes on to the last
+    /// one (`reach_back_into_card`).
+    action_focus: HashMap<String, CardActionFocus>,
     /// The width a card's text had when one was last painted (px): every
     /// card fills the same column, so one number serves them all. `None`
     /// until a card has been painted.
@@ -492,6 +597,67 @@ impl Transcript {
         self.sync(cx);
     }
 
+    /// Tab and Shift-Tab, pressed while focus is in the chat history: the
+    /// window's next (previous) tab stop, so the keyboard walks a topic card,
+    /// then its actions, then the next card. With a modifier other than
+    /// Shift, or while an image fills the view, the key goes on as before.
+    pub(super) fn tab_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keys = &event.keystroke;
+        let mods = keys.modifiers;
+        if keys.key != "tab"
+            || mods.control
+            || mods.alt
+            || mods.platform
+            || mods.function
+            || self.attachment_preview.is_some()
+        {
+            return;
+        }
+        if mods.shift {
+            let before = window.focused(cx);
+            window.focus_prev(cx);
+            self.reach_back_into_card(before, window, cx);
+        } else {
+            window.focus_next(cx);
+        }
+        cx.stop_propagation();
+    }
+
+    /// Shift-Tab landed on a card from outside it, whose actions were not
+    /// drawn (they show only while it is hovered, focused or open): go on to
+    /// its last action, as Tab coming forward would have left it there. A
+    /// focused action shows the actions, so it is drawn from the next frame.
+    fn reach_back_into_card(
+        &mut self,
+        before: Option<gpui::FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((segment, _)) = self
+            .topics
+            .focus
+            .iter()
+            .find(|(_, handle)| handle.is_focused(window))
+        else {
+            return;
+        };
+        let Some(actions) = self.topics.action_focus.get(segment) else {
+            return;
+        };
+        if before.is_some_and(|before| actions.shown().any(|handle| *handle == before)) {
+            // Back from one of its own actions: the card is the right stop.
+            return;
+        }
+        if let Some(last) = actions.shown().last() {
+            window.focus(last, cx);
+        }
+    }
+
     fn toggle_summary(&mut self, segment_id: &str, cx: &mut Context<Self>) {
         if !self.topics.open_summaries.remove(segment_id) {
             self.topics.open_summaries.insert(segment_id.to_string());
@@ -542,25 +708,33 @@ impl Transcript {
         row_id: &SharedString,
         lead: &TopicLead,
         theme: &Theme,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match lead {
-            TopicLead::Card(card) => self.render_topic_card(row_id, card, theme, cx),
+            TopicLead::Card(card) => self.render_topic_card(row_id, card, theme, window, cx),
             TopicLead::Divider(divider) => self.render_topic_divider(row_id, divider, theme, cx),
         }
     }
 
     /// A folded topic card: its date and title, two lines of its summary,
-    /// and the owner's decisions. A click opens it in place (the whole
-    /// summary, each decision's words, and the forensic line); the actions
-    /// show while the row is hovered, and on an opened card, which is how
-    /// the keyboard reaches them. The card is the one gesture: nothing on it
-    /// but its body and those actions takes a click, "+N more" included.
+    /// and one faint line counting the owner's decisions. A click opens it
+    /// in place (the whole summary, every decision with its words, and the
+    /// forensic line); the actions show while the row is hovered, and on an
+    /// opened card, which is how the keyboard reaches them. The card is the
+    /// one gesture: nothing on it but its body and those actions takes a
+    /// click, the count line included.
+    ///
+    /// The actions are an overlay at the card's top-right, out of the
+    /// layout. The title spans the whole row whether they show or not; while
+    /// they do, its end fades out under them ([`title_fade_inset`]), so
+    /// showing them moves and re-truncates nothing.
     fn render_topic_card(
         &mut self,
         row_id: &SharedString,
         card: &TopicCard,
         theme: &Theme,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let open = self.topics.open_summaries.contains(&card.segment_id);
@@ -568,15 +742,75 @@ impl Transcript {
             .hovered_entry
             .as_ref()
             .is_some_and(|(row, _)| row == row_id);
+        let focus = self
+            .topics
+            .focus
+            .entry(card.segment_id.clone())
+            .or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true))
+            .clone();
+        // Keyboard focus on the card or on one of its actions shows them as
+        // hover does (focus-visible: a click's focus doesn't, and the mouse
+        // moving on hands them back to hover).
+        let action_focus = self
+            .topics
+            .action_focus
+            .entry(card.segment_id.clone())
+            .or_insert_with(|| CardActionFocus {
+                open: cx.focus_handle().tab_index(0).tab_stop(true),
+                again: cx.focus_handle().tab_index(0).tab_stop(true),
+                fallback: card.fallback,
+            });
+        action_focus.fallback = card.fallback;
+        let (open_focus, again_focus) = (action_focus.open.clone(), action_focus.again.clone());
+        // An action focused before it was drawn (Shift-Tab reaching back
+        // into the card) counts too: is_focused needs no drawn frame.
+        let focused = (focus.contains_focused(window, cx)
+            || open_focus.is_focused(window)
+            || (card.fallback && again_focus.is_focused(window)))
+            && window.last_input_was_keyboard();
         // What one line of the abstract holds at this card's width.
         let cols = self.topic_abstract_cols(cx);
         let summary = match (&card.summary, card.summarizing) {
-            (Some(whole), _) => {
-                let text = if open {
-                    Some(whole.clone())
-                } else {
-                    card.resting_abstract(cols)
+            (Some(markdown), _) if open => {
+                let tree = match self.topics.summary_trees.get(&card.segment_id) {
+                    Some((parsed, tree)) if parsed == markdown => tree.clone(),
+                    _ => {
+                        let tree = Arc::new(crate::markdown::parser::parse_full(markdown));
+                        self.topics
+                            .summary_trees
+                            .insert(card.segment_id.clone(), (markdown.clone(), tree.clone()));
+                        tree
+                    }
                 };
+                // A link opens where the transcript's links do, and is not
+                // a click on the card: it doesn't fold it.
+                let through = self.link_handler.clone();
+                let link: crate::markdown::render::LinkHandler =
+                    std::rc::Rc::new(move |url: &str, window: &mut Window, cx: &mut App| {
+                        cx.stop_propagation();
+                        through
+                            .as_ref()
+                            .is_some_and(|handler| handler(url, window, cx))
+                    });
+                Some(
+                    div()
+                        .w_full()
+                        .debug_selector({
+                            let key = format!("topic-summary-{}", card.segment_id);
+                            move || key.clone()
+                        })
+                        .child(summary_markdown(
+                            &tree,
+                            format!("{row_id}-summary").into(),
+                            Some(link),
+                            theme,
+                            window,
+                        ))
+                        .into_any_element(),
+                )
+            }
+            (Some(_), _) => {
+                let text = card.resting_abstract(cols);
                 text.map(|text| {
                     div()
                         .text_size(px(ABSTRACT_FONT_PX))
@@ -588,7 +822,8 @@ impl Transcript {
                         // it, and says so with an ellipsis (without one, a
                         // narrow window cut the second line off at the card's
                         // edge mid-character).
-                        .when(!open, |el| el.line_clamp(ABSTRACT_LINES).text_ellipsis())
+                        .line_clamp(ABSTRACT_LINES)
+                        .text_ellipsis()
                         .debug_selector({
                             let key = format!("topic-abstract-{}", card.segment_id);
                             move || key.clone()
@@ -612,10 +847,11 @@ impl Transcript {
                 .id(key.clone())
                 .flex_none()
                 .h(px(24.0))
-                .px(px(8.0))
+                .px(px(ACTION_OUTSET))
                 .rounded(px(7.0))
                 .flex()
                 .items_center()
+                .justify_center()
                 .cursor_pointer()
                 .text_size(px(12.0))
                 .text_color(motion::hover_blend(&key, theme.text_muted, theme.text))
@@ -625,16 +861,20 @@ impl Transcript {
                     crate::kit::theme::wash(0.08),
                 ))
                 .on_hover(motion::hover_listener(key.clone()))
+                // Keyboard focus on an action reads as the pointer over it:
+                // the same wash, so Tab shows which one Enter presses.
+                .focus_visible(|style| style.bg(crate::kit::theme::wash(0.08)))
                 .child(SharedString::from(label))
         };
         let mut actions: Vec<AnyElement> = Vec::new();
-        if hovered || open {
+        if hovered || focused || open {
             let segment = card.segment_id.clone();
             actions.push(
                 link(format!("{row_id}-open"), "Open".into(), theme)
+                    .w(px(OPEN_ACTION_W))
                     .role(gpui::Role::Button)
                     .aria_label("Open this topic")
-                    .tab_index(0)
+                    .track_focus(&open_focus)
                     .debug_selector({
                         let key = format!("topic-open-{}", card.segment_id);
                         move || key.clone()
@@ -652,9 +892,10 @@ impl Transcript {
                 let segment = card.segment_id.clone();
                 actions.push(
                     link(format!("{row_id}-again"), "Summarize again".into(), theme)
+                        .w(px(AGAIN_ACTION_W))
                         .role(gpui::Role::Button)
                         .aria_label("Summarize again")
-                        .tab_index(0)
+                        .track_focus(&again_focus)
                         .on_click(cx.listener(move |_, _, _, cx| {
                             cx.stop_propagation();
                             cx.emit(TranscriptEvent::RetryTopicSummary {
@@ -665,85 +906,67 @@ impl Transcript {
                 );
             }
         }
-        let shown = if open {
-            card.decisions.len()
-        } else {
-            TOPIC_CARD_DECISIONS.min(card.decisions.len())
-        };
-        let more = card.decisions.len() - shown;
-        let decisions = (!card.decisions.is_empty()).then(|| {
+        // Resting: one faint line that counts the decisions. Plain text —
+        // the card it sits on is what a click on it unfolds.
+        let count = (!open)
+            .then(|| card.count_line.clone())
+            .flatten()
+            .map(|line| {
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_size(px(11.5))
+                    .line_height(px(16.0))
+                    .text_color(theme.text_faint)
+                    .debug_selector({
+                        let key = format!("topic-count-{}", card.segment_id);
+                        move || key.clone()
+                    })
+                    .child(SharedString::from(line))
+            });
+        // Opened: every decision, each with the words the owner said it in,
+        // behind a hairline and with room between them.
+        let decisions = (open && !card.decisions.is_empty()).then(|| {
             div()
                 .w_full()
-                .mt(px(3.0))
-                .pt(px(7.0))
-                // The hairline that holds the decisions apart from the
-                // summary above them.
+                .mt(px(4.0))
+                .pt(px(10.0))
                 .border_t_1()
                 .border_color(theme.border)
                 .flex()
                 .flex_col()
-                .gap(px(3.0))
-                .children(card.decisions.iter().take(shown).map(|decision| {
+                .gap(px(10.0))
+                .debug_selector({
+                    let key = format!("topic-decisions-{}", card.segment_id);
+                    move || key.clone()
+                })
+                .children(card.decisions.iter().map(|decision| {
                     div()
                         .w_full()
                         .flex()
-                        .flex_row()
-                        .items_start()
-                        .gap(px(6.0))
+                        .flex_col()
+                        .gap(px(4.0))
                         .child(
                             div()
-                                .flex_none()
-                                .text_size(px(10.0))
+                                .text_size(px(12.5))
                                 .line_height(px(18.0))
-                                .text_color(theme.text_faint)
-                                .child("◆"),
+                                .text_color(theme.text)
+                                .child(SharedString::from(decision.text.clone())),
                         )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .line_height(px(18.0))
-                                        .text_color(theme.text)
-                                        .child(SharedString::from(decision.text.clone())),
-                                )
-                                // Opened: the words the owner said it in.
-                                .when(open && !decision.words.is_empty(), |el| {
-                                    el.child(
-                                        div()
-                                            .w_full()
-                                            .border_l_1()
-                                            .border_color(theme.border)
-                                            .pl(px(8.0))
-                                            .mb(px(2.0))
-                                            .text_size(px(11.5))
-                                            .line_height(px(16.0))
-                                            .text_color(theme.text_faint)
-                                            .child(SharedString::from(decision.words.clone())),
-                                    )
-                                }),
-                        )
+                        .when(!decision.words.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .border_l_1()
+                                    .border_color(theme.border)
+                                    .pl(px(8.0))
+                                    .text_size(px(11.5))
+                                    .line_height(px(16.0))
+                                    .text_color(theme.text_faint)
+                                    .child(SharedString::from(decision.words.clone())),
+                            )
+                        })
                 }))
-                // Plain text: the card it sits on is what a click on it
-                // unfolds, and it has no control or hover of its own.
-                .when(more > 0, |el| {
-                    el.child(
-                        div()
-                            .text_size(px(11.5))
-                            .line_height(px(16.0))
-                            .text_color(theme.text_faint)
-                            .debug_selector({
-                                let key = format!("topic-more-{}", card.segment_id);
-                                move || key.clone()
-                            })
-                            .child(SharedString::from(format!("+{more} more"))),
-                    )
-                })
         });
         // The card's own text width, read where it is painted: the header
         // row spans exactly what the abstract below it does. The abstract
@@ -781,6 +1004,50 @@ impl Transcript {
                 .text_color(theme.text_faint)
                 .child(SharedString::from(card.detail.clone()))
         });
+        // Date and title, across the whole row whether the actions show or
+        // not. While they show, the row fades out before them and stays out
+        // under them: paint only (the enclosing scroll fade kept), so the
+        // title neither moves nor re-truncates.
+        let header = div()
+            .relative()
+            .w_full()
+            .child(measure)
+            .flex()
+            .flex_row()
+            .items_baseline()
+            .gap(px(8.0))
+            .debug_selector({
+                let key = format!("topic-header-{}", card.segment_id);
+                move || key.clone()
+            })
+            .when(!card.date.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.5))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(card.date.clone())),
+                )
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .text_size(px(13.0))
+                    .line_height(px(TITLE_LINE_PX))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.text)
+                    .debug_selector({
+                        let key = format!("topic-title-{}", card.segment_id);
+                        move || key.clone()
+                    })
+                    .child(SharedString::from(card.title.clone())),
+            );
+        let header = crate::kit::edge_fade::edge_faded(TITLE_FADE_PX, false, false, header)
+            .fade_right(!actions.is_empty())
+            .right_inset(title_fade_inset(card.fallback))
+            .within_enclosing();
         let segment = card.segment_id.clone();
         div()
             .id(SharedString::from(format!("{row_id}-card")))
@@ -790,66 +1057,45 @@ impl Transcript {
             } else {
                 "Unfold this topic"
             })
-            .tab_index(0)
+            .track_focus(&focus)
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_summary(&segment, cx)))
             .w_full()
+            .relative()
             .rounded(px(12.0))
             .border_1()
             .border_color(theme.border)
             .bg(crate::kit::theme::ink(0.02))
             .px(px(CARD_PAD_X))
-            .py(px(9.0))
+            .py(px(CARD_PAD_Y))
             .flex()
             .flex_col()
             .gap(px(4.0))
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .child(measure)
-                    .flex()
-                    .flex_row()
-                    .items_baseline()
-                    .gap(px(8.0))
-                    .when(!card.date.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .flex_none()
-                                .text_size(px(11.5))
-                                .text_color(theme.text_muted)
-                                .child(SharedString::from(card.date.clone())),
-                        )
-                    })
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .text_size(px(13.0))
-                            .line_height(px(17.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.text)
-                            .child(SharedString::from(card.title.clone())),
-                    )
-                    // The actions' lane is this wide whether they show or
-                    // not, so a card's title never shifts under them.
-                    .child(
-                        div()
-                            .flex_none()
-                            .min_w(px(48.0))
-                            .mr(px(-8.0))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(2.0))
-                            .children(actions),
-                    ),
-            )
+            .child(header)
             .children(summary)
+            .children(count)
             .children(decisions)
             .children(detail)
+            // The actions, over the title row's faded right end: out of the
+            // layout, centred on the title's line, their labels' right edge
+            // on the text's.
+            .when(!actions.is_empty(), |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(CARD_PAD_Y + TITLE_LINE_PX / 2.0 - 12.0))
+                        .right(px(CARD_PAD_X - ACTION_OUTSET))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(ACTION_GAP))
+                        .debug_selector({
+                            let key = format!("topic-actions-{}", card.segment_id);
+                            move || key.clone()
+                        })
+                        .children(actions),
+                )
+            })
             .into_any_element()
     }
 
@@ -1177,6 +1423,11 @@ mod tests {
         assert!(card.fallback && !card.summarizing);
         let said: Vec<&str> = card.decisions.iter().map(|d| d.text.as_str()).collect();
         assert_eq!(said, ["decision d1", "decision d2"], "oldest first");
+        // At rest they are one faint line that counts them.
+        assert_eq!(
+            card.count_line.as_deref(),
+            Some("2 decisions · open to read")
+        );
         let words: Vec<&str> = card.decisions.iter().map(|d| d.words.as_str()).collect();
         assert_eq!(words, ["words d1", "words d2"]);
         assert_eq!(card.detail, "120 messages · 08:00–22:00 · 2 decisions");
@@ -1185,6 +1436,8 @@ mod tests {
         let card = topic_card(&empty, &[], NOW, &Utc);
         assert_eq!(card.date, "");
         assert_eq!(card.detail, "");
+        // No decisions: no count line at all.
+        assert_eq!(card.count_line, None);
     }
 
     /// The vector's quiet-card sections as the desktop card carries them:
@@ -1300,19 +1553,63 @@ mod tests {
                 .map(|id| format!("decision {}", id.as_str().unwrap()))
                 .collect();
             assert_eq!(texts, want, "{name}");
-            // Resting, it lists the first three and counts the rest.
-            let shown: Vec<String> = texts.iter().take(TOPIC_CARD_DECISIONS).cloned().collect();
-            let want_shown: Vec<String> = case["shown"]
+            // Resting, it only counts them — and says nothing with none.
+            assert_eq!(card.count_line.is_none(), texts.is_empty(), "{name}");
+        }
+        // Markdown as card text: what a resting card cuts its abstract
+        // from (the opened card draws the markdown itself).
+        for case in vector["plainText"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let mut row = segment("c1", 1, "closed", "idle", 1);
+            row.summary = case["markdown"].as_str().map(str::to_owned);
+            let card = topic_card(&row, &[], NOW, &Utc);
+            let want = case["paragraph"].as_str().unwrap();
+            // A budget that holds the whole paragraph: the abstract is it.
+            let whole = card.resting_abstract(4 * want.chars().count() + 8);
+            assert_eq!(whole.as_deref().unwrap_or(""), want, "{name}");
+        }
+        // The whole resting shape, as iOS reads it too.
+        for case in vector["restingCard"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let mut row = segment("c1", 1, "closed", "idle", 1);
+            row.title = case["title"].as_str().map(str::to_owned);
+            row.summary = case["summary"].as_str().map(str::to_owned);
+            let decisions: Vec<BotDecision> = case["decisions"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .map(|id| format!("decision {}", id.as_str().unwrap()))
+                .enumerate()
+                .map(|(n, d)| {
+                    serde_json::from_value(serde_json::json!({
+                        "id": format!("d{n}"), "botId": "b", "at": n + 1, "recordedAt": n + 1,
+                        "text": d["text"], "words": d["words"], "segmentId": "c1", "chatId": "c1",
+                    }))
+                    .unwrap()
+                })
                 .collect();
-            assert_eq!(shown, want_shown, "{name}: shown");
+            let card = topic_card(&row, &decisions, NOW, &Utc);
+            let expect = &case["expect"];
+            assert_eq!(card.title, case["title"], "{name}");
+            let cols = case["cols"].as_u64().unwrap() as usize;
             assert_eq!(
-                serde_json::json!(texts.len() - shown.len()),
-                case["rest"],
-                "{name}: the rest"
+                serde_json::json!(card.resting_abstract(cols)),
+                expect["abstract"],
+                "{name}: abstract"
+            );
+            assert_eq!(
+                serde_json::json!(card.count_line),
+                expect["countLine"],
+                "{name}: count line"
+            );
+            let shown: Vec<serde_json::Value> = card
+                .decisions
+                .iter()
+                .map(|d| serde_json::json!({"text": d.text, "words": d.words}))
+                .collect();
+            assert_eq!(
+                serde_json::Value::Array(shown),
+                expect["decisions"],
+                "{name}: decisions"
             );
         }
     }
@@ -1364,13 +1661,26 @@ mod tests {
 
     impl CardRig {
         fn new(cx: &mut gpui::TestAppContext, width: f32) -> Self {
+            Self::with(cx, width, SummaryState::Done, None, SUMMARY)
+        }
+
+        /// A rig whose card's summary is in `state` (`Fallback` offers
+        /// Summarize again beside Open), with `title` if given.
+        fn with(
+            cx: &mut gpui::TestAppContext,
+            width: f32,
+            summary_state: SummaryState,
+            title: Option<&str>,
+            summary: &str,
+        ) -> Self {
             let state = cx.update(|cx| {
                 cx.set_global(Theme::for_appearance(crate::kit::theme::Appearance::Dark));
                 let state = cx.new(|_| AppState::new());
                 state.update(cx, |s, _| {
                     let mut closed = segment("c1", 1, "closed", "first", 1_764_230_400_000);
-                    closed.summary = Some(SUMMARY.into());
-                    closed.summary_state = SummaryState::Done;
+                    closed.summary = Some(summary.into());
+                    closed.summary_state = summary_state;
+                    closed.title = title.map(str::to_owned);
                     s.bots = vec![bot("b", "c2")];
                     s.bot_records.segments =
                         vec![closed, segment("c2", 2, "open", "idle", 1_764_316_800_000)];
@@ -1484,12 +1794,12 @@ mod tests {
         });
     }
 
-    /// The card is the one gesture: a click on "+1 more" is a click on the
-    /// card and unfolds it, where every decision is listed; nothing else on
-    /// a resting card takes a click, and Open is not drawn until the row is
-    /// hovered.
+    /// The card is the one gesture: a click on its count line is a click on
+    /// the card and unfolds it, where every decision is listed; nothing else
+    /// on a resting card takes a click, and Open is not drawn until the row
+    /// is hovered.
     #[gpui::test]
-    fn more_decisions_is_the_cards_own_click(cx: &mut gpui::TestAppContext) {
+    fn the_count_line_is_the_cards_own_click(cx: &mut gpui::TestAppContext) {
         let mut rig = CardRig::new(cx, 900.0);
         let events = std::rc::Rc::new(std::cell::Cell::new(0usize));
         rig.visual.update(|_, cx| {
@@ -1500,21 +1810,337 @@ mod tests {
             .detach();
         });
         assert!(rig.visual.debug_bounds("topic-open-c1").is_none());
-        let more = rig
+        // At rest: no decision is drawn, only the line that counts them.
+        assert!(rig.visual.debug_bounds("topic-decisions-c1").is_none());
+        let count = rig
             .visual
-            .debug_bounds("topic-more-c1")
-            .expect("three of four decisions, and the rest counted");
+            .debug_bounds("topic-count-c1")
+            .expect("four decisions, counted on one line");
         rig.visual
-            .simulate_click(more.center(), gpui::Modifiers::none());
+            .simulate_click(count.center(), gpui::Modifiers::none());
         rig.frames(2);
         let open = rig
             .transcript
             .read_with(&rig.visual, |t, _| t.topics.open_summaries.contains("c1"));
-        assert!(open, "a click on \"+1 more\" unfolds the card");
+        assert!(open, "a click on the count line unfolds the card");
         assert_eq!(events.get(), 0, "and does nothing else");
-        // Unfolded, every decision is listed: nothing is left to count.
-        assert!(rig.visual.debug_bounds("topic-more-c1").is_none());
+        // Unfolded, every decision is listed and nothing is left to count.
+        assert!(rig.visual.debug_bounds("topic-count-c1").is_none());
+        assert!(rig.visual.debug_bounds("topic-decisions-c1").is_some());
         assert!(rig.visual.debug_bounds("topic-open-c1").is_some());
+    }
+
+    /// Hovering a card draws its actions over the end of its title row and
+    /// moves nothing: the header, the title and the abstract keep their
+    /// bounds to the pixel, with one action (Open) and with two (Open and
+    /// Summarize again). The title spans the whole row, hovered or not —
+    /// nothing is held back for the actions — and they cover its end, where
+    /// the title has faded out by the time they begin.
+    #[gpui::test]
+    fn hovering_a_card_moves_nothing(cx: &mut gpui::TestAppContext) {
+        let long = "A long title that runs well past the width of the card so that it \
+                    has to be truncated somewhere near the actions at its right end";
+        for (summary_state, actions) in [(SummaryState::Done, 1), (SummaryState::Fallback, 2)] {
+            let fallback = actions == 2;
+            let mut rig = CardRig::with(cx, 900.0, summary_state, Some(long), SUMMARY);
+            let bounds = |rig: &mut CardRig| {
+                ["topic-header-c1", "topic-title-c1", "topic-abstract-c1"]
+                    .map(|key| rig.visual.debug_bounds(key).expect(key))
+            };
+            let resting = bounds(&mut rig);
+            assert!(rig.visual.debug_bounds("topic-actions-c1").is_none());
+            let card = rig.visual.debug_bounds("topic-header-c1").unwrap();
+            rig.visual
+                .simulate_mouse_move(card.center(), None, gpui::Modifiers::none());
+            rig.frames(2);
+            let hovered = rig
+                .transcript
+                .read_with(&rig.visual, |t, _| t.hovered_entry.clone());
+            assert_eq!(
+                hovered.map(|(row, _)| row.to_string()).as_deref(),
+                Some("topic-card:c1"),
+                "the pointer is over the card"
+            );
+            let drawn = rig
+                .visual
+                .debug_bounds("topic-actions-c1")
+                .expect("hovered: the actions show");
+            assert!(
+                rig.visual.debug_bounds("topic-open-c1").is_some(),
+                "{actions} action(s)"
+            );
+            assert_eq!(
+                bounds(&mut rig),
+                resting,
+                "{actions} action(s): nothing moved"
+            );
+            let [header, title, _] = resting;
+            let right = |b: gpui::Bounds<gpui::Pixels>| f32::from(b.origin.x + b.size.width);
+            // The title runs to the row's end: no room is kept for the
+            // actions.
+            assert_eq!(
+                right(title),
+                right(header),
+                "{actions} action(s): the title spans the row"
+            );
+            // The actions cover the title's end, and the title is faded out
+            // exactly where they begin.
+            let start = f32::from(drawn.origin.x);
+            assert!(
+                start < right(title) && right(drawn) >= right(title),
+                "{actions} action(s): {drawn:?} covers the end of {title:?}"
+            );
+            assert!(
+                (right(header) - title_fade_inset(fallback) - start).abs() < 0.5,
+                "{actions} action(s): the fade ends at {}, the actions start at {start}",
+                right(header) - title_fade_inset(fallback)
+            );
+            // And they sit on the title's line.
+            assert!(drawn.origin.y < header.origin.y + header.size.height);
+            assert!(drawn.origin.y + drawn.size.height > header.origin.y);
+        }
+    }
+
+    /// Enter pressed and released: gpui's keyboard click on the focused
+    /// element.
+    fn press_enter(rig: &mut CardRig) {
+        use gpui::InputEvent as _;
+        let keystroke = gpui::Keystroke::parse("enter").unwrap();
+        rig.visual.simulate_keystrokes("enter");
+        rig.visual.update(|window, cx| {
+            window.dispatch_event(gpui::KeyUpEvent { keystroke }.to_platform_input(), cx);
+        });
+        rig.visual.run_until_parked();
+    }
+
+    /// Keyboard focus on a resting card shows its actions exactly as hover
+    /// does: the same overlay at the same bounds, nothing else moved. Tab
+    /// goes on to each action (Enter there is the action's click) and
+    /// Shift-Tab comes back to the card; once the mouse moves, focus alone
+    /// no longer shows them.
+    #[gpui::test]
+    fn keyboard_focus_shows_the_actions_as_hover_does(cx: &mut gpui::TestAppContext) {
+        let long = "A long title that runs well past the width of the card so that it \
+                    has to be truncated somewhere near the actions at its right end";
+        for (summary_state, actions) in [(SummaryState::Done, 1), (SummaryState::Fallback, 2)] {
+            let keys = [
+                "topic-header-c1",
+                "topic-title-c1",
+                "topic-abstract-c1",
+                "topic-actions-c1",
+                "topic-open-c1",
+            ];
+            let bounds = |rig: &mut CardRig| keys.map(|key| rig.visual.debug_bounds(key));
+            // Hovered, in a rig of its own.
+            let mut hover = CardRig::with(cx, 900.0, summary_state, Some(long), SUMMARY);
+            let resting = bounds(&mut hover);
+            assert!(resting[3].is_none(), "{actions} action(s): none at rest");
+            let header = hover.visual.debug_bounds("topic-header-c1").unwrap();
+            hover
+                .visual
+                .simulate_mouse_move(header.center(), None, gpui::Modifiers::none());
+            hover.frames(2);
+            let hovered = bounds(&mut hover);
+            assert!(
+                hovered[3].is_some(),
+                "{actions} action(s): hover shows them"
+            );
+
+            // Focused from the keyboard, with the pointer nowhere near.
+            let mut rig = CardRig::with(cx, 900.0, summary_state, Some(long), SUMMARY);
+            let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+            rig.visual.update(|_, cx| {
+                let events = events.clone();
+                cx.subscribe(&rig.transcript, move |_, event: &TranscriptEvent, _| {
+                    events.borrow_mut().push(match event {
+                        TranscriptEvent::OpenTopic { segment_id } => format!("open {segment_id}"),
+                        TranscriptEvent::RetryTopicSummary { segment_id } => {
+                            format!("again {segment_id}")
+                        }
+                        _ => "other".into(),
+                    })
+                })
+                .detach();
+            });
+            let (history, card) = rig.transcript.read_with(&rig.visual, |t, _| {
+                (t.focus.clone(), t.topics.focus.get("c1").cloned())
+            });
+            let card = card.expect("the card has its focus handle");
+            // A click in the history focuses it; Tab goes on from there.
+            rig.visual.update(|window, cx| window.focus(&history, cx));
+            rig.visual.simulate_keystrokes("tab");
+            rig.frames(2);
+            let on_card = rig.visual.update(|window, _| card.is_focused(window));
+            assert!(on_card, "{actions} action(s): Tab reaches the card");
+            assert_eq!(
+                bounds(&mut rig),
+                hovered,
+                "{actions} action(s): focus draws what hover draws, where hover draws it"
+            );
+            assert_eq!(
+                bounds(&mut rig)[..3],
+                resting[..3],
+                "{actions} action(s): nothing moved"
+            );
+            let open = rig
+                .transcript
+                .read_with(&rig.visual, |t, _| t.topics.open_summaries.contains("c1"));
+            assert!(!open, "focus doesn't unfold the card");
+
+            // Tab: Open, then (on a fallback summary) Summarize again, each
+            // inside the card, with the actions still shown.
+            rig.visual.simulate_keystrokes("tab");
+            rig.frames(2);
+            let inside = rig
+                .visual
+                .update(|window, cx| card.contains_focused(window, cx) && !card.is_focused(window));
+            assert!(inside, "{actions} action(s): Tab reaches Open");
+            assert!(rig.visual.debug_bounds("topic-actions-c1").is_some());
+            press_enter(&mut rig);
+            rig.frames(2);
+            assert_eq!(*events.borrow(), vec!["open c1".to_string()]);
+            if actions == 2 {
+                rig.visual.simulate_keystrokes("tab");
+                rig.frames(2);
+                assert!(rig.visual.debug_bounds("topic-actions-c1").is_some());
+                press_enter(&mut rig);
+                rig.frames(2);
+                assert_eq!(
+                    *events.borrow(),
+                    vec!["open c1".to_string(), "again c1".to_string()],
+                    "Tab reaches Summarize again"
+                );
+                rig.visual.simulate_keystrokes("shift-tab");
+                rig.frames(2);
+            }
+            // Shift-Tab: back on the card.
+            rig.visual.simulate_keystrokes("shift-tab");
+            rig.frames(2);
+            let on_card = rig.visual.update(|window, _| card.is_focused(window));
+            assert!(on_card, "{actions} action(s): Shift-Tab comes back");
+            assert!(rig.visual.debug_bounds("topic-actions-c1").is_some());
+            // The mouse moves, away from the card: hover decides again.
+            rig.visual.simulate_mouse_move(
+                gpui::point(px(450.0), px(590.0)),
+                None,
+                gpui::Modifiers::none(),
+            );
+            rig.frames(2);
+            assert!(
+                rig.visual.debug_bounds("topic-actions-c1").is_none(),
+                "{actions} action(s): a mouse move hands the actions back to hover"
+            );
+            // Shift-Tab onto the card from outside it (the history: the
+            // card is the last stop while its actions are hidden) goes on to
+            // its last action, where Tab coming forward would have left it.
+            rig.visual.update(|window, cx| window.focus(&history, cx));
+            rig.frames(2);
+            rig.visual.simulate_keystrokes("shift-tab");
+            rig.frames(2);
+            let inside = rig
+                .visual
+                .update(|window, cx| card.contains_focused(window, cx) && !card.is_focused(window));
+            assert!(
+                inside,
+                "{actions} action(s): Shift-Tab from outside reaches the last action"
+            );
+            assert!(rig.visual.debug_bounds("topic-actions-c1").is_some());
+            press_enter(&mut rig);
+            rig.frames(2);
+            let last = if actions == 2 { "again c1" } else { "open c1" };
+            assert_eq!(
+                events.borrow().last().map(String::as_str),
+                Some(last),
+                "{actions} action(s): Enter there is the last action's click"
+            );
+            // Shift-Tab from there: back on the card, not on to a stop
+            // before it.
+            rig.visual.simulate_keystrokes("shift-tab");
+            rig.frames(2);
+            if actions == 2 {
+                rig.visual.simulate_keystrokes("shift-tab");
+                rig.frames(2);
+            }
+            let on_card = rig.visual.update(|window, _| card.is_focused(window));
+            assert!(
+                on_card,
+                "{actions} action(s): Shift-Tab walks back to the card"
+            );
+            // Enter on the card is its own click: it unfolds, and folds again.
+            let unfolded = |rig: &mut CardRig| {
+                rig.transcript
+                    .read_with(&rig.visual, |t, _| t.topics.open_summaries.contains("c1"))
+            };
+            press_enter(&mut rig);
+            rig.frames(2);
+            assert!(
+                unfolded(&mut rig),
+                "{actions} action(s): Enter unfolds the card"
+            );
+            press_enter(&mut rig);
+            rig.frames(2);
+            assert!(
+                !unfolded(&mut rig),
+                "{actions} action(s): Enter folds it again"
+            );
+        }
+    }
+
+    /// The opened card draws its summary as markdown, and a link in it is
+    /// the link's click, not the card's: it opens (through the transcript's
+    /// own link handler) and the card stays open.
+    #[gpui::test]
+    fn an_opened_summary_is_markdown_and_its_links_are_their_own(cx: &mut gpui::TestAppContext) {
+        let summary = "[Report](https://example.com/r) ends it.\n\n### Next\n\n- one\n- `two`";
+        let mut rig = CardRig::with(cx, 900.0, SummaryState::Done, None, summary);
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        rig.transcript.update(&mut rig.visual, |t, _| {
+            let opened = opened.clone();
+            t.set_link_handler(std::rc::Rc::new(move |url, _, _| {
+                opened.borrow_mut().push(url.to_string());
+                true
+            }));
+        });
+        // Resting: the plain abstract, no markdown.
+        assert!(rig.visual.debug_bounds("topic-summary-c1").is_none());
+        let abstract_ = rig.visual.debug_bounds("topic-abstract-c1").unwrap();
+        rig.visual
+            .simulate_click(abstract_.center(), gpui::Modifiers::none());
+        rig.frames(2);
+        let is_open = |rig: &mut CardRig| {
+            rig.transcript
+                .read_with(&rig.visual, |t, _| t.topics.open_summaries.contains("c1"))
+        };
+        assert!(is_open(&mut rig), "a click unfolds the card");
+        assert!(rig.visual.debug_bounds("topic-abstract-c1").is_none());
+        let drawn = rig
+            .visual
+            .debug_bounds("topic-summary-c1")
+            .expect("opened: the summary, as markdown");
+        // Four blocks (a paragraph, a heading, a list of two) stand taller
+        // than the two lines the abstract had.
+        assert!(
+            drawn.size.height > abstract_.size.height + px(30.0),
+            "{drawn:?} vs {abstract_:?}"
+        );
+        let parsed = rig.transcript.read_with(&rig.visual, |t, _| {
+            t.topics
+                .summary_trees
+                .get("c1")
+                .map(|(_, tree)| tree.blocks.len())
+        });
+        assert_eq!(parsed, Some(3), "paragraph, heading, list");
+        // The link is the summary's first word.
+        let on_link = drawn.origin + gpui::point(px(12.0), px(9.0));
+        rig.visual.simulate_click(on_link, gpui::Modifiers::none());
+        rig.frames(2);
+        assert_eq!(*opened.borrow(), vec!["https://example.com/r".to_string()]);
+        assert!(is_open(&mut rig), "a link doesn't fold the card");
+        // Anywhere else on it, a click still folds it.
+        let below = rig.visual.debug_bounds("topic-header-c1").unwrap().center();
+        rig.visual.simulate_click(below, gpui::Modifiers::none());
+        rig.frames(2);
+        assert!(!is_open(&mut rig), "the card's own click folds it");
     }
 
     /// The vector's `labels` as the desktop shows them: the span and size in
