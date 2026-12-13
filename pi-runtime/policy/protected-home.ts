@@ -3,7 +3,7 @@
  * discovery never walks into them, on either walk (ripgrep or the walk without it, see
  * `discover.ts`): without consent their contents cannot be read anyway, and merely listing some of
  * them asks the owner for consent or blocks in the kernel until they answer (the bash hang of
- * docs/development/agy-round-4.md). Owner decision 2026-12-12; sources and what was checked on a
+ * docs/development/scan-and-todo.md). Owner decision 2026-12-12; sources and what was checked on a
  * Mac in docs/development/scan-and-todo.md.
  *
  * Each row is one folder, relative to the home directory. `service` names the TCC service that

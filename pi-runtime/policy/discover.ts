@@ -265,7 +265,7 @@ export async function listMatching(globs: readonly string[], roots: readonly str
  * `signal`: what was found so far). Asynchronous on purpose: a directory whose listing blocks in
  * the kernel (macOS privacy consent for ~/Library's protected folders, a stalled mount) must not
  * freeze the process. The synchronous walk it replaces froze the agy driver's event loop for
- * good on a fresh agent dir with no ripgrep (live agy-round4, docs/development/agy-round-4.md).
+ * good on a fresh agent dir with no ripgrep (live agy-round4, docs/development/scan-and-todo.md).
  *
  * Breadth-first, with WALK_PARALLEL listings in flight: one listing that blocks (a consent prompt
  * nobody answers for Desktop or Documents) holds one slot until the timeout, not the walk, and
