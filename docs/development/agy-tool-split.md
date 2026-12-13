@@ -137,11 +137,11 @@ stopped 14:12 UTC (`dev-instance.sh stop all`, `launchctl bootout`, mock stopped
 
 | Shot | What it shows | Status |
 |---|---|---|
-| [s2-turn1.png](agy-tool-split/s2-turn1.png) | The agy chat (agy mark on the tab) mid-turn: "Ran 1 command · edited 1 file · read 1 file · updated todos" and **Pi's own permission card** for Cypher's bash: "Data leaves this machine — Run `git push origin main` outside the sandbox", the agent's purpose, "Allow for this task would allow `git push …`", Deny / Deny and stop / Allow for this task | **seen** |
-| [s3-after-deny.png](agy-tool-split/s3-after-deny.png) | After clicking Deny: the turn goes on and the model reports the library's reason ("The user denied running this outside the sandbox …"); composer shows Gemini 4 Hydrogen · Low | **seen** |
-| [s4-group-open.png](agy-tool-split/s4-group-open.png) | The turn's rows: `Todo 2/3 done` (update_steps, no card), `Read …/notes.txt` ✓ and `Write …/check.txt` ✓ (**no card for in-project read/write**), `Run git push origin main — Denied` (Cypher's bash as an exec row) | **seen** |
-| [s5-turn2.png](agy-tool-split/s5-turn2.png) | Subagent + schedule request: the model called **`mcp_cypher_subagent`** (agent actor), a child chat started on Pi and its error came back as the tool's result; for the reminder it called no tool and said `schedule` is turned off in Cypher, pointing at the goal tools | **seen** (schedule steered); child answer **not seen** |
-| [s6-turn3.png](agy-tool-split/s6-turn3.png) | Third try with the mock served as a reasoning-capable model: the child again failed in Pi's setup | child answer **not seen** |
+| s2-turn1.png | The agy chat (agy mark on the tab) mid-turn: "Ran 1 command · edited 1 file · read 1 file · updated todos" and **Pi's own permission card** for Cypher's bash: "Data leaves this machine — Run `git push origin main` outside the sandbox", the agent's purpose, "Allow for this task would allow `git push …`", Deny / Deny and stop / Allow for this task | **seen** |
+| s3-after-deny.png | After clicking Deny: the turn goes on and the model reports the library's reason ("The user denied running this outside the sandbox …"); composer shows Gemini 4 Hydrogen · Low | **seen** |
+| s4-group-open.png | The turn's rows: `Todo 2/3 done` (update_steps, no card), `Read …/notes.txt` ✓ and `Write …/check.txt` ✓ (**no card for in-project read/write**), `Run git push origin main — Denied` (Cypher's bash as an exec row) | **seen** |
+| s5-turn2.png | Subagent + schedule request: the model called **`mcp_cypher_subagent`** (agent actor), a child chat started on Pi and its error came back as the tool's result; for the reminder it called no tool and said `schedule` is turned off in Cypher, pointing at the goal tools | **seen** (schedule steered); child answer **not seen** |
+| s6-turn3.png | Third try with the mock served as a reasoning-capable model: the child again failed in Pi's setup | child answer **not seen** |
 
 Why the child's answer was not seen (rig, not the split): the bundled `actor` profile asks for `thinking: max`, and
 Pi's harness refuses a child whose model cannot run that level (`pi selected thinking level off/high instead of

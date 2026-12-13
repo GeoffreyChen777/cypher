@@ -43,7 +43,7 @@ failed(deinit) }` at close).
 load. CI's 2 of 2 on the branch (while main's last iOS runs passed: 49088584249, 48890858140, 48839954235, …) is
 therefore not explained by the branch's code; at ~5 % per run under load, two failures in a row would need a
 loaded runner (the CI log shows this test's push and pop taking seconds). F3-2 in
-`cypher/no-flakes:docs/development/flaky-tests.md` counts 4 earlier CI failures of this test on main-line runs
+The flaky-test census on the unmerged `cypher/no-flakes` branch counts 4 earlier CI failures of this test on main-line runs
 (2026-11-21 → 12-05). This is that flake, unchanged. So, per the brief, its root is fixed anyway.
 
 ## Bisect: nothing to bisect
