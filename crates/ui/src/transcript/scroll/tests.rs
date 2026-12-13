@@ -608,3 +608,127 @@ fn a_tall_card_after_switching_to_a_short_chat_leaves_the_prompt_visible(
         );
     }
 }
+
+/// A20 (round 7): a card that appears under a reservation moves its height
+/// from the reservation's runway into the bottom clearance, so the content's
+/// end stays where it was. Before, the clearance grew the last row's pad
+/// while the runway's shrink floor (the view sat at the end) kept the
+/// runway, so the end moved down by the card's height and a view that
+/// followed the end (a fresh tab's, pinned to the bottom) was parked in
+/// blank runway with the history and the prompt above it.
+#[gpui::test]
+fn a_card_under_a_reservation_leaves_the_content_end_in_place(cx: &mut gpui::TestAppContext) {
+    for (land_first, clearance) in [(true, 300.0), (false, 300.0), (true, 160.0)] {
+        let mut entries = history(6);
+        let mut rig = Rig::new(cx, entries.clone());
+        rig.own_send(&mut entries, "sent");
+        if land_first {
+            rig.land_hold();
+        } else {
+            rig.frames(3);
+        }
+        let end = |rig: &mut Rig| {
+            rig.transcript.read_with(&rig.visual, |t, _| {
+                let runway = t.own_turn.as_ref().map_or(0.0, |a| a.runway);
+                (
+                    f32::from(t.list.max_offset_for_scrollbar().y),
+                    runway,
+                    t.own_turn.is_some(),
+                )
+            })
+        };
+        let (before, runway_before, reserved) = end(&mut rig);
+        assert!(
+            reserved && runway_before > clearance,
+            "a reservation to give from"
+        );
+        rig.transcript.update(&mut rig.visual, |t, cx| {
+            t.set_bottom_clearance(clearance, cx)
+        });
+        rig.frames(6);
+        let (after, runway_after, _) = end(&mut rig);
+        assert!(
+            (after - before).abs() <= 2.0,
+            "the end moved {}px under a {clearance}px card (landed first: {land_first}; runway {runway_before} -> {runway_after})",
+            after - before
+        );
+        // And back when the card goes: the runway takes the room again.
+        rig.transcript
+            .update(&mut rig.visual, |t, cx| t.set_bottom_clearance(0.0, cx));
+        rig.frames(6);
+        let (back, _, _) = end(&mut rig);
+        assert!(
+            (back - before).abs() <= 2.0,
+            "the end moved {}px when the card left",
+            back - before
+        );
+    }
+}
+
+/// A20 probe (round 7): the tab's column changes size between the send and
+/// the card (a freshly focused tab's first layouts, a window that came up
+/// at another size). The prompt must stay above the card.
+#[gpui::test]
+fn a_card_after_the_column_resized_under_a_held_prompt_leaves_it_visible(
+    cx: &mut gpui::TestAppContext,
+) {
+    for (height, clearance) in [(700.0, 300.0), (500.0, 300.0), (760.0, 420.0)] {
+        let mut entries = history(6);
+        let mut rig = Rig::new(cx, entries.clone());
+        rig.own_send(&mut entries, "sent");
+        rig.frames(1);
+        rig.visual
+            .simulate_resize(gpui::size(px(800.0), px(height)));
+        rig.transcript.update(&mut rig.visual, |t, cx| {
+            t.set_viewport_size(800.0, height, cx)
+        });
+        rig.land_hold();
+        rig.transcript.update(&mut rig.visual, |t, cx| {
+            t.set_bottom_clearance(clearance, cx)
+        });
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(16));
+            rig.frames(1);
+        }
+        let visible = rig.visible_above_clearance(clearance);
+        assert!(
+            visible.iter().any(|id| id.starts_with("sent")),
+            "the prompt is not above a {clearance}px card in a {height}px column: visible {visible:?}"
+        );
+    }
+}
+
+/// A20 probe (round 7): the hold released with its runway kept (rail
+/// navigation, a focus that scrolls), the view sent back to the bottom,
+/// then the card.
+#[gpui::test]
+fn a_card_under_a_released_reservation_at_the_bottom_leaves_content_visible(
+    cx: &mut gpui::TestAppContext,
+) {
+    for clearance in [300.0, 420.0] {
+        let mut entries = history(6);
+        let mut rig = Rig::new(cx, entries.clone());
+        rig.own_send(&mut entries, "sent");
+        rig.land_hold();
+        rig.transcript.update(&mut rig.visual, |t, cx| {
+            t.set_scroll_task(gpui::Task::ready(()));
+            t.jump_to_bottom(cx);
+        });
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(16));
+            rig.frames(1);
+        }
+        rig.transcript.update(&mut rig.visual, |t, cx| {
+            t.set_bottom_clearance(clearance, cx)
+        });
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(16));
+            rig.frames(1);
+        }
+        let visible = rig.visible_above_clearance(clearance);
+        assert!(
+            visible.iter().any(|id| id.starts_with("sent")),
+            "the prompt is not above a {clearance}px card: visible {visible:?}"
+        );
+    }
+}
