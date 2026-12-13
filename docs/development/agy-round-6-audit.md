@@ -149,18 +149,18 @@ Session model: `PI_MODEL=claude-opus-5-5`. Branch `cypher/agy-round-6`, from `51
 | A18 | — | — | — | left as is (owner decision, below). |
 | doc links | `b295031a` | `python3 scripts/tests/check-doc-links.py` | failed on 2 citations before, "verified" after | fixed: the merge report names the two foreign docs without backticked paths. |
 
-### Gates (HEAD `e3cc4627` unless noted)
+### Gates (HEAD `c1d6917b` unless noted)
 
 | gate | result |
 |---|---|
 | `cargo fmt --all --check` | clean |
-| `cargo clippy --workspace --all-targets --locked -- -D warnings` | clean (at `8c16d983`; later commits are Swift only) |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | clean (re-run at `c1d6917b`) |
 | `cargo clippy -p cypher-ui -p cypher --features cypher/dev-capture -D warnings` | clean |
 | CI headless clippy (`--no-default-features`, the 14 packages, `--all-targets`) | clean |
 | `cargo test -p cypher-proto -p cypher-doc -p cypher-harness` | 628 passed, 0 failed |
 | `cargo test -p cypher-engine --lib` | 567 passed, 0 failed, 2 ignored |
 | cypher-engine `it` (`target/debug/deps/it-bc910f54f9e9cca6`, run from `crates/engine`, outside the sandbox for openpty; `CYPHER_ENGINE_SOCKET` emptied, `PI_*` vars inherited) | 453 passed, 0 failed, 5 ignored, 71.6 s |
-| `cargo test -p cypher-ui --lib` | 1387 passed, 0 failed, 1 ignored (at `e8bad409`; `8c16d983` only names a type) |
+| `cargo test -p cypher-ui --lib` | 1390 passed, 0 failed, 1 ignored (at `c1d6917b`, incl. the A20 probes and the status vector) |
 | iOS `CypherTests`, one full run, simulator `agy-round6-audit` `DA0A00D4-…` (Xcode 27.2) | 942 tests, 6 skipped, 0 failures (at `e8bad409`; `e3cc4627`'s one-line wrap was compiled later by the targeted `AntigravitySettingsTests` run, 4/4) |
 | `xcrun swift-format lint --strict` over Cypher, CypherTests, CypherUITests | clean |
 | `python3 scripts/tests/check-doc-links.py` | verified |
