@@ -138,7 +138,7 @@ fails.
 | …those two groups rerun outside the sandbox | 26 passed, 0 failed |
 | …`turns::antigravity` + `refused_start` + `steer_ledger` | 15/15 |
 | cypher-ui | 1369 passed, 0 failed, 1 ignored |
-| iOS `CypherTests` on `agy-ios-3b` | 899 run, 3 skipped, **1 failed**: `NavigationChromeTests.testSessionTitlesStayOutOfBackButtonGroupAcrossAnimatedPushAndPop` ("Timed out waiting for the navigation to settle", in the cold full run); rerun alone: 2/0. Not touched by this step, not in `docs/development/flaky-tests.md`, not fixed here. AntigravityTests 8/8. |
+| iOS `CypherTests` on `agy-ios-3b` | 899 run, 3 skipped, **1 failed**: `NavigationChromeTests.testSessionTitlesStayOutOfBackButtonGroupAcrossAnimatedPushAndPop` ("Timed out waiting for the navigation to settle", in the cold full run); rerun alone: 2/0. Not touched by this step, not in the flaky-test census (`flaky-tests.md`, on the `cypher/no-flakes` branch, not on this one), not fixed here. AntigravityTests 8/8. |
 
 Logs: `target/agy3-it.log`, `target/agy3-it-outside.log`, `target/ios-agy3-test.log`, `target/ios-agy3-nav.log`.
 

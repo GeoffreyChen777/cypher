@@ -35,6 +35,7 @@ FOREIGN_CITATIONS = {
     ("crates/ui/src/files/tree.rs", "docs/a.md"),  # test fixture
     ("crates/engine/src/git/workspace_files/tests.rs", "docs/readme.md"),  # test fixture
     ("apps/ios/Cypher/Development/DemoDataset.swift", "docs/chat2-sync.md"),  # demo content
+    ("scripts/agy-probe/tool-split/README.md", "docs/notes.md"),  # the probe's template repo
 }
 
 

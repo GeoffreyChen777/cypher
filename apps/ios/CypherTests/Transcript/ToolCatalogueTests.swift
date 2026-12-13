@@ -120,7 +120,11 @@ final class ToolCatalogueTests: XCTestCase {
         XCTAssertEqual(mcp.chipDetail, "github")
         XCTAssertEqual(mcp.chipSymbol, "server.rack")
         let todo = RenderToolCall(
-            tag: "todo", fields: ["items": [["text": "Read", "done": true] as [String: AnyHashable], ["text": "Fix", "done": false]] as [AnyHashable]])
+            tag: "todo",
+            fields: [
+                "items": [["text": "Read", "done": true] as [String: AnyHashable], ["text": "Fix", "done": false]]
+                    as [AnyHashable]
+            ])
         XCTAssertEqual(todo.chipLabel, "Tasks")
         XCTAssertEqual(todo.chipDetail, "1/2 done")
     }
