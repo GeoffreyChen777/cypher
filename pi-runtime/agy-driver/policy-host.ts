@@ -124,6 +124,9 @@ export const AGY_POLICY_TOOLS: Record<string, AgyPolicyRow> = {
   run_command: { as: "deny", reason: AGY_POINTERS.shell },
   command_status: { as: "deny", reason: AGY_POINTERS.shell },
   send_command_input: { as: "deny", reason: AGY_POINTERS.shell },
+  // What it reads is not known (a terminal agy's own run_command opened, which is off): denied with
+  // the shell pointer rather than a card on every call (owner's recommendation, round 6 A7).
+  read_terminal: { as: "deny", reason: AGY_POINTERS.shell },
   manage_task: { as: "deny", reason: AGY_POINTERS.task },
   invoke_subagent: { as: "deny", reason: AGY_POINTERS.subagent },
   define_subagent: { as: "deny", reason: AGY_POINTERS.subagent },

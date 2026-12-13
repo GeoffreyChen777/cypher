@@ -2720,8 +2720,8 @@
         "kind": "unknown",
         "name": "read_terminal"
       },
-      "policy": "ask",
-      "seen": "name only: what it reads is not known, so the owner decides (fail closed)"
+      "policy": "deny",
+      "seen": "name only: what it reads is not known; agy's own terminals (run_command) are off, so it is denied with the shell pointer"
     },
     {
       "tool": "update_steps",
