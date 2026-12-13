@@ -61,6 +61,8 @@ A7, A8, A9, A10, A11, A13), **P3: 10** (A5, A12, A14, A15, A16, A17, A18, A19, A
 - `ask_question` → the Question card with 1–2 / esc. The answer reached the model.
 - A background subagent by default, "1 running" pill, and its result delivered into the parent as a new turn (`13-subagent-rows.png`).
 - `/compact` → "Context compacted".
+- Cypher's memory tool on agy: "Updated memory" chip, saved to `MEMORY.md` in 10 s (live, 11:54).
+- Deny on a card: agy's call fails with the reason, and the model stops and asks (`22-after-deny.png`).
 - A model switch mid-chat, agy → Claude → agy, with context carried both ways and a one-line notice each time
   ("Continued on Claude Code / on Antigravity from the earlier conversation", `15-back-to-agy.png`).
 - agy's 180 s cut is handled cleanly (the call is abandoned, the turn goes on, no hung chip).
@@ -74,7 +76,7 @@ A7, A8, A9, A10, A11, A13), **P3: 10** (A5, A12, A14, A15, A16, A17, A18, A19, A
   plugin was a hard rule. A dev-only override for detection would make these testable.
 - **Resume after an app/engine restart**: not run. Stopping my UI/engine needs a process kill outside the sandbox,
   and the unattended rules ruled out approval-bound steps at the end of the window.
-- **Attachments/images, memory, a workspace thread on agy, filtered-network mode, "Allow for this chat" / Deny and stop on a card**:
+- **Attachments/images, a workspace thread on agy, filtered-network mode, "Allow for this chat" / Deny and stop on a card**:
   not reached in the time box. A1 means the escalation card never appeared at all. Deny on a sensitive-read card was tested (A21).
 - A3 recurs only on the first compile: every later `permissions.compile` took 0.07–0.10 s, including after the 10-min
   index age (11:38), so the refresh then runs in the background.
