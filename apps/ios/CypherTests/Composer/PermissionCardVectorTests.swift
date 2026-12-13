@@ -45,7 +45,8 @@ final class PermissionCardVectorTests: XCTestCase {
                 let shown = PermissionCardModel(card, lang: lang).lines
                 let want = PermissionCardModel.Lines(
                     heading: expect["heading"] as? String,
-                    risk: try XCTUnwrap(expect["risk"] as? String), tone: try XCTUnwrap(expect["tone"] as? String),
+                    category: try XCTUnwrap(expect["category"] as? String),
+                    header: try XCTUnwrap(expect["header"] as? String), tone: try XCTUnwrap(expect["tone"] as? String),
                     title: try XCTUnwrap(expect["title"] as? String),
                     relation: try XCTUnwrap(expect["relation"] as? [String]),
                     why: try XCTUnwrap(expect["why"] as? String),
@@ -67,7 +68,7 @@ final class PermissionCardVectorTests: XCTestCase {
             XCTAssertEqual(
                 PermissionRequest.shownOptions(prompt.options).map(\.label).sorted(), prompt.options.sorted(), name)
         }
-        XCTAssertEqual(rendered, 28, "fourteen card rows, two languages each")
+        XCTAssertEqual(rendered, 30, "fifteen card rows, two languages each")
     }
 
     /// The formal layout's rows split into label and value, as the desktop's
@@ -78,19 +79,64 @@ final class PermissionCardVectorTests: XCTestCase {
         var card = try XCTUnwrap(try question(row).permission?.card)
         let model = PermissionCardModel(card, lang: "en")
         XCTAssertTrue(model.formal)
-        XCTAssertEqual(model.header, "● Permission request · Data leaves this machine")
+        XCTAssertEqual(model.header, "Permission request · Data leaves this machine")
+        // The tone is the header's icon and nothing else: a floor case's
+        // warning triangle, an ordinary card's shield.
+        XCTAssertEqual(model.tone, .warning)
+        XCTAssertEqual(model.tone.icon, .dangerTriangle)
+        XCTAssertEqual(PermissionCardModel.Tone.neutral.icon, .shieldCheck)
         XCTAssertEqual(
             model.relation.map { PermissionCardModel.field($0).label },
             ["Requested by", "Target", "Purpose", "Effect", "Reversibility"])
         XCTAssertEqual(PermissionCardModel.field(PermissionCardModel(card, lang: "zh").relation[0]).label, "请求方")
-        XCTAssertEqual(PermissionCardModel(card, lang: "zh").header, "● 权限请求 · 数据离开本机")
+        XCTAssertEqual(PermissionCardModel(card, lang: "zh").header, "权限请求 · 数据离开本机")
         card.text.en.heading = nil
         card.text.en.bodyLabel = nil
         card.text.en.more = []
         let earlier = PermissionCardModel(card, lang: "en")
         XCTAssertFalse(earlier.formal)
-        XCTAssertEqual(earlier.header, earlier.risk)
+        XCTAssertEqual(earlier.header, earlier.category)
         XCTAssertNil(PermissionCardModel.field([.init(text: "x", style: .plain)]).label)
+    }
+
+    /// One tone rule for the card header and the Needs you item
+    /// (permission-card-3b): every row's card reads as its `tone`, the
+    /// Needs you card of a permission prompt draws that icon, and a session
+    /// row's ask carries it (`SessionAsk.tone`, as the engine writes it).
+    func testTheNeedsYouGlyphFollowsTheCardHeadersToneRule() throws {
+        for row in try cases() {
+            let name = try XCTUnwrap(row["name"] as? String)
+            let prompt = try question(row)
+            guard let card = prompt.permission?.card else {
+                XCTAssertEqual(AskingCard.permissionTone(prompt), .neutral, "\(name): no card, neutral")
+                continue
+            }
+            let lines = try XCTUnwrap(row["lines"] as? [String: [String: Any]])
+            let want = try XCTUnwrap(lines["en"]?["tone"] as? String)
+            XCTAssertEqual(PermissionCardModel.Tone(card).rawValue, want, name)
+            XCTAssertEqual(AskingCard.permissionTone(prompt), PermissionCardModel(card).tone, name)
+        }
+        func ask(_ json: String) throws -> PermissionCardModel.Tone? {
+            PermissionCardModel.Tone(try XCTUnwrap(SessionAsk(try jsonFixture(json))))
+        }
+        XCTAssertEqual(try ask(#"{"requestId":"r","askedAt":1,"permission":"escalate","tone":"warning"}"#), .warning)
+        XCTAssertEqual(try ask(#"{"requestId":"r","askedAt":1,"permission":"escalate","tone":"neutral"}"#), .neutral)
+        XCTAssertEqual(
+            try ask(#"{"requestId":"r","askedAt":1,"permission":"escalate"}"#), .neutral, "an engine before the tone")
+        XCTAssertEqual(
+            try ask(#"{"requestId":"r","askedAt":1,"permission":"escalate","tone":"critical"}"#), .neutral,
+            "a newer tone reads as neutral")
+        XCTAssertNil(try ask(#"{"requestId":"r","askedAt":1}"#), "a question")
+        XCTAssertNil(
+            try ask(#"{"requestId":"goal:g","askedAt":1,"goal":{"goalId":"g","objective":"o"}}"#), "a blocked goal")
+    }
+
+    /// The header never names who asks (permission-card-3b): a subagent's
+    /// request reads "Permission request · <category>" like any other.
+    func testTheHeaderNeverNamesTheAgent() {
+        let text = PermissionCardModel.headerText(
+            heading: "Permission request", category: "Publish", font: { Theme.sans(13, weight: $0) })
+        XCTAssertEqual(String(text.characters), "Permission request · Publish")
     }
 
     func testAMissingLanguageFallsBackToEnglish() throws {
@@ -100,7 +146,7 @@ final class PermissionCardVectorTests: XCTestCase {
         card.lang = "zh"
         XCTAssertEqual(PermissionCardModel(card), PermissionCardModel(card, lang: "en"))
         card.lang = "fr"
-        XCTAssertEqual(PermissionCardModel(card).risk, "● " + card.text.en.risk)
+        XCTAssertEqual(PermissionCardModel(card).category, card.text.en.risk)
     }
 
     /// The row without a card renders as today: `PermissionRequest` over

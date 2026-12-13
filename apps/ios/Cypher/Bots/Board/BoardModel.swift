@@ -87,6 +87,9 @@ struct BoardNeedRow: Identifiable, Equatable {
     var askingChatId: String? = nil
     /// Its question waits for its device, which is offline.
     var waiting = false
+    /// A permission prompt's tone (the card header's rule): the row and its
+    /// card draw the header's icon in neutral ink instead of `symbol`.
+    var tone: PermissionCardModel.Tone? = nil
 
     var id: String { item.id }
 
@@ -536,14 +539,17 @@ extension WorkspaceData {
             let question = planQuestion(chatId)
             let waiting = question?.offline == true
             // What the asker waits on: a question, or its blocked goal.
-            let goal = sessions[question?.chatId ?? chatId]?.asking?.goal != nil
+            let ask = sessions[question?.chatId ?? chatId]?.asking
+            let goal = ask?.goal != nil
             let state = waiting ? BoardNeedRow.waitingForDevice : goal ? "Goal blocked" : "Asking"
             let title = singleLine(chat.displayTitle)
             return BoardNeedRow(
                 item: item, symbol: goal ? "flag" : "questionmark.circle", title: title,
                 sub: project.map { "\(state) · in \($0)" } ?? state, at: chat.lastMessageAt,
                 source: askingSource(chat, title: title, project: project),
-                askingChatId: question?.chatId ?? chatId, waiting: waiting)
+                askingChatId: question?.chatId ?? chatId, waiting: waiting,
+                // A permission prompt: its card header's icon, neutral ink.
+                tone: ask.flatMap { PermissionCardModel.Tone($0) })
         case .review(let id):
             guard let exchange = exchange(id: id) else { return nil }
             let peer = connection(id: exchange.connectionId)?.peer.name ?? "a connected workspace"

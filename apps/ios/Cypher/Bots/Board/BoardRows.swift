@@ -72,6 +72,23 @@ extension BoardRow where Extra == EmptyView {
     }
 }
 
+/// A Needs you item's glyph: a permission request's card header icon in
+/// neutral ink (by the shared tone rule, needs.rs `NeedItem::ink`), every
+/// other item's symbol in the board's amber.
+struct NeedGlyph: View {
+    let row: BoardNeedRow
+
+    var body: some View {
+        if let tone = row.tone {
+            LineIconView(tone.icon, size: 15, color: Theme.textMuted)
+                .accessibilityHidden(true)
+                .accessibilityIdentifier("need-glyph-\(tone.rawValue)")
+        } else {
+            BoardGlyph(symbol: row.symbol, color: Theme.warning)
+        }
+    }
+}
+
 /// A row's glyph mark.
 struct BoardGlyph: View {
     let symbol: String
@@ -144,7 +161,7 @@ struct NeedRowView: View {
         let ago = row.at.map { BotTime.ago($0) }
         let sub = timeInSub ? [ago ?? "", row.sub].filter { !$0.isEmpty }.joined(separator: " · ") : row.sub
         BoardRow(title: row.title, sub: sub, trailing: timeInSub ? nil : ago, titleLines: titleLines) {
-            BoardGlyph(symbol: row.symbol, color: Theme.warning)
+            NeedGlyph(row: row)
         }
     }
 }

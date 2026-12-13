@@ -197,6 +197,7 @@ fn asking_row() -> cypher_proto::Session {
             request_id: REQUEST.into(),
             asked_at: 2,
             permission: Some(PermissionPromptKind::Escalate),
+            tone: None,
             asked_by: None,
             from_chat_id: None,
             goal: None,

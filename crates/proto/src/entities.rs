@@ -541,6 +541,16 @@ pub struct SessionAsk {
     /// What a permission prompt asks to do; `None` for a question.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<crate::PermissionPromptKind>,
+    /// A permission prompt's tone ([`crate::PermissionPrompt::tone`], the
+    /// card header's rule): the icon Needs you draws for the item, a shield
+    /// or a warning triangle in neutral ink. `None` for a question, and on
+    /// a row from an engine before it (read as neutral).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::agent::lenient_tone"
+    )]
+    pub tone: Option<crate::PermissionTone>,
     /// The subagent that asked, when the question was forwarded from one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked_by: Option<String>,
@@ -585,6 +595,7 @@ impl SessionAsk {
             request_id: format!("{GOAL_ASK_PREFIX}{}", goal.id),
             asked_at: goal.updated_at,
             permission: None,
+            tone: None,
             asked_by: None,
             from_chat_id: None,
             goal: Some(GoalAsk {

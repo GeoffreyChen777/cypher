@@ -20,6 +20,7 @@
 import { answeredByConsent, CONCERNS } from "./judge.ts";
 import type { Concern } from "./judge.ts";
 import { globToRegExp } from "./glob.ts";
+import { isScratchFolder } from "./scratch.ts";
 
 /** The card's payload (§3). Strings, not enums, on the wire: an older client accepts a newer value. */
 export interface PermissionCard {
@@ -129,6 +130,11 @@ export interface CardFacts {
   step?: string;
   owner?: { words: { text: string; source: string }[]; checked: boolean; consent: { quote: string; source: string } | null };
   lasting?: CardLasting;
+  /**
+   * The project is a quick chat's scratch folder (scratch.ts): a `project` scope reads "in this chat", as the
+   * option does ("Always in this chat"). Facts only, never on the wire.
+   */
+  projectIsChat?: boolean;
   /** The floor holds it on every call: no kept option is ever used (§5.4). */
   asksEveryCall?: boolean;
   /** Why only this run can be approved (core.ts `onceOnly`). */
@@ -776,6 +782,8 @@ function targetField(x: Ctx, lang: Lang): Segment[] {
   if (host) return [c(host.value), sep, t(lang === "en" ? "network host" : "网络主机")];
   const program = programOf(facts) ?? facts.tool;
   const dir = workDir(facts);
+  // A quick chat's scratch folder is named by its chat id: say whose folder it is instead.
+  if (dir && isScratchFolder(dir)) return [c(program), t(CHAT_FOLDER[lang])];
   const cwd = dir ? baseName(dir) : undefined;
   return cwd ? [c(program), t(lang === "en" ? ` in ${cwd}/` : `，位于 ${cwd}/`)] : [c(program)];
 }
@@ -847,6 +855,12 @@ const SCOPES: Readonly<Record<CardLasting["scope"], Words>> = {
   always: { en: "everywhere, from now on", zh: "此后在所有位置" },
 };
 
+/** A `project` scope when the project is a quick chat's scratch folder (`projectIsChat`). */
+const CHAT_PROJECT: Words = { en: "in this chat", zh: "在本聊天内" };
+
+/** Where a bare command runs when that is a quick chat's scratch folder (the Target field). */
+const CHAT_FOLDER: Words = { en: " in this chat's folder", zh: "，位于本聊天的文件夹" };
+
 const NOT_OFFERED: Words = { en: "Not offered", zh: "不提供" };
 const EVERY_CALL: Words = { en: "Not offered (this request is confirmed every time)", zh: "不提供（此类请求每次都须确认）" };
 
@@ -856,9 +870,10 @@ function lastingRow(facts: CardFacts, lang: Lang): Segment[] {
   if (!lasting || lasting.patterns.length === 0) return [t(NOT_OFFERED[lang])];
   const more = lasting.patterns.length - 1;
   const extra = more > 0 ? (lang === "en" ? ` and ${more} more` : ` 等 ${lasting.patterns.length} 条`) : "";
+  const scope = lasting.scope === "project" && facts.projectIsChat ? CHAT_PROJECT : SCOPES[lasting.scope];
   return lang === "en"
-    ? [t(`“${lasting.option}” allows `), c(capped(lasting.patterns[0], 60)), t(`${extra} ${SCOPES[lasting.scope].en}`)]
-    : [t(`选择“${lasting.option}”将${SCOPES[lasting.scope].zh}允许 `), c(capped(lasting.patterns[0], 60)), t(extra)];
+    ? [t(`“${lasting.option}” allows `), c(capped(lasting.patterns[0], 60)), t(`${extra} ${scope.en}`)]
+    : [t(`选择“${lasting.option}”将${scope.zh}允许 `), c(capped(lasting.patterns[0], 60)), t(extra)];
 }
 
 /** The language the owner writes in (§5.6): Chinese when their latest words have at least two Han characters and more than Latin words. */

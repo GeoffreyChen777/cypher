@@ -28,6 +28,8 @@ const OPTION_SETS = [
   ["Run once", "Deny", "Deny and stop"],
   ["Allow for this task", "Deny", "Deny and stop"],
   ["Always in cypher", "Once", "Deny", "Deny and stop"],
+  // A Quick chat's project is its scratch folder (policy/scratch.ts): the same set, named "this chat".
+  ["Always in this chat", "Once", "Deny", "Deny and stop"],
   ["Allow once", "Allow for this chat", "Deny", "Deny and stop"],
   ["Allow once", "Allow for this chat", "Always allow", "Deny", "Deny and stop"],
   ["Allow for this command", "Allow for this chat", "Always allow", "Deny", "Deny and stop"],
@@ -108,9 +110,12 @@ test("permission-card vectors: every row is well formed", () => {
       const all = [text.title, ...text.relation, text.why, ...text.more].map(flatten).join("\n");
       for (const phrase of ["为了", "允许后", "it wants to", "you decide", "由你决定", "so you decide"]) assert.ok(!all.includes(phrase), `${where}: no "${phrase}"`);
       const lines = row.lines[lang];
+      // The header is one line, "<heading> · <category>" (permission-card-3): no dot, no coloured text; the
+      // tone only picks the header icon.
       const want = {
         heading: text.heading,
-        risk: `● ${text.risk}`,
+        category: text.risk,
+        header: `${text.heading} · ${text.risk}`,
         tone: card.floor ? "warning" : "neutral",
         title: flatten(text.title),
         relation: text.relation.map(flatten),

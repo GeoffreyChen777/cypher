@@ -187,6 +187,13 @@ final class BoardModelTests: XCTestCase {
                 $0.item == .asking(chatId: DemoDataset.needsPermissionChatId, workId: DemoDataset.needsPermissionWorkId)
             })
         XCTAssertEqual(asking.source, "Update the webapp's dependencies › Update the webapp's lockfile")
+        // A permission prompt's glyph: its card header's icon by the row's
+        // tone (a floor case: the triangle), in neutral ink (permission-card-3b).
+        XCTAssertEqual(asking.tone, .warning)
+        XCTAssertEqual(asking.tone?.icon, .dangerTriangle)
+        XCTAssertNil(
+            rows.first { $0.item == .asking(chatId: "chat-atlas-routine-standup", workId: nil) }?.tone,
+            "a question keeps the amber question mark")
         let request = try XCTUnwrap(demo.sessionStore(for: DemoDataset.needsPermissionChatId).openInputRequest)
         let question = try XCTUnwrap(request.questions.first)
         let permission = try XCTUnwrap(PermissionRequest(question), "the session asks a permission prompt")
@@ -202,6 +209,7 @@ final class BoardModelTests: XCTestCase {
                 $0.item == .asking(chatId: DemoDataset.needsGoalChatId, workId: DemoDataset.needsGoalWorkId)
             })
         XCTAssertEqual(goal.symbol, "flag")
+        XCTAssertNil(goal.tone)
         XCTAssertTrue(goal.sub.hasPrefix("Goal blocked"), goal.sub)
 
         let many = DemoDataset.standard()

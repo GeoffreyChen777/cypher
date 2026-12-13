@@ -687,6 +687,103 @@ impl PermissionCard {
             .map(|segment| segment.text.as_str())
             .collect()
     }
+
+    /// The card's tone: a floor row holds it, or not. The one rule behind
+    /// the card header's icon and the Needs you item's glyph
+    /// ([`SessionAsk::tone`](crate::SessionAsk::tone)); iOS reads the same
+    /// rule, both pinned by the vectors' `tone`.
+    pub fn tone(&self) -> PermissionTone {
+        if self.floor.is_some() {
+            PermissionTone::Warning
+        } else {
+            PermissionTone::Neutral
+        }
+    }
+
+    /// Name the subagent that asked in the card's "Requested by" field: the
+    /// engine does this once, where it forwards a child chat's request into
+    /// the chat the owner looks at, so every client shows it and no header
+    /// needs it (docs/development/permission-card-3b.md). The field is the
+    /// first row of the formal layout (`heading` set; it opens with its label
+    /// segment); the agent's name goes ahead of what the host said
+    /// (`actor · Pi · <model>`), in every language the card carries. An
+    /// earlier card (no heading) has no such field and is left as it is.
+    /// Idempotent.
+    pub fn name_requester(&mut self, agent: &str) {
+        let agent = agent.trim();
+        if agent.is_empty() {
+            return;
+        }
+        let named = format!("{agent} · ");
+        for text in std::iter::once(&mut self.text.en).chain(self.text.zh.as_mut()) {
+            if text.heading.is_none() {
+                continue;
+            }
+            let Some(row) = text.relation.first_mut() else {
+                continue;
+            };
+            if !row.first().is_some_and(|segment| segment.label) {
+                continue;
+            }
+            if row
+                .get(1)
+                .is_some_and(|segment| !segment.label && segment.text.starts_with(&named))
+            {
+                continue;
+            }
+            row.insert(
+                1,
+                CardSegment {
+                    text: named.clone(),
+                    code: false,
+                    label: false,
+                    mark: None,
+                },
+            );
+        }
+    }
+}
+
+impl PermissionPrompt {
+    /// The prompt's tone ([`PermissionCard::tone`]); a prompt without a card
+    /// (an earlier Runtime) is neutral.
+    pub fn tone(&self) -> PermissionTone {
+        self.card
+            .as_ref()
+            .map_or(PermissionTone::Neutral, PermissionCard::tone)
+    }
+}
+
+/// A permission request's tone (docs/development/permission-card-3.md): an
+/// ordinary request, or a floor case the policy never approves on its own.
+/// Clients show it only as an icon in neutral ink — a shield or a warning
+/// triangle — on the card's header and on the Needs you item for it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PermissionTone {
+    #[default]
+    Neutral,
+    Warning,
+}
+
+impl PermissionTone {
+    /// Its name on the wire and in the vectors (`neutral`, `warning`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Neutral => "neutral",
+            Self::Warning => "warning",
+        }
+    }
+}
+
+/// A tone that doesn't decode (a newer engine's) reads as none: the rest of
+/// the row still decodes.
+pub(crate) fn lenient_tone<'de, D>(deserializer: D) -> Result<Option<PermissionTone>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

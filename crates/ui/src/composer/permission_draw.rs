@@ -1,7 +1,9 @@
 //! Drawing a permission card's sections ([`super::permission_card::CardView`],
 //! docs/design/permission-card.md §6.1) on the desktop: the composer's card and
 //! the Needs you card draw the same pieces, at their own sizes. Neutral ink
-//! throughout; only a floor case's risk line takes the muted warning tone.
+//! throughout: the header is one line, "Permission request · <category>"
+//! (docs/development/permission-card-3.md), and a floor case differs only by
+//! its header icon, a warning triangle in the same ink as the shield.
 //! Code segments use the code face on inline code's neutral wash, labels are
 //! muted, and a marked span in the details gets the same wash, its kind in
 //! the tooltip.
@@ -14,55 +16,148 @@ use gpui::{
     TextRun, Window, div, prelude::*, px,
 };
 
-use super::permission_card::{CardTone, CardView, RISK_DOT, field_parts, mark_label};
+use super::permission_card::{CardTone, CardView, field_parts, mark_label};
 use crate::kit::theme::{MonoStyled, Theme};
 use crate::markdown::selection::SelectionScope;
 
-/// The sizes a surface draws a card at.
+/// The sizes and spacing a surface draws a card at: every gap on the card
+/// comes from here (iOS twin: `PermissionCardMetrics`).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CardSizes {
-    pub risk: f32,
+    /// The header line ("Permission request · <category>").
+    pub header: f32,
     pub title: f32,
     pub title_line: f32,
     pub body: f32,
+    /// The body's line height (about 1.55 of it).
     pub line: f32,
     pub code: f32,
     pub code_line: f32,
+    /// Between the field rows (and the rows inside the fold).
+    pub field_gap: f32,
+    /// Above the title: the room between the header and it.
+    pub title_above: f32,
+    /// Below the title, above the first field.
+    pub title_below: f32,
+    /// Above and below the thin rule over the required line.
+    pub rule_above: f32,
+    pub rule_below: f32,
+    /// Above the Details fold.
+    pub fold_above: f32,
+    /// Above the button row.
+    pub actions_above: f32,
 }
 
 /// The composer's card.
 pub(crate) const COMPOSER_SIZES: CardSizes = CardSizes {
-    risk: 12.0,
+    header: 12.5,
     title: 15.0,
-    title_line: 21.0,
+    title_line: 23.0,
     body: 13.0,
-    line: 18.0,
+    line: 20.0,
     code: 12.0,
-    code_line: 17.0,
+    code_line: 18.5,
+    field_gap: 9.0,
+    title_above: 11.0,
+    title_below: 13.0,
+    rule_above: 14.0,
+    rule_below: 11.0,
+    fold_above: 12.0,
+    actions_above: 15.0,
 };
 
-/// A Needs you card (a size smaller, like its other cards).
+/// A Needs you card (a size smaller, like its other cards; the same room).
 pub(crate) const NEEDS_SIZES: CardSizes = CardSizes {
-    risk: 11.5,
+    header: 11.5,
     title: 13.5,
-    title_line: 19.0,
+    title_line: 21.0,
     body: 12.0,
-    line: 17.0,
+    line: 18.5,
     code: 11.5,
-    code_line: 16.0,
+    code_line: 17.5,
+    field_gap: 9.0,
+    title_above: 11.0,
+    title_below: 13.0,
+    rule_above: 14.0,
+    rule_below: 11.0,
+    fold_above: 12.0,
+    actions_above: 15.0,
 };
+
+/// What the header says before the category where the card has no heading
+/// of its own (an earlier Runtime's card, or the plain-text request).
+pub(crate) const DEFAULT_HEADING: &str = "Permission request";
+
+/// The header's icon: the tone, in neutral ink — a shield, or a warning
+/// triangle where a floor row holds the request.
+pub(crate) fn tone_icon(tone: CardTone) -> &'static str {
+    match tone {
+        CardTone::Neutral => crate::kit::icons::SHIELD_CHECK,
+        CardTone::Warning => crate::kit::icons::DANGER_TRIANGLE,
+    }
+}
+
+/// The header's words as one text: "Permission request" in the muted header
+/// ink, a thin middle dot in a lighter ink, the category in the body ink and
+/// semibold. `category` is `None` for a request without a card. Never who
+/// asks: a subagent's request names it in the card's "Requested by" field
+/// only (docs/development/permission-card-3b.md).
+pub(crate) fn header_text(heading: &str, category: Option<&str>, theme: &Theme) -> StyledText {
+    let heading = heading.to_owned();
+    let run = |text: &str, color: Hsla, weight: FontWeight| {
+        let mut font = gpui::font(theme.font_sans.clone());
+        font.weight = weight;
+        TextRun {
+            len: text.len(),
+            font,
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+            font_size: None,
+        }
+    };
+    let mut text = heading.clone();
+    let mut runs = vec![run(&heading, theme.text_muted, FontWeight::MEDIUM)];
+    if let Some(category) = category.filter(|category| !category.is_empty()) {
+        const DOT: &str = " · ";
+        text.push_str(DOT);
+        text.push_str(category);
+        runs.push(run(DOT, theme.text_faint, FontWeight::NORMAL));
+        runs.push(run(category, theme.text, FontWeight::SEMIBOLD));
+    }
+    StyledText::new(text).with_runs(runs)
+}
+
+/// The header line for a surface without a header of its own (the Needs you
+/// card): the tone's icon, then [`header_text`].
+pub(crate) fn header_line(view: &CardView, sizes: CardSizes, theme: &Theme) -> gpui::Div {
+    let heading = view.heading.as_deref().unwrap_or(DEFAULT_HEADING);
+    div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(px(6.0))
+        .text_size(px(sizes.header))
+        .line_height(px(sizes.line))
+        .child(
+            crate::kit::icons::icon(tone_icon(view.tone))
+                .size(px(sizes.header + 0.5))
+                .flex_none()
+                .mt(px((sizes.line - sizes.header - 0.5) / 2.0))
+                .text_color(theme.text_muted),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(header_text(heading, Some(&view.risk), theme)),
+        )
+}
 
 /// Text a card part selects and copies under: the surface's scope and the
 /// part's key. `None` where the surface's text doesn't select.
 pub(crate) type Select<'a> = Option<(SelectionScope, &'a dyn Fn(&str) -> Arc<str>)>;
-
-/// The risk line's colour: neutral ink, or the floor's muted warning tone.
-pub(crate) fn risk_tint(tone: CardTone, theme: &Theme) -> Hsla {
-    match tone {
-        CardTone::Neutral => theme.text_muted,
-        CardTone::Warning => theme.warning_muted,
-    }
-}
 
 /// The segments as one text and its runs: plain in `color` at `weight`,
 /// labels muted, code in the code face, marks washed.
@@ -164,7 +259,7 @@ fn field_rows(
     div()
         .flex()
         .flex_col()
-        .gap(px(3.0))
+        .gap(px(sizes.field_gap))
         .children(rows.iter().enumerate().map(|(ix, row)| {
             let (label, value) = field_parts(row);
             div()
@@ -199,34 +294,24 @@ fn field_rows(
         }))
 }
 
-/// The sections above the fold. The formal layout: the header
-/// ("Permission request · <category>"), the title (where the surface doesn't
-/// title the card itself), the fields, a thin rule and the required line. An
-/// earlier card: the risk line, the title, why it asks, and the relation.
+/// The sections above the fold. The formal layout: the header line
+/// ("Permission request · <category>", [`header_line`]) where the surface
+/// has none of its own, the title where it doesn't title the card itself,
+/// the fields, a thin rule and the required line. An earlier card: the
+/// header, the title, why it asks, and the relation.
 ///
-/// `with_heading`: the header line says "Permission request" too; a surface
-/// whose own header already says it (the composer's) shows the category alone.
+/// `with_header`: the card draws its header line; a surface whose own header
+/// already is that line (the composer's wizard header) leaves it out.
+/// `with_title`: the card draws its title; the Needs you card titles it in
+/// its own head, above the header line.
 pub(crate) fn card_head(
     view: &CardView,
+    with_header: bool,
     with_title: bool,
-    with_heading: bool,
     sizes: CardSizes,
     select: Select<'_>,
     theme: &Theme,
 ) -> gpui::Div {
-    let tint = risk_tint(view.tone, theme);
-    let risk = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .text_size(px(sizes.risk))
-        .line_height(px(sizes.line))
-        .text_color(tint)
-        .child(SharedString::from(if with_heading {
-            format!("{RISK_DOT}{}", view.header())
-        } else {
-            format!("{RISK_DOT}{}", view.risk)
-        }));
     let paragraph = |id: &str, segments: &[CardSegment], color: Hsla| {
         div()
             .min_w_0()
@@ -247,11 +332,11 @@ pub(crate) fn card_head(
     div()
         .flex()
         .flex_col()
-        .child(risk)
+        .when(with_header, |el| el.child(header_line(view, sizes, theme)))
         .when(with_title, |el| {
             el.child(
                 div()
-                    .mt(px(2.0))
+                    .when(with_header, |el| el.mt(px(sizes.title_above)))
                     .min_w_0()
                     .text_size(px(sizes.title))
                     .line_height(px(sizes.title_line))
@@ -268,33 +353,38 @@ pub(crate) fn card_head(
             )
         })
         .when(formal, |el| {
-            el.child(div().mt(px(8.0)).child(field_rows(
+            el.child(div().mt(px(sizes.title_below)).child(field_rows(
                 "card-field",
                 &view.relation,
                 sizes,
                 &select,
                 theme,
             )))
-            .child(div().mt(px(8.0)).h(px(1.0)).bg(theme.border))
+            .child(div().mt(px(sizes.rule_above)).h(px(1.0)).bg(theme.border))
             .child(
                 div()
-                    .mt(px(8.0))
+                    .mt(px(sizes.rule_below))
                     .child(paragraph("card-why", &view.why, theme.text)),
             )
         })
         .when(!formal, |el| {
             el.child(
                 div()
-                    .mt(px(6.0))
+                    .mt(px(sizes.title_below))
                     .child(paragraph("card-why", &view.why, theme.text)),
             )
         })
         .when(!formal && !view.relation.is_empty(), |el| {
-            el.child(div().mt(px(6.0)).flex().flex_col().gap(px(3.0)).children(
-                view.relation.iter().enumerate().map(|(ix, segments)| {
-                    paragraph(&format!("card-relation{ix}"), segments, theme.text)
-                }),
-            ))
+            el.child(
+                div()
+                    .mt(px(sizes.field_gap))
+                    .flex()
+                    .flex_col()
+                    .gap(px(sizes.field_gap))
+                    .children(view.relation.iter().enumerate().map(|(ix, segments)| {
+                        paragraph(&format!("card-relation{ix}"), segments, theme.text)
+                    })),
+            )
         })
 }
 
@@ -316,7 +406,7 @@ pub(crate) fn fold_row(
     );
     div()
         .id(id)
-        .mt(px(8.0))
+        .mt(px(sizes.fold_above))
         .flex()
         .flex_row()
         .items_start()
@@ -393,10 +483,10 @@ pub(crate) fn fold_body(
             .child(SharedString::from(text))
     };
     div()
-        .mt(px(6.0))
+        .mt(px(sizes.field_gap))
         .flex()
         .flex_col()
-        .gap(px(6.0))
+        .gap(px(sizes.field_gap))
         .children(view.body_label.clone().map(caption))
         .child(block(
             "details",
@@ -521,6 +611,25 @@ mod tests {
             code: false,
             label: false,
             mark: None,
+        }
+    }
+
+    #[test]
+    fn the_tone_is_the_header_icon_and_nothing_else() {
+        assert_eq!(
+            tone_icon(CardTone::Neutral),
+            crate::kit::icons::SHIELD_CHECK
+        );
+        assert_eq!(
+            tone_icon(CardTone::Warning),
+            crate::kit::icons::DANGER_TRIANGLE
+        );
+        // Every gap on the card comes from its sizes; the body's line height
+        // is about 1.55 of its size on both surfaces.
+        for sizes in [COMPOSER_SIZES, NEEDS_SIZES] {
+            let ratio = sizes.line / sizes.body;
+            assert!((1.5..=1.6).contains(&ratio), "{ratio}");
+            assert!(sizes.field_gap >= 8.0);
         }
     }
 
