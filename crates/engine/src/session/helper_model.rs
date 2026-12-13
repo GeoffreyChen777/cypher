@@ -24,6 +24,17 @@ use crate::EngineError;
 use crate::registry::HarnessRegistry;
 use crate::session::model_service::{Completion, ServiceError};
 
+/// Why an Antigravity run's helper completion was refused: the service
+/// serves no model for it. Deterministic until the owner sets a title model,
+/// so callers stop retrying and say so ([`is_agy_unserved`]).
+pub(crate) const AGY_UNSERVED: &str = "no helper model for an Antigravity run: the background \
+     model service serves none (set a title model)";
+
+/// Whether `error` is [`AGY_UNSERVED`].
+pub(crate) fn is_agy_unserved(error: &EngineError) -> bool {
+    matches!(error, EngineError::Other(message) if message == AGY_UNSERVED)
+}
+
 /// The model id the service answers for `model` picked on `harness`, or
 /// `None` when the service does not serve it:
 /// - a Claude-subscription model (`claude-bridge/<id>`, or a bare Claude
@@ -96,11 +107,7 @@ pub(crate) async fn complete(
     }
     if agy_run {
         // Never a one-shot run: not on agy, and not a whole Pi agent either.
-        return Err(EngineError::Other(
-            "no helper model for an Antigravity run: the background model service \
-             serves none (set a title model)"
-                .into(),
-        ));
+        return Err(EngineError::Other(AGY_UNSERVED.into()));
     }
     let harness = registry.resolve(harness_id)?;
     let request = RunRequest {

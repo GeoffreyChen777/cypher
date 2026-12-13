@@ -31,7 +31,7 @@ pub(super) fn get_title_model_settings(rpc: &EngineRpc) -> Result<RpcReply, RpcE
     let store = rpc.title_settings.as_ref().ok_or_else(|| {
         RpcError::Failed("Title settings unavailable; update this device's engine".into())
     })?;
-    let settings = store.load().map_err(failed)?;
+    let settings = store.load_for_page().map_err(failed)?;
     RpcReply::value(&settings)
 }
 

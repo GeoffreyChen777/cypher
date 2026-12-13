@@ -230,12 +230,26 @@ impl TitleGenerator {
                 ATTEMPT_TIMEOUT,
             )
             .await;
+            let agy_run = harness_id == HarnessId::Antigravity;
             match answer {
                 Ok(raw) => {
+                    if agy_run && let Some(store) = &self.inner.settings {
+                        store.set_agy_unserved(false);
+                    }
                     let candidate = clean_title(&raw);
                     if !candidate.is_empty() {
                         return Some(candidate);
                     }
+                }
+                // No served model for an Antigravity run: the same answer on
+                // every retry until the owner sets a title model, so stop and
+                // let Settings → Titles say so (audit A13).
+                Err(err) if crate::session::helper_model::is_agy_unserved(&err) => {
+                    tracing::info!(error = %err, "Antigravity chat title skipped");
+                    if let Some(store) = &self.inner.settings {
+                        store.set_agy_unserved(true);
+                    }
+                    return None;
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -459,6 +473,7 @@ mod tests {
             core.title_settings
                 .save(&cypher_proto::TitleModelSettings {
                     model: Some(model.into()),
+                    ..Default::default()
                 })
                 .unwrap();
             // Even a chat using another harness must use the configured Pi model.
@@ -530,6 +545,7 @@ mod tests {
         core.title_settings
             .save(&cypher_proto::TitleModelSettings {
                 model: Some("provider/first".into()),
+                ..Default::default()
             })
             .unwrap();
         for id in ["one", "two", "three"] {
@@ -552,6 +568,65 @@ mod tests {
         }
         assert!(requests.lock().unwrap().is_empty());
         assert_eq!(fake.starts(), 1);
+        core.shutdown().await;
+    }
+
+    /// Audit A13: an Antigravity chat's title with no served model is
+    /// refused the same way every time, so it is tried once (no retry
+    /// ladder), never as a one-shot run, and Settings → Titles learns why
+    /// (`agy_unserved`) until a model is chosen.
+    #[tokio::test]
+    async fn an_agy_title_without_a_served_model_stops_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let registry = Arc::new(HarnessRegistry::new());
+        registry.register(Arc::new(RecordingTitleHarness {
+            requests: requests.clone(),
+        }));
+        let core =
+            crate::EngineCore::assemble(dir.path(), registry.clone(), HarnessId::Pi, None).unwrap();
+        core.memory.shutdown().await;
+        let generator = TitleGenerator::new(core.workspace.clone(), registry, core.repos.clone())
+            .with_settings(core.title_settings.clone());
+        core.workspace
+            .create_chat(
+                "agy",
+                None,
+                Some(&core.device_id),
+                None,
+                Some(dir.path().to_string_lossy().into()),
+            )
+            .unwrap();
+        assert!(!core.title_settings.load_for_page().unwrap().agy_unserved);
+        let started = std::time::Instant::now();
+        generator
+            .generate("agy", HarnessId::Antigravity, "Say hi in five words.", "")
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(RETRY_DELAYS_MS[0]),
+            "no retry ladder for a refusal that can't change"
+        );
+        assert_eq!(
+            core.workspace
+                .chat("agy")
+                .unwrap()
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("Say hi in five words.")
+        );
+        assert!(requests.lock().unwrap().is_empty(), "never a one-shot run");
+        assert!(core.title_settings.load_for_page().unwrap().agy_unserved);
+        // The flag is the host's, never saved; choosing a model clears it.
+        core.title_settings
+            .save(&cypher_proto::TitleModelSettings {
+                model: Some("provider/first".into()),
+                agy_unserved: true,
+            })
+            .unwrap();
+        assert!(!core.title_settings.load_for_page().unwrap().agy_unserved);
+        assert!(!core.title_settings.load().unwrap().agy_unserved);
         core.shutdown().await;
     }
 

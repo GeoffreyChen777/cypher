@@ -833,6 +833,12 @@ pub struct WorkspaceFileEntry {
 #[serde(rename_all = "camelCase")]
 pub struct TitleModelSettings {
     pub model: Option<String>,
+    /// Read only, from the host (never saved): an Antigravity chat's title
+    /// found no model to run on, because agy runs take helper completions
+    /// only from the background model service and it serves none until a
+    /// title model is set. The Titles row says so once (audit A13).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agy_unserved: bool,
 }
 
 /// Device-local instructions appended to every chat's system prompt

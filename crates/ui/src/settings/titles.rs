@@ -17,6 +17,16 @@ use crate::{
     widgets::text_input::{TextInput, TextInputEvent},
 };
 
+/// Said once, on the title model's row, when the host found no model for an
+/// Antigravity chat's title (`TitleModelSettings::agy_unserved`, audit
+/// A13): agy runs take titles only from the background model service, which
+/// serves a model once one is chosen here.
+pub fn agy_unserved_hint(settings: &TitleModelSettings) -> Option<&'static str> {
+    settings.agy_unserved.then_some(
+        "Antigravity chats keep their first message as the title: no model serves their titles until you choose one here.",
+    )
+}
+
 pub struct TitlesPage {
     state: Entity<AppState>,
     target: Entity<DeviceTarget>,
@@ -431,6 +441,15 @@ impl Render for TitlesPage {
                                                 "Names new sessions and estimates progress on long turns",
                                             )),
                                     )
+                                    .children(agy_unserved_hint(&settings).map(|hint| {
+                                        div()
+                                            .id("title-agy-unserved")
+                                            .debug_selector(|| "title-agy-unserved".into())
+                                            .mt(px(4.0))
+                                            .text_size(px(11.0))
+                                            .text_color(theme.warning_muted)
+                                            .child(hint)
+                                    }))
                                     .when(missing, |el| {
                                         el.child(
                                             div()
@@ -517,5 +536,24 @@ impl Render for TitlesPage {
             .id("title-settings-page")
             .when(!self.embedded, |el| el.size_full().overflow_y_scroll())
             .child(column)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Audit A13: the row says why Antigravity chats keep their first
+    /// message as the title, only while the host reports it.
+    #[test]
+    fn the_row_says_when_agy_titles_find_no_model() {
+        let settings: TitleModelSettings = serde_json::from_value(serde_json::json!({
+            "model": null, "agyUnserved": true,
+        }))
+        .unwrap();
+        assert!(agy_unserved_hint(&settings).is_some_and(|hint| hint.contains("Antigravity")));
+        let settings: TitleModelSettings =
+            serde_json::from_value(serde_json::json!({ "model": null })).unwrap();
+        assert_eq!(agy_unserved_hint(&settings), None);
     }
 }
