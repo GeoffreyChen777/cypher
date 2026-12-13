@@ -130,13 +130,13 @@ in the rebuilt app: one clean line, "On · Cypher decides every Antigravity tool
 
 | id | final status |
 |---|---|
-| A1 escalated redirect ran outside with no card | not re-checked live (round 6: seen, macOS). Linux: only tested; the new `Runtime sandbox (Linux)` CI job (`6dbbceca`) proves it only when the PR runs |
-| A2 DNS in the sandbox | not re-checked (round 6: seen on agy and Claude) |
+| A1 escalated redirect ran outside with no card | **seen on desktop (agy, macOS)**: `date > ~/.cypher-development/agy7-outside-a1.txt` was blocked in the sandbox, then raised "Run `date` outside the sandbox"; after Deny the file does not exist and the header reads "Ran 1 command · 1 blocked · 1 denied" (`r7-24-a1a2-card.png`, `r7-26-a1-denied.png`). Linux: only tested; the new `Runtime sandbox (Linux)` CI job (`6dbbceca`) proves it when the PR runs |
+| A2 DNS in the sandbox | **seen on desktop (agy)**: `curl https://example.com` by name in the sandbox → `200` (`r7-26-a1-denied.png`) |
 | A3 first compile / home walk | **fixed at the root, seen** under launchd (probe runs + the instance's own index); `97788cb4` |
 | A4 two Error cards | not re-checked (round 6: seen) |
 | A5 Send with control off | **seen on desktop** (part of N3); iOS: tested only |
 | A6 3-minute cap | **seen on desktop** (agy told, splits the work) |
-| A7 `code_search` | tested (step 1). Live: **not offered** by agy 1.5.25 to Gemini 4 Hydrogen, so not seen; not tried on Neon |
+| A7 `code_search` | tested (step 1). Live: **not offered** by agy 1.5.25 to Gemini 4 Hydrogen nor to Gemini 4 Neon ("NO CODE_SEARCH", `r7-25-a7neon.png`), so the gate can't be seen live today |
 | A8 iOS agy settings | **seen on iPhone**, and its ragged row fixed and seen again (`2c60fd71`) |
 | A9 stopped request answered later | **seen on desktop** |
 | A10 steers glued | not re-checked (round 6: partly) |
@@ -196,8 +196,8 @@ Run at `c270055c` (code = `e94aead0`; `2c60fd71` after it touches only one iOS v
 - **Step 1's gate note "the 3 failures are the sandbox hiding other processes"** is wrong: they fail outside the sandbox too with the
   brief's own `env -i PATH=<node>/bin:/usr/bin:/bin`. The cause is the PATH (no `/usr/sbin/lsof`, no `gh`). Step 1 got 116/116 outside
   only because it ran with a fuller PATH. So the brief's npm gate line, as written, can never be green on this file.
-- **This brief: "code_search asked once per chat"** can't be checked live: agy 1.5.25 does not offer `code_search` to Gemini 4 Hydrogen
-  (as round 6 found). And per step 1, with the default config it would not ask at all.
+- **This brief: "code_search asked once per chat"** can't be checked live: agy 1.5.25 offers `code_search` neither to Gemini 4 Hydrogen
+  (as round 6 found) nor to Gemini 4 Neon (asked in step 3). And per step 1, with the default config it would not ask at all.
 - **This brief: "first sandboxed command on a fresh agent dir and a fresh engine dir (time it)"**: the first command is bounded by the
   3 s first-index wait either way (3.1–4.2 s with Pi's ripgrep download); what the fix changes is whether the index behind it is whole.
 - **This brief: "Needs you and permission cards on the phone"**: the card was seen, Needs you was not (Edge outage at the one moment).
