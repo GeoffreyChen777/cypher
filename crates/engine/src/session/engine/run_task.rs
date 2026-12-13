@@ -948,10 +948,21 @@ impl<'r> RunLoop<'r> {
             // Lands on the segment with its next sync or finish (a steer
             // splits only at the NEXT message's start, so this message's
             // model labels the segment it wrote).
+            // The model's display name rides beside its id when a listing
+            // named it (round 7, A12); the strip falls back to the id.
             AgentEvent::AssistantMessageCompleted {
                 model: Some(model), ..
-            } if !self.seg.models.contains(model) => {
-                self.seg.models.push(model.clone());
+            } if !self
+                .seg
+                .models
+                .iter()
+                .any(|seen| seen.model == model.model && seen.requested == model.requested) =>
+            {
+                let mut model = model.clone();
+                if model.label.is_none() {
+                    model.label = inner.registry.model_label(&model.model);
+                }
+                self.seg.models.push(model);
             }
             _ => {}
         }

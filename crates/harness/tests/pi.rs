@@ -1267,10 +1267,12 @@ async fn happy_path_maps_deltas_tools_errors_and_settles_completed() {
         completed,
         vec![
             Some(AnsweredModel {
+                label: None,
                 model: "gpt-5.4".into(),
                 requested: Some("gpt-6-astra".into()),
             }),
             Some(AnsweredModel {
+                label: None,
                 model: "gpt-6-astra".into(),
                 requested: None,
             }),

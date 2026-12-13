@@ -216,6 +216,10 @@ pub struct HarnessRegistry {
     /// The background model service of helper completions (progress
     /// readings, titles, summaries); `None` without a Runtime.
     model_service: Mutex<Option<crate::session::model_service::ModelService>>,
+    /// The display names of the models `ListModels` has answered with, by
+    /// id and by bare id (the part after the provider), for the message
+    /// strip's answered-model label (round 7, A12).
+    model_labels: Mutex<HashMap<String, String>>,
 }
 
 /// Ids whose slot is never listed nor offered (see the module docs).
@@ -241,7 +245,36 @@ impl HarnessRegistry {
             prefs_path: Mutex::new(None),
             agy: Mutex::new(None),
             model_service: Mutex::new(None),
+            model_labels: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Remember the display names of listed models (round 7, A12).
+    fn note_labels(&self, models: &[cypher_proto::Model]) {
+        let mut labels = lock(&self.model_labels);
+        for model in models {
+            let label = model.label.trim();
+            if label.is_empty() || label == model.id {
+                continue;
+            }
+            labels.insert(model.id.clone(), label.to_owned());
+            if let Some((_, bare)) = model.id.rsplit_once('/') {
+                labels
+                    .entry(bare.to_owned())
+                    .or_insert_with(|| label.to_owned());
+            }
+        }
+    }
+
+    /// The display name of an answering model id, when a listing named it:
+    /// the exact id first, then its bare id (a harness reports `gpt-5` for
+    /// the catalogue's `openai/gpt-5`).
+    pub fn model_label(&self, id: &str) -> Option<String> {
+        let labels = lock(&self.model_labels);
+        labels.get(id).cloned().or_else(|| {
+            id.rsplit_once('/')
+                .and_then(|(_, bare)| labels.get(bare).cloned())
+        })
     }
 
     /// Serve helper completions from `service` ([`crate::session::helper_model`]).
@@ -522,6 +555,15 @@ impl HarnessRegistry {
     /// bare list on the wire, so only with no rows at all is Pi's error the
     /// answer, as before.
     pub async fn list_models(
+        &self,
+        id: HarnessId,
+    ) -> Result<Vec<cypher_proto::Model>, HarnessError> {
+        let models = self.list_models_unlabelled(id).await?;
+        self.note_labels(&models);
+        Ok(models)
+    }
+
+    async fn list_models_unlabelled(
         &self,
         id: HarnessId,
     ) -> Result<Vec<cypher_proto::Model>, HarnessError> {
@@ -1317,6 +1359,32 @@ mod tests {
         > {
             Err(HarnessError::NotInstalled("listing only".into()))
         }
+    }
+
+    /// Round 7, A12: what `ListModels` answered names the answering model
+    /// in the message strip, by its id or its bare id.
+    #[test]
+    fn listed_models_name_the_answering_model() {
+        let registry = HarnessRegistry::new();
+        registry.note_labels(&[
+            row("openai-codex/gpt-6-astra", "GPT-6.3 Astra"),
+            row("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+            row("unnamed", "unnamed"),
+        ]);
+        assert_eq!(
+            registry.model_label("gemini-4-hydrogen").as_deref(),
+            Some("Gemini 4 Hydrogen")
+        );
+        assert_eq!(
+            registry.model_label("gpt-6-astra").as_deref(),
+            Some("GPT-6.3 Astra")
+        );
+        assert_eq!(
+            registry.model_label("other/gpt-6-astra").as_deref(),
+            Some("GPT-6.3 Astra")
+        );
+        assert_eq!(registry.model_label("unnamed"), None);
+        assert_eq!(registry.model_label("nobody"), None);
     }
 
     fn row(id: &str, label: &str) -> cypher_proto::Model {

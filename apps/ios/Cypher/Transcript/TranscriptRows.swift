@@ -272,7 +272,8 @@ struct TranscriptRow: Identifiable {
 /// rows.rs `AnsweredLabel`: what a settled answer's strip says about the
 /// model(s) that wrote it.
 struct AnsweredLabel: Equatable {
-    /// The answering model ids, in the order they first answered.
+    /// The answering models' display names (else ids, round 7 A12), in the
+    /// order they first answered.
     var text: String
     /// Set when a model answered that wasn't the one requested: the strip
     /// shows the label in the warning tone and this explains it.
@@ -284,9 +285,9 @@ struct AnsweredLabel: Equatable {
         var served: [String] = []
         var swaps: [String] = []
         for answered in models {
-            if !served.contains(answered.model) { served.append(answered.model) }
+            if !served.contains(answered.shown) { served.append(answered.shown) }
             if answered.substituted, let requested = answered.requested {
-                let swap = "Requested \(requested), answered by \(answered.model)"
+                let swap = "Requested \(requested), answered by \(answered.shown)"
                 if !swaps.contains(swap) { swaps.append(swap) }
             }
         }

@@ -998,7 +998,9 @@ final class SessionStore {
             comments: MessageComment.list(fromJSON: m["comments"]?.jsonObject),
             models: (m["models"]?.listValue ?? []).compactMap { value -> AnsweredModel? in
                 guard let model = value.mapValue?["model"]?.stringValue, !model.isEmpty else { return nil }
-                return AnsweredModel(model: model, requested: value.mapValue?["requested"]?.stringValue)
+                return AnsweredModel(
+                    model: model, requested: value.mapValue?["requested"]?.stringValue,
+                    label: value.mapValue?["label"]?.stringValue)
             },
             // A malformed record costs only itself (salvage.rs
             // `recovery_from_json`): the prompt it rides still renders.

@@ -2429,6 +2429,7 @@ fn timestamp_strip_lands_on_the_last_settled_row() {
 
 fn answered(model: &str, requested: Option<&str>) -> AnsweredModel {
     AnsweredModel {
+        label: None,
         model: model.into(),
         requested: requested.map(str::to_owned),
     }
@@ -3633,5 +3634,30 @@ fn a_stopped_turn_ends_with_the_shared_mark() {
             }
             None => assert!(mark.is_none(), "{name}"),
         }
+    }
+}
+
+/// protocol/vectors/answered-labels-v1.json (round 7, A12): the strip names
+/// an answering model by its display name, falling back to its id.
+#[test]
+fn answered_labels_follow_the_shared_cases() {
+    let root: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/answered-labels-v1.json"
+    ))
+    .unwrap();
+    for case in root["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let models: Vec<AnsweredModel> = serde_json::from_value(case["models"].clone()).unwrap();
+        let label = answered_label(&models);
+        assert_eq!(
+            label.as_ref().map(|l| l.text.as_ref()),
+            case["text"].as_str(),
+            "{name}"
+        );
+        assert_eq!(
+            label.and_then(|l| l.substituted).as_deref(),
+            case["substituted"].as_str(),
+            "{name}"
+        );
     }
 }

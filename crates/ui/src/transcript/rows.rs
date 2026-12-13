@@ -325,7 +325,8 @@ pub enum TranslationSide {
 /// What a settled answer's strip says about the model(s) that wrote it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AnsweredLabel {
-    /// The answering model ids, in the order they first answered.
+    /// The answering models' display names (else ids, round 7 A12), in the
+    /// order they first answered.
     pub text: SharedString,
     /// A model answered that wasn't the one requested: the strip highlights
     /// the label and this explains it on hover.
@@ -338,13 +339,13 @@ pub fn answered_label(models: &[AnsweredModel]) -> Option<AnsweredLabel> {
     let mut served: Vec<&str> = Vec::new();
     let mut swaps: Vec<String> = Vec::new();
     for answered in models {
-        if !served.contains(&answered.model.as_str()) {
-            served.push(&answered.model);
+        if !served.contains(&answered.shown()) {
+            served.push(answered.shown());
         }
         if answered.substituted()
             && let Some(requested) = &answered.requested
         {
-            let swap = format!("Requested {requested}, answered by {}", answered.model);
+            let swap = format!("Requested {requested}, answered by {}", answered.shown());
             if !swaps.contains(&swap) {
                 swaps.push(swap);
             }

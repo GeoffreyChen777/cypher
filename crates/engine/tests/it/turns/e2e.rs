@@ -1945,6 +1945,7 @@ async fn each_segment_records_the_models_that_answered_it() {
         |id: &str, model: &str, requested: Option<&str>| AgentEvent::AssistantMessageCompleted {
             assistant_message_id: id.into(),
             model: Some(AnsweredModel {
+                label: None,
                 model: model.into(),
                 requested: requested.map(str::to_owned),
             }),
@@ -2006,10 +2007,12 @@ async fn each_segment_records_the_models_that_answered_it() {
         all[1].models,
         vec![
             AnsweredModel {
+                label: None,
                 model: "gpt-5.4-mini".into(),
                 requested: Some("gpt-6-astra".into()),
             },
             AnsweredModel {
+                label: None,
                 model: "gpt-6-astra".into(),
                 requested: None,
             },
@@ -2018,6 +2021,7 @@ async fn each_segment_records_the_models_that_answered_it() {
     assert_eq!(
         all[2].models,
         vec![AnsweredModel {
+            label: None,
             model: "gpt-6-astra".into(),
             requested: None,
         }]

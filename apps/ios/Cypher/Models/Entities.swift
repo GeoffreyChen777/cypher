@@ -914,6 +914,15 @@ struct RunProgress: Hashable {
 struct AnsweredModel: Hashable {
     var model: String
     var requested: String?
+    /// The model's display name, recorded beside its id when the host's
+    /// catalogue names it (agent.rs `AnsweredModel::label`, round 7 A12).
+    var label: String? = nil
+
+    /// What the message strip names it by: the display name, else the id.
+    var shown: String {
+        let trimmed = label?.trimmingCharacters(in: .whitespaces) ?? ""
+        return trimmed.isEmpty ? model : trimmed
+    }
 
     /// A different model answered than the one requested. Spellings of the
     /// same model don't count (agent.rs `substituted`).

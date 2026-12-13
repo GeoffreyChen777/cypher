@@ -539,9 +539,25 @@ pub struct AnsweredModel {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested: Option<String>,
+    /// The answering model's display name ("Gemini 4 Hydrogen"), recorded
+    /// beside its id when the host's catalogue names it (round 7, A12).
+    /// Clients show it in the message strip and fall back to `model`;
+    /// older docs and clients carry none and ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 impl AnsweredModel {
+    /// What the message strip names this model by: its display name, else
+    /// its id.
+    pub fn shown(&self) -> &str {
+        self.label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .unwrap_or(&self.model)
+    }
+
     /// Whether a different model answered than the one requested. Spellings
     /// of the same model don't count: a dated snapshot
     /// (`gpt-5-2026-09-01`, `claude-opus-5-20261001`, `…@20261001`), a
@@ -1207,6 +1223,7 @@ mod tests {
         let ev = AgentEvent::AssistantMessageCompleted {
             assistant_message_id: "a1".into(),
             model: Some(AnsweredModel {
+                label: None,
                 model: "gpt-5.4".into(),
                 requested: Some("gpt-6-astra".into()),
             }),
@@ -1223,6 +1240,7 @@ mod tests {
     #[test]
     fn a_spelling_of_the_requested_model_is_not_a_substitute() {
         let answered = |model: &str, requested: Option<&str>| AnsweredModel {
+            label: None,
             model: model.into(),
             requested: requested.map(str::to_owned),
         };

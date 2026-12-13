@@ -742,6 +742,7 @@ fn continuation_join_takes_the_last_segments_completion() {
 
 fn answered(model: &str, requested: Option<&str>) -> AnsweredModel {
     AnsweredModel {
+        label: None,
         model: model.into(),
         requested: requested.map(str::to_owned),
     }
