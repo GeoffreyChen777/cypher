@@ -4,7 +4,16 @@
 
 Branch `cypher/agy-round-7`, commit only. Ran 2026-12-13, 15:24 UTC onwards, on the Mac mini. Model answering:
 `PI_MODEL=claude-opus-5-5`. Base `13add1e2` (step 1's last commit). Step 3's commits: `97788cb4` (A3 root cause under launchd),
-`e94aead0` (Titles wording), plus this report. **First version, 16:05 UTC; the phone leg and the gates follow below as they finish.**
+`e94aead0` (Titles wording), `2c60fd71` (iOS Settings → Antigravity row), plus this report (`c270055c` first version, then this one).
+
+### Changes by area (step 3)
+
+| area | change | files | tests |
+|---|---|---|---|
+| Runtime policy | A3: consent folders probed before a home walk (child-process `ls`, 1 s), the unanswered ones left out and named; three media/Photos libraries never walked | `pi-runtime/policy/discover.ts`, `pi-runtime/policy/protected-home.ts` | `policy/discover-walk.test.mjs` +2 (one fails before), `policy/protected-home.test.mjs` updated |
+| desktop | Titles hint wording (step 1's text) | `crates/ui/src/settings/titles.rs` | `the_row_says_when_agy_titles_find_no_model` pins the sentence |
+| iOS | Settings → Antigravity: permission-control sentence under its title | `apps/ios/Cypher/Home/AntigravitySettingsView.swift` | layout only, seen on screen (`p11-agy-settings-fixed.png`); full CypherTests below |
+| docs | this section, 19 screenshots | `docs/development/agy-round-7.md`, `docs/development/agy-round-7/` | doc links |
 
 ### Rig
 
@@ -84,6 +93,150 @@ instance the Claude fallback answers, so `agyUnserved` is false and the hint is 
 | A3 | see above | — |
 
 Sensitive-read card on agy: "Requested by Antigravity · Gemini 4 Hydrogen", target "`.env` · Claude Code scratch folder".
+A9 (a stopped request answered later): after the stopped story on agy, "What is 2+2?" got only "4" (`r7-22-a9.png`).
+
+### Seen live (iPhone, simulator `agy7s3`, CypherDev on the local Edge)
+
+The rig's own app launch timed out on this loaded Mac ("does not have a process ID", 3 min lost), so every phone pass used the
+rig's attach mode (`ATTACH=1 target/agy-round7/rig.sh`, the app started once with `simctl launch`).
+
+| item | seen | screenshot |
+|---|---|---|
+| Permission card on the phone | the agy sensitive-read card raised on the desktop: "Read credentials file `.env`", Requested by "Antigravity · Gemini 4 Hydrogen", Target "`.env` · Claude Code scratch folder"; Allow once / Allow for this chat / Deny / Deny and stop; the transcript row reads "Permission · Awaiting your answer…" | `p05-chat.png` |
+| Deny from the phone (A21a/b) | the turn goes on: "1 denied", and the model says "Reading `.env` was not allowed (the request was declined)", no hook plumbing in its words | `p06-denied.png` |
+| A12 on iPhone | agy answers' footers read "Gemini 4 Hydrogen" | `p06-denied.png` |
+| A16b/A16c on iPhone | model sheet, Antigravity tab: "ANTIGRAVITY · GOOGLE AI ULTRA", Gemini 4 Neon first | `p08-picker.png` |
+| A8 on iPhone | Settings → Antigravity (account menu): read-only rows (On, App 1.5.25, plugin Connected, Account, Permission control, Check sign-in) and "Change it there, in Settings → Agents" | `p10-agy-settings.png` |
+| A13 on iPhone | the session list shows the generated title "Average Function Implementation Lo…" | `p08-picker.png` is the sheet; list in `target/agy-round7/ios-shots/p01-home.png` |
+
+**Not seen on the phone:** "Needs you" in the session list while a card is pending (the one list capture taken while the card
+waited was made while the Edge was down, so the list was stale); A5 (dim Send with control off) on iOS; A18 and N2/N5 on iOS.
+
+**Rig trouble, not a product finding as far as I can tell:** the local Edge (`wrangler dev`, apps/edge's pinned wrangler) died twice
+with an empty `✘ [ERROR]` and nothing in its debug log: at 15:47 (about when the first rig run launched the app) and at 16:03, about
+40 s after the engine and the phone reconnected to a fresh one. The engine then logs `registry dial failed … Connection refused`, and
+the phone shows "Connection timed out · Retry". A wrangler started **outside** the tool sandbox listened but never answered (curl
+timed out with no request line), so that is not a fix either. The third start (inside the sandbox, 16:04) stayed up for the rest of the
+run. The cause is not known. Round 6's phone leg used the same wrangler without this.
+
+**Found and fixed on the phone:** Settings → Antigravity's "Permission control" value is a sentence, and squeezed into the value
+column it wrapped ragged (first line indented, second right-aligned, `p10-agy-settings.png`). It now sits under the title as a
+secondary line, as the desktop row has it (`apps/ios/Cypher/Home/AntigravitySettingsView.swift`, `2c60fd71`). Seen after the change
+in the rebuilt app: one clean line, "On · Cypher decides every Antigravity tool call" (`p11-agy-settings-fixed.png`).
+
+### Findings, final status (A1–A21, N1–N7, round 7)
+
+"seen" = seen on screen in step 3 at this head; "tested" = only automated tests; "not re-checked" = round 6's status stands.
+
+| id | final status |
+|---|---|
+| A1 escalated redirect ran outside with no card | not re-checked live (round 6: seen, macOS). Linux: only tested; the new `Runtime sandbox (Linux)` CI job (`6dbbceca`) proves it only when the PR runs |
+| A2 DNS in the sandbox | not re-checked (round 6: seen on agy and Claude) |
+| A3 first compile / home walk | **fixed at the root, seen** under launchd (probe runs + the instance's own index); `97788cb4` |
+| A4 two Error cards | not re-checked (round 6: seen) |
+| A5 Send with control off | **seen on desktop** (part of N3); iOS: tested only |
+| A6 3-minute cap | **seen on desktop** (agy told, splits the work) |
+| A7 `code_search` | tested (step 1). Live: **not offered** by agy 1.5.25 to Gemini 4 Hydrogen, so not seen; not tried on Neon |
+| A8 iOS agy settings | **seen on iPhone**, and its ragged row fixed and seen again (`2c60fd71`) |
+| A9 stopped request answered later | **seen on desktop** |
+| A10 steers glued | not re-checked (round 6: partly) |
+| A11 reviewing-model error wording | not re-checked |
+| A12 display name | **seen**: desktop (agy "Gemini 4 Hydrogen", Claude "Claude Opus 5.5") and iPhone (agy) |
+| A13 agy titles | **seen on desktop and in the iPhone list**: generated title via the Claude fallback; the new hint wording tested only (the hint correctly doesn't show here) |
+| A14a background "Started" / A14c header | not re-checked |
+| A14b "1 subagents" | **seen** (pill) |
+| A15 Read chip file name | not re-checked |
+| A16a browsing the rail | not re-checked |
+| A16b default Neon | **seen on desktop and iPhone** (Neon first in the catalogue) |
+| A16c tier header | **seen on desktop and iPhone** |
+| A17 Settings → Agents | **seen on desktop** (system prompt text, permission-control row) |
+| A18 slash menu | **seen on desktop**; iOS tested only |
+| A19 image/schedule wording | not re-checked |
+| A20 blank transcript behind a card | **not reproduced** (desktop, the round-6 repro on a freshly focused tab after a UI restart); no fix, as no failing shape exists |
+| A21a denied counted as read | **seen on iPhone** ("1 denied") |
+| A21b hook plumbing in the model's words | **seen on iPhone** |
+| N1 failed subagent call | **seen on desktop** ("Ran 3 subagents · 1 thought · 2 failed") |
+| N2 subagent pill | **seen on desktop** ("✕ 2 failed · 1 done"); iOS tested only |
+| N3 composer status | **seen on desktop** (off and back on via Settings → Permissions); another device's change: open by design (no push) |
+| N4 running driver keeps its start-time setting | docs (step 1) |
+| N5 "Stopped" | **seen on desktop**, agy and Claude; iOS tested only |
+| N6 wording/colour | **seen on desktop** (system-prompt help); Titles hint wording applied and tested (`e94aead0`) |
+| N7 iOS `SessionWindowTests` | tested (step 2 under load; full CypherTests in this step's gates) |
+| R7-1 (new) consent folders block a launchd walk | the A3 root cause; fixed, seen |
+| R7-2 (new) iOS Settings → Antigravity row wraps ragged | fixed, seen on iPhone (`2c60fd71`) |
+| R7-3 (new) local Edge dies during the phone leg | open, cause unknown (rig) |
+| R7-4 (new) the `env -i` npm gate can't pass `extensions/cypher-permissions.test.mjs` | test environment: see "Where the briefs were wrong" |
+
+### Gates (step 3)
+
+Run at `c270055c` (code = `e94aead0`; `2c60fd71` after it touches only one iOS view, covered by the iOS rows).
+
+| gate | result |
+|---|---|
+| `env -i HOME=$HOME PATH=<csa2 node-v24.24.0>/bin:/usr/bin:/bin npm --prefix pi-runtime test` (no install) | **854 tests: 850 pass, 3 fail, 1 skipped** (852 at step 1 + my 2). The 3 are `extensions/cypher-permissions.test.mjs` (risk tiers / `processFacts` / explicit requests). They fail **outside the sandbox too** with that PATH: it has no `/usr/sbin/lsof` and no `gh`. With the normal PATH (`/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin`), outside the sandbox, that file is **116/116** |
+| staged suites against `target/agy7/stage` (outside the sandbox) | `agy-driver/driver` 2/2, `agy-driver/bash` 4/4, `extensions/cypher-permissions` 18/18, `policy/ripgrep-fetch` 1/1, `tools/policy-calls` 4/4, `claude-driver/driver` 5/5, `extensions/cypher-permissions-proxy` 1/1 |
+| `cargo fmt --all --check` | clean |
+| CI headless test stage (`scripts/check.sh` rust-test: 14 crates, `--features cypher-sync/mock-server`, outside the sandbox for openpty): engine lib + `it`, harness, proto, doc, rpc … | **65 binaries, 0 failed** (rc 0, 3.5 min) |
+| CI headless clippy (14 crates, `--no-default-features --all-targets -D warnings`) | clean |
+| `cargo clippy --workspace --all-targets --locked -D warnings` | clean |
+| `cargo clippy -p cypher-ui -p cypher --features cypher/dev-capture -D warnings` | clean |
+| `cargo test -p cypher-ui --lib` | **1398 passed, 0 failed, 1 ignored** |
+| `xcrun swift-format lint --strict -r apps/ios/Cypher apps/ios/CypherTests` (at `2c60fd71`) | clean |
+| iOS CypherTests, full (`-scheme Cypher`, `test-without-building -only-testing:CypherTests`, simulator `agy7s3`, Xcode 27.2) at `2c60fd71` | running since 16:20 UTC; result in the next commit of this file |
+| `python3 scripts/tests/check-doc-links.py` | documentation links verified |
+| not run: `shellcheck.sh` (refused by policy in step 1 too), the Linux CI job (runs on the PR) | — |
+
+### Where the briefs were wrong (all three steps, unsoftened)
+
+- **Step 1's conclusion on A3 ("measured; no code change")** was wrong in substance, though honestly caveated. The complete-walk
+  measurement from a shell said nothing about launchd, where every instance and the installed engine's helpers run. Under launchd the
+  walk is cut every time, by six folders whose open never returns. The brief's two remedies ("go past the 60 s cap", "prune
+  ~/Library") were both wrong, as step 1 said, but so was "add the folder to the protected table only if it can't hold user secrets"
+  as the whole answer: three of the six (Desktop, Documents, Downloads) do hold user files, so they needed a probe, not the table.
+- **Step 1's gate note "the 3 failures are the sandbox hiding other processes"** is wrong: they fail outside the sandbox too with the
+  brief's own `env -i PATH=<node>/bin:/usr/bin:/bin`. The cause is the PATH (no `/usr/sbin/lsof`, no `gh`). Step 1 got 116/116 outside
+  only because it ran with a fuller PATH. So the brief's npm gate line, as written, can never be green on this file.
+- **This brief: "code_search asked once per chat"** can't be checked live: agy 1.5.25 does not offer `code_search` to Gemini 4 Hydrogen
+  (as round 6 found). And per step 1, with the default config it would not ask at all.
+- **This brief: "first sandboxed command on a fresh agent dir and a fresh engine dir (time it)"**: the first command is bounded by the
+  3 s first-index wait either way (3.1–4.2 s with Pi's ripgrep download); what the fix changes is whether the index behind it is whole.
+- **This brief: "Needs you and permission cards on the phone"**: the card was seen, Needs you was not (Edge outage at the one moment).
+- **This brief's rig**: the phone-leg doc's `rig.sh` launch path doesn't work on this loaded Mac (XCUITest launch timeout); attach mode
+  does. A wrangler started outside the sandbox hangs; one inside works but died twice.
+- **Step 2's "A20: step 3 must catch it live"**: it did not reproduce live either, in the exact round-6 shape.
+
+### Decisions for the owner
+
+1. **A3 consent folders.** Under launchd, Desktop/Documents/Downloads are left out of the index while macOS gives the job no
+   consent; commands from the same job can't open them either, so nothing is exposed. If you would rather grant the engine access
+   (System Settings → Privacy → Files and Folders), the probe will then answer and they are walked. *Recommendation: keep the probe;
+   no grant needed.*
+2. **Library/Photos, Music/Music, Movies/TV are never walked** (another app's library, like the Photos library already was).
+   *Recommendation: accept.*
+3. Step 1's and step 2's open decisions stand as they wrote them (A7 default, A13 cost without sign-in, A18 on Claude, A16b tier ids).
+
+### Ship order
+
+After main's pending 0.4.13 / Runtime 1.10.0.1: this branch needs a **Runtime above 1.10.0.1** (bump `pi-runtime/release.json`; the
+A3 fix, A7, A12 driver and A13 fallback are Runtime changes), MIN_PLUGIN_VERSION 1.0.2 (unchanged). Then the desktop release with the
+engine/UI changes (step 2, Titles wording), then an iOS build (step 2's iOS changes and `2c60fd71`; no min-version gate on iOS).
+Old clients are safe: every new doc field is optional (step 2).
+
+### End state
+
+- **Instance `agy-round7` left running** for the owner: engine (pid in `~/.cypher-development/dev-engine-agy-round7/dev.pid`) and UI
+  (window on the Mac mini's screen, 1200×800), dev mode, started by launchd job `dev.cypher.agy-round7`. Its chats: the A3, A6, N2,
+  Claude footer/stop and title checks above, in space `agy-round7-project`.
+  - Status: `CYPHER_DEV_MODE=dev CYPHER_DEV_INSTANCE=agy-round7 target/agy-round7/dev-instance.sh status` (in this worktree).
+  - If the window is gone, start it again (engine kept): `launchctl bootout gui/501/dev.cypher.agy-round7` then
+    `launchctl bootstrap gui/501 <worktree>/target/agy-round7/dev.cypher.agy-round7.plist`.
+  - Stop it all: `CYPHER_DEV_MODE=dev CYPHER_DEV_INSTANCE=agy-round7 target/agy-round7/dev-instance.sh stop all`, then the bootout line.
+- **Local Edge left running** (`wrangler dev` on `127.0.0.1:27691`, `target/agy-round7/edge.sh`, log `target/agy-round7/edge4.log`):
+  the instance is in dev mode and syncs through it. It is a child of this session's shell, so it may not outlive the session; the
+  instance still works locally without it (its engine then logs `registry dial failed` and backs off).
+- Rig scripts (all in `target/agy-round7/`): `drive.sh` (desktop clicks/captures), `send.py`/`send-claude.py`, `setup.sh`
+  (`perms-on|perms-off|ask|agy|status|get`), `rig.sh` (iPhone, attach mode), `a3/` (the launchd probes and their plists).
+- Approvals were left at "Ask me" for every kind on this instance (fresh instances start at "Model first").
 
 ## Step 1 — Runtime + policy
 
