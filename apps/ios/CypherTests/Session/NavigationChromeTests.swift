@@ -35,9 +35,56 @@ private struct NavigationChromeFixture: View {
 @MainActor
 final class NavigationChromeTests: XCTestCase {
     private func settle(
+        _ state: @autoclosure () -> String = "",
         file: StaticString = #filePath, line: UInt = #line, _ condition: @MainActor () -> Bool
     ) async throws {
-        try await waitUntil("the navigation to settle", file: file, line: line, condition)
+        try await waitUntil("the navigation to settle\(state())", file: file, line: line, condition)
+    }
+
+    /// Where a stack stuck: the bound path against UIKit's controllers.
+    private func describe(_ nav: UINavigationController, _ driver: NavigationDriver) -> String {
+        " (path \(driver.path), \(nav.viewControllers.count) controllers, "
+            + (nav.transitionCoordinator != nil
+                ? "animating)" : nav.isBetweenScreens ? "accepted, not started)" : "on screen)")
+    }
+
+    /// The gap a path write must not land in (CI, F3-2): UIKit has taken a
+    /// push (`viewControllers` holds it) and starts it on a later layout
+    /// pass. Until then there is no transition coordinator, so a wait on
+    /// "no coordinator" called the push done and popped inside it; SwiftUI
+    /// dropped that pop and the stack stayed pushed under a popped path.
+    /// `isBetweenScreens` (and the notification route's wait, which reads it
+    /// through `NavigationProbe`) counts the gap as under way.
+    func testAPushUIKitHasTakenButNotStartedIsStillUnderWay() async throws {
+        let nav = UINavigationController(rootViewController: UIViewController())
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = nav
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKey()
+        }
+        let probe = NavigationProbe()
+        probe.controller = nav
+
+        // The stack has not shown its root yet (as a hosted stack right after
+        // it exists): UIKit takes the push and defers it.
+        let pushed = UIViewController()
+        nav.pushViewController(pushed, animated: true)
+        XCTAssertEqual(nav.viewControllers.count, 2)
+        XCTAssertNil(nav.transitionCoordinator, "A deferred push has no coordinator yet")
+        XCTAssertNil(pushed.viewIfLoaded?.window)
+        XCTAssertTrue(nav.isBetweenScreens, "A push UIKit has taken is under way before it animates")
+        XCTAssertTrue(probe.transitioning, "A notification route must wait it out too")
+
+        try await waitUntil("the push to show") { !nav.isBetweenScreens }
+        XCTAssertTrue(nav.topViewController === pushed)
+        XCTAssertNotNil(pushed.view.window)
+        XCTAssertNil(nav.transitionCoordinator)
+        XCTAssertFalse(probe.transitioning)
     }
 
     func testSessionTitlesStayOutOfBackButtonGroupAcrossAnimatedPushAndPop() async throws {
@@ -52,12 +99,12 @@ final class NavigationChromeTests: XCTestCase {
         try await settle { navigationController(in: host) != nil }
         let nav = try XCTUnwrap(navigationController(in: host))
         driver.path = [.space("space-cypher")]
-        try await settle { nav.viewControllers.count == 2 && nav.transitionCoordinator == nil }
+        try await settle(describe(nav, driver)) { nav.viewControllers.count == 2 && !nav.isBetweenScreens }
         let project = try XCTUnwrap(nav.topViewController)
 
         for destination: Route in [.chat("chat-tabs"), .newSession(spaceId: "space-cypher")] {
             withAnimation { driver.path.append(destination) }
-            try await settle { nav.viewControllers.count == 3 && nav.transitionCoordinator == nil }
+            try await settle(describe(nav, driver)) { nav.viewControllers.count == 3 && !nav.isBetweenScreens }
             let item = try XCTUnwrap(nav.navigationBar.topItem)
             XCTAssertEqual(
                 item.leftBarButtonItems?.count ?? 0, 0,
@@ -70,7 +117,7 @@ final class NavigationChromeTests: XCTestCase {
             XCTAssertNotNil(nav.interactivePopGestureRecognizer)
 
             withAnimation { driver.path.removeLast() }
-            try await settle { nav.viewControllers.count == 2 && nav.transitionCoordinator == nil }
+            try await settle(describe(nav, driver)) { nav.viewControllers.count == 2 && !nav.isBetweenScreens }
             XCTAssertTrue(nav.topViewController === project)
             let restored = try XCTUnwrap(nav.navigationBar.topItem)
             XCTAssertEqual(restored.leftBarButtonItems?.count ?? 0, 0)
@@ -90,11 +137,11 @@ final class NavigationChromeTests: XCTestCase {
         let nav = try XCTUnwrap(navigationController(in: host))
 
         driver.path = SessionNavigation.openingNotification("chat-tabs", in: [])
-        try await settle { nav.viewControllers.count == 2 && nav.transitionCoordinator == nil }
+        try await settle(describe(nav, driver)) { nav.viewControllers.count == 2 && !nav.isBetweenScreens }
         XCTAssertEqual(driver.path, [.chat("chat-tabs")])
 
         driver.path = SessionNavigation.openingNotification("chat-tabs", in: driver.path)
-        try await settle { nav.viewControllers.count == 2 && nav.transitionCoordinator == nil }
+        try await settle(describe(nav, driver)) { nav.viewControllers.count == 2 && !nav.isBetweenScreens }
         XCTAssertEqual(nav.viewControllers.count, 2)
         XCTAssertEqual(driver.path, [.chat("chat-tabs")])
     }

@@ -45,10 +45,10 @@ struct HomeView: View {
     /// When `path` last changed — a push/pop is likely still animating for a
     /// moment afterwards, and a notification route must not land on top of it.
     @State private var lastPathChangeAt: TimeInterval = 0
-    /// The stack's UINavigationController, for `transitionCoordinator`: the
-    /// only honest signal that a push/pop (incl. an interactive back swipe)
-    /// is still in flight — SwiftUI reports a UIKit-driven pop only once it
-    /// has finished.
+    /// The stack's UINavigationController, for `isBetweenScreens`: the only
+    /// honest signal that a push/pop (incl. an interactive back swipe) is
+    /// still in flight or taken and not yet started — SwiftUI reports a
+    /// UIKit-driven pop only once it has finished.
     @State private var navigation = NavigationProbe()
     // "" = All. Sticky across launches; falls back to All if the device's
     // projects are gone.
