@@ -153,9 +153,14 @@ struct AntigravitySettingsView: View {
                 }
                 .accessibilityIdentifier("antigravity-account")
                 if let line = status.permissionControlLine {
-                    LabeledContent("Permission control") {
-                        Text(line).multilineTextAlignment(.trailing)
+                    // A sentence, not a value: under the title, as the desktop's row has it
+                    // (squeezed into the value column it wrapped ragged, agy round 7).
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Permission control")
+                        Text(line).font(.subheadline).foregroundStyle(.secondary)
                     }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("antigravity-permission-control")
                 }
                 if status.signedIn == nil {
                     Button("Check sign-in") { Task { await load(probe: true) } }
