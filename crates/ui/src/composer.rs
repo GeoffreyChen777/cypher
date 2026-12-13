@@ -1183,6 +1183,12 @@ impl Composer {
             _input_events: input_events,
         };
         composer.prefetch_slash_commands(cx);
+        // A composer made over a state that already holds a refused run's
+        // returned steers (a tile opened onto that chat, a window opened
+        // after the notice arrived) takes them now: the state observer only
+        // fires on the next change, which may never come while the notice
+        // is live.
+        composer.restore_returned_drafts(cx);
         let placeholder = composer.idle_placeholder(cx);
         if placeholder != composer.shown_placeholder {
             composer.shown_placeholder = placeholder.clone();
