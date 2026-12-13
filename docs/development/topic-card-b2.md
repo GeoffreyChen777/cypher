@@ -29,7 +29,7 @@ The tokenizer now marks the first and last character of every **span whose marks
 removed**. These are:
 
 - a code span's text (its backticks);
-- a link's or an image's text (`[text](url)`, `![alt](url)`, `[text][ref]`);
+- a link's or an image's text (`[text](https://a.b)`, `![alt](https://a.b/i.png)`, `[text][ref]`);
 - an autolink's URL (`<https://…>`);
 - the content of a pair of emphasis or strikethrough runs (`*`, `**`, `***`, `_`, `__`,
   `___`, `~~`).
@@ -64,12 +64,12 @@ Edge cases, all in the `plainText` vector section and checked by both sides:
 | several spaces and a tab | ``讨论了   `磁盘`  \t 和 `inode` `` | `讨论了磁盘和 inode` |
 | span at start / end | ``` `缓存` 和 `target/` 占满了 `磁盘` ``` | `缓存和 target/ 占满了磁盘` |
 | bold / italic / strike | `我们 **决定** 先合并 *主干* 再 ~~发布~~ 。` | `我们决定先合并主干再发布。` |
-| links / autolinks | `详见 [报告](…) 和 <https://a.b/c> 。` | `详见报告和 https://a.b/c。` |
+| links / autolinks | `详见 [报告](https://a.b/r) 和 <https://a.b/c> 。` | `详见报告和 https://a.b/c。` |
 | no marker removed | `讨论了 磁盘空间 和 target/` | unchanged |
 | escapes | `价格 \*不变\* 了` | `价格 *不变* 了` |
 | unclosed backtick | ``差一个 `反引号 在这里`` | unchanged |
 | a span's own spaces | ``执行 `` 甲  乙 `` 即可`` | text `执行甲  乙即可`, paragraph `执行甲 乙即可` |
-| nested | ``用 **`构建`** 脚本，再看 [**报告**](r.md) 。`` | `用构建脚本，再看报告。` |
+| nested | ``用 **`构建`** 脚本，再看 [**报告**](https://a.b/r.md) 。`` | `用构建脚本，再看报告。` |
 | kana vs hangul | ``これは `テスト` です。그리고 `확인` 입니다`` | `これはテストです。그리고 확인 입니다` |
 | emoji is not CJK | ``🎉 `完成` 🎉`` | `🎉 完成 🎉` |
 | full-width colon | `**结论** ：先合并` | `结论：先合并` |
@@ -202,7 +202,7 @@ What I noticed and did **not** change:
 
 ## Where the brief was wrong or incomplete
 
-- **Missing design doc**: `docs/design/workspace-topics.md` does not exist. The topic design
+- **Missing design doc**: a `workspace-topics.md` under `docs/design/` does not exist. The topic design
   is `docs/design/workspace-segments.md` (and `-clients.md`), which option B's report also
   names. I updated those.
 - **Item 3's wording**: read literally it also strips the space beside a *Latin* code span.

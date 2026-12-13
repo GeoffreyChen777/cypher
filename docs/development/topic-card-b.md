@@ -86,7 +86,7 @@ Inline:
 
 - `\*` keeps the `*` as text.
 - Code spans keep their text and lose the backticks. Unmatched backticks stay.
-- `[text](url)`, `![alt](url)` and `[text][ref]` keep the text. `<https://…>` keeps the URL.
+- `[text](https://a.b)`, `![alt](https://a.b/i.png)` and `[text][ref]` keep the text. `<https://…>` keeps the URL.
 - Emphasis `* ** *** _ __ ___` and strikethrough `~~` lose their marks only when an opening
   run (not followed by a space) meets a later closing run of the same character and length
   (not preceded by a space).
