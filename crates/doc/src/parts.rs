@@ -493,7 +493,17 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
             });
         }
         AgentEvent::Done { error, .. } => {
-            if let Some(message) = error {
+            // Every harness reports a failure twice: an `Error` event, then
+            // `Done{error}` with the same text. One fact is one card, so the
+            // Done error only lands when it adds something the segment's last
+            // Error part doesn't already say.
+            let repeats = |message: &String| {
+                out.iter().rev().find_map(|p| match p {
+                    MessagePart::Error { message: m, .. } => Some(m == message),
+                    _ => None,
+                }) == Some(true)
+            };
+            if let Some(message) = error.as_ref().filter(|m| !repeats(m)) {
                 let id = format!("e{}", out.len());
                 out.push(MessagePart::Error {
                     id,

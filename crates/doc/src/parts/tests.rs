@@ -1,4 +1,5 @@
 use super::*;
+use cypher_proto::DoneStatus;
 
 fn text_delta(s: &str) -> AgentEvent {
     AgentEvent::TextDelta { text: s.into() }
@@ -896,4 +897,55 @@ fn tail_progress_caps_lines_and_bytes_without_splitting_lines() {
     // Trailing newline is preserved when budget allows.
     let tail = tail_progress("a\nb\n");
     assert_eq!(tail, "a\nb\n");
+}
+
+fn done_with_error(message: &str) -> AgentEvent {
+    AgentEvent::Done {
+        status: DoneStatus::Errored,
+        result: None,
+        error: Some(message.into()),
+        session_id: None,
+    }
+}
+
+fn error_messages(parts: &[MessagePart]) -> Vec<&str> {
+    parts
+        .iter()
+        .filter_map(|p| match p {
+            MessagePart::Error { message, .. } => Some(message.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A refused start (every harness emits `Error` then `Done{error}` with the
+/// same text) is one Error card, not two (audit A4).
+#[test]
+fn a_done_error_repeating_the_last_error_part_is_one_card() {
+    let mut parts = Vec::new();
+    let refusal = "Antigravity chats need permission control on.";
+    fold_event_into_parts(
+        &mut parts,
+        &AgentEvent::Error {
+            message: refusal.into(),
+        },
+    );
+    fold_event_into_parts(&mut parts, &done_with_error(refusal));
+    assert_eq!(error_messages(&parts), [refusal]);
+}
+
+/// A Done error that says something new still lands, and so does one with no
+/// Error part before it.
+#[test]
+fn a_done_error_with_new_text_still_lands() {
+    let mut parts = Vec::new();
+    fold_event_into_parts(&mut parts, &done_with_error("only on done"));
+    fold_event_into_parts(
+        &mut parts,
+        &AgentEvent::Error {
+            message: "first".into(),
+        },
+    );
+    fold_event_into_parts(&mut parts, &done_with_error("second"));
+    assert_eq!(error_messages(&parts), ["only on done", "first", "second"]);
 }
