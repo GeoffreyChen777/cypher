@@ -217,6 +217,23 @@ test("a turn: text, usage, context, done with the turn's text", async () => {
   await h.close();
 });
 
+test("A12 (round 7): each answer ends with assistantMessageCompleted naming the session's model by id and agy's display name, before done", async () => {
+  const h = harness();
+  try {
+    await h.start();
+    await h.send("say hello");
+    await h.done();
+    const completed = h.events("assistantMessageCompleted");
+    assert.equal(completed.length, 1);
+    assert.deepEqual(completed[0].model, { model: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen" });
+    assert.ok(typeof completed[0].assistantMessageId === "string" && completed[0].assistantMessageId.length > 0);
+    const order = h.lines.filter((line) => line.type === "event" && ["textDelta", "assistantMessageCompleted", "done"].includes(line.event.type)).map((line) => line.event.type);
+    assert.deepEqual(order, ["textDelta", "assistantMessageCompleted", "done"]);
+  } finally {
+    await h.close();
+  }
+});
+
 test("hook allow: a read runs with auto_approve (no permission request) and its result carries the record", async () => {
   const h = harness();
   await h.start();

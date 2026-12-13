@@ -330,6 +330,7 @@ export class Driver {
 
   private emit(lines: Line[]): void {
     for (const line of lines) {
+      this.completeMessage(line);
       this.note(line);
       this.deps.write(line);
     }
@@ -342,6 +343,22 @@ export class Driver {
     if (body.type === "textDelta") this.assistantText += body.text;
     else if (body.type === "toolCall") this.assistantCalls.push({ type: "toolCall", id: body.id, name: body.call?.name ?? body.call?.kind, arguments: body.call });
     else if (body.type === "done" || body.type === "steered") this.flushAssistant();
+  }
+
+  /**
+   * Before the line that ends an answer (`done`, `steered`), when it said or called anything: the message's
+   * model, its id and the display name agy's own model list gives it ("Gemini 4 Hydrogen"), as the Claude
+   * driver's `assistantMessageCompleted` carries it. The engine records it for the message strip (round 7 A12).
+   */
+  private completeMessage(line: Line): void {
+    const type = (line as any).event?.type;
+    if (type !== "done" && type !== "steered") return;
+    if (!this.assistantText && this.assistantCalls.length === 0) return;
+    const id = this.config?.model || this.sessionModel;
+    if (!id) return;
+    const label = this.modelNames.get(id);
+    const event = { type: "assistantMessageCompleted", assistantMessageId: (this.deps.mint ?? (() => randomUUID()))(), model: { model: id, ...(label ? { label } : {}) } };
+    this.deps.write({ type: "event", event } as Line);
   }
 
   private flushAssistant(): void {
