@@ -188,3 +188,221 @@ Code head `9a7542f0`. The report commit after it changes only this file.
 Nothing pushed, no PR, no tag, no version bump. No dev instance was started; the owner's instances were not touched. No
 `cargo`, `xcodebuild` or node process of this step is left running. Commits: `d8ed1f01` (C), `34afb98e` (B), `9a7542f0`
 (clippy import), plus this report.
+
+## Step 2 — live re-check, final gates
+
+Ran 2026-12-13, 18:37–19:30 UTC, on the Mac mini. Model answering: `PI_MODEL=claude-opus-5-5`. Base `924b4b31`. Step 2's
+commits: `a5130bbf` (helper-completion log line), `71e4fca1` (a chat is not titled twice at once), plus this report.
+
+### Rig
+
+- Instance **`agy-round8`**, **local mode** (no Edge: round 7's local Edge on `127.0.0.1:27691` was not running, see the
+  `cypher-update` section), fresh engine dir `~/.cypher-development/local-engine-agy-round8`. Started only by launchd: one-shot job
+  `dev.cypher.agy-round8` (`target/agy-round8/dev.cypher.agy-round8.plist`: ProcessType Interactive, RunAtLoad, no KeepAlive,
+  AbandonProcessGroup, clean PATH with a no-op `cargo` shim; the app is built by `target/agy-round8/build-app.sh`). Restarted once
+  (stop all, bootout, bootstrap) after the title fix.
+- Runtime stage `target/agy8/stage`: `pi-runtime/` is unchanged since round 7's head, and my own loop `cmp`-checked all 100 staged
+  source files against this head (0 differ; lock equal).
+- Permission control on, every approval "Ask me" (`target/agy-round8/setup.sh perms-on`, `ask`). agy 1.5.25, plugin 1.0.2, signed in,
+  tier "Google AI Ultra" (Settings → Agents shows "Signed in · Google AI Ultra"). The Claude runtime is signed in on this Mac.
+- Pi on this fresh instance has only the `claude-bridge` provider, and **a Pi chat on `claude-bridge/…` runs on the native Claude
+  runtime** (engine log: `chat runs on the native Claude runtime chat=pi-t1`). So no live Pi-provider case exists here.
+- Driving: `target/agy-round8/chat.py` (create/run chats over `rpc_probe` on this instance's engine only) and `drive.sh` (dev-capture
+  clicks and captures). Screenshots cited below are in `docs/development/agy-round-8/` (downscaled).
+- iPhone leg: **not done.** Round 7's local Edge was down, and starting one would have needed a new rig plus approvals. iOS is covered
+  by the full CypherTests run below.
+
+### Seen live vs only tested
+
+| check | result | how seen |
+|---|---|---|
+| (a) agy title, no title model | **seen.** "Explain Calc Script Functionality" from Gemini 4 Hydrogen, run as a one-shot on agy | engine log `helper completion harness=Antigravity model="gemini-4-hydrogen" via="one-shot" ms=26360`, driver log `policy: start chat=- level=read-only`, no hook line and no card for `chat=-`; [r8-s02-agy-title.png](agy-round-8/r8-s02-agy-title.png) |
+| (a) its timing | first title on the fresh engine dir **26.4 s**, of which **22.5 s was Pi's ripgrep download** (see finding R8-3). Later agy titles took **5.1 s** (agy session started 2.7 s after the send) | engine and driver logs |
+| (a) Claude chat title | **seen.** `claude-haiku-5-5` via the background service, 5.0 s / 2.3 s ("Binary Heap Definition Explained", "Ping Response Test") | engine log; [r8-s03-titles.png](agy-round-8/r8-s03-titles.png) |
+| (a) Pi chat title | only the `claude-bridge` Pi provider exists here, and it runs on the Claude runtime: Haiku via the service, 4.9 s ("Trie Data Structure Explained"). **A real Pi provider (OpenAI/NewAPI): tested only** (`titles_use_the_chats_provider_small_model_else_its_own`, `helper_model_vectors`) | engine log |
+| (a) no small model → chat's own model | **tested only.** Not reproducible: every catalogue here has its small model (agy Hydrogen, Claude Haiku). Covered by `helper_model_vectors` (Devin, ChatGPT without mini, agy without Hydrogen) and `a_runtime_without_a_provider_keeps_the_chats_model` | — |
+| (a) progress readings on agy | **seen** ("Running fifth command (step5) 67% · 2 steps left"). Measurement below | [r8-s04-agy-progress.png](agy-round-8/r8-s04-agy-progress.png), [r8-s05-agy-long-done.png](agy-round-8/r8-s05-agy-long-done.png) |
+| (b) a set title model wins | **seen** on agy, Claude and Pi(`claude-bridge`). With `claude-bridge/claude-haiku-4-5` set, all three were titled by `claude-haiku-4-5` via the service ("Pong Response Session", "Probabilistic Set Membership Test", "Skip List Data Structure Explanation"). **No agy one-shot session started** (no `chat=-` policy start) | engine log; [r8-s13-titles-all.png](agy-round-8/r8-s13-titles-all.png) |
+| (b) Settings → Titles sentence | **not seen on screen.** The "Automatic titles" row sits below the fold of Settings → Agents, and the dev-capture driver's `scroll` (wheel at several points, both signs) and PageDown/End keys did not move that page, even with the window at its 1200×1050 maximum. **Tested only** (`the_row_says_what_names_a_chat_without_a_title_model`). The instance is left running with no title model set, so the owner can scroll to it |
+| (c) slash menu, agy | **seen.** `/explain` and `/scripts` greyed "Not on Antigravity chats yet". `/ex` lists only `/explain` (no `/export-html`), `/sub` has no `/subagent-config`, `/fa` → "No matching commands" | [r8-s14-slash-agy.png](agy-round-8/r8-s14-slash-agy.png), [r8-s15-agy-ex.png](agy-round-8/r8-s15-agy-ex.png), [r8-s17-agy-fa.png](agy-round-8/r8-s17-agy-fa.png) |
+| (c) slash menu, Claude | **seen.** `/ex` lists only `/explain`, `/sub` has no `/subagent-config`. Typed `/export-html x` is answered "/export-html: Export runs in Pi chats only" | [r8-s18-claude-ex.png](agy-round-8/r8-s18-claude-ex.png), [r8-s19-claude-sub.png](agy-round-8/r8-s19-claude-sub.png), [r8-s20-claude-export-sent.png](agy-round-8/r8-s20-claude-export-sent.png) |
+| (c) slash menu, Pi | **seen** (a Pi chat on Pi's default, menu only, never sent). `/export-html` and `/subagent-config` both listed, not greyed | [r8-s22-pi-ex.png](agy-round-8/r8-s22-pi-ex.png), [r8-s23-pi-sub.png](agy-round-8/r8-s23-pi-sub.png) |
+| (c) iPhone slash menu | **tested only** (`testCommandsARuntimeNeverRunsAreHiddenOnEveryRuntime` in the full CypherTests run) | — |
+| (d) A1 escalation card | **seen.** `date > ~/.cypher-development/agy8-outside-a1.txt` was blocked in the sandbox and raised "Run `date` outside the sandbox", Requested by "Antigravity · Gemini 4 Hydrogen". After Deny the file does not exist, and the header reads "Ran 1 command · 1 blocked · 1 denied" | [r8-s25-a1-card.png](agy-round-8/r8-s25-a1-card.png), [r8-s26-a1-denied.png](agy-round-8/r8-s26-a1-denied.png) |
+| (d) A2 DNS in the sandbox | **seen.** `curl … https://example.com` by name in the sandbox → `200` | [r8-s26-a1-denied.png](agy-round-8/r8-s26-a1-denied.png) |
+| (d) first sandboxed command, fresh engine dir | the instance's first `permissions.compile` took **2.83 s** (the ≤3 s first-index wait), and later compiles took 0.10 s. Bash then started 0.11 s after its hook | driver log (`target/agy-round8/driver.log`) |
+| (d) footers | **seen.** agy "Dec 13, 6:44 PM · Gemini 4 Hydrogen", Claude "Dec 13, 6:58 PM · Claude Opus 5.5" | [r8-s15-agy-ex.png](agy-round-8/r8-s15-agy-ex.png), [r8-s18-claude-ex.png](agy-round-8/r8-s18-claude-ex.png) |
+| (d) Stopped mark | **seen on agy.** `sleep 90; echo late` was stopped from the composer and ends with a neutral "Stopped" rule, footer under it. The killed command is counted "1 failed" (see R8-4) | [r8-s27-agy-stopped.png](agy-round-8/r8-s27-agy-stopped.png) |
+| compliance | every agy helper ran as a one-shot ACP session of unmodified agy 1.5.25 (`level=read-only`, no tool call reached the hook, nothing persisted). Its output was a title or a reading for Cypher's own page. No token or keyring read, no AI credits, no paid model. Nothing proxy-like was seen | — |
+
+### agy readings: the cost measurement (open question 1)
+
+One long agy turn (six `sleep 25; echo stepN` commands, **2 m 50 s**, no title model):
+
+| reading | agy session start (driver) | completion (engine) | total | agy session part |
+|---|---|---|---|---|
+| 1 | 18:45:37.10 | 18:45:47.15 | 11.4 s | 10.1 s |
+| 2 | 18:46:12.04 | 18:46:15.87 | 5.2 s | 3.8 s |
+| 3 | 18:46:42.17 | 18:46:45.80 | 5.1 s | 3.6 s |
+| 4 | 18:47:17.25 | 18:47:20.61 | 4.9 s | 3.4 s |
+
+- **4 extra agy sessions** for a 2 m 50 s turn: one per 30–35 s once the turn has run 60 s (`FIRST_AFTER` 60 s, `EVERY` 30 s, at most
+  one in flight, skipped when nothing new happened). Each was about 5 s (the first 11 s, while agy warmed up). The readings landed on screen
+  while the turn ran. Extrapolated, a 30-minute agy turn starts about 58 Hydrogen sessions.
+- **Quota effect: not measurable from Cypher.** agy shows no usage counter through ACP, and reading its account is off-limits
+  (cl. 6). Nothing visibly slowed or failed.
+- **Recommendation for open question 1: (a), keep per-reading agy sessions.** By step 1's own test, (b) was for a slow start or
+  visible quota use, and neither showed: about 1.3 s to start and about 5 s per reading. If the owner later sees Ultra quota pressure,
+  (c) is the cheap follow-up: after the first 5 minutes of a turn, read every 2 minutes instead of 30 s. That is one constant in
+  `progress.rs`.
+- Related: the duplicate-title bug below would have doubled the title cost on short agy chats. It is fixed (`71e4fca1`).
+
+### Found and fixed
+
+**R8-1. A chat could be titled twice at once (`71e4fca1`).** The engine titles a chat at send time and again when its first
+turn completes untitled ("the Done-time call stays as the retry"). When a turn finished before the first title landed, a second
+generation started beside the first. Seen live: with the title model set, `cl-t2` and `pi-t2` each made two Haiku calls. The
+send-time calls (started 18:52:01.5/01.8) took 18 s, and the Done-time calls won at 9.6 s / 0.9 s. On an agy chat with no title model,
+the second call is a **second whole agy session**. Fix: `TitleGenerator` holds a per-chat in-flight set
+(`crates/engine/src/session/titles.rs`). A call for a chat whose generation is still running is left to that generation, and the
+guard is released when the generation ends, so a failed one can still be retried. Test
+`a_chat_being_titled_is_not_titled_twice_at_once` (paused time, gated fake harness) **fails before** ("a second title run started for
+a chat already being titled") and passes after. After the restart, one helper call per chat (`agy-t3`, `cl-t3`).
+
+**Observability (`a5130bbf`).** `helper_model::complete` now logs each helper completion once at info: runtime, model, `service` or
+`one-shot`, ms, ok. It logs no prompt or answer text. Before this, nothing in any log said which model titled a chat, so step 1's
+"driver log shows model hydrogen" could not be checked. The timings above come from this line.
+
+### Findings not fixed (open)
+
+- **R8-2. `cypher-update` (and three more crates): root cause traced to a dial storm on this Mac, product cause not found.** See the
+  gates section.
+- **R8-3. On a fresh engine dir, ripgrep is downloaded twice at once.** The chat's driver and the title helper's driver both logged
+  "ripgrep not found. Downloading…" at 18:43:04. The chat's attempt **failed at 10 s** ("The operation was aborted due to timeout"),
+  and the helper's finished after 22.5 s, which made the first agy title take 26 s. It is a Runtime matter (two driver processes, one
+  shared `agent/bin/rg`), and it would hit the first chat on any fresh install whose first turn starts a helper. Not fixed in this
+  step: there was no time for a Runtime change plus re-staging. *Question for the owner:* (a) a lock file around the download so the
+  second process waits for the first (recommended); (b) ship `rg` inside the Runtime; (c) leave it (once per install).
+- **R8-4. A command killed by Stop is counted "1 failed"** in the run header ("Ran 1 command · 1 failed" above "Stopped"). It reads
+  better as "1 stopped". This is wording, not behaviour, and not fixed: it touches the shared `tool-summary-v1.json` rule on both
+  clients (round 6's lesson). *Question:* change it to "stopped"? Recommended: yes, in the next UI round.
+- **R8-5. While an escalation card waits, the header says "Ran 3 commands · 1 blocked".** It counts the blocked and the pending
+  escalation as run, and settles to "Ran 1 command · 1 blocked · 1 denied" after the answer. Minor, not fixed.
+- **Rig:** the dev-capture `scroll` line does not scroll the Settings page. It is a rig gap, so the Titles sentence was not seen.
+
+### Final gates
+
+Code head `71e4fca1` (the report commit after it changes only docs and screenshots).
+
+| gate | result |
+|---|---|
+| `env -i HOME=$HOME PATH=<csa2 node-v24.24.0>/bin:/usr/bin:/bin:/usr/sbin:/opt/homebrew/bin npm --prefix pi-runtime test` (no install), in the sandbox | **854 tests: 853 pass, 0 fail, 1 skipped** |
+| staged suites, all 19 files against `target/agy8/stage` (absolute path), `--test-timeout=120000`, each file under the new **process-group alarm** `target/agy8/pgalarm.pl` (300 s; on expiry TERM then KILL to the whole group, and any leftover child is killed when the file ends; proven on a `sh -c 'sleep & sleep'` dummy: rc 124, no `sleep` left) | **70/70.** 15 files in the sandbox (45 tests), plus 4 outside (`claude-driver/models` 2, `agy-driver/bash` 4, `extensions/cypher-permissions` 18, `extensions/cypher-permissions-proxy` 1). No staged process left afterwards |
+| `cargo fmt --all --check` | clean |
+| CI headless test stage (`scripts/check.sh rust-test`, then the same `cargo test` with `--no-fail-fast` so every binary reports), outside the sandbox | **1970 passed, 10 failed.** Engine lib **572/0** (571 + the new title test), engine `it` **453/0** (5 ignored), all other binaries green **except four loopback-network binaries**: `cypher-net` lib 11/4, `cypher-rpc` `device_room` 23/3, `cypher-sync` `registry_transport` 10/1, `cypher-update` lib 25/2. Every one of the 10 is a wait on a loopback dial (`Operation timed out (os error 60)`, `Elapsed`, "saw 6 dials"). **Re-run as built, alone, at 19:09:55–19:10:07: 15/15, 27/27, 26/0 (1 ignored), 11/11.** See below |
+| CI headless clippy (`--no-default-features <14 crates> --all-targets -D warnings`) | clean |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | clean |
+| `cargo test -p cypher-ui --lib --locked` | **1399 passed, 0 failed, 1 ignored** |
+| `xcrun swift-format lint --strict -r apps/ios/Cypher apps/ios/CypherTests` | clean |
+| iOS CypherTests, full (`-scheme Cypher`, `-only-testing:CypherTests`, Xcode 27.2, own simulator `agy8s2` `DB324E9F-A714-4092-A7C0-1801745232D7`, iOS 27.2) | **950 tests, 6 skipped, 0 failures** (205 s). Simulator **deleted** afterwards |
+| `python3 scripts/tests/check-doc-links.py` | documentation links verified |
+
+**`cypher-update` and the loopback failures: what I saw, what is ruled out.**
+
+- It is **not `cypher-update`'s bug**, and not a single crate's. Four crates failed in the same run, and every failure was a loopback
+  dial that timed out. The failures include `all_failures_surface_the_last_error`, a connect to a **closed** loopback port that must be
+  refused at once and instead hung.
+- **The machine's loopback stalls, independent of the tests.** A probe (`target/agy-round8/loopprobe.sh`: `nc -z -G 3 127.0.0.1 1`
+  every 0.5 s, outside the sandbox) ran from 19:09:55. It saw closed-port connects hang the full **3 s instead of being refused**
+  at 19:10:22, 19:10:25, 19:10:36, 19:10:40, 19:10:58, 19:11:01, 19:11:13–19:11:27, with up to **31 loopback sockets in
+  `SYN_SENT`**. All of this was **after** the four test binaries had finished (19:10:07).
+- **Every loopback `SYN_SENT` socket belongs to pid 18047, round 7's engine** (`CYPHER_DATA_DIR=…/dev-engine-agy-round7`, started
+  15:27). It dials its local Edge `127.0.0.1:27691`, which has had no listener since round 7's wrangler died. Its log has **253 213
+  lines** of `registry dial failed; backing off`. The count was 356 in the minute of 15:47 (when the Edge died) and 1 432–1 970 per
+  minute after, with peaks of **331 per second** (19:12:36). Several lines share the same millisecond. Its source ports advanced by
+  about 4 000 in 20 s. So the "backing off" is not backing off, and this one process floods loopback with refused SYNs. While it does
+  so, other processes' loopback connects intermittently get no answer. Step 1's two failures (2/27, 6/27) and these fit the same
+  pattern: they pass alone in a quiet moment and fail in a burst.
+- **Ruled out:** the application firewall (off), stealth mode (off), `net.inet.tcp.blackhole` (0), listen-queue overflow (0),
+  step 1's suspected surviving test child (none this time; no staged suite ran during the headless stage). A single registry client
+  against a refused socket with a failing (fast or 20 ms) HTTPS transport backs off correctly: **3 pulls in 1.5 s**. That was a
+  throw-away test, reverted.
+- **Not found:** what in round 7's engine turns the back-off into a storm. It sits above one `RegistryClient` actor: something keeps
+  re-creating or re-waking registry clients, or there are many. Finding it needs that engine's state, and **round 7's instance is the
+  owner's and was not touched** (no stop, no restart, no sampling beyond `lsof`/`ps` and reading its log). The kernel-side mechanism
+  (why refused loopback SYNs at ~300/s make other connects hang) is inferred, not proven. Proving the causal link needs that engine
+  stopped: then the probe should show no 3 s hangs and the four binaries should pass in the full stage. That is one paste for the
+  owner (`CYPHER_DEV_MODE=dev CYPHER_DEV_INSTANCE=agy-round7 target/agy-round7/dev-instance.sh stop all`, run in the agy-round-7
+  worktree). **This is a real product bug, not a test bug:** an engine whose Edge is unreachable must not redial hundreds of times a
+  second. It belongs in the next round, starting from round 7's engine log and the `registry` client's creation path in
+  `crates/engine/src/host/workspace_host/sync.rs`.
+
+### Where this brief (and step 1's) was wrong (unsoftened)
+
+- **"a Pi chat from its provider's small model if a Pi provider is available on this instance"**: the only Pi provider on a fresh
+  instance here is `claude-bridge`, and a Pi chat on it **is not a Pi run**. The engine moves it to the native Claude runtime. So the
+  "Pi" live title is the Claude path again. A real Pi-provider title needs an API key that this rig does not have.
+- **"iPhone leg only if round 7's local-Edge rig can be reused"**: round 7's report says its Edge was "left running". It was **not
+  running** (nothing listens on 27691). Its engine has been storming that dead port since 15:47, which is the root of the gate
+  failures above.
+- **"run `size 1200 800` via drive.sh before clicking"**: needed, as stated. But the rig cannot scroll a Settings page at all, so
+  "the Settings → Titles sentence shows while unset" could not be checked on screen with this rig.
+- **Step 1, "What step 2 must check live": "The driver log shows a one-shot start with `model: gemini-4-hydrogen`, `tools: []`,
+  `persistSession: false`"** is wrong: the driver log records none of those fields. It shows only `policy: start chat=-
+  level=read-only`. The model was visible only after this step added the engine log line (`a5130bbf`). `tools: []` and
+  `persistSession: false` remain test-pinned (`a_one_shot_helper_run_is_held_to_no_tools`); live, the only evidence is that no hook
+  call came from the helper session.
+- **Step 1's gate note** that the surviving `cypher-permissions-proxy` child "may have caused" the `cypher-update` failures is very
+  likely wrong. No such child existed this time, and four crates failed the same way while round 7's engine was storming loopback.
+- **Step 1's open question 1 assumed** each agy reading is "a whole agy session" and might be slow. It is a whole session, but a
+  cheap one: about 1.3 s to start and about 5 s in all.
+- **This brief, "Use a fresh engine dir" / "first sandboxed command latency"**: on a fresh engine dir the first-turn cost is
+  dominated by the duplicate ripgrep download (R8-3), not by the sandbox compile (2.8 s, the known first-index wait).
+
+### Ship order
+
+Together with main's wave 1: **desktop and iOS first, then a Runtime above 1.10.0.1** (bump `pi-runtime/release.json`), with
+`MIN_PLUGIN_VERSION` still **1.0.2**. This step changed only the engine (desktop), and nothing in `pi-runtime/` or iOS. The order
+matters for round 8 because the helper rule and the title fix are engine-side. An old engine against the new Runtime keeps round 7's
+behaviour, and the new engine against Runtime 1.10.0.1 works too (an agy one-shot needs no new Runtime field; `tools: []` is enforced by
+the driver's existing hook). The Runtime bump carries rounds 4–7's Runtime fixes (A3 consent-folder probe, `read_terminal` deny,
+subagent `isError`, sandbox DNS socket, and the rest).
+
+### PR description draft (agy → main)
+
+> **Antigravity runtime, rounds 4–8**
+>
+> This branch adds Antigravity (agy) as Cypher's third runtime. Cypher drives unmodified `agy` over ACP (Antigravity Additional
+> Terms cl. 6: supported interface only, never its token, never a model proxy). It is on top of main `585199ac`.
+>
+> - **Runtime (Pi Runtime > 1.10.0.1, plugin ≥ 1.0.2):** agy driver with a permission hook bridge and watchdog; every agy tool call
+>   goes through Cypher's permission policy (fails closed: agy refuses to start while permission control is off). Shared sandbox
+>   fixes found on agy that also apply to Pi and Claude: escalated redirects get a card (A1), DNS inside the sandbox (A2), consent
+>   folders under launchd no longer cut the home index (A3), `read_terminal` denied, subagent failures are errors, no home-wide `**`
+>   deny globs.
+> - **Engine/desktop:** agy chats, model picker tab with the account tier, Settings → Agents → Antigravity, background subagents,
+>   steers, "Stopped" mark, footers name the model. Helper model rule (round 8): titles and progress readings use the chat's
+>   provider's smallest model (table `protocol/vectors/helper-model-v1.json`), else the chat's model; a set title model wins. agy
+>   helpers are one-shot Hydrogen sessions on agy itself with no tools. The slash menu hides what a runtime never runs (one rule over
+>   `commands-v1.json`). A chat is no longer titled twice at once.
+> - **iOS:** the same command, tool-summary, todo-chip and status vectors; read-only Settings → Antigravity; a `SessionStore`
+>   projection livelock fixed (N7).
+> - **Ship order:** desktop + iOS, then the Runtime above 1.10.0.1. Old clients are safe (new fields are optional).
+> - **Known open:** a dial storm when the Edge is unreachable (R8-2, found on a dev engine: hundreds of registry redials a second);
+>   duplicate first ripgrep download (R8-3). Reports: `docs/development/agy-round-{5a,5,6,7,8}.md`.
+
+### End state
+
+- **Instance `agy-round8` left running** (engine + UI, launchd job `dev.cypher.agy-round8`, local mode, idle, no title model set) so
+  the owner can see the one thing not seen on screen: Settings → Agents → scroll to "Automatic titles", where the sentence should
+  read "If you don't choose one, each chat uses a small model from its own provider, or its own model." Its chats are the ones in
+  the screenshots.
+  - Status: `CYPHER_DEV_MODE=local CYPHER_DEV_INSTANCE=agy-round8 target/agy-round8/dev-instance.sh status` (this worktree).
+  - Stop it all: `CYPHER_DEV_MODE=local CYPHER_DEV_INSTANCE=agy-round8 target/agy-round8/dev-instance.sh stop all`, then
+    `launchctl bootout gui/501/dev.cypher.agy-round8`.
+- Simulator `agy8s2` `DB324E9F-A714-4092-A7C0-1801745232D7`: **deleted**. No other simulator created.
+- **Not touched:** `agy-round5/6/7`, `perm-cards`, the installed app, `~/.cypher` data. Round 7's engine (pid 18047) is still
+  running and still storming `127.0.0.1:27691`. It is the owner's to stop (see R8-2).
+- The test file `~/.cypher-development/agy8-outside-a1.txt` was never written (A1 denied).
+- Left on disk: `target/agy-round8/` (rig, logs, captures, `loopprobe.sh`/`.log`, `net-rerun.sh`, gate logs), `target/agy8/`
+  (stage, `staged.sh` now using `pgalarm.pl`), `target/ios-unit-tests/` (derived data). Nothing pushed, no PR, no tag, no version bump.
