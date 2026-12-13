@@ -5275,9 +5275,14 @@ export class Permissions {
   /** The hint appended to a sandboxed command that failed. */
   denialHint(compiled: CompiledPolicy, denials: { kind: string; operation: string; target: string }[]): string {
     const lines = ["[permissions] This command ran in a sandbox."];
+    // What it says follows the run's own level and approval table (a read-only level or a
+    // read-only subagent's cap), not the standard level's wording.
+    const projectWritable = this.config.levels[this.level].workspace.write === "allow";
     if (denials.length) {
       lines.push("Blocked:");
       for (const denial of denials.slice(0, 10)) lines.push(`- ${denial.operation} ${denial.target}`);
+    } else if (!projectWritable) {
+      lines.push("It runs read-only: it can read the project, but writes are blocked everywhere except the temp dirs.");
     } else {
       lines.push(
         "Writes outside the project folders, protected files (.git/config, git hooks, shell startup files), Cypher's own data and sensitive files (.env, keys, ~/.ssh and other credentials) are blocked.",
@@ -5286,7 +5291,9 @@ export class Permissions {
     if (compiled.policy.network.httpProxyPort !== undefined) {
       lines.push("The network goes through a filter (HTTP_PROXY/HTTPS_PROXY): allowed domains pass, new ones ask for approval.");
     }
-    lines.push(ESCALATE_HINT);
+    if (approvalModeFor(this.config, "escalate") !== "deny") lines.push(ESCALATE_HINT);
+    else if (this.access) lines.push(`It cannot run outside the sandbox: ${ACCESS_CAPS[this.access].reason}.`);
+    else lines.push("Running a command outside the sandbox is turned off in the permission settings.");
     return lines.join("\n");
   }
 

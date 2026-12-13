@@ -115,6 +115,26 @@ test("a read-only child's bash: the sandbox writes only temp dirs (no project ro
   assert.ok(writer.policy.filesystem.allowWrite.includes(workspace));
 });
 
+test("a refused command's hint says what this run may do: read-only (temp only, no escalate) for a read-only child; the standard wording otherwise", async () => {
+  // Seen live (agy round 5c): a read-only reviewer's `echo hacked > calc.py` came back with the
+  // standard level's "writes outside the project folders … are blocked" and "run it again with escalate".
+  const child = permissions({ access: "read-only" });
+  const hint = child.denialHint(await child.compile({}), []);
+  assert.match(hint, /It runs read-only: it can read the project, but writes are blocked everywhere except the temp dirs\./);
+  assert.match(hint, /It cannot run outside the sandbox: this is a read-only subagent/);
+  assert.doesNotMatch(hint, /Writes outside the project folders|escalate/, hint);
+  const level = permissions({ level: "read-only" });
+  const levelHint = level.denialHint(await level.compile({}), []);
+  assert.match(levelHint, /It runs read-only/);
+  assert.match(levelHint, /run it again with `escalate`/, "the read-only level can still ask to run outside");
+  const writer = permissions();
+  const writerHint = writer.denialHint(await writer.compile({}), []);
+  assert.match(writerHint, /Writes outside the project folders/);
+  assert.match(writerHint, /run it again with `escalate`/);
+  // Recorded denials still list exactly what was blocked.
+  assert.match(child.denialHint(await child.compile({}), [{ kind: "file", operation: "write", target: join(workspace, "a.txt") }]), /Blocked:\n- write .*a\.txt/);
+});
+
 test("every runtime's path reads the engine's CYPHER_SUBAGENT_ACCESS: Pi's extension (Permissions from env) and the Claude/agy drivers (chatPermissions)", () => {
   process.env.CYPHER_SUBAGENT_ACCESS = "read-only";
   process.env.CYPHER_PERMISSION_LEVEL = "danger-full-access";
