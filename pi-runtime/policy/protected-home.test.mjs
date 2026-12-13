@@ -43,16 +43,16 @@ function rg() {
   return findRipgrep(join(homedir(), ".cypher", "pi-runtime", "agent")) ?? findRipgrep(process.env.PI_CODING_AGENT_DIR);
 }
 
-test("the table: home-relative folders inside Library or the Photos library, never a folder people keep their own files in", () => {
+test("the table: home-relative folders inside Library, the Photos library or the media libraries, never a folder people keep their own files in", () => {
   assert.ok(PROTECTED_HOME_FOLDERS.length >= 15);
   const paths = new Set();
   for (const row of PROTECTED_HOME_FOLDERS) {
     assert.ok(!row.path.startsWith("/") && !row.path.includes(".."), row.path);
-    assert.ok(row.path.startsWith("Library/") || row.path.endsWith(".photoslibrary"), row.path);
+    assert.ok(row.path.startsWith("Library/") || row.path.endsWith(".photoslibrary") || ["Music/Music", "Movies/TV"].includes(row.path), row.path);
     assert.ok(!paths.has(row.path), `listed once: ${row.path}`);
     paths.add(row.path);
   }
-  for (const own of [".ssh", ".aws", ".config", "Desktop", "Documents", "Downloads", "Library", "Library/Application Support", "Library/Preferences", "Library/Keychains"]) {
+  for (const own of [".ssh", ".aws", ".config", "Desktop", "Documents", "Downloads", "Music", "Movies", "Library", "Library/Application Support", "Library/Preferences", "Library/Keychains"]) {
     assert.ok(!paths.has(own), `${own} stays walked`);
   }
   assert.deepEqual(protectedHomeDirs("/h").slice(0, 1), ["/h/Library/Mail"]);

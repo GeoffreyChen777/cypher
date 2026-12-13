@@ -95,6 +95,49 @@ test("A3: a home walk cut by its timeout is stored partial and never fresh; a co
   assert.equal(whole.isFresh(whole.read("k")), true);
 });
 
+// Round 7 A3, measured under launchd: opening ~/Desktop, ~/Documents and ~/Downloads blocks for good (a consent
+// prompt nobody can answer), so every home index of a launchd instance was cut at 60 s and stored partial.
+test("A3 (round 7): a consent folder whose listing doesn't answer is left out before the walk; the index is whole and names it", async () => {
+  const { HomeIndexCache } = await import("./discover.ts");
+  const home = join(root, "a3-consent-home");
+  const desktop = join(home, "Desktop");
+  const documents = join(home, "Documents");
+  const tree = {
+    [home]: [dirent(".ssh", true), dirent("Desktop", true), dirent("Documents", true)],
+    [join(home, ".ssh")]: [dirent("id_ed25519", false)],
+    [desktop]: "hang",
+    [documents]: [dirent("id_ed25519", false)],
+  };
+  const readdir = (dir) => (tree[dir] === "hang" ? new Promise(() => {}) : Promise.resolve(tree[dir] ?? []));
+  mkdirSync(home, { recursive: true });
+  const probed = [];
+  const probe = async (dir, timeoutMs) => {
+    probed.push([dir, timeoutMs]);
+    return tree[dir] !== "hang";
+  };
+  const cache = new HomeIndexCache(join(root, "a3-consent-index.json"), home, { rg: undefined, readdir, timeoutMs: 2_000, consentDirs: [desktop, documents], probe });
+  const started = Date.now();
+  await cache.refresh("k", ["id_ed25519"], undefined);
+  const index = cache.read("k");
+  assert.ok(Date.now() - started < 1_500, "the walk did not wait on the blocked folder");
+  assert.equal(index.partial, undefined, "not cut: complete for every folder this process can open");
+  assert.deepEqual(index.unreachable, [desktop]);
+  assert.deepEqual(index.files.sort(), [join(home, ".ssh", "id_ed25519"), join(documents, "id_ed25519")].sort(), "a consent folder that answers is walked");
+  assert.equal(cache.isFresh(index), true);
+  assert.deepEqual(probed.map(([dir]) => dir), [desktop, documents]);
+  assert.ok(probed.every(([, ms]) => ms <= 1_000), "each probe is bounded well inside the first compile's wait");
+});
+
+test("A3 (round 7): the listing probe answers for a folder it can list and not for one that isn't there; consent folders are a macOS table", async () => {
+  const { probeListing, consentHomeDirs } = await import("./discover.ts");
+  const dir = join(root, "a3-probe");
+  mkdirSync(join(dir, "Documents"), { recursive: true });
+  assert.equal(await probeListing(dir, 5_000), true);
+  assert.equal(await probeListing(join(dir, "missing"), 5_000), false);
+  assert.deepEqual(consentHomeDirs(dir, "darwin"), [join(dir, "Documents")], "only the folders that exist");
+  assert.deepEqual(consentHomeDirs(dir, "linux"), []);
+});
+
 test("A3: the home walk never opens a repository's object store or build output (table HOME_CACHES.trees)", async () => {
   const { homeWalkSkips } = await import("./discover.ts");
   const home = join(root, "a3-prune");

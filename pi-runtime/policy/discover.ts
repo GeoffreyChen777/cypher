@@ -21,7 +21,7 @@ import { delimiter, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { globBase, globToRegExp, hasGlob } from "./glob.ts";
 import { expandPattern, isUnder, matchPatterns, compilePatterns } from "./paths.ts";
-import { PROTECTED_HOME_FOLDERS } from "./protected-home.ts";
+import { CONSENT_HOME_FOLDERS, PROTECTED_HOME_FOLDERS } from "./protected-home.ts";
 
 export interface SplitPatterns {
   /** Anywhere patterns without the leading `**` and `/`. */
@@ -194,6 +194,42 @@ export function protectedHomeDirs(home: string): string[] {
 export function homeWalkSkips(home: string): { exclude: string[]; skipDirs: string[] } {
   return { exclude: [...HOME_CACHES.names, ...HOME_CACHES.trees], skipDirs: [...protectedHomeDirs(home), ...HOME_CACHES.folders.map((folder) => join(home, folder))] };
 }
+
+/** The consent-guarded folders (`CONSENT_HOME_FOLDERS`) of a home directory that exist, on macOS (none elsewhere). */
+export function consentHomeDirs(home: string, platform: NodeJS.Platform = process.platform): string[] {
+  if (platform !== "darwin") return [];
+  return CONSENT_HOME_FOLDERS.map((row) => join(home, row.path)).filter(exists);
+}
+
+/** How long a consent-guarded folder's listing may take before a home walk leaves it out (agy round 7 A3). */
+export const CONSENT_PROBE_MS = 1_000;
+
+/** Whether `dir` can be listed within `timeoutMs`. */
+export type ListingProbe = (dir: string, timeoutMs: number) => Promise<boolean>;
+
+/**
+ * Lists `dir` from a child process (`/bin/ls -f`), killed at `timeoutMs`: a listing that blocks in
+ * the kernel on a consent prompt nobody can answer holds that child, never one of this process's
+ * own I/O threads (four such folders would hold all of libuv's default four). False when it did not
+ * answer in time or could not list it (no consent, gone).
+ */
+export const probeListing: ListingProbe = (dir, timeoutMs) =>
+  new Promise((resolveAnswer) => {
+    let settled = false;
+    const settle = (answer: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolveAnswer(answer);
+    };
+    const child = spawn("/bin/ls", ["-f", "--", dir], { stdio: "ignore" });
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      settle(false);
+    }, timeoutMs);
+    child.on("error", () => settle(false));
+    child.on("exit", (code) => settle(code === 0));
+  });
 
 /** A path as a literal ripgrep glob. */
 function globLiteral(path: string): string {
@@ -395,6 +431,14 @@ export interface HomeIndex {
   files: string[];
   /** The walk hit its timeout: the files are some of the matches, not all. Refreshed, never trusted as fresh (audit A3). */
   partial?: boolean;
+  /** Consent-guarded folders whose listing did not answer, left out of this walk (agy round 7 A3). */
+  unreachable?: string[];
+}
+
+/** What a home index walk may be given, for tests: the walk's own options, and how consent folders are found and probed. */
+export interface HomeWalkOptions extends Partial<ListOptions> {
+  consentDirs?: readonly string[];
+  probe?: ListingProbe;
 }
 
 const HOME_INDEX_MAX_AGE_MS = 10 * 60 * 1000;
@@ -419,10 +463,10 @@ export class HomeIndexCache {
   private readonly home: string;
   private refreshing: Promise<void> | undefined;
 
-  private readonly list: Partial<ListOptions>;
+  private readonly list: HomeWalkOptions;
 
-  /** `list`: for tests, the walk's options (`readdir`, `timeoutMs`). */
-  constructor(file: string, home: string, list: Partial<ListOptions> = {}) {
+  /** `list`: for tests, the walk's options (`readdir`, `timeoutMs`, `consentDirs`, `probe`). */
+  constructor(file: string, home: string, list: HomeWalkOptions = {}) {
     this.file = file;
     this.home = home;
     this.list = list;
@@ -450,8 +494,22 @@ export class HomeIndexCache {
   refresh(key: string, globs: readonly string[], rg: string | undefined): Promise<void> {
     this.refreshing ??= (async () => {
       let partial = false;
-      const files = await listMatching(globs, [this.home], { rg, ...homeWalkSkips(this.home), timeoutMs: HOME_INDEX_TIMEOUT_MS, ...this.list, onIncomplete: () => (partial = true) });
-      const index: HomeIndex = { createdAt: Date.now(), key, files, ...(partial ? { partial: true } : {}) };
+      const { consentDirs, probe, ...list } = this.list;
+      // A consent folder that doesn't answer is left out before the walk starts, so the walk never
+      // waits on it (it would block ripgrep's threads until the cut, and the index would be partial).
+      const consent = consentDirs ?? consentHomeDirs(this.home);
+      const answers = await Promise.all(consent.map((dir) => (probe ?? probeListing)(dir, CONSENT_PROBE_MS)));
+      const unreachable = consent.filter((_, i) => !answers[i]);
+      const skips = homeWalkSkips(this.home);
+      const files = await listMatching(globs, [this.home], {
+        rg,
+        ...skips,
+        timeoutMs: HOME_INDEX_TIMEOUT_MS,
+        ...list,
+        skipDirs: [...(list.skipDirs ?? skips.skipDirs), ...unreachable],
+        onIncomplete: () => (partial = true),
+      });
+      const index: HomeIndex = { createdAt: Date.now(), key, files, ...(partial ? { partial: true } : {}), ...(unreachable.length > 0 ? { unreachable } : {}) };
       try {
         mkdirSync(dirname(this.file), { recursive: true });
         const temporary = `${this.file}.tmp-${process.pid}`;

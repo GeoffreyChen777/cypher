@@ -9,7 +9,8 @@
  * Each row is one folder, relative to the home directory. `service` names the TCC service that
  * guards it (`SystemPolicyAllFiles` = Full Disk Access only, no prompt; `SystemPolicyAppData` =
  * "would like to access data from other apps", a prompt; `UbiquitousContainers` = iCloud Drive,
- * a prompt; `Photos` = the Photos library). `source` is where the row comes from.
+ * a prompt; `Photos` = the Photos library; `MediaLibrary` = the Music and TV apps' libraries). `source` is
+ * where the row comes from (`launchd-probe`: measured, a listing that never answered from a launchd job).
  *
  * Only folders whose whole content is another app's private data belong here: a row hides every
  * file beneath it from the discovery, so a folder where people keep their own keys or projects
@@ -18,8 +19,8 @@
 
 export interface ProtectedHomeFolder {
   readonly path: string;
-  readonly service: "SystemPolicyAllFiles" | "SystemPolicyAppData" | "UbiquitousContainers" | "Photos";
-  readonly source: "apple-platform-security" | "apple-dts" | "fda-list" | "eclectic-light";
+  readonly service: "SystemPolicyAllFiles" | "SystemPolicyAppData" | "UbiquitousContainers" | "Photos" | "MediaLibrary";
+  readonly source: "apple-platform-security" | "apple-dts" | "fda-list" | "eclectic-light" | "launchd-probe";
 }
 
 export const PROTECTED_HOME_FOLDERS: readonly ProtectedHomeFolder[] = [
@@ -47,4 +48,26 @@ export const PROTECTED_HOME_FOLDERS: readonly ProtectedHomeFolder[] = [
   { path: "Library/Mobile Documents", service: "UbiquitousContainers", source: "apple-platform-security" },
   // The Photos library in its default place.
   { path: "Pictures/Photos Library.photoslibrary", service: "Photos", source: "apple-platform-security" },
+  // Photos' own store: its listing never answered from a launchd job (2026-12-13, agy round 7 A3,
+  // docs/development/agy-round-7.md), while every Full Disk Access folder failed at once.
+  { path: "Library/Photos", service: "Photos", source: "launchd-probe" },
+  // The Music and TV apps' libraries (media library consent): the same launchd probe, the same hang.
+  { path: "Music/Music", service: "MediaLibrary", source: "launchd-probe" },
+  { path: "Movies/TV", service: "MediaLibrary", source: "launchd-probe" },
+];
+
+/**
+ * Folders where people keep their own files (so they ARE walked) but that macOS guards with a
+ * per-folder consent prompt (TCC `SystemPolicyDesktopFolder` and friends). A process with no one to
+ * answer that prompt (a launchd job, such as a dev instance or a headless engine) blocks in the
+ * kernel on opening them, for good: ripgrep's walker threads sat in `opendir` on all three, so
+ * every home index of a launchd instance was cut at 60 s and left partial (agy round 7 A3, measured
+ * by a launchd probe). So each is walked only when a bounded listing in a child process answers
+ * (`discover.ts` `probeListing`); one that does not is left out of that walk and named in the index
+ * (`unreachable`). That costs nothing: a command run by the same process can't open it either.
+ */
+export const CONSENT_HOME_FOLDERS: readonly { readonly path: string; readonly service: string }[] = [
+  { path: "Desktop", service: "SystemPolicyDesktopFolder" },
+  { path: "Documents", service: "SystemPolicyDocumentsFolder" },
+  { path: "Downloads", service: "SystemPolicyDownloadsFolder" },
 ];
