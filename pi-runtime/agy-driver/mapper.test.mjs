@@ -107,7 +107,7 @@ test("agy turns: the steer's text is the whole turn's and the next message id is
   assert.equal(first[0].event.assistantMessageId, "msg-1");
   assert.equal(first[0].event.nextAssistantMessageId, "msg-2");
   const last = m.reply(2, { stopReason: "end_turn" });
-  assert.equal(last.at(-1).event.result, "one two");
+  assert.equal(last.at(-1).event.result, "one \n\ntwo", "the whole turn's, each answer its own paragraph (A10)");
   assert.equal(m.turnOpen, false);
 });
 
@@ -139,7 +139,7 @@ test("N1 steer boundary: a steer mid-stream splits at agy's next model call, not
   out.push(...m.update({ sessionUpdate: "usage_update", used: 13300, size: 1048576 }));
   out.push(...m.reply(2, { stopReason: "end_turn" }));
   assert.deepEqual(shape(out).filter((item) => item !== "usage"), ["text:40. There", "text: are around 300 species.", "contextUsage", "steered", "text:Squid: 3.", "contextUsage", "done"]);
-  assert.equal(out.at(-1).event.result, "40. There are around 300 species.Squid: 3.");
+  assert.equal(out.at(-1).event.result, "40. There are around 300 species.\n\nSquid: 3.", "each answer its own paragraph");
 });
 
 test("N1 steer boundary: a steer while a tool runs splits before the next model call's text; the tool stays in the first answer", () => {
@@ -256,4 +256,31 @@ test("agy tool kinds: a server name with `_` is split by the longest listed serv
 test("agy command output: exit code then agy's output section, CRLF folded", () => {
   assert.equal(commandOutput({ output: "Command exited with code 2.\n\nCommand output:\nbad\r\n", exit_code: 2 }), "exit 2\nbad\n");
   assert.equal(commandOutput({ output: "Command exited with code 0.\n\nNo output from the command.", exit_code: 0 }), "exit 0\n");
+});
+
+// Audit A10: two steers queued while the first answer streams. agy reads one queued prompt per model call, so
+// each Steered line falls before its own answer; before, both fell together and the answers ran into one list.
+test("A10: two queued steers: each boundary before its own answer, one per model call; the result keeps the answers apart", () => {
+  const m = mapper();
+  m.started({ sessionId: "s", model: "m", cwd: "/w" });
+  const out = [];
+  const chunk = (text) => out.push(...m.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } }));
+  const callEnd = (used) => out.push(...m.update({ sessionUpdate: "usage_update", used, size: 1048576 }));
+  m.prompt(1);
+  chunk("1. one\n2. two\n");
+  m.prompt(2);
+  m.prompt(3);
+  out.push(...m.reply(1, { stopReason: "end_turn" }));
+  out.push(...m.reply(2, { stopReason: "end_turn" }));
+  chunk("3. three\n");
+  callEnd(13000);
+  chunk("1. one\n2. two");
+  callEnd(13100);
+  chunk("1. un\n2. deux");
+  callEnd(13200);
+  out.push(...m.reply(3, { stopReason: "end_turn" }));
+  assert.deepEqual(shape(out).filter((item) => item !== "usage" && item !== "contextUsage"), [
+    "text:1. one\n2. two\n", "text:3. three\n", "steered", "text:1. one\n2. two", "steered", "text:1. un\n2. deux", "done",
+  ]);
+  assert.equal(out.at(-1).event.result, "1. one\n2. two\n3. three\n\n\n1. one\n2. two\n\n1. un\n2. deux");
 });

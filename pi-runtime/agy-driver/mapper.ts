@@ -93,6 +93,8 @@ export class AgyMapper {
    * the interrupted prompt (the Steered line goes out when both hold).
    */
   private steers: { wait: "end" | "next"; replied: boolean; crossed: boolean }[] = [];
+  /** A steer already crossed in the model call now streaming (one per call, `update`). */
+  private callCrossed = false;
 
   constructor(options: MapperOptions) {
     this.options = options;
@@ -117,6 +119,7 @@ export class AgyMapper {
     this.heldContext = [];
     this.modelBusy = true;
     this.steers = [];
+    this.callCrossed = false;
   }
 
   /** Whether a call was shown (its id has a row) — the driver's layer-4 check reads the hook record, not this. */
@@ -132,10 +135,14 @@ export class AgyMapper {
     const callEnd = kind === "usage_update" && Boolean(update.used);
     const before: Line[] = [];
     if (this.steers.length && (chunk || callEnd)) {
-      for (const steer of this.steers) {
-        if (steer.crossed) continue;
-        // A new model call's first output (a chunk, or the end of a call that streamed nothing): the steer is in it.
-        if (steer.wait === "next") steer.crossed = true;
+      // A new model call's first output (a chunk, or the end of a call that streamed nothing): the
+      // oldest waiting steer is in it, and only that one. agy reads one queued prompt per model call;
+      // crossing them all at once stacked every Steered line before the first answer and glued the
+      // answers into one text (audit A10: two steers, one merged markdown list).
+      const steer = this.callCrossed ? undefined : this.steers.find((item) => !item.crossed && item.wait === "next");
+      if (steer) {
+        steer.crossed = true;
+        this.callCrossed = true;
       }
       before.push(...this.crossedSteers());
     }
@@ -143,6 +150,7 @@ export class AgyMapper {
     if (chunk) this.modelBusy = true;
     if (callEnd) {
       this.modelBusy = false;
+      this.callCrossed = false;
       // The call that was streaming when the steer left has ended: the next call reads the steer.
       for (const steer of this.steers) if (steer.wait === "end") steer.wait = "next";
     }
@@ -314,6 +322,8 @@ export class AgyMapper {
   }
 
   private steeredLine(): Line {
+    // The turn's result keeps each answer its own paragraph (a reply list does not run on into the next).
+    if (this.turnText && !this.turnText.endsWith("\n\n")) this.turnText += "\n\n";
     const prev = this.current;
     return event({ type: "steered", assistantMessageId: prev, nextAssistantMessageId: this.rotate() });
   }

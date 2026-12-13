@@ -435,7 +435,7 @@ test("steering: a send mid-turn is a second session/prompt; the first reply is S
   await h.done();
   const types = h.lines.filter((line) => line.type === "event").map((line) => line.event.type);
   assert.ok(types.indexOf("steered") > 0 && types.indexOf("steered") < types.indexOf("done"), types.join(","));
-  assert.equal(h.events("done")[0].result, "onetwo");
+  assert.equal(h.events("done")[0].result, "one\n\ntwo", "each answer its own paragraph (A10)");
   assert.equal(h.acp().filter((entry) => entry.in?.method === "session/prompt").length, 2);
   await h.close();
 });
