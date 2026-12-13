@@ -168,7 +168,7 @@ pub async fn agy_plugin(agy: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// Settings → Agents → Antigravity → Connect: `agy plugin install <bundle>`.
+/// Settings → Providers → Antigravity → Connect: `agy plugin install <bundle>`.
 pub async fn connect_plugin(agy: &Path, bundle: &Path) -> Result<String, String> {
     if !bundle.join("plugin.json").is_file() {
         return Err(format!(

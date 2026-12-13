@@ -68,7 +68,7 @@ protocol WorkspaceData: AnyObject {
     /// The models the device's Antigravity offers (`ListModels {harness:
     /// "antigravity"}`), or why there are none to pick.
     func antigravityModels(deviceId: String) async -> AntigravityModels
-    /// The device's `GetAntigravityStatus` (Settings → Antigravity, read
+    /// The device's `GetAntigravityStatus` (Settings → Providers → Antigravity, read
     /// only); `probe` asks agy for the sign-in state (no prompt, no quota).
     func antigravityStatus(deviceId: String, probe: Bool) async throws -> AntigravityStatus
     /// A device's permission settings (Settings → Permissions).

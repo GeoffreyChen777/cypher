@@ -20,7 +20,7 @@ pub enum HarnessId {
     /// Google's Antigravity CLI (`agy acp`, the owner's own install), driven
     /// over ACP by a Node driver in the Runtime bundle
     /// (docs/design/antigravity.md, `crates/harness/src/agy/`). Off until
-    /// the owner turns it on (Settings → Agents → Antigravity). Shipped
+    /// the owner connects it (Settings → Providers → Antigravity). Shipped
     /// clients (desktop 0.4.11, iOS b53) don't know the id: the chat row
     /// still loads with `config: None` there and shows read-only (§Q1).
     Antigravity,

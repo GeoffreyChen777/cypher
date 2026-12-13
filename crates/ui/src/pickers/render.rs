@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// The model picker's row when a chat's host lists no agy models.
+pub(crate) const AGY_NOT_READY: &str = "Antigravity isn\u{2019}t ready on this chat\u{2019}s device. Connect it and sign in under Settings \u{2192} Providers \u{2192} Antigravity.";
+
 impl Pickers {
     /// A picker's trigger chip, one visual slot per [`TriggerChip`] field.
     fn trigger_chip(
@@ -591,21 +594,18 @@ impl Pickers {
         else {
             return popover::error_row(theme, "The engine is not connected.").into_any_element();
         };
-        popover::error_row(
-            theme,
-            "Antigravity isn\u{2019}t ready on this chat\u{2019}s device. Turn it on and sign in under Settings → Agents → Antigravity.",
-        )
-        .child(
-            popover::btn_primary(theme, "Open Agents settings")
-                .id("model-open-agents-agy")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.close(cx);
-                    cx.emit(PickerEvent::OpenAgentSettings {
-                        target_device: target_device.clone(),
-                    });
-                })),
-        )
-        .into_any_element()
+        popover::error_row(theme, AGY_NOT_READY)
+            .child(
+                popover::btn_primary(theme, "Open Antigravity settings")
+                    .id("model-open-agy-settings")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.close(cx);
+                        cx.emit(PickerEvent::OpenAntigravitySettings {
+                            target_device: target_device.clone(),
+                        });
+                    })),
+            )
+            .into_any_element()
     }
 
     pub(super) fn runtime_missing_row(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {

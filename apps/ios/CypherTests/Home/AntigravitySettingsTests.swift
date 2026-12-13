@@ -1,6 +1,7 @@
-// Settings → Antigravity on the phone reads the host's AgyStatus the way the
-// desktop's Agents → Antigravity block does (crates/ui/src/settings/
-// antigravity.rs `the_hosts_status_reads_as_three_lines`, same cases).
+// Settings → Providers → Antigravity on the phone reads the host's AgyStatus
+// the way the desktop's Providers row and Manage dialog do
+// (crates/ui/src/settings/antigravity.rs `the_hosts_status_reads_as_three_lines`,
+// `the_provider_row_names_the_first_missing_step`, same cases).
 
 import XCTest
 
@@ -34,7 +35,9 @@ final class AntigravitySettingsTests: XCTestCase {
         s = try status(#", "signedIn": false, "signInCommand": ["agy", "acp", "--login"]"#)
         XCTAssertEqual(s.accountLine, "Signed out")
         XCTAssertEqual(
-            s.signInHint, "To sign in, run agy acp --login on the computer, or use Sign in in its Settings → Agents.")
+            s.signInHint,
+            "To sign in, run agy acp --login on the computer, or use Sign in in its Settings → Providers → Antigravity."
+        )
         s = try status(#", "installed": false, "agyPath": null, "version": null"#)
         XCTAssertTrue(s.installLine.contains("brew install --cask antigravity"))
         s = try status(#", "version": "1.4.0", "supported": false"#)
@@ -49,6 +52,25 @@ final class AntigravitySettingsTests: XCTestCase {
             try status(#", "permissionControl": "off""#).permissionControlLine,
             HarnessCatalog.antigravityControlNote("off"))
         XCTAssertNil(try status("").permissionControlLine)
+    }
+
+    /// The Providers row: the first step missing, and the tier once signed
+    /// in; off reads as not connected whatever plugin agy has.
+    func testTheProviderRowNamesTheFirstMissingStep() throws {
+        XCTAssertEqual(
+            try status(#", "installed": false, "agyPath": null, "version": null"#).rowStatus.label, "Not installed")
+        XCTAssertEqual(try status(#", "version": "1.4.0", "supported": false"#).rowStatus.label, "Update needed")
+        XCTAssertEqual(try status(#", "runtimeReady": false"#).rowStatus.label, "Needs Runtime update")
+        XCTAssertEqual(try status(#", "enabled": false, "plugin": "connected""#).rowStatus.label, "Not connected")
+        XCTAssertEqual(try status(#", "enabled": false, "plugin": "connected""#).connectionLine, "Not connected")
+        XCTAssertEqual(try status(#", "plugin": "stale""#).rowStatus.label, "Reconnect needed")
+        XCTAssertEqual(try status(#", "plugin": "connected""#).rowStatus.label, "Connected")
+        XCTAssertEqual(try status(#", "plugin": "connected", "signedIn": false"#).rowStatus.label, "Needs sign-in")
+        let signedIn = try status(#", "plugin": "connected", "signedIn": true, "tier": "Google AI Ultra""#)
+        XCTAssertEqual(signedIn.rowStatus.state, "connected")
+        XCTAssertEqual(signedIn.rowStatus.label, "Signed in")
+        XCTAssertEqual(signedIn.rowDetail, "Antigravity · Google AI Ultra")
+        XCTAssertEqual(try status(#", "signedIn": false, "tier": "x""#).rowDetail, "Antigravity app")
     }
 
     func testAShellWordIsQuotedOnlyWhenItNeedsIt() {
@@ -75,6 +97,9 @@ final class AntigravitySettingsTests: XCTestCase {
             XCTAssertEqual(status.pluginLine, item["plugin"] as? String, name)
             XCTAssertEqual(status.accountLine, item["account"] as? String, name)
             XCTAssertEqual(status.permissionControlLine, item["permissionControl"] as? String, name)
+            XCTAssertEqual(status.connectionLine, item["connection"] as? String, name)
+            XCTAssertEqual(status.rowStatus.label, item["row"] as? String, name)
+            XCTAssertEqual(status.rowDetail, item["rowDetail"] as? String, name)
         }
     }
 }

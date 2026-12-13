@@ -8,6 +8,7 @@ use gpui::{
     Subscription, Task, Window, div, prelude::*, px,
 };
 
+use super::antigravity::{self, AntigravityControl};
 use super::device_target::DeviceTarget;
 use super::device_target::DeviceTicket;
 use super::widgets;
@@ -225,9 +226,14 @@ pub struct ProvidersPage {
     page_focus: FocusHandle,
     scroll: gpui::ScrollHandle,
     task: Option<Task<()>>,
-    /// The Claude dialog's web-search fallback control (device-scoped).
     /// The Claude row's Manage dialog is open.
     claude_dialog: bool,
+    /// The device's Antigravity (beta): its row's status and its Manage
+    /// dialog's body (Settings → Providers → Antigravity).
+    antigravity: Entity<AntigravityControl>,
+    /// The Antigravity row's Manage dialog is open.
+    agy_dialog: bool,
+    _agy_observer: Subscription,
 }
 
 impl ProvidersPage {
@@ -263,11 +269,13 @@ impl ProvidersPage {
             cx.notify();
         });
         // Existing development capture convention; this never writes credentials.
-        let intent = if cypher_env::var("OPEN_DIALOG").as_deref() == Some("provider-add") {
-            ProviderIntent::Add
-        } else {
-            intent
+        let intent = match cypher_env::var("OPEN_DIALOG").as_deref() {
+            Some("provider-add") => ProviderIntent::Add,
+            Some("provider-antigravity") => ProviderIntent::Antigravity,
+            _ => intent,
         };
+        let antigravity = cx.new(|cx| AntigravityControl::new(state.clone(), target.clone(), cx));
+        let agy_observer = cx.observe(&antigravity, |_, _, cx| cx.notify());
         let mut page = Self {
             state,
             target,
@@ -275,6 +283,9 @@ impl ProvidersPage {
             observed_device,
             _target_observer: observer,
             claude_dialog: false,
+            antigravity,
+            agy_dialog: false,
+            _agy_observer: agy_observer,
             snapshot: Loadable::Idle,
             form: None,
             confirm: None,
@@ -309,7 +320,8 @@ impl ProvidersPage {
             | self.intent.take().is_some()
             | self.menu.get().is_some()
             | self.add_menu.get().is_some()
-            | std::mem::take(&mut self.claude_dialog);
+            | std::mem::take(&mut self.claude_dialog)
+            | std::mem::take(&mut self.agy_dialog);
         self.menu = popover::Popup::default();
         self.add_menu = popover::Popup::default();
         self.return_focus = None;
@@ -327,6 +339,7 @@ impl ProvidersPage {
         self.confirm = None;
         self.oauth = None;
         self.claude_dialog = false;
+        self.agy_dialog = false;
         self.error = None;
         self.restore_focus = false;
         self.return_focus
@@ -367,6 +380,7 @@ impl ProvidersPage {
                 }
             }
             Some(ProviderIntent::Logout(id)) => self.ask_remove(id, false, cx),
+            Some(ProviderIntent::Antigravity) => self.show_agy_dialog(cx),
             _ => {}
         }
     }
@@ -629,10 +643,12 @@ impl Render for ProvidersPage {
             .filter(|c| c.harness == cypher_proto::HarnessId::Pi)
             .and_then(|c| c.model.clone());
         let header = self.render_title_row(count, blocked, &theme, cx);
+        // The badge counts every row listed, Antigravity's too.
+        let listed = count.map(|n| n + usize::from(self.antigravity.read(cx).status().is_some()));
         let mut body = widgets::page_column()
             .pt(px(36.0))
             .child(header)
-            .child(self.render_connections_bar(count, busy, &theme, cx));
+            .child(self.render_connections_bar(listed, busy, &theme, cx));
         if let Some(error) = self.target.read(cx).unavailable(cx) {
             body = body.child(widgets::warning_strip(&theme, error));
         }
@@ -865,6 +881,9 @@ impl ProvidersPage {
             ));
         } else if count == Some(0) {
             body = body.child(self.render_empty(theme, cx));
+            if let Some(group) = self.antigravity_group(theme, false, cx) {
+                body = body.child(group);
+            }
         } else if let Some(snapshot) = self.snapshot.ready().cloned() {
             let claude = snapshot
                 .providers
@@ -907,6 +926,12 @@ impl ProvidersPage {
                 ));
                 first_group = false;
             }
+            // Antigravity (beta): a subscription sign-in like the others,
+            // from the host's own status (it is not a Pi provider).
+            if let Some(group) = self.antigravity_group(theme, first_group, cx) {
+                body = body.child(group);
+                first_group = false;
+            }
             if !gateways.is_empty() {
                 let rows = gateways
                     .into_iter()
@@ -925,8 +950,8 @@ impl ProvidersPage {
         body
     }
 
-    /// The open dialog, if any: the provider form, a confirmation, OAuth, or
-    /// the Claude dialog.
+    /// The open dialog, if any: the provider form, a confirmation, OAuth,
+    /// the Claude dialog or the Antigravity dialog.
     fn render_modal(
         &mut self,
         window: &mut Window,
@@ -957,6 +982,12 @@ impl ProvidersPage {
                 window.viewport_size(),
                 self.render_claude_dialog(window, theme, cx),
             ))
+        } else if self.agy_dialog {
+            Some(popover::modal(
+                "provider-agy-modal",
+                window.viewport_size(),
+                self.render_agy_dialog(window, theme, cx),
+            ))
         } else {
             None
         }
@@ -979,6 +1010,194 @@ mod tests {
             checked_at: None,
             message: None,
         }
+    }
+
+    /// A host with Antigravity installed: its status follows the RPCs the
+    /// dialog sends; a probe finds the owner signed in.
+    #[derive(Default)]
+    struct AgyFixture {
+        state: std::sync::Mutex<(bool, &'static str, Option<bool>)>,
+        requests: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
+    }
+
+    impl AgyFixture {
+        fn status(&self) -> serde_json::Value {
+            let (enabled, plugin, signed_in) = *self.state.lock().unwrap();
+            serde_json::json!({
+                "enabled": enabled, "runtimeReady": true, "installed": true,
+                "agyPath": "/opt/homebrew/bin/agy", "version": "1.5.25",
+                "minVersion": "1.5.25", "supported": true, "plugin": plugin,
+                "signedIn": signed_in,
+                "tier": signed_in.filter(|s| *s).map(|_| "Google AI Ultra"),
+                "signInCommand": ["/opt/homebrew/bin/agy", "acp", "--login"],
+                "error": null, "permissionControl": "on"
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl cypher_rpc::RpcService for AgyFixture {
+        async fn handle(
+            &self,
+            method: &str,
+            params: serde_json::Value,
+        ) -> Result<cypher_rpc::RpcReply, cypher_rpc::RpcError> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push((method.into(), params.clone()));
+            let value = match method {
+                methods::ENGINE_INFO => serde_json::json!({
+                    "deviceId": "agy-test", "workspaceScope": "local"
+                }),
+                methods::ENGINE_READY => serde_json::json!({}),
+                methods::LIST_PI_PROVIDERS => serde_json::json!({"providers": [{
+                    "id": "claude-code", "title": "Claude", "baseUrl": "/usr/local/bin/claude",
+                    "providerType": "claude-cli", "credentialSaved": true,
+                    "state": "connected", "modelCount": 3, "checkedAt": null, "message": null
+                }]}),
+                methods::GET_ANTIGRAVITY_STATUS => {
+                    if params["probe"] == true {
+                        self.state.lock().unwrap().2 = Some(true);
+                    }
+                    self.status()
+                }
+                methods::SET_ANTIGRAVITY_ENABLED => {
+                    self.state.lock().unwrap().0 = params["enabled"] == true;
+                    self.status()
+                }
+                methods::CONNECT_ANTIGRAVITY => {
+                    self.state.lock().unwrap().1 = "connected";
+                    self.status()
+                }
+                methods::DISCONNECT_ANTIGRAVITY => {
+                    self.state.lock().unwrap().1 = "missing";
+                    self.status()
+                }
+                other => return Err(cypher_rpc::RpcError::UnknownMethod(other.into())),
+            };
+            Ok(cypher_rpc::RpcReply::Value(value))
+        }
+    }
+
+    /// Settings → Providers → Antigravity: the row reads the host's status,
+    /// Manage opens the dialog, Connect turns Antigravity on and installs the
+    /// plugin (then the probe fills the tier), Disconnect undoes both.
+    #[gpui::test]
+    fn the_antigravity_row_connects_and_disconnects(cx: &mut gpui::TestAppContext) {
+        use crate::settings::setup::tests::pump_until;
+        use gpui::{AppContext as _, VisualTestContext};
+        use std::sync::Arc;
+
+        cx.background_executor.allow_parking();
+        let data = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fixture = Arc::new(AgyFixture::default());
+        *fixture.state.lock().unwrap() = (false, "missing", None);
+        std::fs::write(data.path().join("device-id"), "agy-test").unwrap();
+        let port = cypher_env::ipc_socket(data.path()).unwrap();
+        let listener = runtime
+            .block_on(cypher_rpc::LocalListener::bind(&port))
+            .unwrap();
+        runtime.spawn(listener.serve(fixture.clone()));
+        let state = cx.update(|cx| {
+            gpui_tokio::init(cx);
+            cx.set_global(Theme::for_appearance(crate::kit::theme::Appearance::Dark));
+            let state = cx.new(|_| AppState::new());
+            AppState::bootstrap(
+                state.clone(),
+                data.path().join("preferences"),
+                crate::state::EngineBootConfig {
+                    data_dir: data.path().into(),
+                    ipc_socket: port.clone(),
+                    edge_url: "http://127.0.0.1:1".into(),
+                    edge_token: None,
+                    org_id: None,
+                    workos_client_id: None,
+                    default_harness: cypher_proto::HarnessId::Mock,
+                },
+                cx,
+            );
+            state
+        });
+        pump_until(cx, || cx.update(|cx| state.read(cx).engine().is_some()));
+        let target = cx.update(|cx| cx.new(|cx| DeviceTarget::new(state.clone(), cx)));
+        pump_until(cx, || cx.update(|cx| target.read(cx).can_write(cx)));
+        let window = cx.open_window(gpui::size(px(1000.0), px(900.0)), |_, cx| {
+            ProvidersPage::new(state, target.clone(), ProviderIntent::List, cx)
+        });
+        let page = window.root(cx).unwrap();
+        let agy = cx.update(|cx| page.read(cx).antigravity.clone());
+        let status = |cx: &gpui::TestAppContext| cx.update(|cx| agy.read(cx).status().cloned());
+        pump_until(cx, || {
+            cx.update(|cx| {
+                page.read(cx).snapshot.ready().is_some() && agy.read(cx).status().is_some()
+            })
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        let redraw = |visual: &mut VisualTestContext| {
+            visual.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear();
+            })
+        };
+        redraw(&mut visual);
+        assert!(visual.debug_bounds("provider-agy-row").is_some());
+        let off = status(cx).unwrap();
+        assert_eq!(antigravity::row_status(&off).1, "Not connected");
+        assert_eq!(antigravity::row_detail(&off), "Antigravity app");
+        assert!(visual.debug_bounds("provider-agy-dialog").is_none());
+
+        let manage = visual.debug_bounds("provider-agy-manage").unwrap();
+        visual.simulate_click(manage.center(), Default::default());
+        pump_until(cx, || cx.update(|cx| page.read(cx).agy_dialog));
+        redraw(&mut visual);
+        assert!(visual.debug_bounds("provider-agy-dialog").is_some());
+        // Off: the plugin row offers Connect; no account row yet.
+        assert!(visual.debug_bounds("agy-sign-out").is_none());
+        let connect = visual.debug_bounds("agy-plugin").unwrap();
+        visual.simulate_click(connect.center(), Default::default());
+        pump_until(cx, || {
+            status(cx).is_some_and(|s| s.enabled && s.signed_in == Some(true))
+        });
+        let on = status(cx).unwrap();
+        assert_eq!(antigravity::row_status(&on), ("connected", "Signed in"));
+        assert_eq!(
+            antigravity::row_detail(&on),
+            "Antigravity \u{b7} Google AI Ultra"
+        );
+        redraw(&mut visual);
+        assert!(visual.debug_bounds("agy-sign-out").is_some());
+
+        let disconnect = visual.debug_bounds("agy-plugin").unwrap();
+        visual.simulate_click(disconnect.center(), Default::default());
+        pump_until(cx, || status(cx).is_some_and(|s| !s.enabled));
+        let off = status(cx).unwrap();
+        assert_eq!(off.plugin, "missing");
+        assert_eq!(antigravity::row_status(&off).1, "Not connected");
+
+        let writes: Vec<String> = fixture
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p)| m != methods::GET_ANTIGRAVITY_STATUS || p["probe"] == true)
+            .filter(|(m, _)| m.contains("Antigravity"))
+            .map(|(m, p)| match p.get("enabled") {
+                Some(on) => format!("{m} {on}"),
+                None => m.clone(),
+            })
+            .collect();
+        assert_eq!(
+            writes,
+            [
+                "SetAntigravityEnabled true",
+                "ConnectAntigravity",
+                "GetAntigravityStatus",
+                "DisconnectAntigravity",
+                "SetAntigravityEnabled false",
+            ]
+        );
     }
 
     #[test]

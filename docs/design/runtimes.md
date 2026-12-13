@@ -2002,7 +2002,7 @@ device), using the same text (desktop `settings::antigravity::control_line`, iOS
 
 | where | desktop | iOS |
 |---|---|---|
-| Settings → Agents → Antigravity | a "Permission control" row + Open Permissions | — (the phone has no Antigravity settings; §Q7) |
+| Settings → Agents → Antigravity (Settings → Providers → Antigravity since 2026-12-13, antigravity.md §10) | a "Permission control" row + Open Permissions | — (the phone has no Antigravity settings; §Q7) |
 | a chat on agy, or a pick onto agy | a status line above the composer + Open Permissions | a line above the composer + Permissions (new chats too) |
 | the picker's Antigravity group | a line under the list, only for a chat not yet on agy | a line under the group, likewise |
 

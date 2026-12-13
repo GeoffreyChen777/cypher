@@ -221,7 +221,8 @@ extension AppModel {
         return try await data.slashCommands(deviceId: deviceId, harness: harness, chatId: chatId)
     }
 
-    /// A device's Antigravity status (Settings → Antigravity, read only).
+    /// A device's Antigravity status (Settings → Providers → Antigravity,
+    /// read only).
     func antigravityStatus(deviceId: String, probe: Bool) async throws -> AntigravityStatus {
         guard let data else { throw RelayError.hostOffline }
         let status = try await data.antigravityStatus(deviceId: deviceId, probe: probe)

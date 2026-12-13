@@ -47,11 +47,11 @@ pub(crate) const AGY: Flavor = Flavor {
 
 /// What an Antigravity run says when agy wants a sign-in (the `auth` frame):
 /// a fixed text the clients turn into a Sign in action.
-pub const AGY_NEEDS_SIGN_IN: &str = "Antigravity needs you to sign in. Open Settings → Agents → Antigravity on this computer and choose Sign in.";
+pub const AGY_NEEDS_SIGN_IN: &str = "Antigravity needs you to sign in. Open Settings → Providers → Antigravity on this computer and choose Sign in.";
 
 /// What an Antigravity run says when Cypher's agy plugin (the permission
 /// gate) is missing or older than the Runtime's (§Q2).
-pub const AGY_RECONNECT: &str = "Reconnect Antigravity in Settings → Agents → Antigravity: Cypher's permission plugin for agy is missing or out of date, so no Antigravity session starts without it.";
+pub const AGY_RECONNECT: &str = "Reconnect Antigravity in Settings → Providers → Antigravity: Cypher's permission plugin for agy is missing or out of date, so no Antigravity session starts without it.";
 
 /// Minimum gap between forwarded ToolProgress events of one tool call (the
 /// Pi harness's `PROGRESS_THROTTLE`; the first always forwards).

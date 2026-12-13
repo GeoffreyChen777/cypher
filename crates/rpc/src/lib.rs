@@ -47,12 +47,13 @@ pub mod methods {
     /// Flip a harness's enablement on the target device (Settings → Agents);
     /// replies with the device's fresh `ListHarnesses` catalog.
     pub const SET_HARNESS_ENABLED: &str = "SetHarnessEnabled";
-    /// Settings → Agents → Antigravity (beta) on the target device
+    /// Settings → Providers → Antigravity (beta) on the target device
     /// (docs/design/antigravity.md §Q7): `{probe?: bool}` → `AgyStatus`
     /// (`probe: true` starts agy once to learn the sign-in state; no prompt,
     /// no quota).
     pub const GET_ANTIGRAVITY_STATUS: &str = "GetAntigravityStatus";
-    /// `{enabled}` → `AgyStatus`. Off by default.
+    /// `{enabled}` → `AgyStatus`. Off by default; the desktop's Connect
+    /// turns it on and Disconnect off.
     pub const SET_ANTIGRAVITY_ENABLED: &str = "SetAntigravityEnabled";
     /// Install Cypher's agy plugin (`agy plugin install`) → `AgyStatus`.
     pub const CONNECT_ANTIGRAVITY: &str = "ConnectAntigravity";

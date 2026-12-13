@@ -56,7 +56,7 @@ pub const ENV_PID_FILE: &str = "CYPHER_AGY_PID_FILE";
 /// What a run on a Runtime without the agy driver says.
 pub const NEEDS_RUNTIME_UPDATE: &str = "Antigravity chats need a newer Pi Runtime on this device (one with the Antigravity driver). Cypher installs it automatically when it is available; Settings → Agents → Pi Runtime shows the update.";
 /// What a run says when agy is not installed.
-pub const AGY_NOT_INSTALLED: &str = "Antigravity (agy) is not installed on this computer. Install it from antigravity.google, then turn it on in Settings → Agents → Antigravity.";
+pub const AGY_NOT_INSTALLED: &str = "Antigravity (agy) is not installed on this computer. Install it from antigravity.google, then connect it in Settings → Providers → Antigravity.";
 /// What a run answering another person says (§Q8): never on agy.
 pub const PEER_REFUSED: &str =
     "This workspace's agent runs on Antigravity, which answers only its owner.";

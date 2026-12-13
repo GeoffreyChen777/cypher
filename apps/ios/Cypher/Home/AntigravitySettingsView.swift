@@ -1,8 +1,9 @@
-// Settings → Antigravity on the phone: a read-only view of a device's agy
-// (crates/ui/src/settings/antigravity.rs, the desktop's Agents → Antigravity
-// block), from the host's `GetAntigravityStatus`. The phone never installs,
-// connects or signs agy in (docs/design/antigravity.md §Q7): each row says
-// what to do on the computer instead.
+// Settings → Providers → Antigravity on the phone: a read-only view of a
+// device's agy (crates/ui/src/settings/antigravity.rs, the desktop's
+// Providers → Antigravity row and its Manage dialog), from the host's
+// `GetAntigravityStatus`. The phone never installs, connects or signs agy in
+// (docs/design/antigravity.md §Q7): each row says what to do on the computer
+// instead.
 
 import SwiftUI
 
@@ -37,12 +38,39 @@ struct AntigravityStatus: Decodable, Equatable, Sendable {
     }
 
     /// antigravity.rs `plugin_line` (the state only: the phone offers no action).
-    var pluginLine: String {
+    var pluginLine: String { Self.pluginLine(plugin) }
+
+    static func pluginLine(_ plugin: String?) -> String {
         switch plugin {
         case "connected": return "Connected"
         case "stale": return "Out of date"
         default: return "Not connected"
         }
+    }
+
+    /// antigravity.rs `connection_line`: the Cypher plugin row, "Not
+    /// connected" while Antigravity is off (the desktop's Connect turns it on).
+    var connectionLine: String { enabled ? pluginLine : Self.pluginLine("missing") }
+
+    /// antigravity.rs `row_status`: the Providers row's state (its colour key
+    /// and label), the first step missing.
+    var rowStatus: (state: String, label: String) {
+        if !installed { return ("signed_out", "Not installed") }
+        if version != nil && supported != true { return ("error", "Update needed") }
+        if runtimeReady == false { return ("signed_out", "Needs Runtime update") }
+        if !enabled || (plugin ?? "missing") == "missing" { return ("unverified", "Not connected") }
+        if plugin == "stale" { return ("signed_out", "Reconnect needed") }
+        switch signedIn {
+        case true?: return ("connected", "Signed in")
+        case false?: return ("signed_out", "Needs sign-in")
+        case nil: return ("unverified", "Connected")
+        }
+    }
+
+    /// antigravity.rs `row_detail`: "Antigravity · <tier>" once signed in.
+    var rowDetail: String {
+        if signedIn == true, let tier, !tier.isEmpty { return "Antigravity · \(tier)" }
+        return "Antigravity app"
     }
 
     /// antigravity.rs `account_line`.
@@ -67,7 +95,7 @@ struct AntigravityStatus: Decodable, Equatable, Sendable {
     var signInHint: String? {
         guard signedIn != true else { return nil }
         let line = (signInCommand ?? ["agy"]).map(Self.shellWord).joined(separator: " ")
-        return "To sign in, run \(line) on the computer, or use Sign in in its Settings → Agents."
+        return "To sign in, run \(line) on the computer, or use Sign in in its Settings → Providers → Antigravity."
     }
 
     static func shellWord(_ part: String) -> String {
@@ -78,118 +106,59 @@ struct AntigravityStatus: Decodable, Equatable, Sendable {
     }
 }
 
-struct AntigravitySettingsView: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var deviceId: String?
-    @State private var status: AntigravityStatus?
-    @State private var loading = false
-    @State private var checking = false
-    @State private var error: String?
+/// Providers → Antigravity: the device's agy, read only (the desktop's
+/// Manage dialog without its buttons).
+struct AntigravityDetailView: View {
+    let status: AntigravityStatus
+    let checking: Bool
+    let check: () async -> Void
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    Picker("Device", selection: $deviceId) {
-                        ForEach(model.devices) { device in
-                            Text(model.deviceOnline(device.id) ? device.name : "\(device.name) (offline)")
-                                .tag(Optional(device.id))
-                        }
-                    }
-                    .accessibilityIdentifier("antigravity-device")
-                } footer: {
-                    Text(
-                        "Antigravity runs on the computer, with its owner's own sign-in. Change it there, in Settings → Agents."
-                    )
+        Form {
+            Section {
+                LabeledContent("Status", value: status.rowStatus.label)
+                    .accessibilityIdentifier("antigravity-enabled")
+                LabeledContent("App") { Text(status.installLine).multilineTextAlignment(.trailing) }
+                if status.installed {
+                    LabeledContent("Cypher plugin", value: status.connectionLine)
                 }
-                if let status {
-                    statusSection(status)
-                } else if loading {
-                    Section {
-                        HStack(spacing: 8) {
+                if status.enabled && status.installed {
+                    LabeledContent("Account") {
+                        if checking {
                             ProgressView().controlSize(.small)
-                            Text("Checking Antigravity…").foregroundStyle(Theme.textMuted)
+                        } else {
+                            Text(status.accountLine)
                         }
                     }
-                }
-                if let error {
-                    Section {
-                        Text(error).font(Theme.sans(13)).foregroundStyle(Theme.danger)
-                        Button("Retry") { Task { await load(probe: false) } }
+                    .accessibilityIdentifier("antigravity-account")
+                    if let line = status.permissionControlLine {
+                        // A sentence, not a value: under the title, as the desktop's row has it
+                        // (squeezed into the value column it wrapped ragged, agy round 7).
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Permission control")
+                            Text(line).font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityIdentifier("antigravity-permission-control")
+                    }
+                    if status.signedIn == nil {
+                        Button("Check sign-in") { Task { await check() } }
+                            .disabled(checking)
                     }
                 }
-            }
-            .navigationTitle("Antigravity")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
-                }
-            }
-        }
-        .task(id: deviceId) { await load(probe: false) }
-        .onAppear {
-            if deviceId == nil {
-                deviceId = model.devices.first { model.deviceOnline($0.id) }?.id ?? model.devices.first?.id
-            }
-        }
-    }
-
-    private func statusSection(_ status: AntigravityStatus) -> some View {
-        Section {
-            LabeledContent("Antigravity", value: status.enabled ? "On" : "Off")
-                .accessibilityIdentifier("antigravity-enabled")
-            LabeledContent("App") { Text(status.installLine).multilineTextAlignment(.trailing) }
-            if status.enabled && status.installed {
-                LabeledContent("Cypher plugin", value: status.pluginLine)
-                LabeledContent("Account") {
-                    if checking {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Text(status.accountLine)
+            } footer: {
+                VStack(alignment: .leading, spacing: 6) {
+                    if status.enabled && status.installed, let hint = status.signInHint {
+                        Text(hint)
                     }
-                }
-                .accessibilityIdentifier("antigravity-account")
-                if let line = status.permissionControlLine {
-                    // A sentence, not a value: under the title, as the desktop's row has it
-                    // (squeezed into the value column it wrapped ragged, agy round 7).
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Permission control")
-                        Text(line).font(.subheadline).foregroundStyle(.secondary)
-                    }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityIdentifier("antigravity-permission-control")
-                }
-                if status.signedIn == nil {
-                    Button("Check sign-in") { Task { await load(probe: true) } }
-                        .disabled(checking)
+                    Text(
+                        "Antigravity runs on the computer, with its owner's own sign-in. Connect or disconnect it there, in Settings → Providers → Antigravity."
+                    )
+                    if let error = status.error { Text(error).foregroundStyle(Theme.danger) }
                 }
             }
-        } footer: {
-            VStack(alignment: .leading, spacing: 6) {
-                if status.enabled && status.installed, let hint = status.signInHint {
-                    Text(hint)
-                }
-                if let error = status.error { Text(error).foregroundStyle(Theme.danger) }
-            }
         }
-    }
-
-    private func load(probe: Bool) async {
-        guard let deviceId else { return }
-        if probe { checking = true } else { loading = true }
-        error = nil
-        defer {
-            loading = false
-            checking = false
-        }
-        do {
-            status = try await model.antigravityStatus(deviceId: deviceId, probe: probe)
-        } catch {
-            if !probe { status = nil }
-            self.error = "Couldn't reach this device's Antigravity: \(error.localizedDescription)"
-        }
+        .navigationTitle("Antigravity")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

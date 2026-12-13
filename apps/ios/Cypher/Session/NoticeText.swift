@@ -62,13 +62,13 @@ enum NoticeText {
     /// one of these.
     static func antigravityTurnError(_ text: String) -> String? {
         if text.hasPrefix("Antigravity needs you to sign in") {
-            return "Antigravity needs you to sign in. Sign in on the desktop: Settings → Agents → Antigravity."
+            return "Antigravity needs you to sign in. Sign in on the desktop: Settings → Providers → Antigravity."
         }
         if text.hasPrefix("Reconnect Antigravity") {
-            return "Reconnect Antigravity on the desktop: Settings → Agents → Antigravity."
+            return "Reconnect Antigravity on the desktop: Settings → Providers → Antigravity."
         }
         if text.hasPrefix("Antigravity is off on this computer") {
-            return "Antigravity is off on that computer. Turn it on there: Settings → Agents → Antigravity."
+            return "Antigravity is off on that computer. Connect it there: Settings → Providers → Antigravity."
         }
         if text.hasPrefix("Antigravity chats need a newer Pi Runtime") {
             return "Antigravity needs a newer Pi Runtime on that computer."

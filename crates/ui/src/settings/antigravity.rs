@@ -1,13 +1,15 @@
-//! Settings → Agents → Antigravity (beta) (docs/design/antigravity.md §Q2,
-//! §Q7, §9).
+//! Settings → Providers → Antigravity (beta) (docs/design/antigravity.md §Q2,
+//! §Q7, §9): the Antigravity row of the Providers page and its Manage
+//! dialog.
 //!
 //! Device-scoped like the goal limits: the selected device's `agy`, which
-//! Cypher runs as a third runtime over ACP. Off by default. Turning it on
-//! needs agy installed there and a Runtime with the agy driver; Connect
-//! installs Cypher's agy plugin (agy's own `agy plugin install`), which
-//! carries Cypher's permission policy; Sign in runs agy's own
-//! `agy acp --login` in a terminal (Cypher never sees a token); Sign out
-//! asks agy over ACP. Every answer is the host's `AgyStatus`.
+//! Cypher runs as a third runtime over ACP. Off until the owner connects it:
+//! Connect turns Antigravity on for that device (`SetAntigravityEnabled`)
+//! and installs Cypher's agy plugin (agy's own `agy plugin install`), which
+//! carries Cypher's permission policy; Disconnect removes the plugin and
+//! turns it off again. Sign in runs agy's own `agy acp --login` in a
+//! terminal (Cypher never sees a token); Sign out asks agy over ACP. Every
+//! answer is the host's `AgyStatus`.
 
 use cypher_rpc::methods;
 use gpui::{
@@ -93,6 +95,17 @@ pub fn plugin_line(plugin: &str) -> (&'static str, &'static str) {
     }
 }
 
+/// The dialog's Cypher plugin line: [`plugin_line`] while Antigravity is on
+/// for this device, and "Not connected" while it is off (Connect turns it on
+/// and installs the plugin; a plugin left installed while off is inert).
+pub fn connection_line(status: &AgyStatus) -> (&'static str, &'static str) {
+    if status.enabled {
+        plugin_line(&status.plugin)
+    } else {
+        plugin_line("missing")
+    }
+}
+
 /// The account line: signed in (with the tier agy reports), signed out, or
 /// not checked yet.
 pub fn account_line(status: &AgyStatus) -> String {
@@ -107,12 +120,46 @@ pub fn account_line(status: &AgyStatus) -> String {
 }
 
 /// The Settings row for the host's permission control, always shown in the
-/// Antigravity block (agy depends on it): the composer's line while chats
+/// Antigravity dialog (agy depends on it): the composer's line while chats
 /// can't start, else what it does for them. `None` from an older host.
 pub fn permission_control_row(permission_control: Option<&str>) -> Option<&'static str> {
     match permission_control {
         Some("on") => Some("On \u{b7} Cypher decides every Antigravity tool call"),
         other => control_line(other),
+    }
+}
+
+/// The Providers row's status pill: its colour key (the provider rows' own
+/// `connected` | `signed_out` | `error` | `unverified`) and label. One
+/// step at a time, the first that is missing: the app, a supported
+/// version, the Runtime's driver, the connection (on + plugin), the
+/// sign-in. iOS reads the same (`AntigravityStatus.rowStatus`).
+pub fn row_status(status: &AgyStatus) -> (&'static str, &'static str) {
+    if !status.installed {
+        ("signed_out", "Not installed")
+    } else if status.version.is_some() && !status.supported {
+        ("error", "Update needed")
+    } else if !status.runtime_ready {
+        ("signed_out", "Needs Runtime update")
+    } else if !status.enabled || status.plugin == "missing" {
+        ("unverified", "Not connected")
+    } else if status.plugin == "stale" {
+        ("signed_out", "Reconnect needed")
+    } else {
+        match status.signed_in {
+            Some(true) => ("connected", "Signed in"),
+            Some(false) => ("signed_out", "Needs sign-in"),
+            None => ("unverified", "Connected"),
+        }
+    }
+}
+
+/// The Providers row's caption: "Antigravity · <tier>" once a signed-in
+/// probe named the account's tier, else what the row is.
+pub fn row_detail(status: &AgyStatus) -> String {
+    match status.tier.as_deref().filter(|t| !t.is_empty()) {
+        Some(tier) if status.signed_in == Some(true) => format!("Antigravity \u{b7} {tier}"),
+        _ => "Antigravity app".into(),
     }
 }
 
@@ -189,12 +236,67 @@ fn open_terminal(line: &str) -> Result<(), String> {
     }
 }
 
+/// What the dialog's buttons do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgyAction {
+    /// Turn Antigravity on for the device and install (or update) Cypher's
+    /// plugin.
+    Connect,
+    /// Remove the plugin and turn Antigravity off.
+    Disconnect,
+    SignIn,
+    SignOut,
+    /// Probe the sign-in (a short-lived agy, no prompt, no quota).
+    Check,
+}
+
+impl AgyAction {
+    /// The RPCs this action runs, in order, against `status`.
+    pub fn steps(self, status: &AgyStatus) -> Vec<(&'static str, serde_json::Value)> {
+        let none = serde_json::json!({});
+        match self {
+            Self::Connect => {
+                let mut steps = Vec::new();
+                if !status.enabled {
+                    steps.push((
+                        methods::SET_ANTIGRAVITY_ENABLED,
+                        serde_json::json!({ "enabled": true }),
+                    ));
+                }
+                if status.plugin != "connected" {
+                    steps.push((methods::CONNECT_ANTIGRAVITY, none));
+                }
+                steps
+            }
+            Self::Disconnect => vec![
+                (methods::DISCONNECT_ANTIGRAVITY, none),
+                (
+                    methods::SET_ANTIGRAVITY_ENABLED,
+                    serde_json::json!({ "enabled": false }),
+                ),
+            ],
+            Self::SignIn => vec![(methods::ANTIGRAVITY_SIGN_IN, none)],
+            Self::SignOut => vec![(methods::ANTIGRAVITY_SIGN_OUT, none)],
+            Self::Check => vec![(
+                methods::GET_ANTIGRAVITY_STATUS,
+                serde_json::json!({ "probe": true }),
+            )],
+        }
+    }
+}
+
+/// The status an answer carries: the value itself, or `status` of an
+/// `AntigravitySignIn` answer (`{signInCommand, status}`).
+fn answer_status(value: &serde_json::Value) -> &serde_json::Value {
+    value.get("status").unwrap_or(value)
+}
+
 pub struct AntigravityControl {
     state: Entity<AppState>,
     target: Entity<DeviceTarget>,
     generation: u64,
     status: Loadable<AgyStatus>,
-    busy: Option<&'static str>,
+    busy: Option<AgyAction>,
     error: Option<String>,
     /// The sign-in line for a device this computer can't open a terminal
     /// on (another device), or after a terminal failed to open.
@@ -223,7 +325,7 @@ impl AntigravityControl {
                 page.waiting_sign_in = false;
                 page.auto_probed = false;
                 page.task = None;
-                page.call(methods::GET_ANTIGRAVITY_STATUS, serde_json::json!({}), cx);
+                page.load(cx);
             }
             cx.notify();
         });
@@ -240,93 +342,84 @@ impl AntigravityControl {
             task: None,
             _target_observer: target_observer,
         };
-        page.call(methods::GET_ANTIGRAVITY_STATUS, serde_json::json!({}), cx);
+        page.load(cx);
         page
     }
 
-    fn call(&mut self, method: &'static str, params: serde_json::Value, cx: &mut Context<Self>) {
+    /// The host's status once read; `None` while loading or when the host
+    /// has no Antigravity (an older engine).
+    pub fn status(&self) -> Option<&AgyStatus> {
+        self.status.ready()
+    }
+
+    /// Read the status again (no probe).
+    pub fn load(&mut self, cx: &mut Context<Self>) {
+        self.run(None, cx);
+    }
+
+    /// Run `action` (or, with `None`, read the status), then fold the last
+    /// answer in. Steps stop at the first that fails or reports an error.
+    fn run(&mut self, action: Option<AgyAction>, cx: &mut Context<Self>) {
         let Ok(ticket) = self.target.read(cx).ticket(cx) else {
             return;
         };
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             return;
         };
-        let load = method == methods::GET_ANTIGRAVITY_STATUS;
+        let load = action.is_none();
+        let steps = match (action, self.status.ready()) {
+            (None, _) => vec![(methods::GET_ANTIGRAVITY_STATUS, serde_json::json!({}))],
+            (Some(action), Some(status)) => action.steps(status),
+            (Some(AgyAction::Check), None) => AgyAction::Check.steps(&placeholder()),
+            (Some(_), None) => return,
+        };
+        if steps.is_empty() {
+            return;
+        }
         if load && !matches!(self.status, Loadable::Ready(_)) {
             self.status = Loadable::Loading;
         }
-        if !load || params.get("probe").is_some() {
-            self.busy = Some(method);
-        }
+        self.busy = action;
         self.error = None;
+        let enabling = action == Some(AgyAction::Connect);
         self.task = Some(cx.spawn(async move |this, cx| {
-            let result = engine.client().call(method, ticket.params(params)).await;
+            let mut result = Err(String::new());
+            for (method, params) in steps {
+                result = engine
+                    .client()
+                    .call(method, ticket.params(params))
+                    .await
+                    .map_err(|e| e.to_string());
+                let stop = match &result {
+                    Ok(value) => answer_status(value)
+                        .get("error")
+                        .is_some_and(|e| !e.is_null()),
+                    Err(_) => true,
+                };
+                if stop {
+                    break;
+                }
+            }
             this.update(cx, |page, cx| {
                 if !page.target.read(cx).matches(&ticket) {
                     return;
                 }
                 page.busy = None;
-                // AntigravitySignIn answers `{signInCommand, status}`.
-                let (status, command) = match result {
-                    Ok(value) if value.get("status").is_some() => (
-                        Ok(value["status"].clone()),
-                        value
-                            .get("signInCommand")
-                            .and_then(|c| serde_json::from_value::<Vec<String>>(c.clone()).ok()),
-                    ),
-                    other => (other, None),
-                };
-                match status.map(serde_json::from_value::<AgyStatus>) {
-                    Ok(Ok(status)) => {
-                        let changed = !matches!(
-                            &page.status,
-                            Loadable::Ready(old) if old == &status
-                        );
-                        // The sign-in state is only known from a probe (a
-                        // short-lived agy, no prompt, no quota): run it once
-                        // when the page first finds Antigravity on.
-                        let probe = (load || method == methods::SET_ANTIGRAVITY_ENABLED)
-                            && !page.auto_probed
-                            && status.enabled
-                            && status.installed
-                            && status.signed_in.is_none();
-                        let status = {
-                            let mut last = LAST_ACCOUNT.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(signed_in) = status.signed_in {
-                                last.insert(ticket.id.clone(), (signed_in, status.tier.clone()));
-                            }
-                            with_last_account(status, last.get(&ticket.id).cloned())
-                        };
-                        page.status = Loadable::Ready(status);
-                        // A fresh status (or an action's): composers re-read
-                        // theirs when it changed (round 6 N3).
-                        if changed {
-                            crate::pickers::bump_agy_control(cx);
-                        }
-                        if probe {
-                            page.auto_probed = true;
-                            cx.spawn(async move |this, cx| {
-                                this.update(cx, |page, cx| {
-                                    page.call(
-                                        methods::GET_ANTIGRAVITY_STATUS,
-                                        serde_json::json!({ "probe": true }),
-                                        cx,
-                                    )
-                                })
-                                .ok();
-                            })
-                            .detach();
-                        }
-                        if changed && !load {
-                            // The picker's Antigravity group follows the host.
-                            crate::pickers::bump_harness_catalog(cx);
-                        }
-                    }
+                let command = result.as_ref().ok().and_then(|value| {
+                    value
+                        .get("signInCommand")
+                        .and_then(|c| serde_json::from_value::<Vec<String>>(c.clone()).ok())
+                });
+                let status = result.map(|value| {
+                    serde_json::from_value::<AgyStatus>(answer_status(&value).clone())
+                });
+                match status {
+                    Ok(Ok(status)) => page.apply(status, load, enabling, &ticket.id, cx),
                     Ok(Err(error)) => page.error = Some(error.to_string()),
                     Err(error) if load && !matches!(page.status, Loadable::Ready(_)) => {
                         page.status = Loadable::Error(format!("{}: {error}", ticket.label))
                     }
-                    Err(error) => page.error = Some(error.to_string()),
+                    Err(error) => page.error = Some(error),
                 }
                 if load && page.waiting_sign_in {
                     page.waiting_sign_in = false;
@@ -340,6 +433,51 @@ impl AntigravityControl {
             .ok();
         }));
         cx.notify();
+    }
+
+    /// Fold a fresh status in: remember the account, tell the composers and
+    /// the picker, and probe the sign-in once Antigravity is found on.
+    fn apply(
+        &mut self,
+        status: AgyStatus,
+        load: bool,
+        enabling: bool,
+        device: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = !matches!(&self.status, Loadable::Ready(old) if old == &status);
+        // The sign-in state is only known from a probe: run it once when
+        // the page first finds Antigravity on.
+        let probe = (load || enabling)
+            && !self.auto_probed
+            && status.enabled
+            && status.installed
+            && status.signed_in.is_none();
+        let status = {
+            let mut last = LAST_ACCOUNT.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(signed_in) = status.signed_in {
+                last.insert(device.to_owned(), (signed_in, status.tier.clone()));
+            }
+            with_last_account(status, last.get(device).cloned())
+        };
+        self.status = Loadable::Ready(status);
+        // A fresh status (or an action's): composers re-read theirs when it
+        // changed (round 6 N3).
+        if changed {
+            crate::pickers::bump_agy_control(cx);
+        }
+        if probe {
+            self.auto_probed = true;
+            cx.spawn(async move |this, cx| {
+                this.update(cx, |page, cx| page.run(Some(AgyAction::Check), cx))
+                    .ok();
+            })
+            .detach();
+        }
+        if changed && !load {
+            // The picker's Antigravity group follows the host.
+            crate::pickers::bump_harness_catalog(cx);
+        }
     }
 
     fn start_sign_in(&mut self, command: &[String], local: bool) {
@@ -359,11 +497,11 @@ impl AntigravityControl {
         }
     }
 
-    fn act(&mut self, method: &'static str, params: serde_json::Value, cx: &mut Context<Self>) {
+    fn act(&mut self, action: AgyAction, cx: &mut Context<Self>) {
         if self.busy.is_some() || !self.target.read(cx).can_write(cx) {
             return;
         }
-        self.call(method, params, cx);
+        self.run(Some(action), cx);
     }
 
     fn action(
@@ -371,11 +509,10 @@ impl AntigravityControl {
         theme: &Theme,
         id: &'static str,
         label: &'static str,
-        method: &'static str,
-        params: serde_json::Value,
+        action: AgyAction,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let busy = self.busy == Some(method);
+        let busy = self.busy == Some(action);
         widgets::ghost_action(theme)
             .id(id)
             .debug_selector(move || format!("agy-{id}"))
@@ -383,7 +520,7 @@ impl AntigravityControl {
             .hover(|s| widgets::ghost_hover(theme, s))
             .when(self.busy.is_some() && !busy, |el| el.opacity(0.45))
             .child(SharedString::from(if busy { "Working…" } else { label }))
-            .on_click(cx.listener(move |page, _, _, cx| page.act(method, params.clone(), cx)))
+            .on_click(cx.listener(move |page, _, _, cx| page.act(action, cx)))
     }
 
     fn line(theme: &Theme, title: &'static str, value: String) -> gpui::Div {
@@ -403,8 +540,8 @@ impl AntigravityControl {
 
     fn row(theme: &Theme) -> gpui::Div {
         div()
-            .px(px(20.0))
-            .py(px(14.0))
+            .px(px(16.0))
+            .py(px(12.0))
             .border_t_1()
             .border_color(theme.border)
             .flex()
@@ -413,74 +550,58 @@ impl AntigravityControl {
     }
 }
 
+/// A status to plan a probe against before the first answer.
+fn placeholder() -> AgyStatus {
+    AgyStatus {
+        enabled: false,
+        runtime_ready: false,
+        installed: false,
+        agy_path: None,
+        version: None,
+        min_version: None,
+        supported: false,
+        plugin: String::new(),
+        signed_in: None,
+        tier: None,
+        sign_in_command: None,
+        error: None,
+        permission_control: None,
+    }
+}
+
+/// The Manage dialog's body (Settings → Providers → Antigravity): App,
+/// Cypher plugin (Connect = on), Account, Permission control.
 impl Render for AntigravityControl {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
         let Loadable::Ready(status) = self.status.clone() else {
-            return widgets::section_card(&theme)
-                .mt(px(24.0))
-                .p(px(16.0))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(theme.text_muted)
-                        .child(match &self.status {
-                            Loadable::Error(error) => SharedString::from(error.clone()),
-                            _ => "Checking Antigravity…".into(),
-                        }),
-                )
+            return div()
+                .id("agy-dialog-body")
+                .text_size(px(12.0))
+                .text_color(theme.text_muted)
+                .child(match &self.status {
+                    Loadable::Error(error) => SharedString::from(error.clone()),
+                    _ => "Checking Antigravity…".into(),
+                })
                 .into_any_element();
         };
-        let enabled = status.enabled;
-        let header = div()
-            .id("agy-enabled")
-            .debug_selector(|| "agy-enabled".into())
-            .px(px(20.0))
-            .py(px(18.0))
+        let install = div()
+            .px(px(16.0))
+            .py(px(12.0))
             .flex()
             .items_center()
             .gap(px(12.0))
-            .cursor_pointer()
-            .on_click(cx.listener(move |page, _, _, cx| {
-                page.act(
-                    methods::SET_ANTIGRAVITY_ENABLED,
-                    serde_json::json!({ "enabled": !enabled }),
-                    cx,
-                )
-            }))
-            .child(widgets::row_tile(&theme, crate::kit::icons::ANTIGRAVITY_MARK))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(widgets::row_title(&theme, "Antigravity"))
-                            .child(widgets::badge(&theme, "Beta")),
-                    )
-                    .child(
-                        div()
-                            .mt(px(3.0))
-                            .text_size(px(12.0))
-                            .text_color(theme.text_muted)
-                            .child("Run chats on this device\u{2019}s Antigravity, with your own sign-in"),
-                    ),
-            )
-            .child(widgets::toggle_switch(&theme, enabled));
-        let install = Self::row(&theme).child(Self::line(&theme, "App", install_line(&status)));
+            .child(Self::line(&theme, "App", install_line(&status)));
         let mut card = widgets::section_card(&theme)
-            .mt(px(24.0))
-            .child(header)
+            .id("agy-dialog-body")
+            .mt_0()
             .child(install);
-        if enabled && status.installed {
-            let (plugin_state, plugin_action) = plugin_line(&status.plugin);
-            let plugin_method = if plugin_action == "Disconnect" {
-                methods::DISCONNECT_ANTIGRAVITY
+        if status.installed {
+            let (plugin_state, plugin_action) = connection_line(&status);
+            let action = if plugin_action == "Disconnect" {
+                AgyAction::Disconnect
             } else {
-                methods::CONNECT_ANTIGRAVITY
+                AgyAction::Connect
             };
             card = card.child(
                 Self::row(&theme)
@@ -489,15 +610,10 @@ impl Render for AntigravityControl {
                         "Cypher plugin",
                         format!("{plugin_state} \u{b7} applies Cypher\u{2019}s permissions to Antigravity\u{2019}s tools"),
                     ))
-                    .child(self.action(
-                        &theme,
-                        "plugin",
-                        plugin_action,
-                        plugin_method,
-                        serde_json::json!({}),
-                        cx,
-                    )),
+                    .child(self.action(&theme, "plugin", plugin_action, action, cx)),
             );
+        }
+        if status.enabled && status.installed {
             let mut account =
                 Self::row(&theme).child(Self::line(&theme, "Account", account_line(&status)));
             account = match status.signed_in {
@@ -505,18 +621,12 @@ impl Render for AntigravityControl {
                     &theme,
                     "sign-out",
                     "Sign out",
-                    methods::ANTIGRAVITY_SIGN_OUT,
-                    serde_json::json!({}),
+                    AgyAction::SignOut,
                     cx,
                 )),
-                Some(false) if !self.waiting_sign_in => account.child(self.action(
-                    &theme,
-                    "sign-in",
-                    "Sign in",
-                    methods::ANTIGRAVITY_SIGN_IN,
-                    serde_json::json!({}),
-                    cx,
-                )),
+                Some(false) if !self.waiting_sign_in => {
+                    account.child(self.action(&theme, "sign-in", "Sign in", AgyAction::SignIn, cx))
+                }
                 _ => account.child(self.action(
                     &theme,
                     "check",
@@ -525,8 +635,7 @@ impl Render for AntigravityControl {
                     } else {
                         "Check"
                     },
-                    methods::GET_ANTIGRAVITY_STATUS,
-                    serde_json::json!({ "probe": true }),
+                    AgyAction::Check,
                     cx,
                 )),
             };
@@ -556,26 +665,24 @@ impl Render for AntigravityControl {
                 );
             }
         }
-        card.children(self.sign_in_hint.clone().map(|hint| {
-            div()
-                .px(px(20.0))
-                .pb(px(14.0))
-                .text_size(px(11.5))
-                .text_color(theme.text_muted)
-                .child(hint)
-        }))
-        .children(
-            self.error
-                .clone()
-                .or_else(|| status.error.clone())
-                .map(|error| {
-                    div()
-                        .px(px(20.0))
-                        .pb(px(14.0))
-                        .child(widgets::error_strip(&theme, error))
-                }),
-        )
-        .into_any_element()
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(card)
+            .children(self.sign_in_hint.clone().map(|hint| {
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme.text_muted)
+                    .child(hint)
+            }))
+            .children(
+                self.error
+                    .clone()
+                    .or_else(|| status.error.clone())
+                    .map(|error| widgets::error_strip(&theme, error).mt_0()),
+            )
+            .into_any_element()
     }
 }
 
@@ -677,6 +784,102 @@ mod tests {
         assert_eq!(account_line(&shown), "Signed out");
     }
 
+    /// The Providers row: one state at a time, the first step missing, and
+    /// the account's tier in its caption once signed in.
+    #[test]
+    fn the_provider_row_names_the_first_missing_step() {
+        let row = |v: serde_json::Value| row_status(&status(v)).1;
+        assert_eq!(
+            row(serde_json::json!({"installed": false, "agyPath": null, "version": null})),
+            "Not installed"
+        );
+        assert_eq!(
+            row(serde_json::json!({"version": "1.4.0", "supported": false})),
+            "Update needed"
+        );
+        assert_eq!(
+            row(serde_json::json!({"runtimeReady": false})),
+            "Needs Runtime update"
+        );
+        // Off reads as not connected, whatever plugin agy has (Connect is
+        // what turns it on).
+        assert_eq!(
+            row(serde_json::json!({"enabled": false, "plugin": "connected"})),
+            "Not connected"
+        );
+        assert_eq!(row(serde_json::json!({})), "Not connected");
+        assert_eq!(
+            row(serde_json::json!({"plugin": "stale"})),
+            "Reconnect needed"
+        );
+        assert_eq!(row(serde_json::json!({"plugin": "connected"})), "Connected");
+        assert_eq!(
+            row(serde_json::json!({"plugin": "connected", "signedIn": false})),
+            "Needs sign-in"
+        );
+        let signed_in = status(serde_json::json!({
+            "plugin": "connected", "signedIn": true, "tier": "Google AI Ultra"
+        }));
+        assert_eq!(row_status(&signed_in), ("connected", "Signed in"));
+        assert_eq!(row_detail(&signed_in), "Antigravity \u{b7} Google AI Ultra");
+        assert_eq!(
+            row_detail(&status(serde_json::json!({"signedIn": false, "tier": "x"}))),
+            "Antigravity app"
+        );
+        assert_eq!(
+            connection_line(&status(
+                serde_json::json!({"enabled": false, "plugin": "connected"})
+            )),
+            ("Not connected", "Connect")
+        );
+    }
+
+    /// Connect is the on switch: it turns Antigravity on (when off) and
+    /// installs the plugin (when not connected); Disconnect undoes both.
+    #[test]
+    fn connect_turns_antigravity_on_and_disconnect_turns_it_off() {
+        let names = |steps: Vec<(&'static str, serde_json::Value)>| {
+            steps
+                .into_iter()
+                .map(|(m, p)| format!("{m} {p}"))
+                .collect::<Vec<_>>()
+        };
+        let off = status(serde_json::json!({"enabled": false}));
+        assert_eq!(
+            names(AgyAction::Connect.steps(&off)),
+            [
+                "SetAntigravityEnabled {\"enabled\":true}",
+                "ConnectAntigravity {}"
+            ]
+        );
+        let legacy = status(serde_json::json!({"enabled": false, "plugin": "connected"}));
+        assert_eq!(
+            names(AgyAction::Connect.steps(&legacy)),
+            ["SetAntigravityEnabled {\"enabled\":true}"]
+        );
+        let stale = status(serde_json::json!({"plugin": "stale"}));
+        assert_eq!(
+            names(AgyAction::Connect.steps(&stale)),
+            ["ConnectAntigravity {}"]
+        );
+        assert_eq!(
+            names(AgyAction::Disconnect.steps(&stale)),
+            [
+                "DisconnectAntigravity {}",
+                "SetAntigravityEnabled {\"enabled\":false}"
+            ]
+        );
+        assert_eq!(
+            names(AgyAction::Check.steps(&stale)),
+            ["GetAntigravityStatus {\"probe\":true}"]
+        );
+        // A sign-in answer carries its status under `status`.
+        let answer = serde_json::json!({"signInCommand": ["agy"], "status": {"enabled": true}});
+        assert_eq!(answer_status(&answer)["enabled"], true);
+        let plain = serde_json::json!({"enabled": false});
+        assert_eq!(answer_status(&plain)["enabled"], false);
+    }
+
     /// protocol/vectors/agy-status-lines-v1.json: the rows read the same on
     /// the desktop and the phone (iOS `AntigravitySettingsTests`).
     #[test]
@@ -712,6 +915,17 @@ mod tests {
             assert_eq!(
                 permission_control_row(s.permission_control.as_deref()),
                 case["permissionControl"].as_str(),
+                "{name}"
+            );
+            assert_eq!(row_status(&s).1, case["row"].as_str().unwrap(), "{name}");
+            assert_eq!(
+                row_detail(&s),
+                case["rowDetail"].as_str().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                connection_line(&s).0,
+                case["connection"].as_str().unwrap(),
                 "{name}"
             );
         }

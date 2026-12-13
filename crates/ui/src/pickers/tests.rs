@@ -24,6 +24,10 @@ fn runtime_install_errors_support_old_and_new_engines_without_hiding_other_error
     assert!(remote.contains("Download runtime"));
     assert!(remote.contains("will not install it on the remote device"));
     assert!(!runtime_install_guidance("My Mac", false).contains("remote device"));
+    // Antigravity is a provider: the picker's "isn't ready" row points there
+    // (its button opens Providers → Antigravity), not to Agents.
+    assert!(super::render::AGY_NOT_READY.contains("Settings → Providers → Antigravity"));
+    assert!(!super::render::AGY_NOT_READY.contains("Agents"));
 }
 
 #[gpui::test]

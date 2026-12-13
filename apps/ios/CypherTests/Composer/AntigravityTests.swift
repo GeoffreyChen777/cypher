@@ -100,12 +100,22 @@ final class AntigravityTests: XCTestCase {
     /// and reconnecting are read-only notes; off or not installed, no group.
     func testSignInStateIsAReadOnlyNote() {
         let signIn =
-            "Antigravity needs you to sign in. Open Settings → Agents → Antigravity on this computer and choose Sign in."
+            "Antigravity needs you to sign in. Open Settings → Providers → Antigravity on this computer and choose Sign in."
         let reconnect =
-            "Reconnect Antigravity in Settings → Agents → Antigravity: Cypher's permission plugin for agy is missing or out of date, so no Antigravity session starts without it."
-        let off = "Antigravity is off on this computer. Turn it on in Settings → Agents → Antigravity (beta)."
+            "Reconnect Antigravity in Settings → Providers → Antigravity: Cypher's permission plugin for agy is missing or out of date, so no Antigravity session starts without it."
+        let off = "Antigravity is off on this computer. Connect it in Settings → Providers → Antigravity (beta)."
         let missing =
-            "Antigravity (agy) is not installed on this computer. Install it from antigravity.google, then turn it on in Settings → Agents → Antigravity."
+            "Antigravity (agy) is not installed on this computer. Install it from antigravity.google, then connect it in Settings → Providers → Antigravity."
+        // A host from before Antigravity moved to Providers words them with
+        // Agents; the phone reads them the same (prefix match).
+        let oldHost = [
+            "Antigravity needs you to sign in. Open Settings → Agents → Antigravity on this computer and choose Sign in.",
+            "Reconnect Antigravity in Settings → Agents → Antigravity: Cypher's permission plugin for agy is missing or out of date, so no Antigravity session starts without it.",
+            "Antigravity is off on this computer. Turn it on in Settings → Agents → Antigravity (beta).",
+        ]
+        for (old, new) in zip(oldHost, [signIn, reconnect, off]) {
+            XCTAssertEqual(NoticeText.antigravityTurnError(old), NoticeText.antigravityTurnError(new))
+        }
         let runtime =
             "Antigravity chats need a newer Pi Runtime on this device (one with the Antigravity driver). Cypher installs it automatically when it is available; Settings → Agents → Pi Runtime shows the update."
         XCTAssertEqual(HarnessCatalog.antigravityNote(forError: signIn), "Sign in on the desktop")
@@ -119,13 +129,13 @@ final class AntigravityTests: XCTestCase {
 
         XCTAssertEqual(
             NoticeText.antigravityTurnError(signIn),
-            "Antigravity needs you to sign in. Sign in on the desktop: Settings → Agents → Antigravity.")
+            "Antigravity needs you to sign in. Sign in on the desktop: Settings → Providers → Antigravity.")
         XCTAssertEqual(
             NoticeText.antigravityTurnError(reconnect),
-            "Reconnect Antigravity on the desktop: Settings → Agents → Antigravity.")
+            "Reconnect Antigravity on the desktop: Settings → Providers → Antigravity.")
         XCTAssertEqual(
             NoticeText.antigravityTurnError(off),
-            "Antigravity is off on that computer. Turn it on there: Settings → Agents → Antigravity.")
+            "Antigravity is off on that computer. Connect it there: Settings → Providers → Antigravity.")
         XCTAssertNil(NoticeText.antigravityTurnError("Claude rate limit warning: 58% used (seven_day)"))
     }
 
