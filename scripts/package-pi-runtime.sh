@@ -317,6 +317,9 @@ CYPHER_PI_RUNTIME_STAGE="$STAGE" \
 "$STAGE/bin/node" --test "$SPEC/claude-driver/subagents.test.mjs"
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/claude-driver/driver.staged.test.mjs"
+# The bundled SDK is the one the Artifacts tools were recorded on, and still has the driver's built-ins.
+CYPHER_PI_RUNTIME_STAGE="$STAGE" \
+  "$STAGE/bin/node" --test "$SPEC/claude-driver/artifacts.staged.test.mjs"
 # Translation and Fast mode on a Claude chat (§7.1): the driver against a fake query(),
 # then the translation model through the staged Pi's model runtime (models.json + auth.json
 # against a local gateway; a NewAPI gateway saved through the provider helper).

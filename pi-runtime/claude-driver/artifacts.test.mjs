@@ -1,14 +1,14 @@
 // Claude Code's Artifacts tools (policy/claude-artifacts.ts, docs/development/claude-sdk-artifacts.md):
 // the table against the server as a signed-in chat sees it (fixtures/claude-artifacts-tools.json,
-// recorded by fixtures/record-artifacts.mjs), the installed SDK against the recording, a recorded
-// signed-in init through the driver, and how the policy decides each use.
+// recorded by fixtures/record-artifacts.mjs), a recorded signed-in init through the driver, and how
+// the policy decides each use. The bundled SDK against the recording needs the SDK installed, so it
+// is artifacts.staged.test.mjs (this file runs in CI's runtime lane, which has no install).
 //
 // A sign-in is needed only to record. Without one the server never appears (so the staged suite
-// cannot see it); these tests catch an SDK change instead: another CLI than the one recorded fails
-// "the recorded CLI is the installed one" until someone re-records and classifies the tools.
+// cannot see it); the staged test catches an SDK change instead: another CLI than the one recorded fails
+// "the recorded CLI is the bundled one" until someone re-records and classifies the tools.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -21,7 +21,6 @@ import { BUILTIN_TOOLS, DISALLOWED_TOOLS, Driver } from "./driver.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const recorded = JSON.parse(readFileSync(join(here, "fixtures", "claude-artifacts-tools.json"), "utf8"));
-const require = createRequire(join(here, "..", "package.json"));
 const scratch = mkdtempSync(join(tmpdir(), "cypher-claude-artifacts-"));
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -42,24 +41,6 @@ test("the table classifies exactly the tools the server lists (recorded signed i
   for (const name of recorded.initTools.filter((name) => name.startsWith(ARTIFACTS_PREFIX))) {
     assert.ok(ARTIFACT_ALLOWED.includes(name) || ARTIFACT_DISALLOWED.includes(name), name);
   }
-});
-
-test("the recorded CLI is the installed one (another SDK: re-record signed in, classify its tools)", () => {
-  const sdkDir = dirname(require.resolve("@anthropic-ai/claude-agent-sdk"));
-  const pkg = JSON.parse(readFileSync(join(sdkDir, "package.json"), "utf8"));
-  const cli = String(pkg.claudeCodeVersion ?? JSON.parse(readFileSync(join(sdkDir, "manifest.json"), "utf8")).version);
-  assert.deepEqual(
-    { sdk: pkg.version, cli },
-    { sdk: recorded.sdk, cli: recorded.cli },
-    "the Artifacts tools were recorded on another Claude Code: run `node pi-runtime/claude-driver/fixtures/record-artifacts.mjs` signed in, then give every new tool a row in policy/claude-artifacts.ts",
-  );
-});
-
-test("the SDK still has the built-ins the driver asks for, Artifact (the server's switch) among them", async () => {
-  const sdk = await import(require.resolve("@anthropic-ai/claude-agent-sdk"));
-  const known = new Set(sdk.BUILTIN_TOOL_NAMES);
-  for (const name of BUILTIN_TOOLS) assert.ok(known.has(name), name);
-  assert.ok(BUILTIN_TOOLS.includes(ARTIFACTS_SWITCH));
 });
 
 test("the driver removes every off tool and offers none of them; signed out, the old comment and data built-ins too", () => {
