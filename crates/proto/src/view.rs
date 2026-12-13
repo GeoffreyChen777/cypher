@@ -18,12 +18,14 @@ mod checkout;
 mod gate;
 mod grouping;
 mod plan_asks;
+mod todo_chip;
 mod tool_chips;
 
 pub use checkout::*;
 pub use gate::*;
 pub use grouping::*;
 pub use plan_asks::*;
+pub use todo_chip::*;
 pub use tool_chips::*;
 
 // ---------------------------------------------------------------------------

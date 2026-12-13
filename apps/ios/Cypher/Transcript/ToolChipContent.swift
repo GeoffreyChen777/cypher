@@ -63,14 +63,13 @@ extension RenderToolCall {
         case "exec": return string("command") ?? ""
         case "readFile", "writeFile", "editFile": return shortPath(string("path") ?? "")
         case "applyPatch":
-            let changes = (fields["changes"] as? [String])?.count ?? 0
+            let changes = (fields["changes"] as? [AnyHashable])?.count ?? 0
             return changes == 1 ? "1 file" : "\(changes) files"
         case "search": return string("pattern") ?? ""
         case "glob": return string("pattern") ?? ""
         case "webFetch": return string("url") ?? ""
         case "webSearch": return string("query") ?? ""
-        case "todo":
-            return string("summary") ?? "task list"
+        case "todo": return TodoChip.text(items: fields["items"])
         case "mcp":
             let server = string("server").map { "\($0) · " } ?? ""
             return server + (string("tool") ?? "")

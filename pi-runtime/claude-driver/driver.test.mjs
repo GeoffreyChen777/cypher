@@ -146,6 +146,7 @@ test("ready, then start sets the options §3 asks for", async () => {
   assert.equal(options.env.ENABLE_CLAUDEAI_MCP_SERVERS, "false");
   assert.equal(options.env.CLAUDE_CODE_ARTIFACT, "1");
   assert.equal(options.env.CLAUDE_CODE_ARTIFACT_DELETE, "1");
+  assert.equal(options.env.CLAUDE_CODE_ENABLE_TASKS, "false", "TodoWrite (the live plan), not the CLI's Task tools");
   assert.equal(options.env.PATH, process.env.PATH, "env is the driver's own plus the switches");
   assert.equal(options.includePartialMessages, true);
   assert.equal(options.systemPrompt.type, "preset");
@@ -157,6 +158,21 @@ test("ready, then start sets the options §3 asks for", async () => {
   assert.equal(options.hooks.PreToolUse.length, 1);
   assert.equal(options.resume, undefined);
   driver.close();
+});
+
+test("the CLI's Task tools stay off even when the driver's own env turns them on", async () => {
+  const before = process.env.CLAUDE_CODE_ENABLE_TASKS;
+  process.env.CLAUDE_CODE_ENABLE_TASKS = "true";
+  try {
+    const { driver, sdk } = harness();
+    driver.ready();
+    await driver.handle({ type: "start", config: { cwd: "/w", model: "claude-haiku-5-5" } });
+    assert.equal(sdk.state.options.env.CLAUDE_CODE_ENABLE_TASKS, "false");
+    driver.close();
+  } finally {
+    if (before === undefined) delete process.env.CLAUDE_CODE_ENABLE_TASKS;
+    else process.env.CLAUDE_CODE_ENABLE_TASKS = before;
+  }
 });
 
 test("a user server named cypher is refused", async () => {
