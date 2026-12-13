@@ -1,5 +1,160 @@
 # agy round 7
 
+## Step 1 — Runtime + policy
+
+Branch `cypher/agy-round-7`, commit only. Ran 2026-12-13, 14:12–16:15 UTC, on the Mac mini. Model answering:
+`PI_MODEL=claude-opus-5-5`. Base `989d7e6e`. Commits: `9b318fa8` (A7), `e5815a71` (N4), `6dbbceca` (A1 Linux),
+`f37c5091` (A13), `3e6facb0` (A12 agy driver, asked for mid-run), plus this report. Nothing was seen on screen: no dev instance was
+started (launchd needs an approval). Step 3 checks live.
+
+### Per item
+
+| # | item | status | commit |
+|---|---|---|---|
+| 1 | A7 `code_search` | done, tested | `9b318fa8` |
+| 2 | A3 complete home walk | **measured; no code change** (the measurement supports neither pruning nor a longer cap; see below) | — |
+| 3 | A1 on Linux | done: Linux CI job written, actionlint + workflow policy pass; **proven only when the PR runs** | `6dbbceca` |
+| 4 | A13 routing | done, tested (unit); not live | `f37c5091` |
+| 5 | N4 docs line | done | `e5815a71` |
+| + | A12 agy footer (orchestrator's add-on) | done, tested (driver suite) | `3e6facb0` |
+
+**A7.** `code_search` is now a row in `AGY_POLICY_TOOLS` (`pi-runtime/agy-driver/policy-host.ts`): `{ as: "tool", pi: "web_search" }`,
+the same shape as `search_web`. It goes through Pi's tool gate as `web_search`: the owner's web setting decides, and when it asks,
+"Allow for this chat" is offered and holds. No per-tool branch. The shared vector `protocol/vectors/agy-acp-v1.json` now gives
+`code_search` the `policy` word `tool` (was `ask`), and `agy-tools.test.mjs` checks the table against it. New vector-driven test in
+`agy-driver/driver.test.mjs`: every `policy: "tool"` row (`read_url_content`, `search_web`, `code_search`), under the real policy, gets
+the same decision as `search_web`, at most one card per chat, and any card offers "Allow for this chat". With the default config the
+web tools are allowed unasked, so on a fresh instance `code_search` runs with no card. Owner: that is what "like `search_web`" means
+here. Turn the web tools to "ask" in Settings → Permissions to get one card per chat. The card names the call `web_search`, the Pi twin.
+- **A hang I caused, found and fixed.** My first version of this test ran its cleanup (`stop()`, `h.close()`) after the assertions. The
+  assertions failed (the defaults allow web tools, so no card came), and `answerAll`'s `setInterval` then held the node process open.
+  The filtered run sat silent for 59 minutes until the orchestrator stopped it. The cleanup is now in `finally`. Every node run since
+  used `--test-timeout` and an `alarm` bound (diagnosis only).
+
+**A3: measured, no code change.** Probes in `target/agy7/a3/` (`measure.mjs`, `first.mjs`; not committed, scratch). Run outside the
+tool sandbox, where the engine's walk runs, from this session's shell (not launchd):
+
+| measurement | result |
+|---|---|
+| complete home index, today's code (`listMatching` over `~`, real globs, `homeWalkSkips`, no cap) | **1366 ms, 26 files, not partial**; 0 of them under `~/Library` |
+| per folder (`~/Library/*` with Containers/Group Containers each child) | `~/Library/Developer` 985 ms, `~/.cypher` 241 ms, `~/.rustup` 154 ms, everything else < 50 ms; no hits under `~/Library` |
+| fresh **agent** dir (`target/agy7/a3/fresh-agent`, PATH with no ripgrep, so Pi downloads it) | first `concretePaths` 2573 ms + first Landstrip run 78 ms = **≈ 2.65 s to the first sandboxed command**; index complete (26 files, not partial) 2326 ms after start; next compile 0 ms; no `**` entry in the profile |
+| fresh **engine** dir (`target/agy7/a3/fresh-engine/pi-runtime/agent`, same) | 1995 + 60 ms = **≈ 2.06 s**; index complete 1732 ms after start; no `**` entry |
+
+Round 6's "before" for comparison: the first command 60.15 s (audit), then a partial index with 21 files at the 60 s cap (step 4),
+both under the launchd instance `agy-round6`. So:
+- `~/Library` is not where time goes: the TCC-guarded folders (`Library/Containers`, `Group Containers`, `Mobile Documents`, …) are
+  already skipped by `protected-home.ts`, and the rest of `~/Library` takes about 1 s and holds none of the secrets the scan looks for.
+  Pruning more of it buys ~1 s. Not done.
+- Giving the walk more time doesn't help either. A complete walk takes 1.4 s, so a 60 s cut means a listing is blocked (an
+  unanswered consent prompt under launchd, as `docs/development/scan-and-todo-2.md` found). A longer cap would only wait on that block longer.
+- The audit's "`Interrupted system call` under `~/Library/Containers`" was Landstrip expanding the home-wide `**` deny (A3-R, fixed in
+  round 6 `4ccd768b`), not the walk.
+- So on this Mac, from a normal process, the walk **is** complete within the 3 s first wait. What stays open is the launchd case: which
+  listing blocks there. Finding it needs an instance started by `launchctl` (an approval), so it was not run. Step 3 can check it: on a
+  fresh agent dir under launchd, see whether `cypher-permissions/home-index.json` has `"partial": true`.
+- The trade-off is kept as is: while the index is partial, bash is denied only the secrets already found, file tools refuse by name,
+  and there is no home-wide `**` pattern (checked: 0 `**` entries in both fresh profiles).
+
+**A1 on Linux.** The check that was a staged-only test is now one body, `pi-runtime/policy/nested-roots-check.mjs` (test code; packaging
+stages only `policy/*.ts`). Two callers use it:
+- the staged suite (`extensions/cypher-permissions.staged.test.mjs`), with the stage's policy;
+- a new test that needs no stage: `pi-runtime/policy/nested-roots.sandbox.test.mjs`. It uses the source tree's policy and a Landstrip from
+  `CYPHER_LANDSTRIP_MODULES` (or `pi-runtime/node_modules`). It skips with no working sandbox. Under `CYPHER_REQUIRE_SANDBOX=1` a
+  missing sandbox is a failure.
+
+New CI job `runtime-sandbox-linux` in `.github/workflows/ci.yml` (ubuntu-24.04, 10 min). It installs only `@landstrip/landstrip` at the
+version `pi-runtime/package.json` pins (`npm install --no-save --ignore-scripts --prefix $RUNNER_TEMP/landstrip`), then runs the test with
+`CYPHER_REQUIRE_SANDBOX=1`. Local runs:
+- macOS, new test (outside the tool sandbox): 1 pass, 1 skipped (the "CI requires a sandbox" check, not required locally);
+- macOS, staged test via the shared body, against round 6's stage (its `policy/*.ts` `cmp`-equal to HEAD's): 1/1;
+- `workflow_policy.py`: verified; actionlint 1.7.12 (checksum-checked, run by hand because `scripts/ci/actionlint.sh` is refused by
+  the permission policy for its `rm -rf` trap): clean.
+
+**Risk:** I don't know that Landstrip sandboxes on GitHub's ubuntu-24.04 runner (AppArmor limits unprivileged user namespaces there).
+If it can't, the job fails loudly rather than skipping. That would be a finding about Linux, not a flake.
+
+**A13.** `crates/engine/src/session/helper_model.rs`: an Antigravity run's helper (title, progress reading, summary) with no served model
+no longer stops at once. When the host has the background model service and the Claude runtime lists models, the service is asked
+with the Claude subscription's smallest model, `claude-bridge/<id>` (`smallest_claude_model`: the first small tier, e.g. Haiku, else the
+catalogue's last). The service runs it as the Agent SDK's one-off query, which answers only with a signed-in subscription. If it answers
+nothing, or there is no Claude runtime or no service, the result is `AGY_UNSERVED` as before. So the title code stops after one try,
+`agyUnserved` is set, and Settings → Titles shows the hint. No sign-in flag is read: the engine has none for the Claude runtime, so
+"signed in" means "the subscription answered". Cost on a host with the Claude runtime but no sign-in: one failed SDK query per helper
+call (titles stop after the first). Docs: `docs/design/runtimes.md` §15.18. Test: `an_agy_helper_falls_back_to_the_smallest_claude_model`.
+
+**N4.** `docs/design/runtimes.md` §16.2: a running agy driver keeps the permission-control setting it started with. Turning control off
+mid-chat doesn't loosen that chat (fails closed), and the next driver start refuses.
+
+**A12 (agy footer).** `pi-runtime/agy-driver/driver.ts` `completeMessage` handles the line that ends an answer (`done`, `steered`) when
+that answer said or called anything. Before that line it writes `assistantMessageCompleted` with a fresh id and `model: {model, label}`:
+the session's model id (bare, as the driver has it) and the name agy's own model list gives it (`modelNames`). That is the Claude
+driver's wire, which the engine reads, and step 2's `bdaf27d8` records the `label`. Test: "A12 (round 7): each answer ends with
+assistantMessageCompleted…". The Rust agy harness and the engine were not touched or rerun for this (step 2's files).
+
+### Titles wording for step 2
+
+- **Desktop**, Settings → Titles (`crates/ui/src/settings/titles.rs` `agy_unserved_hint`), shown only when `agyUnserved` is true. After A13
+  that means no title model **and** no Claude subscription answered:
+  > Antigravity chats keep their first message as the title: choose a title model here, or sign in to Claude in Settings → Agents and its smallest model names them.
+- **iOS:** no text. iOS has no title-model setting and no hint (round 6 3b).
+
+### Gates
+
+| gate | result |
+|---|---|
+| `env -i HOME=$HOME PATH=<csa2 node-v24.24.0>/bin:/usr/bin:/bin npm --prefix pi-runtime test` (no install; `pi-runtime/node_modules` = `cp -c -R` of agy-round-6's, lock `cmp`-equal) | **852 tests: 848 pass, 3 fail, 1 skipped**, run inside the tool sandbox. The 3 failures are all in `extensions/cypher-permissions.test.mjs` (risk tiers / `processFacts` / explicit requests: other processes' files). That file is untouched by this step, and rerun **outside** the sandbox it is **116/116**. The sandbox hides other processes. Count vs round 6's 849: +3 A7 rows, +1 A12, −1 (the vector-generated "R4 … code_search (ask)" test no longer exists: the row is `tool` now) |
+| `agy-driver/driver.test.mjs` alone (after A12) | 89/89 |
+| `agy-driver/agy-tools.test.mjs` (vector ↔ table) | 4/4 |
+| `policy/nested-roots.sandbox.test.mjs` (macOS, outside the sandbox) | 1 pass, 1 skipped (not required locally) |
+| staged "nested write roots" (shared body) vs round 6's stage | 1/1 |
+| other staged suites (round 6's `staged.sh` / `reoverlay.sh`) | **not run**: they live in the agy-round-6 worktree, and this run may not run scripts from outside its own worktree. The rest of the Runtime staged code is unchanged except `agy-driver/driver.ts` (A12) and `policy-host.ts` (A7), which `driver.staged` would exercise |
+| `cargo test -p cypher-engine --lib helper_model` / `session::` | 2/2; 97/97 |
+| `cargo clippy -p cypher-engine --all-targets --locked -- -D warnings` | clean |
+| `cargo fmt -p cypher-engine --check` | clean |
+| actionlint 1.7.12 + `scripts/ci/workflow_policy.py` | clean |
+| `python3 scripts/tests/check-doc-links.py` | documentation links verified |
+| `shellcheck.sh` | skipped: refused by the permission policy (`rm -f`) |
+
+### Where this brief was wrong
+
+- **Node 24.24.0** is not at `$HOME/.local/node-v24.24.0` (the plan). It is at
+  `cypher-claude-sdk-artifacts-2/target/csa2/node-v24.24.0`. The brief itself already said so.
+- **"Measure where it is cut (~/Library, `Interrupted system call` under `~/Library/Containers`)"**: neither holds. `~/Library/Containers` is
+  already skipped by the walk. The `Interrupted system call` was Landstrip expanding round 6's home-wide `**` deny (A3-R), not the walk.
+  On this Mac the walk is complete in 1.4 s. So both remedies the brief offers ("continue past the 60 s cap", "prune ~/Library") rest on a
+  premise the measurement refutes. The cut happens under launchd only, from a blocked listing, and more time doesn't fix a block.
+- **A7 "asked once per chat"**: under the default config, Pi's tool gate **allows** web tools without asking. "Like `search_web`" therefore
+  means no card at all by default. It is one card per chat only once the owner sets web tools to ask.
+- **A13 "a host with a Claude subscription (a signed-in Claude runtime)"**: the engine has no sign-in flag for the Claude runtime. Being
+  signed in can only be learnt by trying the subscription, which is what the code does.
+- **Shared-worktree ownership:** the A12 driver change step 2 asked for is in `pi-runtime/` (mine). The engine half was already
+  step 2's. No overlap.
+
+### Decisions for the owner
+
+1. **A7 default**: `code_search` follows the web setting, which allows by default, so its queries leave the machine with no card. Keep
+   that (recommended: it is literally "like `search_web`"), or default the web tools to "ask".
+2. **A3 under launchd**: find the listing that blocks there. That takes one approved launchd run with the walk per top-level folder
+   (`target/agy7/a3/measure.mjs split`), started by launchd instead of a shell. Then add that folder to the protected table only if it
+   can't hold user secrets. Recommendation: do it in step 3's live check.
+3. **A13 cost without sign-in**: one failed SDK query per helper call on hosts with the Claude runtime installed but not signed in.
+   Recommendation: accept. If not, the engine needs a Claude sign-in probe.
+
+### What step 3 must check live
+
+- An agy chat on an instance with no title model and no Pi provider, but a signed-in Claude subscription. Expect a generated title, and
+  no hint in Settings → Titles. Progress readings appear too.
+- The agy message footer shows "Gemini 4 Hydrogen" (A12, `3e6facb0` + step 2's `bdaf27d8`).
+- `code_search`, if agy offers it: no card by default; with web tools set to ask, one card with "Allow for this chat".
+- A3 under launchd: `home-index.json` in a fresh agent dir, partial or not, and how long the first bash takes.
+- After the PR: the `Runtime sandbox (Linux)` job passes (A1 on Linux).
+
+### Leftovers
+
+`target/agy7/` (scratch: logs, probes, fresh agent dirs with a downloaded `rg`, actionlint binary). `pi-runtime/node_modules` is a copy
+(untracked, ignored). No instances, no simulators started.
+
 ## Step 2 — engine, desktop, iOS
 
 Branch `cypher/agy-round-7`, commit only. Ran 2026-12-13, 14:12–15:20 UTC, on the Mac mini.
