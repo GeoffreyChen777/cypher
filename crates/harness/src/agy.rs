@@ -364,7 +364,14 @@ impl AgyHarness {
             // The run's tool list in Pi's names (a bot thread's, a pass's or a
             // child's profile): the driver holds agy to it (policy-host.ts
             // `AGY_POLICY_TOOLS` `pi` names), as Pi's `--tools` does.
-            tools: crate::pi::run_tools(host),
+            // A one-shot run (a helper's title or progress reading, agy round
+            // 8) is text only: held to no tools, so the hook denies every
+            // call (policy-host.ts `agyProfileAllows`), and no MCP servers.
+            tools: if host.one_shot {
+                Some(Vec::new())
+            } else {
+                crate::pi::run_tools(host)
+            },
             persist_session: !host.one_shot,
             append_system_prompt: host
                 .appended_prompt_with_owner(
@@ -374,7 +381,7 @@ impl AgyHarness {
                         .as_deref(),
                 )
                 .map(|(_, prompt)| prompt),
-            mcp_servers: if locked.as_ref().is_some_and(|locked| !locked.mcp) {
+            mcp_servers: if host.one_shot || locked.as_ref().is_some_and(|locked| !locked.mcp) {
                 serde_json::Map::new()
             } else {
                 crate::claude::owner_mcp_servers(self.agent_dir.as_deref())

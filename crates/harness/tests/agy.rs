@@ -596,6 +596,26 @@ fn a_childs_start_frame_carries_its_profile_tools() {
     assert_eq!(frame["config"]["tools"], Value::Null);
 }
 
+/// Agy round 8: a helper's one-shot run on agy (a title or a progress
+/// reading on Gemini 4 Hydrogen) is text only: held to no tools, so the
+/// driver's hook denies every call, with no MCP servers, and nothing kept.
+#[test]
+fn a_one_shot_helper_run_is_held_to_no_tools() {
+    let rig = Rig::new();
+    let helper = RunHostContext {
+        one_shot: true,
+        ..Default::default()
+    };
+    let frame = rig
+        .harness
+        .start_frame(&request("title this", Some("gemini-4-hydrogen")), &helper)
+        .unwrap();
+    assert_eq!(frame["config"]["tools"], serde_json::json!([]));
+    assert_eq!(frame["config"]["mcpServers"], serde_json::json!({}));
+    assert_eq!(frame["config"]["persistSession"], false);
+    assert_eq!(frame["config"]["model"], "gemini-4-hydrogen");
+}
+
 /// Round 7 (owner decision A16b): a new agy chat starts on the free quota's
 /// model on a free tier and on the flagship on a paid one. Every client
 /// takes the catalogue's first row as the default, so that row leads; a

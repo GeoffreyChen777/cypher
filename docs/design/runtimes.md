@@ -1930,15 +1930,31 @@ driver process plus the Agent SDK's query. They now go to one long-lived process
   service; no model (the harness default), the mock harness, any other harness, or a Runtime
   without the service runs the one-shot run as before. So there is no version coupling: an
   older Runtime keeps the old behaviour.
-- **Model** (owner's option 3): progress readings use this device's title model (Settings →
-  Agents → Automatic titles) when one is set, where it is served (`one_shot_route`); unset, the
-  default pick is unchanged (`progress::pick_model`: the run provider's small tier, else the
-  run's model). Titles keep their own default (`titles::cheapest_model`).
-- **Antigravity runs** (agy round 7, A13): never a one-shot run. With no served model (no title model set, no Pi
-  provider), the service is asked with the Claude runtime's smallest model (`claude-bridge/<id>`,
-  `helper_model::smallest_claude_model`: the first small tier, else the catalogue's last). It answers only with a
-  signed-in Claude subscription; when it doesn't (or the host has no Claude runtime or no service), the helper is
-  refused as "unserved" and Settings → Titles keeps its hint.
+- **Model** (owner's option 3, then the owner's decision of 2026-12-13, agy round 8): titles and
+  progress readings pick their model by one table-driven rule for every runtime
+  (`helper_model::pick`; the table is `protocol/vectors/helper-model-v1.json`):
+  1. this device's title model (Settings → Agents → Automatic titles), when set, wins, routed
+     where it is served (`one_shot_route`);
+  2. else the smallest model of the chat's **current provider** that the table matches in that
+     runtime's own model list: the Claude subscription's Haiku-class model on the Claude
+     runtime; on Pi, the chat's `provider/` rows only (OpenAI and the ChatGPT subscription
+     `mini` then `nano`, the Anthropic API `haiku`, Google `flash lite` then `flash`, any other
+     provider — NewAPI gateways, Devin, … — the `*` row); on Antigravity `hydrogen`
+     (Gemini 4 Hydrogen). Patterns match whole name tokens (`mini` is not in `gemini`);
+     `compact`/`internal` variants are never picked;
+  3. else the chat's current model itself. A title's last retry also takes the chat's model.
+  Context recovery and the handoff summary keep their own explicit model (Settings → Context
+  recovery), which never routes to agy.
+- **Antigravity runs** (agy round 8; replaces round 7's A13 fallback to the smallest Claude
+  model, and its "unserved" hint): an Antigravity chat's title or reading runs on **unmodified
+  agy itself**, as a one-shot run of the agy harness — the driver's ACP session with agy, the
+  supported interface (§16, Antigravity Additional Terms cl. 6) — never through the service.
+  The run is held to no tools (the driver's hook denies every call), has no MCP servers and
+  keeps no session. It writes a title or a progress line for Cypher's own page; nothing streams
+  agy's output into another agent's loop, so agy is never a model proxy. agy's credentials are
+  never read (`crates/harness/tests/agy_never_names_credentials.rs`). Cost: one short agy
+  session (on the owner's agy quota) per title attempt and per progress reading. `agyUnserved`
+  stays on the wire for older desktops and is never set.
 
 Measurements and tests: `docs/development/progress-model-service.md`.
 

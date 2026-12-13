@@ -17,17 +17,20 @@ use crate::{
     widgets::text_input::{TextInput, TextInputEvent},
 };
 
-/// Said once, on the title model's row, when the host found no model for an
-/// Antigravity chat's title (`TitleModelSettings::agy_unserved`, audit
-/// A13): agy runs take titles from the background model service, which
-/// serves the model chosen here or, with none chosen, the Claude
-/// subscription's smallest model (round 7). The host reports `agyUnserved`
-/// only when neither answered.
-pub fn agy_unserved_hint(settings: &TitleModelSettings) -> Option<&'static str> {
-    settings.agy_unserved.then_some(AGY_UNSERVED_HINT)
+/// Said on the title model's row while no title model is chosen: what the
+/// host does then (agy round 8, owner decision 2026-12-13; engine
+/// `session/helper_model.rs` `pick`, the table in
+/// `protocol/vectors/helper-model-v1.json`). Gone once a model is chosen,
+/// which then names every chat.
+pub fn automatic_model_hint(settings: &TitleModelSettings) -> Option<&'static str> {
+    settings
+        .model
+        .as_deref()
+        .is_none_or(|m| m.trim().is_empty())
+        .then_some(AUTOMATIC_MODEL_HINT)
 }
 
-const AGY_UNSERVED_HINT: &str = "Antigravity chats keep their first message as the title: choose a title model here, or sign in to Claude in Settings → Agents and its smallest model names them.";
+const AUTOMATIC_MODEL_HINT: &str = "If you don't choose one, each chat uses a small model from its own provider, or its own model.";
 
 pub struct TitlesPage {
     state: Entity<AppState>,
@@ -443,10 +446,10 @@ impl Render for TitlesPage {
                                                 "Names new sessions and estimates progress on long turns",
                                             )),
                                     )
-                                    .children(agy_unserved_hint(&settings).map(|hint| {
+                                    .children(automatic_model_hint(&settings).map(|hint| {
                                         div()
-                                            .id("title-agy-unserved")
-                                            .debug_selector(|| "title-agy-unserved".into())
+                                            .id("title-automatic-model")
+                                            .debug_selector(|| "title-automatic-model".into())
                                             .mt(px(4.0))
                                             .text_size(px(11.0))
                                             // Neutral ink: a note, not an alarm
@@ -547,24 +550,24 @@ impl Render for TitlesPage {
 mod tests {
     use super::*;
 
-    /// Audit A13: the row says why Antigravity chats keep their first
-    /// message as the title, only while the host reports it.
+    /// Agy round 8: with no title model chosen, the row says what names a
+    /// chat instead (its provider's small model, else its own model); a
+    /// chosen model hides it. Round 7's Antigravity hint is gone: the host
+    /// no longer reports `agyUnserved`, and an older host's flag is ignored.
     #[test]
-    fn the_row_says_when_agy_titles_find_no_model() {
+    fn the_row_says_what_names_a_chat_without_a_title_model() {
         let settings: TitleModelSettings = serde_json::from_value(serde_json::json!({
             "model": null, "agyUnserved": true,
         }))
         .unwrap();
-        // Round 7: both ways out are named (a title model, or Claude's
-        // fallback), and where to sign in.
         assert_eq!(
-            agy_unserved_hint(&settings),
+            automatic_model_hint(&settings),
             Some(
-                "Antigravity chats keep their first message as the title: choose a title model here, or sign in to Claude in Settings → Agents and its smallest model names them."
+                "If you don't choose one, each chat uses a small model from its own provider, or its own model."
             )
         );
         let settings: TitleModelSettings =
-            serde_json::from_value(serde_json::json!({ "model": null })).unwrap();
-        assert_eq!(agy_unserved_hint(&settings), None);
+            serde_json::from_value(serde_json::json!({ "model": "openai/gpt-6-mini" })).unwrap();
+        assert_eq!(automatic_model_hint(&settings), None);
     }
 }

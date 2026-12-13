@@ -14,31 +14,21 @@ use crate::util::lock;
 #[derive(Clone)]
 pub struct TitleSettingsStore {
     inner: Arc<Mutex<PathBuf>>,
-    /// The last Antigravity title found no served model (this engine run
-    /// only; `TitleModelSettings::agy_unserved`).
-    agy_unserved: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl TitleSettingsStore {
     pub fn new(data_dir: &Path) -> Self {
         Self {
             inner: Arc::new(Mutex::new(data_dir.join("title-settings.json"))),
-            agy_unserved: Default::default(),
         }
     }
 
-    /// Record whether the last Antigravity title found a model.
-    pub fn set_agy_unserved(&self, unserved: bool) {
-        self.agy_unserved
-            .store(unserved, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// The settings as the Titles page reads them: the saved model plus the
-    /// host's read-only `agy_unserved`.
+    /// The settings as the Titles page reads them. `agy_unserved` is never
+    /// set since agy round 8: every chat's helper has a model (its
+    /// provider's small one or its own), so an older desktop's hint stays
+    /// hidden.
     pub fn load_for_page(&self) -> Result<TitleModelSettings, EngineError> {
-        let mut settings = self.load()?;
-        settings.agy_unserved = self.agy_unserved.load(std::sync::atomic::Ordering::Relaxed);
-        Ok(settings)
+        self.load()
     }
 
     pub fn load(&self) -> Result<TitleModelSettings, EngineError> {
@@ -60,15 +50,11 @@ impl TitleSettingsStore {
     /// old preference in force; a title snapshots it once before its retries.
     pub fn save(&self, settings: &TitleModelSettings) -> Result<(), EngineError> {
         validate(settings)?;
-        // The host's read-only flag is never saved; a chosen model may
-        // serve the next Antigravity title, which says again if it doesn't.
+        // The wire's read-only flag is never saved.
         let settings = &TitleModelSettings {
             agy_unserved: false,
             ..settings.clone()
         };
-        if settings.model.is_some() {
-            self.set_agy_unserved(false);
-        }
         let path = lock(&self.inner);
         std::fs::create_dir_all(path.parent().unwrap()).map_err(other)?;
         let tmp = path.with_extension("json.tmp");

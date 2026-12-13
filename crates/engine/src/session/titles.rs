@@ -23,7 +23,7 @@ use futures::StreamExt;
 
 use cypher_harness::{CancellationToken, RunControls, SteerMessage};
 use cypher_proto::{
-    AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, UserInputAnswer,
+    AgentEvent, DoneStatus, HarnessId, ReasoningLevel, RunRequest, UserInputAnswer,
     UserInputQuestion,
 };
 
@@ -86,13 +86,24 @@ impl TitleGenerator {
 
     /// Fire-and-forget: title `chat_id` if it's still untitled. Called by the run
     /// task after a completed exchange; runs detached so it never delays anything.
-    pub fn maybe_generate(&self, chat_id: &str, harness: HarnessId, prompt: &str, cwd: &str) {
+    pub fn maybe_generate(
+        &self,
+        chat_id: &str,
+        harness: HarnessId,
+        model: Option<&str>,
+        prompt: &str,
+        cwd: &str,
+    ) {
         let this = self.clone();
+        let model = model.map(str::to_owned);
         let chat_id = chat_id.to_string();
         let prompt = prompt.to_string();
         let cwd = cwd.to_string();
         tokio::spawn(async move {
-            if let Err(err) = this.generate(&chat_id, harness, &prompt, &cwd).await {
+            if let Err(err) = this
+                .generate(&chat_id, harness, model.as_deref(), &prompt, &cwd)
+                .await
+            {
                 tracing::debug!(chat = %chat_id, error = %err, "chat auto-titling skipped");
             }
         });
@@ -102,6 +113,7 @@ impl TitleGenerator {
         &self,
         chat_id: &str,
         harness_id: HarnessId,
+        chat_model: Option<&str>,
         prompt: &str,
         cwd: &str,
     ) -> Result<(), EngineError> {
@@ -114,7 +126,9 @@ impl TitleGenerator {
             return Ok(()); // already named
         }
 
-        let generated = self.run_title_model(harness_id, prompt, cwd).await;
+        let generated = self
+            .run_title_model(harness_id, chat_model, prompt, cwd)
+            .await;
         // Fallback so a chat is always named even if the model run produced nothing.
         let fallback: String = prompt
             .split_whitespace()
@@ -173,15 +187,19 @@ impl TitleGenerator {
     }
 
     /// One-shot titling run: collect TextDeltas until Done; retries on failure.
+    /// The model is the helper rule's ([`crate::session::helper_model::pick`]):
+    /// the title model when set, else the chat's provider's small model, else
+    /// the chat's own model.
     async fn run_title_model(
         &self,
         harness_id: HarnessId,
+        chat_model: Option<&str>,
         prompt: &str,
         cwd: &str,
     ) -> Option<String> {
         let configured = match &self.inner.settings {
             Some(store) => match store.load() {
-                Ok(settings) => settings.model,
+                Ok(settings) => settings.model.filter(|m| !m.trim().is_empty()),
                 Err(error) => {
                     tracing::warn!(%error, "title preferences unavailable; using text fallback");
                     return None;
@@ -189,37 +207,27 @@ impl TitleGenerator {
             },
             None => None,
         };
-        // A configured model runs where it is served: a Claude-subscription
-        // one on the Claude runtime, any other on Pi.
-        let configured = configured.map(|model| self.inner.registry.one_shot_route(&model));
-        let harness_id = match &configured {
-            Some((harness, _)) => *harness,
-            None => harness_id,
-        };
-        let configured = configured.map(|(_, model)| model);
-        // An Antigravity run's default comes from Pi's catalogue
-        // ([`crate::session::helper_model::helper_harness`]).
-        let catalogue = crate::session::helper_model::helper_harness(harness_id);
-        let harness = match self.inner.registry.resolve(catalogue) {
-            Ok(harness) => harness,
-            Err(err) => {
-                tracing::debug!(error = %err, "titling harness unavailable");
-                return None;
-            }
-        };
-        let cheap = if configured.is_some() {
-            None // Explicit selection never relies on catalog order or defaults.
-        } else {
-            cheapest_model(&harness.models().await.unwrap_or_default())
-        };
+        let (harness_id, picked) = crate::session::helper_model::pick_for(
+            &self.inner.registry,
+            harness_id,
+            chat_model,
+            configured.as_deref(),
+        )
+        .await;
         let title_prompt = format!(
             "Reply with ONLY a concise 3-5 word title in Title Case (no quotes, no punctuation) \
              for a coding session that begins with this request:\n\n{prompt}"
         );
         for attempt in 0..=RETRY_DELAYS_MS.len() {
-            // Only Automatic may use the default on its last retry. Explicit
-            // choices stay pinned even if unavailable or removed from catalog.
-            let model = title_model_for_attempt(configured.as_deref(), cheap.as_deref(), attempt);
+            // Only the automatic pick may fall back, on its last retry, to the
+            // chat's own model. An explicit choice stays pinned even if
+            // unavailable or removed from the catalogue.
+            let model = title_model_for_attempt(
+                configured.is_some(),
+                picked.as_deref(),
+                chat_model,
+                attempt,
+            );
             let answer = crate::session::helper_model::complete(
                 &self.inner.registry,
                 harness_id,
@@ -230,26 +238,12 @@ impl TitleGenerator {
                 ATTEMPT_TIMEOUT,
             )
             .await;
-            let agy_run = harness_id == HarnessId::Antigravity;
             match answer {
                 Ok(raw) => {
-                    if agy_run && let Some(store) = &self.inner.settings {
-                        store.set_agy_unserved(false);
-                    }
                     let candidate = clean_title(&raw);
                     if !candidate.is_empty() {
                         return Some(candidate);
                     }
-                }
-                // No served model for an Antigravity run: the same answer on
-                // every retry until the owner sets a title model, so stop and
-                // let Settings → Titles say so (audit A13).
-                Err(err) if crate::session::helper_model::is_agy_unserved(&err) => {
-                    tracing::info!(error = %err, "Antigravity chat title skipped");
-                    if let Some(store) = &self.inner.settings {
-                        store.set_agy_unserved(true);
-                    }
-                    return None;
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -268,37 +262,19 @@ impl TitleGenerator {
     }
 }
 
+/// The model of one title attempt: a pinned title model every time; the
+/// automatic pick until the last retry, which takes the chat's own model.
 fn title_model_for_attempt(
-    configured: Option<&str>,
-    cheap: Option<&str>,
+    pinned: bool,
+    picked: Option<&str>,
+    chat_model: Option<&str>,
     attempt: usize,
 ) -> Option<String> {
-    configured
-        .or_else(|| (attempt < RETRY_DELAYS_MS.len()).then_some(cheap).flatten())
-        .map(str::to_owned)
-}
-
-/// The cheapest model a harness offers (zeron's `cheapestModel` heuristic):
-/// prefer a small-tier name (haiku/mini/nano/flash/small/lite), else the last
-/// listed model; `None` when the catalog is empty (harness picks its default).
-fn cheapest_model(models: &[Model]) -> Option<String> {
-    if models.is_empty() {
-        return None;
+    if pinned || attempt < RETRY_DELAYS_MS.len() {
+        picked.map(str::to_owned)
+    } else {
+        chat_model.map(str::to_owned)
     }
-    let small = models.iter().find(|m| is_callable_small_tier(m));
-    small.or(models.last()).map(|m| m.id.clone())
-}
-
-pub(crate) fn is_callable_small_tier(model: &Model) -> bool {
-    let haystack = format!("{} {}", model.id, model.label).to_lowercase();
-    // Catalog variants like `gpt-5.4-mini-openai-compact` match "mini" but
-    // are not callable as a standalone model.
-    if haystack.contains("compact") || haystack.contains("internal") {
-        return false;
-    }
-    ["haiku", "mini", "nano", "flash", "small", "lite"]
-        .iter()
-        .any(|tier| haystack.contains(tier))
 }
 
 /// First line, stripped of quote/heading dressing, capped at 60 chars.
@@ -362,23 +338,26 @@ pub(crate) async fn collect_text(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cypher_proto::Model;
+    use cypher_proto::{Model, SandboxLevel};
 
     #[test]
     fn explicit_title_model_is_pinned_for_every_retry() {
         for attempt in 0..=RETRY_DELAYS_MS.len() {
             assert_eq!(
-                title_model_for_attempt(Some("provider/chosen"), Some("cheap"), attempt).as_deref(),
+                title_model_for_attempt(true, Some("provider/chosen"), Some("own"), attempt)
+                    .as_deref(),
                 Some("provider/chosen")
             );
         }
         assert_eq!(
-            title_model_for_attempt(None, Some("cheap"), 0).as_deref(),
+            title_model_for_attempt(false, Some("cheap"), Some("own"), 0).as_deref(),
             Some("cheap")
         );
+        // The automatic pick's last retry is the chat's own model.
         assert_eq!(
-            title_model_for_attempt(None, Some("cheap"), RETRY_DELAYS_MS.len()),
-            None
+            title_model_for_attempt(false, Some("cheap"), Some("own"), RETRY_DELAYS_MS.len())
+                .as_deref(),
+            Some("own")
         );
     }
 
@@ -481,6 +460,7 @@ mod tests {
                 .generate(
                     id,
                     HarnessId::Mock,
+                    None,
                     "Fix the title picker",
                     dir.path().to_str().unwrap(),
                 )
@@ -517,7 +497,7 @@ mod tests {
         );
         // Previously named chats must not be renamed by a changed preference.
         generator
-            .generate("one", HarnessId::Mock, "different prompt", "")
+            .generate("one", HarnessId::Mock, None, "different prompt", "")
             .await
             .unwrap();
         assert_eq!(requests.lock().unwrap().len(), 5);
@@ -559,7 +539,7 @@ mod tests {
                 )
                 .unwrap();
             generator
-                .generate(id, HarnessId::Mock, "Fix the title picker", "")
+                .generate(id, HarnessId::Mock, None, "Fix the title picker", "")
                 .await
                 .unwrap();
             let title = core.workspace.chat(id).unwrap().unwrap().title.unwrap();
@@ -571,62 +551,174 @@ mod tests {
         core.shutdown().await;
     }
 
-    /// Audit A13: an Antigravity chat's title with no served model is
-    /// refused the same way every time, so it is tried once (no retry
-    /// ladder), never as a one-shot run, and Settings → Titles learns why
-    /// (`agy_unserved`) until a model is chosen.
+    /// A runtime with its own catalogue that records what it is asked to run
+    /// and answers `<model> Title`.
+    struct CatalogueHarness {
+        id: HarnessId,
+        models: Vec<Model>,
+        requests: Arc<std::sync::Mutex<Vec<RunRequest>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl cypher_harness::Harness for CatalogueHarness {
+        fn id(&self) -> HarnessId {
+            self.id
+        }
+        fn display_name(&self) -> &str {
+            "Catalogue fixture"
+        }
+        fn supports_steering(&self) -> bool {
+            false
+        }
+        fn steering_mode(&self) -> cypher_proto::SteeringMode {
+            cypher_proto::SteeringMode::TurnBoundary
+        }
+        fn reasoning_levels(&self) -> &[ReasoningLevel] {
+            &[]
+        }
+        async fn models(&self) -> Result<Vec<Model>, cypher_harness::HarnessError> {
+            Ok(self.models.clone())
+        }
+        async fn run(
+            &self,
+            request: RunRequest,
+            controls: RunControls,
+        ) -> Result<
+            futures::stream::BoxStream<'static, Result<AgentEvent, cypher_harness::HarnessError>>,
+            cypher_harness::HarnessError,
+        > {
+            assert!(controls.host.one_shot, "a helper run is one-shot");
+            let text = format!("{} Title", request.model.clone().unwrap_or_default());
+            self.requests.lock().unwrap().push(request);
+            Ok(futures::stream::iter(vec![
+                Ok(AgentEvent::TextDelta { text }),
+                Ok(AgentEvent::Done {
+                    status: DoneStatus::Completed,
+                    result: None,
+                    error: None,
+                    session_id: None,
+                }),
+            ])
+            .boxed())
+        }
+    }
+
+    /// Agy round 8 (owner decision 2026-12-13): with no title model, each
+    /// chat is titled by its own provider's smallest model, else its own
+    /// model; a set title model wins. Claude and Pi picks go to the
+    /// background service; an Antigravity chat's runs on agy itself, a
+    /// one-shot run, never through the service (Antigravity terms cl. 6).
     #[tokio::test]
-    async fn an_agy_title_without_a_served_model_stops_and_says_so() {
+    async fn titles_use_the_chats_provider_small_model_else_its_own() {
         let dir = tempfile::tempdir().unwrap();
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let registry = Arc::new(HarnessRegistry::new());
-        registry.register(Arc::new(RecordingTitleHarness {
-            requests: requests.clone(),
-        }));
+        let catalogue = |id: HarnessId, models: &[(&str, &str)]| {
+            Arc::new(CatalogueHarness {
+                id,
+                models: models.iter().map(|(id, label)| model(id, label)).collect(),
+                requests: requests.clone(),
+            })
+        };
+        registry.register(catalogue(
+            HarnessId::Pi,
+            &[
+                ("openai/gpt-6", "GPT-6"),
+                ("openai/gpt-6-mini", "GPT-6 mini"),
+                ("anthropic/claude-sonnet-5-5", "Sonnet"),
+                ("anthropic/claude-haiku-5-5", "Haiku"),
+                ("devin/devin-2", "Devin 2"),
+            ],
+        ));
+        registry.register(catalogue(
+            HarnessId::ClaudeCode,
+            &[
+                ("claude-opus-5-5", "Opus 5.5"),
+                ("claude-haiku-5-5", "Haiku 5.5"),
+            ],
+        ));
+        registry.register(catalogue(
+            HarnessId::Antigravity,
+            &[
+                ("gemini-4-neon", "Gemini 4 Neon"),
+                ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+            ],
+        ));
+        let fake =
+            crate::session::model_service::fake::service(crate::session::model_service::IDLE_AFTER);
+        registry.set_model_service(fake.service.clone());
         let core =
             crate::EngineCore::assemble(dir.path(), registry.clone(), HarnessId::Pi, None).unwrap();
         core.memory.shutdown().await;
         let generator = TitleGenerator::new(core.workspace.clone(), registry, core.repos.clone())
             .with_settings(core.title_settings.clone());
-        core.workspace
-            .create_chat(
-                "agy",
-                None,
-                Some(&core.device_id),
-                None,
-                Some(dir.path().to_string_lossy().into()),
-            )
-            .unwrap();
-        assert!(!core.title_settings.load_for_page().unwrap().agy_unserved);
-        let started = std::time::Instant::now();
-        generator
-            .generate("agy", HarnessId::Antigravity, "Say hi in five words.", "")
-            .await
-            .unwrap();
-        assert!(
-            started.elapsed() < std::time::Duration::from_millis(RETRY_DELAYS_MS[0]),
-            "no retry ladder for a refusal that can't change"
+        let title = |id: &'static str, harness: HarnessId, chat_model: &'static str| {
+            let generator = generator.clone();
+            let core = &core;
+            let dir = dir.path().to_string_lossy().to_string();
+            async move {
+                core.workspace
+                    .create_chat(id, None, Some(&core.device_id), None, Some(dir))
+                    .unwrap();
+                generator
+                    .generate(id, harness, Some(chat_model), "Fix the title picker", "")
+                    .await
+                    .unwrap();
+                core.workspace.chat(id).unwrap().unwrap().title.unwrap()
+            }
+        };
+        // The fake service answers `<model>|<reasoning>|<prompt>`.
+        let served = |title: String| title.split('|').next().unwrap().to_owned();
+        assert_eq!(
+            served(title("pi-openai", HarnessId::Pi, "openai/gpt-6").await),
+            "openai/gpt-6-mini"
         );
         assert_eq!(
-            core.workspace
-                .chat("agy")
-                .unwrap()
-                .unwrap()
-                .title
-                .as_deref(),
-            Some("Say hi in five words.")
+            served(title("pi-anthropic", HarnessId::Pi, "anthropic/claude-sonnet-5-5").await),
+            "anthropic/claude-haiku-5-5"
         );
-        assert!(requests.lock().unwrap().is_empty(), "never a one-shot run");
-        assert!(core.title_settings.load_for_page().unwrap().agy_unserved);
-        // The flag is the host's, never saved; choosing a model clears it.
+        // No small model on the chat's provider: its own model.
+        assert_eq!(
+            served(title("pi-devin", HarnessId::Pi, "devin/devin-2").await),
+            "devin/devin-2"
+        );
+        assert_eq!(
+            served(title("claude", HarnessId::ClaudeCode, "claude-opus-5-5").await),
+            "claude-bridge/claude-haiku-5-5"
+        );
+        assert!(requests.lock().unwrap().is_empty(), "all from the service");
+        // agy: Hydrogen, on agy itself, one-shot.
+        assert_eq!(
+            title("agy", HarnessId::Antigravity, "gemini-4-neon").await,
+            "gemini-4-hydrogen Title"
+        );
+        {
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].harness, Some(HarnessId::Antigravity));
+            assert_eq!(requests[0].model.as_deref(), Some("gemini-4-hydrogen"));
+            assert_eq!(requests[0].sandbox, SandboxLevel::ReadOnly);
+        }
+        // A title model set wins, on every runtime.
         core.title_settings
             .save(&cypher_proto::TitleModelSettings {
-                model: Some("provider/first".into()),
-                agy_unserved: true,
+                model: Some("anthropic/claude-sonnet-5-5".into()),
+                ..Default::default()
             })
             .unwrap();
+        for (id, harness, chat_model) in [
+            ("set-agy", HarnessId::Antigravity, "gemini-4-neon"),
+            ("set-claude", HarnessId::ClaudeCode, "claude-opus-5-5"),
+            ("set-pi", HarnessId::Pi, "openai/gpt-6"),
+        ] {
+            assert_eq!(
+                served(title(id, harness, chat_model).await),
+                "anthropic/claude-sonnet-5-5",
+                "{id}"
+            );
+        }
+        assert_eq!(requests.lock().unwrap().len(), 1, "no agy run once set");
         assert!(!core.title_settings.load_for_page().unwrap().agy_unserved);
-        assert!(!core.title_settings.load().unwrap().agy_unserved);
         core.shutdown().await;
     }
 
@@ -639,31 +731,6 @@ mod tests {
             reasoning_levels: vec![],
             options: vec![],
         }
-    }
-
-    #[test]
-    fn cheapest_prefers_small_tier_then_last() {
-        let models = vec![
-            model("opus-4", "Opus"),
-            model("haiku-3", "Haiku"),
-            model("sonnet-4", "Sonnet"),
-        ];
-        assert_eq!(cheapest_model(&models).as_deref(), Some("haiku-3"));
-        let no_small = vec![model("opus-4", "Opus"), model("sonnet-4", "Sonnet")];
-        assert_eq!(cheapest_model(&no_small).as_deref(), Some("sonnet-4"));
-        assert_eq!(cheapest_model(&[]), None);
-        let with_compact = vec![
-            model(
-                "mvp-lab/gpt-5.4-mini-openai-compact",
-                "GPT 5.4 Mini Compact",
-            ),
-            model("mvp-lab/deepseek-v4-flash-0731", "DeepSeek Flash"),
-            model("mvp-lab/grok-4.6", "Grok"),
-        ];
-        assert_eq!(
-            cheapest_model(&with_compact).as_deref(),
-            Some("mvp-lab/deepseek-v4-flash-0731")
-        );
     }
 
     #[test]

@@ -1411,7 +1411,13 @@ impl SessionsEngine {
         if !self.inner.is_ephemeral(chat_id)
             && let Some(titles) = self.inner.titles.get()
         {
-            titles.maybe_generate(chat_id, harness_id, &visible_prompt, &request.cwd);
+            titles.maybe_generate(
+                chat_id,
+                harness_id,
+                request.model.as_deref(),
+                &visible_prompt,
+                &request.cwd,
+            );
         }
 
         tokio::spawn(drive_run(

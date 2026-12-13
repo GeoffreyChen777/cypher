@@ -1,0 +1,175 @@
+{
+ "version": 1,
+ "about": "Which model the background model service's helper completions (automatic titles, progress readings) run on when the owner has set no title model (owner decision 2026-12-13, agy round 8; docs/design/runtimes.md §15.18). One rule for every runtime: (1) a title model set in Settings → Titles wins, routed like any one-shot model (a `claude-bridge/` one on the Claude runtime, any other on Pi); (2) else the smallest model of the chat's CURRENT provider that `providers` can match; (3) else the chat's current model itself (none: the runtime's default). The chat's provider: the Claude runtime is `claude-bridge` (the Claude subscription; its catalogue lists bare ids), an Antigravity chat is `antigravity` (agy's own catalogue), a Pi chat is the part of its model id before `/` and its candidates are the Pi catalogue's ids under that provider. `providers`: rows in order; a row applies to the provider ids it names, the `*` row to every other provider (NewAPI gateways, Devin, any provider the owner adds). `small` is the row's order of preference: the first pattern any candidate matches wins, the first such candidate in catalogue order. A pattern matches when its tokens appear contiguously among the tokens of the candidate's id (the part after `provider/`) or of its label; tokens are the lowercase runs of letters and digits, so `mini` never matches `gemini`. A candidate with any `exclude` token is never picked (catalogue variants that are not callable alone). An Antigravity chat's helper runs on unmodified agy through the driver's ACP session, one-shot and with no tools (Antigravity terms cl. 6, docs/design/runtimes.md §16); every other pick goes to the background model service when it serves the model. `cases`: input `runtime` (`claude`, `pi`, `agy`), `chatModel`, `titleModel`, the runtime's `catalogue`; output `expect.runtime` and `expect.model` (null = the runtime's default). Run by cypher-engine (crates/engine/src/session/helper_model.rs tests: the table is `HELPER_PROVIDERS`/`HELPER_EXCLUDE`, every case through `pick`). No client reads it: the pick is the host's.",
+ "exclude": ["compact", "internal"],
+ "providers": [
+  { "providers": ["claude-bridge", "anthropic"], "small": ["haiku"] },
+  { "providers": ["openai", "openai-codex", "azure-openai-responses"], "small": ["mini", "nano"] },
+  { "providers": ["google", "google-gemini-cli", "google-vertex"], "small": ["flash lite", "flash"] },
+  { "providers": ["antigravity"], "small": ["hydrogen"] },
+  { "providers": ["*"], "small": ["haiku", "mini", "nano", "flash lite", "flash", "hydrogen", "lite", "small"] }
+ ],
+ "cases": [
+  {
+   "name": "Claude chat: the subscription's Haiku-class model",
+   "runtime": "claude",
+   "chatModel": "claude-opus-5-5",
+   "titleModel": null,
+   "catalogue": [
+    { "id": "claude-opus-5-5", "label": "Opus 5.5" },
+    { "id": "claude-sonnet-5-5", "label": "Sonnet 5.5" },
+    { "id": "claude-haiku-5-5", "label": "Haiku 5.5" }
+   ],
+   "expect": { "runtime": "claude", "model": "claude-haiku-5-5" }
+  },
+  {
+   "name": "Claude chat, no Haiku in the catalogue: the chat's own model",
+   "runtime": "claude",
+   "chatModel": "claude-sonnet-5-5",
+   "titleModel": null,
+   "catalogue": [
+    { "id": "claude-opus-5-5", "label": "Opus 5.5" },
+    { "id": "claude-sonnet-5-5", "label": "Sonnet 5.5" }
+   ],
+   "expect": { "runtime": "claude", "model": "claude-sonnet-5-5" }
+  },
+  {
+   "name": "Pi chat on OpenAI: mini before nano, only OpenAI's own models, the compact variant never",
+   "runtime": "pi",
+   "chatModel": "openai/gpt-6",
+   "titleModel": null,
+   "catalogue": [
+    { "id": "anthropic/claude-haiku-5-5", "label": "Haiku 5.5" },
+    { "id": "openai/gpt-6", "label": "GPT-6" },
+    { "id": "openai/gpt-6-mini-openai-compact", "label": "GPT-6 mini compact" },
+    { "id": "openai/gpt-6-nano", "label": "GPT-6 nano" },
+    { "id": "openai/gpt-6-mini", "label": "GPT-6 mini" }
+   ],
+   "expect": { "runtime": "pi", "model": "openai/gpt-6-mini" }
+  },
+  {
+   "name": "Pi chat on the ChatGPT subscription with no small model: the chat's own model (not another provider's Haiku)",
+   "runtime": "pi",
+   "chatModel": "openai-codex/gpt-6-astra",
+   "titleModel": null,
+   "catalogue": [
+    { "id": "anthropic/claude-haiku-5-5", "label": "Haiku 5.5" },
+    { "id": "openai-codex/gpt-6-astra", "label": "GPT-6 Astra" },
+    { "id": "openai-codex/gpt-6.3", "label": "GPT-6.3" }
+   ],
+   "expect": { "runtime": "pi", "model": "openai-codex/gpt-6-astra" }
+  },
+  {
+   "name": "Pi chat on the Anthropic API: its Haiku",
+   "runtime": "pi",
+   "chatModel": "anthropic/claude-sonnet-5-5",
+   "titleModel": null,
+   "catalogue": [
+    { "id": "anthropic/claude-opus-5-5", "label": "Claude Opus 5.5" },
+    { "id": "anthropic/claude-sonnet-5-5", "label": "Claude Sonnet 5.5" },
+    { "id": "anthropic/claude-haiku-5-5", "label": "Claude Haiku 5.5" }
+   ],
+   "expect": { "runtime": "pi", "model": "anthropic/claude-haiku-5-5" }
+  },
+  {
+   "name": "Pi chat on Google: Flash-Lite before Flash, and Gemini's name is not a mini",
+   "runtime": "pi",
+   "chatModel": "google/gemini-3-pro",
+   "titleModel": null,
+   "catalogue": [
+    { "id": "google/gemini-3-pro", "label": "Gemini 3 Pro" },
+    { "id": "google/gemini-3-flash", "label": "Gemini 3 Flash" },
+    { "id": "google/gemini-3-flash-lite", "label": "Gemini 3 Flash-Lite" }
+   ],
+   "expect": { "runtime": "pi", "model": "google/gemini-3-flash-lite" }
+  },
+  {
+   "name": "Pi chat on a NewAPI gateway (any other provider id): the * row over that gateway's own list",
+   "runtime": "pi",
+   "chatModel": "lab-gateway/gpt-6.3",
+   "titleModel": null,
+   "catalogue": [
+    { "id": "lab-gateway/gpt-6.3", "label": "gpt-6.3" },
+    { "id": "lab-gateway/gemini-4-neon", "label": "gemini-4-neon" },
+    { "id": "lab-gateway/claude-haiku-5-5", "label": "claude-haiku-5-5" },
+    { "id": "openai/gpt-6-mini", "label": "GPT-6 mini" }
+   ],
+   "expect": { "runtime": "pi", "model": "lab-gateway/claude-haiku-5-5" }
+  },
+  {
+   "name": "Pi chat on a provider with nothing small (Devin): the chat's own model",
+   "runtime": "pi",
+   "chatModel": "devin/devin-2",
+   "titleModel": null,
+   "catalogue": [
+    { "id": "devin/devin-2", "label": "Devin 2" },
+    { "id": "openai/gpt-6-mini", "label": "GPT-6 mini" }
+   ],
+   "expect": { "runtime": "pi", "model": "devin/devin-2" }
+  },
+  {
+   "name": "Pi chat on the default model (none named): the runtime's default",
+   "runtime": "pi",
+   "chatModel": null,
+   "titleModel": null,
+   "catalogue": [
+    { "id": "openai/gpt-6-mini", "label": "GPT-6 mini" }
+   ],
+   "expect": { "runtime": "pi", "model": null }
+  },
+  {
+   "name": "Antigravity chat: agy's smallest model, Gemini 4 Hydrogen, on agy itself",
+   "runtime": "agy",
+   "chatModel": "gemini-4-neon",
+   "titleModel": null,
+   "catalogue": [
+    { "id": "gemini-4-neon", "label": "Gemini 4 Neon" },
+    { "id": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen" },
+    { "id": "claude-sonnet-5-5", "label": "Claude Sonnet 5.5" }
+   ],
+   "expect": { "runtime": "agy", "model": "gemini-4-hydrogen" }
+  },
+  {
+   "name": "Antigravity chat whose agy lists no Hydrogen: the chat's own model",
+   "runtime": "agy",
+   "chatModel": "gemini-4-neon",
+   "titleModel": null,
+   "catalogue": [
+    { "id": "gemini-4-neon", "label": "Gemini 4 Neon" },
+    { "id": "claude-sonnet-5-5", "label": "Claude Sonnet 5.5" }
+   ],
+   "expect": { "runtime": "agy", "model": "gemini-4-neon" }
+  },
+  {
+   "name": "a title model set: it wins on a Claude chat (a Pi model runs on Pi)",
+   "runtime": "claude",
+   "chatModel": "claude-opus-5-5",
+   "titleModel": "openai/gpt-6-nano",
+   "catalogue": [
+    { "id": "claude-haiku-5-5", "label": "Haiku 5.5" }
+   ],
+   "expect": { "runtime": "pi", "model": "openai/gpt-6-nano" }
+  },
+  {
+   "name": "a title model set: it wins on an Antigravity chat (a Claude-subscription model runs on the Claude runtime)",
+   "runtime": "agy",
+   "chatModel": "gemini-4-neon",
+   "titleModel": "claude-bridge/claude-haiku-5-5",
+   "catalogue": [
+    { "id": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen" }
+   ],
+   "expect": { "runtime": "claude", "model": "claude-haiku-5-5" }
+  },
+  {
+   "name": "a title model set: it wins on a Pi chat even when the provider has a small model",
+   "runtime": "pi",
+   "chatModel": "openai/gpt-6",
+   "titleModel": "openai/gpt-6",
+   "catalogue": [
+    { "id": "openai/gpt-6", "label": "GPT-6" },
+    { "id": "openai/gpt-6-mini", "label": "GPT-6 mini" }
+   ],
+   "expect": { "runtime": "pi", "model": "openai/gpt-6" }
+  }
+ ]
+}

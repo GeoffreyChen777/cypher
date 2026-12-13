@@ -1182,7 +1182,16 @@ impl<'r> RunLoop<'r> {
             && !inner.is_ephemeral(chat_id)
             && let Some(titles) = inner.titles.get()
         {
-            titles.maybe_generate(chat_id, scope.harness_id, scope.user_prompt, scope.run_cwd);
+            let chat_model = lock(&inner.last_requests)
+                .get(chat_id)
+                .and_then(|r| r.model.clone());
+            titles.maybe_generate(
+                chat_id,
+                scope.harness_id,
+                chat_model.as_deref(),
+                scope.user_prompt,
+                scope.run_cwd,
+            );
         }
         // PERSISTENT SESSION: a cleanly completed turn on a steerable
         // harness PARKS instead of ending — child + mailbox stay warm for
