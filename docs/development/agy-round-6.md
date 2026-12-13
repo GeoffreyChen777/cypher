@@ -124,7 +124,7 @@ Round 6 in all: 89 files, +2292/−198 from `1c9ca043` before this report.
 | N3 (new) composer's agy status is stale | P3 | open | After permission control is turned off (or on) elsewhere, the composer keeps the old line/Send state until the status is fetched again (opening the model picker did it). This is the window in which A4 can still be reached. |
 | N4 (new) a live agy driver keeps its start-time snapshot of permission control | — | by design, noted | Turning control off mid-chat does not loosen a running agy chat (`chatPermissions({enabled})` is read at driver start). It fails closed, and a new driver refuses (A4). Worth one line in the docs. |
 | N5 (new) no "Stopped" mark after Stop | P3 | open (shared) | On agy and on Claude, a stopped turn ends without a "Stopped" word (`s4-07-…`). |
-| N7 (new, not agy) iOS `SessionWindowTests` load-only timeout | P2 (flaky test = product race) | open | See Gates. Passes alone; failed once in the full run at `68444a1f`. |
+| N7 (new, not agy) iOS `SessionWindowTests` load-only timeout | P2 (flaky test = product race) | **fixed in step 4b, tested** | `4490e7e2`. A product livelock in `SessionStore.project()`: a projection that started during the outline read started another read on landing, over and over. Reproduced deterministically by `testAProjectionThatStartedDuringTheOutlineReadLeavesItToThatRead` (99 reads → 1). See "N7 investigation (step 4b)". |
 | N6 (new) wording leftovers | P3 | open | The system-prompt help text says "Pi appends… On Claude…" with no word on agy. The Titles hint is drawn in orange text (owner's rule: colour at most as a small dot). |
 
 Totals: P1 2 + 1 new, all seen fixed. P2: 9 audit + 1 new. Of those, seen fixed: A3, A4, A9, A11, A13 (hint), N1; tested only:
@@ -251,3 +251,38 @@ Collected from earlier steps (details in their reports):
   The audit's `…/scratchpad/outside/stamp*.txt`, `/private/tmp/agy6-probe.txt` and `$TMPDIR/agy6-probe.txt` remain.
 - Data dirs: `~/.cypher-development/local-engine-agy-round6` and `local-ui-agy-round6` (this instance).
 - Untracked helpers: `target/agy6/` (stage, probes `a1/`, `a3/glob-probe.sh`, logs) and `target/agy-round6/` (rig, shots).
+
+### N7 investigation (step 4b)
+
+**Cause (proven): a livelock in `SessionStore.project()` (`apps/ios/Cypher/Sync/SessionStore.swift`), not a test bug.**
+A projection captures the outline when it starts, or `nil` while `readOutline` is on its way. A projection that
+captured `nil` returns no rounds. On landing it still started another `readOutline` if none was running, and only then
+ran its own trailing re-run (`projectPending`). If the earlier read had landed meanwhile (its `project()` call is what
+set `projectPending`), the new read started, the re-run started while that read was on its way, captured `nil` again,
+landed after the read (a no-op read is faster than a window read), and started yet another read. `earlierRounds` is set
+only by a projection that captured an outline, so it never caught up until a read happened to land late. The
+artifacts read (`readArtifacts`) had the same loop. This matches N7's symptom: entries
+back to 5 after `releaseWindow()`, `earlierRounds` never back to 118 in 30 s.
+
+**Proof.** Test hook `projectionPause` (each projection's background read takes at least this long) and counter
+`outlineReads`. New test `testAProjectionThatStartedDuringTheOutlineReadLeavesItToThatRead`: hydrate, jump to round 6,
+set a 150 ms pause, release twice (the second queues the re-run behind the release's projection), and expect one outline
+read. Before the fix (product code otherwise unchanged): **failed, 99 outline reads, 17.1 s before the rounds landed**
+(`target/agy6/n7/before2.log`; an earlier run without the counter passed in 3.5 s instead of ~0.1 s,
+`target/agy6/n7/before.log`).
+
+**Fix.** Only a projection that captured an outline (or artifacts outline) starts a read when it lands. One that captured
+`nil` leaves it to the read on its way: that read calls `project()` when it lands, so either this projection's trailing
+re-run or a new one picks up the fresh outline. Commit `4490e7e2`.
+
+Not proven: that N7's own failing run went through this exact loop. Its log has only the timeout. This loop is the only
+path found that leaves `earlierRounds` short with the window back at the tail. What triggered the overlap there (an
+artifacts read landing, or a doc update, during the release's projection) is inferred, not observed.
+
+| Run (simulator `DA0A00D4-…`, Xcode 27.2) | Commit | Result |
+|---|---|---|
+| `SessionWindowTests` with the new test, before the fix | hook only | 6 pass, **1 failure** (99 reads) |
+| `SessionWindowTests` `-test-iterations 10` | `4490e7e2` | **70/70** |
+| same, with 10 busy-loop processes on 8 cores | `4490e7e2` | **70/70** |
+| `CypherTests`, one full run | `4490e7e2` | **944 tests, 6 skipped, 0 failures** |
+| `xcrun swift-format lint --strict` on the two changed files | `4490e7e2` | clean |
