@@ -51,8 +51,14 @@ pub enum Run {
     Client { pass: bool },
     /// Class 1 or 2, the runtime's own implementation (`how` names it).
     Runtime(&'static str),
-    /// Class 3: not on this runtime, and why.
+    /// Class 3: not on this runtime yet, and why. The `/` menu greys it
+    /// with the reason.
     Unavailable(&'static str),
+    /// Class 3 that this runtime will never run (another runtime's command):
+    /// left out of the `/` menu, so the menu lists only what can run or is
+    /// still to come (owner decision A18, round 7). Typed, it is answered
+    /// with the reason like any class-3 row.
+    Absent(&'static str),
 }
 
 impl Run {
@@ -63,7 +69,7 @@ impl Run {
             Self::Shared => Some("shared".into()),
             Self::Client { .. } => Some("client".into()),
             Self::Runtime(how) => Some(format!("{}:{how}", runtime.key())),
-            Self::Unavailable(_) => None,
+            Self::Unavailable(_) | Self::Absent(_) => None,
         }
     }
 }
@@ -126,7 +132,7 @@ impl CommandDef {
 
     pub fn class_on(&self, runtime: Runtime) -> u8 {
         match self.run_on(runtime) {
-            Run::Unavailable(_) => 3,
+            Run::Unavailable(_) | Run::Absent(_) => 3,
             Run::Runtime(_) if self.runtime_command => 2,
             _ => 1,
         }
@@ -149,7 +155,7 @@ impl CommandDef {
             input_hint: self.hint.map(str::to_owned),
             kind: Some(self.kind()),
             unavailable: match run {
-                Run::Unavailable(reason) => Some(reason.into()),
+                Run::Unavailable(reason) | Run::Absent(reason) => Some(reason.into()),
                 _ => None,
             },
             choices: self
@@ -281,7 +287,7 @@ pub const TABLE: &[CommandDef] = &[
         client_note: None,
         pi: Run::Runtime("export-html"),
         claude: Run::Unavailable("Export runs in Pi chats only"),
-        agy: Run::Unavailable("Export runs in Pi chats only"),
+        agy: Run::Absent("Export runs in Pi chats only"),
     },
     CommandDef {
         name: "explain",
@@ -376,7 +382,7 @@ pub const TABLE: &[CommandDef] = &[
         client_note: None,
         pi: Run::Shared,
         claude: Run::Shared,
-        agy: Run::Unavailable("Fast mode is for Claude chats"),
+        agy: Run::Absent("Fast mode is for Claude chats"),
     },
     CommandDef {
         name: "scripts",
@@ -467,7 +473,7 @@ pub const TABLE: &[CommandDef] = &[
         client_note: None,
         pi: Run::Runtime("subagent-config"),
         claude: Run::Unavailable("Subagent settings open from a Pi chat or Settings → Agents"),
-        agy: Run::Unavailable("Subagent settings open from a Pi chat or Settings → Agents"),
+        agy: Run::Absent("Subagent settings open from a Pi chat or Settings → Agents"),
     },
     CommandDef {
         name: "provider",

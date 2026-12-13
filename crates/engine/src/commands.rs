@@ -19,8 +19,9 @@ pub use table::{Run, Runtime, TABLE};
 /// list it (an older Runtime, a package turned off).
 pub const NOT_IN_RUNTIME: &str = "Not in this device's Pi Runtime";
 
-/// The `ListCommands {table: 1}` reply for `runtime`: every table row (a
-/// class-3 one with its reason), the owner's custom commands (§5, group
+/// The `ListCommands {table: 1}` reply for `runtime`: every table row the
+/// runtime runs or will run (a class-3 one with its reason; a
+/// [`Run::Absent`] one is left out), the owner's custom commands (§5, group
 /// `yours`), then the runtime's own commands outside the table as `private`
 /// rows (a custom command of the same name wins). `listed` is what the
 /// chat's harness lists; `chat`, when known, refuses what its chat refuses
@@ -35,6 +36,7 @@ pub fn table_listing(
 ) -> Vec<SlashCommand> {
     let mut rows: Vec<SlashCommand> = TABLE
         .iter()
+        .filter(|def| !matches!(def.run_on(runtime), Run::Absent(_)))
         .map(|def| {
             let mut row = def.wire(runtime);
             let from_runtime = matches!(def.run_on(runtime), Run::Runtime(_) | Run::Shared);
@@ -140,7 +142,9 @@ pub fn route(runtime: Runtime, prompt: &str) -> Route {
             def.name,
             def.client_note.unwrap_or("Opens on the desktop")
         )),
-        Run::Unavailable(reason) => Route::Unavailable(format!("/{}: {reason}", def.name)),
+        Run::Unavailable(reason) | Run::Absent(reason) => {
+            Route::Unavailable(format!("/{}: {reason}", def.name))
+        }
         Run::Engine => match def.name {
             "goal" => Route::Engine(EngineCommand::Goal(args.to_owned())),
             "topic" => Route::Engine(EngineCommand::Topic(args.to_owned())),
@@ -267,14 +271,24 @@ mod tests {
             ..Default::default()
         }];
         let rows = table_listing(Agy, &listed, None, &[]);
-        assert_eq!(rows.len(), TABLE.len(), "no private rows");
+        // No private rows, and the commands agy never runs are left out
+        // (A18): /fast, /export-html, /subagent-config.
+        for name in ["fast", "export-html", "subagent-config"] {
+            assert!(rows.iter().all(|row| row.name != name), "{name}");
+            assert!(matches!(
+                route(Agy, &format!("/{name}")),
+                Route::Unavailable(_)
+            ));
+        }
+        assert_eq!(rows.len(), TABLE.len() - 3);
+        // What will come is greyed with its reason.
+        let explain = rows.iter().find(|row| row.name == "explain").unwrap();
+        assert_eq!(
+            explain.unavailable.as_deref(),
+            Some("Not on Antigravity chats yet")
+        );
         let compact = rows.iter().find(|row| row.name == "compact").unwrap();
         assert_eq!(compact.run.as_deref(), Some("agy:compact"));
         assert_eq!(compact.unavailable, None);
-        let fast = rows.iter().find(|row| row.name == "fast").unwrap();
-        assert_eq!(
-            fast.unavailable.as_deref(),
-            Some("Fast mode is for Claude chats")
-        );
     }
 }

@@ -30,6 +30,8 @@ fn vector() -> Value {
 fn availability(run: Run, runtime: Runtime, class: u8) -> Value {
     match run {
         Run::Unavailable(reason) => json!({ "class": 3, "unavailable": reason }),
+        // Left out of the `/` menu (A18).
+        Run::Absent(reason) => json!({ "class": 3, "unavailable": reason, "menu": false }),
         run => json!({ "class": class, "run": run.label(runtime) }),
     }
 }

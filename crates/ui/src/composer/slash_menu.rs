@@ -846,8 +846,10 @@ mod tests {
 
     /// docs/design/antigravity.md §Q6: an Antigravity chat's menu is the
     /// engine's table with its agy column: agy's own `/compact` and the
-    /// engine's `/goal` and `/permissions` run; `/fast`, `/explain`,
-    /// `/scripts` are greyed with the reason the host gives.
+    /// engine's `/goal` and `/permissions` run; `/explain` and `/scripts`,
+    /// still to come, are greyed with the reason the host gives; `/fast`,
+    /// `/export-html` and `/subagent-config`, which agy never runs, are not
+    /// listed at all (round 7, A18).
     #[test]
     fn an_antigravity_chats_menu_follows_the_agy_column() {
         let vector = commands_vector();
@@ -862,9 +864,23 @@ mod tests {
         for name in ["compact", "goal", "permissions"] {
             assert!(row_enabled(row(name)), "/{name} runs on agy");
         }
-        for name in ["fast", "explain", "scripts"] {
+        for name in ["explain", "scripts"] {
             assert!(!row_enabled(row(name)), "/{name} is greyed on agy");
             assert!(!row_detail(row(name)).is_empty(), "/{name} says why");
+        }
+        for name in ["fast", "export-html", "subagent-config"] {
+            assert!(
+                commands.iter().all(|c| c.name != name),
+                "/{name} is not on an agy chat's menu"
+            );
+            // Typed in full, it isn't found either.
+            let menu = table_level(&[], &commands, |_| true, name, None);
+            assert!(
+                menu.rows
+                    .iter()
+                    .all(|row| !matches!(row, Row::Command(ix) if commands[*ix].name == name)),
+                "/{name} typed"
+            );
         }
     }
 

@@ -93,18 +93,22 @@ final class CommandsTableTests: XCTestCase {
     }
 
     /// An Antigravity chat's menu (docs/design/antigravity.md §Q6): agy's own
-    /// `/compact` runs, `/fast` and the unported commands are greyed with the
-    /// table's reasons, and their choices never open.
+    /// `/compact` runs, the commands still to come are greyed with the
+    /// table's reasons and their choices never open, and the ones agy never
+    /// runs are not listed (round 7, A18).
     func testAnAntigravityChatsMenu() throws {
         let root = try vector()
         let rows = try commands("table, Antigravity", in: root)
         XCTAssertTrue(SlashMenu.isTable(rows))
         let compact = try XCTUnwrap(rows.first { $0.name == "compact" })
         XCTAssertTrue(SlashMenu.enabled(compact))
-        for name in ["fast", "explain", "scripts", "export-html", "subagent-config"] {
+        for name in ["explain", "scripts"] {
             let row = try XCTUnwrap(rows.first { $0.name == name }, name)
             XCTAssertFalse(SlashMenu.enabled(row), name)
             XCTAssertNotNil(row.unavailable, name)
+        }
+        for name in ["fast", "export-html", "subagent-config"] {
+            XCTAssertNil(rows.first { $0.name == name }, name)
         }
         XCTAssertNil(SlashMenu.level(in: "/fast ", commands: rows))
         XCTAssertEqual(SlashMenu.level(in: "/goal ", commands: rows), .choices(command: "goal", query: ""))
