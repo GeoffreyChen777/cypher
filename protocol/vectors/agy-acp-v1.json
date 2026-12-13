@@ -2710,8 +2710,8 @@
         "kind": "unknown",
         "name": "code_search"
       },
-      "policy": "ask",
-      "seen": "name and Query from binary strings: searches remote (Piper) code, not the workspace, so the owner decides every call"
+      "policy": "tool",
+      "seen": "name and Query from binary strings: searches remote (Piper) code, not the workspace; its query leaves the machine, so it is gated as Pi's web_search (asked once per chat, the owner's web setting), not as a read"
     },
     {
       "tool": "read_terminal",

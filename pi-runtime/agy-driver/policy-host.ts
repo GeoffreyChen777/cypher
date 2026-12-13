@@ -101,6 +101,10 @@ export const AGY_POLICY_TOOLS: Record<string, AgyPolicyRow> = {
   search_web: { as: "tool", pi: "web_search" },
   // "Deprecated and has no effect" in 1.5.25's registry; decided as Pi's web_fetch should it come back.
   read_url_content: { as: "tool", pi: "web_fetch" },
+  // A search of remote (Piper) code, not the workspace: its query leaves the machine, as a web search's
+  // does. Decided as Pi's web_search through the tool gate (the owner's web setting; asked once per chat,
+  // "Allow for this chat" holds), not as a read and not on every call (owner's decision, round 7 A7).
+  code_search: { as: "tool", pi: "web_search" },
   // Images land in the conversation's artifact folder (agy's own scratch, writable like the
   // workspace: driver.ts `artifactDir`); the reference images it is given are reads.
   generate_image: { as: "image", reads: ["ImagePaths"] },

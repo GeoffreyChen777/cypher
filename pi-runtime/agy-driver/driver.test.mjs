@@ -1026,6 +1026,34 @@ for (const row of vectors.toolKinds.filter((item) => item.policy === "read" || i
   });
 }
 
+// A7 (round 7): agy's web tools (vector toolKinds rows with `policy: "tool"`: search_web, read_url_content and
+// code_search, whose query goes to remote code) are decided through Pi's tool gate as their Pi twin: the owner's
+// web setting decides (on these defaults: allowed), and at most one card per chat, never a card on every call.
+for (const row of vectors.toolKinds.filter((item) => item.policy === "tool")) {
+  test(`A7 real policy: ${row.tool} (tool gate): decided as search_web, never a card on every call`, async () => {
+    const h = harness({ permissions: realPolicy("workspace-write").permissions });
+    const stop = answerAll(h, "Allow for this chat");
+    try {
+      await h.start({ cwd: project });
+      const sessionId = (await h.until((line) => line.event?.type === "sessionStarted", "started")).event.sessionId;
+      let n = 0;
+      const call = (name) => h.driver.hook({ hookEventName: "PreToolUse", conversationId: sessionId, rootConversationId: sessionId, toolCall: { id: `a7-${++n}`, name, args: { Query: "auth", query: "auth", Url: "https://example.com" } } });
+      const asks = () => h.lines.filter((line) => line.type === "policyAsk");
+      const first = await call(row.tool);
+      const second = await call(row.tool);
+      assert.deepEqual(first, { decision: "auto_approve" });
+      assert.deepEqual(second, { decision: "auto_approve" });
+      assert.ok(asks().length <= 1, `at most one card per chat, got ${asks().length}`);
+      for (const ask of asks()) assert.ok(ask.questions[0].options.includes("Allow for this chat"), `offered: ${ask.questions[0].options}`);
+      assert.deepEqual(await call("search_web"), first, "the same decision as search_web");
+    } finally {
+      // Always: a failed assertion must not leave answerAll's timer (or the driver) holding the run open.
+      stop();
+      await h.close();
+    }
+  });
+}
+
 // agy's live plan (vector toolKinds rows with `policy: "allow"`: update_steps): bookkeeping, approved by
 // Cypher's hook without asking on every level (as Claude's TodoWrite), shown as the live plan under
 // acp-plan, each result only resolving that row (no output); the turn goes on.
