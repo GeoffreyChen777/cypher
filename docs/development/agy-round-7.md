@@ -1,5 +1,90 @@
 # agy round 7
 
+## Final (step 3)
+
+Branch `cypher/agy-round-7`, commit only. Ran 2026-12-13, 15:24 UTC onwards, on the Mac mini. Model answering:
+`PI_MODEL=claude-opus-5-5`. Base `13add1e2` (step 1's last commit). Step 3's commits: `97788cb4` (A3 root cause under launchd),
+`e94aead0` (Titles wording), plus this report. **First version, 16:05 UTC; the phone leg and the gates follow below as they finish.**
+
+### Rig
+
+- Instance `agy-round7` under launchd (`dev.cypher.agy-round7`, plist `target/agy-round7/dev.cypher.agy-round7.plist`): dev mode,
+  local Edge `http://127.0.0.1:27691` (wrangler, `target/agy-round7/edge.sh`), Runtime stage `target/agy7/stage` (round 6's stage +
+  this head's Runtime sources, re-overlaid after every Runtime commit and checked file by file with `cmp`), driver log
+  `target/agy-round7/driver.log`. Permission control on, every approval "Ask me". The owner's agy login (tier Google AI Ultra),
+  agy 1.5.25, plugin 1.0.2. The Claude runtime is signed in on this Mac (the instance's default model is Claude Fable 5.2 1M).
+- Simulator `agy7s3` `13606832-0C9E-4A29-A42B-7191E10F6257` (iOS 27.2, Xcode 27.2), CypherDev built from `13add1e2`.
+- Screenshots: `docs/development/agy-round-7/` (only the ones cited).
+
+### A3 — the blocked listing under launchd, found and fixed (`97788cb4`)
+
+Step 1 measured a complete home walk in 1.4 s from a shell and could not run under launchd. Under launchd it reproduced at once:
+the instance's first agy command waited the full 3 s first-index wait (`permissions.compile` 15:29:28.316 → 31.445), and the
+instance's `home-index.json` came back **partial, 11 files**, 60 s later.
+
+**Finding the listing.** `sample` of the live `rg --files` child showed 4 walker threads parked in `opendir` → `open`, never
+returning. Two one-shot launchd probes (own plists, `target/agy-round7/a3/probe.mjs`, `deep.mjs`) timed every listing:
+- Depth 1–2 of the home and `~/Library`: every Full-Disk-Access folder fails **at once** with `EPERM` (Mail, Messages, Safari,
+  Cookies, Biome, …, 35 folders). Four **never answer** (cut at 4 s): `~/Desktop`, `~/Documents`, `~/Downloads`, `~/Library/Photos`.
+- A full breadth-first walk with the index's own skips plus those four (72 703 folders listed in 7 s): two more never answer,
+  `~/Music/Music` and `~/Movies/TV`.
+- From a shell the same probes answer everything in 73 ms. So it is the consent prompt a launchd job can't show: the open blocks.
+
+**Fix (table-driven).**
+- `pi-runtime/policy/protected-home.ts`: `Library/Photos`, `Music/Music` (MediaLibrary), `Movies/TV` (MediaLibrary) join the
+  never-walked table (another app's private library, source `launchd-probe`). A new table `CONSENT_HOME_FOLDERS` names Desktop,
+  Documents and Downloads: folders people keep their own files in, so the table's own rule says they must stay walked.
+- `pi-runtime/policy/discover.ts`: before a home index walk, each consent folder that exists (macOS only) is probed by
+  `probeListing`, which lists it from a child process (`/bin/ls -f`), killed at `CONSENT_PROBE_MS` = 1 s. A blocked open holds that
+  child, never one of the driver's libuv threads. A folder that doesn't answer is left out of that walk and named in the index
+  (`unreachable`). The index is then complete for everything this process can open, so it is not `partial`. Nothing is lost: a
+  command run by the same launchd job can't open those folders either. The next refresh (10 min) probes again.
+- Tests (`policy/discover-walk.test.mjs`): "a consent folder whose listing doesn't answer is left out before the walk; the index is
+  whole and names it", **fails before** (HEAD's `discover.ts` swapped in: cut at 2 s, `partial: true`), passes after; and "the listing
+  probe answers for a folder it can list and not for one that isn't there; consent folders are a macOS table". `protected-home.test.mjs`
+  updated for the media rows (still asserts Desktop, Documents, Downloads, Music, Movies stay walked). 12/12 in the two files.
+
+**Measured under launchd** (step 1's own `first.mjs`, run by a one-shot launchd job on fresh agent dirs, `target/agy-round7/a3/first.out`):
+
+| | HEAD before (`13add1e2` policy) | fixed (`97788cb4`) |
+|---|---|---|
+| first `concretePaths` (incl. Pi's ripgrep download) | 3922 ms / 4055 ms | 3530 ms / 3112 ms |
+| first sandboxed command | ≈ 4.0 s / 4.2 s | ≈ 3.6 s / 3.2 s |
+| home index written after | **60 555 ms**, partial, 11 files | **2747 ms**, complete, 21 files |
+| `unreachable` | — | Desktop, Documents, Downloads |
+
+The first command still takes ~3 s because the first compile waits up to `FIRST_INDEX_WAIT_MS` (3 s) and the ripgrep download
+shares that time; the change is that the index is now whole instead of cut. **Live in the instance**: after the stage was
+re-overlaid, a new agy chat (`A3 after the fix`) refreshed the instance's partial index to complete (18 files, unreachable:
+Desktop/Documents/Downloads) in the background; its compile took 0.11 s. A fresh **engine** dir under launchd was seen only once,
+with the old code (the instance's own first command, 3.13 s); it was not repeated with the fix.
+
+### Titles wording (`e94aead0`)
+
+`crates/ui/src/settings/titles.rs`: the hint shown only when `agyUnserved` now reads step 1's text, "Antigravity chats keep their first
+message as the title: choose a title model here, or sign in to Claude in Settings → Agents and its smallest model names them."
+The test pins the whole sentence (`the_row_says_when_agy_titles_find_no_model`, 1/1). Still `text_muted`. Not seen on screen: on this
+instance the Claude fallback answers, so `agyUnserved` is false and the hint is (correctly) not shown.
+
+### Seen live (desktop)
+
+| item | seen | screenshot |
+|---|---|---|
+| A16b default Neon / A16c tier header | picker's Antigravity tab: heading "ANTIGRAVITY · GOOGLE AI ULTRA", Gemini 4 **Neon** first, rows say only "Antigravity" | `r7-04-picker-agy.png` |
+| A18 slash menu | `/explain`, `/scripts` greyed "Not on Antigravity chats yet"; `/fast` absent ("No matching commands"); sent in full it answers "/fast: Fast mode is for Claude chats" | `r7-05-slash-agy.png`, `r7-07-fast-sent.png` |
+| A13 title via Claude fallback | the untitled agy chat became "Average Function Implementation Lookup" (engine log `chat auto-titled` 15:40:16; no title model set, so the Claude fallback is the only route) | `r7-08-codesearch.png` |
+| A12 footers | agy: "Dec 13, 3:29 PM · Gemini 4 Hydrogen"; Claude: "Claude Opus 5.5" | `r7-02-agy-footer.png`, `r7-12-claude-footer.png` |
+| N2 subagent pill | "✕ 2 failed · 1 done" (the model started three; every state is named) | `r7-11-n2-pill.png` |
+| N5 "Stopped" | Claude and agy: a stopped turn ends with a neutral "Stopped" rule, footer under it | `r7-13-claude-stopped.png`, `r7-14-agy-stopped.png` |
+| N3 composer status | Settings → Permissions off: the agy composer shows "Antigravity chats start only while permission control is on…" and a dim Send at once; back on: line gone, Send dark | `r7-17-n3-off.png` |
+| N6 | system-prompt help: "…On Claude it follows Claude Code's own prompt, and on Antigravity agy's own…" | `r7-15-settings.png` |
+| A6 3-minute cap | `sleep 200; echo finished-a6`: agy's thought says the command exceeds the single-execution limit; it backgrounds it and polls; answer `finished-a6` after 3 m 42 s | `r7-10-a6-expanded.png` |
+| A20 | **not reproduced**: after a UI restart, the never-focused "A6 long command" tab, send, then a sensitive-read card: the history and the new prompt stay above the card | `r7-21-a20-t10.png` |
+| A7 `code_search` | **not offered** by agy 1.5.25 to Gemini 4 Hydrogen (0 calls in the driver log; the model said it has no such tool) | `r7-08-codesearch.png` |
+| A3 | see above | — |
+
+Sensitive-read card on agy: "Requested by Antigravity · Gemini 4 Hydrogen", target "`.env` · Claude Code scratch folder".
+
 ## Step 1 — Runtime + policy
 
 Branch `cypher/agy-round-7`, commit only. Ran 2026-12-13, 14:12–16:15 UTC, on the Mac mini. Model answering:
