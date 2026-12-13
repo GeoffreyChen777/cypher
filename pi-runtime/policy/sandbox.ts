@@ -216,6 +216,11 @@ export interface ConcretePaths {
   /** Roots of Cypher's own data; `splitSelf` carves the exception patterns out. */
   selfRoots: string[];
   selfExceptions: string[];
+  /**
+   * Absolute globs of the home's sensitive names, denied by pattern while the home index is missing
+   * or partial (discover.ts `sensitiveHomeGlobs`, audit A3): the first command no longer waits for it.
+   */
+  sensitiveGlobs?: string[];
 }
 
 export interface CompileInput {
@@ -352,6 +357,9 @@ export function compilePolicy(input: CompileInput): CompiledPolicy {
       }
     }
   }
+  // Until the home index is complete: its sensitive names by pattern (a grant on one of them waits for the index).
+  if (matrix.sensitive.read !== "allow") for (const glob of paths.sensitiveGlobs ?? []) denyRead.add(glob);
+  if (!input.readOnly && matrix.sensitive.write !== "allow") for (const glob of paths.sensitiveGlobs ?? []) denyWrite.add(glob);
   if (!input.readOnly) {
     const guarded: string[] = [];
     if (matrix.sensitive.write !== "allow") guarded.push(...paths.sensitiveWrite);

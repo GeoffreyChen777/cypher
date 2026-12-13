@@ -39,10 +39,12 @@ import {
   anchorDirectories,
   dropExceptions,
   expandAbsolute,
+  FIRST_INDEX_WAIT_MS,
   HomeIndexCache,
   listMatching,
   ripgrepFor,
   ripgrepGlobs,
+  sensitiveHomeGlobs,
   splitPatterns,
 } from "./discover.ts";
 import type { RipgrepFetch } from "./discover.ts";
@@ -5202,6 +5204,9 @@ export class Permissions {
     });
   }
 
+  /** How long the first compile waits for the first home index (discover.ts FIRST_INDEX_WAIT_MS; tests set it). */
+  firstIndexWaitMs = FIRST_INDEX_WAIT_MS;
+
   /** Concrete sensitive, protected and self paths for a launch. */
   async concretePaths(signal?: AbortSignal): Promise<ConcretePaths> {
     const key = JSON.stringify([this.roots, this.paths.ownFolders, this.config.sensitive, this.config.protected, this.config.self]);
@@ -5227,12 +5232,16 @@ export class Permissions {
     let homeIndex = this.homeIndex.read(indexKey);
     if (!this.homeIndex.isFresh(homeIndex)) {
       const refresh = this.homeIndex.refresh(indexKey, globs, rg);
-      // The first launch ever waits for the index; later ones use the stale copy.
+      // The first launch ever waits for the index a little (a small home is done by then); later ones use
+      // the stale copy. It no longer waits out the whole walk (60 s on a large home, audit A3).
       if (!homeIndex) {
-        await refresh;
+        await Promise.race([refresh, new Promise((resolve) => setTimeout(resolve, this.firstIndexWaitMs).unref?.())]);
         homeIndex = this.homeIndex.read(indexKey);
       }
     }
+    // Until a complete index is in (none yet, or a walk cut by its timeout), the home's sensitive names are
+    // denied by pattern: a secret the walk has not reached is no more readable than one it found.
+    const homeGuard = !homeIndex || homeIndex.partial ? sensitiveHomeGlobs(sensitive.anywhere, this.home) : [];
     const [workspaceHits, ...deferredHits] = await Promise.all([
       listMatching(globs, roots, { rg, signal, timeoutMs: 15_000 }),
       ...deferred.map((item) => listMatching([item.glob], [item.base], { rg, signal, timeoutMs: 15_000 })),
@@ -5277,6 +5286,7 @@ export class Permissions {
       protectedPaths: dropExceptions([...new Set(protectedPaths)], guarded.exceptions, roots, this.home),
       selfRoots: [...new Set(selfRoots)],
       selfExceptions: [...self.exceptions, ...own],
+      ...(homeGuard.length ? { sensitiveGlobs: homeGuard } : {}),
     };
     this.sensitiveCache = { at: Date.now(), key, paths };
     return paths;

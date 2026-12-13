@@ -179,6 +179,10 @@ export function resetRipgrepFetches(): void {
 const HOME_CACHES = {
   names: ["node_modules", ".npm", ".cache", ".rustup", ".pnpm-store"],
   folders: ["Library/Caches", ".Trash", ".cargo/registry", "go/pkg/mod", ".gradle/caches"],
+  // Generated trees wherever they are (a `/` anchors to each walked root, `**/` makes it anywhere): a
+  // repository's object store and LFS cache (content-addressed, never a named secret), and Rust/Xcode
+  // build output. A home full of worktrees with `target/` kept the first index walking past 60 s (audit A3).
+  trees: ["**/.git/objects", "**/.git/lfs", "**/target/debug", "**/target/release", "**/target/*/debug", "**/target/*/release", "**/DerivedData"],
 } as const;
 
 /** The protected folders (`protected-home.ts`) of a home directory, as absolute paths. */
@@ -188,7 +192,7 @@ export function protectedHomeDirs(home: string): string[] {
 
 /** How the home index is walked: the protected folders and the caches left out. */
 export function homeWalkSkips(home: string): { exclude: string[]; skipDirs: string[] } {
-  return { exclude: [...HOME_CACHES.names], skipDirs: [...protectedHomeDirs(home), ...HOME_CACHES.folders.map((folder) => join(home, folder))] };
+  return { exclude: [...HOME_CACHES.names, ...HOME_CACHES.trees], skipDirs: [...protectedHomeDirs(home), ...HOME_CACHES.folders.map((folder) => join(home, folder))] };
 }
 
 /** A path as a literal ripgrep glob. */
@@ -204,7 +208,7 @@ export function rootedGlob(root: string, glob: string): string {
 
 export interface ListOptions {
   rg?: string;
-  /** Directory names never walked into, wherever they appear (no `/`), e.g. `node_modules`. */
+  /** Directory names never walked into, wherever they appear (no `/`), e.g. `node_modules`; or `**` + `/a/b` for such a path anywhere. */
   exclude?: readonly string[];
   /**
    * Absolute directories never walked into, by either walk. Default: the home directory's
@@ -213,6 +217,8 @@ export interface ListOptions {
   skipDirs?: readonly string[];
   signal?: AbortSignal;
   timeoutMs?: number;
+  /** Called when `timeoutMs` cut the listing short: what came back is part of the matches (audit A3). */
+  onIncomplete?: () => void;
   /** For tests: how the walk without ripgrep lists one directory (default `fs/promises` readdir). */
   readdir?: (dir: string) => Promise<Dirent[]>;
 }
@@ -246,7 +252,12 @@ export async function listMatching(globs: readonly string[], roots: readonly str
   return new Promise((resolvePaths) => {
     const child = spawn(options.rg!, args, { stdio: ["ignore", "pipe", "ignore"] });
     const chunks: Buffer[] = [];
-    const timer = options.timeoutMs ? setTimeout(() => child.kill(), options.timeoutMs) : undefined;
+    const timer = options.timeoutMs
+      ? setTimeout(() => {
+          options.onIncomplete?.();
+          child.kill();
+        }, options.timeoutMs)
+      : undefined;
     const onAbort = () => child.kill();
     options.signal?.addEventListener("abort", onAbort, { once: true });
     child.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -285,15 +296,20 @@ async function walkMatching(globs: readonly string[], roots: readonly string[], 
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
   const STOP = Symbol("stop");
-  const stopped = new Promise<typeof STOP>((resolve) => {
-    onAbort = () => resolve(STOP);
-    if (options.timeoutMs) timer = setTimeout(onAbort, options.timeoutMs);
-    if (options.signal?.aborted) onAbort();
-    else options.signal?.addEventListener("abort", onAbort, { once: true });
-  });
   const queue = roots.map((root) => ({ dir: root, root }));
   let head = 0;
   let inFlight = 0;
+  const stopped = new Promise<typeof STOP>((resolve) => {
+    onAbort = () => resolve(STOP);
+    if (options.timeoutMs)
+      timer = setTimeout(() => {
+        // Cut short with directories left: the matches are partial. (A walk that finished just now had nothing left.)
+        if (head < queue.length || inFlight > 0) options.onIncomplete?.();
+        onAbort!();
+      }, options.timeoutMs);
+    if (options.signal?.aborted) onAbort();
+    else options.signal?.addEventListener("abort", onAbort, { once: true });
+  });
   let done = false;
   let waiting: (() => void)[] = [];
   const wake = () => {
@@ -368,6 +384,16 @@ export function anchorDirectories(files: readonly string[], anywhere: readonly s
   return [...out];
 }
 
+/**
+ * The home's sensitive anywhere patterns as absolute globs the sandbox denies by pattern, while the home
+ * index is missing or partial (audit A3): `.env` becomes `<home>` + `/**` + `/.env`; `secrets/**` the
+ * directory `secrets` anywhere under the home (what is beneath goes with it). `!` exceptions are not applied: until the index is
+ * complete an excepted name (`.env.example`) is denied too, which fails closed.
+ */
+export function sensitiveHomeGlobs(anywhere: readonly string[], home: string): string[] {
+  return [...new Set(anywhere.filter((glob) => !glob.startsWith("!")).map((glob) => `${home}/**/${glob.endsWith("/**") ? glob.slice(0, -3) : glob}`))];
+}
+
 /** Turn anywhere patterns into ripgrep globs: a `/**` suffix lists the files beneath. */
 export function ripgrepGlobs(anywhere: readonly string[]): string[] {
   return anywhere.map((glob) => (glob.includes("/") ? `**/${glob}` : glob));
@@ -377,9 +403,20 @@ export interface HomeIndex {
   createdAt: number;
   key: string;
   files: string[];
+  /** The walk hit its timeout: the files are some of the matches, not all. Refreshed, never trusted as fresh (audit A3). */
+  partial?: boolean;
 }
 
 const HOME_INDEX_MAX_AGE_MS = 10 * 60 * 1000;
+/** How long one home walk may run. */
+const HOME_INDEX_TIMEOUT_MS = 60_000;
+/**
+ * How long the first compile of an agent dir waits for its first home index. It used to wait the whole
+ * walk (60 s on a large home, audit A3) before the first command ran; past this it goes on with what it
+ * has, and the profile denies the home's sensitive patterns by glob until a complete index is in
+ * (core.ts `concretePaths`, `sensitiveGlobs`).
+ */
+export const FIRST_INDEX_WAIT_MS = 3_000;
 
 /**
  * Sensitive files matched anywhere in the home directory (outside the
@@ -392,9 +429,13 @@ export class HomeIndexCache {
   private readonly home: string;
   private refreshing: Promise<void> | undefined;
 
-  constructor(file: string, home: string) {
+  private readonly list: Partial<ListOptions>;
+
+  /** `list`: for tests, the walk's options (`readdir`, `timeoutMs`). */
+  constructor(file: string, home: string, list: Partial<ListOptions> = {}) {
     this.file = file;
     this.home = home;
+    this.list = list;
   }
 
   read(key: string): HomeIndex | undefined {
@@ -408,13 +449,19 @@ export class HomeIndexCache {
   }
 
   isFresh(index: HomeIndex | undefined): boolean {
-    return index !== undefined && Date.now() - index.createdAt < HOME_INDEX_MAX_AGE_MS;
+    return index !== undefined && !index.partial && Date.now() - index.createdAt < HOME_INDEX_MAX_AGE_MS;
+  }
+
+  /** Whether a refresh is running now (the first compile goes on without waiting for it). */
+  get busy(): boolean {
+    return this.refreshing !== undefined;
   }
 
   refresh(key: string, globs: readonly string[], rg: string | undefined): Promise<void> {
     this.refreshing ??= (async () => {
-      const files = await listMatching(globs, [this.home], { rg, ...homeWalkSkips(this.home), timeoutMs: 60_000 });
-      const index: HomeIndex = { createdAt: Date.now(), key, files };
+      let partial = false;
+      const files = await listMatching(globs, [this.home], { rg, ...homeWalkSkips(this.home), timeoutMs: HOME_INDEX_TIMEOUT_MS, ...this.list, onIncomplete: () => (partial = true) });
+      const index: HomeIndex = { createdAt: Date.now(), key, files, ...(partial ? { partial: true } : {}) };
       try {
         mkdirSync(dirname(this.file), { recursive: true });
         const temporary = `${this.file}.tmp-${process.pid}`;

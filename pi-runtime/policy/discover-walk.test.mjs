@@ -67,3 +67,82 @@ test("without ripgrep a directory whose listing never returns costs the timeout,
   controller.abort();
   assert.deepEqual(await pending, []);
 });
+
+// --- Audit A3 (agy round 6): the first compile sat 60 s on the home walk, and a walk cut by its timeout was
+// stored as a fresh index and trusted for 10 minutes. -------------------------------------------------------
+
+const dirent = (name, dir) => ({ name, isDirectory: () => dir });
+
+test("A3: a home walk cut by its timeout is stored partial and never fresh; a complete one is fresh", async () => {
+  const { HomeIndexCache } = await import("./discover.ts");
+  const home = join(root, "a3-home");
+  const tree = {
+    [home]: [dirent(".ssh", true), dirent("Desktop", true)],
+    [join(home, ".ssh")]: [dirent("id_ed25519", false)],
+    [join(home, "Desktop")]: "hang",
+  };
+  const readdir = (dir) => (tree[dir] === "hang" ? new Promise(() => {}) : Promise.resolve(tree[dir] ?? []));
+  mkdirSync(home, { recursive: true });
+  const cut = new HomeIndexCache(join(root, "a3-index-cut.json"), home, { rg: undefined, readdir, timeoutMs: 200 });
+  await cut.refresh("k", ["id_ed25519"], undefined);
+  const partial = cut.read("k");
+  assert.deepEqual(partial.files, [join(home, ".ssh", "id_ed25519")], "what it found is kept");
+  assert.equal(partial.partial, true);
+  assert.equal(cut.isFresh(partial), false, "a partial index is redone, not trusted for 10 minutes");
+  const whole = new HomeIndexCache(join(root, "a3-index-whole.json"), home, { rg: undefined, readdir: (dir) => Promise.resolve(tree[dir] === "hang" ? [] : (tree[dir] ?? [])), timeoutMs: 5_000 });
+  await whole.refresh("k", ["id_ed25519"], undefined);
+  assert.equal(whole.read("k").partial, undefined);
+  assert.equal(whole.isFresh(whole.read("k")), true);
+});
+
+test("A3: the home walk never opens a repository's object store or build output (table HOME_CACHES.trees)", async () => {
+  const { homeWalkSkips } = await import("./discover.ts");
+  const home = join(root, "a3-prune");
+  mkdirSync(home, { recursive: true });
+  const opened = [];
+  const tree = {
+    [home]: [dirent("work", true)],
+    [join(home, "work")]: [dirent(".env", false), dirent(".git", true), dirent("target", true), dirent("node_modules", true)],
+    [join(home, "work", ".git")]: [dirent("objects", true), dirent("config", false)],
+    [join(home, "work", ".git", "objects")]: [dirent(".env", false)],
+    [join(home, "work", "target")]: [dirent("debug", true), dirent("release", true), dirent("x86_64-apple-darwin", true), dirent("notes", true)],
+    [join(home, "work", "target", "debug")]: [dirent(".env", false)],
+    [join(home, "work", "target", "release")]: [dirent(".env", false)],
+    [join(home, "work", "target", "x86_64-apple-darwin")]: [dirent("debug", true)],
+    [join(home, "work", "target", "x86_64-apple-darwin", "debug")]: [dirent(".env", false)],
+    [join(home, "work", "target", "notes")]: [dirent(".env", false)],
+  };
+  const readdir = (dir) => {
+    opened.push(dir);
+    return Promise.resolve(tree[dir] ?? []);
+  };
+  const found = await listMatching([".env"], [home], { ...homeWalkSkips(home), readdir, timeoutMs: 5_000 });
+  assert.deepEqual(found.sort(), [join(home, "work", ".env"), join(home, "work", "target", "notes", ".env")], "a target/ folder that is not build output is still walked");
+  for (const pruned of [join(home, "work", ".git", "objects"), join(home, "work", "target", "debug"), join(home, "work", "target", "release"), join(home, "work", "target", "x86_64-apple-darwin", "debug"), join(home, "work", "node_modules")]) {
+    assert.ok(!opened.includes(pruned), `${pruned} is never opened`);
+  }
+});
+
+test("A3: the first compile does not wait out the home walk; meanwhile the home's sensitive names are denied by pattern", async () => {
+  const { HomeIndexCache, sensitiveHomeGlobs } = await import("./discover.ts");
+  const { Permissions } = await import("./core.ts");
+  const { compilePolicy } = await import("./sandbox.ts");
+  const { defaultConfig } = await import("./config.ts");
+  assert.deepEqual(sensitiveHomeGlobs([".env", "secrets/**", "!.env.example"], "/h"), ["/h/**/.env", "/h/**/secrets"]);
+  const home = join(root, "a3-first");
+  const workspace = join(home, "Developer", "app");
+  const agentDir = join(home, ".cypher", "pi-runtime", "agent");
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(agentDir, { recursive: true });
+  const permissions = new Permissions({ agentDir, chatId: "a3-first", cwd: workspace, home, landstrip: { available: true, binary: "/nonexistent/landstrip" }, scratch: [] });
+  // A walk that never finishes (a listing under ~/Library waiting on consent, a huge home).
+  permissions.homeIndex = new HomeIndexCache(join(agentDir, "a3-home-index.json"), home, { rg: undefined, readdir: () => new Promise(() => {}), timeoutMs: 1_500 });
+  permissions.firstIndexWaitMs = 100;
+  const started = Date.now();
+  const paths = await permissions.concretePaths();
+  assert.ok(Date.now() - started < 5_000, `the first compile went on (${Date.now() - started} ms)`);
+  assert.ok(paths.sensitiveGlobs?.includes(`${home}/**/.env`), JSON.stringify(paths.sensitiveGlobs));
+  const { policy } = compilePolicy({ config: defaultConfig(), level: "standard", grants: [], roots: [workspace], supportDirs: [], tempDirs: [], paths });
+  assert.ok(policy.filesystem.denyRead.includes(`${home}/**/.env`), "bash can't read a home .env the walk has not reached yet");
+  assert.ok(policy.filesystem.denyWrite.includes(`${home}/**/.env`));
+});
