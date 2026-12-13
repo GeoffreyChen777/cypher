@@ -671,4 +671,44 @@ mod tests {
         let shown = with_last_account(probed, Some((true, None)));
         assert_eq!(account_line(&shown), "Signed out");
     }
+
+    /// protocol/vectors/agy-status-lines-v1.json: the rows read the same on
+    /// the desktop and the phone (iOS `AntigravitySettingsTests`).
+    #[test]
+    fn agy_status_line_vectors() {
+        let v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../protocol/vectors/agy-status-lines-v1.json"
+        ))
+        .unwrap();
+        let cases = v["cases"].as_array().unwrap();
+        assert!(cases.len() >= 5);
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let mut json = v["base"].clone();
+            for (key, value) in case["status"].as_object().unwrap() {
+                json[key] = value.clone();
+            }
+            let s: AgyStatus = serde_json::from_value(json).unwrap();
+            assert_eq!(
+                install_line(&s),
+                case["install"].as_str().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                plugin_line(&s.plugin).0,
+                case["plugin"].as_str().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                account_line(&s),
+                case["account"].as_str().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                permission_control_row(s.permission_control.as_deref()),
+                case["permissionControl"].as_str(),
+                "{name}"
+            );
+        }
+    }
 }

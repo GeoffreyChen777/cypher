@@ -55,4 +55,26 @@ final class AntigravitySettingsTests: XCTestCase {
         XCTAssertEqual(AntigravityStatus.shellWord("--login"), "--login")
         XCTAssertEqual(AntigravityStatus.shellWord("a b"), "'a b'")
     }
+
+    /// protocol/vectors/agy-status-lines-v1.json, which the desktop's
+    /// `agy_status_line_vectors` runs too.
+    func testTheSharedCases() throws {
+        let url = try TestSupport.repoRoot().appendingPathComponent("protocol/vectors/agy-status-lines-v1.json")
+        let vector = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let base = try XCTUnwrap(vector["base"] as? [String: Any])
+        let cases = try XCTUnwrap(vector["cases"] as? [[String: Any]])
+        XCTAssertGreaterThanOrEqual(cases.count, 5)
+        for item in cases {
+            let name = try XCTUnwrap(item["name"] as? String)
+            var json = base
+            json.merge(try XCTUnwrap(item["status"] as? [String: Any])) { _, new in new }
+            let status = try JSONDecoder().decode(
+                AntigravityStatus.self, from: JSONSerialization.data(withJSONObject: json))
+            XCTAssertEqual(status.installLine, item["install"] as? String, name)
+            XCTAssertEqual(status.pluginLine, item["plugin"] as? String, name)
+            XCTAssertEqual(status.accountLine, item["account"] as? String, name)
+            XCTAssertEqual(status.permissionControlLine, item["permissionControl"] as? String, name)
+        }
+    }
 }
