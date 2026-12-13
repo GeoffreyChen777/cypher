@@ -348,7 +348,7 @@ impl Render for HarnessesPage {
                     .child(
                         widgets::page_subtitle(
                             &theme,
-                            "Manage Cypher's isolated Pi runtime for this device.",
+                            "Manage the runtimes this device runs chats on.",
                         )
                         .max_w(px(560.0))
                         .line_height(px(20.0)),

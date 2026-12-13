@@ -1250,3 +1250,73 @@ fn antigravity_crossings_and_the_switch_flag() {
         crate::kit::icons::ANTIGRAVITY_MARK
     );
 }
+
+/// Audit A16a: in a new draft, clicking a runtime's rail tab only to look at
+/// its models must not change the draft's model; picking a row does.
+#[gpui::test]
+fn browsing_a_rail_tab_leaves_the_drafts_pick(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext;
+
+    cx.update(crate::widgets::text_input::init);
+    let pickers = cx.update(|cx| {
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.local_device_id = Some("local-mac".into());
+            state
+        });
+        cx.new(|cx| Pickers::new(state.clone(), cx))
+    });
+    let descriptor = |id: HarnessId, name: &str| HarnessDescriptor {
+        id,
+        name: name.into(),
+        supports_steering: true,
+        steering_mode: cypher_proto::SteeringMode::StepBoundary,
+        reasoning_levels: Vec::new(),
+        installed: true,
+        enabled: Some(true),
+    };
+    pickers.update(cx, |pickers, cx| {
+        pickers.harnesses = Loadable::Ready(vec![
+            descriptor(HarnessId::Pi, "Pi"),
+            descriptor(HarnessId::Antigravity, "Antigravity"),
+        ]);
+        pickers.store_models(
+            HarnessId::Pi,
+            Loadable::Ready(vec![bare_model("openai/gpt-5", "GPT-5")]),
+        );
+        pickers.store_models(
+            HarnessId::Antigravity,
+            Loadable::Ready(vec![bare_model("gemini-4-neon", "Gemini 4 Neon")]),
+        );
+        pickers.pick_harness(HarnessId::Pi, cx);
+        pickers.pick_model("openai/gpt-5".into(), cx);
+        let before = pickers.resolved(cx);
+        assert_eq!(before.harness, Some(HarnessId::Pi));
+
+        pickers.pick_provider("antigravity".into(), cx);
+        let browsing = pickers.resolved(cx);
+        assert_eq!(browsing.harness, Some(HarnessId::Pi), "browsing kept Pi");
+        assert_eq!(browsing.model.as_deref(), Some("openai/gpt-5"));
+        let rows = pickers.visible_model_rows(cx);
+        assert_eq!(
+            (rows[0].harness, rows[0].model.id.as_str()),
+            (HarnessId::Antigravity, "gemini-4-neon"),
+            "the tab shows the group it was opened on"
+        );
+
+        pickers.activate_model_index(0, cx);
+        let picked = pickers.resolved(cx);
+        assert_eq!(picked.harness, Some(HarnessId::Antigravity));
+        assert_eq!(picked.model.as_deref(), Some("gemini-4-neon"));
+
+        // Audit A5: with the host's permission control off, the agy pick
+        // carries the blocker the composer dims Send by; a Pi pick doesn't.
+        pickers.agy_control = Some((pickers.space_target(cx), "off".into()));
+        assert!(pickers.agy_send_blocker(cx).is_some());
+        pickers.agy_control = Some((pickers.space_target(cx), "on".into()));
+        assert!(pickers.agy_send_blocker(cx).is_none());
+        pickers.agy_control = Some((pickers.space_target(cx), "off".into()));
+        pickers.pick_harness(HarnessId::Pi, cx);
+        assert!(pickers.agy_send_blocker(cx).is_none());
+    });
+}

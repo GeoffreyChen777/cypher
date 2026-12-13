@@ -163,7 +163,10 @@ impl Pickers {
                     return;
                 }
             } else {
-                self.pick_harness(harness, cx);
+                // A draft only looks: the tab loads its runtime's list, and
+                // a row pick ([`Self::activate_model_index`]) moves the
+                // draft, never the tab alone (audit A16a).
+                self.ensure_models(harness, cx);
             }
         }
         self.model_rail = ModelRail::Provider;

@@ -207,6 +207,15 @@ impl Composer {
         {
             return false;
         }
+        // An Antigravity chat (or a pick onto it) whose host refuses every
+        // start while permission control is off: the composer's line says
+        // so with "Open Permissions", and Send stays dim instead of failing
+        // after the send (audit A5; the same blocker the line shows).
+        if matches!(self.transport, ComposerTransport::Main)
+            && self.pickers.read(cx).agy_send_blocker(cx).is_some()
+        {
+            return true;
+        }
         let state = self.state.read(cx);
         state.selected_chat.is_none()
             && state.selected_space_row().is_none()

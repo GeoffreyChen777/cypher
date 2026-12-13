@@ -301,7 +301,10 @@ fn header(set: bool, theme: &Theme) -> gpui::Div {
                         .mt(px(3.0))
                         .text_size(px(12.0))
                         .text_color(theme.text_muted)
-                        .child("Your own instructions, added to every Pi chat on this device"),
+                        // Every runtime appends it: Pi, Claude
+                        // (claude-driver `appendSystemPrompt`) and
+                        // Antigravity (agy-driver `appendSystemPrompt`).
+                        .child("Your own instructions, added to every chat on this device"),
                 ),
         )
         .child(if set {

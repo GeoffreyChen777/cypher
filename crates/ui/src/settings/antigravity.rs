@@ -106,6 +106,37 @@ pub fn account_line(status: &AgyStatus) -> String {
     }
 }
 
+/// The Settings row for the host's permission control, always shown in the
+/// Antigravity block (agy depends on it): the composer's line while chats
+/// can't start, else what it does for them. `None` from an older host.
+pub fn permission_control_row(permission_control: Option<&str>) -> Option<&'static str> {
+    match permission_control {
+        Some("on") => Some("On \u{b7} Cypher decides every Antigravity tool call"),
+        other => control_line(other),
+    }
+}
+
+/// The last account state each device's probe found, so a revisit shows it
+/// while the page checks again instead of "Not checked" (audit A17). Keyed by
+/// device id; this process only, never written anywhere.
+static LAST_ACCOUNT: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, (bool, Option<String>)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// The host's status with the account filled from `last` when the host
+/// hasn't probed yet (`signed_in: None`); a probed answer always wins.
+pub fn with_last_account(mut status: AgyStatus, last: Option<(bool, Option<String>)>) -> AgyStatus {
+    if status.signed_in.is_none()
+        && let Some((signed_in, tier)) = last
+    {
+        status.signed_in = Some(signed_in);
+        if status.tier.is_none() {
+            status.tier = tier;
+        }
+    }
+    status
+}
+
 /// The shell line that runs agy's own sign-in in a terminal.
 pub fn shell_line(command: &[String]) -> String {
     command
@@ -257,6 +288,13 @@ impl AntigravityControl {
                             && status.enabled
                             && status.installed
                             && status.signed_in.is_none();
+                        let status = {
+                            let mut last = LAST_ACCOUNT.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(signed_in) = status.signed_in {
+                                last.insert(ticket.id.clone(), (signed_in, status.tier.clone()));
+                            }
+                            with_last_account(status, last.get(&ticket.id).cloned())
+                        };
                         page.status = Loadable::Ready(status);
                         if probe {
                             page.auto_probed = true;
@@ -488,7 +526,7 @@ impl Render for AntigravityControl {
             card = card.child(account);
             // Said once, here, before any send: the way to turn it on is
             // Settings → Permissions for this same device.
-            if let Some(line) = control_line(status.permission_control.as_deref()) {
+            if let Some(line) = permission_control_row(status.permission_control.as_deref()) {
                 card = card.child(
                     Self::row(&theme)
                         .id("agy-permission-control")
@@ -605,5 +643,30 @@ mod tests {
             "--login".into(),
         ]);
         assert_eq!(line, "'/Users/a b/.local/bin/agy' acp --login");
+    }
+
+    /// Audit A17: the Antigravity block always has a permission-control row
+    /// (agy depends on it), and a revisit shows the last account state while
+    /// the page checks again, never "Not checked".
+    #[test]
+    fn the_block_keeps_the_last_account_and_a_permission_control_row() {
+        assert_eq!(
+            permission_control_row(Some("on")),
+            Some("On \u{b7} Cypher decides every Antigravity tool call")
+        );
+        assert_eq!(
+            permission_control_row(Some("off")),
+            control_line(Some("off"))
+        );
+        assert_eq!(permission_control_row(None), None);
+
+        let unprobed = status(serde_json::json!({"signedIn": null, "tier": null}));
+        assert_eq!(account_line(&unprobed), "Not checked");
+        let shown = with_last_account(unprobed, Some((true, Some("Google AI Ultra".into()))));
+        assert_eq!(account_line(&shown), "Signed in \u{b7} Google AI Ultra");
+        // A probed answer wins over the remembered one.
+        let probed = status(serde_json::json!({"signedIn": false}));
+        let shown = with_last_account(probed, Some((true, None)));
+        assert_eq!(account_line(&shown), "Signed out");
     }
 }

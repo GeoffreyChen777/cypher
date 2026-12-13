@@ -150,8 +150,9 @@ impl Composer {
                 .child(div().size(px(11.0)).rounded(px(3.0)).bg(theme.bg))
                 .into_any_element(),
             SendButtonMode::Send | SendButtonMode::Steer => {
-                // Dimmed and inert while no project is picked (`send_blocked`
-                // also gates `on_submit`, so Enter is a no-op too).
+                // Dimmed and inert while no project is picked or the chat's
+                // runtime can't start (`send_blocked` also gates
+                // `on_submit`, so Enter is a no-op too).
                 let blocked = self.send_blocked(cx);
                 div()
                     .id("composer-send")
