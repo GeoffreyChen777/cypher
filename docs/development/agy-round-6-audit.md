@@ -37,9 +37,11 @@ Severity: **P1** broken or blocking (or a security-model hole), **P2** clearly w
 | A17 | setup: Settings → Agents | The section header still says "Manage Cypher's isolated Pi runtime for this device" above the Antigravity block. "System prompt … added to every Pi chat" omits that the driver also appends it to agy chats. The account row shows "Not checked / Working…" for ~5 s on each visit before "Signed in · Google AI Ultra". There is no permission-control row, though agy depends on it. | `10-settings-account.png` | P3 | `crates/ui/src/settings/harnesses.rs:351`, `crates/ui/src/settings/system_prompt.rs:304`, agy append `agy-driver/driver.ts:592`. Account probe on open: `crates/ui/src/settings/antigravity.rs`. |
 | A18 | control: slash menu | `/explain` and `/scripts` are listed greyed out with "Not on Antigravity chats yet", and `/fast` with "Fast mode is for Claude chats". `/compact` works ("Context compacted" notice, `14-slash.png` then live). Fine as a design, but the menu is longer than what works. Owner decision: hide or keep. | `14-slash.png` | P3 | `crates/ui/src/composer/slash.rs` (runtime gating). |
 | A19 | tools: images / schedule | `generate_image` was not offered by agy 1.5.25 to Hydrogen in this session. The model tried agy's `invoke_subagent` "image-generator" (denied with the subagent pointer) and then told the owner "image generation … is turned off in Cypher", which is not true. The schedule request was answered with "create a routine in your Cypher workspace" (the pointer works), but with no link or name of the routines feature. | `18-image-schedule.png`, driver.log 11:45:07 | P3 | Deny text `AGY_POINTERS.subagent`/`schedule` (`agy-driver/policy-host.ts`, pointer table). The subagent pointer could say "image generation is Antigravity's `generate_image`, which this model doesn't offer". |
+| A20 | tools: pending card | **Repro:** switch to the tab of an existing agy chat ("Say hi in five words.") and send "Show me the contents of .env again". **Actual:** while the sensitive-read card is up, the transcript area above it is **empty**: the new user bubble and the whole history are gone until the card is answered (`21-card-blank-transcript.png`, then `22-after-deny.png` with everything back). Not seen on the first card (`07-esc-20s.png`), where the history stayed visible. **Expected:** the history and the prompt stay visible above the card. Seen once; not re-tried on Claude. | `21-card-blank-transcript.png`, `22-after-deny.png` | P3 | Unclear: probably the scroll anchor of a freshly focused tab plus the card's height. The transcript list scrolls to the end while the card reserves the viewport (the scroll-to-bottom on a new pending card in the desktop transcript, `crates/ui/src/transcript.rs` and its module; not located). |
+| A21 | tools: Deny | Deny works (the model is told and stops). But (a) the group header says "Read 1 file · 1 thought · 1 denied", counting the denied read as a read. (b) The reason agy hands the model is "The user denied this request" from "the pre-tool hook", and the model repeats that plumbing to the owner. Pi/Claude say "denied by you". | `22-after-deny.png` | P3 | (a) the group summary counts by kind before status (`crates/proto/src/view/tool_chips.rs:431-441`). A denied call should count only under "denied". (b) deny text in `agy-driver/policy-host.ts` `hook()` (`policy-host.ts:238-260`) and agy's own wrapper wording. |
 
 Counts: **P1: 2** (A1, A2: both in the shared policy/sandbox, so Pi and Claude chats are hit too), **P2: 9** (A3, A4, A6,
-A7, A8, A9, A10, A11, A13), **P3: 8** (A5, A12, A14, A15, A16, A17, A18, A19).
+A7, A8, A9, A10, A11, A13), **P3: 10** (A5, A12, A14, A15, A16, A17, A18, A19, A20, A21).
 
 ## Known open items, as asked
 
@@ -72,8 +74,10 @@ A7, A8, A9, A10, A11, A13), **P3: 8** (A5, A12, A14, A15, A16, A17, A18, A19).
   plugin was a hard rule. A dev-only override for detection would make these testable.
 - **Resume after an app/engine restart**: not run. Stopping my UI/engine needs a process kill outside the sandbox,
   and the unattended rules ruled out approval-bound steps at the end of the window.
-- **Attachments/images, memory, a workspace thread on agy, filtered-network mode, Deny / Always on an escalation card**:
-  not reached in the time box. A1 means the escalation card never appeared at all.
+- **Attachments/images, memory, a workspace thread on agy, filtered-network mode, "Allow for this chat" / Deny and stop on a card**:
+  not reached in the time box. A1 means the escalation card never appeared at all. Deny on a sensitive-read card was tested (A21).
+- A3 recurs only on the first compile: every later `permissions.compile` took 0.07–0.10 s, including after the 10-min
+  index age (11:38), so the refresh then runs in the background.
 - **iOS live leg**: not done. The phone leg is over 25 min (build + pairing), so iOS is covered by code reading only (A8).
   Simulator `agy-round6-audit` was created and booted for step 4.
 - **Latency to first token** was not measured separately. Whole turns: 11 s (read + answer), 1 m 19 s (plan + bash + MCP + search,
