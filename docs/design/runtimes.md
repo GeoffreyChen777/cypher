@@ -1934,6 +1934,11 @@ driver process plus the Agent SDK's query. They now go to one long-lived process
   Agents → Automatic titles) when one is set, where it is served (`one_shot_route`); unset, the
   default pick is unchanged (`progress::pick_model`: the run provider's small tier, else the
   run's model). Titles keep their own default (`titles::cheapest_model`).
+- **Antigravity runs** (agy round 7, A13): never a one-shot run. With no served model (no title model set, no Pi
+  provider), the service is asked with the Claude runtime's smallest model (`claude-bridge/<id>`,
+  `helper_model::smallest_claude_model`: the first small tier, else the catalogue's last). It answers only with a
+  signed-in Claude subscription; when it doesn't (or the host has no Claude runtime or no service), the helper is
+  refused as "unserved" and Settings → Titles keeps its hint.
 
 Measurements and tests: `docs/development/progress-model-service.md`.
 

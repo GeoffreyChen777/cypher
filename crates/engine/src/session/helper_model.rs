@@ -11,12 +11,15 @@
 //! An Antigravity run's helpers never run on agy (a whole agy session, on the
 //! owner's agy quota, per reading): they pick from Pi's catalogue
 //! ([`helper_harness`]) and answer only from the service; with no served model
-//! they are skipped (docs/design/runtimes.md §15.18).
+//! they are skipped (docs/design/runtimes.md §15.18). With no served model
+//! and the Claude runtime on the host, they fall back to its smallest Claude
+//! model through the service ([`smallest_claude_model`], round 7 A13); only
+//! when that answers nothing (no subscription signed in) are they skipped.
 
 use std::time::Duration;
 
 use cypher_proto::{
-    CLAUDE_SUBSCRIPTION_PROVIDER, HarnessId, ReasoningLevel, RunRequest, SandboxLevel,
+    CLAUDE_SUBSCRIPTION_PROVIDER, HarnessId, Model, ReasoningLevel, RunRequest, SandboxLevel,
     claude_subscription_model,
 };
 
@@ -64,6 +67,19 @@ pub(crate) fn service_model(harness: HarnessId, model: &str) -> Option<String> {
     }
 }
 
+/// The Claude subscription's smallest model in the Claude runtime's
+/// catalogue, as the service names it (`claude-bridge/<id>`): the first
+/// small tier (haiku, …), else the catalogue's last (it lists largest
+/// first). `None` with no Claude models on the host.
+pub(crate) fn smallest_claude_model(models: &[Model]) -> Option<String> {
+    let small = models
+        .iter()
+        .find(|m| crate::session::titles::is_callable_small_tier(m));
+    small
+        .or(models.last())
+        .map(|m| format!("{CLAUDE_SUBSCRIPTION_PROVIDER}/{}", m.id))
+}
+
 /// The harness whose catalogue a helper completion of a run on `harness`
 /// picks its default model from: Pi's for an Antigravity run, else the
 /// run's own.
@@ -106,6 +122,31 @@ pub(crate) async fn complete(
         }
     }
     if agy_run {
+        // No served model: the Claude subscription's smallest model, when the
+        // host has the Claude runtime (round 7 A13). It answers only with a
+        // signed-in subscription; anything else is "unserved", so the
+        // caller stops and Settings → Titles keeps its hint.
+        if let Some(service) = registry.model_service() {
+            let claude = match registry.resolve(HarnessId::ClaudeCode) {
+                Ok(harness) => harness.models().await.unwrap_or_default(),
+                Err(_) => Vec::new(),
+            };
+            if let Some(served) = smallest_claude_model(&claude) {
+                let completion = Completion {
+                    model: served.clone(),
+                    system: String::new(),
+                    prompt,
+                    reasoning: reasoning.map(|_| "minimal"),
+                    timeout,
+                };
+                match service.complete(completion).await {
+                    Ok(text) => return Ok(text),
+                    Err(err) => {
+                        tracing::info!(model = %served, error = %err, "no Claude subscription answer for an Antigravity helper");
+                    }
+                }
+            }
+        }
         // Never a one-shot run: not on agy, and not a whole Pi agent either.
         return Err(EngineError::Other(AGY_UNSERVED.into()));
     }
@@ -135,6 +176,42 @@ pub(crate) async fn complete(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn model(id: &str, label: &str) -> Model {
+        Model {
+            group_detail: None,
+            id: id.into(),
+            label: label.into(),
+            description: None,
+            reasoning_levels: vec![],
+            options: vec![],
+        }
+    }
+
+    #[test]
+    fn an_agy_helper_falls_back_to_the_smallest_claude_model() {
+        let claude = [
+            model("claude-opus-5-5", "Opus 5.5"),
+            model("claude-sonnet-5-5", "Sonnet 5.5"),
+            model("claude-haiku-5-5", "Haiku 5.5"),
+        ];
+        assert_eq!(
+            smallest_claude_model(&claude).as_deref(),
+            Some("claude-bridge/claude-haiku-5-5")
+        );
+        // The service serves what it names.
+        let served = smallest_claude_model(&claude).unwrap();
+        assert_eq!(
+            service_model(HarnessId::Pi, &served).as_deref(),
+            Some(served.as_str())
+        );
+        // No small tier: the catalogue's last; no Claude models: none (the hint stays).
+        assert_eq!(
+            smallest_claude_model(&claude[..2]).as_deref(),
+            Some("claude-bridge/claude-sonnet-5-5")
+        );
+        assert_eq!(smallest_claude_model(&[]), None);
+    }
 
     #[test]
     fn the_service_serves_pi_and_claude_subscription_models_only() {
