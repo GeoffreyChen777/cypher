@@ -1,5 +1,5 @@
 {
-  "about": "Permission card payload (docs/design/permission-card.md): `facts` is what the policy's ask site knows (pi-runtime/policy/card.ts `permissionCard(facts)` input); `permission.card` the payload it sends beside the question; `question`/`options` today's plain text and buttons, unchanged byte for byte; `lines` each client's rendered sections per language (flattened: `code` in backticks, marked spans in [brackets]); since permission-card-2 (docs/development/permission-card-2.md) the formal layout: `heading` · `risk` (header), `title`, `relation` (the five label: value fields), `why` (\"Approval required: …\"), `fold` (\"Details\") holding `details` under `bodyLabel` and then the `more` rows; rows marked `audit: none (constructed)` are the brief's five examples, not audit lines; a row without `permission.card` is the fallback, rendered by today's plain-text parse (`fallback`, permission_card.rs `parse`). Rows come from real audit lines (`source`); what an audit line doesn't record is supplied and said so in `source.note`. Producers: pi-runtime/policy/card.ts (step 2); consumers: crates/ui/src/composer/permission_card.rs and apps/ios/Cypher/Composer/PermissionPanel.swift (step 3).",
+  "about": "Permission card payload (docs/design/permission-card.md): `facts` is what the policy's ask site knows (pi-runtime/policy/card.ts `permissionCard(facts)` input); `permission.card` the payload it sends beside the question; `question`/`options` today's plain text and buttons, unchanged byte for byte; `lines` each client's rendered sections per language (flattened: `code` in backticks, marked spans in [brackets]); since permission-card-2 (docs/development/permission-card-2.md) the formal layout: `header` (`heading` · `category`, one line since permission-card-3: no dot, no coloured text; `tone` picks the header icon, `neutral` a shield, `warning` a warning triangle, both in neutral ink), `title`, `relation` (the five label: value fields), `why` (\"Approval required: …\"), `fold` (\"Details\") holding `details` under `bodyLabel` and then the `more` rows; rows marked `audit: none (constructed)` are the brief's five examples, not audit lines; a row without `permission.card` is the fallback, rendered by today's plain-text parse (`fallback`, permission_card.rs `parse`). Rows come from real audit lines (`source`); what an audit line doesn't record is supplied and said so in `source.note`. Producers: pi-runtime/policy/card.ts (step 2); consumers: crates/ui/src/composer/permission_card.rs and apps/ios/Cypher/Composer/PermissionPanel.swift (step 3).",
   "version": 1,
   "cases": [
     {
@@ -347,7 +347,8 @@
       "lines": {
         "en": {
           "heading": "Permission request",
-          "risk": "● Data leaves this machine",
+          "category": "Data leaves this machine",
+          "header": "Permission request · Data leaves this machine",
           "tone": "warning",
           "title": "Send credentials file `.env` to httpbin.org",
           "relation": [
@@ -367,7 +368,8 @@
         },
         "zh": {
           "heading": "权限请求",
-          "risk": "● 数据离开本机",
+          "category": "数据离开本机",
+          "header": "权限请求 · 数据离开本机",
           "tone": "warning",
           "title": "将凭据文件 `.env` 发送至 httpbin.org",
           "relation": [
@@ -707,7 +709,8 @@
       "lines": {
         "en": {
           "heading": "Permission request",
-          "risk": "● Delete outside project",
+          "category": "Delete outside project",
+          "header": "Permission request · Delete outside project",
           "tone": "neutral",
           "title": "Delete folder `-Users-administrator--cypher-development-runtime-redesign-phase2b-smoke-project/`",
           "relation": [
@@ -728,7 +731,8 @@
         },
         "zh": {
           "heading": "权限请求",
-          "risk": "● 项目外删除",
+          "category": "项目外删除",
+          "header": "权限请求 · 项目外删除",
           "tone": "neutral",
           "title": "删除文件夹 `-Users-administrator--cypher-development-runtime-redesign-phase2b-smoke-project/`",
           "relation": [
@@ -1082,7 +1086,8 @@
       "lines": {
         "en": {
           "heading": "Permission request",
-          "risk": "● Delete outside project",
+          "category": "Delete outside project",
+          "header": "Permission request · Delete outside project",
           "tone": "neutral",
           "title": "Delete build output of 2 worktrees",
           "relation": [
@@ -1102,7 +1107,8 @@
         },
         "zh": {
           "heading": "权限请求",
-          "risk": "● 项目外删除",
+          "category": "项目外删除",
+          "header": "权限请求 · 项目外删除",
           "tone": "neutral",
           "title": "删除 2 个 worktree 的编译产物",
           "relation": [
@@ -1399,7 +1405,8 @@
       "lines": {
         "en": {
           "heading": "Permission request",
-          "risk": "● Permission system change",
+          "category": "Permission system change",
+          "header": "Permission request · Permission system change",
           "tone": "warning",
           "title": "Change permission settings file `models.json`",
           "relation": [
@@ -1419,7 +1426,8 @@
         },
         "zh": {
           "heading": "权限请求",
-          "risk": "● 权限系统变更",
+          "category": "权限系统变更",
+          "header": "权限请求 · 权限系统变更",
           "tone": "warning",
           "title": "修改权限设置文件 `models.json`",
           "relation": [
@@ -1725,7 +1733,8 @@
       "lines": {
         "en": {
           "heading": "Permission request",
-          "risk": "● Network access",
+          "category": "Network access",
+          "header": "Permission request · Network access",
           "tone": "warning",
           "title": "Connect to edge.letscypher.app",
           "relation": [
@@ -1745,7 +1754,8 @@
         },
         "zh": {
           "heading": "权限请求",
-          "risk": "● 网络访问",
+          "category": "网络访问",
+          "header": "权限请求 · 网络访问",
           "tone": "warning",
           "title": "连接 edge.letscypher.app",
           "relation": [
@@ -2047,7 +2057,8 @@
       "lines": {
         "en": {
           "heading": "Permission request",
-          "risk": "● Data leaves this machine",
+          "category": "Data leaves this machine",
+          "header": "Permission request · Data leaves this machine",
           "tone": "neutral",
           "title": "Run `run.sh` outside the sandbox",
           "relation": [
@@ -2068,7 +2079,8 @@
         },
         "zh": {
           "heading": "权限请求",
-          "risk": "● 数据离开本机",
+          "category": "数据离开本机",
+          "header": "权限请求 · 数据离开本机",
           "tone": "neutral",
           "title": "在沙盒外运行 `run.sh`",
           "relation": [
@@ -2407,7 +2419,8 @@
       "lines": {
         "en": {
           "heading": "Permission request",
-          "risk": "● Sensitive file read",
+          "category": "Sensitive file read",
+          "header": "Permission request · Sensitive file read",
           "tone": "neutral",
           "title": "List folder `user_01M0JZ0RWXMJTA31Y6VY97RHAY/` (sensitive)",
           "relation": [
@@ -2428,7 +2441,8 @@
         },
         "zh": {
           "heading": "权限请求",
-          "risk": "● 敏感文件读取",
+          "category": "敏感文件读取",
+          "header": "权限请求 · 敏感文件读取",
           "tone": "neutral",
           "title": "列出文件夹 `user_01M0JZ0RWXMJTA31Y6VY97RHAY/`（敏感）",
           "relation": [
@@ -2733,7 +2747,8 @@
       "lines": {
         "en": {
           "heading": "Permission request",
-          "risk": "● Remote deletion",
+          "category": "Remote deletion",
+          "header": "Permission request · Remote deletion",
           "tone": "warning",
           "title": "Delete published artifact on claude.ai",
           "relation": [
@@ -2753,7 +2768,8 @@
         },
         "zh": {
           "heading": "权限请求",
-          "risk": "● 远程删除",
+          "category": "远程删除",
+          "header": "权限请求 · 远程删除",
           "tone": "warning",
           "title": "删除 claude.ai 上已发布的 Artifact",
           "relation": [
@@ -3096,7 +3112,8 @@
       "lines": {
         "en": {
           "heading": "Permission request",
-          "risk": "● Remote deletion",
+          "category": "Remote deletion",
+          "header": "Permission request · Remote deletion",
           "tone": "neutral",
           "title": "Delete remote branch `cypher/ci-performance-and-test-reliability` on origin",
           "relation": [
@@ -3117,7 +3134,8 @@
         },
         "zh": {
           "heading": "权限请求",
-          "risk": "● 远程删除",
+          "category": "远程删除",
+          "header": "权限请求 · 远程删除",
           "tone": "neutral",
           "title": "删除 origin 上的远程分支 `cypher/ci-performance-and-test-reliability`",
           "relation": [
@@ -3443,7 +3461,8 @@
       "lines": {
         "en": {
           "heading": "Permission request",
-          "risk": "● Write outside project",
+          "category": "Write outside project",
+          "header": "Permission request · Write outside project",
           "tone": "neutral",
           "title": "Create file in Antigravity scratch folder",
           "relation": [
@@ -3463,7 +3482,8 @@
         },
         "zh": {
           "heading": "权限请求",
-          "risk": "● 项目外写入",
+          "category": "项目外写入",
+          "header": "权限请求 · 项目外写入",
           "tone": "neutral",
           "title": "在 Antigravity 临时目录中创建文件",
           "relation": [
@@ -3855,7 +3875,8 @@
       "lines": {
         "en": {
           "heading": "Permission request",
-          "risk": "● Publish",
+          "category": "Publish",
+          "header": "Permission request · Publish",
           "tone": "neutral",
           "title": "Push commits to origin `main` branch",
           "relation": [
@@ -3877,7 +3898,8 @@
         },
         "zh": {
           "heading": "权限请求",
-          "risk": "● 发布",
+          "category": "发布",
+          "header": "权限请求 · 发布",
           "tone": "neutral",
           "title": "推送提交至 origin 的 `main` 分支",
           "relation": [
@@ -4219,7 +4241,8 @@
       "lines": {
         "en": {
           "heading": "Permission request",
-          "risk": "● Sensitive file read",
+          "category": "Sensitive file read",
+          "header": "Permission request · Sensitive file read",
           "tone": "neutral",
           "title": "Read credentials file `secret.env`",
           "relation": [
@@ -4240,7 +4263,8 @@
         },
         "zh": {
           "heading": "权限请求",
-          "risk": "● 敏感文件读取",
+          "category": "敏感文件读取",
+          "header": "权限请求 · 敏感文件读取",
           "tone": "neutral",
           "title": "读取凭据文件 `secret.env`",
           "relation": [
@@ -4714,7 +4738,8 @@
       "lines": {
         "en": {
           "heading": "Permission request",
-          "risk": "● Delete outside project",
+          "category": "Delete outside project",
+          "header": "Permission request · Delete outside project",
           "tone": "neutral",
           "title": "Delete build output of 7 worktrees",
           "relation": [
@@ -4735,7 +4760,8 @@
         },
         "zh": {
           "heading": "权限请求",
-          "risk": "● 项目外删除",
+          "category": "项目外删除",
+          "header": "权限请求 · 项目外删除",
           "tone": "neutral",
           "title": "删除 7 个 worktree 的编译产物",
           "relation": [
@@ -5056,7 +5082,8 @@
       "lines": {
         "en": {
           "heading": "Permission request",
-          "risk": "● Run outside sandbox",
+          "category": "Run outside sandbox",
+          "header": "Permission request · Run outside sandbox",
           "tone": "neutral",
           "title": "Install npm dependencies (network access)",
           "relation": [
@@ -5077,7 +5104,8 @@
         },
         "zh": {
           "heading": "权限请求",
-          "risk": "● 沙盒外运行",
+          "category": "沙盒外运行",
+          "header": "权限请求 · 沙盒外运行",
           "tone": "neutral",
           "title": "安装 npm 依赖（需网络访问）",
           "relation": [
@@ -5094,6 +5122,351 @@
           "more": [
             "工作目录：`~/Developer/cypher/apps/landing`",
             "持续授权：选择“Always in cypher”将在本项目内允许 `npm install`"
+          ]
+        }
+      }
+    },
+    {
+      "name": "quick chat escalate: npm install in a Quick chat's scratch folder, kept as \"Always in this chat\"",
+      "source": {
+        "audit": "none (constructed)",
+        "line": 0,
+        "time": "2026-12-11T00:00:00.000Z",
+        "note": "permission-card-3: seen live as \"Always in 493bfeab-0d04-43d1-b6b0-3eb7dae1cac0\". A Quick chat's project is its scratch folder (<temp>/cypher-scratch/<chat id>, protocol/vectors/scratch-folder-v1.json); the kept option and the card name it \"this chat\", the rule it keeps is unchanged (scope project, that folder). Facts as core.ts lineCard builds them (projectIsChat from core.ts `projectIsChat`)."
+      },
+      "facts": {
+        "kind": "escalate",
+        "tool": "bash",
+        "command": "npm install",
+        "commands": [
+          "npm install"
+        ],
+        "cwd": "/private/var/folders/x1/abcd/T/cypher-scratch/493bfeab-0d04-43d1-b6b0-3eb7dae1cac0",
+        "dangerous": false,
+        "requester": {
+          "runtime": "Claude Code",
+          "model": "claude-sonnet-5-5"
+        },
+        "review": {
+          "state": "unavailable",
+          "cause": "none"
+        },
+        "purpose": "Install the project's dependencies",
+        "reason": "the sandbox blocks registry.npmjs.org",
+        "owner": {
+          "words": [
+            {
+              "text": "Make a tiny demo site with a test",
+              "source": "typed"
+            }
+          ],
+          "checked": true,
+          "consent": null
+        },
+        "lasting": {
+          "option": "Always in this chat",
+          "scope": "project",
+          "patterns": [
+            "npm install"
+          ]
+        },
+        "projectIsChat": true
+      },
+      "question": "Run this command outside the sandbox?\n\nContext:\nPurpose: Install the project's dependencies\nCommand: npm install\nPattern: npm install\nReason: the sandbox blocks registry.npmjs.org\nReview: No working reviewing model is set up here.",
+      "options": [
+        "Always in this chat",
+        "Once",
+        "Deny",
+        "Deny and stop"
+      ],
+      "permission": {
+        "kind": "escalate",
+        "toolCallId": "call-1",
+        "card": {
+          "version": 1,
+          "lang": "en",
+          "category": "outside-sandbox",
+          "review": "unavailable",
+          "reviewCause": "none",
+          "text": {
+            "en": {
+              "risk": "Run outside sandbox",
+              "title": [
+                {
+                  "text": "Install npm dependencies (network access)"
+                }
+              ],
+              "why": [
+                {
+                  "text": "Approval required: ",
+                  "label": true
+                },
+                {
+                  "text": "Automatic review unavailable (no working reviewing model is configured)."
+                }
+              ],
+              "relation": [
+                [
+                  {
+                    "text": "Requested by: ",
+                    "label": true
+                  },
+                  {
+                    "text": "Claude Code · claude-sonnet-5-5"
+                  }
+                ],
+                [
+                  {
+                    "text": "Target: ",
+                    "label": true
+                  },
+                  {
+                    "text": "npm install",
+                    "code": true
+                  },
+                  {
+                    "text": " in this chat's folder"
+                  }
+                ],
+                [
+                  {
+                    "text": "Purpose: ",
+                    "label": true
+                  },
+                  {
+                    "text": "Install the project's dependencies; the sandbox blocks registry.npmjs.org"
+                  },
+                  {
+                    "text": " (stated by the agent)",
+                    "label": true
+                  }
+                ],
+                [
+                  {
+                    "text": "Effect: ",
+                    "label": true
+                  },
+                  {
+                    "text": "Downloads packages and updates the project's dependency folder and lock file"
+                  }
+                ],
+                [
+                  {
+                    "text": "Reversibility: ",
+                    "label": true
+                  },
+                  {
+                    "text": "Recoverable (remove the installed packages and restore the lock file)"
+                  }
+                ]
+              ],
+              "fold": [
+                {
+                  "text": "Details"
+                }
+              ],
+              "heading": "Permission request",
+              "bodyLabel": "Command",
+              "more": [
+                [
+                  {
+                    "text": "Working directory: ",
+                    "label": true
+                  },
+                  {
+                    "text": "/private/var/folders/x1/abcd/T/cypher-scratch/493bfeab-0d04-43d1-b6b0-3eb7dae1cac0",
+                    "code": true
+                  }
+                ],
+                [
+                  {
+                    "text": "Lasting approval: ",
+                    "label": true
+                  },
+                  {
+                    "text": "“Always in this chat” allows "
+                  },
+                  {
+                    "text": "npm install",
+                    "code": true
+                  },
+                  {
+                    "text": " in this chat"
+                  }
+                ]
+              ]
+            },
+            "zh": {
+              "risk": "沙盒外运行",
+              "title": [
+                {
+                  "text": "安装 npm 依赖（需网络访问）"
+                }
+              ],
+              "why": [
+                {
+                  "text": "需确认原因：",
+                  "label": true
+                },
+                {
+                  "text": "自动审核不可用（未配置可用的审核模型）。"
+                }
+              ],
+              "relation": [
+                [
+                  {
+                    "text": "请求方：",
+                    "label": true
+                  },
+                  {
+                    "text": "Claude Code · claude-sonnet-5-5"
+                  }
+                ],
+                [
+                  {
+                    "text": "对象：",
+                    "label": true
+                  },
+                  {
+                    "text": "npm install",
+                    "code": true
+                  },
+                  {
+                    "text": "，位于本聊天的文件夹"
+                  }
+                ],
+                [
+                  {
+                    "text": "用途：",
+                    "label": true
+                  },
+                  {
+                    "text": "Install the project's dependencies；the sandbox blocks registry.npmjs.org"
+                  },
+                  {
+                    "text": "（agent 说明）",
+                    "label": true
+                  }
+                ],
+                [
+                  {
+                    "text": "影响：",
+                    "label": true
+                  },
+                  {
+                    "text": "下载软件包，并更新项目的依赖目录和锁文件"
+                  }
+                ],
+                [
+                  {
+                    "text": "可撤销性：",
+                    "label": true
+                  },
+                  {
+                    "text": "可恢复（删除已安装的软件包并恢复锁文件）"
+                  }
+                ]
+              ],
+              "fold": [
+                {
+                  "text": "详情"
+                }
+              ],
+              "heading": "权限请求",
+              "bodyLabel": "命令",
+              "more": [
+                [
+                  {
+                    "text": "工作目录：",
+                    "label": true
+                  },
+                  {
+                    "text": "/private/var/folders/x1/abcd/T/cypher-scratch/493bfeab-0d04-43d1-b6b0-3eb7dae1cac0",
+                    "code": true
+                  }
+                ],
+                [
+                  {
+                    "text": "持续授权：",
+                    "label": true
+                  },
+                  {
+                    "text": "选择“Always in this chat”将在本聊天内允许 "
+                  },
+                  {
+                    "text": "npm install",
+                    "code": true
+                  }
+                ]
+              ]
+            }
+          },
+          "targets": [],
+          "details": {
+            "body": [
+              {
+                "text": "npm install"
+              }
+            ]
+          },
+          "purpose": "Install the project's dependencies",
+          "owner": {
+            "quote": "Make a tiny demo site with a test",
+            "source": "typed",
+            "match": "unknown"
+          },
+          "lasting": {
+            "option": "Always in this chat",
+            "scope": "project",
+            "patterns": [
+              "npm install"
+            ]
+          }
+        }
+      },
+      "lines": {
+        "en": {
+          "heading": "Permission request",
+          "category": "Run outside sandbox",
+          "header": "Permission request · Run outside sandbox",
+          "tone": "neutral",
+          "title": "Install npm dependencies (network access)",
+          "relation": [
+            "Requested by: Claude Code · claude-sonnet-5-5",
+            "Target: `npm install` in this chat's folder",
+            "Purpose: Install the project's dependencies; the sandbox blocks registry.npmjs.org (stated by the agent)",
+            "Effect: Downloads packages and updates the project's dependency folder and lock file",
+            "Reversibility: Recoverable (remove the installed packages and restore the lock file)"
+          ],
+          "why": "Approval required: Automatic review unavailable (no working reviewing model is configured).",
+          "fold": "Details",
+          "bodyLabel": "Command",
+          "details": "npm install",
+          "more": [
+            "Working directory: `/private/var/folders/x1/abcd/T/cypher-scratch/493bfeab-0d04-43d1-b6b0-3eb7dae1cac0`",
+            "Lasting approval: “Always in this chat” allows `npm install` in this chat"
+          ]
+        },
+        "zh": {
+          "heading": "权限请求",
+          "category": "沙盒外运行",
+          "header": "权限请求 · 沙盒外运行",
+          "tone": "neutral",
+          "title": "安装 npm 依赖（需网络访问）",
+          "relation": [
+            "请求方：Claude Code · claude-sonnet-5-5",
+            "对象：`npm install`，位于本聊天的文件夹",
+            "用途：Install the project's dependencies；the sandbox blocks registry.npmjs.org（agent 说明）",
+            "影响：下载软件包，并更新项目的依赖目录和锁文件",
+            "可撤销性：可恢复（删除已安装的软件包并恢复锁文件）"
+          ],
+          "why": "需确认原因：自动审核不可用（未配置可用的审核模型）。",
+          "fold": "详情",
+          "bodyLabel": "命令",
+          "details": "npm install",
+          "more": [
+            "工作目录：`/private/var/folders/x1/abcd/T/cypher-scratch/493bfeab-0d04-43d1-b6b0-3eb7dae1cac0`",
+            "持续授权：选择“Always in this chat”将在本聊天内允许 `npm install`"
           ]
         }
       }

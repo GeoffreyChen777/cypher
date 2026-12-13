@@ -148,6 +148,7 @@ fn ask(request_id: &str, asked_by: &str) -> SessionAsk {
         request_id: request_id.into(),
         asked_at: Utc::now().timestamp_millis(),
         permission: None,
+        tone: None,
         asked_by: Some(asked_by.into()),
         from_chat_id: None,
         goal: None,

@@ -1,0 +1,21 @@
+{
+  "about": "Quick chats' scratch folders: `<temp>/cypher-scratch/<chat id>`, minted by the host engine (crates/engine/src/session/scratch.rs). The folder shape IS the identity: the parent is named `cypher-scratch`, the last part is a chat id (ASCII letters, digits and '-', 1 to 64). `chatId` is the id the folder names, or null when the path is no scratch folder. Readers: crates/proto/src/scratch.rs `scratch_chat_id`, pi-runtime/policy/scratch.ts `scratchChatId` (the permission card names such a project \"this chat\"), apps/ios/Cypher/Models/Entities.swift `scratchChatId`.",
+  "version": 1,
+  "cases": [
+    { "path": "/tmp/cypher-scratch/0a1b-2c3d", "chatId": "0a1b-2c3d" },
+    { "path": "/tmp/cypher-scratch/0a1b-2c3d/", "chatId": "0a1b-2c3d" },
+    { "path": "/var/folders/x/T/cypher-scratch/abc", "chatId": "abc" },
+    { "path": "/private/var/folders/x1/abcd/T/cypher-scratch/493bfeab-0d04-43d1-b6b0-3eb7dae1cac0", "chatId": "493bfeab-0d04-43d1-b6b0-3eb7dae1cac0" },
+    { "path": "/cypher-scratch/abc", "chatId": "abc" },
+    { "path": "/tmp/cypher-scratch", "chatId": null },
+    { "path": "/tmp/cypher-scratch/", "chatId": null },
+    { "path": "/tmp/cypher-scratch/../etc", "chatId": null },
+    { "path": "/tmp/cypher-scratch/a b", "chatId": null },
+    { "path": "/tmp/cypher-scratch/abc/sub", "chatId": null },
+    { "path": "/tmp/not-cypher-scratch/abc", "chatId": null },
+    { "path": "cypher-scratch/abc", "chatId": null },
+    { "path": "/Users/me/src/493bfeab-0d04-43d1-b6b0-3eb7dae1cac0", "chatId": null },
+    { "path": "/tmp/cypher-scratch/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "chatId": null },
+    { "path": "", "chatId": null }
+  ]
+}

@@ -343,6 +343,17 @@ pub(crate) fn ask_permission(
         .find_map(|q| q.permission.as_ref().map(|p| p.kind))
 }
 
+/// The tone of the permission prompt among `questions` (the card header's
+/// rule, [`cypher_proto::PermissionPrompt::tone`]): what Needs you draws for
+/// the session's ask. `None` for a question.
+pub(crate) fn ask_tone(questions: &[UserInputQuestion]) -> Option<cypher_proto::PermissionTone> {
+    questions.iter().find_map(|q| {
+        q.permission
+            .as_ref()
+            .map(cypher_proto::PermissionPrompt::tone)
+    })
+}
+
 /// A child chat's question mirrored into its root chat by
 /// [`Inner::forward_input`]. Retired when the child's own question settles —
 /// answered (here or in the child chat), withdrawn, or dropped with its run.
@@ -2448,14 +2459,21 @@ impl Inner {
         let handle = self.doc_host()?.open(&root).ok()?;
         let mirror_id = new_id();
         let permission = ask_permission(&questions);
+        let tone = ask_tone(&questions);
         let questions = questions
             .into_iter()
             .map(|question| UserInputQuestion {
                 // The gated call is in the child's transcript, not the root's.
+                // The card names the subagent in its "Requested by" field
+                // (its header never does): here, once, for every client.
                 permission: question
                     .permission
                     .map(|prompt| cypher_proto::PermissionPrompt {
                         tool_call_id: None,
+                        card: prompt.card.map(|mut card| {
+                            card.name_requester(&agent);
+                            card
+                        }),
                         ..prompt
                     }),
                 asked_by: Some(agent.clone()),
@@ -2501,6 +2519,7 @@ impl Inner {
                 request_id: mirror_id.clone(),
                 asked_at: now_ms(),
                 permission,
+                tone,
                 asked_by: Some(agent.clone()),
                 from_chat_id: Some(chat_id.to_string()),
                 goal: None,

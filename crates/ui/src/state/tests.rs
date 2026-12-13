@@ -950,6 +950,7 @@ fn a_run_is_live_by_its_status_not_by_what_waits_on_the_owner() {
         request_id: request_id.into(),
         asked_at: 1,
         permission: None,
+        tone: None,
         asked_by: None,
         from_chat_id: None,
         goal: goal.then(|| cypher_proto::GoalAsk {

@@ -51,6 +51,7 @@ import type { Grant, GrantScope } from "./grants.ts";
 import { listWords } from "./lexicon.ts";
 import { checkDataConsent, checkExplicit, CONDITION_WORDS, consentText, describeAttribute, describeTarget, KEEP_WORDS, lineTargets, mentions, ownSpeech, ownText, QUESTION, repoName, scanConsents, scanDataConsent, targetOf } from "./explicit.ts";
 import { permissionCard, toolCardRow, toolTargets, urlHosts } from "./card.ts";
+import { isScratchFolder } from "./scratch.ts";
 import type { CardFacts, CardTarget, PermissionCard } from "./card.ts";
 import type { ExplicitClaim, ExplicitFacts, ExplicitResult, LineTargets, OwnerWords, Target, TargetFacts } from "./explicit.ts";
 import { answeredByConsent, conversationContext, judgePrompt, JUDGE_SYSTEM_PROMPT, parseVerdict } from "./judge.ts";
@@ -209,6 +210,9 @@ const ONCE = "Once";
 
 /** The prefix of the option that keeps a rule for this project. */
 const ALWAYS_IN = "Always in ";
+
+/** What "Always in …" names when the project is a quick chat's scratch folder (scratch.ts): the chat, not its id. */
+export const THIS_CHAT = "this chat";
 
 /** Dangerous work: until the user's next message. */
 const TASK = "Allow for this task";
@@ -1058,9 +1062,18 @@ export class Permissions {
     return next;
   }
 
-  /** What "Always in …" names: the project's folder. */
+  /**
+   * What "Always in …" names: the project's folder, or "this chat" when the project is a quick chat's
+   * scratch folder (`…/cypher-scratch/<chat id>`, scratch.ts), whose own name is only the chat's id. The
+   * rule it keeps is the same either way: scope `project`, kept for that folder.
+   */
   get projectName(): string {
-    return basename(this.project) || this.project;
+    return this.projectIsChat ? THIS_CHAT : basename(this.project) || this.project;
+  }
+
+  /** Whether the project is a quick chat's scratch folder (scratch.ts): the card names it "this chat". */
+  get projectIsChat(): boolean {
+    return isScratchFolder(this.project);
   }
 
   /**
@@ -1670,6 +1683,7 @@ export class Permissions {
         facts.owner = this.ownerCardFacts({ targets: request.classifications.map((item) => targetOf({ kind: "path", name: item.path } as never, action, undefined)) }, ctx);
         facts.lasting = this.keptOption(at.options, targets.map((target) => target.value));
       }
+      if (this.projectIsChat) facts.projectIsChat = true;
       return cardOf(facts);
     } catch {
       return undefined;
@@ -1748,6 +1762,7 @@ export class Permissions {
       const grades = known.length ? gradesOf(known, read?.attributes ?? []).map((grade) => grade.action) : [];
       if (grades.length) facts.grades = grades;
       facts.owner = this.ownerCardFacts(read, ctx);
+      if (this.projectIsChat) facts.projectIsChat = true;
       return cardOf(facts);
     } catch {
       return undefined;
