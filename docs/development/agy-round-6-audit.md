@@ -215,3 +215,79 @@ simulator was left booted and not deleted.
 - A13: Settings → Titles shows the hint after an agy chat's title fails (no title model, no Pi provider).
 - A8: iOS avatar menu → Antigravity page on the simulator.
 - A20: still open.
+
+## Fixes — Runtime (step 3a)
+
+Session model: `PI_MODEL=claude-opus-5-5`. Branch `cypher/agy-round-6` from `51a1d78a`, commit only. Only
+`pi-runtime/**` was changed here; no protocol vector was edited. Each fix has a test that fails on the code before it.
+"Fail-before" says how that was shown: with the fix's line disabled, or with HEAD's file swapped in for that one run
+and then restored (checked with `cmp`).
+
+| id | commit | test(s) | fail-before | status / needs client |
+|---|---|---|---|---|
+| A1 (1) | `8babb8d1` | `extensions/cypher-permissions.test.mjs` "risk tiers: inspections run outside on their own…" (new A1 lines: `date > /tmp/…`, `>>`, `&>`, `ps aux > <repo>/procs.txt`, `ls \| wc -l > …` escalated stay `sandbox`; `> /dev/null` stays `outside`) | the new guard line disabled: FAILED on `ps aux > <repo>/procs.txt` (promoted outside) | fixed in the shared policy: `checkCommand` never takes a line out as "inspected" when it writes a file. That means a redirection into anything but a device (`sandbox.ts` `DEVICES`), unless an explicit write grant covers the file (`writesFiles` / `writeExplicitlyAllowed`). Escalated, such a line goes to `requestEscalation` (judge, then the owner's card). The pattern offer still treats `git status > f` as an inspection, because the owner approves the whole line there. |
+| A1 (2) | `8babb8d1` (+ fixture follow-up `7c549384`) | `extensions/cypher-permissions.staged.test.mjs` "nested write roots: files beside a nested project stay writable, secrets and every ancestor's rename stay refused" (real Landstrip 0.23.1); unit asserts in "a project inside temp…" | HEAD's compiled policy for the same tree (probe `target/agy6/a1/probe3.sh`, policy `p3-anchors`): `date > <tmp>/a/side/x.txt` and `mkdir <tmp>/a/newdir` → `Operation not permitted` | **Root cause found.** Landstrip 0.23 reads Cypher's ancestor "anchor" patterns (`guardEntries`, e.g. `<tmp>/…/scratchpa[d]`) as **denied subtrees**, with only the write roots beneath carved out. So everything beside a project nested in `/private/tmp` was refused, while the policy's own write check called `/private/tmp/**` writable. That is exactly the audit's `scratchpad/outside/` and the `.env` in the audit project. Probes 2–4 (`target/agy6/a1/`) showed that Landstrip 0.23 anchors every ancestor of a denial itself, except a write root's own entry, which it carves out. Fix: no Cypher anchor patterns at all, and a write root nested in another write root is folded into it unless a denial covers it. Then files beside a nested project are writable, and `.env`, `proj`, `proj/sub`, `b` and `a` can't be written or renamed (probe 4 and the staged test). **Linux not verified** (Landstrip's anchoring there was not probed). |
+| A2 | `8babb8d1` | `extensions/cypher-permissions.test.mjs` "open network includes name resolution…" (open: socket allowed; filtered and read-only: not) | allowance line replaced by `[]`: FAILED "/private/var/run/mDNSResponder: open mode must resolve names" | **Proven.** Landstrip 0.23.1 alone with `allowNetwork:true`: `curl https://example.com` → `Could not resolve host`. With `allowUnixSockets:["/private/var/run/mDNSResponder"]` → `200`. With `macos.allowMachLookup:["com.apple.dnssd.service"]` it still fails (probe `target/agy6/a1/probe.sh`). Landstrip has no DNS option of its own. Fix: `NAME_RESOLUTION_SOCKETS` (per platform; macOS the mDNSResponder socket) goes with `allowNetwork` only. Filtered mode leaves it out, because the proxy resolves and a lookup it never sees would get past it. The compiled policy then gave `200` (`probe5.sh`). |
+| A3 | `62747fc2` | `policy/discover-walk.test.mjs`: "A3: a home walk cut by its timeout is stored partial…", "A3: the home walk never opens a repository's object store or build output", "A3: the first compile does not wait out the home walk…" | HEAD's `discover.ts`/`core.ts`/`sandbox.ts` swapped in: all 3 FAILED | fixed: (1) `listMatching` reports a timeout cut (`onIncomplete`), and the index is stored `partial: true`, which is never fresh and is redone next compile. (2) The first compile waits `FIRST_INDEX_WAIT_MS` (3 s), not the whole walk. While the index is missing or partial, the home's sensitive anywhere patterns are denied by glob in the profile (`sensitiveGlobs`, e.g. `<home>/**/.env`; Landstrip accepts them). (3) `HOME_CACHES.trees` prunes `.git/objects`, `.git/lfs`, `target/{debug,release}` (also per target triple) and `DerivedData`. A `target/` that is not build output is still walked. Not done: a chip state saying "indexing…" (the first wait is now ≤ 3 s). |
+| A6 | `96bcb8cc` | `agy-driver/driver.test.mjs` "A6: the 3-minute cap is told up front…" | new text; at HEAD bash's `tools/list` description had no cap line (the assertion's own diff) | fixed: `tool-kinds.ts` `AGY_MCP_CALL_CAP_MS` is the one place of the number. `AGY_CAP_NOTES` (table: `bash`, `subagent`) is appended to those descriptions over `tools/list`, and the prompt note's bash part carries it. `subagents.ts` and `driver.ts` cite the constant. |
+| A7 | — | — | — | **not changed (decision below).** The rows the brief asked for contradict `protocol/vectors/agy-acp-v1.json`, which `agy-tools.test.mjs` checks the table against. It records `code_search` as "searches remote (Piper) code, not the workspace" and `read_terminal` as "what it reads is not known", both `ask`. A local-grep row for `code_search` would let a query leave the machine as an ordinary read. Editing that vector is outside 3a's files. |
+| A9 | `df4d8a61` | `agy-driver/driver.test.mjs` "A9: after the owner's Stop, the next prompt tells agy the stopped request is cancelled (once)…" | `stoppedByOwner = true` disabled: FAILED "the note in a part of its own, ahead of the owner's words" | fixed: `interrupt()` marks the stop. The next `session/prompt` (a send or a delivered message) carries `STOPPED_NOTE` as a text part of its own ahead of the owner's words, once. The owner's text and the conversation record are unchanged. |
+| A10 | `5bc7dcf3` | `agy-driver/mapper.test.mjs` "A10: two queued steers: each boundary before its own answer…"; updated result expectations in "agy turns: the steer's text…" and driver "steering: a send mid-turn…" | HEAD's `mapper.ts` swapped in: FAILED with both `steered` lines before the first answer (the audit's symptom) | fixed: the oldest waiting steer crosses at a model call's first output, and only one per call. The next one waits for the following call, which is where agy reads its next queued prompt. Each Steered boundary also starts a new paragraph in the turn's `done.result`. **Assumption to check live:** that agy answers two queued steers in two model calls. If it answers both in one call, the second Steered falls at the turn's end (no worse than before). |
+| A11 | `de1c84bd` | `agy-driver/driver.test.mjs` "A11: with no reviewing model set up, agy's judge says so…"; `extensions/cypher-permissions-fixes-2026-12.test.mjs` "item 3 …" (new A11 lines) | at HEAD agy's judge returned `undefined` (so cause `error`), and the policy case failed `calls === 1` (it retried) | **Root cause:** `agy-driver/runtime.ts` `judge` returned nothing when no judge model was configured, and `reviewOnce` read that as "the reviewing model returned an error". It now throws `NO_REVIEWING_MODEL`, which the existing `NO_MODEL_FAILURE` maps to cause `none`. The card text `unavailable:none` already exists in `policy/card.ts`, so **no client change**. A missing model is no longer retried. Health keeps only the existing Settings hint ("No working reviewing model… Choose one under Reviewing model"). It is not a pause and not counted as a failure. |
+| A12 | `c49c8538` | `agy-driver/driver.test.mjs` "real policy, Standard: a write outside the project asks…" (now `"Antigravity · Gemini 4 Hydrogen"`) | at HEAD the card read `Antigravity` (start config without a model) or the raw id | fixed: the driver keeps the names from `session/new`'s model option (agy's own list) and the session's current model. **Needs client/engine:** the message footer's raw id (`claude-fable-5-2`, `gemini-4-hydrogen`) is not the driver's; its `sessionStarted.model` stays the id. |
+| A14a | `5e3598d6` | `agy-driver/mapper.test.mjs` "A14a: Cypher's subagent called without async is a background run in the chip's input…" | at HEAD the chip input had no `async` (assertion fails) | fixed driver side: `AGY_CYPHER_INPUT_DEFAULTS` (`subagent: {async: true}`, also what `subagents.ts` `backgroundByDefault` reads). It is merged into the chip input of `mcp_cypher_subagent` and of the lazy `call_mcp_tool` form. An explicit `async: false` stays. 3b's client side ("Started" for a returned call whose `async` is true) then applies. agy's own `invoke_subagent` stays denied. |
+| A19 | `96bcb8cc` | `agy-driver/driver.test.mjs` "A19: the subagent pointer says image generation is not turned off…"; updated schedule tests | new text | fixed: `AGY_POINTERS.subagent` says only agy's subagents are off, that images come from `generate_image` when the model offers it, and that the model should not claim Cypher turned image generation off. `schedule` (non-workspace chat) names "Cypher's Routines feature" and says what to pass to it. |
+| A21b | `96bcb8cc` | "A21: every hook deny reads as Cypher's decision…"; the deny-reason asserts in driver tests and hook vectors now expect the framed reason | new text | fixed in one place, the driver's `hook()`. Every deny it returns is framed by `agyDenyReason` ("Cypher's permission check (not an error): … say it was not allowed (or that they declined it), not that a hook blocked it"), since agy itself prefixes "tool call denied by pre-tool hook:". The mapper unwraps it (`agyDenyUnwrap`), so the owner's chip shows the plain reason. The vectors keep agy's recorded reasons; the tests frame them. |
+
+### Gates (HEAD `7c549384`)
+
+| gate | result |
+|---|---|
+| `env -i HOME=$HOME PATH=$HOME/.local/node-v24.19.0/bin:… npm test` (no install) | 850 tests, 849 pass, 0 fail, 1 skipped (start: 838/0/1) |
+| staged: all 17 `test:staged` suites + `agy-driver/driver.staged` + `agy-driver/bash.staged`, against `target/agy6/stage` re-overlaid with HEAD's Runtime files (`target/agy6/reoverlay.sh`, copy only; `cmp` clean) | 70 tests, 70 pass, 0 fail (outside the sandbox: Seatbelt can't nest) |
+| `python3 scripts/tests/check-doc-links.py` | verified |
+| live, instance `agy-round6`, new chat "agy6 3a live" (1 agy turn, Gemini 4 Hydrogen): Cypher bash, **no** escalation, `date > <scratchpad>/outside/stamp-3a.txt; curl … https://example.com` | the write beside the project succeeded in the sandbox (`stamp-3a.txt`, 12:54 UTC) and curl by name returned `200`. `permissions.compile` took 0.18 s (index already present). |
+
+Not run live: an **escalated** redirect line (A1 part 1) that should now show the escalation card, the A3 first compile on a
+fresh engine dir, A9/A10/A11/A12/A14a/A19/A21b in the UI. The instance's UI and engine were not restarted. Only new agy
+chats use the re-overlaid driver. Helper scripts and probes are in `target/agy6/` (`staged.sh`, `reoverlay.sh`, `a1/`).
+
+### Where the brief was wrong
+
+- **A7 "`code_search` decided like Pi's grep on its search path":** the repo's own agy vector (`agy-acp-v1.json`) records
+  `code_search` as a search of remote (Piper) code, not the workspace. A local read would be the wrong rule.
+- **A2 "check Landstrip 0.23's own option for this":** it has none. `macos.allowMachLookup` of `com.apple.dnssd.service`
+  does not help. Only the Unix socket does.
+- **A1 "a deny the profile emits that the policy's own write check doesn't know":** the policy did know the paths. Landstrip
+  0.23 changed what a deny *pattern* means (a subtree, not one entry), and Cypher's anchor patterns predate that.
+- **A11 "when the judge call throws for lack of a model":** it did not throw. It returned nothing, which was read as an error.
+- **A14a "make the start result say it started":** the clients read the call's `async` input, not the result (3b's client
+  rule), so the driver now fills the input.
+
+### Decisions for the owner
+
+1. **A7:** `code_search` keeps asking on every call (it sends queries off the machine), or it becomes a tool-gate row
+   like `search_web` (asked once per chat, then remembered). `read_terminal`: deny with the shell pointer.
+   Both need `agy-acp-v1.json`'s `policy` words changed with the rows. Recommendation: `read_terminal` → deny now;
+   `code_search` → tool gate as a web tool. The fallback for unknown agy tools stays "ask every call" (not changed: loosening
+   it is not clearly reversible).
+2. **A3 trade-off:** while the first home index is missing or partial, an excepted name (`.env.example`) anywhere in the home
+   is denied to bash too. A sensitive-read grant on a home file also waits for the index. This fails closed, for at most one
+   walk. Accept, or make the first compile wait longer.
+3. **A1 Linux:** the nested-root folding was proven on macOS only. Recommendation: add the staged "nested write roots" test to
+   a Linux CI run before release.
+
+### What step 4 must re-check live
+
+- A1: an agy (and a Claude) chat asked to **escalate** `date > /private/tmp/<x>` shows the escalation card, and nothing runs
+  outside unasked. A plain `date > <beside the project>` runs in the sandbox (seen).
+- A2: `curl https://example.com` in Cypher bash on Pi, Claude and agy (seen on agy).
+- A3: a fresh engine dir's first bash call returns in a few seconds, and `home-index.json` gets `"partial": true` if its walk
+  is cut.
+- A9: Stop a long agy answer, send something else: agy does not finish the stopped one.
+- A10: two quick steers on agy: each Steered bubble sits before its own answer (and check whether agy really answers in two
+  model calls).
+- A11/A12: an agy card with no judge model says "no working reviewing model is configured", "Requested by: Antigravity ·
+  Gemini 4 Hydrogen".
+- A14a: an agy background subagent's chip reads "Started" (with 3b's client side).
+- A19/A21b: the model's wording after a denied image subagent, a schedule request, and a Deny.
