@@ -335,6 +335,9 @@ CYPHER_PI_RUNTIME_STAGE="$STAGE" \
 "$STAGE/bin/node" --test "$SPEC/agy-driver/mapper.test.mjs" "$SPEC/agy-driver/driver.test.mjs"
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/agy-driver/driver.staged.test.mjs"
+# agy's runtime module imports the bundled Pi: what it offers a run, and its judge (N5, A11).
+CYPHER_PI_RUNTIME_STAGE="$STAGE" \
+  "$STAGE/bin/node" --test "$SPEC/agy-driver/runtime.staged.test.mjs"
 # Subagents on a Claude chat (§15.16): the commands the host lists answered as Pi answers
 # them, /orchestrate from the next message, the messaging channel with a Pi and a Claude child.
 "$STAGE/bin/node" --test "$SPEC/claude-driver/subagents.test.mjs"

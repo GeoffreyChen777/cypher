@@ -1332,18 +1332,6 @@ for (const [label, env, why] of [
   });
 }
 
-test("N5: the agy runtime's Cypher tools are request_permission, the goal tools, subagent and its messaging tools (+ the app's bot and memory tools); a child run gets the messaging channel only", async () => {
-  const { agyTools } = await import("./runtime.ts");
-  const config = { cwd: scratch };
-  const fakeDriver = { deliver: () => true, chatHost: undefined };
-  const parent = agySubagents({ agentDirs: () => [], write: () => {}, env: { CYPHER_CHAT_ID: "p" }, connect: subagentEngine().connect, messageRoot: join(scratch, "n5-list") });
-  const names = (await agyTools(config, fakeDriver, parent)).map((tool) => tool.name);
-  parent.closed();
-  for (const name of ["request_permission", "goal_complete", "goal_blocked", "goal_wait", "subagent"]) assert.ok(names.includes(name), `${name} in ${names.join(",")}`);
-  const child = agySubagents({ agentDirs: () => [], write: () => {}, env: { CYPHER_CHAT_ID: "c", PI_SUBAGENT_ROLE: "child" } });
-  const childNames = (await agyTools(config, fakeDriver, child)).map((tool) => tool.name);
-  assert.ok(!childNames.includes("subagent"), childNames.join(","));
-});
 
 
 // --- agy-fixes-3 (2026-12-11): child profiles, schedule → routines, agy's commands, call_mcp_tool ----------
@@ -1496,12 +1484,4 @@ test("A9: after the owner's Stop, the next prompt tells agy the stopped request 
   assert.deepEqual(prompts[2].map((part) => part.text), ["say again"], "said once");
   assert.equal(h.events("done")[1].result, "back", "the owner's message is answered");
   await h.close();
-});
-
-test("A11: with no reviewing model set up, agy's judge says so (the policy's `none`), never a silent nothing read as an error", async () => {
-  const { judge, NO_REVIEWING_MODEL } = await import("./runtime.ts");
-  const signal = new AbortController().signal;
-  await assert.rejects(judge("/nonexistent", () => scratch, () => undefined)("s", "p", signal), (error) => error.message === NO_REVIEWING_MODEL);
-  await assert.rejects(judge("/nonexistent", () => scratch, () => "gemini-4-hydrogen")("s", "p", signal), /No reviewing model is set up .*not a provider\/model id/);
-  assert.match(NO_REVIEWING_MODEL, /no (reviewing )?model/i, "core.ts NO_MODEL_FAILURE reads it as cause none");
 });
