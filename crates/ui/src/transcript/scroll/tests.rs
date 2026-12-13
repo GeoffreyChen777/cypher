@@ -526,3 +526,85 @@ fn a_reply_that_lands_past_the_measured_window_releases_the_hold(cx: &mut gpui::
         wheel_down_to_the_end(&mut rig);
     }
 }
+
+impl Rig {
+    /// Rows whose bounds overlap the part of the viewport above the bottom
+    /// clearance (what the composer and its card leave visible).
+    fn visible_above_clearance(&mut self, clearance: f32) -> Vec<String> {
+        self.transcript.read_with(&self.visual, |t, _| {
+            let vp = t.list.viewport_bounds();
+            let top = f32::from(vp.top());
+            let bottom = f32::from(vp.bottom()) - clearance;
+            (0..t.rows.len())
+                .filter(|&ix| {
+                    t.list.bounds_for_item(ix).is_some_and(|b| {
+                        f32::from(b.bottom()) > top + 1.0 && f32::from(b.top()) < bottom - 1.0
+                    })
+                })
+                .map(|ix| t.rows[ix].id.to_string())
+                .collect()
+        })
+    }
+}
+
+/// Audit A20 probe: a pending card (a tall bottom clearance) arriving while
+/// the own-send hold owns the view must leave the prompt (or history) above
+/// it, never only the reservation's empty runway.
+#[gpui::test]
+fn a_tall_card_under_a_held_prompt_leaves_the_history_visible(cx: &mut gpui::TestAppContext) {
+    for (land_first, clearance) in [(true, 420.0), (false, 420.0), (true, 520.0), (false, 520.0)] {
+        let mut entries = history(6);
+        let mut rig = Rig::new(cx, entries.clone());
+        rig.own_send(&mut entries, "sent");
+        if land_first {
+            rig.land_hold();
+        } else {
+            rig.frames(1);
+        }
+        rig.transcript.update(&mut rig.visual, |t, cx| {
+            t.set_bottom_clearance(clearance, cx)
+        });
+        rig.frames(40);
+        let visible = rig.visible_above_clearance(clearance);
+        assert!(
+            !visible.is_empty(),
+            "blank above a {clearance}px card (landed first: {land_first})"
+        );
+    }
+}
+
+/// Audit A20 probe, the audit's own shape: a short chat (one earlier turn)
+/// the view switches to, a send, then the card.
+#[gpui::test]
+fn a_tall_card_after_switching_to_a_short_chat_leaves_the_prompt_visible(
+    cx: &mut gpui::TestAppContext,
+) {
+    // 520 px of a 600 px window leaves 80 px: there the view shows the
+    // earlier turn rather than the prompt (not blank; noted in the audit
+    // report, A20), so it is not pinned here.
+    for clearance in [300.0, 420.0] {
+        let mut rig = Rig::new(cx, history(8));
+        let mut entries = history(1);
+        rig.state.update(&mut rig.visual, |s, cx| {
+            s.selected_chat = Some("other".into());
+            s.set_transcript(entries.clone());
+            cx.notify();
+        });
+        rig.frames(3);
+        entries.push(user("sent"));
+        rig.set(entries.clone());
+        rig.transcript.update(&mut rig.visual, |t, cx| {
+            t.on_own_send("other".into(), "sent".into(), cx)
+        });
+        rig.frames(2);
+        rig.transcript.update(&mut rig.visual, |t, cx| {
+            t.set_bottom_clearance(clearance, cx)
+        });
+        rig.frames(40);
+        let visible = rig.visible_above_clearance(clearance);
+        assert!(
+            visible.iter().any(|id| id.starts_with("sent")),
+            "the prompt is not above a {clearance}px card: visible {visible:?}"
+        );
+    }
+}
