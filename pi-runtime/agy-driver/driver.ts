@@ -139,6 +139,10 @@ export function toolSplitNote(offered: readonly string[]): string {
   return `In Cypher: ${parts.join("; ")}. ${pointerText(AGY_POINTERS.schedule, offered)}`;
 }
 
+/** Ahead of the first prompt after the owner's Stop: agy keeps the stopped prompt in its history, unanswered. */
+export const STOPPED_NOTE =
+  "(Cypher: the user stopped your previous reply. That request is cancelled: do not continue, finish or answer it unless the message below asks for it again. Answer only the message below.)";
+
 /** Why an agy chat does not start where Cypher's policy cannot enforce (permission control off, or no sandbox). */
 export const UNENFORCED =
   "Antigravity chats need Cypher's permission control, which is off or cannot sandbox on this device: Cypher decides every Antigravity tool call. Turn it on in Settings → Permissions.";
@@ -240,6 +244,8 @@ export class Driver {
    * agy marked the call failed while it ran, the turn ended, or the owner interrupted.
    */
   private runningCalls = new Map<string, AbortController>();
+  /** The owner stopped a turn: the next prompt tells agy not to go back to it (STOPPED_NOTE). */
+  private stoppedByOwner = false;
   private budget: ReturnType<typeof hookBudget> | undefined;
   private asks = new Map<string, { resolve: (labels: string[] | undefined) => void }>();
   private askSeq = 0;
@@ -916,6 +922,13 @@ export class Driver {
   private prompt(text: string, attachments: string[], compact: boolean): void {
     this.conversation.push({ type: "message", message: { role: "user", content: text } });
     const prompt: any[] = [{ type: "text", text }];
+    // agy keeps a cancelled prompt in its history with no reply, and answered it first at the next
+    // send (audit A9: a stopped 400-word story written out before the new request). The next prompt
+    // says so, in a part of its own ahead of the owner's words, as Pi and Claude leave a stop alone.
+    if (this.stoppedByOwner && !compact) {
+      this.stoppedByOwner = false;
+      prompt.unshift({ type: "text", text: `${STOPPED_NOTE}\n\n` });
+    }
     for (const path of attachments) {
       const mimeType = IMAGE_TYPES[extname(path).toLowerCase()];
       if (!mimeType) continue;
@@ -971,6 +984,7 @@ export class Driver {
     // The running bash calls' groups; background jobs (`cmd &`) stay until the driver closes (§6.3).
     this.groupsMade?.reapRunning();
     if (!this.mapper?.turnOpen || this.interruptTimer) return;
+    this.stoppedByOwner = true;
     if (this.sessionId) this.acp?.notify("session/cancel", { sessionId: this.sessionId });
     // agy answers a cancel in ~0.5 s; one that hangs is stopped (SIGTERM, then SIGKILL) and resumed on the next send.
     this.interruptTimer = setTimeout(() => {

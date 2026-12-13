@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { PassThrough } from "node:stream";
 import { AcpClient } from "./acp-client.ts";
 import { agySubagents } from "./subagents.ts";
-import { Driver, MIN_PLUGIN_VERSION, pluginState, thoughtLevel, acpServers, hookBudget, toolSplitNote, UNENFORCED } from "./driver.ts";
+import { Driver, MIN_PLUGIN_VERSION, pluginState, thoughtLevel, acpServers, hookBudget, STOPPED_NOTE, toolSplitNote, UNENFORCED } from "./driver.ts";
 import { AGY_POINTERS, AGY_POLICY_TOOLS, SUBAGENT_DENIAL, pointerText } from "./policy-host.ts";
 import { AGY_CAP_NOTES, AGY_DENY_FRAME, AGY_MCP_CALL_CAP_MS, agyDenyReason, agyDenyUnwrap } from "./tool-kinds.ts";
 import { chatPermissions } from "../claude-driver/claude-host.ts";
@@ -1429,4 +1429,25 @@ test("A19: the subagent pointer says image generation is not turned off; the sch
   assert.match(AGY_POINTERS.subagent, /not that Cypher turned image generation off/);
   assert.match(AGY_POINTERS.subagent, /generate_image/);
   assert.match(pointerText(AGY_POINTERS.schedule, ["bash"]), /Cypher's Routines feature/);
+});
+
+test("A9: after the owner's Stop, the next prompt tells agy the stopped request is cancelled (once); without a Stop, nothing", async () => {
+  const h = harness();
+  await h.start();
+  await h.send("slow");
+  await h.until(() => h.acp().some((entry) => entry.prompt), "prompt reached agy", 3000).catch(() => {});
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await h.driver.handle({ type: "interrupt" });
+  await h.done();
+  await h.send("say back");
+  await h.done(2);
+  await h.send("say again");
+  await h.done(3);
+  const prompts = h.acp().filter((entry) => entry.in?.method === "session/prompt").map((entry) => entry.in.params.prompt);
+  assert.equal(prompts.length, 3);
+  assert.equal(prompts[0].length, 1, "the first prompt carries the owner's words only");
+  assert.deepEqual(prompts[1].map((part) => part.text), [`${STOPPED_NOTE}\n\n`, "say back"], "the note in a part of its own, ahead of the owner's words");
+  assert.deepEqual(prompts[2].map((part) => part.text), ["say again"], "said once");
+  assert.equal(h.events("done")[1].result, "back", "the owner's message is answered");
+  await h.close();
 });
