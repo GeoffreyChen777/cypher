@@ -220,7 +220,8 @@ impl Render for SystemPromptControl {
                             .text_color(theme.text_muted)
                             .child(
                                 "Pi appends this to every chat\u{2019}s system prompt on this device, \
-                                 on every model. On Claude it follows Claude Code\u{2019}s own prompt. \
+                                 on every model. On Claude it follows Claude Code\u{2019}s own prompt, \
+                                 and on Antigravity agy\u{2019}s own, from the chat\u{2019}s start. \
                                  Subagents with a prompt of their own use theirs instead.",
                             ),
                     )

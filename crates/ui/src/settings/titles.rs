@@ -447,7 +447,9 @@ impl Render for TitlesPage {
                                             .debug_selector(|| "title-agy-unserved".into())
                                             .mt(px(4.0))
                                             .text_size(px(11.0))
-                                            .text_color(theme.warning_muted)
+                                            // Neutral ink: a note, not an alarm
+                                            // (owner's rule; round 6 N6).
+                                            .text_color(theme.text_muted)
                                             .child(hint)
                                     }))
                                     .when(missing, |el| {
