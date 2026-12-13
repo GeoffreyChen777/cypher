@@ -1643,6 +1643,7 @@ async fn boot_recovery_resolves_dead_mirrors_and_keeps_own_questions() {
             request_id: "mirror-1".into(),
             asked_at: 1,
             permission: None,
+            tone: None,
             asked_by: Some("planner".into()),
             from_chat_id: Some("gone-child".into()),
             goal: None,

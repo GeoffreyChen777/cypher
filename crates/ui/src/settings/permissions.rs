@@ -1160,11 +1160,7 @@ impl PermissionsPage {
             };
             let mut notes = String::new();
             if let Some(project) = &rule.project {
-                let name = project
-                    .rsplit('/')
-                    .find(|part| !part.is_empty())
-                    .unwrap_or(project);
-                notes.push_str(&format!(" · in {name}"));
+                notes.push_str(&format!(" · in {}", project_place(project)));
             }
             if !rule.env.is_empty() {
                 notes.push_str(&format!(" · with {}", rule.env.join(", ")));
@@ -1265,13 +1261,7 @@ impl PermissionsPage {
                 ),
             };
             let detail = match &rule.project {
-                Some(project) => {
-                    let name = project
-                        .rsplit('/')
-                        .find(|part| !part.is_empty())
-                        .unwrap_or(project);
-                    format!("{detail} · in {name}")
-                }
+                Some(project) => format!("{detail} · in {}", project_place(project)),
                 None => detail,
             };
             let target = rule.clone();
@@ -1420,6 +1410,21 @@ impl Render for PermissionsPage {
     }
 }
 
+/// Where a rule kept for a project applies, as its row names it: the
+/// project folder's name, or "a Quick chat" for a quick chat's scratch
+/// folder, whose own name is only the chat's id (the policy's option read
+/// "Always in this chat"; protocol/vectors/scratch-folder-v1.json).
+fn project_place(project: &str) -> String {
+    if cypher_proto::scratch::scratch_chat_id(project).is_some() {
+        return "a Quick chat".into();
+    }
+    project
+        .rsplit('/')
+        .find(|part| !part.is_empty())
+        .unwrap_or(project)
+        .to_owned()
+}
+
 /// A command pattern as the extension shows it: `**` reads as `…`.
 fn command_pattern_text(pattern: &[String]) -> String {
     pattern
@@ -1451,6 +1456,22 @@ mod tests {
         assert_eq!(
             command_pattern_text(&words(&["ssh", "web", "uptime -p"])),
             "ssh web \"uptime -p\""
+        );
+    }
+
+    #[test]
+    fn a_rule_kept_in_a_quick_chat_names_the_chat_not_its_id() {
+        assert_eq!(
+            project_place(
+                "/private/var/folders/x1/T/cypher-scratch/493bfeab-0d04-43d1-b6b0-3eb7dae1cac0"
+            ),
+            "a Quick chat"
+        );
+        assert_eq!(project_place("/Users/me/src/cypher/"), "cypher");
+        assert_eq!(
+            project_place("/Users/me/src/493bfeab-0d04-43d1-b6b0-3eb7dae1cac0"),
+            "493bfeab-0d04-43d1-b6b0-3eb7dae1cac0",
+            "an ordinary folder keeps its name"
         );
     }
 

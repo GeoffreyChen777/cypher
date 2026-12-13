@@ -2143,6 +2143,7 @@ mod tests {
             request_id: format!("{}g1", cypher_proto::GOAL_ASK_PREFIX),
             asked_at: 1,
             permission: None,
+            tone: None,
             asked_by: None,
             from_chat_id: None,
             goal: Some(cypher_proto::GoalAsk {
@@ -2159,6 +2160,7 @@ mod tests {
             request_id: "q1".into(),
             asked_at: 1,
             permission: None,
+            tone: None,
             asked_by: None,
             from_chat_id: None,
             goal: None,

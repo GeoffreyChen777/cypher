@@ -2672,6 +2672,7 @@ mod tests {
                 request_id: format!("r-{chat}"),
                 asked_at: 0,
                 permission: None,
+                tone: None,
                 asked_by: None,
                 from_chat_id: None,
                 goal: None,

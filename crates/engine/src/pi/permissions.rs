@@ -634,6 +634,18 @@ fn object_at<'a>(root: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<Str
     entry.as_object_mut().expect("object")
 }
 
+/// The engine's two writers of the file — [`save`] (Settings) and
+/// [`forget_rules`] (the host's sweep after a chat is deleted, on another
+/// thread) — each read, edit and replace the whole file; one at a time, so
+/// neither writes back a copy that misses the other's change. (The
+/// Runtime's own appends are another process: `editUserConfig`.)
+fn write_lock() -> std::sync::MutexGuard<'static, ()> {
+    static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    WRITE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn read_root(path: &Path) -> (Map<String, Value>, bool) {
     match std::fs::read(path) {
         Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
@@ -660,6 +672,7 @@ pub fn save(
     settings.validate()?;
     std::fs::create_dir_all(&paths.agent_dir).map_err(|err| err.to_string())?;
     let path = settings_path(paths);
+    let _writing = write_lock();
     let (mut root, _) = read_root(&path);
     settings.apply(&mut root);
     let bytes = serde_json::to_vec_pretty(&Value::Object(root)).map_err(|err| err.to_string())?;
@@ -667,6 +680,176 @@ pub fn save(
     write_private(&temporary, &bytes)?;
     std::fs::rename(&temporary, &path).map_err(|err| err.to_string())?;
     Ok(load(paths))
+}
+
+/// The file's lists whose entries can be kept for one project (their
+/// `project`: the repository, else the working directory, as the Runtime's
+/// `projectIdentity` names it) — what "Always in <project>" writes
+/// (`pi-runtime/policy/config.ts` `appendRule` / `appendCommandRule`). The
+/// lists [`forget_rules`] prunes.
+const PROJECT_KEYED: &[&str] = &["rules", "commands"];
+
+/// The permission system's own directory in the agent directory, and its
+/// files that belong to one chat: `<dir>/<chat file name><ext>`
+/// (`protocol/vectors/permission-chat-files-v1.json`; written by the
+/// Runtime's `ledgerFile`, `taintFile`, `denialsFile`, `levelFile`).
+const CHAT_FILES_ROOT: &str = "cypher-permissions";
+const CHAT_FILES: &[(&str, &str)] = &[
+    ("ledger", ".jsonl"),
+    ("taint", ".jsonl"),
+    ("denials", ".jsonl"),
+    ("levels", ".json"),
+];
+
+/// A chat id as the Runtime names its files: every UTF-16 unit outside ASCII
+/// letters, digits, `.`, `_` and `-` becomes `_` (JavaScript's
+/// `chatId.replace(/[^A-Za-z0-9._-]/g, "_")`).
+fn chat_file_name(chat_id: &str) -> String {
+    let mut out = String::with_capacity(chat_id.len());
+    for c in chat_id.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+            out.push(c);
+        } else {
+            out.extend(std::iter::repeat_n('_', c.len_utf16()));
+        }
+    }
+    out
+}
+
+/// Every per-chat permission file `chat_id` can have on this device.
+pub fn chat_files(paths: &PiRuntimePaths, chat_id: &str) -> Vec<PathBuf> {
+    let name = chat_file_name(chat_id);
+    CHAT_FILES
+        .iter()
+        .map(|(dir, ext)| {
+            paths
+                .agent_dir
+                .join(CHAT_FILES_ROOT)
+                .join(dir)
+                .join(format!("{name}{ext}"))
+        })
+        .collect()
+}
+
+/// The chats something of which [`forget_chat`] would remove on this device:
+/// the names of the per-chat files (a chat id as it is, for the ids the
+/// engine mints — the name rule changes no character of them) and the
+/// chats whose Quick-chat folder keys a lasting rule. Read once when the host
+/// starts, to clean up after chats deleted while it was not watching.
+pub fn chats_with_traces(paths: &PiRuntimePaths) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let root = paths.agent_dir.join(CHAT_FILES_ROOT);
+    for (dir, ext) in CHAT_FILES {
+        let Ok(entries) = std::fs::read_dir(root.join(dir)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if let Some(id) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_suffix(ext))
+                .filter(|id| !id.is_empty())
+            {
+                out.insert(id.to_string());
+            }
+        }
+    }
+    let (root, unreadable) = read_root(&settings_path(paths));
+    if !unreadable {
+        for key in PROJECT_KEYED {
+            if let Some(Value::Array(list)) = root.get(*key) {
+                out.extend(list.iter().filter_map(|entry| {
+                    entry
+                        .get("project")
+                        .and_then(Value::as_str)
+                        .and_then(cypher_proto::scratch::scratch_chat_id)
+                        .map(str::to_string)
+                }));
+            }
+        }
+    }
+    out
+}
+
+/// What [`forget_chat`] removed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Forgotten {
+    /// Lasting rules ("Always in this chat").
+    pub rules: usize,
+    /// Per-chat files (provenance ledger, taint, denials, level).
+    pub files: usize,
+}
+
+/// A deleted chat's permission traces on this device go with it (owner,
+/// 12 Dec; run by the host's watch on its chat rows, [`crate::pi::forget`]):
+/// its per-chat files ([`chat_files`]), and its lasting rules
+/// ([`forget_rules`]). A chat that never ran here has none. Everything else
+/// stays. Both parts are tried; the first error is returned after both.
+pub fn forget_chat(paths: &PiRuntimePaths, chat_id: &str) -> Result<Forgotten, String> {
+    let rules = forget_rules(paths, chat_id);
+    let mut files = 0;
+    let mut failed = None;
+    for path in chat_files(paths, chat_id) {
+        match std::fs::remove_file(&path) {
+            Ok(()) => files += 1,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                failed.get_or_insert_with(|| format!("{}: {err}", path.display()));
+            }
+        }
+    }
+    let rules = rules?;
+    match failed {
+        Some(err) => Err(err),
+        None => Ok(Forgotten { rules, files }),
+    }
+}
+
+/// A deleted Quick chat's lasting rules: every entry of the
+/// [`PROJECT_KEYED`] lists whose project is `chat_id`'s own Quick-chat
+/// folder (`…/cypher-scratch/<chat id>`, by the shared rule
+/// [`cypher_proto::scratch::scratch_chat_id`],
+/// `protocol/vectors/scratch-folder-v1.json`) — "Always in this chat". Rules
+/// of other chats, of real projects and of every project stay, as does
+/// everything else in the file; a chat that is no Quick chat owns no such
+/// folder, so nothing of it matches. Returns how many entries went; with none,
+/// nothing is written. An unreadable file is left alone.
+fn forget_rules(paths: &PiRuntimePaths, chat_id: &str) -> Result<usize, String> {
+    let path = settings_path(paths);
+    let _writing = write_lock();
+    let (mut root, unreadable) = read_root(&path);
+    if unreadable {
+        return Ok(0);
+    }
+    let gone = forget_chat_in(&mut root, chat_id);
+    if gone == 0 {
+        return Ok(0);
+    }
+    let bytes = serde_json::to_vec_pretty(&Value::Object(root)).map_err(|err| err.to_string())?;
+    let temporary = path.with_extension("json.forget.tmp");
+    write_private(&temporary, &bytes)?;
+    std::fs::rename(&temporary, &path).map_err(|err| err.to_string())?;
+    Ok(gone)
+}
+
+/// [`forget_rules`] on the file's root object.
+fn forget_chat_in(root: &mut Map<String, Value>, chat_id: &str) -> usize {
+    let owned = |entry: &Value| {
+        entry
+            .get("project")
+            .and_then(Value::as_str)
+            .and_then(cypher_proto::scratch::scratch_chat_id)
+            == Some(chat_id)
+    };
+    let mut gone = 0;
+    for key in PROJECT_KEYED {
+        if let Some(Value::Array(list)) = root.get_mut(*key) {
+            let before = list.len();
+            list.retain(|entry| !owned(entry));
+            gone += before - list.len();
+        }
+    }
+    gone
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -867,6 +1050,273 @@ mod tests {
             package_dir: dir.join("pi-runtime/current/pi"),
             agent_dir: dir.join("pi-runtime/agent"),
         }
+    }
+
+    /// Owner's answer, 12 Dec (permission-card-3b): deleting a Quick chat
+    /// deletes its "Always in this chat" rules; nothing else goes.
+    #[test]
+    fn a_deleted_quick_chat_takes_its_lasting_rules_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        std::fs::create_dir_all(&paths.agent_dir).unwrap();
+        let scratch = |id: &str| format!("/private/var/folders/x/T/cypher-scratch/{id}");
+        let file = serde_json::json!({
+            "enabled": true,
+            "custom": { "kept": 1 },
+            "rules": [
+                { "capability": "write", "path": "/tmp/a", "createdAt": "t", "project": scratch("chat-gone") },
+                { "capability": "write", "path": "/tmp/b", "createdAt": "t", "project": scratch("chat-other") },
+                { "capability": "read", "path": "/tmp/c", "createdAt": "t" },
+                { "capability": "read", "path": "/tmp/d", "createdAt": "t", "project": "/Users/me/chat-gone" },
+                { "capability": "read", "path": "/tmp/e", "createdAt": "t", "project": format!("{}/sub", scratch("chat-gone")) }
+            ],
+            "commands": [
+                { "match": ["git", "commit", "**"], "decision": "allow", "project": scratch("chat-gone") },
+                { "match": ["npm", "install"], "decision": "allow", "project": scratch("chat-other") },
+                { "match": ["make"], "decision": "allow" }
+            ]
+        });
+        std::fs::write(settings_path(&paths), file.to_string()).unwrap();
+
+        assert_eq!(forget_rules(&paths, "chat-gone").unwrap(), 2);
+        let root: Value =
+            serde_json::from_slice(&std::fs::read(settings_path(&paths)).unwrap()).unwrap();
+        let kept = |key: &str, field: &str| -> Vec<String> {
+            root[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry[field].to_string())
+                .collect()
+        };
+        assert_eq!(
+            kept("rules", "path"),
+            [r#""/tmp/b""#, r#""/tmp/c""#, r#""/tmp/d""#, r#""/tmp/e""#],
+            "another chat's, a global, a same-named real project and a folder under it stay"
+        );
+        assert_eq!(
+            kept("commands", "match"),
+            [r#"["npm","install"]"#, r#"["make"]"#]
+        );
+        assert_eq!(root["custom"]["kept"], 1, "the rest of the file as written");
+        assert_eq!(root["enabled"], true);
+        // The settings view reads the same rules.
+        assert_eq!(load(&paths).settings.rules.len(), 4);
+
+        // Again, or for a chat with none: nothing to do, nothing written.
+        let stamp = std::fs::metadata(settings_path(&paths))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(forget_rules(&paths, "chat-gone").unwrap(), 0);
+        assert_eq!(forget_rules(&paths, "chat-none").unwrap(), 0);
+        assert_eq!(
+            std::fs::metadata(settings_path(&paths))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            stamp
+        );
+        // A missing or unreadable file is left alone.
+        std::fs::write(settings_path(&paths), "{ not json").unwrap();
+        assert_eq!(forget_rules(&paths, "chat-other").unwrap(), 0);
+        assert_eq!(
+            std::fs::read_to_string(settings_path(&paths)).unwrap(),
+            "{ not json"
+        );
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(
+            forget_rules(&paths_of(empty.path()), "chat-other").unwrap(),
+            0
+        );
+    }
+
+    fn paths_of(dir: &Path) -> PiRuntimePaths {
+        paths(dir)
+    }
+
+    /// The per-chat files' places and the name rule are the Runtime's
+    /// (`protocol/vectors/permission-chat-files-v1.json`, pinned on the
+    /// Runtime's side by `pi-runtime/policy/chat-files.test.mjs`).
+    #[test]
+    fn chat_files_follow_the_shared_table() {
+        let table: Value = serde_json::from_str(include_str!(
+            "../../../../protocol/vectors/permission-chat-files-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(table["root"], CHAT_FILES_ROOT);
+        let files: Vec<(String, String)> = table["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["dir"].as_str().unwrap().to_string(),
+                    row["ext"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            files,
+            CHAT_FILES
+                .iter()
+                .map(|(d, e)| (d.to_string(), e.to_string()))
+                .collect::<Vec<_>>()
+        );
+        let names = table["names"].as_array().unwrap();
+        assert!(names.len() >= 6);
+        for row in names {
+            let id = row["chatId"].as_str().unwrap();
+            assert_eq!(chat_file_name(id), row["file"].as_str().unwrap(), "{id}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        assert_eq!(
+            chat_files(&paths, "a/b"),
+            [
+                "ledger/a_b.jsonl",
+                "taint/a_b.jsonl",
+                "denials/a_b.jsonl",
+                "levels/a_b.json"
+            ]
+            .map(|rel| paths.agent_dir.join("cypher-permissions").join(rel))
+        );
+    }
+
+    /// Owner's answer, 12 Dec (permission-card-3c): a deleted chat's
+    /// provenance log goes with it, any chat, and its other per-chat
+    /// permission files with it; other chats' files and every lasting rule
+    /// but a Quick chat's own "Always in this chat" stay.
+    #[test]
+    fn a_deleted_chat_takes_its_permission_files_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let root = paths.agent_dir.join("cypher-permissions");
+        let put = |rel: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "{}\n").unwrap();
+        };
+        // The deleted chat (a project chat, no Quick chat) has all four.
+        for rel in [
+            "ledger/chat-gone.jsonl",
+            "taint/chat-gone.jsonl",
+            "denials/chat-gone.jsonl",
+            "levels/chat-gone.json",
+        ] {
+            put(rel);
+        }
+        let others = [
+            "ledger/chat-other.jsonl",
+            "taint/chat-other.jsonl",
+            "levels/chat-other.json",
+            "ledger/chat-gone.jsonl.bak",
+            "ledger/chat-gone-2.jsonl",
+            "levels/chat-gone.jsonl",
+            "grants/chat-gone.jsonl",
+            "judge-health.json",
+            "home-index.json",
+        ];
+        for rel in others {
+            put(rel);
+        }
+        let scratch = |id: &str| format!("/private/var/folders/x/T/cypher-scratch/{id}");
+        std::fs::write(
+            settings_path(&paths),
+            serde_json::json!({
+                "enabled": true,
+                "rules": [
+                    { "capability": "write", "path": "/tmp/a", "createdAt": "t", "project": "/Users/me/src/app" },
+                    { "capability": "write", "path": "/tmp/b", "createdAt": "t", "project": scratch("chat-quick") },
+                    { "capability": "write", "path": "/tmp/c", "createdAt": "t" }
+                ],
+                "commands": [{ "match": ["make"], "decision": "allow", "project": "/Users/me/src/app" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let settings_before = std::fs::read(settings_path(&paths)).unwrap();
+
+        assert_eq!(
+            forget_chat(&paths, "chat-gone").unwrap(),
+            Forgotten { rules: 0, files: 4 }
+        );
+        for (dir, ext) in CHAT_FILES {
+            assert!(!root.join(dir).join(format!("chat-gone{ext}")).exists());
+        }
+        for rel in others {
+            assert!(root.join(rel).exists(), "{rel} stays");
+        }
+        assert_eq!(
+            std::fs::read(settings_path(&paths)).unwrap(),
+            settings_before,
+            "a project chat's lasting rules stay; the file is not rewritten"
+        );
+        // Again: nothing left, nothing to do.
+        assert_eq!(
+            forget_chat(&paths, "chat-gone").unwrap(),
+            Forgotten::default()
+        );
+
+        // A Quick chat: its "Always in this chat" rule and its log go together.
+        put("ledger/chat-quick.jsonl");
+        assert_eq!(
+            forget_chat(&paths, "chat-quick").unwrap(),
+            Forgotten { rules: 1, files: 1 }
+        );
+        assert_eq!(load(&paths).settings.rules.len(), 2);
+        assert!(root.join("ledger/chat-other.jsonl").exists());
+
+        // A per-chat path that is a directory is not a file of ours: kept,
+        // reported, and the rest still removed.
+        put("ledger/chat-odd.jsonl");
+        std::fs::create_dir_all(root.join("levels/chat-odd.json")).unwrap();
+        assert!(forget_chat(&paths, "chat-odd").is_err());
+        assert!(!root.join("ledger/chat-odd.jsonl").exists());
+        assert!(root.join("levels/chat-odd.json").is_dir());
+
+        // No agent directory at all: nothing to do.
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(
+            forget_chat(&paths_of(empty.path()), "chat-gone").unwrap(),
+            Forgotten::default()
+        );
+    }
+
+    #[test]
+    fn the_chats_with_traces_are_the_file_names_and_the_quick_chat_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        assert!(chats_with_traces(&paths).is_empty());
+        let root = paths.agent_dir.join("cypher-permissions");
+        for rel in [
+            "ledger/a.jsonl",
+            "taint/b.jsonl",
+            "denials/c.jsonl",
+            "levels/d.json",
+            "levels/e.jsonl",
+            "grants/f.jsonl",
+            "ledger/.jsonl",
+        ] {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        std::fs::write(
+            settings_path(&paths),
+            serde_json::json!({
+                "commands": [
+                    { "match": ["make"], "decision": "allow", "project": "/tmp/cypher-scratch/q" },
+                    { "match": ["make"], "decision": "allow", "project": "/Users/me/q" }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            chats_with_traces(&paths).into_iter().collect::<Vec<_>>(),
+            ["a", "b", "c", "d", "q"]
+        );
     }
 
     #[test]
@@ -1146,5 +1596,63 @@ mod tests {
         // Older clients: the field is left out when there is nothing to say.
         let json = serde_json::to_value(status(&paths)).unwrap();
         assert!(json.get("reviewer").is_none());
+    }
+
+    /// Settings' save and the sweep's rule pruning run on different threads
+    /// and each rewrite the whole file: neither may write back a copy that
+    /// misses the other's change. Both start together on every round; whatever
+    /// the order, the save's switch and the pruning both land. (Without the
+    /// lock, a pruning that read before the save wrote puts the old switch
+    /// back; this catches that order when it happens, it cannot force it.)
+    #[test]
+    fn save_and_rule_pruning_never_drop_each_others_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        std::fs::create_dir_all(&paths.agent_dir).unwrap();
+        let quick = "/private/var/folders/x/T/cypher-scratch/chat-quick";
+        let project = "/Users/me/src/app";
+        for round in 0..200 {
+            std::fs::write(
+                settings_path(&paths),
+                serde_json::json!({
+                    "enabled": false,
+                    "rules": [
+                        { "capability": "write", "path": "/tmp/q", "createdAt": "t", "project": quick },
+                        { "capability": "write", "path": "/tmp/p", "createdAt": "t", "project": project }
+                    ]
+                })
+                .to_string(),
+            )
+            .unwrap();
+            // What Settings saves: the switch on, the Quick chat's rule
+            // already gone from its view (so either order ends the same).
+            let mut settings = load(&paths).settings;
+            settings.enabled = true;
+            settings
+                .rules
+                .retain(|rule| rule.project.as_deref() != Some(quick));
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let pruning = scope.spawn(|| {
+                    start.wait();
+                    forget_rules(&paths, "chat-quick").unwrap()
+                });
+                start.wait();
+                save(&paths, settings).unwrap();
+                assert!(pruning.join().unwrap() <= 1);
+            });
+            let root: Value =
+                serde_json::from_slice(&std::fs::read(settings_path(&paths)).unwrap()).unwrap();
+            assert_eq!(
+                root["enabled"], true,
+                "round {round}: the save's switch kept"
+            );
+            assert_eq!(
+                root["rules"].as_array().unwrap().len(),
+                1,
+                "round {round}: only the project rule left"
+            );
+            assert_eq!(root["rules"][0]["project"], project);
+        }
     }
 }
