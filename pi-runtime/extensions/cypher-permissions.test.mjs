@@ -21,7 +21,7 @@ import {
 } from "../policy/config.ts";
 import { decide } from "../policy/policy.ts";
 import { GRANT_ENTRY, GrantStore, newGrant, REVOKE_ENTRY } from "../policy/grants.ts";
-import { compilePolicy, entryPattern, isPublicAddress, parseDenials, parseDoctorReport, scrubEnv, splitSelf, wrapCommand } from "../policy/sandbox.ts";
+import { compilePolicy, entryPattern, isPublicAddress, NAME_RESOLUTION_SOCKETS, parseDenials, parseDoctorReport, scrubEnv, splitSelf, wrapCommand } from "../policy/sandbox.ts";
 import { judgePrompt, JUDGE_SYSTEM_PROMPT, parseVerdict, conversationContext } from "../policy/judge.ts";
 import { anchorDirectories, expandAbsolute, splitPatterns } from "../policy/discover.ts";
 import { checkedReadFile, checkedWriteFile, domainMatches, patchPaths, PermissionDenied, Permissions, PROCESS_MARKER } from "../policy/core.ts";
@@ -32,7 +32,7 @@ const categoryOf = (line) => categoryPattern(parseShell(line, home).commands[0].
 import { parseShell, UNKNOWN } from "../policy/shell.ts";
 import { secretName } from "../policy/risk.ts";
 import { normalize, parseOwnerWords } from "../policy/explicit.ts";
-import { chmodSync } from "node:fs";
+import { chmodSync, statSync } from "node:fs";
 
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "cypher-permissions-")));
 after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -253,6 +253,12 @@ test("sandboxed commands get the non-sensitive path grants; pattern grants are c
 
 // --- sandbox policy -------------------------------------------------------------------
 
+/** Whether a compiled policy lets sandboxed commands write `path`: under a write root and no denial (a root nested in another is folded into it, audit A1). */
+function writableIn(filesystem, path) {
+  const under = (child, root) => child === root || child.startsWith(root.endsWith("/") ? root : `${root}/`);
+  return filesystem.allowWrite.some((root) => under(path, root)) && !filesystem.denyWrite.some((denied) => under(path, denied));
+}
+
 function concrete(overrides = {}) {
   return {
     sensitiveRead: [join(workspace, ".env"), join(workspace, "config", ".env.local"), join(home, ".ssh")],
@@ -291,12 +297,24 @@ test("the bash policy: reads open except secrets, writes to the workspace minus 
   for (const path of [join(workspace, ".env"), join(workspace, ".git", "config"), join(workspace, ".git", "hooks")]) {
     assert.ok(policy.filesystem.denyWrite.includes(path), path);
   }
-  // Renaming an ancestor would move a secret out from under its rule.
-  assert.ok(policy.filesystem.denyWrite.includes(entryPattern(join(workspace, "config"))));
-  assert.ok(policy.filesystem.denyWrite.includes(entryPattern(join(workspace, ".git"))));
+  // Renaming an ancestor would move a secret out from under its rule: Landstrip 0.23 anchors ancestors itself, and
+  // an anchor pattern of ours would deny the whole folder (audit A1; the staged "nested write roots" test proves both).
+  assert.ok(!policy.filesystem.denyWrite.includes(entryPattern(join(workspace, "config"))));
+  assert.ok(!policy.filesystem.denyWrite.some((path) => /\[.\]$/.test(path)), "no anchor patterns");
   assert.ok(!policy.filesystem.denyWrite.includes(join(home, ".zshrc")), "outside every writable root: already denied");
   assert.equal(policy.network.allowNetwork, true);
   assert.equal(policy.network.allowLocalBinding, true);
+});
+
+test("open network includes name resolution: the resolver's socket goes with allowNetwork (audit A2)", () => {
+  const live = NAME_RESOLUTION_SOCKETS.filter((socket) => { try { return statSync(socket).isSocket(); } catch { return false; } });
+  if (process.platform === "darwin") assert.deepEqual(live, ["/private/var/run/mDNSResponder"], "macOS resolves through mDNSResponder's socket");
+  const open = compile({});
+  assert.equal(open.policy.network.allowNetwork, true);
+  for (const socket of live) assert.ok(open.policy.network.allowUnixSockets.includes(socket), `${socket}: open mode must resolve names`);
+  const filtered = compile({ config: mergeUserConfig(defaultConfig(), { network: { mode: "filtered" } }), proxyPort: 41234 });
+  for (const socket of live) assert.ok(!filtered.policy.network.allowUnixSockets.includes(socket), "filtered: the proxy resolves, nothing else");
+  for (const socket of live) assert.ok(!compile({ readOnly: true }).policy.network.allowUnixSockets.includes(socket), "offline: no lookups either");
 });
 
 test("sandboxed commands never get a secret, so they keep the network", () => {
@@ -329,10 +347,19 @@ test("a project inside temp is only as writable as the level says (temp itself s
     const { policy } = compile({ roots: [project], paths: concrete({ sensitiveRead: [], sensitiveWrite: [], protectedPaths: [] }), ...options });
     assert.ok(policy.filesystem.allowWrite.includes(temp), `${name}: temp stays writable`);
     assert.ok(policy.filesystem.denyWrite.includes(project), `${name}: the project is denied`);
-    assert.ok(policy.filesystem.denyWrite.includes(entryPattern(join(temp, "checkout"))), `${name}: and cannot be renamed away`);
+    assert.ok(!policy.filesystem.denyWrite.includes(entryPattern(join(temp, "checkout"))), `${name}: Landstrip anchors its ancestors, not a pattern of ours`);
   }
   const standard = compile({ roots: [project] });
   assert.ok(!standard.policy.filesystem.denyWrite.includes(project), "standard: the project is writable");
+  // Audit A1: a write root inside another is folded into it, so Landstrip anchors it like any ancestor of a denial
+  // (listed apart, its carve-out would let it be renamed away with its secrets); nothing beside it is denied.
+  assert.ok(!standard.policy.filesystem.allowWrite.includes(project), "standard: folded into temp");
+  assert.ok(standard.policy.filesystem.allowWrite.includes(temp));
+  assert.ok(!standard.policy.filesystem.denyWrite.some((path) => path.startsWith(temp) && !path.startsWith(project)), "nothing beside the project is denied");
+  // Covered by a denial, a nested root stays listed: the carve-out is what makes it writable.
+  const covered = compile({ roots: [project], paths: concrete({ sensitiveRead: [], sensitiveWrite: [join(temp, "checkout")], protectedPaths: [] }) });
+  assert.ok(covered.policy.filesystem.denyWrite.includes(join(temp, "checkout")));
+  assert.ok(covered.policy.filesystem.allowWrite.includes(project), "a root inside a denied folder stays its own root");
   const elsewhere = compile({ level: "read-only" });
   assert.ok(!elsewhere.policy.filesystem.denyWrite.includes(workspace), "a project outside every writable root needs no deny");
 });
@@ -349,7 +376,7 @@ test("Cypher's data is write-denied inside a writable root except worktrees", ()
   assert.ok(!policy.filesystem.denyWrite.some((path) => path.includes("worktrees")));
 });
 
-test("entry patterns match one directory entry, escaping glob characters", () => {
+test("entry patterns name one directory entry, escaping glob characters", () => {
   assert.equal(entryPattern("/a/.git"), "/a/.gi[t]");
   assert.equal(entryPattern("/a/b*c"), "/a/b[*][c]");
   assert.ok(globToRegExp(entryPattern("/a/we[ir]d"), false).test("/a/we[ir]d"));
@@ -1363,6 +1390,12 @@ test("risk tiers: inspections run outside on their own; secrets, other people's 
   assert.equal(escalated("ps eww"), "sandbox", "ps that prints environments is no inspection");
   assert.equal(escalated("git -c core.fsmonitor=./x status"), "sandbox", "nor git told to run a program");
   assert.equal(escalated("ps aux > ~/procs.txt"), "sandbox", "nor one writing where the sandbox can't");
+  // Audit A1: an inspection that writes a file is a write, wherever the file is: escalated, it asks, never "outside, inspected".
+  for (const line of ["date > /tmp/a1-stamp.txt", "date >> /private/tmp/a1-stamp.txt", `ps aux > ${repo}/procs.txt`, "date &> /tmp/a1.txt", "ls | wc -l > /tmp/a1-count"]) {
+    assert.equal(escalated(line), "sandbox", `${line}: a write redirection is not an inspection`);
+  }
+  assert.equal(escalated("date > /dev/null"), "outside", "a device is no file written");
+  assert.equal(escalated("date 2>/dev/null | wc -l"), "outside");
   for (const [line, kind] of [
     ["rm -rf ~/Developer/other", /deletes files outside the project folders/],
     ["kill 1", /stops processes this chat did not start/],
@@ -1712,7 +1745,7 @@ test("a linked worktree's git directories are writable in the sandbox; its confi
   const { permissions } = engineAt(realpathSync(tree));
   const gitDir = join(repo, ".git", "worktrees", "wt-linked");
   const policy = (await permissions.compile({})).policy.filesystem;
-  for (const path of [gitDir, join(repo, ".git", "objects"), join(repo, ".git", "refs"), join(repo, ".git", "logs")]) assert.ok(policy.allowWrite.includes(path), path);
+  for (const path of [gitDir, join(repo, ".git", "objects"), join(repo, ".git", "refs"), join(repo, ".git", "logs")]) assert.ok(writableIn(policy, path), path);
   assert.ok(!policy.allowWrite.includes(join(repo, ".git")), "not the whole repository");
   for (const path of [join(gitDir, "commondir"), join(gitDir, "gitdir")]) assert.ok(policy.denyWrite.includes(path), path);
   assert.equal(permissions.project, repo, "every worktree of a repository shares its rules");
@@ -1777,7 +1810,7 @@ test("~/.ssh: config, known hosts and public keys are readable; private keys are
   assert.ok(!paths.sensitiveRead.includes(join(home, ".ssh", "config")));
   assert.ok(paths.protectedPaths.includes(join(home, ".ssh", "config")), "writing the config needs approval");
   const compiled = await permissions.compile({});
-  assert.ok(compiled.policy.filesystem.allowWrite.includes(join(home, ".ssh", "known_hosts")), "ssh records new hosts");
+  assert.ok(writableIn(compiled.policy.filesystem, join(home, ".ssh", "known_hosts")), "ssh records new hosts");
 });
 
 test("every permission dialog ends with a line naming its kind and the call it gates", async () => {
@@ -2840,7 +2873,7 @@ test("a workspace's own folder in Cypher's data is its project: not other chats'
   // The sandbox: the folder is carved out of the data it lies in, and nothing else is.
   const policy = (await permissions.compile({})).policy.filesystem;
   const real = (path) => path.replace(home, realpathSync(home));
-  assert.ok(policy.allowWrite.includes(real(folder)));
+  assert.ok(writableIn(policy, real(folder)));
   for (const ancestor of [join(data, "orgs"), join(data, "orgs", "org_1"), account, join(account, "bots"), folder]) {
     assert.ok(!policy.denyRead.includes(real(ancestor)), `${ancestor} is readable on the way to the folder`);
   }

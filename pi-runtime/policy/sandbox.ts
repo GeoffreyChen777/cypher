@@ -245,12 +245,12 @@ export interface CompiledPolicy {
  * listed; Linux reaches them through the process's own descriptors, and
  * Landlock rejects a rule on what they resolve to (a pipe).
  */
-const DEVICES =
+export const DEVICES: readonly string[] =
   process.platform === "darwin"
     ? ["/dev/null", "/dev/tty", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/stdout", "/dev/stderr", "/dev/fd", "/dev/dtracehelper"]
     : ["/dev/null", "/dev/tty", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/full"];
 
-/** An anchored single-entry pattern for `path`: matches the entry, not what is beneath it. */
+/** A single-entry glob for `path`. Landstrip 0.23 reads it as a denied subtree (write roots beneath carved out), so the policy no longer emits these as anchors (see `foldedRoot` in compilePolicy). */
 export function entryPattern(path: string): string {
   const escaped = [...path].map((char) => (char === "*" || char === "?" || char === "[" ? `[${char}]` : char === "]" ? "?" : char));
   // Find the last plain character and make it a one-character class.
@@ -263,19 +263,6 @@ export function entryPattern(path: string): string {
     if (char.length > 1 || char === "?") return escaped.join("");
   }
   return escaped.join("");
-}
-
-/** Ancestors of `path` strictly between `root` and `path`, plus `path` itself. */
-function entriesBelow(path: string, root: string): string[] {
-  const out: string[] = [];
-  let current = path;
-  while (current !== root && isUnder(current, root)) {
-    out.push(current);
-    const parent = dirname(current);
-    if (parent === current) break;
-    current = parent;
-  }
-  return out;
 }
 
 /** Whether `path`'s components match the leading components of `pattern`. */
@@ -355,13 +342,6 @@ export function compilePolicy(input: CompileInput): CompiledPolicy {
 
   const denyWrite = new Set<string>();
   const denyRead = new Set<string>();
-  const anchors = new Set<string>();
-  const guardEntries = (path: string) => {
-    for (const root of writeRoots) {
-      if (!isUnder(path, root) || path === root) continue;
-      for (const entry of entriesBelow(dirname(path), root)) anchors.add(entryPattern(entry));
-    }
-  };
 
   if (matrix.sensitive.read !== "allow") {
     for (const path of paths.sensitiveRead) {
@@ -369,7 +349,6 @@ export function compilePolicy(input: CompileInput): CompiledPolicy {
       denyRead.add(path);
       if (insideWritable(path)) {
         denyWrite.add(path);
-        guardEntries(path);
       }
     }
   }
@@ -387,7 +366,6 @@ export function compilePolicy(input: CompileInput): CompiledPolicy {
     for (const path of guarded) {
       if (writeCovered(path) || !insideWritable(path)) continue;
       denyWrite.add(path);
-      guardEntries(path);
     }
     // A project inside a root every command writes (a checkout under /tmp: temp dirs stay
     // writable) is only as writable as the level says: where the workspace is not writable (the
@@ -396,10 +374,24 @@ export function compilePolicy(input: CompileInput): CompiledPolicy {
       for (const root of input.roots) {
         if (writeCovered(root) || !insideWritable(root)) continue;
         denyWrite.add(root);
-        guardEntries(root);
       }
     }
   }
+
+  // Renaming an ancestor would move a denied path out from under its rule. Landstrip (0.23+) refuses
+  // that itself: it anchors every ancestor of a write denial up to the write root, except a write
+  // root's own entry, which it carves out with the root. So a write root inside another (a project
+  // under a temp dir) is folded into the outer one: listed apart, the project could be renamed away
+  // with its secret. It stays listed only where a denial covers it (the chat's own folder in a denied
+  // data dir): there the carve-out is what makes it writable. Cypher used to add its own anchor
+  // patterns on those ancestors; Landstrip 0.23 reads a pattern as a denied subtree, so they refused
+  // every file beside a nested project that the policy's write check calls writable (audit A1:
+  // `date > <tmp>/outside/x` refused in the sandbox, then promoted outside as an inspection).
+  // Proven against Landstrip 0.23.1: cypher-permissions.staged.test.mjs, "nested write roots".
+  const foldedRoot = (path: string) =>
+    !path.startsWith("/dev/") &&
+    writeRoots.some((root) => root !== path && isUnder(path, root)) &&
+    ![...denyWrite].some((denied) => isUnder(path, denied));
 
   let allowRead = ["/"];
   if (matrix.external.read !== "allow") {
@@ -419,19 +411,30 @@ export function compilePolicy(input: CompileInput): CompiledPolicy {
       filesystem: {
         allowRead,
         denyRead: unique(denyRead),
-        allowWrite: unique(allowWrite),
-        denyWrite: unique([...denyWrite, ...anchors]),
+        allowWrite: unique([...allowWrite].filter((path) => !foldedRoot(path))),
+        denyWrite: unique(denyWrite),
       },
       network: {
         allowNetwork,
         allowLocalBinding: !input.readOnly && config.network.localBinding,
         allowAllUnixSockets: false,
-        allowUnixSockets: config.network.unixSockets.map((socket) => expandHome(socket, home)).filter(isSocket),
+        allowUnixSockets: unique([...(allowNetwork ? NAME_RESOLUTION_SOCKETS : []), ...config.network.unixSockets.map((socket) => expandHome(socket, home))]).filter(isSocket),
         ...(viaProxy ? { httpProxyPort: input.proxyPort } : {}),
       },
     },
   };
 }
+
+/**
+ * The sockets a program resolves host names through, per platform. On macOS every lookup
+ * (getaddrinfo, curl, git, npm) asks mDNSResponder over this Unix socket: a sandbox that keeps the
+ * network but refuses the socket fails every name with "Could not resolve host" while connects by
+ * address work (audit A2, proven with Landstrip 0.23.1, which has no DNS allowance of its own). So
+ * the socket goes with the network: allowed exactly when `allowNetwork` is. Filtered mode leaves it
+ * out: the filter proxy resolves names itself, and a lookup the proxy never sees is a channel past it.
+ * Linux resolves over UDP (resolv.conf), which `allowNetwork` already covers.
+ */
+export const NAME_RESOLUTION_SOCKETS: readonly string[] = process.platform === "darwin" ? ["/private/var/run/mDNSResponder"] : [];
 
 function isSocket(path: string): boolean {
   try {

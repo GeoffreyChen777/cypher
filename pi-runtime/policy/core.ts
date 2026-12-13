@@ -66,7 +66,7 @@ import type { ChatHost, HostEntry, RequestHost, UiLike } from "./host.ts";
 import type { Classification } from "./paths.ts";
 import { decide, describe } from "./policy.ts";
 import type { Verdict } from "./policy.ts";
-import { compilePolicy, landstripStatus, splitSelf, startFilterProxy, tempDirs } from "./sandbox.ts";
+import { compilePolicy, DEVICES, landstripStatus, splitSelf, startFilterProxy, tempDirs } from "./sandbox.ts";
 import type { CompiledPolicy, ConcretePaths, FilterProxy, LandstripStatus } from "./sandbox.ts";
 import { benignEnv, systemLocation, quietSsh, categoryPattern, describePattern, fileSha256, filterInputs, isInert, patternError, patternMatches, resolveProgram, ruleCannotVouch, unwrap } from "./commands.ts";
 import type { CommandRule } from "./commands.ts";
@@ -2371,6 +2371,26 @@ export class Permissions {
     return true;
   }
 
+  /**
+   * Whether a command writes a file nobody approved: a redirection (`>`, `>>`, `&>`) into anything
+   * but a device, unless an explicit grant covers that file. An inspection only reads, so one that
+   * writes is not one: it may not leave the sandbox on its own, escalated or not, however writable the
+   * sandbox says the file is. Outside, it writes wherever the path leads with nobody asked (audit A1);
+   * so it asks instead. The owner's approval of the whole line (requestEscalation) still runs it.
+   */
+  private writesFiles(item: LineCommand): boolean {
+    return item.writes.some((path) => !this.writeExplicitlyAllowed(path, item.cwd));
+  }
+
+  /** A write an inspection may make outside: a device every command writes, or a file an explicit grant covers. */
+  private writeExplicitlyAllowed(path: string, cwd: string | undefined): boolean {
+    if (path === UNKNOWN) return false;
+    if (cwd === undefined && !isAbsolute(path)) return false;
+    const canonical = this.classify(path, cwd).path;
+    if (DEVICES.includes(canonical) || DEVICES.some((device) => device === "/dev/fd" && canonical.startsWith("/dev/fd/"))) return true;
+    return this.fileGrant("write", canonical) !== undefined;
+  }
+
   /** An allow rule vouches for a command: it matches, applies here, may see its variables, and its program is the one approved. */
   private allowRule(rules: readonly (CommandRule & { dangers?: string[] })[], item: LineCommand, assessment: Assessment): CommandRule | undefined {
     return rules.find(
@@ -3339,7 +3359,7 @@ export class Permissions {
       if (allow) {
         used.push(allow);
         needed = true;
-      } else if (!lineDanger && this.inspection(item, assessment)) {
+      } else if (!lineDanger && this.inspection(item, assessment) && !this.writesFiles(item)) {
         inspected = true;
         needed ||= assessment.outside === true;
       } else outside = false;
