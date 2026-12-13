@@ -327,10 +327,8 @@ async fn the_probe_driver_lists_models_and_signs_in_and_out() {
             ReasoningLevel::XHigh
         ]
     );
-    assert_eq!(
-        models[0].description.as_deref(),
-        Some("Antigravity · free-tier")
-    );
+    // The fake agy sends a bare tier id: no name, so no tier on the row.
+    assert_eq!(models[0].description.as_deref(), Some("Antigravity"));
     let probe = rig.frames_of("listModels").remove(0);
     assert!(probe["agyPath"].as_str().unwrap().ends_with("/agy"));
     // Cached: no second probe.
@@ -516,9 +514,10 @@ fn the_tier_agy_sends_reaches_the_model_rows() {
     let models = cypher_harness::agy::models_from_frame(&row);
     assert!(!models.is_empty());
     for model in &models {
+        // agy's own name for the tier, never its id (audit A16c).
         assert_eq!(
             model.description.as_deref(),
-            Some("Antigravity · free-tier")
+            Some("Antigravity · Antigravity Starter Quota")
         );
     }
     let tier = cypher_harness::agy::agy_tier(&row).unwrap();

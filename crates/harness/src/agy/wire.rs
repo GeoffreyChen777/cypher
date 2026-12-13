@@ -83,9 +83,12 @@ pub fn agy_tier(frame: &Value) -> Option<AgyTier> {
 
 /// The model catalogue from an `agyModels` frame
 /// (`{models:[{id,name,levels}], current, tier}`): one row per agy model,
-/// under its bare id, with the levels agy offers for it.
+/// under its bare id, with the levels agy offers for it. A row's subtitle
+/// names the tier only by the name agy gives it ("Antigravity Starter
+/// Quota"); a bare tier id (`g1-ultra-tier`) means nothing to the owner, so
+/// it is left out (audit A16c).
 pub fn models_from_frame(frame: &Value) -> Vec<Model> {
-    let tier = agy_tier(frame).map(|tier| tier.id);
+    let tier = agy_tier(frame).and_then(|tier| tier.name);
     let tier = tier.as_deref();
     frame
         .get("models")
