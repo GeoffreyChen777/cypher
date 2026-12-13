@@ -3,7 +3,7 @@
  * answers what the level says and which approval mode an elevation uses.
  */
 
-import { approvalMode } from "./config.ts";
+import { ACCESS_CAPS, approvalMode } from "./config.ts";
 import type { ApprovalMode, Capability, LevelName, PermissionsConfig } from "./config.ts";
 import type { Classification } from "./paths.ts";
 
@@ -22,6 +22,9 @@ export function decide(
 ): Verdict {
   if (level === "full-access") return { kind: "allow" };
   const { zone, guard } = classification;
+  const access = config.access ? ACCESS_CAPS[config.access] : undefined;
+  // A read-only subagent still writes scratch space (temp dirs), as its sandbox lets bash.
+  if (access?.scratchWrite && capability === "write" && classification.scratch && !guard) return { kind: "allow" };
   let decision = config.levels[level][zone][capability];
   let key = `${zone}.${capability}`;
   if (capability === "write" && guard && zone !== "sensitive") {
@@ -32,6 +35,7 @@ export function decide(
   }
   if (decision === "allow") return { kind: "allow" };
   if (decision === "deny") {
+    if (access && capability === "write") return { kind: "deny", reason: `${describe(classification)} is not writable: ${access.reason}` };
     return { kind: "deny", reason: `${describe(classification)} is not ${capability === "read" ? "readable" : "writable"} at the ${level} level` };
   }
   const mode = approvalMode(config, key);

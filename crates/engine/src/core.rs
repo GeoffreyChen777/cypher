@@ -536,7 +536,9 @@ impl EngineCore {
             async move {
                 tracing::info!("pi runtime replaced; reloading pi discovery and parked sessions");
                 registry.invalidate_discovery(HarnessId::Pi);
-                sessions.recycle_idle_sessions().await;
+                sessions
+                    .recycle_idle_sessions(crate::session::engine::Recycle::AllRuntimes)
+                    .await;
                 // A Runtime with the goal tools arrived: §3.9's carry-over, once.
                 let carry = sessions.clone();
                 if let Ok(carried @ 1..) =

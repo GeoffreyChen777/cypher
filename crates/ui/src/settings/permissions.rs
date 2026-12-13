@@ -433,6 +433,9 @@ impl PermissionsPage {
                             page.fill_lists(&snapshot.settings, cx);
                             page.snapshot = Loadable::Ready(snapshot);
                             page.notice = notice;
+                            // Permission control decides whether agy chats
+                            // can start: composers re-read (round 6 N3).
+                            crate::pickers::bump_agy_control(cx);
                         }
                         Err(error) => page.error = Some(error.to_string()),
                     },

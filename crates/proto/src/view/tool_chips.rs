@@ -11,7 +11,7 @@ pub fn single_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn plural(n: usize, one: &str, many: &str) -> String {
+pub(super) fn plural(n: usize, one: &str, many: &str) -> String {
     if n == 1 {
         format!("{n} {one}")
     } else {
@@ -192,7 +192,12 @@ pub fn bot_tool_kind(call: &crate::ToolCall) -> Option<BotToolKind> {
     let crate::ToolCall::Unknown { name, input } = call else {
         return None;
     };
-    Some(match name.as_str() {
+    // Cypher's own MCP prefix names the same tool; another server's does not.
+    let (name, _, via_mcp) = super::split_tool_name(name);
+    if via_mcp {
+        return None;
+    }
+    Some(match name {
         "list_projects" => BotToolKind::ListProjects,
         "list_sessions" => BotToolKind::ListSessions,
         "session_activity" => BotToolKind::SessionActivity,
@@ -245,13 +250,10 @@ pub fn bot_tool_kind(call: &crate::ToolCall) -> Option<BotToolKind> {
     })
 }
 
-/// A bot tool chip's label and detail: "Search sessions" · `"invoice" in
+/// A bot tool chip's detail (its label is the catalogue's): `"invoice" in
 /// Billing`. A read names the session by id; viewports that know the title
 /// show that instead.
-fn bot_chip_content(
-    kind: BotToolKind,
-    input: Option<&serde_json::Value>,
-) -> (&'static str, String) {
+fn bot_chip_detail(kind: BotToolKind, input: Option<&serde_json::Value>) -> String {
     let arg = |key: &str| {
         input
             .and_then(|input| input.get(key))
@@ -288,7 +290,7 @@ fn bot_chip_content(
         }
     };
     match kind {
-        BotToolKind::ListProjects => ("List projects", String::new()),
+        BotToolKind::ListProjects => String::new(),
         BotToolKind::ListSessions => {
             let mut filters: Vec<String> = Vec::new();
             if arg("status").as_deref() == Some("active") {
@@ -302,150 +304,54 @@ fn bot_chip_content(
             } else {
                 filters.join(", ")
             };
-            ("List sessions", in_project(filters))
+            in_project(filters)
         }
-        BotToolKind::SearchSessions => ("Search sessions", in_project(quoted("query"))),
-        BotToolKind::SessionActivity => (
-            "Checked recent activity",
+        BotToolKind::SearchSessions => in_project(quoted("query")),
+        BotToolKind::SessionActivity => {
             // The tool's default window is a day.
-            in_project(last(since_hours.unwrap_or(24.0).min(336.0))),
-        ),
-        BotToolKind::ReadSession => ("Read session", arg("session_id").unwrap_or_default()),
-        BotToolKind::ProjectGit => ("Read git state", arg("project").unwrap_or_default()),
-        BotToolKind::ProposePlan => ("Proposed a plan", arg("title").unwrap_or_default()),
-        BotToolKind::ListWork => ("Checked its tasks", String::new()),
-        BotToolKind::GetWork => ("Read task", arg("work_id").unwrap_or_default()),
-        BotToolKind::StopWork => ("Stopped task", String::new()),
-        BotToolKind::CreateWorktree => (
-            "Created worktree",
-            in_project(arg("branch").unwrap_or_default()),
-        ),
-        BotToolKind::StartSession => (
-            "Started session",
-            in_project(arg("title").unwrap_or_default()),
-        ),
-        BotToolKind::WaitForSession => ("Waited on session", arg("session_id").unwrap_or_default()),
-        BotToolKind::AnswerSession => ("Answered session", arg("session_id").unwrap_or_default()),
-        BotToolKind::SteerSession => ("Steered session", arg("session_id").unwrap_or_default()),
-        BotToolKind::StopSession => ("Stopped session", arg("session_id").unwrap_or_default()),
-        BotToolKind::UpdateStep => ("Updated step", arg("step").unwrap_or_default()),
-        BotToolKind::FinishWork => ("Finished task", arg("outcome").unwrap_or_default()),
-        BotToolKind::ListRoutines => ("Checked routines", String::new()),
-        BotToolKind::SaveRoutine => ("Saved routine", arg("name").unwrap_or_default()),
-        BotToolKind::RunRoutine => ("Ran routine", String::new()),
-        BotToolKind::DeleteRoutine => ("Deleted routine", String::new()),
-        BotToolKind::ListActivity => ("Checked activity", String::new()),
-        BotToolKind::SaveProjectTask => (
-            "Saved project task",
-            in_project(arg("name").unwrap_or_default()),
-        ),
-        BotToolKind::ListShortcuts => ("Checked shortcuts", String::new()),
-        BotToolKind::SaveShortcut => ("Saved a shortcut", arg("label").unwrap_or_default()),
-        BotToolKind::DeleteShortcut => ("Removed a shortcut", String::new()),
-        BotToolKind::ListConnections => ("Checked connections", String::new()),
-        BotToolKind::AskBot => ("Asked workspace", arg("bot").unwrap_or_default()),
-        BotToolKind::RecordDecision => ("Decision recorded", arg("decision").unwrap_or_default()),
-        BotToolKind::ListDecisions => ("Checked decisions", quoted("query")),
-        BotToolKind::FinishTopic => ("Summarized topic", arg("title").unwrap_or_default()),
-        BotToolKind::ReadMemory => ("Read memory", file("path")),
-        BotToolKind::SearchMemory => ("Searched memory", quoted("query")),
-        BotToolKind::CreateMemory => ("Created memory", file("path")),
-        BotToolKind::UpdateMemory => ("Updated memory", file("path")),
-        BotToolKind::DeleteMemory => ("Deleted memory", file("path")),
-        BotToolKind::RenameMemory => (
-            "Renamed memory",
-            match (file("old_path"), file("new_path")) {
-                (old, new) if old.is_empty() || new.is_empty() => format!("{old}{new}"),
-                (old, new) => format!("{old} → {new}"),
-            },
-        ),
-        BotToolKind::Memory => ("Memory", file("path")),
-        BotToolKind::SearchHistory => ("Searched history", quoted("query")),
-        BotToolKind::ReadHistory => ("Read a past session", String::new()),
-    }
-}
-
-/// What a bot's acting tool did, for a turn's summary line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum BotAction {
-    Plan,
-    Worktree,
-    Session,
-    Answer,
-    Steer,
-    Stop,
-    Step,
-    Finish,
-    Memory,
-    Routine,
-    RunRoutine,
-    DeleteRoutine,
-    StopWork,
-    Task,
-    Shortcut,
-    Unshortcut,
-    Ask,
-    Decision,
-    Summarize,
-}
-
-impl BotAction {
-    fn phrase(self, n: usize) -> String {
-        let (one, many): (&str, &str) = match self {
-            Self::Plan => ("proposed a plan", "proposed {n} plans"),
-            Self::Worktree => ("created a worktree", "created {n} worktrees"),
-            Self::Session => ("started a session", "started {n} sessions"),
-            Self::Answer => ("answered a session", "answered {n} questions"),
-            Self::Steer => ("steered a session", "steered sessions {n} times"),
-            Self::Stop => ("stopped a session", "stopped {n} sessions"),
-            Self::Step => ("updated a step", "updated {n} steps"),
-            Self::Finish => ("finished the task", "finished {n} tasks"),
-            Self::Memory => ("updated memory", "updated memory {n} times"),
-            Self::Routine => ("saved a routine", "saved {n} routines"),
-            Self::RunRoutine => ("ran a routine", "ran {n} routines"),
-            Self::DeleteRoutine => ("deleted a routine", "deleted {n} routines"),
-            Self::StopWork => ("stopped work", "stopped {n} pieces of work"),
-            Self::Task => ("saved a project task", "saved {n} project tasks"),
-            Self::Shortcut => ("saved a shortcut", "saved {n} shortcuts"),
-            Self::Unshortcut => ("removed a shortcut", "removed {n} shortcuts"),
-            Self::Ask => ("asked a workspace", "asked workspaces {n} times"),
-            Self::Decision => ("recorded a decision", "recorded {n} decisions"),
-            Self::Summarize => ("summarized the topic", "summarized {n} topics"),
-        };
-        if n == 1 {
-            one.to_string()
-        } else {
-            many.replace("{n}", &n.to_string())
+            in_project(last(since_hours.unwrap_or(24.0).min(336.0)))
         }
+        BotToolKind::ReadSession => arg("session_id").unwrap_or_default(),
+        BotToolKind::ProjectGit => arg("project").unwrap_or_default(),
+        BotToolKind::ProposePlan => arg("title").unwrap_or_default(),
+        BotToolKind::ListWork => String::new(),
+        BotToolKind::GetWork => arg("work_id").unwrap_or_default(),
+        BotToolKind::StopWork => String::new(),
+        BotToolKind::CreateWorktree => in_project(arg("branch").unwrap_or_default()),
+        BotToolKind::StartSession => in_project(arg("title").unwrap_or_default()),
+        BotToolKind::WaitForSession => arg("session_id").unwrap_or_default(),
+        BotToolKind::AnswerSession => arg("session_id").unwrap_or_default(),
+        BotToolKind::SteerSession => arg("session_id").unwrap_or_default(),
+        BotToolKind::StopSession => arg("session_id").unwrap_or_default(),
+        BotToolKind::UpdateStep => arg("step").unwrap_or_default(),
+        BotToolKind::FinishWork => arg("outcome").unwrap_or_default(),
+        BotToolKind::ListRoutines => String::new(),
+        BotToolKind::SaveRoutine => arg("name").unwrap_or_default(),
+        BotToolKind::RunRoutine => String::new(),
+        BotToolKind::DeleteRoutine => String::new(),
+        BotToolKind::ListActivity => String::new(),
+        BotToolKind::SaveProjectTask => in_project(arg("name").unwrap_or_default()),
+        BotToolKind::ListShortcuts => String::new(),
+        BotToolKind::SaveShortcut => arg("label").unwrap_or_default(),
+        BotToolKind::DeleteShortcut => String::new(),
+        BotToolKind::ListConnections => String::new(),
+        BotToolKind::AskBot => arg("bot").unwrap_or_default(),
+        BotToolKind::RecordDecision => arg("decision").unwrap_or_default(),
+        BotToolKind::ListDecisions => quoted("query"),
+        BotToolKind::FinishTopic => arg("title").unwrap_or_default(),
+        BotToolKind::ReadMemory => file("path"),
+        BotToolKind::SearchMemory => quoted("query"),
+        BotToolKind::CreateMemory => file("path"),
+        BotToolKind::UpdateMemory => file("path"),
+        BotToolKind::DeleteMemory => file("path"),
+        BotToolKind::RenameMemory => match (file("old_path"), file("new_path")) {
+            (old, new) if old.is_empty() || new.is_empty() => format!("{old}{new}"),
+            (old, new) => format!("{old} → {new}"),
+        },
+        BotToolKind::Memory => file("path"),
+        BotToolKind::SearchHistory => quoted("query"),
+        BotToolKind::ReadHistory => String::new(),
     }
-}
-
-fn bot_action(kind: BotToolKind) -> Option<BotAction> {
-    Some(match kind {
-        BotToolKind::ProposePlan => BotAction::Plan,
-        BotToolKind::CreateWorktree => BotAction::Worktree,
-        BotToolKind::StartSession => BotAction::Session,
-        BotToolKind::AnswerSession => BotAction::Answer,
-        BotToolKind::SteerSession => BotAction::Steer,
-        BotToolKind::StopSession => BotAction::Stop,
-        BotToolKind::UpdateStep => BotAction::Step,
-        BotToolKind::FinishWork => BotAction::Finish,
-        BotToolKind::CreateMemory
-        | BotToolKind::UpdateMemory
-        | BotToolKind::DeleteMemory
-        | BotToolKind::RenameMemory => BotAction::Memory,
-        BotToolKind::SaveRoutine => BotAction::Routine,
-        BotToolKind::RunRoutine => BotAction::RunRoutine,
-        BotToolKind::DeleteRoutine => BotAction::DeleteRoutine,
-        BotToolKind::StopWork => BotAction::StopWork,
-        BotToolKind::SaveProjectTask => BotAction::Task,
-        BotToolKind::SaveShortcut => BotAction::Shortcut,
-        BotToolKind::DeleteShortcut => BotAction::Unshortcut,
-        BotToolKind::AskBot => BotAction::Ask,
-        BotToolKind::RecordDecision => BotAction::Decision,
-        BotToolKind::FinishTopic => BotAction::Summarize,
-        _ => return None,
-    })
 }
 
 /// Per-kind chip label + one-line detail. Labels match zeron's `describeTool`
@@ -457,46 +363,31 @@ pub fn tool_chip_content(call: &crate::ToolCall) -> (&'static str, String) {
 
 fn tool_chip_content_raw(call: &crate::ToolCall) -> (&'static str, String) {
     use crate::ToolCall;
+    let display = super::tool_display(call);
+    let label = display.label;
     if let (Some(kind), ToolCall::Unknown { input, .. }) = (bot_tool_kind(call), call) {
-        return bot_chip_content(kind, input.as_ref());
+        return (label, bot_chip_detail(kind, input.as_ref()));
     }
-    match call {
-        ToolCall::Exec { command } => ("Run", command.clone()),
-        ToolCall::ReadFile { path } => ("Read", path.clone()),
-        ToolCall::WriteFile { path, .. } => ("Write", path.clone()),
-        ToolCall::EditFile { path, .. } => ("Edit", path.clone()),
-        ToolCall::ApplyPatch { path } => {
-            ("Patch", path.clone().unwrap_or_else(|| "workspace".into()))
-        }
-        ToolCall::Search { pattern, path } => (
-            "Search",
-            match path {
-                Some(path) => format!("{pattern} in {path}"),
-                None => pattern.clone(),
-            },
-        ),
-        ToolCall::Glob { pattern } => ("Glob", pattern.clone()),
-        ToolCall::WebFetch { url, .. } => ("Fetch", url.clone()),
-        ToolCall::WebSearch { query } => ("Web", query.clone()),
-        ToolCall::Todo { items } => ("Todo", super::todo_chip_text(items)),
-        ToolCall::Mcp { server, tool, .. } => ("MCP", format!("{server} · {tool}")),
-        ToolCall::Unknown { name, .. } if name == CODEMODE_TOOL => (
-            "Script",
-            codemode_script(call)
-                .map(script_summary)
-                .unwrap_or_default(),
-        ),
-        ToolCall::Unknown { name, input } if name == TOOL_SEARCH_TOOL => (
-            "Find tools",
-            input
-                .as_ref()
-                .and_then(|input| input.get("query"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-        ),
-        ToolCall::Unknown { name, .. } => ("Tool", name.clone()),
-    }
+    let detail = match call {
+        ToolCall::Exec { command } => command.clone(),
+        ToolCall::ReadFile { path } => path.clone(),
+        ToolCall::WriteFile { path, .. } => path.clone(),
+        ToolCall::EditFile { path, .. } => path.clone(),
+        ToolCall::ApplyPatch { path } => path.clone().unwrap_or_else(|| "workspace".into()),
+        ToolCall::Search { pattern, path } => match path {
+            Some(path) => format!("{pattern} in {path}"),
+            None => pattern.clone(),
+        },
+        ToolCall::Glob { pattern } => pattern.clone(),
+        ToolCall::WebFetch { url, .. } => url.clone(),
+        ToolCall::WebSearch { query } => query.clone(),
+        ToolCall::Todo { items } => super::todo_chip_text(items),
+        ToolCall::Unknown { name, .. } if name == CODEMODE_TOOL => codemode_script(call)
+            .map(script_summary)
+            .unwrap_or_default(),
+        ToolCall::Mcp { .. } | ToolCall::Unknown { .. } => super::catalogue_detail(call, &display),
+    };
+    (label, detail)
 }
 
 /// The privacy-safe info a subagent panel needs from a doc tool part's call
@@ -549,124 +440,8 @@ pub fn tool_group_summary(tools: &[(crate::ToolCall, bool)]) -> String {
 /// tool group's line with the thoughts counted before any failures:
 /// "Ran 3 commands · 2 thoughts · 1 failed".
 pub fn work_summary(tools: &[(crate::ToolCall, bool)], thoughts: usize) -> String {
-    use crate::ToolCall;
-    let mut commands = 0usize;
-    let mut edited: Vec<&str> = Vec::new();
-    let mut reads = 0usize;
-    let mut searches = 0usize;
-    let mut fetches = 0usize;
-    let mut todos = 0usize;
-    let mut scripts = 0usize;
-    let mut listings = 0usize;
-    let mut sessions_read = 0usize;
-    let mut memory_reads = 0usize;
-    let mut git_reads = 0usize;
-    let mut other = 0usize;
-    let mut acted: std::collections::BTreeMap<BotAction, usize> = Default::default();
-    let mut failed = 0usize;
-    for (call, is_error) in tools {
-        if *is_error {
-            failed += 1;
-        }
-        match call {
-            ToolCall::Exec { .. } => commands += 1,
-            ToolCall::WriteFile { path, .. } | ToolCall::EditFile { path, .. } => {
-                if !edited.contains(&path.as_str()) {
-                    edited.push(path);
-                }
-            }
-            ToolCall::ApplyPatch { path } => {
-                let p = path.as_deref().unwrap_or("patch");
-                if !edited.contains(&p) {
-                    edited.push(p);
-                }
-            }
-            ToolCall::ReadFile { .. } => reads += 1,
-            ToolCall::Search { .. } | ToolCall::Glob { .. } | ToolCall::WebSearch { .. } => {
-                searches += 1
-            }
-            ToolCall::WebFetch { .. } => fetches += 1,
-            ToolCall::Todo { .. } => todos += 1,
-            ToolCall::Unknown { name, .. } if name == CODEMODE_TOOL => scripts += 1,
-            ToolCall::Unknown { name, .. } if name == TOOL_SEARCH_TOOL => searches += 1,
-            ToolCall::Unknown { .. } if let Some(kind) = bot_tool_kind(call) => match kind {
-                BotToolKind::SearchSessions
-                | BotToolKind::SearchMemory
-                | BotToolKind::SearchHistory => searches += 1,
-                BotToolKind::ReadSession | BotToolKind::ReadHistory => sessions_read += 1,
-                BotToolKind::ReadMemory | BotToolKind::Memory => memory_reads += 1,
-                BotToolKind::ListProjects
-                | BotToolKind::ListSessions
-                | BotToolKind::SessionActivity => listings += 1,
-                BotToolKind::ProjectGit => git_reads += 1,
-                BotToolKind::ListWork
-                | BotToolKind::GetWork
-                | BotToolKind::ListRoutines
-                | BotToolKind::ListActivity
-                | BotToolKind::ListShortcuts
-                | BotToolKind::ListConnections
-                | BotToolKind::ListDecisions => listings += 1,
-                kind => match bot_action(kind) {
-                    Some(verb) => *acted.entry(verb).or_default() += 1,
-                    None => other += 1,
-                },
-            },
-            ToolCall::Mcp { .. } | ToolCall::Unknown { .. } => other += 1,
-        }
-    }
-    let mut segments: Vec<String> = Vec::new();
-    // A bot's acts read as what it did: "proposed a plan", "started 2
-    // sessions", in the order of the vocabulary.
-    for (verb, count) in &acted {
-        segments.push(verb.phrase(*count));
-    }
-    // Commands and scripts share one verb: "ran 2 commands and 1 script".
-    let ran: Vec<String> = [
-        (commands > 0).then(|| plural(commands, "command", "commands")),
-        (scripts > 0).then(|| plural(scripts, "script", "scripts")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    if !ran.is_empty() {
-        segments.push(format!("ran {}", ran.join(" and ")));
-    }
-    if !edited.is_empty() {
-        segments.push(format!("edited {}", plural(edited.len(), "file", "files")));
-    }
-    if listings > 0 {
-        segments.push("looked over your work".to_string());
-    }
-    if reads > 0 {
-        segments.push(format!("read {}", plural(reads, "file", "files")));
-    }
-    if memory_reads > 0 {
-        segments.push("read memory".to_string());
-    }
-    if sessions_read > 0 {
-        segments.push(format!(
-            "read {}",
-            plural(sessions_read, "session", "sessions")
-        ));
-    }
-    if git_reads > 0 {
-        segments.push(format!(
-            "read git state of {}",
-            plural(git_reads, "project", "projects")
-        ));
-    }
-    if searches > 0 {
-        segments.push(format!("searched {}", plural(searches, "time", "times")));
-    }
-    if fetches > 0 {
-        segments.push(format!("fetched {}", plural(fetches, "page", "pages")));
-    }
-    if todos > 0 {
-        segments.push("updated todos".to_string());
-    }
-    if other > 0 {
-        segments.push(format!("called {}", plural(other, "tool", "tools")));
-    }
+    let failed = tools.iter().filter(|(_, is_error)| *is_error).count();
+    let mut segments = kind_segments(tools.iter().map(|(call, _)| call));
     if segments.is_empty() {
         segments.push(plural(tools.len(), "tool", "tools"));
     }
@@ -676,11 +451,46 @@ pub fn work_summary(tools: &[(crate::ToolCall, bool)], thoughts: usize) -> Strin
     if failed > 0 {
         segments.push(format!("{failed} failed"));
     }
+    capitalize_joined(&segments)
+}
+
+/// The segments a run's calls make under their tool catalogue groups, in the
+/// catalogue's order ("ran 3 commands", "edited 2 files").
+pub(super) fn kind_segments<'a>(calls: impl Iterator<Item = &'a crate::ToolCall>) -> Vec<String> {
+    use crate::ToolCall;
+    let mut counts: std::collections::HashMap<&str, usize> = Default::default();
+    // Groups that count distinct paths (`distinctBy: "path"`): a file edited
+    // twice is one edited file.
+    let mut seen: Vec<(&str, &str)> = Vec::new();
+    for call in calls {
+        let group = super::tool_display(call).group;
+        let path = match call {
+            ToolCall::WriteFile { path, .. } | ToolCall::EditFile { path, .. } => {
+                Some(path.as_str())
+            }
+            ToolCall::ApplyPatch { path } => path.as_deref(),
+            _ => None,
+        };
+        if let Some(path) = path
+            && super::group_row(group).and_then(|g| g.distinct_by.as_deref()) == Some("path")
+        {
+            if seen.contains(&(group, path)) {
+                continue;
+            }
+            seen.push((group, path));
+        }
+        *counts.entry(group).or_default() += 1;
+    }
+    super::group_segments(&counts)
+}
+
+/// Segments joined with " · ", the first letter capitalised (zeron's style).
+pub(super) fn capitalize_joined(segments: &[String]) -> String {
     let mut summary = segments.join(" · ");
     // Capitalize the first segment only (zeron's style).
-    if let Some(first) = summary.get(0..1) {
-        let upper = first.to_uppercase();
-        summary.replace_range(0..1, &upper);
+    if let Some(first) = summary.chars().next() {
+        let upper: String = first.to_uppercase().collect();
+        summary.replace_range(0..first.len_utf8(), &upper);
     }
     summary
 }
@@ -742,7 +552,7 @@ mod tests {
                 ],
                 0
             ),
-            "Read memory · read 1 session · searched 1 time"
+            "Read memory and 1 session · searched 1 time"
         );
     }
 
@@ -984,11 +794,9 @@ mod tests {
     }
 
     #[test]
-    fn subagent_chips_use_the_generic_tool_label() {
-        // The subagent tool is a generic Unknown in the transcript: it labels
-        // as a plain "Tool" chip (no special agent/task head in the feed —
-        // that surfaced live-card detail moved to the session-level subagent
-        // panel).
+    fn subagent_chips_name_the_agent() {
+        // The subagent tool's chip names the agent the doc keeps; the task
+        // and its live detail are the session-level subagent panel's.
         let call = ToolCall::Unknown {
             name: "subagent".into(),
             input: Some(serde_json::json!({
@@ -998,21 +806,28 @@ mod tests {
                 "async": false,
             })),
         };
-        assert_eq!(tool_chip_content(&call), ("Tool", "subagent".to_string()));
-        // Missing/blank args keep the same generic label.
+        assert_eq!(
+            tool_chip_content(&call),
+            ("Subagent", "planner".to_string())
+        );
         let call = ToolCall::Unknown {
             name: "subagent".into(),
             input: None,
         };
-        assert_eq!(tool_chip_content(&call), ("Tool", "subagent".to_string()));
-        // Other Unknown tools keep the generic "Tool" label too.
+        assert_eq!(tool_chip_content(&call), ("Subagent", String::new()));
+        // Other catalogue tools are named by their row, never by the raw name.
         let call = ToolCall::Unknown {
             name: "send_message".into(),
             input: None,
         };
+        assert_eq!(tool_chip_content(&call), ("Sent message", String::new()));
+        let call = ToolCall::Unknown {
+            name: "an_unlisted_tool".into(),
+            input: None,
+        };
         assert_eq!(
             tool_chip_content(&call),
-            ("Tool", "send_message".to_string())
+            ("An unlisted tool", String::new())
         );
     }
 

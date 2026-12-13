@@ -9,6 +9,7 @@ use cypher_engine::pi::packages::PiPackagesSnapshot;
 use cypher_engine::pi::runtime::PiRuntimeStatus;
 use cypher_rpc::methods;
 
+use super::antigravity::AntigravityControl;
 use super::context_recovery::ContextRecoveryControl;
 use super::device_target::DeviceTarget;
 use super::goals::GoalsControl;
@@ -27,6 +28,7 @@ pub struct HarnessesPage {
     recovery: Entity<ContextRecoveryControl>,
     system_prompt: Entity<SystemPromptControl>,
     goals: Entity<GoalsControl>,
+    antigravity: Entity<AntigravityControl>,
     packages: Loadable<PiPackagesSnapshot>,
     target: Entity<DeviceTarget>,
     generation: u64,
@@ -67,6 +69,7 @@ impl HarnessesPage {
         let system_prompt =
             cx.new(|cx| SystemPromptControl::new(state.clone(), target.clone(), cx));
         let goals = cx.new(|cx| GoalsControl::new(state.clone(), target.clone(), cx));
+        let antigravity = cx.new(|cx| AntigravityControl::new(state.clone(), target.clone(), cx));
         let mut page = Self {
             state,
             titles,
@@ -74,6 +77,7 @@ impl HarnessesPage {
             recovery,
             system_prompt,
             goals,
+            antigravity,
             packages: Loadable::Idle,
             target,
             generation,
@@ -344,7 +348,7 @@ impl Render for HarnessesPage {
                     .child(
                         widgets::page_subtitle(
                             &theme,
-                            "Manage Cypher's isolated Pi runtime for this device.",
+                            "Manage the runtimes this device runs chats on.",
                         )
                         .max_w(px(560.0))
                         .line_height(px(20.0)),
@@ -364,6 +368,7 @@ impl Render for HarnessesPage {
                         ))
                     })
                     .child(body)
+                    .child(self.antigravity.clone())
                     .child(self.system_prompt.clone())
                     .child(self.goals.clone())
                     .child(self.translation.clone())

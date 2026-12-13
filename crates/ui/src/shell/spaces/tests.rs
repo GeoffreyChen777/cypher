@@ -255,6 +255,7 @@ fn child_of(mut row: Chat, parent_id: &str) -> Chat {
         mode: cypher_proto::SubagentRunMode::Async,
         tool_call_id: None,
         profile: cypher_proto::ChildAgentProfile {
+            read_only: false,
             system_prompt: String::new(),
             tools: vec![],
             model: None,
@@ -379,6 +380,7 @@ fn project_moves_count_root_sessions_only() {
         mode: cypher_proto::SubagentRunMode::Sync,
         tool_call_id: None,
         profile: cypher_proto::ChildAgentProfile {
+            read_only: false,
             system_prompt: String::new(),
             tools: vec![],
             model: None,

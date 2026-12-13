@@ -13,7 +13,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve as resolvePath } from "node:path";
 import { AuditLog } from "./audit.ts";
 import type { AuditRecord } from "./audit.ts";
-import { appendCommandRule, appendRule, approvalMode as approvalModeFor, CONFIG_FILE, editUserConfig, loadConfig, ownFolders, readUserConfig, resolveLevel } from "./config.ts";
+import { ACCESS_CAPS, ACCESS_ENV, accessName, appendCommandRule, appendRule, approvalMode as approvalModeFor, capAccess, capLevel, CONFIG_FILE, editUserConfig, loadConfig, ownFolders, readUserConfig, resolveLevel } from "./config.ts";
 import { CREATED_ENTRY, CreatedStore, creationsOf } from "./created.ts";
 import type { CreationFacts, CreationPlan } from "./created.ts";
 import type { CatalogueFacts } from "./catalogue.ts";
@@ -34,11 +34,12 @@ import type { RuntimeOperand } from "./flow.ts";
 import type { EffectClass } from "./effects.ts";
 import type { LifecycleFacts } from "./lifecycle.ts";
 import type { PullRequestFact } from "./entities.ts";
-import type { Capability, LevelName, PermissionsConfig } from "./config.ts";
+import type { AccessName, Capability, LevelName, PermissionsConfig } from "./config.ts";
 import {
   anchorDirectories,
   dropExceptions,
   expandAbsolute,
+  FIRST_INDEX_WAIT_MS,
   HomeIndexCache,
   listMatching,
   ripgrepFor,
@@ -66,7 +67,7 @@ import type { ChatHost, HostEntry, RequestHost, UiLike } from "./host.ts";
 import type { Classification } from "./paths.ts";
 import { decide, describe } from "./policy.ts";
 import type { Verdict } from "./policy.ts";
-import { compilePolicy, landstripStatus, splitSelf, startFilterProxy, tempDirs } from "./sandbox.ts";
+import { compilePolicy, DEVICES, landstripStatus, splitSelf, startFilterProxy, tempDirs } from "./sandbox.ts";
 import type { CompiledPolicy, ConcretePaths, FilterProxy, LandstripStatus } from "./sandbox.ts";
 import { benignEnv, systemLocation, quietSsh, categoryPattern, describePattern, fileSha256, filterInputs, isInert, patternError, patternMatches, resolveProgram, ruleCannotVouch, unwrap } from "./commands.ts";
 import type { CommandRule } from "./commands.ts";
@@ -669,6 +670,8 @@ export interface PermissionsInit {
   taskId?: string;
   /** The chat's live level file (level.ts); by default the one the engine writes for `chatId`. */
   levelFile?: string;
+  /** A read-only subagent's access (config.ts `ACCESS_CAPS`); by default `CYPHER_SUBAGENT_ACCESS`, as the engine passes it. */
+  access?: AccessName;
   /**
    * How ripgrep is fetched when neither the agent dir nor PATH has one (discover.ts `ripgrepFor`): the hosts
    * pass Pi's own (`piRipgrepFetch`), started at once and waited for before the first index. Tests pass none.
@@ -786,6 +789,8 @@ export class Permissions {
   /** A command prefix from the settings runs before every command (it may export variables). */
   shellPrefix = false;
   private readonly levelEnv: string | undefined;
+  /** A read-only subagent's access: every level tightened, the level capped (config.ts `ACCESS_CAPS`). */
+  readonly access: AccessName | undefined;
   /**
    * The owner's own words (explicit.ts): what a person typed in this chat,
    * and the instruction a plan carries out. The only text a danger may run
@@ -821,7 +826,7 @@ export class Permissions {
    * working directory.
    */
   project = "";
-  private readonly scratchDirs: readonly string[];
+  private scratchDirs: readonly string[];
   /** The user's file as last read, to notice another process's edits. */
   private configStamp = "";
   private readonly homeIndex: HomeIndexCache;
@@ -841,6 +846,7 @@ export class Permissions {
     this.chatId = init.chatId;
     this.home = init.home ?? homedir();
     this.levelEnv = init.levelEnv;
+    this.access = init.access ?? accessName(process.env[ACCESS_ENV]);
     this.levelPath = init.levelFile ?? levelFile(init.agentDir, init.chatId);
     this.ownerWords = init.ownerWords;
     this.cwd = init.cwd;
@@ -894,6 +900,7 @@ export class Permissions {
       }
     }
     if (confirmed) next = confirmed;
+    next = capLevel(next, this.access);
     // The engine says otherwise than the file (forged, or written a moment before the engine held the run to
     // it): asked again at the next decision, not taken from the file.
     if (confirmed !== written) this.levelSeen = "";
@@ -908,6 +915,27 @@ export class Permissions {
 
   get roots(): readonly string[] {
     return this.paths.roots;
+  }
+
+  /**
+   * More scratch space (writable like the workspace, `PermissionsInit.scratch`) learned after the
+   * start: a runtime's own working folder it names later, e.g. an Antigravity conversation's
+   * artifact folder (agy-driver/driver.ts `artifactDir`). Canonical where it exists (or its parent).
+   */
+  addScratch(dir: string): void {
+    let canonical = resolvePath(dir);
+    try {
+      canonical = realpathSync.native(canonical);
+    } catch {
+      try {
+        canonical = join(realpathSync.native(dirname(canonical)), basename(canonical));
+      } catch {
+        // Neither exists yet: kept as given (a later realpath that differs falls to the owner).
+      }
+    }
+    if (this.scratchDirs.includes(canonical)) return;
+    this.scratchDirs = [...this.scratchDirs, canonical];
+    if (this.paths) this.loadConfigFor([...this.paths.roots]);
   }
 
   /** Re-read the configuration and the session's grants and roots. */
@@ -942,9 +970,9 @@ export class Permissions {
   private loadConfigFor(roots: string[]): void {
     this.configStamp = this.readStamp();
     const loaded = loadConfig(this.agentDir, roots);
-    this.config = loaded.config;
+    this.config = capAccess(loaded.config, this.access);
     this.warnings = loaded.warnings;
-    this.level = this.liveLevel ?? resolveLevel(this.levelEnv, this.config);
+    this.level = capLevel(this.liveLevel ?? resolveLevel(this.levelEnv, this.config), this.access);
     this.paths = new PathContext({
       roots,
       sensitive: this.config.sensitive,
@@ -1370,7 +1398,8 @@ export class Permissions {
         ctx.signal?.removeEventListener("abort", onAbort);
       }
       verdict = text === undefined ? undefined : parseVerdict(text);
-      if ((verdict && verdict.kind !== "unreadable") || ctx.signal?.aborted || (failure && AUTH_FAILURE.test(failure))) break;
+      // No retry for a model that cannot sign in, or one that is not there at all (asking again changes nothing).
+      if ((verdict && verdict.kind !== "unreadable") || ctx.signal?.aborted || (failure && (AUTH_FAILURE.test(failure) || NO_MODEL_FAILURE.test(failure)))) break;
     }
     if (text === undefined) {
       if (timedOut) {
@@ -2344,6 +2373,26 @@ export class Permissions {
     return true;
   }
 
+  /**
+   * Whether a command writes a file nobody approved: a redirection (`>`, `>>`, `&>`) into anything
+   * but a device, unless an explicit grant covers that file. An inspection only reads, so one that
+   * writes is not one: it may not leave the sandbox on its own, escalated or not, however writable the
+   * sandbox says the file is. Outside, it writes wherever the path leads with nobody asked (audit A1);
+   * so it asks instead. The owner's approval of the whole line (requestEscalation) still runs it.
+   */
+  private writesFiles(item: LineCommand): boolean {
+    return item.writes.some((path) => !this.writeExplicitlyAllowed(path, item.cwd));
+  }
+
+  /** A write an inspection may make outside: a device every command writes, or a file an explicit grant covers. */
+  private writeExplicitlyAllowed(path: string, cwd: string | undefined): boolean {
+    if (path === UNKNOWN) return false;
+    if (cwd === undefined && !isAbsolute(path)) return false;
+    const canonical = this.classify(path, cwd).path;
+    if (DEVICES.includes(canonical) || DEVICES.some((device) => device === "/dev/fd" && canonical.startsWith("/dev/fd/"))) return true;
+    return this.fileGrant("write", canonical) !== undefined;
+  }
+
   /** An allow rule vouches for a command: it matches, applies here, may see its variables, and its program is the one approved. */
   private allowRule(rules: readonly (CommandRule & { dangers?: string[] })[], item: LineCommand, assessment: Assessment): CommandRule | undefined {
     return rules.find(
@@ -3312,11 +3361,13 @@ export class Permissions {
       if (allow) {
         used.push(allow);
         needed = true;
-      } else if (!lineDanger && this.inspection(item, assessment)) {
+      } else if (!lineDanger && this.inspection(item, assessment) && !this.writesFiles(item)) {
         inspected = true;
         needed ||= assessment.outside === true;
       } else outside = false;
     }
+    // A read-only subagent: a command rule does not take a command out of the sandbox (inspections still may).
+    if (this.access && !ACCESS_CAPS[this.access].outsideByRule && used.length > 0) outside = false;
     // Inspections the sandbox runs as well stay in it: nothing to leave for.
     if (outside && needed) return { kind: "outside", rules: used, inspected, tier: line.tier, why: line.kind };
     return { kind: "sandbox", tier: line.tier, why: line.kind };
@@ -3348,7 +3399,9 @@ export class Permissions {
     const audit: AuditRecord = { tool: "bash", command, capability: "escalate", decision: "deny", decidedBy: "policy", tier: line.tier, kind: line.kind };
     const finish = (record: Partial<AuditRecord>) => this.audit.write({ ...audit, latencyMs: Date.now() - started, ...record } as AuditRecord);
     if (mode === "deny") {
-      const reason = "Permission denied: running commands outside the sandbox is set to always deny.";
+      const reason = this.access
+        ? `Permission denied: this command may not run outside the sandbox — ${ACCESS_CAPS[this.access].reason}.`
+        : "Permission denied: running commands outside the sandbox is set to always deny.";
       finish({ reason });
       return { ok: false, reason };
     }
@@ -5150,6 +5203,9 @@ export class Permissions {
     });
   }
 
+  /** How long the first compile waits for the first home index (discover.ts FIRST_INDEX_WAIT_MS; tests set it). */
+  firstIndexWaitMs = FIRST_INDEX_WAIT_MS;
+
   /** Concrete sensitive, protected and self paths for a launch. */
   async concretePaths(signal?: AbortSignal): Promise<ConcretePaths> {
     const key = JSON.stringify([this.roots, this.paths.ownFolders, this.config.sensitive, this.config.protected, this.config.self]);
@@ -5175,12 +5231,16 @@ export class Permissions {
     let homeIndex = this.homeIndex.read(indexKey);
     if (!this.homeIndex.isFresh(homeIndex)) {
       const refresh = this.homeIndex.refresh(indexKey, globs, rg);
-      // The first launch ever waits for the index; later ones use the stale copy.
+      // The first launch ever waits for the index a little (a small home is done by then); later ones use
+      // the stale copy. It no longer waits out the whole walk (60 s on a large home, audit A3).
       if (!homeIndex) {
-        await refresh;
+        await Promise.race([refresh, new Promise((resolve) => setTimeout(resolve, this.firstIndexWaitMs).unref?.())]);
         homeIndex = this.homeIndex.read(indexKey);
       }
     }
+    // A missing or partial index gives the files it has. It is never stood in for by a home-wide `**` pattern:
+    // Landstrip expands a deny pattern by walking it at every launch, so `<home>/**/.env` cost each command the
+    // very walk this index exists to do once (30 s and more on a large home; round 6 step 4).
     const [workspaceHits, ...deferredHits] = await Promise.all([
       listMatching(globs, roots, { rg, signal, timeoutMs: 15_000 }),
       ...deferred.map((item) => listMatching([item.glob], [item.base], { rg, signal, timeoutMs: 15_000 })),
@@ -5245,7 +5305,9 @@ export class Permissions {
   /** The Landstrip policy for one bash command or one ripgrep run. */
   async compile(options: { readOnly?: boolean; signal?: AbortSignal; proxyPort?: number }): Promise<CompiledPolicy> {
     const paths = await this.concretePaths(options.signal);
-    const grants = this.grants.forSandbox();
+    // A read-only subagent's sandbox: no grant or rule makes a place writable (config.ts `ACCESS_CAPS`).
+    const writable = (grant: { capability: string }) => !this.access || grant.capability !== "write";
+    const grants = this.grants.forSandbox().filter(writable);
     return compilePolicy({
       config: this.config,
       level: this.level,
@@ -5258,7 +5320,8 @@ export class Permissions {
         // Persistent rules count as unbound non-sensitive grants.
         ...this.config.rules
           .filter((rule) => this.ruleApplies(rule))
-          .map((rule) => newGrant({ capability: rule.capability, paths: [rule.path], scope: "always", approvedBy: "rule" })),
+          .map((rule) => newGrant({ capability: rule.capability, paths: [rule.path], scope: "always", approvedBy: "rule" }))
+          .filter(writable),
       ],
       gitWritable: options.readOnly ? [] : this.gitWritable(),
       readOnly: options.readOnly,
@@ -5270,9 +5333,14 @@ export class Permissions {
   /** The hint appended to a sandboxed command that failed. */
   denialHint(compiled: CompiledPolicy, denials: { kind: string; operation: string; target: string }[]): string {
     const lines = ["[permissions] This command ran in a sandbox."];
+    // What it says follows the run's own level and approval table (a read-only level or a
+    // read-only subagent's cap), not the standard level's wording.
+    const projectWritable = this.config.levels[this.level].workspace.write === "allow";
     if (denials.length) {
       lines.push("Blocked:");
       for (const denial of denials.slice(0, 10)) lines.push(`- ${denial.operation} ${denial.target}`);
+    } else if (!projectWritable) {
+      lines.push("It runs read-only: it can read the project, but writes are blocked everywhere except the temp dirs.");
     } else {
       lines.push(
         "Writes outside the project folders, protected files (.git/config, git hooks, shell startup files), Cypher's own data and sensitive files (.env, keys, ~/.ssh and other credentials) are blocked.",
@@ -5281,7 +5349,9 @@ export class Permissions {
     if (compiled.policy.network.httpProxyPort !== undefined) {
       lines.push("The network goes through a filter (HTTP_PROXY/HTTPS_PROXY): allowed domains pass, new ones ask for approval.");
     }
-    lines.push(ESCALATE_HINT);
+    if (approvalModeFor(this.config, "escalate") !== "deny") lines.push(ESCALATE_HINT);
+    else if (this.access) lines.push(`It cannot run outside the sandbox: ${ACCESS_CAPS[this.access].reason}.`);
+    else lines.push("Running a command outside the sandbox is turned off in the permission settings.");
     return lines.join("\n");
   }
 

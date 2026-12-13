@@ -263,6 +263,12 @@ struct RunLoop<'r> {
     interrupt_deadline: Option<tokio::time::Instant>,
     interrupted: bool,
     saw_session_started: bool,
+    /// A turn got under way: a session, a steer boundary or anything the
+    /// agent produced ([`begins_turn`]). A run that ends errored without
+    /// one was refused at start (permission control off for Antigravity, a
+    /// signed-out runtime, a missing plugin) or died before it could start:
+    /// the steers it took in are not re-dispatched ([`Self::finish`]).
+    turn_began: bool,
     /// `Some(when)` = parked idle since then (see [`SESSION_IDLE`]).
     idle_since: Option<tokio::time::Instant>,
     /// How long this run may stay parked: [`SESSION_IDLE`], shorter for a
@@ -328,9 +334,9 @@ pub(super) async fn drive_run(
     resume_state: RunResumeState,
 ) {
     let device_id = inner.device_id.clone();
-    let plugin_epoch = inner.plugin_epoch.load(Ordering::SeqCst);
     // Captured for post-run auto-titling (the request moves into the harness).
     let harness_id = harness.id();
+    let plugin_epoch = inner.recycle_epoch(harness_id);
     let user_prompt = request.prompt.clone();
     let run_cwd = request.cwd.clone();
     let retry_request = RunRequest {
@@ -445,6 +451,7 @@ impl<'r> RunLoop<'r> {
             interrupt_deadline: None,
             interrupted: false,
             saw_session_started: false,
+            turn_began: false,
             idle_since: None,
             quiesce,
             last_stream_activity: tokio::time::Instant::now(),
@@ -718,6 +725,7 @@ impl<'r> RunLoop<'r> {
         if self.should_drop(&event) {
             return Flow::Continue;
         }
+        self.turn_began |= begins_turn(&event);
         if self.try_startup_retry(&event) {
             return Flow::Retried;
         }
@@ -940,10 +948,21 @@ impl<'r> RunLoop<'r> {
             // Lands on the segment with its next sync or finish (a steer
             // splits only at the NEXT message's start, so this message's
             // model labels the segment it wrote).
+            // The model's display name rides beside its id when a listing
+            // named it (round 7, A12); the strip falls back to the id.
             AgentEvent::AssistantMessageCompleted {
                 model: Some(model), ..
-            } if !self.seg.models.contains(model) => {
-                self.seg.models.push(model.clone());
+            } if !self
+                .seg
+                .models
+                .iter()
+                .any(|seen| seen.model == model.model && seen.requested == model.requested) =>
+            {
+                let mut model = model.clone();
+                if model.label.is_none() {
+                    model.label = inner.registry.model_label(&model.model);
+                }
+                self.seg.models.push(model);
             }
             _ => {}
         }
@@ -1163,15 +1182,24 @@ impl<'r> RunLoop<'r> {
             && !inner.is_ephemeral(chat_id)
             && let Some(titles) = inner.titles.get()
         {
-            titles.maybe_generate(chat_id, scope.harness_id, scope.user_prompt, scope.run_cwd);
+            let chat_model = lock(&inner.last_requests)
+                .get(chat_id)
+                .and_then(|r| r.model.clone());
+            titles.maybe_generate(
+                chat_id,
+                scope.harness_id,
+                chat_model.as_deref(),
+                scope.user_prompt,
+                scope.run_cwd,
+            );
         }
         // PERSISTENT SESSION: a cleanly completed turn on a steerable
         // harness PARKS instead of ending — child + mailbox stay warm for
         // the next routed dispatch; per-turn state resets for it.
-        // A Pi-package change mid-turn bumps `plugin_epoch`: skip the park
-        // so the next send respawns against the new settings.json.
+        // A recycle mid-turn that affects this run's runtime (`recycle_epoch`):
+        // skip the park so the next send respawns against the new settings.
         if status == DoneStatus::Completed && scope.steerable && !self.interrupted {
-            if inner.plugin_epoch.load(Ordering::SeqCst) != scope.plugin_epoch {
+            if inner.recycle_epoch(scope.harness_id) != scope.plugin_epoch {
                 tracing::info!(
                     chat = %chat_id,
                     "ending session so the next turn loads updated Pi packages"
@@ -1244,10 +1272,45 @@ impl<'r> RunLoop<'r> {
         inner.fail_orphaned_subagents(chat_id, owner_reason);
         inner.remove_run(chat_id, run_id);
         inner.set_status(chat_id, final_status, false);
-        if !self.interrupted && !orphans.is_empty() {
-            redispatch_orphans(&self.scope, orphans);
+        if self.interrupted || orphans.is_empty() {
+            return;
         }
+        // A run refused before any turn began (a configuration or
+        // precondition refusal) would refuse each re-dispatch the same way,
+        // and each refused re-dispatch took the remaining steers in and
+        // orphaned them again: one error card per message (N3, live: ten
+        // re-dispatches in four seconds). The steers' messages stay in the
+        // chat, above the refusal, which answers them all once, and their
+        // text goes back into the owner's composer as a draft (round 5).
+        if !self.turn_began && final_status == SessionStatus::Errored {
+            tracing::info!(
+                chat = %chat_id,
+                steers = orphans.len(),
+                "run refused before any turn began; its steers are not re-dispatched, they go back to the composer"
+            );
+            let texts: Vec<String> = orphans.into_iter().map(|steer| steer.prompt).collect();
+            inner.return_steers(chat_id, &texts);
+            return;
+        }
+        redispatch_orphans(&self.scope, orphans);
     }
+}
+
+/// Whether `event` shows a turn under way. A run refused at start sends only
+/// an error, a notice and its errored Done (plus projections and the command
+/// list a runtime announces on launch); anything else means it started.
+fn begins_turn(event: &AgentEvent) -> bool {
+    !matches!(
+        event,
+        AgentEvent::Error { .. }
+            | AgentEvent::Notice { .. }
+            | AgentEvent::Done { .. }
+            | AgentEvent::AvailableCommands { .. }
+            | AgentEvent::Usage { .. }
+            | AgentEvent::ContextUsage { .. }
+            | AgentEvent::SubagentStatus { .. }
+            | AgentEvent::Throughput { .. }
+    )
 }
 
 /// Live projections mirrored onto the chat's session row instead of being

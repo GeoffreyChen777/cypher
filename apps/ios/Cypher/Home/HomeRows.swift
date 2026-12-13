@@ -310,7 +310,24 @@ func relativeTime(_ ms: Int64) -> String {
 @MainActor
 final class NavigationProbe {
     weak var controller: UINavigationController?
-    var transitioning: Bool { controller?.transitionCoordinator != nil }
+    var transitioning: Bool { controller?.isBetweenScreens ?? false }
+}
+
+extension UINavigationController {
+    /// Whether a push or pop is under way: animating (a transition
+    /// coordinator, an interactive back swipe included), or taken and not yet
+    /// started. UIKit can take a push before it starts it (a stack that has
+    /// not shown its screen yet defers it to a later layout pass, and a busy
+    /// main thread makes that late): `viewControllers` already holds it,
+    /// there is no coordinator, and the new top controller's view is not in
+    /// the stack's hierarchy. A path written in that gap is dropped by
+    /// SwiftUI: the stack stays where it was while the path says otherwise,
+    /// for good. So "no coordinator" alone is not "settled".
+    var isBetweenScreens: Bool {
+        if transitionCoordinator != nil { return true }
+        guard let top = topViewController, let container = viewIfLoaded else { return false }
+        return top.viewIfLoaded?.isDescendant(of: container) != true
+    }
 }
 
 /// Zero-size view inside the stack's root whose responder chain climbs

@@ -214,6 +214,7 @@ impl EngineRpc {
             format!("{} · {}", params.agent, head)
         };
         let profile = ChildAgentProfile {
+            read_only: params.read_only,
             system_prompt: params.system_prompt.clone(),
             tools: params.tools.clone(),
             model: params.model.clone(),

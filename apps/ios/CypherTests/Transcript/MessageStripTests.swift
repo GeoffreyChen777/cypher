@@ -82,11 +82,30 @@ final class MessageStripTests: XCTestCase {
         XCTAssertEqual(label.substituted, "Requested claude-opus-5-5, answered by gpt-5")
     }
 
+    /// protocol/vectors/answered-labels-v1.json, which the desktop's
+    /// `answered_labels_follow_the_shared_cases` runs too (round 7, A12).
+    func testAnsweredLabelsFollowTheSharedCases() throws {
+        let url = try TestSupport.repoRoot().appendingPathComponent("protocol/vectors/answered-labels-v1.json")
+        let vector = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let cases = try XCTUnwrap(vector["cases"] as? [[String: Any]])
+        XCTAssertGreaterThanOrEqual(cases.count, 5)
+        for item in cases {
+            let name = try XCTUnwrap(item["name"] as? String)
+            let models = try XCTUnwrap(item["models"] as? [[String: String]]).map {
+                AnsweredModel(model: $0["model"] ?? "", requested: $0["requested"], label: $0["label"])
+            }
+            let label = AnsweredLabel(models)
+            XCTAssertEqual(label?.text, item["text"] as? String, name)
+            XCTAssertEqual(label?.substituted, item["substituted"] as? String, name)
+        }
+    }
+
     func testAFoldedTailHandsItsStripToTheToggle() {
         let entry = MessageEntry.fixture(
             "a1",
             parts: [.text(id: "t0", text: "Partial"), .reasoning(id: "r1", text: "Then…")],
-            status: .aborted)
+            status: .complete)
         var withModel = entry
         withModel.models = [AnsweredModel(model: "m")]
         let folded = TranscriptRowBuilder.foldClosedToggles(buildRows([withModel]), pins: [:])

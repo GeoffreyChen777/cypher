@@ -65,6 +65,12 @@ protocol WorkspaceData: AnyObject {
     func searchFiles(_ scope: MentionScope.Files, query: String) async throws -> [FileSearchMatch]
     /// The models a device's installed, enabled Pi offers.
     func piModels(deviceId: String) async throws -> [ModelInfo]
+    /// The models the device's Antigravity offers (`ListModels {harness:
+    /// "antigravity"}`), or why there are none to pick.
+    func antigravityModels(deviceId: String) async -> AntigravityModels
+    /// The device's `GetAntigravityStatus` (Settings → Antigravity, read
+    /// only); `probe` asks agy for the sign-in state (no prompt, no quota).
+    func antigravityStatus(deviceId: String, probe: Bool) async throws -> AntigravityStatus
     /// A device's permission settings (Settings → Permissions).
     func permissionSettings(deviceId: String) async throws -> PermissionSnapshot
     /// Save them; the engine answers with what it saved.
@@ -166,7 +172,23 @@ struct GoalReply: Equatable, Sendable {
     var warning = false
 }
 
+/// `ListModels {harness: "antigravity"}`'s outcome on the phone.
+struct AntigravityModels: Equatable, Sendable {
+    var models: [ModelInfo] = []
+    /// A read-only line for the picker (HarnessCatalog.antigravityNote).
+    var note: String?
+    /// The host's `AgyStatus.permissionControl` (`on`, `off`,
+    /// `unavailable`); nil from a host that doesn't say.
+    var permissionControl: String? = nil
+}
+
 extension WorkspaceData {
+    /// A data source without hosts (demo) has no Antigravity.
+    func antigravityModels(deviceId: String) async -> AntigravityModels { AntigravityModels() }
+    func antigravityStatus(deviceId: String, probe: Bool) async throws -> AntigravityStatus {
+        throw RelayError.hostOffline
+    }
+
     func editDecision(decisionId: String, text: String) async throws { throw BotActionError.topicsUnavailable }
     func undoDecision(decisionId: String, undone: Bool) async throws { throw BotActionError.topicsUnavailable }
     func setTopicSettings(botId: String, settings: TopicSettings) async throws {

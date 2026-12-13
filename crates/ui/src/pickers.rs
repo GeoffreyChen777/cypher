@@ -71,9 +71,31 @@ pub fn bump_harness_catalog(cx: &mut App) {
     cx.set_global(HarnessCatalogChanged);
 }
 
+/// Something that decides whether a device's Antigravity chats can start
+/// changed or was read afresh (Settings → Permissions saved, Settings →
+/// Antigravity loaded or acted): every composer re-reads its host's agy
+/// status, so its control line and Send follow without the model picker
+/// (round 6 N3).
+#[derive(Default)]
+pub struct AgyControlChanged;
+
+impl gpui::Global for AgyControlChanged {}
+
+/// Notify all composers to re-read their host's agy status.
+pub fn bump_agy_control(cx: &mut App) {
+    cx.set_global(AgyControlChanged);
+}
+
 #[derive(Clone)]
 pub enum PickerEvent {
-    OpenAgentSettings { target_device: String },
+    OpenAgentSettings {
+        target_device: String,
+    },
+    /// Settings → Permissions on that device (its Antigravity chats need
+    /// permission control on).
+    OpenPermissionSettings {
+        target_device: String,
+    },
 }
 
 impl gpui::EventEmitter<PickerEvent> for Pickers {}
@@ -117,6 +139,9 @@ fn model_provider_id(harness: HarnessId, model_id: &str) -> String {
     if harness == HarnessId::ClaudeCode {
         return CLAUDE_SUBSCRIPTION_PROVIDER.into();
     }
+    if harness == HarnessId::Antigravity {
+        return ANTIGRAVITY_PROVIDER.into();
+    }
     model_id
         .split_once('/')
         .map(|(provider, _)| provider)
@@ -133,6 +158,7 @@ fn provider_display_name(id: &str) -> SharedString {
         "claude-bridge" => "Claude subscription",
         "openai-codex" | "openai" => "ChatGPT",
         "devin" => "Devin",
+        ANTIGRAVITY_PROVIDER => "Antigravity",
         "mock" => "Mock",
         "other" => "Other",
         other => other,
@@ -147,6 +173,7 @@ fn provider_brand_icon(id: &str) -> (&'static str, Option<gpui::Hsla>) {
         ),
         "openai-codex" | "openai" => (crate::kit::icons::OPENAI_MARK, None),
         "devin" => (crate::kit::icons::BOT_CHIP, None),
+        ANTIGRAVITY_PROVIDER => (crate::kit::icons::ANTIGRAVITY_MARK, None),
         "mock" => (
             crate::kit::icons::CLAUDE_MARK,
             Some(crate::kit::icons::claude_brand()),
@@ -239,6 +266,10 @@ pub struct Pickers {
     models: HashMap<HarnessId, Loadable<Vec<Model>>>,
     /// Failed catalog loads and when each may run again on its own.
     retries: loads::CatalogRetries,
+    /// The catalog host's `AgyStatus.permissionControl` (by the target it
+    /// was asked of), fetched when its Antigravity rows load: the picker and
+    /// the composer say before the first send that agy chats can't start.
+    agy_control: Option<(Option<String>, String)>,
     model_generation: u64,
     catalog_owner: Option<String>,
     refs: Loadable<Vec<RepoRef>>,
@@ -268,6 +299,9 @@ pub struct Pickers {
     _search_events: Subscription,
     _state_observe: Subscription,
     _catalog_observe: Subscription,
+    _agy_control_observe: Subscription,
+    /// The chat selection the agy status was last re-read for.
+    agy_control_chat: Option<String>,
 }
 
 impl Pickers {
@@ -321,6 +355,15 @@ impl Pickers {
         // whose owners were already synchronized (see `target_checkout`).
         let state_observe = cx.observe(&state, |this: &mut Self, state, cx| {
             let state = state.read(cx);
+            // Another chat in front: its host's agy status is read afresh
+            // when one was read before (round 6 N3).
+            let selected = state.selected_chat.clone();
+            let reread = Self::agy_control_reread_wanted(
+                this.agy_control.is_some(),
+                &this.agy_control_chat,
+                &selected,
+            );
+            this.agy_control_chat = selected;
             this.sync_draft_owner(state.selected_chat.clone());
             this.sync_space_owner(state.selected_space.clone());
             // An explicit no-project opt-out INVALIDATES the programmatic
@@ -332,7 +375,15 @@ impl Pickers {
                 this.clear_pinned_target();
             }
             this.sync_catalog_owner(cx);
+            if reread {
+                this.load_agy_control(cx);
+            }
             cx.notify();
+        });
+        let agy_control_observe = cx.observe_global::<AgyControlChanged>(|this: &mut Self, cx| {
+            if this.agy_control.is_some() {
+                this.load_agy_control(cx);
+            }
         });
         // A Settings → Agents toggle changed some device's enabled set:
         // force-refresh the cached catalog so the rail/chips follow without a
@@ -389,6 +440,7 @@ impl Pickers {
             harnesses: Loadable::Idle,
             models: HashMap::new(),
             retries: loads::CatalogRetries::default(),
+            agy_control: None,
             model_generation: 0,
             catalog_owner: None,
             refs: Loadable::Idle,
@@ -408,6 +460,8 @@ impl Pickers {
             _search_events: search_events,
             _state_observe: state_observe,
             _catalog_observe: catalog_observe,
+            _agy_control_observe: agy_control_observe,
+            agy_control_chat: None,
         }
     }
 
@@ -489,6 +543,35 @@ impl Pickers {
         self.side_chat
     }
 
+    /// Whether the catalog host offers Antigravity: its `ListModels` answered
+    /// with rows (it refuses while Antigravity is off there, and older hosts
+    /// don't know the harness).
+    fn agy_offered(&self) -> bool {
+        self.models
+            .get(&HarnessId::Antigravity)
+            .and_then(|slot| slot.ready())
+            .is_some_and(|models| !models.is_empty())
+    }
+
+    /// The selected chat's row harness.
+    fn row_harness(&self, cx: &App) -> Option<HarnessId> {
+        self.state
+            .read(cx)
+            .selected_chat_row()
+            .and_then(|c| c.config.as_ref())
+            .map(|c| c.harness)
+    }
+
+    /// A committed chat's pick that crosses into or out of Antigravity and
+    /// waits in the draft for the send ([`agy_crossing`]).
+    fn crossing_draft(&self, cx: &App) -> bool {
+        self.state.read(cx).selected_chat.is_some()
+            && matches!(
+                (self.row_harness(cx), self.config.harness),
+                (Some(row), Some(draft)) if agy_crossing(row, draft)
+            )
+    }
+
     /// Effective harness: picked, or the chat's config, or the first listed.
     pub fn effective_harness(&self, cx: &App) -> Option<HarnessId> {
         if let Some(harness) = self.config.harness {
@@ -507,6 +590,7 @@ impl Pickers {
         // disabled it in Settings → Agents since).
         if let Some(harness) = self.defaults.harness {
             let offered = match self.harnesses.ready() {
+                Some(_) if harness == HarnessId::Antigravity => self.agy_offered(),
                 Some(list) => offered_harnesses(list).iter().any(|d| d.id == harness),
                 None => true, // catalog not loaded yet — trust the memory
             };
@@ -591,6 +675,9 @@ impl Pickers {
     /// The explicit (non-default) option picks: the chat's persisted
     /// selections for existing chats, the draft's for the new-chat canvas.
     fn explicit_options(&self, cx: &App) -> serde_json::Map<String, serde_json::Value> {
+        if self.crossing_draft(cx) {
+            return self.config.model_options.clone();
+        }
         match self
             .state
             .read(cx)
@@ -625,7 +712,16 @@ impl Pickers {
                 // Catalog not loaded (offline): still send the id we know.
                 .or_else(|| self.effective_model_id(cx).map(str::to_string)),
             reasoning: self.effective_reasoning(cx),
-            model_options: self.explicit_options(cx),
+            model_options: {
+                let mut options = self.explicit_options(cx);
+                if switch_runtime_needed(self.row_harness(cx), self.effective_harness(cx)) {
+                    options.insert(
+                        cypher_proto::SWITCH_RUNTIME_OPTION.into(),
+                        serde_json::Value::Bool(true),
+                    );
+                }
+                options
+            },
             sandbox: Some(self.effective_sandbox(cx)),
         }
     }

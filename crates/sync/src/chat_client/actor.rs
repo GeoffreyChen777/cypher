@@ -145,8 +145,6 @@ enum Waited {
     /// back, so redial now, but on the backoff this client has earned — a
     /// sibling's success says nothing about why THIS room's session ends.
     Online,
-    /// A local write requested HTTPS sync while the socket was offline.
-    Nudge,
     Shutdown,
 }
 
@@ -216,7 +214,6 @@ impl Actor {
                         .await
                     {
                         Waited::Shutdown => return,
-                        Waited::Nudge => self.hedged_sync(),
                         Waited::Woke => backoff = BACKOFF_BASE,
                         Waited::Online | Waited::Elapsed => {
                             backoff = (backoff * 2).min(BACKOFF_CAP)
@@ -236,7 +233,6 @@ impl Actor {
                         .await
                     {
                         Waited::Shutdown => return,
-                        Waited::Nudge => self.hedged_sync(),
                         Waited::Woke => backoff = BACKOFF_BASE,
                         Waited::Online | Waited::Elapsed => {
                             backoff = (backoff * 2).min(BACKOFF_CAP)
@@ -294,7 +290,6 @@ impl Actor {
                         .await
                     {
                         Waited::Shutdown => return,
-                        Waited::Nudge => self.hedged_sync(),
                         Waited::Woke => backoff = BACKOFF_BASE,
                         Waited::Online | Waited::Elapsed => {
                             backoff = (backoff * 2).min(BACKOFF_CAP)
@@ -398,6 +393,14 @@ impl Actor {
     /// success. A session that joined and then ended did not fail for lack
     /// of network, so another socket's dial is no reason to redial it: in
     /// 0.4.12 every wedged chat's 2/s redials woke every waiting client.
+    ///
+    /// Never cut short by a nudge: a local write (`nudge`) or an HTTPS
+    /// cycle asking to run again (`http_sync_rx`, also raised while rows
+    /// stay pending) is served here over HTTPS and the wait goes on. Both
+    /// used to end the wait and redial at once on an unchanged backoff — a
+    /// self-feeding dial loop whenever the dial fails faster than the HTTPS
+    /// cycle (the registry twin stormed at hundreds of dials a second, agy
+    /// round 8 step 2b).
     async fn wait_backoff(
         &mut self,
         wake: &mut tokio::sync::broadcast::Receiver<()>,
@@ -409,17 +412,19 @@ impl Actor {
         // or our own last dial would cut every wait to zero.
         while wake.try_recv().is_ok() {}
         while online.try_recv().is_ok() {}
-        tokio::select! {
-            _ = tokio::time::sleep(wait) => Waited::Elapsed,
-            _ = wake.recv() => Waited::Woke,
-            _ = online.recv(), if dial_failed => Waited::Online,
-            _ = self.nudge_rx.recv() => Waited::Nudge,
-            _ = self.http_sync_rx.recv() => Waited::Nudge,
-            _ = self.shutdown.changed() => {
-                if *self.shutdown.borrow() {
-                    Waited::Shutdown
-                } else {
-                    Waited::Elapsed
+        let deadline = tokio::time::sleep(wait);
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => return Waited::Elapsed,
+                _ = wake.recv() => return Waited::Woke,
+                _ = online.recv(), if dial_failed => return Waited::Online,
+                Some(()) = self.nudge_rx.recv() => self.hedged_sync(),
+                Some(()) = self.http_sync_rx.recv() => self.hedged_sync(),
+                changed = self.shutdown.changed() => {
+                    if changed.is_err() || *self.shutdown.borrow() {
+                        return Waited::Shutdown;
+                    }
                 }
             }
         }

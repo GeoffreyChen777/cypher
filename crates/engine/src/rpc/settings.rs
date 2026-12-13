@@ -21,7 +21,9 @@ pub(super) async fn set_append_system_prompt(
         .map_err(RpcError::Failed)?;
     // Pi reads the file at process start: drop parked children so each
     // chat's next message picks it up. Running turns finish untouched.
-    rpc.sessions.recycle_idle_sessions().await;
+    rpc.sessions
+        .recycle_idle_sessions(crate::session::engine::Recycle::AllRuntimes)
+        .await;
     RpcReply::value(&saved)
 }
 
@@ -29,7 +31,7 @@ pub(super) fn get_title_model_settings(rpc: &EngineRpc) -> Result<RpcReply, RpcE
     let store = rpc.title_settings.as_ref().ok_or_else(|| {
         RpcError::Failed("Title settings unavailable; update this device's engine".into())
     })?;
-    let settings = store.load().map_err(failed)?;
+    let settings = store.load_for_page().map_err(failed)?;
     RpcReply::value(&settings)
 }
 

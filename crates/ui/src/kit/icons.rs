@@ -25,6 +25,16 @@ macro_rules! icon_assets {
     ($(($const_name:ident, $path:literal)),+ $(,)?) => {
         $(pub const $const_name: &str = concat!("icons/", $path, ".svg");)+
 
+        /// A registered glyph by its SVG's base name (`"command"` →
+        /// `icons/command.svg`), for names that come from data (the tool
+        /// catalogue's `desktop` column).
+        pub fn by_name(name: &str) -> Option<&'static str> {
+            match name {
+                $($path => Some($const_name),)+
+                _ => None,
+            }
+        }
+
         /// The official Cypher app icon — raster brand artwork (served from the
         /// master `packaging/cypher.png`), not a glyph.
         pub const CYPHER_APP_ICON: &str = "images/cypher-app-icon.png";
@@ -263,6 +273,9 @@ icon_assets![
     (CLAUDE_MARK, "claude-mark"),
     (OPENAI_MARK, "openai-mark"),
     (PI_MARK, "pi-mark"),
+    // Antigravity: a plain hand-drawn glyph (a rising apex and a dot), not
+    // Google's artwork; monochrome like Pi's.
+    (ANTIGRAVITY_MARK, "antigravity-mark"),
 ];
 
 /// The Claude mark's brand orange (`#D97757`) — cypher keeps it even on the

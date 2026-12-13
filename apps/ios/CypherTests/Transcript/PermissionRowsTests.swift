@@ -61,7 +61,9 @@ final class PermissionRowsTests: XCTestCase {
         XCTAssertEqual(tools.map(\.id), ["t2", "t3"], "one row for the attempt and its retry, then ls")
         XCTAssertTrue(tools[0].blockedFirst)
         XCTAssertEqual(tools[0].permission.map(PermissionBadge.text), "Outside the sandbox · this chat")
-        XCTAssertEqual(toolGroupSummary(tools), "Ran 2 commands · 1 outside the sandbox", "no failure")
+        XCTAssertEqual(
+            toolGroupSummary(tools), "Ran 2 commands · 1 outside the sandbox · 1 blocked",
+            "no failure, and the folded blocked attempt still counts (audit A14c)")
     }
 
     func testAPermissionPromptWithoutACallIsAPermissionRowNotAQuestion() {
@@ -97,7 +99,8 @@ final class PermissionRowsTests: XCTestCase {
         ])
         let tools = tools(rows)
         XCTAssertEqual(tools.count, 3, "different commands are not folded together")
-        XCTAssertEqual(toolGroupSummary(Array(tools.prefix(2))), "Ran 2 commands · 1 blocked · 1 denied")
+        // A denied command did not run: it counts only as denied (audit A21a).
+        XCTAssertEqual(toolGroupSummary(Array(tools.prefix(2))), "Ran 1 command · 1 blocked · 1 denied")
         XCTAssertEqual(tools[0].status, .held)
         XCTAssertEqual(tools[2].permission?.outcome, .allowed)
     }

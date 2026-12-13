@@ -985,6 +985,9 @@ fn tool_kinds_vectors() {
             // The Claude runtime's table: CC built-ins, `mcp__cypher__*` as
             // the Pi twin, owner MCP servers as on Pi.
             Some("claude") => crate::claude::claude_typed_call(tool, &case["input"], &servers),
+            // Antigravity's (docs/design/antigravity.md §3): agy's tools by
+            // their recorded input names, `mcp_cypher_*` as the Pi twin.
+            Some("agy") => crate::agy::wire::agy_typed_call(tool, &case["input"], &servers),
             other => panic!("{name}: unknown runtime {other:?}"),
         };
         assert_eq!(got, expected, "{name}");

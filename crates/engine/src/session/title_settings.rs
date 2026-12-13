@@ -23,6 +23,14 @@ impl TitleSettingsStore {
         }
     }
 
+    /// The settings as the Titles page reads them. `agy_unserved` is never
+    /// set since agy round 8: every chat's helper has a model (its
+    /// provider's small one or its own), so an older desktop's hint stays
+    /// hidden.
+    pub fn load_for_page(&self) -> Result<TitleModelSettings, EngineError> {
+        self.load()
+    }
+
     pub fn load(&self) -> Result<TitleModelSettings, EngineError> {
         let path = lock(&self.inner);
         match std::fs::read(&*path) {
@@ -42,6 +50,11 @@ impl TitleSettingsStore {
     /// old preference in force; a title snapshots it once before its retries.
     pub fn save(&self, settings: &TitleModelSettings) -> Result<(), EngineError> {
         validate(settings)?;
+        // The wire's read-only flag is never saved.
+        let settings = &TitleModelSettings {
+            agy_unserved: false,
+            ..settings.clone()
+        };
         let path = lock(&self.inner);
         std::fs::create_dir_all(path.parent().unwrap()).map_err(other)?;
         let tmp = path.with_extension("json.tmp");
@@ -82,6 +95,7 @@ mod tests {
         assert_eq!(store.load().unwrap(), TitleModelSettings::default());
         let chosen = TitleModelSettings {
             model: Some("provider/model".into()),
+            ..Default::default()
         };
         store.save(&chosen).unwrap();
         assert_eq!(TitleSettingsStore::new(a.path()).load().unwrap(), chosen);
@@ -92,7 +106,8 @@ mod tests {
         assert!(
             store
                 .save(&TitleModelSettings {
-                    model: Some(" ".into())
+                    model: Some(" ".into()),
+                    ..Default::default()
                 })
                 .is_err()
         );

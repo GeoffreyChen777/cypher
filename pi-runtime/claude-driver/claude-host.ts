@@ -111,6 +111,8 @@ export interface ClaudeHostInit {
   servers?: readonly string[];
   /** The chat's model now, for the permission card's "Requested by". */
   model?: () => string | undefined;
+  /** The runtime's name for the card's "Requested by" (the agy adapter reuses this one): Claude Code by default. */
+  runtime?: string;
 }
 
 export class ClaudePolicy {
@@ -134,7 +136,7 @@ export class ClaudePolicy {
       toolCallId: toolUseId,
       cwd: init.cwd,
       hasUI: true,
-      requester: { runtime: "Claude Code", ...(init.model?.() ? { model: init.model() } : {}) },
+      requester: { runtime: init.runtime ?? "Claude Code", ...(init.model?.() ? { model: init.model() } : {}) },
       signal,
       branch: () => init.branch(),
       complete: init.complete,
@@ -152,6 +154,11 @@ export class ClaudePolicy {
         },
       },
     };
+  }
+
+  /** Whether PreToolUse decided (or is deciding) this call: the agy runtime's fail-closed checks read it. */
+  has(toolUseId: string): boolean {
+    return this.records.has(toolUseId);
   }
 
   /** What the policy recorded for a call (ToolResult.permission), and a Cypher tool's own record from its result. */
@@ -210,7 +217,9 @@ export class ClaudePolicy {
     if (!record) return { behavior: "deny", message: "Permission denied: this call was not checked by Cypher's permission policy." };
     if (record.pending) {
       const onAbort = () => record.controller.abort();
-      options.signal?.addEventListener("abort", onAbort, { once: true });
+      // A signal that is already aborted never fires its event: withdraw at once.
+      if (options.signal?.aborted) onAbort();
+      else options.signal?.addEventListener("abort", onAbort, { once: true });
       try {
         const decision = await record.pending;
         record.pending = undefined;
@@ -256,7 +265,7 @@ export class ClaudePolicy {
   }
 
   /** As tools/checked-tools.ts `guarded`, for a built-in that runs in CC (no checked operations after it). */
-  private async files(tool: string, requests: { capability: "read" | "write"; path: string }[], host: RequestHost): Promise<Decision> {
+  protected async files(tool: string, requests: { capability: "read" | "write"; path: string }[], host: RequestHost): Promise<Decision> {
     const st = this.init.permissions();
     await st.syncLevel();
     if (!st.enforcing) {
@@ -270,7 +279,7 @@ export class ClaudePolicy {
   }
 
   /** As the Pi adapter's `tool_call` gate for MCP and extension tools. */
-  private async tool(name: string, input: Record<string, unknown>, host: RequestHost): Promise<Decision> {
+  protected async tool(name: string, input: Record<string, unknown>, host: RequestHost): Promise<Decision> {
     const st = this.init.permissions();
     await st.syncLevel();
     if (!st.enforcing) {

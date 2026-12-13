@@ -17,6 +17,21 @@ use crate::{
     widgets::text_input::{TextInput, TextInputEvent},
 };
 
+/// Said on the title model's row while no title model is chosen: what the
+/// host does then (agy round 8, owner decision 2026-12-13; engine
+/// `session/helper_model.rs` `pick`, the table in
+/// `protocol/vectors/helper-model-v1.json`). Gone once a model is chosen,
+/// which then names every chat.
+pub fn automatic_model_hint(settings: &TitleModelSettings) -> Option<&'static str> {
+    settings
+        .model
+        .as_deref()
+        .is_none_or(|m| m.trim().is_empty())
+        .then_some(AUTOMATIC_MODEL_HINT)
+}
+
+const AUTOMATIC_MODEL_HINT: &str = "If you don't choose one, each chat uses a small model from its own provider, or its own model.";
+
 pub struct TitlesPage {
     state: Entity<AppState>,
     target: Entity<DeviceTarget>,
@@ -431,6 +446,17 @@ impl Render for TitlesPage {
                                                 "Names new sessions and estimates progress on long turns",
                                             )),
                                     )
+                                    .children(automatic_model_hint(&settings).map(|hint| {
+                                        div()
+                                            .id("title-automatic-model")
+                                            .debug_selector(|| "title-automatic-model".into())
+                                            .mt(px(4.0))
+                                            .text_size(px(11.0))
+                                            // Neutral ink: a note, not an alarm
+                                            // (owner's rule; round 6 N6).
+                                            .text_color(theme.text_muted)
+                                            .child(hint)
+                                    }))
                                     .when(missing, |el| {
                                         el.child(
                                             div()
@@ -517,5 +543,31 @@ impl Render for TitlesPage {
             .id("title-settings-page")
             .when(!self.embedded, |el| el.size_full().overflow_y_scroll())
             .child(column)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Agy round 8: with no title model chosen, the row says what names a
+    /// chat instead (its provider's small model, else its own model); a
+    /// chosen model hides it. Round 7's Antigravity hint is gone: the host
+    /// no longer reports `agyUnserved`, and an older host's flag is ignored.
+    #[test]
+    fn the_row_says_what_names_a_chat_without_a_title_model() {
+        let settings: TitleModelSettings = serde_json::from_value(serde_json::json!({
+            "model": null, "agyUnserved": true,
+        }))
+        .unwrap();
+        assert_eq!(
+            automatic_model_hint(&settings),
+            Some(
+                "If you don't choose one, each chat uses a small model from its own provider, or its own model."
+            )
+        );
+        let settings: TitleModelSettings =
+            serde_json::from_value(serde_json::json!({ "model": "openai/gpt-6-mini" })).unwrap();
+        assert_eq!(automatic_model_hint(&settings), None);
     }
 }

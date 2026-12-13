@@ -362,25 +362,62 @@ async function runBash(params: any, { signal, progress: onUpdate, toolUseId: id,
   }
   const command = String(params.command ?? "");
   st.shellPrefix = Boolean(commandPrefix);
-  st.setTurn(chat.branch() as never);
-  const check = st.checkCommand(command, chat.cwd, { escalated: escalate !== undefined });
+  const decided = await decideCommand(st, command, chat.cwd, escalate, chat.branch(), () => chat.request(signal, id));
+  if (!decided.ok) return refused(decided.reason, { purpose: decided.purpose });
+  const ranOutside = decided.outside;
+  // What it makes is this task's own from now on (created.ts): planned before it runs, settled on its result.
+  const creations = st.planCreated(command, chat.cwd);
+  if (ranOutside) {
+    const note = `[permissions] Ran outside the sandbox (${ranOutside.note}).`;
+    try {
+      const result = await run(outside(), id, bashParams, signal, onUpdate, chat);
+      st.settleCreated(creations, bashOutcome(result));
+      return withRecord({ ...result, content: [...result.content, { type: "text", text: note }] }, ranOutside.record);
+    } catch (error) {
+      st.settleCreated(creations, {});
+      if (error instanceof Error) error.message = `${error.message}\n\n${note}`;
+      throw error;
+    }
+  }
+  return runSandboxed(st, chat, command, id, bashParams, signal, onUpdate, shellPath, commandPrefix, shell, operations, marked, creations);
+}
+
+/** What the policy decided for a command: refused (why), sandboxed, or outside the sandbox (why, the record). */
+export type CommandDecision = { ok: false; reason: string; purpose?: string } | { ok: true; outside?: { note: string; record: PermissionRecord } };
+
+/**
+ * The bash tool's decision for one command, without running it: the deny rules, the owner's
+ * denials and the floor, rule-allowed and inspecting lines, an escalation's review (the judge,
+ * then the owner). Pi's and Claude's `bash` run it before their command; the Antigravity hook
+ * runs it for agy's `run_command` (agy-driver/policy-host.ts), so the three ask the same thing.
+ */
+export async function decideCommand(
+  st: ReturnType<CheckedChat["permissions"]>,
+  command: string,
+  cwd: string,
+  escalate: { label?: string; reason?: string; patterns?: string[][] } | undefined,
+  branch: unknown,
+  request: () => RequestHost,
+): Promise<CommandDecision> {
+  st.setTurn(branch as never);
+  const check = st.checkCommand(command, cwd, { escalated: escalate !== undefined });
   const purpose = escalate?.label?.trim() || undefined;
   if (check.kind === "deny") {
     st.audit.write({ tool: "bash", command, capability: "escalate", decision: "deny", decidedBy: "rule", reason: check.reason });
-    return refused(check.reason, { purpose });
+    return { ok: false, reason: check.reason, purpose };
   }
   // Outside the sandbox: commands the user allowed, or this one if the
   // user approves the agent's request now.
   let ranOutside: { note: string; record: PermissionRecord } | undefined;
   // Every path consults the owner's denials and the floor (round 6, W1, core.ts `gate`): a rule-allowed line
   // that is held is reviewed as an escalation; a sandboxed one is refused with what holds it.
-  const held = check.kind === "outside" ? await st.gateLine("bash:outside", command, chat.cwd) : !escalate ? await st.gateLine("bash:sandbox", command, chat.cwd) : undefined;
+  const held = check.kind === "outside" ? await st.gateLine("bash:outside", command, cwd) : !escalate ? await st.gateLine("bash:sandbox", command, cwd) : undefined;
   if (held && check.kind !== "outside" && !escalate) {
     const reason = held.review
       ? `Permission denied: ${held.reason} (${held.detail}). Run it again with \`escalate\` to have it reviewed.`
       : `Permission denied: ${held.reason} (${held.detail}). Only the user can allow this: run it again with \`escalate\` to ask them.`;
     st.audit.write({ tool: "bash", command, capability: "escalate", decision: "deny", decidedBy: "policy", reason, prompted: false });
-    return refused(reason, { purpose });
+    return { ok: false, reason, purpose };
   }
   if (check.kind === "outside" && !held) {
     const rules = [...new Set(check.rules.map((rule) => describePattern(rule.match)))];
@@ -391,8 +428,8 @@ async function runBash(params: any, { signal, progress: onUpdate, toolUseId: id,
       record: { outcome: "outside", scope: "rule", rule: rules.length ? rules.join(", ") : "inspection", purpose: check.rules.find((rule) => rule.label)?.label },
     };
   } else if (escalate || held) {
-    const outcome = await st.requestEscalation(command, escalate ?? { label: purpose ?? "a command your rules allow", reason: `${held!.reason}: ${held!.detail}` }, chat.request(signal, id));
-    if (!outcome.ok) return refused(outcome.reason, { purpose });
+    const outcome = await st.requestEscalation(command, escalate ?? { label: purpose ?? "a command your rules allow", reason: `${held!.reason}: ${held!.detail}` }, request());
+    if (!outcome.ok) return { ok: false, reason: outcome.reason, purpose };
     const by = outcome.by === "judge" ? " by the reviewing model" : "";
     ranOutside = {
       note:
@@ -408,20 +445,25 @@ async function runBash(params: any, { signal, progress: onUpdate, toolUseId: id,
       record: { outcome: "outside", scope: outcome.scope === "project" ? "always" : outcome.scope === "task" ? "once" : outcome.scope, purpose },
     };
   }
-  // What it makes is this task's own from now on (created.ts): planned before it runs, settled on its result.
-  const creations = st.planCreated(command, chat.cwd);
-  if (ranOutside) {
-    const note = `[permissions] Ran outside the sandbox (${ranOutside.note}).`;
-    try {
-      const result = await run(outside(), id, bashParams, signal, onUpdate, chat);
-      st.settleCreated(creations, bashOutcome(result));
-      return withRecord({ ...result, content: [...result.content, { type: "text", text: note }] }, ranOutside.record);
-    } catch (error) {
-      st.settleCreated(creations, {});
-      if (error instanceof Error) error.message = `${error.message}\n\n${note}`;
-      throw error;
-    }
-  }
+  return { ok: true, ...(ranOutside ? { outside: ranOutside } : {}) };
+}
+
+/** A command the policy left in the sandbox: run under Landstrip, the network through the proxy. */
+async function runSandboxed(
+  st: ReturnType<CheckedChat["permissions"]>,
+  chat: CheckedChat,
+  command: string,
+  id: string,
+  bashParams: Record<string, unknown>,
+  signal: AbortSignal | undefined,
+  onUpdate: any,
+  shellPath: string | undefined,
+  commandPrefix: string | undefined,
+  shell: string | undefined,
+  operations: never,
+  marked: (env: NodeJS.ProcessEnv) => NodeJS.ProcessEnv,
+  creations: ReturnType<ReturnType<CheckedChat["permissions"]>["planCreated"]>,
+): Promise<AnyResult> {
   // Filtered network: the command reaches the network only through the
   // proxy, which asks about new domains in this call's context.
   const proxyPort = await st.proxyPort();

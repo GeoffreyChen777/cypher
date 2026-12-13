@@ -1,0 +1,11 @@
+{
+  "about": "The answered-model label in a settled answer's message strip (round 7, A12): each answering model by its display name (`AnsweredModel.label`, recorded by the host beside the id when its catalogue names the model), else by its id; a substitution says which model was requested. `models` is the doc entry's `models` list. Checked by cypher-ui `transcript::tests::answered_labels_follow_the_shared_cases` (answered_label) and iOS `MessageStripTests.testAnsweredLabelsFollowTheSharedCases` (AnsweredLabel).",
+  "cases": [
+    {"name": "a named model", "models": [{"model": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen"}], "text": "Gemini 4 Hydrogen", "substituted": null},
+    {"name": "an older doc with no label", "models": [{"model": "claude-opus-5-5"}], "text": "claude-opus-5-5", "substituted": null},
+    {"name": "a blank label falls back to the id", "models": [{"model": "gpt-6-astra", "label": " "}], "text": "gpt-6-astra", "substituted": null},
+    {"name": "two models, one named", "models": [{"model": "claude-opus-5-5", "label": "Claude Opus 5.5"}, {"model": "gpt-6-astra"}], "text": "Claude Opus 5.5, gpt-6-astra", "substituted": null},
+    {"name": "a substitution names the answering model", "models": [{"model": "gpt-5.4-mini", "requested": "gpt-6-astra", "label": "GPT-5.4 mini"}], "text": "GPT-5.4 mini", "substituted": "Requested gpt-6-astra, answered by GPT-5.4 mini"},
+    {"name": "none recorded", "models": [], "text": null, "substituted": null}
+  ]
+}

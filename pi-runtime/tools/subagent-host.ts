@@ -224,6 +224,8 @@ export async function spawnCypherHostedSubagent(
 				tools: agent.tools ?? [],
 				...(agent.model ? { model: agent.model } : {}),
 				...(agent.thinking ? { thinking: agent.thinking } : {}),
+				// A read-only profile (or call): the child's bash runs in a read-only sandbox on every runtime.
+				...(agent.readOnly === true ? { readOnly: true } : {}),
 				messageRoot: opts.messageRoot,
 				childIndex,
 			},

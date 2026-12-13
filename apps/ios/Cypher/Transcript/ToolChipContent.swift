@@ -15,84 +15,36 @@ extension RenderToolCall {
     /// front (view.rs TOOL_SEARCH_TOOL).
     static let toolSearchTool = "tool_search"
 
-    /// The input field the doc keeps for an extension tool, if any: a
-    /// codemode call's script and a tool_search's query.
-    static func keptInputField(_ name: String) -> String? {
-        switch name {
-        case codemodeTool: return "code"
-        case toolSearchTool: return "query"
-        // The workspace tools whose chip names what they were about.
-        case "record_decision": return "decision"
-        case "list_decisions": return "query"
-        case "finish_topic": return "title"
-        default: return nil
-        }
-    }
-
     var isScript: Bool { tag == "unknown" && string("name") == Self.codemodeTool }
     var isToolSearch: Bool { tag == "unknown" && string("name") == Self.toolSearchTool }
 
     /// The script of a codemode call, when the transcript kept it.
-    var script: String? { isScript ? string("code") : nil }
+    var script: String? { isScript ? (inputString("code") ?? string("code")) : nil }
 
-    var chipLabel: String {
-        if let bot = botChipContent { return bot.label }
-        if isScript { return "Script" }
-        if isToolSearch { return "Find tools" }
-        switch tag {
-        case "exec": return "Run"
-        case "readFile": return "Read"
-        case "writeFile": return "Write"
-        case "editFile": return "Edit"
-        case "applyPatch": return "Patch"
-        case "search": return "Search"
-        case "glob": return "Glob"
-        case "webFetch": return "Fetch"
-        case "webSearch": return "Web"
-        case "todo": return "Todo"
-        case "mcp": return "MCP"
-        default: return "Tool"
-        }
-    }
+    /// The chip's label: the tool catalogue's (protocol/vectors/tool-display-v1.json).
+    var chipLabel: String { toolDisplay.label }
 
+    /// The chip's one-line detail (view.rs `tool_chip_content`).
     var chipDetail: String {
-        if let bot = botChipContent { return bot.detail }
+        if let bot = botChipDetail { return bot }
         if isScript { return script.map(Self.scriptSummary) ?? "" }
-        if isToolSearch { return string("query") ?? "" }
         switch tag {
         case "exec": return string("command") ?? ""
         case "readFile", "writeFile", "editFile": return shortPath(string("path") ?? "")
-        case "applyPatch":
-            let changes = (fields["changes"] as? [AnyHashable])?.count ?? 0
-            return changes == 1 ? "1 file" : "\(changes) files"
-        case "search": return string("pattern") ?? ""
+        case "applyPatch": return string("path") ?? "workspace"
+        case "search":
+            let pattern = string("pattern") ?? ""
+            return string("path").map { "\(pattern) in \($0)" } ?? pattern
         case "glob": return string("pattern") ?? ""
         case "webFetch": return string("url") ?? ""
         case "webSearch": return string("query") ?? ""
         case "todo": return TodoChip.text(items: fields["items"])
-        case "mcp":
-            let server = string("server").map { "\($0) · " } ?? ""
-            return server + (string("tool") ?? "")
-        default: return string("name") ?? ""
+        default: return catalogueDetail(toolDisplay)
         }
     }
 
-    var chipSymbol: String {
-        if let kind = botToolKind { return kind.symbol }
-        if isScript { return "chevron.left.forwardslash.chevron.right" }
-        if isToolSearch { return "magnifyingglass" }
-        switch tag {
-        case "exec": return "terminal"
-        case "readFile", "applyPatch": return "doc.text"
-        case "writeFile": return "doc.badge.plus"
-        case "editFile": return "pencil"
-        case "search": return "magnifyingglass"
-        case "glob": return "folder"
-        case "webFetch", "webSearch": return "globe"
-        case "todo": return "checklist"
-        default: return "square.grid.2x2"
-        }
-    }
+    /// The SF Symbol of the call's catalogue icon.
+    var chipSymbol: String { ToolCatalogue.shared.icon(toolDisplay.icon).sfSymbol }
 
     /// The image a call read or wrote (Pi's `read` of a png, a screenshot
     /// saved to a file), which its row shows as a thumbnail. The transcript

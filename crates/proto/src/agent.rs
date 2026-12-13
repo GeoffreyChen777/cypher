@@ -17,7 +17,25 @@ pub enum HarnessId {
     Pi,
     /// Test harness; never shown in production pickers.
     Mock,
+    /// Google's Antigravity CLI (`agy acp`, the owner's own install), driven
+    /// over ACP by a Node driver in the Runtime bundle
+    /// (docs/design/antigravity.md, `crates/harness/src/agy/`). Off until
+    /// the owner turns it on (Settings → Agents → Antigravity). Shipped
+    /// clients (desktop 0.4.11, iOS b53) don't know the id: the chat row
+    /// still loads with `config: None` there and shows read-only (§Q1).
+    Antigravity,
 }
+
+/// `RunRequest.modelOptions` key a client sets (`true`) when the owner
+/// deliberately moves a chat to another runtime (docs/design/antigravity.md
+/// §Q1). Without it the host never hands an Antigravity chat off because a
+/// `Run`'s harness/model differ from the chat's: a shipped client sends its
+/// picker's default for a chat it can't read, which must not move the chat
+/// to Pi. Rides `modelOptions` rather than a new `RunRequest` field so
+/// every `RunRequest` literal (crates/ui among them) keeps compiling and old
+/// hosts ignore it; the host strips it before the options reach a chat's
+/// config.
+pub const SWITCH_RUNTIME_OPTION: &str = "switchRuntime";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -138,6 +156,13 @@ pub struct Model {
     pub reasoning_levels: Vec<ReasoningLevel>,
     #[serde(default)]
     pub options: Vec<ModelOption>,
+    /// A word about the row's whole runtime group, said once in the picker's
+    /// group header, not on every row (agy: the account tier's name,
+    /// "Google AI Ultra"; audit A16c). Every row of a group carries the same
+    /// value; clients read the first row that has one. Absent: no header
+    /// detail (older hosts, and runtimes with nothing to say).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_detail: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -154,6 +179,26 @@ pub struct ModelOption {
 pub struct ModelOptionChoice {
     pub id: String,
     pub label: String,
+}
+
+impl RunRequest {
+    /// Whether the sender asked to move the chat to the picked runtime
+    /// ([`SWITCH_RUNTIME_OPTION`]).
+    pub fn switch_runtime(&self) -> bool {
+        self.model_options
+            .get(SWITCH_RUNTIME_OPTION)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    /// Take the switch flag out of the options (the host does, before the
+    /// options are recorded or reach a harness); returns whether it was set.
+    pub fn take_switch_runtime(&mut self) -> bool {
+        self.model_options
+            .remove(SWITCH_RUNTIME_OPTION)
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -494,9 +539,25 @@ pub struct AnsweredModel {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested: Option<String>,
+    /// The answering model's display name ("Gemini 4 Hydrogen"), recorded
+    /// beside its id when the host's catalogue names it (round 7, A12).
+    /// Clients show it in the message strip and fall back to `model`;
+    /// older docs and clients carry none and ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 impl AnsweredModel {
+    /// What the message strip names this model by: its display name, else
+    /// its id.
+    pub fn shown(&self) -> &str {
+        self.label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .unwrap_or(&self.model)
+    }
+
     /// Whether a different model answered than the one requested. Spellings
     /// of the same model don't count: a dated snapshot
     /// (`gpt-5-2026-09-01`, `claude-opus-5-20261001`, `…@20261001`), a
@@ -1162,6 +1223,7 @@ mod tests {
         let ev = AgentEvent::AssistantMessageCompleted {
             assistant_message_id: "a1".into(),
             model: Some(AnsweredModel {
+                label: None,
                 model: "gpt-5.4".into(),
                 requested: Some("gpt-6-astra".into()),
             }),
@@ -1178,6 +1240,7 @@ mod tests {
     #[test]
     fn a_spelling_of_the_requested_model_is_not_a_substitute() {
         let answered = |model: &str, requested: Option<&str>| AnsweredModel {
+            label: None,
             model: model.into(),
             requested: requested.map(str::to_owned),
         };

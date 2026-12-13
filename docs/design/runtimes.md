@@ -1930,9 +1930,137 @@ driver process plus the Agent SDK's query. They now go to one long-lived process
   service; no model (the harness default), the mock harness, any other harness, or a Runtime
   without the service runs the one-shot run as before. So there is no version coupling: an
   older Runtime keeps the old behaviour.
-- **Model** (owner's option 3): progress readings use this device's title model (Settings →
-  Agents → Automatic titles) when one is set, where it is served (`one_shot_route`); unset, the
-  default pick is unchanged (`progress::pick_model`: the run provider's small tier, else the
-  run's model). Titles keep their own default (`titles::cheapest_model`).
+- **Model** (owner's option 3, then the owner's decision of 2026-12-13, agy round 8): titles and
+  progress readings pick their model by one table-driven rule for every runtime
+  (`helper_model::pick`; the table is `protocol/vectors/helper-model-v1.json`):
+  1. this device's title model (Settings → Agents → Automatic titles), when set, wins, routed
+     where it is served (`one_shot_route`);
+  2. else the smallest model of the chat's **current provider** that the table matches in that
+     runtime's own model list: the Claude subscription's Haiku-class model on the Claude
+     runtime; on Pi, the chat's `provider/` rows only (OpenAI and the ChatGPT subscription
+     `mini` then `nano`, the Anthropic API `haiku`, Google `flash lite` then `flash`, any other
+     provider — NewAPI gateways, Devin, … — the `*` row); on Antigravity `hydrogen`
+     (Gemini 4 Hydrogen). Patterns match whole name tokens (`mini` is not in `gemini`);
+     `compact`/`internal` variants are never picked;
+  3. else the chat's current model itself. A title's last retry also takes the chat's model.
+  Context recovery and the handoff summary keep their own explicit model (Settings → Context
+  recovery), which never routes to agy.
+- **Antigravity runs** (agy round 8; replaces round 7's A13 fallback to the smallest Claude
+  model, and its "unserved" hint): an Antigravity chat's title or reading runs on **unmodified
+  agy itself**, as a one-shot run of the agy harness — the driver's ACP session with agy, the
+  supported interface (§16, Antigravity Additional Terms cl. 6) — never through the service.
+  The run is held to no tools (the driver's hook denies every call), has no MCP servers and
+  keeps no session. It writes a title or a progress line for Cypher's own page; nothing streams
+  agy's output into another agent's loop, so agy is never a model proxy. agy's credentials are
+  never read (`crates/harness/tests/agy_never_names_credentials.rs`). Cost: one short agy
+  session (on the owner's agy quota) per title attempt and per progress reading. `agyUnserved`
+  stays on the wire for older desktops and is never set.
 
 Measurements and tests: `docs/development/progress-model-service.md`.
+
+## 16. Runs refused at start; Antigravity's permission-control precondition (2026-12-10)
+
+Antigravity fixes, step 3 (branch `cypher/antigravity-fixes`). Antigravity's own design is
+`docs/design/antigravity.md`; this section records the runtime-wide rules this step added.
+
+### 16.1 A run refused before any turn began keeps its steers (N3)
+
+A run that ends **errored before any turn began** — no `SessionStarted`, no `Steered` boundary,
+no agent output, only an `Error`, a `Notice` and its errored `Done` (projections and the
+command list a runtime announces on launch don't count; `run_task.rs` `begins_turn`) — does
+**not** re-dispatch the steers it took in while starting. This covers every runtime's
+configuration or precondition refusal: Antigravity while permission control can't enforce, a
+signed-out runtime, a missing or stale plugin, a peer run refused by the agy driver.
+
+Why: the exit drain re-dispatched each orphaned steer as a fresh turn; the first re-dispatch was
+refused the same way and took the remaining steers in as *its* steers, which it orphaned in turn.
+Live (step 4, permission control off): ten re-dispatches and eight identical error cards in four
+seconds. Now the steers' messages stay in the chat above the one refusal, the chat ends Errored,
+and the owner resends once the cause is fixed.
+
+The engine can't tell a precondition refusal from a child that crashed before it started: both
+arrive as `Error` + `Done {errored}` with no `SessionStarted`. Both are treated alike. A transient
+pre-start crash is what the startup retry (`try_startup_retry`, once, resume kept) is for; its
+queued steers are no longer re-dispatched on their own. A run that started and then died mid-turn
+still re-dispatches every steer it never confirmed (`turns::refused_start` tests both sides).
+
+### 16.2 Antigravity says before the first send that it needs permission control
+
+The agy driver refuses to start agy while Cypher's policy can't enforce (fail-closed:
+`permissions.json` `enabled` and a working `landstrip doctor`). `GetAntigravityStatus` now
+reports that precondition as `permissionControl`: `on`, `off` or `unavailable` (on, but no
+sandbox here); absent from an older host, which clients read as "say nothing". The engine computes
+it from the same two facts the driver checks (`rpc/antigravity.rs` `permission_control`).
+
+A running agy driver keeps the permission-control setting it started with (`chatPermissions({enabled})` is read
+at driver start): turning control off mid-chat does not loosen that chat, which stays enforced (fails closed); the
+next driver start reads the new setting and refuses while control is off (agy round 6 N4).
+
+Clients say it once, in neutral ink, with the way to turn it on (Settings → Permissions for that
+device), using the same text (desktop `settings::antigravity::control_line`, iOS
+`HarnessCatalog.antigravityControlNote`):
+
+| where | desktop | iOS |
+|---|---|---|
+| Settings → Agents → Antigravity | a "Permission control" row + Open Permissions | — (the phone has no Antigravity settings; §Q7) |
+| a chat on agy, or a pick onto agy | a status line above the composer + Open Permissions | a line above the composer + Permissions (new chats too) |
+| the picker's Antigravity group | a line under the list, only for a chat not yet on agy | a line under the group, likewise |
+
+The picker and the composer each fetch the status (no probe: files and `landstrip doctor`) when
+the host's Antigravity rows load; the phone asks through the relay (`GetAntigravityStatus` is
+forwardable and carries no chat content).
+
+### 16.3 The tier
+
+agy 1.5.25 sends the account tier with `session/new` as `_meta.antigravity.tier = {name, id,
+upgradeUri}`, and the driver forwards that object as `agyModels.tier`. Rust read it only as a
+string, so `AgyStatus.tier` was null on every real agy (the vector row and the fake agy both
+used the string `"free-tier"`, so no test noticed). `agy::agy_tier` reads both forms. Settings
+shows the name ("Signed in · Antigravity Starter Quota"); model rows keep the id
+("Antigravity · free-tier"), which is the phone's picker detail.
+
+## 17. Owner decisions of 2026-12-12 (agy round 5)
+
+### 17.1 Antigravity runs subagents in the background by default
+
+agy cuts every MCP tool call at 3 minutes (its own `callToolTimeout`; ACP's `McpServer` has no
+timeout field, and agy is used unmodified). On an agy chat the shared `subagent` tool therefore
+starts a call with no `async` in the background (`SubagentDeps.backgroundByDefault`, set only by
+`agy-driver/subagents.ts`): it returns the run id at once, and the child's result reaches the
+parent through the existing outbox — a prompt of its own when the parent is idle, a steer when a
+turn is open. Its description and `async` parameter say so. `async: false` still waits; Pi and
+Claude keep the synchronous default.
+
+A Cypher call agy no longer waits for is **abandoned** and its handler aborted (`Driver.abandon`):
+agy's `notifications/cancelled` (forwarded by `mcp-bridge.mjs` as `{type: "cancel", callId}`), the
+MCP bridge's connection closing, agy marking the call `failed` while it runs, the turn ending, or
+an interrupt. A sync subagent's abort interrupts its child chat (`QueueCommand interrupt`); a
+running command is stopped.
+
+### 17.2 Read-only subagent profiles keep bash, in a read-only sandbox (every runtime)
+
+`readonly: true` on a profile (or `readonly: true` on the call; a call only tightens) reaches the
+child as `StartSubagent.readOnly` → `ChildAgentProfile.readOnly` (on the row) →
+`ChildRunEnv.read_only` → `CYPHER_SUBAGENT_ACCESS=read-only` in every runtime's profile env. The
+policy library reads it (`policy/config.ts` `ACCESS_CAPS`, one row): every level's matrix gets
+`write: deny` in all three zones, the level is capped at standard (full access would skip the
+sandbox), `escalate` is `deny`, scratch space (temp dirs) stays writable, no command rule takes a
+command out of the sandbox, and no write grant or rule widens the sandbox. Reads and sandboxed bash
+are as the level allows. A profile with no flag is a writer (as before).
+
+### 17.3 Steers back to the composer
+
+§16.1's refused run no longer just leaves its steers in the transcript: their text rides the
+chat's session notice (`SessionNotice.draft`, `returned_steers_notice`), and each client puts it
+into that chat's composer once per notice while the notice is live (`restore_draft`: an empty
+composer takes it; typed text stays and the draft follows a blank line; never twice). Vector:
+`protocol/vectors/returned-steers-v1.json`. Attachments of returned steers are not restored.
+
+### 17.4 The agy hook watchdog
+
+The hook may wait up to 24 h for the owner (plugin 1.0.2), but a hook bridge that hears nothing
+back while **no owner card is pending** fails the call (deny) after 2 minutes
+(`agy-driver/hook-watchdog.mjs`, `CYPHER_AGY_HOOK_STALL_MS`). The driver tells every waiting hook
+connection when an owner card opens and when none is left (`{"type":"owner","pending":…}`); the
+bridge's clock stops meanwhile. A driver too hung to say so is timed from the request on. Note: a
+reviewing-model decision counts toward the 2 minutes (only owner time is excluded).

@@ -3,6 +3,48 @@
 use super::*;
 
 impl Composer {
+    /// Messages a run refused before its first turn handed back (agy round
+    /// 5, owner 2026-12-12; the session notice's `draft`): put into that
+    /// chat's composer once per notice (keyed by chat and the notice's `at`),
+    /// while the notice is live, by the shared rule
+    /// [`cypher_proto::restore_draft`] (an empty composer takes the draft;
+    /// typed text stays, the draft after a blank line; a draft already there
+    /// is not added twice). The chat on screen gets it in its input; any
+    /// other chat in its stashed draft, which the next visit shows.
+    pub(super) fn restore_returned_drafts(&mut self, cx: &mut Context<Self>) {
+        let now = chrono::Utc::now();
+        let returned: Vec<(String, chrono::DateTime<chrono::Utc>, String)> = self
+            .state
+            .read(cx)
+            .sessions
+            .iter()
+            .filter_map(|session| {
+                let notice = session.notice.as_ref()?;
+                let draft = notice.draft.as_ref()?;
+                notice
+                    .is_live(now)
+                    .then(|| (session.chat_id.clone(), notice.at, draft.clone()))
+            })
+            .collect();
+        for (chat_id, at, draft) in returned {
+            if !self.returned_drafts.insert((chat_id.clone(), at)) {
+                continue;
+            }
+            if chat_id == self.current_key {
+                let existing = self.input.read(cx).text().to_string();
+                let next = cypher_proto::restore_draft(&existing, &draft);
+                if next != existing {
+                    self.input.update(cx, |input, cx| input.set_text(next, cx));
+                }
+            } else {
+                let existing = self.drafts.get(&chat_id).cloned().unwrap_or_default();
+                self.drafts
+                    .insert(chat_id, cypher_proto::restore_draft(&existing, &draft));
+            }
+            cx.notify();
+        }
+    }
+
     /// Staged attachments for the chat the composer is showing.
     pub(super) fn staged(&self) -> &[StagedAttachment] {
         self.attachments

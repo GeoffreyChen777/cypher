@@ -113,28 +113,33 @@ struct Chat: Identifiable, Hashable {
     /// Claude runtime (a legacy `claude-code` chat is not).
     var isClaudeNative: Bool { runtime == "claude-sdk" }
 
+    /// An Antigravity chat (docs/design/antigravity.md §Q1): its host runs
+    /// it on agy through the Antigravity driver.
+    var isAntigravity: Bool { config?.harness == HarnessCatalog.antigravity }
+
     /// entities.rs `is_controllable`: a chat a runtime of this release
-    /// drives, a Pi chat or a native Claude chat. The phone may send to it,
-    /// steer and stop it, answer its questions, pick its model and effort
-    /// and comment on it; any other (legacy) chat is read-only here.
-    /// protocol/vectors/chat-controls-v1.json `control`.
+    /// drives, a Pi chat, a native Claude chat or an Antigravity chat. The
+    /// phone may send to it, steer and stop it, answer its questions, pick
+    /// its model and effort and comment on it; any other (legacy) chat is
+    /// read-only here. protocol/vectors/chat-controls-v1.json `control`.
     var isControllable: Bool {
         switch config?.harness {
-        case "pi": return true
+        case "pi", HarnessCatalog.antigravity: return true
         case "claude-code": return isClaudeNative
         default: return false
         }
     }
 
     /// entities.rs `is_forkable`: a chat its host can fork or restart from a
-    /// message, a Pi chat or a native Claude chat (its host forks the CC
-    /// session). Same vector, `fork`.
+    /// message, a Pi chat, a native Claude chat (its host forks the CC
+    /// session) or an Antigravity chat (agy's `session/fork`, or a fresh agy
+    /// session with a brief). Same vector, `fork`.
     var isForkable: Bool { isControllable }
 
     /// entities.rs `is_compactable`: a chat whose composer offers Compact
     /// (the context ring's button, which sends `/compact`), a Pi chat or a
     /// native Claude chat, whose `/compact` is Claude Code's own. Same
-    /// vector, `compact`.
+    /// vector, `compact`. An Antigravity chat's `/compact` is agy's own.
     var isCompactable: Bool { isControllable }
 
     /// entities.rs `is_bot`: any workspace marker.
@@ -498,6 +503,10 @@ struct PermissionPrompt: Hashable, Codable {
     enum CodingKeys: String, CodingKey {
         case kind, toolCallId, card
     }
+
+    /// The kinds proto `PermissionPromptKind` has; a host sends only these
+    /// (the vectors are held to it in AntigravityTests).
+    static let kinds: Set<String> = ["escalate", "access", "network", "tool"]
 }
 
 extension PermissionPrompt {
@@ -550,6 +559,9 @@ struct RenderToolCall: Hashable, @unchecked Sendable {
     var tag: String
     /// Loose payload — only render-relevant fields survive in the doc.
     var fields: [String: AnyHashable]
+    /// What an `unknown` or `mcp` call kept of its input (the tool
+    /// catalogue's `keep` column; ToolKeptInput.swift).
+    var input: [String: KeptValue] = [:]
     var subagent: SubagentCallMetadata? = nil
     var progress: String? = nil
     /// How permission control treated the call (the part's `permission`).
@@ -902,6 +914,15 @@ struct RunProgress: Hashable {
 struct AnsweredModel: Hashable {
     var model: String
     var requested: String?
+    /// The model's display name, recorded beside its id when the host's
+    /// catalogue names it (agent.rs `AnsweredModel::label`, round 7 A12).
+    var label: String? = nil
+
+    /// What the message strip names it by: the display name, else the id.
+    var shown: String {
+        let trimmed = label?.trimmingCharacters(in: .whitespaces) ?? ""
+        return trimmed.isEmpty ? model : trimmed
+    }
 
     /// A different model answered than the one requested. Spellings of the
     /// same model don't count (agent.rs `substituted`).

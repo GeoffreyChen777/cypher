@@ -107,6 +107,35 @@ extension WorkspaceStore {
         return try await listModels(deviceId: deviceId, harness: "pi")
     }
 
+    /// The host's agy models; no group when it is off, not installed or
+    /// doesn't know agy (an older host rejects the id), a note when its
+    /// owner must sign in or reconnect on the desktop.
+    func antigravityModels(deviceId: String) async -> AntigravityModels {
+        guard deviceOnline(deviceId) else { return AntigravityModels() }
+        do {
+            let models = try await listModels(deviceId: deviceId, harness: HarnessCatalog.antigravity)
+            guard !models.isEmpty else { return AntigravityModels() }
+            // Whether its chats can start at all (permission control on):
+            // said before the first send, not as that send's error.
+            struct WireStatus: Decodable, Sendable { var permissionControl: String? }
+            let status: WireStatus? = try? await relayClient(for: deviceId)
+                .call(method: "GetAntigravityStatus", params: [:])
+            return AntigravityModels(models: models, permissionControl: status?.permissionControl)
+        } catch {
+            return AntigravityModels(note: HarnessCatalog.antigravityNote(forError: RemotePiCatalog.reason(for: error)))
+        }
+    }
+
+    /// The host's `AgyStatus` (crates/engine/src/rpc/antigravity.rs), read
+    /// only: the phone never installs, connects or signs agy in.
+    func antigravityStatus(deviceId: String, probe: Bool) async throws -> AntigravityStatus {
+        guard deviceOnline(deviceId) else { throw RelayError.hostOffline }
+        return try await relayClient(for: deviceId)
+            .call(
+                method: "GetAntigravityStatus", params: probe ? ["probe": true] : [:],
+                timeoutSeconds: probe ? 30 : 10)
+    }
+
     /// Raw RPC also used by the isolated mock E2E rig. Production UI calls
     /// listPiModels, which applies the installed/enabled Pi gate first.
     func listModels(deviceId: String, harness: String) async throws -> [ModelInfo] {
@@ -115,6 +144,7 @@ extension WorkspaceStore {
             var label: String
             var description: String?
             var reasoningLevels: [String]?
+            var groupDetail: String?
         }
         // A host with no cached catalog starts Pi and waits for its providers:
         // up to 10s by its own bound (crates/harness/src/pi/discovery.rs), so
@@ -127,7 +157,7 @@ extension WorkspaceStore {
         return wire.filter { !$0.id.isEmpty && seen.insert($0.id).inserted }.map {
             ModelInfo(
                 id: $0.id, label: $0.label, description: $0.description,
-                reasoningLevels: $0.reasoningLevels ?? [])
+                reasoningLevels: $0.reasoningLevels ?? [], groupDetail: $0.groupDetail)
         }
     }
 

@@ -55,6 +55,9 @@ enum RowKind {
     /// a card listing them, each opening the round's diff at that file
     /// (transcript.rs `TurnChanges`).
     case turnChanges(TurnChanges)
+    /// The quiet rule that closes a turn the owner stopped ("Stopped",
+    /// round 6 N5; `TurnEndMark`, rows.rs's `#stopped` work rule).
+    case endMark(label: String)
     /// A workspace's `propose_plan` call: the plan card, drawn from the
     /// plan's record (transcript/bot_plan.rs). `resolved`: the call ended,
     /// so a missing record is gone rather than still being written.
@@ -98,13 +101,14 @@ struct ToolItem: Hashable {
     /// Permission control held the call back (the sandbox blocked it, or it
     /// was refused): it did not fail on its own (render.rs `held`).
     var held: Bool {
-        permission.map { $0.outcome == .blocked || $0.outcome == .denied } ?? false
+        ToolSummary.row(permission?.outcome)?.held ?? false
     }
 
     var status: ToolStatus {
         if held { return .held }
         if isError { return .failed }
-        return resolved ? .completed : .running
+        if !resolved { return .running }
+        return call.launchedInBackground ? .started : .completed
     }
 }
 
@@ -156,7 +160,9 @@ enum ToolCallCap {
 /// as the chip's status icon. A failed call reads as failed even if it never
 /// resolved. `held`: permission control held it back — a muted cross.
 enum ToolStatus: Equatable {
-    case running, completed, failed, held
+    /// `started`: returned after launching work that runs on (a
+    /// background subagent; render.rs `ToolStatus::Started`).
+    case running, completed, failed, held, started
 }
 
 /// rows.rs `PermissionFold`: how an entry's permission prompts and sandbox
@@ -266,7 +272,8 @@ struct TranscriptRow: Identifiable {
 /// rows.rs `AnsweredLabel`: what a settled answer's strip says about the
 /// model(s) that wrote it.
 struct AnsweredLabel: Equatable {
-    /// The answering model ids, in the order they first answered.
+    /// The answering models' display names (else ids, round 7 A12), in the
+    /// order they first answered.
     var text: String
     /// Set when a model answered that wasn't the one requested: the strip
     /// shows the label in the warning tone and this explains it.
@@ -278,9 +285,9 @@ struct AnsweredLabel: Equatable {
         var served: [String] = []
         var swaps: [String] = []
         for answered in models {
-            if !served.contains(answered.model) { served.append(answered.model) }
+            if !served.contains(answered.shown) { served.append(answered.shown) }
             if answered.substituted, let requested = answered.requested {
-                let swap = "Requested \(requested), answered by \(answered.model)"
+                let swap = "Requested \(requested), answered by \(answered.shown)"
                 if !swaps.contains(swap) { swaps.append(swap) }
             }
         }
@@ -748,6 +755,17 @@ enum TranscriptRowBuilder {
         // Still the tail of a streaming reply: open, like a live tool group.
         closeRun(autoOpen: streaming)
 
+        // A turn the owner stopped ends with a quiet "Stopped" rule, on every
+        // runtime (round 6 N5). A segment with an error part already says
+        // why it ended.
+        if entry.role == .assistant, let mark = TurnEndMark.mark(status: entry.status, parts: entry.parts) {
+            rows.append(
+                TranscriptRow(
+                    id: "\(entry.id)#stopped", version: fnv1a(mark), turnStart: first,
+                    kind: .endMark(label: mark), entryId: entry.id, timestamp: nil, partKey: nil))
+            first = false
+        }
+
         // The round's changed files close its last answer; the strip rides
         // under them.
         if !streaming, let changes = entry.turnChanges {
@@ -1116,47 +1134,57 @@ enum TranscriptRowBuilder {
 }
 
 /// "Ran 3 commands · edited 2 files · 1 failed" (transcript.rs
-/// tool_group_summary). A work run counts its thoughts before any failures
-/// (view.rs `work_summary`).
+/// tool_group_summary). A work run counts its thoughts before any failures,
+/// then permission outcomes by protocol/vectors/tool-summary-v1.json
+/// (cypher-proto `run_summary`).
 func toolGroupSummary(_ tools: [ToolItem], thoughts: Int = 0) -> String {
-    // A workspace's acts lead, reading as what it did ("Proposed a plan ·
-    // read 2 sessions"; view.rs `work_summary`).
-    let bot = BotToolSummary(tools.map(\.call))
-    var segments: [String] = bot.acts
-    let runs = tools.filter { $0.call.tag == "exec" }.count
-    let scripts = tools.filter(\.call.isScript).count
-    // Commands and scripts share one verb: "ran 2 commands and 1 script".
-    var ran: [String] = []
-    if runs > 0 { ran.append(runs == 1 ? "1 command" : "\(runs) commands") }
-    if scripts > 0 { ran.append(scripts == 1 ? "1 script" : "\(scripts) scripts") }
-    if !ran.isEmpty { segments.append("ran " + ran.joined(separator: " and ")) }
-    let edits = tools.filter { ["editFile", "writeFile", "applyPatch"].contains($0.call.tag) }.count
-    if edits > 0 { segments.append(edits == 1 ? "edited 1 file" : "edited \(edits) files") }
-    let reads = tools.filter { $0.call.tag == "readFile" }.count
-    if reads > 0 { segments.append(reads == 1 ? "read 1 file" : "read \(reads) files") }
-    segments += bot.reads
-    let toolSearches = tools.filter {
-        ["search", "glob", "webSearch", "webFetch"].contains($0.call.tag) || $0.call.isToolSearch
-    }.count
-    let searches = toolSearches + bot.searches
-    if searches > 0 { segments.append(searches == 1 ? "1 search" : "\(searches) searches") }
-    let other = tools.count - runs - scripts - edits - reads - toolSearches - bot.counted
-    if other > 0 { segments.append(other == 1 ? "1 tool" : "\(other) tools") }
+    // Each call counts under its tool catalogue group, in the catalogue's
+    // order (a workspace's acts lead: "Proposed a plan · read 2 sessions");
+    // an edit group counts distinct paths (view.rs `work_summary`).
+    let catalogue = ToolCatalogue.shared
+    var counts: [String: Int] = [:]
+    var seen: Set<String> = []
+    for tool in tools where ToolSummary.row(tool.permission?.outcome)?.countsKind ?? true {
+        let group = tool.call.toolDisplay.group
+        if catalogue.group(group)?.distinctBy == "path",
+            ["writeFile", "editFile", "applyPatch"].contains(tool.call.tag),
+            let path = tool.call.string("path")
+        {
+            guard seen.insert("\(group)\u{0}\(path)").inserted else { continue }
+        }
+        counts[group, default: 0] += 1
+    }
+    var segments = catalogue.segments(counts)
     if thoughts > 0 { segments.append(thoughts == 1 ? "1 thought" : "\(thoughts) thoughts") }
-    // A call permission control held back is not a failure; calls that ran
-    // outside the sandbox and the held ones count on their own (chips.rs
-    // `tools_summary`).
+    // A call permission control held back is not a failure; outcomes count
+    // on their own, in the table's order.
     let failed = tools.filter { $0.isError && !$0.held }.count
     if failed > 0 { segments.append("\(failed) failed") }
-    for (outcome, words) in [
-        (ToolPermission.Outcome.outside, "outside the sandbox"),
-        (.blocked, "blocked"),
-        (.denied, "denied"),
-    ] {
-        let count = tools.filter { $0.permission?.outcome == outcome }.count
-        if count > 0 { segments.append("\(count) \(words)") }
+    for row in ToolSummary.outcomes {
+        let count = tools.filter {
+            $0.permission?.outcome == row.outcome || (row.blockedFirst == true && $0.blockedFirst)
+        }.count
+        if count > 0 { segments.append("\(count) \(row.words)") }
     }
+    if segments.isEmpty { segments.append(tools.count == 1 ? "1 tool" : "\(tools.count) tools") }
     guard var summary = segments.first else { return "\(tools.count) tools" }
     summary = summary.prefix(1).uppercased() + summary.dropFirst()
     return ([summary] + segments.dropFirst()).joined(separator: " · ")
+}
+
+/// The mark that closes an assistant segment (protocol/vectors/
+/// turn-end-marks-v1.json; cypher-proto `view::turn_end_mark`): a Stop ends
+/// the run interrupted on every runtime, written as the segment's `aborted`
+/// status; an error part already says why a segment ended.
+enum TurnEndMark {
+    static let stopped = "Stopped"
+
+    static func mark(status: MessageStatus?, parts: [MessagePart]) -> String? {
+        guard status == .aborted else { return nil }
+        let hasError = parts.contains { part in
+            if case .error = part { return true }
+            return false
+        }
+        return hasError ? nil : stopped
+    }
 }

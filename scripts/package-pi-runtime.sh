@@ -11,6 +11,12 @@
 # Optional:
 #   PI_RUNTIME_VERSION=1.0.1.4
 #   OUT_DIR=target/package
+#   KEEP_STAGE=1   keep the unpacked stage beside the archive (a dev instance's
+#                  CYPHER_PI_RUNTIME_DIR), instead of removing it at the end
+#
+# It reads and writes only this checkout, OUT_DIR, the temp directory and the
+# toolchain's own caches (npm's): every staged suite gets its scratch there
+# (CYPHER_STAGED_SCRATCH), never the home folder or another checkout.
 
 set -euo pipefail
 
@@ -95,6 +101,17 @@ cp "$SPEC"/agents/*.md "$STAGE/agents/"
 mkdir -p "$STAGE/claude-driver"
 cp "$SPEC"/claude-driver/*.ts "$SPEC/claude-driver/main.mjs" "$SPEC/claude-driver/package.json" \
   "$SPEC/claude-driver/models.json" "$STAGE/claude-driver/"
+# The Antigravity runtime's driver (docs/design/antigravity.md §2, §5): the engine spawns
+# `node <runtime>/agy-driver/main.mjs`; it starts the owner's own `agy acp` (never bundled), with
+# the plugin's gate pointed at `agy-driver/hook-bridge.mjs` and Cypher's MCP server at
+# `agy-driver/mcp-bridge.mjs`. `agy-plugin/` is what Settings installs with
+# `agy plugin install <runtime>/agy-plugin` (the gate is inert outside Cypher). The fake agy is a
+# test fixture and does not ship.
+mkdir -p "$STAGE/agy-driver" "$STAGE/agy-plugin/scripts"
+cp "$SPEC"/agy-driver/*.ts "$SPEC/agy-driver/main.mjs" "$SPEC/agy-driver/hook-bridge.mjs" "$SPEC/agy-driver/hook-watchdog.mjs" \
+  "$SPEC/agy-driver/mcp-bridge.mjs" "$SPEC/agy-driver/package.json" "$STAGE/agy-driver/"
+cp "$SPEC/agy-plugin/plugin.json" "$SPEC/agy-plugin/hooks.json" "$STAGE/agy-plugin/"
+cp "$SPEC/agy-plugin/scripts/gate.sh" "$STAGE/agy-plugin/scripts/"
 # Desktops up to 0.4.10 write a chat's live permission level only when the
 # Runtime has `extensions/cypher-permissions/level.ts` (harness spawn.rs
 # `follows_live_levels`), the library's old place. Keep that file, as a
@@ -289,7 +306,7 @@ CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/extensions/cypher-file-references.staged.test.mjs"
 # A real Pi with the patched tools, a scripted model and the real Landstrip:
 # the sandbox, the grep and apply_patch hooks and the approval dialogs.
-CYPHER_PI_RUNTIME_STAGE="$STAGE" \
+CYPHER_PI_RUNTIME_STAGE="$STAGE" CYPHER_STAGED_SCRATCH="$OUT_DIR" \
   "$STAGE/bin/node" --test "$SPEC/extensions/cypher-permissions.staged.test.mjs"
 # The filtered network's proxy (@landstrip/landstrip-api) never reaches a private or
 # loopback destination, even for an approved host (policy/sandbox.ts).
@@ -312,6 +329,15 @@ CYPHER_PI_RUNTIME_STAGE="$STAGE" \
 # alone, the real SDK adapter over every tool the Claude runtime offers), and the
 # Artifacts tools' table against the server recorded signed in on the bundled CLI.
 "$STAGE/bin/node" --test "$SPEC/claude-driver/mapper.test.mjs" "$SPEC/claude-driver/driver.test.mjs" "$SPEC/claude-driver/artifacts.test.mjs"
+# The Antigravity driver: its mapper against agy-acp-v1.json and tool-kinds-v1.json, the driver
+# against a fake `agy acp` running the real plugin gate and bridges (fail-closed cases included),
+# and the staged driver (ready, listModels against the fake, from the bundle alone).
+"$STAGE/bin/node" --test "$SPEC/agy-driver/mapper.test.mjs" "$SPEC/agy-driver/driver.test.mjs"
+CYPHER_PI_RUNTIME_STAGE="$STAGE" \
+  "$STAGE/bin/node" --test "$SPEC/agy-driver/driver.staged.test.mjs"
+# agy's runtime module imports the bundled Pi: what it offers a run, and its judge (N5, A11).
+CYPHER_PI_RUNTIME_STAGE="$STAGE" \
+  "$STAGE/bin/node" --test "$SPEC/agy-driver/runtime.staged.test.mjs"
 # Subagents on a Claude chat (§15.16): the commands the host lists answered as Pi answers
 # them, /orchestrate from the next message, the messaging channel with a Pi and a Claude child.
 "$STAGE/bin/node" --test "$SPEC/claude-driver/subagents.test.mjs"
@@ -364,6 +390,10 @@ fs.writeFileSync(process.argv[3], JSON.stringify({
 }, null, 2) + "\n");
 NODE
 
-rm -rf "$STAGE"
+if [[ "${KEEP_STAGE:-}" == "1" ]]; then
+  echo "stage: $STAGE"
+else
+  rm -rf "$STAGE"
+fi
 echo "packaged: $ARCHIVE"
 echo "metadata: $META"

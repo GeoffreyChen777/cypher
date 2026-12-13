@@ -1,0 +1,640 @@
+{
+  "about": "agy 1.5.25 update_steps, recorded live 2026-12-11 (one prompt, gemini-4-hydrogen low, `agy acp --sandbox`, a 4-step task with step 3 to be skipped; scratch probe in docs/development/agy-update-steps.md). `frames`: every session/update agy sent for update_steps, in arrival order (`t` = ms since spawn); the write_file calls between them are left out (they map as before). `updateKinds`: how many session/update frames of each kind the whole prompt sent: agy sent NO ACP `plan` update, so the live plan has one source, the tool. update_steps ran without session/request_permission under agy default mode (the three request_permission frames were for write_file). Its completed tool_call_update has no rawOutput or content. Schema (agy binary strings, update_steps.go): {steps: [{title (required, 2-6 words), status (required, enum pending|in_progress|done|skipped|failed)}]}, at most 12 steps, each call replaces the previous list. `expect`: what pi-runtime/agy-driver/mapper.test.mjs requires the mapper to emit for these frames: per update_steps call one toolCall under LIVE_PLAN_TOOL_ID (items mapped by tool-kinds.ts AGY_STEP_STATUS), then, on its completed update, a toolResult under LIVE_PLAN_TOOL_ID with no output (it only resolves the plan row, as the mock harness's plan does; the doc fold keeps the row resolved when the next call refreshes its items).",
+  "schema": {
+    "tool": "update_steps",
+    "args": {
+      "steps": [
+        {
+          "title": "string",
+          "status": "pending|in_progress|done|skipped|failed"
+        }
+      ]
+    },
+    "maxSteps": 12
+  },
+  "updateKinds": {
+    "agent_message_chunk": 1,
+    "available_commands_update": 3,
+    "config_option_update": 2,
+    "session_info_update": 1,
+    "tool_call": 7,
+    "tool_call_update": 13,
+    "usage_update": 6
+  },
+  "frames": [
+    {
+      "t": 4551,
+      "frame": {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "f0adabbf-ffc0-4e95-a950-f0ed96ae97c7",
+          "update": {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_8237240630601090657",
+            "name": "update_steps",
+            "args": {
+              "steps": [
+                {
+                  "status": "in_progress",
+                  "title": "Create one.txt containing 1"
+                },
+                {
+                  "status": "pending",
+                  "title": "Create two.txt containing 2"
+                },
+                {
+                  "status": "pending",
+                  "title": "Create three.txt"
+                },
+                {
+                  "status": "pending",
+                  "title": "Create four.txt containing 4"
+                }
+              ]
+            },
+            "status": "in_progress",
+            "kind": "other",
+            "title": "Run update_steps",
+            "rawInput": {
+              "steps": [
+                {
+                  "status": "in_progress",
+                  "title": "Create one.txt containing 1"
+                },
+                {
+                  "status": "pending",
+                  "title": "Create two.txt containing 2"
+                },
+                {
+                  "status": "pending",
+                  "title": "Create three.txt"
+                },
+                {
+                  "status": "pending",
+                  "title": "Create four.txt containing 4"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "t": 4576,
+      "frame": {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "f0adabbf-ffc0-4e95-a950-f0ed96ae97c7",
+          "update": {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_8237240630601090657",
+            "name": "update_steps",
+            "args": {
+              "steps": [
+                {
+                  "status": "in_progress",
+                  "title": "Create one.txt containing 1"
+                },
+                {
+                  "status": "pending",
+                  "title": "Create two.txt containing 2"
+                },
+                {
+                  "status": "pending",
+                  "title": "Create three.txt"
+                },
+                {
+                  "status": "pending",
+                  "title": "Create four.txt containing 4"
+                }
+              ]
+            },
+            "status": "completed",
+            "kind": "other",
+            "title": "Run update_steps",
+            "rawInput": {
+              "steps": [
+                {
+                  "status": "in_progress",
+                  "title": "Create one.txt containing 1"
+                },
+                {
+                  "status": "pending",
+                  "title": "Create two.txt containing 2"
+                },
+                {
+                  "status": "pending",
+                  "title": "Create three.txt"
+                },
+                {
+                  "status": "pending",
+                  "title": "Create four.txt containing 4"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "t": 6494,
+      "frame": {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "f0adabbf-ffc0-4e95-a950-f0ed96ae97c7",
+          "update": {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_8976051954942497365",
+            "name": "update_steps",
+            "args": {
+              "steps": [
+                {
+                  "status": "done",
+                  "title": "Create one.txt containing 1"
+                },
+                {
+                  "status": "in_progress",
+                  "title": "Create two.txt containing 2"
+                },
+                {
+                  "status": "pending",
+                  "title": "Create three.txt"
+                },
+                {
+                  "status": "pending",
+                  "title": "Create four.txt containing 4"
+                }
+              ]
+            },
+            "status": "in_progress",
+            "kind": "other",
+            "title": "Run update_steps",
+            "rawInput": {
+              "steps": [
+                {
+                  "status": "done",
+                  "title": "Create one.txt containing 1"
+                },
+                {
+                  "status": "in_progress",
+                  "title": "Create two.txt containing 2"
+                },
+                {
+                  "status": "pending",
+                  "title": "Create three.txt"
+                },
+                {
+                  "status": "pending",
+                  "title": "Create four.txt containing 4"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "t": 6507,
+      "frame": {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "f0adabbf-ffc0-4e95-a950-f0ed96ae97c7",
+          "update": {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_8976051954942497365",
+            "name": "update_steps",
+            "args": {
+              "steps": [
+                {
+                  "status": "done",
+                  "title": "Create one.txt containing 1"
+                },
+                {
+                  "status": "in_progress",
+                  "title": "Create two.txt containing 2"
+                },
+                {
+                  "status": "pending",
+                  "title": "Create three.txt"
+                },
+                {
+                  "status": "pending",
+                  "title": "Create four.txt containing 4"
+                }
+              ]
+            },
+            "status": "completed",
+            "kind": "other",
+            "title": "Run update_steps",
+            "rawInput": {
+              "steps": [
+                {
+                  "status": "done",
+                  "title": "Create one.txt containing 1"
+                },
+                {
+                  "status": "in_progress",
+                  "title": "Create two.txt containing 2"
+                },
+                {
+                  "status": "pending",
+                  "title": "Create three.txt"
+                },
+                {
+                  "status": "pending",
+                  "title": "Create four.txt containing 4"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "t": 9717,
+      "frame": {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "f0adabbf-ffc0-4e95-a950-f0ed96ae97c7",
+          "update": {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_17313732661896949670",
+            "name": "update_steps",
+            "args": {
+              "steps": [
+                {
+                  "status": "done",
+                  "title": "Create one.txt containing 1"
+                },
+                {
+                  "status": "done",
+                  "title": "Create two.txt containing 2"
+                },
+                {
+                  "status": "skipped",
+                  "title": "Create three.txt"
+                },
+                {
+                  "status": "in_progress",
+                  "title": "Create four.txt containing 4"
+                }
+              ]
+            },
+            "status": "in_progress",
+            "kind": "other",
+            "title": "Run update_steps",
+            "rawInput": {
+              "steps": [
+                {
+                  "status": "done",
+                  "title": "Create one.txt containing 1"
+                },
+                {
+                  "status": "done",
+                  "title": "Create two.txt containing 2"
+                },
+                {
+                  "status": "skipped",
+                  "title": "Create three.txt"
+                },
+                {
+                  "status": "in_progress",
+                  "title": "Create four.txt containing 4"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "t": 9739,
+      "frame": {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "f0adabbf-ffc0-4e95-a950-f0ed96ae97c7",
+          "update": {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_17313732661896949670",
+            "name": "update_steps",
+            "args": {
+              "steps": [
+                {
+                  "status": "done",
+                  "title": "Create one.txt containing 1"
+                },
+                {
+                  "status": "done",
+                  "title": "Create two.txt containing 2"
+                },
+                {
+                  "status": "skipped",
+                  "title": "Create three.txt"
+                },
+                {
+                  "status": "in_progress",
+                  "title": "Create four.txt containing 4"
+                }
+              ]
+            },
+            "status": "completed",
+            "kind": "other",
+            "title": "Run update_steps",
+            "rawInput": {
+              "steps": [
+                {
+                  "status": "done",
+                  "title": "Create one.txt containing 1"
+                },
+                {
+                  "status": "done",
+                  "title": "Create two.txt containing 2"
+                },
+                {
+                  "status": "skipped",
+                  "title": "Create three.txt"
+                },
+                {
+                  "status": "in_progress",
+                  "title": "Create four.txt containing 4"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "t": 12099,
+      "frame": {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "f0adabbf-ffc0-4e95-a950-f0ed96ae97c7",
+          "update": {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_2565548667613754312",
+            "name": "update_steps",
+            "args": {
+              "steps": [
+                {
+                  "status": "done",
+                  "title": "Create one.txt containing 1"
+                },
+                {
+                  "status": "done",
+                  "title": "Create two.txt containing 2"
+                },
+                {
+                  "status": "skipped",
+                  "title": "Create three.txt"
+                },
+                {
+                  "status": "done",
+                  "title": "Create four.txt containing 4"
+                }
+              ]
+            },
+            "status": "in_progress",
+            "kind": "other",
+            "title": "Run update_steps",
+            "rawInput": {
+              "steps": [
+                {
+                  "status": "done",
+                  "title": "Create one.txt containing 1"
+                },
+                {
+                  "status": "done",
+                  "title": "Create two.txt containing 2"
+                },
+                {
+                  "status": "skipped",
+                  "title": "Create three.txt"
+                },
+                {
+                  "status": "done",
+                  "title": "Create four.txt containing 4"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "t": 12132,
+      "frame": {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "f0adabbf-ffc0-4e95-a950-f0ed96ae97c7",
+          "update": {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_2565548667613754312",
+            "name": "update_steps",
+            "args": {
+              "steps": [
+                {
+                  "status": "done",
+                  "title": "Create one.txt containing 1"
+                },
+                {
+                  "status": "done",
+                  "title": "Create two.txt containing 2"
+                },
+                {
+                  "status": "skipped",
+                  "title": "Create three.txt"
+                },
+                {
+                  "status": "done",
+                  "title": "Create four.txt containing 4"
+                }
+              ]
+            },
+            "status": "completed",
+            "kind": "other",
+            "title": "Run update_steps",
+            "rawInput": {
+              "steps": [
+                {
+                  "status": "done",
+                  "title": "Create one.txt containing 1"
+                },
+                {
+                  "status": "done",
+                  "title": "Create two.txt containing 2"
+                },
+                {
+                  "status": "skipped",
+                  "title": "Create three.txt"
+                },
+                {
+                  "status": "done",
+                  "title": "Create four.txt containing 4"
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  ],
+  "expect": [
+    {
+      "type": "event",
+      "event": {
+        "type": "toolCall",
+        "id": "acp-plan",
+        "call": {
+          "kind": "todo",
+          "items": [
+            {
+              "text": "Create one.txt containing 1",
+              "done": false
+            },
+            {
+              "text": "Create two.txt containing 2",
+              "done": false
+            },
+            {
+              "text": "Create three.txt",
+              "done": false
+            },
+            {
+              "text": "Create four.txt containing 4",
+              "done": false
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "toolResult",
+        "id": "acp-plan",
+        "isError": false,
+        "output": null
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "toolCall",
+        "id": "acp-plan",
+        "call": {
+          "kind": "todo",
+          "items": [
+            {
+              "text": "Create one.txt containing 1",
+              "done": true
+            },
+            {
+              "text": "Create two.txt containing 2",
+              "done": false
+            },
+            {
+              "text": "Create three.txt",
+              "done": false
+            },
+            {
+              "text": "Create four.txt containing 4",
+              "done": false
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "toolResult",
+        "id": "acp-plan",
+        "isError": false,
+        "output": null
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "toolCall",
+        "id": "acp-plan",
+        "call": {
+          "kind": "todo",
+          "items": [
+            {
+              "text": "Create one.txt containing 1",
+              "done": true
+            },
+            {
+              "text": "Create two.txt containing 2",
+              "done": true
+            },
+            {
+              "text": "Create three.txt (skipped)",
+              "done": false
+            },
+            {
+              "text": "Create four.txt containing 4",
+              "done": false
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "toolResult",
+        "id": "acp-plan",
+        "isError": false,
+        "output": null
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "toolCall",
+        "id": "acp-plan",
+        "call": {
+          "kind": "todo",
+          "items": [
+            {
+              "text": "Create one.txt containing 1",
+              "done": true
+            },
+            {
+              "text": "Create two.txt containing 2",
+              "done": true
+            },
+            {
+              "text": "Create three.txt (skipped)",
+              "done": false
+            },
+            {
+              "text": "Create four.txt containing 4",
+              "done": true
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "toolResult",
+        "id": "acp-plan",
+        "isError": false,
+        "output": null
+      }
+    }
+  ]
+}

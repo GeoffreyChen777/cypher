@@ -482,6 +482,29 @@ struct ToolChipRow: View {
     let tool: ToolItem
     var open = false
     var toggle: () -> Void = {}
+    /// Hears each measurement of whether the header shows its detail whole
+    /// (tests).
+    var onHeaderMeasured: (Bool) -> Void = { _ in }
+
+    /// Whether the header shows its detail whole at this width, as measured
+    /// (tool_kept.rs `header_whole`); nil until its first layout.
+    @State private var measuredWhole: Bool?
+    /// The width the header gives its detail, and the detail's own width.
+    @State private var detailWidth: CGFloat = 0
+    @State private var detailIdealWidth: CGFloat = 0
+
+    /// Whether the header shows its detail uncut: the measurement, or before
+    /// the first layout the phone width class's budget (`kept.headerChars`).
+    private var headerWhole: Bool {
+        measuredWhole ?? tool.call.headerWhole(widthClass: ToolCatalogue.Kept.compactHeader)
+    }
+
+    private func measured() {
+        guard detailIdealWidth > 0 else { return }
+        let whole = detailIdealWidth <= detailWidth + 0.5
+        if measuredWhole != whole { measuredWhole = whole }
+        onHeaderMeasured(whole)
+    }
 
     /// transcript.rs NESTED_RAIL_INSET: one nesting level's indent, so each
     /// rail lands under its caller's icon and the card starts 12pt past it.
@@ -504,12 +527,21 @@ struct ToolChipRow: View {
     }
 
     private func card(script: (code: String, truncatedBy: Int)?) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
+        // A line the header shows whole is not repeated below it; one the
+        // header cuts at this width is (a phone's header holds far fewer
+        // chars than the desktop's).
+        let opensOntoKeptInput = tool.call.opensOntoKeptInput(headerWhole: headerWhole)
+        return VStack(alignment: .leading, spacing: 0) {
             if script != nil {
                 Button(action: toggle) { header(expandable: true) }
                     .buttonStyle(PressWashButtonStyle(cornerRadius: Self.radius))
                     .accessibilityHint(open ? "Hides the script" : "Shows the script")
                     .accessibilityIdentifier("script-chip")
+            } else if opensOntoKeptInput {
+                Button(action: toggle) { header(expandable: true) }
+                    .buttonStyle(PressWashButtonStyle(cornerRadius: Self.radius))
+                    .accessibilityHint(open ? "Hides the details" : "Shows the details")
+                    .accessibilityIdentifier("tool-chip")
             } else {
                 header(expandable: false)
             }
@@ -525,6 +557,9 @@ struct ToolChipRow: View {
                         .padding(.horizontal, MD.codePaddingX)
                         .padding(.bottom, MD.codePaddingY)
                 }
+            } else if open, opensOntoKeptInput {
+                Rectangle().fill(whiteAlpha(0.05)).frame(height: 1)
+                KeptInputBody(lines: tool.call.shownLines(headerWhole: headerWhole))
             }
         }
         .background(whiteAlpha(0.03))
@@ -551,6 +586,28 @@ struct ToolChipRow: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .layoutPriority(-1)
+                // Whether the line limit cut the detail: the width it got
+                // against the detail's own (an unseen uncut copy).
+                .onGeometryChange(for: CGFloat.self) {
+                    $0.size.width
+                } action: {
+                    detailWidth = $0
+                    measured()
+                }
+                .background(alignment: .leading) {
+                    Text(tool.call.chipDetail)
+                        .font(Theme.sans(12))
+                        .lineLimit(1)
+                        .fixedSize()
+                        .hidden()
+                        .accessibilityHidden(true)
+                        .onGeometryChange(for: CGFloat.self) {
+                            $0.size.width
+                        } action: {
+                            detailIdealWidth = $0
+                            measured()
+                        }
+                }
             Spacer(minLength: 0)
             if let image = tool.call.imagePath, tool.status == .completed {
                 ImageThumbnail(src: image)
@@ -587,6 +644,40 @@ struct ToolChipRow: View {
     }
 }
 
+/// transcript.rs `call_block` for an MCP or extension call: the fields the
+/// doc kept of its input, each under its label (the tool catalogue's, the
+/// desktop's), or the catalogue's calm line when it kept nothing.
+struct KeptInputBody: View {
+    let lines: [KeptLine]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if lines.isEmpty {
+                Text(RenderToolCall.keptNoneLine)
+                    .font(Theme.sans(12))
+                    .foregroundStyle(Theme.textFaint)
+            }
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(line.label)
+                        .font(Theme.sans(11))
+                        .foregroundStyle(Theme.textMuted)
+                    Text(line.text)
+                        .font(Theme.sans(12))
+                        .foregroundStyle(Theme.text.opacity(0.85))
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .accessibilityIdentifier("tool-kept-input")
+    }
+}
+
 /// transcript.rs `tool_status_icon`: a check once the call completed, a
 /// cross when it failed, and an arc turning while it runs (held still under
 /// Reduce Motion). The desktop's own glyphs (icons/check.svg, cross.svg,
@@ -602,7 +693,7 @@ struct ToolStatusIcon: View {
 
     var body: some View {
         glyph
-            .frame(width: 18, height: 18)
+            .frame(width: status == .started ? nil : 18, height: 18)
             .accessibilityElement()
             .accessibilityLabel(label)
             .accessibilityIdentifier("tool-status")
@@ -617,6 +708,8 @@ struct ToolStatusIcon: View {
             stroked(StatusGlyph(data: "m4.5 4.5 7 7m0-7-7 7"), Theme.danger)
         case .held:
             stroked(StatusGlyph(data: "m4.5 4.5 7 7m0-7-7 7"), Theme.textMuted)
+        case .started:
+            Text("Started").font(Theme.sans(11)).foregroundStyle(Theme.textMuted).fixedSize()
         case .running:
             TimelineView(.animation(paused: reduceMotion)) { timeline in
                 let turns = reduceMotion ? 0 : timeline.date.timeIntervalSinceReferenceDate / Self.spinPeriod
@@ -642,6 +735,7 @@ struct ToolStatusIcon: View {
         case .completed: return "Completed"
         case .failed: return "Failed"
         case .held: return "Held by permissions"
+        case .started: return "Started in the background"
         }
     }
 }
@@ -665,6 +759,27 @@ struct StatusGlyph: Shape {
 }
 
 // MARK: - Chips (transcript.rs ErrorChip / InputChip)
+
+/// The quiet rule that closes a stopped turn: its word, then a hairline to
+/// the column's edge, in neutral ink (desktop `worked_rule`).
+struct EndMarkRule: View {
+    let label: String
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(label)
+                .font(Theme.sans(12))
+                .foregroundStyle(Theme.textMuted)
+                .lineLimit(1)
+            Rectangle()
+                .fill(Theme.textMuted.opacity(0.25))
+                .frame(height: 1)
+        }
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("turn-end-mark")
+    }
+}
 
 struct ErrorChipView: View {
     let message: String

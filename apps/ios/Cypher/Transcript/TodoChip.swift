@@ -1,4 +1,5 @@
-// The detail a live plan's chip shows next to its `Todo` label, read from
+// The detail a live plan's chip shows next to its label (`Tasks`, the tool
+// catalogue's, protocol/vectors/tool-display-v1.json), read from
 // protocol/vectors/todo-chip-v1.json (the app's copy is TodoChip+Data.swift;
 // cypher-proto `todo_chip_text` reads the same file for the desktop).
 

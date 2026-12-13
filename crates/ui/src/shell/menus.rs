@@ -24,6 +24,9 @@ actions!(
         About,
         CheckForUpdates,
         OpenSettings,
+        // Settings → Permissions for the settings' device (the Antigravity
+        // page's "Open Permissions"); never in the menu bar.
+        OpenPermissionSettings,
         Quit,
         Hide,
         HideOthers,

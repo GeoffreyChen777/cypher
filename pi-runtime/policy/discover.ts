@@ -21,7 +21,7 @@ import { delimiter, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { globBase, globToRegExp, hasGlob } from "./glob.ts";
 import { expandPattern, isUnder, matchPatterns, compilePatterns } from "./paths.ts";
-import { PROTECTED_HOME_FOLDERS } from "./protected-home.ts";
+import { CONSENT_HOME_FOLDERS, PROTECTED_HOME_FOLDERS } from "./protected-home.ts";
 
 export interface SplitPatterns {
   /** Anywhere patterns without the leading `**` and `/`. */
@@ -179,6 +179,10 @@ export function resetRipgrepFetches(): void {
 const HOME_CACHES = {
   names: ["node_modules", ".npm", ".cache", ".rustup", ".pnpm-store"],
   folders: ["Library/Caches", ".Trash", ".cargo/registry", "go/pkg/mod", ".gradle/caches"],
+  // Generated trees wherever they are (a `/` anchors to each walked root, `**/` makes it anywhere): a
+  // repository's object store and LFS cache (content-addressed, never a named secret), and Rust/Xcode
+  // build output. A home full of worktrees with `target/` kept the first index walking past 60 s (audit A3).
+  trees: ["**/.git/objects", "**/.git/lfs", "**/target/debug", "**/target/release", "**/target/*/debug", "**/target/*/release", "**/DerivedData"],
 } as const;
 
 /** The protected folders (`protected-home.ts`) of a home directory, as absolute paths. */
@@ -188,8 +192,44 @@ export function protectedHomeDirs(home: string): string[] {
 
 /** How the home index is walked: the protected folders and the caches left out. */
 export function homeWalkSkips(home: string): { exclude: string[]; skipDirs: string[] } {
-  return { exclude: [...HOME_CACHES.names], skipDirs: [...protectedHomeDirs(home), ...HOME_CACHES.folders.map((folder) => join(home, folder))] };
+  return { exclude: [...HOME_CACHES.names, ...HOME_CACHES.trees], skipDirs: [...protectedHomeDirs(home), ...HOME_CACHES.folders.map((folder) => join(home, folder))] };
 }
+
+/** The consent-guarded folders (`CONSENT_HOME_FOLDERS`) of a home directory that exist, on macOS (none elsewhere). */
+export function consentHomeDirs(home: string, platform: NodeJS.Platform = process.platform): string[] {
+  if (platform !== "darwin") return [];
+  return CONSENT_HOME_FOLDERS.map((row) => join(home, row.path)).filter(exists);
+}
+
+/** How long a consent-guarded folder's listing may take before a home walk leaves it out (agy round 7 A3). */
+export const CONSENT_PROBE_MS = 1_000;
+
+/** Whether `dir` can be listed within `timeoutMs`. */
+export type ListingProbe = (dir: string, timeoutMs: number) => Promise<boolean>;
+
+/**
+ * Lists `dir` from a child process (`/bin/ls -f`), killed at `timeoutMs`: a listing that blocks in
+ * the kernel on a consent prompt nobody can answer holds that child, never one of this process's
+ * own I/O threads (four such folders would hold all of libuv's default four). False when it did not
+ * answer in time or could not list it (no consent, gone).
+ */
+export const probeListing: ListingProbe = (dir, timeoutMs) =>
+  new Promise((resolveAnswer) => {
+    let settled = false;
+    const settle = (answer: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolveAnswer(answer);
+    };
+    const child = spawn("/bin/ls", ["-f", "--", dir], { stdio: "ignore" });
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      settle(false);
+    }, timeoutMs);
+    child.on("error", () => settle(false));
+    child.on("exit", (code) => settle(code === 0));
+  });
 
 /** A path as a literal ripgrep glob. */
 function globLiteral(path: string): string {
@@ -204,7 +244,7 @@ export function rootedGlob(root: string, glob: string): string {
 
 export interface ListOptions {
   rg?: string;
-  /** Directory names never walked into, wherever they appear (no `/`), e.g. `node_modules`. */
+  /** Directory names never walked into, wherever they appear (no `/`), e.g. `node_modules`; or `**` + `/a/b` for such a path anywhere. */
   exclude?: readonly string[];
   /**
    * Absolute directories never walked into, by either walk. Default: the home directory's
@@ -213,6 +253,8 @@ export interface ListOptions {
   skipDirs?: readonly string[];
   signal?: AbortSignal;
   timeoutMs?: number;
+  /** Called when `timeoutMs` cut the listing short: what came back is part of the matches (audit A3). */
+  onIncomplete?: () => void;
   /** For tests: how the walk without ripgrep lists one directory (default `fs/promises` readdir). */
   readdir?: (dir: string) => Promise<Dirent[]>;
 }
@@ -246,7 +288,12 @@ export async function listMatching(globs: readonly string[], roots: readonly str
   return new Promise((resolvePaths) => {
     const child = spawn(options.rg!, args, { stdio: ["ignore", "pipe", "ignore"] });
     const chunks: Buffer[] = [];
-    const timer = options.timeoutMs ? setTimeout(() => child.kill(), options.timeoutMs) : undefined;
+    const timer = options.timeoutMs
+      ? setTimeout(() => {
+          options.onIncomplete?.();
+          child.kill();
+        }, options.timeoutMs)
+      : undefined;
     const onAbort = () => child.kill();
     options.signal?.addEventListener("abort", onAbort, { once: true });
     child.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -285,15 +332,20 @@ async function walkMatching(globs: readonly string[], roots: readonly string[], 
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
   const STOP = Symbol("stop");
-  const stopped = new Promise<typeof STOP>((resolve) => {
-    onAbort = () => resolve(STOP);
-    if (options.timeoutMs) timer = setTimeout(onAbort, options.timeoutMs);
-    if (options.signal?.aborted) onAbort();
-    else options.signal?.addEventListener("abort", onAbort, { once: true });
-  });
   const queue = roots.map((root) => ({ dir: root, root }));
   let head = 0;
   let inFlight = 0;
+  const stopped = new Promise<typeof STOP>((resolve) => {
+    onAbort = () => resolve(STOP);
+    if (options.timeoutMs)
+      timer = setTimeout(() => {
+        // Cut short with directories left: the matches are partial. (A walk that finished just now had nothing left.)
+        if (head < queue.length || inFlight > 0) options.onIncomplete?.();
+        onAbort!();
+      }, options.timeoutMs);
+    if (options.signal?.aborted) onAbort();
+    else options.signal?.addEventListener("abort", onAbort, { once: true });
+  });
   let done = false;
   let waiting: (() => void)[] = [];
   const wake = () => {
@@ -377,9 +429,28 @@ export interface HomeIndex {
   createdAt: number;
   key: string;
   files: string[];
+  /** The walk hit its timeout: the files are some of the matches, not all. Refreshed, never trusted as fresh (audit A3). */
+  partial?: boolean;
+  /** Consent-guarded folders whose listing did not answer, left out of this walk (agy round 7 A3). */
+  unreachable?: string[];
+}
+
+/** What a home index walk may be given, for tests: the walk's own options, and how consent folders are found and probed. */
+export interface HomeWalkOptions extends Partial<ListOptions> {
+  consentDirs?: readonly string[];
+  probe?: ListingProbe;
 }
 
 const HOME_INDEX_MAX_AGE_MS = 10 * 60 * 1000;
+/** How long one home walk may run. */
+const HOME_INDEX_TIMEOUT_MS = 60_000;
+/**
+ * How long the first compile of an agent dir waits for its first home index. It used to wait the whole
+ * walk (60 s on a large home, audit A3) before the first command ran; past this it goes on with the
+ * files it has (core.ts `concretePaths`), never with a home-wide pattern: Landstrip would walk that at every
+ * launch.
+ */
+export const FIRST_INDEX_WAIT_MS = 3_000;
 
 /**
  * Sensitive files matched anywhere in the home directory (outside the
@@ -392,9 +463,13 @@ export class HomeIndexCache {
   private readonly home: string;
   private refreshing: Promise<void> | undefined;
 
-  constructor(file: string, home: string) {
+  private readonly list: HomeWalkOptions;
+
+  /** `list`: for tests, the walk's options (`readdir`, `timeoutMs`, `consentDirs`, `probe`). */
+  constructor(file: string, home: string, list: HomeWalkOptions = {}) {
     this.file = file;
     this.home = home;
+    this.list = list;
   }
 
   read(key: string): HomeIndex | undefined {
@@ -408,13 +483,33 @@ export class HomeIndexCache {
   }
 
   isFresh(index: HomeIndex | undefined): boolean {
-    return index !== undefined && Date.now() - index.createdAt < HOME_INDEX_MAX_AGE_MS;
+    return index !== undefined && !index.partial && Date.now() - index.createdAt < HOME_INDEX_MAX_AGE_MS;
+  }
+
+  /** Whether a refresh is running now (the first compile goes on without waiting for it). */
+  get busy(): boolean {
+    return this.refreshing !== undefined;
   }
 
   refresh(key: string, globs: readonly string[], rg: string | undefined): Promise<void> {
     this.refreshing ??= (async () => {
-      const files = await listMatching(globs, [this.home], { rg, ...homeWalkSkips(this.home), timeoutMs: 60_000 });
-      const index: HomeIndex = { createdAt: Date.now(), key, files };
+      let partial = false;
+      const { consentDirs, probe, ...list } = this.list;
+      // A consent folder that doesn't answer is left out before the walk starts, so the walk never
+      // waits on it (it would block ripgrep's threads until the cut, and the index would be partial).
+      const consent = consentDirs ?? consentHomeDirs(this.home);
+      const answers = await Promise.all(consent.map((dir) => (probe ?? probeListing)(dir, CONSENT_PROBE_MS)));
+      const unreachable = consent.filter((_, i) => !answers[i]);
+      const skips = homeWalkSkips(this.home);
+      const files = await listMatching(globs, [this.home], {
+        rg,
+        ...skips,
+        timeoutMs: HOME_INDEX_TIMEOUT_MS,
+        ...list,
+        skipDirs: [...(list.skipDirs ?? skips.skipDirs), ...unreachable],
+        onIncomplete: () => (partial = true),
+      });
+      const index: HomeIndex = { createdAt: Date.now(), key, files, ...(partial ? { partial: true } : {}), ...(unreachable.length > 0 ? { unreachable } : {}) };
       try {
         mkdirSync(dirname(this.file), { recursive: true });
         const temporary = `${this.file}.tmp-${process.pid}`;

@@ -491,3 +491,6 @@ impl Drop for RegistryClient {
 
 #[cfg(any(test, feature = "mock-server"))]
 pub mod mock_server;
+
+#[cfg(test)]
+mod backoff_tests;

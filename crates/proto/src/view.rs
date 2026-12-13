@@ -18,15 +18,25 @@ mod checkout;
 mod gate;
 mod grouping;
 mod plan_asks;
+mod subagent_pill;
 mod todo_chip;
+mod tool_catalogue;
 mod tool_chips;
+mod tool_kept;
+mod tool_summary;
+mod turn_end;
 
 pub use checkout::*;
 pub use gate::*;
 pub use grouping::*;
 pub use plan_asks::*;
+pub use subagent_pill::*;
 pub use todo_chip::*;
+pub use tool_catalogue::*;
 pub use tool_chips::*;
+pub use tool_kept::*;
+pub use tool_summary::*;
+pub use turn_end::*;
 
 // ---------------------------------------------------------------------------
 // Connection + status

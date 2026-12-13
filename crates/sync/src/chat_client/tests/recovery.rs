@@ -560,3 +560,132 @@ async fn a_cold_chat_pulls_beside_its_first_dial() {
     assert_eq!(http.pulls.load(Ordering::SeqCst), 1);
     client.shutdown().await;
 }
+
+// ── backoff holds whoever wakes it (agy round 8, step 2b) ───────────────────
+
+/// A dial that is refused at once, counted.
+#[derive(Default)]
+struct RefusingConnector {
+    dials: AtomicUsize,
+}
+
+impl BinConnector for RefusingConnector {
+    fn connect(&self) -> BoxFuture<'static, Result<BinPipe, SyncError>> {
+        self.dials.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err(SyncError::WebSocket("Connection refused".into())) })
+    }
+}
+
+/// An HTTPS endpoint that also fails, a little slower than the dial — the
+/// shape of a dead loopback Edge.
+#[derive(Default)]
+struct SlowFailingTransport {
+    cycles: AtomicUsize,
+}
+
+const HTTPS_FAILS_AFTER: Duration = Duration::from_millis(5);
+
+impl ChatTransport for SlowFailingTransport {
+    fn fetch_rows(&self, _after: u64) -> BoxFuture<'static, Result<Vec<u8>, SyncError>> {
+        self.cycles.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            tokio::time::sleep(HTTPS_FAILS_AFTER).await;
+            Err(SyncError::WebSocket("Connection refused".into()))
+        })
+    }
+
+    fn push(
+        &self,
+        _batch_id: String,
+        _bytes: Vec<u8>,
+    ) -> BoxFuture<'static, Result<String, SyncError>> {
+        self.cycles.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            tokio::time::sleep(HTTPS_FAILS_AFTER).await;
+            Err(SyncError::WebSocket("Connection refused".into()))
+        })
+    }
+}
+
+/// Dials the backoff allows from t=0 through `window`: one at once, then
+/// one after each wait of 250 ms, 500 ms, 1 s, … (capped).
+fn dials_allowed(window: Duration) -> usize {
+    let mut at = Duration::ZERO;
+    let mut wait = BACKOFF_BASE;
+    let mut dials = 1;
+    while at + wait <= window {
+        at += wait;
+        wait = (wait * 2).min(BACKOFF_CAP);
+        dials += 1;
+    }
+    dials
+}
+
+async fn offline_chat() -> (
+    ChatClient,
+    Arc<RefusingConnector>,
+    Arc<SlowFailingTransport>,
+) {
+    let connector = Arc::new(RefusingConnector::default());
+    let http = Arc::new(SlowFailingTransport::default());
+    let (fetch, _) = fetcher(b"");
+    let client = ChatClient::connect_with_transport(
+        connector.clone(),
+        Arc::new(RecordingSink::default()),
+        fetch,
+        "dev-a",
+        0,
+        ChatTuning::default(),
+        Some(http.clone()),
+    )
+    .await
+    .unwrap();
+    (client, connector, http)
+}
+
+/// A nudge or a re-run HTTPS cycle used to END the backoff wait and redial
+/// at once on an unchanged backoff: with a dial that fails faster than the
+/// HTTPS cycle, every failed dial found the cycle in flight, queued a re-run,
+/// and that re-run's signal ended the next wait — a self-feeding dial loop
+/// (the registry twin logged hundreds of refused dials a second).
+#[tokio::test(start_paused = true)]
+async fn a_refused_dial_backs_off_while_its_https_cycle_reruns() {
+    let (client, connector, http) = offline_chat().await;
+    let window = Duration::from_secs(4);
+    tokio::time::sleep(window).await;
+    let dials = connector.dials.load(Ordering::SeqCst);
+    assert!(
+        dials <= dials_allowed(window),
+        "{dials} dials in {window:?} with the Edge refusing; the backoff allows {}",
+        dials_allowed(window)
+    );
+    assert!(http.cycles.load(Ordering::SeqCst) >= 1);
+    client.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn local_writes_during_a_backoff_go_over_https_without_redialing() {
+    let (client, connector, http) = offline_chat().await;
+    let window = Duration::from_secs(4);
+    let step = Duration::from_millis(100);
+    let mut elapsed = Duration::ZERO;
+    let mut seq = 0u8;
+    while elapsed < window {
+        seq = seq.wrapping_add(1);
+        client.enqueue_update(vec![seq]);
+        tokio::time::sleep(step).await;
+        elapsed += step;
+    }
+    let dials = connector.dials.load(Ordering::SeqCst);
+    assert!(
+        dials <= dials_allowed(window),
+        "{dials} dials in {window:?} under a write every {step:?}; the backoff allows {}",
+        dials_allowed(window)
+    );
+    assert!(
+        http.cycles.load(Ordering::SeqCst) >= 30,
+        "writes during the backoff must each reach the HTTPS path, got {}",
+        http.cycles.load(Ordering::SeqCst)
+    );
+    client.shutdown().await;
+}

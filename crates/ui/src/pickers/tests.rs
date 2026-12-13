@@ -65,8 +65,9 @@ fn missing_runtime_button_keeps_the_chat_device_and_refresh_clears_errors(
     let captured = emitted.clone();
     let _subscription = cx.update(|cx| {
         cx.subscribe(&pickers, move |_, event, _| {
-            let PickerEvent::OpenAgentSettings { target_device } = event;
-            *captured.borrow_mut() = Some(target_device.clone());
+            if let PickerEvent::OpenAgentSettings { target_device } = event {
+                *captured.borrow_mut() = Some(target_device.clone());
+            }
         })
     });
     let window = cx.open_window(gpui::size(px(600.0), px(400.0)), |_, _| {
@@ -146,6 +147,7 @@ fn side_chat_picks_stamp_the_fork_row(cx: &mut gpui::TestAppContext) {
 
 fn bare_model(id: &str, label: &str) -> Model {
     Model {
+        group_detail: None,
         id: id.into(),
         label: label.into(),
         description: None,
@@ -229,6 +231,7 @@ fn normalize_drops_default_alias_and_folds_orphan_1m_rows() {
 #[test]
 fn traits_summary_formats_non_defaults() {
     let model = Model {
+        group_detail: None,
         id: "opus".into(),
         label: "Opus".into(),
         description: None,
@@ -464,6 +467,7 @@ fn permission_levels_are_labeled_strictest_first() {
 fn default_model_is_first_catalog_row() {
     let models = vec![
         Model {
+            group_detail: None,
             id: "flagship".into(),
             label: "Flagship".into(),
             description: None,
@@ -471,6 +475,7 @@ fn default_model_is_first_catalog_row() {
             options: vec![],
         },
         Model {
+            group_detail: None,
             id: "fast".into(),
             label: "Fast".into(),
             description: None,
@@ -843,7 +848,7 @@ fn native_claude_model_vectors(cx: &mut gpui::TestAppContext) {
                 // The plain list opens on the chat's own group, headed by
                 // its name.
                 let heading =
-                    model_list_heading(false, false, pickers.viewed_provider(cx).as_deref());
+                    model_list_heading(false, false, pickers.viewed_provider(cx).as_deref(), None);
                 assert_eq!(
                     heading.as_deref(),
                     vectors["providerNames"][expect["provider"].as_str().unwrap()].as_str(),
@@ -1084,14 +1089,283 @@ fn native_claude_chat_picks_round_trip_into_the_run(cx: &mut gpui::TestAppContex
 #[test]
 fn the_plain_model_list_is_headed_by_its_provider() {
     assert_eq!(
-        model_list_heading(false, false, Some("claude-bridge")).as_deref(),
+        model_list_heading(false, false, Some("claude-bridge"), None).as_deref(),
         Some("Claude subscription")
     );
     assert_eq!(
-        model_list_heading(false, false, Some("openai-codex")).as_deref(),
+        model_list_heading(false, false, Some("openai-codex"), None).as_deref(),
         Some("ChatGPT")
     );
-    assert_eq!(model_list_heading(true, false, Some("claude-bridge")), None);
-    assert_eq!(model_list_heading(false, true, Some("claude-bridge")), None);
-    assert_eq!(model_list_heading(false, false, None), None);
+    assert_eq!(
+        model_list_heading(true, false, Some("claude-bridge"), None),
+        None
+    );
+    assert_eq!(
+        model_list_heading(false, true, Some("claude-bridge"), None),
+        None
+    );
+    assert_eq!(model_list_heading(false, false, None, None), None);
+}
+
+/// protocol/vectors/model-group-headers-v1.json: a group's one detail (agy's
+/// tier) is said once, in its header (audit A16c, round 7).
+#[test]
+fn model_group_header_vectors() {
+    let root: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/model-group-headers-v1.json"
+    ))
+    .unwrap();
+    for case in root["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let rows: Vec<Model> = case["details"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|detail| Model {
+                group_detail: detail.as_str().map(str::to_owned),
+                ..bare_model("m", "M")
+            })
+            .collect();
+        let heading =
+            model_list_heading(false, false, case["provider"].as_str(), group_detail(&rows));
+        assert_eq!(heading.as_deref(), case["heading"].as_str(), "{name}");
+    }
+}
+
+/// docs/design/antigravity.md §Q1, §9: a Pi chat lists the host's
+/// Antigravity group once the host answers with agy models, and a pick from
+/// it stays a draft (the row keeps Pi) that the send carries as
+/// `harness: "antigravity"`; an agy chat's pick of a Pi model is sent with
+/// `modelOptions.switchRuntime`, and picking agy again drops the draft.
+#[gpui::test]
+fn antigravity_picks_hand_off_on_the_send(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext;
+
+    cx.update(crate::widgets::text_input::init);
+    let chat_row = |id: &str, harness: &str, model: &str| -> cypher_proto::Chat {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "deviceId": "local-mac", "archived": false,
+            "createdAt": chrono::Utc::now(),
+            "config": {
+                "harness": harness, "model": model,
+                "reasoning": "low", "sandbox": "workspace-write",
+            },
+        }))
+        .unwrap()
+    };
+    let (state, pickers) = cx.update(|cx| {
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.local_device_id = Some("local-mac".into());
+            state.chats.push(chat_row("pi-1", "pi", "openai/gpt-5"));
+            state
+                .chats
+                .push(chat_row("agy-1", "antigravity", "gemini-4-hydrogen"));
+            state.selected_chat = Some("pi-1".into());
+            state
+        });
+        let pickers = cx.new(|cx| {
+            let mut pickers = Pickers::new(state.clone(), cx);
+            pickers.set_side_chat();
+            pickers
+        });
+        (state, pickers)
+    });
+    let row_harness = |cx: &mut gpui::TestAppContext| {
+        cx.update(|cx| {
+            state
+                .read(cx)
+                .selected_chat_row()
+                .and_then(|c| c.config.as_ref().map(|c| c.harness))
+        })
+    };
+    pickers.update(cx, |pickers, cx| {
+        pickers.harnesses = Loadable::Ready(vec![HarnessDescriptor {
+            id: HarnessId::Pi,
+            name: "Pi".into(),
+            supports_steering: true,
+            steering_mode: cypher_proto::SteeringMode::StepBoundary,
+            reasoning_levels: Vec::new(),
+            installed: true,
+            enabled: Some(true),
+        }]);
+        pickers.store_models(
+            HarnessId::Pi,
+            Loadable::Ready(vec![bare_model("openai/gpt-5", "GPT-5")]),
+        );
+        // Off on the host: no group.
+        pickers.store_models(HarnessId::Antigravity, Loadable::Ready(Vec::new()));
+        assert_eq!(pickers.provider_tabs(cx), vec!["openai"]);
+        let mut agy = bare_model("gemini-4-hydrogen", "Gemini 4 Hydrogen");
+        agy.reasoning_levels = vec![
+            ReasoningLevel::Low,
+            ReasoningLevel::Medium,
+            ReasoningLevel::High,
+            ReasoningLevel::XHigh,
+        ];
+        pickers.store_models(HarnessId::Antigravity, Loadable::Ready(vec![agy]));
+        assert_eq!(pickers.provider_tabs(cx), vec!["openai", "antigravity"]);
+        pickers.pick_provider("antigravity".into(), cx);
+        let rows = pickers.visible_model_rows(cx);
+        assert_eq!(
+            (rows[0].harness, rows[0].model.id.as_str()),
+            (HarnessId::Antigravity, "gemini-4-hydrogen")
+        );
+        pickers.activate_model_index(0, cx);
+        let run = pickers.resolved(cx);
+        assert_eq!(run.harness, Some(HarnessId::Antigravity));
+        assert_eq!(run.model.as_deref(), Some("gemini-4-hydrogen"));
+        assert!(
+            !run.model_options
+                .contains_key(cypher_proto::SWITCH_RUNTIME_OPTION)
+        );
+        // An effort pick before the send stays with the draft.
+        pickers.pick_reasoning(ReasoningLevel::High, cx);
+        assert_eq!(pickers.resolved(cx).reasoning, Some(ReasoningLevel::High));
+    });
+    assert_eq!(
+        row_harness(cx),
+        Some(HarnessId::Pi),
+        "the row waits for the send"
+    );
+
+    // An Antigravity chat moving to Pi.
+    pickers.update(cx, |pickers, cx| {
+        pickers
+            .state
+            .update(cx, |state, _| state.selected_chat = Some("agy-1".into()));
+        pickers.sync_draft_owner(Some("agy-1".into()));
+        assert_eq!(pickers.resolved(cx).harness, Some(HarnessId::Antigravity));
+        assert_eq!(pickers.provider_tabs(cx), vec!["openai", "antigravity"]);
+        pickers.pick_provider("openai".into(), cx);
+        pickers.activate_model_index(0, cx);
+        let run = pickers.resolved(cx);
+        assert_eq!(run.harness, Some(HarnessId::Pi));
+        assert_eq!(run.model.as_deref(), Some("openai/gpt-5"));
+        assert_eq!(
+            run.model_options.get(cypher_proto::SWITCH_RUNTIME_OPTION),
+            Some(&serde_json::Value::Bool(true))
+        );
+        // Picked back: no draft, no switch.
+        pickers.pick_provider("antigravity".into(), cx);
+        pickers.activate_model_index(0, cx);
+        let run = pickers.resolved(cx);
+        assert_eq!(run.harness, Some(HarnessId::Antigravity));
+        assert!(
+            !run.model_options
+                .contains_key(cypher_proto::SWITCH_RUNTIME_OPTION)
+        );
+    });
+    assert_eq!(row_harness(cx), Some(HarnessId::Antigravity));
+}
+
+#[test]
+fn antigravity_crossings_and_the_switch_flag() {
+    use HarnessId::{Antigravity, ClaudeCode, Pi};
+    assert!(agy_crossing(Pi, Antigravity));
+    assert!(agy_crossing(ClaudeCode, Antigravity));
+    assert!(agy_crossing(Antigravity, Pi));
+    assert!(!agy_crossing(Antigravity, Antigravity));
+    assert!(
+        !agy_crossing(ClaudeCode, Pi),
+        "Claude/Pi moves write the row as before"
+    );
+    assert!(switch_runtime_needed(Some(Antigravity), Some(Pi)));
+    assert!(switch_runtime_needed(Some(Antigravity), Some(ClaudeCode)));
+    assert!(!switch_runtime_needed(Some(Antigravity), Some(Antigravity)));
+    assert!(!switch_runtime_needed(Some(Pi), Some(Antigravity)));
+    assert!(!switch_runtime_needed(None, Some(Pi)));
+    assert_eq!(
+        model_provider_id(Antigravity, "gemini-4-hydrogen"),
+        "antigravity"
+    );
+    assert_eq!(provider_display_name("antigravity").as_ref(), "Antigravity");
+    assert_eq!(
+        harness_brand_icon(Antigravity).0,
+        crate::kit::icons::ANTIGRAVITY_MARK
+    );
+}
+
+/// Audit A16a: in a new draft, clicking a runtime's rail tab only to look at
+/// its models must not change the draft's model; picking a row does.
+#[gpui::test]
+fn browsing_a_rail_tab_leaves_the_drafts_pick(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext;
+
+    cx.update(crate::widgets::text_input::init);
+    let pickers = cx.update(|cx| {
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.local_device_id = Some("local-mac".into());
+            state
+        });
+        cx.new(|cx| Pickers::new(state.clone(), cx))
+    });
+    let descriptor = |id: HarnessId, name: &str| HarnessDescriptor {
+        id,
+        name: name.into(),
+        supports_steering: true,
+        steering_mode: cypher_proto::SteeringMode::StepBoundary,
+        reasoning_levels: Vec::new(),
+        installed: true,
+        enabled: Some(true),
+    };
+    pickers.update(cx, |pickers, cx| {
+        pickers.harnesses = Loadable::Ready(vec![
+            descriptor(HarnessId::Pi, "Pi"),
+            descriptor(HarnessId::Antigravity, "Antigravity"),
+        ]);
+        pickers.store_models(
+            HarnessId::Pi,
+            Loadable::Ready(vec![bare_model("openai/gpt-5", "GPT-5")]),
+        );
+        pickers.store_models(
+            HarnessId::Antigravity,
+            Loadable::Ready(vec![bare_model("gemini-4-neon", "Gemini 4 Neon")]),
+        );
+        pickers.pick_harness(HarnessId::Pi, cx);
+        pickers.pick_model("openai/gpt-5".into(), cx);
+        let before = pickers.resolved(cx);
+        assert_eq!(before.harness, Some(HarnessId::Pi));
+
+        pickers.pick_provider("antigravity".into(), cx);
+        let browsing = pickers.resolved(cx);
+        assert_eq!(browsing.harness, Some(HarnessId::Pi), "browsing kept Pi");
+        assert_eq!(browsing.model.as_deref(), Some("openai/gpt-5"));
+        let rows = pickers.visible_model_rows(cx);
+        assert_eq!(
+            (rows[0].harness, rows[0].model.id.as_str()),
+            (HarnessId::Antigravity, "gemini-4-neon"),
+            "the tab shows the group it was opened on"
+        );
+
+        pickers.activate_model_index(0, cx);
+        let picked = pickers.resolved(cx);
+        assert_eq!(picked.harness, Some(HarnessId::Antigravity));
+        assert_eq!(picked.model.as_deref(), Some("gemini-4-neon"));
+
+        // Audit A5: with the host's permission control off, the agy pick
+        // carries the blocker the composer dims Send by; a Pi pick doesn't.
+        pickers.agy_control = Some((pickers.space_target(cx), "off".into()));
+        assert!(pickers.agy_send_blocker(cx).is_some());
+        pickers.agy_control = Some((pickers.space_target(cx), "on".into()));
+        assert!(pickers.agy_send_blocker(cx).is_none());
+        pickers.agy_control = Some((pickers.space_target(cx), "off".into()));
+        pickers.pick_harness(HarnessId::Pi, cx);
+        assert!(pickers.agy_send_blocker(cx).is_none());
+    });
+}
+
+/// Round 6 N3: another chat coming to the front re-reads its host's agy
+/// status once one was read; the same selection, or a host that never
+/// offered agy, asks nothing.
+#[test]
+fn a_selection_change_rereads_the_agy_status() {
+    let a = Some("a".to_owned());
+    let b = Some("b".to_owned());
+    assert!(Pickers::agy_control_reread_wanted(true, &a, &b));
+    assert!(Pickers::agy_control_reread_wanted(true, &a, &None));
+    assert!(Pickers::agy_control_reread_wanted(true, &None, &a));
+    assert!(!Pickers::agy_control_reread_wanted(true, &a, &a));
+    assert!(!Pickers::agy_control_reread_wanted(false, &a, &b));
 }

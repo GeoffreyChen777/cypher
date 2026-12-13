@@ -323,6 +323,7 @@ async fn what_comes_from_an_encrypted_chat_is_encrypted() {
             cypher_proto::SubagentRunMode::Sync,
             None,
             cypher_proto::ChildAgentProfile {
+                read_only: false,
                 system_prompt: "be brief".into(),
                 tools: vec![],
                 model: None,

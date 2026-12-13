@@ -76,6 +76,7 @@ mod sync {
 /// attachments, restarts and recovery.
 mod turns {
     mod annotated_prompt;
+    mod antigravity;
     mod born_chat2_race;
     mod chat_permission_level;
     mod claude_native;
@@ -97,6 +98,8 @@ mod turns {
     mod model_switch;
     mod projectless;
     mod queue_first_attachments;
+    mod recycle;
+    mod refused_start;
     mod restart_resume;
     mod steer_ledger;
     mod turn_quiesce;

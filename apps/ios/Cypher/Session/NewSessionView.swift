@@ -27,6 +27,8 @@ struct NewSessionView: View {
 
     @State private var draft = ""
     @State private var showPicker = false
+    /// The target host's Settings → Permissions, from the Antigravity line.
+    @State private var showPermissions = false
     @State private var showRefPicker = false
     @State private var showCheckoutPicker = false
     @State private var attachments: [StagedAttachment] = []
@@ -255,16 +257,25 @@ struct NewSessionView: View {
             }
             .task(id: catalogTaskKey) {
                 guard let targetDeviceId else { return }
-                await catalog.load(deviceId: targetDeviceId, fetch: model.listPiModels)
+                await catalog.load(deviceId: targetDeviceId, fetch: model.listChatModels)
             }
             .sheet(isPresented: $showPicker) {
                 ModelPickerSheet(
                     models: models, modelId: selectedModel?.id ?? "", reasoning: reasoning,
-                    loading: catalog.loading, onRefresh: { catalogRevision += 1 }
+                    loading: catalog.loading, onRefresh: { catalogRevision += 1 },
+                    antigravityNote: targetDeviceId.flatMap { model.antigravityNotes[$0] },
+                    // Said once: an agy pick says it above the composer.
+                    antigravityControlNote: antigravityControlNote == nil
+                        ? HarnessCatalog.antigravityControlNote(
+                            targetDeviceId.flatMap { model.antigravityControl[$0] }) : nil,
+                    permissionsDeviceId: targetDeviceId
                 ) { id, level in
                     rememberModel(id)
                     storedReasoning = level ?? ""
                 }
+            }
+            .sheet(isPresented: $showPermissions, onDismiss: { catalogRevision += 1 }) {
+                PermissionSettingsView(deviceId: targetDeviceId)
             }
             .onChange(of: showPicker) { _, showing in
                 if showing { catalogRevision += 1 }
@@ -273,8 +284,20 @@ struct NewSessionView: View {
 
     // MARK: Composer
 
+    /// A new chat picked onto Antigravity whose host can't start it yet
+    /// (permission control off there): said before the send.
+    private var antigravityControlNote: String? {
+        guard let selectedModel, HarnessCatalog.providerId(of: selectedModel.id) == HarnessCatalog.antigravity
+        else { return nil }
+        return HarnessCatalog.antigravityControlNote(targetDeviceId.flatMap { model.antigravityControl[$0] })
+    }
+
     private var composer: some View {
         VStack(spacing: 6) {
+            if let antigravityControlNote {
+                AntigravityControlLine(note: antigravityControlNote) { showPermissions = true }
+                    .padding(.horizontal, 24)
+            }
             if let attachError {
                 Text(attachError)
                     .font(Theme.sans(12))
@@ -512,9 +535,7 @@ struct NewSessionView: View {
         guard let space, canSend, let selectedModel else { return }
         let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         busy = true
-        let config = ChatConfig(
-            harness: harness, model: selectedModel.id,
-            reasoning: reasoning, sandbox: "workspace-write")
+        let config = HarnessCatalog.newChatConfig(selectedModel.id, harness: harness, reasoning: reasoning)
         Task { @MainActor in
             defer { busy = false }
             guard let sessions = await loadReferences(prompt) else { return }
@@ -562,9 +583,7 @@ struct NewSessionView: View {
         guard canSend, let selectedModel else { return }
         let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         busy = true
-        let config = ChatConfig(
-            harness: harness, model: selectedModel.id,
-            reasoning: reasoning, sandbox: "workspace-write")
+        let config = HarnessCatalog.newChatConfig(selectedModel.id, harness: harness, reasoning: reasoning)
         Task { @MainActor in
             defer { busy = false }
             guard let sessions = await loadReferences(prompt) else { return }

@@ -19,8 +19,9 @@ pub use table::{Run, Runtime, TABLE};
 /// list it (an older Runtime, a package turned off).
 pub const NOT_IN_RUNTIME: &str = "Not in this device's Pi Runtime";
 
-/// The `ListCommands {table: 1}` reply for `runtime`: every table row (a
-/// class-3 one with its reason), the owner's custom commands (§5, group
+/// The `ListCommands {table: 1}` reply for `runtime`: every table row the
+/// runtime runs or will run (a class-3 one with its reason; a
+/// [`Run::Absent`] one is left out), the owner's custom commands (§5, group
 /// `yours`), then the runtime's own commands outside the table as `private`
 /// rows (a custom command of the same name wins). `listed` is what the
 /// chat's harness lists; `chat`, when known, refuses what its chat refuses
@@ -35,6 +36,7 @@ pub fn table_listing(
 ) -> Vec<SlashCommand> {
     let mut rows: Vec<SlashCommand> = TABLE
         .iter()
+        .filter(|def| !matches!(def.run_on(runtime), Run::Absent(_)))
         .map(|def| {
             let mut row = def.wire(runtime);
             let from_runtime = matches!(def.run_on(runtime), Run::Runtime(_) | Run::Shared);
@@ -122,7 +124,7 @@ pub fn command_of(prompt: &str) -> Option<(&'static table::CommandDef, &str)> {
 /// change the chat, so only a person's message may run one).
 pub fn engine_command_name(prompt: &str) -> Option<&'static str> {
     let (def, _) = command_of(prompt)?;
-    [Runtime::Pi, Runtime::Claude]
+    [Runtime::Pi, Runtime::Claude, Runtime::Agy]
         .into_iter()
         .any(|runtime| def.run_on(runtime) == Run::Engine)
         .then_some(def.name)
@@ -140,7 +142,9 @@ pub fn route(runtime: Runtime, prompt: &str) -> Route {
             def.name,
             def.client_note.unwrap_or("Opens on the desktop")
         )),
-        Run::Unavailable(reason) => Route::Unavailable(format!("/{}: {reason}", def.name)),
+        Run::Unavailable(reason) | Run::Absent(reason) => {
+            Route::Unavailable(format!("/{}: {reason}", def.name))
+        }
         Run::Engine => match def.name {
             "goal" => Route::Engine(EngineCommand::Goal(args.to_owned())),
             "topic" => Route::Engine(EngineCommand::Topic(args.to_owned())),
@@ -217,5 +221,109 @@ mod tests {
         assert_eq!(row("goal").unavailable, None);
         assert_eq!(row("permissions").unavailable, None);
         assert_eq!(row("memory").unavailable, None);
+    }
+
+    /// docs/design/antigravity.md §Q6: agy's own `/compact` (class 2),
+    /// Cypher's engine and shared commands (class 1), and what isn't on
+    /// Antigravity yet (class 3). agy's other commands are never listed;
+    /// the driver refuses them when typed.
+    /// One rule on every runtime (round 8): what a runtime never runs
+    /// (`Run::Absent`) is left out of its `/` menu; what is still to come
+    /// (`Run::Unavailable`) is listed greyed with its reason. On Claude that
+    /// hides `/export-html` and `/subagent-config`.
+    #[test]
+    fn every_runtime_hides_what_it_never_runs() {
+        for runtime in [Runtime::Pi, Runtime::Claude, Runtime::Agy] {
+            let rows = table_listing(runtime, &[], None, &[]);
+            for def in TABLE {
+                let row = rows.iter().find(|row| row.name == def.name);
+                match def.run_on(runtime) {
+                    Run::Absent(_) => assert!(row.is_none(), "/{} {runtime:?}", def.name),
+                    Run::Unavailable(reason) => assert_eq!(
+                        row.and_then(|r| r.unavailable.as_deref()),
+                        Some(reason),
+                        "/{} {runtime:?}",
+                        def.name
+                    ),
+                    _ => assert!(row.is_some(), "/{} {runtime:?}", def.name),
+                }
+            }
+        }
+        for name in ["export-html", "subagent-config"] {
+            let def = table::find(name).unwrap();
+            assert!(
+                matches!(def.run_on(Runtime::Claude), Run::Absent(_)),
+                "{name}"
+            );
+            assert!(matches!(
+                route(Runtime::Claude, &format!("/{name}")),
+                Route::Unavailable(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn the_antigravity_column_follows_the_design() {
+        use Runtime::Agy;
+        assert_eq!(Runtime::of(cypher_proto::HarnessId::Antigravity), Some(Agy));
+        let class = |name: &str| table::find(name).unwrap().class_on(Agy);
+        assert_eq!(class("compact"), 2);
+        for name in [
+            "goal",
+            "permissions",
+            "topic",
+            "memory",
+            "orchestrate",
+            "subagents",
+            "subagent-status",
+            "subagent-retry",
+            "provider",
+            "login",
+            "logout",
+        ] {
+            assert_eq!(class(name), 1, "{name}");
+        }
+        for name in [
+            "fast",
+            "explain",
+            "scripts",
+            "export-html",
+            "subagent-config",
+        ] {
+            assert_eq!(class(name), 3, "{name}");
+        }
+        assert_eq!(route(Agy, "/compact focus"), Route::Runtime);
+        assert!(matches!(route(Agy, "/fast on"), Route::Unavailable(_)));
+        assert!(matches!(
+            route(Agy, "/goal ship it"),
+            Route::Engine(EngineCommand::Goal(_))
+        ));
+        // Not a table row: to the driver, which refuses agy's own commands.
+        assert_eq!(route(Agy, "/schedule daily"), Route::Runtime);
+        let listed = vec![SlashCommand {
+            name: "compact".into(),
+            description: "Compact the conversation context (Antigravity built-in)".into(),
+            ..Default::default()
+        }];
+        let rows = table_listing(Agy, &listed, None, &[]);
+        // No private rows, and the commands agy never runs are left out
+        // (A18): /fast, /export-html, /subagent-config.
+        for name in ["fast", "export-html", "subagent-config"] {
+            assert!(rows.iter().all(|row| row.name != name), "{name}");
+            assert!(matches!(
+                route(Agy, &format!("/{name}")),
+                Route::Unavailable(_)
+            ));
+        }
+        assert_eq!(rows.len(), TABLE.len() - 3);
+        // What will come is greyed with its reason.
+        let explain = rows.iter().find(|row| row.name == "explain").unwrap();
+        assert_eq!(
+            explain.unavailable.as_deref(),
+            Some("Not on Antigravity chats yet")
+        );
+        let compact = rows.iter().find(|row| row.name == "compact").unwrap();
+        assert_eq!(compact.run.as_deref(), Some("agy:compact"));
+        assert_eq!(compact.unavailable, None);
     }
 }

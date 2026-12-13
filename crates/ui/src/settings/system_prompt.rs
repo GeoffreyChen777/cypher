@@ -220,7 +220,8 @@ impl Render for SystemPromptControl {
                             .text_color(theme.text_muted)
                             .child(
                                 "Pi appends this to every chat\u{2019}s system prompt on this device, \
-                                 on every model. On Claude it follows Claude Code\u{2019}s own prompt. \
+                                 on every model. On Claude it follows Claude Code\u{2019}s own prompt, \
+                                 and on Antigravity agy\u{2019}s own, from the chat\u{2019}s start. \
                                  Subagents with a prompt of their own use theirs instead.",
                             ),
                     )
@@ -301,7 +302,10 @@ fn header(set: bool, theme: &Theme) -> gpui::Div {
                         .mt(px(3.0))
                         .text_size(px(12.0))
                         .text_color(theme.text_muted)
-                        .child("Your own instructions, added to every Pi chat on this device"),
+                        // Every runtime appends it: Pi, Claude
+                        // (claude-driver `appendSystemPrompt`) and
+                        // Antigravity (agy-driver `appendSystemPrompt`).
+                        .child("Your own instructions, added to every chat on this device"),
                 ),
         )
         .child(if set {

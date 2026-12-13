@@ -88,4 +88,14 @@ test("item 3: the last review that found no working reviewing model is kept for 
   assert.match(failed.lastFailure.says, /failed with an error/);
   await permissions.requestEscalation("git commit -m wip2", { label: "x" }, ctxWith(async () => '{"decision":"approve","reason":"fits"}'));
   assert.ok(!existsSync(health) || JSON.parse(readFileSync(health, "utf8")).lastFailure === undefined, "a working review clears it");
+  // Audit A11: no reviewing model set up (agy's judge says so) is no error: cause `none`, asked once, nothing paused.
+  let calls = 0;
+  const fresh = new Permissions({ agentDir: dir, chatId: "fix12-health-none", cwd: workspace, home, landstrip: { available: true, binary: "/nonexistent/landstrip" }, scratch: [] });
+  fresh.appendEntry = () => {};
+  await fresh.requestEscalation("git commit -m wip3", { label: "x" }, ctxWith(async () => { calls++; throw new Error("No reviewing model is set up for this chat."); }));
+  const none = JSON.parse(readFileSync(health, "utf8"));
+  assert.equal(none.lastFailure.cause, "none");
+  assert.match(none.lastFailure.says, /Choose one under Reviewing model/);
+  assert.equal(none.pausedUntil, undefined, "not paused like a failing model");
+  assert.equal(calls, 1, "a missing model is not asked twice");
 });

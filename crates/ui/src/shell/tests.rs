@@ -2790,6 +2790,7 @@ fn plan_questions_reach_needs_you_on_the_shared_rule() {
             mode: cypher_proto::SubagentRunMode::Async,
             tool_call_id: None,
             profile: cypher_proto::ChildAgentProfile {
+                read_only: false,
                 system_prompt: String::new(),
                 tools: vec![],
                 model: None,

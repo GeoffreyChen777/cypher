@@ -39,6 +39,61 @@ use crate::util::lock;
 /// The runtime keys of [`ChatRuntimeState::sessions`].
 pub const RUNTIME_PI: &str = "pi";
 pub const RUNTIME_CLAUDE: &str = cypher_proto::CLAUDE_SDK_RUNTIME;
+/// An Antigravity chat's runtime key (docs/design/antigravity.md), also
+/// the chat row's `runtime` marker once it has moved there.
+pub const RUNTIME_AGY: &str = "antigravity";
+
+/// The runtime key ([`ChatRuntimeState::sessions`]) a harness runs as.
+pub fn runtime_key(harness: HarnessId) -> &'static str {
+    match harness {
+        HarnessId::ClaudeCode => RUNTIME_CLAUDE,
+        HarnessId::Antigravity => RUNTIME_AGY,
+        _ => RUNTIME_PI,
+    }
+}
+
+/// The harness a chat's conversation lives on: what [`runtime_switch`]
+/// compares a send with. Any client may rewrite the row's `config` before
+/// it sends (a picker that writes its pick straight to the row), so the
+/// config can't say where the chat's session is. The row's runtime marker
+/// does: it is written only by the host, when a chat first runs on (or is
+/// handed off to) Claude, Antigravity or Pi. An unmarked chat with history
+/// ran on Pi (or is a legacy `claude-code` chat, D1); one that never ran
+/// has nothing to hand off, so its config decides where it starts.
+pub fn chat_runtime(chat: &cypher_proto::Chat) -> Option<HarnessId> {
+    match chat.runtime.as_deref() {
+        Some(RUNTIME_CLAUDE) => return Some(HarnessId::ClaudeCode),
+        Some(RUNTIME_AGY) => return Some(HarnessId::Antigravity),
+        Some(RUNTIME_PI) => return Some(HarnessId::Pi),
+        _ => {}
+    }
+    let fresh = chat.harness_session_id.as_deref().is_none_or(str::is_empty);
+    match chat.config.as_ref().map(|config| config.harness) {
+        Some(HarnessId::Antigravity) if !fresh => Some(HarnessId::Pi),
+        other => other,
+    }
+}
+
+/// The runtime key ([`ChatRuntimeState::sessions`]) of the session a chat
+/// leaves on a hand-off ([`chat_runtime`]); `None` for a legacy chat whose
+/// old CLI session no runtime resumes.
+pub fn chat_runtime_key(chat: &cypher_proto::Chat) -> Option<&'static str> {
+    match chat_runtime(chat)? {
+        HarnessId::Pi => Some(RUNTIME_PI),
+        HarnessId::Antigravity => Some(RUNTIME_AGY),
+        HarnessId::ClaudeCode if chat.is_claude_native() => Some(RUNTIME_CLAUDE),
+        _ => None,
+    }
+}
+
+/// A runtime key as the user knows it.
+pub fn runtime_name(key: &str) -> &'static str {
+    match key {
+        RUNTIME_CLAUDE => "Claude Code",
+        RUNTIME_AGY => "Antigravity",
+        _ => "Pi",
+    }
+}
 
 /// The brief's verbatim budget (characters). Above it, the older turns are
 /// summarized and the latest turns kept as written.
@@ -79,8 +134,12 @@ pub struct RuntimeSession {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingHandoff {
-    /// [`RUNTIME_PI`] or [`RUNTIME_CLAUDE`].
+    /// [`RUNTIME_PI`], [`RUNTIME_CLAUDE`] or [`RUNTIME_AGY`].
     pub to: String,
+    /// The runtime the chat left (the brief names it). Absent in states
+    /// written before Antigravity: the other of Pi and Claude.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
     /// The first (joined) doc entry the brief covers.
     pub since: usize,
 }
@@ -210,6 +269,11 @@ impl NativeStore {
         if session.session_id.is_empty() {
             return false;
         }
+        // agy keeps its sessions in its own store, which Cypher does not
+        // read (design §0): a resume is tried, and agy says if it's gone.
+        if runtime == RUNTIME_AGY {
+            return true;
+        }
         if runtime == RUNTIME_CLAUDE {
             return self.cc_root().is_none_or(|root| {
                 cypher_harness::claude::transcript::transcript_file(
@@ -229,21 +293,59 @@ impl NativeStore {
 pub enum RuntimeSwitch {
     ToPi,
     ToClaude,
+    ToAgy,
+}
+
+impl RuntimeSwitch {
+    /// The runtime key and harness the chat moves to.
+    pub fn target(self) -> (&'static str, HarnessId) {
+        match self {
+            Self::ToPi => (RUNTIME_PI, HarnessId::Pi),
+            Self::ToClaude => (RUNTIME_CLAUDE, HarnessId::ClaudeCode),
+            Self::ToAgy => (RUNTIME_AGY, HarnessId::Antigravity),
+        }
+    }
 }
 
 /// Which switch a send makes. `native`: the row is a native Claude chat;
-/// `row_harness`: the row's harness; `fresh`: the chat has no session yet
+/// `row_harness`: the harness the chat's conversation lives on
+/// ([`chat_runtime`], never the client-editable config); `fresh`: the chat has no session yet
 /// (a first run is routed, never handed off); the request's harness and
-/// model. Since phase 4b a Claude-subscription chat has only the Claude
-/// runtime to run on (§15.14).
+/// model; `switch_requested`: the request's `switchRuntime`
+/// ([`cypher_proto::SWITCH_RUNTIME_OPTION`]). Since phase 4b a
+/// Claude-subscription chat has only the Claude runtime to run on (§15.14).
+///
+/// An Antigravity chat (docs/design/antigravity.md §Q1) moves only on a
+/// request that asks for it: a shipped client (desktop 0.4.11, iOS b53)
+/// can't read the chat's config and sends its picker's default, which must
+/// not move the chat. Moving a chat onto agy needs a pick of agy itself,
+/// which only clients that know the id send.
 pub fn runtime_switch(
     native: bool,
     row_harness: Option<HarnessId>,
     fresh: bool,
     request_harness: HarnessId,
     picked: &str,
+    switch_requested: bool,
 ) -> Option<RuntimeSwitch> {
     let subscription = cypher_proto::claude_subscription_model(picked).is_some();
+    if row_harness == Some(HarnessId::Antigravity) {
+        if !switch_requested || request_harness == HarnessId::Antigravity {
+            return None;
+        }
+        return Some(
+            if request_harness == HarnessId::ClaudeCode || subscription {
+                RuntimeSwitch::ToClaude
+            } else {
+                RuntimeSwitch::ToPi
+            },
+        );
+    }
+    if request_harness == HarnessId::Antigravity {
+        // A first run is routed (the row already names agy); a chat with
+        // history on another runtime hands off.
+        return (!fresh).then_some(RuntimeSwitch::ToAgy);
+    }
     if native {
         // A model of the other class: any Pi model but a Claude-subscription one.
         return (request_harness == HarnessId::Pi && !picked.is_empty() && !subscription)
@@ -260,11 +362,7 @@ pub fn runtime_switch(
 
 /// The notice a handoff leaves on the chat.
 pub fn handoff_notice(to: &str, summarized: bool) -> String {
-    let runtime = if to == RUNTIME_CLAUDE {
-        "Claude Code"
-    } else {
-        "Pi"
-    };
+    let runtime = runtime_name(to);
     if summarized {
         format!("Continued on {runtime} from a summary of the earlier conversation")
     } else {
@@ -450,10 +548,10 @@ pub async fn build_brief(
         body.push_str(turn);
     }
     body.push_str(&closing);
-    let from = if from == RUNTIME_CLAUDE {
-        "Claude Code"
-    } else {
-        "another agent runtime (Pi)"
+    let from = match from {
+        RUNTIME_CLAUDE => "Claude Code",
+        RUNTIME_AGY => "another agent runtime (Antigravity)",
+        _ => "another agent runtime (Pi)",
     };
     Some(Brief {
         text: format!(
@@ -661,7 +759,10 @@ mod tests {
     fn which_sends_switch_runtimes() {
         use HarnessId::{ClaudeCode, Pi};
         use RuntimeSwitch::{ToClaude, ToPi};
-        let s = runtime_switch;
+        // Without `switchRuntime`, as every shipped client sends.
+        let s = |native, row, fresh, harness, picked| {
+            runtime_switch(native, row, fresh, harness, picked, false)
+        };
         let opus = "claude-bridge/claude-opus-5-5";
         // A native chat switched to a Pi model; a Claude pick stays.
         assert_eq!(
@@ -715,6 +816,272 @@ mod tests {
                 .unwrap()
                 .next()
                 .is_none()
+        );
+    }
+}
+
+/// Where a run that answers someone other than the owner goes
+/// (docs/design/antigravity.md §Q8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerRoute {
+    /// Run on this harness as routed.
+    Keep,
+    /// Run on Pi instead, on the owner's default Pi model (the request's
+    /// model is cleared).
+    Pi,
+    /// No runtime may answer: the agy harness refuses the run
+    /// (`cypher_harness::agy::PEER_REFUSED`) without starting agy.
+    Refuse,
+}
+
+/// The entitlement guard: a peer's question into one of the owner's
+/// workspaces (`BotOrigin::Peer`, and any origin a newer engine wrote,
+/// which decodes as a peer) never runs on Antigravity, whose terms let only
+/// the signed-in person use it. The owner's own runs (`Owner`, `Routine`,
+/// no bot origin) may. `pi_available`: this host can run Pi.
+pub fn route_peer_run(
+    origin: Option<cypher_proto::BotOrigin>,
+    harness: HarnessId,
+    pi_available: bool,
+) -> PeerRoute {
+    let peer = origin == Some(cypher_proto::BotOrigin::Peer);
+    match (peer, harness) {
+        (true, HarnessId::Antigravity) if pi_available => PeerRoute::Pi,
+        (true, HarnessId::Antigravity) => PeerRoute::Refuse,
+        _ => PeerRoute::Keep,
+    }
+}
+
+#[cfg(test)]
+mod agy_routing_tests {
+    use super::*;
+    use HarnessId::{Antigravity, ClaudeCode, Pi};
+    use cypher_proto::BotOrigin;
+
+    #[test]
+    fn a_peer_question_never_routes_to_antigravity() {
+        assert_eq!(
+            route_peer_run(Some(BotOrigin::Peer), Antigravity, true),
+            PeerRoute::Pi
+        );
+        assert_eq!(
+            route_peer_run(Some(BotOrigin::Peer), Antigravity, false),
+            PeerRoute::Refuse
+        );
+        // An origin a newer engine wrote decodes as a peer.
+        let later: BotOrigin =
+            serde_json::from_value(serde_json::json!("someLaterOrigin")).unwrap();
+        assert_eq!(
+            route_peer_run(Some(later), Antigravity, true),
+            PeerRoute::Pi
+        );
+        // The owner's own runs keep agy; peers on other runtimes are not
+        // this guard's.
+        for origin in [None, Some(BotOrigin::Owner), Some(BotOrigin::Routine)] {
+            assert_eq!(route_peer_run(origin, Antigravity, true), PeerRoute::Keep);
+        }
+        assert_eq!(
+            route_peer_run(Some(BotOrigin::Peer), Pi, true),
+            PeerRoute::Keep
+        );
+        assert_eq!(
+            route_peer_run(Some(BotOrigin::Peer), ClaudeCode, true),
+            PeerRoute::Keep
+        );
+    }
+
+    #[test]
+    fn an_old_clients_send_never_moves_an_antigravity_chat() {
+        // Desktop 0.4.11 / iOS b53 send their picker's default (a Pi model,
+        // or a Claude-subscription one) and no switchRuntime.
+        for (harness, model) in [
+            (Pi, "anthropic/claude-opus-5-5"),
+            (Pi, "claude-bridge/claude-opus-5-5"),
+            (ClaudeCode, "claude-opus-5-5"),
+        ] {
+            assert_eq!(
+                runtime_switch(false, Some(Antigravity), false, harness, model, false),
+                None,
+                "{harness:?} {model}"
+            );
+        }
+        // A new client's deliberate switch moves it.
+        assert_eq!(
+            runtime_switch(false, Some(Antigravity), false, Pi, "openai/gpt-6", true),
+            Some(RuntimeSwitch::ToPi)
+        );
+        assert_eq!(
+            runtime_switch(
+                false,
+                Some(Antigravity),
+                false,
+                Pi,
+                "claude-bridge/claude-opus-5-5",
+                true
+            ),
+            Some(RuntimeSwitch::ToClaude)
+        );
+        // Staying on agy with the flag set is no switch.
+        assert_eq!(
+            runtime_switch(false, Some(Antigravity), false, Antigravity, "x", true),
+            None
+        );
+    }
+
+    #[test]
+    fn a_pick_of_antigravity_moves_a_chat_with_history_there() {
+        assert_eq!(
+            runtime_switch(
+                false,
+                Some(Pi),
+                false,
+                Antigravity,
+                "gemini-4-hydrogen",
+                true
+            ),
+            Some(RuntimeSwitch::ToAgy)
+        );
+        assert_eq!(
+            runtime_switch(
+                true,
+                Some(ClaudeCode),
+                false,
+                Antigravity,
+                "gemini-4-hydrogen",
+                false
+            ),
+            Some(RuntimeSwitch::ToAgy)
+        );
+        // A first run is routed, not handed off.
+        assert_eq!(
+            runtime_switch(
+                false,
+                Some(Antigravity),
+                true,
+                Antigravity,
+                "gemini-4-hydrogen",
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            runtime_switch(
+                false,
+                Some(Pi),
+                true,
+                Antigravity,
+                "gemini-4-hydrogen",
+                false
+            ),
+            None
+        );
+        // The Pi/Claude rules are unchanged.
+        assert_eq!(
+            runtime_switch(true, Some(ClaudeCode), false, Pi, "openai/gpt-6", false),
+            Some(RuntimeSwitch::ToPi)
+        );
+        assert_eq!(
+            runtime_switch(
+                false,
+                Some(Pi),
+                false,
+                Pi,
+                "claude-bridge/claude-opus-5-5",
+                false
+            ),
+            Some(RuntimeSwitch::ToClaude)
+        );
+    }
+
+    #[test]
+    fn runtime_keys_and_names() {
+        assert_eq!(runtime_key(Antigravity), RUNTIME_AGY);
+        assert_eq!(runtime_key(ClaudeCode), RUNTIME_CLAUDE);
+        assert_eq!(runtime_key(Pi), RUNTIME_PI);
+        assert_eq!(
+            handoff_notice(RUNTIME_AGY, false),
+            "Continued on Antigravity from the earlier conversation"
+        );
+        assert_eq!(RuntimeSwitch::ToAgy.target(), (RUNTIME_AGY, Antigravity));
+    }
+}
+
+#[cfg(test)]
+mod chat_runtime_tests {
+    use super::*;
+    use HarnessId::{Antigravity, ClaudeCode, Pi};
+
+    fn chat(harness: &str, runtime: Option<&str>, session: Option<&str>) -> cypher_proto::Chat {
+        serde_json::from_value(serde_json::json!({
+            "id": "c", "deviceId": "d", "title": null, "archived": false, "cwd": null,
+            "branch": null, "checkoutId": null,
+            "config": { "harness": harness, "model": null, "sandbox": "workspace-write" },
+            "lastMessagePreview": null, "lastMessageAt": null,
+            "createdAt": "2026-12-08T00:00:00Z",
+            "harnessSessionId": session, "runtime": runtime,
+        }))
+        .unwrap()
+    }
+
+    /// The marker decides, whatever a client wrote to the config.
+    #[test]
+    fn the_marker_says_where_a_chat_runs_not_its_config() {
+        for config in ["pi", "claude-code", "antigravity"] {
+            let sess = Some("s");
+            assert_eq!(
+                chat_runtime(&chat(config, Some("antigravity"), sess)),
+                Some(Antigravity)
+            );
+            assert_eq!(
+                chat_runtime(&chat(config, Some("claude-sdk"), sess)),
+                Some(ClaudeCode)
+            );
+            assert_eq!(chat_runtime(&chat(config, Some("pi"), sess)), Some(Pi));
+            assert_eq!(
+                chat_runtime_key(&chat(config, Some("antigravity"), sess)),
+                Some(RUNTIME_AGY)
+            );
+            assert_eq!(
+                chat_runtime_key(&chat(config, Some("claude-sdk"), sess)),
+                Some(RUNTIME_CLAUDE)
+            );
+            assert_eq!(
+                chat_runtime_key(&chat(config, Some("pi"), sess)),
+                Some(RUNTIME_PI)
+            );
+        }
+    }
+
+    #[test]
+    fn an_unmarked_chat_ran_on_pi_or_is_legacy() {
+        // History, unmarked: only the host marks an agy chat, so a config
+        // naming agy is a client's pick, not where the session is.
+        assert_eq!(
+            chat_runtime(&chat("antigravity", None, Some("/p.jsonl"))),
+            Some(Pi)
+        );
+        assert_eq!(
+            chat_runtime_key(&chat("antigravity", None, Some("/p.jsonl"))),
+            Some(RUNTIME_PI)
+        );
+        assert_eq!(chat_runtime(&chat("pi", None, Some("/p.jsonl"))), Some(Pi));
+        // A legacy claude-code chat: its CLI session is no runtime's.
+        assert_eq!(
+            chat_runtime(&chat("claude-code", None, Some("x"))),
+            Some(ClaudeCode)
+        );
+        assert_eq!(
+            chat_runtime_key(&chat("claude-code", None, Some("x"))),
+            None
+        );
+        // Never ran (or unbound by a rewind): the config says where it starts.
+        assert_eq!(
+            chat_runtime(&chat("antigravity", None, None)),
+            Some(Antigravity)
+        );
+        assert_eq!(
+            chat_runtime(&chat("antigravity", None, Some(""))),
+            Some(Antigravity)
         );
     }
 }
