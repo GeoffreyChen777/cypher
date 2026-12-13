@@ -32,7 +32,7 @@ use chrono::{DateTime, Utc};
 
 use cypher_doc::{MessagePart, MessageRole, SessionMessageEntry};
 use cypher_proto::{
-    HarnessId, Model, ProgressStage, ReasoningLevel, RunProgress, ToolCall, attachment_refs,
+    HarnessId, ProgressStage, ReasoningLevel, RunProgress, ToolCall, attachment_refs,
 };
 
 use crate::registry::HarnessRegistry;
@@ -532,7 +532,7 @@ pub async fn ask(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cypher_proto::TodoItem;
+    use cypher_proto::{Model, TodoItem};
 
     fn model(id: &str) -> Model {
         Model {
