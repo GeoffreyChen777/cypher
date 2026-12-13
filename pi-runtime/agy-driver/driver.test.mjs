@@ -171,7 +171,7 @@ function harness({ env = {}, hookBridge = HOOK, pluginsDir = plugins, cancelWait
       waiters.push(check);
       check();
     });
-  const acp = () => (existsSync(logPath) ? readFileSync(logPath, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : []);
+  const acp = () => (existsSync(logPath) ? completeJsonl(readFileSync(logPath, "utf8")) : []);
   const events = (type) => lines.filter((line) => line.type === "event" && line.event.type === type).map((line) => line.event);
   const done = (n = 1) => until(() => events("done").length >= n, `done #${n}`);
   const start = (config = {}) => driver.handle({ type: "start", config: { cwd: scratch, model: "gemini-4-hydrogen", reasoning: "low", sandbox: "workspace-write", appendSystemPrompt: "Be Cypher.", ...config } });
@@ -181,6 +181,21 @@ function harness({ env = {}, hookBridge = HOOK, pluginsDir = plugins, cancelWait
   harnesses.push(h);
   return h;
 }
+
+/**
+ * The entries of a JSONL log another process is still appending to (the fake agy's FAKE_AGY_LOG):
+ * only lines that end in a newline. A read can land mid-write and see a torn last line, which is
+ * not an entry yet (it failed the schedule test on CI as "Unterminated string in JSON").
+ */
+function completeJsonl(text) {
+  return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+}
+
+test("the fake agy's log is read as complete lines only: a torn last line is not an entry yet", () => {
+  assert.deepEqual(completeJsonl(""), []);
+  assert.deepEqual(completeJsonl('{"a":1}\n{"b":"par'), [{ a: 1 }]);
+  assert.deepEqual(completeJsonl('{"a":1}\n{"b":2}\n'), [{ a: 1 }, { b: 2 }]);
+});
 
 /** The calls agy ran to the end (agy says `in_progress` before the hook decides; only `completed` ran). */
 const ran = (h) => h.acp().filter((entry) => entry.out?.params?.update?.status === "completed").map((entry) => entry.out.params.update.name);
