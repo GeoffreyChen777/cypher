@@ -150,9 +150,13 @@ Plan (step 5 implements):
   or by the client (`run: "client"`, a page it opens).
 - **Class 2 — runtime command under one Cypher name.** Same name and argument everywhere; each
   runtime implements it its own way (`run: "pi:<how>"`, `run: "claude:<how>"`).
-- **Class 3 — unsupported on a runtime.** Shown greyed with its reason, never hidden; choosing
-  it explains, sends nothing. The engine fills the gap where it can (that turns the row into
-  class 1 or 2 for that runtime).
+- **Class 3 — unsupported on a runtime.** Choosing it explains, sends nothing. The engine fills
+  the gap where it can (that turns the row into class 1 or 2 for that runtime). Two kinds,
+  one rule on every runtime (agy round 7 A18; agy round 8 for Claude): a command still to come
+  (`Run::Unavailable`) is shown greyed with its reason; a command the runtime will never run
+  (`Run::Absent`, another runtime's, `menu: false` in the vector) is hidden from its `/` menu
+  and not found by typing — typed in full it is still answered with the reason. On Claude chats
+  that hides `/export-html` and `/subagent-config`; on Antigravity chats also `/fast`.
 
 Class is per (command, runtime): `/explain` is class 1 on Pi and class 3 on Claude until step 5.
 
@@ -169,12 +173,12 @@ Names, descriptions and hints are today's exact strings unless marked *new*.
 | `/subagents` | — | 1 | 1 | shared |
 | `/subagent-status` | — | 1 | 1 | shared |
 | `/subagent-retry` | task id | 1 | 1 | shared |
-| `/subagent-config` | — | 1 | 3: "Subagent settings open from a Pi chat or Settings → Agents" | Pi extension picker |
+| `/subagent-config` | — | 1 | 3, hidden (round 8): "Subagent settings open from a Pi chat or Settings → Agents" | Pi extension picker |
 | `/explain` | `on`, `off`, `status`, else focus text | 1 | 1 (step 5; class 3 before it) | the app's explain.ts on both: Pi `-e`, the Claude driver's adapter (§11) |
 | `/scripts` | `on`, `off` | 1 | 1 (step 5; class 3 before it) | Pi codemode / Cypher's `codemode` tool on Claude (§11) |
 | `/memory` | — | 1 (client) | 1 (client) | desktop opens memory; iOS greyed "Opens on the desktop" |
 | `/compact` | custom instructions | 2: Pi `compact` RPC | 2: CC `/compact <instructions>` via streamInput | runtime |
-| `/export-html` | output path | 2: Pi built-in | 3: "Export runs in Pi chats only" | runtime |
+| `/export-html` | output path | 2: Pi built-in | 3, hidden (round 8): "Export runs in Pi chats only" | runtime |
 | `/provider`, `/login`, `/logout` | `add` / provider id | 1 (client, desktop) | 1 (client, desktop) | desktop opens Settings; iOS hidden (advanced, as today) |
 | custom `/name` (§5) | template args | custom | custom | engine expands |
 

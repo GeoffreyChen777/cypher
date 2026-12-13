@@ -120,6 +120,35 @@ final class CommandsTableTests: XCTestCase {
             cases.contains { $0["platform"] as? String == "ios" && $0["listing"] as? String == "table, Antigravity" })
     }
 
+    /// One rule on every runtime (round 8): a command the vector's table marks
+    /// `menu: false` for a runtime (one it never runs, e.g. Claude's
+    /// `/export-html` and `/subagent-config`) is hidden, not greyed, and not
+    /// found by typing; a greyed row is only one still to come.
+    func testCommandsARuntimeNeverRunsAreHiddenOnEveryRuntime() throws {
+        let root = try vector()
+        let table = try XCTUnwrap(root["table"] as? [[String: Any]])
+        var hidden = 0
+        for (listing, runtime) in [("table, Pi", "pi"), ("table, Claude", "claude"), ("table, Antigravity", "agy")] {
+            let rows = try commands(listing, in: root)
+            for row in table {
+                let name = try XCTUnwrap(row["name"] as? String)
+                let cell = try XCTUnwrap((row["runtimes"] as? [String: Any])?[runtime] as? [String: Any])
+                let listed = rows.first { $0.name == name }
+                if cell["menu"] as? Bool == false {
+                    hidden += 1
+                    XCTAssertNil(listed, "/\(name) on \(runtime)")
+                    let typed = SlashMenu.sections(rows, query: name, spaceId: nil).flatMap(\.commands)
+                    XCTAssertFalse(typed.contains { $0.name == name }, "/\(name) typed on \(runtime)")
+                } else if cell["class"] as? Int == 3, name != "topic" {
+                    let row = try XCTUnwrap(listed, "/\(name) on \(runtime)")
+                    XCTAssertFalse(SlashMenu.enabled(row), "/\(name) greyed on \(runtime)")
+                }
+            }
+        }
+        // agy: /fast, /export-html, /subagent-config; Claude: the last two.
+        XCTAssertEqual(hidden, 5)
+    }
+
     func testChoicesComeFromTheRowAndGreyedRowsOpenNone() throws {
         let rows = try commands("table, Claude", in: try vector())
         XCTAssertEqual(SlashMenu.choices(for: "fast", in: rows).map(\.value), ["on", "off"])

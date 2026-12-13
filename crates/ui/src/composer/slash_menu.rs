@@ -884,6 +884,46 @@ mod tests {
         }
     }
 
+    /// One rule on every runtime (round 8): a command the vector's table
+    /// marks `menu: false` for a runtime (one it never runs, e.g. Claude's
+    /// `/export-html` and `/subagent-config`) is hidden, not greyed, and not
+    /// found by typing; a greyed row is only one still to come.
+    #[test]
+    fn commands_a_runtime_never_runs_are_hidden_on_every_runtime() {
+        let vector = commands_vector();
+        let table = vector["table"].as_array().unwrap();
+        let mut hidden = 0;
+        for (listing_name, runtime) in [
+            ("table, Pi", "pi"),
+            ("table, Claude", "claude"),
+            ("table, Antigravity", "agy"),
+        ] {
+            let commands = listing(&vector, listing_name);
+            for row in table {
+                let name = row["name"].as_str().unwrap();
+                let cell = &row["runtimes"][runtime];
+                let listed = commands.iter().find(|c| c.name == name);
+                if cell["menu"] == false {
+                    hidden += 1;
+                    assert!(listed.is_none(), "/{name} hidden on {runtime}");
+                    let menu = table_level(&[], &commands, |_| true, name, None);
+                    assert!(
+                        menu.rows
+                            .iter()
+                            .all(|r| !matches!(r, Row::Command(ix) if commands[*ix].name == name)),
+                        "/{name} typed on {runtime}"
+                    );
+                } else if cell["class"] == 3 && name != "topic" {
+                    // Still to come: greyed with its reason.
+                    let listed = listed.unwrap_or_else(|| panic!("/{name} on {runtime}"));
+                    assert!(!row_enabled(listed), "/{name} greyed on {runtime}");
+                }
+            }
+        }
+        // agy: /fast, /export-html, /subagent-config; Claude: the last two.
+        assert_eq!(hidden, 5);
+    }
+
     /// docs/design/commands.md §2.5: the desktop's `/` menu over the
     /// engine's table, every `render` case of commands-v1.json for it.
     #[test]

@@ -227,6 +227,41 @@ mod tests {
     /// Cypher's engine and shared commands (class 1), and what isn't on
     /// Antigravity yet (class 3). agy's other commands are never listed;
     /// the driver refuses them when typed.
+    /// One rule on every runtime (round 8): what a runtime never runs
+    /// (`Run::Absent`) is left out of its `/` menu; what is still to come
+    /// (`Run::Unavailable`) is listed greyed with its reason. On Claude that
+    /// hides `/export-html` and `/subagent-config`.
+    #[test]
+    fn every_runtime_hides_what_it_never_runs() {
+        for runtime in [Runtime::Pi, Runtime::Claude, Runtime::Agy] {
+            let rows = table_listing(runtime, &[], None, &[]);
+            for def in TABLE {
+                let row = rows.iter().find(|row| row.name == def.name);
+                match def.run_on(runtime) {
+                    Run::Absent(_) => assert!(row.is_none(), "/{} {runtime:?}", def.name),
+                    Run::Unavailable(reason) => assert_eq!(
+                        row.and_then(|r| r.unavailable.as_deref()),
+                        Some(reason),
+                        "/{} {runtime:?}",
+                        def.name
+                    ),
+                    _ => assert!(row.is_some(), "/{} {runtime:?}", def.name),
+                }
+            }
+        }
+        for name in ["export-html", "subagent-config"] {
+            let def = table::find(name).unwrap();
+            assert!(
+                matches!(def.run_on(Runtime::Claude), Run::Absent(_)),
+                "{name}"
+            );
+            assert!(matches!(
+                route(Runtime::Claude, &format!("/{name}")),
+                Route::Unavailable(_)
+            ));
+        }
+    }
+
     #[test]
     fn the_antigravity_column_follows_the_design() {
         use Runtime::Agy;

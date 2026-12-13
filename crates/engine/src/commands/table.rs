@@ -55,8 +55,10 @@ pub enum Run {
     /// with the reason.
     Unavailable(&'static str),
     /// Class 3 that this runtime will never run (another runtime's command):
-    /// left out of the `/` menu, so the menu lists only what can run or is
-    /// still to come (owner decision A18, round 7). Typed, it is answered
+    /// left out of the `/` menu on every runtime, so the menu lists only what
+    /// can run or is still to come (owner decision A18, round 7; round 8 for
+    /// Claude's `/export-html` and `/subagent-config`). `Unavailable` is only
+    /// for a command still to come. Typed, it is answered
     /// with the reason like any class-3 row.
     Absent(&'static str),
 }
@@ -286,7 +288,7 @@ pub const TABLE: &[CommandDef] = &[
         runtime_command: true,
         client_note: None,
         pi: Run::Runtime("export-html"),
-        claude: Run::Unavailable("Export runs in Pi chats only"),
+        claude: Run::Absent("Export runs in Pi chats only"),
         agy: Run::Absent("Export runs in Pi chats only"),
     },
     CommandDef {
@@ -472,7 +474,7 @@ pub const TABLE: &[CommandDef] = &[
         runtime_command: false,
         client_note: None,
         pi: Run::Runtime("subagent-config"),
-        claude: Run::Unavailable("Subagent settings open from a Pi chat or Settings → Agents"),
+        claude: Run::Absent("Subagent settings open from a Pi chat or Settings → Agents"),
         agy: Run::Absent("Subagent settings open from a Pi chat or Settings → Agents"),
     },
     CommandDef {
