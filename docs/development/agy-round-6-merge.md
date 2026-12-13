@@ -72,9 +72,9 @@ because agy reaches all of them through shared code that main already adapted:
 
 `scripts/tests/check-doc-links.py` failed on two citations that came from the agy branch, not from this merge:
 
-- `docs/development/antigravity-fixes-step3.md` cited `docs/development/flaky-tests.md`, which exists only on
+- `docs/development/antigravity-fixes-step3.md` cited the flaky-test census (flaky-tests.md under docs/development), which exists only on
   `cypher/no-flakes`. It now names the census by branch instead.
-- `scripts/agy-probe/tool-split/README.md` names `docs/notes.md` inside the probe's template repo. It was added
+- `scripts/agy-probe/tool-split/README.md` names a notes file (notes.md under docs) inside the probe's template repo. It was added
   to the checker's `FOREIGN_CITATIONS` table.
 
 ## Gates (all on HEAD `23e8bca4` or its code-identical parent; this report changes only docs)
