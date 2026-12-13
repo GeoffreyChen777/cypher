@@ -456,7 +456,7 @@ mod tests {
                 mode: SubagentRunMode::Sync,
                 tool_call_id: None,
                 profile: ChildAgentProfile {
-read_only: false,
+                    read_only: false,
                     system_prompt: String::new(),
                     tools: vec![],
                     model: None,

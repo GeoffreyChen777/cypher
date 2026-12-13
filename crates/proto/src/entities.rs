@@ -1087,7 +1087,11 @@ mod tests {
         let reviewer: ChildAgentProfile =
             serde_json::from_str(r#"{"systemPrompt":"p","readOnly":true}"#).unwrap();
         assert!(reviewer.read_only);
-        assert!(serde_json::to_string(&reviewer).unwrap().contains("\"readOnly\":true"));
+        assert!(
+            serde_json::to_string(&reviewer)
+                .unwrap()
+                .contains("\"readOnly\":true")
+        );
     }
 
     #[test]

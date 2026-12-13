@@ -2308,12 +2308,16 @@ mod tests {
         let first = chrono::Utc::now();
         let (composer, _) = composer_over(returned(first), &rt, cx);
         let text = |composer: &Entity<Composer>, cx: &mut gpui::TestAppContext| {
-            composer.read_with(cx, |composer, cx| composer.input.read(cx).text().to_string())
+            composer.read_with(cx, |composer, cx| {
+                composer.input.read(cx).text().to_string()
+            })
         };
         assert_eq!(text(&composer, cx), "second\n\nthird");
         // The same notice again (any row update): not added twice.
         composer.update(cx, |composer, cx| {
-            composer.state.update(cx, |state, _| state.apply_sessions(vec![returned(first)]));
+            composer
+                .state
+                .update(cx, |state, _| state.apply_sessions(vec![returned(first)]));
             composer.on_state_changed(cx);
         });
         assert_eq!(text(&composer, cx), "second\n\nthird");
@@ -2321,7 +2325,9 @@ mod tests {
         type_text(&composer, "my new plan", cx);
         let later = first + chrono::TimeDelta::seconds(5);
         composer.update(cx, |composer, cx| {
-            composer.state.update(cx, |state, _| state.apply_sessions(vec![returned(later)]));
+            composer
+                .state
+                .update(cx, |state, _| state.apply_sessions(vec![returned(later)]));
             composer.on_state_changed(cx);
         });
         assert_eq!(text(&composer, cx), "my new plan\n\nsecond\n\nthird");

@@ -145,7 +145,10 @@ async fn start_subagent_creates_child_and_queues_run() {
     assert_eq!(meta.tool_call_id, None);
     assert_eq!(meta.profile.system_prompt, "You are the planner.");
     assert_eq!(meta.profile.tools, vec!["read", "bash"]);
-    assert!(meta.profile.read_only, "a read-only profile is persisted as such");
+    assert!(
+        meta.profile.read_only,
+        "a read-only profile is persisted as such"
+    );
     assert_eq!(
         meta.profile.model.as_deref(),
         Some("anthropic/claude-sonnet-4")
@@ -720,7 +723,10 @@ async fn child_runs_receive_child_env_via_host_context() {
     assert_eq!(child_env.run_id, "run-1");
     assert_eq!(child_env.agent, "planner");
     assert_eq!(child_env.child_index, 0);
-    assert!(child_env.read_only, "the run is held to the read-only profile");
+    assert!(
+        child_env.read_only,
+        "the run is held to the read-only profile"
+    );
     // The channel is consumed at first dispatch (one-shot for the initial
     // run) — later child turns have no channel.
     assert!(
@@ -812,7 +818,7 @@ async fn start_subagent_recovers_an_orphan_existing_child() {
             SubagentRunMode::Async,
             None,
             ChildAgentProfile {
-read_only: false,
+                read_only: false,
                 system_prompt: "You are the planner.".into(),
                 tools: vec!["read".into()],
                 model: None,

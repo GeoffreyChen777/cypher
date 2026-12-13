@@ -58,7 +58,10 @@ pub fn returned_steers_notice(steers: &[String], at: DateTime<Utc>) -> Option<Se
     let text = if texts.len() == 1 {
         "Not sent: your message is back in the composer.".to_string()
     } else {
-        format!("Not sent: your {} messages are back in the composer.", texts.len())
+        format!(
+            "Not sent: your {} messages are back in the composer.",
+            texts.len()
+        )
     };
     Some(SessionNotice {
         level: NoticeLevel::Warning,
@@ -366,7 +369,7 @@ mod tests {
     fn notice_expires() {
         let at = Utc::now();
         let notice = SessionNotice {
-draft: None,
+            draft: None,
             level: NoticeLevel::Warning,
             text: "x".into(),
             at,

@@ -720,7 +720,7 @@ fn session_progress_syncs_and_clears_with_the_turn() {
 #[test]
 fn session_notice_syncs_and_reads_leniently() {
     let notice = cypher_proto::SessionNotice {
-draft: None,
+        draft: None,
         level: cypher_proto::NoticeLevel::Warning,
         text: "Claude rate limit warning: 58% used (seven_day)".into(),
         at: ts(3_400),
@@ -1037,7 +1037,7 @@ fn child_chat_metadata_round_trips_through_registry() {
         mode: SubagentRunMode::Async,
         tool_call_id: None,
         profile: ChildAgentProfile {
-read_only: false,
+            read_only: false,
             system_prompt: "You are the planner.".into(),
             tools: vec!["read".into(), "bash".into()],
             model: None,

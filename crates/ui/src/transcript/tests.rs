@@ -2585,7 +2585,7 @@ fn pi_chat(child: bool, non_pi: bool) -> Chat {
             mode: cypher_proto::SubagentRunMode::Sync,
             tool_call_id: None,
             profile: cypher_proto::ChildAgentProfile {
-read_only: false,
+                read_only: false,
                 system_prompt: String::new(),
                 tools: vec![],
                 model: None,

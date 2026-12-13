@@ -587,7 +587,7 @@ async fn child_chat_is_unavailable() {
             SubagentRunMode::Async,
             None,
             ChildAgentProfile {
-read_only: false,
+                read_only: false,
                 system_prompt: "p".into(),
                 tools: vec![],
                 model: None,

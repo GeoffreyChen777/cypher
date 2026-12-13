@@ -118,7 +118,7 @@ mod tests {
             mode: cypher_proto::SubagentRunMode::Async,
             tool_call_id: None,
             profile: cypher_proto::ChildAgentProfile {
-read_only: false,
+                read_only: false,
                 system_prompt: String::new(),
                 tools: Vec::new(),
                 model: None,

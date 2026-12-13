@@ -2028,7 +2028,7 @@ impl Inner {
                 return;
             }
             entry.notice = Some(cypher_proto::SessionNotice {
-draft: None,
+                draft: None,
                 level,
                 text: text.to_owned(),
                 at: Utc::now(),

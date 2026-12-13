@@ -2330,7 +2330,7 @@ fn child_chats_hidden_from_root_but_selected_row_works() {
         mode: cypher_proto::SubagentRunMode::Async,
         tool_call_id: None,
         profile: cypher_proto::ChildAgentProfile {
-read_only: false,
+            read_only: false,
             system_prompt: "You are the planner.".into(),
             tools: vec![],
             model: None,
@@ -2953,7 +2953,7 @@ fn notice_shows_while_live_until_dismissed_and_a_newer_one_shows_again() {
     let mut state = AppState::new();
     let at = Utc::now();
     let notice = |text: &str, at| cypher_proto::SessionNotice {
-draft: None,
+        draft: None,
         level: cypher_proto::NoticeLevel::Warning,
         text: text.into(),
         at,

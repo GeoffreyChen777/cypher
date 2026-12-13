@@ -1578,7 +1578,7 @@ async fn untrusted_content_reaches_across_subagents() {
             cypher_proto::SubagentRunMode::Sync,
             None,
             cypher_proto::ChildAgentProfile {
-read_only: false,
+                read_only: false,
                 system_prompt: "You research.".into(),
                 tools: Vec::new(),
                 model: None,

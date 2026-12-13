@@ -275,7 +275,7 @@ fn run_profiles_spawn_exact_args() {
         native_fork: None,
         one_shot: false,
         profile: RunProfile::Child(ChildRunEnv {
-read_only: false,
+            read_only: false,
             system_prompt: "You review code.".into(),
             tools: vec!["read".into()],
             model: None,
@@ -756,7 +756,7 @@ fn subagents_with_file_tools_can_request_permission() {
             native_fork: None,
             one_shot: false,
             profile: cypher_harness::RunProfile::Child(cypher_harness::ChildRunEnv {
-read_only: false,
+                read_only: false,
                 system_prompt: String::new(),
                 tools: tools.iter().map(|tool| tool.to_string()).collect(),
                 model: None,

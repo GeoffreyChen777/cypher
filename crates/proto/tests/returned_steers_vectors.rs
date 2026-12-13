@@ -67,10 +67,8 @@ fn restore_vectors() {
 /// older hosts) read none.
 #[test]
 fn the_draft_is_optional_on_the_row() {
-    let old: cypher_proto::SessionNotice = serde_json::from_str(
-        r#"{"level":"info","text":"x","at":"2026-12-12T21:00:00Z"}"#,
-    )
-    .unwrap();
+    let old: cypher_proto::SessionNotice =
+        serde_json::from_str(r#"{"level":"info","text":"x","at":"2026-12-12T21:00:00Z"}"#).unwrap();
     assert_eq!(old.draft, None);
     assert!(!serde_json::to_string(&old).unwrap().contains("draft"));
 }
