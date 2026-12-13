@@ -1,5 +1,5 @@
 // The sensitive-file discovery's walk WITHOUT ripgrep (policy/discover.ts `listMatching` → `walkMatching`).
-// Live agy-round4 (docs/development/agy-round-4.md): a fresh agent dir has no Pi-managed ripgrep, so the
+// Live agy-round4 (docs/development/scan-and-todo.md): a fresh agent dir has no Pi-managed ripgrep, so the
 // first sandboxed command indexes the home folder by walking it; the walk was synchronous and one
 // `opendir` under ~/Library blocked in the kernel (macOS privacy consent), freezing the agy driver's
 // event loop for good — every hook and tool call of the chat hung. The walk must yield to the event
