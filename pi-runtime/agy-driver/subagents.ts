@@ -23,6 +23,7 @@ import { isChildRun, subagents } from "../tools/subagent.ts";
 import { subagentStatusEvent } from "../tools/subagent-status.ts";
 import type { Subagents } from "../tools/subagent.ts";
 import type { Driver, StartConfig } from "./driver.ts";
+import { AGY_CYPHER_INPUT_DEFAULTS } from "./tool-kinds.ts";
 
 export interface AgySubagentsOptions {
   /** Where the profiles are: the Runtime's built-in ones, then the owner's. */
@@ -64,7 +65,7 @@ export function agySubagents(options: AgySubagentsOptions): AgySubagents {
         // agy cuts every MCP call at 3 minutes (tool-kinds.ts AGY_MCP_CALL_CAP_MS; ACP has no timeout field and agy is not
         // modified): a subagent runs in the background unless the call says async=false (owner, 12 Dec).
         // The subagent tool's description says so on agy (AGY_CAP_NOTES.subagent, via tools/list).
-        backgroundByDefault: true,
+        backgroundByDefault: AGY_CYPHER_INPUT_DEFAULTS.subagent!.async === true,
         inject: (message) => {
           if (!driver.deliver(message.content)) throw new Error("The parent chat is closing.");
         },

@@ -284,3 +284,16 @@ test("A10: two queued steers: each boundary before its own answer, one per model
   ]);
   assert.equal(out.at(-1).event.result, "1. one\n2. two\n3. three\n\n\n1. one\n2. two\n\n1. un\n2. deux");
 });
+
+// Audit A14a: on agy a subagent runs in the background unless the call says async=false; the chip's input carries
+// that default so the clients (crates/proto view/tool_chips.rs reads `async`) show a started run, not a finished one.
+test("A14a: Cypher's subagent called without async is a background run in the chip's input; async=false stays sync", () => {
+  const background = agyToolCall("mcp_cypher_subagent", { agent: "research", task: "look" }, []);
+  assert.equal(background.input?.async ?? background.async, true, JSON.stringify(background));
+  const sync = agyToolCall("mcp_cypher_subagent", { agent: "research", task: "look", async: false }, []);
+  assert.equal(sync.input?.async ?? sync.async, false);
+  const lazy = agyToolCall("call_mcp_tool", { ServerName: "cypher", ToolName: "subagent", Arguments: { agent: "a", task: "t" } }, []);
+  assert.equal(lazy.input?.async ?? lazy.async, true, "the lazy form as well");
+  const bash = agyToolCall("mcp_cypher_bash", { command: "ls" }, []);
+  assert.ok(!("async" in (bash.input ?? bash)), "no other tool gets it");
+});

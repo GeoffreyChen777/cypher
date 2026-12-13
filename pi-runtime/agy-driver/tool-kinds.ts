@@ -147,6 +147,15 @@ export function agyToolRow(id: string, name: string, args: unknown, servers: rea
   return { id: AGY_PLAN_TOOLS[name] ? LIVE_PLAN_TOOL_ID : id, call: agyToolCall(name, args, servers) };
 }
 
+/**
+ * Inputs the agy driver gives a Cypher tool when the model leaves them out: on agy a subagent runs in
+ * the background unless the call says `async: false` (AGY_MCP_CALL_CAP_MS; subagents.ts). The chip's
+ * input carries the default too, so the clients read the call as the background run it is
+ * (crates/proto view/tool_chips.rs reads `async`, default false): a started background subagent showed
+ * ✓ as if it had finished (audit A14a).
+ */
+export const AGY_CYPHER_INPUT_DEFAULTS: Readonly<Record<string, Json>> = { subagent: { async: true } };
+
 /** The ToolCall body (serde form) for an agy call. */
 export function agyToolCall(name: string, args: unknown, servers: readonly string[]): Json {
   const input = agyInput(args);
@@ -154,10 +163,10 @@ export function agyToolCall(name: string, args: unknown, servers: readonly strin
   if (plan) return { kind: "todo", items: planItems(plan, input) };
   // A lazy MCP call shows as the call it makes, exactly as the eager `mcp_<server>_<tool>` form.
   const lazy = AGY_MCP_CALLS[name] ? agyMcpCall(AGY_MCP_CALLS[name], input, servers) : undefined;
-  if (lazy?.server === CYPHER_SERVER) return piTypedCall(lazy.tool, lazy.input, []);
+  if (lazy?.server === CYPHER_SERVER) return piTypedCall(lazy.tool, { ...AGY_CYPHER_INPUT_DEFAULTS[lazy.tool], ...lazy.input }, []);
   if (lazy) return { kind: "mcp", server: lazy.server, tool: lazy.tool, input: lazy.input };
   const parts = agyMcpParts(name, servers);
-  if (parts?.server === CYPHER_SERVER) return piTypedCall(parts.tool, input, []);
+  if (parts?.server === CYPHER_SERVER) return piTypedCall(parts.tool, { ...AGY_CYPHER_INPUT_DEFAULTS[parts.tool], ...input }, []);
   if (parts) return { kind: "mcp", server: parts.server, tool: parts.tool, input };
   const row = AGY_TOOL_KINDS[name];
   if (row) {
