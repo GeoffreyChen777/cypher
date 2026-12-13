@@ -49,8 +49,24 @@ test("the bundle: the extension and the built-in profiles ship, pi-agent-squad d
   assert.ok(!("pi-agent-squad" in JSON.parse(readFileSync(join(stage, "runtime.json"), "utf8")).plugins), "nor is it offered as a plugin");
 });
 
+// Deliberate departures from the frozen squad registrations, each with its decision. The fixture
+// stays as it was taken; these are applied to it before the byte comparison.
+// - `readonly` (owner decision 2026-12-12, runtimes.md §17): a read-only run's bash really runs in
+//   a read-only sandbox, so the parameter no longer says it is only metadata.
+const READONLY_OLD = "Declare whether this run is read-only; used as orchestration metadata, not as a write sandbox";
+const READONLY_NOW = "true: this run may not write project files (its bash runs in a read-only sandbox; temp dirs stay writable). A read-only profile is always read-only.";
+function withDecisions(tool) {
+  if (tool.name !== "subagent" || tool.parameters?.properties?.readonly?.description !== READONLY_OLD) return tool;
+  const next = structuredClone(tool);
+  next.parameters.properties.readonly.description = READONLY_NOW;
+  next["parameters#json"] = tool["parameters#json"].replace(JSON.stringify(READONLY_OLD), JSON.stringify(READONLY_NOW));
+  assert.notEqual(next["parameters#json"], tool["parameters#json"], "the schema bytes carry the old description");
+  return next;
+}
+
 test("registrations: what Pi receives is what the patched pi-agent-squad registered (parent and child)", async () => {
   const before = JSON.parse(readFileSync(join(here, "..", "tools", "fixtures", "pi-subagents-bf6e9d35.json"), "utf8"));
+  for (const role of ["parent", "child"]) before[role].tools = before[role].tools.map(withDecisions);
   const now = await snapshot(stage, EXTENSION);
   for (const role of ["parent", "child"]) {
     assert.deepEqual(now[role].tools.map((tool) => tool.name), before[role].tools.map((tool) => tool.name), `${role}: the same tools`);
