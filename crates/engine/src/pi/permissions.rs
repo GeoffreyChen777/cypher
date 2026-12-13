@@ -934,44 +934,112 @@ fn doctor(binary: &Path) -> (bool, Option<String>, Option<String>) {
         Ok(output) => output,
         Err(err) => return (false, None, Some(format!("Landstrip did not start: {err}"))),
     };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let report = stdout
-        .lines()
-        .last()
-        .and_then(|line| serde_json::from_str::<Value>(line).ok());
-    let ok = output.status.success()
-        && report
-            .as_ref()
-            .and_then(|report| report.get("ok"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+    let report = doctor_report(&String::from_utf8_lossy(&output.stdout));
+    let ok = output.status.success() && report.as_ref().is_some_and(|report| report.ok);
     let implementation = report
         .as_ref()
-        .and_then(|report| report.get("implementation"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+        .and_then(|report| report.implementation.clone());
     if ok {
         return (true, implementation, None);
     }
-    let message = report
-        .as_ref()
-        .and_then(|report| report.get("message"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            if stderr.is_empty() {
-                "The OS sandbox does not work on this device.".into()
-            } else {
-                stderr
-            }
-        });
+    let message = report.and_then(|report| report.message).unwrap_or_else(|| {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if stderr.is_empty() {
+            "The OS sandbox does not work on this device.".into()
+        } else {
+            stderr
+        }
+    });
     (false, implementation, Some(message))
+}
+
+/// What `landstrip doctor` says: whether the OS sandbox works, its label and why not.
+#[derive(Debug, PartialEq, Eq)]
+struct DoctorReport {
+    ok: bool,
+    implementation: Option<String>,
+    message: Option<String>,
+}
+
+/// `landstrip doctor`'s last stdout line, in either shape it has had: up to 0.18.x a flat
+/// `{"ok":true,"platform":"macos","implementation":"seatbelt"}`; since 0.20 a Varlink reply,
+/// `{"parameters":{"ok":true,"platform":"macos",...}}` ended by a NUL byte, with `error` naming a failure and no
+/// `implementation`, which then comes from the platform. The Runtime reads the same report
+/// (pi-runtime/policy/sandbox.ts `parseDoctorReport`); protocol/vectors/landstrip-doctor-v1.json
+/// holds the cases both sides pass. None when the line is not a JSON object.
+fn doctor_report(stdout: &str) -> Option<DoctorReport> {
+    // A Varlink reply ends with a NUL byte.
+    let stdout = stdout.replace('\0', "\n");
+    let line = stdout.trim().lines().last()?;
+    let top = serde_json::from_str::<Value>(line).ok()?;
+    let top = top.as_object()?;
+    let empty = Map::new();
+    let inner = top
+        .get("parameters")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    let text = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let failed = text(top.get("error"));
+    let ok = failed.is_none()
+        && (top.get("ok") == Some(&Value::Bool(true))
+            || inner.get("ok") == Some(&Value::Bool(true)));
+    let platform = text(top.get("platform")).or_else(|| text(inner.get("platform")));
+    let implementation = text(top.get("implementation"))
+        .or_else(|| text(inner.get("implementation")))
+        .or_else(|| {
+            match platform.as_deref() {
+                Some("macos") => Some("seatbelt"),
+                Some("linux") => Some("landlock"),
+                Some("windows") => Some("appcontainer"),
+                _ => None,
+            }
+            .map(str::to_owned)
+        });
+    let message = text(top.get("message"))
+        .or_else(|| text(inner.get("message")))
+        .or_else(|| text(inner.get("context")))
+        .or(failed);
+    Some(DoctorReport {
+        ok,
+        implementation,
+        message,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn landstrip_doctor_reports_read_in_both_shapes() {
+        let vectors: Value = serde_json::from_str(include_str!(
+            "../../../../protocol/vectors/landstrip-doctor-v1.json"
+        ))
+        .unwrap();
+        let cases = vectors["cases"].as_array().unwrap();
+        assert!(cases.len() >= 8);
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let got = doctor_report(case["stdout"].as_str().unwrap());
+            let want = &case["report"];
+            if want.is_null() {
+                assert_eq!(got, None, "{name}");
+                continue;
+            }
+            let want = DoctorReport {
+                ok: want["ok"].as_bool().unwrap(),
+                implementation: want["implementation"].as_str().map(str::to_owned),
+                message: want["message"].as_str().map(str::to_owned),
+            };
+            assert_eq!(got, Some(want), "{name}");
+        }
+    }
 
     fn paths(dir: &Path) -> PiRuntimePaths {
         PiRuntimePaths {

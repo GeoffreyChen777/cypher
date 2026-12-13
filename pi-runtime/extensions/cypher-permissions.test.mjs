@@ -20,7 +20,7 @@ import {
 } from "../policy/config.ts";
 import { decide } from "../policy/policy.ts";
 import { GRANT_ENTRY, GrantStore, newGrant, REVOKE_ENTRY } from "../policy/grants.ts";
-import { compilePolicy, entryPattern, parseDenials, scrubEnv, splitSelf, wrapCommand } from "../policy/sandbox.ts";
+import { compilePolicy, entryPattern, isPublicAddress, parseDenials, parseDoctorReport, scrubEnv, splitSelf, wrapCommand } from "../policy/sandbox.ts";
 import { judgePrompt, JUDGE_SYSTEM_PROMPT, parseVerdict, conversationContext } from "../policy/judge.ts";
 import { anchorDirectories, expandAbsolute, splitPatterns } from "../policy/discover.ts";
 import { checkedReadFile, checkedWriteFile, domainMatches, patchPaths, PermissionDenied, Permissions, PROCESS_MARKER } from "../policy/core.ts";
@@ -657,6 +657,20 @@ test("filtered network: sandboxed commands reach only the proxy", () => {
   assert.equal(compile({ config: filtered }).policy.network.httpProxyPort, undefined, "no proxy: offline");
   assert.equal(compile({ proxyPort: 41234 }).policy.network.httpProxyPort, undefined, "open mode needs no proxy");
   assert.equal(compile({ readOnly: true }).policy.network.allowNetwork, false, "ripgrep is offline");
+});
+
+test("landstrip doctor: the flat report of 0.18 and the Varlink reply of 0.20+ both read (landstrip-doctor-v1.json)", () => {
+  const vectors = JSON.parse(readFileSync(new URL("../../protocol/vectors/landstrip-doctor-v1.json", import.meta.url), "utf8"));
+  assert.ok(vectors.cases.length >= 8);
+  for (const { name, stdout, report } of vectors.cases) assert.deepEqual(parseDoctorReport(stdout) ?? null, report, name);
+});
+
+test("filter proxy: private, loopback and link-local destinations are never public", () => {
+  for (const address of ["127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "[::1]", "::", "fd00::1", "fe80::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "224.0.0.1"]) {
+    assert.equal(isPublicAddress(address), false, address);
+  }
+  for (const address of ["1.1.1.1", "140.82.112.3", "2606:4700:4700::1111", "::ffff:1.1.1.1"]) assert.equal(isPublicAddress(address), true, address);
+  assert.equal(isPublicAddress("example.com"), false, "a name is not an address");
 });
 
 test("domain patterns: exact names and subdomain wildcards", () => {

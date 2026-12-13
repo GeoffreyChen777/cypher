@@ -9,7 +9,9 @@
  *     through the same library calls the Pi adapter makes (tools/checked-tools.ts), so a
  *     decision and its owner question are the Pi tool's, word for word;
  *   - CC's `Read` and `Glob` are decided as Pi's `read` and `find` (`authorize`, D3);
- *   - `Artifact` (publish and delete) always asks the owner (D4, amended 2026-11-26);
+ *   - `Artifact` (publish and delete) always asks the owner (D4, amended 2026-11-26); from CLI 2.1.341
+ *     it is the `claude-artifacts` server, decided by its table (policy/claude-artifacts.ts): a
+ *     publish, a delete or a read of another person's page asks every call, the rest as any MCP tool;
  *   - every other tool (WebSearch, WebFetch, the owner's MCP servers) as Pi's `tool_call` gate.
  *   When the decision needs the owner (the library opens a dialog) the hook answers `ask` at
  *   once and the decision keeps running; canUseTool, which CC calls next, waits for it.
@@ -20,6 +22,8 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "nod
 import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { artifactTool, asksEveryCall, ARTIFACTS_PREFIX, ASK_REASONS } from "../policy/claude-artifacts.ts";
+import type { ArtifactTool } from "../policy/claude-artifacts.ts";
 import { Permissions, toolOverride } from "../policy/core.ts";
 import type { PermissionRecord } from "../policy/core.ts";
 import type { FloorHit } from "../policy/floor.ts";
@@ -234,7 +238,21 @@ export class ClaudePolicy {
     if (name === "Read") return this.files("read", [{ capability: "read", path: String(input.file_path ?? "") }], host);
     if (name === "Glob") return this.files("find", [{ capability: "read", path: typeof input.path === "string" && input.path ? input.path : "." }], host);
     if (name === "Artifact") return this.artifact(input, host);
+    const artifact = artifactTool(name);
+    if (!artifact && name.startsWith(ARTIFACTS_PREFIX)) return { ok: false, reason: `Permission denied: ${name} is not in Cypher's table of Claude Artifacts tools.`, permission: { outcome: "denied" } };
+    // An Artifacts tool the table keeps off is never offered (`disallowedTools`); should one come anyway, it is refused.
+    if (artifact && !artifact.use) return { ok: false, reason: `Permission denied: ${name} is not offered in Cypher chats (${artifact.off}).`, permission: { outcome: "denied" } };
+    if (artifact && asksEveryCall(artifact.use!)) return this.artifactTool(name, artifact, input, host);
     return this.tool(name, input, host);
+  }
+
+  /** A Claude Artifacts tool that publishes, deletes or reads another person's page: the owner decides every call (D4). */
+  private async artifactTool(name: string, row: ArtifactTool, input: Record<string, unknown>, host: RequestHost): Promise<Decision> {
+    const st = this.init.permissions();
+    const subject = [input.artifact_title, input.title, input.slug].find((value) => typeof value === "string" && value) as string | undefined;
+    const held: FloorHit = { id: "owner-rule", reason: ASK_REASONS[row.use as keyof typeof ASK_REASONS], detail: subject ?? row.name };
+    const outcome = await st.requestToolUse(name, input, host, { held, asksEveryCall: true });
+    return outcome.ok ? { ok: true, permission: { outcome: "allowed", scope: "once" } } : { ok: false, reason: outcome.reason, permission: { outcome: "denied" } };
   }
 
   /** As tools/checked-tools.ts `guarded`, for a built-in that runs in CC (no checked operations after it). */

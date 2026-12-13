@@ -44,6 +44,45 @@ const TOOLS_ADDED_SINCE = {
   "bot-tools finish_topic": { label: "Summarized topic", parameters: ["title", "summary"] },
 };
 
+/**
+ * Fields the permission extension's checked copies take from Pi's own built-in tools, which Pi has
+ * changed since the snapshot (Pi 1.5.2 → 1.10.0: find's and grep's glob wording with 1.6.0's
+ * relative find patterns, bash's `full_output_error` with 1.6.1). By `<extension> <tool>`: the
+ * built-in (`create<Name>ToolDefinition` of the staged Pi) and the paths taken from it. Each must
+ * equal the staged Pi's own value; it is then put back to the snapshot's so the rest still
+ * compares byte for byte.
+ */
+const FROM_PI_SINCE = {
+  "cypher-permissions find": { factory: "createFindToolDefinition", paths: ["parameters.properties.pattern.description"] },
+  "cypher-permissions grep": { factory: "createGrepToolDefinition", paths: ["parameters.properties.glob.description"] },
+  "cypher-permissions bash": { factory: "createBashToolDefinition", paths: ["outputSchema.properties.full_output_error"] },
+};
+
+const at = (object, path) => path.split(".").reduce((value, key) => value?.[key], object);
+function setAt(object, path, value) {
+  const keys = path.split(".");
+  const parent = keys.slice(0, -1).reduce((node, key) => node[key], object);
+  if (value === undefined) delete parent[keys.at(-1)];
+  else parent[keys.at(-1)] = value;
+}
+
+async function asBeforePiChanged(extension, tool, snapshotTool) {
+  const from = FROM_PI_SINCE[`${extension} ${tool.name}`];
+  if (!from) return tool;
+  const pi = await import(pathToFileURL(join(stage, "pi", "dist", "index.js")).href);
+  const builtin = pi[from.factory](process.cwd());
+  const copy = structuredClone(tool);
+  const parameters = JSON.parse(copy["parameters#json"]);
+  for (const path of from.paths) {
+    assert.deepEqual(at(copy, path), at(builtin, path), `${extension} ${tool.name}: ${path} is the staged Pi's own`);
+    assert.ok(at(copy, path) !== undefined, `${extension} ${tool.name}: ${path} is there`);
+    setAt(copy, path, structuredClone(at(snapshotTool, path)));
+    if (path.startsWith("parameters.")) setAt(parameters, path.slice("parameters.".length), at(snapshotTool, path));
+  }
+  copy["parameters#json"] = JSON.stringify(parameters);
+  return copy;
+}
+
 function notAddedSince(extension, tools) {
   return tools.filter((tool) => {
     const added = TOOLS_ADDED_SINCE[`${extension} ${tool.name}`];
@@ -71,7 +110,12 @@ test("registrations: what Pi receives is byte-identical to before the shared too
   const added = new Set();
   for (const extension of Object.keys(now)) {
     for (const tool of now[extension].tools) if (TOOLS_ADDED_SINCE[`${extension} ${tool.name}`]) added.add(`${extension} ${tool.name}`);
-    now[extension].tools = notAddedSince(extension, now[extension].tools).map((tool) => withoutAdded(extension, tool));
+    const snapshotTools = new Map((before[extension]?.tools ?? []).map((tool) => [tool.name, tool]));
+    now[extension].tools = await Promise.all(
+      notAddedSince(extension, now[extension].tools)
+        .map((tool) => withoutAdded(extension, tool))
+        .map((tool) => asBeforePiChanged(extension, tool, snapshotTools.get(tool.name))),
+    );
   }
   assert.deepEqual([...added].sort(), Object.keys(TOOLS_ADDED_SINCE).sort(), "every tool added since is registered");
   assert.deepEqual(Object.keys(now), Object.keys(before));

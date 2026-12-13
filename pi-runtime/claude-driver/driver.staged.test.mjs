@@ -58,7 +58,7 @@ test("staged driver: ready (wire 1.0, the bundle's SDK and CLI), close exits 0",
     });
     const ready = JSON.parse(first);
     assert.deepEqual(ready, { type: "ready", wire: { major: 1, minor: 0 }, driver: "0.1.0", sdk: sdkManifest.version, cli: sdkManifest.claudeCodeVersion });
-    assert.equal(ready.sdk, "0.3.321");
+    assert.equal(ready.sdk, JSON.parse(readFileSync(join(repo, "pi-runtime", "package.json"), "utf8")).dependencies["@anthropic-ai/claude-agent-sdk"], "the bundle's SDK is the one pi-runtime/package.json pins");
     child.stdin.write(`${JSON.stringify({ type: "close" })}\n`);
     const code = await exited;
     assert.equal(code, 0, stderr);
@@ -163,11 +163,11 @@ test("staged Pi read with the driver's tool context: a script's nested read gets
   const context = { cwd: dir, model: piToolModel("claude-haiku-5-5") };
   const result = await read.execute("toolu_read", { path: "notes.txt" }, undefined, undefined, context);
   assert.match(result.content[0].text, /alpha\nbeta/);
-  // The shape the driver sent before (no `input`): Pi's read threw on every file.
-  await assert.rejects(
-    read.execute("toolu_old", { path: "notes.txt" }, undefined, undefined, { cwd: dir, model: { provider: "claude-code", id: "claude-haiku-5-5" } }),
-    /includes/,
-  );
+  // The shape the driver sent before (no `input`) made Pi 1.5.2's read throw (`includes` of
+  // undefined) on every file. Pi 1.6.0 moved the image check to the request, so since then that
+  // shape reads too; the driver keeps sending `input`, which `bash` and the image check still use.
+  const old = await read.execute("toolu_old", { path: "notes.txt" }, undefined, undefined, { cwd: dir, model: { provider: "claude-code", id: "claude-haiku-5-5" } });
+  assert.match(old.content[0].text, /alpha\nbeta/);
 });
 
 test("staged SDK adapter: ask_user's schema reaches Claude Code exactly as the driver's own port sent it", async () => {
