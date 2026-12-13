@@ -19,13 +19,15 @@ use crate::{
 
 /// Said once, on the title model's row, when the host found no model for an
 /// Antigravity chat's title (`TitleModelSettings::agy_unserved`, audit
-/// A13): agy runs take titles only from the background model service, which
-/// serves a model once one is chosen here.
+/// A13): agy runs take titles from the background model service, which
+/// serves the model chosen here or, with none chosen, the Claude
+/// subscription's smallest model (round 7). The host reports `agyUnserved`
+/// only when neither answered.
 pub fn agy_unserved_hint(settings: &TitleModelSettings) -> Option<&'static str> {
-    settings.agy_unserved.then_some(
-        "Antigravity chats keep their first message as the title: no model serves their titles until you choose one here.",
-    )
+    settings.agy_unserved.then_some(AGY_UNSERVED_HINT)
 }
+
+const AGY_UNSERVED_HINT: &str = "Antigravity chats keep their first message as the title: choose a title model here, or sign in to Claude in Settings → Agents and its smallest model names them.";
 
 pub struct TitlesPage {
     state: Entity<AppState>,
@@ -553,7 +555,14 @@ mod tests {
             "model": null, "agyUnserved": true,
         }))
         .unwrap();
-        assert!(agy_unserved_hint(&settings).is_some_and(|hint| hint.contains("Antigravity")));
+        // Round 7: both ways out are named (a title model, or Claude's
+        // fallback), and where to sign in.
+        assert_eq!(
+            agy_unserved_hint(&settings),
+            Some(
+                "Antigravity chats keep their first message as the title: choose a title model here, or sign in to Claude in Settings → Agents and its smallest model names them."
+            )
+        );
         let settings: TitleModelSettings =
             serde_json::from_value(serde_json::json!({ "model": null })).unwrap();
         assert_eq!(agy_unserved_hint(&settings), None);
