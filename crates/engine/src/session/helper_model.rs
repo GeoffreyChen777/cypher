@@ -214,7 +214,10 @@ pub(crate) async fn pick_for(
 }
 
 /// One helper completion of `prompt` on `model` (`None` = the harness's
-/// default), bounded by `timeout`.
+/// default), bounded by `timeout`. Logged once at info with the runtime, the
+/// model, where it ran (`service` or a `one-shot` run of the harness) and how
+/// long it took — no prompt or answer text — so which model names a chat, and
+/// what each agy helper session costs, can be read off the engine log.
 pub(crate) async fn complete(
     registry: &HarnessRegistry,
     harness_id: HarnessId,
@@ -224,6 +227,30 @@ pub(crate) async fn complete(
     reasoning: Option<ReasoningLevel>,
     timeout: Duration,
 ) -> Result<String, EngineError> {
+    let started = std::time::Instant::now();
+    let (via, result) =
+        complete_via(registry, harness_id, model, prompt, cwd, reasoning, timeout).await;
+    tracing::info!(
+        harness = ?harness_id,
+        model = model.unwrap_or("default"),
+        via,
+        ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        ok = result.is_ok(),
+        "helper completion"
+    );
+    result
+}
+
+/// [`complete`], with where it ran: `"service"` or `"one-shot"`.
+async fn complete_via(
+    registry: &HarnessRegistry,
+    harness_id: HarnessId,
+    model: Option<&str>,
+    prompt: String,
+    cwd: &str,
+    reasoning: Option<ReasoningLevel>,
+    timeout: Duration,
+) -> (&'static str, Result<String, EngineError>) {
     // An Antigravity chat's helper runs on agy itself (the service never
     // serves agy's models): the one-shot run below.
     if harness_id != HarnessId::Antigravity
@@ -240,13 +267,16 @@ pub(crate) async fn complete(
             timeout,
         };
         match service.complete(completion).await {
-            Ok(text) => return Ok(text),
+            Ok(text) => return ("service", Ok(text)),
             // A Runtime without the service: the one-shot run below.
             Err(ServiceError::Unavailable) => {}
-            Err(err) => return Err(EngineError::Other(err.to_string())),
+            Err(err) => return ("service", Err(EngineError::Other(err.to_string()))),
         }
     }
-    let harness = registry.resolve(harness_id)?;
+    let harness = match registry.resolve(harness_id) {
+        Ok(harness) => harness,
+        Err(err) => return ("one-shot", Err(err.into())),
+    };
     let request = RunRequest {
         prompt,
         harness: Some(harness_id),
@@ -261,12 +291,14 @@ pub(crate) async fn complete(
         resume: None,
         worktree: None,
     };
-    tokio::time::timeout(
+    let answer = tokio::time::timeout(
         timeout,
         crate::session::titles::collect_text(harness.as_ref(), request),
     )
     .await
-    .map_err(|_| EngineError::Other(format!("no answer within {}s", timeout.as_secs())))?
+    .map_err(|_| EngineError::Other(format!("no answer within {}s", timeout.as_secs())))
+    .and_then(|answer| answer);
+    ("one-shot", answer)
 }
 
 #[cfg(test)]
