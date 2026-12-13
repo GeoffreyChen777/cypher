@@ -254,8 +254,10 @@ impl Pickers {
 
     /// Ask the catalog host whether its Antigravity chats can start
     /// (`GetAntigravityStatus`, no probe: files and `landstrip doctor`).
-    /// A failed ask says nothing.
-    fn load_agy_control(&mut self, cx: &mut Context<Self>) {
+    /// A failed ask says nothing. Re-read whenever something may have
+    /// changed it (round 6 N3): the agy list loading, another chat coming
+    /// to the front, and [`super::AgyControlChanged`].
+    pub(super) fn load_agy_control(&mut self, cx: &mut Context<Self>) {
         let Some(engine) = self.engine(cx) else {
             return;
         };
@@ -291,6 +293,17 @@ impl Pickers {
             .ok();
         })
         .detach();
+    }
+
+    /// Whether a selection change re-reads the agy status: only once one
+    /// was read (a host that offered agy models), and only when another
+    /// chat (or the new-chat canvas) comes to the front.
+    pub(super) fn agy_control_reread_wanted(
+        read_before: bool,
+        previous: &Option<String>,
+        next: &Option<String>,
+    ) -> bool {
+        read_before && previous != next
     }
 
     /// Why the catalog host's Antigravity chats can't start yet

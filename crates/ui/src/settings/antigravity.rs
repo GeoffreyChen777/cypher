@@ -298,6 +298,11 @@ impl AntigravityControl {
                             with_last_account(status, last.get(&ticket.id).cloned())
                         };
                         page.status = Loadable::Ready(status);
+                        // A fresh status (or an action's): composers re-read
+                        // theirs when it changed (round 6 N3).
+                        if changed {
+                            crate::pickers::bump_agy_control(cx);
+                        }
                         if probe {
                             page.auto_probed = true;
                             cx.spawn(async move |this, cx| {

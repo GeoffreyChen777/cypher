@@ -224,7 +224,21 @@ extension AppModel {
     /// A device's Antigravity status (Settings → Antigravity, read only).
     func antigravityStatus(deviceId: String, probe: Bool) async throws -> AntigravityStatus {
         guard let data else { throw RelayError.hostOffline }
-        return try await data.antigravityStatus(deviceId: deviceId, probe: probe)
+        let status = try await data.antigravityStatus(deviceId: deviceId, probe: probe)
+        noteAntigravityControl(status.permissionControl, deviceId: deviceId)
+        return status
+    }
+
+    /// A fresh read of a host's agy permission control reaches every
+    /// composer at once (round 6 N3): a composer of an agy chat on that host
+    /// shows its control line and Send state from this, not from whenever
+    /// its model list was last loaded. Only a host already known to offer
+    /// agy is noted.
+    func noteAntigravityControl(_ control: String?, deviceId: String) {
+        guard antigravityControl[deviceId] != nil || antigravityNotes[deviceId] != nil,
+            let control, antigravityControl[deviceId] != control
+        else { return }
+        antigravityControl[deviceId] = control
     }
 
     /// A device's permission settings (Settings → Permissions).
@@ -235,7 +249,13 @@ extension AppModel {
 
     func savePermissionSettings(deviceId: String, settings: PermissionSettings) async throws -> PermissionSnapshot {
         guard let data else { throw RelayError.hostOffline }
-        return try await data.savePermissionSettings(deviceId: deviceId, settings: settings)
+        let snapshot = try await data.savePermissionSettings(deviceId: deviceId, settings: settings)
+        // Permission control decides whether agy chats can start: the
+        // composers follow the save (round 6 N3).
+        if antigravityControl[deviceId] != nil {
+            _ = try? await antigravityStatus(deviceId: deviceId, probe: false)
+        }
+        return snapshot
     }
 
     /// What the chat's Pi switches are set to, for the `/` menu's badges.

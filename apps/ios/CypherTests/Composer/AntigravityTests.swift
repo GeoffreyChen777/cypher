@@ -243,6 +243,23 @@ final class AntigravityTests: XCTestCase {
         XCTAssertNil(app.pendingRuntimePick(for: agy))
     }
 
+    /// Round 6 N3: a fresh read of a host's agy permission control (Settings
+    /// → Antigravity, or the re-read after a Permissions save) reaches the
+    /// composers at once; a host never known to offer agy is left alone.
+    func testAFreshAgyStatusReachesTheComposers() {
+        let app = AppModel()
+        app.noteAntigravityControl("off", deviceId: "mac")
+        XCTAssertNil(app.antigravityControl["mac"], "not known to offer agy")
+        app.antigravityControl["mac"] = "on"
+        app.noteAntigravityControl("off", deviceId: "mac")
+        XCTAssertEqual(app.antigravityControl["mac"], "off")
+        XCTAssertNotNil(HarnessCatalog.antigravityControlNote(app.antigravityControl["mac"]))
+        app.noteAntigravityControl(nil, deviceId: "mac")
+        XCTAssertEqual(app.antigravityControl["mac"], "off", "an answer without the field says nothing")
+        app.noteAntigravityControl("on", deviceId: "mac")
+        XCTAssertNil(HarnessCatalog.antigravityControlNote(app.antigravityControl["mac"]))
+    }
+
     // MARK: Questions and permission asks
 
     /// agy's `ask_question` (elicitation) reaches the phone as an ordinary

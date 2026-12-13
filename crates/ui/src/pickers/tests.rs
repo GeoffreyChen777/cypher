@@ -1355,3 +1355,17 @@ fn browsing_a_rail_tab_leaves_the_drafts_pick(cx: &mut gpui::TestAppContext) {
         assert!(pickers.agy_send_blocker(cx).is_none());
     });
 }
+
+/// Round 6 N3: another chat coming to the front re-reads its host's agy
+/// status once one was read; the same selection, or a host that never
+/// offered agy, asks nothing.
+#[test]
+fn a_selection_change_rereads_the_agy_status() {
+    let a = Some("a".to_owned());
+    let b = Some("b".to_owned());
+    assert!(Pickers::agy_control_reread_wanted(true, &a, &b));
+    assert!(Pickers::agy_control_reread_wanted(true, &a, &None));
+    assert!(Pickers::agy_control_reread_wanted(true, &None, &a));
+    assert!(!Pickers::agy_control_reread_wanted(true, &a, &a));
+    assert!(!Pickers::agy_control_reread_wanted(false, &a, &b));
+}

@@ -71,6 +71,21 @@ pub fn bump_harness_catalog(cx: &mut App) {
     cx.set_global(HarnessCatalogChanged);
 }
 
+/// Something that decides whether a device's Antigravity chats can start
+/// changed or was read afresh (Settings → Permissions saved, Settings →
+/// Antigravity loaded or acted): every composer re-reads its host's agy
+/// status, so its control line and Send follow without the model picker
+/// (round 6 N3).
+#[derive(Default)]
+pub struct AgyControlChanged;
+
+impl gpui::Global for AgyControlChanged {}
+
+/// Notify all composers to re-read their host's agy status.
+pub fn bump_agy_control(cx: &mut App) {
+    cx.set_global(AgyControlChanged);
+}
+
 #[derive(Clone)]
 pub enum PickerEvent {
     OpenAgentSettings {
@@ -284,6 +299,9 @@ pub struct Pickers {
     _search_events: Subscription,
     _state_observe: Subscription,
     _catalog_observe: Subscription,
+    _agy_control_observe: Subscription,
+    /// The chat selection the agy status was last re-read for.
+    agy_control_chat: Option<String>,
 }
 
 impl Pickers {
@@ -337,6 +355,15 @@ impl Pickers {
         // whose owners were already synchronized (see `target_checkout`).
         let state_observe = cx.observe(&state, |this: &mut Self, state, cx| {
             let state = state.read(cx);
+            // Another chat in front: its host's agy status is read afresh
+            // when one was read before (round 6 N3).
+            let selected = state.selected_chat.clone();
+            let reread = Self::agy_control_reread_wanted(
+                this.agy_control.is_some(),
+                &this.agy_control_chat,
+                &selected,
+            );
+            this.agy_control_chat = selected;
             this.sync_draft_owner(state.selected_chat.clone());
             this.sync_space_owner(state.selected_space.clone());
             // An explicit no-project opt-out INVALIDATES the programmatic
@@ -348,7 +375,15 @@ impl Pickers {
                 this.clear_pinned_target();
             }
             this.sync_catalog_owner(cx);
+            if reread {
+                this.load_agy_control(cx);
+            }
             cx.notify();
+        });
+        let agy_control_observe = cx.observe_global::<AgyControlChanged>(|this: &mut Self, cx| {
+            if this.agy_control.is_some() {
+                this.load_agy_control(cx);
+            }
         });
         // A Settings → Agents toggle changed some device's enabled set:
         // force-refresh the cached catalog so the rail/chips follow without a
@@ -425,6 +460,8 @@ impl Pickers {
             _search_events: search_events,
             _state_observe: state_observe,
             _catalog_observe: catalog_observe,
+            _agy_control_observe: agy_control_observe,
+            agy_control_chat: None,
         }
     }
 
