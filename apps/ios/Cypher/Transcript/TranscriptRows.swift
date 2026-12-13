@@ -104,7 +104,8 @@ struct ToolItem: Hashable {
     var status: ToolStatus {
         if held { return .held }
         if isError { return .failed }
-        return resolved ? .completed : .running
+        if !resolved { return .running }
+        return call.launchedInBackground ? .started : .completed
     }
 }
 
@@ -156,7 +157,9 @@ enum ToolCallCap {
 /// as the chip's status icon. A failed call reads as failed even if it never
 /// resolved. `held`: permission control held it back — a muted cross.
 enum ToolStatus: Equatable {
-    case running, completed, failed, held
+    /// `started`: returned after launching work that runs on (a
+    /// background subagent; render.rs `ToolStatus::Started`).
+    case running, completed, failed, held, started
 }
 
 /// rows.rs `PermissionFold`: how an entry's permission prompts and sandbox

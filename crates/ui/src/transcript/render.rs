@@ -1886,6 +1886,9 @@ pub(super) enum ToolStatus {
     Failed,
     /// Held back by permission control: a muted cross, not a failure.
     Held,
+    /// Returned after launching work that runs on (a background subagent):
+    /// "Started", never a done check (audit A14a).
+    Started,
 }
 
 impl ToolStatus {
@@ -1896,6 +1899,8 @@ impl ToolStatus {
             Self::Failed
         } else if !tool.resolved {
             Self::Running
+        } else if cypher_proto::view::launched_in_background(&tool.call) {
+            Self::Started
         } else {
             Self::Completed
         }
@@ -1920,6 +1925,15 @@ pub(super) fn tool_status_icon(status: ToolStatus, theme: &Theme, view: EntityId
         }
         ToolStatus::Failed => slot.child(icon(crate::kit::icons::CROSS).text_color(theme.danger)),
         ToolStatus::Held => slot.child(icon(crate::kit::icons::CROSS).text_color(theme.text_muted)),
+        // Wider than the icon slot: the word, in neutral ink.
+        ToolStatus::Started => div()
+            .flex_none()
+            .h(px(18.0))
+            .flex()
+            .items_center()
+            .text_size(px(11.0))
+            .text_color(theme.text_muted)
+            .child("Started"),
         ToolStatus::Running => slot.child(crate::kit::loaders::status_arc(
             theme.text_muted,
             12.0,

@@ -96,6 +96,22 @@ mod tests {
     const VECTOR: &str = TABLE_JSON;
 
     #[test]
+    fn background_launch_vectors() {
+        let v: serde_json::Value = serde_json::from_str(VECTOR).unwrap();
+        let cases = v["background"].as_array().unwrap();
+        assert!(cases.len() >= 4);
+        for case in cases {
+            let call: ToolCall = serde_json::from_value(case["call"].clone()).unwrap();
+            assert_eq!(
+                crate::view::launched_in_background(&call),
+                case["started"].as_bool().unwrap(),
+                "{}",
+                case["name"]
+            );
+        }
+    }
+
+    #[test]
     fn tool_summary_vectors() {
         let v: serde_json::Value = serde_json::from_str(VECTOR).unwrap();
         let cases = v["cases"].as_array().unwrap();

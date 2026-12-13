@@ -20,6 +20,34 @@ final class ToolSummaryTests: XCTestCase {
             "run scripts/gen-vector-swift.sh after editing the vector")
     }
 
+    /// `background`: which returned calls only launched work that runs on
+    /// (their chip reads Started, audit A14a).
+    func testBackgroundLaunchesReadAsStarted() throws {
+        let vector = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(try vectorText().utf8)) as? [String: Any])
+        let cases = try XCTUnwrap(vector["background"] as? [[String: Any]])
+        XCTAssertGreaterThanOrEqual(cases.count, 4)
+        for item in cases {
+            let name = try XCTUnwrap(item["name"] as? String)
+            let call = try XCTUnwrap(item["call"] as? [String: Any])
+            var input: [String: KeptValue] = [:]
+            for (key, value) in call["input"] as? [String: Any] ?? [:] {
+                if let flag = value as? Bool, CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID() {
+                    input[key] = .bool(flag)
+                } else if let text = value as? String {
+                    input[key] = .string(text)
+                }
+            }
+            let render = RenderToolCall(
+                tag: try XCTUnwrap(call["kind"] as? String), fields: ["name": try XCTUnwrap(call["name"] as? String)],
+                input: input)
+            let started = try XCTUnwrap(item["started"] as? Bool)
+            XCTAssertEqual(render.launchedInBackground, started, name)
+            let row = ToolItem(id: "t", call: render, isError: false, resolved: true)
+            XCTAssertEqual(row.status, started ? .started : .completed, name)
+        }
+    }
+
     func testEveryCaseGivesItsLine() throws {
         let vector = try XCTUnwrap(
             JSONSerialization.jsonObject(with: Data(try vectorText().utf8)) as? [String: Any])

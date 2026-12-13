@@ -1893,9 +1893,28 @@ fn tool_rows_show_name_parameter_and_status() {
 
     let running = ToolItem {
         resolved: false,
-        ..no_output
+        ..no_output.clone()
     };
     assert_eq!(text(&running).2, ToolStatus::Running);
+
+    // A returned call that only launched a background subagent reads
+    // Started, not done (audit A14a; tool-summary-v1.json `background`).
+    let background = ToolItem {
+        call: ToolCall::Unknown {
+            name: "subagent".into(),
+            input: Some(serde_json::json!({"agent": "scout", "async": true})),
+        },
+        ..no_output.clone()
+    };
+    assert_eq!(text(&background).2, ToolStatus::Started);
+    let foreground = ToolItem {
+        call: ToolCall::Unknown {
+            name: "subagent".into(),
+            input: Some(serde_json::json!({"agent": "scout"})),
+        },
+        ..no_output
+    };
+    assert_eq!(text(&foreground).2, ToolStatus::Completed);
 
     let mcp = ToolItem {
         call: ToolCall::Mcp {
@@ -2996,8 +3015,8 @@ fn a_blocked_command_and_its_escalated_retry_read_as_one_row_with_the_approval_o
     );
     assert_eq!(
         tool_group_summary(&tools),
-        "Ran 2 commands · 1 outside the sandbox",
-        "the blocked attempt is no failure"
+        "Ran 2 commands · 1 outside the sandbox · 1 blocked",
+        "the blocked attempt is no failure, and the header still counts it (audit A14c)"
     );
 }
 
@@ -3100,7 +3119,8 @@ fn held_calls_are_counted_apart_from_failures_and_a_prompted_call_without_a_reco
     assert_eq!(tools.len(), 3, "different commands are not folded together");
     assert_eq!(
         tool_group_summary(&tools[..2]),
-        "Ran 2 commands · 1 blocked · 1 denied"
+        // A denied command did not run: it counts only as denied (A21a).
+        "Ran 1 command · 1 blocked · 1 denied"
     );
     assert_eq!(
         render::permission_badge_text(tools[2].permission.as_ref().unwrap()),

@@ -396,6 +396,39 @@ pub fn group_row(id: &str) -> Option<&'static ToolGroup> {
     tool_catalogue().groups.iter().find(|group| group.id == id)
 }
 
+/// The kept field that says a call launched work which runs on after the call
+/// returned (a background subagent): `async` in the subagent row's `keep`.
+pub const BACKGROUND_FIELD: &str = "async";
+
+/// Whether a call only launched background work: its row keeps
+/// [`BACKGROUND_FIELD`] and the call carries it true (read like every kept
+/// field: the kept name, then the row's `from` names, first present wins).
+/// Its chip reads "Started" once it returns, not done (audit A14a).
+pub fn launched_in_background(call: &crate::ToolCall) -> bool {
+    let (crate::ToolCall::Unknown {
+        input: Some(input), ..
+    }
+    | crate::ToolCall::Mcp {
+        input: Some(input), ..
+    }) = call
+    else {
+        return false;
+    };
+    let Some(row) = tool_display(call).tool_row() else {
+        return false;
+    };
+    row.keep
+        .iter()
+        .filter(|spec| spec.field == BACKGROUND_FIELD)
+        .any(|spec| {
+            std::iter::once(spec.field.as_str())
+                .chain(spec.from.iter().map(String::as_str))
+                .find_map(|name| input.get(name))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        })
+}
+
 /// A group's count words by its `one`/`many` ("1 subagent", "3 subagents"),
 /// so a count shown outside a summary line agrees in number the same way.
 pub fn group_count(id: &str, n: usize) -> Option<String> {

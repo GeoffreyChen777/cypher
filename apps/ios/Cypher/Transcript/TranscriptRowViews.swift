@@ -693,7 +693,7 @@ struct ToolStatusIcon: View {
 
     var body: some View {
         glyph
-            .frame(width: 18, height: 18)
+            .frame(width: status == .started ? nil : 18, height: 18)
             .accessibilityElement()
             .accessibilityLabel(label)
             .accessibilityIdentifier("tool-status")
@@ -708,6 +708,8 @@ struct ToolStatusIcon: View {
             stroked(StatusGlyph(data: "m4.5 4.5 7 7m0-7-7 7"), Theme.danger)
         case .held:
             stroked(StatusGlyph(data: "m4.5 4.5 7 7m0-7-7 7"), Theme.textMuted)
+        case .started:
+            Text("Started").font(Theme.sans(11)).foregroundStyle(Theme.textMuted).fixedSize()
         case .running:
             TimelineView(.animation(paused: reduceMotion)) { timeline in
                 let turns = reduceMotion ? 0 : timeline.date.timeIntervalSinceReferenceDate / Self.spinPeriod
@@ -733,6 +735,7 @@ struct ToolStatusIcon: View {
         case .completed: return "Completed"
         case .failed: return "Failed"
         case .held: return "Held by permissions"
+        case .started: return "Started in the background"
         }
     }
 }

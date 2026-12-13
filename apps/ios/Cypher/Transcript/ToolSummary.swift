@@ -6,6 +6,23 @@
 
 import Foundation
 
+extension RenderToolCall {
+    /// The call only launched work that runs on after it returned (a
+    /// background subagent): its catalogue row keeps the bool field
+    /// `async` and the call carries it true, read from the kept name and
+    /// then the row's `from` names, first present wins. Its chip reads
+    /// "Started", not done (view `launched_in_background`, audit A14a;
+    /// tool-summary-v1.json `background`).
+    var launchedInBackground: Bool {
+        guard let row = ToolCatalogue.shared.row(key: toolDisplay.row) else { return false }
+        return (row.keep ?? []).filter { $0.field == "async" }.contains { spec in
+            let value = ([spec.field] + (spec.from ?? [])).lazy.compactMap { input[$0] }.first
+            if case .bool(true)? = value { return true }
+            return false
+        }
+    }
+}
+
 enum ToolSummary {
     struct OutcomeRow: Decodable {
         let outcome: ToolPermission.Outcome
