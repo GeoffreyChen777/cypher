@@ -359,4 +359,26 @@ final class SubagentsTests: XCTestCase {
         XCTAssertEqual(SubagentCounts(done: 1).compact, "1 subagent")
         XCTAssertEqual(SubagentCounts(done: 3).compact, "3 subagents")
     }
+
+    /// protocol/vectors/subagent-pill-v1.json, which the desktop's
+    /// `trigger_label_follows_the_shared_pill_cases` runs too (round 6 N2).
+    func testThePillFollowsTheSharedCases() throws {
+        let url = try TestSupport.repoRoot().appendingPathComponent("protocol/vectors/subagent-pill-v1.json")
+        let vector = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let cases = try XCTUnwrap(vector["cases"] as? [[String: Any]])
+        XCTAssertGreaterThanOrEqual(cases.count, 5)
+        let leads: [String: SubagentPanelStatus] = [
+            "running": .running, "starting": .starting, "stale": .stale, "failed": .error, "done": .done,
+        ]
+        for item in cases {
+            let name = try XCTUnwrap(item["name"] as? String)
+            let raw = try XCTUnwrap(item["counts"] as? [String: Int])
+            let counts = SubagentCounts(
+                running: raw["running"] ?? 0, starting: raw["starting"] ?? 0, stale: raw["stale"] ?? 0,
+                done: raw["done"] ?? 0, failed: raw["failed"] ?? 0)
+            XCTAssertEqual(counts.compact, item["label"] as? String, name)
+            XCTAssertEqual(counts.lead, leads[item["lead"] as? String ?? ""], name)
+        }
+    }
 }

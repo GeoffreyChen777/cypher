@@ -436,45 +436,30 @@ pub fn panel_counts(entries: &[SubagentPanelEntry]) -> PanelCounts {
     counts
 }
 
-/// Collapsed-trigger copy. Priority: real `Running` leads with the accent `●`
-/// (starting/stale/failed appended — starting and stale are NOT folded into
-/// the running number); no running but Starting leads with the faint `◌`;
-/// then quiet-only staleness `⚠`, failures `✕`, and a fully settled chat
-/// reads as a success `✓`. Returns `(glyph, label)` — the glyph is the ONLY
-/// colored part, the label stays muted.
+/// Collapsed-trigger copy, the shared pill rule (cypher-proto
+/// `view::subagent_pill`, protocol/vectors/subagent-pill-v1.json): the glyph
+/// is the most pressing state (real `Running` the accent `●`, Starting the
+/// faint `◌`, staleness `⚠`, failures `✕`, all settled `✓`), and the label
+/// names every state present ("1 failed · 1 done", round 6 N2). Returns
+/// `(glyph, label)` — the glyph is the ONLY colored part, the label stays
+/// muted.
 pub fn trigger_label(counts: &PanelCounts) -> (&'static str, String) {
-    if counts.running > 0 {
-        let mut label = format!("{} running", counts.running);
-        if counts.starting > 0 {
-            label.push_str(&format!(" · {} starting", counts.starting));
-        }
-        if counts.stale > 0 {
-            label.push_str(&format!(" · {} stale", counts.stale));
-        }
-        if counts.failed > 0 {
-            label.push_str(&format!(" · ! {}", counts.failed));
-        }
-        ("●", label)
-    } else if counts.starting > 0 {
-        let mut label = format!("{} starting", counts.starting);
-        if counts.stale > 0 {
-            label.push_str(&format!(" · {} stale", counts.stale));
-        }
-        if counts.failed > 0 {
-            label.push_str(&format!(" · ! {}", counts.failed));
-        }
-        ("◌", label)
-    } else if counts.stale > 0 {
-        ("⚠", format!("{} stale", counts.stale))
-    } else if counts.failed > 0 {
-        ("✕", format!("{} failed", counts.failed))
-    } else {
-        // Number agreement from the tool catalogue's `subagent` group
-        // (tool-display-v1.json): "1 subagent", "5 subagents".
-        let words = cypher_proto::view::group_count("subagent", counts.done)
-            .unwrap_or_else(|| format!("{} subagents", counts.done));
-        ("✓", words)
-    }
+    use cypher_proto::view::{SubagentPillCounts, SubagentPillLead, subagent_pill};
+    let (lead, label) = subagent_pill(&SubagentPillCounts {
+        running: counts.running,
+        starting: counts.starting,
+        stale: counts.stale,
+        done: counts.done,
+        failed: counts.failed,
+    });
+    let glyph = match lead {
+        SubagentPillLead::Running => "●",
+        SubagentPillLead::Starting => "◌",
+        SubagentPillLead::Stale => "⚠",
+        SubagentPillLead::Failed => "✕",
+        SubagentPillLead::Done => "✓",
+    };
+    (glyph, label)
 }
 
 /// The trigger glyph's color by its copy kind — the only colored part of the

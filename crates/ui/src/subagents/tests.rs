@@ -413,9 +413,9 @@ fn counts_split_stale_starting_and_done() {
     assert_eq!(counts.failed, 1);
 }
 
-/// Trigger copy priority: real running leads (starting/stale/failed are
-/// appended, never folded into the running number), then only-starting,
-/// then only-stale, then failed-only, then all-settled.
+/// Trigger copy priority: real running leads, then starting, stale, failed,
+/// all-settled; the label names every state present (round 7, N2), never
+/// folding one into another's number.
 #[test]
 fn trigger_label_priorities() {
     // Live running + starting + stale lead with `●`; failures appended.
@@ -428,7 +428,10 @@ fn trigger_label_priorities() {
     };
     let (glyph, label) = trigger_label(&counts);
     assert_eq!(glyph, "●");
-    assert_eq!(label, "2 running · 1 starting · 1 stale · ! 1");
+    assert_eq!(
+        label,
+        "2 running · 1 starting · 1 stale · 1 failed · 3 done"
+    );
 
     // No running but starting → faint `◌` (in-flight, never Done).
     let counts = PanelCounts {
@@ -440,7 +443,7 @@ fn trigger_label_priorities() {
     };
     let (glyph, label) = trigger_label(&counts);
     assert_eq!(glyph, "◌");
-    assert_eq!(label, "2 starting · 1 stale · ! 1");
+    assert_eq!(label, "2 starting · 1 stale · 1 failed · 1 done");
 
     // Only stale → warning.
     let counts = PanelCounts {
@@ -452,7 +455,7 @@ fn trigger_label_priorities() {
     };
     let (glyph, label) = trigger_label(&counts);
     assert_eq!(glyph, "⚠");
-    assert_eq!(label, "2 stale");
+    assert_eq!(label, "2 stale · 1 done");
 
     // No in-flight, but failures → danger.
     let counts = PanelCounts {
@@ -482,8 +485,8 @@ fn trigger_label_priorities() {
     let (_, label) = trigger_label(&PanelCounts { done: 1, ..counts });
     assert_eq!(label, "1 subagent");
 
-    // Mixed: running + failures keeps the running lead with the appended
-    // failure count — the running number never absorbs starting/stale.
+    // Mixed: running + failures keeps the running lead and names every
+    // state — the running number never absorbs starting/stale.
     let counts = PanelCounts {
         running: 1,
         stale: 0,
@@ -493,7 +496,7 @@ fn trigger_label_priorities() {
     };
     let (glyph, label) = trigger_label(&counts);
     assert_eq!(glyph, "●");
-    assert_eq!(label, "1 running · 2 starting · ! 1");
+    assert_eq!(label, "1 running · 2 starting · 1 failed · 2 done");
 }
 
 /// Starting counts as in-flight in the trigger — but with no snapshot it
@@ -509,7 +512,7 @@ fn starting_is_in_flight_not_running_in_trigger() {
     };
     let (glyph, label) = trigger_label(&counts);
     assert_eq!(glyph, "◌", "no snapshot → starting, not running");
-    assert_eq!(label, "1 starting");
+    assert_eq!(label, "1 starting · 4 done");
 }
 
 /// Test 1 — a resolved async launch ACK with NO snapshot aggregates to
@@ -646,7 +649,7 @@ fn trigger_running_number_excludes_starting_and_stale() {
     };
     let (glyph, label) = trigger_label(&counts);
     assert_eq!(glyph, "●");
-    assert_eq!(label, "1 running · 2 starting · 3 stale");
+    assert_eq!(label, "1 running · 2 starting · 3 stale · 1 done");
 }
 
 /// Chat switch closes the old inspector (the reducer the state
@@ -993,4 +996,35 @@ fn clicking_a_running_child_row_opens_its_session(cx: &mut gpui::TestAppContext)
     );
     let selected = visual.update(|_, cx| state.read(cx).selected_chat.clone());
     assert_eq!(selected.as_deref(), Some("parent"));
+}
+
+/// protocol/vectors/subagent-pill-v1.json (round 6 N2): the desktop pill
+/// names every state, as iOS's does.
+#[test]
+fn trigger_label_follows_the_shared_pill_cases() {
+    let root: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/subagent-pill-v1.json"
+    ))
+    .unwrap();
+    for case in root["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let n = |key: &str| case["counts"][key].as_u64().unwrap_or(0) as usize;
+        let counts = PanelCounts {
+            running: n("running"),
+            stale: n("stale"),
+            starting: n("starting"),
+            done: n("done"),
+            failed: n("failed"),
+        };
+        let (glyph, label) = trigger_label(&counts);
+        let lead = match glyph {
+            "●" => "running",
+            "◌" => "starting",
+            "⚠" => "stale",
+            "✕" => "failed",
+            _ => "done",
+        };
+        assert_eq!(lead, case["lead"].as_str().unwrap(), "{name}");
+        assert_eq!(label, case["label"].as_str().unwrap(), "{name}");
+    }
 }
