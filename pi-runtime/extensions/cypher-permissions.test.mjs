@@ -17,6 +17,7 @@ import {
   permissionControlEnabled,
   resolveLevel,
   approvalMode,
+  capAccess,
 } from "../policy/config.ts";
 import { decide } from "../policy/policy.ts";
 import { GRANT_ENTRY, GrantStore, newGrant, REVOKE_ENTRY } from "../policy/grants.ts";
@@ -315,6 +316,25 @@ test("levels shape the policy; grants open exactly their paths", () => {
   const ripgrep = compile({ readOnly: true, command: undefined });
   assert.deepEqual(ripgrep.policy.filesystem.allowWrite, ["/dev/null"]);
   assert.equal(ripgrep.policy.network.allowNetwork, false);
+});
+
+test("a project inside temp is only as writable as the level says (temp itself stays writable)", () => {
+  // Found by the staged agy bash case (round 5c): a read-only child wrote a project under $TMPDIR.
+  const temp = join(scratch, "tmp");
+  const project = join(temp, "checkout", "project");
+  for (const [name, options] of [
+    ["read-only level", { level: "read-only" }],
+    ["read-only subagent", { config: capAccess(defaultConfig(), "read-only") }],
+  ]) {
+    const { policy } = compile({ roots: [project], paths: concrete({ sensitiveRead: [], sensitiveWrite: [], protectedPaths: [] }), ...options });
+    assert.ok(policy.filesystem.allowWrite.includes(temp), `${name}: temp stays writable`);
+    assert.ok(policy.filesystem.denyWrite.includes(project), `${name}: the project is denied`);
+    assert.ok(policy.filesystem.denyWrite.includes(entryPattern(join(temp, "checkout"))), `${name}: and cannot be renamed away`);
+  }
+  const standard = compile({ roots: [project] });
+  assert.ok(!standard.policy.filesystem.denyWrite.includes(project), "standard: the project is writable");
+  const elsewhere = compile({ level: "read-only" });
+  assert.ok(!elsewhere.policy.filesystem.denyWrite.includes(workspace), "a project outside every writable root needs no deny");
 });
 
 test("Cypher's data is write-denied inside a writable root except worktrees", () => {

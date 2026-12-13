@@ -308,6 +308,16 @@ export function compilePolicy(input: CompileInput): CompiledPolicy {
       denyWrite.add(path);
       guardEntries(path);
     }
+    // A project inside a root every command writes (a checkout under /tmp: temp dirs stay
+    // writable) is only as writable as the level says: where the workspace is not writable (the
+    // read-only level, a read-only subagent's cap) its roots are denied beneath that root.
+    if (matrix.workspace.write !== "allow") {
+      for (const root of input.roots) {
+        if (writeCovered(root) || !insideWritable(root)) continue;
+        denyWrite.add(root);
+        guardEntries(root);
+      }
+    }
   }
 
   let allowRead = ["/"];
