@@ -1010,7 +1010,7 @@ impl Composer {
                     target_device: target_device.clone(),
                 });
             }
-            crate::pickers::PickerEvent::OpenAntigravitySettings { target_device } => {
+            crate::pickers::PickerEvent::ManageAntigravity { target_device } => {
                 cx.emit(ComposerEvent::OpenProviders {
                     intent: crate::prefs::slash_commands::ProviderIntent::Antigravity,
                     target_device: Some(target_device.clone()),

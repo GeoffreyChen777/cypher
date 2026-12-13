@@ -98,7 +98,7 @@ pub enum PickerEvent {
     },
     /// Settings → Providers → Antigravity on that device (its agy isn't
     /// connected or signed in).
-    OpenAntigravitySettings {
+    ManageAntigravity {
         target_device: String,
     },
 }

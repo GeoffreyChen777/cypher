@@ -600,7 +600,7 @@ impl Pickers {
                     .id("model-open-agy-settings")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.close(cx);
-                        cx.emit(PickerEvent::OpenAntigravitySettings {
+                        cx.emit(PickerEvent::ManageAntigravity {
                             target_device: target_device.clone(),
                         });
                     })),
