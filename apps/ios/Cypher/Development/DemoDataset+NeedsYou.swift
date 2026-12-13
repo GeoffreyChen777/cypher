@@ -31,7 +31,10 @@ extension DemoDataset {
                 startedBy: ChatStartedBy(botId: Self.atlasId, workId: Self.needsPermissionWorkId)))
         sessions[chatId] = SessionRow(
             chatId: chatId, deviceId: "dev-mac", status: .awaitingInput, startedAt: now - 6 * minute,
-            updatedAt: now + 365 * 86_400_000)
+            updatedAt: now + 365 * 86_400_000,
+            // As the engine writes it: the prompt's kind and its card's tone
+            // (a floor case), so Needs you draws the card header's triangle.
+            asking: SessionAsk(requestId: "w6-ask", askedAt: now - minute, permission: "escalate", tone: "warning"))
         botRecords.work.append(
             BotWork(
                 id: Self.needsPermissionWorkId, botId: Self.atlasId, title: "Update the webapp's dependencies",

@@ -933,6 +933,7 @@ impl<'r> RunLoop<'r> {
                         request_id: request_id.clone(),
                         asked_at: crate::util::now_ms(),
                         permission: super::ask_permission(questions),
+                        tone: super::ask_tone(questions),
                         asked_by: None,
                         from_chat_id: None,
                         goal: None,

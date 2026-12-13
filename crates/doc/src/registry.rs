@@ -1129,6 +1129,13 @@ impl RegistryDoc {
     /// The row as stored: authoritative + pending ops, sealed fields as
     /// they travel.
     fn overlay_row_raw(&self, kind: &str, id: &str) -> Option<RegistryRow> {
+        self.overlay_row_stored(kind, id).filter(|r| !r.deleted)
+    }
+
+    /// [`Self::overlay_row_raw`] with its tombstone kept: `deleted` set when
+    /// the last word on the row (authoritative, then this device's pending
+    /// ops) is a delete.
+    fn overlay_row_stored(&self, kind: &str, id: &str) -> Option<RegistryRow> {
         let mut row = self
             .authoritative
             .get(kind)
@@ -1144,7 +1151,7 @@ impl RegistryDoc {
                 }
             }
         }
-        row.filter(|r| !r.deleted)
+        row
     }
 
     /// All live rows of `kind`, overlay applied.
@@ -1890,6 +1897,15 @@ impl RegistryDoc {
             ]),
         );
         Ok(true)
+    }
+
+    /// Whether `chat_id`'s row is known to be deleted: its tombstone, from
+    /// the server or this device's own pending delete. A chat this replica
+    /// never saw, or one that is live, is not (a tombstone the server has
+    /// since collected is forgotten with it).
+    pub fn chat_is_tombstoned(&self, chat_id: &str) -> bool {
+        self.overlay_row_stored(KIND_CHATS, chat_id)
+            .is_some_and(|row| row.deleted)
     }
 
     /// Tombstone: delete the chat row (and its session-status row). The

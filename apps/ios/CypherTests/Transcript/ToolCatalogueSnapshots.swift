@@ -48,7 +48,7 @@ final class ToolCatalogueSnapshots: XCTestCase {
             call("glob", ["pattern": "**/*.swift"]),
             call("webSearch", ["query": "SF Symbols server rack"]),
             call("webFetch", ["url": "https://developer.apple.com/sf-symbols/"]),
-            call("todo", [RenderToolCall.todoDoneField: Int64(1), RenderToolCall.todoTotalField: Int64(2)]),
+            call("todo", ["items": [["text": "Read", "done": true] as [String: AnyHashable], ["text": "Fix", "done": false]] as [AnyHashable]]),
             call("mcp", ["server": "github", "tool": "create_issue"]),
             unknown("codemode", ["code": "await tools.read({ path: 'a' }); await tools.bash({ command: 'ls' });"]),
             unknown("tool_search", ["query": "linear issues"]),

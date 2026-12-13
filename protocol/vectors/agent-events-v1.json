@@ -463,6 +463,62 @@
       ]
      },
      "parent_tool_use_id": null
+    },
+    {
+     "type": "user",
+     "message": {
+      "content": [
+       {
+        "type": "tool_result",
+        "tool_use_id": "toolu_01Todo000000000000000000",
+        "content": "Todos have been modified successfully. Ensure that you continue to use the todo list to track your progress."
+       }
+      ]
+     },
+     "parent_tool_use_id": null
+    },
+    {
+     "type": "assistant",
+     "message": {
+      "id": "msg_01Todo2",
+      "model": "claude-haiku-5-5",
+      "content": [
+       {
+        "type": "tool_use",
+        "id": "toolu_01Todo200000000000000000",
+        "name": "TodoWrite",
+        "input": {
+         "todos": [
+          {
+           "content": "Run tests",
+           "status": "completed",
+           "activeForm": "Running tests"
+          },
+          {
+           "content": "Fix failures",
+           "status": "completed",
+           "activeForm": "Fixing failures"
+          }
+         ]
+        }
+       }
+      ]
+     },
+     "parent_tool_use_id": null
+    },
+    {
+     "type": "user",
+     "message": {
+      "content": [
+       {
+        "type": "tool_result",
+        "tool_use_id": "toolu_01Todo200000000000000000",
+        "is_error": true,
+        "content": "<tool_use_error>InputValidationError: boom</tool_use_error>"
+       }
+      ]
+     },
+     "parent_tool_use_id": null
     }
    ],
    "lines": [
@@ -485,9 +541,45 @@
        ]
       }
      }
+    },
+    {
+     "type": "event",
+     "event": {
+      "type": "toolResult",
+      "id": "acp-plan",
+      "isError": false
+     }
+    },
+    {
+     "type": "event",
+     "event": {
+      "type": "toolCall",
+      "id": "acp-plan",
+      "call": {
+       "kind": "todo",
+       "items": [
+        {
+         "text": "Run tests",
+         "done": true
+        },
+        {
+         "text": "Fix failures",
+         "done": true
+        }
+       ]
+      }
+     }
+    },
+    {
+     "type": "event",
+     "event": {
+      "type": "toolResult",
+      "id": "acp-plan",
+      "isError": true
+     }
     }
    ],
-   "notes": "id = LIVE_PLAN_TOOL_ID. TodoWrite's tool_result is dropped (no ToolResult for acp-plan), so the chip stays the live plan."
+   "notes": "id = LIVE_PLAN_TOOL_ID: every TodoWrite refreshes the one live-plan row. Each TodoWrite tool_result resolves that row with NO output (its text is CC's bookkeeping, never shown), isError as CC reports it, so the row stops spinning when the update lands; a failed update leaves the row failed until the next good one (the doc fold keeps a refreshed row's resolution, crates/doc/src/parts.rs). As the agy driver's update_steps and the mock harness's live plan (crates/harness/src/mock/progress.rs)."
   },
   {
    "name": "ToolCall: an owner MCP server's tool",

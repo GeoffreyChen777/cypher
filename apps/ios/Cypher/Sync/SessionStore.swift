@@ -1024,15 +1024,10 @@ final class SessionStore {
                 } else if let i = v.i64Value {
                     fields[k] = i
                 } else if let list = v.listValue {
-                    // ApplyPatch changes / Todo items — keep a JSON echo.
-                    fields[k] = list.map { "\($0.jsonObject)" }
+                    // ApplyPatch changes / Todo items: the values themselves
+                    // (a todo item's `done` counts on its chip, TodoChip.swift).
+                    fields[k] = list.map(\.hashableValue)
                 }
-            }
-            // A todo's chip says how many of its items are done ("1/2 done").
-            if tag == "todo", let items = callMap["items"]?.listValue {
-                fields[RenderToolCall.todoTotalField] = Int64(items.count)
-                fields[RenderToolCall.todoDoneField] = Int64(
-                    items.filter { $0.mapValue?["done"]?.boolValue == true }.count)
             }
             // What an MCP or extension call kept of its input (the tool
             // catalogue's `keep` column; parts.rs `sanitize_tool_call`).

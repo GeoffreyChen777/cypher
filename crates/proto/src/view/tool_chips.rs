@@ -381,10 +381,7 @@ fn tool_chip_content_raw(call: &crate::ToolCall) -> (&'static str, String) {
         ToolCall::Glob { pattern } => pattern.clone(),
         ToolCall::WebFetch { url, .. } => url.clone(),
         ToolCall::WebSearch { query } => query.clone(),
-        ToolCall::Todo { items } => {
-            let done = items.iter().filter(|i| i.done).count();
-            format!("{done}/{} done", items.len())
-        }
+        ToolCall::Todo { items } => super::todo_chip_text(items),
         ToolCall::Unknown { name, .. } if name == CODEMODE_TOOL => codemode_script(call)
             .map(script_summary)
             .unwrap_or_default(),

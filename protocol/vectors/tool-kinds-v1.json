@@ -748,6 +748,54 @@
    "piTwin": null
   },
   {
+   "name": "Claude Code's Artifacts server (CLI 2.1.341+; pi-runtime/policy/claude-artifacts.ts): an Mcp call of server claude-artifacts, as any server the run does not list",
+   "runtime": "claude",
+   "tool": "mcp__claude-artifacts__publish_files",
+   "input": {
+    "title": "Q4",
+    "files": [
+     {
+      "as": "index.html",
+      "path": "/w/q4.html"
+     }
+    ]
+   },
+   "expect": {
+    "kind": "mcp",
+    "server": "claude-artifacts",
+    "tool": "publish_files",
+    "input": {
+     "title": "Q4",
+     "files": [
+      {
+       "as": "index.html",
+       "path": "/w/q4.html"
+      }
+     ]
+    }
+   },
+   "piTwin": null
+  },
+  {
+   "name": "Claude Code's Artifacts server: a delete is an Mcp call too",
+   "runtime": "claude",
+   "tool": "mcp__claude-artifacts__delete_artifact",
+   "input": {
+    "slug": "JB2mKy8iZW4LiUzE3c3dXK",
+    "artifact_title": "Old page"
+   },
+   "expect": {
+    "kind": "mcp",
+    "server": "claude-artifacts",
+    "tool": "delete_artifact",
+    "input": {
+     "slug": "JB2mKy8iZW4LiUzE3c3dXK",
+     "artifact_title": "Old page"
+    }
+   },
+   "piTwin": null
+  },
+  {
    "name": "ArtifactComments (disallowed, if ever seen): an unknown tool",
    "runtime": "claude",
    "tool": "ArtifactComments",

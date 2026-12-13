@@ -455,6 +455,7 @@ impl SessionsEngine {
                 request_id: open.request_id,
                 asked_at: open.asked_at,
                 permission: super::ask_permission(&open.questions),
+                tone: super::ask_tone(&open.questions),
                 asked_by: None,
                 from_chat_id: None,
                 goal: None,

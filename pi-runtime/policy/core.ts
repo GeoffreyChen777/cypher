@@ -39,18 +39,20 @@ import {
   anchorDirectories,
   dropExceptions,
   expandAbsolute,
-  findRipgrep,
   HomeIndexCache,
   listMatching,
+  ripgrepFor,
   ripgrepGlobs,
   splitPatterns,
 } from "./discover.ts";
+import type { RipgrepFetch } from "./discover.ts";
 import { globBase, hasGlob } from "./glob.ts";
 import { GRANT_ENTRY, GrantStore, newGrant, REVOKE_ENTRY, ROOT_ENTRY, SEED_ENV, seedGrants } from "./grants.ts";
 import type { Grant, GrantScope } from "./grants.ts";
 import { listWords } from "./lexicon.ts";
 import { checkDataConsent, checkExplicit, CONDITION_WORDS, consentText, describeAttribute, describeTarget, KEEP_WORDS, lineTargets, mentions, ownSpeech, ownText, QUESTION, repoName, scanConsents, scanDataConsent, targetOf } from "./explicit.ts";
 import { permissionCard, toolCardRow, toolTargets, urlHosts } from "./card.ts";
+import { isScratchFolder } from "./scratch.ts";
 import type { CardFacts, CardTarget, PermissionCard } from "./card.ts";
 import type { ExplicitClaim, ExplicitFacts, ExplicitResult, LineTargets, OwnerWords, Target, TargetFacts } from "./explicit.ts";
 import { answeredByConsent, conversationContext, judgePrompt, JUDGE_SYSTEM_PROMPT, parseVerdict } from "./judge.ts";
@@ -209,6 +211,9 @@ const ONCE = "Once";
 
 /** The prefix of the option that keeps a rule for this project. */
 const ALWAYS_IN = "Always in ";
+
+/** What "Always in …" names when the project is a quick chat's scratch folder (scratch.ts): the chat, not its id. */
+export const THIS_CHAT = "this chat";
 
 /** Dangerous work: until the user's next message. */
 const TASK = "Allow for this task";
@@ -666,7 +671,15 @@ export interface PermissionsInit {
   levelFile?: string;
   /** A read-only subagent's access (config.ts `ACCESS_CAPS`); by default `CYPHER_SUBAGENT_ACCESS`, as the engine passes it. */
   access?: AccessName;
+  /**
+   * How ripgrep is fetched when neither the agent dir nor PATH has one (discover.ts `ripgrepFor`): the hosts
+   * pass Pi's own (`piRipgrepFetch`), started at once and waited for before the first index. Tests pass none.
+   */
+  fetchRipgrep?: RipgrepFetch;
 }
+
+/** How long the sensitive-file discovery waits for a ripgrep fetch before it walks without one. */
+const RIPGREP_FETCH_WAIT_MS = 20_000;
 
 /**
  * Every way a request can be allowed (round 6, W1). Each goes through `Permissions.gate` before it allows:
@@ -816,6 +829,7 @@ export class Permissions {
   /** The user's file as last read, to notice another process's edits. */
   private configStamp = "";
   private readonly homeIndex: HomeIndexCache;
+  private readonly fetchRipgrep: RipgrepFetch | undefined;
   private approvalQueue: Promise<unknown> = Promise.resolve();
   /** Approvals of in-flight calls the Runtime patch hooks consult (apply_patch). */
   readonly inflight = new Map<string, Approved>();
@@ -844,6 +858,9 @@ export class Permissions {
     this.denials = new Denials(denialsFile(init.agentDir, init.chatId), init.chatId);
     this.status = init.landstrip ?? landstripStatus();
     this.homeIndex = new HomeIndexCache(join(init.agentDir, "cypher-permissions", "home-index.json"), this.home);
+    this.fetchRipgrep = init.fetchRipgrep;
+    // Started now, so it is usually there by the first sandboxed command (`concretePaths` waits for it).
+    if (this.fetchRipgrep && this.status.available) void ripgrepFor(this.agentDir, this.fetchRipgrep, 0);
     this.reload(init.cwd, []);
   }
 
@@ -1085,9 +1102,18 @@ export class Permissions {
     return next;
   }
 
-  /** What "Always in …" names: the project's folder. */
+  /**
+   * What "Always in …" names: the project's folder, or "this chat" when the project is a quick chat's
+   * scratch folder (`…/cypher-scratch/<chat id>`, scratch.ts), whose own name is only the chat's id. The
+   * rule it keeps is the same either way: scope `project`, kept for that folder.
+   */
   get projectName(): string {
-    return basename(this.project) || this.project;
+    return this.projectIsChat ? THIS_CHAT : basename(this.project) || this.project;
+  }
+
+  /** Whether the project is a quick chat's scratch folder (scratch.ts): the card names it "this chat". */
+  get projectIsChat(): boolean {
+    return isScratchFolder(this.project);
   }
 
   /**
@@ -1697,6 +1723,7 @@ export class Permissions {
         facts.owner = this.ownerCardFacts({ targets: request.classifications.map((item) => targetOf({ kind: "path", name: item.path } as never, action, undefined)) }, ctx);
         facts.lasting = this.keptOption(at.options, targets.map((target) => target.value));
       }
+      if (this.projectIsChat) facts.projectIsChat = true;
       return cardOf(facts);
     } catch {
       return undefined;
@@ -1775,6 +1802,7 @@ export class Permissions {
       const grades = known.length ? gradesOf(known, read?.attributes ?? []).map((grade) => grade.action) : [];
       if (grades.length) facts.grades = grades;
       facts.owner = this.ownerCardFacts(read, ctx);
+      if (this.projectIsChat) facts.projectIsChat = true;
       return cardOf(facts);
     } catch {
       return undefined;
@@ -5159,7 +5187,8 @@ export class Permissions {
     if (this.sensitiveCache && this.sensitiveCache.key === key && Date.now() - this.sensitiveCache.at < 1500) {
       return this.sensitiveCache.paths;
     }
-    const rg = findRipgrep(this.agentDir);
+    // A fresh agent dir gets Pi's ripgrep before its first index, not the walk without it.
+    const rg = await ripgrepFor(this.agentDir, this.fetchRipgrep, RIPGREP_FETCH_WAIT_MS);
     const roots = this.roots;
     const sensitive = splitPatterns(this.config.sensitive, roots, this.home);
     const sensitiveRead: string[] = [];

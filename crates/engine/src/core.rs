@@ -80,6 +80,9 @@ pub struct EngineCore {
     /// Reloads Pi discovery + parked sessions after a background Runtime
     /// install (see [`Self::set_pi_runtime`]) — owned so shutdown can end it.
     pi_runtime_reload: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Removes a deleted chat's permission files and Quick-chat rules on this
+    /// host when its row's tombstone arrives ([`pi::forget`]).
+    pi_forget: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Exclusive data-dir lock — held for the engine's lifetime (single-instance).
     _instance_lock: InstanceLock,
 }
@@ -361,6 +364,7 @@ impl EngineCore {
             pi_runtime: Mutex::new(None),
             updater_wake: Mutex::new(None),
             pi_runtime_reload: Mutex::new(None),
+            pi_forget: Mutex::new(None),
             _instance_lock: lock,
         })
     }
@@ -562,6 +566,14 @@ impl EngineCore {
                 carried => tracing::info!(carried, "pi-goal goals carried over as paused"),
             });
         }
+        // A deleted chat's permission traces go on its host, whichever
+        // device deleted it: the one place every deletion reaches here is
+        // the row's tombstone (pi/forget.rs).
+        if let Some(task) = pi::forget::spawn(self.workspace.clone(), runtime.paths().clone())
+            && let Some(previous) = lock(&self.pi_forget).replace(task)
+        {
+            previous.abort();
+        }
         *lock(&self.pi_runtime) = Some(runtime);
     }
 
@@ -727,6 +739,11 @@ impl EngineCore {
         if let Some(reload) = reload {
             reload.abort();
             let _ = reload.await;
+        }
+        let forget = lock(&self.pi_forget).take();
+        if let Some(forget) = forget {
+            forget.abort();
+            let _ = forget.await;
         }
         let pi_runtime = lock(&self.pi_runtime).take();
         if let Some(runtime) = pi_runtime {

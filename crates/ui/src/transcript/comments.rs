@@ -293,6 +293,7 @@ impl Transcript {
             file_previews: Some(self.file_preview_ui(cx)),
             live,
             justify: false,
+            muted: false,
         };
         let highlight = self.code_highlight_for(row_id, tree, Some(block_ix), cx);
         let Some(top) = tree.blocks.get(block_ix) else {

@@ -167,11 +167,24 @@ struct Chat: Identifiable, Hashable {
     /// host's `…/cypher-scratch/<chat id>` folder. The folder shape IS the
     /// identity — there is no flag on the row.
     var isScratch: Bool {
-        guard spaceId == nil, var path = cwd else { return false }
-        while path.hasSuffix("/") { path.removeLast() }
+        guard spaceId == nil, let cwd else { return false }
+        return Self.scratchChatId(cwd) == id
+    }
+
+    /// The chat id a scratch folder was minted for, when `path` has the
+    /// shape `…/cypher-scratch/<chat id>`; nil otherwise. The same rule on
+    /// every side (proto scratch.rs `scratch_chat_id`, the policy's
+    /// scratch.ts): protocol/vectors/scratch-folder-v1.json.
+    static func scratchChatId(_ path: String) -> String? {
+        var path = path
+        while path.hasSuffix("/") || path.hasSuffix("\\") { path.removeLast() }
         let parts = path.split(separator: "/", omittingEmptySubsequences: false)
-        return parts.count >= 2 && parts[parts.count - 1] == Substring(id)
-            && parts[parts.count - 2] == "cypher-scratch"
+        guard parts.count >= 3, parts[parts.count - 2] == "cypher-scratch" else { return nil }
+        let id = parts[parts.count - 1]
+        guard !id.isEmpty, id.count <= 64,
+            id.unicodeScalars.allSatisfy({ $0.isASCII && (CharacterSet.alphanumerics.contains($0) || $0 == "-") })
+        else { return nil }
+        return String(id)
     }
 
     var displayTitle: String {
@@ -272,6 +285,10 @@ struct SessionAsk: Hashable {
     var askedAt: Int64
     /// What a permission prompt asks to do; nil for a question.
     var permission: String? = nil
+    /// A permission prompt's tone (entities.rs `SessionAsk::tone`, the card
+    /// header's rule): `neutral` or `warning`; nil for a question, and from
+    /// an engine before it.
+    var tone: String? = nil
     /// The subagent that asked, when the question was forwarded from one.
     var askedBy: String? = nil
     /// The child chat the question was asked in, when this row mirrors it.
@@ -289,18 +306,20 @@ struct SessionAsk: Hashable {
         self.requestId = requestId
         askedAt = object["askedAt"]?.int64Value ?? 0
         permission = object["permission"]?.stringValue
+        tone = object["tone"]?.stringValue
         askedBy = object["askedBy"]?.stringValue
         fromChatId = object["fromChatId"]?.stringValue
         goal = GoalAsk(object["goal"])
     }
 
     init(
-        requestId: String, askedAt: Int64, permission: String? = nil, askedBy: String? = nil,
-        fromChatId: String? = nil, goal: GoalAsk? = nil
+        requestId: String, askedAt: Int64, permission: String? = nil, tone: String? = nil,
+        askedBy: String? = nil, fromChatId: String? = nil, goal: GoalAsk? = nil
     ) {
         self.requestId = requestId
         self.askedAt = askedAt
         self.permission = permission
+        self.tone = tone
         self.askedBy = askedBy
         self.fromChatId = fromChatId
         self.goal = goal

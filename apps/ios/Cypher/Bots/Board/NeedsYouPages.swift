@@ -297,7 +297,8 @@ struct NeedsYouItemCard: View {
         @ViewBuilder content: () -> Content, @ViewBuilder actions: () -> Actions
     ) -> some View {
         NeedsYouCard(
-            symbol: row.symbol, source: row.source, at: row.at, title: row.title, link: link, linkId: linkId,
+            symbol: row.symbol, tint: row.tone == nil ? Theme.warning : Theme.textMuted, lineIcon: row.tone?.icon,
+            source: row.source, at: row.at, title: row.title, link: link, linkId: linkId,
             content: content, actions: actions)
     }
 
@@ -347,7 +348,7 @@ struct AskingCard: View {
                 if request.questions.count == 1, let permission = PermissionRequest(question) {
                     // Titled by the card's consequence; by the question
                     // from a Runtime before the card.
-                    card(title: Self.permissionTitle(question, permission)) {
+                    card(title: Self.permissionTitle(question, permission), tone: Self.permissionTone(question)) {
                         PermissionPanel(
                             requestId: request.requestId, question: question, request: permission,
                             canRespond: canAnswer, style: .embedded
@@ -413,9 +414,20 @@ struct AskingCard: View {
         return "Loading the question…"
     }
 
-    private func card<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
+    /// A permission prompt's glyph: its card header's icon by the shared tone
+    /// rule, neutral without a card. Pure.
+    static func permissionTone(_ question: UserInputQuestion) -> PermissionCardModel.Tone {
+        question.permission?.card.map { PermissionCardModel.Tone($0) } ?? .neutral
+    }
+
+    /// The card; a permission prompt's (`tone`) carries its header's icon in
+    /// neutral ink instead of the board's amber question mark.
+    private func card<Content: View>(
+        title: String, tone: PermissionCardModel.Tone? = nil, @ViewBuilder content: () -> Content
+    ) -> some View {
         NeedsYouCard(
-            symbol: "questionmark.circle", source: source, at: at, title: title, titleLines: titleLines, link: link,
+            symbol: "questionmark.circle", tint: tone == nil ? Theme.warning : Theme.textMuted, lineIcon: tone?.icon,
+            source: source, at: at, title: title, titleLines: titleLines, link: link,
             linkId: linkId, content: content)
     }
 

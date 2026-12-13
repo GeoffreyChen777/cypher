@@ -16,6 +16,8 @@
  */
 
 import { spawnSync } from "node:child_process";
+import { lookup } from "node:dns/promises";
+import { BlockList, isIP } from "node:net";
 import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
@@ -44,12 +46,58 @@ export interface FilterProxy {
   stop(): Promise<void>;
 }
 
-/** Landstrip's domain-filtering HTTP(S) proxy (refuses private and loopback destinations). */
+/**
+ * Landstrip's domain-filtering HTTP(S) proxy, refusing private and loopback
+ * destinations.
+ *
+ * Up to Landstrip 0.18.38 the proxy shipped in `@landstrip/landstrip` and
+ * refused them itself. It now lives in `@landstrip/landstrip-api` (0.18.39
+ * split the packages), whose proxy connects to whatever a host resolves to, so
+ * the refusal is kept here: after the domain gate says yes, a host that is, or
+ * resolves to, a non-public address is refused, as before.
+ */
 export function startFilterProxy(options: { isDomainAllowed(domain: string): boolean | Promise<boolean>; authorization: string }): Promise<FilterProxy> {
-  const proxy = requireLandstrip("@landstrip/landstrip/proxy") as {
+  const proxy = requireLandstrip("@landstrip/landstrip-api/proxy") as {
     startFilterProxy(options: { isDomainAllowed(domain: string): boolean | Promise<boolean>; authorization?: string }): Promise<FilterProxy>;
   };
-  return proxy.startFilterProxy(options);
+  return proxy.startFilterProxy({
+    ...options,
+    isDomainAllowed: async (domain) => (await options.isDomainAllowed(domain)) && (await resolvesPublic(domain)),
+  });
+}
+
+/** Destinations the filter proxy never reaches (0.18.38's own list, plus IPv4-mapped IPv6). */
+const NON_PUBLIC = (() => {
+  const list = new BlockList();
+  for (const [network, prefix] of [
+    ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16], ["172.16.0.0", 12],
+    ["192.0.0.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15], ["224.0.0.0", 4], ["240.0.0.0", 4],
+  ] as const) list.addSubnet(network, prefix, "ipv4");
+  for (const [network, prefix] of [["::", 128], ["::1", 128], ["fc00::", 7], ["fe80::", 10], ["ff00::", 8]] as const) list.addSubnet(network, prefix, "ipv6");
+  return list;
+})();
+
+/** Whether `address` (an IP literal) is a public destination. */
+export function isPublicAddress(address: string): boolean {
+  const bare = address.replace(/^\[|\]$/g, "");
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(bare)?.[1];
+  const plain = mapped ?? bare;
+  const family = isIP(plain);
+  if (family === 4) return !NON_PUBLIC.check(plain, "ipv4");
+  if (family === 6) return !NON_PUBLIC.check(plain, "ipv6");
+  return false;
+}
+
+/** Whether `host` is a public IP literal, or a name all of whose addresses are public. */
+async function resolvesPublic(host: string): Promise<boolean> {
+  const bare = host.replace(/^\[|\]$/g, "");
+  if (isIP(bare.replace(/^::ffff:/i, "")) || isIP(bare)) return isPublicAddress(bare);
+  try {
+    const addresses = await lookup(bare, { all: true, verbatim: true });
+    return addresses.length > 0 && addresses.every(({ address }) => isPublicAddress(address));
+  } catch {
+    return false;
+  }
 }
 
 function requireLandstrip(specifier: string): unknown {
@@ -94,14 +142,47 @@ export function landstripStatus(): LandstripStatus {
 function doctor(binary: string): LandstripStatus {
   if (!existsSync(binary)) return { available: false, error: `Landstrip binary not found at ${binary}` };
   const result = spawnSync(binary, ["doctor"], { encoding: "utf8", timeout: 10_000 });
-  const output = `${result.stdout ?? ""}`.trim();
+  const report = parseDoctorReport(`${result.stdout ?? ""}`);
+  if (!report) return { available: false, binary, error: `${result.stderr ?? ""}`.trim() || result.error?.message || "landstrip doctor failed" };
+  if (result.status === 0 && report.ok) return { available: true, binary, implementation: report.implementation };
+  return { available: false, binary, implementation: report.implementation, error: report.message ?? (`${result.stderr ?? ""}`.trim() || "landstrip doctor failed") };
+}
+
+export interface DoctorReport {
+  ok: boolean;
+  implementation?: string;
+  message?: string;
+}
+
+/**
+ * `landstrip doctor`'s last stdout line, in either shape it has had: up to 0.18.x a flat
+ * `{"ok":true,"platform":"macos","implementation":"seatbelt"}`; since 0.20 a Varlink reply,
+ * `{"parameters":{"ok":true,"platform":"macos",...}}` ended by a NUL byte, with `error` naming a failure and no
+ * `implementation`, which then comes from the platform (Seatbelt on macOS, Landlock on Linux,
+ * AppContainer on Windows; landstrip(1) "Platform limits"). The engine reads the same report
+ * (crates/engine/src/pi/permissions.rs `doctor`). Undefined when the line is not a JSON object.
+ */
+export function parseDoctorReport(stdout: string): DoctorReport | undefined {
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(output.split("\n").pop() ?? "{}") as { ok?: boolean; implementation?: string; message?: string };
-    if (result.status === 0 && parsed.ok) return { available: true, binary, implementation: parsed.implementation };
-    return { available: false, binary, error: parsed.message ?? (`${result.stderr ?? ""}`.trim() || "landstrip doctor failed") };
+    // A Varlink reply ends with a NUL byte.
+    parsed = JSON.parse(stdout.replaceAll("\0", "\n").trim().split("\n").pop() ?? "");
   } catch {
-    return { available: false, binary, error: `${result.stderr ?? ""}`.trim() || result.error?.message || "landstrip doctor failed" };
+    return undefined;
   }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+  const top = parsed as Record<string, unknown>;
+  const inner = top.parameters && typeof top.parameters === "object" && !Array.isArray(top.parameters) ? (top.parameters as Record<string, unknown>) : {};
+  const text = (value: unknown) => (typeof value === "string" && value.trim() ? value.trim() : undefined);
+  const failed = text(top.error);
+  const ok = !failed && (top.ok === true || inner.ok === true);
+  const platform = text(top.platform) ?? text(inner.platform);
+  const implementation =
+    text(top.implementation) ??
+    text(inner.implementation) ??
+    (platform === "macos" ? "seatbelt" : platform === "linux" ? "landlock" : platform === "windows" ? "appcontainer" : undefined);
+  const message = text(top.message) ?? text(inner.message) ?? text(inner.context) ?? failed;
+  return { ok, ...(implementation ? { implementation } : {}), ...(message ? { message } : {}) };
 }
 
 /** For tests. */

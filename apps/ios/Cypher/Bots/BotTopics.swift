@@ -17,9 +17,6 @@ enum TopicLimits {
     static let decisionTextMax = 300
     static let decisionWordsMax = 200
     static let defaultIdleMinutes = 360
-    /// How many of a topic's decisions a card lists before it counts the
-    /// rest (bot_topics.rs `TOPIC_CARD_DECISIONS`).
-    static let cardDecisions = 3
     /// Columns per line of a card's abstract on a wide card: 46 CJK
     /// characters, 92 Latin ones (bot_topics.rs `TOPIC_ABSTRACT_COLS`). Not
     /// a limit of the rule: a card passes the columns its own width holds
@@ -276,8 +273,7 @@ enum Topics {
 
     /// bot_topics.rs `topic_card_decisions`: the decisions a topic's card
     /// stands for — `segmentId`'s active ones, oldest first, ties by id. The
-    /// whole list, so the card shows the first `TopicLimits.cardDecisions`
-    /// and counts the rest from its length.
+    /// whole list: the open card lists every one, a resting card counts them.
     static func cardDecisions(
         _ decisions: [TopicDecision], of botId: String, segmentId: String
     ) -> [TopicDecision] {
@@ -333,14 +329,15 @@ func topicDecisionsLabel(_ count: Int) -> String {
 
 // bot_topics.rs' "quiet card" rules, pinned by workspace-topics-v1.json's
 // `cardDate`, `abstractCols`, `summaryAbstract`, `cardDetail` and
-// `cardDecisions`: a folded card rests on its title, one date, an abstract that ends at a sentence,
-// and the owner's decisions. Its size, its time range and its decision
-// count are forensics — they belong to the expanded card's detail line.
+// `cardDecisions`: a folded card rests on its title, one date, an abstract
+// that ends at a sentence, and one faint line counting the owner's decisions
+// (TopicPlain.swift). The decisions, the topic's size and its time range
+// belong to the expanded card.
 
 /// The private helpers of bot_topics.rs' `topic_summary_abstract`, over
 /// Unicode scalars rather than Swift `Character`s so that a column and a
 /// cut land exactly where the engine's `char` loop puts them.
-private enum TopicAbstract {
+enum TopicAbstract {
     /// `is_sentence_end`: a sentence ends here (ASCII and CJK both, the
     /// full-width full stop among them).
     static let sentenceEnds = Set(".!?。．！？；…".unicodeScalars)
@@ -427,7 +424,7 @@ func topicAbstractEndsSentence(_ text: String) -> Bool {
 /// Nothing here measures layout: `topicFittedAbstract` checks the result
 /// against the text as drawn, and the card still clamps under that.
 func topicSummaryAbstract(_ summary: String?, lines: Int, cols perLine: Int) -> (text: String, cut: Bool) {
-    let text = TopicAbstract.oneParagraph(summary ?? "")
+    let text = topicPlainParagraph(summary ?? "")
     if text.isEmpty { return ("", false) }
     let (product, overflow) = max(lines, 0).multipliedReportingOverflow(by: max(perLine, 0))
     let budget = overflow ? Int.max : product
@@ -634,17 +631,16 @@ struct TopicCardModel: Hashable, Identifiable, Sendable {
     var fallback: Bool { segment.summaryState == .fallback }
     /// How many decisions the topic stands for.
     var decisions: Int { decisionRows.count }
-    /// The ones the card lists at rest; the rest are counted as "+N more".
-    var shownDecisions: [TopicDecision] { Array(decisionRows.prefix(TopicLimits.cardDecisions)) }
-    var moreDecisions: Int { max(decisions - TopicLimits.cardDecisions, 0) }
-
-    /// The decisions the card lists and how many it only counts: at rest
-    /// the first three and the rest as "+N more"; open, every one of them
-    /// and nothing left to count. "+N more" is plain text — the open card
-    /// is where the rest are, so the card's one tap is the way to them.
-    func listedDecisions(expanded: Bool) -> (rows: [TopicDecision], more: Int) {
-        expanded ? (decisionRows, 0) : (shownDecisions, moreDecisions)
+    /// Whether the card's own text reads as Chinese (`topicTextIsChinese` of
+    /// its title, summary and decisions), which words its count line.
+    var chinese: Bool {
+        let all = ([title, segment.summary ?? ""] + decisionRows.map(\.shownText)).joined(separator: "\n")
+        return topicTextIsChinese(all)
     }
+    /// A resting card's last line: "5 decisions · open to read", "5 项决定 ·
+    /// 展开查看"; nil with no decisions (bot_topics.rs `topic_card_count_line`).
+    /// The decisions themselves are the open card's.
+    var countLine: String? { topicCardCountLine(decisions, chinese: chinese) }
 
     /// The summary as the resting card's abstract, on a card whose lines
     /// hold `cols` columns (`TopicLimits.abstractCols(width:fontPx:)`), and

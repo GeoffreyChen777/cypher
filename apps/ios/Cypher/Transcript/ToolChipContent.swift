@@ -38,20 +38,13 @@ extension RenderToolCall {
         case "glob": return string("pattern") ?? ""
         case "webFetch": return string("url") ?? ""
         case "webSearch": return string("query") ?? ""
-        case "todo":
-            guard let total = fields[Self.todoTotalField] as? Int64 else { return "" }
-            return "\(fields[Self.todoDoneField] as? Int64 ?? 0)/\(total) done"
+        case "todo": return TodoChip.text(items: fields["items"])
         default: return catalogueDetail(toolDisplay)
         }
     }
 
     /// The SF Symbol of the call's catalogue icon.
     var chipSymbol: String { ToolCatalogue.shared.icon(toolDisplay.icon).sfSymbol }
-
-    /// A todo call's item counts, read off its items when decoded
-    /// (SessionStore), for the "1/2 done" detail.
-    static let todoDoneField = "doneCount"
-    static let todoTotalField = "itemCount"
 
     /// The image a call read or wrote (Pi's `read` of a png, a screenshot
     /// saved to a file), which its row shows as a thumbnail. The transcript

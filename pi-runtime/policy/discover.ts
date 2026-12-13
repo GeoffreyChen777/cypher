@@ -16,9 +16,12 @@ import { spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync, mkdirSync, renameSync } from "node:fs";
 import type { Dirent } from "node:fs";
 import { readdir } from "node:fs/promises";
-import { delimiter, dirname, join, relative, sep } from "node:path";
+import { homedir } from "node:os";
+import { delimiter, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 import { globBase, globToRegExp, hasGlob } from "./glob.ts";
 import { expandPattern, isUnder, matchPatterns, compilePatterns } from "./paths.ts";
+import { PROTECTED_HOME_FOLDERS } from "./protected-home.ts";
 
 export interface SplitPatterns {
   /** Anywhere patterns without the leading `**` and `/`. */
@@ -107,12 +110,107 @@ export function resetRipgrepCache(): void {
   cachedRg = undefined;
 }
 
-const SKIP_IN_HOME = ["Library/Caches", ".Trash", "node_modules", ".npm", ".cache", ".cargo/registry", ".rustup", "go/pkg/mod", ".gradle/caches", ".pnpm-store"];
+/** Fetches ripgrep when none is found; resolves to its path, or undefined when it could not be had. */
+export type RipgrepFetch = () => Promise<string | undefined>;
+
+/**
+ * Pi's own tool fetch: `ensureTool("rg")` from Pi's tool manager (`dist/utils/tools-manager.js` in Pi's
+ * package dir, `PI_PACKAGE_DIR`), the one Pi's `grep` tool calls on first use. Its source (ripgrep's
+ * GitHub releases), its offline switch (`PI_OFFLINE`) and its install dir (`<agentDir>/bin`, where
+ * `findRipgrep` looks first) are Pi's. Undefined when the package dir has no such module.
+ */
+export function piRipgrepFetch(packageDir: string | undefined = process.env.PI_PACKAGE_DIR): RipgrepFetch | undefined {
+  if (!packageDir) return undefined;
+  const module = join(packageDir, "dist", "utils", "tools-manager.js");
+  if (!existsSync(module)) return undefined;
+  return async () => {
+    const { ensureTool } = (await import(pathToFileURL(module).href)) as {
+      ensureTool(tool: "rg", onStatus?: (status: { type: string; message: string }) => void): Promise<string | undefined>;
+    };
+    return ensureTool("rg", (status) => process.stderr.write(`cypher-permissions: ${status.message}\n`));
+  };
+}
+
+/** One fetch per agent dir and process: a failed one (offline) is not retried until the next process. */
+const ripgrepFetches = new Map<string, Promise<string | undefined>>();
+
+/**
+ * ripgrep for the sensitive-file discovery: the one `findRipgrep` finds, else `fetch`'s (once per
+ * process), waited for at most `waitMs`; past that the fetch goes on and a later call gets it. On a
+ * fresh agent dir with no ripgrep on PATH (an engine started by launchd) the first home index was
+ * built by the walk without ripgrep, where some listings block until its 60 s cap
+ * (docs/development/scan-and-todo-2.md).
+ */
+export async function ripgrepFor(agentDir: string, fetch: RipgrepFetch | undefined, waitMs: number): Promise<string | undefined> {
+  const found = findRipgrep(agentDir);
+  if (found || !fetch) return found;
+  let pending = ripgrepFetches.get(agentDir);
+  if (!pending) {
+    pending = fetch()
+      .catch(() => undefined)
+      .then((path) => {
+        resetRipgrepCache();
+        return findRipgrep(agentDir) ?? (path && isAbsolute(path) && existsSync(path) ? path : undefined);
+      });
+    ripgrepFetches.set(agentDir, pending);
+  }
+  if (waitMs <= 0) return undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const waited = new Promise<undefined>((resolve) => {
+    timer = setTimeout(resolve, waitMs);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([pending, waited]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** For testing. */
+export function resetRipgrepFetches(): void {
+  ripgrepFetches.clear();
+}
+
+/**
+ * What the home index leaves out besides the protected folders: caches, by directory name wherever
+ * it appears (`names`) or as one folder of the home directory (`folders`, relative to it).
+ */
+const HOME_CACHES = {
+  names: ["node_modules", ".npm", ".cache", ".rustup", ".pnpm-store"],
+  folders: ["Library/Caches", ".Trash", ".cargo/registry", "go/pkg/mod", ".gradle/caches"],
+} as const;
+
+/** The protected folders (`protected-home.ts`) of a home directory, as absolute paths. */
+export function protectedHomeDirs(home: string): string[] {
+  return PROTECTED_HOME_FOLDERS.map((row) => join(home, row.path));
+}
+
+/** How the home index is walked: the protected folders and the caches left out. */
+export function homeWalkSkips(home: string): { exclude: string[]; skipDirs: string[] } {
+  return { exclude: [...HOME_CACHES.names], skipDirs: [...protectedHomeDirs(home), ...HOME_CACHES.folders.map((folder) => join(home, folder))] };
+}
+
+/** A path as a literal ripgrep glob. */
+function globLiteral(path: string): string {
+  return path.replace(/[\\*?[\]{}!]/g, (char) => `\\${char}`);
+}
+
+/** A glob relative to `root` as ripgrep matches it whatever its working directory: `**<root>/<glob>`. */
+export function rootedGlob(root: string, glob: string): string {
+  const base = globLiteral(root.endsWith(sep) ? root.slice(0, -1) : root);
+  return `**${base}/${glob.startsWith("/") ? glob.slice(1) : glob}`;
+}
 
 export interface ListOptions {
   rg?: string;
-  /** Extra exclusion globs, e.g. caches when indexing the home directory. */
+  /** Directory names never walked into, wherever they appear (no `/`), e.g. `node_modules`. */
   exclude?: readonly string[];
+  /**
+   * Absolute directories never walked into, by either walk. Default: the home directory's
+   * protected folders (`protected-home.ts`), so no walk under it ever lists them.
+   */
+  skipDirs?: readonly string[];
   signal?: AbortSignal;
   timeoutMs?: number;
   /** For tests: how the walk without ripgrep lists one directory (default `fs/promises` readdir). */
@@ -123,11 +221,28 @@ export interface ListOptions {
 export async function listMatching(globs: readonly string[], roots: readonly string[], options: ListOptions): Promise<string[]> {
   const existing = roots.filter(exists);
   if (globs.length === 0 || existing.length === 0) return [];
-  if (!options.rg) return walkMatching(globs, existing, options);
-  const args = ["--files", "--hidden", "--no-ignore", "--no-messages", "--no-config", "--null"];
-  for (const glob of globs) args.push("--glob", glob);
+  // Only the skipped directories inside a walked root matter (and a root inside one is not walked).
+  const skipDirs = (options.skipDirs ?? protectedHomeDirs(homedir())).filter((dir) => existing.some((root) => isUnder(dir, root)));
+  const walked = existing.filter((root) => !skipDirs.some((dir) => isUnder(root, dir)));
+  if (walked.length === 0) return [];
+  if (!options.rg) return walkMatching(globs, walked, new Set(skipDirs), options);
+  // `--line-buffered`: each path reaches the pipe as it is found. Block-buffered (ripgrep's default on a
+  // pipe) a run that is stopped at the timeout, behind one listing that never returns (a consent prompt
+  // nobody answers, under launchd), lost every match it had: a launchd dev instance's first home index
+  // came back empty (docs/development/scan-and-todo-2.md). What was found is kept, as the walk keeps it.
+  const args = ["--files", "--hidden", "--no-ignore", "--no-messages", "--no-config", "--null", "--line-buffered"];
+  // ripgrep anchors a glob with a `/` to its working directory, not to the roots given to it (so a
+  // root-relative `Library/Caches` matched nothing), and an absolute one too unless it starts
+  // with `**`. So a glob with a `/` (relative to each root, as the walk without ripgrep reads it)
+  // goes in once per root, absolute behind `**`: a deferred `<base>/*/keys/**` matched nothing.
+  for (const glob of globs) {
+    if (!glob.includes("/")) args.push("--glob", glob);
+    else for (const root of walked) args.push("--glob", rootedGlob(root, glob));
+  }
   for (const glob of options.exclude ?? []) args.push("--glob", `!${glob}`);
-  args.push("--", ...existing);
+  // A matching directory is not even opened.
+  for (const dir of skipDirs) args.push("--glob", `!**${globLiteral(dir)}`);
+  args.push("--", ...walked);
   return new Promise((resolvePaths) => {
     const child = spawn(options.rg!, args, { stdio: ["ignore", "pipe", "ignore"] });
     const chunks: Buffer[] = [];
@@ -150,11 +265,20 @@ export async function listMatching(globs: readonly string[], roots: readonly str
  * `signal`: what was found so far). Asynchronous on purpose: a directory whose listing blocks in
  * the kernel (macOS privacy consent for ~/Library's protected folders, a stalled mount) must not
  * freeze the process. The synchronous walk it replaces froze the agy driver's event loop for
- * good on a fresh agent dir with no ripgrep (live agy-round4, docs/development/agy-round-4.md).
+ * good on a fresh agent dir with no ripgrep (live agy-round4, docs/development/scan-and-todo.md).
+ *
+ * Breadth-first, with WALK_PARALLEL listings in flight: one listing that blocks (a consent prompt
+ * nobody answers for Desktop or Documents) holds one slot until the timeout, not the walk, and
+ * the shallow places where keys live (~/.ssh, ~/.aws, a project's .env) come first. Depth-first
+ * and one listing at a time, a launchd-run dev instance's home index came back empty: the walk
+ * waited out its timeout on one folder before reaching ~/.ssh (docs/development/scan-and-todo.md).
  */
-async function walkMatching(globs: readonly string[], roots: readonly string[], options: ListOptions): Promise<string[]> {
+const WALK_PARALLEL = 8;
+
+async function walkMatching(globs: readonly string[], roots: readonly string[], skipDirs: ReadonlySet<string>, options: ListOptions): Promise<string[]> {
   const matchers = globs.map((glob) => globToRegExp(glob.includes("/") ? `/${glob}` : `/**/${glob}`));
-  const skips = (options.exclude ?? []).map((glob) => globToRegExp(`/${glob}`));
+  // As ripgrep reads an exclusion without `/`: that name wherever it appears.
+  const skips = (options.exclude ?? []).map((glob) => globToRegExp(glob.includes("/") ? `/${glob}` : `/**/${glob}`));
   const list = options.readdir ?? ((dir: string) => readdir(dir, { withFileTypes: true }));
   const found: string[] = [];
   let budget = 200_000;
@@ -167,29 +291,54 @@ async function walkMatching(globs: readonly string[], roots: readonly string[], 
     if (options.signal?.aborted) onAbort();
     else options.signal?.addEventListener("abort", onAbort, { once: true });
   });
-  try {
-    for (const root of roots) {
-      const stack = [root];
-      while (stack.length > 0 && budget > 0) {
-        const dir = stack.pop()!;
-        let entries: Dirent[] | typeof STOP;
-        try {
-          entries = await Promise.race([list(dir), stopped]);
-        } catch {
-          continue;
-        }
-        if (entries === STOP) return found;
-        for (const entry of entries) {
-          if (--budget <= 0) break;
-          const path = join(dir, entry.name);
-          const rel = `/${relative(root, path)}`;
-          if (skips.some((skip) => skip.test(rel))) continue;
-          if (entry.isDirectory()) stack.push(path);
-          else if (matchers.some((matcher) => matcher.test(rel))) found.push(path);
-        }
+  const queue = roots.map((root) => ({ dir: root, root }));
+  let head = 0;
+  let inFlight = 0;
+  let done = false;
+  let waiting: (() => void)[] = [];
+  const wake = () => {
+    const all = waiting;
+    waiting = [];
+    for (const resolve of all) resolve();
+  };
+  void stopped.then(() => {
+    done = true;
+    wake();
+  });
+  const worker = async () => {
+    while (!done && budget > 0) {
+      if (head >= queue.length) {
+        if (inFlight === 0) break;
+        await new Promise<void>((resolve) => waiting.push(resolve));
+        continue;
       }
+      const { dir, root } = queue[head++];
+      inFlight++;
+      let entries: Dirent[] | typeof STOP;
+      try {
+        entries = await Promise.race([list(dir), stopped]);
+      } catch {
+        entries = [];
+      } finally {
+        inFlight--;
+      }
+      if (entries === STOP) break;
+      for (const entry of entries) {
+        if (--budget <= 0) break;
+        const path = join(dir, entry.name);
+        const rel = `/${relative(root, path)}`;
+        if (skipDirs.has(path) || skips.some((skip) => skip.test(rel))) continue;
+        if (entry.isDirectory()) queue.push({ dir: path, root });
+        else if (matchers.some((matcher) => matcher.test(rel))) found.push(path);
+      }
+      wake();
     }
-    return found;
+    done = done || (head >= queue.length && inFlight === 0) || budget <= 0;
+    wake();
+  };
+  try {
+    await Promise.all(Array.from({ length: WALK_PARALLEL }, worker));
+    return [...found];
   } finally {
     if (timer) clearTimeout(timer);
     if (onAbort) options.signal?.removeEventListener("abort", onAbort);
@@ -264,7 +413,7 @@ export class HomeIndexCache {
 
   refresh(key: string, globs: readonly string[], rg: string | undefined): Promise<void> {
     this.refreshing ??= (async () => {
-      const files = await listMatching(globs, [this.home], { rg, exclude: SKIP_IN_HOME, timeoutMs: 60_000 });
+      const files = await listMatching(globs, [this.home], { rg, ...homeWalkSkips(this.home), timeoutMs: 60_000 });
       const index: HomeIndex = { createdAt: Date.now(), key, files };
       try {
         mkdirSync(dirname(this.file), { recursive: true });

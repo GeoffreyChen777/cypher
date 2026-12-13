@@ -23,12 +23,12 @@ import workflow_policy
 
 # This Runtime's dependencies that are not Pi packages (their package.json has no
 # `pi` object), as `npm ci` installs them: Pi and its libraries, the Landstrip
-# sandbox runner, the Claude driver's Agent SDK and zod. The fixture archives
+# sandbox runner and its Node API (the filter proxy), the Claude driver's Agent SDK and zod. The fixture archives
 # install every other dependency with a `pi` manifest.
 NOT_PI_PACKAGES = {
     "@anthropic-ai/claude-agent-sdk", "zod", "@earendil-works/pi-ai",
     "@earendil-works/pi-codemode", "@earendil-works/pi-coding-agent",
-    "@earendil-works/pi-tui", "@landstrip/landstrip",
+    "@earendil-works/pi-tui", "@landstrip/landstrip", "@landstrip/landstrip-api",
 }
 # Packages Runtimes up to 1.5.2.6 bundled, deleted by the runtime refactor.
 REMOVED_PACKAGES = ("pi-claude-bridge", "pi-web-search-claude-bridge", "pi-agent-squad",
@@ -275,7 +275,7 @@ class Validation(Fixture):
     def test_a_library_listed_as_a_plugin_or_a_missing_plugin_is_refused(self):
         dependencies = json.loads(self.spec.read_text())["dependencies"]
         for plugins in (dict(self.plugins, zod=dependencies["zod"]),
-                        dict(self.plugins, **{"@anthropic-ai/claude-agent-sdk": "0.3.321"}),
+                        dict(self.plugins, **{"@anthropic-ai/claude-agent-sdk": dependencies["@anthropic-ai/claude-agent-sdk"]}),
                         {k: v for k, v in self.plugins.items() if k != "pi-web-search"}):
             self.build_runtime(plugins=plugins)
             with self.assertRaisesRegex(release.ReleaseError, "pinned package spec"):

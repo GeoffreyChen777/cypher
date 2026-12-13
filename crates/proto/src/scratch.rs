@@ -29,7 +29,9 @@ pub fn scratch_dir(temp: &Path, chat_id: &str) -> PathBuf {
 
 /// The chat id a scratch cwd was minted for, when `cwd` has the scratch
 /// shape (`…/cypher-scratch/<chat id>`, any temp root). `None` otherwise.
-pub(crate) fn scratch_chat_id(cwd: &str) -> Option<&str> {
+/// The same rule on every side: protocol/vectors/scratch-folder-v1.json
+/// (pi-runtime/policy/scratch.ts, iOS `Chat.scratchChatId`).
+pub fn scratch_chat_id(cwd: &str) -> Option<&str> {
     let cwd = cwd.trim_end_matches(['/', '\\']);
     let (parent, id) = cwd.rsplit_once('/')?;
     let (_, root) = parent.rsplit_once('/')?;
@@ -80,5 +82,21 @@ mod tests {
         assert!(valid_scratch_chat_id(
             "5bf43542-a012-452c-b663-35305054272f"
         ));
+    }
+
+    /// The shared table: the policy and the iOS app read scratch folders by
+    /// the same rows.
+    #[test]
+    fn the_shared_scratch_folder_vectors_read_the_same_here() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../protocol/vectors/scratch-folder-v1.json"
+        ))
+        .expect("scratch-folder-v1.json");
+        let cases = vectors["cases"].as_array().expect("cases");
+        assert!(cases.len() >= 10);
+        for case in cases {
+            let path = case["path"].as_str().expect("path");
+            assert_eq!(scratch_chat_id(path), case["chatId"].as_str(), "{path:?}");
+        }
     }
 }

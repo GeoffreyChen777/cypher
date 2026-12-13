@@ -938,6 +938,11 @@ impl RpcService for EngineRpc {
                 let p: DeleteScratchDirParams = parse_params(params)?;
                 let removed = crate::session::scratch::delete(&p.chat_id, &p.path)
                     .map_err(RpcError::Failed)?;
+                // The folder's lasting rules ("Always in this chat") and the
+                // chat's permission files go when its row's tombstone reaches
+                // this host (pi/forget.rs), not here: this call is sent only
+                // for Quick chats, and not at all for a chat deleted while
+                // its host was away.
                 RpcReply::value(&serde_json::json!({ "ok": true, "removed": removed }))
             }
             methods::OPEN_TERMINAL => terminals::open_terminal(self, params),

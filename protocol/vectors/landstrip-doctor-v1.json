@@ -1,0 +1,45 @@
+{
+  "about": "`landstrip doctor`'s last stdout line and what Cypher reads from it: whether the OS sandbox works (`ok`), the label Settings shows (`implementation`) and why not (`message`). Up to Landstrip 0.18.x the report is flat; since 0.20 it is a Varlink reply ending with a NUL byte (`parameters`, and `error` on failure) without `implementation`, which then comes from the platform (landstrip(1) 'Platform limits'). Read by pi-runtime/policy/sandbox.ts parseDoctorReport and crates/engine/src/pi/permissions.rs doctor_report; a case with `report: null` is no report (not a JSON object).",
+  "cases": [
+    {
+      "name": "0.18.38 on macOS",
+      "stdout": "{\"ok\":true,\"platform\":\"macos\",\"implementation\":\"seatbelt\"}\n",
+      "report": { "ok": true, "implementation": "seatbelt" }
+    },
+    {
+      "name": "0.18 failure with its message",
+      "stdout": "{\"ok\":false,\"platform\":\"linux\",\"implementation\":\"landlock\",\"message\":\"Landlock ABI too old\"}",
+      "report": { "ok": false, "implementation": "landlock", "message": "Landlock ABI too old" }
+    },
+    {
+      "name": "0.23.1 on macOS, verbatim",
+      "stdout": "{\"parameters\":{\"available\":{\"filesystemTiers\":[\"allowWrite\",\"denyWrite\",\"allowRead\",\"denyRead\",\"denyReadAlways\",\"denyWriteAlways\"],\"networkMediation\":true,\"processIsolation\":false,\"unixSocketFiltering\":true},\"ok\":true,\"platform\":\"macos\",\"supported\":{\"filesystemTiers\":[\"allowWrite\",\"denyWrite\",\"allowRead\",\"denyRead\",\"denyReadAlways\",\"denyWriteAlways\"],\"networkMediation\":true,\"processIsolation\":false,\"unixSocketFiltering\":true}}}\u0000",
+      "report": { "ok": true, "implementation": "seatbelt" }
+    },
+    {
+      "name": "a Varlink report that is not ok, with a message",
+      "stdout": "{\"parameters\":{\"ok\":false,\"platform\":\"linux\",\"message\":\"needs user namespaces\"}}",
+      "report": { "ok": false, "implementation": "landlock", "message": "needs user namespaces" }
+    },
+    {
+      "name": "a Varlink error reply is never ok",
+      "stdout": "{\"error\":\"org.landstrip.PlatformUnsupported\",\"parameters\":{\"ok\":true}}",
+      "report": { "ok": false, "message": "org.landstrip.PlatformUnsupported" }
+    },
+    {
+      "name": "a Windows report",
+      "stdout": "{\"parameters\":{\"ok\":true,\"platform\":\"windows\"}}",
+      "report": { "ok": true, "implementation": "appcontainer" }
+    },
+    {
+      "name": "no ok at all",
+      "stdout": "{\"platform\":\"macos\"}",
+      "report": { "ok": false, "implementation": "seatbelt" }
+    },
+    {
+      "name": "the text report a terminal gets",
+      "stdout": "landstrip doctor: ok\nplatform: macos",
+      "report": null
+    }
+  ]
+}

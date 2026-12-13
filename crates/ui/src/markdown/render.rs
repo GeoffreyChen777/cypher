@@ -119,6 +119,14 @@ pub struct RenderOptions {
     /// ([`super::justified`]). Only where nothing needs the ordinary text
     /// layout: no selection, veil, formulas or file chips.
     pub justify: bool,
+    /// One quiet, neutral tone for the whole tree, for markdown that sits
+    /// inside other chrome (a topic card): every run in the theme's
+    /// secondary ink, headings included; list numbers, bullets and the
+    /// quote rail in faint neutral ink; links, inline code and fences with
+    /// no chat colour override and no syntax or diff colour. Layout is the
+    /// same as without it. Applied by [`render_tree`]; a surface keeps one
+    /// value per row key (the flatten cache doesn't key on it).
+    pub muted: bool,
 }
 
 /// A link click's destination, offered to the surface: `true` when handled.
@@ -207,8 +215,25 @@ impl RenderOptions {
             file_previews: None,
             live: false,
             justify: false,
+            muted: false,
         }
     }
+}
+
+/// The theme a [`RenderOptions::muted`] tree is drawn with: the body ink is
+/// the secondary ink, and every chat colour override a run or a fence would
+/// otherwise take (links, inline code, fenced code) is dropped, so each of
+/// them falls back to that ink and the neutral washes. Markers and the quote
+/// rail are decided in [`render_block`] (they name the accent directly).
+pub fn muted_theme(theme: &Theme) -> Theme {
+    let mut muted = theme.clone();
+    muted.text = theme.text_muted;
+    muted.markdown_link = None;
+    muted.inline_code_text = None;
+    muted.inline_code_background = None;
+    muted.code_block_background = None;
+    muted.code_block_text = Some(theme.text_muted);
+    muted
 }
 
 /// Cross-frame cache of flatten results, keyed by
@@ -310,12 +335,20 @@ pub fn render_tree(
     window: &Window,
     highlight: &dyn Fn(usize) -> Option<std::sync::Arc<HighlightedDocument>>,
 ) -> AnyElement {
+    let muted;
+    let theme = if opts.muted {
+        muted = muted_theme(theme);
+        &muted
+    } else {
+        theme
+    };
     div()
         .flex()
         .flex_col()
         .gap(px(theme.markdown.block_gap))
         .children(tree.blocks.iter().enumerate().map(|(ix, top)| {
-            let document = highlight(ix);
+            // Muted: code reads in one ink, no syntax colours.
+            let document = (!opts.muted).then(|| highlight(ix)).flatten();
             render_block(
                 &top.block,
                 BlockCtx::top(ix, opts, theme),
@@ -373,6 +406,10 @@ pub fn render_block(
             let line = line * theme.markdown.body_line_height / MD_LINE_HEIGHT;
             text_element(runs, size, line, true, ctx, window)
         }
+        // Muted: a diagram or a diff fence is its source, in one ink.
+        Block::CodeBlock { language, code, .. } if ctx.opts.muted => {
+            render_code_block(language.as_deref(), code, ctx, None)
+        }
         Block::CodeBlock {
             language,
             code,
@@ -396,12 +433,18 @@ pub fn render_block(
             patch,
         } => super::artifact::render_card(*kind, title.as_deref(), code, *closed, *patch, ctx),
         Block::BlockQuote { children } => {
+            // Muted: a neutral rail and no wash behind it.
+            let (rail, wash) = if ctx.opts.muted {
+                (theme.border, gpui::transparent_black())
+            } else {
+                (theme.accent.opacity(0.6), theme.accent.opacity(0.05))
+            };
             div()
                 // Accent-tinted quote: indigo rail + a whisper of the same hue
                 // behind it (the inline-code treatment, dialed down).
                 .border_l_2()
-                .border_color(theme.accent.opacity(0.6))
-                .bg(theme.accent.opacity(0.05))
+                .border_color(rail)
+                .bg(wash)
                 .rounded_tr(px(6.0))
                 .rounded_br(px(6.0))
                 .pl(px(12.0))
@@ -426,14 +469,15 @@ pub fn render_block(
             .children(items.iter().enumerate().map(|(item_ix, item)| {
                 // Accent markers (the inline-code hue): ordered numbers as
                 // tinted text, unordered as a REAL 5px disc — the glyph "•"
-                // reads too small at 14px.
+                // reads too small at 14px. Muted: neutral faint ink.
+                let marker_color = list_marker_color(theme, ctx.opts.muted);
                 let marker: gpui::AnyElement = match ordered_start {
                     Some(start) => div()
                         .flex_none()
                         .min_w(px(18.0))
                         .text_size(px(theme.markdown.body_size))
                         .line_height(px(theme.markdown.body_line_height))
-                        .text_color(theme.accent.opacity(0.85))
+                        .text_color(marker_color)
                         .child(SharedString::from(format!("{}.", start + item_ix as u64)))
                         .into_any_element(),
                     None => div()
@@ -449,7 +493,7 @@ pub fn render_block(
                                 .w(px(5.0))
                                 .h(px(5.0))
                                 .rounded_full()
-                                .bg(theme.accent.opacity(0.85)),
+                                .bg(marker_color),
                         )
                         .into_any_element(),
                 };
@@ -483,6 +527,16 @@ pub fn render_block(
             .w_full()
             .bg(theme.border)
             .into_any_element(),
+    }
+}
+
+/// A list's numbers and bullets: the accent, or neutral faint ink in a
+/// [`RenderOptions::muted`] tree.
+pub(crate) fn list_marker_color(theme: &Theme, muted: bool) -> Hsla {
+    if muted {
+        theme.text_faint
+    } else {
+        theme.accent.opacity(0.85)
     }
 }
 

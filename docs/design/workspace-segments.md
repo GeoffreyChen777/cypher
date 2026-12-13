@@ -543,13 +543,23 @@ current topic's first message reaches the newest card first. The cards come from
 
 - **Folded card** (the quiet card, `cypher_proto::bot_topics`): one date (`topic_card_date`)
   in secondary ink beside the title (`Topic N` until a summary exists), two lines of the
-  summary that end at a sentence (`topic_summary_abstract`), then the topic's decisions
-  themselves — a neutral mark and the sentence each, the first `TOPIC_CARD_DECISIONS` of
-  them and "+N more". A card whose pass is running says "Summarizing…" in secondary ink.
-  Its size, time range and decision count (`topic_card_detail`) belong to the expanded
-  card alone, which a tap/click opens in place: the whole summary, each decision's
-  verbatim words, and that line last. **Open** and, on a fallback summary, "Summarize
-  again" show on hover (desktop) / in the card's menu (iOS).
+  summary that end at a sentence (`topic_summary_abstract`), then — when the topic holds
+  decisions — one faint line that counts them (`topic_card_count_line`, en/zh). A card
+  whose pass is running says "Summarizing…" in secondary ink. The summary, the decisions
+  and the owner's words are markdown. The resting abstract, the decisions and the words are
+  drawn as plain text (`topic_plain_paragraph`, which also drops the spaces that only set a
+  removed code span, link or emphasis apart from CJK text); the expanded card draws the
+  whole summary as markdown with each client's transcript renderer, in its muted tone (the
+  card's size and secondary ink, neutral list markers, no accent, link or syntax colour;
+  desktop `RenderOptions::muted`, iOS `MarkdownTone.card`). The decisions, the
+  size and time range (`topic_card_detail`) belong to the expanded card alone, which a
+  tap/click opens in place: the whole summary, every decision with its verbatim words,
+  and that line last. **Open** and, on a fallback summary, "Summarize again" show on hover
+  or keyboard focus (on the card or on one of them; Tab walks card → actions → next card,
+  Shift-Tab the same way back)
+  as an overlay that takes no part in layout: the title always spans the whole row, and
+  under the shown actions its end fades out (desktop) / as icon buttons that are always
+  there (iOS).
 - **The abstract's budget is the card's own width.** `topic_summary_abstract(summary,
   lines, cols)` takes the columns one line of *that* card holds, so the rule cuts the text
   once and the client's clamp never has to cut it again (a phone handed a wide card's 92

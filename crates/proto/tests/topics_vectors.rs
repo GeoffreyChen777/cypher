@@ -445,18 +445,76 @@ fn quiet_card_matches() {
         );
         let ids: Vec<&str> = got.iter().map(|d| d.id.as_str()).collect();
         assert_eq!(json!(ids), case["expect"], "{name}");
-        // The card lists the first three and counts the rest itself.
-        let shown: Vec<&str> = ids
-            .iter()
-            .take(cypher_proto::TOPIC_CARD_DECISIONS)
-            .copied()
-            .collect();
-        assert_eq!(json!(shown), case["shown"], "{name}: shown");
-        assert_eq!(
-            json!(ids.len() - shown.len()),
-            case["rest"],
-            "{name}: the rest"
+    }
+    // Markdown as card text: the lines an expanded card shows, and the
+    // paragraph an abstract, a decision and the owner's words are drawn as.
+    let plain = cases("plainText");
+    assert!(plain.len() >= 15, "{}", plain.len());
+    for case in plain {
+        let name = case["name"].as_str().unwrap();
+        let markdown = case["markdown"].as_str().unwrap();
+        let text = cypher_proto::topic_plain_text(markdown);
+        assert_eq!(text, case["text"].as_str().unwrap(), "{name}: text");
+        let paragraph = cypher_proto::topic_plain_paragraph(markdown);
+        assert_eq!(paragraph, case["paragraph"].as_str().unwrap(), "{name}");
+        // Flattening twice changes nothing more where no mark is left.
+        if !paragraph.contains(['*', '_', '`', '~', '[', '#', '|', '>']) {
+            assert_eq!(
+                cypher_proto::topic_plain_paragraph(&paragraph),
+                paragraph,
+                "{name}: twice"
+            );
+        }
+    }
+    for case in cases("cardLanguage") {
+        let name = case["name"].as_str().unwrap();
+        let got = cypher_proto::topic_text_is_chinese(case["text"].as_str().unwrap());
+        assert_eq!(json!(got), case["expect"], "{name}");
+    }
+    for case in cases("countLine") {
+        let got = cypher_proto::topic_card_count_line(
+            case["decisions"].as_u64().unwrap() as usize,
+            case["chinese"].as_bool().unwrap(),
         );
+        assert_eq!(json!(got), case["expect"], "{case}");
+    }
+    // The whole resting shape, and the expanded card's decisions.
+    let resting = cases("restingCard");
+    let counts: Vec<usize> = resting
+        .iter()
+        .map(|case| case["decisions"].as_array().unwrap().len())
+        .collect();
+    assert!(counts.contains(&0) && counts.contains(&1) && counts.iter().any(|n| *n > 3));
+    for case in resting {
+        let name = case["name"].as_str().unwrap();
+        let summary = case["summary"].as_str().unwrap();
+        let decisions = case["decisions"].as_array().unwrap();
+        let expect = &case["expect"];
+        let cols = case["cols"].as_u64().unwrap() as usize;
+        let (text, _) = cypher_proto::topic_summary_abstract(summary, 2, cols);
+        assert_eq!(json!(text), expect["abstract"], "{name}: abstract");
+        for mark in ["**", "`", "###"] {
+            assert!(!text.contains(mark), "{name}: {mark} in the abstract");
+        }
+        let mut all = format!("{}\n{summary}", case["title"].as_str().unwrap());
+        for d in decisions {
+            all.push('\n');
+            all.push_str(d["text"].as_str().unwrap());
+        }
+        let chinese = cypher_proto::topic_text_is_chinese(&all);
+        assert_eq!(json!(chinese), expect["chinese"], "{name}: language");
+        let line = cypher_proto::topic_card_count_line(decisions.len(), chinese);
+        assert_eq!(json!(line), expect["countLine"], "{name}: count line");
+        let shown: Vec<serde_json::Value> = decisions
+            .iter()
+            .map(|d| {
+                json!({
+                    "text": cypher_proto::topic_plain_paragraph(d["text"].as_str().unwrap()),
+                    "words": cypher_proto::topic_plain_paragraph(d["words"].as_str().unwrap()),
+                })
+            })
+            .collect();
+        assert_eq!(json!(shown), expect["decisions"], "{name}: decisions");
     }
 }
 

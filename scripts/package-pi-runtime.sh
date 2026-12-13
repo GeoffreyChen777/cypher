@@ -308,6 +308,10 @@ CYPHER_PI_RUNTIME_STAGE="$STAGE" \
 # the sandbox, the grep and apply_patch hooks and the approval dialogs.
 CYPHER_PI_RUNTIME_STAGE="$STAGE" CYPHER_STAGED_SCRATCH="$OUT_DIR" \
   "$STAGE/bin/node" --test "$SPEC/extensions/cypher-permissions.staged.test.mjs"
+# The filtered network's proxy (@landstrip/landstrip-api) never reaches a private or
+# loopback destination, even for an approved host (policy/sandbox.ts).
+CYPHER_PI_RUNTIME_STAGE="$STAGE" \
+  "$STAGE/bin/node" --test "$SPEC/extensions/cypher-permissions-proxy.staged.test.mjs"
 # What Pi receives from Cypher's tool extensions is byte-identical to before the
 # shared tool module (fixtures/pi-registrations-4e75fcf9.json).
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
@@ -322,8 +326,9 @@ CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/tools/policy-calls.staged.test.mjs"
 # The Claude driver: its mapper against agent-events-v1.json and tool-kinds-v1.json,
 # the driver against a fake query(), and the staged driver (ready from the bundle
-# alone, the real SDK adapter over every tool the Claude runtime offers).
-"$STAGE/bin/node" --test "$SPEC/claude-driver/mapper.test.mjs" "$SPEC/claude-driver/driver.test.mjs"
+# alone, the real SDK adapter over every tool the Claude runtime offers), and the
+# Artifacts tools' table against the server recorded signed in on the bundled CLI.
+"$STAGE/bin/node" --test "$SPEC/claude-driver/mapper.test.mjs" "$SPEC/claude-driver/driver.test.mjs" "$SPEC/claude-driver/artifacts.test.mjs"
 # The Antigravity driver: its mapper against agy-acp-v1.json and tool-kinds-v1.json, the driver
 # against a fake `agy acp` running the real plugin gate and bridges (fail-closed cases included),
 # and the staged driver (ready, listModels against the fake, from the bundle alone).
@@ -335,6 +340,9 @@ CYPHER_PI_RUNTIME_STAGE="$STAGE" \
 "$STAGE/bin/node" --test "$SPEC/claude-driver/subagents.test.mjs"
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/claude-driver/driver.staged.test.mjs"
+# The bundled SDK is the one the Artifacts tools were recorded on, and still has the driver's built-ins.
+CYPHER_PI_RUNTIME_STAGE="$STAGE" \
+  "$STAGE/bin/node" --test "$SPEC/claude-driver/artifacts.staged.test.mjs"
 # Translation and Fast mode on a Claude chat (§7.1): the driver against a fake query(),
 # then the translation model through the staged Pi's model runtime (models.json + auth.json
 # against a local gateway; a NewAPI gateway saved through the provider helper).
