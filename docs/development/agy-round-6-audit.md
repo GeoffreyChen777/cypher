@@ -125,3 +125,93 @@ should reword those two lines. This report itself passes the checker.
   `launchctl bootout gui/501/dev.cypher.agy-round6` and `launchctl bootstrap gui/501 target/agy-round6/dev.cypher.agy-round6.plist`.
   The plist PATH has a no-op `cargo` shim, so build first with `target/agy-round6/build-app.sh`.
 - iOS simulator: `agy-round6-audit`, UDID `DA0A00D4-4F9C-47AA-A13A-BAAF5A5100DF` (iPhone 17, iOS 27.2), booted, no app installed yet.
+
+## Fixes — engine, desktop, iOS (step 3b)
+
+Session model: `PI_MODEL=claude-opus-5-5`. Branch `cypher/agy-round-6`, from `51a1d78a`, commit only. Step 3a's
+`pi-runtime/**` files were never staged or touched here; every commit names its paths.
+
+| id | commit | test(s) | fail-before | status |
+|---|---|---|---|---|
+| A4 | `292f59b1` | cypher-doc `parts::tests::a_done_error_repeating_the_last_error_part_is_one_card`, `a_done_error_with_new_text_still_lands` | run against the old `parts.rs`: the first test FAILED (two Error parts), passes after | fixed in the fold (`crates/doc/src/parts.rs`): a `Done{error}` whose text equals the segment's last Error part adds nothing. iOS has no event fold: it renders the doc's parts, so this one fix covers both clients. |
+| A21a | `9a709e57`, test headers `e8bad409` | new shared vector `protocol/vectors/tool-summary-v1.json` (outcome rows `countsKind`/`held`/`blockedFirst` + cases): cypher-proto `tool_summary_vectors`, cypher-ui `tool_summary_vectors_on_the_desktop_header`, iOS `ToolSummaryTests` | the existing tests `held_calls_are_counted_apart_from_failures…` (desktop) and `PermissionRowsTests` (iOS) pinned the old line "Ran 2 commands · 1 blocked · 1 denied" and failed on the new rule until updated to "Ran 1 command · 1 blocked · 1 denied". The new vector tests were not run against the old code. | fixed on both clients by one table: a denied call counts only under "denied"; held calls are not failures; `{n} tools` only when nothing else is said. |
+| A14c | same as A21a | vector case "blocked, then escalated, keeps the refusal"; desktop `a_blocked_command_and_its_escalated_retry…`, iOS `PermissionRowsTests` | those two existing tests pinned "Ran 2 commands · 1 outside the sandbox" (no trace of the refusal) and failed until updated | fixed: a row that folded a blocked sandboxed attempt (`blocked_first`) also counts under "blocked": "Ran 2 commands · 1 outside the sandbox · 1 blocked". |
+| A14b | `9a709e57` | cypher-ui `subagents::tests::trigger_label_priorities` (new "1 subagent" assertion), iOS `SubagentsTests.testTheSettledCountAgreesInNumber` | not run against the old code (old code was `format!("{} subagents")`, read) | fixed through the tool catalogue's `subagent` group words (`one`/`many`, tool-display-v1.json): proto `group_count`, iOS `ToolCatalogue.count`. |
+| A14a | `e8bad409` | vector `background` cases: cypher-proto `background_launch_vectors`, cypher-ui `transcript::tests::tool_rows_show_name_parameter_and_status` (its `background`/`foreground` asserts), iOS `ToolSummaryTests.testBackgroundLaunchesReadAsStarted` | new state, no old behaviour to fail | **client side done, agy not yet covered**: a returned call whose row keeps the bool `async` and carries it true reads "Started" (neutral words, no check) on both clients; Pi `subagent {async:true}` and Claude `Task {run_in_background:true}` now show it. An agy `invoke_subagent` that runs in the background by default (`agy-driver/subagents.ts` `backgroundByDefault`) carries no `async` in its input, so its chip still shows ✓. **Needs driver (3a or next step):** write the effective `async: true` into the call's input when the driver backgrounds it. |
+| A15 | `9a709e57` | none (a gpui style; no unit test can see the cut) | not shown | fixed by aligning the desktop with its twin: the desktop chip cut its detail at the end, iOS already cut it in the middle (`truncationMode(.middle)`); the desktop now uses `text_ellipsis_middle`, so a long absolute path keeps its file name. No relativising (see "brief" below). **Step 4: look at an agy Read chip on desktop.** |
+| A16a | `2ec56678` | cypher-ui `pickers::tests::browsing_a_rail_tab_leaves_the_drafts_pick` | run before the fix: FAILED ("browsing kept Pi"), passes after | fixed: in a draft, a rail tab only loads its runtime's list (`ensure_models`); a row pick (`activate_model_index`) moves the draft. iOS checked: its rail only sets `pickedProvider`, the selection changes on a row pick only; no change needed. |
+| A16c | `3d51a0c1` | cypher-harness `tests/agy.rs` (fake-agy probe row; the recorded `session/new` tier row) | expectations changed from "Antigravity · free-tier" | partly: a row's subtitle names the tier only by agy's own name ("Antigravity · Antigravity Starter Quota"), never the id (`g1-ultra-tier`); with no name, just "Antigravity". Showing it **once in a group header** needs group metadata `ListModels` doesn't carry: not done, listed below. |
+| A5 | `2ec56678` (desktop), `3955d888` (iOS) | cypher-ui `browsing_a_rail_tab_leaves_the_drafts_pick` (the `agy_send_blocker` asserts the composer gates on), iOS `ComposerSendGateTests` | not shown (the gate is new) | fixed: desktop `send_blocked` returns true while `agy_send_blocker` holds (button dim, Enter a no-op); iOS `ComposerView.sendAllowed(… runtimeBlocked:)`. The one click to turn it on already exists on both clients ("Open Permissions" on the control line); no new toggle. |
+| A17 | `2ec56678`, clippy `8c16d983` | cypher-ui `settings::antigravity::tests::the_block_keeps_the_last_account_and_a_permission_control_row` | not shown | fixed: Agents subtitle "Manage the runtimes this device runs chats on."; system prompt "added to every chat on this device" (Claude's driver appends it too, not only Pi and agy); a permission-control row is always present in the Antigravity block ("On · Cypher decides every Antigravity tool call" when on, the existing line plus Open Permissions otherwise); a revisit shows the last probed account state per device (this process only) while the probe re-checks, never "Not checked". |
+| A8 | `acbb9603`, lint `e3cc4627` | iOS `AntigravitySettingsTests` (same cases as the desktop's `the_hosts_status_reads_as_three_lines`) | new page | done, read only: avatar menu → Antigravity opens a device page from `GetAntigravityStatus`: on/off, App (version · path or how to install), Cypher plugin, Account (with a "Check sign-in" probe), Permission control, and the sign-in hint (`agy …` to run on the computer, or Sign in in its Settings → Agents). The wording is a Swift twin of `settings/antigravity.rs` checked by the same cases, not a shared vector (no time). **Step 4: open it on the simulator.** |
+| A13 | `32fafe7b` | cypher-engine `session::titles::tests::an_agy_title_without_a_served_model_stops_and_says_so`; cypher-ui `settings::titles::tests::the_row_says_when_agy_titles_find_no_model` | not run against the old code (the field is new); the old code ran 3 attempts with 250 + 1000 ms sleeps, which the test's elapsed bound would refuse | done, reversible part only: the refusal is tried once (it can't change until a model is set), the host keeps `agyUnserved` (memory only, never saved, cleared when a model is chosen) and returns it with `GetTitleModelSettings`; desktop Settings → Titles says "Antigravity chats keep their first message as the title: no model serves their titles until you choose one here." iOS has no title-model setting, so no iOS hint. Routing unchanged. |
+| A20 | — | — | not reproduced | **not fixed.** Code read only: a freshly focused tab's transcript arms the own-send hold (`OwnTurnAnchor`, `crates/ui/src/transcript/scroll.rs` `size_own_turn_reservation`/`hold_own_turn`), and a pending card raises `bottom_clearance` (`set_bottom_clearance` re-kicks the hold). The runway is sized from `usable` (viewport minus clearance); `set_viewport_size` returns early on a tab's **first** size without re-kicking. Unproven hypothesis: the hold positions the prompt against a stale or first-frame `usable`, which with a tall card puts the whole history above the viewport (all runway visible). Not ruled out: list remeasure after the card. Next: a gpui test that sends, raises the clearance by a card's height, and asserts the anchor row stays in bounds. |
+| A18 | — | — | — | left as is (owner decision, below). |
+| doc links | `b295031a` | `python3 scripts/tests/check-doc-links.py` | failed on 2 citations before, "verified" after | fixed: the merge report names the two foreign docs without backticked paths. |
+
+### Gates (HEAD `e3cc4627` unless noted)
+
+| gate | result |
+|---|---|
+| `cargo fmt --all --check` | clean |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | clean (at `8c16d983`; later commits are Swift only) |
+| `cargo clippy -p cypher-ui -p cypher --features cypher/dev-capture -D warnings` | clean |
+| CI headless clippy (`--no-default-features`, the 14 packages, `--all-targets`) | clean |
+| `cargo test -p cypher-proto -p cypher-doc -p cypher-harness` | 628 passed, 0 failed |
+| `cargo test -p cypher-engine --lib` | 567 passed, 0 failed, 2 ignored |
+| cypher-engine `it` (`target/debug/deps/it-bc910f54f9e9cca6`, run from `crates/engine`, outside the sandbox for openpty; `CYPHER_ENGINE_SOCKET` emptied, `PI_*` vars inherited) | 453 passed, 0 failed, 5 ignored, 71.6 s |
+| `cargo test -p cypher-ui --lib` | 1387 passed, 0 failed, 1 ignored (at `e8bad409`; `8c16d983` only names a type) |
+| iOS `CypherTests`, one full run, simulator `agy-round6-audit` `DA0A00D4-…` (Xcode 27.2) | 942 tests, 6 skipped, 0 failures (at `e8bad409`; `e3cc4627` only wraps one `Text(...)` line, lint-checked, not compiled again) |
+| `xcrun swift-format lint --strict` over Cypher, CypherTests, CypherUITests | clean |
+| `python3 scripts/tests/check-doc-links.py` | verified |
+
+Not run: `cargo test -p cypher-sync --lib` and the CI headless `--no-default-features --features cypher-sync/mock-server`
+test stage (nothing in cypher-sync changed; proto's `TitleModelSettings` gained a defaulted field, which every crate
+compiled with under clippy `--all-targets`). The iOS test runs installed the test host app on the simulator; the
+simulator was left booted and not deleted.
+
+### Where the brief was wrong
+
+- **A15 "relativise as Claude's `file_path` is":** nothing relativises Claude's `file_path`: `crates/harness/src/claude/wire.rs:312`
+  passes it verbatim and no display code shortens paths. The audit's repro path also lay outside the project, so cwd-relativising
+  would not have brought the file name back. The real difference was the cut: iOS middle, desktop end.
+- **A4 "check the iOS fold":** iOS has no AgentEvent fold; it renders the doc's parts. The one Rust fix is the twin fix.
+- **A17 "System prompt … every Pi and Antigravity chat":** the Claude driver appends it as well (`claude-driver/driver.ts`
+  `appendSystemPrompt`), so the wording is runtime-neutral. **"Add a permission-control row":** one existed, shown only while off or
+  unavailable; it is now always there.
+- **A5 "a one-click way to turn permission control on if a Settings action exists":** the control line already had "Open
+  Permissions" on both clients; Send was the only gap.
+- **A13 "desktop + iOS where titles are shown, or Settings' title-model row":** iOS has no title-model setting; the hint is on the
+  desktop's row only.
+
+### Decisions for the owner
+
+1. **A13 routing.** Agy chats get no generated titles, progress readings or summaries until a title model is set, even with a
+   Claude subscription on the host. Recommendation: when no title model is set and the host has a Claude subscription, let the
+   background model service serve its smallest Claude model for agy helpers (one service process, no agy quota); keep the hint
+   for hosts with neither.
+2. **A16b default agy model** (Neon now; Hydrogen is the free-quota one). Recommendation: default to Hydrogen on a free tier,
+   keep Neon on paid tiers (the tier is known from the probe).
+3. **A16c tier once, in the agy group header** instead of every row: needs a group-level field in `ListModels` (both clients).
+   Recommendation: yes, and drop the tier from rows then.
+4. **A18 slash menu on agy chats** (greyed "Not on Antigravity chats yet" entries). Recommendation: hide them on agy chats ("show
+   only what is necessary"), keep the greyed form only for commands that will come.
+5. **iOS remote agy actions** (enable, connect/disconnect the plugin, sign out, sign in). Recommendation: keep sign-in on the computer
+   (agy's own login needs a terminal there); enable and plugin connect could be offered remotely later if wanted.
+6. **A14a on agy:** the driver should write the effective `async: true` into a backgrounded `invoke_subagent`'s input so both
+   clients show "Started" (client side is ready).
+
+### What step 4 must re-check live
+
+- A4: a refused agy start (permission control off) shows one Error card — but Send is now dim (A5), so reproduce on a chat
+  whose host turns control off after the line was read, or on any runtime's start error.
+- A5: Send dims with permission control off on desktop and iOS; Open Permissions still works.
+- A15: an agy Read chip of a long absolute path keeps the file name (desktop).
+- A16a: browsing the Antigravity tab in a new draft leaves the composer's model; picking a row moves it. A16c: agy rows read
+  "Antigravity · <tier name>".
+- A17: Settings → Agents subtitle, system-prompt line, permission-control row, no "Not checked" flash on a second visit.
+- A21a/A14c/A14b: the deny and blocked-then-escalated group headers; "1 subagent".
+- A14a: a Pi/Claude background subagent chip reads "Started" (agy only after the driver change).
+- A13: Settings → Titles shows the hint after an agy chat's title fails (no title model, no Pi provider).
+- A8: iOS avatar menu → Antigravity page on the simulator.
+- A20: still open.
