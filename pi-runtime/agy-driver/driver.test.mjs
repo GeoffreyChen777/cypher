@@ -1451,3 +1451,11 @@ test("A9: after the owner's Stop, the next prompt tells agy the stopped request 
   assert.equal(h.events("done")[1].result, "back", "the owner's message is answered");
   await h.close();
 });
+
+test("A11: with no reviewing model set up, agy's judge says so (the policy's `none`), never a silent nothing read as an error", async () => {
+  const { judge, NO_REVIEWING_MODEL } = await import("./runtime.ts");
+  const signal = new AbortController().signal;
+  await assert.rejects(judge("/nonexistent", () => scratch, () => undefined)("s", "p", signal), (error) => error.message === NO_REVIEWING_MODEL);
+  await assert.rejects(judge("/nonexistent", () => scratch, () => "gemini-4-hydrogen")("s", "p", signal), /No reviewing model is set up .*not a provider\/model id/);
+  assert.match(NO_REVIEWING_MODEL, /no (reviewing )?model/i, "core.ts NO_MODEL_FAILURE reads it as cause none");
+});

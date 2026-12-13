@@ -57,13 +57,21 @@ export async function agyTools(config: StartConfig, driver?: Driver, subagents?:
 }
 
 /** One judge completion on `provider/id` (Pi's model runtime) or `claude-bridge/<id>` (a one-off Claude Code query). */
-function judge(runtime: string, cwd: () => string, model: () => string | undefined) {
+/**
+ * Said when no reviewing model is set up (none configured, or not `provider/id`). It is not an error of
+ * a model: returning nothing made every card say "the reviewing model returned an error" on agy, whose
+ * fresh installs have no judge (audit A11). The policy reads it as `unavailable:none` (core.ts
+ * NO_MODEL_FAILURE) and asks the owner without retrying.
+ */
+export const NO_REVIEWING_MODEL = "No reviewing model is set up for this chat.";
+
+export function judge(runtime: string, cwd: () => string, model: () => string | undefined) {
   let registry: Promise<any> | undefined;
   return async (system: string, prompt: string, signal: AbortSignal): Promise<string | undefined> => {
     const id = model();
-    if (!id) return undefined;
+    if (!id) throw new Error(NO_REVIEWING_MODEL);
     const slash = id.indexOf("/");
-    if (slash <= 0) return undefined;
+    if (slash <= 0) throw new Error(`${NO_REVIEWING_MODEL} (${id} is not a provider/model id)`);
     const provider = id.slice(0, slash);
     const modelId = id.slice(slash + 1);
     const request = { systemPrompt: system, messages: [{ role: "user", content: prompt, timestamp: Date.now() }] };

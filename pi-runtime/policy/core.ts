@@ -1397,7 +1397,8 @@ export class Permissions {
         ctx.signal?.removeEventListener("abort", onAbort);
       }
       verdict = text === undefined ? undefined : parseVerdict(text);
-      if ((verdict && verdict.kind !== "unreadable") || ctx.signal?.aborted || (failure && AUTH_FAILURE.test(failure))) break;
+      // No retry for a model that cannot sign in, or one that is not there at all (asking again changes nothing).
+      if ((verdict && verdict.kind !== "unreadable") || ctx.signal?.aborted || (failure && (AUTH_FAILURE.test(failure) || NO_MODEL_FAILURE.test(failure)))) break;
     }
     if (text === undefined) {
       if (timedOut) {
