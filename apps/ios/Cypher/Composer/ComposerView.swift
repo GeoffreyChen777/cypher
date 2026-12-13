@@ -80,7 +80,19 @@ struct ComposerView: View {
     /// Slash commands skip the model gate, as on the desktop: `/compact`
     /// must work on a chat whose model the host no longer offers.
     private var canSend: Bool {
-        canControl && (runLive || currentModel != nil || isSlashDraft)
+        Self.sendAllowed(
+            canControl: canControl, runLive: runLive, hasModel: currentModel != nil,
+            isSlashDraft: isSlashDraft, runtimeBlocked: antigravityControlNote != nil)
+    }
+
+    /// The send gate: the chat is controllable, its runtime can start (an
+    /// Antigravity chat whose host has permission control off can't, and
+    /// its control line says so with Open Permissions — audit A5, the
+    /// desktop's `send_blocked`), and there is a model or a command.
+    nonisolated static func sendAllowed(
+        canControl: Bool, runLive: Bool, hasModel: Bool, isSlashDraft: Bool, runtimeBlocked: Bool
+    ) -> Bool {
+        canControl && !runtimeBlocked && (runLive || hasModel || isSlashDraft)
     }
 
     private var isSlashDraft: Bool {
