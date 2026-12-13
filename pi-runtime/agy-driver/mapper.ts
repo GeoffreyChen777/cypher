@@ -6,7 +6,7 @@
  * The mapper holds a turn's state (its text, the tool calls already shown, the steer in flight)
  * and nothing about processes; the driver (driver.ts) feeds it ACP messages in arrival order.
  */
-import { HIDDEN_TOOLS, agyToolRow } from "./tool-kinds.ts";
+import { HIDDEN_TOOLS, agyDenyUnwrap, agyToolRow } from "./tool-kinds.ts";
 import { LIVE_PLAN_TOOL_ID } from "../claude-driver/tool-kinds.ts";
 
 type Json = Record<string, any>;
@@ -226,7 +226,7 @@ export class AgyMapper {
     if (this.planCalls.has(id)) return [event({ type: "toolResult", id: LIVE_PLAN_TOOL_ID, isError: update.status === "failed", output: null })];
     const failed = update.status === "failed";
     let output = resultText(update);
-    if (failed && output?.startsWith(HOOK_DENY_PREFIX)) output = output.slice(HOOK_DENY_PREFIX.length);
+    if (failed && output?.startsWith(HOOK_DENY_PREFIX)) output = agyDenyUnwrap(output.slice(HOOK_DENY_PREFIX.length));
     const diffPart = (Array.isArray(update.content) ? update.content : []).find((part: Json) => part?.type === "diff");
     const diff = diffPart ? { path: diffPart.path, ...(typeof diffPart.oldText === "string" ? { oldText: diffPart.oldText } : {}), newText: diffPart.newText } : undefined;
     const permission = this.options.permissionOf?.(id);

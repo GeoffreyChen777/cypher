@@ -18,6 +18,7 @@ import { AcpClient } from "./acp-client.ts";
 import { agySubagents } from "./subagents.ts";
 import { Driver, MIN_PLUGIN_VERSION, pluginState, thoughtLevel, acpServers, hookBudget, toolSplitNote, UNENFORCED } from "./driver.ts";
 import { AGY_POINTERS, AGY_POLICY_TOOLS, SUBAGENT_DENIAL, pointerText } from "./policy-host.ts";
+import { AGY_CAP_NOTES, AGY_DENY_FRAME, AGY_MCP_CALL_CAP_MS, agyDenyReason, agyDenyUnwrap } from "./tool-kinds.ts";
 import { chatPermissions } from "../claude-driver/claude-host.ts";
 import { Permissions } from "../policy/core.ts";
 import { levelFile } from "../policy/level.ts";
@@ -274,7 +275,7 @@ test("N2: the owner's Deny is a hook deny with the policy's reason; agy's turn g
   assert.equal(ask.questions[0].permission.kind, "access");
   await h.answer(ask.requestId, "Deny");
   await h.done();
-  assert.deepEqual(h.acp().find((entry) => entry.hook).hook.decision, { decision: "deny", reason: "Permission denied by the owner." });
+  assert.deepEqual(h.acp().find((entry) => entry.hook).hook.decision, { decision: "deny", reason: agyDenyReason("Permission denied by the owner.") });
   assert.ok(!h.acp().some((entry) => entry.out?.method === "session/request_permission"), "no rejected request_permission");
   assert.deepEqual(ran(h), []);
   const result = h.events("toolResult")[0];
@@ -342,7 +343,7 @@ test("agy's subagents are Cypher's: invoke_subagent and a call inside an agy sub
   await h.done();
   assert.deepEqual(ran(h), []);
   const hooks = h.acp().filter((entry) => entry.hook).map((entry) => entry.hook.decision);
-  assert.deepEqual(hooks, [{ decision: "deny", reason: SUBAGENT_DENIAL }, { decision: "deny", reason: SUBAGENT_DENIAL }]);
+  assert.deepEqual(hooks, [{ decision: "deny", reason: agyDenyReason(SUBAGENT_DENIAL) }, { decision: "deny", reason: agyDenyReason(SUBAGENT_DENIAL) }]);
   assert.match(SUBAGENT_DENIAL, /mcp_cypher_subagent/);
   await h.close();
 });
@@ -355,7 +356,7 @@ test("tool split: run_command is denied with the reason naming mcp_cypher_bash; 
   await h.send('tool run_command {"CommandLine":"npm test","toolSummary":"Run tests"}\nsay switching to bash');
   await h.done();
   assert.deepEqual(ran(h), []);
-  assert.deepEqual(h.acp().find((entry) => entry.hook).hook.decision, { decision: "deny", reason: AGY_POINTERS.shell });
+  assert.deepEqual(h.acp().find((entry) => entry.hook).hook.decision, { decision: "deny", reason: agyDenyReason(AGY_POINTERS.shell) });
   assert.match(AGY_POINTERS.shell, /mcp_cypher_bash/);
   assert.ok(!h.lines.some((line) => line.type === "policyAsk"), "nobody is asked");
   assert.deepEqual(h.events("textDelta").map((event) => event.text), ["switching to bash"]);
@@ -376,7 +377,7 @@ test("tool split: the prompt line names Cypher's replacements for the tools offe
   for (const name of ["mcp_cypher_bash", "mcp_cypher_subagent", "mcp_cypher_request_permission"]) assert.ok(append.includes(name), `${name} in ${append}`);
   // Scheduling is a routine, never the goal tools (owner's table 2026-12-11); agy's own commands are not suggested.
   assert.ok(!append.includes("goal"), `no goal tools for scheduling: ${append}`);
-  assert.match(append, /ask the user to create a routine/i);
+  assert.match(append, /Cypher's Routines feature: they can create a routine/);
   assert.match(append, /\/schedule.*never suggest them/);
   await h.close();
   const childNote = toolSplitNote(["request_permission"]);
@@ -677,7 +678,7 @@ for (const item of vectors.hook) {
     // A decision the table words (`reasonFrom`: a turned-off tool's pointer, since the tool split).
     if (item.decision.reasonFrom) {
       const out = JSON.parse(await promise);
-      assert.deepEqual(out, { decision: item.decision.decision, reason: AGY_POINTERS[item.decision.reasonFrom.split(".")[1]] });
+      assert.deepEqual(out, { decision: item.decision.decision, reason: agyDenyReason(AGY_POINTERS[item.decision.reasonFrom.split(".")[1]]) });
       await h.close();
       return;
     }
@@ -690,7 +691,8 @@ for (const item of vectors.hook) {
     const out = JSON.parse(await promise);
     if (item.decision.decision === "force_ask") assert.equal(out.decision, "auto_approve");
     else if (item.decision.decision === "auto_approve") assert.equal(out.decision, "auto_approve");
-    else assert.deepEqual(out, item.decision);
+    // Every refusal through the driver reads as Cypher's decision (audit A21): the vector's reason, framed.
+    else assert.deepEqual(out, item.decision.decision === "deny" && item.decision.reason ? { ...item.decision, reason: agyDenyReason(item.decision.reason) } : item.decision);
     await h.close();
   });
 }
@@ -1338,7 +1340,7 @@ test("a chat with no tool list (an ordinary chat) is not limited", async () => {
 test("schedule: a workspace chat (save_routine offered) is pointed at it; a project chat is told to ask the user for a routine; never the goal tools", async () => {
   for (const [tools, expected] of [
     [cypherTools("bash", "save_routine", "goal_complete"), /save one with mcp_cypher_save_routine/],
-    [cypherTools("bash", "goal_complete"), /Ask the user to create a routine for it in their Cypher workspace/],
+    [cypherTools("bash", "goal_complete"), /Cypher's Routines feature: they can create a routine in one of their Cypher workspaces/],
   ]) {
     const h = harness({ tools });
     await h.start();
@@ -1394,4 +1396,37 @@ test("a send on a parked session opens its turn with one Steered line (the engin
   const steered = h.events("steered")[0];
   assert.notEqual(steered.assistantMessageId, steered.nextAssistantMessageId);
   await h.close();
+});
+
+// --- agy round 6 step 3a ------------------------------------------------------------------------------------
+
+test("A21: every hook deny reads as Cypher's decision for the model; the owner's chip shows the reason alone", () => {
+  const framed = agyDenyReason("The user denied this request.");
+  assert.ok(framed.startsWith(AGY_DENY_FRAME.head) && framed.includes("The user denied this request.") && /not that a hook blocked it/.test(framed), framed);
+  assert.equal(agyDenyReason(framed), framed, "framed once");
+  assert.equal(agyDenyUnwrap(framed), "The user denied this request.");
+  assert.equal(agyDenyUnwrap("plain"), "plain");
+});
+
+test("A6: the 3-minute cap is told up front: bash's and subagent's descriptions over tools/list, and the prompt note", async () => {
+  assert.equal(AGY_MCP_CALL_CAP_MS, 180_000);
+  const h = harness({ tools: async () => [{ ...echoTool, name: "bash", description: "Run a command." }, { ...echoTool, name: "subagent", description: "Delegate." }, echoTool] });
+  await h.start();
+  await h.until((line) => line.event?.type === "sessionStarted", "sessionStarted");
+  const listed = (await h.driver.socketRequest({ type: "tools/list" })).tools;
+  const description = (name) => listed.find((tool) => tool.name === name).description;
+  assert.match(description("bash"), /^Run a command\.\n\nOn Antigravity a single call is cut at 3 minutes: run longer work in the background with `&`/);
+  assert.match(description("subagent"), /cut at 3 minutes: a subagent run with async=false must finish within that/);
+  assert.equal(description(echoTool.name), echoTool.description, "a tool the cap does not bite is unchanged");
+  const append = h.acp().find((entry) => entry.in?.method === "session/new").in.params._meta.antigravity.systemPrompt.append;
+  assert.match(append, /a single call is cut at 3 minutes: run longer work in the background/);
+  await h.close();
+  assert.ok(!toolSplitNote(["request_permission"]).includes("3 minutes"), "no bash, no cap line");
+  assert.ok(AGY_CAP_NOTES.bash.includes(`${AGY_MCP_CALL_CAP_MS / 60_000} minutes`));
+});
+
+test("A19: the subagent pointer says image generation is not turned off; the schedule pointer names Cypher's Routines", () => {
+  assert.match(AGY_POINTERS.subagent, /not that Cypher turned image generation off/);
+  assert.match(AGY_POINTERS.subagent, /generate_image/);
+  assert.match(pointerText(AGY_POINTERS.schedule, ["bash"]), /Cypher's Routines feature/);
 });

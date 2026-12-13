@@ -174,3 +174,39 @@ export function agyToolCall(name: string, args: unknown, servers: readonly strin
 
 /** agy tools that are never a transcript row: the question tool (its elicitation is the dialog). */
 export const HIDDEN_TOOLS = new Set(["ask_question"]);
+
+/**
+ * A refusal as agy's model reads it. agy hands the model every hook deny as "tool call denied by
+ * pre-tool hook: <reason>", and the model repeated that plumbing to the owner (audit A21). The
+ * reason is Cypher's permission decision (often the owner's own click), so it says so, in the words
+ * Pi and Claude chats get, for every deny the hook returns.
+ */
+export const AGY_DENY_FRAME = { head: "Cypher's permission check (not an error): ", tail: " When you tell the user, say it was not allowed (or that they declined it), not that a hook blocked it." } as const;
+export function agyDenyReason(reason: string): string {
+  return reason.startsWith(AGY_DENY_FRAME.head) ? reason : `${AGY_DENY_FRAME.head}${reason}${AGY_DENY_FRAME.tail}`;
+}
+/** The reason itself, as the owner's chip shows it (mapper.ts): without the words meant for the model. */
+export function agyDenyUnwrap(text: string): string {
+  if (!text.startsWith(AGY_DENY_FRAME.head)) return text;
+  const inner = text.slice(AGY_DENY_FRAME.head.length);
+  return inner.endsWith(AGY_DENY_FRAME.tail) ? inner.slice(0, -AGY_DENY_FRAME.tail.length) : inner;
+}
+
+/**
+ * agy cuts every MCP call at 3 minutes ("MCP tool call to server … timed out after 3m0s": its own limit;
+ * ACP has no timeout to pass and agy is not modified). The one place the number lives: the prompt note
+ * (driver.ts `toolSplitNote`), the descriptions of the Cypher tools it bites (tools/list,
+ * `agyToolDescription`), and the reason a subagent runs in the background by default (subagents.ts).
+ */
+export const AGY_MCP_CALL_CAP_MS = 180_000;
+const CAP = `${AGY_MCP_CALL_CAP_MS / 60_000} minutes`;
+/** What each Cypher tool's description adds on agy about the cap (audit A6: the model was not told, so it could not plan). */
+export const AGY_CAP_NOTES: Readonly<Record<string, string>> = {
+  bash: `On Antigravity a single call is cut at ${CAP}: run longer work in the background with \`&\` (output to a file) and poll it with later calls, or split it into shorter steps.`,
+  subagent: `On Antigravity a single call is cut at ${CAP}: a subagent run with async=false must finish within that; leave longer work in the background (the default).`,
+};
+/** A Cypher tool's description as agy's model reads it. */
+export function agyToolDescription(name: string, description: string | undefined): string {
+  const note = AGY_CAP_NOTES[name];
+  return note ? `${description ?? ""}\n\n${note}`.trim() : (description ?? "");
+}

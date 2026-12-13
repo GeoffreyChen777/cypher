@@ -37,7 +37,7 @@ import { AgyMapper } from "./mapper.ts";
 import type { Line } from "./mapper.ts";
 import { AGY_POINTERS, AgyPolicy, SUBAGENT_DENIAL, pointerText } from "./policy-host.ts";
 import { AGY_COMMANDS, commandsNote, refusedCommandText } from "./commands.ts";
-import { AGY_CYPHER_PREFIX, CYPHER_SERVER, agyInput } from "./tool-kinds.ts";
+import { AGY_CAP_NOTES, AGY_CYPHER_PREFIX, CYPHER_SERVER, agyDenyReason, agyInput, agyToolDescription } from "./tool-kinds.ts";
 
 export const WIRE = { major: 1, minor: 1 };
 export const DRIVER_VERSION = "0.1.0";
@@ -130,7 +130,7 @@ export function toolSplitNote(offered: readonly string[]): string {
   const has = (name: string) => offered.includes(name);
   const tool = (name: string) => `${AGY_CYPHER_PREFIX}${name}`;
   const parts = [
-    has("bash") ? `run shell commands with ${tool("bash")} (Antigravity's run_command and manage_task are turned off; for a background job use \`&\` and \`kill\`)` : "",
+    has("bash") ? `run shell commands with ${tool("bash")} (Antigravity's run_command and manage_task are turned off; for a background job use \`&\` and \`kill\`; ${AGY_CAP_NOTES.bash.replace(/^On Antigravity a/, "a").replace(/\.$/, "")})` : "",
     has("subagent") ? `delegate with ${tool("subagent")}, not Antigravity's subagents, swarm or run_workflow` : "",
     has("request_permission") ? `ask for file access with ${tool("request_permission")}` : "",
     offered.some((name) => /memory|history/.test(name)) ? `memory and past conversations are Cypher's tools (${offered.filter((name) => /memory|history/.test(name)).map(tool).join(", ")})` : "",
@@ -234,7 +234,7 @@ export class Driver {
   private allowedCalls = new Set<string>();
   /**
    * Cypher tool calls running for agy (by tool call id). agy may give up on one while it runs — it cuts
-   * every MCP call at 3 minutes (its own limit; ACP has no timeout to pass) — and the call is then
+   * every MCP call at 3 minutes (tool-kinds.ts AGY_MCP_CALL_CAP_MS; ACP has no timeout to pass) — and the call is then
    * abandoned: its handler is aborted (a sync subagent's child is cancelled, a command is stopped).
    * Abandoned means: agy sent MCP's notifications/cancelled, the MCP bridge's connection closed,
    * agy marked the call failed while it ran, the turn ended, or the owner interrupted.
@@ -660,7 +660,7 @@ export class Driver {
       case "hook":
         return this.hook(message.input, signal);
       case "tools/list":
-        return { tools: this.tools.map((tool) => ({ name: tool.name, description: tool.description, inputSchema: JSON.parse(JSON.stringify(tool.parameters ?? { type: "object" })) })) };
+        return { tools: this.tools.map((tool) => ({ name: tool.name, description: agyToolDescription(tool.name, tool.description), inputSchema: JSON.parse(JSON.stringify(tool.parameters ?? { type: "object" })) })) };
       case "tools/call":
         return { result: await this.callTool(String(message.name ?? ""), message.arguments ?? {}, signal) };
       default:
@@ -678,7 +678,8 @@ export class Driver {
     const call = input?.toolCall ?? {};
     if (answer.decision === "auto_approve" && call.id) this.allowedCalls.add(String(call.id));
     this.log(`policy: hook ${call.id ?? "-"} ${call.name ?? "-"} → ${answer.decision}${answer.reason ? ` (${answer.reason})` : ""}`);
-    return answer;
+    // Every refusal reads as Cypher's decision, not agy's "denied by pre-tool hook" plumbing (audit A21).
+    return answer.decision === "deny" ? { ...answer, reason: agyDenyReason(answer.reason ?? "Permission denied.") } : answer;
   }
 
   /**

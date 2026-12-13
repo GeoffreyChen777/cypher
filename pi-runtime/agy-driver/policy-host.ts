@@ -64,14 +64,16 @@ const SUBAGENT = "mcp_cypher_subagent";
 export const AGY_POINTERS = {
   shell: `run_command is turned off in Cypher. Run shell commands with ${BASH} (Cypher's bash: same sandbox and approvals as the rest of this chat).`,
   task: `Background tasks are turned off in Cypher. Start a long-running command with ${BASH} using \`&\` (it returns at once) and stop it with \`kill <pid>\` through ${BASH}.`,
-  subagent: `Antigravity's own subagents are turned off in Cypher. Delegate with ${SUBAGENT} (Cypher's subagents run as their own chats; their messaging tools come with it).`,
+  // Not "turned off" as a feature: the model told the owner "image generation is turned off in Cypher" after its
+  // image-generator subagent was refused (audit A19). The pointer says what is off and where images come from.
+  subagent: `Antigravity's own subagents (invoke_subagent and its kind) are turned off in Cypher; nothing else is. Delegate with ${SUBAGENT} (Cypher's subagents run as their own chats; their messaging tools come with it). Images are made with generate_image directly, when this model offers it; if it doesn't, tell the user this model can't make images, not that Cypher turned image generation off.`,
   workflow: `run_workflow is turned off in Cypher. Run scripts with ${BASH}; delegate parallel work with ${SUBAGENT}.`,
   // Timed and recurring work is a Cypher routine (the owner's table, 2026-12-11): a workspace chat
   // saves one itself; any other chat has no routine tools, so the user is asked to create one.
   schedule: (cypherTools: readonly string[]) =>
     cypherTools.includes(SAVE_ROUTINE)
       ? `schedule is turned off in Cypher. Timed, recurring or reminder work is a Cypher routine: save one with ${AGY_CYPHER_PREFIX}${SAVE_ROUTINE}.`
-      : "schedule is turned off in Cypher, and this chat cannot set up timed or recurring work. Ask the user to create a routine for it in their Cypher workspace.",
+      : "schedule is turned off in Cypher, and this chat cannot set up timed or recurring work. Tell the user this is Cypher's Routines feature: they can create a routine in one of their Cypher workspaces (a workspace chat can save it for them), with the prompt and the schedule you would have used.",
   permission: `Antigravity's permission tools are turned off in Cypher. Ask for file access with mcp_cypher_request_permission; a command that needs more runs again through ${BASH} with \`escalate\`.`,
   listing: `This tool is turned off in Cypher. List, find and search files with ${BASH} (\`ls\`, \`find\`, \`rg\`).`,
   marketplace: "The plugin marketplace and plugin accounts are not available in Cypher.",
