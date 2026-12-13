@@ -1971,6 +1971,10 @@ reports that precondition as `permissionControl`: `on`, `off` or `unavailable` (
 sandbox here); absent from an older host, which clients read as "say nothing". The engine computes
 it from the same two facts the driver checks (`rpc/antigravity.rs` `permission_control`).
 
+A running agy driver keeps the permission-control setting it started with (`chatPermissions({enabled})` is read
+at driver start): turning control off mid-chat does not loosen that chat, which stays enforced (fails closed); the
+next driver start reads the new setting and refuses while control is off (agy round 6 N4).
+
 Clients say it once, in neutral ink, with the way to turn it on (Settings → Permissions for that
 device), using the same text (desktop `settings::antigravity::control_line`, iOS
 `HarnessCatalog.antigravityControlNote`):
