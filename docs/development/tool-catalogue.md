@@ -23,8 +23,8 @@ Owner's ask (2026-12-11): "有的工具在 UI 里还是显示的带下划线的�
   segment joining. `chipLabel`, `chipSymbol` and `toolGroupSummary` come from it; `BotToolChips.swift` keeps
   only the detail code (its label strings, SF Symbols, `BotAction`, `BotRead` and `BotToolSummary` are deleted).
 - **Same text on both clients** (decisions):
-  - Todo: both clients show **"Tasks · N/M done"** (desktop's detail; iOS now counts the doc's items, `SessionStore` adds
-    `doneCount`/`itemCount`). Summary "updated tasks".
+  - Todo: both clients show **"Tasks · N/M done"** (the detail from the shared `protocol/vectors/todo-chip-v1.json` on both clients since agy round 6;
+    iOS reads the doc's items, the earlier `doneCount`/`itemCount` fields are gone). Summary "updated tasks".
   - MCP call: label = the tool, humanised; detail = the server ("Create issue · github"), was "MCP · github · create_issue".
   - Glob → "Find files", Web → "Web search", the rest of the typed labels unchanged (Run, Read, Write, Edit,
     Patch, Search, Fetch, Script, Find tools). Workspace tool labels unchanged.

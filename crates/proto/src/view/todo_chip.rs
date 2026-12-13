@@ -1,4 +1,5 @@
-//! The detail a live plan's chip shows next to its `Todo` label, from
+//! The detail a live plan's chip shows next to its label (`Tasks`, the tool
+//! catalogue's, protocol/vectors/tool-display-v1.json), from
 //! `protocol/vectors/todo-chip-v1.json` (compiled in), so the desktop, the
 //! terminal and iOS (`TodoChip.swift`, which carries the same file) say the
 //! same thing for the same list.

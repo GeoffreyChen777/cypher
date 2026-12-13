@@ -42,7 +42,9 @@ final class TodoChipTests: XCTestCase {
             guard case .tool(_, let tool, _, _) = try XCTUnwrap(entries.first?.parts.first) else {
                 return XCTFail("\(name): no tool part")
             }
-            XCTAssertEqual(tool.chipLabel, "Todo", name)
+            // The label is the tool catalogue's (tool-display-v1.json), the vector owns the detail.
+            XCTAssertEqual(tool.chipLabel, tool.toolDisplay.label, name)
+            XCTAssertEqual(tool.chipLabel, "Tasks", name)
             XCTAssertEqual(tool.chipDetail, item["text"] as? String, name)
         }
     }

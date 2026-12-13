@@ -1798,8 +1798,16 @@ fn todo_chip_vectors_on_the_desktop_chip() {
         let call: ToolCall =
             serde_json::from_value(serde_json::json!({"kind": "todo", "items": case["items"]}))
                 .unwrap();
-        let (label, detail) = tool_chip_content(&cypher_doc::sanitize_tool_call(&call));
-        assert_eq!(label, "Todo", "{}", case["name"]);
+        let kept = cypher_doc::sanitize_tool_call(&call);
+        let (label, detail) = tool_chip_content(&kept);
+        // The label is the tool catalogue's (tool-display-v1.json), the vector owns the detail.
+        assert_eq!(
+            label,
+            cypher_proto::view::tool_display(&kept).label,
+            "{}",
+            case["name"]
+        );
+        assert_eq!(label, "Tasks", "{}", case["name"]);
         assert_eq!(detail, case["text"].as_str().unwrap(), "{}", case["name"]);
     }
 }
