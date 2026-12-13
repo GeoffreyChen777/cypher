@@ -126,6 +126,16 @@ extension WorkspaceStore {
         }
     }
 
+    /// The host's `AgyStatus` (crates/engine/src/rpc/antigravity.rs), read
+    /// only: the phone never installs, connects or signs agy in.
+    func antigravityStatus(deviceId: String, probe: Bool) async throws -> AntigravityStatus {
+        guard deviceOnline(deviceId) else { throw RelayError.hostOffline }
+        return try await relayClient(for: deviceId)
+            .call(
+                method: "GetAntigravityStatus", params: probe ? ["probe": true] : [:],
+                timeoutSeconds: probe ? 30 : 10)
+    }
+
     /// Raw RPC also used by the isolated mock E2E rig. Production UI calls
     /// listPiModels, which applies the installed/enabled Pi gate first.
     func listModels(deviceId: String, harness: String) async throws -> [ModelInfo] {

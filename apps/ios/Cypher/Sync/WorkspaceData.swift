@@ -68,6 +68,9 @@ protocol WorkspaceData: AnyObject {
     /// The models the device's Antigravity offers (`ListModels {harness:
     /// "antigravity"}`), or why there are none to pick.
     func antigravityModels(deviceId: String) async -> AntigravityModels
+    /// The device's `GetAntigravityStatus` (Settings → Antigravity, read
+    /// only); `probe` asks agy for the sign-in state (no prompt, no quota).
+    func antigravityStatus(deviceId: String, probe: Bool) async throws -> AntigravityStatus
     /// A device's permission settings (Settings → Permissions).
     func permissionSettings(deviceId: String) async throws -> PermissionSnapshot
     /// Save them; the engine answers with what it saved.
@@ -182,6 +185,9 @@ struct AntigravityModels: Equatable, Sendable {
 extension WorkspaceData {
     /// A data source without hosts (demo) has no Antigravity.
     func antigravityModels(deviceId: String) async -> AntigravityModels { AntigravityModels() }
+    func antigravityStatus(deviceId: String, probe: Bool) async throws -> AntigravityStatus {
+        throw RelayError.hostOffline
+    }
 
     func editDecision(decisionId: String, text: String) async throws { throw BotActionError.topicsUnavailable }
     func undoDecision(decisionId: String, undone: Bool) async throws { throw BotActionError.topicsUnavailable }
