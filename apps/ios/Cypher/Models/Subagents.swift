@@ -86,7 +86,7 @@ struct SubagentCounts {
         if starting > 0 { return "\(starting) starting" }
         if stale > 0 { return "\(stale) unavailable" }
         if failed > 0 { return "\(failed) failed" }
-        return "\(done) subagents"
+        return ToolCatalogue.shared.count("subagent", done) ?? "\(done) subagents"
     }
 }
 

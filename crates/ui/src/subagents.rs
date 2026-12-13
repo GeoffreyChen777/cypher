@@ -469,7 +469,11 @@ pub fn trigger_label(counts: &PanelCounts) -> (&'static str, String) {
     } else if counts.failed > 0 {
         ("✕", format!("{} failed", counts.failed))
     } else {
-        ("✓", format!("{} subagents", counts.done))
+        // Number agreement from the tool catalogue's `subagent` group
+        // (tool-display-v1.json): "1 subagent", "5 subagents".
+        let words = cypher_proto::view::group_count("subagent", counts.done)
+            .unwrap_or_else(|| format!("{} subagents", counts.done));
+        ("✓", words)
     }
 }
 

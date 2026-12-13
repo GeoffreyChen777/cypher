@@ -22,6 +22,7 @@ mod todo_chip;
 mod tool_catalogue;
 mod tool_chips;
 mod tool_kept;
+mod tool_summary;
 
 pub use checkout::*;
 pub use gate::*;
@@ -31,6 +32,7 @@ pub use todo_chip::*;
 pub use tool_catalogue::*;
 pub use tool_chips::*;
 pub use tool_kept::*;
+pub use tool_summary::*;
 
 // ---------------------------------------------------------------------------
 // Connection + status

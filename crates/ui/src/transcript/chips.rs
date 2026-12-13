@@ -1,6 +1,5 @@
 //! Tool summaries / chips and the working-indicator flavour (pure).
 
-use cypher_proto::{PermissionOutcome, ToolCall};
 use gpui::SharedString;
 
 use super::{
@@ -16,33 +15,22 @@ pub fn tool_group_summary(tools: &[ToolItem]) -> String {
     tools_summary(tools, 0)
 }
 
-/// A run's summary line over its tools and thoughts. A call permission
-/// control held back (blocked, denied) is not a failure; calls that ran
-/// outside the sandbox, and the held ones, are counted on their own:
+/// A run's summary line over its tools and thoughts, by the shared rule
+/// (`protocol/vectors/tool-summary-v1.json`, cypher_proto `run_summary`): a
+/// call permission control held back is not a failure, a denied call counts
+/// only as denied, and outcomes are counted on their own:
 /// "Ran 3 commands · 2 outside the sandbox · 1 denied".
 pub fn tools_summary(tools: &[ToolItem], thoughts: usize) -> String {
-    let pairs: Vec<(ToolCall, bool)> = tools
+    let tools: Vec<cypher_proto::view::SummaryTool<'_>> = tools
         .iter()
-        .map(|t| (t.call.clone(), t.is_error && !super::render::held(t)))
+        .map(|t| cypher_proto::view::SummaryTool {
+            call: &t.call,
+            is_error: t.is_error,
+            outcome: t.permission.as_ref().map(|p| p.outcome),
+            blocked_first: t.blocked_first,
+        })
         .collect();
-    let mut summary = cypher_proto::view::work_summary(&pairs, thoughts);
-    let count = |outcome: PermissionOutcome| {
-        tools
-            .iter()
-            .filter(|t| t.permission.as_ref().is_some_and(|p| p.outcome == outcome))
-            .count()
-    };
-    for (outcome, words) in [
-        (PermissionOutcome::Outside, "outside the sandbox"),
-        (PermissionOutcome::Blocked, "blocked"),
-        (PermissionOutcome::Denied, "denied"),
-    ] {
-        let n = count(outcome);
-        if n > 0 {
-            summary.push_str(&format!(" · {n} {words}"));
-        }
-    }
-    summary
+    cypher_proto::view::run_summary(&tools, thoughts)
 }
 
 // `single_line` and the per-kind chip label/detail are shared with the terminal

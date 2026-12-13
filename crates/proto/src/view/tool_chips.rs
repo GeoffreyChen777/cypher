@@ -11,7 +11,7 @@ pub fn single_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn plural(n: usize, one: &str, many: &str) -> String {
+pub(super) fn plural(n: usize, one: &str, many: &str) -> String {
     if n == 1 {
         format!("{n} {one}")
     } else {
@@ -440,16 +440,29 @@ pub fn tool_group_summary(tools: &[(crate::ToolCall, bool)]) -> String {
 /// tool group's line with the thoughts counted before any failures:
 /// "Ran 3 commands · 2 thoughts · 1 failed".
 pub fn work_summary(tools: &[(crate::ToolCall, bool)], thoughts: usize) -> String {
+    let failed = tools.iter().filter(|(_, is_error)| *is_error).count();
+    let mut segments = kind_segments(tools.iter().map(|(call, _)| call));
+    if segments.is_empty() {
+        segments.push(plural(tools.len(), "tool", "tools"));
+    }
+    if thoughts > 0 {
+        segments.push(plural(thoughts, "thought", "thoughts"));
+    }
+    if failed > 0 {
+        segments.push(format!("{failed} failed"));
+    }
+    capitalize_joined(&segments)
+}
+
+/// The segments a run's calls make under their tool catalogue groups, in the
+/// catalogue's order ("ran 3 commands", "edited 2 files").
+pub(super) fn kind_segments<'a>(calls: impl Iterator<Item = &'a crate::ToolCall>) -> Vec<String> {
     use crate::ToolCall;
     let mut counts: std::collections::HashMap<&str, usize> = Default::default();
     // Groups that count distinct paths (`distinctBy: "path"`): a file edited
     // twice is one edited file.
     let mut seen: Vec<(&str, &str)> = Vec::new();
-    let mut failed = 0usize;
-    for (call, is_error) in tools {
-        if *is_error {
-            failed += 1;
-        }
+    for call in calls {
         let group = super::tool_display(call).group;
         let path = match call {
             ToolCall::WriteFile { path, .. } | ToolCall::EditFile { path, .. } => {
@@ -468,16 +481,11 @@ pub fn work_summary(tools: &[(crate::ToolCall, bool)], thoughts: usize) -> Strin
         }
         *counts.entry(group).or_default() += 1;
     }
-    let mut segments = super::group_segments(&counts);
-    if segments.is_empty() {
-        segments.push(plural(tools.len(), "tool", "tools"));
-    }
-    if thoughts > 0 {
-        segments.push(plural(thoughts, "thought", "thoughts"));
-    }
-    if failed > 0 {
-        segments.push(format!("{failed} failed"));
-    }
+    super::group_segments(&counts)
+}
+
+/// Segments joined with " · ", the first letter capitalised (zeron's style).
+pub(super) fn capitalize_joined(segments: &[String]) -> String {
     let mut summary = segments.join(" · ");
     // Capitalize the first segment only (zeron's style).
     if let Some(first) = summary.chars().next() {

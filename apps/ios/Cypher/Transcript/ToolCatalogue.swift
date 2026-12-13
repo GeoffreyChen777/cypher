@@ -108,6 +108,12 @@ struct ToolCatalogue: Decodable {
 
     func group(_ id: String) -> Group? { groups.first { $0.id == id } }
 
+    /// A group's count words ("1 subagent", "3 subagents"), so a count shown
+    /// outside a summary line agrees in number (view `group_count`).
+    func count(_ id: String, _ n: Int) -> String? {
+        group(id).map { n == 1 ? $0.one : $0.many.replacingOccurrences(of: "{n}", with: "\(n)") }
+    }
+
     func row(key: String?) -> Row? { key.flatMap { key in tools.first { $0.key == key } } }
 
     /// A tool name with Cypher's and MCP's prefixes taken off (tool_catalogue.rs

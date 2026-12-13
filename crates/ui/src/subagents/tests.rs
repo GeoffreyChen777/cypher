@@ -477,6 +477,10 @@ fn trigger_label_priorities() {
     let (glyph, label) = trigger_label(&counts);
     assert_eq!(glyph, "✓");
     assert_eq!(label, "5 subagents");
+    // One settled subagent is singular (audit A14b), by the catalogue's
+    // `subagent` group words.
+    let (_, label) = trigger_label(&PanelCounts { done: 1, ..counts });
+    assert_eq!(label, "1 subagent");
 
     // Mixed: running + failures keeps the running lead with the appended
     // failure count — the running number never absorbs starting/stale.

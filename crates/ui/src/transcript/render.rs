@@ -1747,10 +1747,14 @@ fn chip_header_row(
                 .child(SharedString::from(label)),
         )
         .child(
+            // Cut in the middle, as iOS's chip does (`truncationMode(.middle)`):
+            // a long absolute path keeps its file name (audit A15).
             div()
                 .flex_1()
                 .min_w_0()
-                .truncate()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis_middle()
                 .text_color(if failed {
                     theme.danger
                 } else {
@@ -1814,12 +1818,7 @@ pub(super) fn read_session_title(line: &str) -> Option<String> {
 /// Whether permission control held the call back (the sandbox blocked it,
 /// or it was refused): it did not fail on its own.
 pub(super) fn held(tool: &ToolItem) -> bool {
-    tool.permission.as_ref().is_some_and(|permission| {
-        matches!(
-            permission.outcome,
-            PermissionOutcome::Blocked | PermissionOutcome::Denied
-        )
-    })
+    cypher_proto::view::outcome_held(tool.permission.as_ref().map(|p| p.outcome))
 }
 
 /// The words on a call's permission badge.

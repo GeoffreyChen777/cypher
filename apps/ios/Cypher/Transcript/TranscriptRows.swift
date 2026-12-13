@@ -98,7 +98,7 @@ struct ToolItem: Hashable {
     /// Permission control held the call back (the sandbox blocked it, or it
     /// was refused): it did not fail on its own (render.rs `held`).
     var held: Bool {
-        permission.map { $0.outcome == .blocked || $0.outcome == .denied } ?? false
+        ToolSummary.row(permission?.outcome)?.held ?? false
     }
 
     var status: ToolStatus {
@@ -1116,8 +1116,9 @@ enum TranscriptRowBuilder {
 }
 
 /// "Ran 3 commands · edited 2 files · 1 failed" (transcript.rs
-/// tool_group_summary). A work run counts its thoughts before any failures
-/// (view.rs `work_summary`).
+/// tool_group_summary). A work run counts its thoughts before any failures,
+/// then permission outcomes by protocol/vectors/tool-summary-v1.json
+/// (cypher-proto `run_summary`).
 func toolGroupSummary(_ tools: [ToolItem], thoughts: Int = 0) -> String {
     // Each call counts under its tool catalogue group, in the catalogue's
     // order (a workspace's acts lead: "Proposed a plan · read 2 sessions");
@@ -1125,7 +1126,7 @@ func toolGroupSummary(_ tools: [ToolItem], thoughts: Int = 0) -> String {
     let catalogue = ToolCatalogue.shared
     var counts: [String: Int] = [:]
     var seen: Set<String> = []
-    for tool in tools {
+    for tool in tools where ToolSummary.row(tool.permission?.outcome)?.countsKind ?? true {
         let group = tool.call.toolDisplay.group
         if catalogue.group(group)?.distinctBy == "path",
             ["writeFile", "editFile", "applyPatch"].contains(tool.call.tag),
@@ -1136,21 +1137,18 @@ func toolGroupSummary(_ tools: [ToolItem], thoughts: Int = 0) -> String {
         counts[group, default: 0] += 1
     }
     var segments = catalogue.segments(counts)
-    if segments.isEmpty { segments.append(tools.count == 1 ? "1 tool" : "\(tools.count) tools") }
     if thoughts > 0 { segments.append(thoughts == 1 ? "1 thought" : "\(thoughts) thoughts") }
-    // A call permission control held back is not a failure; calls that ran
-    // outside the sandbox and the held ones count on their own (chips.rs
-    // `tools_summary`).
+    // A call permission control held back is not a failure; outcomes count
+    // on their own, in the table's order.
     let failed = tools.filter { $0.isError && !$0.held }.count
     if failed > 0 { segments.append("\(failed) failed") }
-    for (outcome, words) in [
-        (ToolPermission.Outcome.outside, "outside the sandbox"),
-        (.blocked, "blocked"),
-        (.denied, "denied"),
-    ] {
-        let count = tools.filter { $0.permission?.outcome == outcome }.count
-        if count > 0 { segments.append("\(count) \(words)") }
+    for row in ToolSummary.outcomes {
+        let count = tools.filter {
+            $0.permission?.outcome == row.outcome || (row.blockedFirst == true && $0.blockedFirst)
+        }.count
+        if count > 0 { segments.append("\(count) \(row.words)") }
     }
+    if segments.isEmpty { segments.append(tools.count == 1 ? "1 tool" : "\(tools.count) tools") }
     guard var summary = segments.first else { return "\(tools.count) tools" }
     summary = summary.prefix(1).uppercased() + summary.dropFirst()
     return ([summary] + segments.dropFirst()).joined(separator: " · ")

@@ -3516,3 +3516,52 @@ fn chat_controls_fork_vectors() {
         );
     }
 }
+
+/// The desktop's group header counts permission outcomes by the shared rule
+/// (protocol/vectors/tool-summary-v1.json; audit A21a: a denied read is not a
+/// read; A14c: a blocked-then-escalated command still says it was blocked).
+#[test]
+fn tool_summary_vectors_on_the_desktop_header() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/tool-summary-v1.json"
+    ))
+    .unwrap();
+    let cases = vectors["cases"].as_array().unwrap();
+    assert!(cases.len() >= 5);
+    for case in cases {
+        let tools: Vec<ToolItem> = case["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| ToolItem {
+                call: serde_json::from_value(t["call"].clone()).unwrap(),
+                is_error: t["isError"].as_bool().unwrap_or(false),
+                resolved: true,
+                detail: None,
+                invocation: None,
+                output_ref: None,
+                output_bytes: None,
+                diff_ref: None,
+                depth: 0,
+                permission: serde_json::from_value::<cypher_proto::PermissionOutcome>(
+                    t["outcome"].clone(),
+                )
+                .ok()
+                .map(|outcome| cypher_proto::ToolPermission {
+                    outcome,
+                    scope: None,
+                    rule: None,
+                    purpose: None,
+                }),
+                blocked_first: t["blockedFirst"].as_bool().unwrap_or(false),
+            })
+            .collect();
+        let thoughts = case["thoughts"].as_u64().unwrap() as usize;
+        assert_eq!(
+            super::chips::tools_summary(&tools, thoughts),
+            case["summary"].as_str().unwrap(),
+            "{}",
+            case["name"]
+        );
+    }
+}

@@ -396,6 +396,17 @@ pub fn group_row(id: &str) -> Option<&'static ToolGroup> {
     tool_catalogue().groups.iter().find(|group| group.id == id)
 }
 
+/// A group's count words by its `one`/`many` ("1 subagent", "3 subagents"),
+/// so a count shown outside a summary line agrees in number the same way.
+pub fn group_count(id: &str, n: usize) -> Option<String> {
+    let group = group_row(id)?;
+    Some(if n == 1 {
+        group.one.clone()
+    } else {
+        group.many.replace("{n}", &n.to_string())
+    })
+}
+
 /// A run's summary segments, from per-group counts (any order): in the
 /// catalogue's group order, adjacent segments sharing a verb merged ("ran 2
 /// commands and 1 script", "read 1 file, memory and 2 sessions").

@@ -352,4 +352,11 @@ final class SubagentsTests: XCTestCase {
         XCTAssertNil(call.fields["input"])
         XCTAssertEqual(aggregate(entries).first?.progress, "Checking…")
     }
+
+    /// One settled subagent is singular (audit A14b), by the tool catalogue's
+    /// `subagent` group words, as on the desktop's trigger.
+    func testTheSettledCountAgreesInNumber() {
+        XCTAssertEqual(SubagentCounts(done: 1).compact, "1 subagent")
+        XCTAssertEqual(SubagentCounts(done: 3).compact, "3 subagents")
+    }
 }
