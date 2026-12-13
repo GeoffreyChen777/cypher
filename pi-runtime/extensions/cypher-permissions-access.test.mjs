@@ -112,7 +112,10 @@ test("a read-only child's bash: the sandbox writes only temp dirs (no project ro
   assert.equal(c.asked.length, 0);
   // A writer child (no access) still gets the project root.
   const writer = await permissions().compile({});
-  assert.ok(writer.policy.filesystem.allowWrite.includes(workspace));
+  // Writable (this fixture's project lies under the temp dir, so it is folded into that root: audit A1).
+  const fs = writer.policy.filesystem;
+  const under = (path, root) => path === root || path.startsWith(`${root}/`);
+  assert.ok(fs.allowWrite.some((root) => under(workspace, root)) && !fs.denyWrite.some((denied) => under(workspace, denied)), JSON.stringify(fs));
 });
 
 test("a refused command's hint says what this run may do: read-only (temp only, no escalate) for a read-only child; the standard wording otherwise", async () => {
