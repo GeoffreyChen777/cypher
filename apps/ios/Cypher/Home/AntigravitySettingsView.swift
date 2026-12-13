@@ -100,7 +100,9 @@ struct AntigravitySettingsView: View {
                     }
                     .accessibilityIdentifier("antigravity-device")
                 } footer: {
-                    Text("Antigravity runs on the computer, with its owner's own sign-in. Change it there, in Settings → Agents.")
+                    Text(
+                        "Antigravity runs on the computer, with its owner's own sign-in. Change it there, in Settings → Agents."
+                    )
                 }
                 if let status {
                     statusSection(status)
