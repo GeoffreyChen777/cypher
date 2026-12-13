@@ -1513,7 +1513,11 @@ async fn a_question_forwarded_into_an_ended_parent_stays_asking() {
             .as_ref()
             .and_then(|prompt| prompt.card.clone())
     };
-    assert_eq!(card(&mirrored), Some(sample_card()));
+    // The mirror names the subagent in the card's "Requested by" field (its header
+    // never does): the root's copy is the child's card with the agent named once.
+    let mut named = sample_card();
+    named.name_requester("planner");
+    assert_eq!(card(&mirrored), Some(named));
     support::wait_for(
         || {
             core.sessions
