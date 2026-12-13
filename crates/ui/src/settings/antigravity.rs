@@ -119,9 +119,11 @@ pub fn permission_control_row(permission_control: Option<&str>) -> Option<&'stat
 /// The last account state each device's probe found, so a revisit shows it
 /// while the page checks again instead of "Not checked" (audit A17). Keyed by
 /// device id; this process only, never written anywhere.
-static LAST_ACCOUNT: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, (bool, Option<String>)>>,
-> = std::sync::LazyLock::new(Default::default);
+static LAST_ACCOUNT: std::sync::LazyLock<std::sync::Mutex<LastAccounts>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Device id → (signed in, tier), as the last probe found them.
+type LastAccounts = std::collections::HashMap<String, (bool, Option<String>)>;
 
 /// The host's status with the account filled from `last` when the host
 /// hasn't probed yet (`signed_in: None`); a probed answer always wins.
