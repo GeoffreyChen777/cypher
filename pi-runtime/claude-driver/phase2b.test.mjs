@@ -157,8 +157,13 @@ test("subagent: two calls in flight at once (readOnlyHint), both results returne
   assert.deepEqual(ra, { content: [{ type: "text", text: "A looks fine" }] });
   assert.deepEqual(rb, { content: [{ type: "text", text: "B done" }] });
   // Pi's texts for an unknown agent and a bare model id.
-  assert.match((await call(sdk, "subagent", { agent: "nobody", task: "x" }, "toolu_c")).content[0].text, /^Unknown subagent "nobody"\. Available: (reviewer, actor|actor, reviewer)$/);
-  assert.equal((await call(sdk, "subagent", { agent: "actor", task: "x", model: "gpt-5.5" }, "toolu_d")).content[0].text, 'Model "gpt-5.5" must be given as provider/model.');
+  // They are failures, so the call is one (round 6 step 4: an unknown agent's chip showed a green check on agy).
+  const unknown = await call(sdk, "subagent", { agent: "nobody", task: "x" }, "toolu_c");
+  assert.match(unknown.content[0].text, /^Unknown subagent "nobody"\. Available: (reviewer, actor|actor, reviewer)$/);
+  assert.equal(unknown.isError, true, "an unknown agent fails the call");
+  const bareModel = await call(sdk, "subagent", { agent: "actor", task: "x", model: "gpt-5.5" }, "toolu_d");
+  assert.equal(bareModel.content[0].text, 'Model "gpt-5.5" must be given as provider/model.');
+  assert.equal(bareModel.isError, true, "a launch it refuses fails the call");
   await driver.close();
 });
 

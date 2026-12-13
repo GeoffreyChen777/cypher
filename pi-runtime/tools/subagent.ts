@@ -404,6 +404,8 @@ export function finalOutput(messages: HostedResult["messages"]): string {
 type RunOutcome = Pick<HostedResult, "messages" | "exitCode" | "stopReason" | "errorMessage" | "stderr"> & { model?: string };
 
 const text = (value: string, details?: unknown): ToolResult => ({ content: [{ type: "text", text: value }], details });
+/** A call that did not do what it was asked: the same text, flagged so every runtime's row reads it as failed (Pi's `isError`, MCP's, the SDK's). */
+const failed = (value: string, details?: unknown): ToolResult => ({ ...text(value, details), isError: true });
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /** The engine's client from the run's env. */
@@ -1160,13 +1162,13 @@ export function subagents(deps: SubagentDeps): Subagents {
   return api;
 
   async function run(args: SubagentArgs, { signal, toolUseId, progress, chat }: ToolCall<unknown>): Promise<ToolResult> {
-    if (!accepting) return text("This Pi session is shutting down and cannot accept new subagent tasks.");
+    if (!accepting) return failed("This Pi session is shutting down and cannot accept new subagent tasks.");
     const context = contextOf(chat);
     const agents = discoverAgents(deps.agentDirs());
     const defined = agents.find((agent) => agent.name === args.agent);
-    if (!defined) return text(`Unknown subagent "${args.agent}". Available: ${agents.map((agent) => agent.name).join(", ") || "none"}`);
+    if (!defined) return failed(`Unknown subagent "${args.agent}". Available: ${agents.map((agent) => agent.name).join(", ") || "none"}`);
     const launch = resolveLaunchAgent(defined, args, context);
-    if ("error" in launch) return text(launch.error);
+    if ("error" in launch) return failed(launch.error);
     // Read-only is the profile's (`readonly: true`) or the call's; a call only tightens it (owner, 12 Dec 2026):
     // the child's bash then runs in a read-only sandbox on every runtime (StartSubagent `readOnly`).
     const readOnly = args.readonly === true || launch.agent.readOnly === true;
@@ -1182,7 +1184,7 @@ export function subagents(deps: SubagentDeps): Subagents {
           { mode: "async", runId, address },
         );
       } catch (error) {
-        return text(`Failed to start background subagent: ${errorText(error)}`);
+        return failed(`Failed to start background subagent: ${errorText(error)}`);
       }
     }
 
@@ -1200,14 +1202,14 @@ export function subagents(deps: SubagentDeps): Subagents {
     } catch (error) {
       signal?.removeEventListener("abort", forwardAbort);
       controllers.delete(runId);
-      return text(errorText(error));
+      return failed(errorText(error));
     }
     const acquired = waitGraph.acquire(MAIN_AGENT, direct.address);
     if (acquired.cycle) {
       signal?.removeEventListener("abort", forwardAbort);
       controllers.delete(runId);
       activeRuns.remove(runId);
-      return text(deadlockMessage(acquired.cycle));
+      return failed(deadlockMessage(acquired.cycle));
     }
     board.start({ runId, toolCallId: toolUseId || undefined, agent: agent.name, task: args.task, mode: "sync", model: agent.model });
     let result: HostedResult;
@@ -1231,8 +1233,8 @@ export function subagents(deps: SubagentDeps): Subagents {
     const failure =
       result.exitCode !== 0 ? `exit ${result.exitCode}: ${result.stderr || result.errorMessage || "unknown error"}` : result.stopReason === "error" ? result.errorMessage || "subagent reported an error" : "";
     board.settleIfLive(runId, failure ? "error" : "done", failure || undefined);
-    if (result.exitCode !== 0) return text(`Subagent ${args.agent} failed (exit ${result.exitCode}): ${result.stderr || result.errorMessage || "unknown error"}`, { result });
-    if (result.stopReason === "error") return text(`Subagent ${args.agent} errored: ${result.errorMessage || "unknown error"}`, { result });
+    if (result.exitCode !== 0) return failed(`Subagent ${args.agent} failed (exit ${result.exitCode}): ${result.stderr || result.errorMessage || "unknown error"}`, { result });
+    if (result.stopReason === "error") return failed(`Subagent ${args.agent} errored: ${result.errorMessage || "unknown error"}`, { result });
     return text(output || `(subagent ${args.agent} produced no text output)`, { result });
   }
 }
