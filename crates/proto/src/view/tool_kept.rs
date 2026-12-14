@@ -534,6 +534,45 @@ pub fn kept_lines(call: &crate::ToolCall) -> Vec<KeptLine> {
     lines
 }
 
+/// What a typed call's expanded row shows (`exec`, `readFile`, `search`, …;
+/// `None` for an unknown or MCP call, whose row shows [`kept_lines`]): its
+/// typed fields as one text, the command, the path, "pattern in path", the
+/// URL, the query, or the plan's items one per line (`[x] ` done, `[ ] `
+/// not). A write's content and a fetch's prompt follow on their own lines
+/// when a live call still has them; the doc never keeps them. Both clients
+/// draw it (desktop `rows/tools.rs` `call_block`, iOS
+/// `RenderToolCall.typedText`), unless the chip header already shows it
+/// whole ([`header_shows`]).
+pub fn typed_text(call: &crate::ToolCall) -> Option<String> {
+    use crate::ToolCall;
+    Some(match call {
+        ToolCall::Exec { command } => command.clone(),
+        ToolCall::ReadFile { path } => path.clone(),
+        ToolCall::WriteFile { path, content } => match content {
+            Some(content) => format!("{path}\n{content}"),
+            None => path.clone(),
+        },
+        ToolCall::EditFile { path, .. } => path.clone(),
+        ToolCall::ApplyPatch { path } => path.clone().unwrap_or_else(|| "workspace".into()),
+        ToolCall::Search { pattern, path } => match path {
+            Some(path) => format!("{pattern} in {path}"),
+            None => pattern.clone(),
+        },
+        ToolCall::Glob { pattern } => pattern.clone(),
+        ToolCall::WebFetch { url, prompt } => match prompt {
+            Some(prompt) => format!("{url}\n{prompt}"),
+            None => url.clone(),
+        },
+        ToolCall::WebSearch { query } => query.clone(),
+        ToolCall::Todo { items } => items
+            .iter()
+            .map(|i| format!("{} {}", if i.done { "[x]" } else { "[ ]" }, i.text))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    })
+}
+
 /// Whether a chip header with room for `chars` chars of its detail shows
 /// the detail ([`super::tool_chip_content`]) whole, uncut by its ellipsis.
 /// A client that does not measure its header passes its width class's

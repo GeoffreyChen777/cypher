@@ -202,29 +202,6 @@ fn header_whole(call: &ToolCall) -> bool {
 /// code-block payload so rendering and height stay one implementation.
 pub fn call_block(call: &ToolCall) -> Option<ToolDetail> {
     let text: String = match call {
-        ToolCall::Exec { command } => command.clone(),
-        ToolCall::ReadFile { path } => path.clone(),
-        ToolCall::WriteFile { path, content } => match content {
-            Some(content) => format!("{path}\n{content}"),
-            None => path.clone(),
-        },
-        ToolCall::EditFile { path, .. } => path.clone(),
-        ToolCall::ApplyPatch { path } => path.clone().unwrap_or_else(|| "workspace".into()),
-        ToolCall::Search { pattern, path } => match path {
-            Some(path) => format!("{pattern} in {path}"),
-            None => pattern.clone(),
-        },
-        ToolCall::Glob { pattern } => pattern.clone(),
-        ToolCall::WebFetch { url, prompt } => match prompt {
-            Some(prompt) => format!("{url}\n{prompt}"),
-            None => url.clone(),
-        },
-        ToolCall::WebSearch { query } => query.clone(),
-        ToolCall::Todo { items } => items
-            .iter()
-            .map(|i| format!("{} {}", if i.done { "[x]" } else { "[ ]" }, i.text))
-            .collect::<Vec<_>>()
-            .join("\n"),
         // A script reads as the code it is, not as its JSON-escaped input.
         ToolCall::Unknown { .. } if cypher_proto::view::codemode_script(call).is_some() => {
             cypher_proto::view::codemode_script(call)
@@ -232,6 +209,8 @@ pub fn call_block(call: &ToolCall) -> Option<ToolDetail> {
                 .to_owned()
         }
         ToolCall::Mcp { .. } | ToolCall::Unknown { .. } => kept_text(call)?,
+        // A typed call: its typed fields, the shared rule iOS draws too.
+        typed => cypher_proto::view::typed_text(typed)?,
     };
     if cypher_proto::view::header_shows(call, text.trim(), header_whole(call)) {
         return None;

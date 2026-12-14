@@ -15,6 +15,9 @@ struct Case {
     /// `lines` whole; absent, all of `lines` at every width.
     #[serde(default)]
     shown: Option<BTreeMap<String, Vec<(String, String)>>>,
+    /// A typed call's expanded text ([`typed_text`]); absent for the rest.
+    #[serde(default)]
+    typed: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -64,6 +67,19 @@ fn all_specs() -> Vec<(&'static crate::view::ToolRow, &'static KeepSpec)> {
         walk(row, &row.keep, &mut out);
     }
     out
+}
+
+/// A typed call's row opens onto its typed fields as one text, the rule both
+/// clients draw (`typed` in the shared vector; iOS `ToolKeptInputTests`);
+/// every typed case names it, and no other case has one.
+#[test]
+fn typed_text_vectors() {
+    let mut typed = 0;
+    for case in cases() {
+        assert_eq!(typed_text(&case.kept), case.typed, "{}", case.name);
+        typed += usize::from(case.typed.is_some());
+    }
+    assert!(typed >= 6, "{typed} typed cases");
 }
 
 /// The shared vector: what the kept call (and the raw call, which must read
