@@ -48,9 +48,10 @@ struct PermissionSettings: Codable, Equatable, Sendable {
         "escalate", "externalWrite", "protectedWrite", "sensitiveRead", "sensitiveWrite", "network", "tools",
     ]
 
-    /// The master switch: off unless turned on.
+    /// The master switch: on unless turned off (only a boolean `false` is off;
+    /// `protocol/vectors/permission-control-v1.json`, the engine's `control_enabled`).
     var enabled: Bool {
-        get { raw["enabled"].flatMap(\.boolValue) ?? false }
+        get { raw["enabled"].flatMap(\.boolValue) ?? true }
         set { raw["enabled"] = .bool(newValue) }
     }
 

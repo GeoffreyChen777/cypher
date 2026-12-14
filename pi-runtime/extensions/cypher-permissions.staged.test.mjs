@@ -454,9 +454,22 @@ test("full access: no checks and no sandbox", { skip }, async () => {
   assert.match(results[1].text, /hunter2/);
 });
 
-test("off by default: without the switch the extension registers nothing", async () => {
+test("on by default: with no permissions file a sensitive read still asks a human", async () => {
   const config = join(agentDir, "permissions.json");
   rmSync(config, { force: true });
+  try {
+    const { results, dialogs } = await turn([{ tool: "read", args: { path: ".env" } }], { answers: ["Deny"] });
+    assert.equal(dialogs.length, 1, "the extension is on");
+    assert.equal(results[0].isError, true);
+    assert.doesNotMatch(results[0].text, /hunter2/);
+  } finally {
+    writeFileSync(config, enabledConfig);
+  }
+});
+
+test("turned off: with `enabled: false` the extension registers nothing", async () => {
+  const config = join(agentDir, "permissions.json");
+  writeFileSync(config, JSON.stringify({ version: 1, enabled: false }));
   try {
     const { results, dialogs } = await turn([
       { tool: "read", args: { path: ".env" } },

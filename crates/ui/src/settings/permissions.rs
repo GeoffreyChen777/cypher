@@ -4,7 +4,8 @@
 //! (`cypher-permissions`) owns every decision and reads `permissions.json` at
 //! the start of each turn; this page edits the part of that file it shows and
 //! reports whether the device can sandbox at all. A master switch at the top
-//! turns the extension on; it is off by default. Design:
+//! turns the extension off; it is on unless the owner turned it off
+//! (`cypher_engine::pi::permissions::control_enabled`). Design:
 //! `docs/design/permission-control.md`.
 
 use cypher_engine::mcp::McpSnapshot;

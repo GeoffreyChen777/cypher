@@ -4,8 +4,9 @@
 //!
 //! The extension owns every decision; it reads `permissions.json` from the Pi
 //! agent directory at the start of each turn. Its master switch, `enabled`,
-//! is off unless the file sets it, and is read when Pi starts: while off the
-//! extension registers nothing. The engine edits the part of
+//! is on unless the file sets it to `false` ([`control_enabled`]), and is read
+//! when Pi starts: while off the extension registers nothing. The engine edits
+//! the part of
 //! that file Settings → Permissions shows and leaves everything else as the
 //! user wrote it (levels, `remove` lists, unknown fields). It also reports
 //! whether this device can sandbox at all: the extension stands down where
@@ -322,7 +323,8 @@ impl CommandRule {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PiPermissionSettings {
-    /// The master switch. Off by default; applies from the next run.
+    /// The master switch. On by default ([`control_enabled`]); applies from
+    /// the next run.
     pub enabled: bool,
     pub approval: PermissionApprovals,
     /// `provider/model` for the judge; empty uses the chat's own model.
@@ -350,7 +352,7 @@ pub struct PiPermissionSettings {
 impl Default for PiPermissionSettings {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             approval: PermissionApprovals::default(),
             judge_model: String::new(),
             tools_default: ToolDecision::Allow,
@@ -415,6 +417,21 @@ fn strings(value: Option<&Value>) -> Vec<String> {
     .unwrap_or_default()
 }
 
+/// The master switch over the parsed user file (an empty object when the
+/// file is missing or unreadable): on unless `enabled` is the boolean `false`,
+/// which only the owner's Settings writes. The Runtime's
+/// `permissionControlEnabled` (`pi-runtime/policy/config.ts`) applies the same
+/// rule; `protocol/vectors/permission-control-v1.json` pins both. Before
+/// December 2026 only `true` turned it on.
+pub fn control_enabled(root: &Value) -> bool {
+    root.get("enabled") != Some(&Value::Bool(false))
+}
+
+/// The master switch on this device, read from the file now.
+pub fn control_enabled_on(paths: &PiRuntimePaths) -> bool {
+    control_enabled(&Value::Object(read_root(&settings_path(paths)).0))
+}
+
 fn decision(value: Option<&Value>) -> Option<ToolDecision> {
     value.and_then(|value| serde_json::from_value(value.clone()).ok())
 }
@@ -423,7 +440,7 @@ fn decision(value: Option<&Value>) -> Option<ToolDecision> {
 /// and preserved by [`save`].
 pub fn from_json(root: &Value) -> PiPermissionSettings {
     let mut settings = PiPermissionSettings {
-        enabled: root.get("enabled").and_then(Value::as_bool) == Some(true),
+        enabled: control_enabled(root),
         ..PiPermissionSettings::default()
     };
     if let Some(approval) = root.get("approval").and_then(Value::as_object) {
@@ -1135,6 +1152,32 @@ mod tests {
         paths(dir)
     }
 
+    /// The master switch's rule is the Runtime's
+    /// (`protocol/vectors/permission-control-v1.json`, pinned on the Runtime's
+    /// side by `pi-runtime/extensions/cypher-permissions.test.mjs`): through
+    /// the file on disk, as Settings and the bots' gate read it.
+    #[test]
+    fn the_master_switch_follows_the_shared_vectors() {
+        let vectors: Value = serde_json::from_str(include_str!(
+            "../../../../protocol/vectors/permission-control-v1.json"
+        ))
+        .unwrap();
+        let cases = vectors["cases"].as_array().unwrap();
+        assert!(cases.len() >= 10);
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let paths = paths(dir.path());
+            std::fs::create_dir_all(&paths.agent_dir).unwrap();
+            if let Some(file) = case["file"].as_str() {
+                std::fs::write(settings_path(&paths), file).unwrap();
+            }
+            let enabled = case["enabled"].as_bool().unwrap();
+            assert_eq!(load(&paths).settings.enabled, enabled, "{name}");
+            assert_eq!(control_enabled_on(&paths), enabled, "{name}");
+        }
+    }
+
     /// The per-chat files' places and the name rule are the Runtime's
     /// (`protocol/vectors/permission-chat-files-v1.json`, pinned on the
     /// Runtime's side by `pi-runtime/policy/chat-files.test.mjs`).
@@ -1328,7 +1371,8 @@ mod tests {
             snapshot.settings.approval.external_write,
             ApprovalMode::Assisted
         );
-        assert!(!snapshot.settings.enabled, "off by default");
+        assert!(snapshot.settings.enabled, "on by default");
+        assert!(control_enabled_on(&paths(dir.path())), "no file: on");
         assert!(!snapshot.unreadable);
         assert!(!snapshot.status.installed);
     }
@@ -1343,7 +1387,15 @@ mod tests {
             r#"{ "enabled": "yes", "custom": 1 }"#,
         )
         .unwrap();
-        assert!(!load(&paths).settings.enabled, "only true turns it on");
+        assert!(load(&paths).settings.enabled, "only false turns it off");
+        let mut settings = load(&paths).settings;
+        settings.enabled = false;
+        save(&paths, settings).unwrap();
+        let root: Value =
+            serde_json::from_slice(&std::fs::read(settings_path(&paths)).unwrap()).unwrap();
+        assert_eq!(root["enabled"], false, "the owner's off is saved");
+        assert!(!load(&paths).settings.enabled);
+        assert!(!control_enabled_on(&paths));
         let mut settings = load(&paths).settings;
         settings.enabled = true;
         save(&paths, settings).unwrap();

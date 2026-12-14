@@ -201,4 +201,14 @@ final class PermissionTests: XCTestCase {
         XCTAssertEqual(settings.approval("sensitiveRead"), "assisted", "a mode not set is the model's")
         XCTAssertEqual((params["commands"] as? [Any])?.count, 1)
     }
+
+    /// The master switch is on unless turned off, as the engine and the Runtime
+    /// read it (`protocol/vectors/permission-control-v1.json`).
+    func testTheMasterSwitchIsOnUnlessTurnedOff() throws {
+        let decode = { (json: String) in try JSONDecoder().decode(PermissionSettings.self, from: Data(json.utf8)) }
+        XCTAssertTrue(try decode(#"{"approval":{}}"#).enabled, "no field: on")
+        XCTAssertTrue(try decode(#"{"enabled":null}"#).enabled, "null is not false")
+        XCTAssertTrue(try decode(#"{"enabled":true}"#).enabled)
+        XCTAssertFalse(try decode(#"{"enabled":false}"#).enabled, "the owner turned it off")
+    }
 }

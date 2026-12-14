@@ -18,7 +18,7 @@
 > which are evidence now. The earlier layering is in
 > [permission-friction.md](permission-friction.md).
 
-Status: **phases 0–4 implemented** (Runtime 1.1.0.2; off by default since 1.1.0.3; leaving the sandbox since 1.1.0.4, which needs Cypher 0.3.49; §10).
+Status: **phases 0–4 implemented** (Runtime 1.1.0.2; off by default from 1.1.0.3, **on by default again since the Runtime after 1.10.0.1** (December 2026); leaving the sandbox since 1.1.0.4, which needs Cypher 0.3.49; §10).
 
 The Runtime extension `pi-runtime/extensions/cypher-permissions.ts` (the runtime-neutral library in
 `pi-runtime/policy/`, behind a host adapter; [Runtimes](runtimes.md) §5) replaces the npm package
@@ -26,11 +26,25 @@ The Runtime extension `pi-runtime/extensions/cypher-permissions.ts` (the runtime
 dropped from the bundle; the engine prunes its stale `settings.json` entry like any
 retired curated package.
 
-**Master switch.** Permission control is off unless the user's `permissions.json` sets
-`"enabled": true` (the switch at the top of Settings → Permissions; a project's file
-cannot turn it on). The extension reads it when Pi starts, so it applies from the next
-run; while off it registers nothing (no tool overrides, no `request_permission`, no
-commands) and Pi's own tools run unchecked.
+**Master switch.** Permission control is on unless the user's `permissions.json` sets
+`"enabled": false` (the switch at the top of Settings → Permissions; a project's file
+cannot turn it off). A missing or unreadable file, a missing `enabled` or any value but
+the boolean `false` is on. One rule per side: the Runtime's `permissionControlEnabled`
+(`pi-runtime/policy/config.ts`, read by Pi's extension and the Claude and Antigravity
+drivers) and the engine's `control_enabled` (`crates/engine/src/pi/permissions.rs`, read
+by Settings, `AgyStatus.permissionControl` and the workspace bots' tool gate), both
+pinned by [`permission-control-v1.json`](../../protocol/vectors/permission-control-v1.json).
+The extension reads it when Pi starts, so it applies from the next run; while off it
+registers nothing (no tool overrides, no `request_permission`, no commands) and Pi's own
+tools run unchecked, and an Antigravity chat does not start.
+
+From 1.1.0.3 (Cypher 0.3.48, 2026-10-12) to December 2026 only `"enabled": true` turned
+it on. That default came the morning after 0.3.47 shipped permission control always on,
+when a command could not yet leave the sandbox (that came with 1.1.0.4): ssh, `git push`
+with the keychain, `gh`, cloud CLIs and `launchctl` failed below Full access or took
+several approvals per command, and every chat paid a home-folder scan. A device that
+never saved the setting (no file, or a file without `enabled`) turns on when it gets this
+Runtime; one whose owner switched it off keeps `false` and stays off.
 
 ## 1. Goals
 

@@ -174,18 +174,31 @@ test("the model decides first by default for every kind, Cypher's own data and p
   assert.equal(approvalMode(config, "unknown.key"), "ask", "a missing key asks");
 });
 
-test("the master switch is off unless the user's file turns it on", () => {
+test("the master switch is on unless the user's file turns it off", () => {
   const dir = join(scratch, "agent-switch");
   mkdirSync(dir, { recursive: true });
-  assert.equal(permissionControlEnabled(dir), false, "no file");
+  assert.equal(permissionControlEnabled(dir), true, "no file");
   write(join(dir, "permissions.json"), JSON.stringify({ approval: { network: "ask" } }));
-  assert.equal(permissionControlEnabled(dir), false, "no field");
-  write(join(dir, "permissions.json"), JSON.stringify({ enabled: "yes" }));
-  assert.equal(permissionControlEnabled(dir), false, "only true turns it on");
+  assert.equal(permissionControlEnabled(dir), true, "no field");
+  write(join(dir, "permissions.json"), JSON.stringify({ enabled: "no" }));
+  assert.equal(permissionControlEnabled(dir), true, "only false turns it off");
   write(join(dir, "permissions.json"), "{ not json");
-  assert.equal(permissionControlEnabled(dir), false, "unreadable");
+  assert.equal(permissionControlEnabled(dir), true, "unreadable");
+  write(join(dir, "permissions.json"), JSON.stringify({ enabled: false }));
+  assert.equal(permissionControlEnabled(dir), false, "the owner turned it off");
   write(join(dir, "permissions.json"), JSON.stringify({ enabled: true }));
   assert.equal(permissionControlEnabled(dir), true);
+});
+
+test("the master switch follows the shared vectors (protocol/vectors/permission-control-v1.json)", () => {
+  const vectors = JSON.parse(readFileSync(new URL("../../protocol/vectors/permission-control-v1.json", import.meta.url), "utf8"));
+  assert.ok(vectors.cases.length >= 10);
+  for (const [index, { name, file, enabled }] of vectors.cases.entries()) {
+    const dir = join(scratch, `agent-switch-vector-${index}`);
+    mkdirSync(dir, { recursive: true });
+    if (file !== null) writeFileSync(join(dir, "permissions.json"), file);
+    assert.equal(permissionControlEnabled(dir), enabled, name);
+  }
 });
 
 test("Cypher's per-chat sandbox setting picks the level", () => {

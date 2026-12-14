@@ -765,12 +765,20 @@ function readJson(path: string): unknown {
 }
 
 /**
- * The master switch: `"enabled": true` in the user's file. Off by default,
- * and only the user's file can turn it on.
+ * The master switch. On unless the user's file says `"enabled": false`:
+ * a missing or unreadable file, or a missing or non-boolean `enabled`, is on
+ * (since the Runtime after 1.10.0.1; before, only `true` turned it on). Only the user's
+ * file decides; a project's file cannot turn it off. The engine applies the
+ * same rule (`crates/engine/src/pi/permissions.rs` `control_enabled`), pinned
+ * by `protocol/vectors/permission-control-v1.json`.
  */
 export function permissionControlEnabled(agentDir: string): boolean {
-  const raw = readJson(join(agentDir, CONFIG_FILE));
-  return isObject(raw) && raw.enabled === true;
+  return controlEnabledIn(readJson(join(agentDir, CONFIG_FILE)));
+}
+
+/** The switch's rule over the parsed user file (`undefined`: missing or unreadable). */
+export function controlEnabledIn(raw: unknown): boolean {
+  return !(isObject(raw) && raw.enabled === false);
 }
 
 export interface LoadedConfig {
