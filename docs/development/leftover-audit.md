@@ -11,9 +11,9 @@ defects nobody else owns, record the rest.
 | status | rows |
 |---|---|
 | fixed here | 5 |
-| already fixed on main | 34 |
+| already fixed on main | 35 |
 | not reproducible | 6 (one of them, the desktop "viewing" report, is now pinned by a test and its stale Edge comments corrected) |
-| still open (reason given) | 28 |
+| still open (reason given) | 27 |
 | owned by another step | 14 |
 | out of scope (owner decision, by design, waiting on an outside event, or a verification gap that is not a defect) | 57 |
 
@@ -116,7 +116,7 @@ Items that need the owner are listed at the end ("For the owner").
 | Children of an agy chat run on Pi | agy-tool-split.md | already fixed on main | `child_launch` (above); the driver holds the child to its profile's tools |
 | `call_mcp_tool` has no row | agy-tool-split.md | already fixed on main | agy-round-5a.md: the `<server> · MCP tool` chip |
 | agy memory (no memory tool in agy 1.5.25) | agy-tool-split.md | out of scope | waits on agy |
-| An MCP call timeout hit by a long owner wait inside Cypher's bash on agy | agy-tool-split.md "What is left" 3 | still open (not examined) | agy cuts every MCP call at 180 s (round 5). Whether a card left open longer than that inside Cypher's bash cuts the call was not re-checked here. |
+| An MCP call timeout hit by a long owner wait inside Cypher's bash on agy | agy-tool-split.md "What is left" 3 | still open (a limit of agy) | agy cuts every MCP call at 3 minutes, its own limit (`agy-driver/tool-kinds.ts:210`, `AGY_MCP_CALL_CAP_MS`). The driver treats such a call as abandoned and aborts its handler (`agy-driver/driver.ts:246-252`). So a card left open longer than that ends the call. What the open card shows afterwards was not checked live. |
 | Antigravity design risks R1–R8 | design/antigravity.md §6 | out of scope | risks, not defects (R4's rows exist) |
 
 ## Runtime refactor and the Claude runtime (design/runtimes.md §15)
@@ -138,7 +138,7 @@ Items that need the owner are listed at the end ("For the owner").
 | A user-installed pi-agent-squad would load beside the extension | §15.15 | still open | low; nothing refuses it |
 | pi-agent-squad declares no licence | §15.15 | out of scope | owner |
 | Claude Code's system-prompt snapshot; a bridge chat's `/orchestrate on` not carried; `/subagent-config` Pi-only; mid-turn command text is a notice | §15.16 | out of scope | by design, stated there |
-| Desktop composer chip shows the raw id until the picker is opened once | §15.17 "Seen, not fixed" | still open (not investigated) | cosmetic; the catalogue loads lazily |
+| Desktop composer chip shows the raw id until the picker is opened once | §15.17 "Seen, not fixed" | already fixed on main | `9a472cae` (2026-11-28, commands.md §14.3). A catalogue load that failed while the host was starting stayed failed until the picker was opened, which drops error slots. Failed loads now retry on their own (`CatalogRetries`, 2 s doubling to 60 s), and the render prefetches every catalogue (`pickers/render.rs`). |
 | A native chat's picker shows only the Claude group | §15.17 | already fixed on main | superseded by commands.md §14.4 (the picker lists every model the host offers) |
 
 ## Commands, workspace and design docs
@@ -259,7 +259,8 @@ in the test, and none of these tests touch the startup retry. They belong to ste
 |---|---|
 | `cargo fmt --all -- --check` | clean |
 | engine `it`, outside the sandbox | `turns::restart_resume` 10/10. Full suite: 450 passed, 4 failed (the four above, each passes alone). |
-| `cypher-ui` lib, `transcript::scroll::tests` + the Botboard test | 15/15 |
+| `cypher-ui` lib, `transcript::scroll::tests` + the Botboard test | 15/15; then the whole lib, 1406 passed, 1 ignored (binary built after every UI edit) |
+| `cargo test -p cypher-engine --lib` | 575 passed, 2 ignored |
 | `npm --prefix pi-runtime test` | 861/861 after `f34c04a5`, 862/862 after `46724b89` |
 | iOS `SideChatTests`, `ModelPickerTests`, `AntigravitySnapshots`, private simulator `0BB15678-…` (iPhone 17, iOS 27.2, Xcode 27.2) | 11 run, 0 failures (3 snapshot tests skip without their env var) |
 | iOS UI: `ModelPickerUITests` and the screenshot rig, same simulator | passed |
