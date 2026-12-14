@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::pi::runtime::PiRuntimePaths;
+use crate::pi::sandbox_host::{SandboxProblem, read_host_facts, sandbox_problem};
 
 const FILE_NAME: &str = "permissions.json";
 const EXTENSION: &str = "extensions/cypher-permissions.ts";
@@ -386,6 +387,11 @@ pub struct PiPermissionStatus {
     /// next review that answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewer: Option<String>,
+    /// When the sandbox is unavailable: why, read from this host's facts, and
+    /// the one command that fixes it when a scoped fix exists
+    /// ([`crate::pi::sandbox_host`]). Absent from older engines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<SandboxProblem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -909,25 +915,35 @@ pub fn status(paths: &PiRuntimePaths) -> PiPermissionStatus {
             implementation: None,
             error: Some("This device's Pi Runtime has no permission control; update it.".into()),
             reviewer: None,
+            problem: None,
         };
     }
     let binary = landstrip_binary(paths);
     if !binary.is_file() {
+        let error = format!("Landstrip is missing ({}).", binary.display());
         return PiPermissionStatus {
             installed,
             sandbox_available: false,
             implementation: None,
-            error: Some(format!("Landstrip is missing ({}).", binary.display())),
+            problem: Some(sandbox_problem(Some(&error), &read_host_facts(), None)),
+            error: Some(error),
             reviewer: reviewer_problem(&paths.agent_dir),
         };
     }
     let (sandbox_available, implementation, error) = doctor(&binary);
+    // The profile names the binary's real path (`current` is a link to a
+    // version folder), as the kernel resolves it at exec.
+    let problem = (!sandbox_available).then(|| {
+        let real = std::fs::canonicalize(&binary).unwrap_or(binary.clone());
+        sandbox_problem(error.as_deref(), &read_host_facts(), real.to_str())
+    });
     PiPermissionStatus {
         installed,
         sandbox_available,
         implementation,
         error,
         reviewer: reviewer_problem(&paths.agent_dir),
+        problem,
     }
 }
 
@@ -1002,7 +1018,9 @@ fn doctor_report(stdout: &str) -> Option<DoctorReport> {
             .filter(|value| !value.is_empty())
             .map(str::to_owned)
     };
-    let failed = text(top.get("error"));
+    // 0.23 puts a failed probe's text in `parameters.error` (verbatim on
+    // ubuntu-24.04 in landstrip-doctor-v1.json).
+    let failed = text(top.get("error")).or_else(|| text(inner.get("error")));
     let ok = failed.is_none()
         && (top.get("ok") == Some(&Value::Bool(true))
             || inner.get("ok") == Some(&Value::Bool(true)));

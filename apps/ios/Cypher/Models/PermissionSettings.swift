@@ -22,7 +22,36 @@ struct PermissionSnapshot: Decodable, Equatable, Sendable {
         /// The last review found no working reviewing model: what Settings says (engine
         /// `PiPermissionStatus.reviewer`). Absent from older engines.
         var reviewer: String? = nil
+        /// Why the sandbox is unavailable on that device, read from its host's facts, and the one
+        /// command that fixes it when a scoped fix exists (engine `PiPermissionStatus.problem`,
+        /// protocol/vectors/sandbox-host-v1.json). Absent from older engines.
+        var problem: SandboxProblem? = nil
+
+        /// The unavailable status's detail: the host's reason when the engine read one, else
+        /// Landstrip's own error (settings/permissions.rs `unavailable_detail`).
+        var unavailableDetail: String {
+            "\(problem?.why ?? error ?? "The OS sandbox does not work here.")\(SandboxFixText.suffix)"
+        }
     }
+
+    struct SandboxProblem: Decodable, Equatable, Sendable {
+        /// `userns-apparmor` | `userns-disabled` | `userns-blocked` | `landlock` | `other`.
+        var reason: String
+        var why: String
+        /// One line to paste in a terminal on that device (needs sudo once).
+        var command: String?
+    }
+}
+
+/// What Settings → Permissions says with the sandbox unavailable, word for word the desktop's
+/// (protocol/vectors/sandbox-host-v1.json `display`).
+enum SandboxFixText {
+    static let suffix = " Commands and file tools run without restrictions."
+    static let fixLead =
+        "Run this once in a terminal (it needs sudo). It lets only Cypher's Landstrip use user namespaces; the restriction stays on for everything else."
+    static let copy = "Copy command"
+    static let recheck = "Check again"
+    static let recheckNote = "Chats started after Check again shows control on are sandboxed."
 }
 
 /// The settings, kept as the engine sent them: a save sends every field back

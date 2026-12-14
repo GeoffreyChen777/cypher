@@ -27,12 +27,16 @@ import { grantCovers } from "./grants.ts";
 import type { Grant } from "./grants.ts";
 import type { LevelName, PermissionsConfig } from "./config.ts";
 import { expandHome, isUnder } from "./paths.ts";
+import { readHostFacts, sandboxProblem } from "./sandbox-host.ts";
+import type { HostFacts, SandboxProblem } from "./sandbox-host.ts";
 
 export interface LandstripStatus {
   available: boolean;
   binary?: string;
   implementation?: string;
   error?: string;
+  /** When not available: why, from the host's facts, and the fix command if one is scoped (sandbox-host.ts). */
+  problem?: SandboxProblem;
 }
 
 let cachedStatus: LandstripStatus | undefined;
@@ -134,18 +138,21 @@ export function landstripStatus(): LandstripStatus {
   try {
     binary = landstripModule().binaryPath();
   } catch (error) {
-    return (cachedStatus = { available: false, error: error instanceof Error ? error.message : String(error) });
+    const message = error instanceof Error ? error.message : String(error);
+    return (cachedStatus = { available: false, error: message, problem: sandboxProblem(message, readHostFacts()) });
   }
   return (cachedStatus = doctor(binary));
 }
 
-function doctor(binary: string): LandstripStatus {
-  if (!existsSync(binary)) return { available: false, error: `Landstrip binary not found at ${binary}` };
+/** Runs `landstrip doctor`; a failure carries its `problem` as this host's facts explain it. */
+export function doctor(binary: string, facts: () => HostFacts = readHostFacts): LandstripStatus {
+  const failed = (status: LandstripStatus & { error: string }): LandstripStatus => ({ ...status, problem: sandboxProblem(status.error, facts(), status.binary) });
+  if (!existsSync(binary)) return failed({ available: false, error: `Landstrip binary not found at ${binary}` });
   const result = spawnSync(binary, ["doctor"], { encoding: "utf8", timeout: 10_000 });
   const report = parseDoctorReport(`${result.stdout ?? ""}`);
-  if (!report) return { available: false, binary, error: `${result.stderr ?? ""}`.trim() || result.error?.message || "landstrip doctor failed" };
+  if (!report) return failed({ available: false, binary, error: `${result.stderr ?? ""}`.trim() || result.error?.message || "landstrip doctor failed" });
   if (result.status === 0 && report.ok) return { available: true, binary, implementation: report.implementation };
-  return { available: false, binary, implementation: report.implementation, error: report.message ?? (`${result.stderr ?? ""}`.trim() || "landstrip doctor failed") };
+  return failed({ available: false, binary, ...(report.implementation ? { implementation: report.implementation } : {}), error: report.message ?? (`${result.stderr ?? ""}`.trim() || "landstrip doctor failed") });
 }
 
 export interface DoctorReport {
@@ -157,7 +164,7 @@ export interface DoctorReport {
 /**
  * `landstrip doctor`'s last stdout line, in either shape it has had: up to 0.18.x a flat
  * `{"ok":true,"platform":"macos","implementation":"seatbelt"}`; since 0.20 a Varlink reply,
- * `{"parameters":{"ok":true,"platform":"macos",...}}` ended by a NUL byte, with `error` naming a failure and no
+ * `{"parameters":{"ok":true,"platform":"macos",...}}` ended by a NUL byte, with `error` (top level or in `parameters`) naming a failure and no
  * `implementation`, which then comes from the platform (Seatbelt on macOS, Landlock on Linux,
  * AppContainer on Windows; landstrip(1) "Platform limits"). The engine reads the same report
  * (crates/engine/src/pi/permissions.rs `doctor`). Undefined when the line is not a JSON object.
@@ -174,7 +181,8 @@ export function parseDoctorReport(stdout: string): DoctorReport | undefined {
   const top = parsed as Record<string, unknown>;
   const inner = top.parameters && typeof top.parameters === "object" && !Array.isArray(top.parameters) ? (top.parameters as Record<string, unknown>) : {};
   const text = (value: unknown) => (typeof value === "string" && value.trim() ? value.trim() : undefined);
-  const failed = text(top.error);
+  // 0.23 puts a failed probe's text in `parameters.error` (verbatim on ubuntu-24.04, landstrip-doctor-v1.json).
+  const failed = text(top.error) ?? text(inner.error);
   const ok = !failed && (top.ok === true || inner.ok === true);
   const platform = text(top.platform) ?? text(inner.platform);
   const implementation =

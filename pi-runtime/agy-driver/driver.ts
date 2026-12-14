@@ -147,6 +147,13 @@ export const STOPPED_NOTE =
 export const UNENFORCED =
   "Antigravity chats need Cypher's permission control, which is off or cannot sandbox on this device: Cypher decides every Antigravity tool call. Turn it on in Settings → Permissions.";
 
+/** UNENFORCED, and when the host can't sandbox, why and where the fix is (policy/sandbox-host.ts). */
+export function unenforced(problem?: { why?: string; command?: string }): string {
+  if (!problem?.why) return UNENFORCED;
+  const fix = problem.command ? " Settings → Permissions shows the one command that fixes it." : "";
+  return `Antigravity chats need Cypher's permission control, which cannot sandbox on this device: ${problem.why}${fix}`;
+}
+
 /** A newer-or-equal dotted version. */
 export function versionAtLeast(have: string, want: string): boolean {
   const a = have.split(".").map((part) => Number.parseInt(part, 10) || 0);
@@ -478,7 +485,7 @@ export class Driver {
     const made = this.deps.permissions(config);
     const available = made.status?.available === true;
     this.log(`policy: start chat=${this.deps.chatId ?? "-"} level=${made.level ?? "?"} enforcing=${made.enforcing === true} floorOnly=${made.floorOnly === true} available=${available}`);
-    if (!available) return this.failStart(UNENFORCED);
+    if (!available) return this.failStart(unenforced(made.status?.problem));
     this.permissionsMade = made;
     this.config = config;
     this.ownerServers = Object.keys(config.mcpServers ?? {});

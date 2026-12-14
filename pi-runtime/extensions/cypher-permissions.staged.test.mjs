@@ -34,6 +34,12 @@ const doctor = spawnSync(landstrip, ["doctor"], { encoding: "utf8" });
 const sandboxed = doctor.status === 0 && doctor.stdout.includes('"ok":true');
 const skip = sandboxed ? false : `Landstrip cannot sandbox on this host: ${doctor.stdout || doctor.stderr}`;
 
+// The Linux release builds load the scoped AppArmor profile first (release-pi-runtime.yml) and set
+// CYPHER_REQUIRE_SANDBOX=1: there a skip would prove nothing, so no sandbox is a failure.
+nodeTest("the staged Landstrip sandboxes where CYPHER_REQUIRE_SANDBOX=1", { skip: process.env.CYPHER_REQUIRE_SANDBOX === "1" ? false : "not required here" }, () => {
+  assert.equal(skip, false, skip || undefined);
+});
+
 // Not under the temp directory: every sandboxed command may write /tmp, and
 // the fake home must be "outside the workspace" for real. The packaging script
 // passes its own output folder (CYPHER_STAGED_SCRATCH) so a packaging run

@@ -16,7 +16,8 @@ import { fileURLToPath } from "node:url";
 import { PassThrough } from "node:stream";
 import { AcpClient } from "./acp-client.ts";
 import { agySubagents } from "./subagents.ts";
-import { Driver, MIN_PLUGIN_VERSION, pluginState, thoughtLevel, acpServers, hookBudget, STOPPED_NOTE, toolSplitNote, UNENFORCED } from "./driver.ts";
+import { Driver, MIN_PLUGIN_VERSION, pluginState, thoughtLevel, acpServers, hookBudget, STOPPED_NOTE, toolSplitNote, UNENFORCED, unenforced } from "./driver.ts";
+import { sandboxProblem } from "../policy/sandbox-host.ts";
 import { AGY_POINTERS, AGY_POLICY_TOOLS, SUBAGENT_DENIAL, pointerText } from "./policy-host.ts";
 import { AGY_CAP_NOTES, AGY_DENY_FRAME, AGY_MCP_CALL_CAP_MS, agyDenyReason, agyDenyUnwrap } from "./tool-kinds.ts";
 import { chatPermissions } from "../claude-driver/claude-host.ts";
@@ -944,14 +945,14 @@ writeFileSync(join(project, "secret.env"), "TOKEN=fake\n");
 let realChats = 0;
 
 /** The chat's real permissions at `level` (`enabled: false` = permission control off), and the engine changing the level mid-run. */
-function realPolicy(level, { enabled = true } = {}) {
+function realPolicy(level, { enabled = true, landstrip = { available: true, binary: "/nonexistent/landstrip" } } = {}) {
   const chatId = `agy-chat-${++realChats}`;
   const agentDir = join(realHome, `.cypher-t${realChats}`, "pi-runtime", "agent");
   mkdirSync(agentDir, { recursive: true });
   const engine = { level };
   const permissions = () => {
     const st = enabled
-      ? new Permissions({ agentDir, chatId, cwd: project, home: realHome, levelEnv: level, landstrip: { available: true, binary: "/nonexistent/landstrip" }, scratch: [] })
+      ? new Permissions({ agentDir, chatId, cwd: project, home: realHome, levelEnv: level, landstrip, scratch: [] })
       : chatPermissions({ agentDir, cwd: project, enabled: false });
     st.levelNow = async () => engine.level;
     return st;
@@ -987,6 +988,20 @@ test("real policy, permission control off: the chat is refused before agy starts
   assert.equal(h.events("error")[0].message, UNENFORCED);
   assert.deepEqual(h.acp(), [], "no agy process");
   assert.ok(h.logs.some((line) => /policy: start .*available=false/.test(line)), h.logs.join("\n"));
+});
+
+test("real policy, control on but the host can't sandbox: the refusal says why and where the fix is", async () => {
+  const problem = sandboxProblem("cannot set up sandbox: namespace probe: deny namespace setgroups: Permission denied (os error 13)", { platform: "linux", restrictUserns: "1" }, "/home/u/.cypher/pi-runtime/versions/1.10.0.4/npm/node_modules/@landstrip/landstrip-linux-x64/bin/landstrip");
+  const h = harness({ permissions: realPolicy("workspace-write", { landstrip: { available: false, error: "x", problem } }).permissions });
+  await h.start({ cwd: project });
+  assert.equal(h.events("done")[0].status, "errored");
+  const message = h.events("error")[0].message;
+  assert.equal(message, unenforced(problem));
+  assert.ok(message.includes(problem.why) && message.includes("Settings → Permissions shows the one command"), message);
+  assert.deepEqual(h.acp(), [], "no agy process");
+  // No scoped fix: the reason alone; no problem at all: the old text.
+  assert.ok(!unenforced({ why: "w." }).includes("command"));
+  assert.equal(unenforced(undefined), UNENFORCED);
 });
 
 test("real policy, Standard: a write inside the project is approved by Cypher (auto_approve, logged)", async () => {

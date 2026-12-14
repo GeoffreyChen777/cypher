@@ -260,6 +260,7 @@ mod tests {
                 implementation: None,
                 error: None,
                 reviewer: None,
+                problem: None,
             },
             unreadable: false,
         };
