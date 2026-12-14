@@ -164,6 +164,8 @@ The reason comes from a table, first match wins, Linux only (`pi-runtime/policy/
   sysctl; `CYPHER_REQUIRE_SANDBOX=1` on Linux), `scripts/ci/landstrip-apparmor.mjs`,
   `pi-runtime/extensions/cypher-permissions.staged.test.mjs` (fails instead of skipping when a sandbox is
   required).
+- `b44bc21f` ci.yml: a blank comment line between the job's old and new comment paragraphs.
+- `0279c1f9` and the commit after it: this report.
 - `2bae81c5` iOS: `apps/ios/Cypher/Models/PermissionSettings.swift`,
   `apps/ios/Cypher/Permissions/PermissionSettingsView.swift`,
   `apps/ios/CypherTests/Composer/PermissionSandboxProblemTests.swift`.
@@ -189,8 +191,10 @@ Local (macOS, Mac mini):
 | actionlint 1.7.12 (the CI pin) on all workflows; `scripts/ci/workflow_policy.py`; `node --check` on new `.mjs`; `scripts/ci` unit tests | clean |
 
 Not run locally: the headless `--no-default-features` clippy of the lint stage and the headless
-`rust-test` stage (the disk had about 1 GB left after the iOS build; they ran on the probe branch
-instead, see below).
+`rust-test` stage (the disk had about 1 GB left after the iOS build). They ran on the probe branch
+instead: the lint stage is green; `rust-test` hits a pre-existing intermittent SIGSEGV in the engine's
+`it` suite, which main has too (below). Every other headless suite in that stage passed on the runner
+(engine lib 575 passed / 2 ignored, and the smaller crates' suites).
 
 ## Verified on GitHub's runners vs only inferred
 
@@ -201,7 +205,53 @@ Probe branch `cypher/linux-userns-probe` (throwaway; workflows added there only,
 | [49301365069](https://github.com/GeoffreyChen777/cypher/actions/runs/49301365069) (raw probe, x64 + arm) | Host facts and doctor failure above; scoped profile loads (`apparmor_parser -r` exit 0, listed by `aa-status`); doctor `ok:true` after it with the sysctl still 1; `unshare -Ur` still refused; a sandboxed `touch $HOME/denied` denied, `/tmp` write allowed, nested `unshare -Ur` refused inside; another version folder matches the glob; a copy under `$RUNNER_TEMP` still fails; unloading the profile brings the failure back. |
 | [49304508390](https://github.com/GeoffreyChen777/cypher/actions/runs/49304508390) (ci.yml's `runtime-sandbox-linux` job, copied verbatim; x64 + arm) | Restriction on: `sandbox-host.linux.test.mjs` passes (reason `userns-apparmor`, the doctor text reaches the status, the command names the globbed attachment, the chat text has reason/lead/command/re-check; printed in the log). The job runs the exact command the test got from the Runtime. Then: doctor available, sysctl still 1, `unshare -Ur` refused, a copy elsewhere refused, nested userns refused inside the sandbox; `nested-roots.sandbox.test.mjs` 2/2 with `CYPHER_REQUIRE_SANDBOX=1`. |
 | [49304516315](https://github.com/GeoffreyChen777/cypher/actions/runs/49304516315) (`release-pi-runtime.yml`, `workflow_dispatch` = build-only) | Success on all jobs. Both Linux builds loaded the scoped profile for the staged Landstrip (`…/target/package/cypher-pi-runtime-1.10.0.3-linux-x86_64/…` and `…-linux-aarch64/…`), no sysctl; "the staged Landstrip sandboxes where CYPHER_REQUIRE_SANDBOX=1" passed; every staged suite reported 0 failures. |
-| PROBE_CI_RUN | ci.yml's `scripts`, `runtime-sandbox-linux`, `lint-linux` and `test-linux` jobs, copied verbatim: PROBE_CI_RESULT |
+| [49307011399](https://github.com/GeoffreyChen777/cypher/actions/runs/49307011399) (ci.yml's `scripts`, `runtime-sandbox-linux`, `lint-linux`, `test-linux`, copied verbatim) | `Lint (Linux)` green: `cargo fmt --check`, the headless `--no-default-features` clippy with `-D warnings`, shellcheck, `compileall`, `node --check`. Both sandbox jobs green again. `Scripts and workflows` failed only on the probe file's own name (`workflow_policy.py` wants `ci*.yml`). `Test (Linux)` failed twice (the run and a re-run) with the engine `it` binary killed by SIGSEGV; see "A pre-existing crash" below. |
+| [49307922256](https://github.com/GeoffreyChen777/cypher/actions/runs/49307922256) (ci.yml's `scripts` job, probe file renamed) | Green: workflow lint, scripts and release tooling tests, the installer on Python 3.8, the docs-link check and the Runtime suites on Linux. (The run before it, 49307482559, failed only the docs-link check because this report was not committed yet.) |
+| [49309453752](https://github.com/GeoffreyChen777/cypher/actions/runs/49309453752), [49311409834](https://github.com/GeoffreyChen777/cypher/actions/runs/49311409834), [49313975843](https://github.com/GeoffreyChen777/cypher/actions/runs/49313975843) | The engine `it` suite, this branch against unmodified main `08e71801`; see "A pre-existing crash" below. |
+
+### A pre-existing crash in the engine's `it` suite on Linux (not caused by this branch)
+
+While verifying, `Test (Linux)` (`scripts/check.sh rust-test`) died twice on this branch with
+`process didn't exit successfully: target/debug/deps/it-0f52c283dd4aba4b (signal: 11, SIGSEGV)`. It is
+intermittent and **main has it too**: the `it` suite built from unmodified main `08e71801` crashed the same
+way on the same runner image.
+
+| Ref | Rounds of the whole `it` suite | SIGSEGV | an assertion failure | clean |
+|---|---|---|---|---|
+| this branch | 15 (2 + 1 in CI's job, 12 under gdb in 3 shards) + 1 single-threaded | 4 | 4 | 8 |
+| main `08e71801` | 14 (1 plain, 12 under gdb in 3 shards, 1 more under gdb before a backtrace run's script stopped) | 2 | 1 | 11 |
+
+Under gdb the fault is the same on both refs: a `tokio-rt-worker` thread stops with SIGSEGV at
+`__GI___libc_read (… fd=1081)` (main) / `(… fd=1088)` (branch), while tests such as `e2e::conversion::*`,
+`repos::repos_di…` and `repos::git_ref_…` are running. The faulting thread's backtrace on main (run
+49313975843, shard 4, round 1):
+
+```
+#0  __GI___libc_read (fd=1075, buf=0x7fffac01aaa5, nbytes=59) at ../sysdeps/unix/sysv/linux/read.c:26
+#2  <std::process::ChildStderr as std::io::Read>::read ()
+#3  <tokio::process::imp::ChildStdio as tokio::io::async_read::AsyncRead>::poll_read ()
+#10 <tokio::process::Child>::wait_with_output::{closure#0} ()
+#12 <cypher_engine::git::repos::Repos>::git::{closure#0} ()
+#13 <cypher_engine::git::repos::Repos>::current_branch::{closure#0} ()
+#14 cypher_engine::git::diff_sync::capture_diff_against::{closure#0} ()
+#17 cypher_engine::rpc::diffs::get_checkout_file_diff_text::{closure#0} ()
+…  cypher_rpc::server::handle_request, tokio multi-thread worker
+   0x7ffff7d1b9a8 <__GI___libc_read+72>:  syscall
+=> 0x7ffff7d1b9aa <__GI___libc_read+74>:  cmp    $0xfffffffffffff000,%rax
+```
+
+The stop is on the instruction right **after** the `read` syscall, which touches no memory, so this is
+not an ordinary bad access by this code. That fits the kernel forcing SIGSEGV when it cannot write the
+frame for a signal it is delivering to this thread on the way out of the syscall (for example SIGCHLD from
+the `git` child that just exited, on an alternate signal stack too small for the CPU's saved state), or a
+SIGSEGV sent from outside; nothing in the repository sends SIGSEGV. This is a hypothesis, not verified.
+This branch touches none of that path (git diff capture, tokio process I/O); 4 of 16 against 2 of 14
+is too small a sample to say whether the rates differ.
+
+Main's recent CI runs show only ordinary assertion flakes in `Test (Linux)` (for example
+`bots::network::an_engine_start_pulls_every_room`, `turns::e2e::wrong_id_respond_is_rejected_and_correct_answer_still_resumes`),
+so the crash is rare there too; it is not hidden here, and it is out of this task's scope: it is listed
+as an open item for its own root-cause fix.
 
 Only inferred, not verified:
 
@@ -216,10 +266,13 @@ Only inferred, not verified:
 
 ## Cleanup
 
-PROBE_CLEANUP
+The remote branch `cypher/linux-userns-probe` was deleted when the work was done (`git push origin --delete
+cypher/linux-userns-probe`); its probe commits only ever existed there (built with a separate index and
+`git commit-tree`, never on this branch). The workflow runs stay in the Actions history.
 
 No draft PR was opened. The iOS simulator "Cypher userns sandbox" (`48ACDAF7-EA24-4D9B-AB76-2B0F57C60E02`)
-SIM_CLEANUP
+was deleted after the iOS tests, and this worktree's build output (`target/`, cloned from a sibling
+worktree) and helper files were removed to give the disk back.
 
 ## What the brief got wrong or left out
 
@@ -254,5 +307,7 @@ SIM_CLEANUP
    that with "Settings → Permissions shows the one command" (not edited here: 0.4.13 is released).
 5. `userns-disabled` (Debian's switch or `max_user_namespaces=0`) gets no command by design, because only a
    system-wide switch exists; should it show the sysctl line anyway, labelled as system-wide?
-6. Not done, small: Settings → Providers → Antigravity's "can't start on this device" line (desktop
+6. **The engine `it` SIGSEGV on Linux** (above) is pre-existing on main and needs its own root-cause fix;
+   until then `Test (Linux)` can fail on any PR that touches Rust. Should it be the next task?
+7. Not done, small: Settings → Providers → Antigravity's "can't start on this device" line (desktop
    `control_line` and the phone's `antigravityControlNote`) could point to Settings → Permissions too.
