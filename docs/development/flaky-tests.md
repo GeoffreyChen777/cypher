@@ -976,6 +976,7 @@ of 12-14 too). It was a local full `CypherTests` run in another session
 | `delete_routine` gaps (F2-6, open since PR #67) | **product**: a later write recreated what the owner deleted — see below | see below | injected (below) | `23ab7ac8` |
 | `bots::topics::the_close_pass_summarizes_and_catches_missed_decisions` (step 1's Linux rounds 8×; here 1 of 30) | test proxy: `finish_topic` writes the topic row (`Done`), then names its chat; `close_a_topic` waited for the row, the test read the chat (`left: "Release desk"`) | the helper also waits for the chat's title | `bots::topics` 3×15 after: 0 | `d35a1246` |
 | `sync::local_first::headless_sign_out_closes_joined_edge_rooms_and_stops_daemon` (whole `it` binary, 2 copies: 2 of 6 runs) | test's own 5 s budget: "headless IPC did not start" while the loaded engine took 4.1 s to listen (its log) | `support::connect_ipc` / `support::within` on the shared budget; every hand-rolled `timeout(N s, …)` (21) and deadline loop (25) in the `it` tests folded into it (F2-7) | whole `it` 457/0; whole-binary stress below | `65efdc3b`, `59823a2a` |
+| `bots::topics::idle_gap_starts_a_new_topic` (step 6 ×1; here 2 of 45) | test waited for a transient state: this rig's close pass ends without `finish_topic`, so the row is `Running` only until the host settles the failed pass, then `Pending` again (retry in 15 min); "not `Pending`" needed the test to catch that window | wait for the pass the row records when it starts (kept on failure) | a 3 s stall injected into the test after the roll: old wait fails as seen ("timed out after 30 s waiting for the close pass", the row `Pending` with its pass recorded), new 3/3 pass; `bots::topics` 3×5 0, whole `it` 457/0 | `4460fa6e` |
 | `bots::topics::owner_topic_command` (step 1's Linux rounds ×5, name only; not reproduced by stress here) | **product**: `topic_command` registered the owner's request and woke the topics host before the command path wrote the `/topic` message and its reply into the chat; a host that got there first closed and sealed the old topic without its own last two entries | `TopicsHook::topic_command` only decides; `topic_requested` registers the request after the message and reply are written | a pause injected between the decision and the writes: old order with 1.5 s (past the host's 500 ms debounce) 3/3 fail at `topics.rs:741`, the old topic holding only `["hello", "ok"]`; new order, same pause, 3/3 pass. Whole `it` 457/0, lib 577/0 | `6f618861` |
 | pi-runtime `agy-driver/driver.test.mjs` "N2: an owner who does not answer within the plugin's hook timeout" (step 4, load ~120) | test raced two clocks: with a 2 s plugin timeout the driver withdraws at 1.8 s and denies at 1.9 s from the hook's connection, the fake agy killed the hook at 2 s from its spawn; a slow hook start ate the margin (production margins: 5 s and 10 s) | the fake agy no longer kills in this test (what it checks is Cypher's own withdraw and deny; the margins' order is `hookBudget`'s arithmetic, tested beside it) | 400 ms busy start injected into the hook process: with the kill 3/3 fail (`Cannot read properties of null (reading 'decision')`), without 3/3 pass; final 10/10, file 89/89 | `ee891407` |
 
@@ -1092,14 +1093,14 @@ jobs that never got a runner.
 | soak-04 | `d36780cb` | [49375024304](https://github.com/GeoffreyChen777/cypher/actions/runs/49375024304) | 1 | 0 | — |
 | soak-05 | `d36780cb` | [49375030387](https://github.com/GeoffreyChen777/cypher/actions/runs/49375030387) | 2 | 0 | a1 Test (iOS) no runner |
 | soak-06 | `9fb3a043` | [49384238575](https://github.com/GeoffreyChen777/cypher/actions/runs/49384238575) | 2 | 0 | a1 Lint (macOS) no runner |
-| soak-07 | `9fb3a043` | [49384243371](https://github.com/GeoffreyChen777/cypher/actions/runs/49384243371) | 3 | 0 | a1, a2 Test (macOS) no runner; a3 (Test (macOS)) running at 22:23 UTC |
-| soak-08 | `9fb3a043` | [49384249051](https://github.com/GeoffreyChen777/cypher/actions/runs/49384249051) | 3 | 0 | a1, a2 Test (iOS) no runner; a3 (Test (iOS)) running at 22:23 UTC |
+| soak-07 | `9fb3a043` | [49384243371](https://github.com/GeoffreyChen777/cypher/actions/runs/49384243371) | 3 | 0 | a1, a2 Test (macOS) no runner; a3 green |
+| soak-08 | `9fb3a043` | [49384249051](https://github.com/GeoffreyChen777/cypher/actions/runs/49384249051) | 3 | 0 | a1, a2 Test (iOS) no runner; a3 green |
 
 "No runner": cancelled after ~30–38 min with no step started (the macOS and
 `xcode-27` pools; eight such cancellations for eight runs, most when several
 runs queued at once). Every job that got a runner passed, except the one DNS
-failure. Per job: Test (Linux) 8/8 green, Test (iOS) 7/7 of the runs it ran in green (soak-08's still running), Test (macOS)
-6/6 green (soak-03's and soak-07's still to run), Edge, Lint (Linux), Build (Linux), both Runtime sandbox jobs and
+failure. Per job: Test (Linux) 8/8 green, Test (iOS) 8/8 green, Test (macOS)
+7/7 that got a runner green (soak-03's still waiting for one), Edge, Lint (Linux), Build (Linux), both Runtime sandbox jobs and
 Scripts and workflows (with the new sleep check) 8/8 green.
 
 Local stress (above) is the rest of the evidence: every fix here has an
@@ -1154,7 +1155,7 @@ pi-runtime test.
 | `subagents::child_bridge::child_question_is_forwarded_to_the_parent_and_answered_there`, `…::a_question_forwarded_into_an_ended_parent_stays_asking`, `…::parent_delete_cascades_to_children` | step 1 ×1 each | 0/66 | seen on runners, not reproduced locally |
 | `turns::lost_runs::a_graceful_stop_while_asking_settles_the_run`, `…::a_quit_cut_short_is_settled_on_boot_and_its_question_answered` | step 1 ×1 each | 0/66 | seen on runners, not reproduced locally |
 | `e2e::conversion::a_workspace_converts_as_a_unit_closed_topics_first` | step 1 ×1 | 0/66 | seen on runners, not reproduced locally |
-| `bots::topics::idle_gap_starts_a_new_topic` | step 6 ×1 | 2/45, then 0/60 | open (below) |
+| `bots::topics::idle_gap_starts_a_new_topic` | step 6 ×1 | 2/45, then 0/60; injected 1/1 | fixed, `4460fa6e` (table above) |
 | `demos::turn_changes::every_round_records_what_it_changed` | step 6 ×1 | 0/45 | not reproduced (no message in step 6's report) |
 | `turns::goals::a_goal_survives_an_engine_restart` | step 6 ×1, step 2 | — | fixed, `bf1f64ad` |
 | pi-runtime `agy-driver` N2 hook timeout | step 4 | injected 3/3 | fixed, `ee891407` |
@@ -1166,15 +1167,6 @@ messages.
 
 ### Still flaky, or not shown fixed
 
-- `bots::topics::idle_gap_starts_a_new_topic`: 2 of 45 loaded runs here,
-  "timed out after 30 s waiting for the close pass" (the closed topic's row
-  stayed `Pending`); 0 of 60 with debug logs. No warning in the failing runs,
-  so the pass neither failed to start nor timed out. Candidates, none proven:
-  a first attempt whose queued Run had not started yet read as ended
-  (`schedule::progress`), or a memory-side cleanup of the pass chat; either
-  leaves the row `Pending` until a retry 15 min later, and the test's 10 ms
-  poll would have to miss the short `Running` window. The wait now prints the
-  row it last saw (attempts, time), so a recurrence says which.
 - `turns::custom_commands::a_custom_command_syncs_lists_and_runs_on_pi_and_claude`:
   1 of 6 whole-binary parallel runs ("timed out after 30 s waiting for the
   space on A": two engines over the mock registry server); 0 of 90 alone. Not
