@@ -1102,6 +1102,36 @@ impl RegistryDoc {
         sealing::parse_e2e(row.fields.get("e2e"))
     }
 
+    /// The live registry row that owns the synced doc `doc_id`, by the
+    /// room-owner table (`cypher_proto::rooms::ROOM_OWNERS`): a chat's own
+    /// `chats` row; a memory store's `memoryStores` row for the store's doc
+    /// and for its archive's. Its kind and id; `None` when no live row owns
+    /// it here.
+    pub fn doc_owner(&self, doc_id: &str) -> Option<(&'static str, String)> {
+        for owner in cypher_proto::rooms::ROOM_OWNERS {
+            for rule in owner.docs {
+                let Some(head) = doc_id.strip_suffix(rule.suffix) else {
+                    continue;
+                };
+                if rule.apply(head) == doc_id && self.row_exists(owner.kind, head) {
+                    return Some((owner.kind, head.to_string()));
+                }
+                // A row id the rule cut short: compare against every row.
+                if rule
+                    .max_chars
+                    .is_some_and(|max| head.chars().count() == max)
+                    && let Some(row) = self
+                        .overlay_rows(owner.kind)
+                        .into_iter()
+                        .find(|row| rule.apply(&row.id) == doc_id)
+                {
+                    return Some((owner.kind, row.id));
+                }
+            }
+        }
+        None
+    }
+
     /// Whether `chat_id`'s content lives in its `e2e1` room (§5.3).
     pub fn chat_encrypted(&self, chat_id: &str) -> bool {
         self.row_e2e(KIND_CHATS, chat_id)

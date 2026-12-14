@@ -36,6 +36,7 @@ use crate::util::now_ms;
 
 mod bot_records;
 pub use bot_records::{Fields, record_fields};
+pub use encryption::DocKey;
 mod encryption;
 mod entities;
 pub(crate) use entities::child_reasoning;
