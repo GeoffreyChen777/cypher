@@ -623,6 +623,44 @@ async fn a_cancel_from_a_device_that_hears_of_the_chat_late_still_lands() {
     cancel_before_the_switch(Some(Duration::from_secs(1))).await;
 }
 
+/// `encryptChat` / `cancelEncryptChat` on a chat whose row this device
+/// doesn't have (it hasn't synced here yet) wrote nothing: the RPC says so
+/// instead of answering OK. Once the row is there, both land.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_encryption_request_on_a_chat_this_device_lacks_is_refused() {
+    let edge = MockEdge::start().await;
+    let (a, b, _rig) = pair(&edge, fast(Some(Step::Requested))).await;
+    edge.delay_registry_to("dev-b", Duration::from_secs(2));
+    let chat = "c-not-here-yet";
+    a.core
+        .workspace
+        .create_chat(chat, Some("sp"), None, None, None)
+        .unwrap();
+    let client = cypher_rpc::memory_client(b.core.rpc_service());
+    let client = &client;
+    let mutate = |op: &str| {
+        client.call(
+            cypher_rpc::methods::MUTATE,
+            serde_json::json!({ "op": op, "chatId": chat }),
+        )
+    };
+    assert!(b.core.workspace.chat(chat).unwrap().is_none(), "B lacks the row");
+    let encrypt = mutate("encryptChat").await;
+    assert!(encrypt.is_err(), "encryptChat on a missing row: {encrypt:?}");
+    let cancel = mutate("cancelEncryptChat").await;
+    assert!(cancel.is_err(), "cancelEncryptChat on a missing row: {cancel:?}");
+    assert!(!b.core.workspace.encrypt_requested(chat));
+    wait_for(
+        || b.core.workspace.chat(chat).unwrap().is_some(),
+        "B gets the row",
+    )
+    .await;
+    mutate("encryptChat").await.expect("encryptChat lands");
+    assert!(b.core.workspace.encrypt_requested(chat));
+    mutate("cancelEncryptChat").await.expect("cancel lands");
+    assert!(!b.core.workspace.encrypt_requested(chat));
+}
+
 /// A converts a chat and halts after seeding `e2e1`; B cancels. With
 /// `b_late`, the registry reaches B that late.
 async fn cancel_before_the_switch(b_late: Option<Duration>) {

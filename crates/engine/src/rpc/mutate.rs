@@ -2,6 +2,21 @@
 
 use super::*;
 
+/// A request the owner makes on a chat row (`encryptChat`,
+/// `cancelEncryptChat`) answers OK only when it was written: the registry
+/// writes nothing for a row this device doesn't have yet (a chat created
+/// on another device that hasn't synced here), and an OK for that would
+/// tell the owner a cancel or a request landed when nothing did.
+fn chat_row_written(wrote: bool) -> Result<(), RpcError> {
+    if wrote {
+        Ok(())
+    } else {
+        Err(RpcError::Failed(
+            "This chat hasn't reached this device yet. Try again in a moment.".into(),
+        ))
+    }
+}
+
 impl EngineRpc {
     /// This device is a receive-only member of its trust group.
     pub(super) fn local_receive_only(&self) -> bool {
@@ -160,18 +175,22 @@ impl EngineRpc {
                 if self.workspace.chat_encrypted(&chat_id) && !plaintext_workspace() {
                     return Ok(());
                 }
-                self.workspace
+                let wrote = self
+                    .workspace
                     .set_chat_encrypt_requested(&chat_id, Some(crate::util::now_ms()))
                     .map_err(failed)?;
+                chat_row_written(wrote)?;
                 if let Some(converter) = self.doc_host.converter() {
                     converter.wake();
                 }
                 Ok(())
             }
             MutateParams::CancelEncryptChat { chat_id } => {
-                self.workspace
+                let wrote = self
+                    .workspace
                     .set_chat_encrypt_requested(&chat_id, None)
                     .map_err(failed)?;
+                chat_row_written(wrote)?;
                 if let Some(converter) = self.doc_host.converter() {
                     converter.wake();
                 }
