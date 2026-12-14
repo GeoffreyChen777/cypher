@@ -561,7 +561,7 @@ async fn watch(core: &EngineCore, chat_id: &str) -> Events {
 
 /// The text streamed before the first `done` the watcher is given.
 async fn text_before_done(events: &mut Events) -> Vec<String> {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    support::within("a done within 20s", async {
         let mut texts = Vec::new();
         while let Some(event) = events.next().await {
             match event["type"].as_str() {
@@ -573,7 +573,6 @@ async fn text_before_done(events: &mut Events) -> Vec<String> {
         panic!("the event stream ended before a done");
     })
     .await
-    .expect("a done within 20s")
 }
 
 /// A subagent's failed task restarts like any chat's, with the channel

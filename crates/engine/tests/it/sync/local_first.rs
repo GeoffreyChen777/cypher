@@ -348,9 +348,8 @@ async fn local_runtime_serves_update_status_without_edge_routing() {
         .subscribe(cypher_rpc::methods::UPDATE_STATUS, serde_json::json!({}))
         .await
         .expect("local runtime must accept UpdateStatus subscriptions");
-    let initial = tokio::time::timeout(std::time::Duration::from_secs(1), updates.recv())
+    let initial = support::within("the initial UpdateStatus frame", updates.recv())
         .await
-        .expect("initial UpdateStatus frame timed out")
         .expect("UpdateStatus stream closed before its initial frame");
     let initial: cypher_update::UpdateStatus =
         serde_json::from_value(initial).expect("initial UpdateStatus must deserialize");
@@ -367,9 +366,8 @@ async fn local_runtime_serves_update_status_without_edge_routing() {
         .subscribe(cypher_rpc::methods::PI_UPDATE_STATUS, serde_json::json!({}))
         .await
         .expect("local runtime must accept PiUpdateStatus subscriptions");
-    let initial = tokio::time::timeout(std::time::Duration::from_secs(1), pi_updates.recv())
+    let initial = support::within("the initial PiUpdateStatus frame", pi_updates.recv())
         .await
-        .expect("initial PiUpdateStatus frame timed out")
         .expect("PiUpdateStatus stream closed before its initial frame");
     let initial: cypher_engine::pi::packages::PiUpdateStatus =
         serde_json::from_value(initial).expect("initial PiUpdateStatus must deserialize");
@@ -409,13 +407,12 @@ async fn revoked_captured_session_stays_on_its_synced_cache() {
     // Revocation is detected by the background session probe — assembly no
     // longer blocks on the network round trip — so the SignedOut transition
     // lands shortly after assembly, not during it.
-    for _ in 0..200 {
-        if auth.state() == AuthState::SignedOut {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    assert_eq!(auth.state(), AuthState::SignedOut);
+    support::wait_eq(
+        "the revoked session to sign out",
+        || auth.state(),
+        AuthState::SignedOut,
+    )
+    .await;
     assert!(auth.loaded_workos_session());
     assert_eq!(runtime.workspace_scope(), WorkspaceScope::Synced);
     assert!(dir.path().join("orgs/org_1/user_1").is_dir());
@@ -530,16 +527,7 @@ async fn headless_stop_rpc_drains_the_daemon_and_releases_ipc() {
     engine_config.ipc_socket = port.clone();
     let daemon = tokio::spawn(Engine::run_headless(engine_config, no_onboarding));
 
-    let client = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            if let Ok(client) = cypher_rpc::connect_local(&port).await {
-                break client;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("headless IPC did not start");
+    let client = support::connect_ipc(&port).await;
 
     assert_eq!(
         client
@@ -548,9 +536,8 @@ async fn headless_stop_rpc_drains_the_daemon_and_releases_ipc() {
             .unwrap(),
         serde_json::json!({ "ok": true })
     );
-    tokio::time::timeout(std::time::Duration::from_secs(5), daemon)
+    support::within("the headless engine to stop", daemon)
         .await
-        .expect("headless engine did not stop")
         .expect("headless task panicked")
         .expect("headless shutdown failed");
 
@@ -573,16 +560,7 @@ async fn headless_sign_out_closes_joined_edge_rooms_and_stops_daemon() {
     engine_config.ipc_socket = port.clone();
     let daemon = tokio::spawn(Engine::run_headless(engine_config, no_onboarding));
 
-    let client = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            if let Ok(client) = cypher_rpc::connect_local(&port).await {
-                break client;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("headless IPC did not start");
+    let client = support::connect_ipc(&port).await;
     support::wait_for(
         || edge.active_matching("/registry/") > 0,
         "the registry room to connect",
@@ -601,9 +579,8 @@ async fn headless_sign_out_closes_joined_edge_rooms_and_stops_daemon() {
             .expect("SignOut reply must reach the caller before IPC closes"),
         serde_json::json!({ "ok": true })
     );
-    tokio::time::timeout(std::time::Duration::from_secs(5), daemon)
+    support::within("the headless engine to stop after sign-out", daemon)
         .await
-        .expect("headless engine did not stop after sign-out")
         .expect("headless task panicked")
         .expect("headless shutdown failed");
     support::wait_for(
@@ -649,9 +626,11 @@ async fn online_runtime_shutdown_stops_edge_workers_and_retires_the_graph() {
     )
     .await;
 
-    tokio::time::timeout(std::time::Duration::from_secs(30), runtime.shutdown())
-        .await
-        .expect("shutdown never returned — an Edge worker did not join");
+    support::within(
+        "shutdown never returned — an Edge worker did not join",
+        runtime.shutdown(),
+    )
+    .await;
     let after = requests.load(Ordering::SeqCst);
     drop(runtime);
 

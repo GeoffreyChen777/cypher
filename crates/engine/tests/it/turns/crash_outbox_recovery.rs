@@ -128,10 +128,7 @@ async fn crash_engine_child() {
         .append(CHAT, &AgentEvent::TextDelta { text: TAIL.into() })
         .unwrap();
     doc.push_message(&entry(TAIL)).unwrap();
-    let bytes = tokio::time::timeout(Duration::from_secs(5), received)
-        .await
-        .unwrap()
-        .unwrap();
+    let bytes = support::within("received", received).await.unwrap();
     assert!(!bytes.is_empty());
     assert_eq!(client.stats().pending_pushes, 1);
     assert_eq!(client.stats().cursor, 1);

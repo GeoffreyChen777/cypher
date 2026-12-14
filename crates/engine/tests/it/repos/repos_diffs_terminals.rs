@@ -1477,9 +1477,8 @@ async fn rpc_watch_checkout_diffs_streams_the_current_set() {
         .subscribe(methods::WATCH_CHECKOUT_DIFFS, serde_json::Value::Null)
         .await
         .expect("WatchCheckoutDiffs");
-    let first = tokio::time::timeout(Duration::from_secs(5), diffs_stream.recv())
+    let first = support::within("first diffs item", diffs_stream.recv())
         .await
-        .expect("first diffs item")
         .expect("stream alive");
     assert!(first.is_array());
 

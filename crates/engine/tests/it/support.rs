@@ -511,6 +511,30 @@ pub async fn wait_until<T: std::fmt::Debug>(
     }
 }
 
+/// `future`, failing after [`WAIT_BUDGET`] with `what`: for a wait that is
+/// an event (a stream's item, a task's end, a watch's change) rather than a
+/// state to poll. Tests used to carry their own 5 s `timeout`s here, which a
+/// loaded machine crossed (a headless engine took 4.1 s to listen).
+pub async fn within<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
+    match tokio::time::timeout(WAIT_BUDGET, future).await {
+        Ok(value) => value,
+        Err(_) => panic!("timed out after {WAIT_BUDGET:?} waiting for {what}"),
+    }
+}
+
+/// An IPC client of the engine listening on `socket`, once it accepts one.
+pub async fn connect_ipc(socket: &std::path::Path) -> cypher_rpc::RpcClient {
+    within("the engine's IPC to accept a client", async {
+        loop {
+            if let Ok(client) = cypher_rpc::connect_local(socket).await {
+                return client;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+}
+
 /// Wait until `probe()` equals `expected` (see [`wait_until`]): the
 /// assertion itself is the condition, never a proxy written earlier.
 pub async fn wait_eq<T: std::fmt::Debug + PartialEq>(

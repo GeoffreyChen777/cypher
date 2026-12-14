@@ -249,9 +249,8 @@ async fn push_ws(edge: &MockEdge, chat: &str, batch: &str, bytes: &[u8]) -> serd
     .await
     .unwrap();
     loop {
-        let frame = tokio::time::timeout(Duration::from_secs(10), ws.next())
+        let frame = support::within("an answer", ws.next())
             .await
-            .expect("an answer")
             .expect("open")
             .unwrap();
         if let Message::Binary(bytes) = frame

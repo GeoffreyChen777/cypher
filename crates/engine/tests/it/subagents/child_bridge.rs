@@ -12,7 +12,6 @@
 use crate::support;
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use cypher_engine::EngineCore;
 use cypher_harness::Harness;
@@ -650,7 +649,7 @@ async fn watch_agent_events_replays_terminal_done() {
     };
     // The stream is live (never ends), so drain until the terminal Done.
     let mut stream = Box::pin(stream);
-    let done = tokio::time::timeout(Duration::from_secs(5), async {
+    let done = support::within("a replayed Done event", async {
         while let Some(item) = stream.next().await {
             if item.get("type").and_then(|t| t.as_str()) == Some("done") {
                 return item;
@@ -658,8 +657,7 @@ async fn watch_agent_events_replays_terminal_done() {
         }
         panic!("stream ended before a Done event");
     })
-    .await
-    .expect("a Done event is replayed within 5s");
+    .await;
     assert_eq!(
         done.get("result").and_then(|r| r.as_str()),
         Some("planner result text")

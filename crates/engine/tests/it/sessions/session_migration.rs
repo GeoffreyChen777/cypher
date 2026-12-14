@@ -231,10 +231,7 @@ async fn migrate(client: &RpcClient, params: serde_json::Value) -> Vec<ChatMigra
         .await
         .expect("MigrateChats");
     let mut events = Vec::new();
-    while let Some(item) = tokio::time::timeout(Duration::from_secs(30), rx.recv())
-        .await
-        .expect("migration progress")
-    {
+    while let Some(item) = support::within("migration progress", rx.recv()).await {
         let event: ChatMigrationEvent = serde_json::from_value(item).expect("typed event");
         let done = matches!(event, ChatMigrationEvent::Done { .. });
         events.push(event);

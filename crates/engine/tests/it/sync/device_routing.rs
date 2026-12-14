@@ -265,16 +265,12 @@ async fn a_plan_body_watch_forwards_over_the_relay() {
     let frame = |item: Option<serde_json::Value>| -> cypher_proto::WorkBodies {
         serde_json::from_value(item.expect("stream alive")).expect("a body frame")
     };
-    let first = tokio::time::timeout(Duration::from_secs(5), stream.recv())
-        .await
-        .expect("the body before timeout");
+    let first = support::within("the body before timeout", stream.recv()).await;
     assert_eq!(frame(first).plan, Some(plan.clone()), "read from B's doc");
 
     let result = cypher_proto::PlanResult::new("Done.".into(), 2_000);
     handle_b.doc().put_plan_result("w1", &result).unwrap();
-    let second = tokio::time::timeout(Duration::from_secs(5), stream.recv())
-        .await
-        .expect("the result before timeout");
+    let second = support::within("the result before timeout", stream.recv()).await;
     let second = frame(second);
     assert_eq!(second.plan, Some(plan));
     assert_eq!(second.result, Some(result));

@@ -236,9 +236,8 @@ impl Rig {
             )
             .await
             .expect("WatchMemory");
-        let frame = tokio::time::timeout(Duration::from_secs(5), frames.recv())
+        let frame = support::within("a frame", frames.recv())
             .await
-            .expect("a frame")
             .expect("open");
         serde_json::from_value(frame).expect("a MemoryView")
     }

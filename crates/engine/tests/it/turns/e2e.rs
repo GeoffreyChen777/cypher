@@ -680,9 +680,8 @@ async fn rpc_surface_over_in_memory_transport() {
         .subscribe(cypher_rpc::methods::WATCH_SESSIONS, serde_json::Value::Null)
         .await
         .unwrap();
-    let first_sessions = tokio::time::timeout(Duration::from_secs(5), sessions_stream.recv())
+    let first_sessions = support::within("sessions_stream.recv()", sessions_stream.recv())
         .await
-        .unwrap()
         .unwrap();
     assert_eq!(first_sessions, serde_json::json!([]));
 
@@ -693,9 +692,8 @@ async fn rpc_surface_over_in_memory_transport() {
         )
         .await
         .unwrap();
-    let initial = tokio::time::timeout(Duration::from_secs(5), messages_stream.recv())
+    let initial = support::within("messages_stream.recv()", messages_stream.recv())
         .await
-        .unwrap()
         .unwrap();
     // Delta protocol: the stream opens with a full reset frame.
     assert_eq!(initial, serde_json::json!({ "reset": [] }));
@@ -774,9 +772,8 @@ async fn watch_doc_commands_streams_initial_and_updates() {
         .unwrap();
 
     // The stream opens with the CURRENT ledger — empty for a fresh chat.
-    let initial = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+    let initial = support::within("stream.recv()", stream.recv())
         .await
-        .unwrap()
         .unwrap();
     let initial: Vec<serde_json::Value> = serde_json::from_value(initial).unwrap();
     assert!(initial.is_empty(), "fresh chat has no commands");
@@ -886,9 +883,8 @@ async fn retry_preserves_sent_at_and_message_identity() {
         .await
         .unwrap();
     // Drain the opening reset (current ledger: the rejected entry).
-    let _ = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+    let _ = support::within("stream.recv()", stream.recv())
         .await
-        .unwrap()
         .unwrap();
 
     let retry_id = core
