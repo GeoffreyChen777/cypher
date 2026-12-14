@@ -127,6 +127,20 @@ export function checkedTools(): Tool[] {
   return [readTool(), writeTool(), editTool(), lsTool(), findTool(), grepTool(), bashTool(), requestPermissionTool()];
 }
 
+/** The tool a file-tool denial points the agent to; only permission control denies, so only it offers the tool. */
+export const PERMISSION_TOOL = "request_permission";
+
+/**
+ * The checked tools a chat is offered, one rule for every runtime (permission-runtime-gaps item 6): with permission
+ * control off nothing denies a file tool, so `request_permission` is not offered. Pi registers none of these then
+ * (extensions/cypher-permissions.ts: the extension returns before registering, and its own tools run); the Claude
+ * and Antigravity drivers run Cypher's checked tools either way (unchecked when off), less this one. `names`: the
+ * runtime's subset (Antigravity's `AGY_CHECKED_TOOLS`), in table order.
+ */
+export function offeredCheckedTools(controlEnabled: boolean, names?: readonly string[]): Tool[] {
+  return checkedTools().filter((tool) => (names === undefined || names.includes(tool.name)) && (controlEnabled || tool.name !== PERMISSION_TOOL));
+}
+
 // --- File tools --------------------------------------------------------------
 
 function readTool(): Tool {

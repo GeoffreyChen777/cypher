@@ -103,3 +103,36 @@ test("rt5-083: a plan card's quote is shown to the judge as agent-written, appro
   // Typed words keep their plain mark.
   assert.doesNotMatch(prompt, /typed \(agent-written/);
 });
+
+test("item 6: request_permission is offered only while permission control is on, by one rule on every runtime", async () => {
+  const { offeredCheckedTools, PERMISSION_TOOL, OWN_TOOLS } = await import("../tools/checked-tools.ts");
+  const names = (tools) => tools.map((tool) => tool.name);
+  assert.ok(names(offeredCheckedTools(true)).includes(PERMISSION_TOOL));
+  assert.ok(!names(offeredCheckedTools(false)).includes(PERMISSION_TOOL));
+  // The file and shell tools stay either way (Claude and Antigravity run Cypher's own, unchecked when off).
+  assert.deepEqual(names(offeredCheckedTools(false)), [...OWN_TOOLS].filter((name) => name !== PERMISSION_TOOL).sort((a, b) => names(offeredCheckedTools(true)).indexOf(a) - names(offeredCheckedTools(true)).indexOf(b)));
+  // Antigravity's subset, by the same rule.
+  const { AGY_CHECKED_TOOLS } = await import("../agy-driver/runtime.ts");
+  assert.deepEqual(names(offeredCheckedTools(true, AGY_CHECKED_TOOLS)), ["bash", PERMISSION_TOOL]);
+  assert.deepEqual(names(offeredCheckedTools(false, AGY_CHECKED_TOOLS)), ["bash"]);
+  // Pi: with control off the permission extension registers nothing (its own tools run), so no request_permission.
+  const agent = join(scratch, "agent-off");
+  put(join(agent, "permissions.json"), JSON.stringify({ enabled: false }));
+  const before = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agent;
+  try {
+    const { default: cypherPermissions } = await import("./cypher-permissions.ts");
+    const registered = [];
+    const pi = new Proxy({}, { get: (_target, key) => (key === "registerTool" ? (tool) => registered.push(tool.name) : () => undefined) });
+    cypherPermissions(pi);
+    assert.deepEqual(registered, []);
+    // The drivers read the same switch for the same agent dir.
+    const { agyTools } = await import("../agy-driver/runtime.ts");
+    assert.ok(!names(await agyTools({ cwd: workspace })).includes(PERMISSION_TOOL), "agy, control off");
+    put(join(agent, "permissions.json"), JSON.stringify({ enabled: true }));
+    assert.ok(names(await agyTools({ cwd: workspace })).includes(PERMISSION_TOOL), "agy, control on");
+  } finally {
+    if (before === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = before;
+  }
+});
