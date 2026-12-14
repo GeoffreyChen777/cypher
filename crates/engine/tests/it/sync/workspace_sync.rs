@@ -584,3 +584,108 @@ async fn registry_session_reports_chain_heads_to_the_trust_hook() {
         seen_old.lock().unwrap()
     );
 }
+
+/// A child of `parent` on `core` (a subagent's chat row), its id.
+fn child_of(core: &EngineCore, parent: &str, run: &str) -> String {
+    let parent = core.workspace.chat(parent).unwrap().expect("parent row");
+    core.workspace
+        .create_child_chat(
+            &parent,
+            run,
+            "planner",
+            "Plan the panel",
+            cypher_proto::SubagentRunMode::Async,
+            None,
+            cypher_proto::ChildAgentProfile {
+                read_only: false,
+                system_prompt: "You are the planner.".into(),
+                tools: Vec::new(),
+                model: None,
+                thinking: None,
+            },
+            "planner · Plan the panel",
+            None,
+        )
+        .expect("child row")
+        .id()
+        .to_string()
+}
+
+/// docs/design/cloud-delete.md §2: deleting a chat removes it and every chat
+/// below it (subagents of subagents), on every device. Afterwards a run on
+/// another device that still writes to one of them (its claim on the next
+/// command or message) brings none back: a chat's tombstone is final.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_chat_and_its_descendants_stay_deleted_everywhere() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let a = support::assemble_device(dir_a.path(), "dev-a", registry());
+    let b = support::assemble_device(dir_b.path(), "dev-b", registry());
+    let link = bridge(&a, &b).await;
+    let client_a = cypher_rpc::memory_client(a.rpc_service());
+    for params in [
+        serde_json::json!({
+            "op": "createSpace", "spaceId": "space-1", "deviceId": "dev-a", "path": "/tmp"
+        }),
+        serde_json::json!({ "op": "createChat", "chatId": "parent", "spaceId": "space-1" }),
+        serde_json::json!({ "op": "createChat", "chatId": "bystander", "spaceId": "space-1" }),
+    ] {
+        client_a
+            .call(methods::MUTATE, params)
+            .await
+            .expect("mutate");
+    }
+    let child = child_of(&a, "parent", "run-1");
+    let grandchild = child_of(&a, &child, "run-2");
+    let great = child_of(&a, &grandchild, "run-3");
+    let tree = ["parent".to_string(), child, grandchild, great];
+    let has = |core: &EngineCore, id: &str| core.workspace.chat(id).unwrap().is_some();
+    wait_for(
+        || tree.iter().all(|id| has(&b, id)) && has(&b, "bystander"),
+        "B has the tree",
+    )
+    .await;
+
+    client_a
+        .call(
+            methods::MUTATE,
+            serde_json::json!({ "op": "deleteChat", "chatId": "parent" }),
+        )
+        .await
+        .expect("deleteChat");
+    // One batch: every row of the tree is gone at once, here and on B.
+    let gone_on = |core: &EngineCore| tree.iter().all(|id| !has(core, id));
+    assert!(gone_on(&a), "A deleted the whole tree in the call");
+    wait_for(|| gone_on(&b), "B sees the whole tree deleted").await;
+    assert!(has(&a, "bystander") && has(&b, "bystander"));
+    for id in &tree {
+        let row = link.row("chats", id).expect("a tombstone on the server");
+        assert!(row.deleted, "{id} deleted on the server");
+    }
+
+    // B still runs a subagent of the tree and a turn of the parent: their
+    // writes claim the chats again (a command, a persisted message).
+    for id in [&tree[0], &tree[2]] {
+        b.workspace.claim_chat(id, Some("/tmp")).unwrap();
+    }
+    // Something after them in B's queue: once A has it, B's claims landed.
+    b.workspace.rename_chat("bystander", "after the claims").unwrap();
+    wait_for(
+        || {
+            a.workspace
+                .chat("bystander")
+                .unwrap()
+                .is_some_and(|c| c.title.as_deref() == Some("after the claims"))
+        },
+        "B's later write reaches A",
+    )
+    .await;
+    assert!(gone_on(&a), "nothing came back on A");
+    assert!(gone_on(&b), "nothing came back on B");
+    for id in &tree {
+        assert!(link.row("chats", id).unwrap().deleted, "{id} on the server");
+    }
+    drop(link);
+    a.shutdown().await;
+    b.shutdown().await;
+}

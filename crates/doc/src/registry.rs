@@ -31,7 +31,9 @@ mod sealing;
 pub use sealing::{NewRow, RowKeys, Sealer};
 
 pub(crate) use core::{HlcClock, row_to_seed_op};
-pub use core::{OpKind, RegistryRow, RowOp, apply_op};
+pub use core::{
+    FINAL_TOMBSTONE_KINDS, OpKind, RegistryRow, RowOp, apply_op, tombstone_is_final,
+};
 pub use rows::{DeletedDevice, DeletedSpace, WorkspaceState};
 
 /// A partial bot edit ([`RegistryDoc::update_bot`]): `None` leaves a field
@@ -1914,6 +1916,25 @@ impl RegistryDoc {
         let existed = self.row_exists(KIND_CHATS, chat_id);
         self.delete_row_ops(&[(KIND_CHATS, chat_id), (KIND_SESSIONS, chat_id)]);
         Ok(existed)
+    }
+
+    /// Tombstone `chat_id` and every chat below it
+    /// ([`cypher_proto::chat_tree::chat_and_descendants`]), with their
+    /// session rows, in one batch: no device ever sees a live child under a
+    /// deleted parent, and an engine that stops halfway leaves none. The
+    /// ids, the deleted chat first.
+    pub fn delete_chat_tree(&mut self, chat_id: &str) -> Result<Vec<String>, DocError> {
+        let chats = self.read_chats()?;
+        let ids = cypher_proto::chat_tree::chat_and_descendants(
+            chat_id,
+            chats.iter().map(|c| (c.id.as_str(), c.parent_chat_id())),
+        );
+        let keys: Vec<(&str, &str)> = ids
+            .iter()
+            .flat_map(|id| [(KIND_CHATS, id.as_str()), (KIND_SESSIONS, id.as_str())])
+            .collect();
+        self.delete_row_ops(&keys);
+        Ok(ids)
     }
 
     // ── sessions ────────────────────────────────────────────────────────────

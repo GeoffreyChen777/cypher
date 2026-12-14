@@ -28,6 +28,7 @@ fn applied(row: Option<&RegistryRow>, op: &RowOp) -> RegistryRow {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Vectors {
+    final_tombstones: Vec<String>,
     encode_hlc: Vec<EncodeHlcVector>,
     hlc_newer: Vec<HlcNewerVector>,
     apply_op: Vec<ApplyOpVector>,
@@ -124,6 +125,11 @@ fn shared_vectors_hlc_newer() {
     for v in vectors().hlc_newer {
         assert_eq!(hlc_newer(&v.a, v.b.as_deref()), v.newer, "{}", v.name);
     }
+}
+
+#[test]
+fn shared_vectors_final_tombstones() {
+    assert_eq!(vectors().final_tombstones, FINAL_TOMBSTONE_KINDS);
 }
 
 #[test]
@@ -624,6 +630,49 @@ fn session_subagents_sync_across_peers() {
     assert!(b.read_sessions().unwrap()[0].subagents.is_empty());
 }
 
+/// docs/design/cloud-delete.md "Tombstone-then-revive": a replica that
+/// hasn't heard of a chat's delete still writes to it (its run claims the
+/// chat again, reports its status), with clocks newer than the delete. The
+/// chat's tombstone is final: the server, the deleting replica and the late
+/// one all end with the chat and its session row deleted.
+#[test]
+fn a_replica_that_missed_a_chats_delete_cannot_bring_it_back() {
+    let mut server = HashMap::new();
+    let mut seq = 0;
+    let mut a = RegistryDoc::new("dev-a");
+    let mut b = RegistryDoc::new("dev-b");
+    a.upsert_chat(&chat("chat-1", "dev-b")).unwrap();
+    b.upsert_session(&session("chat-1", "dev-b", SessionStatus::Working))
+        .unwrap();
+    server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+    assert!(b.chat("chat-1").unwrap().is_some());
+
+    a.delete_chat("chat-1").unwrap();
+    // B's writes come after A's delete by every clock (B's clock starts
+    // past any wall-clock stamp A made), and B pushes them before it has
+    // received the delete.
+    b.set_clock_for_tests(4_000_000_000_000);
+    b.claim_chat("chat-1", Some("/w"), None, ts(5_000));
+    b.upsert_session(&session("chat-1", "dev-b", SessionStatus::Idle))
+        .unwrap();
+    server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+
+    for (kind, id) in [("chats", "chat-1"), ("sessions", "chat-1")] {
+        let row = &server[&(kind.to_string(), id.to_string())];
+        assert!(row.deleted, "{kind}/{id} on the server: {row:?}");
+    }
+    for doc in [&a, &b] {
+        assert!(doc.chat("chat-1").unwrap().is_none());
+        assert!(doc.chat_is_tombstoned("chat-1"));
+        assert!(
+            doc.read_sessions()
+                .unwrap()
+                .iter()
+                .all(|s| s.chat_id != "chat-1")
+        );
+    }
+}
+
 /// The context gauge rides the host's session row to its peers. A write
 /// without a reading (a restarted host that hasn't measured yet) keeps the
 /// stored gauge instead of blanking every other device's ring.
@@ -1027,11 +1076,13 @@ fn a_chat_deleted_elsewhere_reads_as_tombstoned_on_its_host() {
         ["chat-2"]
     );
 
-    // An upsert newer than the delete revives it: no longer deleted.
+    // An upsert newer than the delete brings nothing back: a chat's
+    // tombstone is final (FINAL_TOMBSTONE_KINDS).
     phone.upsert_chat(&chat("chat-1", "dev-a")).unwrap();
     server_round(&mut server, &mut seq, &mut [&mut host, &mut phone]);
-    assert!(!host.chat_is_tombstoned("chat-1"));
-    assert!(host.chat("chat-1").unwrap().is_some());
+    assert!(host.chat_is_tombstoned("chat-1"));
+    assert!(host.chat("chat-1").unwrap().is_none());
+    assert!(phone.chat("chat-1").unwrap().is_none());
 }
 
 #[test]

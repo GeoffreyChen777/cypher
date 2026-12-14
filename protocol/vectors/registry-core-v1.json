@@ -1,4 +1,5 @@
 {
+  "finalTombstones": ["chats", "sessions"],
   "encodeHlc": [
     {"name": "zero-pads ms and counter", "ms": 1000, "counter": 0, "device": "dev-a", "hlc": "0000000001000-000000-dev-a"},
     {"name": "carries the counter", "ms": 1, "counter": 2, "device": "a", "hlc": "0000000000001-000002-a"},
@@ -107,27 +108,27 @@
       ]
     },
     {
-      "name": "delete tombstones only when newer; only a newer upsert revives",
-      "row": {"kind": "chats", "id": "chat-1", "seq": 0, "deleted": false, "fields": {"title": "hello", "archived": false}, "clocks": {"title": "0000000001000-000000-dev-a", "archived": "0000000001000-000000-dev-a"}},
+      "name": "delete tombstones only when newer; only a newer upsert revives (a kind whose tombstone is not final)",
+      "row": {"kind": "spaces", "id": "sp-1", "seq": 0, "deleted": false, "fields": {"title": "hello", "archived": false}, "clocks": {"title": "0000000001000-000000-dev-a", "archived": "0000000001000-000000-dev-a"}},
       "steps": [
-        {"op": {"kind": "chats", "id": "chat-1", "op": "delete", "hlc": "0000000000500-000000-dev-a"}, "changed": false},
+        {"op": {"kind": "spaces", "id": "sp-1", "op": "delete", "hlc": "0000000000500-000000-dev-a"}, "changed": false},
         {
-          "op": {"kind": "chats", "id": "chat-1", "op": "delete", "hlc": "0000000002000-000000-dev-a"},
+          "op": {"kind": "spaces", "id": "sp-1", "op": "delete", "hlc": "0000000002000-000000-dev-a"},
           "changed": true,
-          "row": {"kind": "chats", "id": "chat-1", "seq": 0, "deleted": true, "delHlc": "0000000002000-000000-dev-a", "fields": {}, "clocks": {}}
+          "row": {"kind": "spaces", "id": "sp-1", "seq": 0, "deleted": true, "delHlc": "0000000002000-000000-dev-a", "fields": {}, "clocks": {}}
         },
         {
-          "op": {"kind": "chats", "id": "chat-1", "op": "update", "set": {"title": "ghost"}, "hlc": "0000000003000-000000-dev-a"},
+          "op": {"kind": "spaces", "id": "sp-1", "op": "update", "set": {"title": "ghost"}, "hlc": "0000000003000-000000-dev-a"},
           "changed": false
         },
         {
-          "op": {"kind": "chats", "id": "chat-1", "op": "upsert", "set": {"title": "hello", "archived": false}, "hlc": "0000000001500-000000-dev-a"},
+          "op": {"kind": "spaces", "id": "sp-1", "op": "upsert", "set": {"title": "hello", "archived": false}, "hlc": "0000000001500-000000-dev-a"},
           "changed": false
         },
         {
-          "op": {"kind": "chats", "id": "chat-1", "op": "upsert", "set": {"title": "back"}, "hlc": "0000000004000-000000-dev-a"},
+          "op": {"kind": "spaces", "id": "sp-1", "op": "upsert", "set": {"title": "back"}, "hlc": "0000000004000-000000-dev-a"},
           "changed": true,
-          "row": {"kind": "chats", "id": "chat-1", "seq": 0, "deleted": false, "delHlc": "0000000002000-000000-dev-a", "fields": {"title": "back"}, "clocks": {"title": "0000000004000-000000-dev-a"}}
+          "row": {"kind": "spaces", "id": "sp-1", "seq": 0, "deleted": false, "delHlc": "0000000002000-000000-dev-a", "fields": {"title": "back"}, "clocks": {"title": "0000000004000-000000-dev-a"}}
         }
       ]
     },
@@ -217,6 +218,53 @@
           "row": {"kind": "chats", "id": "chat-1", "seq": 0, "deleted": false, "fields": {"title": "new", "status": "working"}, "clocks": {"title": "0000000005000-000000-dev-a", "status": "0000000009000-000000-dev-a"}}
         }
       ]
+    },
+    {
+      "name": "a chat's tombstone is final: its delete wins over newer field clocks, and no upsert revives it",
+      "row": {"kind": "chats", "id": "chat-1", "seq": 0, "deleted": false, "fields": {"title": "hello", "archived": false}, "clocks": {"title": "0000000001000-000000-dev-a", "archived": "0000000001000-000000-dev-a"}},
+      "steps": [
+        {
+          "op": {"kind": "chats", "id": "chat-1", "op": "delete", "hlc": "0000000000500-000000-dev-a"},
+          "changed": true,
+          "row": {"kind": "chats", "id": "chat-1", "seq": 0, "deleted": true, "delHlc": "0000000000500-000000-dev-a", "fields": {}, "clocks": {}}
+        },
+        {
+          "op": {"kind": "chats", "id": "chat-1", "op": "upsert", "set": {"id": "chat-1", "deviceId": "dev-b"}, "hlc": "0000000004000-000000-dev-b"},
+          "changed": false
+        },
+        {
+          "op": {"kind": "chats", "id": "chat-1", "op": "update", "set": {"title": "ghost"}, "hlc": "0000000005000-000000-dev-b"},
+          "changed": false
+        },
+        {
+          "op": {"kind": "chats", "id": "chat-1", "op": "delete", "hlc": "0000000000300-000000-dev-a"},
+          "changed": false
+        },
+        {
+          "op": {"kind": "chats", "id": "chat-1", "op": "delete", "hlc": "0000000006000-000000-dev-a"},
+          "changed": true,
+          "row": {"kind": "chats", "id": "chat-1", "seq": 0, "deleted": true, "delHlc": "0000000006000-000000-dev-a", "fields": {}, "clocks": {}}
+        },
+        {
+          "op": {"kind": "chats", "id": "chat-1", "op": "upsert", "set": {"title": "back"}, "hlc": "0000000009000-000000-dev-b"},
+          "changed": false
+        }
+      ]
+    },
+    {
+      "name": "a session row's tombstone is final too: a late status write leaves it deleted",
+      "row": null,
+      "steps": [
+        {
+          "op": {"kind": "sessions", "id": "chat-1", "op": "delete", "hlc": "0000000001000-000000-dev-a"},
+          "changed": true,
+          "row": {"kind": "sessions", "id": "chat-1", "seq": 0, "deleted": true, "delHlc": "0000000001000-000000-dev-a", "fields": {}, "clocks": {}}
+        },
+        {
+          "op": {"kind": "sessions", "id": "chat-1", "op": "upsert", "set": {"chatId": "chat-1", "status": "working"}, "hlc": "0000000002000-000000-dev-b"},
+          "changed": false
+        }
+      ]
     }
   ],
   "maxClock": [
@@ -260,6 +308,19 @@
         {"kind": "chats", "id": "chat-1", "op": "upsert", "set": {"title": "other", "cwd": "/tmp"}, "hlc": "0000000002500-000000-dev-d"}
       ],
       "row": {"kind": "chats", "id": "chat-1", "seq": 0, "deleted": false, "fields": {"title": "renamed", "archived": true, "cwd": "/tmp"}, "clocks": {"title": "0000000003000-000000-dev-b", "archived": "0000000002000-000000-dev-c", "cwd": "0000000002500-000000-dev-d"}}
+    },
+    {
+      "name": "a chat deleted on one device while another still claims and edits it ends deleted in every order",
+      "prefix": [
+        {"kind": "chats", "id": "chat-1", "op": "upsert", "set": {"title": "hello", "archived": false}, "hlc": "0000000001000-000000-dev-a"}
+      ],
+      "permute": [
+        {"kind": "chats", "id": "chat-1", "op": "delete", "hlc": "0000000002000-000000-dev-a"},
+        {"kind": "chats", "id": "chat-1", "op": "upsert", "set": {"id": "chat-1", "deviceId": "dev-b", "cwd": "/w"}, "hlc": "0000000003000-000000-dev-b"},
+        {"kind": "chats", "id": "chat-1", "op": "update", "set": {"title": "late"}, "hlc": "0000000004000-000000-dev-c"},
+        {"kind": "chats", "id": "chat-1", "op": "delete", "hlc": "0000000001500-000000-dev-d"}
+      ],
+      "row": {"kind": "chats", "id": "chat-1", "seq": 0, "deleted": true, "delHlc": "0000000002000-000000-dev-a", "fields": {}, "clocks": {}}
     }
   ]
 }

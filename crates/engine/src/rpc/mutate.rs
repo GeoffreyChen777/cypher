@@ -219,42 +219,51 @@ impl EngineRpc {
                 Ok(())
             }
             MutateParams::DeleteChat { chat_id } => {
-                // Parent delete CASCADES to its Cypher child chats (rows + docs +
-                // session interruption): a deleted parent must not leave orphaned
-                // navigable child rows behind (no dangling navigation). Child rows
-                // are tombstoned in the same mutation, then torn down async.
-                let chat = self.workspace.chat(&chat_id).map_err(failed)?;
-                let children = self.workspace.child_chats(&chat_id).map_err(failed)?;
-                self.workspace.delete_chat(&chat_id).map_err(failed)?;
+                // The chat and every chat below it (subagents at any depth)
+                // go in ONE registry batch: no device sees a live child
+                // under a deleted parent, and an engine that stops halfway
+                // leaves none. A chat's tombstone is final
+                // (`cypher_doc::FINAL_TOMBSTONE_KINDS`), so a run still
+                // writing can't bring a row back; the runs are interrupted
+                // and the docs torn down after, in the background.
+                let chats: std::collections::HashMap<String, cypher_proto::Chat> = self
+                    .workspace
+                    .read_chats()
+                    .map_err(failed)?
+                    .into_iter()
+                    .map(|chat| (chat.id.clone(), chat))
+                    .collect();
+                let ids = self.workspace.delete_chat_tree(&chat_id).map_err(failed)?;
                 self.doc_host.purge_chat(&chat_id);
                 let sessions = self.sessions.clone();
                 let doc_host = self.doc_host.clone();
                 let workspace = self.workspace.clone();
                 let forks = self.session_forks.clone();
+                let root = chat_id;
                 tokio::spawn(async move {
-                    // The pi session file goes with the chat (on its host).
-                    // Its run stops first: a live pi child would write the
-                    // file back on its next append.
-                    if let Some(chat) = chat.filter(|c| c.device_id == workspace.device_id()) {
-                        if let Err(err) = sessions.interrupt(&chat.id).await {
-                            tracing::debug!(chat = %chat.id, error = %err, "deleteChat interrupt skipped");
+                    for id in ids {
+                        let chat = chats.get(&id);
+                        // The pi session file goes with the chat (on its
+                        // host). Its run stops first: a live pi child would
+                        // write the file back on its next append.
+                        let hosted_here = chat.is_some_and(|c| c.device_id == workspace.device_id());
+                        let child = chat.is_some_and(|c| c.parent_chat_id().is_some());
+                        if hosted_here || child {
+                            if let Err(err) = sessions.interrupt(&id).await {
+                                tracing::debug!(chat = %id, error = %err, "deleteChat interrupt skipped");
+                            }
                         }
-                        forks.delete_chat_session(&chat);
-                    }
-                    for child in children {
-                        // Interrupt first so the run settles and its
-                        // terminal bookkeeping lands BEFORE the row goes
-                        // (a live run's late claim could otherwise
-                        // resurrect the tombstoned row).
-                        if let Err(err) = sessions.interrupt(&child.id).await {
-                            tracing::debug!(chat = %child.id, error = %err, "child interrupt skipped");
+                        if child {
+                            // The host-local channel entry (initial-run only)
+                            // dies with the row.
+                            sessions.remove_child_channel(&id);
                         }
-                        // The host-local channel entry (initial-run only)
-                        // dies with the row.
-                        sessions.remove_child_channel(&child.id);
-                        let _ = workspace.delete_chat(&child.id);
-                        doc_host.purge_chat(&child.id);
-                        forks.delete_chat_session(&child);
+                        if id != root {
+                            doc_host.purge_chat(&id);
+                        }
+                        if let Some(chat) = chat.filter(|_| hosted_here || child) {
+                            forks.delete_chat_session(chat);
+                        }
                     }
                 });
                 Ok(())
