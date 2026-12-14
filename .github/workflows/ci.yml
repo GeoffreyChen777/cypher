@@ -85,6 +85,7 @@ jobs:
   # and every ancestor's rename stay refused (agy round 6 A1; proven on macOS
   # by the staged suite). Needs no staged Runtime, only Landstrip itself, at
   # the version pi-runtime pins. A host that cannot sandbox fails the job.
+  #
   # The stock runners keep Ubuntu's AppArmor restriction on unprivileged user
   # namespaces, as Ubuntu 23.10+ desktops do, and Landstrip 0.20+ needs them.
   # The job proves what a user on such a host gets: the Runtime says why and
