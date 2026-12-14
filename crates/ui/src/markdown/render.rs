@@ -1056,7 +1056,43 @@ fn in_band(
         .collect()
 }
 /// A thin visual margin between an inline-code pill and neighboring prose.
-const INLINE_CODE_MARGIN: &str = "\u{2009}";
+/// Layout only: whoever inserts one maps it to nothing in the element's copy
+/// sources ([`super::selection::set_copy_sources`]). Shared with the
+/// permission card's code segments (`composer::permission_draw`).
+pub(crate) const INLINE_CODE_MARGIN: &str = "\u{2009}";
+
+/// Rounded code washes under a laid-out text — inline code in prose, and the
+/// permission card's code segments and marks: per range, one quad per visual
+/// line, [`INLINE_CODE_PAD_X`] past the glyphs on each side, in the code band
+/// ([`code_box_band`]), [`CODE_BOX_RADIUS`] corners. Paint only.
+#[derive(Clone)]
+pub(crate) struct CodeWashes {
+    pub ranges: Vec<Range<usize>>,
+    pub color: Hsla,
+    /// The code font.
+    pub mono: gpui::Font,
+    /// The code's size as a share of its line's text size: [`CODE_SCALE`] in
+    /// prose; 1.0 where code keeps the text's size (the permission card).
+    pub scale: f32,
+}
+
+impl CodeWashes {
+    pub(crate) fn paint(&self, window: &mut Window, layout: &gpui::TextLayout) {
+        for range in &self.ranges {
+            let band = code_band_at(window, layout, &self.mono, self.scale, range.start);
+            for rect in in_band(range_rects(layout, range, INLINE_CODE_PAD_X, 0.0), band) {
+                window.paint_quad(quad(
+                    rect,
+                    px(CODE_BOX_RADIUS),
+                    self.color,
+                    px(0.0),
+                    gpui::transparent_black(),
+                    BorderStyle::default(),
+                ));
+            }
+        }
+    }
+}
 
 /// The flat TEXT one inline-run sequence renders as — the string half of
 /// [`flatten_runs_weighted`], without the fonts/colors a theme would decide.
@@ -1636,10 +1672,14 @@ fn flat_text_element(
             )
         })
     });
-    let code_ranges = flat.code_ranges.clone();
+    let washes = CodeWashes {
+        ranges: flat.code_ranges.clone(),
+        color: inline_code_wash(theme),
+        mono: theme.mono(),
+        scale: CODE_SCALE,
+    };
     let flat_text = flat.text.clone();
     let mono = theme.mono();
-    let wash = inline_code_wash(theme);
     let sel_wash = selection_wash(theme);
     let selection = opts.selection.clone();
     let scope = opts.scope;
@@ -1659,25 +1699,13 @@ fn flat_text_element(
     let underlay = canvas(
         |_, _, _| (),
         move |_, _, window, cx| {
-            for range in &code_ranges {
-                let band = code_band_at(window, &layout, &mono, range.start);
-                for rect in in_band(range_rects(&layout, range, INLINE_CODE_PAD_X, 0.0), band) {
-                    window.paint_quad(quad(
-                        rect,
-                        px(CODE_BOX_RADIUS),
-                        wash,
-                        px(0.0),
-                        gpui::transparent_black(),
-                        BorderStyle::default(),
-                    ));
-                }
-            }
+            washes.paint(window, &layout);
             if !chips.is_empty() {
                 let scale = window.scale_factor();
                 for (chip_ix, chip) in chips.iter().enumerate() {
                     let t = crate::kit::motion::hover_t(&chip_fade_key(&underlay_key, chip_ix));
                     let style = ChipStyle::new(&chip_theme, t);
-                    let band = code_band_at(window, &layout, &mono, chip.name_start());
+                    let band = code_band_at(window, &layout, &mono, CODE_SCALE, chip.name_start());
                     let lines = in_band(range_rects(&layout, &chip.boxed(), 0.0, 0.0), band);
                     for rect in chip_boxes(&lines, scale) {
                         window.paint_quad(quad(
@@ -1806,11 +1834,13 @@ pub(crate) fn chip_weight(base: FontWeight, bold: bool) -> FontWeight {
 
 /// The code band ([`code_box_band`]) of the visual line holding byte `ix`
 /// of a laid-out text: the line's own ascent and descent place its baseline,
-/// the code font's at the code size place the code on it.
+/// the code font's at the code size (`scale` of the line's text size) place
+/// the code on it.
 fn code_band_at(
     window: &Window,
     layout: &gpui::TextLayout,
     mono: &gpui::Font,
+    scale: f32,
     ix: usize,
 ) -> (f32, f32) {
     let line_height = f32::from(layout.line_height());
@@ -1818,7 +1848,7 @@ fn code_band_at(
         return (0.0, line_height);
     };
     let line = &line.unwrapped_layout;
-    let code_size = code_size_in(f32::from(line.font_size));
+    let code_size = f32::from(line.font_size) * scale;
     let system = window.text_system();
     let font_id = system.resolve_font(mono);
     code_box_band(
@@ -2225,6 +2255,48 @@ pub fn selectable_element(
         |_, _, _| (),
         move |_, _, window, _| {
             paint_text_selection(window, scope, &key, &text, &layout, &sel_theme, None);
+        },
+    )
+    .absolute()
+    .size_full();
+    div()
+        .relative()
+        .child(underlay)
+        .child(element)
+        .into_any_element()
+}
+
+/// A text element already built around a styled text (`layout` is that
+/// text's) with [`CodeWashes`] painted under it, as inline code is in the
+/// transcript; with `select`, it also selects and copies under that scope
+/// and key ([`selectable_element`]), `copy` naming ranges that copy as
+/// something else (an [`INLINE_CODE_MARGIN`] copies as nothing).
+pub(crate) fn code_washed_element(
+    text: SharedString,
+    layout: gpui::TextLayout,
+    element: AnyElement,
+    washes: CodeWashes,
+    select: Option<(super::selection::SelectionScope, std::sync::Arc<str>)>,
+    copy: Option<CopySources>,
+    theme: &Theme,
+) -> AnyElement {
+    if washes.ranges.is_empty() && copy.is_none() {
+        return match select {
+            Some((scope, key)) => selectable_element(scope, key, text, layout, element, theme),
+            None => element,
+        };
+    }
+    let sel_theme = theme.clone();
+    let underlay = canvas(
+        |_, _, _| (),
+        move |_, _, window, _| {
+            washes.paint(window, &layout);
+            if let Some((scope, key)) = &select {
+                if let Some(copy) = &copy {
+                    super::selection::set_copy_sources(key, &text, copy.clone());
+                }
+                paint_text_selection(window, *scope, key, &text, &layout, &sel_theme, None);
+            }
         },
     )
     .absolute()
