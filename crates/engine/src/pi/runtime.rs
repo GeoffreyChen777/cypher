@@ -1094,7 +1094,7 @@ fn remove_runtime_path(path: &Path, what: &str) {
     }
 }
 
-fn process_alive(pid: i32) -> bool {
+pub(crate) fn process_alive(pid: i32) -> bool {
     // Zero and negative pids address process groups, never one installer.
     if pid <= 0 {
         return false;

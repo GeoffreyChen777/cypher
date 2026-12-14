@@ -5,7 +5,8 @@
  * be hostile).
  */
 
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isCommandRule, patternError } from "./commands.ts";
@@ -824,16 +825,91 @@ function appendTo(agentDir: string, key: "rules" | "commands", entry: Rule | Com
   });
 }
 
-/** Edit the user's file in place, keeping everything the edit does not touch. */
+/** Edit the user's file in place, keeping everything the edit does not touch; under the file's lock (`withFileLock`), as the engine's writers are. */
 export function editUserConfig(agentDir: string, edit: (root: Json) => void): void {
   const path = join(agentDir, CONFIG_FILE);
-  const raw = readJson(path);
-  const root: Json = isObject(raw) ? raw : { version: 1 };
-  edit(root);
   mkdirSync(dirname(path), { recursive: true });
-  const temporary = `${path}.tmp-${process.pid}`;
-  writeFileSync(temporary, `${JSON.stringify(root, null, 2)}\n`, { mode: 0o600 });
-  renameSync(temporary, path);
+  withFileLock(path, () => {
+    const raw = readJson(path);
+    const root: Json = isObject(raw) ? raw : { version: 1 };
+    edit(root);
+    const temporary = `${path}.tmp-${process.pid}`;
+    writeFileSync(temporary, `${JSON.stringify(root, null, 2)}\n`, { mode: 0o600 });
+    renameSync(temporary, path);
+  });
+}
+
+/**
+ * The lock every writer of the permission settings file takes, the engine's too (protocol/vectors/permissions-lock-v1.json;
+ * crates/engine/src/pi/permissions.rs `FileLock`): `<file>.lock`, made exclusively, holding `{pid, token, at, by}`.
+ */
+export const FILE_LOCK = { suffix: ".lock", staleMs: 10_000, pollMs: 10, timeoutMs: 15_000 } as const;
+
+type LockBody = { pid?: unknown; token?: unknown; at?: unknown; by?: unknown };
+
+/** Whether a lock a waiting writer finds is stale: its holder is gone, or it is older than `staleMs` (by `at`, else by `mtime`). */
+export function lockIsStale(body: LockBody | undefined, mtime: number, now: number, alive: (pid: number) => boolean): boolean {
+  const pid = typeof body?.pid === "number" ? body.pid : undefined;
+  if (pid !== undefined && !alive(pid)) return true;
+  const at = typeof body?.at === "number" ? body.at : mtime;
+  return now - at > FILE_LOCK.staleMs;
+}
+
+function processAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM: the process exists, as another user.
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+const SLEEPER = new Int32Array(new SharedArrayBuffer(4));
+
+/** Run `write` holding `<path>.lock` (`FILE_LOCK`); throws when a live writer holds it past `timeoutMs`. */
+export function withFileLock<T>(path: string, write: () => T): T {
+  const lock = `${path}${FILE_LOCK.suffix}`;
+  const token = `${process.pid}-${randomBytes(8).toString("hex")}`;
+  const deadline = Date.now() + FILE_LOCK.timeoutMs;
+  for (;;) {
+    try {
+      writeFileSync(lock, JSON.stringify({ pid: process.pid, token, at: Date.now(), by: "runtime" }), { flag: "wx", mode: 0o600 });
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    let body: LockBody | undefined;
+    let mtime = Date.now();
+    try {
+      mtime = statSync(lock).mtimeMs;
+      const parsed = JSON.parse(readFileSync(lock, "utf8"));
+      body = isObject(parsed) ? parsed : undefined;
+    } catch {
+      // Gone already, or torn: judged by its mtime.
+    }
+    if (lockIsStale(body, mtime, Date.now(), processAlive)) {
+      try {
+        unlinkSync(lock);
+      } catch {
+        // Another waiter broke it first.
+      }
+      continue;
+    }
+    if (Date.now() > deadline) throw new Error(`${path} is being written by another process (${lock}); try again`);
+    Atomics.wait(SLEEPER, 0, 0, FILE_LOCK.pollMs);
+  }
+  try {
+    return write();
+  } finally {
+    try {
+      const held = JSON.parse(readFileSync(lock, "utf8")) as LockBody;
+      if (held.token === token) unlinkSync(lock);
+    } catch {
+      // Broken as stale by another writer: theirs now.
+    }
+  }
 }
 
 /** The user's file as written, for a migration. */
