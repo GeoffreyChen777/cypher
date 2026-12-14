@@ -117,6 +117,7 @@ stage_runtime() {
   run npm --prefix pi-runtime test
   # The workspace tools the engine embeds (crates/harness/src/pi).
   run "$NODE" --test crates/harness/src/pi/bot-tools.test.mjs
+  run "$NODE" --test crates/harness/src/pi/memory.test.mjs
 }
 
 stage_workflows() {
