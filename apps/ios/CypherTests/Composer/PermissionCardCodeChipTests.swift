@@ -69,7 +69,7 @@ final class PermissionCardCodeChipTests: XCTestCase {
     /// `padX` on its first line, so the box keeps its left padding inside
     /// the view (it was cut off at the view's edge); other paragraphs keep
     /// no indent, and one already set in further is left alone.
-    func testATranscriptParagraphThatStartsWithCodeIsSetIn() {
+    func testATranscriptParagraphThatStartsWithCodeIsSetIn() throws {
         let text = NSMutableAttributedString()
         let wash: [NSAttributedString.Key: Any] = [.cypherInlineCode: UIColor.gray]
         text.append(NSAttributedString(string: "cargo test", attributes: wash))
@@ -93,6 +93,22 @@ final class PermissionCardCodeChipTests: XCTestCase {
             (text.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)?.minimumLineHeight, 22)
         XCTAssertEqual(indent((text.string as NSString).range(of: "Then").location), 0)
         XCTAssertEqual(indent(last.location), 20)
+
+        // Through the transcript's own builder (which sets each paragraph's
+        // style itself): a paragraph that starts with code is set in, the
+        // next one is not, and a list item's marker line keeps its indent.
+        let prose = TranscriptTextStyle.prose(
+            MarkdownParser.parse("`registry_reconnect` flakes.\n\nThen `fmt`.\n\n- `npm` item").map(\.block))
+        let built = { (needle: String) -> NSParagraphStyle? in
+            let at = (prose.string as NSString).range(of: needle).location
+            return prose.attribute(.paragraphStyle, at: at, effectiveRange: nil) as? NSParagraphStyle
+        }
+        let first = try XCTUnwrap(built("registry_reconnect"))
+        XCTAssertEqual(first.firstLineHeadIndent, first.headIndent + InlineCodeBox.padX)
+        let then = try XCTUnwrap(built("Then"))
+        XCTAssertEqual(then.firstLineHeadIndent, then.headIndent)
+        let item = try XCTUnwrap(built("npm"))
+        XCTAssertLessThan(item.firstLineHeadIndent, item.headIndent, "the marker line is untouched")
     }
 
     func testInsideAMonospaceBaseOnlyMarksWash() {

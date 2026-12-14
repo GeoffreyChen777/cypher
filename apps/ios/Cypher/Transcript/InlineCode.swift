@@ -45,18 +45,20 @@ enum InlineCodeBox {
         text.addAttribute(.kern, value: padX, range: last)
     }
 
-    /// Set in every paragraph of `text` that starts with inline code by
-    /// `padX` on its first line (unless it is set in that far already), so
-    /// the code's box starts at the text's edge with its left padding
-    /// inside the view rather than cut off by the view's edge. A line that
-    /// wraps onto code mid-paragraph is not set in; its box stays inside
-    /// the view as before. The permission card sets its text in the same
-    /// way (`InlineCodeText.leadingInset`).
-    static func setInLeadingCode(_ text: NSMutableAttributedString) {
+    /// Set in the first line of every paragraph of `text` (within `range`,
+    /// all of it by default) that starts with inline code by `padX` past the
+    /// paragraph's own text edge (its `headIndent`), so the code's box starts
+    /// at that edge with its left padding inside the view rather than cut
+    /// off by the view's edge. A paragraph whose first line is set in that
+    /// far already (a list item's marker line) is left alone, and a line
+    /// that wraps onto code mid-paragraph is not set in. The permission card
+    /// sets its text in the same way (`InlineCodeText.leadingInset`).
+    static func setInLeadingCode(_ text: NSMutableAttributedString, in range: NSRange? = nil) {
         let string = text.string as NSString
-        var at = 0
-        while at < string.length {
-            let paragraph = string.paragraphRange(for: NSRange(location: at, length: 0))
+        let range = range ?? NSRange(location: 0, length: string.length)
+        var at = range.location
+        while at < NSMaxRange(range) {
+            let paragraph = NSIntersectionRange(string.paragraphRange(for: NSRange(location: at, length: 0)), range)
             guard paragraph.length > 0 else { break }
             at = NSMaxRange(paragraph)
             guard text.attribute(.cypherInlineCode, at: paragraph.location, effectiveRange: nil) != nil else {
@@ -65,10 +67,11 @@ enum InlineCodeBox {
             let current =
                 text.attribute(.paragraphStyle, at: paragraph.location, effectiveRange: nil)
                 as? NSParagraphStyle
-            guard (current?.firstLineHeadIndent ?? 0) < padX else { continue }
+            let edge = current?.headIndent ?? 0
+            guard (current?.firstLineHeadIndent ?? 0) < edge + padX else { continue }
             let style =
                 (current?.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
-            style.firstLineHeadIndent = padX
+            style.firstLineHeadIndent = edge + padX
             text.addAttribute(.paragraphStyle, value: style, range: paragraph)
         }
     }

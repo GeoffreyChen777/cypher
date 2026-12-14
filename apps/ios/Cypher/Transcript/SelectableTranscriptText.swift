@@ -380,6 +380,8 @@ enum TranscriptTextStyle {
         let range = NSRange(location: start, length: result.length - start)
         result.addAttribute(.paragraphStyle, value: style, range: range)
         applyMathParagraphs(result, in: range, base: style)
+        // A paragraph that starts with inline code keeps the box's left pad.
+        InlineCodeBox.setInLeadingCode(result, in: range)
     }
 
     static func code(
