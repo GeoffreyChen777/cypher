@@ -514,7 +514,18 @@ final class WorkspaceDiffWebTests: XCTestCase {
         XCTAssertEqual(expanded[5], expanded[6], accuracy: 0.5, "Summary and file counts share a trailing column")
         _ = try await web.evaluateJavaScript("document.querySelector('.file-header').click()")
         let collapsed = try await web.evaluateJavaScript(geometry) as! [Double]
-        XCTAssertEqual(expanded, collapsed, "Rotating the same SVG must preserve its center and row height")
+        // Equal within a hundredth of a pixel, under WebKit's 1/64 px layout
+        // unit, not bit for bit: the chevron turns with a 140 ms transition,
+        // and a read that lands mid-turn gets its center through the rotation
+        // matrix's trigonometry (CI, 2026-12-13: 68.0 against 68.00000190734863).
+        // The claim holds at every angle; float rounding is not a moved pixel.
+        XCTAssertEqual(expanded.count, collapsed.count)
+        for (index, (before, after)) in zip(expanded, collapsed).enumerated() {
+            XCTAssertEqual(
+                before, after, accuracy: 0.01,
+                "Rotating the same SVG must preserve its center and row height (value \(index): \(expanded) vs \(collapsed))"
+            )
+        }
         let emptyHeight =
             try await web.evaluateJavaScript("document.querySelector('.file-body').getBoundingClientRect().height")
             as! Double
