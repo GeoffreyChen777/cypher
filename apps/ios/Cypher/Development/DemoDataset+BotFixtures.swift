@@ -731,7 +731,7 @@ extension DemoDataset {
                                 """,
                             from: .routine(
                                 routineId: "routine-brief", name: "Morning brief", outcome: .done, runAt: briefAt,
-                                threadChatId: "chat-atlas-routine-brief"))
+                                threadChatId: "chat-atlas-routine-brief", endedAt: briefAt + minute))
                     ], createdAt: briefAt + 2 * minute, deviceId: "dev-mac", status: .complete),
                 // The turn that told Atlas the run ended (it draws nothing),
                 // and Atlas's sentence about it.

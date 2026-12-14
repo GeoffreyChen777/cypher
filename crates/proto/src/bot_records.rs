@@ -1069,6 +1069,12 @@ pub enum BotPost {
         /// The routine's thread, where the whole run can be read.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thread_chat_id: Option<String>,
+        /// When the run ended: what the card shows ([`post_shown_at`]).
+        /// Absent from engines before it: those cards show the entry's
+        /// time. Shipped clients ignore it (no struct here denies an
+        /// unknown field, nor does iOS's keyed decoder).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ended_at: Option<i64>,
     },
     /// A plan's end (§6.6): how it ended, with the result as the post's
     /// text. The plan's own page holds the rest while its record is kept.
@@ -1101,13 +1107,15 @@ pub enum BotPost {
 
 impl BotPost {
     /// When the job this post is about ended (epoch ms), for the sources
-    /// whose payload says so. A plan's does. A routine's carries only when
-    /// its run started (`run_at`), a topic's opening post and an unknown
-    /// source name no job.
+    /// whose payload says so. A plan's does, and a routine's from an engine
+    /// that writes `ended_at` (an older one's carries only when its run
+    /// started, `run_at`); a topic's opening post and an unknown source name
+    /// no job.
     pub fn ended_at(&self) -> Option<i64> {
         match self {
             Self::Work { ended_at, .. } => Some(*ended_at),
-            Self::Routine { .. } | Self::Topic { .. } | Self::Unknown => None,
+            Self::Routine { ended_at, .. } => *ended_at,
+            Self::Topic { .. } | Self::Unknown => None,
         }
     }
 }

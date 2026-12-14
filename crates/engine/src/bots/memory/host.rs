@@ -778,6 +778,7 @@ impl Bots {
                 outcome,
                 run_at: run.at,
                 thread_chat_id: run.chat_id.clone(),
+                ended_at: run.ended_at,
             },
             text,
             wake: Some(Wake {

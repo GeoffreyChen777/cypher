@@ -41,7 +41,7 @@ struct BotPostPage: View {
     /// When it ran or ended, and how long it took.
     private func times(_ from: BotPost) -> [(label: String, value: String)] {
         switch from {
-        case .routine(_, _, _, let runAt, _): [("Ran", BotTime.past(runAt))]
+        case .routine(_, _, _, let runAt, _, _): [("Ran", BotTime.past(runAt))]
         case .work(_, _, _, let startedAt, let endedAt):
             [("Ended", BotTime.past(endedAt))] + (startedAt.map { [("Took", BotTime.span(endedAt - $0))] } ?? [])
         case .topic, .unknown: []
@@ -65,7 +65,7 @@ struct BotPostPage: View {
                     .padding(.vertical, 4)
             }
             .groupedRowStyle()
-            if case .routine(let routineId, _, _, _, let threadChatId) = from {
+            if case .routine(let routineId, _, _, _, let threadChatId, _) = from {
                 Section {
                     if model.data?.routine(id: routineId) != nil {
                         NavigationLink(value: BotPage.routine(routineId)) {

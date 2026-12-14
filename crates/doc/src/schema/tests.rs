@@ -70,6 +70,7 @@ fn round_trips_post_parts_and_older_readers_see_their_text() {
             outcome: cypher_proto::RunOutcome::Done,
             run_at: 7,
             thread_chat_id: Some("thread-1".into()),
+            ended_at: Some(9),
         },
     };
     let mut entry = user_entry("m1", "");

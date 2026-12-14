@@ -1,5 +1,5 @@
 {
-  "about": "Result notices in a workspace chat (docs/design/agent-bots.md §6.8): the `post` part a host writes when a plan or a routine's run ends. `shownAt` is the time the card shows as its own, in the strip under it (crates/proto/src/bot_records.rs `post_shown_at`; iOS `BotPost.shownAt(entryAt:)`): `from` is the post's payload as the doc holds it, `entryAt` the entry's own `createdAt` (when the card was written), `expect` the epoch ms the strip shows. The card shows when the job ended, since a host can write it long after (asleep, offline); the entry keeps its `createdAt` and its place in the conversation. It falls back to `entryAt` for a payload without an end time (a routine's carries only its run's start), for an end time that is no time (<= 0) and for one later than the card itself. `endedAt` (null = the payload has none) is what `BotPost::ended_at` reads. Run by crates/proto/tests/result_notices_vectors.rs and apps/ios/CypherTests/Bots/ResultNoticeVectorTests.swift; the desktop (crates/ui transcript/rows.rs) and the phone (Transcript/TranscriptRows.swift) put the answer on the row.",
+  "about": "Result notices in a workspace chat (docs/design/agent-bots.md §6.8): the `post` part a host writes when a plan or a routine's run ends. `shownAt` is the time the card shows as its own, in the strip under it (crates/proto/src/bot_records.rs `post_shown_at`; iOS `BotPost.shownAt(entryAt:)`): `from` is the post's payload as the doc holds it, `entryAt` the entry's own `createdAt` (when the card was written), `expect` the epoch ms the strip shows. The card shows when the job ended, since a host can write it long after (asleep, offline); the entry keeps its `createdAt` and its place in the conversation. It falls back to `entryAt` for a payload without an end time (a routine's from an engine before `endedAt` carries only its run's start), for an end time that is no time (<= 0) and for one later than the card itself. `endedAt` (null = the payload has none) is what `BotPost::ended_at` reads. Run by crates/proto/tests/result_notices_vectors.rs and apps/ios/CypherTests/Bots/ResultNoticeVectorTests.swift; the desktop (crates/ui transcript/rows.rs) and the phone (Transcript/TranscriptRows.swift) put the answer on the row.",
   "shownAt": [
     {
       "name": "a plan's card written the moment it ended",
@@ -65,18 +65,46 @@
       "expect": 1796475600000
     },
     {
-      "name": "a routine's payload has no end time (runAt is its start): the entry's time",
+      "name": "an older engine's routine payload has no end time (runAt is its start): the entry's time",
       "from": { "kind": "routine", "routineId": "r1", "name": "Morning brief", "outcome": "done", "runAt": 1796547600000, "threadChatId": "c9" },
       "entryAt": 1796547604000,
       "endedAt": null,
       "expect": 1796547604000
     },
     {
-      "name": "a routine's late card stays on the entry's time",
+      "name": "an older engine's late routine card stays on the entry's time",
       "from": { "kind": "routine", "routineId": "r1", "name": "Morning brief", "outcome": "failed", "runAt": 1796475600000 },
       "entryAt": 1796548320000,
       "endedAt": null,
       "expect": 1796548320000
+    },
+    {
+      "name": "a routine's card written as its run ended: when it ended",
+      "from": { "kind": "routine", "routineId": "r1", "name": "Morning brief", "outcome": "done", "runAt": 1796547600000, "threadChatId": "c9", "endedAt": 1796547780000 },
+      "entryAt": 1796547784000,
+      "endedAt": 1796547780000,
+      "expect": 1796547780000
+    },
+    {
+      "name": "a routine's card written the next morning: when its run ended",
+      "from": { "kind": "routine", "routineId": "r1", "name": "Morning brief", "outcome": "failed", "runAt": 1796475600000, "endedAt": 1796475900000 },
+      "entryAt": 1796548320000,
+      "endedAt": 1796475900000,
+      "expect": 1796475900000
+    },
+    {
+      "name": "a routine's end after its card (clocks disagree): the entry's time",
+      "from": { "kind": "routine", "routineId": "r1", "name": "Morning brief", "outcome": "done", "runAt": 1796547600000, "endedAt": 1796548400000 },
+      "entryAt": 1796548320000,
+      "endedAt": 1796548400000,
+      "expect": 1796548320000
+    },
+    {
+      "name": "a routine payload with a field this build doesn't know still decodes",
+      "from": { "kind": "routine", "routineId": "r1", "name": "Morning brief", "outcome": "done", "runAt": 1796547600000, "endedAt": 1796547780000, "somethingNewer": { "a": 1 } },
+      "entryAt": 1796547784000,
+      "endedAt": 1796547780000,
+      "expect": 1796547780000
     },
     {
       "name": "a topic's opening post names no job",
