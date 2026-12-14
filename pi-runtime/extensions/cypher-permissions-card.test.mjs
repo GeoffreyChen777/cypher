@@ -279,7 +279,8 @@ test("card: an MCP tool reads as the tool table's default, its owner match unkno
   assert.equal(got.question, 'Allow the agent to use mcp__github__create_issue?\n\nContext:\nTool: mcp__github__create_issue\nReview: The reviewing model couldn\'t approve this automatically. No reviewing model is available here.\nInput:\n{\n  "title": "Bug",\n  "repo": "https://github.com/a/b"\n}');
   assert.deepEqual([got.mark.kind, got.card.category, got.card.owner.match], ["tool", "uses-tool", "unknown"]);
   assert.equal(got.en.title, "Use external tool `mcp__github__create_issue`");
-  assert.equal(got.en.relation[1], "Target: `github.com` · via mcp__github__create_issue");
+  // The tool by the name the transcript gives it (card.ts `toolShown`, tool-display-v1.json `fallback`), 2026-12-14.
+  assert.equal(got.en.relation[1], "Target: `github.com` · via Create issue (github)");
   assert.deepEqual(got.en.more, ["Lasting approval: “Always allow” allows `mcp__github__create_issue` everywhere, from now on"]);
   assert.deepEqual(got.card.targets, [{ kind: "host", value: "github.com", mark: "outside-host" }]);
 });
