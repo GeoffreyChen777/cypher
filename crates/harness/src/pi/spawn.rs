@@ -139,8 +139,8 @@ pub(crate) fn locked_tools(profile: &RunProfile) -> Option<LockedTools> {
 /// Pi, Claude and Antigravity start a child from: its profile's list, the
 /// messaging tools, the memory tools when the run has memory, and
 /// `request_permission` beside file tools. `None` when the profile names no
-/// tools (the run's whole set; Pi then passes the messaging tools alone, as
-/// it always has).
+/// tools: the run's whole set, on every runtime (Pi passes no `--tools`, the
+/// drivers no `tools`).
 pub(crate) fn child_tools(child: &crate::ChildRunEnv, memory: bool) -> Option<Vec<String>> {
     if child.tools.is_empty() {
         return None;
@@ -228,10 +228,15 @@ fn profile_launch(
         // beside file tools), and the child-mode env the subagents extension
         // keys on.
         RunProfile::Child(child) => {
-            let tools = child_tools(child, memory)
-                .unwrap_or_else(|| MESSAGING_TOOLS.iter().map(|t| t.to_string()).collect());
-            args.push("--tools".into());
-            args.push(tools.join(","));
+            // A profile that names no tools runs the whole set, the one rule
+            // every runtime starts a child from ([`child_tools`], [`run_tools`]):
+            // no `--tools`, so the child's messaging and memory tools come with
+            // the rest. It used to pass the messaging trio alone (an allowlist:
+            // nothing else), while Claude and Antigravity passed no list.
+            if let Some(tools) = child_tools(child, memory) {
+                args.push("--tools".into());
+                args.push(tools.join(","));
+            }
             env.push((ENV_ROLE, ROLE_CHILD.to_string()));
             // The messaging channel is host-local and only exists for the
             // initial run; later child turns have no channel and the child's
