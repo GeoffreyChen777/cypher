@@ -558,23 +558,36 @@ impl WorkspaceHost {
     /// SpacesSync corrects on its next pass). A cwd-less claim (e.g. note_message
     /// racing ahead of the run command) leaves `spaceId` unset; the row is
     /// invisible to the UI until a spaced claim/create lands.
-    pub fn claim_chat(&self, chat_id: &str, cwd: Option<&str>) -> Result<(), EngineError> {
+    ///
+    /// A deleted chat is never claimed back: a run queued before the delete
+    /// and started after it, or a run still going on this host while another
+    /// device deletes its chat, would otherwise bring the row back with its
+    /// next write (`delete_routine`, flaky-tests.md F2-6). Returns whether
+    /// the row exists afterwards: `false` only for a deleted chat.
+    pub fn claim_chat(&self, chat_id: &str, cwd: Option<&str>) -> Result<bool, EngineError> {
         if self.read(|doc| doc.chat(chat_id))?.is_some() {
-            return Ok(());
+            return Ok(true);
+        }
+        if self.chat_is_tombstoned(chat_id) {
+            return Ok(false);
         }
         let space_id = match cwd {
             Some(cwd) => Some(self.space_for_path(cwd)?),
             None => None,
         };
         // Checked again under the write's lock: a row created meanwhile (the
-        // run command's own create) is never claimed over.
-        self.mutate(|doc| -> Result<(), cypher_doc::DocError> {
-            if doc.chat(chat_id)?.is_none() {
-                doc.claim_chat(chat_id, cwd, space_id.as_deref(), Utc::now());
+        // run command's own create) is never claimed over, and a delete that
+        // landed meanwhile stands.
+        Ok(self.mutate(|doc| -> Result<bool, cypher_doc::DocError> {
+            if doc.chat(chat_id)?.is_some() {
+                return Ok(true);
             }
-            Ok(())
-        })?;
-        Ok(())
+            if doc.chat_is_tombstoned(chat_id) {
+                return Ok(false);
+            }
+            doc.claim_chat(chat_id, cwd, space_id.as_deref(), Utc::now());
+            Ok(true)
+        })?)
     }
 
     /// An own-device space whose path matches, else one at the path's parent
@@ -648,7 +661,10 @@ impl WorkspaceHost {
     /// message's text. Claims the row first so a pre-workspace chat gains one.
     pub fn note_message(&self, chat_id: &str, text: &str) {
         let preview: String = text.chars().take(120).collect();
-        let result = self.claim_chat(chat_id, None).and_then(|_| {
+        let result = self.claim_chat(chat_id, None).and_then(|exists| {
+            if !exists {
+                return Ok(false); // deleted: a late write does not bring it back
+            }
             self.mutate(|doc| doc.set_chat_last_message(chat_id, &preview, Utc::now()))
                 .map_err(EngineError::from)
         });
@@ -659,7 +675,10 @@ impl WorkspaceHost {
 
     /// Activity bump without a preview (`RegistryDoc::touch_chat_activity`).
     pub fn touch_chat_activity(&self, chat_id: &str) {
-        let result = self.claim_chat(chat_id, None).and_then(|_| {
+        let result = self.claim_chat(chat_id, None).and_then(|exists| {
+            if !exists {
+                return Ok(false); // deleted: a late write does not bring it back
+            }
             self.mutate(|doc| doc.touch_chat_activity(chat_id, Utc::now()))
                 .map_err(EngineError::from)
         });
