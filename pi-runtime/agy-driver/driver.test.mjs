@@ -327,7 +327,13 @@ test("N2: an owner who does not answer within the plugin's hook timeout: the que
   const hooks = JSON.parse(readFileSync(join(PLUGIN, "hooks.json"), "utf8"));
   hooks["cypher-gate"].PreToolUse[0].hooks[0].timeout = 2;
   writeFileSync(join(short, "cypher-antigravity", "hooks.json"), JSON.stringify(hooks));
-  const h = harness({ pluginsDir: short, env: { FAKE_AGY_HOOK_TIMEOUT_MS: "2000" } });
+  // The fake agy does not kill the hook here: what this test checks is that
+  // Cypher withdraws and denies by itself, from the plugin's 2 s. With agy's
+  // kill at 2 s too, the run raced two clocks 100 ms apart (agy's from the
+  // hook's spawn, the bridge's from its connection), and a hook process slow
+  // to start lost it under load (step 4, load ~120). That the bridge answers
+  // before agy's timeout is `hookBudget`'s arithmetic, checked below.
+  const h = harness({ pluginsDir: short });
   await h.start();
   await h.send('tool write_file {"Path":"/w/ask-push.txt","Content":"x"}\nsay went on');
   const ask = await h.until((line) => line.type === "policyAsk", "policyAsk");
