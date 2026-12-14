@@ -532,12 +532,11 @@ final class WorkspaceStore: WorkspaceData {
                 method: "Mutate", params: ["op": "deleteChat", "chatId": chat.id], timeoutSeconds: 8)
             hostReached = reply != nil
         }
-        var keys: [(kind: String, id: String)] = [("chats", chat.id), ("sessions", chat.id)]
-        for child in chats where child.child?.parentChatId == chat.id {
-            keys.append(("chats", child.id))
-            keys.append(("sessions", child.id))
-        }
-        doc.deleteRows(keys)
+        // The chat and every chat below it (subagents at any depth), with
+        // their session rows, in one batch. A chat's tombstone is final
+        // (`finalTombstoneKinds`): a run still writing brings none back.
+        let ids = chatAndDescendants(chat.id, chats: chats.map { (id: $0.id, parent: $0.child?.parentChatId) })
+        doc.deleteRows(ids.flatMap { [(kind: "chats", id: $0), (kind: "sessions", id: $0)] })
         afterLocalWrite()
         guard chat.isScratch, let cwd = chat.cwd else { return nil }
         guard hostReached else {
@@ -601,4 +600,23 @@ final class WorkspaceStore: WorkspaceData {
         doc.write(kind: "chats", id: chatId, op: .update, set: set)
         afterLocalWrite()
     }
+}
+
+/// `root`, then every chat whose parent chain (`child.parentChatId`) reaches
+/// it, breadth first, each level in the order of `chats`
+/// (protocol/vectors/chat-delete-v1.json; `chat_and_descendants` in
+/// crates/proto/src/chat_tree.rs). `root` comes first even when `chats`
+/// doesn't list it, and a parent cycle ends at the first chat met twice.
+func chatAndDescendants(_ root: String, chats: [(id: String, parent: String?)]) -> [String] {
+    var out = [root]
+    var seen: Set<String> = [root]
+    var next = 0
+    while next < out.count {
+        let parent = out[next]
+        next += 1
+        for chat in chats where chat.parent == parent && seen.insert(chat.id).inserted {
+            out.append(chat.id)
+        }
+    }
+    return out
 }

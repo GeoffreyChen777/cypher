@@ -52,6 +52,7 @@ private struct RegistryCoreVectors: Decodable {
         var row: RegistryRow
     }
 
+    var finalTombstones: [String]
     var encodeHlc: [EncodeHlc]
     var hlcNewer: [HlcNewer]
     var applyOp: [ApplyOp]
@@ -75,6 +76,10 @@ private func permutations<T>(_ items: [T]) -> [[T]] {
 }
 
 final class RegistryCoreVectorTests: XCTestCase {
+    func testFinalTombstoneKinds() throws {
+        XCTAssertEqual(finalTombstoneKinds, try RegistryCoreVectors.load().finalTombstones)
+    }
+
     func testEncodeHlcVectors() throws {
         for v in try RegistryCoreVectors.load().encodeHlc {
             XCTAssertEqual(encodeHlc(ms: v.ms, counter: v.counter, device: v.device), v.hlc, v.name)

@@ -233,6 +233,17 @@ struct RegistryApplyResult {
     var changed: Bool
 }
 
+/// Row kinds whose tombstone is final (`finalTombstones` in
+/// protocol/vectors/registry-core-v1.json; `FINAL_TOMBSTONE_KINDS` in the Rust
+/// and TypeScript mirrors): a deleted chat and its session row stay deleted.
+/// Their ids are never reused, so an upsert after the delete comes from a
+/// writer that hadn't heard of it (docs/design/cloud-delete.md
+/// "Tombstone-then-revive"). A delete of such a row wins whatever the clocks
+/// say, and nothing revives it.
+let finalTombstoneKinds = ["chats", "sessions"]
+
+func tombstoneIsFinal(_ kind: String) -> Bool { finalTombstoneKinds.contains(kind) }
+
 /// Apply one op to a row (absent = nil). Pure; returns the (possibly new) row
 /// and whether anything changed. Callers stamp `row.seq` on change.
 ///
@@ -241,9 +252,12 @@ struct RegistryApplyResult {
 /// - `update` never creates or revives a row ("never invent rows");
 /// - `upsert` creates, and revives a tombstone iff newer than `delHlc`;
 /// - `delete` tombstones iff newer than `delHlc`, clearing fields/clocks;
+/// - a kind whose tombstone is final (`finalTombstoneKinds`): `delete`
+///   tombstones a live row whatever its clocks, and nothing revives it;
 /// - re-applying any op is a no-op (strict `>`), so re-pushes are idempotent.
 func applyOp(_ row: RegistryRow?, _ op: RegistryOp) -> RegistryApplyResult {
     func clockFor(_ field: String) -> Hlc { op.clocks?[field] ?? op.hlc }
+    let finalTombstone = tombstoneIsFinal(op.kind)
 
     if op.op == .delete {
         guard var gone = row else {
@@ -254,7 +268,8 @@ func applyOp(_ row: RegistryRow?, _ op: RegistryOp) -> RegistryApplyResult {
                     delHlc: op.hlc, fields: [:], clocks: [:]),
                 changed: true)
         }
-        let beats = gone.deleted ? hlcNewer(op.hlc, gone.delHlc) : hlcNewer(op.hlc, maxClock(gone))
+        let beats =
+            gone.deleted ? hlcNewer(op.hlc, gone.delHlc) : finalTombstone || hlcNewer(op.hlc, maxClock(gone))
         guard beats else { return RegistryApplyResult(row: row, changed: false) }
         gone.deleted = true
         gone.delHlc = op.hlc
@@ -266,7 +281,7 @@ func applyOp(_ row: RegistryRow?, _ op: RegistryOp) -> RegistryApplyResult {
     var base: RegistryRow
     if let row {
         if row.deleted {
-            if op.op == .update { return RegistryApplyResult(row: row, changed: false) }
+            if finalTombstone || op.op == .update { return RegistryApplyResult(row: row, changed: false) }
             if !hlcNewer(op.hlc, row.delHlc) { return RegistryApplyResult(row: row, changed: false) }
             // Revival: the tombstone loses wholesale; the upsert's fields are the row.
             base = RegistryRow(
