@@ -4322,9 +4322,9 @@ export class Permissions {
     const found = (): { what: string; why: string; review: boolean }[] => {
       const out: { what: string; why: string; review: boolean }[] = [];
       const seen = new Map<string, { review: boolean }>();
-      const note = (entry: LedgerEntry, how: string, destroyed: string) => {
+      const note = (entry: LedgerEntry, how: string, destroyed: string, blind = false) => {
         const what = `${entry.kind} ${entry.name}`;
-        const review = reviewed(entry, destroyed);
+        const review = blind || reviewed(entry, destroyed);
         const before = seen.get(what);
         // The same entity reached two ways: the floor's way wins.
         if (before) {
@@ -4368,8 +4368,11 @@ export class Permissions {
             // unless the unit has globs (a listing's roots, its own patterns: round 6 narrowing): then by those, as a file.
             if (entry.kind === "path" || (entry.kind === "worktree" && unit.globs?.length) || !operand.kinds.includes(entry.kind)) continue;
             if (this.created.ledger.covers({ kind: entry.kind, name: entry.name })) continue;
+            // A value the reader lost (`blind`: no producer hands it anything) is never this chat's own working tree
+            // (an orchestrating chat may have made it: this chat works in it), and only evidence for the judge elsewhere.
+            if (operand.blind && (entry.kind === "worktree" || entry.kind === "path") && this.inOwnTrees(entry.name)) continue;
             const also = this.entityForms(entry);
-            if (operand.tests.every((test) => passes(test, entry.kind, entry.name, also))) note(entry, `, which \`${operand.by}\` could be handed`, entry.name);
+            if (operand.tests.every((test) => passes(test, entry.kind, entry.name, also))) note(entry, `, which \`${operand.by}\` could be handed`, entry.name, operand.blind === true);
           }
         }
         for (const glob of unit.globs ?? []) {
