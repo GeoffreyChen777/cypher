@@ -187,14 +187,47 @@ impl Memory {
             .record::<MemoryStore>(KIND_MEMORY_STORES, store_id)
     }
 
-    fn open(&self, store_id: &str) -> Result<Arc<ChatDocHandle>, EngineError> {
-        self.inner.doc_host.open(store_id)
+    /// The store's doc, to read. Opening a doc dials its sync room, and the
+    /// Edge's orphan sweep knows a memory room is someone's only through the
+    /// store's `memoryStores` row (`cypher_proto::rooms`,
+    /// docs/design/cloud-delete.md §5.1). So a store without a row, which no
+    /// one has written, has nothing to read and opens nothing: `None`.
+    fn open(&self, store_id: &str) -> Result<Option<Arc<ChatDocHandle>>, EngineError> {
+        self.open_owned(store_id, store_id)
     }
 
-    /// The store's doc, given a moment to catch up when this device has
-    /// never held a copy, so the write that follows lands on top of it.
-    async fn open_for_write(&self, store_id: &str) -> Result<Arc<ChatDocHandle>, EngineError> {
-        let handle = self.open(store_id)?;
+    /// [`Self::open`] for any doc the store's row owns (its own, its
+    /// archive's).
+    fn open_owned(
+        &self,
+        store_id: &str,
+        doc_id: &str,
+    ) -> Result<Option<Arc<ChatDocHandle>>, EngineError> {
+        if self.row(store_id).is_none() {
+            return Ok(None);
+        }
+        debug_assert!(
+            cypher_proto::rooms::room_doc_ids(KIND_MEMORY_STORES, store_id)
+                .iter()
+                .any(|id| id == doc_id),
+            "{doc_id} is not a doc of store {store_id}"
+        );
+        self.inner.doc_host.open(doc_id).map(Some)
+    }
+
+    /// A doc of `scope`'s store (its own or its archive's), to write: the
+    /// row comes first, so the room the open dials is never one no row owns.
+    /// Given a moment to catch up when this device has never held a copy,
+    /// so the write that follows lands on top of it.
+    async fn open_for_write(
+        &self,
+        scope: &MemoryScope,
+        doc_id: &str,
+    ) -> Result<Arc<ChatDocHandle>, EngineError> {
+        let row = self.ensure_row(scope)?;
+        let handle = self
+            .open_owned(&row.id, doc_id)?
+            .ok_or_else(|| EngineError::Other("the memory store has no row".into()))?;
         let blank = {
             let store = StoreDoc::new(handle.doc().doc());
             store.files_list().is_empty() && store.changes().is_empty()
@@ -357,7 +390,7 @@ impl Memory {
                 .is_some_and(|bot| self.inner.workspace.row_e2e("bots", &bot.id).is_some());
         self.encrypt_before_write(&root.scope, from_encrypted)
             .await?;
-        let handle = self.open_for_write(&store_id).await?;
+        let handle = self.open_for_write(&root.scope, &store_id).await?;
         let store = StoreDoc::new(handle.doc().doc());
         let written = self.write_in(reader, root, &store, command, args, plan)?;
         self.inner.doc_host.flush_chat_sync(&store_id);
@@ -563,7 +596,7 @@ impl Memory {
         let store_id = self.store_id(scope);
         let guard = self.store_lock(&store_id);
         let _held = guard.lock().await;
-        let handle = self.open_for_write(&store_id).await?;
+        let handle = self.open_for_write(scope, &store_id).await?;
         let store = StoreDoc::new(handle.doc().doc());
         store.put_file(
             &MemoryFile {
@@ -622,12 +655,20 @@ impl Memory {
                 0,
             )
         });
-        let handle = self.open(&id)?;
-        let doc = StoreDoc::new(handle.doc().doc());
         let archive = self.archive_files(scope, &store).unwrap_or_else(|err| {
             tracing::debug!(store = %id, error = %err, "memory archive not read");
             Vec::new()
         });
+        let Some(handle) = self.open(&id)? else {
+            return Ok(MemoryView {
+                store,
+                files: Vec::new(),
+                pending: Vec::new(),
+                changes: Vec::new(),
+                archive,
+            });
+        };
+        let doc = StoreDoc::new(handle.doc().doc());
         Ok(MemoryView {
             store,
             files: doc.files_list(),
@@ -637,25 +678,39 @@ impl Memory {
         })
     }
 
+    /// `tx` ticks on every commit to `scope`'s doc, once the store has a
+    /// row ([`Self::open`]); the subscription and the doc it pins.
+    fn watch_doc(
+        &self,
+        scope: &MemoryScope,
+        tx: &Arc<tokio::sync::watch::Sender<u64>>,
+    ) -> Option<WatchedDoc> {
+        let handle = self.open(&self.store_id(scope)).ok()??;
+        // Holding the doc pins it against eviction while the view is open.
+        let doc = handle.doc_arc();
+        let tx = tx.clone();
+        let sub = doc.doc().subscribe_root(Arc::new(move |_| {
+            tx.send_modify(|v| *v = v.wrapping_add(1));
+        }));
+        Some((sub, doc))
+    }
+
     /// `WatchMemory`: the view now, then again on every doc or row change.
     pub fn watch(
         &self,
         scope: MemoryScope,
     ) -> Result<BoxStream<'static, serde_json::Value>, EngineError> {
-        let id = self.store_id(&scope);
-        let handle = self.open(&id)?;
-        // Holding the doc pins it against eviction while the view is open.
-        let doc = handle.doc_arc();
         let (tx, rx) = tokio::sync::watch::channel(0u64);
-        let sub = doc.doc().subscribe_root(Arc::new(move |_| {
-            tx.send_modify(|v| *v = v.wrapping_add(1));
-        }));
+        let tx = Arc::new(tx);
+        // A store without a row has no doc to watch yet; its row appearing
+        // is a records change, and the doc is watched from then on.
+        let watched = self.watch_doc(&scope, &tx);
         let records = self.inner.workspace.watch_bot_records();
         let memory = self.clone();
-        let state = (memory, scope, rx, records, false, sub, doc);
+        let state = (memory, scope, rx, records, false, tx, watched);
         Ok(futures::stream::unfold(
             state,
-            |(memory, scope, mut rx, mut records, emitted, sub, doc)| async move {
+            |(memory, scope, mut rx, mut records, emitted, tx, mut watched)| async move {
                 if emitted {
                     tokio::select! {
                         changed = rx.changed() => changed.ok()?,
@@ -666,9 +721,12 @@ impl Memory {
                     rx.borrow_and_update();
                     records.borrow_and_update();
                 }
+                if watched.is_none() {
+                    watched = memory.watch_doc(&scope, &tx);
+                }
                 let view = memory.view(&scope).ok()?;
                 let value = serde_json::to_value(&view).ok()?;
-                Some((value, (memory, scope, rx, records, true, sub, doc)))
+                Some((value, (memory, scope, rx, records, true, tx, watched)))
             },
         )
         .boxed())
@@ -724,7 +782,7 @@ impl Memory {
                 let store_id = self.store_id(&scope);
                 let guard = self.store_lock(&store_id);
                 let _held = guard.lock().await;
-                let handle = self.open(&store_id)?;
+                let handle = self.open(&store_id)?.ok_or_else(no_longer_waiting)?;
                 let store = StoreDoc::new(handle.doc().doc());
                 if !store.pending().iter().any(|p| p.id == id) {
                     return Err(EngineError::Other(
@@ -776,13 +834,13 @@ impl Memory {
         let store_id = self.store_id(scope);
         let guard = self.store_lock(&store_id);
         let _held = guard.lock().await;
-        let handle = self.open(&store_id)?;
+        let handle = self.open(&store_id)?.ok_or_else(no_longer_waiting)?;
         let store = StoreDoc::new(handle.doc().doc());
         let pending = store
             .pending()
             .into_iter()
             .find(|p| p.id == id)
-            .ok_or_else(|| EngineError::Other("That write is no longer waiting.".into()))?;
+            .ok_or_else(no_longer_waiting)?;
         let root = Root::owner(scope.clone());
         let reader = Reader::accepting(pending.author.clone());
         let result = self.write_in(
@@ -848,7 +906,9 @@ impl Memory {
         let store_id = self.store_id(scope);
         let guard = self.store_lock(&store_id);
         let _held = guard.lock().await;
-        let handle = self.open(&store_id)?;
+        let handle = self
+            .open(&store_id)?
+            .ok_or_else(|| EngineError::Other("That change is no longer in the log.".into()))?;
         let store = StoreDoc::new(handle.doc().doc());
         let change = store
             .changes()
@@ -931,7 +991,9 @@ impl Memory {
         let store_id = self.store_id(scope);
         let guard = self.store_lock(&store_id);
         let _held = guard.lock().await;
-        let handle = self.open(&store_id)?;
+        let handle = self
+            .open(&store_id)?
+            .ok_or_else(|| EngineError::Other("That pass can't be undone.".into()))?;
         let store = StoreDoc::new(handle.doc().doc());
         let before = store.files_at(&version)?;
         // Only what the pass changed goes back: a session's write that
@@ -1084,7 +1146,7 @@ impl Memory {
             .first()
             .is_some_and(|note| self.inner.workspace.row_e2e("bots", &note.bot_id).is_some());
         self.encrypt_before_write(scope, from_encrypted).await?;
-        let handle = self.open_for_write(&store_id).await?;
+        let handle = self.open_for_write(scope, &store_id).await?;
         let store = StoreDoc::new(handle.doc().doc());
         // Notes an older device wrote after an earlier move join the same
         // section; the rows go once they are in.
@@ -1137,6 +1199,13 @@ impl Memory {
 
 /// The user's key in store ids: a hash of org and user, so it is stable
 /// across the user's devices and says nothing about them.
+/// A watched store doc: the commit subscription and the doc it pins.
+type WatchedDoc = (loro::Subscription, Arc<cypher_doc::SessionDoc>);
+
+fn no_longer_waiting() -> EngineError {
+    EngineError::Other("That write is no longer waiting.".into())
+}
+
 fn user_key(org: &str, user: &str) -> String {
     let digest = Sha256::digest(format!("{org}\u{0}{user}").as_bytes());
     digest.iter().take(8).map(|b| format!("{b:02x}")).collect()

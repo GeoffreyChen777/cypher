@@ -546,7 +546,7 @@ impl Memory {
         let store_id = row.id.clone();
         let pass_id = new_id();
         let (version, checks) = {
-            let handle = self.open_for_write(&store_id).await?;
+            let handle = self.open_for_write(scope, &store_id).await?;
             let changes: Vec<p::MemoryChange> = StoreDoc::new(handle.doc().doc())
                 .changes()
                 .into_iter()
@@ -574,8 +574,11 @@ impl Memory {
             }
         }
         let plan = if reclaim && row.over_target() {
-            let handle = self.open(&store_id)?;
-            archive::rewrite_plan(&StoreDoc::new(handle.doc().doc()).files_list())
+            let files = match self.open(&store_id)? {
+                Some(handle) => StoreDoc::new(handle.doc().doc()).files_list(),
+                None => Vec::new(),
+            };
+            archive::rewrite_plan(&files)
         } else {
             None
         };
@@ -767,7 +770,7 @@ impl Memory {
     /// device knows and that has a model: whose runtime a reclaim, which
     /// reads no conversations, runs on.
     fn newest_writer(&self, store_id: &str) -> Option<Chat> {
-        let handle = self.open(store_id).ok()?;
+        let handle = self.open(store_id).ok()??;
         let changes = StoreDoc::new(handle.doc().doc()).changes();
         let mut seen = HashSet::new();
         changes
@@ -852,7 +855,9 @@ impl Memory {
         };
         let (failed, text) = ended;
         let store_id = row.id.clone();
-        let handle = self.open(&store_id)?;
+        let handle = self
+            .open(&store_id)?
+            .ok_or_else(|| EngineError::Other("the memory store has no row".into()))?;
         let store = StoreDoc::new(handle.doc().doc());
         let mine: Vec<p::MemoryChange> = store
             .changes()
