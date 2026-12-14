@@ -69,7 +69,7 @@ import { decide, describe } from "./policy.ts";
 import type { Verdict } from "./policy.ts";
 import { compilePolicy, DEVICES, landstripStatus, splitSelf, startFilterProxy, tempDirs } from "./sandbox.ts";
 import type { CompiledPolicy, ConcretePaths, FilterProxy, LandstripStatus } from "./sandbox.ts";
-import { FIX_LEAD, RECHECK } from "./sandbox-host.ts";
+import { FIX_LEAD, FIX_LEAD_SYSTEM, RECHECK } from "./sandbox-host.ts";
 import { benignEnv, systemLocation, quietSsh, categoryPattern, describePattern, fileSha256, filterInputs, isInert, patternError, patternMatches, resolveProgram, ruleCannotVouch, unwrap } from "./commands.ts";
 import type { CommandRule } from "./commands.ts";
 import { categoryOf, issuerOf, onlyReaches, usesKey } from "./risk.ts";
@@ -5436,8 +5436,10 @@ export class Permissions {
 export function unavailableLines(status: LandstripStatus): string[] {
   const problem = status.problem;
   if (!problem) return [];
-  if (!problem.command) return ["", problem.why];
-  return ["", problem.why, FIX_LEAD, "", `  ${problem.command}`, "", RECHECK];
+  // A scoped fix first; else the system-wide switch, said to be system-wide.
+  const fix = problem.command ? { lead: FIX_LEAD, command: problem.command } : problem.systemCommand ? { lead: FIX_LEAD_SYSTEM, command: problem.systemCommand } : undefined;
+  if (!fix) return ["", problem.why];
+  return ["", problem.why, fix.lead, "", `  ${fix.command}`, "", RECHECK];
 }
 
 function describeAll(classifications: readonly Classification[]): string {

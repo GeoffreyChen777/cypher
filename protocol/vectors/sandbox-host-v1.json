@@ -1,5 +1,5 @@
 {
-  "about": "Why Landstrip cannot sandbox on a host and the one command that fixes it (pi-runtime/policy/sandbox-host.ts sandboxProblem, crates/engine/src/pi/sandbox_host.rs sandbox_problem). `facts` are the sysctl files /proc/sys/kernel/apparmor_restrict_unprivileged_userns (restrictUserns), /proc/sys/user/max_user_namespaces (maxUserNamespaces) and /proc/sys/kernel/unprivileged_userns_clone (unprivilegedUsernsClone); `problem` is the exact JSON the engine sends as PiPermissionStatus.problem and the phone decodes (apps/ios PermissionSnapshot.Status.problem). `attachments`: the AppArmor path for a binary (a Runtime version folder becomes *; null when the path cannot be named safely). `names`: the profile name, cypher-landstrip- and the attachment's FNV-1a 32-bit hash ('a' is FNV-1a's published e40c292c). The fix was verified on GitHub's ubuntu-24.04 and ubuntu-24.04-arm runners (docs/development/linux-userns-sandbox.md).",
+  "about": "Why Landstrip cannot sandbox on a host and the one command that fixes it (pi-runtime/policy/sandbox-host.ts sandboxProblem, crates/engine/src/pi/sandbox_host.rs sandbox_problem). `facts` are the sysctl files /proc/sys/kernel/apparmor_restrict_unprivileged_userns (restrictUserns), /proc/sys/user/max_user_namespaces (maxUserNamespaces) and /proc/sys/kernel/unprivileged_userns_clone (unprivilegedUsernsClone); `problem` is the exact JSON the engine sends as PiPermissionStatus.problem and the phone decodes (apps/ios PermissionSnapshot.Status.problem). `attachments`: the AppArmor path for a binary (a Runtime version folder becomes *; null when the path cannot be named safely). `names`: the profile name, cypher-landstrip- and the attachment's FNV-1a 32-bit hash ('a' is FNV-1a's published e40c292c). The fix was verified on GitHub's ubuntu-24.04 and ubuntu-24.04-arm runners (docs/development/linux-userns-sandbox.md). `userns-disabled` has no scoped fix: its `systemCommand` is the sysctl that turns user namespaces on for the whole system (every switch in SWITCHES that reads off, written to /etc/sysctl.d/99-cypher-userns.conf so it holds after a reboot), a separate field so an older client, which only knows `command` and words it as scoped to Landstrip, shows nothing instead.",
   "cases": [
     {
       "name": "ubuntu-24.04 runner, verbatim (restriction on)",
@@ -96,7 +96,8 @@
       "binary": "/home/u/.cypher/pi-runtime/versions/1.10.0.4/npm/node_modules/@landstrip/landstrip-linux-x64/bin/landstrip",
       "problem": {
         "reason": "userns-disabled",
-        "why": "This system turns user namespaces off (user.max_user_namespaces=0 or kernel.unprivileged_userns_clone=0), and Landstrip's sandbox needs them. Only an administrator can turn them on, for the whole system."
+        "why": "This system turns user namespaces off (user.max_user_namespaces=0 or kernel.unprivileged_userns_clone=0), and Landstrip's sandbox needs them. Only an administrator can turn them on, for the whole system.",
+        "systemCommand": "printf '%s\\n' 'user.max_user_namespaces=15000' | sudo tee /etc/sysctl.d/99-cypher-userns.conf >/dev/null && sudo sysctl -p /etc/sysctl.d/99-cypher-userns.conf"
       }
     },
     {
@@ -109,7 +110,23 @@
       "binary": "/home/u/.cypher/pi-runtime/versions/1.10.0.4/npm/node_modules/@landstrip/landstrip-linux-x64/bin/landstrip",
       "problem": {
         "reason": "userns-disabled",
-        "why": "This system turns user namespaces off (user.max_user_namespaces=0 or kernel.unprivileged_userns_clone=0), and Landstrip's sandbox needs them. Only an administrator can turn them on, for the whole system."
+        "why": "This system turns user namespaces off (user.max_user_namespaces=0 or kernel.unprivileged_userns_clone=0), and Landstrip's sandbox needs them. Only an administrator can turn them on, for the whole system.",
+        "systemCommand": "printf '%s\\n' 'kernel.unprivileged_userns_clone=1' | sudo tee /etc/sysctl.d/99-cypher-userns.conf >/dev/null && sudo sysctl -p /etc/sysctl.d/99-cypher-userns.conf"
+      }
+    },
+    {
+      "name": "both switches off: one line turns both on",
+      "platform": "linux",
+      "error": "cannot set up sandbox: namespace probe: deny namespace setgroups: Permission denied (os error 13)",
+      "facts": {
+        "maxUserNamespaces": "0",
+        "unprivilegedUsernsClone": "0"
+      },
+      "binary": "/home/u/.cypher/pi-runtime/versions/1.10.0.4/npm/node_modules/@landstrip/landstrip-linux-x64/bin/landstrip",
+      "problem": {
+        "reason": "userns-disabled",
+        "why": "This system turns user namespaces off (user.max_user_namespaces=0 or kernel.unprivileged_userns_clone=0), and Landstrip's sandbox needs them. Only an administrator can turn them on, for the whole system.",
+        "systemCommand": "printf '%s\\n' 'user.max_user_namespaces=15000' 'kernel.unprivileged_userns_clone=1' | sudo tee /etc/sysctl.d/99-cypher-userns.conf >/dev/null && sudo sysctl -p /etc/sysctl.d/99-cypher-userns.conf"
       }
     },
     {
@@ -224,11 +241,12 @@
     }
   ],
   "display": {
-    "about": "Settings → Permissions with the sandbox unavailable (crates/ui/src/settings/permissions.rs, apps/ios PermissionSettingsView): detail is the problem's why and this suffix; with a command, fixLead above it, then a Copy action and Check again (which asks the engine again: it re-runs landstrip doctor).",
+    "about": "Settings → Permissions with the sandbox unavailable (crates/ui/src/settings/permissions.rs, apps/ios PermissionSettingsView): detail is the problem's why and this suffix; with a command, fixLead above it (with a systemCommand instead, fixLeadSystem), then a Copy action and Check again (which asks the engine again: it re-runs landstrip doctor).",
     "suffix": " Commands and file tools run without restrictions.",
     "fixLead": "Run this once in a terminal (it needs sudo). It lets only Cypher's Landstrip use user namespaces; the restriction stays on for everything else.",
     "copy": "Copy command",
     "recheck": "Check again",
-    "recheckNote": "Chats started after Check again shows control on are sandboxed."
+    "recheckNote": "Chats started after Check again shows control on are sandboxed.",
+    "fixLeadSystem": "This changes a setting for the whole system: user namespaces go on for every program on this computer, not only Cypher's sandbox. If that is acceptable here, run this once in a terminal (it needs sudo)."
   }
 }

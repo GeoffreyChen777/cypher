@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { apparmorAttachment, apparmorProfileName, sandboxProblem, FIX_LEAD, RECHECK } from "./sandbox-host.ts";
+import { apparmorAttachment, apparmorProfileName, sandboxProblem, FIX_LEAD, FIX_LEAD_SYSTEM, RECHECK } from "./sandbox-host.ts";
 import { doctor } from "./sandbox.ts";
 import { unavailableLines } from "./core.ts";
 
@@ -23,6 +23,8 @@ test("sandbox-host-v1: every case's problem, as the engine sends it", () => {
   const reasons = new Set(vectors.cases.map((item) => item.problem.reason));
   for (const reason of ["userns-apparmor", "userns-disabled", "userns-blocked", "landlock", "other"]) assert.ok(reasons.has(reason), reason);
   assert.ok(vectors.cases.some((item) => item.problem.command) && vectors.cases.some((item) => item.problem.reason === "userns-apparmor" && !item.problem.command));
+  // Only userns-disabled has the system-wide switch, and every such case does.
+  for (const item of vectors.cases) assert.equal(Boolean(item.problem.systemCommand), item.problem.reason === "userns-disabled", item.name);
 });
 
 test("sandbox-host-v1: attachments and profile names", () => {
@@ -79,7 +81,19 @@ test("a chat's notice and /perm: the reason, the command on its own line, how to
   assert.ok(lines.includes(vectors.display.fixLead) && FIX_LEAD === vectors.display.fixLead);
   assert.ok(lines.includes(`  ${item.problem.command}`));
   assert.equal(lines.at(-1), RECHECK);
-  const noFix = vectors.cases.find((entry) => entry.problem.reason === "userns-disabled");
+  // Turned off for the whole system: the sysctl, under the lead that says it is system-wide.
+  const system = vectors.cases.find((entry) => entry.problem.reason === "userns-disabled");
+  assert.ok(FIX_LEAD_SYSTEM === vectors.display.fixLeadSystem);
+  assert.deepEqual(unavailableLines({ available: false, error: system.error, problem: system.problem }), [
+    "",
+    system.problem.why,
+    FIX_LEAD_SYSTEM,
+    "",
+    `  ${system.problem.systemCommand}`,
+    "",
+    RECHECK,
+  ]);
+  const noFix = vectors.cases.find((entry) => entry.problem.reason === "userns-blocked");
   assert.deepEqual(unavailableLines({ available: false, error: noFix.error, problem: noFix.problem }), ["", noFix.problem.why]);
   assert.deepEqual(unavailableLines({ available: false, error: "x" }), []);
 });
