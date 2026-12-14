@@ -59,6 +59,16 @@ jobs:
           cache: npm
           cache-dependency-path: pi-runtime/package-lock.json
 
+      # Landstrip 0.23 needs unprivileged user namespaces, which Ubuntu 24.04
+      # restricts through AppArmor ("deny namespace setgroups: Permission
+      # denied"); without them the staged permission suites find no sandbox.
+      # Lift it for this job's VM only, as ci.yml's Linux sandbox job does.
+      # Hosts that keep the restriction get permission control off with a
+      # warning; that product gap is tracked separately.
+      - name: Allow unprivileged user namespaces
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: Package the Runtime with real RPC and negative extension tests
         run: scripts/package-pi-runtime.sh
 
