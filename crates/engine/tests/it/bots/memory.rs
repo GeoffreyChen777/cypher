@@ -111,7 +111,7 @@ async fn rig() -> Rig {
             let reclaim = request.prompt.starts_with("Make room");
             let write = futures::stream::once(async move {
                 let client = rpc.get().expect("client set");
-                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                let deadline = std::time::Instant::now() + support::WAIT_BUDGET;
                 while gate.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
@@ -1008,7 +1008,7 @@ async fn a_failed_pass_says_why_and_retries_by_itself() {
     rig.run("c-web-1", "fix the build").await;
     rig.failing_passes.store(2, Ordering::SeqCst);
     let settled = |after: i64| {
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + support::WAIT_BUDGET;
         loop {
             let row = rig.rows().into_iter().find(|r| r.scope == scope).unwrap();
             if let Some(pass) = row
@@ -1548,7 +1548,7 @@ async fn wait_for_pass(
     scope: &MemoryScope,
     matches: impl Fn(&cypher_proto::MemoryPass) -> bool,
 ) -> cypher_proto::MemoryPass {
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let deadline = std::time::Instant::now() + support::WAIT_BUDGET;
     loop {
         let row = rig.rows().into_iter().find(|r| &r.scope == scope).unwrap();
         if let Some(pass) = row.last_pass.clone().filter(|p| matches(p)) {

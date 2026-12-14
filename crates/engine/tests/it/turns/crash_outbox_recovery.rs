@@ -174,7 +174,7 @@ async fn sigkill_recovers_journal_and_unacked_outbox() {
             .stderr(log)
             .spawn()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + support::WAIT_BUDGET;
         while !dir.path().join("ready").exists() {
             if let Some(status) = child.try_wait().unwrap() {
                 panic!(

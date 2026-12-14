@@ -264,7 +264,7 @@ fn done(events: &[ChatMigrationEvent]) -> (usize, usize) {
 /// Wait until A's link to `device` answers (the host relay dials with
 /// backoff).
 async fn wait_for_link(client: &RpcClient, device: &str) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     loop {
         match client
             .call(

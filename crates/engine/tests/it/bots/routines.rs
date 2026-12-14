@@ -1159,7 +1159,7 @@ async fn a_run_cut_off_by_a_restart_settles_on_the_next_start() {
 
 /// Scheduler passes until the routine's run has settled; its outcome.
 async fn run_to_its_end(core: &EngineCore, id: &str) -> RunOutcome {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     loop {
         core.bots.schedule_now().await;
         if let Some(outcome) = last_outcome(core, id).filter(|o| *o != RunOutcome::Running) {

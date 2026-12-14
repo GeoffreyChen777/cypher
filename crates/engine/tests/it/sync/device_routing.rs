@@ -79,7 +79,7 @@ async fn target_device_id_routes_over_the_relay() {
 
     // Unary forward: ListHarnesses answered by B through the relay. (The host relay
     // dials with backoff; retry until its session is up.)
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     let remote = loop {
         match client
             .call(
@@ -173,7 +173,7 @@ async fn target_device_id_routes_over_the_relay() {
         .expect("remote subscribe");
     // The watch emits its current value first ([] if B's publish pass hasn't run yet),
     // then re-emits on every doc change — read until B's entry arrives.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     loop {
         let item = tokio::time::timeout_at(deadline, stream.recv())
             .await
@@ -246,7 +246,7 @@ async fn a_plan_body_watch_forwards_over_the_relay() {
         "chatId": "ws-chat", "workId": "w1", "targetDeviceId": "device-b",
     });
     // The host relay dials with backoff; retry until its session is up.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     let mut stream = loop {
         match client
             .subscribe(methods::WATCH_PLAN_BODY, params.clone())
@@ -328,7 +328,7 @@ async fn terminal_stream_proxies_over_the_relay() {
     let client = cypher_rpc::memory_client(core_a.rpc_service());
 
     // OpenTerminal forwards to B once the relay session is up.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     let session = loop {
         match client
             .call(
@@ -378,7 +378,7 @@ async fn terminal_stream_proxies_over_the_relay() {
         )
         .await
         .expect("remote write");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     let mut transcript = Vec::new();
     loop {
         let item = tokio::time::timeout_at(deadline, stream.recv())
@@ -698,7 +698,7 @@ async fn settings_pair() -> SettingsPair {
     let config = LinkCacheConfig::new(url, Arc::new(StaticToken("test-user".into())));
     a.set_links(LinkCache::new(config));
     let client = cypher_rpc::memory_client(a.rpc_service());
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     loop {
         if client
             .call(

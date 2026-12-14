@@ -457,14 +457,16 @@ async fn idle_gap_starts_a_new_topic() {
         assert_eq!(rig.bot(&bot.id).chat_id, bot.chat_id, "5 h: not yet");
         rig.tick(now() + 7 * H).await;
         let (old, new) = assert_rolled(&rig, &bot, SegmentReason::Idle);
-        // A close pass picks the closed topic up.
-        wait_for(
-            || {
-                rig.rows(&bot.id)
-                    .iter()
-                    .any(|s| s.id == old && s.summary_state != SummaryState::Pending)
-            },
+        // A close pass picks the closed topic up. (Seen once in 45 loaded
+        // runs: still Pending after 30 s; the row it last saw says whether
+        // a first attempt failed and waits for its retry.)
+        support::wait_until(
             "the close pass",
+            || rig.rows(&bot.id).into_iter().find(|s| s.id == old),
+            |row| {
+                row.as_ref()
+                    .is_some_and(|s| s.summary_state != SummaryState::Pending)
+            },
         )
         .await;
         // The pass ran on the workspace's runtime: a native Claude chat's

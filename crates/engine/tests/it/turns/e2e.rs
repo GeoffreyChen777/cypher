@@ -375,7 +375,7 @@ async fn session_status_transitions_idle_working_idle() {
     );
 
     let mut seen = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     loop {
         let status = tokio::time::timeout_at(deadline, watch.changed())
             .await
@@ -718,7 +718,7 @@ async fn rpc_surface_over_in_memory_transport() {
     // The doc-messages stream emits delta frames until the transcript settles:
     // user entry + completed assistant entry with the folded parts. Applying
     // each frame client-side mirrors what both viewports do.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     let mut materialized: Vec<SessionMessageEntry> = vec![];
     let settled = loop {
         let item = tokio::time::timeout_at(deadline, messages_stream.recv())
@@ -739,7 +739,7 @@ async fn rpc_surface_over_in_memory_transport() {
     }
 
     // WatchSessions eventually reports the settled Idle session.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     loop {
         let item = tokio::time::timeout_at(deadline, sessions_stream.recv())
             .await
@@ -796,7 +796,7 @@ async fn watch_doc_commands_streams_initial_and_updates() {
         .await
         .unwrap();
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     let updated = loop {
         let item = tokio::time::timeout_at(deadline, stream.recv())
             .await
@@ -928,7 +928,7 @@ async fn retry_preserves_sent_at_and_message_identity() {
     );
 
     // And the stream eventually carries the retried entry with those fields.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     loop {
         let item = tokio::time::timeout_at(deadline, stream.recv())
             .await

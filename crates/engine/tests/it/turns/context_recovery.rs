@@ -561,7 +561,7 @@ async fn watch(core: &EngineCore, chat_id: &str) -> Events {
 
 /// The text streamed before the first `done` the watcher is given.
 async fn text_before_done(events: &mut Events) -> Vec<String> {
-    support::within("a done within 20s", async {
+    support::within("a done", async {
         let mut texts = Vec::new();
         while let Some(event) = events.next().await {
             match event["type"].as_str() {
