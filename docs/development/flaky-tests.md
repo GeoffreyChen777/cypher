@@ -1111,7 +1111,7 @@ jobs that never got a runner.
 | soak-08 | `9fb3a043` | [49384249051](https://github.com/GeoffreyChen777/cypher/actions/runs/49384249051) | 3 | 0 | a1, a2 Test (iOS) no runner; a3 green |
 
 "No runner": cancelled after 15–38 min with no step started (the macOS and
-`xcode-27` pools; eleven such cancellations over the eight runs, most when
+`xcode-27` pools; twelve such cancellations over the eight runs, most when
 several runs queued at once). **Result: all 8 runs end with every job green;
 0 test failures in 8 × 11 jobs**, 1 infrastructure failure. Every job that got a runner passed, except the one DNS
 failure. Per job: Test (Linux) 8/8 green, Test (iOS) 8/8 green, Test (macOS)
