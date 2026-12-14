@@ -1145,6 +1145,19 @@ git push origin --delete cypher/no-flakes-soak-01 cypher/no-flakes-soak-02 cyphe
 ```
 
 
+### Gates (final tree)
+
+`cargo fmt --all --check`; CI's headless clippy (`scripts/check.sh lint`'s
+`cargo clippy --no-default-features` over the headless crates, all targets,
+`-D warnings`): clean. Engine lib 577/0 (2 ignored), engine `it` 457/0
+(5 ignored), every other headless crate's test binaries (48) clean in the
+stress rounds above; pi-runtime `npm test` 860 (859 passed, 1 skipped, 0
+failed); iOS `CypherTests` on a private iPhone 17 Pro / iOS 27.2 simulator,
+Xcode 27.2: 964 executed, 7 skipped, 0 failures (CI pins Xcode 27.1; only
+CI's iOS result is authoritative); `swift-format lint --strict` on the
+changed Swift files clean; `scripts/ci` unit tests 103/0; the sleep check;
+`python3 scripts/tests/check-doc-links.py`.
+
 ### Flakes other steps of this plan saw
 
 Step 1 (`cypher/linux-it-sigsegv`) looped the whole `it` binary on Linux x64
