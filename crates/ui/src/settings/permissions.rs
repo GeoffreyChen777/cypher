@@ -11,13 +11,13 @@
 use cypher_engine::mcp::McpSnapshot;
 use cypher_engine::pi::permissions::{
     ApprovalMode, CommandDecision, NetworkMode, PermissionApprovals, PiPermissionSettings,
-    PiPermissionSnapshot, ToolDecision,
+    PiPermissionSnapshot, PiPermissionStatus, ToolDecision,
 };
 use cypher_proto::Model;
 use cypher_rpc::methods;
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, Focusable, Render, SharedString, Subscription, Task,
-    Window, div, prelude::*, px,
+    AnyElement, ClipboardItem, Context, Entity, FocusHandle, Focusable, Render, SharedString,
+    Subscription, Task, Window, div, prelude::*, px,
 };
 
 use super::device_target::DeviceTarget;
@@ -160,9 +160,31 @@ pub struct PermissionsPage {
     busy: bool,
     error: Option<String>,
     notice: Option<String>,
+    /// The sandbox fix command was just copied.
+    copied: bool,
     task: Option<Task<()>>,
     _target_observer: Subscription,
     _input_observers: Vec<Subscription>,
+}
+
+/// What Settings → Permissions shows on the desktop and the phone when the
+/// sandbox is unavailable: protocol/vectors/sandbox-host-v1.json `display`.
+const UNAVAILABLE_SUFFIX: &str = " Commands and file tools run without restrictions.";
+const FIX_LEAD: &str = "Run this once in a terminal (it needs sudo). It lets only Cypher's Landstrip use user namespaces; the restriction stays on for everything else.";
+const COPY_LABEL: &str = "Copy command";
+const RECHECK_LABEL: &str = "Check again";
+const RECHECK_NOTE: &str = "Chats started after Check again shows control on are sandboxed.";
+
+/// The unavailable card's detail: the host's reason when the engine read one,
+/// else Landstrip's own error.
+fn unavailable_detail(status: &PiPermissionStatus) -> String {
+    let why = status
+        .problem
+        .as_ref()
+        .map(|problem| problem.why.clone())
+        .or_else(|| status.error.clone())
+        .unwrap_or_else(|| "The OS sandbox does not work here.".into());
+    format!("{why}{UNAVAILABLE_SUFFIX}")
 }
 
 fn lines(text: &str) -> Vec<String> {
@@ -238,6 +260,7 @@ impl PermissionsPage {
             busy: false,
             error: None,
             notice: None,
+            copied: false,
             task: None,
             _target_observer: observer,
             _input_observers: input_observers,
@@ -611,13 +634,7 @@ impl PermissionsPage {
         } else if !status.sandbox_available {
             (
                 "Permission control is unavailable on this device",
-                format!(
-                    "{} Commands and file tools run without restrictions.",
-                    status
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "The OS sandbox does not work here.".into())
-                ),
+                unavailable_detail(status),
                 None,
             )
         } else {
@@ -683,7 +700,100 @@ impl PermissionsPage {
                     )
                     .child(control),
             )
+            .when(
+                status.installed && on && !status.sandbox_available,
+                |card| card.child(self.sandbox_fix(status, theme, cx)),
+            )
             .into_any_element()
+    }
+
+    /// Under an unavailable sandbox: the one command that fixes this host
+    /// (when a scoped one exists) with Copy, and Check again, which asks the
+    /// engine again (it re-runs `landstrip doctor`).
+    fn sandbox_fix(
+        &self,
+        status: &PiPermissionStatus,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let command = status
+            .problem
+            .as_ref()
+            .and_then(|problem| problem.command.clone());
+        let hover = theme.clone();
+        let recheck = widgets::ghost_action(theme)
+            .id("permissions-sandbox-recheck")
+            .debug_selector(|| "permissions-sandbox-recheck".into())
+            .flex_none()
+            .hover(move |s| widgets::ghost_hover(&hover, s))
+            .on_click(cx.listener(|page, _, _, cx| {
+                page.copied = false;
+                page.load(cx);
+            }))
+            .child(RECHECK_LABEL);
+        let mut block = div()
+            .px(px(20.0))
+            .pb(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0));
+        if let Some(command) = command {
+            let hover = theme.clone();
+            let copy_text = command.clone();
+            block = block
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .line_height(px(17.0))
+                        .text_color(theme.text_muted)
+                        .child(FIX_LEAD),
+                )
+                .child(
+                    div()
+                        .id("permissions-sandbox-command")
+                        .debug_selector(|| "permissions-sandbox-command".into())
+                        .rounded(px(8.0))
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .bg(theme.surface_raised)
+                        .text_size(px(12.0))
+                        .line_height(px(17.0))
+                        .mono(theme)
+                        .text_color(theme.text)
+                        .child(SharedString::from(command)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            widgets::ghost_action(theme)
+                                .id("permissions-sandbox-copy")
+                                .debug_selector(|| "permissions-sandbox-copy".into())
+                                .flex_none()
+                                .hover(move |s| widgets::ghost_hover(&hover, s))
+                                .on_click(cx.listener(move |page, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_text.clone(),
+                                    ));
+                                    page.copied = true;
+                                    cx.notify();
+                                }))
+                                .child(if self.copied { "Copied" } else { COPY_LABEL }),
+                        )
+                        .child(recheck),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_muted)
+                        .child(RECHECK_NOTE),
+                );
+        } else {
+            block = block.child(div().flex().child(recheck));
+        }
+        block
     }
 
     fn approvals_card(
@@ -1449,6 +1559,50 @@ fn command_pattern_text(pattern: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The desktop says what the phone says (protocol/vectors/sandbox-host-v1.json `display`),
+    /// and the detail is the engine's reason when it read one.
+    #[test]
+    fn an_unavailable_sandbox_reads_as_the_vector_says() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../protocol/vectors/sandbox-host-v1.json"
+        ))
+        .unwrap();
+        let display = &vectors["display"];
+        assert_eq!(display["suffix"], UNAVAILABLE_SUFFIX);
+        assert_eq!(display["fixLead"], FIX_LEAD);
+        assert_eq!(display["copy"], COPY_LABEL);
+        assert_eq!(display["recheck"], RECHECK_LABEL);
+        assert_eq!(display["recheckNote"], RECHECK_NOTE);
+        for case in vectors["cases"].as_array().unwrap() {
+            let problem: cypher_engine::pi::sandbox_host::SandboxProblem =
+                serde_json::from_value(case["problem"].clone()).unwrap();
+            let status = PiPermissionStatus {
+                installed: true,
+                sandbox_available: false,
+                implementation: None,
+                error: Some("raw".into()),
+                reviewer: None,
+                problem: Some(problem.clone()),
+            };
+            assert_eq!(
+                unavailable_detail(&status),
+                format!("{}{UNAVAILABLE_SUFFIX}", problem.why)
+            );
+        }
+        let older = PiPermissionStatus {
+            installed: true,
+            sandbox_available: false,
+            implementation: None,
+            error: Some("Landstrip said no.".into()),
+            reviewer: None,
+            problem: None,
+        };
+        assert_eq!(
+            unavailable_detail(&older),
+            format!("Landstrip said no.{UNAVAILABLE_SUFFIX}")
+        );
+    }
 
     #[test]
     fn command_patterns_read_as_the_extension_shows_them() {
