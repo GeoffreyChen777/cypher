@@ -153,6 +153,56 @@ pub(super) fn is_subscription(provider: &PiProviderInfo) -> bool {
     is_oauth(provider) || is_claude_cli(provider)
 }
 
+/// A row's kind, under its title (iOS `PiProviderRow.kindLabel`, on the
+/// shared `protocol/vectors/provider-rows-v1.json`).
+pub(super) fn kind_label(provider: &PiProviderInfo) -> &'static str {
+    if is_claude_cli(provider) {
+        "Claude Code CLI"
+    } else if provider.id == "devin" {
+        "Devin account (unofficial)"
+    } else if is_oauth(provider) {
+        "ChatGPT subscription"
+    } else {
+        "OpenAI-compatible"
+    }
+}
+
+/// "1 model", "3 models".
+pub(super) fn models_label(count: usize) -> String {
+    format!("{count} {}", if count == 1 { "model" } else { "models" })
+}
+
+/// The page's connections in the order it shows them: the Claude Code CLI
+/// row, then the subscription sign-ins (ChatGPT, Devin: at most
+/// [`MAX_SIGN_INS`], in the service's order), then the gateways. The
+/// Antigravity row (not a Pi provider) goes between the sign-ins and the
+/// gateways. iOS lists them the same way (`PiProviderRow.groups`).
+pub(super) struct ConnectionGroups {
+    pub claude: Option<PiProviderInfo>,
+    pub sign_ins: Vec<PiProviderInfo>,
+    pub gateways: Vec<PiProviderInfo>,
+}
+
+/// The most subscription sign-ins the page lists.
+pub(super) const MAX_SIGN_INS: usize = 7;
+
+pub(super) fn connection_groups(providers: &[PiProviderInfo]) -> ConnectionGroups {
+    ConnectionGroups {
+        claude: providers.iter().find(|p| is_claude_cli(p)).cloned(),
+        sign_ins: providers
+            .iter()
+            .filter(|p| is_oauth(p))
+            .take(MAX_SIGN_INS)
+            .cloned()
+            .collect(),
+        gateways: providers
+            .iter()
+            .filter(|p| !is_subscription(p))
+            .cloned()
+            .collect(),
+    }
+}
+
 pub(super) fn provider_title(provider: &PiProviderInfo) -> String {
     provider
         .title

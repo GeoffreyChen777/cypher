@@ -91,6 +91,13 @@ struct AntigravityStatus: Decodable, Equatable, Sendable {
         return HarnessCatalog.antigravityControlNote(permissionControl)
     }
 
+    /// Antigravity chats can't start on that device because of its permission
+    /// control (off, or no sandbox there): the line under it says why and
+    /// links to Settings → Permissions (antigravity.rs `control_line`).
+    var permissionControlBlocks: Bool {
+        HarnessCatalog.antigravityControlNote(permissionControl) != nil
+    }
+
     /// What to run on the computer to sign in (antigravity.rs `shell_line`).
     var signInHint: String? {
         guard signedIn != true else { return nil }
@@ -111,7 +118,11 @@ struct AntigravityStatus: Decodable, Equatable, Sendable {
 struct AntigravityDetailView: View {
     let status: AntigravityStatus
     let checking: Bool
+    /// The device it is about: Open Permissions opens that device's settings.
+    var deviceId: String? = nil
     let check: () async -> Void
+
+    @State private var showPermissions = false
 
     var body: some View {
         Form {
@@ -140,6 +151,12 @@ struct AntigravityDetailView: View {
                         }
                         .accessibilityElement(children: .combine)
                         .accessibilityIdentifier("antigravity-permission-control")
+                        // Chats can't start (control off, or no sandbox there): Settings →
+                        // Permissions is where that is turned on or explained, as on the desktop.
+                        if status.permissionControlBlocks {
+                            Button("Open Permissions") { showPermissions = true }
+                                .accessibilityIdentifier("antigravity-open-permissions")
+                        }
                     }
                     if status.signedIn == nil {
                         Button("Check sign-in") { Task { await check() } }
@@ -160,5 +177,6 @@ struct AntigravityDetailView: View {
         }
         .navigationTitle("Antigravity")
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showPermissions) { PermissionSettingsView(deviceId: deviceId) }
     }
 }

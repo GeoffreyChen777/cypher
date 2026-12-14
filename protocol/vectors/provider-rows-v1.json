@@ -1,0 +1,246 @@
+{
+ "about": "Settings → Providers rows (crates/ui/src/settings/providers/model.rs status_label, kind_label, models_label, provider_title, connection_groups; iOS Home/ProvidersSettingsView.swift PiProviderRow). `provider` is one entry of ListPiProviders' `providers` (crates/engine/src/pi/providers.rs PiProviderInfo) as the host sends it; `group` is the row's group (claude | signIn | gateway), `status` its status pill (coloured by `provider.state`: connected, error, signed_out, else muted), `kind` the caption's first part, `title` its name, `models` its model count. The phone lists the same rows, read only.",
+ "cases": [
+  {
+   "name": "Claude Code installed",
+   "provider": {
+    "id": "claude-code",
+    "title": "Claude",
+    "baseUrl": "/usr/local/bin/claude",
+    "providerType": "claude-cli",
+    "credentialSaved": true,
+    "state": "connected",
+    "modelCount": 3,
+    "checkedAt": null,
+    "message": null
+   },
+   "group": "claude",
+   "status": "Installed",
+   "kind": "Claude Code CLI",
+   "title": "Claude",
+   "models": "3 models"
+  },
+  {
+   "name": "Claude Code missing",
+   "provider": {
+    "id": "claude-code",
+    "title": "Claude",
+    "baseUrl": "",
+    "providerType": "claude-cli",
+    "credentialSaved": true,
+    "state": "signed_out",
+    "modelCount": 0,
+    "checkedAt": null,
+    "message": null
+   },
+   "group": "claude",
+   "status": "Needs Claude Code",
+   "kind": "Claude Code CLI",
+   "title": "Claude",
+   "models": "0 models"
+  },
+  {
+   "name": "ChatGPT signed in",
+   "provider": {
+    "id": "openai-codex",
+    "title": "ChatGPT",
+    "baseUrl": "",
+    "providerType": "oauth",
+    "credentialSaved": true,
+    "state": "connected",
+    "modelCount": 12,
+    "checkedAt": 1796475600000,
+    "message": null
+   },
+   "group": "signIn",
+   "status": "Verified",
+   "kind": "ChatGPT subscription",
+   "title": "ChatGPT",
+   "models": "12 models"
+  },
+  {
+   "name": "ChatGPT signed out",
+   "provider": {
+    "id": "openai-codex",
+    "title": "ChatGPT",
+    "baseUrl": "",
+    "providerType": "oauth",
+    "credentialSaved": false,
+    "state": "signed_out",
+    "modelCount": 0,
+    "checkedAt": null,
+    "message": null
+   },
+   "group": "signIn",
+   "status": "Needs sign-in",
+   "kind": "ChatGPT subscription",
+   "title": "ChatGPT",
+   "models": "0 models"
+  },
+  {
+   "name": "Devin, an unofficial sign-in",
+   "provider": {
+    "id": "devin",
+    "title": "Devin",
+    "baseUrl": "",
+    "providerType": "oauth",
+    "credentialSaved": true,
+    "state": "unverified",
+    "modelCount": 1,
+    "checkedAt": null,
+    "message": null
+   },
+   "group": "signIn",
+   "status": "Not verified",
+   "kind": "Devin account (unofficial)",
+   "title": "Devin",
+   "models": "1 model"
+  },
+  {
+   "name": "a gateway without a title is named by its id",
+   "provider": {
+    "id": "mvp-lab",
+    "title": null,
+    "baseUrl": "https://api.example.com/v1",
+    "providerType": "newapi",
+    "credentialSaved": true,
+    "state": "unverified",
+    "modelCount": 1,
+    "checkedAt": null,
+    "message": null
+   },
+   "group": "gateway",
+   "status": "Not verified",
+   "kind": "OpenAI-compatible",
+   "title": "mvp-lab",
+   "models": "1 model"
+  },
+  {
+   "name": "an empty title is no title",
+   "provider": {
+    "id": "local",
+    "title": "",
+    "baseUrl": "http://127.0.0.1:8080/v1",
+    "providerType": "newapi",
+    "credentialSaved": true,
+    "state": "connected",
+    "modelCount": 4,
+    "checkedAt": 1796475600000,
+    "message": null
+   },
+   "group": "gateway",
+   "status": "Verified",
+   "kind": "OpenAI-compatible",
+   "title": "local",
+   "models": "4 models"
+  },
+  {
+   "name": "a gateway without its key",
+   "provider": {
+    "id": "relay",
+    "title": "Relay",
+    "baseUrl": "https://relay.example.com/v1",
+    "providerType": "newapi",
+    "credentialSaved": false,
+    "state": "signed_out",
+    "modelCount": 0,
+    "checkedAt": null,
+    "message": null
+   },
+   "group": "gateway",
+   "status": "Needs API key",
+   "kind": "OpenAI-compatible",
+   "title": "Relay",
+   "models": "0 models"
+  },
+  {
+   "name": "a gateway that failed says why",
+   "provider": {
+    "id": "broken",
+    "title": "Broken",
+    "baseUrl": "https://broken.example.com/v1",
+    "providerType": "newapi",
+    "credentialSaved": true,
+    "state": "error",
+    "modelCount": 0,
+    "checkedAt": null,
+    "message": "401 Unauthorized"
+   },
+   "group": "gateway",
+   "status": "Connection failed",
+   "kind": "OpenAI-compatible",
+   "title": "Broken",
+   "models": "0 models"
+  }
+ ],
+ "order": {
+  "about": "The page's order: the Claude Code CLI row, the sign-ins in the service's order (at most maxSignIns), then the gateways. The Antigravity row, which is not a Pi provider, goes between the sign-ins and the gateways.",
+  "maxSignIns": 7,
+  "providers": [
+   {
+    "id": "mvp-lab",
+    "title": null,
+    "baseUrl": "https://api.example.com/v1",
+    "providerType": "newapi",
+    "credentialSaved": true,
+    "state": "unverified",
+    "modelCount": 1,
+    "checkedAt": null,
+    "message": null
+   },
+   {
+    "id": "openai-codex",
+    "title": "ChatGPT",
+    "baseUrl": "",
+    "providerType": "oauth",
+    "credentialSaved": true,
+    "state": "connected",
+    "modelCount": 0,
+    "checkedAt": null,
+    "message": null
+   },
+   {
+    "id": "claude-code",
+    "title": "Claude",
+    "baseUrl": "",
+    "providerType": "claude-cli",
+    "credentialSaved": true,
+    "state": "connected",
+    "modelCount": 0,
+    "checkedAt": null,
+    "message": null
+   },
+   {
+    "id": "local",
+    "title": "Local",
+    "baseUrl": "http://127.0.0.1:8080/v1",
+    "providerType": "newapi",
+    "credentialSaved": true,
+    "state": "connected",
+    "modelCount": 0,
+    "checkedAt": null,
+    "message": null
+   },
+   {
+    "id": "devin",
+    "title": "Devin",
+    "baseUrl": "",
+    "providerType": "oauth",
+    "credentialSaved": true,
+    "state": "unverified",
+    "modelCount": 0,
+    "checkedAt": null,
+    "message": null
+   }
+  ],
+  "claude": "claude-code",
+  "signIns": [
+   "openai-codex",
+   "devin"
+  ],
+  "gateways": [
+   "mvp-lab",
+   "local"
+  ]
+ }
+}

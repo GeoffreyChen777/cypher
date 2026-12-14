@@ -275,15 +275,7 @@ impl ProvidersPage {
             b.method == methods::REFRESH_PI_PROVIDER && b.provider.as_deref() == Some(&provider.id)
         });
         let status = provider_status_pill(&provider, refreshing, theme);
-        let model_label = format!(
-            "{} {}",
-            provider.model_count,
-            if provider.model_count == 1 {
-                "model"
-            } else {
-                "models"
-            }
-        );
+        let model_label = models_label(provider.model_count);
         let selected = current.filter(|model| model.starts_with(&format!("{}/", provider.id)));
         let more = self.provider_more_button(&provider, index, busy, theme, cx);
         let actions = provider_actions(&provider, index, busy, more, theme, cx);
@@ -420,6 +412,10 @@ impl ProvidersPage {
                     .debug_selector(|| "provider-agy-detail".into()),
             )
             .when_some(problem, |el, line| {
+                // Both causes are permission control (off, or no sandbox
+                // here), which Settings → Permissions turns on or explains:
+                // the line takes you there, as the Manage dialog's row does.
+                let hover = theme.clone();
                 el.child(
                     div()
                         .mt(px(4.0))
@@ -427,7 +423,33 @@ impl ProvidersPage {
                         .items_start()
                         .gap(px(6.0))
                         .child(provider_icon(icons::DANGER_TRIANGLE, 14.0, theme.warning))
-                        .child(caption(theme, line).text_color(theme.warning_muted)),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .items_start()
+                                .gap(px(4.0))
+                                .child(caption(theme, line).text_color(theme.warning_muted))
+                                .child(
+                                    widgets::ghost_action(theme)
+                                        .id("provider-agy-open-permissions")
+                                        .debug_selector(|| "provider-agy-open-permissions".into())
+                                        .ml(px(-10.0))
+                                        .text_color(theme.text)
+                                        .hover(move |s| widgets::ghost_hover(&hover, s))
+                                        .child("Open Permissions")
+                                        .on_click(|_, window, cx| {
+                                            window.dispatch_action(
+                                                Box::new(
+                                                    crate::shell::menus::OpenPermissionSettings,
+                                                ),
+                                                cx,
+                                            )
+                                        }),
+                                ),
+                        ),
                 )
             });
         let manage = button(
@@ -553,21 +575,7 @@ fn provider_details(
                 .flex_wrap()
                 .items_center()
                 .gap(px(6.0))
-                .child(
-                    caption(
-                        theme,
-                        if claude_cli {
-                            "Claude Code CLI"
-                        } else if provider.id == "devin" {
-                            "Devin account (unofficial)"
-                        } else if oauth {
-                            "ChatGPT subscription"
-                        } else {
-                            "OpenAI-compatible"
-                        },
-                    )
-                    .text_size(px(11.5)),
-                )
+                .child(caption(theme, kind_label(&provider)).text_size(px(11.5)))
                 .when(claude_cli && !provider.base_url.is_empty(), |el| {
                     el.child(caption(theme, "·")).child(
                         caption(theme, provider.base_url.clone())

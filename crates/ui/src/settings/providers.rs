@@ -885,24 +885,13 @@ impl ProvidersPage {
                 body = body.child(group);
             }
         } else if let Some(snapshot) = self.snapshot.ready().cloned() {
-            let claude = snapshot
-                .providers
-                .iter()
-                .find(|provider| is_claude_cli(provider))
-                .cloned();
-            // ChatGPT, Devin: subscription sign-ins, in the service's order.
-            let oauth: Vec<_> = snapshot
-                .providers
-                .iter()
-                .filter(|provider| is_oauth(provider))
-                .cloned()
-                .collect();
-            let gateways: Vec<_> = snapshot
-                .providers
-                .iter()
-                .filter(|provider| !is_subscription(provider))
-                .cloned()
-                .collect();
+            // Claude, then ChatGPT, Devin (subscription sign-ins, in the
+            // service's order), then the gateways.
+            let ConnectionGroups {
+                claude,
+                sign_ins: oauth,
+                gateways,
+            } = connection_groups(&snapshot.providers);
             let mut first_group = true;
             if let Some(provider) = claude {
                 body = body.child(self.subscription_group(
@@ -915,7 +904,7 @@ impl ProvidersPage {
                 ));
                 first_group = false;
             }
-            for (offset, provider) in oauth.into_iter().take(7).enumerate() {
+            for (offset, provider) in oauth.into_iter().enumerate() {
                 body = body.child(self.subscription_group(
                     theme,
                     provider,
@@ -1017,12 +1006,15 @@ mod tests {
     #[derive(Default)]
     struct AgyFixture {
         state: std::sync::Mutex<(bool, &'static str, Option<bool>)>,
+        /// The host's `permissionControl`; `None` reads as `on`.
+        control: std::sync::Mutex<Option<&'static str>>,
         requests: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
     }
 
     impl AgyFixture {
         fn status(&self) -> serde_json::Value {
             let (enabled, plugin, signed_in) = *self.state.lock().unwrap();
+            let control = self.control.lock().unwrap().unwrap_or("on");
             serde_json::json!({
                 "enabled": enabled, "runtimeReady": true, "installed": true,
                 "agyPath": "/opt/homebrew/bin/agy", "version": "1.5.25",
@@ -1030,7 +1022,7 @@ mod tests {
                 "signedIn": signed_in,
                 "tier": signed_in.filter(|s| *s).map(|_| "Google AI Ultra"),
                 "signInCommand": ["/opt/homebrew/bin/agy", "acp", "--login"],
-                "error": null, "permissionControl": "on"
+                "error": null, "permissionControl": control
             })
         }
     }
@@ -1155,6 +1147,15 @@ mod tests {
         assert!(visual.debug_bounds("provider-agy-dialog").is_some());
         // Off: the plugin row offers Connect; no account row yet.
         assert!(visual.debug_bounds("agy-sign-out").is_none());
+        // Off, nothing can start anyway: the row says nothing of permission
+        // control. Once on, a host whose permission control is off says why
+        // its chats can't start, and the line opens Settings → Permissions.
+        assert!(
+            visual
+                .debug_bounds("provider-agy-open-permissions")
+                .is_none()
+        );
+        *fixture.control.lock().unwrap() = Some("off");
         let connect = visual.debug_bounds("agy-plugin").unwrap();
         visual.simulate_click(connect.center(), Default::default());
         pump_until(cx, || {
@@ -1168,6 +1169,11 @@ mod tests {
         );
         redraw(&mut visual);
         assert!(visual.debug_bounds("agy-sign-out").is_some());
+        assert!(
+            visual
+                .debug_bounds("provider-agy-open-permissions")
+                .is_some()
+        );
 
         let disconnect = visual.debug_bounds("agy-plugin").unwrap();
         visual.simulate_click(disconnect.center(), Default::default());
@@ -1175,6 +1181,12 @@ mod tests {
         let off = status(cx).unwrap();
         assert_eq!(off.plugin, "missing");
         assert_eq!(antigravity::row_status(&off).1, "Not connected");
+        redraw(&mut visual);
+        assert!(
+            visual
+                .debug_bounds("provider-agy-open-permissions")
+                .is_none()
+        );
 
         let writes: Vec<String> = fixture
             .requests
@@ -1198,6 +1210,46 @@ mod tests {
                 "SetAntigravityEnabled false",
             ]
         );
+    }
+
+    /// Every row the page shows reads as the shared vector says, and the
+    /// rows come in its order; the phone lists the same rows
+    /// (`ProviderRowVectorTests`).
+    #[test]
+    fn provider_rows_follow_the_shared_vector() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../protocol/vectors/provider-rows-v1.json"
+        ))
+        .unwrap();
+        for case in vector["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let provider: PiProviderInfo =
+                serde_json::from_value(case["provider"].clone()).unwrap();
+            assert_eq!(status_label(&provider), case["status"], "{name}");
+            assert_eq!(kind_label(&provider), case["kind"], "{name}");
+            assert_eq!(provider_title(&provider), case["title"], "{name}");
+            assert_eq!(models_label(provider.model_count), case["models"], "{name}");
+            let group = if is_claude_cli(&provider) {
+                "claude"
+            } else if is_oauth(&provider) {
+                "signIn"
+            } else {
+                "gateway"
+            };
+            assert_eq!(group, case["group"], "{name}");
+        }
+        let order = &vector["order"];
+        assert_eq!(order["maxSignIns"], MAX_SIGN_INS);
+        let providers: Vec<PiProviderInfo> =
+            serde_json::from_value(order["providers"].clone()).unwrap();
+        let groups = connection_groups(&providers);
+        let ids = |rows: &[PiProviderInfo]| rows.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            groups.claude.map(|p| p.id),
+            order["claude"].as_str().map(str::to_owned)
+        );
+        assert_eq!(serde_json::json!(ids(&groups.sign_ins)), order["signIns"]);
+        assert_eq!(serde_json::json!(ids(&groups.gateways)), order["gateways"]);
     }
 
     #[test]
