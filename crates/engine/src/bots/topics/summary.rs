@@ -17,7 +17,7 @@ use super::{day_time, segment, segments};
 use crate::EngineError;
 use crate::bots::Bots;
 use crate::host::workspace_host::Fields;
-use crate::util::new_id;
+use crate::util::{lock, new_id};
 
 pub const FINISH_TOPIC_TOOL: &str = "finish_topic";
 /// A pass's whole allowlist.
@@ -389,25 +389,47 @@ impl Bots {
         if let Some(pass) = row.pass.as_ref().filter(|p| !p.chat_id.is_empty()) {
             self.drop_pass_chat(&pass.chat_id).await;
         }
-        let mut row = segment(ws, &row.id).unwrap_or_else(|| row.clone());
-        if attempts >= MAX_ATTEMPTS {
-            self.fallback_summary(&mut row)?;
-            tracing::info!(topic = %row.id, "close pass failed three times; fallback summary");
+        let mut next = segment(ws, &row.id).unwrap_or_else(|| row.clone());
+        // A failure writes only what it decides: the state and the retry,
+        // plus the title and summary when it is the fallback that makes
+        // them. Writing back the title and summary it read would put back
+        // what was there before a `finish_topic` that landed meanwhile, or a
+        // stand-in (`null`) read from an encrypted workspace whose key this
+        // host lacks.
+        let fallback = attempts >= MAX_ATTEMPTS;
+        let fields: &[&str] = if fallback {
+            self.fallback_summary(&mut next)?;
+            &["summaryState", "pass", "title", "summary"]
         } else {
-            row.summary_state = SummaryState::Pending;
-            row.pass = Some(TopicPass {
+            next.summary_state = SummaryState::Pending;
+            next.pass = Some(TopicPass {
                 chat_id: String::new(),
                 at: p::now_ms(),
                 attempts,
             });
-            tracing::info!(topic = %row.id, attempts, at = now, "close pass failed; retrying later");
+            &["summaryState", "pass"]
+        };
+        let hook = lock(&self.inner.topics.pass_failed_hook).clone();
+        if let Some(hook) = hook {
+            hook(&row.id);
         }
-        ws.put_record(
-            p::KIND_BOT_SEGMENTS,
-            &row.id,
-            &row,
-            Fields::Only(&["summaryState", "pass", "title", "summary"]),
-        )
+        // Checked and written in one step under the registry lock: a topic
+        // that was settled since it was read (its pass's `finish_topic`
+        // landed after all, or a fallback) keeps its title and summary; a
+        // topic that is gone stays gone.
+        let wrote = ws.update_record_with::<BotSegment>(p::KIND_BOT_SEGMENTS, &row.id, |now| {
+            (!matches!(
+                now.summary_state,
+                SummaryState::Done | SummaryState::Fallback
+            ))
+            .then_some((next, Fields::Only(fields)))
+        })?;
+        match (wrote, fallback) {
+            (false, _) => tracing::info!(topic = %row.id, "close pass failed; the topic was settled meanwhile"),
+            (true, true) => tracing::info!(topic = %row.id, "close pass failed three times; fallback summary"),
+            (true, false) => tracing::info!(topic = %row.id, attempts, at = now, "close pass failed; retrying later"),
+        }
+        Ok(())
     }
 
     /// The engine's own summary of a topic, from its rows and doc.
