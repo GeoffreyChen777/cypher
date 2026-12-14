@@ -166,7 +166,7 @@ async fn start_subagent_creates_child_and_queues_run() {
 
     // The queued Run executes through the normal harness: the child chat ends
     // up with a user entry + a terminal assistant entry (harness emits Done).
-    support::wait_blocking(
+    support::wait_for(
         || {
             rig.core
                 .doc_host
@@ -183,7 +183,7 @@ async fn start_subagent_creates_child_and_queues_run() {
                 })
         },
         "child run to stream its terminal result",
-    );
+    ).await;
     rig.core.shutdown().await;
 }
 
@@ -221,7 +221,7 @@ async fn start_subagent_runs_the_full_prompt_behind_a_short_label() {
     assert_eq!(meta.task, "Plan the panel", "the row keeps the short label");
 
     let expected = format!("Task: {full}");
-    support::wait_blocking(
+    support::wait_for(
         || {
             rig.core
                 .doc_host
@@ -238,7 +238,7 @@ async fn start_subagent_runs_the_full_prompt_behind_a_short_label() {
                 })
         },
         "child run to be asked the full prompt",
-    );
+    ).await;
 
     let mut oversized = start_params("run-huge", PARENT);
     oversized["prompt"] = serde_json::Value::String("x".repeat(64 * 1024 + 1));
@@ -418,7 +418,7 @@ async fn start_subagent_retry_queues_exactly_one_run() {
     assert_eq!(a, b);
 
     // Let the (single) queued run execute through the harness.
-    support::wait_blocking(
+    support::wait_for(
         || {
             rig.core
                 .sessions
@@ -426,7 +426,8 @@ async fn start_subagent_retry_queues_exactly_one_run() {
                 .is_some_and(|s| s.status == SessionStatus::Idle)
         },
         "child run to settle",
-    );
+    )
+    .await;
     let entries = rig
         .core
         .doc_host
@@ -487,7 +488,7 @@ async fn start_subagent_concurrent_calls_make_one_child_one_run() {
     assert_eq!(children.len(), 1, "no duplicate child rows");
 
     // Let the (single) queued run execute, then count user prompt entries.
-    support::wait_blocking(
+    support::wait_for(
         || {
             rig.core
                 .sessions
@@ -495,7 +496,8 @@ async fn start_subagent_concurrent_calls_make_one_child_one_run() {
                 .is_some_and(|s| s.status == SessionStatus::Idle)
         },
         "the single child run to settle",
-    );
+    )
+    .await;
     let entries = rig
         .core
         .doc_host
@@ -623,7 +625,7 @@ async fn watch_agent_events_replays_terminal_done() {
 
     // The harness streams its fixed sequence immediately — wait for the child
     // run to settle (its session flips Idle after Done).
-    support::wait_blocking(
+    support::wait_for(
         || {
             rig.core
                 .sessions
@@ -631,7 +633,8 @@ async fn watch_agent_events_replays_terminal_done() {
                 .is_some_and(|s| s.status == SessionStatus::Idle)
         },
         "child run to settle",
-    );
+    )
+    .await;
 
     // WatchAgentEvents replays from the journal: the stream must contain a
     // terminal Done whose result carries the child's final text.
@@ -695,10 +698,11 @@ async fn child_runs_receive_child_env_via_host_context() {
         .create_chat(PARENT, None, Some(core.device_id.as_str()), None, None)
         .expect("parent chat");
     let child_id = start(&core, "run-1", PARENT).await.expect("start ok");
-    support::wait_blocking(
+    support::wait_for(
         || host.lock().unwrap().is_some(),
         "child run to reach the harness",
-    );
+    )
+    .await;
     let received = host.lock().unwrap().clone().expect("host captured");
     assert_eq!(received.chat_id.as_deref(), Some(child_id.as_str()));
     let child_env = received
@@ -757,10 +761,11 @@ async fn child_run_messages_under_its_address_but_the_row_keeps_the_agent() {
         panic!("StartSubagent must be unary");
     };
     let child_id = value["childChatId"].as_str().expect("child id").to_owned();
-    support::wait_blocking(
+    support::wait_for(
         || host.lock().unwrap().is_some(),
         "child run to reach the harness",
-    );
+    )
+    .await;
     let child_env = host
         .lock()
         .unwrap()
@@ -838,10 +843,11 @@ async fn start_subagent_recovers_an_orphan_existing_child() {
 
     // The recovered run dispatches with the freshly registered channel (the
     // crash-gap recovery must not lose the parent's message root).
-    support::wait_blocking(
+    support::wait_for(
         || host.lock().unwrap().is_some(),
         "recovered run to reach the harness",
-    );
+    )
+    .await;
     let received = host.lock().unwrap().clone().expect("host captured");
     let child_env = received
         .profile
@@ -855,14 +861,15 @@ async fn start_subagent_recovers_an_orphan_existing_child() {
     assert_eq!(child_env.run_id, "run-1");
 
     // Exactly one initial Run was queued (recovery is not a duplicate).
-    support::wait_blocking(
+    support::wait_for(
         || {
             core.sessions
                 .session_status(&child_id)
                 .is_some_and(|s| s.status == SessionStatus::Idle)
         },
         "recovered run to settle",
-    );
+    )
+    .await;
     let entries = core
         .doc_host
         .open(&child_id)
@@ -907,14 +914,15 @@ async fn later_child_turn_has_no_messaging_channel() {
         .expect("parent chat");
     let child_id = start(&core, "run-1", PARENT).await.expect("start ok");
     // Initial run settles (its channel was registered then consumed).
-    support::wait_blocking(
+    support::wait_for(
         || {
             core.sessions
                 .session_status(&child_id)
                 .is_some_and(|s| s.status == SessionStatus::Idle)
         },
         "initial child run to settle",
-    );
+    )
+    .await;
     // Queue a SECOND normal run command (a later child turn).
     core.doc_host
         .queue_command(
@@ -940,10 +948,11 @@ async fn later_child_turn_has_no_messaging_channel() {
             },
         )
         .expect("queue follow-up");
-    support::wait_blocking(
+    support::wait_for(
         || hosts.lock().unwrap().len() >= 2,
         "the follow-up run to reach the harness",
-    );
+    )
+    .await;
     let recorded = hosts.lock().unwrap().clone();
     let first = recorded[0].profile.child().expect("first run child env");
     assert_eq!(
@@ -975,7 +984,7 @@ async fn parent_delete_cascades_to_children() {
     // Let the child run fully settle first: cascade deletion interrupts live
     // children best-effort, and a settled run is the clean (deterministic)
     // case — its terminal bookkeeping has landed before the row goes.
-    support::wait_blocking(
+    support::wait_for(
         || {
             rig.core
                 .sessions
@@ -983,7 +992,8 @@ async fn parent_delete_cascades_to_children() {
                 .is_some_and(|s| s.status == SessionStatus::Idle)
         },
         "child run to settle before cascade delete",
-    );
+    )
+    .await;
 
     let reply = rig
         .core
@@ -1002,10 +1012,11 @@ async fn parent_delete_cascades_to_children() {
     assert!(rig.core.workspace.chat(PARENT).expect("read").is_none());
     // The child teardown is a spawned task and interrupts a possibly-live
     // run first (settlement is bounded at ~3s), so wait generously.
-    support::wait_blocking(
+    support::wait_for(
         || rig.core.workspace.chat(&child_id).expect("read").is_none(),
         "child row cascade delete",
-    );
+    )
+    .await;
     assert!(
         rig.core
             .workspace
@@ -1793,7 +1804,7 @@ async fn a_child_with_no_model_runs_its_pi_parents_model() {
         panic!("StartSubagent must be unary");
     };
     let child_id = value["childChatId"].as_str().unwrap().to_owned();
-    support::wait_blocking(|| !runs.lock().unwrap().is_empty(), "the child's run");
+    support::wait_for(|| !runs.lock().unwrap().is_empty(), "the child's run").await;
     let run = runs.lock().unwrap()[0].clone();
     assert_eq!(run.harness, Some(HarnessId::Pi));
     assert_eq!(
@@ -1825,7 +1836,7 @@ async fn child_id_with_named_model(
     runs: &Arc<Mutex<Vec<cypher_proto::RunRequest>>>,
 ) {
     start(core, "run-named", PARENT).await.expect("start ok");
-    support::wait_blocking(|| runs.lock().unwrap().len() > 1, "the second child's run");
+    support::wait_for(|| runs.lock().unwrap().len() > 1, "the second child's run").await;
     assert_eq!(
         runs.lock().unwrap()[1].model.as_deref(),
         Some("anthropic/claude-sonnet-4")

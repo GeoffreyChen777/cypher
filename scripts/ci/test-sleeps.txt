@@ -47,7 +47,7 @@
 1 crates/engine/tests/it/sessions/session_migration.rs
 1 crates/engine/tests/it/subagents/child_bridge.rs
 1 crates/engine/tests/it/subagents/subagent_status.rs
-5 crates/engine/tests/it/support.rs
+4 crates/engine/tests/it/support.rs
 2 crates/engine/tests/it/support/e2e_edge.rs
 1 crates/engine/tests/it/sync/auth.rs
 4 crates/engine/tests/it/sync/device_routing.rs

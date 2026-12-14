@@ -571,17 +571,6 @@ pub async fn mutate(core: &EngineCore, op: serde_json::Value) {
         .expect("Mutate");
 }
 
-/// Poll `cond` by blocking the calling thread (400 × 25ms).
-pub fn wait_blocking(cond: impl Fn() -> bool, what: &str) {
-    for _ in 0..400 {
-        if cond() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    panic!("timed out waiting for {what}");
-}
-
 /// Tolerant transcript read: a snapshot mid-segment-write deserializes with
 /// fields missing — treat that instant as "not yet" (empty).
 pub fn entries(core: &EngineCore, chat: &str) -> Vec<SessionMessageEntry> {
