@@ -255,6 +255,26 @@ test("consent: a reply binds the proposal right before it; the code checks the q
   assert.equal(checkExplicit({ quote: "open a PR into main", targets: [{ kind: "pr", value: "fix-badge → main" }] }, read, typed, [], explicitFacts).ok, true);
 });
 
+test("consent: a short follow-up in any language carries the request on, by what it says, not by a phrase list (permission-runtime-gaps item 4)", () => {
+  const read = targetsOf([["gh", "pr", "create", "--base", "main", "--fill"]]);
+  const claim = { quote: "open a PR into main", targets: [{ kind: "pr", value: "fix-badge → main" }] };
+  const asked = { text: "open a PR into main when the tests pass", source: "typed" };
+  const after = (word) => words(asked, word);
+  // What the agent asked in between, and the owner's terse answer to it.
+  const question = "Tests pass. Any requirements for the description before I open it?";
+  for (const text of ["没有要求", "没有", "ok", "no requirements", "passt so", "はい、どうぞ", "да, давай", "bien", "좋아요", "照旧", "sounds good"]) {
+    for (const word of [{ text, source: "reply", proposal: question }, { text, source: "typed" }]) {
+      const got = checkExplicit(claim, read, after(word), [], explicitFacts);
+      assert.equal(got.ok, true, `${word.source} "${text}": ${got.reason}`);
+    }
+  }
+  // A later word that starts other work, names something else, says to wait, or is long, still moves on or takes back.
+  for (const text of ["now delete feat/old", "看看 #12", "先别", "wait", "merge it instead", "look at `release.yml`", "等一下再说", "ممتاز", "please spend the afternoon on the flaky iOS navigation tests"]) {
+    const got = checkExplicit(claim, read, after({ text, source: "typed" }), [], explicitFacts);
+    assert.equal(got.ok, false, `"${text}" carries on`);
+  }
+});
+
 test("consent: an answer counts for the option picked, never another", () => {
   const read = targetsOf([["gh", "repo", "create", "me/tool", "--private"]]);
   const owner = words({ text: "make a repo for the tool", source: "typed" }, { text: "Create the private repo me/tool", source: "answer", question: "Where should it live?\nOptions: Create the private repo me/tool | Create the public repo me/tool" });
