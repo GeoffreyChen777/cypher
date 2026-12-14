@@ -6,7 +6,10 @@
 //! its header icon, a warning triangle in the same ink as the shield.
 //! Code segments use the code face on inline code's neutral wash, labels are
 //! muted, and a marked span in the details gets the same wash, its kind in
-//! the tooltip.
+//! the tooltip. The wash is the transcript's inline-code box
+//! ([`crate::markdown::render::CodeWashes`]): rounded, padded past the
+//! glyphs, a thin-space margin where it meets unwashed text, one box per
+//! wrapped line; the margins copy as nothing.
 
 use std::sync::Arc;
 
@@ -18,6 +21,7 @@ use gpui::{
 
 use super::permission_card::{CardTone, CardView, field_parts, mark_label};
 use crate::kit::theme::{MonoStyled, Theme};
+use crate::markdown::render::CodeWashes;
 use crate::markdown::selection::SelectionScope;
 
 /// The sizes and spacing a surface draws a card at: every gap on the card
@@ -159,26 +163,65 @@ pub(crate) fn header_line(view: &CardView, sizes: CardSizes, theme: &Theme) -> g
 /// part's key. `None` where the surface's text doesn't select.
 pub(crate) type Select<'a> = Option<(SelectionScope, &'a dyn Fn(&str) -> Arc<str>)>;
 
+/// A run of segments laid out as one text.
+pub(crate) struct CardText {
+    pub text: SharedString,
+    pub runs: Vec<TextRun>,
+    /// The washed ranges (code segments outside a monospace base, and
+    /// marks), adjacent ones merged; painted as rounded boxes, never as a
+    /// run's square background.
+    pub washes: Vec<std::ops::Range<usize>>,
+    /// Each marked span's range and kind (its tooltip).
+    pub marks: Vec<(std::ops::Range<usize>, &'static str)>,
+    /// The thin-space margins, each copying as nothing; `None` without any.
+    pub copy: Option<crate::markdown::render::CopySources>,
+}
+
 /// The segments as one text and its runs: plain in `color` at `weight`,
-/// labels muted, code in the code face, marks washed.
+/// labels muted, code in the code face, code and marks washed. A washed
+/// span meeting unwashed text gets the transcript's thin-space margin there
+/// ([`crate::markdown::render::INLINE_CODE_MARGIN`]), so its rounded box
+/// clears the neighbouring glyphs; inside a monospace base only marks wash.
 pub(crate) fn runs(
     segments: &[CardSegment],
     color: Hsla,
     weight: FontWeight,
     mono_base: bool,
     theme: &Theme,
-) -> (SharedString, Vec<TextRun>) {
+) -> CardText {
+    use crate::markdown::render::INLINE_CODE_MARGIN;
     let mut text = String::new();
     let mut runs = Vec::with_capacity(segments.len());
+    let mut washes: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut marks = Vec::new();
+    let mut copy = Vec::new();
+    let mut sans = gpui::font(theme.font_sans.clone());
+    sans.weight = weight;
+    let mut previous_washed = None;
     for segment in segments.iter().filter(|segment| !segment.text.is_empty()) {
-        let code = mono_base || segment.code;
-        let mut font = if code {
+        let washed = segment.mark.is_some() || (segment.code && !mono_base);
+        if previous_washed.is_some_and(|was| was != washed) {
+            let at = text.len();
+            text.push_str(INLINE_CODE_MARGIN);
+            copy.push((at..text.len(), String::new()));
+            runs.push(TextRun {
+                len: INLINE_CODE_MARGIN.len(),
+                font: sans.clone(),
+                color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+                font_size: None,
+            });
+        }
+        previous_washed = Some(washed);
+        let mut font = if mono_base || segment.code {
             theme.mono()
         } else {
-            gpui::font(theme.font_sans.clone())
+            sans.clone()
         };
         font.weight = weight;
-        // Inline code's own neutral ink and wash, as in the transcript.
+        // Inline code's own neutral ink, as in the transcript.
         let color = if segment.label {
             theme.text_muted
         } else if segment.code || segment.mark.is_some() {
@@ -186,20 +229,48 @@ pub(crate) fn runs(
         } else {
             color
         };
-        let wash = (segment.mark.is_some() || (segment.code && !mono_base))
-            .then(|| crate::kit::theme::inline_code_wash(theme));
+        let start = text.len();
         text.push_str(&segment.text);
+        let range = start..text.len();
+        if washed {
+            match washes.last_mut() {
+                Some(last) if last.end == start => last.end = range.end,
+                _ => washes.push(range.clone()),
+            }
+        }
+        if let Some(mark) = segment.mark.as_deref() {
+            marks.push((range.clone(), mark_label(mark)));
+        }
         runs.push(TextRun {
             len: segment.text.len(),
             font,
             color,
-            background_color: wash,
+            // The wash is painted as rounded boxes under the text
+            // (`CodeWashes`); a run background could only be square.
+            background_color: None,
             underline: None,
             strikethrough: None,
             font_size: None,
         });
     }
-    (text.into(), runs)
+    CardText {
+        text: text.into(),
+        runs,
+        washes,
+        marks,
+        copy: (!copy.is_empty()).then(|| copy.into()),
+    }
+}
+
+/// The rounded washes under a card text: the transcript's, at the code's
+/// own size (the card sets code at the text's size).
+fn card_washes(washes: Vec<std::ops::Range<usize>>, theme: &Theme) -> CodeWashes {
+    CodeWashes {
+        ranges: washes,
+        color: crate::kit::theme::inline_code_wash(theme),
+        mono: theme.mono(),
+        scale: 1.0,
+    }
 }
 
 /// One run of segments as an element: selectable when the surface's text
@@ -213,18 +284,13 @@ fn segments_element(
     select: &Select<'_>,
     theme: &Theme,
 ) -> AnyElement {
-    let (text, runs) = runs(segments, color, weight, mono_base, theme);
-    let marks: Vec<(std::ops::Range<usize>, &'static str)> = {
-        let mut at = 0;
-        segments
-            .iter()
-            .filter_map(|segment| {
-                let range = at..at + segment.text.len();
-                at = range.end;
-                Some((range, mark_label(segment.mark.as_deref()?)))
-            })
-            .collect()
-    };
+    let CardText {
+        text,
+        runs,
+        washes,
+        marks,
+        copy,
+    } = runs(segments, color, weight, mono_base, theme);
     let styled = StyledText::new(text.clone()).with_runs(runs);
     let layout = styled.layout().clone();
     let inner = if marks.is_empty() {
@@ -238,12 +304,15 @@ fn segments_element(
             })
             .into_any_element()
     };
-    match select {
-        Some((scope, key)) => {
-            crate::markdown::render::selectable_element(*scope, key(id), text, layout, inner, theme)
-        }
-        None => inner,
-    }
+    crate::markdown::render::code_washed_element(
+        text,
+        layout,
+        inner,
+        card_washes(washes, theme),
+        select.as_ref().map(|(scope, key)| (*scope, key(id))),
+        copy,
+        theme,
+    )
 }
 
 /// Label/value rows (the formal layout's fields, and the rows inside its
@@ -397,11 +466,13 @@ pub(crate) fn fold_row(
     sizes: CardSizes,
     theme: &Theme,
 ) -> gpui::Stateful<gpui::Div> {
-    let (text, runs) = runs(
+    let fold = segments_element(
+        "card-fold",
         &view.fold,
         theme.text_muted,
         FontWeight::NORMAL,
         false,
+        &None,
         theme,
     );
     div()
@@ -429,7 +500,7 @@ pub(crate) fn fold_row(
                 .min_w_0()
                 .text_size(px(sizes.body - 0.5))
                 .line_height(px(sizes.line))
-                .child(StyledText::new(text).with_runs(runs)),
+                .child(fold),
         )
 }
 
@@ -631,6 +702,102 @@ mod tests {
             assert!((1.5..=1.6).contains(&ratio), "{ratio}");
             assert!(sizes.field_gap >= 8.0);
         }
+    }
+
+    fn code(text: &str) -> CardSegment {
+        CardSegment {
+            code: true,
+            ..seg(text)
+        }
+    }
+
+    fn marked(text: &str) -> CardSegment {
+        CardSegment {
+            mark: Some("credential".into()),
+            ..seg(text)
+        }
+    }
+
+    /// What a full selection of the text copies: the margins drop out.
+    fn copied(card: &CardText) -> String {
+        match &card.copy {
+            Some(subs) => {
+                crate::markdown::selection::substitute(&card.text, &(0..card.text.len()), subs)
+            }
+            None => card.text.to_string(),
+        }
+    }
+
+    #[test]
+    fn code_is_a_rounded_padded_box_like_the_transcripts() {
+        use crate::markdown::render::INLINE_CODE_MARGIN as M;
+        for theme in [Theme::light(), Theme::dark()] {
+            // "Read credentials file `.env`", and a Target row "`.env` · in project".
+            let title = [seg("Read credentials file "), code(".env")];
+            let card = runs(&title, theme.text, FontWeight::SEMIBOLD, false, &theme);
+            assert_eq!(card.text.as_ref(), format!("Read credentials file {M}.env"));
+            assert_eq!(card.washes, vec![card.text.len() - 4..card.text.len()]);
+            assert_eq!(&card.text[card.washes[0].clone()], ".env");
+            assert_eq!(copied(&card), "Read credentials file .env");
+            // No square run background anywhere: the wash is painted as
+            // rounded boxes under the text.
+            assert!(card.runs.iter().all(|run| run.background_color.is_none()));
+            assert_eq!(
+                card.runs.iter().map(|run| run.len).sum::<usize>(),
+                card.text.len()
+            );
+            // The title stays bold, margins included.
+            assert!(
+                card.runs
+                    .iter()
+                    .all(|run| run.font.weight == FontWeight::SEMIBOLD)
+            );
+
+            let target = [code(".env"), seg(" · in project")];
+            let card = runs(&target, theme.text, FontWeight::NORMAL, false, &theme);
+            assert_eq!(card.text.as_ref(), format!(".env{M} · in project"));
+            assert_eq!(card.washes, vec![0..4]);
+            assert_eq!(copied(&card), ".env · in project");
+
+            // Adjacent code and a mark share one box; the mark's tooltip
+            // range follows the margins.
+            let mixed = [seg("run "), code("cat "), marked(".env"), seg(" now")];
+            let card = runs(&mixed, theme.text, FontWeight::NORMAL, false, &theme);
+            assert_eq!(card.text.as_ref(), format!("run {M}cat .env{M} now"));
+            assert_eq!(card.washes.len(), 1);
+            assert_eq!(&card.text[card.washes[0].clone()], "cat .env");
+            assert_eq!(card.marks.len(), 1);
+            assert_eq!(&card.text[card.marks[0].0.clone()], ".env");
+            assert_eq!(copied(&card), "run cat .env now");
+
+            // Plain text: nothing added, nothing washed.
+            let card = runs(
+                &[seg("plain")],
+                theme.text,
+                FontWeight::NORMAL,
+                false,
+                &theme,
+            );
+            assert_eq!(card.text.as_ref(), "plain");
+            assert!(card.washes.is_empty() && card.copy.is_none());
+        }
+    }
+
+    #[test]
+    fn inside_a_monospace_base_only_marks_wash() {
+        use crate::markdown::render::INLINE_CODE_MARGIN as M;
+        let theme = Theme::light();
+        let details = [code("cat "), code("notes.txt")];
+        let card = runs(&details, theme.text, FontWeight::NORMAL, true, &theme);
+        assert_eq!(card.text.as_ref(), "cat notes.txt");
+        assert!(card.washes.is_empty() && card.copy.is_none());
+
+        let details = [seg("cat "), marked(".env")];
+        let card = runs(&details, theme.text, FontWeight::NORMAL, true, &theme);
+        assert_eq!(card.text.as_ref(), format!("cat {M}.env"));
+        assert_eq!(&card.text[card.washes[0].clone()], ".env");
+        assert_eq!(copied(&card), "cat .env");
+        assert!(card.runs.iter().all(|run| run.background_color.is_none()));
     }
 
     #[test]

@@ -467,7 +467,7 @@ struct PermissionCardSections: View {
     @ViewBuilder private var opening: some View {
         if showsHeading { headerLine }
         if showsTitle {
-            Text(attributed(model.title, size: 16, weight: .semibold))
+            codeText(model.title, size: 16, weight: .semibold)
                 .lineSpacing(M.lineSpacing(16) * 0.6)
                 .foregroundStyle(Theme.text)
                 .fixedSize(horizontal: false, vertical: true)
@@ -509,7 +509,7 @@ struct PermissionCardSections: View {
                             .foregroundStyle(Theme.textMuted)
                             .frame(width: 96, alignment: .leading)
                     }
-                    Text(attributed(parts.value, size: 13, weight: .regular))
+                    codeText(parts.value, size: 13, weight: .regular)
                         .lineSpacing(M.lineSpacing(13))
                         .foregroundStyle(Theme.text)
                         .fixedSize(horizontal: false, vertical: true)
@@ -530,7 +530,7 @@ struct PermissionCardSections: View {
                 }
                 plate(
                     AnyView(
-                        Text(attributed(model.details, size: 12, weight: .regular, code: true))
+                        codeText(model.details, size: 12, weight: .regular, code: true)
                             .lineSpacing(M.lineSpacing(12) * 0.6)
                             .foregroundStyle(Theme.text)
                             .textSelection(.enabled)
@@ -545,7 +545,7 @@ struct PermissionCardSections: View {
             }
             .padding(.top, M.fieldGap)
         } label: {
-            Text(attributed(model.fold, size: 13, weight: .regular, muted: true))
+            codeText(model.fold, size: 13, weight: .regular, muted: true)
                 .foregroundStyle(Theme.textMuted)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -589,7 +589,7 @@ struct PermissionCardSections: View {
     }
 
     private func paragraph(_ spans: [PermissionCardModel.Span]) -> some View {
-        Text(attributed(spans, size: 14, weight: .regular))
+        codeText(spans, size: 14, weight: .regular)
             .lineSpacing(M.lineSpacing(14))
             .foregroundStyle(Theme.text)
             .fixedSize(horizontal: false, vertical: true)
@@ -600,7 +600,7 @@ struct PermissionCardSections: View {
         DisclosureGroup(isExpanded: $expanded) {
             plate(
                 AnyView(
-                    Text(attributed(model.details, size: 12, weight: .regular, code: true))
+                    codeText(model.details, size: 12, weight: .regular, code: true)
                         .foregroundStyle(Theme.text)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
@@ -610,7 +610,7 @@ struct PermissionCardSections: View {
             )
             .padding(.top, M.fieldGap)
         } label: {
-            Text(attributed(model.fold, size: 13, weight: .regular, muted: true))
+            codeText(model.fold, size: 13, weight: .regular, muted: true)
                 .foregroundStyle(Theme.textMuted)
                 .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
@@ -620,31 +620,45 @@ struct PermissionCardSections: View {
         .accessibilityIdentifier("permission-card-fold")
     }
 
-    /// The spans as one text: code in the code face, labels muted, marked
-    /// targets on the inline-code wash.
-    private func attributed(
+    /// The spans as one text, drawn with the transcript's inline-code box.
+    private func codeText(
         _ spans: [PermissionCardModel.Span], size: CGFloat, weight: Font.Weight, code: Bool = false,
         muted: Bool = false
-    ) -> AttributedString {
-        var out = AttributedString()
-        for span in spans {
+    ) -> some View {
+        InlineCodeText.text(
+            PermissionCardModel.pieces(spans, size: size, code: code, muted: muted) { sans($0, weight) }
+        )
+        .textRenderer(InlineCodeRenderer(color: Theme.inlineCodeWash))
+    }
+}
+
+extension PermissionCardModel {
+    /// The spans as `InlineCodeText` pieces: code in the code face, labels
+    /// muted, code and marked targets on inline code's rounded, padded box
+    /// (desktop `permission_draw::runs`). Inside a monospace base (`code`,
+    /// the details) only marks wash. `sans` gives the base face at a size.
+    static func pieces(
+        _ spans: [Span], size: CGFloat, code: Bool, muted: Bool, sans: (CGFloat) -> Font
+    ) -> [InlineCodeText.Piece] {
+        spans.map { span in
             var piece = AttributedString(span.text)
-            piece.font = code ? Theme.mono(size) : sans(size, weight)
+            piece.font = code ? Theme.mono(size) : sans(size)
+            var wash: UIFont?
             switch span.style {
             case .plain:
                 break
             case .code:
                 // A step under the words around it: the code face runs wide.
                 piece.font = Theme.mono(size - 2)
+                if !code { wash = Theme.monoUI(UIFontMetrics.default.scaledValue(for: size - 2)) }
             case .label:
                 piece.foregroundColor = Theme.textMuted
             case .mark:
-                piece.backgroundColor = Theme.inlineCodeWash
                 piece.font = Theme.mono(size, weight: .medium)
+                wash = Theme.monoUI(UIFontMetrics.default.scaledValue(for: size), weight: .medium)
             }
             if muted, span.style != .code { piece.foregroundColor = Theme.textMuted }
-            out += piece
+            return InlineCodeText.Piece(text: piece, code: wash)
         }
-        return out
     }
 }
