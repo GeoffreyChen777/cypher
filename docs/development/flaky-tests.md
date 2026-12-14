@@ -1103,18 +1103,19 @@ jobs that never got a runner.
 |---|---|---|---|---|---|
 | soak-01 | `d36780cb` | [49375006422](https://github.com/GeoffreyChen777/cypher/actions/runs/49375006422) | 2 | 0 | a1 Lint (macOS) no runner |
 | soak-02 | `d36780cb` | [49375012488](https://github.com/GeoffreyChen777/cypher/actions/runs/49375012488) | 2 | 0 | a1 Test + Lint (macOS) no runner |
-| soak-03 | `d36780cb` | [49375018711](https://github.com/GeoffreyChen777/cypher/actions/runs/49375018711) | 4 | 0 | a1 Test (macOS) **infrastructure**: the runner could not resolve `index.crates.io`; a2, a3 no runner; a4 (Test (macOS)) queued at 22:23 UTC |
+| soak-03 | `d36780cb` | [49375018711](https://github.com/GeoffreyChen777/cypher/actions/runs/49375018711) | 5 | 0 | a1 Test (macOS) **infrastructure**: the runner could not resolve `index.crates.io`; a2, a3, a4 no runner; a5 green |
 | soak-04 | `d36780cb` | [49375024304](https://github.com/GeoffreyChen777/cypher/actions/runs/49375024304) | 1 | 0 | — |
 | soak-05 | `d36780cb` | [49375030387](https://github.com/GeoffreyChen777/cypher/actions/runs/49375030387) | 2 | 0 | a1 Test (iOS) no runner |
 | soak-06 | `9fb3a043` | [49384238575](https://github.com/GeoffreyChen777/cypher/actions/runs/49384238575) | 2 | 0 | a1 Lint (macOS) no runner |
 | soak-07 | `9fb3a043` | [49384243371](https://github.com/GeoffreyChen777/cypher/actions/runs/49384243371) | 3 | 0 | a1, a2 Test (macOS) no runner; a3 green |
 | soak-08 | `9fb3a043` | [49384249051](https://github.com/GeoffreyChen777/cypher/actions/runs/49384249051) | 3 | 0 | a1, a2 Test (iOS) no runner; a3 green |
 
-"No runner": cancelled after ~30–38 min with no step started (the macOS and
-`xcode-27` pools; eight such cancellations for eight runs, most when several
-runs queued at once). Every job that got a runner passed, except the one DNS
+"No runner": cancelled after 15–38 min with no step started (the macOS and
+`xcode-27` pools; eleven such cancellations over the eight runs, most when
+several runs queued at once). **Result: all 8 runs end with every job green;
+0 test failures in 8 × 11 jobs**, 1 infrastructure failure. Every job that got a runner passed, except the one DNS
 failure. Per job: Test (Linux) 8/8 green, Test (iOS) 8/8 green, Test (macOS)
-7/7 that got a runner green (soak-03's still waiting for one), Edge, Lint (Linux), Build (Linux), both Runtime sandbox jobs and
+8/8 green (one only on its fifth attempt), Edge, Lint (Linux), Build (Linux), both Runtime sandbox jobs and
 Scripts and workflows (with the new sleep check) 8/8 green.
 
 Local stress (above) is the rest of the evidence: every fix here has an
