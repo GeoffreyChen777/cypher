@@ -156,10 +156,12 @@ async fn chat_flap_keeps_entry_until_absence_is_sustained() {
         "one missing pass only marks the entry orphaned"
     );
 
+    // A chat on the checkout again before the grace runs out (a deleted
+    // chat stays deleted, so the flap comes back as another chat there).
     core.workspace
-        .create_chat("chat", Some("space"), None, None, None)
-        .expect("chat restored");
-    wait_for_chat(&core, "chat", true).await;
+        .create_chat("chat-2", Some("space"), None, None, None)
+        .expect("a chat on the checkout again");
+    wait_for_chat(&core, "chat-2", true).await;
     sync.reconcile_now().await;
     tokio::time::sleep(NO_RECAPTURE_WINDOW).await;
     let after = sync
