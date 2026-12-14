@@ -4,6 +4,213 @@ Branch `cypher/defaults-and-agy-provider` (from origin/main `3aef8c68`), two ses
 only. Step 1: permission control on by default. Step 2: Antigravity moves from Settings → Agents to a provider
 row in Settings → Providers (its own section).
 
+## Step 1 — Permission control on by default
+
+Owner, 2026-12-13: "Permissions 默认应该开。" A device that never saved the setting now runs with permission
+control **on**. An explicit `"enabled": false` (what Settings writes when the owner turns it off) stays off.
+
+### Why it was off, and does that still hold
+
+- 0.3.47 / Runtime 1.1.0.2 (`d593b715`, `8a9f6424`, 2026-10-12 00:15 +0100) shipped permission control
+  **always on**, with no switch.
+- About 12½ hours later, `248130be` "Put permission control behind a master switch, off by default" and
+  `7cc0bb03` "Runtime 1.1.0.3: permission control off by default" shipped as 0.3.48 (`c80c3b4b`,
+  `docs/releases/0.3.48.md`: "Permission control is now opt-in … agents use Pi's own tools as they did before
+  0.3.47: no sandboxed commands, no approval requests, and no scan of your home folder for sensitive files").
+- **Neither commit message nor the release note says why.** No conversation from that day is in my history
+  search (it goes back to mid-November). So the reason below is **inferred** from the next release, not
+  stated anywhere. `docs/releases/0.3.49.md` (Runtime 1.1.0.4) lists what 1.1.0.2 got wrong: "SSH, `git push`
+  with your keychain's credentials, `gh`, cloud CLIs, `launchctl` and other processes used to need several
+  approvals per command, **or failed outright below Full access**". Commands also went **offline** whenever
+  they could read a secret. Every chat also paid a **home-folder scan**. In other words, the first version
+  broke ordinary work, and turning it off by default was the same-day rollback while that got fixed.
+- **Does it still hold? No, not as stated.** Commands that need more than the sandbox now run outside it with
+  one approval (1.1.0.4), plus command rules, the inspect list and the reviewing model. A sandboxed command
+  keeps the network (0.3.49). Round 6 fixed DNS in the sandbox (the mDNSResponder socket) and the A1 and A2
+  sandbox P1s. **What remains of the old cost:** the home walk still exists (`policy/discover.ts`, round 6 A3).
+  Since round 6 the first compile waits at most 3 s, and a walk cut by its timeout is stored `partial`. On this
+  Mac mini the walk is still cut at 60 s, so a device with a large home gets a partial index at first. That is
+  bounded and not serious, so nothing is flagged at the top.
+
+### The rule, one place per side
+
+**Rule:** on unless the device's `permissions.json` is a JSON object whose `enabled` is the boolean `false`.
+These all mean on: no file, an unreadable or non-object file, a missing `enabled`, or `null`, `"false"`, `0`
+or `"yes"`. Before, only `true` was on.
+
+- **Runtime:** `pi-runtime/policy/config.ts` `permissionControlEnabled` → `controlEnabledIn(raw)`. All three
+  callers go through it: Pi's `extensions/cypher-permissions.ts`, `claude-driver/runtime.ts` and
+  `agy-driver/runtime.ts`.
+- **Engine:** `crates/engine/src/pi/permissions.rs` `control_enabled(root)` (used by `from_json`, so by `load`,
+  Settings and `AgyStatus.permissionControl`) and `control_enabled_on(paths)`.
+  - `PiPermissionSettings::default()` is now `enabled: true`, so a client that leaves the field out of
+    `SetPiPermissionSettings` also gets on.
+  - **Second reader fixed:** `crates/engine/src/bots/work.rs` `permission_control` read the file itself and
+    treated a missing or unreadable file as **off**. It now calls `control_enabled_on`. A failed blocking
+    task still fails closed (bots' tools don't run).
+- **iOS:** `apps/ios/Cypher/Models/PermissionSettings.swift` `enabled` read a missing wire field as off. It now
+  reads it as on (`?? true`); only a boolean `false` is off. The engine always sends the field, so this only
+  matters for consistency.
+- **Shared vector:** `protocol/vectors/permission-control-v1.json` has 14 cases, from "no file" to "an array is
+  not an object". The Runtime runs it in `extensions/cypher-permissions.test.mjs`. The engine runs it through
+  the file on disk with `load` and `control_enabled_on` (`the_master_switch_follows_the_shared_vectors`). A
+  row was added to `protocol/README.md`.
+- **Other readers checked:**
+  - These need no change: `crates/engine/src/rpc/antigravity.rs` `permission_control` (reads `load()`),
+    `crates/ui/src/settings/permissions.rs` (the snapshot), the Claude and agy drivers (`permissionControlEnabled`),
+    `policy/core.ts` `migrateRules` and `editUserConfig` (they keep `enabled` as written), and engine
+    `forget_rules` (only prunes rules).
+  - `scripts/dev-instance.sh` and `dev-engine.sh` seed no permissions file. `scripts/dev-demo.sh --permissions`
+    writes `"enabled": true` along with its demo rules; that is still valid, so it is kept.
+  - **No "turn permission control on" step existed in any script or current doc to remove.** It existed only
+    as a manual RPC step in past live-check reports (agy rounds, runtime-upgrade, claude-sdk-artifacts); those
+    are historical records and stay as written.
+- **Docs:** `docs/design/permission-control.md` (status line; the master-switch paragraph now gives the rule,
+  both functions, the vector and the history), `docs/design/agent-bots.md` §"The gate", `docs/design/runtimes.md`
+  (the step-4 note is marked "at the time"). Desktop Settings: only the module comment in
+  `crates/ui/src/settings/permissions.rs` said "off by default". The page's copy ("Permission control is off
+  …") is about the off state and is still right. No desktop UI test assumed off by default.
+
+### Upgrade behaviour for existing installs
+
+| The device's `permissions.json` | Before | After the new Runtime **and** desktop |
+| --- | --- | --- |
+| none (never opened Settings → Permissions) | off | **on** |
+| exists without `enabled` (hand-written, or rules only) | off | **on** |
+| `"enabled": true` | on | on |
+| `"enabled": false` (the owner turned it off at some point) | off | off |
+| not valid JSON | off | **on**, with Settings' existing "not valid JSON, so the defaults apply" warning |
+
+For a device that turns on:
+
+- **Pi and Claude chats** get the sandbox and the checks from their next run. The Runtime reads the switch when
+  Pi or the driver starts, so a chat already running keeps its old state until it restarts.
+- **Approvals are all `assisted`** (`DEFAULT_APPROVAL`) with no judge model configured. That means:
+  - **Pi** reviews on the chat's own model.
+  - **Claude** reviews on the configured judge model, else the chat's model.
+  - **Antigravity** never uses agy itself as a reviewer, and the engine sends no `judgeModel`. So with no
+    configured judge, every agy card says no reviewing model is set up and goes to the owner (round 6 A11,
+    `de1c84bd`; covered by `agy-driver/driver.test.mjs` "A11 …", which still passes).
+- **Antigravity chats now start without touching Settings.** Before, a fresh device refused them ("Antigravity
+  chats need Cypher's permission control …").
+- The first command of the first chat pays the home walk (≤ 3 s wait, then a partial index if the walk is cut).
+- **Workspace bots with *Work directly*** used to have their shell and file tools refused on an untouched
+  device ("Permission control is off on this device …"). Those tools now run, under permission control and
+  the taint rule. This is a real behaviour change for workspaces, and it follows from the owner's rule.
+- Where Landstrip can't sandbox (Linux without Landlock), nothing changes: control stands down and says so,
+  and agy refuses, exactly as before for a device that had turned it on.
+
+**Release order (open question below):** the two sides must ship together.
+
+- **Old engine + new Runtime:** an untouched device runs **enforced**, but its Settings says "off". Its agy Send
+  is dimmed ("needs permission control") although the driver would start, and its bots' tools stay refused.
+  This fails safe, but it is confusing.
+- **New engine + old Runtime:** Settings says "**on**" while the old Runtime enforces **nothing** for that
+  device, and agy is refused at start. This shows protection that isn't there.
+
+### Tests added or changed
+
+- Runtime `extensions/cypher-permissions.test.mjs`:
+  - "the master switch is on unless the user's file turns it off" (missing → on, no field → on, unreadable →
+    on, `false` → off, `true` → on).
+  - "the master switch follows the shared vectors".
+- Runtime staged `extensions/cypher-permissions.staged.test.mjs`:
+  - "on by default: with no permissions file a sensitive read still asks a human".
+  - "turned off: with `enabled: false` the extension registers nothing" (was "off by default: without the
+    switch …").
+- Runtime staged `agy-driver/driver.staged.test.mjs`:
+  - The chat-turn test now runs on a **fresh agent dir with no `permissions.json`**. This is the automated
+    "fresh-data agy chat starts" check: the real driver, the real permission library, fake agy, the bundled
+    gate and Cypher's MCP tools.
+  - New: "with permission control turned off (`enabled: false`) the chat is refused at start".
+- **Both staged tests were shown to catch the old rule.** With HEAD's `policy/config.ts` swapped into the stage,
+  "on by default …" and the fresh-agent-dir agy turn FAILED (`staged agy driver: on a fresh agent dir … ✖` after
+  22.8 s, waiting for `sessionStarted`). With this branch's file they pass. The stage was restored and checked
+  with `cmp`.
+- Engine lib `pi::permissions`:
+  - `a_missing_file_reads_as_the_extension_defaults` now asserts on, including `control_enabled_on`.
+  - `the_master_switch_round_trips` covers a non-boolean → on, the owner's `false` saved and read back as
+    off, then on again.
+  - New: `the_master_switch_follows_the_shared_vectors`.
+- Engine `it` `bots::work::working_directly_gets_local_roots_a_write_level_and_a_gate`: new step "no file: on"
+  (the gate answers `allow` with the file removed), beside the existing explicit `false` → refused.
+- iOS `PermissionTests.testTheMasterSwitchIsOnUnlessTurnedOff`.
+
+### Gates (`PI_MODEL` = `claude-opus-5-5`)
+
+The Rust and iOS gates ran on the shared worktree. At the time it also held step 2's then-uncommitted
+Antigravity-provider changes, which became `ade5269d` and `20244ff0`; the workspace clippy rerun was on clean
+HEAD `45b4746e`. Flags: `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`.
+
+| Gate | Result |
+| --- | --- |
+| pi-runtime `npm test` files (node 24.24.0, `--test-timeout=180000`, no install) | **854 pass / 0 fail / 0 skipped** |
+| Staged suites, all 20 `*.staged.test.mjs`, against this branch's stage (`target/dap/stage`, an APFS clone of agy-round-8's stage with this checkout's Runtime sources overlaid; package-lock identical; non-test files compared by `diff -rq`) | **74 pass / 0 fail / 0 skipped** over the 20 files (incl. `cypher-permissions` 19, `agy-driver/driver` 3, `agy-driver/bash` 4, `claude-driver/driver` 5) |
+| Engine lib (`-p cypher-engine --lib`) | **573 pass / 0 fail / 2 ignored** |
+| Engine `it` (outside the sandbox) | **453 pass / 0 fail / 5 ignored** |
+| `-p cypher-proto` | **221 pass / 0 fail** |
+| `-p cypher-ui --lib` | **1402 pass / 0 fail / 1 ignored** |
+| `cargo clippy --workspace --all-targets -D warnings` | first run **failed**, on step 2's then-uncommitted `crates/ui/src/pickers.rs:90` (`enum_variant_names`). Step 2 fixed it in `20244ff0`. Rerun at `45b4746e`: **pass** |
+| clippy `-p cypher-ui -p cypher --features cypher/dev-capture` | **pass** |
+| CI headless clippy (`--no-default-features`, the 14 headless crates, `--all-targets`) | **pass** |
+| CI headless test stage (same crates, `--features cypher-sync/mock-server`, outside the sandbox) | **65 test binaries: 1985 pass / 0 fail / 13 ignored** |
+| `cargo fmt --all --check` | **pass** |
+| iOS CypherTests on my own simulator (`8757FE88…`, iPhone 17 Pro, iOS 27.2; created, then deleted) | **953 tests, 6 skipped, 0 failures** (`TEST SUCCEEDED`), including `testTheMasterSwitchIsOnUnlessTurnedOff` |
+| `swift-format lint --strict` on the two changed Swift files | **pass**. This used Xcode 27.2, because 27.1 (`.xcode-version`) is not installed on this Mac, so `select-xcode.sh` can't select it. |
+| `python3 scripts/tests/check-doc-links.py` | **pass** |
+
+### Seen live vs only tested
+
+- **Seen live:** a private headless engine. It was a one-shot launchd job `dev.cypher.dap-perm-default` with
+  `ProcessType Interactive`, a **fresh** data dir `target/dap/live/engine`, and Runtime = this branch's stage. It
+  was stopped and unloaded afterwards. Nothing in settings was touched. Results:
+  - `GetPiPermissionSettings` returned `enabled: true`, status `installed: true, sandboxAvailable: true,
+    implementation: seatbelt`, every approval `assisted` and `judgeModel: ""`.
+  - `GetAntigravityStatus` returned `permissionControl: "on"` (agy 1.5.25, plugin connected).
+  - No `permissions.json` was written. "On" comes from the rule, not from seeding.
+- **Only tested, not seen live:**
+  - An agy chat actually starting on that fresh instance. That needs the owner's real agy sign-in and a UI
+    drive, and this brief didn't authorize using the account. The automated staged test (real driver, real
+    policy, fake agy, fresh agent dir) covers the start.
+  - Pi and Claude chats sandboxed on a fresh device.
+  - The agy card's "no reviewing model" wording (round 6 test `A11`).
+  - The desktop and iOS Settings pages showing the switch on. The page code reads the engine's `enabled`; I
+    looked at none of it on screen.
+
+### Where the brief was wrong
+
+- "**the reviewing model is 'assisted' with no judge configured → permission cards say no reviewing model is
+  set up**": true **only for Antigravity**. Pi and Claude chats with no judge model review on the chat's own
+  model, so their cards show a model's review, not "no reviewing model".
+- "**Remove any now-redundant 'turn permission control on' step in scripts/docs if present**": there was none in
+  any script or current doc. Only past live-check reports did it by RPC, and those are history.
+- "**Find WHY it was turned off**": the repo does not say why. The commit messages and release note state *what*
+  changed, not why. The reason given above is inferred from the next release's notes.
+- The brief lists `engine/proto defaults` and `serde #[serde(default)]` as places to check: proto has no
+  permission-control type; the engine struct's `#[serde(default)]` takes `Default`, now `enabled: true`.
+
+### Commits
+
+- `45b4746e` Permission control on by default (code, tests, vector, design docs).
+- This report section: the next commit on the branch.
+
+Left behind (git-ignored): `target/dap/` (the stage clone, logs, and the live instance's data dir and plist; the
+instance is unloaded) and `target/ios-unit-tests/` (DerivedData, about 1.2 GB; kept because step 2 may reuse
+that path).
+
+### Open questions for the owner
+
+1. **Release order.** Ship the Runtime and the desktop together (see above). My suggestion: publish the desktop
+   and Runtime in the same release and bump `minimumCypherVersion` to that desktop. Then no old engine runs the
+   new rule, and the only gap left is the few minutes between the two publishes. A version bump was out of
+   scope here.
+2. **Workspace bots' *Work directly*** now works on untouched devices (see above). Is that wanted, or should
+   bots keep needing an explicit on?
+3. **No release note was written**: the release-notes folder has had no next-release draft since 0.4.12.
+   Suggested line:
+   "Permission control is on by default. A device that never changed it turns on; if you turned it off, it
+   stays off."
+
 ## Step 2 — Antigravity as a provider
 
 Owner, 2026-12-13, on a fresh dev app: "antigravity 不应该是个 provider 么？" Antigravity moved from
