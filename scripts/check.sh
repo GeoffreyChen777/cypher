@@ -107,6 +107,7 @@ stage_edge() {
 
 stage_scripts() {
   run "$PYTHON" -m unittest discover -s scripts/ci -p 'test_*.py'
+  run "$PYTHON" scripts/ci/check-test-sleeps.py
   run "$PYTHON" scripts/ci/check-production-profile.py
   run "$PYTHON" scripts/tests/test-linux-cli.py
   run "$NODE" --test scripts/tests/test-landing.mjs
