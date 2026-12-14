@@ -274,9 +274,19 @@ re-measured.
   pi` 74, `--test claude` 20; cypher-engine `pi::permissions` 16, `rpc::memory` 1; `cypher`
   daemon 7; cypher-ui `slash_command` 11.
 - `python3 scripts/tests/check-doc-links.py`, `scripts/ci/check-crate-layers.py`: clean.
-- **Not run:** the engine `it` suite, and the staged Runtime suites (`*.staged.test.mjs`,
-  including the parity vector `policy-calls-v1.json` with one case edited by hand, and the new
-  agy runtime staged test). See the end of this file for whether they were run later.
+- Staged Runtime suites, outside the sandbox (approved), against a stage cloned from the
+  claude-sdk-artifacts-2 worktree (Runtime 1.10.0.1: the same lockfile and patches as main)
+  with this branch's `policy/`, `tools/`, `features/`, `claude-driver/` and extensions overlaid:
+  `tools/policy-calls` 4/4 (the parity vector, with its hand-edited case), `cypher-permissions`
+  19 pass + 1 skipped by design ("not required here": `CYPHER_REQUIRE_SANDBOX` unset),
+  `agy-driver/runtime` 3/3 (item 6's new test included), `claude-driver/driver` 5/5,
+  `claude-driver/artifacts` 2/2, `tools/pi-registrations` 2/2. Not a packaged Runtime
+  (`scripts/package-pi-runtime.sh` was not run); the other staged suites were not run.
+- Engine `it`, outside the sandbox (approved), filtered to the touched paths: `bots::memory` (15,
+  MemoryTool replies) and `bots::work::working_directly_gets_local_roots_a_write_level_and_a_gate`
+  (permissions.json): 16/16. The whole `it` suite was not run.
+- Not done: the AGENTS.md Dev App rebuild and restart. This step is commit only and unattended,
+  and no dev instance belongs to it.
 
 ## Facts in the brief that did not hold
 
