@@ -60,6 +60,25 @@ final class SideChatTests: XCTestCase {
         XCTAssertTrue(store.pendingSends.isEmpty, "the host's entry retires the echo")
     }
 
+    /// A side chat's send carries its attached paths in the request too, so
+    /// the host's harness inlines the images (the leftover audit found them
+    /// riding only as text, unlike a chat's send and the desktop's side chat).
+    func testASideChatSendCarriesItsAttachmentsForTheHarness() {
+        let parent = Chat(
+            id: "parent", deviceId: "d", title: nil, archived: false, cwd: "/w", branch: nil,
+            checkoutId: nil, config: nil, lastMessagePreview: nil, lastMessageAt: nil,
+            createdAt: 0, spaceId: nil, lastSeenAt: nil)
+        let paths = ["/w/.cypher/uploads/a.png", "/w/.cypher/uploads/b c.jpg"]
+        let prompt = withAttachments(text: "what is this?", paths: paths)
+        let request = SideChatStore.sendRequest(prompt: prompt, parent: parent)
+        XCTAssertEqual(request.attachments, paths)
+        XCTAssertEqual(request.prompt, prompt, "the refs trailer stays in the text")
+        XCTAssertEqual(request.cwd, "/w")
+        XCTAssertEqual(
+            SideChatStore.sendRequest(prompt: "no images", parent: parent).attachments, [],
+            "a plain send carries none")
+    }
+
     func testPromotedSideChatTitle() {
         XCTAssertEqual(
             SideChatStore.promotedTitle("  why does the veil fade twice on reopen here  "),
