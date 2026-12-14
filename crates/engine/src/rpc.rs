@@ -716,9 +716,11 @@ impl RpcService for EngineRpc {
         }
         self.refuse_during_login(method)?;
         // Handler futures are boxed: in debug builds each future awaited
-        // inline adds its whole size to this poll's frame, and the sum
-        // beneath the diff handlers overflowed a 2 MiB worker stack (see
-        // `checkout_file_diff_text_rpc_fits_the_default_worker_stack`).
+        // inline adds its whole size to this poll's frame. Boxing keeps them
+        // out of this future, not out of this frame (the future is built on
+        // the stack first), so large handler futures still cost stack here:
+        // `checkout_diff_rpcs_fit_in_half_a_worker_stack` keeps the diff
+        // handlers, the deepest, within half a worker stack.
         match method {
             methods::ENGINE_INFO => RpcReply::value(&self.engine_info),
             methods::ENGINE_READY => RpcReply::value(&serde_json::json!({ "ready": true })),

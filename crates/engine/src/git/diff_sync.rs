@@ -785,7 +785,15 @@ async fn capture_git(cwd: &Path, args: &[&str], max_bytes: usize) -> Result<Capt
         .take()
         .ok_or_else(|| EngineError::Other("git stdout unavailable".into()))?;
     let mut out: Vec<u8> = Vec::new();
-    let mut buf = [0u8; 64 * 1024];
+    // On the heap, not an array: a buffer held across `.await` is part of
+    // this future, and an inline 64 KiB one made it ~67 KB. Unoptimized
+    // builds give every await or `Box::pin` of a future a stack slot of its
+    // full size, so callers several layers up (`capture_diff_against`,
+    // `get_checkout_file_diff_text`, the RPC dispatcher) each held copies:
+    // the diff RPC used all but ~2.7 KB of a 2 MiB tokio worker stack, and
+    // a SIGCHLD from this git child arriving then had no room for its
+    // signal frame (docs/development/linux-it-sigsegv.md).
+    let mut buf = vec![0u8; 64 * 1024];
     let mut truncated = false;
     loop {
         let n = stdout
