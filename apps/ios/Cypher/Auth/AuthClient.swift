@@ -208,21 +208,29 @@ enum Keychain {
         private static let service = "ai.mvp-lab.cypher.ios"
     #endif
 
+    /// Writes `value` under `key`, replacing what is there. An update of the
+    /// existing item, or an add when there is none; an add that finds an item
+    /// another writer added since (`errSecDuplicateItem`) becomes an update.
+    /// Delete-then-add was two steps: two saves of one key at once (a token
+    /// refresh and a sign-in) could both delete, and the second add then
+    /// failed with `errSecDuplicateItem` (-25299), its value lost.
     @discardableResult
     static func save(_ value: String, key: String, thisDeviceOnly: Bool = false) -> OSStatus {
-        let data = Data(value.utf8)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: key,
         ]
-        SecItemDelete(query as CFDictionary)
-        var add = query
-        add[kSecValueData as String] = data
-        add[kSecAttrAccessible as String] =
-            thisDeviceOnly
-            ? kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly : kSecAttrAccessibleAfterFirstUnlock
-        return SecItemAdd(add as CFDictionary, nil)
+        let attributes: [String: Any] = [
+            kSecValueData as String: Data(value.utf8),
+            kSecAttrAccessible as String: thisDeviceOnly
+                ? kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly : kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        let updated = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        guard updated == errSecItemNotFound else { return updated }
+        let added = SecItemAdd(query.merging(attributes) { $1 } as CFDictionary, nil)
+        guard added == errSecDuplicateItem else { return added }
+        return SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
     }
 
     static func load(key: String) -> String? {
