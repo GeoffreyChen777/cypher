@@ -425,9 +425,15 @@ impl Bots {
             .then_some((next, Fields::Only(fields)))
         })?;
         match (wrote, fallback) {
-            (false, _) => tracing::info!(topic = %row.id, "close pass failed; the topic was settled meanwhile"),
-            (true, true) => tracing::info!(topic = %row.id, "close pass failed three times; fallback summary"),
-            (true, false) => tracing::info!(topic = %row.id, attempts, at = now, "close pass failed; retrying later"),
+            (false, _) => {
+                tracing::info!(topic = %row.id, "close pass failed; the topic was settled meanwhile")
+            }
+            (true, true) => {
+                tracing::info!(topic = %row.id, "close pass failed three times; fallback summary")
+            }
+            (true, false) => {
+                tracing::info!(topic = %row.id, attempts, at = now, "close pass failed; retrying later")
+            }
         }
         Ok(())
     }

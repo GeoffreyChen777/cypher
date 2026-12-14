@@ -30,10 +30,8 @@ mod sealing;
 
 pub use sealing::{NewRow, RowKeys, Sealer};
 
+pub use core::{FINAL_TOMBSTONE_KINDS, OpKind, RegistryRow, RowOp, apply_op, tombstone_is_final};
 pub(crate) use core::{HlcClock, row_to_seed_op};
-pub use core::{
-    FINAL_TOMBSTONE_KINDS, OpKind, RegistryRow, RowOp, apply_op, tombstone_is_final,
-};
 pub use rows::{DeletedDevice, DeletedSpace, WorkspaceState};
 
 /// A partial bot edit ([`RegistryDoc::update_bot`]): `None` leaves a field

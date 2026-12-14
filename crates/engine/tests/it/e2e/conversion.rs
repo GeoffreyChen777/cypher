@@ -644,11 +644,20 @@ async fn an_encryption_request_on_a_chat_this_device_lacks_is_refused() {
             serde_json::json!({ "op": op, "chatId": chat }),
         )
     };
-    assert!(b.core.workspace.chat(chat).unwrap().is_none(), "B lacks the row");
+    assert!(
+        b.core.workspace.chat(chat).unwrap().is_none(),
+        "B lacks the row"
+    );
     let encrypt = mutate("encryptChat").await;
-    assert!(encrypt.is_err(), "encryptChat on a missing row: {encrypt:?}");
+    assert!(
+        encrypt.is_err(),
+        "encryptChat on a missing row: {encrypt:?}"
+    );
     let cancel = mutate("cancelEncryptChat").await;
-    assert!(cancel.is_err(), "cancelEncryptChat on a missing row: {cancel:?}");
+    assert!(
+        cancel.is_err(),
+        "cancelEncryptChat on a missing row: {cancel:?}"
+    );
     assert!(!b.core.workspace.encrypt_requested(chat));
     wait_for(
         || b.core.workspace.chat(chat).unwrap().is_some(),
@@ -1061,7 +1070,11 @@ async fn an_encrypted_stores_archive_is_encrypted_too() {
         "no plaintext archive room",
     )
     .await;
-    wait_for(|| you_store(&b).archive_files == 1, "B sees the archive's row").await;
+    wait_for(
+        || you_store(&b).archive_files == 1,
+        "B sees the archive's row",
+    )
+    .await;
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     loop {
         let text = archive_text(&b).await;
@@ -1076,7 +1089,10 @@ async fn an_encrypted_stores_archive_is_encrypted_too() {
     }
     edge.backup_now();
     let found = edge.find("ARCHIVE-CANARY-44");
-    assert!(found.is_empty(), "the archive's note on the Edge in {found:?}");
+    assert!(
+        found.is_empty(),
+        "the archive's note on the Edge in {found:?}"
+    );
 }
 
 /// A plaintext store that already has an archive is converted whole: its

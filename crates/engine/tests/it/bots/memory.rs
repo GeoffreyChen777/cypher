@@ -1331,7 +1331,10 @@ async fn only_a_store_with_a_row_opens_its_room() {
         }),
     )
     .await;
-    assert!(rig.rows().iter().any(|row| row.scope == scope), "written: a row");
+    assert!(
+        rig.rows().iter().any(|row| row.scope == scope),
+        "written: a row"
+    );
     assert_eq!(unowned(&rig), Vec::<String>::new());
     let view = rig.view(&scope).await;
     assert!(

@@ -246,12 +246,13 @@ impl EngineRpc {
                         // The pi session file goes with the chat (on its
                         // host). Its run stops first: a live pi child would
                         // write the file back on its next append.
-                        let hosted_here = chat.is_some_and(|c| c.device_id == workspace.device_id());
+                        let hosted_here =
+                            chat.is_some_and(|c| c.device_id == workspace.device_id());
                         let child = chat.is_some_and(|c| c.parent_chat_id().is_some());
-                        if hosted_here || child {
-                            if let Err(err) = sessions.interrupt(&id).await {
-                                tracing::debug!(chat = %id, error = %err, "deleteChat interrupt skipped");
-                            }
+                        if (hosted_here || child)
+                            && let Err(err) = sessions.interrupt(&id).await
+                        {
+                            tracing::debug!(chat = %id, error = %err, "deleteChat interrupt skipped");
                         }
                         if child {
                             // The host-local channel entry (initial-run only)

@@ -2499,18 +2499,16 @@ fn shared_vectors_sealed_writes_without_a_key() {
         let kind = case["kind"].as_str().unwrap();
         let set: BTreeMap<String, Value> = serde_json::from_value(case["set"].clone()).unwrap();
         let (key_kind, key_id) = sealing::key_target(kind, "row-1", &set).expect(name);
-        let e2e: cypher_e2e::RowE2e = serde_json::from_value(
-            json!({ "v": 1, "state": case["rowState"], "keys": [] }),
-        )
-        .expect(name);
+        let e2e: cypher_e2e::RowE2e =
+            serde_json::from_value(json!({ "v": 1, "state": case["rowState"], "keys": [] }))
+                .expect(name);
         let key_row = sealing::KeyRow {
             kind: key_kind,
             id: key_id,
             e2e,
         };
         let out = sealing::seal_set(kind, "row-1", set.clone(), Some(&key_row), None);
-        let write: BTreeMap<String, Value> =
-            serde_json::from_value(case["write"].clone()).unwrap();
+        let write: BTreeMap<String, Value> = serde_json::from_value(case["write"].clone()).unwrap();
         assert_eq!(out.set, write, "{name}: written now");
         let held: Vec<String> = serde_json::from_value(case["held"].clone()).unwrap();
         assert_eq!(

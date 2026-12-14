@@ -669,7 +669,9 @@ async fn a_deleted_chat_and_its_descendants_stay_deleted_everywhere() {
         b.workspace.claim_chat(id, Some("/tmp")).unwrap();
     }
     // Something after them in B's queue: once A has it, B's claims landed.
-    b.workspace.rename_chat("bystander", "after the claims").unwrap();
+    b.workspace
+        .rename_chat("bystander", "after the claims")
+        .unwrap();
     wait_for(
         || {
             a.workspace
