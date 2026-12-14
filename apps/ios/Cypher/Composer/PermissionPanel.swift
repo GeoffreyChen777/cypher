@@ -271,6 +271,8 @@ struct PermissionPanel: View {
 
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var contentHeight: CGFloat = 240
+    /// The options' height, measured: what the panel leaves its content.
+    @State private var actionsHeight: CGFloat = 96
     @State private var answered = false
 
     var body: some View {
@@ -362,10 +364,15 @@ struct PermissionPanel: View {
                     }
             }
             .scrollBounceBehavior(.basedOnSize)
-            .frame(height: min(contentHeight, max(64, maximumHeight - 120 - CGFloat(question.options.count) * 50)))
+            .frame(height: min(contentHeight, max(64, maximumHeight - 50 - actionsHeight)))
             .accessibilityIdentifier("permission-content")
             Rectangle().fill(Theme.border).frame(height: 1)
             actions
+                .onGeometryChange(for: CGFloat.self) {
+                    $0.size.height
+                } action: {
+                    actionsHeight = $0
+                }
         }
         .background(Theme.sheetPanel, in: RoundedRectangle(cornerRadius: 24))
         .overlay(RoundedRectangle(cornerRadius: 24).strokeBorder(Theme.border, lineWidth: 1))
@@ -471,65 +478,25 @@ struct PermissionPanel: View {
         .accessibilityElement(children: .combine)
     }
 
+    /// The options as the formal card (Needs you) sets them: the refusals and
+    /// broader approvals as named round icon buttons, the narrowest approval
+    /// as the prominent capsule (`PermissionOptionRow`), so a request reads
+    /// the same wherever it is answered. A notice or why it can't be
+    /// answered sits under them, as in the card.
     private var actions: some View {
-        let roles = PermissionRequest.roles(question.options)
-        return VStack(spacing: 8) {
-            ForEach(Array(question.options.enumerated()), id: \.offset) { index, option in
-                optionButton(option, role: roles[index], index: index)
-            }
-            if let notice, canRespond {
-                Text(notice)
+        VStack(alignment: .leading, spacing: 8) {
+            PermissionOptionRow(options: question.options, enabled: canRespond && !answered, choose: choose)
+            if let note = footnote {
+                Text(note.text)
                     .font(Theme.sans(11))
-                    .foregroundStyle(Theme.danger)
+                    .foregroundStyle(note.color)
                     .lineLimit(2)
-            } else if !canRespond {
-                Text("Reconnect to answer")
-                    .font(Theme.sans(11))
-                    .foregroundStyle(Theme.textFaint)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
-    }
-
-    /// The narrowest approval filled, broader ones outlined, Deny quiet,
-    /// Deny and stop in red.
-    private func optionButton(_ option: String, role: PermissionRequest.OptionRole, index: Int) -> some View {
-        Button {
-            guard canRespond, !answered else { return }
-            answered = true
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            respond(requestId, [UserInputAnswer(questionId: question.id, labels: [option])])
-        } label: {
-            Text(option)
-                .font(Theme.sans(14, weight: role == .primary ? .semibold : .medium))
-                .foregroundStyle(foreground(role))
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .background(background(role), in: Capsule())
-                .overlay(Capsule().strokeBorder(role == .secondary ? Theme.borderStrong : .clear, lineWidth: 1))
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .disabled(!canRespond || answered)
-        .opacity(canRespond ? 1 : 0.45)
-        .accessibilityIdentifier("permission-option-\(index)")
-    }
-
-    private func foreground(_ role: PermissionRequest.OptionRole) -> Color {
-        switch role {
-        case .primary: return Theme.bg
-        case .secondary, .deny: return Theme.text
-        case .stop: return Theme.danger.opacity(0.9)
-        }
-    }
-
-    private func background(_ role: PermissionRequest.OptionRole) -> Color {
-        switch role {
-        case .primary: return Theme.text
-        case .secondary: return .clear
-        case .deny: return Theme.elementHover
-        case .stop: return .clear
-        }
+        .accessibilityIdentifier("permission-actions")
     }
 }
 
