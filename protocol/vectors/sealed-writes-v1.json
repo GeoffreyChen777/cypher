@@ -1,0 +1,71 @@
+{
+  "about": [
+    "A registry write to an encrypted row by a device that has no write key for it (docs/design/e2e-chats.md §6, docs/development/boot-recovery-sealer.md): what is written now, what waits for the key, and what is left out. The desktop's rule is `seal_set` in crates/doc/src/registry/sealing.rs (values wait in `RegistryDoc::held`, written sealed by `write_held` once a key opens); the phone's is `E2EFields.keylessWrite` with `RegistryDoc.held` / `writeHeld` in apps/ios/Cypher/Sync/RegistryCore.swift.",
+    "cases: {name, kind, rowState, set, write, held, dropped}. `rowState` is the `e2e.state` of the row that keys `kind` (`on`: switched, its text sealed; `converting`: not yet, written in plaintext). `set` is the write's fields. `write`: the fields that go out now. A cleared sealed field (`null`) is written with its `<field>Sealed` twin cleared too: a clear needs no key and a stale sealed value must not outlive it. `held`: sealed fields whose value waits for the key (written sealed once it opens, unless another device wrote the field since). `dropped`: sealed fields left out because the value is its own stand-in (what a read without the key gives; sealing it later would replace the real value). Nothing is ever written in plaintext into a sealed field of a switched row."
+  ],
+  "cases": [
+    {
+      "name": "a cleared sealed field is written, with its sealed twin cleared",
+      "kind": "chats",
+      "rowState": "on",
+      "set": {"title": null, "archived": true},
+      "write": {"title": null, "titleSealed": null, "archived": true},
+      "held": [],
+      "dropped": []
+    },
+    {
+      "name": "a value waits for the key; the write's plain fields go now",
+      "kind": "chats",
+      "rowState": "on",
+      "set": {"title": "Launch plan", "pinned": true},
+      "write": {"pinned": true},
+      "held": ["title"],
+      "dropped": []
+    },
+    {
+      "name": "a value that is its own stand-in is left out",
+      "kind": "chats",
+      "rowState": "on",
+      "set": {"title": "加密聊天"},
+      "write": {},
+      "held": [],
+      "dropped": ["title"]
+    },
+    {
+      "name": "a settled session's clears all land",
+      "kind": "sessions",
+      "rowState": "on",
+      "set": {"status": "idle", "progress": null, "notice": null, "subagents": null},
+      "write": {"status": "idle", "progress": null, "progressSealed": null, "notice": null, "noticeSealed": null, "subagents": null, "subagentsSealed": null},
+      "held": [],
+      "dropped": []
+    },
+    {
+      "name": "a new notice waits while the cleared progress lands",
+      "kind": "sessions",
+      "rowState": "on",
+      "set": {"notice": {"kind": "done", "text": "Finished the release notes"}, "progress": null},
+      "write": {"progress": null, "progressSealed": null},
+      "held": ["notice"],
+      "dropped": []
+    },
+    {
+      "name": "a row not switched yet is written as it is",
+      "kind": "chats",
+      "rowState": "converting",
+      "set": {"title": "Launch plan"},
+      "write": {"title": "Launch plan"},
+      "held": [],
+      "dropped": []
+    },
+    {
+      "name": "a write without a sealed field passes through",
+      "kind": "chats",
+      "rowState": "on",
+      "set": {"archived": true, "pinned": false},
+      "write": {"archived": true, "pinned": false},
+      "held": [],
+      "dropped": []
+    }
+  ]
+}

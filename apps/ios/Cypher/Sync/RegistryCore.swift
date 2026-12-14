@@ -396,6 +396,24 @@ final class RegistryDoc {
     /// stand-ins.
     var sealer: E2EKeyCache?
 
+    /// A row a sealed value waits on.
+    struct HeldRow: Hashable {
+        let kind: String
+        let id: String
+    }
+
+    /// A sealed field's value this device couldn't seal (no write key for
+    /// its row yet), and the field's clock on the row when it was held:
+    /// another device's newer write of the field wins over it.
+    struct HeldValue {
+        let value: JSONValue
+        let clock: Hlc?
+    }
+
+    /// Values waiting for a key ([`sealedForWrite`], written by
+    /// [`writeHeld`]). Not persisted, as on the desktop.
+    private(set) var held: [HeldRow: [String: HeldValue]] = [:]
+
     init(deviceId: String) {
         self.deviceId = deviceId
     }
@@ -695,26 +713,84 @@ extension RegistryDoc {
     }
 
     /// `set`, a write of `kind/id`, with its sealed fields sealed when the
-    /// key row is switched. Without a write key they are dropped from the
-    /// write: an encrypted row never gets plaintext in a sealed field from
-    /// this device.
+    /// key row is switched. Without a write key (no key ring yet, or none
+    /// for this row): a cleared field is written, a value waits in `held`
+    /// for the key, and a value that is its own stand-in is left out
+    /// (`E2EFields.keylessWrite`, protocol/vectors/sealed-writes-v1.json, the
+    /// desktop's rule). An encrypted row never gets plaintext in a sealed
+    /// field from this device.
     func sealedForWrite(kind: String, id: String, set: [String: JSONValue]) -> [String: JSONValue] {
         guard let rule = E2EFields.rule(kind), set.keys.contains(where: { rule.standIn($0) != nil }) else {
             return set
         }
+        let written = set.keys.filter { rule.standIn($0) != nil }
         var fields = rawOverlayRow(kind: kind, id: id)?.fields ?? [:]
         fields.merge(set) { $1 }
-        guard let key = keyRow(kind: kind, id: id, fields: fields), key.e2e.isOn else { return set }
-        guard let write = sealer?.keys(kind: key.kind, id: key.id, e2e: key.e2e).write,
-            let sealed = try? E2EFields.sealFields(kind: kind, rowId: id, fields: set.mapValues(\.any), key: write)
-        else {
-            let dropped = set.keys.filter { rule.standIn($0) != nil }.sorted()
-            roomLog.warning(
-                "e2e: no key for encrypted \(kind, privacy: .public) \(id, privacy: .public); not writing \(dropped, privacy: .public)"
-            )
-            return set.filter { rule.standIn($0.key) == nil }
+        guard let key = keyRow(kind: kind, id: id, fields: fields), key.e2e.isOn else {
+            noteHeld(kind: kind, id: id, written: written, values: [:])
+            return set
         }
-        return sealed.mapValues(JSONValue.init(any:))
+        if let write = sealer?.keys(kind: key.kind, id: key.id, e2e: key.e2e).write,
+            let sealed = try? E2EFields.sealFields(kind: kind, rowId: id, fields: set.mapValues(\.any), key: write)
+        {
+            noteHeld(kind: kind, id: id, written: written, values: [:])
+            return sealed.mapValues(JSONValue.init(any:))
+        }
+        let out = E2EFields.keylessWrite(kind: kind, fields: set.mapValues(\.any))
+        let values = out.held.mapValues(JSONValue.init(any:))
+        noteHeld(kind: kind, id: id, written: written, values: values)
+        if !values.isEmpty || !out.dropped.isEmpty {
+            roomLog.warning(
+                "e2e: no key for encrypted \(kind, privacy: .public) \(id, privacy: .public) yet; holding \(values.keys.sorted(), privacy: .public), leaving out \(out.dropped, privacy: .public)"
+            )
+        }
+        return out.write.mapValues(JSONValue.init(any:))
+    }
+
+    /// A write of `written` (sealed fields) to `kind/id` replaces what was
+    /// held for them; `values` is what of it waits for a key now.
+    private func noteHeld(kind: String, id: String, written: [String], values: [String: JSONValue]) {
+        let row = HeldRow(kind: kind, id: id)
+        guard !values.isEmpty || held[row] != nil else { return }
+        let raw = rawOverlayRow(kind: kind, id: id)
+        var entry = held[row] ?? [:]
+        for field in written { entry.removeValue(forKey: field) }
+        for (field, value) in values {
+            entry[field] = HeldValue(value: value, clock: raw.flatMap { Self.fieldClock($0, field) })
+        }
+        held[row] = entry.isEmpty ? nil : entry
+    }
+
+    /// A sealed field's clock on `row`: the newer of its plain and sealed
+    /// halves.
+    static func fieldClock(_ row: RegistryRow, _ field: String) -> Hlc? {
+        [row.clocks[field], row.clocks[E2EFields.sealedName(field)]].compactMap { $0 }.max()
+    }
+
+    /// Write, sealed, the values held for want of a key whose rows have one
+    /// now (the desktop's `RegistryDoc::write_held`). A held value another
+    /// device's write of the field replaced since is dropped, as is a row
+    /// that is gone; rows still without a key keep theirs. Returns how many
+    /// rows it wrote.
+    @discardableResult
+    func writeHeld() -> Int {
+        var writes: [(kind: String, id: String, op: RegistryOpType, set: [String: JSONValue])] = []
+        for (row, values) in held {
+            guard let raw = rawOverlayRow(kind: row.kind, id: row.id) else {
+                held[row] = nil
+                continue
+            }
+            let set = values.filter { Self.fieldClock(raw, $0.key) == $0.value.clock }.mapValues(\.value)
+            guard !set.isEmpty else {
+                held[row] = nil
+                continue
+            }
+            guard !lacksWriteKey(kind: row.kind, id: row.id) else { continue }
+            held[row] = nil
+            writes.append((row.kind, row.id, .update, set))
+        }
+        if !writes.isEmpty { write(writes) }
+        return writes.count
     }
 
     /// Whether a write of `kind/id` would lose its sealed fields: the row is

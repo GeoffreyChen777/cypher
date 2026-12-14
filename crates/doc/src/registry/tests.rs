@@ -2482,3 +2482,48 @@ mod sealed {
         assert_eq!(doc.reseal_due(), 0);
     }
 }
+
+/// `protocol/vectors/sealed-writes-v1.json`: a write to an encrypted row by
+/// a device without its write key. The phone runs the same file
+/// (`CypherTests/Sync/SealedWritesVectorTests.swift`).
+#[test]
+fn shared_vectors_sealed_writes_without_a_key() {
+    let v: Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/sealed-writes-v1.json"
+    ))
+    .unwrap();
+    let cases = v["cases"].as_array().unwrap();
+    assert!(!cases.is_empty());
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let kind = case["kind"].as_str().unwrap();
+        let set: BTreeMap<String, Value> = serde_json::from_value(case["set"].clone()).unwrap();
+        let (key_kind, key_id) = sealing::key_target(kind, "row-1", &set).expect(name);
+        let e2e: cypher_e2e::RowE2e = serde_json::from_value(
+            json!({ "v": 1, "state": case["rowState"], "keys": [] }),
+        )
+        .expect(name);
+        let key_row = sealing::KeyRow {
+            kind: key_kind,
+            id: key_id,
+            e2e,
+        };
+        let out = sealing::seal_set(kind, "row-1", set.clone(), Some(&key_row), None);
+        let write: BTreeMap<String, Value> =
+            serde_json::from_value(case["write"].clone()).unwrap();
+        assert_eq!(out.set, write, "{name}: written now");
+        let held: Vec<String> = serde_json::from_value(case["held"].clone()).unwrap();
+        assert_eq!(
+            out.held.keys().cloned().collect::<Vec<_>>(),
+            held,
+            "{name}: held"
+        );
+        let dropped: Vec<String> = serde_json::from_value(case["dropped"].clone()).unwrap();
+        let left_out: Vec<String> = set
+            .keys()
+            .filter(|f| !out.set.contains_key(*f) && !out.held.contains_key(*f))
+            .cloned()
+            .collect();
+        assert_eq!(left_out, dropped, "{name}: left out");
+    }
+}

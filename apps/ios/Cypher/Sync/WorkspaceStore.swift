@@ -83,9 +83,14 @@ final class WorkspaceStore: WorkspaceData {
     }
 
     /// §6.2: a title a shipped client renamed in plaintext is sealed again.
+    /// And what this phone wrote to an encrypted row before it had the key
+    /// (`RegistryDoc.held`) is written, sealed, now that it may have it.
     private func resealIfDue() {
-        guard doc.resealTitles() > 0 else { return }
-        roomLog.info("e2e: sealing a plaintext rename again")
+        let resealed = doc.resealTitles()
+        let held = doc.writeHeld()
+        guard resealed + held > 0 else { return }
+        if resealed > 0 { roomLog.info("e2e: sealing a plaintext rename again") }
+        if held > 0 { roomLog.info("e2e: values held for a key written, sealed") }
         afterLocalWrite()
     }
 
