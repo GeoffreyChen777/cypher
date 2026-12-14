@@ -1118,6 +1118,11 @@ fn sample_card() -> cypher_proto::PermissionCard {
     serde_json::from_value(row["permission"]["card"].clone()).unwrap()
 }
 
+/// The open question in `chat`, once it is fully written. `push_message`
+/// writes an entry as several Loro operations and readers on other threads
+/// can see it between them: an Input part whose question list is still
+/// empty (seen here under load: `questions[0]` out of bounds). A forwarded
+/// question always carries at least one.
 fn open_question(
     core: &EngineCore,
     chat: &str,
@@ -1129,7 +1134,7 @@ fn open_question(
                 questions,
                 resolved: false,
                 ..
-            } => Some((request_id.clone(), questions.clone())),
+            } if !questions.is_empty() => Some((request_id.clone(), questions.clone())),
             _ => None,
         })
     })
