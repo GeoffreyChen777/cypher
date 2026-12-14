@@ -50,7 +50,7 @@ function fixture(state: DurableObjectState) {
     return Response.json({ sent: true });
   }), (kind, id) => rows.get(`${kind}/${id}`), () => {});
   // One phone, and NO session target for the workspace's chat: no phone has
-  // opened the workspace yet (the desktop never reports it as on screen).
+  // opened the workspace yet, and no desktop has it in front.
   state.storage.sql.exec("INSERT INTO notify_kv(key,value) VALUES('recipients',?)",
     JSON.stringify([{ id: "b".repeat(64), lease: "lease", installationId: "phone", epoch: 1 }]));
   const clock = vi.spyOn(Date, "now").mockReturnValue(start);

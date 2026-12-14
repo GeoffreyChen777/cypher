@@ -1966,6 +1966,11 @@ fn a_bot_chat_opens_on_the_botboard_and_the_tabs_wait(cx: &mut gpui::TestAppCont
         Some("bob-chat"),
         "main follows the conversation in front"
     );
+    // So the window reports the workspace's chat as the one on screen, and
+    // the Edge holds that chat's phone pushes back while it is in front.
+    shell.read_with(cx, |shell, cx| {
+        assert_eq!(shell.viewed_chat(cx).as_deref(), Some("bob-chat"));
+    });
 
     // Any other session goes back to Projects mode, layout intact.
     shell.update(cx, |shell, cx| shell.open_chat("b".into(), cx));
