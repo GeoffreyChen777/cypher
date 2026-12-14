@@ -34,6 +34,7 @@ pub mod scratch;
 mod session_fork;
 mod session_migration;
 mod side_chat;
+pub mod slash_command;
 pub mod view;
 mod workspace;
 
