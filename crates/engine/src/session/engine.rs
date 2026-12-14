@@ -294,14 +294,17 @@ struct Inner {
 /// digest of a workspace chat's runs, a close pass's profile, and the chat
 /// grants a new topic starts with.
 pub trait TopicsHook: Send + Sync {
-    /// `/topic [first message]` in `chat_id`: the reply and its level.
+    /// `/topic [first message]` in `chat_id`: the reply, its level, and
+    /// whether a new topic was asked for. Nothing is registered yet: the
+    /// caller writes the owner's message and the reply into the chat, then
+    /// calls [`Self::topic_requested`], so the topic that closes holds both.
     fn topic_command(
         &self,
         chat_id: &str,
-        args: &str,
-        message_id: Option<&str>,
         running: bool,
-    ) -> (String, cypher_proto::NoticeLevel);
+    ) -> (String, cypher_proto::NoticeLevel, bool);
+    /// Register the new topic `topic_command` agreed to, and wake the host.
+    fn topic_requested(&self, chat_id: &str, args: &str, message_id: Option<&str>);
     /// The per-turn block ahead of a Run's prompt in `chat_id` (the message
     /// `message_id`), when it changed since the last one.
     fn turn_block(&self, chat_id: &str, message_id: Option<&str>) -> Option<String>;
