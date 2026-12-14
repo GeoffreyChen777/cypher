@@ -286,11 +286,13 @@ async fn queued_run_command_executes_end_to_end() {
     }
     assert_eq!(broadcast_count, mock_script().len());
 
-    // Final session status: Idle.
-    assert_eq!(
-        core.sessions.session_status(CHAT).map(|s| s.status),
-        Some(SessionStatus::Idle)
-    );
+    // Final session status: Idle. The entry settles before the run task
+    // ends and the session goes Idle, so wait for it rather than read it.
+    wait_for(
+        || core.sessions.session_status(CHAT).map(|s| s.status) == Some(SessionStatus::Idle),
+        "session settled",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -465,10 +467,12 @@ async fn interrupt_stamps_streaming_entry_aborted() {
     // Journal closed with a Done — nothing left to recover.
     let journal = RunJournal::open(dir.path().join("orgs/dev-org/dev-user/journals")).unwrap();
     assert!(journal.stale_sessions().unwrap().is_empty());
-    assert_eq!(
-        core.sessions.session_status(CHAT).map(|s| s.status),
-        Some(SessionStatus::Idle)
-    );
+    // The aborted stamp lands before the run task ends and the session goes Idle.
+    wait_for(
+        || core.sessions.session_status(CHAT).map(|s| s.status) == Some(SessionStatus::Idle),
+        "session settled",
+    )
+    .await;
 }
 #[tokio::test]
 async fn steer_with_no_live_run_falls_back_to_new_turn() {
@@ -1261,10 +1265,13 @@ async fn wrong_id_respond_is_rejected_and_correct_answer_still_resumes() {
         "answered turn to complete",
     )
     .await;
-    assert_eq!(
-        core.sessions.session_status(CHAT).map(|s| s.status),
-        Some(SessionStatus::Idle)
-    );
+    // The entry completes before the run task ends and the session goes Idle
+    // (seen as Working here on CI, 2026-12-14): wait for the settle.
+    wait_for(
+        || core.sessions.session_status(CHAT).map(|s| s.status) == Some(SessionStatus::Idle),
+        "session settled",
+    )
+    .await;
 }
 
 /// Resilience: interrupting a run that is BLOCKED on a question unparks the
