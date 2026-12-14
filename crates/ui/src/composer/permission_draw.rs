@@ -758,6 +758,15 @@ mod tests {
             assert_eq!(card.text.as_ref(), format!(".env{M} · in project"));
             assert_eq!(card.washes, vec![0..4]);
             assert_eq!(copied(&card), ".env · in project");
+            // A value that starts with code is set in by the box's padding,
+            // so its box starts at the value column's edge (no overhang);
+            // one that starts with prose is not set in.
+            assert_eq!(
+                card_washes(card.washes.clone(), &theme).lead_inset(),
+                crate::markdown::render::INLINE_CODE_PAD_X
+            );
+            let prose_first = runs(&title, theme.text, FontWeight::SEMIBOLD, false, &theme);
+            assert_eq!(card_washes(prose_first.washes, &theme).lead_inset(), 0.0);
 
             // Adjacent code and a mark share one box; the mark's tooltip
             // range follows the margins.

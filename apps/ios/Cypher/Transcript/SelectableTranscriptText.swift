@@ -148,6 +148,7 @@ enum TranscriptTextStyle {
         let full = NSRange(location: 0, length: result.length)
         result.addAttribute(.paragraphStyle, value: paragraph, range: full)
         applyMathParagraphs(result, in: full, base: paragraph)
+        InlineCodeBox.setInLeadingCode(result)
         return result
     }
 
