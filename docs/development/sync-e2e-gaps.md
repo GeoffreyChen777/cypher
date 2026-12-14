@@ -244,7 +244,8 @@ they are empty, so the orphan sweep deleting them loses nothing.
 | --- | --- |
 | `cargo fmt --all --check` | clean |
 | headless clippy (`scripts/check.sh lint` shape, `-D warnings`) | clean |
-| headless `cargo test` (`rust-test` stage shape, outside the sandbox) | 1994 passed, 3 failed, 13 ignored. Of the 3 (all in engine `it`): `chat_flap_…` and `failed_promotion_…` relied on reviving a chat (fixed in `21a09a80`, then pass); `sync::local_first::headless_sign_out_closes_joined_edge_rooms_and_stops_daemon` timed out ("headless IPC did not start") under the parallel run and passed alone. Not checked against main. `it`: 456 + 3 re-run = 459 pass, 5 ignored; engine lib 575; doc 164; proto 169 + vector tests |
+| headless `cargo test` (`rust-test` stage shape, outside the sandbox) | 1994 passed, 3 failed, 13 ignored. Of the 3 (all in engine `it`): `chat_flap_…` and `failed_promotion_…` relied on reviving a chat (fixed in `21a09a80`, then pass); `sync::local_first::headless_sign_out_closes_joined_edge_rooms_and_stops_daemon` timed out ("headless IPC did not start") under the parallel run and passed alone. Not checked against main. Engine lib 575; doc 164; proto 169 + vector tests |
+| engine `it` again on the final code (`21a09a80`, outside the sandbox) | 459 passed, 0 failed, 5 ignored |
 | Edge | `tsc` (both configs) clean; unit 460/460; workerd 140/140 |
 | iOS (Xcode 27.2 via `DEVELOPER_DIR`; CI pins 27.1) | focused classes 18/18; full `CypherTests` 966 run, 0 failures, 7 skipped |
 | `swift-format lint --strict` on the touched Swift files | clean (27.2) |
