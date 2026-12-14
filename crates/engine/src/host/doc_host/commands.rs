@@ -1076,6 +1076,17 @@ impl DocHost {
         Ok(())
     }
 
+    /// Test seam: one drain pass over `chat_id`'s commands, returning when it
+    /// is done. Called after a command is queued, it is the barrier a test
+    /// waits on before asserting the drain left that command alone (a pass
+    /// that began after the queue looked at it), not a span of time.
+    #[doc(hidden)]
+    pub async fn drain_now(&self, chat_id: &str) -> Result<(), EngineError> {
+        let handle = self.open(chat_id)?;
+        self.drain_commands(&handle).await;
+        Ok(())
+    }
+
     /// Drain pending commands (host-only): evaluate → mark processed BEFORE execute →
     /// execute → write the outcome as the sole outcome writer.
     pub async fn drain_commands(&self, handle: &Arc<ChatDocHandle>) {

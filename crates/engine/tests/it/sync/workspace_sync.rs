@@ -402,7 +402,8 @@ async fn non_host_engine_leaves_remote_chats_commands_alone() {
         .expect("create remote-hosted chat row");
     queue_run(&a, "chat-remote", "cmd-remote-1", "m-1");
 
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    // A drain pass after the queue: it must leave a chat it doesn't host alone.
+    a.doc_host.drain_now("chat-remote").await.unwrap();
     let handle = a.doc_host.open("chat-remote").expect("open chat");
     let commands = handle.doc().read_commands().expect("read commands");
     assert_eq!(commands.len(), 1);
