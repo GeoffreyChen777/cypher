@@ -980,6 +980,7 @@ of 12-14 too). It was a local full `CypherTests` run in another session
 | `bots::topics::owner_topic_command` (step 1's Linux rounds ×5, name only; not reproduced by stress here) | **product**: `topic_command` registered the owner's request and woke the topics host before the command path wrote the `/topic` message and its reply into the chat; a host that got there first closed and sealed the old topic without its own last two entries | `TopicsHook::topic_command` only decides; `topic_requested` registers the request after the message and reply are written | a pause injected between the decision and the writes: old order with 1.5 s (past the host's 500 ms debounce) 3/3 fail at `topics.rs:741`, the old topic holding only `["hello", "ok"]`; new order, same pause, 3/3 pass. Whole `it` 457/0, lib 577/0 | `6f618861` |
 | `bots::memory::sessions_share_their_projects_memory_and_start_with_it` (here: 1 of 12 loaded whole-binary runs, "No past conversations match "invoice_rounding"") | **product**: the search index's pass ran between the chat's creation and its first stored snapshot and recorded "no copy"; `find` never read such a chat, and only a chat row change or the 2-minute rescan wakes the next pass, so a new chat was unsearchable for up to two minutes | `find` reads "no copy" chats after the unindexed ones while the scan budget lasts | new case in `bots::tests::search_falls_back_to_scanning_unindexed_chats`: old `find` fails (`["indexed", "titled"]`), new passes; lib 577/0, `it` 457/0, `bots::memory` 3×5 0 | `a6a52552` |
 | `cypher-harness` `shell_env::unix::tests::falls_back_when_interactive_attempt_hangs` (here: 3 of 18 crate-wide parallel rounds, `unwrap()` on `None`) | wall-clock budget: one 400 ms budget per attempt meant to cut the hung interactive attempt short also bounded the healthy `-lc` fallback, which a loaded machine (spawning `sh` and `env`) took longer than; the product gives each attempt 5 s | the test uses the product's `ATTEMPT_TIMEOUT` and asserts what it means (the 60 s hang was not waited out); it takes ~5 s | harness lib 3×6 after, 0 (a lighter load than the rounds that showed it) | `c10de0f0` |
+| `subagents::child_bridge::a_parent_between_turns_still_gets_the_question` (here: 1 in 6 whole-binary runs beside the other crates; `index out of bounds` at `child_bridge.rs:1306`) | **torn local read**: `push_message` writes an entry as several Loro operations (entry map, fields, parts list, each part's nested lists) and commits at the end; Loro applies each at once, so a reader on another thread saw the forwarded Input part before its question list was filled | the test helper takes an open question once its questions are there (5 call sites). Product side open (below) | `child_bridge` 2×10 beside the whole binary 2×2 after, 0 | `76d7a4fc` |
 | pi-runtime `agy-driver/driver.test.mjs` "N2: an owner who does not answer within the plugin's hook timeout" (step 4, load ~120) | test raced two clocks: with a 2 s plugin timeout the driver withdraws at 1.8 s and denies at 1.9 s from the hook's connection, the fake agy killed the hook at 2 s from its spawn; a slow hook start ate the margin (production margins: 5 s and 10 s) | the fake agy no longer kills in this test (what it checks is Cypher's own withdraw and deny; the margins' order is `hookBudget`'s arithmetic, tested beside it) | 400 ms busy start injected into the hook process: with the kill 3/3 fail (`Cannot read properties of null (reading 'decision')`), without 3/3 pass; final 10/10, file 89/89 | `ee891407` |
 
 #### The delete_routine gaps (product)
@@ -1030,6 +1031,8 @@ needs a pause inside the routine host's pass).
 | files of the second F2-4 batch, 3 copies | 15 | 0 |
 | whole `it` binary, 3 copies (`4460fa6e`) | 12 | 1: `bots::memory::sessions_share_their_projects_memory…` (fixed, `a6a52552`) |
 | whole `it` binary, 3 copies (`a6a52552`) | 12 | 0 |
+| whole `it` binary 2 × 3 beside one copy of the other crates' binaries × 3 | 6 + 3 | 1: `child_bridge::a_parent_between_turns…` (`76d7a4fc`, product side open) |
+| `child_bridge` 2 × 10 beside the whole binary 2 × 2 (`76d7a4fc`) | 24 | 0 |
 | every other headless crate's test binaries (48: doc, sync, rpc, update, harness, net, e2e, …), 2 copies × 3 rounds, then 3 × 4 | 6 + 12 | 3, all `shell_env::…falls_back_when_interactive_attempt_hangs` (fixed, `c10de0f0`) |
 
 ### F2-4 and F2-7: sleeps and local waits
@@ -1162,7 +1165,7 @@ pi-runtime test.
 | `bots::work::approvals_gate_tainted_threads_and_others_sessions` | step 1 ×1 | 0/66 | probably fixed by F2-3 (`66be0926`): an earlier session (2026-11-28) traced it to the activity row read right after the approval row, the proxy F2-3 converted; which assert failed on the runner is not in its log |
 | `bots::work::however_a_plan_ends_its_open_steps_end_with_it` | step 1 ×1 | 0/66 | seen on runners, not reproduced locally |
 | `bots::work::plan_level::the_owner_changes_a_running_plans_level_in_every_session_at_once` | step 1 ×1 | 0/66 | seen on runners, not reproduced locally |
-| `subagents::child_bridge::a_parent_between_turns_still_gets_the_question` | step 1 ×2 | 0/66 | seen on runners, not reproduced locally (also 3× in October, see the census); a suspect removed: the module's thread-blocking waits (`57dd0b29`, below) |
+| `subagents::child_bridge::a_parent_between_turns_still_gets_the_question` | step 1 ×2 (also 3× in October) | 1 in 6 mixed whole-binary runs | reproduced: a torn read (below); the test waits for the written question, `76d7a4fc`; the product side is open |
 | `subagents::child_bridge::child_question_is_forwarded_to_the_parent_and_answered_there`, `…::a_question_forwarded_into_an_ended_parent_stays_asking`, `…::parent_delete_cascades_to_children` | step 1 ×1 each | 0/66 | seen on runners, not reproduced locally; same suspect removed (`57dd0b29`) |
 | `turns::lost_runs::a_graceful_stop_while_asking_settles_the_run`, `…::a_quit_cut_short_is_settled_on_boot_and_its_question_answered` | step 1 ×1 each | 0/66 | seen on runners, not reproduced locally |
 | `e2e::conversion::a_workspace_converts_as_a_unit_closed_topics_first` | step 1 ×1 | 0/66 | seen on runners, not reproduced locally |
@@ -1178,6 +1181,19 @@ messages.
 
 ### Still flaky, or not shown fixed
 
+- **Torn local reads of a chat doc (product, open).** Any reader of a
+  `SessionDoc` on another thread can see an entry half-written by
+  `push_message` (and, by the same shape, the other multi-operation writers
+  in `crates/doc/src/schema.rs`): Loro applies each operation to the shared
+  state at once and `commit()` comes after the last. `read_entries` skips
+  malformed entries (it was written for torn *imports*), but a well-formed
+  partial one — an Input part with no questions yet — passes. Remote
+  clients only see committed updates; engine-internal readers (questions,
+  history, the transcript watch) can see the torn state for the length of
+  one write. Fix to consider: one lock in `SessionDoc` that every
+  multi-operation write and every read takes, or entries built detached and
+  attached in one operation (if Loro applies that atomically). Evidence:
+  the `child_bridge` failure above.
 - `turns::custom_commands::a_custom_command_syncs_lists_and_runs_on_pi_and_claude`:
   1 of 6 whole-binary parallel runs ("timed out after 30 s waiting for the
   space on A": two engines over the mock registry server); 0 of 90 alone. Not
