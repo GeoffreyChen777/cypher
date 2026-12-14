@@ -837,15 +837,14 @@ const HALF_A_WORKER_STACK: usize = 1024 * 1024;
 
 /// The diff RPCs run git several futures deep on a tokio worker, and in an
 /// unoptimized build every future awaited or boxed on the way takes a stack
-/// slot of its full size. One 64 KiB read buffer held across an await once
-/// brought `GetCheckoutFileDiffText` to all but ~2.7 KB of a 2 MiB worker
-/// stack: when the SIGCHLD of the git child it was reading arrived there, the
-/// kernel had no room for the signal frame and killed the test binary with
-/// SIGSEGV, now and then, on Linux (docs/development/linux-it-sigsegv.md).
-/// On workers with half the default stack these calls must still finish, so
-/// every real worker keeps at least half its stack free on this path; a
-/// regression aborts the binary with "thread 'half-stack-worker' has
-/// overflowed its stack" on every run, not now and then.
+/// slot of its full size, so one large future (a buffer held across an await)
+/// is paid again in every caller. Near the end of a worker's stack, a signal
+/// landing there (git's SIGCHLD goes to the thread that spawned it) has no
+/// room for its frame and the kernel kills the process with SIGSEGV, now and
+/// then (docs/development/linux-it-sigsegv.md). On workers with half the
+/// default stack these calls must still finish, so a real worker keeps at
+/// least half of its stack free on this path; a regression aborts the binary
+/// with "thread 'half-stack-worker' has overflowed its stack" on every run.
 #[test]
 fn checkout_diff_rpcs_fit_in_half_a_worker_stack() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
