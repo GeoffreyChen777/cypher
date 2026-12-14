@@ -310,6 +310,20 @@ final class TopicsVectorTests: XCTestCase {
     /// Markdown as card text (`plainText`): the lines an open card shows
     /// and the paragraph an abstract, a decision and the owner's words are
     /// drawn as — bot_topics.rs `topic_plain_text` / `topic_plain_paragraph`.
+    /// What a topic shows in place of a summary it doesn't have yet
+    /// (`summaryNote`, desktop `summary_note_vectors`): the card model says
+    /// the same.
+    func testSummaryNote() throws {
+        let all = try cases("summaryNote")
+        XCTAssertGreaterThanOrEqual(all.count, 8)
+        for item in all {
+            let name = try XCTUnwrap(item["name"] as? String)
+            let segment = try decode(BotSegment.self, try XCTUnwrap(item["segment"]))
+            XCTAssertEqual(segment.summaryNote, item["expect"] as? String, name)
+            XCTAssertEqual(TopicCardModel(segment, decisions: []).summaryNote, item["expect"] as? String, name)
+        }
+    }
+
     func testPlainText() throws {
         let plain = try cases("plainText")
         for vector in plain {

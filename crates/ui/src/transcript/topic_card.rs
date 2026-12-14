@@ -163,6 +163,10 @@ pub struct TopicCard {
     pub count_line: Option<String>,
     /// Its close pass is queued or running.
     pub summarizing: bool,
+    /// What the card says in place of a summary it doesn't have yet:
+    /// "Summarizing…", or that the host will try again
+    /// ([`cypher_proto::topic_summary_note`]).
+    pub summary_note: Option<&'static str>,
     /// The summary is the engine's fallback: "Summarize again" is offered.
     pub fallback: bool,
     /// Its active decisions, oldest first — the whole list, which the
@@ -247,6 +251,7 @@ where
             segment.summary_state,
             SummaryState::Pending | SummaryState::Running
         ),
+        summary_note: cypher_proto::topic_summary_note(segment),
         fallback: segment.summary_state == SummaryState::Fallback,
         // One paragraph each, as plain text: a decision is a sentence, and
         // the words are quoted as a fragment, not as the message's layout.
@@ -377,6 +382,9 @@ pub enum TopicDigest {
     Failed(String),
 }
 
+/// Focuses where Tab goes after the last topic card (the composer).
+pub type TabOut = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
+
 /// A card's action focus handles, kept for the card's life so Tab order and
 /// focus survive the actions coming and going.
 pub(super) struct CardActionFocus {
@@ -417,6 +425,10 @@ pub(super) struct TopicUi {
     /// A search hit or a decision's link to land on once its entry's rows
     /// exist: the entry id and the words to highlight.
     pub(super) reveal: Option<(String, Option<String>)>,
+    /// Where Tab goes after the last card's last stop (the chat's composer,
+    /// set by the shell): without it the window's tab order wrapped back to
+    /// the first card, and the keyboard never left the history.
+    tab_out: Option<TabOut>,
     /// A legacy range: only entries from `from` to `to` (ids, inclusive).
     pub(super) range: Option<(String, String)>,
 }
@@ -597,6 +609,55 @@ impl Transcript {
         self.sync(cx);
     }
 
+    /// Where Tab goes after the last topic card's last stop: the chat's
+    /// composer, which the shell hands over when it builds the tile.
+    pub fn set_tab_out(&mut self, tab_out: TabOut) {
+        self.topics.tab_out = Some(tab_out);
+    }
+
+    /// The cards' tab stops, in the order Tab walks them: each card in row
+    /// order, then the actions it shows.
+    fn card_stops(&self) -> Vec<gpui::FocusHandle> {
+        let mut stops = Vec::new();
+        for row in &self.rows {
+            let RowKind::Topic(lead) = &row.kind else {
+                continue;
+            };
+            let TopicLead::Card(card) = lead.as_ref() else {
+                continue;
+            };
+            stops.extend(self.topics.focus.get(&card.segment_id).cloned());
+            if let Some(actions) = self.topics.action_focus.get(&card.segment_id) {
+                stops.extend(actions.shown().cloned());
+            }
+        }
+        stops
+    }
+
+    /// Tab moved focus from one card stop back to an earlier one (or the
+    /// same): the window's order wrapped past the last card. Go on to where
+    /// the chat continues instead (the composer), so the keyboard is never
+    /// trapped among the cards.
+    fn leave_cards_forward(
+        &mut self,
+        before: Option<gpui::FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let stops = self.card_stops();
+        let at = |handle: Option<&gpui::FocusHandle>| {
+            handle.and_then(|handle| stops.iter().position(|stop| stop == handle))
+        };
+        let (Some(from), Some(to)) = (at(before.as_ref()), at(window.focused(cx).as_ref())) else {
+            return;
+        };
+        if to <= from
+            && let Some(tab_out) = self.topics.tab_out.clone()
+        {
+            tab_out(window, cx);
+        }
+    }
+
     /// Tab and Shift-Tab, pressed while focus is in the chat history: the
     /// window's next (previous) tab stop, so the keyboard walks a topic card,
     /// then its actions, then the next card. With a modifier other than
@@ -623,7 +684,9 @@ impl Transcript {
             window.focus_prev(cx);
             self.reach_back_into_card(before, window, cx);
         } else {
+            let before = window.focused(cx);
             window.focus_next(cx);
+            self.leave_cards_forward(before, window, cx);
         }
         cx.stop_propagation();
     }
@@ -832,14 +895,13 @@ impl Transcript {
                         .into_any_element()
                 })
             }
-            (None, true) => Some(
+            (None, _) => card.summary_note.map(|note| {
                 div()
                     .text_size(px(ABSTRACT_FONT_PX))
                     .text_color(theme.text_faint)
-                    .child("Summarizing…")
-                    .into_any_element(),
-            ),
-            (None, false) => None,
+                    .child(note)
+                    .into_any_element()
+            }),
         };
         let link = |key: String, label: String, theme: &Theme| {
             let key: SharedString = key.into();
@@ -1398,9 +1460,23 @@ mod tests {
         // The day is the card's date: the detail line carries the times.
         assert_eq!(card.detail, "120 messages · 08:00–22:00");
         assert!(card.summarizing && !card.fallback);
+        assert_eq!(card.summary_note, Some(cypher_proto::TOPIC_SUMMARIZING));
         assert_eq!(card.summary, None);
         assert_eq!(card.resting_abstract(TOPIC_ABSTRACT_COLS), None);
         assert!(card.decisions.is_empty());
+        // A pass that failed, waiting for the next attempt: the card says the
+        // host will try again instead of "Summarizing…" all that time.
+        let mut waiting = row.clone();
+        waiting.summary_state = SummaryState::Pending;
+        waiting.pass = Some(cypher_proto::TopicPass {
+            chat_id: String::new(),
+            at: 1_764_281_000_000,
+            attempts: 1,
+        });
+        assert_eq!(
+            topic_card(&waiting, &[], NOW, &Utc).summary_note,
+            Some(cypher_proto::TOPIC_SUMMARY_RETRYING)
+        );
         // A summary the engine fell back to, and two decisions of the
         // owner's: the card carries both decisions and their words, and the
         // count reaches the detail line.
@@ -2013,6 +2089,33 @@ mod tests {
                 rig.visual.simulate_keystrokes("shift-tab");
                 rig.frames(2);
             }
+            // Tab past the last card's last action moves on to where the
+            // chat goes on (the shell's composer; here a stand-in), instead
+            // of wrapping back to the first card.
+            let out = rig.visual.update(|_, cx| cx.focus_handle());
+            rig.transcript.update(&mut rig.visual, |t, _| {
+                let out = out.clone();
+                t.set_tab_out(std::rc::Rc::new(move |window, cx| window.focus(&out, cx)));
+            });
+            if actions == 2 {
+                // On to Summarize again, the card's last stop.
+                rig.visual.simulate_keystrokes("tab");
+                rig.frames(2);
+            }
+            rig.visual.simulate_keystrokes("tab");
+            rig.frames(2);
+            let moved_on = rig
+                .visual
+                .update(|window, cx| out.is_focused(window) && !card.contains_focused(window, cx));
+            assert!(
+                moved_on,
+                "{actions} action(s): Tab after the last card moves on"
+            );
+            // Back on the card, and Tab to Open again.
+            rig.visual.update(|window, cx| window.focus(&card, cx));
+            rig.frames(2);
+            rig.visual.simulate_keystrokes("tab");
+            rig.frames(2);
             // Shift-Tab: back on the card.
             rig.visual.simulate_keystrokes("shift-tab");
             rig.frames(2);

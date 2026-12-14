@@ -146,6 +146,27 @@ pub(in crate::shell) fn group_hits(
 /// `matches` (`[start, len]` in UTF-16 units of `text`) as byte ranges of
 /// `text`, clipped to it and to character boundaries; empty or
 /// out-of-range spans are dropped.
+/// What a hit's chat highlights once it opens there: every word the hit
+/// matched (each distinct one, case aside, in the order they come), as one
+/// find query that matches any of them ([`crate::markdown::find::ANY_OF`]).
+/// `None` when it matched nothing it can show.
+pub(in crate::shell) fn reveal_words(excerpt: &str, spans: &[Range<usize>]) -> Option<String> {
+    let mut words: Vec<&str> = Vec::new();
+    for span in spans {
+        let Some(word) = excerpt.get(span.clone()).map(str::trim) else {
+            continue;
+        };
+        if !word.is_empty()
+            && !words
+                .iter()
+                .any(|w| w.to_lowercase() == word.to_lowercase())
+        {
+            words.push(word);
+        }
+    }
+    (!words.is_empty()).then(|| words.join(&crate::markdown::find::ANY_OF.to_string()))
+}
+
 pub(in crate::shell) fn utf16_spans(text: &str, matches: &[[usize; 2]]) -> Vec<Range<usize>> {
     // UTF-16 offset → byte offset, at every char boundary.
     let mut bounds: Vec<(usize, usize)> = Vec::with_capacity(text.len() + 1);
@@ -493,9 +514,7 @@ impl Shell {
         let mut column = div().flex().flex_col().gap(px(2.0)).child(head);
         for (ix, hit) in group.hits.iter().enumerate() {
             let spans = utf16_spans(&hit.excerpt, &hit.matches);
-            let words = spans
-                .first()
-                .map(|span| hit.excerpt[span.clone()].to_string());
+            let words = reveal_words(&hit.excerpt, &spans);
             let strong = gpui::HighlightStyle {
                 color: Some(theme.text),
                 font_weight: Some(gpui::FontWeight::SEMIBOLD),
@@ -636,6 +655,30 @@ mod tests {
         assert!(utf16_spans("ab", &[[5, 2], [0, 0]]).is_empty());
         assert!(utf16_spans("\u{2000B}x", &[[1, 1]]).is_empty());
         assert_eq!(utf16_spans("abcdef", &[[0, 3], [2, 2]]), vec![0..4]);
+    }
+
+    /// A hit opens its chat with EVERY word it matched highlighted (it was
+    /// only the first): each distinct word once, in order, as one query that
+    /// matches any of them, which the transcript's find counts and paints.
+    #[test]
+    fn a_hit_highlights_every_word_it_matched() {
+        let excerpt = "Merge the release branch, then release notes on the Branch.";
+        let matches = [[6, 3], [10, 7], [18, 6], [31, 7], [52, 6]];
+        let spans = utf16_spans(excerpt, &matches);
+        let words = reveal_words(excerpt, &spans).unwrap();
+        assert_eq!(words, "the\nrelease\nbranch");
+        let found: Vec<&str> = crate::markdown::find::match_ranges(excerpt, &words)
+            .into_iter()
+            .map(|r| &excerpt[r])
+            .collect();
+        assert_eq!(
+            found,
+            // Substrings, as any find: "then" holds "the".
+            [
+                "the", "release", "branch", "the", "release", "the", "Branch"
+            ]
+        );
+        assert_eq!(reveal_words(excerpt, &[]), None);
     }
 
     /// Every search hit of the vector opens where it says.

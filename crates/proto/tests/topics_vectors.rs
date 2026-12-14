@@ -664,3 +664,21 @@ fn shipped_decoders_read_every_new_shape() {
     assert_eq!(old_pass.topic, None);
     assert!(wire(&old_pass).get("topic").is_none());
 }
+
+/// What a topic shows in place of a summary it doesn't have yet: the vector's
+/// `summaryNote` (the iOS twin passes the same cases).
+#[test]
+fn summary_note_vectors() {
+    let all = cases("summaryNote");
+    assert!(all.len() >= 8);
+    for case in all {
+        let name = case["name"].as_str().unwrap();
+        let segment: BotSegment = serde_json::from_value(case["segment"].clone())
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(
+            cypher_proto::topic_summary_note(&segment),
+            case["expect"].as_str(),
+            "{name}"
+        );
+    }
+}

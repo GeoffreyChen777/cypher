@@ -53,9 +53,41 @@ pub fn count_matches(haystack: &str, needle: &str) -> usize {
     count
 }
 
+/// Separates the words of a query that matches ANY of them: a workspace
+/// history hit opens its chat with every word it matched highlighted
+/// (`shell::bots::history::reveal_words`). A find bar's own field is one
+/// line, so a query typed there never holds one and stays a phrase.
+pub const ANY_OF: char = '\n';
+
 /// The one scanner both entry points share, so a count and a highlight can
 /// never disagree about what matched.
 fn scan(haystack: &str, needle: &str, mut found: impl FnMut(Range<usize>)) {
+    if needle.contains(ANY_OF) {
+        // Any of the words: at each place the longest that matches there.
+        let mut words: Vec<Vec<char>> = needle
+            .split(ANY_OF)
+            .map(fold)
+            .filter(|word| !word.is_empty())
+            .collect();
+        words.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        words.dedup();
+        if words.is_empty() {
+            return;
+        }
+        let mut at = 0;
+        while at < haystack.len() {
+            match words.iter().find_map(|word| match_at(haystack, at, word)) {
+                Some(end) => {
+                    found(at..end);
+                    at = end;
+                }
+                None => {
+                    at += haystack[at..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+        }
+        return;
+    }
     let folded = fold(needle);
     if folded.is_empty() {
         return;
@@ -217,6 +249,25 @@ pub fn element_matches(scope: SelectionScope, row: &str, text: &str) -> Vec<(Ran
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A query of several words joined by [`ANY_OF`] matches each of them,
+    /// the longest at any one place, and counts what it highlights.
+    #[test]
+    fn any_of_several_words_matches_each() {
+        let text = "Merge the Release branch; release notes follow the branch.";
+        let ranges = match_ranges(text, "release\nbranch");
+        let words: Vec<&str> = ranges.iter().map(|r| &text[r.clone()]).collect();
+        assert_eq!(words, ["Release", "branch", "release", "branch"]);
+        assert_eq!(count_matches(text, "release\nbranch"), 4);
+        // The longest word wins where several start at once.
+        let longest = match_ranges("released", "release\nrel");
+        assert_eq!((longest.len(), longest.first()), (1, Some(&(0..7))));
+        // Empty words are nothing; a lone word is the plain query.
+        assert!(match_ranges("abc", "\n\n").is_empty());
+        assert_eq!(match_ranges("a b a", "a\n"), match_ranges("a b a", "a"));
+        // Non-ASCII words fold as the plain query does.
+        assert_eq!(match_ranges("Straße und STRASSE", "straße\nund").len(), 2);
+    }
 
     #[test]
     fn matches_are_case_insensitive_and_non_overlapping() {
