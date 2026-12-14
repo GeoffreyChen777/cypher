@@ -268,6 +268,17 @@ struct AntigravityProviderRow: View {
                 ProviderStateMark(state: status.rowStatus.state, label: status.rowStatus.label)
             }
             Text(status.rowDetail).font(.subheadline).foregroundStyle(.secondary)
+            // Why its chats can't start here, as the desktop's row says it
+            // (rows.rs `antigravity_group`); its detail opens Permissions.
+            if status.enabled, status.installed,
+                let line = HarnessCatalog.antigravityControlNote(status.permissionControl)
+            {
+                Label(line, systemImage: "exclamationmark.triangle")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.warning)
+                    .padding(.top, 2)
+                    .accessibilityIdentifier("providers-antigravity-control")
+            }
         }
         .accessibilityElement(children: .combine)
     }
