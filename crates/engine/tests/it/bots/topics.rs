@@ -1252,7 +1252,16 @@ async fn a_blocked_goal_in_a_plan_session_needs_the_owner() {
     )
     .await;
     rig.say(&bot.chat_id, "what waits on me?").await;
-    let prompt = rig.seen_in(&bot.chat_id).last().unwrap().prompt.clone();
+    // The owner's own turn: the host may post a plan notice into the bot
+    // chat as a turn of its own before or after it (the fixture's running
+    // plan has no thread yet, so the host starts and settles one).
+    let prompt = rig
+        .seen_in(&bot.chat_id)
+        .into_iter()
+        .rev()
+        .find(|seen| seen.prompt.ends_with("what waits on me?"))
+        .expect("the owner's turn")
+        .prompt;
     assert!(
         prompt.contains("Needs you (1): a plan session's goal is blocked (in \"Import the CSVs\")"),
         "{prompt}"

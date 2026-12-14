@@ -859,15 +859,23 @@ async fn a_goal_survives_an_engine_restart() {
             rig.core.shutdown().await;
         }
         let rig = rig_at(&data, Arc::new(Mutex::new(vec![Act::Complete])));
-        // The cut-off turn was not a stop: the goal is active, its continuation
-        // pending until boot recovery has settled.
+        // The cut-off turn was not a stop: the goal is active with its
+        // continuation pending, or (the new engine's boot recovery runs at
+        // once, and this harness completes the turn it gets) already
+        // complete — never paused or stopped. Which of the two this read
+        // sees is a race the product does not order, and the asserts below
+        // prove the continuation ran.
         let goal = rig.goal("restart").unwrap();
-        assert_eq!(goal.status, "active", "a shutdown is not a stop");
-        assert!(
-            goal.pending
-                .as_deref()
-                .is_some_and(|p| p.starts_with("continue:"))
-        );
+        match goal.status.as_str() {
+            "active" => assert!(
+                goal.pending
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with("continue:")),
+                "an active goal after a shutdown has its continuation pending: {goal:?}"
+            ),
+            "complete" => {}
+            other => panic!("a shutdown is not a stop: the goal is {other}"),
+        }
         let goal = rig
             .wait_goal("restart", "complete after the restart", |g| {
                 g.status == "complete"

@@ -319,11 +319,15 @@ impl Rig {
             serde_json::json!({ "op": "resolveBotPlan", "workId": work_id, "approve": true }),
         )
         .await;
-        wait_for_some("the orchestration thread", || {
+        // The host marks the work Running (with its thread id) before it
+        // writes the thread's chat row, so a crash in between is repaired
+        // on the next pass: wait for the row the callers read.
+        wait_for_some("the orchestration thread and its chat row", || {
             let work = self.work(work_id);
             (work.state == WorkState::Running)
                 .then_some(work.thread_chat_id)
                 .flatten()
+                .filter(|id| self.core.workspace.chat(id).ok().flatten().is_some())
         })
         .await
     }
