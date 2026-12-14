@@ -416,6 +416,15 @@ async function connectFromEnv(env: NodeJS.ProcessEnv): Promise<EngineClient> {
   return await loaded.connectEngine({ socketPath: env.CYPHER_ENGINE_SOCKET });
 }
 
+/** How long a recovered run's timeout waits for the engine to take the child's interrupt. */
+const RECOVERED_INTERRUPT_TIMEOUT_MS = 10_000;
+
+/** A recovered run stopped at its recorded time limit: what subagent-host.ts returns on a timeout. */
+function recoveredTimeout(state: PersistedTaskState): RunOutcome {
+  const limitMs = state.timeoutAt === undefined ? 0 : state.timeoutAt - state.startedAt;
+  return { messages: [], exitCode: 124, stopReason: "error", errorMessage: `Subagent timed out after ${Math.round(limitMs / 1000)}s`, stderr: "" };
+}
+
 /**
  * A child chat's first run, watched again from its journal: the result as `subagent-host.ts`
  * makes it of the terminal event. `undefined`: the stream ended without one (watched again next
@@ -899,17 +908,32 @@ export function subagents(deps: SubagentDeps): Subagents {
       board.start({ runId: state.runId, agent: state.agent, task: state.task, mode: "async", startedAt: state.startedAt });
       board.linkChild(state.runId, state.childChatId);
       live.set(state.runId, { runId: state.runId, address: state.address, agent: state.agent, task: state.task, startedAt: state.startedAt, updatedAt: owned.updatedAt });
+      // The run's time limit outlives the process that started it: watched
+      // again, the child is stopped at the recorded `timeoutAt`, as the first
+      // process would have stopped it (subagent-host.ts's timeout).
+      const timeout = new AbortController();
+      const timer =
+        state.timeoutAt === undefined ? undefined : setTimeout(() => timeout.abort(), Math.max(0, state.timeoutAt - Date.now()));
+      timer?.unref?.();
       work.push(
         (async () => {
           let client: EngineClient | undefined;
           try {
             client = await connect();
-            const result = await watchChild(client, state.childChatId!);
+            const result = await watchChild(client, state.childChatId!, timeout.signal);
+            if (!result && timeout.signal.aborted) {
+              await client
+                .call("QueueCommand", { chatId: state.childChatId, command: { kind: "interrupt" } }, { timeoutMs: RECOVERED_INTERRUPT_TIMEOUT_MS })
+                .catch(() => {});
+              if (token === generation) settle(owned, recoveredTimeout(state));
+              return;
+            }
             // Not seen to finish: left as it is, watched again by the next process.
             if (result && token === generation) settle(owned, result);
           } catch (error) {
             process.stderr.write(`subagent: background run ${state.runId.slice(0, 8)} could not be watched again: ${errorText(error)}\n`);
           } finally {
+            if (timer) clearTimeout(timer);
             client?.close();
             live.delete(state.runId);
             board.settleIfLive(state.runId, "done");
