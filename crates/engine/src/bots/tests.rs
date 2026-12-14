@@ -786,6 +786,8 @@ fn search_falls_back_to_scanning_unindexed_chats() {
         Ok(match id {
             "fresh" => Some(transcript(&["no match", "invoice export broke"])),
             "titled" => Some(transcript(&["unrelated"])),
+            // The index found no copy, and there still is none.
+            "uncopied" => None,
             other => panic!("{other} is indexed and must not be scanned"),
         })
     };
@@ -799,6 +801,27 @@ fn search_falls_back_to_scanning_unindexed_chats() {
     assert_eq!(found.hits[0].1, ["#4 agent: the invoice job is green"]);
     assert_eq!(found.hits[1].1, ["#1 agent: invoice export broke"]);
     assert_eq!((found.unstored, found.not_searched), (1, 0));
+
+    // A chat the index's last pass found no copy of has one now (its first
+    // snapshot was still unsaved then): it is read, and its words found
+    // before the next pass (bots::memory's search_history flake, 2026-12-14).
+    let found = find(
+        &candidates,
+        &words("invoice"),
+        true,
+        20,
+        lookup,
+        |id: &str| {
+            Ok(match id {
+                "uncopied" => Some(transcript(&["the invoice_rounding test"])),
+                "fresh" | "titled" => Some(transcript(&["unrelated"])),
+                other => panic!("{other} is indexed and must not be scanned"),
+            })
+        },
+    );
+    let order: Vec<&str> = found.hits.iter().map(|(c, _)| c.id.as_str()).collect();
+    assert_eq!(order, ["indexed", "uncopied", "titled"]);
+    assert_eq!((found.unstored, found.not_searched), (0, 0));
 
     // With no index every chat is scanned, up to the bound.
     let many: Vec<Chat> = (0..SEARCH_SCAN_MAX + 2)
