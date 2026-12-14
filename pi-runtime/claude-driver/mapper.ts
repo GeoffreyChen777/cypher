@@ -83,12 +83,78 @@ function withoutPermissionNotes(output: string): string {
   return at < 0 ? output : output.slice(0, at).trimEnd();
 }
 
+/** `text` cut to `max` characters with an ellipsis. */
+function clip(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+type SystemRow = { quiet: string } | { notice: (message: Json) => { level: "info" | "warning"; text: string } | undefined };
+
+/** A refusal's category, when Claude Code names one (`api_refusal_category`: open string, display only). */
+const category = (message: Json) => (typeof message.api_refusal_category === "string" && message.api_refusal_category ? ` (${clip(message.api_refusal_category, 40)})` : "");
+
+/**
+ * What each Claude Code `system` message becomes besides `init` and `compact_boundary` (data, permission-runtime-gaps
+ * item 10; the subtypes of SDK 0.3.346's `sdk.d.ts`). A `notice` row is said to the owner, as fast mode's disabled
+ * reason is (driver.ts); a `quiet` row says why nothing is shown. A subtype with no row (a newer CLI) is said once
+ * (`Mapper.otherSystem`).
+ */
+export const SYSTEM_SUBTYPES: Readonly<Record<string, SystemRow>> = {
+  // The model declined and Claude Code answered on another: the owner sees which model replied.
+  model_refusal_fallback: {
+    notice: (m) => ({
+      level: "warning",
+      text: `${m.scope === "local" ? "A side task" : "This reply"} came from ${clip(String(m.fallback_model ?? "another model"), 80)}: ${clip(String(m.original_model ?? "the chat's model"), 80)} declined it${category(m)}${m.scope === "local" ? "" : "; the chat stays on the fallback model"}.`,
+    }),
+  },
+  model_refusal_no_fallback: {
+    notice: (m) => ({ level: "warning", text: `${clip(String(m.original_model ?? "The model"), 80)} declined to answer${category(m)}, and no fallback model is set up.${typeof m.api_refusal_explanation === "string" && m.api_refusal_explanation.trim() ? ` ${clip(m.api_refusal_explanation.trim(), 300)}` : ""}` }),
+  },
+  session_writes_lost: {
+    notice: (m) => ({ level: "warning", text: `Claude Code could not save ${Array.isArray(m.lost) && m.lost.includes("transcript") ? "this chat's session" : "its settings"} (${m.error_code === "EDQUOT" ? "the disk quota is used up" : "the disk is full"}); resuming may miss part of the conversation.` }),
+  },
+  informational: {
+    notice: (m) => (typeof m.content === "string" && m.content.trim() ? { level: m.level === "warning" ? "warning" : "info", text: clip(m.content.trim(), 400) } : undefined),
+  },
+  notification: {
+    notice: (m) => (typeof m.text === "string" && m.text.trim() ? { level: m.priority === "high" || m.priority === "immediate" ? "warning" : "info", text: clip(m.text.trim(), 400) } : undefined),
+  },
+  local_command_output: {
+    notice: (m) => (typeof m.content === "string" && m.content.trim() ? { level: "info", text: clip(m.content.trim(), 400) } : undefined),
+  },
+  api_retry: { quiet: "a retry that succeeds changes nothing; one that fails ends the turn with its error" },
+  status: { quiet: "the driver follows the turn itself; a failed compaction comes back as the command's result" },
+  session_state_changed: { quiet: "the driver follows the turn itself" },
+  permission_denied: { quiet: "Cypher's policy decides every call; its denial is the tool's result" },
+  hook_started: { quiet: "Cypher's hooks run in the driver; no settings hooks load (settingSources: [])" },
+  hook_progress: { quiet: "as hook_started" },
+  hook_response: { quiet: "as hook_started" },
+  task_started: { quiet: "Agent and Task are disallowed: Cypher's subagent tool runs children" },
+  task_progress: { quiet: "as task_started" },
+  task_updated: { quiet: "as task_started" },
+  task_notification: { quiet: "as task_started" },
+  background_tasks_changed: { quiet: "as task_started; Bash is Cypher's, with no background shells" },
+  commands_changed: { quiet: "the commands are listed from init (Cypher loads no skills that appear mid-session)" },
+  files_persisted: { quiet: "file checkpointing is not used" },
+  elicitation_complete: { quiet: "an MCP elicitation is answered through the dialog, which reports itself" },
+  control_request_progress: { quiet: "progress of the driver's own control requests" },
+  memory_recall: { quiet: "Cypher's memory is its own; Claude Code's is not loaded" },
+  plugin_install: { quiet: "no plugins are loaded" },
+  thinking_tokens: { quiet: "the reasoning deltas carry the thinking" },
+  worker_shutting_down: { quiet: "remote bridge workers only" },
+  mirror_error: { quiet: "Cypher sets no session store to mirror to" },
+};
+
 export class Mapper {
   /** The current assistant message id (minted by the driver). */
   current: string;
   sessionId: string | null = null;
   /** The model init reported for the session (the resolved id). */
   initModel: string | undefined;
+  /** The model answering instead, after a refusal fell back for the session (`model_refusal_fallback`). */
+  answeringModel: string | undefined;
+  /** `system` subtypes no row of `SYSTEM_SUBTYPES` knows, each said once. */
+  private unknownSubtypes = new Set<string>();
   /** Set by the driver when it asked CC to stop the turn. */
   interrupting = false;
   /** The uuid that opened the process's first turn: its `started` is no steer. */
@@ -179,7 +245,7 @@ export class Mapper {
     // A compaction also marks the goal contract stale (docs/design/commands.md §3.7).
     if (message.subtype === "compact_boundary")
       return [event({ type: "notice", level: "info", text: "Context compacted" }), event({ type: "compacted", auto: message.compact_metadata?.trigger !== "manual" })];
-    if (message.subtype !== "init") return [];
+    if (message.subtype !== "init") return this.otherSystem(message);
     if (typeof message.model === "string") this.initModel = message.model;
     if (typeof message.session_id === "string") this.sessionId = message.session_id;
     const lines: Line[] = [];
@@ -207,6 +273,26 @@ export class Mapper {
       lines.push(event({ type: "availableCommands", commands: commands.map((name) => ({ name, description: this.options.commandDescription?.(name) ?? "" })) }));
     }
     return lines;
+  }
+
+  /**
+   * Every other `system` message, by the `SYSTEM_SUBTYPES` table: a notice the owner sees (as fast mode's disabled
+   * reason is, driver.ts), or quiet for a stated reason. A subtype the table doesn't know (a newer Claude Code) is
+   * said once per process, naming it, never dropped without a word.
+   */
+  private otherSystem(message: Json): Line[] {
+    const subtype = typeof message.subtype === "string" ? message.subtype : "(none)";
+    const row = SYSTEM_SUBTYPES[subtype];
+    if (row && "quiet" in row) return [];
+    if (row) {
+      // The model that answered after a refusal: the session's from now on (`scope` absent or "session").
+      if (subtype === "model_refusal_fallback" && typeof message.fallback_model === "string" && message.scope !== "local") this.answeringModel = message.fallback_model;
+      const said = row.notice(message);
+      return said ? [event({ type: "notice", level: said.level, text: said.text })] : [];
+    }
+    if (this.unknownSubtypes.has(subtype)) return [];
+    this.unknownSubtypes.add(subtype);
+    return [event({ type: "notice", level: "info", text: `Claude Code reported "${clip(subtype, 60)}", which this Cypher doesn't know yet${typeof message.content === "string" && message.content.trim() ? `: ${clip(message.content.trim(), 300)}` : ""}` })];
   }
 
   private stream(ev: Json): Line[] {
@@ -237,7 +323,8 @@ export class Mapper {
       case "message_stop": {
         if (!this.messageOpen) return [];
         this.messageOpen = false;
-        const model = this.messageModel;
+        // The model that answered: the API message's own, else the fallback a refusal moved the session to.
+        const model = this.messageModel ?? this.answeringModel;
         const usage = this.messageUsage;
         const line = event({
           type: "assistantMessageCompleted",
