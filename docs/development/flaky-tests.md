@@ -1086,7 +1086,7 @@ and their support. Each file is checked against `scripts/ci/test-sleeps.txt`:
 at most its count, an unlisted file none, and a count that drops must be
 lowered in the same change, so the list only shrinks. It runs in
 `scripts/check.sh scripts`, which CI's "Scripts and workflows" job runs (green
-on every soak run). Start: 241 sleeps in 97 files after the merge; now 224 in
+on every soak run). Start: 241 sleeps in 97 files after the merge; now 223 in
 93. Not done from the step-4 list below: the lint for local wait helpers, the
 nightly dispatched run with a flake report, the PR-template rule, and
 `CypherUITests` in CI.
@@ -1166,7 +1166,7 @@ pi-runtime test.
 | `bots::work::however_a_plan_ends_its_open_steps_end_with_it` | step 1 ×1 | 0/66 | seen on runners, not reproduced locally |
 | `bots::work::plan_level::the_owner_changes_a_running_plans_level_in_every_session_at_once` | step 1 ×1 | 0/66 | seen on runners, not reproduced locally |
 | `subagents::child_bridge::a_parent_between_turns_still_gets_the_question` | step 1 ×2 (also 3× in October) | 1 in 6 mixed whole-binary runs | reproduced: a torn read (below); the test waits for the written question, `76d7a4fc`; the product side is open |
-| `subagents::child_bridge::child_question_is_forwarded_to_the_parent_and_answered_there`, `…::a_question_forwarded_into_an_ended_parent_stays_asking`, `…::parent_delete_cascades_to_children` | step 1 ×1 each | 0/66 | seen on runners, not reproduced locally; same suspect removed (`57dd0b29`) |
+| `subagents::child_bridge::child_question_is_forwarded_to_the_parent_and_answered_there`, `…::a_question_forwarded_into_an_ended_parent_stays_asking`, `…::parent_delete_cascades_to_children` | step 1 ×1 each | 0/66 | not reproduced locally; the first two read the forwarded question through the same helper as the reproduced one (torn read, `76d7a4fc`), all three used the thread-blocking waits (`57dd0b29`): probable, not shown |
 | `turns::lost_runs::a_graceful_stop_while_asking_settles_the_run`, `…::a_quit_cut_short_is_settled_on_boot_and_its_question_answered` | step 1 ×1 each | 0/66 | seen on runners, not reproduced locally |
 | `e2e::conversion::a_workspace_converts_as_a_unit_closed_topics_first` | step 1 ×1 | 0/66 | seen on runners, not reproduced locally |
 | `bots::topics::idle_gap_starts_a_new_topic` | step 6 ×1 | 2/45, then 0/60; injected 1/1 | fixed, `4460fa6e` (table above) |
