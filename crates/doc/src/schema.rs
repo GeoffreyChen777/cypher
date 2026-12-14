@@ -341,6 +341,13 @@ pub const GOAL_CONTRACT_KEY: &str = "goalContract";
 pub struct SessionDoc {
     doc: LoroDoc,
     preview_hook: std::sync::RwLock<Option<crate::PreviewCommitHook>>,
+    /// Held (write) across a local write that takes several Loro operations
+    /// and (read) by the readers that must not see one half done. Loro
+    /// applies each operation to the shared state at once; a reader on
+    /// another thread between them saw an entry without its parts' content
+    /// (a forwarded question with no questions, flaky-tests.md). Commits run
+    /// outside it, so a commit's subscribers never wait on it.
+    whole: std::sync::RwLock<()>,
 }
 
 impl SessionDoc {
@@ -349,7 +356,18 @@ impl SessionDoc {
         Self {
             doc,
             preview_hook: Default::default(),
+            whole: Default::default(),
         }
+    }
+
+    /// [`Self::whole`] for a writer.
+    fn writing(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
+        self.whole.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// [`Self::whole`] for a reader.
+    fn reading(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.whole.read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Create + initialize a fresh doc for `chat_id` (host-only).
@@ -464,12 +482,15 @@ impl SessionDoc {
     /// Insert a complete message entry (user/system messages, command-side inserts).
     /// Streaming assistant entries go through [`SegmentWriter`].
     pub fn push_message(&self, entry: &SessionMessageEntry) -> Result<(), DocError> {
-        let messages = self.doc.get_list("messages");
-        let map = messages.push_container(LoroMap::new())?;
-        write_entry_scalar_fields(&map, entry)?;
-        let parts = map.insert_container("parts", LoroList::new())?;
-        for part in &entry.parts {
-            push_part(&parts, part)?;
+        {
+            let _whole = self.writing();
+            let messages = self.doc.get_list("messages");
+            let map = messages.push_container(LoroMap::new())?;
+            write_entry_scalar_fields(&map, entry)?;
+            let parts = map.insert_container("parts", LoroList::new())?;
+            for part in &entry.parts {
+                push_part(&parts, part)?;
+            }
         }
         self.doc.commit();
         Ok(())
@@ -484,11 +505,11 @@ impl SessionDoc {
     pub fn read_entries(&self) -> Result<Vec<SessionMessageEntry>, DocError> {
         // Materialize only the messages container — a whole-doc deep value
         // here also serialized the commands ledger on every 120ms commit tick.
-        let messages = self
-            .doc
-            .get_list("messages")
-            .get_deep_value()
-            .to_json_value();
+        let messages = {
+            let _whole = self.reading();
+            self.doc.get_list("messages").get_deep_value()
+        }
+        .to_json_value();
         let raw: Vec<serde_json::Value> = serde_json::from_value(messages)?;
         Ok(raw
             .into_iter()
@@ -514,11 +535,11 @@ impl SessionDoc {
     pub fn read_commands(&self) -> Result<Vec<SessionCommandEntry>, DocError> {
         // Container-scoped for the same reason as `read_entries`: the drain
         // loop runs this per tick and must not pay for the transcript.
-        let commands = self
-            .doc
-            .get_list("commands")
-            .get_deep_value()
-            .to_json_value();
+        let commands = {
+            let _whole = self.reading();
+            self.doc.get_list("commands").get_deep_value()
+        }
+        .to_json_value();
         let raw: Vec<serde_json::Value> = serde_json::from_value(commands)?;
         let dismissed = self.dismissed_command_ids();
         Ok(raw
@@ -636,7 +657,10 @@ impl SessionDoc {
         if let Some(sig) = sig {
             map.insert(SIG_FIELD, encode_sig(&sig))?;
         }
-        self.doc.get_list("commands").push_container(map)?;
+        {
+            let _whole = self.writing();
+            self.doc.get_list("commands").push_container(map)?;
+        }
         self.doc.commit();
         Ok(())
     }
@@ -648,7 +672,11 @@ impl SessionDoc {
         &self,
         chat_id: &str,
     ) -> Result<Vec<(SessionCommandEntry, CommandAuth)>, DocError> {
-        let LoroValue::List(items) = self.doc.get_list("commands").get_deep_value() else {
+        let commands = {
+            let _whole = self.reading();
+            self.doc.get_list("commands").get_deep_value()
+        };
+        let LoroValue::List(items) = commands else {
             return Ok(Vec::new());
         };
         let dismissed = self.dismissed_command_ids();
