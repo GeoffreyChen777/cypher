@@ -1055,7 +1055,13 @@ event, on the shared `WAIT_BUDGET`, naming what it waited for) and
 `support::connect_ipc`; all 21 hand-rolled `tokio::time::timeout(N s, …)`
 waits and all 25 local deadline loops (5–30 s) in the `it` tests now use the
 shared budget. Kept: two absence windows (600 ms, 100 ms) and one 2 s
-best-effort wait. **Not done:** ~40 sleep-then-assert sites listed under
+best-effort wait. Third part (`57dd0b29`): `support::wait_blocking` polled
+with `std::thread::sleep` (its own 10 s budget) inside multi-thread tokio
+tests, holding one of the runtime's workers (CI runners have 2–4) while
+the work it waited for ran on the same runtime; its 37 call sites
+(`subagents::child_bridge`, `sessions::session_forks`,
+`sessions::side_chats`) await `support::wait_for` and it is gone. That this
+explains step 1's four `child_bridge` names is a suspicion, not shown. **Not done:** ~40 sleep-then-assert sites listed under
 [Remaining test sleeps](#remaining-test-sleeps) (each needs its own barrier:
 the goal host's `settle()`, the quiesce windows, the pull cadence in
 `bots::network`, the sync/registry transport tests, `update` polls, the
@@ -1153,8 +1159,8 @@ pi-runtime test.
 | `bots::work::approvals_gate_tainted_threads_and_others_sessions` | step 1 ×1 | 0/66 | probably fixed by F2-3 (`66be0926`): an earlier session (2026-11-28) traced it to the activity row read right after the approval row, the proxy F2-3 converted; which assert failed on the runner is not in its log |
 | `bots::work::however_a_plan_ends_its_open_steps_end_with_it` | step 1 ×1 | 0/66 | seen on runners, not reproduced locally |
 | `bots::work::plan_level::the_owner_changes_a_running_plans_level_in_every_session_at_once` | step 1 ×1 | 0/66 | seen on runners, not reproduced locally |
-| `subagents::child_bridge::a_parent_between_turns_still_gets_the_question` | step 1 ×2 | 0/66 | seen on runners, not reproduced locally (also 3× in October, see the census) |
-| `subagents::child_bridge::child_question_is_forwarded_to_the_parent_and_answered_there`, `…::a_question_forwarded_into_an_ended_parent_stays_asking`, `…::parent_delete_cascades_to_children` | step 1 ×1 each | 0/66 | seen on runners, not reproduced locally |
+| `subagents::child_bridge::a_parent_between_turns_still_gets_the_question` | step 1 ×2 | 0/66 | seen on runners, not reproduced locally (also 3× in October, see the census); a suspect removed: the module's thread-blocking waits (`57dd0b29`, below) |
+| `subagents::child_bridge::child_question_is_forwarded_to_the_parent_and_answered_there`, `…::a_question_forwarded_into_an_ended_parent_stays_asking`, `…::parent_delete_cascades_to_children` | step 1 ×1 each | 0/66 | seen on runners, not reproduced locally; same suspect removed (`57dd0b29`) |
 | `turns::lost_runs::a_graceful_stop_while_asking_settles_the_run`, `…::a_quit_cut_short_is_settled_on_boot_and_its_question_answered` | step 1 ×1 each | 0/66 | seen on runners, not reproduced locally |
 | `e2e::conversion::a_workspace_converts_as_a_unit_closed_topics_first` | step 1 ×1 | 0/66 | seen on runners, not reproduced locally |
 | `bots::topics::idle_gap_starts_a_new_topic` | step 6 ×1 | 2/45, then 0/60; injected 1/1 | fixed, `4460fa6e` (table above) |
