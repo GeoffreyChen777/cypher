@@ -6,6 +6,12 @@ desktop, Edge, scripts) and 3 (iOS, including the diff renderer) work from the
 the result on dispatched CI runs. The rule for every item: fix the cause, never
 hide it with retries, quarantine or a longer timeout alone.
 
+Steps 1–3 ran on branch `cypher/no-flakes` (2026-12-06/07). The continuation
+on `cypher/no-flakes-2` (2026-12-14: main merged in, the flakes found since,
+the CI guard and the soak) is in
+[Step 2c, 4 and 5](#step-2c-4-and-5-2026-12-14-cypherno-flakes-2); where it
+supersedes an item below, the item says so.
+
 The raw data (every run, the jobs of every attempt, the logs of every failed job,
 the classified CSV and the pattern audits) is regenerated under `target/flakes/`
 and not committed.
@@ -319,8 +325,9 @@ with `-test-iterations` locally only, never in CI).
   *Status (step 2): not converted.* Step 2's time went to the product races
   (F2-1, F2-6, F2-2) and the proxy waits (F2-3); the only sleep removed is the
   titling test's 400 ms (F2-1). Every Rust test sleep that remains is listed,
-  with its reason, in [Remaining Rust test sleeps](#remaining-rust-test-sleeps)
-  below, for step 4's allowlist.
+  with its reason, in [Remaining test sleeps](#remaining-test-sleeps)
+  below, for step 4's allowlist. *Step 2c:* nine converted, the rest held
+  by the CI guard; see [F2-4 in step 2c](#f2-4-and-f2-7-sleeps-and-local-waits).
 - **F2-5 Shared process state.** Move `CYPHER_GITHUB_CLIENT_ID` in
   `crates/engine/src/git/github/tests.rs:561-576` to an injected config (the
   engine lib tests share one process); check fixed ports and fixed temp names
@@ -352,9 +359,10 @@ with `-test-iterations` locally only, never in CI).
   (a test-only finish hook holds the first run between its removal and its
   final status while a second run is dispatched): with the ownership check
   disabled it failed 3/3 (`left: Some(Idle)`, `right: Some(Working)`); with
-  it, 20/20 pass. Commit `a700eeb9`. **Not done:** the two `delete_routine`
-  gaps (a queued run not yet started; a delete issued on a non-host device):
-  no injected test or fix yet.
+  it, 20/20 pass. Commit `a700eeb9`. **Not done in step 2:** the two
+  `delete_routine` gaps (a queued run not yet started; a delete issued on a
+  non-host device). *Step 2c:* both fixed, `23ab7ac8`; see
+  [the delete_routine gaps](#the-delete_routine-gaps-product).
 - **F2-7 Hand-rolled rigs and waits.** Fold the 23 local `wait_*` helpers and the
   `rig`/`assemble` fixtures that skip `support::test_engine` into the shared
   support (one budget, one diagnostic format, nightly-pass hold, interrupt-ends-
@@ -363,7 +371,8 @@ with `-test-iterations` locally only, never in CI).
 
   *Status (step 2): not done.* `support` gained `wait_until`/`wait_eq` (one
   budget, the last value in the failure); the local helpers still exist and are
-  marked "poll interval of a bounded wait loop" in the list below.
+  marked "poll interval of a bounded wait loop" in the list below. *Step 2c:*
+  still not done (see [F2-4 in step 2c](#f2-4-and-f2-7-sleeps-and-local-waits)).
 - **F2-8 pi-runtime and Edge timers.** 49 `setTimeout`/sleeps in
   `pi-runtime/**/*.test.mjs` and 5 in `apps/edge/test/workerd/`: replace waits for
   "long enough" with awaiting the event or `node:test` mock timers
@@ -496,7 +505,13 @@ yet hit them or they hid behind other failures:
 `--test-threads=2`, and the other headless crates' suites (`cypher-sync`,
 `cypher-rpc`, `cypher-doc`) were not run in this step (their code is untouched).
 
-#### Remaining Rust test sleeps
+#### Remaining test sleeps
+
+*Since step 4 the per-file counts in `scripts/ci/test-sleeps.txt` are
+authoritative (CI rejects a sleep above them); the list below is the Rust
+part as of 2026-12-07, with the reason for each. Line numbers have moved
+since, and step 2c removed the nine sleeps it names; main added others
+(pi-runtime's agy driver tests, the model service), counted in the file.*
 
 Every `sleep(` call in Rust test code (files under `tests/`, `tests.rs`, and
 `#[cfg(test)]` modules) at the end of step 2, 2026-12-07: **170** (step 1's
@@ -736,7 +751,15 @@ tree; each reason was read off the code around the call.
   (`target/ios-no-flakes/before-f31.log`). After: pass. The test's
   "nothing selected" check no longer sleeps 300 ms: it comments on line 1
   afterwards and waits for that quote, the page answering in order.
-- **F3-2 NavigationChrome pop never settles.** First prove the mechanism: make
+- **F3-2 NavigationChrome pop never settles.** *Superseded (step 2c): the
+  root cause was found on `cypher/agy-round-8-ios-nav` and is on main
+  (`UINavigationController.isBetweenScreens`, report
+  `docs/development/agy-round-8-ios-nav.md`): "no transition coordinator" is
+  also true for a push UIKit has taken but not started, and a path write in
+  that gap is dropped. The frame-boundary theory below was not it; the merge
+  kept main's `NavigationChromeTests.swift` (step 3's `settleTransition` is
+  gone). `nextFrames()` stays in `TestSupport.swift` for the composer and
+  notification tests that use it as a frame boundary.* First prove the mechanism: make
   `waitUntil` failures report state (here `nav.viewControllers.count`,
   `transitionCoordinator`, `driver.path`); reproduce by issuing `removeLast` at
   the earliest moment after the push (the CI timing). Then fix in the test: wait
@@ -888,7 +911,186 @@ tree; each reason was read off the code around the call.
 `ComposerDraftTests` (4): **780 of 780 passed** (`iter20b.log`). Full
 `CypherTests` once: **887 tests, 0 failures** (`full.log`).
 
+## Step 2c, 4 and 5 (2026-12-14, `cypher/no-flakes-2`)
+
+Branch `cypher/no-flakes-2`, continuing `cypher/no-flakes` (`844c7692`), commit
+only. Machine: the shared Mac mini (8 cores, 8 GB) with up to five other
+sessions building; load average 10–110 during the runs below, which is the
+point of a stress run here.
+
+### The merge of main
+
+`origin/main` `1d53fa62` merged in (`32563aff`). Resolutions:
+
+- `NavigationChromeTests.swift`: main's file, whole (its F3-2 fix,
+  `isBetweenScreens` in `HomeRows.swift`, used by `NavigationProbe` and the
+  nav tests), over step 3's frame-boundary attempt.
+- `turns/e2e.rs`: main's two waits for the settled Idle status (`0a33c10f`).
+- `session/titles.rs`: main had added its own one-title-per-chat guard
+  (`InFlightTitle`, agy round 8); it stays, and F2-1's parts go on top of it:
+  the conditional write (`rename_chat_if_untitled`), the `settled_calls()`
+  barrier the titling e2e test waits on, and the `before_title_write` seam
+  with its regression `a_rename_between_the_check_and_the_write_wins`.
+  Step 2's `one_generation_per_chat_at_a_time` was dropped as a duplicate of
+  main's `a_chat_being_titled_is_not_titled_twice_at_once`.
+- `run_task.rs`: F2-6's ownership-checked final status and finish points,
+  around main's new hand-back of steers a refused run took in
+  (`hand_back_orphans`).
+
+After the merge: engine `it` 455/0, engine `session::` lib tests 100/0.
+
+### CI failures since step 3 (2026-12-09 → 12-14)
+
+Every failed or cancelled job of every attempt of the 60 latest `ci.yml` runs
+(`actions/runs/<id>/attempts/<n>/jobs`), logs read for each test failure:
+
+| when (UTC) | run / job | test | class | status |
+|---|---|---|---|---|
+| 12-11 19:59, 12-14 16:04 (main) | 48864053124, 49329938072 | `turns::e2e::wrong_id_respond_is_rejected_and_correct_answer_still_resumes` (`e2e.rs:1264`) | proxy wait: status read right after the entry completes | fixed on main by `0a33c10f` (kept in the merge) |
+| 12-13 08:03, three PR branches at once | 49085008591, 49085008280, 49085007154 | `subagents::child_bridge::a_question_forwarded_into_an_ended_parent_stays_asking` | **real break, not a flake**: the expectation predated permission card 3b ("Requested by: planner · …") | fixed by `ab72bfcc` (test expectation); the re-pushes passed |
+| 12-13 08:38 (main) | 49088140240 | iOS `ChatRoomClientLifecycleTests.testDeadlineTeardownRedialsOnce` ("liveness tick never re-armed", 30.4 s) | main's old `eventually` (10 s on `Date()`, gives up on waking without a last check): F3-4's mechanism | fixed on this branch since step 3 (`93bd7586`, `eventually` = `waitUntil`); main does not have it yet. Probable, not proven: the log cannot say whether the process stalled |
+| 12-13 20:09 (PR #115, 2 attempts) | 49157733186 | iOS `NavigationChromeTests…AnimatedPushAndPop` | F3-2 | fixed on main (`isBetweenScreens`) |
+| 12-13 22:49 (main) | 49174794159 | `bots::network::an_engine_start_pulls_every_room` (`network.rs:1052`, `left: 1, right: 0`) | proxy wait: the pull stores the question, then acknowledges the ask | already fixed on this branch by F2-3 (`66be0926`, `wait_eq` on the ack); main lacks it |
+| 12-13 22:49 (main) | 49174794159 | iOS `WorkspaceDiffWebTests.testPresentationGeometryAndContextStates` (`:479`, 68.0 vs 68.00000190734863) | exact float equality on a mid-transition read | fixed, below |
+| 12-14 09:10 (main) | 49251301486 | iOS `WorkspaceDiffWebTests.testCommentTakesTheSelectedCodeWithoutLineNumbers` (`let value3…\nlet value4 = 4\n`) | F3-1 | fixed on this branch since step 3 (`483a9887`); main lacks it |
+| 12-14 16:25 (main, attempts 1–3), PR runs | 49334588072 and others | Test (macOS) / Lint (macOS) cancelled with no step | no runner (c) | infrastructure |
+
+The Keychain `-25299` failure the brief places "in recent ci.yml runs" is in
+none of them (every failed job's log searched, and the passing iOS/macOS jobs
+of 12-14 too). It was a local full `CypherTests` run in another session
+(2026-12-14 ~00:00 UTC, "a Keychain fixture (-25299)"). Fixed below.
+
+### Each flake: cause, fix, proof
+
+| flake | cause | fix | proof | commit |
+|---|---|---|---|---|
+| Keychain `-25299` (`NotificationTests`' fixture `Keychain.save`, local) | **product**: `Keychain.save` deleted then added; two saves of one key at once (the host app's token refresh and the test's fixture; in the app a refresh and a sign-in) both deleted and the second add failed with `errSecDuplicateItem`, its value lost | `Keychain.save` is an upsert: update, add when missing, an add that meets an item added meanwhile becomes an update | new `KeychainTests.testConcurrentSavesOfOneKeyAllSucceed` (8 writers × 50 rounds): old save 3/3 iterations fail, ~265 of 400 saves `-25299`; new 10/10 (90 test runs with `NotificationTests`, `AuthTests`) | `f6cdaa48` |
+| `testPresentationGeometryAndContextStates` (CI 12-13) | test: bit-exact equality of a rotated chevron's center; it turns with a 140 ms CSS transition and a mid-turn read goes through the rotation's trigonometry | compare each value within 0.01 px (under WebKit's 1/64 px layout unit) and print both arrays. Product left alone: 1.9e-6 px is rounding, not a moved pixel, so pixel-aligning the geometry would fix nothing a user sees | 10/10 locally (the failure needs a mid-transition read; not injected) | `f18811f0` |
+| `turns::command_signatures` (3 tests; stress) | test proxy: a command resolves `Applied` at dispatch; the harness records the request when the run starts | wait for the recorded request | injected 200 ms run start: old 3/3 fail with the stress values (`left: None`, `["signed and retried"]`), new 3× pass. Stress before: 4 of 75 runs failed | `bf1f64ad` |
+| `bots::work::an_approved_plan_runs_in_its_own_thread_from_a_brief` (stress, `work.rs:400`) | test proxy: the host marks work Running with its thread id before it writes the thread's chat row (crash repair by design; one host loop, so no double create) | the rig's `approve` waits for the chat row | injected 300 ms between the two writes: old fails at `work.rs:400` ("thread"), new 3× pass | `bf1f64ad` |
+| `turns::goals::a_goal_survives_an_engine_restart` (load) | test asserted a transient: the second engine's boot recovery may already have run the continuation | "not a stop" = active with the continuation pending, or complete | a 3 s pause before the read: old fails (`left: "complete"`, `right: "active"`), new passes 3× | `bf1f64ad` |
+| `bots::topics::a_blocked_goal_in_a_plan_session_needs_the_owner` (stress) | test took `seen_in(..).last()`; the host's plan notice is a turn of its own in the bot chat and can come after the owner's | read the owner's turn | not injected; 75 stress runs green | `bf1f64ad` |
+| `bots::topics::hard_size_rolls_at_turn_end` (stress) | the topics host rolling between the test's steps | already fixed on main by PR #115 (`hold_topics_host`) | — | (main) |
+| `git::github::tests::previews` (4 tests at once; found by this step's whole-lib stress) | wall-clock budget: success tests ran under the product's 5 s hover deadline and a stalled machine crossed it (`Unavailable { Unreachable }`); the deadline test asserted < 3 s of wall clock for a 200 ms deadline | the scripted GitHub has no deadline; the deadline test runs on a paused clock and checks the call ends at 200 ms of runtime time. Same for the `it` test `resolve_git_ref_answers_for_the_chats_checkout` (2 s) | whole engine lib, 2 copies × 8 runs: before 5 of 16 runs failed (this and the next), after 0 of 16 at load 80–109 | `1db35b7f` |
+| `session::model_service::…an_idle_process_stops_and_the_next_request_starts_it_again` (whole-lib stress, `unwrap()` on None at `:535`) | test read the pid right after a request, racing the 300 ms idle stop it later waits for | the pid comes from the fake's start log; "kept up while in flight" is the 900 ms request answered by the one process | same 16-run stress as above | `1db35b7f` |
+| `delete_routine` gaps (F2-6, open since PR #67) | **product**: a later write recreated what the owner deleted — see below | see below | injected (below) | `23ab7ac8` |
+
+#### The delete_routine gaps (product)
+
+- *A run queued but not yet started*: deleting a routine interrupts its
+  session (no run yet: a no-op) and deletes the row; the pending Run then
+  executed and `execute_run`'s claim-on-first-command recreated the deleted
+  row, so the session came back and ran. The same happens to any Run synced
+  from another device after a delete.
+- *A delete issued on a non-host device*: that device's interrupt finds no
+  run (it runs on the host), and the host's run's next write (its answer's
+  preview, an activity bump) claimed the missing row back.
+- A third path found while fixing: the routine host writes its fields with
+  `put_record` ("creating it if missing"), so a host mid-start after a
+  delete recreated a half routine (host fields only) and queued its run.
+
+Fix: `WorkspaceHost::claim_chat` never claims a tombstoned chat (checked again
+under the write's lock) and reports whether the row exists; `note_message` and
+`touch_chat_activity` skip a deleted chat; a Run for one is rejected ("the chat
+was deleted before this run started"); the routine host writes onto an
+existing routine only (`put_existing_record`) and queues nothing for one
+deleted while it was set up. Regressions
+`bots::routines::a_run_for_a_deleted_routine_session_never_starts` and
+`…::a_routine_deleted_on_another_device_mid_run_stays_deleted`: with the
+tombstone check switched off both fail 3/3 (`Applied` instead of `Rejected`;
+the session row back after the answer), with it 3/3 pass. Whole `it` 457/0,
+engine lib 577/0. The `put_existing_record` path has no injected test (it
+needs a pause inside the routine host's pass).
+
+### Stress runs (this step)
+
+| what | runs | failures |
+|---|---|---|
+| the stress-found tests (`command_signatures`, `local_profiles`, the two topics and work tests, goals restart), 3 parallel copies, plus every test whose name matched a stray filter (~50 more per run) | 75 | 4, all `command_signatures` (fixed above) |
+| engine lib `auth::`, 3 copies | 90 | 0 |
+| whole engine lib, 2 copies | 16 | 5 (previews ×2 runs, model service ×3), fixed above |
+| whole engine lib after `1db35b7f`, 2 copies | 16 | 0 |
+| areas touched by the F2-4 conversions, 2 copies | 10 | 0 |
+| whole `it` / whole engine lib after `23ab7ac8` | 1 / 1 | 0 / 0 |
+
+### F2-4 and F2-7: sleeps and local waits
+
+Nine sleeps converted (`9fb3a043`): the work host's "a pass left it alone"
+(`bots::work` ×4, `work::plan_level` ×1) waits for a pass that began after
+the change (`Bots::work_passes()`, begun/finished counters around each pass:
+read `begun` after the change, wait until `finished` passes it);
+`bots::routines` runs the routine host's pass (`schedule_now`) instead of
+sleeping before "held for the turn"; `bots::agents` waits for the final
+status (written after the last entry); `turns::lost_runs` and
+`turns::claude_native` drop sleeps whose absence was already decided (the
+only command that could start a turn had resolved `Rejected`; the refusal
+happens while resolving the harness, before a run exists). **Not done:** the
+other ~45 sleep-then-assert sites listed under
+[Remaining test sleeps](#remaining-test-sleeps) (each needs its own barrier:
+the goal host's `settle()`, the quiesce windows, the pull cadence in
+`bots::network`, the sync/registry transport tests, `update` polls), and
+F2-7's folding of the local wait helpers. Both are held where they are by the
+guard: CI refuses any new sleep.
+
+### Guard (step 4)
+
+`scripts/ci/check-test-sleeps.py` (`d36780cb`, with unit tests) counts the
+sleeps in test code: Rust files under `tests/`, `tests.rs` and `#[cfg(test)]`
+modules; `Task.sleep`/`Thread.sleep`/`usleep`/`asyncAfter` in the iOS test
+targets; `setTimeout`/`setInterval`/`sleep(` in pi-runtime and Edge test files
+and their support. Each file is checked against `scripts/ci/test-sleeps.txt`:
+at most its count, an unlisted file none, and a count that drops must be
+lowered in the same change, so the list only shrinks. It runs in
+`scripts/check.sh scripts`, which CI's "Scripts and workflows" job runs (green
+on every soak run). Start: 241 sleeps in 97 files after the merge; now 232 in
+94. Not done from the step-4 list below: the lint for local wait helpers, the
+nightly dispatched run with a flake report, the PR-template rule, and
+`CypherUITests` in CI.
+
+### Soak (step 5)
+
+*In progress; results are added when the dispatched runs finish.*
+
+### Still flaky, or not shown fixed
+
+- `sync::local_profiles::signing_in_does_not_activate_sync_for_the_running_local_profile`:
+  0 of 75 under this step's stress. Earlier sessions saw "the edge is
+  unreachable" from its own stub server (2026-11-28/29). Suspect (unproven):
+  the same class as the previews, the auth client's 15 s HTTP timeout crossed
+  on a stalled current-thread test runtime. Not changed.
+- `auth::tests` ("three failed in one of six runs", 2026-12-09, no output
+  kept): 0 of 90 alone and 0 of 32 whole-lib runs here. Not reproduced.
+- iOS under load, local only (none failed in CI from 12-09 to 12-14):
+  `MermaidTests.testCommonDiagramsDraw` ("Drawing the diagram timed out"
+  against its 60 s render deadline at load 105–168), `SessionWindowTests`
+  (agy round 6/7 fixed a livelock, `4490e7e2`, on main via #115; a timeout
+  was still seen once on 12-14, base not checked), `NotificationNavigationTests`.
+  Not investigated in this step.
+- The ~45 unconverted sleep-then-assert sites (above): they pass falsely
+  rather than fail, so they are not flaky in the census sense; the guard
+  stops new ones.
+- The Linux `it` SIGSEGV belongs to the `cypher/linux-it-sigsegv` step;
+  not worked on here.
+
+### Where the brief was wrong (step 2c)
+
+- "Keychain `-25299` … find which test via `gh run list` on recent ci.yml
+  runs": no CI run has it; it was a local run in another session.
+- `an_engine_start_pulls_every_room` at `network.rs:1052` was already fixed on
+  this branch (F2-3, `66be0926`); the CI failure was on main, which does not
+  have the branch yet. The same holds for the 12-14 F3-1 failure and the 12-13
+  room-liveness one: main fails tests this branch already fixed.
+- "one more topics test (see the doc)": `hard_size_rolls_at_turn_end` was
+  already fixed on main by PR #115.
+- `auth::tests` and `local_profiles` did not reproduce under load here; the
+  whole-lib stress found two other groups instead (previews, model service).
+- The `child_bridge` failures of 12-13 08:03 (three runs) look like a flake in
+  the run list but were a real break, fixed by `ab72bfcc`.
+
 ## Guards (step 4)
+
+The plan as written in step 1. Done in step 2c: the first item (see
+[Guard (step 4)](#guard-step-4) above); the rest are not done yet.
 
 - A sleep/timer lint for test code (Rust `sleep(` in tests, Swift `Task.sleep`
   in CypherTests, `setTimeout` in JS tests) with an allowlist file whose count can
