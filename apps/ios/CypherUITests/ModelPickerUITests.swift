@@ -34,6 +34,13 @@ final class ModelPickerUITests: XCTestCase {
         element(app, "model-provider-anthropic").tap()
         let opus = element(app, "model-row-anthropic/claude-opus-5-5")
         XCTAssertTrue(opus.waitForHittable(timeout: 5))
+        // None of these rows is picked: none says "Selected". The checkmark
+        // is drawn only; it used to reach accessibility on every row, hidden
+        // at opacity 0 and labelled "Selected" (the leftover audit).
+        XCTAssertFalse(opus.isSelected)
+        XCTAssertEqual(
+            app.images.matching(identifier: "checkmark").count, 0,
+            "no row's checkmark reaches accessibility")
         opus.tap()
         // Opus takes High too, so the level carries over.
         XCTAssertTrue(element(app, "thinking-high").waitForExistence(timeout: 5))

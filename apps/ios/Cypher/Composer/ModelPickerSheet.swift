@@ -278,11 +278,19 @@ struct ModelPickerSheet: View {
                         .foregroundStyle(Theme.textMuted)
                         .lineLimit(1)
                 }
-                Image(systemName: "checkmark")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Theme.text)
-                    .frame(width: 16)
-                    .opacity(selected ? 1 : 0)
+                // Only the picked row draws its checkmark; the column keeps
+                // its width. An image kept at opacity 0 still reached
+                // accessibility as "Selected" on every row that isn't, even
+                // hidden from it; the row's own `.isSelected` trait says it.
+                ZStack {
+                    if selected {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(Theme.text)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .frame(width: 16)
             }
             .padding(.horizontal, 16)
             .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
