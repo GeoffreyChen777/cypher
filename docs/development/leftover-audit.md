@@ -10,10 +10,10 @@ defects nobody else owns, record the rest.
 
 | status | rows |
 |---|---|
-| fixed here | 3 |
+| fixed here | 5 |
 | already fixed on main | 34 |
 | not reproducible | 6 (one of them, the desktop "viewing" report, is now pinned by a test and its stale Edge comments corrected) |
-| still open (reason given) | 30 |
+| still open (reason given) | 28 |
 | owned by another step | 14 |
 | out of scope (owner decision, by design, waiting on an outside event, or a verification gap that is not a defect) | 57 |
 
@@ -24,6 +24,8 @@ The fixes, each with a test that fails on main's code:
 | `2e65fe8b` | Engine: a steer that a crashed start took in now follows the startup retry. Before, it stayed in the transcript and was never answered or returned. | `turns::restart_resume::a_steer_taken_in_by_a_crashed_start_follows_the_retry`. On main's `run_task.rs`: "timed out waiting for the steer to be answered after the retry". |
 | `f34c04a5` | Runtime: a background subagent watched again by a new parent process still stops at its recorded `timeoutAt`. The child is interrupted and the parent is owed the timeout. Before, recovery watched it with no deadline. | `tools/subagent.test.mjs` "the outbox on Pi: a run watched again still ends at its recorded time limit…". On main's `subagent.ts`: "timed out waiting for the timeout, owed to the parent". |
 | `fea401dc` | iOS: a side chat's send now carries its image attachments in the run request, so the harness inlines them. Before, the agent saw only the paths in the prompt text. | `SideChatTests.testASideChatSendCarriesItsAttachmentsForTheHarness`. The old code built the request inline without `attachments` (read from the source; the test calls the new builder, so there is no compiled fail-before). |
+| `46724b89` | Runtime: a permission card's purpose reads as two sentences when the agent's reason is one. Before: "…origin; The user explicitly asked…". | `extensions/cypher-permissions-card.test.mjs` "card-2: a reason that is a sentence of its own…". On main's `card.ts` the output is "Purpose: Push commits to origin; The user explicitly asked to push". |
+| `bec48693` | iOS: unpicked model rows no longer tell VoiceOver they are selected. Every row kept its checkmark at opacity 0, and that image reached accessibility as "Selected". | `ModelPickerUITests` (new assertion: no checkmark element on a tab with no picked row). Main's code, in the rig's element tree: 3 "Selected" checkmarks on 3 unpicked rows. After the fix: 0. `.accessibilityHidden(true)` alone still gave 3 (tried first), so only the picked row draws the checkmark now. |
 | `9511c423` | Desktop: the Botboard reports the workspace chat it shows. This was already true on main, so no behaviour changed: the rule is now named (`Shell::viewed_chat`), the Botboard test pins it, and the Edge's two comments that said the opposite are corrected. Also one more A20 rig probe. | `shell::tests::a_bot_chat_opens_on_the_botboard_and_the_tabs_wait` (new assertion); `transcript::scroll::tests::a_card_under_a_hold_armed_before_the_first_column_size_leaves_the_prompt_visible` |
 
 Items that need the owner are listed at the end ("For the owner").
@@ -84,7 +86,7 @@ Items that need the owner are listed at the end ("For the owner").
 | Hung hook bridge holds the turn until Stop or 24 h | antigravity-report-2.md | already fixed on main | `agy-driver/hook-watchdog.mjs`: 2 minutes without an answer, while no owner card is pending, fail the call (`hook-watchdog.test.mjs`) |
 | R4 read-only agy tools have no `tool-kinds-v1.json` rows | antigravity-report-2.md, fixes-step2.md | already fixed on main | `protocol/vectors/tool-kinds-v1.json` has agy `read_url_content`, `search_web`, `list_dir` rows |
 | `MIN_PLUGIN_VERSION` still 1.0.1 | antigravity-report-2.md 4a | already fixed on main | `pi-runtime/agy-driver/driver.ts:51` = `1.0.2` |
-| iOS model picker: the hidden checkmark is read as "Selected" | antigravity-report-2.md 4a | still open (not verified) | `ModelPickerSheet.swift:281-285` keeps the checkmark image at opacity 0 inside every row, and the row already carries `.isSelected`. Whether VoiceOver reads the hidden image needs the rig's `@dump` element tree, which was not run. The candidate fix is one line, `.accessibilityHidden(true)` on the image. |
+| iOS model picker: the hidden checkmark is read as "Selected" | antigravity-report-2.md 4a, antigravity-phone-leg.md item 3 | **fixed here** `bec48693` | Reproduced with the rig's `@dump` (demo `chat:chat-tools`, model chip, Claude tab): each of the 3 unpicked rows had a `checkmark` image labelled "Selected" with the Selected trait. After the fix there are none. `ModelPickerUITests` passes, and ModelPickerTests/AntigravitySnapshots/SideChatTests run 11 (3 snapshot tests skip). |
 | "Edited 1 file · 1 denied" for a turn whose only edit was denied | antigravity-report-2.md 4a | already fixed on main | A21a `9a709e57`; `tool-summary-v1.json` case "only denied calls" → `1 denied` |
 | Packaging staged suites inherit the caller's `CYPHER_*`/`PI_*` env | antigravity-report-2.md step 2; antigravity-fixes-step2.md "env leak" | still open (partly) | Several staged suites now scrub their own env (`claude-driver/driver.staged`, `agy-driver/*.staged`, `tools/policy-calls.staged`, `web-search.staged`). `scripts/package-pi-runtime.sh` does not, and the other suites inherit it. Proving a script scrub needs a full package run (~600 MB stage), so it was not done unattended. |
 | Fake agy's tier is a string (`driver.test.mjs`) | antigravity-report-2.md, fixes-step3.md | still open (test-only) | `pi-runtime/agy-driver/driver.test.mjs:862` still asserts `"free-tier"`. This is only how the test fixture writes the tier; product behaviour is not affected. |
@@ -145,7 +147,7 @@ Items that need the owner are listed at the end ("For the owner").
 |---|---|---|---|
 | Commands §7 defaults 1–18 | design/commands.md §7 | out of scope | owner confirmations |
 | `subagent-config`'s `tuning` glyph has no iOS twin | commands.md §8.5 | still open (cosmetic, accepted fallback) | `SlashCommands.swift` `icon(key:)` has no `"tuning"`; falls back to the command glyph as documented |
-| Confirm sheet for `/goal --replace`; typing lease while focused | commands.md §9.6 | still open (feature) | no `--replace` path in either client's source (grep) |
+| Confirm sheet for `/goal --replace`; typing lease while focused | commands.md §9.6 | still open (feature) | the engine takes `SetChatGoal {replace: true}` (`crates/engine/src/rpc/goal.rs:27`); neither client sends it, so a typed `/goal x` over an unfinished goal is refused (default 5) |
 | `ListCommands` greying `/goal` on Claude without the goal tools | commands.md §9.6 | out of scope | older-Runtime compatibility; the Claude driver carries the goal tools since |
 | Custom commands editor: no unsaved-changes guard, no reorder; phone has no editor | commands.md §10.6 | out of scope | feature scope (§5.4) |
 | Agent bots open questions (approval, Direct work default, cross-device, fallback host, identity, provenance, retention) | design/agent-bots.md §17 | out of scope | design |
@@ -169,7 +171,7 @@ Items that need the owner are listed at the end ("For the owner").
 |---|---|---|---|
 | `size` / `commits` / `requester.session` / `step` have no producer | permission-card-2.md | out of scope | feature ("never block the ask") |
 | A write's diff header repeats the full path in Details | permission-card-2.md | still open (cosmetic) | not re-examined |
-| Purpose joins label and reason with "; ", so a reason that starts with a capital reads "…origin; The user…" | permission-card-2.md | still open (small) | `pi-runtime/policy/card.ts:733`. Left alone because step 4 is editing `card.ts` now (artifact card title): a sentence join, used only when the reason starts with a capital, fits their round. |
+| Purpose joins label and reason with "; ", so a reason that starts with a capital reads "…origin; The user…" | permission-card-2.md | **fixed here** `46724b89` | `pi-runtime/policy/card.ts` `joinPurpose`: a reason that starts with a capital follows as a sentence, a clause keeps "; ", and Chinese keeps "；". Step 4's branch had not touched `card.ts` when this was written (checked with `git diff 1d53fa62 cypher/permission-runtime-gaps`). `npm --prefix pi-runtime test` 862/862. |
 | Mock harness `escalate_card` has the earlier shape | permission-card-2.md | still open (dev-only) | `crates/harness/src/mock/permissions.rs`; only the mock's own card |
 | Sandboxed Bash hung in the Claude runtime under launchd | permission-card-2.md | already fixed on main | the launchd home-walk hang: `9e94afc2`, `86ecec19`, `3ead3dce` |
 | Older clients don't show the `more` rows | permission-card-2.md | out of scope | by design |
@@ -258,10 +260,14 @@ in the test, and none of these tests touch the startup retry. They belong to ste
 | `cargo fmt --all -- --check` | clean |
 | engine `it`, outside the sandbox | `turns::restart_resume` 10/10. Full suite: 450 passed, 4 failed (the four above, each passes alone). |
 | `cypher-ui` lib, `transcript::scroll::tests` + the Botboard test | 15/15 |
-| `npm --prefix pi-runtime test` | 861/861 |
-| iOS `SideChatTests`, private simulator `0BB15678-…` (iPhone 17, iOS 27.2, Xcode 27.2) | 4/4 |
-| `swift-format lint --strict` (the two Swift files) | clean |
-| clippy, doc links | see the end of this file |
+| `npm --prefix pi-runtime test` | 861/861 after `f34c04a5`, 862/862 after `46724b89` |
+| iOS `SideChatTests`, `ModelPickerTests`, `AntigravitySnapshots`, private simulator `0BB15678-…` (iPhone 17, iOS 27.2, Xcode 27.2) | 11 run, 0 failures (3 snapshot tests skip without their env var) |
+| iOS UI: `ModelPickerUITests` and the screenshot rig, same simulator | passed |
+| `swift-format lint --strict` (the four Swift files) | clean |
+| `cargo clippy -p cypher-engine -p cypher-ui --all-targets --locked -D warnings` | clean |
+| CI's headless clippy shape for the engine (`--no-default-features -p cypher-engine --all-targets`) | clean |
+| `python3 scripts/tests/check-doc-links.py` | verified |
+| Edge | comment-only changes; no Edge test was run |
 
 ## For the owner
 
@@ -270,13 +276,9 @@ in the test, and none of these tests touch the startup retry. They belong to ste
    `cypher-file:` path for any root other than the chat's cwd.
 2. **R8-3 ripgrep fetched twice on a fresh agent dir.** Recommendation, as in round 8: (a) a lock file around the
    download.
-3. **iOS model picker checkmark.** Approve a one-line `.accessibilityHidden(true)` without an element-tree check, or
-   leave it for a round that runs the rig.
-4. **The card's purpose join.** Recommended for step 4's next `card.ts` round: join with ". " when the agent's
-   reason starts with a capital.
-5. **The agy outbox.** The background outbox in memory, and `/orchestrate`/`/subagents` on agy, for the next agy
+3. **The agy outbox.** The background outbox in memory, and `/orchestrate`/`/subagents` on agy, for the next agy
    round.
-6. Everything marked "out of scope (owner)" above is unchanged and is still the owner's.
+4. Everything marked "out of scope (owner)" above is unchanged and is still the owner's.
 
 ## Housekeeping found in the reports (not touched)
 
