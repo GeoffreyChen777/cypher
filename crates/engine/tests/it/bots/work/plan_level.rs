@@ -305,7 +305,7 @@ async fn the_owner_changes_a_running_plans_level_in_every_session_at_once() {
         serde_json::json!({ "step": 1, "state": "running", "note": "level: danger-full-access" }),
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    rig.a_pass().await;
     let work = rig.work(&work_id);
     assert_eq!(
         work.level,

@@ -155,6 +155,18 @@ fn billing_only() -> BotScope {
 }
 
 impl Rig {
+    /// Returns once a work-host pass that began after this call has
+    /// finished: what a test asserts a pass left alone, it asserts after
+    /// this, not after a span of time.
+    async fn a_pass(&self) {
+        let (begun, _) = self.core.bots.work_passes();
+        wait_for(
+            || self.core.bots.work_passes().1 > begun,
+            "a work-host pass after the change",
+        )
+        .await;
+    }
+
     fn client(&self) -> cypher_rpc::RpcClient {
         cypher_rpc::memory_client(self.core.rpc_service())
     }
@@ -864,7 +876,7 @@ async fn stop_reaches_the_thread_and_every_session() {
     )
     .await;
     // A settled thread after Stop leaves the state alone.
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    rig.a_pass().await;
     assert_eq!(rig.work(&work_id).state, WorkState::Stopped);
 
     // Deleted, it takes its background session; the project's stays.
@@ -1273,7 +1285,7 @@ async fn limits_and_refusals_hold() {
     let waiting = rig.propose(&bot, "Plan waiting").await;
     rig.mutate(serde_json::json!({ "op": "resolveBotPlan", "workId": waiting, "approve": true }))
         .await;
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    rig.a_pass().await;
     assert_eq!(rig.work(&waiting).state, WorkState::Proposed, "no slot yet");
     rig.mutate(serde_json::json!({ "op": "stopBotWork", "workId": ids[0] }))
         .await;
@@ -1580,7 +1592,7 @@ async fn a_plans_time_limit_models_and_limits_follow_the_owners_settings() {
     let next = rig.propose(&bot, "Next").await;
     rig.mutate(serde_json::json!({ "op": "resolveBotPlan", "workId": next, "approve": true }))
         .await;
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    rig.a_pass().await;
     assert_eq!(rig.work(&next).state, WorkState::Proposed, "no slot");
 
     // Near its limit the coordinating session is told to wrap up, once.
@@ -1659,7 +1671,7 @@ async fn a_plans_time_limit_models_and_limits_follow_the_owners_settings() {
             .collect(),
         )
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    rig.a_pass().await;
     assert_eq!(
         rig.work(&work_id).state,
         WorkState::Running,

@@ -1074,7 +1074,9 @@ async fn a_post_waits_for_the_bot_chats_turn() {
         "the routine run",
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    // The routine host posts in its pass: one that runs now, after the run
+    // settled, holds the post while the bot chat's turn goes on.
+    core.bots.schedule_now().await;
     assert!(posts(&core, &bot.chat_id).is_empty(), "held for the turn");
 
     hold.notify_one();

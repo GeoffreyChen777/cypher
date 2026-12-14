@@ -92,6 +92,9 @@ pub(super) struct WorkShared {
     /// Test seam: awaited by `wait_for_session` after its first read of a
     /// pass, so a test can settle the session between its reads.
     pub(super) wait_read_hook: Mutex<Option<WaitReadHook>>,
+    /// Passes of the host loop begun and finished so far: the barrier a test
+    /// waits on before it asserts that a pass left something alone.
+    pub(super) passes: [std::sync::atomic::AtomicU64; 2],
 }
 
 /// See [`WorkShared::wait_read_hook`].
@@ -109,6 +112,7 @@ impl Default for WorkShared {
             asked: Default::default(),
             marked: Default::default(),
             wait_read_hook: Default::default(),
+            passes: Default::default(),
         }
     }
 }
@@ -301,6 +305,18 @@ impl Bots {
     #[doc(hidden)]
     pub fn set_wait_read_hook(&self, hook: WaitReadHook) {
         *lock(&self.inner.work.wait_read_hook) = Some(hook);
+    }
+
+    /// Test seam: `(begun, finished)` passes of the work host. A test that
+    /// asserts a pass did *not* act reads `begun` after its change and waits
+    /// until `finished` passes it: that pass began after the change.
+    #[doc(hidden)]
+    pub fn work_passes(&self) -> (u64, u64) {
+        let [begun, finished] = &self.inner.work.passes;
+        (
+            begun.load(std::sync::atomic::Ordering::SeqCst),
+            finished.load(std::sync::atomic::Ordering::SeqCst),
+        )
     }
 
     /// Tests: how long an action waits for the owner's approval.
