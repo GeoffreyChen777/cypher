@@ -1115,6 +1115,20 @@ async fn close_a_topic(rig: &Rig, bot: &Bot, title: &str, quote: Option<&str>) -
         "the close pass's summary",
     )
     .await;
+    // `finish_topic` writes the topic's row, then names its chat.
+    support::wait_eq(
+        "the closed topic's chat to take its title",
+        || {
+            rig.core
+                .workspace
+                .chat(&chat)
+                .ok()
+                .flatten()
+                .and_then(|c| c.title)
+        },
+        Some(title.to_string()),
+    )
+    .await;
     new
 }
 
