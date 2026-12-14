@@ -730,12 +730,23 @@ function purposeField(facts: CardFacts, purpose: string | undefined, lang: Lang)
   const tagged = (text: string, source: Words) => [t(text), l(lang === "en" ? ` (${source.en})` : `（${source.zh}）`)];
   if (purpose) {
     const reason = facts.reason?.trim();
-    return tagged(reason ? (lang === "en" ? `${purpose}; ${reason}` : `${purpose}；${reason}`) : purpose, PURPOSE_SOURCES.agent);
+    return tagged(reason ? joinPurpose(purpose, reason, lang) : purpose, PURPOSE_SOURCES.agent);
   }
   const consent = facts.owner?.consent;
   if (consent?.quote.trim()) return tagged(lang === "en" ? `“${capped(consent.quote.trim().split("\n")[0], QUOTE_MAX)}”` : `「${capped(consent.quote.trim().split("\n")[0], QUOTE_MAX)}」`, PURPOSE_SOURCES.owner);
   if (facts.step?.trim()) return tagged(capped(facts.step.trim(), PURPOSE_MAX), PURPOSE_SOURCES.step);
   return [t(NOT_STATED[lang])];
+}
+
+/**
+ * The agent's label and its reason as one purpose. A reason that is a sentence of its own (it
+ * starts with a capital: "The user asked…") follows the label as a sentence, not after "; ",
+ * which would read "…origin; The user asked…".
+ */
+function joinPurpose(purpose: string, reason: string, lang: Lang): string {
+  if (lang !== "en") return `${purpose}；${reason}`;
+  if (!/^\p{Lu}/u.test(reason)) return `${purpose}; ${reason}`;
+  return `${purpose}${/[.!?]$/.test(purpose) ? "" : "."} ${reason}`;
 }
 
 /** A size in the largest unit that keeps it at least 1 ("about 37 GB"). */
