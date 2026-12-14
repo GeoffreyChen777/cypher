@@ -974,6 +974,9 @@ of 12-14 too). It was a local full `CypherTests` run in another session
 | `git::github::tests::previews` (4 tests at once; found by this step's whole-lib stress) | wall-clock budget: success tests ran under the product's 5 s hover deadline and a stalled machine crossed it (`Unavailable { Unreachable }`); the deadline test asserted < 3 s of wall clock for a 200 ms deadline | the scripted GitHub has no deadline; the deadline test runs on a paused clock and checks the call ends at 200 ms of runtime time. Same for the `it` test `resolve_git_ref_answers_for_the_chats_checkout` (2 s) | whole engine lib, 2 copies × 8 runs: before 5 of 16 runs failed (this and the next), after 0 of 16 at load 80–109 | `1db35b7f` |
 | `session::model_service::…an_idle_process_stops_and_the_next_request_starts_it_again` (whole-lib stress, `unwrap()` on None at `:535`) | test read the pid right after a request, racing the 300 ms idle stop it later waits for | the pid comes from the fake's start log; "kept up while in flight" is the 900 ms request answered by the one process | same 16-run stress as above | `1db35b7f` |
 | `delete_routine` gaps (F2-6, open since PR #67) | **product**: a later write recreated what the owner deleted — see below | see below | injected (below) | `23ab7ac8` |
+| `bots::topics::the_close_pass_summarizes_and_catches_missed_decisions` (step 1's Linux rounds 8×; here 1 of 30) | test proxy: `finish_topic` writes the topic row (`Done`), then names its chat; `close_a_topic` waited for the row, the test read the chat (`left: "Release desk"`) | the helper also waits for the chat's title | `bots::topics` 3×15 after: 0 | `d35a1246` |
+| `sync::local_first::headless_sign_out_closes_joined_edge_rooms_and_stops_daemon` (whole `it` binary, 2 copies: 2 of 6 runs) | test's own 5 s budget: "headless IPC did not start" while the loaded engine took 4.1 s to listen (its log) | `support::connect_ipc` / `support::within` on the shared budget; every hand-rolled `timeout(N s, …)` (21) and deadline loop (25) in the `it` tests folded into it (F2-7) | whole `it` 457/0; whole-binary stress below | `65efdc3b`, `59823a2a` |
+| pi-runtime `agy-driver/driver.test.mjs` "N2: an owner who does not answer within the plugin's hook timeout" (step 4, load ~120) | test raced two clocks: with a 2 s plugin timeout the driver withdraws at 1.8 s and denies at 1.9 s from the hook's connection, the fake agy killed the hook at 2 s from its spawn; a slow hook start ate the margin (production margins: 5 s and 10 s) | the fake agy no longer kills in this test (what it checks is Cypher's own withdraw and deny; the margins' order is `hookBudget`'s arithmetic, tested beside it) | 400 ms busy start injected into the hook process: with the kill 3/3 fail (`Cannot read properties of null (reading 'decision')`), without 3/3 pass; final 10/10, file 89/89 | `ee891407` |
 
 #### The delete_routine gaps (product)
 
@@ -1012,25 +1015,50 @@ needs a pause inside the routine host's pass).
 | whole engine lib after `1db35b7f`, 2 copies | 16 | 0 |
 | areas touched by the F2-4 conversions, 2 copies | 10 | 0 |
 | whole `it` / whole engine lib after `23ab7ac8` | 1 / 1 | 0 / 0 |
+| whole `it` binary, 2 copies (before `65efdc3b`) | 6 | 1: `turns::custom_commands::a_custom_command_syncs_lists_and_runs_on_pi_and_claude` (open, below) |
+| whole `it` binary, 2 copies, debug engine logs | 6 | 2: `headless_sign_out…` (fixed, `65efdc3b`) |
+| `custom_commands` test alone, 3 copies | 90 | 0 |
+| step 1's modules (`bots::topics`, `subagents::child_bridge`, `bots::network`, `turns::lost_runs`, `e2e::conversion`, `bots::work`), 3 copies | 30 | 1: `the_close_pass…` (fixed, `d35a1246`) |
+| `bots::topics` + `demos::turn_changes`, 3 copies | 45 | 2: `idle_gap_starts_a_new_topic` (open, below) |
+| `bots::topics`, 3 copies, debug engine logs | 60 | 0 |
+| whole `it` binary, 3 copies (`d35a1246`) | 6 | 0 |
+| step 1's not-yet-reproduced modules (`turns::lost_runs`, `subagents::child_bridge`, `bots::network`, `bots::work`, `e2e::conversion`), 3 copies | 36 | 0 |
+| files of the second F2-4 batch, 3 copies | 15 | 0 |
 
 ### F2-4 and F2-7: sleeps and local waits
 
-Nine sleeps converted (`9fb3a043`): the work host's "a pass left it alone"
-(`bots::work` ×4, `work::plan_level` ×1) waits for a pass that began after
-the change (`Bots::work_passes()`, begun/finished counters around each pass:
-read `begun` after the change, wait until `finished` passes it);
-`bots::routines` runs the routine host's pass (`schedule_now`) instead of
-sleeping before "held for the turn"; `bots::agents` waits for the final
-status (written after the last entry); `turns::lost_runs` and
-`turns::claude_native` drop sleeps whose absence was already decided (the
-only command that could start a turn had resolved `Rejected`; the refusal
-happens while resolving the harness, before a run exists). **Not done:** the
-other ~45 sleep-then-assert sites listed under
+F2-4, fifteen sleeps converted, each to a barrier or to the condition it
+stood in for:
+
+- `9fb3a043` (9): the work host's "a pass left it alone" (`bots::work` ×4,
+  `work::plan_level` ×1) waits for a pass that began after the change
+  (`Bots::work_passes()`, begun/finished counters around each pass: read
+  `begun` after the change, wait until `finished` passes it);
+  `bots::routines` runs the routine host's pass (`schedule_now`) before "held
+  for the turn"; `bots::agents` waits for the final status (written after the
+  last entry); `turns::lost_runs` and `turns::claude_native` drop sleeps whose
+  absence was already decided (the only command that could start a turn had
+  resolved `Rejected`; the refusal happens while resolving the harness).
+- `d36e2595` (6): "the drain left this command alone"
+  (`turns::queue_first_attachments` ×3, `sync::workspace_sync` ×1) runs one
+  drain pass after the queue (`DocHost::drain_now`, a test seam) and asserts
+  after it; `subagents::subagent_status` waits for the owner's run to be gone
+  (its end terminalizes Running subagents before it removes the run);
+  `e2e::encrypted_chats` waits for the envelope the unlock writes.
+
+F2-7, first two parts (`65efdc3b`, `59823a2a`): `support::within` (any awaited
+event, on the shared `WAIT_BUDGET`, naming what it waited for) and
+`support::connect_ipc`; all 21 hand-rolled `tokio::time::timeout(N s, …)`
+waits and all 25 local deadline loops (5–30 s) in the `it` tests now use the
+shared budget. Kept: two absence windows (600 ms, 100 ms) and one 2 s
+best-effort wait. **Not done:** ~40 sleep-then-assert sites listed under
 [Remaining test sleeps](#remaining-test-sleeps) (each needs its own barrier:
 the goal host's `settle()`, the quiesce windows, the pull cadence in
-`bots::network`, the sync/registry transport tests, `update` polls), and
-F2-7's folding of the local wait helpers. Both are held where they are by the
-guard: CI refuses any new sleep.
+`bots::network`, the sync/registry transport tests, `update` polls, the
+re-dispatch checks whose dispatch is spawned), the local poll helpers outside
+`it` (`sync`, `rpc`, `harness`, `update` crates), and the custom `impl
+Harness` fixtures' interrupt behaviour. The guard holds them where they are:
+CI refuses any new sleep.
 
 ### Guard (step 4)
 
@@ -1042,22 +1070,120 @@ and their support. Each file is checked against `scripts/ci/test-sleeps.txt`:
 at most its count, an unlisted file none, and a count that drops must be
 lowered in the same change, so the list only shrinks. It runs in
 `scripts/check.sh scripts`, which CI's "Scripts and workflows" job runs (green
-on every soak run). Start: 241 sleeps in 97 files after the merge; now 232 in
-94. Not done from the step-4 list below: the lint for local wait helpers, the
+on every soak run). Start: 241 sleeps in 97 files after the merge; now 224 in
+93. Not done from the step-4 list below: the lint for local wait helpers, the
 nightly dispatched run with a flake report, the PR-template rule, and
 `CypherUITests` in CI.
 
 ### Soak (step 5)
 
-*In progress; results are added when the dispatched runs finish.*
+Dispatched `ci.yml` runs (`workflow_dispatch` runs every job, iOS included) on
+throwaway branches `cypher/no-flakes-soak-01…08`, one run per branch (the
+workflow's concurrency group is per ref). These are on **earlier heads** of
+this branch, not the final one; attempt n is a `gh run rerun --failed` of
+jobs that never got a runner.
+
+| branch | head | run | attempts | test failures | other |
+|---|---|---|---|---|---|
+| soak-01 | `d36780cb` | [49375006422](https://github.com/GeoffreyChen777/cypher/actions/runs/49375006422) | 2 | 0 | a1 Lint (macOS) no runner |
+| soak-02 | `d36780cb` | [49375012488](https://github.com/GeoffreyChen777/cypher/actions/runs/49375012488) | 2 | 0 | a1 Test + Lint (macOS) no runner |
+| soak-03 | `d36780cb` | [49375018711](https://github.com/GeoffreyChen777/cypher/actions/runs/49375018711) | 4 | 0 | a1 Test (macOS) **infrastructure**: the runner could not resolve `index.crates.io`; a2, a3 no runner; a4 (Test (macOS)) queued at 22:23 UTC |
+| soak-04 | `d36780cb` | [49375024304](https://github.com/GeoffreyChen777/cypher/actions/runs/49375024304) | 1 | 0 | — |
+| soak-05 | `d36780cb` | [49375030387](https://github.com/GeoffreyChen777/cypher/actions/runs/49375030387) | 2 | 0 | a1 Test (iOS) no runner |
+| soak-06 | `9fb3a043` | [49384238575](https://github.com/GeoffreyChen777/cypher/actions/runs/49384238575) | 2 | 0 | a1 Lint (macOS) no runner |
+| soak-07 | `9fb3a043` | [49384243371](https://github.com/GeoffreyChen777/cypher/actions/runs/49384243371) | 3 | 0 | a1, a2 Test (macOS) no runner; a3 (Test (macOS)) running at 22:23 UTC |
+| soak-08 | `9fb3a043` | [49384249051](https://github.com/GeoffreyChen777/cypher/actions/runs/49384249051) | 3 | 0 | a1, a2 Test (iOS) no runner; a3 (Test (iOS)) running at 22:23 UTC |
+
+"No runner": cancelled after ~30–38 min with no step started (the macOS and
+`xcode-27` pools; eight such cancellations for eight runs, most when several
+runs queued at once). Every job that got a runner passed, except the one DNS
+failure. Per job: Test (Linux) 8/8 green, Test (iOS) 7/7 of the runs it ran in green (soak-08's still running), Test (macOS)
+6/6 green (soak-03's and soak-07's still to run), Edge, Lint (Linux), Build (Linux), both Runtime sandbox jobs and
+Scripts and workflows (with the new sleep check) 8/8 green.
+
+Local stress (above) is the rest of the evidence: every fix here has an
+injected before/after or a before/after stress count.
+
+**Final-head soak: not run — the push needs the owner's approval.** Pushing
+the final head to the soak branches (fast-forward or new names) waited on the
+owner for 20+ min each time and the plan went on without it. To run it, from
+a checkout of `cypher/no-flakes-2` at its final head (step 1's SIGSEGV fix
+`cb649eb2` is cherry-picked onto the soak commit only, so a Linux `it` crash
+cannot mask a flake; it is not on this branch):
+
+```sh
+git switch --detach cypher/no-flakes-2
+git cherry-pick cb649eb2
+S=$(git rev-parse HEAD)
+git push origin $S:refs/heads/cypher/no-flakes-soak-01 $S:refs/heads/cypher/no-flakes-soak-02 $S:refs/heads/cypher/no-flakes-soak-03 $S:refs/heads/cypher/no-flakes-soak-04 $S:refs/heads/cypher/no-flakes-soak-05
+# two dispatches per branch: one runs, one waits (ten runs on the final head)
+for b in 01 02 03 04 05; do gh workflow run ci.yml --ref cypher/no-flakes-soak-$b; gh workflow run ci.yml --ref cypher/no-flakes-soak-$b; done
+# re-run only jobs cancelled with no step started:  gh run rerun <run> --failed
+```
+
+Afterwards, delete the soak branches:
+
+```sh
+git push origin --delete cypher/no-flakes-soak-01 cypher/no-flakes-soak-02 cypher/no-flakes-soak-03 cypher/no-flakes-soak-04 cypher/no-flakes-soak-05 cypher/no-flakes-soak-06 cypher/no-flakes-soak-07 cypher/no-flakes-soak-08
+```
+
+
+### Flakes other steps of this plan saw
+
+Step 1 (`cypher/linux-it-sigsegv`) looped the whole `it` binary on Linux x64
+and arm64 runners, on main `1d53fa62` plus its SIGSEGV fix, so **without this
+branch's fixes**; its logs give names only ([49371545819](https://github.com/GeoffreyChen777/cypher/actions/runs/49371545819),
+[49379267642](https://github.com/GeoffreyChen777/cypher/actions/runs/49379267642); count = failing rounds). Step 6
+(`cypher/leftover-audit`) saw four in one loaded full run; step 4 one
+pi-runtime test.
+
+| test | seen | here | status |
+|---|---|---|---|
+| `bots::topics::the_close_pass_summarizes_and_catches_missed_decisions` | step 1 ×8 | 1/30 | fixed, `d35a1246` |
+| `bots::topics::owner_topic_command` | step 1 ×5 | 0 in 45 + 60 + 18 whole-binary | seen on runners, not reproduced locally |
+| `turns::command_signatures::the_host_runs_only_commands_device_trust_accepts` | step 1 ×4 | 1/75 | fixed, `bf1f64ad` |
+| `turns::command_signatures::runs_launch_from_signed_records_not_the_row` | step 1 ×1, step 6 (1 of 10 alone) | 3/75 | fixed, `bf1f64ad` |
+| `bots::network::a_push_room_is_pulled_on_nudges_not_every_minute` | step 1 ×2 | — | fixed on this branch by F2-3 (`66be0926`, the ack wait; it failed this way in step 2's own run); main lacks it |
+| `bots::network::an_engine_start_pulls_every_room` | step 1 ×1, CI 12-13 | — | same, `66be0926` |
+| `bots::network::the_owners_photo_reaches_connections_and_follows_changes` | step 1 ×2 | 0/66 | seen on runners, not reproduced locally |
+| `bots::work::approvals_gate_tainted_threads_and_others_sessions` | step 1 ×1 | 0/66 | probably fixed by F2-3 (`66be0926`): an earlier session (2026-11-28) traced it to the activity row read right after the approval row, the proxy F2-3 converted; which assert failed on the runner is not in its log |
+| `bots::work::however_a_plan_ends_its_open_steps_end_with_it` | step 1 ×1 | 0/66 | seen on runners, not reproduced locally |
+| `bots::work::plan_level::the_owner_changes_a_running_plans_level_in_every_session_at_once` | step 1 ×1 | 0/66 | seen on runners, not reproduced locally |
+| `subagents::child_bridge::a_parent_between_turns_still_gets_the_question` | step 1 ×2 | 0/66 | seen on runners, not reproduced locally (also 3× in October, see the census) |
+| `subagents::child_bridge::child_question_is_forwarded_to_the_parent_and_answered_there`, `…::a_question_forwarded_into_an_ended_parent_stays_asking`, `…::parent_delete_cascades_to_children` | step 1 ×1 each | 0/66 | seen on runners, not reproduced locally |
+| `turns::lost_runs::a_graceful_stop_while_asking_settles_the_run`, `…::a_quit_cut_short_is_settled_on_boot_and_its_question_answered` | step 1 ×1 each | 0/66 | seen on runners, not reproduced locally |
+| `e2e::conversion::a_workspace_converts_as_a_unit_closed_topics_first` | step 1 ×1 | 0/66 | seen on runners, not reproduced locally |
+| `bots::topics::idle_gap_starts_a_new_topic` | step 6 ×1 | 2/45, then 0/60 | open (below) |
+| `demos::turn_changes::every_round_records_what_it_changed` | step 6 ×1 | 0/45 | not reproduced (no message in step 6's report) |
+| `turns::goals::a_goal_survives_an_engine_restart` | step 6 ×1, step 2 | — | fixed, `bf1f64ad` |
+| pi-runtime `agy-driver` N2 hook timeout | step 4 | injected 3/3 | fixed, `ee891407` |
+
+Step 1 notes most of its failures came under gdb or on the slower EPYC
+7763 runners; the ones that did not reproduce here are the first thing the
+final-head soak (Linux jobs) or another runner loop should show with
+messages.
 
 ### Still flaky, or not shown fixed
 
+- `bots::topics::idle_gap_starts_a_new_topic`: 2 of 45 loaded runs here,
+  "timed out after 30 s waiting for the close pass" (the closed topic's row
+  stayed `Pending`); 0 of 60 with debug logs. No warning in the failing runs,
+  so the pass neither failed to start nor timed out. Candidates, none proven:
+  a first attempt whose queued Run had not started yet read as ended
+  (`schedule::progress`), or a memory-side cleanup of the pass chat; either
+  leaves the row `Pending` until a retry 15 min later, and the test's 10 ms
+  poll would have to miss the short `Running` window. The wait now prints the
+  row it last saw (attempts, time), so a recurrence says which.
+- `turns::custom_commands::a_custom_command_syncs_lists_and_runs_on_pi_and_claude`:
+  1 of 6 whole-binary parallel runs ("timed out after 30 s waiting for the
+  space on A": two engines over the mock registry server); 0 of 90 alone. Not
+  analysed.
+- The runner-only names in the table above.
 - `sync::local_profiles::signing_in_does_not_activate_sync_for_the_running_local_profile`:
-  0 of 75 under this step's stress. Earlier sessions saw "the edge is
-  unreachable" from its own stub server (2026-11-28/29). Suspect (unproven):
-  the same class as the previews, the auth client's 15 s HTTP timeout crossed
-  on a stalled current-thread test runtime. Not changed.
+  0 of 75 + 12 whole-binary runs here. Earlier sessions saw "the edge is
+  unreachable" from its own stub server (2026-11-28/29, only in full parallel
+  runs). Suspect (unproven): the auth client's 15 s HTTP timeout crossed on
+  a stalled current-thread test runtime. Not changed.
 - `auth::tests` ("three failed in one of six runs", 2026-12-09, no output
   kept): 0 of 90 alone and 0 of 32 whole-lib runs here. Not reproduced.
 - iOS under load, local only (none failed in CI from 12-09 to 12-14):
@@ -1066,11 +1192,11 @@ nightly dispatched run with a flake report, the PR-template rule, and
   (agy round 6/7 fixed a livelock, `4490e7e2`, on main via #115; a timeout
   was still seen once on 12-14, base not checked), `NotificationNavigationTests`.
   Not investigated in this step.
-- The ~45 unconverted sleep-then-assert sites (above): they pass falsely
+- The ~40 unconverted sleep-then-assert sites (above): they pass falsely
   rather than fail, so they are not flaky in the census sense; the guard
   stops new ones.
-- The Linux `it` SIGSEGV belongs to the `cypher/linux-it-sigsegv` step;
-  not worked on here.
+- The Linux `it` SIGSEGV belongs to the `cypher/linux-it-sigsegv` step
+  (fixed there, `cb649eb2`); not worked on here, and not on this branch.
 
 ### Where the brief was wrong (step 2c)
 
@@ -1086,6 +1212,13 @@ nightly dispatched run with a flake report, the PR-template rule, and
   whole-lib stress found two other groups instead (previews, model service).
 - The `child_bridge` failures of 12-13 08:03 (three runs) look like a flake in
   the run list but were a real break, fixed by `ab72bfcc`.
+- Step 6's `runs_launch_from_signed_records_not_the_row` and
+  `a_goal_survives_an_engine_restart` were already fixed on this branch
+  (`bf1f64ad`) when they were handed over; step 1's two `bots::network`
+  names were fixed by step 2 (`66be0926`): those rounds ran on main.
+- The soak plan (push the final head to new or existing soak branches and
+  dispatch) needed the owner's approval at the push; see
+  [Soak](#soak-step-5).
 
 ## Guards (step 4)
 
