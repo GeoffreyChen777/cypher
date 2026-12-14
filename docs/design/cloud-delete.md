@@ -86,6 +86,24 @@ device that still has the chat's doc re-seeds it (`headSeq` behind its cursor,
 `crates/sync/src/chat_client.rs`). The deleting device has already purged its copy, so a
 revive that only that device could cause has nothing left to lose.
 
+### Deleted stays deleted (2026-12-14)
+
+The gaps in the two tables above are closed (report:
+[`docs/development/sync-e2e-gaps.md`](../development/sync-e2e-gaps.md)):
+
+- **A chat's tombstone is final.** `chats` and `sessions` are the registry's
+  `finalTombstones` (`protocol/vectors/registry-core-v1.json`, the same rule in the Rust,
+  TypeScript and Swift merges): a delete of such a row wins whatever its clocks say, and no
+  later `upsert` revives it. Every row in the revive table above is now a "no". A row the
+  Edge's 30-day GC has dropped can still be created again over the purged tombstone; by then
+  its wipe has run.
+- **A delete takes every chat below it.** The desktop's `DeleteChat` and the phone's
+  `deleteChat` tombstone the chat and all its descendants (`child.parentChatId` at any
+  depth, `protocol/vectors/chat-delete-v1.json`), with their `sessions` rows, in one batch;
+  the desktop interrupts their runs afterwards. §3.3 stays as the backstop for rows a client
+  never saw.
+- A host's claim of a chat it knows is deleted writes nothing.
+
 ## 3. The wipe
 
 ```mermaid
@@ -174,8 +192,8 @@ through the normal apply path (seq, broadcast to sockets, notifications, backup)
 is `max(now, newest clock on either row + 1 ms)` with device `edge`, so it beats every
 client write. Those tombstones queue their own entries with a full grace period; their
 children follow one level per grace. This covers grandchildren, bot threads' subagents and
-a desktop cascade cut short. A host that writes to such a child again revives it and
-cancels its wipe like any revive.
+a desktop cascade cut short. (Before chat tombstones were final, a host that wrote to such
+a child again revived it and cancelled its wipe; now its writes leave it deleted.)
 
 ### 3.4 The ChatRoom side
 
@@ -322,3 +340,9 @@ test fails when a declared `KIND_…` is in neither `kinds` nor `notRoomOwning`.
 
 A future kind of row whose docs sync through ChatRooms is added to the file and both
 tables; with `chat` lifecycle it would also need the deferred wipe taught about it.
+
+The engine opens a memory doc only for a store that has its row (2026-12-14,
+[`docs/development/sync-e2e-gaps.md`](../development/sync-e2e-gaps.md)): a read of a store
+no one has written opens nothing (earlier versions dialled its room and left a header-only
+room no row owned), and a write makes the row before its doc opens. The same table decides
+a doc's encryption: an archive is encrypted exactly when its store's row is.
