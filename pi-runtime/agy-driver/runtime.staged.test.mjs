@@ -1,0 +1,53 @@
+// The agy runtime's own module (runtime.ts) from the staged Runtime: it imports the bundled Pi
+// (`@earendil-works/pi-coding-agent`), so it can't run in CI's runtime lane, which has no install.
+// What Cypher offers an agy run (N5) and its judge with no reviewing model set up (A11).
+//
+//   CYPHER_PI_RUNTIME_STAGE=<stage> <stage>/bin/node --test pi-runtime/agy-driver/runtime.staged.test.mjs
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { registerHooks } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { pathToFileURL } from "node:url";
+
+const stage = process.env.CYPHER_PI_RUNTIME_STAGE;
+assert.ok(stage, "CYPHER_PI_RUNTIME_STAGE must point at a staged Pi runtime");
+const fromStage = pathToFileURL(join(stage, "npm", "package.json")).href;
+registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier === "@earendil-works/pi-coding-agent") return { url: pathToFileURL(join(stage, "pi", "dist", "index.js")).href, shortCircuit: true };
+    try {
+      return next(specifier, context);
+    } catch (error) {
+      if (error?.code !== "ERR_MODULE_NOT_FOUND" || specifier.startsWith(".") || specifier.startsWith("/") || specifier.includes(":")) throw error;
+      return next(specifier, { ...context, parentURL: fromStage });
+    }
+  },
+});
+const { agySubagents } = await import("./subagents.ts");
+const scratch = mkdtempSync(join(tmpdir(), "agy-runtime-staged-"));
+after(() => rmSync(scratch, { recursive: true, force: true }));
+/** An engine connection that is never asked for anything: listing tools starts no child. */
+const idleEngine = async () => ({ async call() { return {}; }, async *subscribe() {}, close() {} });
+
+test("N5: the agy runtime's Cypher tools are request_permission, the goal tools, subagent and its messaging tools (+ the app's bot and memory tools); a child run gets the messaging channel only", async () => {
+  const { agyTools } = await import("./runtime.ts");
+  const config = { cwd: scratch };
+  const fakeDriver = { deliver: () => true, chatHost: undefined };
+  const parent = agySubagents({ agentDirs: () => [], write: () => {}, env: { CYPHER_CHAT_ID: "p" }, connect: idleEngine, messageRoot: join(scratch, "n5-list") });
+  const names = (await agyTools(config, fakeDriver, parent)).map((tool) => tool.name);
+  parent.closed();
+  for (const name of ["request_permission", "goal_complete", "goal_blocked", "goal_wait", "subagent"]) assert.ok(names.includes(name), `${name} in ${names.join(",")}`);
+  const child = agySubagents({ agentDirs: () => [], write: () => {}, env: { CYPHER_CHAT_ID: "c", PI_SUBAGENT_ROLE: "child" } });
+  const childNames = (await agyTools(config, fakeDriver, child)).map((tool) => tool.name);
+  assert.ok(!childNames.includes("subagent"), childNames.join(","));
+});
+
+test("A11: with no reviewing model set up, agy's judge says so (the policy's `none`), never a silent nothing read as an error", async () => {
+  const { judge, NO_REVIEWING_MODEL } = await import("./runtime.ts");
+  const signal = new AbortController().signal;
+  await assert.rejects(judge("/nonexistent", () => scratch, () => undefined)("s", "p", signal), (error) => error.message === NO_REVIEWING_MODEL);
+  await assert.rejects(judge("/nonexistent", () => scratch, () => "gemini-4-hydrogen")("s", "p", signal), /No reviewing model is set up .*not a provider\/model id/);
+  assert.match(NO_REVIEWING_MODEL, /no (reviewing )?model/i, "core.ts NO_MODEL_FAILURE reads it as cause none");
+});

@@ -1,0 +1,23 @@
+diff --git a/apps/cypher/src/daemon.rs b/apps/cypher/src/daemon.rs
+index bf1995868..3d2f4c444 100644
+--- a/apps/cypher/src/daemon.rs
++++ b/apps/cypher/src/daemon.rs
+@@ -634,6 +634,7 @@ fn render_launchd_plist(exe: &Path, env: &[(String, String)], log: &Path, label:
+       <key>SuccessfulExit</key><false/>
+     </dict>
+     <key>ThrottleInterval</key><integer>30</integer>
++    <key>ProcessType</key><string>Interactive</string>
+     <key>StandardOutPath</key><string>{log}</string>
+     <key>StandardErrorPath</key><string>{log}</string>
+   </dict>
+@@ -815,6 +816,10 @@ mod tests {
+         assert!(plist.contains("<string>https://e?a=1&amp;b=2</string>"));
+         assert!(plist.contains("<string>headless</string>"));
+         assert!(plist.contains("<key>SuccessfulExit</key><false/>"));
++        // Without a ProcessType launchd throttles the job's CPU and I/O (launchd.plist(5)): under load the
++        // engine and what it starts (Pi, the Claude driver, the permission index's ripgrep) ran ~40x slower
++        // (a ripgrep listing: 115 s vs 3 s; docs/development/scan-and-todo-2.md).
++        assert!(plist.contains("<key>ProcessType</key><string>Interactive</string>"));
+         assert!(
+             plist
+                 .contains("<key>StandardOutPath</key><string>/Users/x/.cypher/daemon.log</string>")

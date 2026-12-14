@@ -43,6 +43,7 @@ use crate::terminals::Terminals;
 use crate::uploads::Uploads;
 
 mod agent;
+mod antigravity;
 mod bots;
 mod chats;
 mod commands;
@@ -307,11 +308,13 @@ impl EngineRpc {
             .ok_or_else(|| RpcError::Failed("Pi Runtime unavailable".into()))
     }
 
-    /// Pi packages changed: rediscover slash commands/models and recycle
-    /// parked sessions so the next turn loads the new settings.json.
-    async fn reload_pi_runtime(&self) {
+    /// Pi's settings changed (`what`: its packages, or something every
+    /// runtime reads such as MCP servers, providers, subagent profiles):
+    /// rediscover slash commands/models and recycle the parked sessions it
+    /// affects so their next turn loads the new settings.
+    async fn reload_pi_runtime(&self, what: crate::session::engine::Recycle) {
         self.registry.invalidate_discovery(HarnessId::Pi);
-        self.sessions.recycle_idle_sessions().await;
+        self.sessions.recycle_idle_sessions(what).await;
     }
 
     /// Reject a selection naming a model outside THIS device's Pi catalog.
@@ -721,6 +724,16 @@ impl RpcService for EngineRpc {
             methods::ENGINE_READY => RpcReply::value(&serde_json::json!({ "ready": true })),
             methods::LIST_HARNESSES => RpcReply::value(&self.registry.descriptors()),
             methods::SET_HARNESS_ENABLED => harnesses::set_harness_enabled(self, params),
+            methods::GET_ANTIGRAVITY_STATUS => {
+                Box::pin(antigravity::get_status(self, params)).await
+            }
+            methods::SET_ANTIGRAVITY_ENABLED => {
+                Box::pin(antigravity::set_enabled(self, params)).await
+            }
+            methods::CONNECT_ANTIGRAVITY => Box::pin(antigravity::connect(self, true)).await,
+            methods::DISCONNECT_ANTIGRAVITY => Box::pin(antigravity::connect(self, false)).await,
+            methods::ANTIGRAVITY_SIGN_IN => Box::pin(antigravity::sign_in(self, params)).await,
+            methods::ANTIGRAVITY_SIGN_OUT => Box::pin(antigravity::sign_out(self)).await,
             methods::LIST_PI_PACKAGES => {
                 RpcReply::value(&crate::pi::packages::list(self.pi_runtime()?.paths()))
             }
@@ -925,6 +938,11 @@ impl RpcService for EngineRpc {
                 let p: DeleteScratchDirParams = parse_params(params)?;
                 let removed = crate::session::scratch::delete(&p.chat_id, &p.path)
                     .map_err(RpcError::Failed)?;
+                // The folder's lasting rules ("Always in this chat") and the
+                // chat's permission files go when its row's tombstone reaches
+                // this host (pi/forget.rs), not here: this call is sent only
+                // for Quick chats, and not at all for a chat deleted while
+                // its host was away.
                 RpcReply::value(&serde_json::json!({ "ok": true, "removed": removed }))
             }
             methods::OPEN_TERMINAL => terminals::open_terminal(self, params),

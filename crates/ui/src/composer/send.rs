@@ -51,6 +51,9 @@ impl Composer {
             self.input.update(cx, |input, cx| input.set_text(draft, cx));
         }
 
+        // Messages a refused run handed back go into their chat's draft.
+        self.restore_returned_drafts(cx);
+
         // Question panel lifecycle (wizard state cached per request id).
         match pending {
             Some((request_id, questions)) if !self.answered_requests.contains(&request_id) => {
@@ -203,6 +206,15 @@ impl Composer {
             && crate::prefs::slash_commands::command_intent(self.input.read(cx).text()).is_some()
         {
             return false;
+        }
+        // An Antigravity chat (or a pick onto it) whose host refuses every
+        // start while permission control is off: the composer's line says
+        // so with "Open Permissions", and Send stays dim instead of failing
+        // after the send (audit A5; the same blocker the line shows).
+        if matches!(self.transport, ComposerTransport::Main)
+            && self.pickers.read(cx).agy_send_blocker(cx).is_some()
+        {
+            return true;
         }
         let state = self.state.read(cx);
         state.selected_chat.is_none()
@@ -2143,6 +2155,7 @@ mod tests {
             request_id: format!("{}g1", cypher_proto::GOAL_ASK_PREFIX),
             asked_at: 1,
             permission: None,
+            tone: None,
             asked_by: None,
             from_chat_id: None,
             goal: Some(cypher_proto::GoalAsk {
@@ -2159,6 +2172,7 @@ mod tests {
             request_id: "q1".into(),
             asked_at: 1,
             permission: None,
+            tone: None,
             asked_by: None,
             from_chat_id: None,
             goal: None,
@@ -2284,5 +2298,52 @@ mod tests {
         stale.updated_at = chrono::Utc::now() - chrono::TimeDelta::minutes(5);
         let (composer, _) = composer_over(stale, &rt, cx);
         assert_eq!(mode(&composer, cx), SendButtonMode::Send);
+    }
+
+    /// Round 5 item 3: the steers a run refused before its first turn handed
+    /// back (its session notice's `draft`) go into the composer once: an
+    /// empty composer takes them; another notice later is added after what
+    /// the owner typed; the same notice seen again adds nothing.
+    #[gpui::test]
+    fn returned_steers_go_back_into_the_composer_once(cx: &mut gpui::TestAppContext) {
+        cx.background_executor.allow_parking();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let returned = |at: chrono::DateTime<chrono::Utc>| {
+            let mut errored = row(cypher_proto::SessionStatus::Errored, None);
+            errored.notice = cypher_proto::returned_steers_notice(
+                &["second".to_string(), "third".to_string()],
+                at,
+            );
+            errored
+        };
+        let first = chrono::Utc::now();
+        let (composer, _) = composer_over(returned(first), &rt, cx);
+        let text = |composer: &Entity<Composer>, cx: &mut gpui::TestAppContext| {
+            composer.read_with(cx, |composer, cx| {
+                composer.input.read(cx).text().to_string()
+            })
+        };
+        assert_eq!(text(&composer, cx), "second\n\nthird");
+        // The same notice again (any row update): not added twice.
+        composer.update(cx, |composer, cx| {
+            composer
+                .state
+                .update(cx, |state, _| state.apply_sessions(vec![returned(first)]));
+            composer.on_state_changed(cx);
+        });
+        assert_eq!(text(&composer, cx), "second\n\nthird");
+        // The owner rewrites it; a later refusal returns its steers after the typing.
+        type_text(&composer, "my new plan", cx);
+        let later = first + chrono::TimeDelta::seconds(5);
+        composer.update(cx, |composer, cx| {
+            composer
+                .state
+                .update(cx, |state, _| state.apply_sessions(vec![returned(later)]));
+            composer.on_state_changed(cx);
+        });
+        assert_eq!(text(&composer, cx), "my new plan\n\nsecond\n\nthird");
+        // An expired notice (a row read long after) puts nothing back.
+        let (stale, _) = composer_over(returned(first - chrono::TimeDelta::minutes(5)), &rt, cx);
+        assert_eq!(text(&stale, cx), "");
     }
 }

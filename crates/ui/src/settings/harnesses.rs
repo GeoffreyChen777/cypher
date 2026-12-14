@@ -1,4 +1,5 @@
-//! Settings → Agents: Pi installation and Pi package management.
+//! Settings → Agents: Pi installation and Pi package management. (Antigravity
+//! is a provider now: Settings → Providers → Antigravity, `antigravity.rs`.)
 
 use gpui::{
     AnyElement, Context, Entity, IntoElement, Render, SharedString, Subscription, Task, Window,
@@ -344,7 +345,7 @@ impl Render for HarnessesPage {
                     .child(
                         widgets::page_subtitle(
                             &theme,
-                            "Manage Cypher's isolated Pi runtime for this device.",
+                            "Manage the runtimes this device runs chats on.",
                         )
                         .max_w(px(560.0))
                         .line_height(px(20.0)),
@@ -491,7 +492,19 @@ mod tests {
                 }
             });
         }
+        // Antigravity is a provider now: Agents neither shows nor asks for it.
+        visual.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear();
+        });
+        assert!(visual.debug_bounds("agy-plugin").is_none());
         let requests = fixture.requests.lock().unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|(method, _)| !method.contains("Antigravity")),
+            "{requests:?}"
+        );
         for (method, params) in requests.iter().filter(|(method, _)| {
             matches!(
                 method.as_str(),

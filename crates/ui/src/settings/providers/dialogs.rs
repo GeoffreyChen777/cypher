@@ -498,6 +498,120 @@ impl ProvidersPage {
             .into_any_element()
     }
 
+    /// The Antigravity row's Manage dialog.
+    pub(super) fn open_agy_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        self.show_agy_dialog(cx);
+        self.return_focus = Some(self.page_focus.clone());
+        self.dialog_focus.focus(window, cx);
+    }
+
+    /// Open the Antigravity dialog (also from an intent: the model picker's
+    /// "isn't ready" row), and read the status again.
+    pub(super) fn show_agy_dialog(&mut self, cx: &mut Context<Self>) {
+        self.form = None;
+        self.confirm = None;
+        self.oauth = None;
+        self.claude_dialog = false;
+        self.menu = popover::Popup::default();
+        self.add_menu = popover::Popup::default();
+        self.agy_dialog = true;
+        self.error = None;
+        self.antigravity.update(cx, |agy, cx| agy.load(cx));
+        cx.notify();
+    }
+
+    /// Settings → Providers → Antigravity (beta): the device's agy, the
+    /// Cypher plugin (Connect turns Antigravity on), the account and the
+    /// permission control it needs.
+    pub(super) fn render_agy_dialog(
+        &mut self,
+        window: &Window,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let width = (f32::from(window.viewport_size().width) - 40.0).clamp(280.0, 520.0);
+        let status = self.antigravity.read(cx).status().cloned();
+        let heading = div()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(
+                widgets::row_tile(theme, icons::ANTIGRAVITY_MARK)
+                    .size(px(32.0))
+                    .bg(theme.accent.opacity(0.06)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(widgets::row_title(theme, "Antigravity"))
+                            .child(widgets::badge(theme, "Beta")),
+                    )
+                    .child(caption(
+                        theme,
+                        "Run chats on this device\u{2019}s Antigravity, with your own sign-in.",
+                    )),
+            )
+            .when_some(status.as_ref(), |el, status| {
+                el.child(widgets::badge(theme, antigravity::row_status(status).1))
+            });
+        let body = div()
+            .px(px(24.0))
+            .py(px(20.0))
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(heading)
+            .child(self.antigravity.clone());
+        let footer = div().px(px(24.0)).pb(px(24.0)).flex().justify_end().child(
+            button(
+                theme,
+                "provider-agy-done",
+                "Done",
+                ButtonStyle::Primary,
+                true,
+            )
+            .on_click(cx.listener(|page, _, window, cx| page.close_dialog(window, cx))),
+        );
+        popover::dialog_card(theme)
+            .id("provider-agy-dialog")
+            .debug_selector(|| "provider-agy-dialog".into())
+            .role(gpui::Role::Dialog)
+            .aria_label("Antigravity settings")
+            .track_focus(&self.dialog_focus)
+            .key_context("ProviderDialog")
+            .tab_group()
+            .p_0()
+            .w(px(width))
+            .overflow_hidden()
+            .on_key_down(cx.listener(Self::on_dialog_key))
+            .child(self.dialog_heading(
+                theme,
+                "Antigravity settings",
+                "Connect turns Antigravity on for this device and installs Cypher\u{2019}s permission plugin; Disconnect turns it off.",
+                cx,
+            ))
+            .child(
+                div()
+                    .id("provider-agy-scroll")
+                    .max_h(px(
+                        (f32::from(window.viewport_size().height) - 252.0).max(120.0)
+                    ))
+                    .overflow_y_scroll()
+                    .child(body),
+            )
+            .child(footer)
+            .into_any_element()
+    }
+
     pub(super) fn render_confirmation(
         &mut self,
         window: &Window,

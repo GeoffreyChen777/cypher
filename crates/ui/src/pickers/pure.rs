@@ -457,6 +457,45 @@ pub fn claude_chat_descriptor() -> HarnessDescriptor {
     }
 }
 
+/// The provider id an Antigravity chat's rows are grouped under: agy's
+/// model ids are bare (`gemini-4-hydrogen`), and the group is the harness
+/// itself (docs/design/antigravity.md §Q5).
+pub const ANTIGRAVITY_PROVIDER: &str = "antigravity";
+
+/// The rail's entry for Antigravity: the engine never lists that harness
+/// (its slot is hidden from `ListHarnesses`, docs/design/antigravity.md
+/// §9), so the picker offers it when the host's `ListModels {harness:
+/// "antigravity"}` answers with rows, which it does only while Antigravity
+/// is on there. Each model row carries its own ladder.
+pub fn antigravity_descriptor() -> HarnessDescriptor {
+    HarnessDescriptor {
+        id: HarnessId::Antigravity,
+        name: "Antigravity".into(),
+        supports_steering: true,
+        steering_mode: cypher_proto::SteeringMode::StepBoundary,
+        reasoning_levels: Vec::new(),
+        installed: true,
+        enabled: Some(true),
+    }
+}
+
+/// Whether a committed chat's pick moves it to another runtime class with
+/// Antigravity on one side: such a pick stays a draft until the send, which
+/// carries it (docs/design/antigravity.md §Q1, §9). Writing it to the row
+/// first would hide the switch from the host, which decides a hand-off by
+/// comparing the row's harness with the send's.
+pub fn agy_crossing(chat: HarnessId, picked: HarnessId) -> bool {
+    chat != picked && (chat == HarnessId::Antigravity || picked == HarnessId::Antigravity)
+}
+
+/// The send's `modelOptions` flag (`cypher_proto::SWITCH_RUNTIME_OPTION`):
+/// set when an Antigravity chat is sent to Pi or Claude. Without it the host
+/// runs the chat on agy with its own model (the rule that protects agy chats
+/// from older clients' sends).
+pub fn switch_runtime_needed(row: Option<HarnessId>, send: Option<HarnessId>) -> bool {
+    row == Some(HarnessId::Antigravity) && send.is_some_and(|h| h != HarnessId::Antigravity)
+}
+
 pub fn harness_brand_icon(harness: HarnessId) -> (&'static str, Option<gpui::Hsla>) {
     match harness {
         HarnessId::ClaudeCode | HarnessId::Mock => (
@@ -468,6 +507,7 @@ pub fn harness_brand_icon(harness: HarnessId) -> (&'static str, Option<gpui::Hsl
         HarnessId::Cursor | HarnessId::Grok | HarnessId::Hermes => {
             (crate::kit::icons::GLOBAL, None)
         }
+        HarnessId::Antigravity => (crate::kit::icons::ANTIGRAVITY_MARK, None),
         HarnessId::Pi => (crate::kit::icons::PI_MARK, None),
     }
 }
@@ -521,14 +561,35 @@ pub(super) fn offered_harnesses_impl(
 /// (the rail shows marks only), so a native Claude chat's one group reads
 /// "Claude subscription" as on iOS, whose single-provider card is headed by
 /// the group's name. A search or the favorites mixes providers and names
-/// each row's in its subline instead.
+/// each row's in its subline instead. A group whose rows carry a
+/// `group_detail` (agy: the account tier, audit A16c) says it once here:
+/// "Antigravity · Google AI Ultra" (protocol/vectors/model-group-headers-v1.json).
 pub fn model_list_heading(
     searching: bool,
     favorites_view: bool,
     viewed_provider: Option<&str>,
+    group_detail: Option<&str>,
 ) -> Option<SharedString> {
     if searching || favorites_view {
         return None;
     }
-    viewed_provider.map(provider_display_name)
+    let name = provider_display_name(viewed_provider?);
+    Some(
+        match group_detail.map(str::trim).filter(|d| !d.is_empty()) {
+            Some(detail) => format!("{name} · {detail}").into(),
+            None => name,
+        },
+    )
+}
+
+/// The detail a group header says once: the first of the group's rows that
+/// carries one.
+pub fn group_detail<'a>(rows: impl IntoIterator<Item = &'a Model>) -> Option<&'a str> {
+    rows.into_iter().find_map(|model| {
+        model
+            .group_detail
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+    })
 }

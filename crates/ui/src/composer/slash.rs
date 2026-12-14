@@ -191,15 +191,15 @@ impl Composer {
         KnownCommands::of(cx, &self.command_target(cx)?, harness)
     }
 
-    /// Whether this composer offers `/permissions`: a Pi or native Claude
-    /// chat's own composer (a side chat runs with its parent's level). The
-    /// policy is shared, so both runtimes have levels
-    /// (docs/design/commands.md §2.2).
+    /// Whether this composer offers `/permissions`: a Pi, native Claude or
+    /// Antigravity chat's own composer (a side chat runs with its parent's
+    /// level). The policy is shared, so every runtime has levels
+    /// (docs/design/commands.md §2.2, docs/design/antigravity.md §Q3).
     pub(super) fn offers_permissions(&self, harness: Option<HarnessId>) -> bool {
         matches!(self.transport, ComposerTransport::Main)
             && matches!(
                 harness.unwrap_or(HarnessId::Pi),
-                HarnessId::Pi | HarnessId::ClaudeCode
+                HarnessId::Pi | HarnessId::ClaudeCode | HarnessId::Antigravity
             )
     }
 

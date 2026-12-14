@@ -39,6 +39,8 @@ export interface PermissionsConfig {
   levels: Record<LevelName, LevelMatrix>;
   /** Keyed `<zone>.<capability>`, `protected.write`, `network`, `tools`, `escalate`. */
   approval: Record<string, ApprovalMode>;
+  /** The run's subagent access (`ACCESS_CAPS`), applied by `capAccess`; never read from a file. */
+  access?: AccessName;
   judge: { model: string | null; timeoutMs: number };
   ask: { timeoutMs: number | null };
   sensitive: string[];
@@ -209,6 +211,14 @@ export const DEFAULT_PROTECTED: readonly string[] = [
   "~/.cypher*/*/pi-runtime/agent/settings.json",
   "~/.cypher*/pi-runtime/agent/extensions/**",
   "~/.cypher*/*/pi-runtime/agent/extensions/**",
+  // Its reviewing model's provider, its audit log and its sessions (the running instance's and the
+  // installed app's are the permission system itself, `DEFAULT_PERMISSION_SYSTEM`).
+  "~/.cypher*/pi-runtime/agent/models.json",
+  "~/.cypher*/*/pi-runtime/agent/models.json",
+  "~/.cypher*/pi-runtime/agent/permission-audit.jsonl",
+  "~/.cypher*/*/pi-runtime/agent/permission-audit.jsonl",
+  "~/.cypher*/pi-runtime/agent/sessions/**",
+  "~/.cypher*/*/pi-runtime/agent/sessions/**",
   "~/.cypher*/pi-runtime/versions/**",
   "~/.cypher*/*/pi-runtime/versions/**",
   // The permission system's own state: what each chat made (ledger.ts), the judge's health.
@@ -285,22 +295,18 @@ export const DEFAULT_PERMISSION_SYSTEM: readonly string[] = [
   // The checked tools the library enforces through (the shared tool module, `<runtime>/tools/`).
   "~/.cypher/pi-runtime/current/tools/**",
   "~/.cypher/pi-runtime/versions/*/tools/**",
-  // Any Cypher instance's or Pi's policy, settings, extensions, audit and sessions.
-  "~/.cypher*/pi-runtime/agent/permissions.json",
-  "~/.cypher*/*/pi-runtime/agent/permissions.json",
-  "~/.cypher*/pi-runtime/agent/settings.json",
-  "~/.cypher*/*/pi-runtime/agent/settings.json",
-  "~/.cypher*/pi-runtime/agent/extensions/**",
-  "~/.cypher*/*/pi-runtime/agent/extensions/**",
-  "~/.cypher*/pi-runtime/agent/sessions/**",
-  "~/.cypher*/*/pi-runtime/agent/sessions/**",
-  "~/.cypher*/pi-runtime/agent/permission-audit.jsonl",
-  "~/.cypher*/*/pi-runtime/agent/permission-audit.jsonl",
-  "~/.cypher*/pi-runtime/agent/cypher-permissions/**",
-  "~/.cypher*/*/pi-runtime/agent/cypher-permissions/**",
-  // Which provider and model answer as the reviewing model (a base URL the agent set could always approve).
-  "~/.cypher*/pi-runtime/agent/models.json",
-  "~/.cypher*/*/pi-runtime/agent/models.json",
+  // The installed app's policy, settings, extensions, audit and sessions, and its reviewing model's
+  // provider (a base URL the agent set could always approve). The running instance's own agent
+  // directory is added by `permissionSystemPatterns`. Another instance's (a development copy a task
+  // starts and tests) is `DEFAULT_PROTECTED`: guarded, for the reviewing model, not the owner-only
+  // floor (fixes 2026-12, item 2).
+  "~/.cypher/pi-runtime/agent/permissions.json",
+  "~/.cypher/pi-runtime/agent/settings.json",
+  "~/.cypher/pi-runtime/agent/extensions/**",
+  "~/.cypher/pi-runtime/agent/sessions/**",
+  "~/.cypher/pi-runtime/agent/permission-audit.jsonl",
+  "~/.cypher/pi-runtime/agent/cypher-permissions/**",
+  "~/.cypher/pi-runtime/agent/models.json",
   "~/.pi/agent/permissions.json",
   "~/.pi/agent/settings.json",
   "~/.pi/agent/models.json",
@@ -308,15 +314,9 @@ export const DEFAULT_PERMISSION_SYSTEM: readonly string[] = [
   "~/.pi/agent/sessions/**",
   "~/.pi/agent/permission-audit.jsonl",
   "~/.pi/agent/cypher-permissions/**",
-  // The extension's code in an installed Runtime.
-  "~/.cypher*/pi-runtime/versions/*/extensions/cypher-permissions*",
-  "~/.cypher*/pi-runtime/versions/*/extensions/cypher-permissions/**",
-  "~/.cypher*/*/pi-runtime/versions/*/extensions/cypher-permissions*",
-  "~/.cypher*/*/pi-runtime/versions/*/extensions/cypher-permissions/**",
-  "~/.cypher*/pi-runtime/versions/*/policy/**",
-  "~/.cypher*/*/pi-runtime/versions/*/policy/**",
-  "~/.cypher*/pi-runtime/versions/*/tools/**",
-  "~/.cypher*/*/pi-runtime/versions/*/tools/**",
+  // The extension's code in the installed Runtime (another instance's Runtime is `DEFAULT_PROTECTED`).
+  "~/.cypher/pi-runtime/versions/*/extensions/cypher-permissions*",
+  "~/.cypher/pi-runtime/versions/*/extensions/cypher-permissions/**",
   // A project's own rules, settings and the code Pi loads from it, in any checkout (Pi reads
   // `<cwd>/.pi/settings.json` and loads `<cwd>/.pi/extensions/` and the packages it installs under
   // `.pi/npm`, `.pi/git` in a trusted project).
@@ -500,6 +500,56 @@ const STANDARD: LevelMatrix = {
   external: { read: "allow", write: "elevate" },
   sensitive: { read: "elevate", write: "elevate" },
 };
+
+/**
+ * A subagent profile's access (owner decision 2026-12-12): what a run of a read-only profile
+ * (`readonly: true`; the engine passes `CYPHER_SUBAGENT_ACCESS`) may do, on top of whatever level
+ * its chat runs at, on every runtime. Each row tightens the levels' matrices (never loosens), caps
+ * the level, and sets approval modes. `read-only`: bash and reads as the level allows, no write
+ * anywhere (project, outside, sensitive) except scratch space (temp dirs: the sandbox keeps them
+ * writable), never outside the sandbox (an escalation is refused, a command rule does not take a
+ * command out of it), and no level above standard (full access would skip the sandbox).
+ */
+export type AccessName = "read-only";
+export const ACCESS_ENV = "CYPHER_SUBAGENT_ACCESS";
+export const ACCESS_CAPS: Record<AccessName, { matrix: Partial<Record<Zone, Partial<Record<Capability, Decision>>>>; maxLevel: LevelName; approval: Record<string, ApprovalMode>; scratchWrite: boolean; outsideByRule: boolean; reason: string }> = {
+  "read-only": {
+    matrix: { workspace: { write: "deny" }, external: { write: "deny" }, sensitive: { write: "deny" } },
+    maxLevel: "standard",
+    approval: { escalate: "deny" },
+    scratchWrite: true,
+    outsideByRule: false,
+    reason: "this is a read-only subagent: it may read and run commands in the sandbox, but write only in temp dirs",
+  },
+};
+
+/** The access a run was started with (`CYPHER_SUBAGENT_ACCESS`); undefined for any other value. */
+export function accessName(value: string | undefined): AccessName | undefined {
+  return value !== undefined && Object.hasOwn(ACCESS_CAPS, value) ? (value as AccessName) : undefined;
+}
+
+/** The configuration with an access row applied: every level's matrix tightened, the approval modes set. */
+export function capAccess(config: PermissionsConfig, access: AccessName | undefined): PermissionsConfig {
+  if (!access) return config;
+  const cap = ACCESS_CAPS[access];
+  const levels = structuredClone(config.levels);
+  for (const level of Object.keys(levels) as LevelName[]) {
+    for (const [zone, row] of Object.entries(cap.matrix) as [Zone, Partial<Record<Capability, Decision>>][]) {
+      for (const [capability, decision] of Object.entries(row) as [Capability, Decision][]) {
+        const current = levels[level][zone][capability];
+        if (DECISION_RANK[decision] > DECISION_RANK[current]) levels[level][zone][capability] = decision;
+      }
+    }
+  }
+  return { ...config, levels, approval: { ...config.approval, ...cap.approval }, access };
+}
+
+/** The level an access row allows at most (a stricter one stands). */
+export function capLevel(level: LevelName, access: AccessName | undefined): LevelName {
+  if (!access) return level;
+  const max = ACCESS_CAPS[access].maxLevel;
+  return LEVELS.indexOf(level) > LEVELS.indexOf(max) ? max : level;
+}
 
 export const DEFAULT_LEVELS: Record<LevelName, LevelMatrix> = {
   "read-only": {
@@ -715,12 +765,20 @@ function readJson(path: string): unknown {
 }
 
 /**
- * The master switch: `"enabled": true` in the user's file. Off by default,
- * and only the user's file can turn it on.
+ * The master switch. On unless the user's file says `"enabled": false`:
+ * a missing or unreadable file, or a missing or non-boolean `enabled`, is on
+ * (since the Runtime after 1.10.0.1; before, only `true` turned it on). Only the user's
+ * file decides; a project's file cannot turn it off. The engine applies the
+ * same rule (`crates/engine/src/pi/permissions.rs` `control_enabled`), pinned
+ * by `protocol/vectors/permission-control-v1.json`.
  */
 export function permissionControlEnabled(agentDir: string): boolean {
-  const raw = readJson(join(agentDir, CONFIG_FILE));
-  return isObject(raw) && raw.enabled === true;
+  return controlEnabledIn(readJson(join(agentDir, CONFIG_FILE)));
+}
+
+/** The switch's rule over the parsed user file (`undefined`: missing or unreadable). */
+export function controlEnabledIn(raw: unknown): boolean {
+  return !(isObject(raw) && raw.enabled === false);
 }
 
 export interface LoadedConfig {

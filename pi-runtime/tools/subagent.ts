@@ -167,6 +167,11 @@ export function discoverAgents(dirs: readonly string[]): AgentProfile[] {
 }
 
 /** `/subagents`' text (pi-agent-squad's). */
+/** The profile a run starts with: read-only when the profile or the call says so (a call only tightens it). */
+export function withAccess(agent: AgentProfile, readOnly: boolean): AgentProfile {
+  return readOnly && agent.readOnly !== true ? { ...agent, readOnly: true } : agent;
+}
+
 export function agentsText(agents: readonly AgentProfile[]): string {
   const lines = agents.map(
     (a) =>
@@ -399,6 +404,8 @@ export function finalOutput(messages: HostedResult["messages"]): string {
 type RunOutcome = Pick<HostedResult, "messages" | "exitCode" | "stopReason" | "errorMessage" | "stderr"> & { model?: string };
 
 const text = (value: string, details?: unknown): ToolResult => ({ content: [{ type: "text", text: value }], details });
+/** A call that did not do what it was asked: the same text, flagged so every runtime's row reads it as failed (Pi's `isError`, MCP's, the SDK's). */
+const failed = (value: string, details?: unknown): ToolResult => ({ ...text(value, details), isError: true });
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /** The engine's client from the run's env. */
@@ -453,7 +460,7 @@ export const SUBAGENT_PARAMETERS = {
     task: { type: "string", maxLength: TASK_STATE_LIMITS.task, description: "Task description for the subagent" },
     cwd: { type: "string", maxLength: TASK_STATE_LIMITS.cwd, description: "Working directory for the subagent" },
     as: { type: "string", maxLength: TASK_STATE_LIMITS.address, description: "Optional unique runtime address for this run (for example actor-a); identity still comes from agent" },
-    readonly: { type: "boolean", description: "Declare whether this run is read-only; used as orchestration metadata, not as a write sandbox" },
+    readonly: { type: "boolean", description: "true: this run may not write project files (its bash runs in a read-only sandbox; temp dirs stay writable). A read-only profile is always read-only." },
     async: { type: "boolean", description: "true=run in background without blocking (default false)" },
     timeoutSeconds: {
       type: "integer",
@@ -483,6 +490,22 @@ const MESSAGING_SENTENCE = "While running, a subagent may send_message (to=main)
 /** pi-agent-squad's description; its last sentence only where the parent has the messaging channel. */
 export const SUBAGENT_DESCRIPTION = DESCRIPTION.join(" ");
 export const SUBAGENT_DESCRIPTION_WITH_MESSAGING = [...DESCRIPTION, MESSAGING_SENTENCE].join(" ");
+
+/**
+ * A runtime whose tool calls cannot wait long (Antigravity cuts every MCP call at 3 minutes, its own
+ * limit) runs subagents in the background unless the call says `async: false` (`backgroundByDefault`).
+ */
+const BACKGROUND_DEFAULT_LINES: readonly [string, string] = [
+  "async: default true here: the subagent runs in the background, this call returns its runId at once, and its result is delivered to this conversation as a message when it finishes (non-blocking);",
+  "async=false: wait for the result, only for a task sure to finish within 3 minutes — this runtime cuts a tool call there, and an abandoned synchronous subagent is cancelled.",
+];
+const backgroundDescription = (lines: readonly string[]): string[] => lines.map((line) => (line.startsWith("async=true") ? BACKGROUND_DEFAULT_LINES[0] : line.startsWith("async=false") ? BACKGROUND_DEFAULT_LINES[1] : line));
+export const SUBAGENT_DESCRIPTION_BACKGROUND = backgroundDescription(DESCRIPTION).join(" ");
+export const SUBAGENT_DESCRIPTION_BACKGROUND_WITH_MESSAGING = [...backgroundDescription(DESCRIPTION), MESSAGING_SENTENCE].join(" ");
+export const SUBAGENT_PARAMETERS_BACKGROUND = {
+  ...SUBAGENT_PARAMETERS,
+  properties: { ...SUBAGENT_PARAMETERS.properties, async: { type: "boolean", description: "false=wait for the result (at most 3 minutes on this runtime); default true: run in the background and deliver the result later" } },
+};
 
 /** A child's message to the parent, as pi-agent-squad injected it. */
 export interface IncomingMessage {
@@ -515,6 +538,11 @@ export interface SubagentDeps {
    * not be handed over (the driver is closing), so it stays owed.
    */
   deliver(text: string, message: BackgroundMessage): boolean | void;
+  /**
+   * A call with no `async` runs in the background (Antigravity: agy cuts every MCP call at 3 minutes).
+   * Absent: it waits for the result (Pi, Claude).
+   */
+  backgroundByDefault?: boolean;
   /** A running child's message to the parent (the messaging channel). Absent: this parent has no channel. */
   inject?(message: IncomingMessage): void;
   /** The chat's durable entries, where background runs are recorded so that their results outlive the process (the outbox). */
@@ -776,7 +804,9 @@ export function subagents(deps: SubagentDeps): Subagents {
     );
 
   /** pi-agent-squad's `launchBackground`. */
-  function launchBackground(agent: AgentProfile, taskText: string, context: SubagentContext, cwdOverride: string | undefined, timeoutMs: number, requestedAddress: string | undefined, readOnly: boolean, retryOf?: string, toolCallId?: string): { runId: string; address: string } {
+  function launchBackground(profile: AgentProfile, taskText: string, context: SubagentContext, cwdOverride: string | undefined, timeoutMs: number, requestedAddress: string | undefined, readOnly: boolean, retryOf?: string, toolCallId?: string): { runId: string; address: string } {
+    // A retried read-only run stays read-only, whatever its profile says now.
+    const agent = withAccess(profile, readOnly);
     if (!accepting) throw new Error("This Pi session is shutting down and cannot accept new subagent tasks.");
     validateLaunchText("agent", agent.name);
     validateLaunchText("task", taskText, { allowEmpty: true });
@@ -1004,8 +1034,14 @@ export function subagents(deps: SubagentDeps): Subagents {
   const tool: CypherTool<SubagentArgs, unknown> = {
     name: "subagent",
     label: "Subagent",
-    description: deps.inject ? SUBAGENT_DESCRIPTION_WITH_MESSAGING : SUBAGENT_DESCRIPTION,
-    parameters: SUBAGENT_PARAMETERS,
+    description: deps.backgroundByDefault
+      ? deps.inject
+        ? SUBAGENT_DESCRIPTION_BACKGROUND_WITH_MESSAGING
+        : SUBAGENT_DESCRIPTION_BACKGROUND
+      : deps.inject
+        ? SUBAGENT_DESCRIPTION_WITH_MESSAGING
+        : SUBAGENT_DESCRIPTION,
+    parameters: deps.backgroundByDefault ? SUBAGENT_PARAMETERS_BACKGROUND : SUBAGENT_PARAMETERS,
     readOnly: true,
     async handler(args, call) {
       return await run(args, call);
@@ -1126,19 +1162,21 @@ export function subagents(deps: SubagentDeps): Subagents {
   return api;
 
   async function run(args: SubagentArgs, { signal, toolUseId, progress, chat }: ToolCall<unknown>): Promise<ToolResult> {
-    if (!accepting) return text("This Pi session is shutting down and cannot accept new subagent tasks.");
+    if (!accepting) return failed("This Pi session is shutting down and cannot accept new subagent tasks.");
     const context = contextOf(chat);
     const agents = discoverAgents(deps.agentDirs());
     const defined = agents.find((agent) => agent.name === args.agent);
-    if (!defined) return text(`Unknown subagent "${args.agent}". Available: ${agents.map((agent) => agent.name).join(", ") || "none"}`);
+    if (!defined) return failed(`Unknown subagent "${args.agent}". Available: ${agents.map((agent) => agent.name).join(", ") || "none"}`);
     const launch = resolveLaunchAgent(defined, args, context);
-    if ("error" in launch) return text(launch.error);
-    const agent = launch.agent;
+    if ("error" in launch) return failed(launch.error);
+    // Read-only is the profile's (`readonly: true`) or the call's; a call only tightens it (owner, 12 Dec 2026):
+    // the child's bash then runs in a read-only sandbox on every runtime (StartSubagent `readOnly`).
+    const readOnly = args.readonly === true || launch.agent.readOnly === true;
+    const agent = withAccess(launch.agent, readOnly);
     const timeoutSeconds = Math.min(MAX_SUBAGENT_TIMEOUT_SECONDS, Math.max(MIN_SUBAGENT_TIMEOUT_SECONDS, args.timeoutSeconds ?? DEFAULT_SUBAGENT_TIMEOUT_SECONDS));
     const timeoutMs = timeoutSeconds * 1000;
-    const readOnly = args.readonly ?? agent.readOnly === true;
 
-    if (args.async) {
+    if (args.async ?? deps.backgroundByDefault === true) {
       try {
         const { runId, address } = launchBackground(agent, args.task, context, args.cwd, timeoutMs, args.as, readOnly, undefined, toolUseId || undefined);
         return text(
@@ -1146,7 +1184,7 @@ export function subagents(deps: SubagentDeps): Subagents {
           { mode: "async", runId, address },
         );
       } catch (error) {
-        return text(`Failed to start background subagent: ${errorText(error)}`);
+        return failed(`Failed to start background subagent: ${errorText(error)}`);
       }
     }
 
@@ -1164,14 +1202,14 @@ export function subagents(deps: SubagentDeps): Subagents {
     } catch (error) {
       signal?.removeEventListener("abort", forwardAbort);
       controllers.delete(runId);
-      return text(errorText(error));
+      return failed(errorText(error));
     }
     const acquired = waitGraph.acquire(MAIN_AGENT, direct.address);
     if (acquired.cycle) {
       signal?.removeEventListener("abort", forwardAbort);
       controllers.delete(runId);
       activeRuns.remove(runId);
-      return text(deadlockMessage(acquired.cycle));
+      return failed(deadlockMessage(acquired.cycle));
     }
     board.start({ runId, toolCallId: toolUseId || undefined, agent: agent.name, task: args.task, mode: "sync", model: agent.model });
     let result: HostedResult;
@@ -1195,8 +1233,8 @@ export function subagents(deps: SubagentDeps): Subagents {
     const failure =
       result.exitCode !== 0 ? `exit ${result.exitCode}: ${result.stderr || result.errorMessage || "unknown error"}` : result.stopReason === "error" ? result.errorMessage || "subagent reported an error" : "";
     board.settleIfLive(runId, failure ? "error" : "done", failure || undefined);
-    if (result.exitCode !== 0) return text(`Subagent ${args.agent} failed (exit ${result.exitCode}): ${result.stderr || result.errorMessage || "unknown error"}`, { result });
-    if (result.stopReason === "error") return text(`Subagent ${args.agent} errored: ${result.errorMessage || "unknown error"}`, { result });
+    if (result.exitCode !== 0) return failed(`Subagent ${args.agent} failed (exit ${result.exitCode}): ${result.stderr || result.errorMessage || "unknown error"}`, { result });
+    if (result.stopReason === "error") return failed(`Subagent ${args.agent} errored: ${result.errorMessage || "unknown error"}`, { result });
     return text(output || `(subagent ${args.agent} produced no text output)`, { result });
   }
 }

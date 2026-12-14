@@ -46,11 +46,7 @@ struct SubagentsAccessory: View {
                         if counts.running > 0 {
                             MiniSpinner()
                         } else {
-                            let status: SubagentPanelStatus =
-                                counts.starting > 0
-                                ? .starting
-                                : counts.stale > 0 ? .stale : counts.failed > 0 ? .error : .done
-                            Image(systemName: status.symbol).foregroundStyle(status.color)
+                            Image(systemName: counts.lead.symbol).foregroundStyle(counts.lead.color)
                         }
                         Text(counts.compact)
                             .lineLimit(1).truncationMode(.tail)

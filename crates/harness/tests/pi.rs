@@ -275,6 +275,7 @@ fn run_profiles_spawn_exact_args() {
         native_fork: None,
         one_shot: false,
         profile: RunProfile::Child(ChildRunEnv {
+            read_only: false,
             system_prompt: "You review code.".into(),
             tools: vec!["read".into()],
             model: None,
@@ -333,6 +334,8 @@ fn run_profiles_spawn_exact_args() {
         tools,
         "read,send_message,read_inbox,reply_message,memory,search_history,read_history,request_permission"
     );
+    // A writer profile: no access cap (and none inherited).
+    assert_eq!(env_of(&cmd, "CYPHER_SUBAGENT_ACCESS"), Some(None));
 
     let child = RunHostContext {
         chat_id: Some("child-chat".into()),
@@ -342,6 +345,7 @@ fn run_profiles_spawn_exact_args() {
         native_fork: None,
         one_shot: false,
         profile: RunProfile::Child(ChildRunEnv {
+            read_only: true,
             system_prompt: "You review code.".into(),
             tools: vec!["read".into(), "send_message".into()],
             model: Some("anthropic/claude-sonnet-4-20250514".into()),
@@ -378,6 +382,8 @@ fn run_profiles_spawn_exact_args() {
         ("PI_SUBAGENT_RUN_ID", Some("run-1")),
         ("PI_SUBAGENT_AGENT", Some("reviewer")),
         ("PI_SUBAGENT_CHILD_INDEX", Some("2")),
+        // A read-only profile: its policy holds bash to a read-only sandbox.
+        ("CYPHER_SUBAGENT_ACCESS", Some("read-only")),
         ("CYPHER_BOT_ID", None),
         ("CYPHER_BOT_WORKSPACE_ROOTS", None),
     ] {
@@ -750,6 +756,7 @@ fn subagents_with_file_tools_can_request_permission() {
             native_fork: None,
             one_shot: false,
             profile: cypher_harness::RunProfile::Child(cypher_harness::ChildRunEnv {
+                read_only: false,
                 system_prompt: String::new(),
                 tools: tools.iter().map(|tool| tool.to_string()).collect(),
                 model: None,
@@ -1260,10 +1267,12 @@ async fn happy_path_maps_deltas_tools_errors_and_settles_completed() {
         completed,
         vec![
             Some(AnsweredModel {
+                label: None,
                 model: "gpt-5.4".into(),
                 requested: Some("gpt-6-astra".into()),
             }),
             Some(AnsweredModel {
+                label: None,
                 model: "gpt-6-astra".into(),
                 requested: None,
             }),

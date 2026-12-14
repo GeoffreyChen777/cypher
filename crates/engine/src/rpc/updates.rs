@@ -31,6 +31,7 @@ pub(super) async fn apply_pi_updates(rpc: &EngineRpc) -> Result<RpcReply, RpcErr
         .install_latest()
         .await
         .map_err(RpcError::Failed)?;
-    rpc.reload_pi_runtime().await;
+    rpc.reload_pi_runtime(crate::session::engine::Recycle::PiPackages)
+        .await;
     RpcReply::value(&rpc.pi_runtime()?.update_status())
 }

@@ -19,13 +19,39 @@ use tokio::task::JoinHandle;
 use cypher_proto::{AgentEvent, DoneStatus, RunRequest};
 
 use super::wire::{
-    self, DriverFrame, StartConfig, WIRE_MAJOR, answer_frame, close_frame, interrupt_frame,
-    send_frame,
+    self, DriverFrame, WIRE_MAJOR, answer_frame, close_frame, interrupt_frame, send_frame,
 };
 use crate::process::{StderrTail, crash_message};
 use crate::{HarnessError, RunControls, SteerMessage};
 
-const AGENT_NAME: &str = "Claude runtime driver";
+/// Which runtime's driver a session talks to: the wire is one
+/// (`agent-events-v1.json`, plus the Antigravity additions of
+/// docs/design/antigravity.md §4), only the names in its messages differ.
+#[derive(Debug)]
+pub(crate) struct Flavor {
+    /// The driver as crash messages name it.
+    pub agent_name: &'static str,
+    /// The runtime as the user knows it ("Claude", "Antigravity").
+    pub product: &'static str,
+}
+
+pub(crate) const CLAUDE: Flavor = Flavor {
+    agent_name: "Claude runtime driver",
+    product: "Claude",
+};
+
+pub(crate) const AGY: Flavor = Flavor {
+    agent_name: "Antigravity driver",
+    product: "Antigravity",
+};
+
+/// What an Antigravity run says when agy wants a sign-in (the `auth` frame):
+/// a fixed text the clients turn into a Sign in action.
+pub const AGY_NEEDS_SIGN_IN: &str = "Antigravity needs you to sign in. Open Settings → Providers → Antigravity on this computer and choose Sign in.";
+
+/// What an Antigravity run says when Cypher's agy plugin (the permission
+/// gate) is missing or older than the Runtime's (§Q2).
+pub const AGY_RECONNECT: &str = "Reconnect Antigravity in Settings → Providers → Antigravity: Cypher's permission plugin for agy is missing or out of date, so no Antigravity session starts without it.";
 
 /// Minimum gap between forwarded ToolProgress events of one tool call (the
 /// Pi harness's `PROGRESS_THROTTLE`; the first always forwards).
@@ -41,9 +67,10 @@ type InputFn = Arc<
     >,
 >;
 
-pub(super) type Live = Arc<Mutex<HashMap<String, (u64, mpsc::UnboundedSender<Value>)>>>;
+pub(crate) type Live = Arc<Mutex<HashMap<String, (u64, mpsc::UnboundedSender<Value>)>>>;
 
-pub(super) struct Session {
+pub(crate) struct Session {
+    pub flavor: &'static Flavor,
     pub child: Child,
     pub tail: StderrTail,
     /// The stderr reader: a crash message waits for it, so the tail holds
@@ -52,7 +79,11 @@ pub(super) struct Session {
     pub event_tx: mpsc::Sender<Result<AgentEvent, HarnessError>>,
     pub controls: RunControls,
     pub request: RunRequest,
-    pub start: StartConfig,
+    /// The `start` frame, written right after `ready`.
+    pub start_frame: Value,
+    /// The session this run resumes (the Done fallback until the driver
+    /// reports its own).
+    pub resume: Option<String>,
     pub interrupt_grace: Duration,
     pub kill_grace: Duration,
     pub close_grace: Duration,
@@ -103,13 +134,14 @@ enum Flow {
     Break,
 }
 
-enum Handshake {
+pub(crate) enum Handshake {
     Ready,
     Failed(String),
     Interrupted,
 }
 
 struct Run {
+    flavor: &'static Flavor,
     event_tx: mpsc::Sender<Result<AgentEvent, HarnessError>>,
     control: mpsc::UnboundedSender<Value>,
     request_input: InputFn,
@@ -154,20 +186,33 @@ impl Run {
                 Flow::Continue
             }
             Ok(DriverFrame::Reaped(groups)) => {
-                tracing::info!(%groups, "Claude driver reaped process groups");
+                tracing::info!(%groups, driver = self.flavor.agent_name, "driver reaped process groups");
                 Flow::Continue
             }
+            // agy wants a sign-in, or Cypher's gate plugin is not there:
+            // no session runs; the turn ends errored with a fixed text.
+            Ok(DriverFrame::Auth {
+                signed_in: false, ..
+            }) => self.refuse(AGY_NEEDS_SIGN_IN).await,
+            Ok(DriverFrame::Plugin { state, want }) => {
+                tracing::warn!(%state, want = ?want, "Antigravity plugin check failed");
+                self.refuse(AGY_RECONNECT).await
+            }
+            Ok(DriverFrame::Auth { .. } | DriverFrame::AgyModels(_)) => Flow::Continue,
             Ok(DriverFrame::Ready { .. }) => {
-                tracing::warn!("Claude driver sent a second ready frame; ignored");
+                tracing::warn!(
+                    driver = self.flavor.agent_name,
+                    "second ready frame; ignored"
+                );
                 Flow::Continue
             }
             Ok(DriverFrame::Unknown(kind)) => {
-                tracing::debug!(%kind, "unknown Claude driver frame; ignored");
+                tracing::debug!(%kind, driver = self.flavor.agent_name, "unknown driver frame; ignored");
                 Flow::Continue
             }
             Err(wire::BadFrame(message)) => {
-                tracing::warn!(%message, "Claude driver protocol error");
-                let message = format!("Claude runtime protocol error: {message}");
+                tracing::warn!(%message, driver = self.flavor.agent_name, "driver protocol error");
+                let message = format!("{} runtime protocol error: {message}", self.flavor.product);
                 if emit(&self.event_tx, AgentEvent::Error { message }).await {
                     Flow::Continue
                 } else {
@@ -175,6 +220,29 @@ impl Run {
                 }
             }
         }
+    }
+
+    /// End the turn errored with `text`, as a warning Notice and the Done's
+    /// error (the driver started no session).
+    async fn refuse(&mut self, text: &str) -> Flow {
+        self.started = true;
+        self.in_turn = false;
+        self.done_sent = true;
+        let notice = AgentEvent::Notice {
+            level: cypher_proto::NoticeLevel::Warning,
+            text: text.to_owned(),
+        };
+        let _ = emit(&self.event_tx, notice).await;
+        let _ = emit(
+            &self.event_tx,
+            done(
+                DoneStatus::Errored,
+                Some(text.to_owned()),
+                self.session_id.clone(),
+            ),
+        )
+        .await;
+        Flow::Break
     }
 
     async fn on_event(&mut self, event: AgentEvent) -> Flow {
@@ -350,7 +418,7 @@ impl Run {
             Ok(Ok(status)) => Some(status),
             _ => child.try_wait().ok().flatten(),
         };
-        let message = crash_message(AGENT_NAME, status, tail);
+        let message = crash_message(self.flavor.agent_name, status, tail);
         let _ = emit(
             &self.event_tx,
             AgentEvent::Error {
@@ -367,7 +435,8 @@ impl Run {
 }
 
 /// Read stdout until the driver's `ready`, ignoring (logging) anything else.
-async fn await_ready(
+pub(crate) async fn await_ready(
+    flavor: &Flavor,
     lines: &mut tokio::io::Lines<BufReader<ChildStdout>>,
     tail: &StderrTail,
 ) -> Handshake {
@@ -380,36 +449,39 @@ async fn await_ready(
                     versions,
                 }) => {
                     if major == Some(WIRE_MAJOR) {
-                        tracing::debug!(%versions, minor = ?minor, "Claude driver ready");
+                        tracing::debug!(%versions, minor = ?minor, driver = flavor.agent_name, "driver ready");
                         return Handshake::Ready;
                     }
                     let theirs = major.map_or_else(|| "none".to_owned(), |m| m.to_string());
                     return Handshake::Failed(format!(
-                        "The Claude runtime driver speaks wire version {theirs}, this app speaks \
+                        "The {} runtime driver speaks wire version {theirs}, this app speaks \
                          version {WIRE_MAJOR} ({versions}). Update Cypher and its Runtime \
-                         together."
+                         together.",
+                        flavor.product
                     ));
                 }
                 Ok(_) | Err(_) => {
-                    tracing::warn!(%line, "Claude driver line before ready; ignored");
+                    tracing::warn!(%line, driver = flavor.agent_name, "line before ready; ignored");
                 }
             },
             Ok(None) | Err(_) => {
-                return Handshake::Failed(crash_message(AGENT_NAME, None, tail));
+                return Handshake::Failed(crash_message(flavor.agent_name, None, tail));
             }
         }
     }
 }
 
-pub(super) async fn run_session(session: Session) {
+pub(crate) async fn run_session(session: Session) {
     let Session {
+        flavor,
         mut child,
         tail,
         mut stderr_reader,
         event_tx,
         controls,
         request,
-        start,
+        start_frame,
+        resume,
         interrupt_grace,
         kill_grace,
         close_grace,
@@ -430,7 +502,10 @@ pub(super) async fn run_session(session: Session) {
             &event_tx,
             done(
                 DoneStatus::Errored,
-                Some("the Claude runtime driver has no stdio".into()),
+                Some(format!(
+                    "the {} runtime driver has no stdio",
+                    flavor.product
+                )),
                 None,
             ),
         )
@@ -448,15 +523,15 @@ pub(super) async fn run_session(session: Session) {
     let ready = tokio::select! {
         biased;
         _ = interrupt.cancelled() => Handshake::Interrupted,
-        outcome = tokio::time::timeout_at(deadline, await_ready(&mut lines, &tail)) => match outcome {
+        outcome = tokio::time::timeout_at(deadline, await_ready(flavor, &mut lines, &tail)) => match outcome {
             Ok(outcome) => outcome,
             Err(_) => Handshake::Failed(format!(
-                "The Claude runtime driver did not start within {}s",
+                "The {} runtime driver did not start within {}s",
+                flavor.product,
                 handshake_timeout.as_secs()
             )),
         },
     };
-    let resume = start.resume.clone();
     match ready {
         Handshake::Ready => {}
         Handshake::Failed(message) => {
@@ -503,7 +578,7 @@ pub(super) async fn run_session(session: Session) {
     }
 
     // `start`, then the first `send`, back to back.
-    let _ = control.send(start.frame());
+    let _ = control.send(start_frame);
     let first_uuid = host
         .message_id
         .clone()
@@ -516,6 +591,7 @@ pub(super) async fn run_session(session: Session) {
     ));
 
     let mut run = Run {
+        flavor,
         event_tx,
         control: control.clone(),
         request_input: Arc::new(request_input),
@@ -562,7 +638,8 @@ pub(super) async fn run_session(session: Session) {
             },
             _ = &mut handshake_left, if !run.started => {
                 let message = format!(
-                    "The Claude session did not start within {}s",
+                    "The {} session did not start within {}s",
+                    run.flavor.product,
                     handshake_timeout.as_secs()
                 );
                 let _ = emit(&run.event_tx, AgentEvent::Error { message: message.clone() }).await;
@@ -670,4 +747,22 @@ async fn teardown(
     let path = pid_file.to_path_buf();
     let grace = kill_grace;
     let _ = tokio::task::spawn_blocking(move || super::reap::sweep_file(&path, grace)).await;
+}
+
+/// Spawn the stdin writer for a short-lived probe driver (`listModels`,
+/// `signIn`, `signOut`).
+pub(crate) fn writer(stdin: ChildStdin) -> (mpsc::UnboundedSender<Value>, JoinHandle<()>) {
+    spawn_writer(stdin)
+}
+
+/// End a probe driver: `close`, a grace, then SIGTERM/SIGKILL of its group.
+pub(crate) async fn end_probe(
+    child: &mut Child,
+    control: Option<&mpsc::UnboundedSender<Value>>,
+    close_grace: Duration,
+    kill_grace: Duration,
+    pid_file: &std::path::Path,
+) {
+    let pgid = child.id();
+    teardown(child, pgid, control, close_grace, kill_grace, pid_file).await;
 }

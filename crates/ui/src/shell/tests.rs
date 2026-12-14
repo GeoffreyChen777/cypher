@@ -2790,6 +2790,7 @@ fn plan_questions_reach_needs_you_on_the_shared_rule() {
             mode: cypher_proto::SubagentRunMode::Async,
             tool_call_id: None,
             profile: cypher_proto::ChildAgentProfile {
+                read_only: false,
                 system_prompt: String::new(),
                 tools: vec![],
                 model: None,
@@ -2854,6 +2855,7 @@ fn plan_questions_reach_needs_you_on_the_shared_rule() {
         request_id: format!("r-{id}"),
         asked_at: 0,
         permission: None,
+        tone: None,
         asked_by: None,
         from_chat_id: None,
         goal: None,
@@ -4112,6 +4114,7 @@ fn a_routine_question_of_every_kind_is_answered_in_its_needs_you_card(
             request_id: "r".into(),
             asked_at: 0,
             permission: None,
+            tone: None,
             asked_by: None,
             from_chat_id: None,
             goal: None,
@@ -4438,7 +4441,10 @@ fn a_routine_question_of_every_kind_is_answered_in_its_needs_you_card(
     click(vcx, "ask-t1-fold");
     assert!(!shown(vcx, "ask-t1-details"), "folded again");
     let headline = shell.update(vcx, |shell, cx| shell.needs_card_headline("t1", cx));
-    assert_eq!(headline.as_deref(), Some("把 .env 发到 httpbin.org"));
+    assert_eq!(
+        headline.as_deref(),
+        Some("将凭据文件 .env 发送至 httpbin.org")
+    );
     // The fallback row: no card, the rows of today's parse.
     let fallback = vectors["cases"].as_array().unwrap().len() - 1;
     ask(vcx, "r10", vec![row(fallback)], false, vec![]);
@@ -4449,4 +4455,60 @@ fn a_routine_question_of_every_kind_is_answered_in_its_needs_you_card(
         headline.as_deref(),
         Some("Run this command outside the sandbox?")
     );
+
+    // 9. The item's glyph (owner's answer, permission-card-3b): a
+    // permission request draws its card header's icon from the row's tone,
+    // in neutral ink; a question keeps the board's amber question mark.
+    let mark = |vcx: &mut gpui::VisualTestContext,
+                permission: Option<cypher_proto::PermissionPromptKind>,
+                tone: Option<cypher_proto::PermissionTone>| {
+        let mut session = asking(true);
+        if let Some(ask) = session.asking.as_mut() {
+            ask.permission = permission;
+            ask.tone = tone;
+        }
+        state.update(vcx, |s, cx| {
+            s.apply_sessions(vec![session]);
+            cx.notify();
+        });
+        shell
+            .update(vcx, |shell, cx| shell.needs_item_marks(cx))
+            .into_iter()
+            .find(|(key, _, _)| key == "ask-t1")
+            .map(|(_, glyph, neutral)| (glyph, neutral))
+    };
+    use cypher_proto::{PermissionPromptKind as Kind, PermissionTone as Tone};
+    assert_eq!(
+        mark(vcx, Some(Kind::Escalate), Some(Tone::Warning)),
+        Some((crate::kit::icons::DANGER_TRIANGLE, true))
+    );
+    assert_eq!(
+        mark(vcx, Some(Kind::Escalate), Some(Tone::Neutral)),
+        Some((crate::kit::icons::SHIELD_CHECK, true))
+    );
+    assert_eq!(
+        mark(vcx, Some(Kind::Escalate), None),
+        Some((crate::kit::icons::SHIELD_CHECK, true)),
+        "an engine before the tone: neutral"
+    );
+    assert_eq!(
+        mark(vcx, None, None),
+        Some((crate::kit::icons::QUESTION_CIRCLE, false))
+    );
+    // The same rule as the card header's icon, from the card itself.
+    for case in vectors["cases"].as_array().unwrap() {
+        let Some(card) = case["permission"]
+            .get("card")
+            .filter(|card| !card.is_null())
+        else {
+            continue;
+        };
+        let card: cypher_proto::PermissionCard = serde_json::from_value(card.clone()).unwrap();
+        assert_eq!(
+            card.tone().name(),
+            case["lines"]["en"]["tone"].as_str().unwrap(),
+            "{}",
+            case["name"]
+        );
+    }
 }

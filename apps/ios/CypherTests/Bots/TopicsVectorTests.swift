@@ -294,25 +294,78 @@ final class TopicsVectorTests: XCTestCase {
             let rows = try decode([TopicDecision].self, try XCTUnwrap(vector["decisions"]))
             let expect = try XCTUnwrap(vector["expect"] as? [String])
             XCTAssertEqual(Topics.cardDecisions(rows, of: botId, segmentId: segmentId).map(\.id), expect, name)
-            // The card lists the first three of them and counts the rest.
+            // The open card lists every one of them; a resting one counts
+            // them on one line, and has none with nothing to count.
             let card = TopicCardModel(row(segmentId, botId), decisions: rows)
             XCTAssertEqual(card.decisionRows.map(\.id), expect, name)
-            XCTAssertEqual(card.shownDecisions.map(\.id), vector["shown"] as? [String], name)
-            XCTAssertEqual(card.moreDecisions, vector["rest"] as? Int, name)
-            // At rest that is what it lists; open, every one of them, so
-            // "+N more" needs no way of its own.
-            let resting = card.listedDecisions(expanded: false)
-            XCTAssertEqual(resting.rows.map(\.id), vector["shown"] as? [String], name)
-            XCTAssertEqual(resting.more, vector["rest"] as? Int, name)
-            let open = card.listedDecisions(expanded: true)
-            XCTAssertEqual(open.rows.map(\.id), expect, name)
-            XCTAssertEqual(open.more, 0, name)
             XCTAssertEqual(card.decisions, expect.count, name)
+            XCTAssertEqual(card.countLine == nil, expect.isEmpty, name)
         }
         XCTAssertEqual(listed.count, 6)
-        XCTAssertEqual(TopicLimits.cardDecisions, 3)
         // The wide card's columns are the ones the constant names.
         XCTAssertEqual(TopicLimits.abstractCols, 92)
         XCTAssertEqual(TopicLimits.abstractLines, 2)
+    }
+
+    /// Markdown as card text (`plainText`): the lines an open card shows
+    /// and the paragraph an abstract, a decision and the owner's words are
+    /// drawn as — bot_topics.rs `topic_plain_text` / `topic_plain_paragraph`.
+    func testPlainText() throws {
+        let plain = try cases("plainText")
+        for vector in plain {
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let markdown = try XCTUnwrap(vector["markdown"] as? String)
+            XCTAssertEqual(topicPlainText(markdown), vector["text"] as? String, name)
+            XCTAssertEqual(topicPlainParagraph(markdown), vector["paragraph"] as? String, name)
+        }
+        XCTAssertGreaterThanOrEqual(plain.count, 15)
+        for vector in try cases("cardLanguage") {
+            let name = try XCTUnwrap(vector["name"] as? String)
+            XCTAssertEqual(
+                topicTextIsChinese(try XCTUnwrap(vector["text"] as? String)), vector["expect"] as? Bool, name)
+        }
+        for vector in try cases("countLine") {
+            let n = try XCTUnwrap(vector["decisions"] as? Int)
+            let chinese = try XCTUnwrap(vector["chinese"] as? Bool)
+            XCTAssertEqual(topicCardCountLine(n, chinese: chinese), vector["expect"] as? String, "\(n) \(chinese)")
+        }
+    }
+
+    /// The whole resting shape (`restingCard`) through the card model: the
+    /// abstract with no markdown in it, the count line (none for no
+    /// decisions) in the card's language, and the open card's decisions as
+    /// plain text — the same as the desktop's card.
+    func testRestingCard() throws {
+        let resting = try cases("restingCard")
+        for vector in resting {
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let expect = try XCTUnwrap(vector["expect"] as? [String: Any])
+            let cols = try XCTUnwrap(vector["cols"] as? Int)
+            var segment = BotSegment(
+                id: "c1", botId: "b", chatId: "c1", seq: 1, state: .closed, reason: .idle, openedAt: 1)
+            segment.title = vector["title"] as? String
+            segment.summary = vector["summary"] as? String
+            let given = try XCTUnwrap(vector["decisions"] as? [[String: Any]])
+            let rows = try given.enumerated().map { n, d in
+                try decode(
+                    TopicDecision.self,
+                    [
+                        "id": "d\(n)", "botId": "b", "at": n + 1, "recordedAt": n + 1, "text": d["text"] ?? "",
+                        "words": d["words"] ?? "", "segmentId": "c1", "chatId": "c1",
+                    ] as [String: Any])
+            }
+            let card = TopicCardModel(segment, decisions: rows)
+            XCTAssertEqual(card.title, vector["title"] as? String, name)
+            let abstract = card.abstract(cols: cols).text
+            XCTAssertEqual(abstract, expect["abstract"] as? String, name)
+            for mark in ["**", "`", "###"] { XCTAssertFalse(abstract.contains(mark), "\(name): \(mark)") }
+            XCTAssertEqual(card.chinese, expect["chinese"] as? Bool, name)
+            XCTAssertEqual(card.countLine, expect["countLine"] as? String, name)
+            let shown = card.decisionRows.map {
+                ["text": topicPlainParagraph($0.shownText), "words": topicPlainParagraph($0.words)]
+            }
+            XCTAssertEqual(shown, expect["decisions"] as? [[String: String]], name)
+        }
+        XCTAssertEqual(Set(resting.map { ($0["decisions"] as? [Any])?.count ?? -1 }).count, 3)
     }
 }

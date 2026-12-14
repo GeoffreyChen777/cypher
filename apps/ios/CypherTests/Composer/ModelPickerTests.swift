@@ -9,6 +9,30 @@ final class ModelPickerTests: XCTestCase {
         ModelInfo(id: id, label: id, description: nil, reasoningLevels: levels)
     }
 
+    /// protocol/vectors/model-group-headers-v1.json, which the desktop's
+    /// `model_group_header_vectors` runs too (audit A16c, round 7).
+    func testGroupHeadersFollowTheSharedCases() throws {
+        let url = try TestSupport.repoRoot().appendingPathComponent("protocol/vectors/model-group-headers-v1.json")
+        let vector = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let cases = try XCTUnwrap(vector["cases"] as? [[String: Any]])
+        XCTAssertGreaterThanOrEqual(cases.count, 5)
+        for item in cases {
+            let name = try XCTUnwrap(item["name"] as? String)
+            let provider = try XCTUnwrap(item["provider"] as? String)
+            let details = try XCTUnwrap(item["details"] as? [Any]).map { $0 as? String }
+            XCTAssertEqual(
+                HarnessCatalog.groupHeading(provider: provider, details: details), item["heading"] as? String, name)
+            let rows = details.enumerated().map { ix, detail in
+                ModelInfo(
+                    id: "\(provider)/m\(ix)", label: "m", description: nil, reasoningLevels: [], groupDetail: detail)
+            }
+            if let group = HarnessCatalog.providerGroups(rows).first {
+                XCTAssertEqual(group.heading, item["heading"] as? String, name)
+            }
+        }
+    }
+
     func testANewModelKeepsTheLevelItTakesElseItsDefault() {
         let fourLevels = model("a/x", ["low", "medium", "high", "xhigh"])
         XCTAssertEqual(ModelPickerSheet.level(keeping: "low", on: fourLevels), "low")

@@ -660,6 +660,17 @@ impl Shell {
                     }
                 }
             }
+            ComposerEvent::OpenPermissionSettings { target_device } => {
+                let result = self.pages.target.update(cx, |target, cx| {
+                    target.select(Some(target_device.clone()), cx)
+                });
+                match result {
+                    Ok(()) => self.open_settings(SettingsSection::Permissions, cx),
+                    Err(error) => {
+                        composer.update(cx, |composer, cx| composer.report_error(error, cx))
+                    }
+                }
+            }
             ComposerEvent::OpenGithubSettings { target_device } => {
                 let result = self.pages.target.update(cx, |target, cx| {
                     target.select(Some(target_device.clone()), cx)

@@ -1,0 +1,1 @@
+{ "name": "cypher-agy-probe", "displayName": "Cypher probe (inert outside Cypher)", "version": "0.0.1", "description": "Development probe for Cypher's agy runtime. Does nothing unless CYPHER_PROBE_HOOK is set in agy's environment." }

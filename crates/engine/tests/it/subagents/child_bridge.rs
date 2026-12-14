@@ -82,6 +82,8 @@ fn start_params(run_id: &str, parent: &str) -> serde_json::Value {
         "model": "anthropic/claude-sonnet-4",
         "messageRoot": "/tmp/pi-subagents-messages/abc",
         "childIndex": 0,
+        // The planner profile is read-only: its bash runs in a read-only sandbox.
+        "readOnly": true,
     })
 }
 
@@ -143,6 +145,10 @@ async fn start_subagent_creates_child_and_queues_run() {
     assert_eq!(meta.tool_call_id, None);
     assert_eq!(meta.profile.system_prompt, "You are the planner.");
     assert_eq!(meta.profile.tools, vec!["read", "bash"]);
+    assert!(
+        meta.profile.read_only,
+        "a read-only profile is persisted as such"
+    );
     assert_eq!(
         meta.profile.model.as_deref(),
         Some("anthropic/claude-sonnet-4")
@@ -717,6 +723,10 @@ async fn child_runs_receive_child_env_via_host_context() {
     assert_eq!(child_env.run_id, "run-1");
     assert_eq!(child_env.agent, "planner");
     assert_eq!(child_env.child_index, 0);
+    assert!(
+        child_env.read_only,
+        "the run is held to the read-only profile"
+    );
     // The channel is consumed at first dispatch (one-shot for the initial
     // run) — later child turns have no channel.
     assert!(
@@ -808,6 +818,7 @@ async fn start_subagent_recovers_an_orphan_existing_child() {
             SubagentRunMode::Async,
             None,
             ChildAgentProfile {
+                read_only: false,
                 system_prompt: "You are the planner.".into(),
                 tools: vec!["read".into()],
                 model: None,
@@ -1513,7 +1524,11 @@ async fn a_question_forwarded_into_an_ended_parent_stays_asking() {
             .as_ref()
             .and_then(|prompt| prompt.card.clone())
     };
-    assert_eq!(card(&mirrored), Some(sample_card()));
+    // The mirror names the subagent in the card's "Requested by" field (its header
+    // never does): the root's copy is the child's card with the agent named once.
+    let mut named = sample_card();
+    named.name_requester("planner");
+    assert_eq!(card(&mirrored), Some(named));
     support::wait_for(
         || {
             core.sessions
@@ -1643,6 +1658,7 @@ async fn boot_recovery_resolves_dead_mirrors_and_keeps_own_questions() {
             request_id: "mirror-1".into(),
             asked_at: 1,
             permission: None,
+            tone: None,
             asked_by: Some("planner".into()),
             from_chat_id: Some("gone-child".into()),
             goal: None,

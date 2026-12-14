@@ -81,12 +81,26 @@ struct SubagentCounts {
         ]
         .filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }.joined(separator: " · ")
     }
+    /// The pill's glyph state (protocol/vectors/subagent-pill-v1.json,
+    /// cypher-proto `view::subagent_pill`): the first present of running,
+    /// starting, stale, failed; all settled: done.
+    var lead: SubagentPanelStatus {
+        if running > 0 { return .running }
+        if starting > 0 { return .starting }
+        if stale > 0 { return .stale }
+        if failed > 0 { return .error }
+        return .done
+    }
+
+    /// The pill's words: every state present, in a fixed order ("1 failed ·
+    /// 1 done", round 6 N2); all settled counts by the catalogue's
+    /// `subagent` group.
     var compact: String {
-        if running > 0 { return "\(running) running" + (failed > 0 ? " · \(failed) failed" : "") }
-        if starting > 0 { return "\(starting) starting" }
-        if stale > 0 { return "\(stale) unavailable" }
-        if failed > 0 { return "\(failed) failed" }
-        return "\(done) subagents"
+        guard lead != .done else {
+            return ToolCatalogue.shared.count("subagent", done) ?? "\(done) subagents"
+        }
+        return [(running, "running"), (starting, "starting"), (stale, "stale"), (failed, "failed"), (done, "done")]
+            .filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }.joined(separator: " · ")
     }
 }
 

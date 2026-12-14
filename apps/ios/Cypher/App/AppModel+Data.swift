@@ -122,6 +122,18 @@ extension AppModel {
         pendingDrafts.removeValue(forKey: chatId)
     }
 
+    /// The steers a refused run handed back to this chat's composer
+    /// (ReturnedSteers.swift): the live notice's draft, once per notice.
+    func takeReturnedDraft(chatId: String, now: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> String? {
+        guard let notice = sessionRow(chatId: chatId)?.notice, let draft = notice.draft, notice.isLive(now: now) else {
+            return nil
+        }
+        let key = "\(chatId)#\(notice.at)"
+        guard !returnedDrafts.contains(key) else { return nil }
+        returnedDrafts.insert(key)
+        return draft
+    }
+
     /// A side chat about `quote`, on the parent's host.
     func sideChat(parent: Chat, quote: String, anchorEntryId: String?) -> SideChatStore? {
         data?.sideChat(parent: parent, quote: quote, anchorEntryId: anchorEntryId, config: config)
@@ -209,6 +221,27 @@ extension AppModel {
         return try await data.slashCommands(deviceId: deviceId, harness: harness, chatId: chatId)
     }
 
+    /// A device's Antigravity status (Settings → Providers → Antigravity,
+    /// read only).
+    func antigravityStatus(deviceId: String, probe: Bool) async throws -> AntigravityStatus {
+        guard let data else { throw RelayError.hostOffline }
+        let status = try await data.antigravityStatus(deviceId: deviceId, probe: probe)
+        noteAntigravityControl(status.permissionControl, deviceId: deviceId)
+        return status
+    }
+
+    /// A fresh read of a host's agy permission control reaches every
+    /// composer at once (round 6 N3): a composer of an agy chat on that host
+    /// shows its control line and Send state from this, not from whenever
+    /// its model list was last loaded. Only a host already known to offer
+    /// agy is noted.
+    func noteAntigravityControl(_ control: String?, deviceId: String) {
+        guard antigravityControl[deviceId] != nil || antigravityNotes[deviceId] != nil,
+            let control, antigravityControl[deviceId] != control
+        else { return }
+        antigravityControl[deviceId] = control
+    }
+
     /// A device's permission settings (Settings → Permissions).
     func permissionSettings(deviceId: String) async throws -> PermissionSnapshot {
         guard let data else { throw RelayError.hostOffline }
@@ -217,7 +250,13 @@ extension AppModel {
 
     func savePermissionSettings(deviceId: String, settings: PermissionSettings) async throws -> PermissionSnapshot {
         guard let data else { throw RelayError.hostOffline }
-        return try await data.savePermissionSettings(deviceId: deviceId, settings: settings)
+        let snapshot = try await data.savePermissionSettings(deviceId: deviceId, settings: settings)
+        // Permission control decides whether agy chats can start: the
+        // composers follow the save (round 6 N3).
+        if antigravityControl[deviceId] != nil {
+            _ = try? await antigravityStatus(deviceId: deviceId, probe: false)
+        }
+        return snapshot
     }
 
     /// What the chat's Pi switches are set to, for the `/` menu's badges.
@@ -319,6 +358,32 @@ extension AppModel {
     func listPiModels(deviceId: String) async throws -> [ModelInfo] {
         guard let data else { throw PiCatalogError.unavailable }
         return try await data.piModels(deviceId: deviceId)
+    }
+
+    /// A session composer's models: the host's Pi catalog, then its
+    /// Antigravity models when it offers them (docs/design/antigravity.md
+    /// §Q5; best effort: a host that is off, signed out or too old for agy
+    /// leaves Pi's list as it is, and a signed-out one leaves a note).
+    func listChatModels(deviceId: String) async throws -> [ModelInfo] {
+        guard let data else { throw PiCatalogError.unavailable }
+        // Both asks at once; the agy one is never what fails the list.
+        let agy = Task { await data.antigravityModels(deviceId: deviceId) }
+        let pi: [ModelInfo]
+        do {
+            pi = try await data.piModels(deviceId: deviceId)
+        } catch {
+            agy.cancel()
+            throw error
+        }
+        let result = await agy.value
+        antigravityNotes[deviceId] = result.note
+        antigravityControl[deviceId] = result.permissionControl
+        return pi + HarnessCatalog.antigravityRows(result.models)
+    }
+
+    /// The pick a chat's next send carries in place of its row's config.
+    func pendingRuntimePick(for chat: Chat) -> ChatConfig? {
+        HarnessCatalog.livePendingPick(pendingRuntimePicks[chat.id], row: chat.config)
     }
 
     /// Refs of the space's repo (git spaces only).

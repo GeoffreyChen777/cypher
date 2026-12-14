@@ -287,8 +287,66 @@ impl E2eEdge for E2eRoutes {
     }
 }
 
+/// Test hooks on the chat rooms (none set by default).
+#[derive(Default)]
+pub struct Gates {
+    /// Rooms whose socket upgrade is refused: their clients go over HTTPS.
+    no_sockets: Mutex<std::collections::HashSet<String>>,
+    /// Rooms whose pushes (`POST rows` and socket `push`) wait for a release.
+    holds: Mutex<HashMap<String, Arc<Hold>>>,
+}
+
+impl Gates {
+    fn hold(&self, room: &str) -> Option<Arc<Hold>> {
+        self.holds.lock().unwrap().get(room).cloned()
+    }
+
+    fn refuses_sockets(&self, room: &str) -> bool {
+        self.no_sockets.lock().unwrap().contains(room)
+    }
+}
+
+/// Pushes into one room, held until [`Hold::release`].
+#[derive(Default)]
+pub struct Hold {
+    waiting: std::sync::atomic::AtomicUsize,
+    open: std::sync::atomic::AtomicBool,
+    released: tokio::sync::Notify,
+}
+
+impl Hold {
+    /// Pushes that arrived and wait.
+    pub fn waiting(&self) -> usize {
+        self.waiting.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Let every held and later push through.
+    pub fn release(&self) {
+        self.open.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.released.notify_waiters();
+    }
+
+    async fn pass(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.open.load(SeqCst) {
+            return;
+        }
+        self.waiting.fetch_add(1, SeqCst);
+        loop {
+            let released = self.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            if self.open.load(SeqCst) {
+                return;
+            }
+            released.await;
+        }
+    }
+}
+
 /// The Edge: chat rooms, the registry, the TrustRoom.
 pub struct MockEdge {
+    gates: Arc<Gates>,
     addr: std::net::SocketAddr,
     pub rooms: Arc<Mutex<HashMap<String, Room>>>,
     /// R2: nightly room backups (`backup/{room}/latest.json`), the retired
@@ -317,8 +375,10 @@ impl MockEdge {
         let addr = listener.local_addr().unwrap();
         let rooms: Arc<Mutex<HashMap<String, Room>>> = Arc::default();
         let registry_delays = RegistryDelays::default();
+        let gates: Arc<Gates> = Arc::default();
         let accept_rooms = rooms.clone();
         let accept_delays = registry_delays.clone();
+        let accept_gates = gates.clone();
         let task = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
@@ -327,12 +387,14 @@ impl MockEdge {
                 let rooms = accept_rooms.clone();
                 let registry_addr = registry_addr.clone();
                 let delays = accept_delays.clone();
+                let gates = accept_gates.clone();
                 tokio::spawn(async move {
-                    let _ = serve(stream, rooms, registry_addr, delays).await;
+                    let _ = serve(stream, rooms, registry_addr, delays, gates).await;
                 });
             }
         });
         Self {
+            gates,
             addr,
             rooms,
             r2: Arc::default(),
@@ -355,6 +417,27 @@ impl MockEdge {
     }
 
     /// The Edge base URL (`http://…`).
+    /// Refuse socket upgrades for `room` (`chat2/{id}`): its clients sync
+    /// over HTTPS only.
+    pub fn refuse_sockets(&self, room: &str) {
+        self.gates
+            .no_sockets
+            .lock()
+            .unwrap()
+            .insert(room.to_string());
+    }
+
+    /// Hold every push into `room` until the returned hold is released.
+    pub fn hold_pushes(&self, room: &str) -> Arc<Hold> {
+        self.gates
+            .holds
+            .lock()
+            .unwrap()
+            .entry(room.to_string())
+            .or_default()
+            .clone()
+    }
+
     pub fn url(&self) -> String {
         format!("http://{}", self.addr)
     }
@@ -488,6 +571,7 @@ async fn serve(
     rooms: Arc<Mutex<HashMap<String, Room>>>,
     registry_addr: String,
     registry_delays: RegistryDelays,
+    gates: Arc<Gates>,
 ) -> std::io::Result<()> {
     // Peek the request head to route: the WebSocket handshake needs the
     // bytes still in the socket.
@@ -521,10 +605,13 @@ async fn serve(
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     if upgrade && parts.len() == 3 && parts[2] == "ws" {
         let name = format!("{}/{}", parts[0], parts[1]);
+        if gates.refuses_sockets(&name) {
+            return respond(&mut stream, 503, &[], br#"{"error":"no_sockets"}"#).await;
+        }
         let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
             return Ok(());
         };
-        serve_socket(ws, rooms, name).await;
+        serve_socket(ws, rooms, name, gates).await;
         return Ok(());
     }
     let (method, target, headers, body) = read_request(&mut stream).await?;
@@ -570,6 +657,9 @@ async fn serve(
         ("POST", "rows") => {
             let batch = query("batchId").unwrap_or_default();
             let device = query("device").unwrap_or_default();
+            if let Some(hold) = gates.hold(&name) {
+                hold.pass().await;
+            }
             let result = {
                 let mut rooms = rooms.lock().unwrap();
                 let room = rooms
@@ -713,6 +803,7 @@ async fn serve_socket(
     ws: tokio_tungstenite::WebSocketStream<TcpStream>,
     rooms: Arc<Mutex<HashMap<String, Room>>>,
     name: String,
+    gates: Arc<Gates>,
 ) {
     static CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let conn = CONN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -741,6 +832,11 @@ async fn serve_socket(
                     _ => return,
                 };
                 let Some(frame) = wire::decode(&bytes) else { return };
+                if frame.kind == frame_type::PUSH
+                    && let Some(hold) = gates.hold(&name)
+                {
+                    hold.pass().await;
+                }
                 let mut replies: Vec<Vec<u8>> = Vec::new();
                 {
                     let mut rooms = rooms.lock().unwrap();

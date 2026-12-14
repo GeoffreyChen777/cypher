@@ -15,6 +15,7 @@
 pub mod chat_client;
 pub mod chat_frames;
 mod hedge;
+pub mod outbox_lease;
 pub mod preview_link;
 pub mod registry;
 mod store;
@@ -22,9 +23,10 @@ pub(crate) mod stream_preview;
 mod types;
 
 pub use chat_client::{
-    ChatClient, ChatDocSink, ChatEvent, ChatStatsSnapshot, ChatTransport, ChatTuning,
+    AckError, ChatClient, ChatDocSink, ChatEvent, ChatStatsSnapshot, ChatTransport, ChatTuning,
     CheckpointFetcher,
 };
+pub use outbox_lease::{OutboxLease, OutboxLeases};
 pub use registry::{RegistryClient, RegistryEvent, RegistryTransport, RegistryTuning};
 pub use store::{ConversionRow, DocWrite, DocsStore, StoreError, StoredDoc};
 pub use types::{RoomStatsSnapshot, StaticUrl, SyncError, UrlProvider};

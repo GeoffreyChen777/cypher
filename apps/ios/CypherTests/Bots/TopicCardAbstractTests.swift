@@ -202,8 +202,8 @@ final class TopicCardAbstractTests: XCTestCase {
         XCTAssertEqual(made, 3)
     }
 
-    /// "+N more" is no way of its own: the open card lists every decision,
-    /// with nothing left to count.
+    /// A resting card counts its decisions on one faint line; the open card
+    /// lists every one of them with the owner's words.
     func testTheOpenCardListsEveryDecision() throws {
         let row = BotSegment(id: "c1", botId: "b", chatId: "c1", seq: 1, state: .closed, reason: .idle, openedAt: 1)
         let decisions = try (1...5).map { n in
@@ -214,12 +214,9 @@ final class TopicCardAbstractTests: XCTestCase {
                         .utf8))
         }
         let card = TopicCardModel(row, decisions: decisions)
-        let resting = card.listedDecisions(expanded: false)
-        XCTAssertEqual(resting.rows.map(\.id), ["d1", "d2", "d3"])
-        XCTAssertEqual(resting.more, 2)
-        let open = card.listedDecisions(expanded: true)
-        XCTAssertEqual(open.rows.map(\.id), ["d1", "d2", "d3", "d4", "d5"])
-        XCTAssertEqual(open.rows.map(\.words), ["w1", "w2", "w3", "w4", "w5"])
-        XCTAssertEqual(open.more, 0)
+        XCTAssertEqual(card.countLine, "5 decisions · open to read")
+        XCTAssertEqual(card.decisionRows.map(\.id), ["d1", "d2", "d3", "d4", "d5"])
+        XCTAssertEqual(card.decisionRows.map(\.words), ["w1", "w2", "w3", "w4", "w5"])
+        XCTAssertNil(TopicCardModel(row, decisions: []).countLine)
     }
 }

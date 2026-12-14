@@ -158,6 +158,7 @@ pub fn asking_stand_in(asking: &cypher_proto::SessionAsk) -> cypher_proto::Sessi
         request_id: asking.request_id.clone(),
         asked_at: asking.asked_at,
         permission: None,
+        tone: None,
         asked_by: None,
         from_chat_id: asking.from_chat_id.clone(),
         goal: None,

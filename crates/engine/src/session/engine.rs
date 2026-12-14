@@ -70,6 +70,28 @@ pub struct JournaledEvent {
 
 type PendingInputs = Arc<Mutex<HashMap<String, oneshot::Sender<Vec<UserInputAnswer>>>>>;
 
+/// What changed, for [`SessionsEngine::recycle_idle_sessions`]: which
+/// runtimes' parked runs must restart to read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recycle {
+    /// Pi's packages (Settings → Packages): only Pi loads them, so only Pi
+    /// runs restart (owner decision 2026-12-12).
+    PiPackages,
+    /// Something every runtime reads when it starts: the Runtime itself, the
+    /// appended system prompt, the MCP servers.
+    AllRuntimes,
+}
+
+impl Recycle {
+    /// Whether a run on `harness` must restart for this change.
+    pub fn ends(self, harness: HarnessId) -> bool {
+        match self {
+            Recycle::PiPackages => harness == HarnessId::Pi,
+            Recycle::AllRuntimes => true,
+        }
+    }
+}
+
 /// The settings a run's harness process was launched with: the model, and
 /// the permission level (Pi's permission extension reads it from the
 /// process environment). A parked (persistent) process keeps them for its
@@ -194,6 +216,10 @@ struct Inner {
     /// Test seam: called by a run's end-of-run bookkeeping at each
     /// [`FinishPoint`], so a test can hold it between steps.
     finish_hook: Mutex<Option<FinishHook>>,
+    /// This device's session rows of encrypted chats boot recovery could not
+    /// read (no key yet): their orphaned subagent runs are settled once the
+    /// key opens ([`SessionsEngine::recover_orphaned_subagents_held`]).
+    orphans_unread: Mutex<HashSet<String>>,
     /// Questions open in each chat, oldest first: its own run's input
     /// requests and the subagent questions mirrored into it. The newest is
     /// the row's [`Session::asking`] (docs/design/plan-asks.md). Host
@@ -242,9 +268,13 @@ struct Inner {
     /// The Sender is retained here so late subscribers still see the last
     /// transition; entries are removed on promote/dispose.
     ephemeral_tx: Mutex<HashMap<String, watch::Sender<Option<Session>>>>,
-    /// Bumped when Pi packages change. A live turn that started on an older
-    /// epoch does not park: the next send respawns against the new config.
+    /// Bumped by every [`SessionsEngine::recycle_idle_sessions`]. A live turn
+    /// that started on an older epoch ([`Inner::recycle_epoch`]) does not
+    /// park: the next send respawns against the new config.
     plugin_epoch: AtomicU64,
+    /// Bumped by a [`Recycle::PiPackages`] recycle only: it ends Pi turns'
+    /// parking, not the other runtimes'.
+    pi_package_epoch: AtomicU64,
     /// Fixed watchdog windows; unset reads [`QuiesceWindows::from_env`] per run.
     quiesce: OnceLock<QuiesceWindows>,
     /// The native Claude runtime's per-chat fork/handoff state (§8, §9).
@@ -373,6 +403,17 @@ pub(crate) fn ask_permission(
         .find_map(|q| q.permission.as_ref().map(|p| p.kind))
 }
 
+/// The tone of the permission prompt among `questions` (the card header's
+/// rule, [`cypher_proto::PermissionPrompt::tone`]): what Needs you draws for
+/// the session's ask. `None` for a question.
+pub(crate) fn ask_tone(questions: &[UserInputQuestion]) -> Option<cypher_proto::PermissionTone> {
+    questions.iter().find_map(|q| {
+        q.permission
+            .as_ref()
+            .map(cypher_proto::PermissionPrompt::tone)
+    })
+}
+
 /// A child chat's question mirrored into its root chat by
 /// [`Inner::forward_input`]. Retired when the child's own question settles —
 /// answered (here or in the child chat), withdrawn, or dropped with its run.
@@ -441,6 +482,13 @@ pub struct SessionsEngine {
 }
 
 impl SessionsEngine {
+    /// Whether this host can run Pi (its Runtime is installed): where a
+    /// peer's question to an Antigravity workspace goes instead
+    /// (docs/design/antigravity.md §Q8).
+    pub(crate) fn pi_available(&self) -> bool {
+        self.inner.registry.installed(HarnessId::Pi)
+    }
+
     pub fn new(
         device_id: String,
         journal: Arc<RunJournal>,
@@ -464,6 +512,7 @@ impl SessionsEngine {
                 held_statuses: Mutex::new(HashMap::new()),
                 status_owners: Mutex::new(HashMap::new()),
                 finish_hook: Mutex::new(None),
+                orphans_unread: Mutex::new(HashSet::new()),
                 open_asks: Mutex::new(HashMap::new()),
                 goal_asks: Mutex::new(HashMap::new()),
                 done_seqs: Mutex::new(HashMap::new()),
@@ -476,6 +525,7 @@ impl SessionsEngine {
                 ephemeral: Mutex::new(HashSet::new()),
                 ephemeral_tx: Mutex::new(HashMap::new()),
                 plugin_epoch: AtomicU64::new(0),
+                pi_package_epoch: AtomicU64::new(0),
                 quiesce: OnceLock::new(),
                 native: OnceLock::new(),
                 native_child_idle: OnceLock::new(),
@@ -548,7 +598,9 @@ impl SessionsEngine {
         request: &mut RunRequest,
     ) -> Option<cypher_harness::NativeFork> {
         use crate::session::native::{PendingHandoff, RUNTIME_CLAUDE};
-        if harness_id != HarnessId::ClaudeCode {
+        // Antigravity: a pending fork resumes the parent with agy's
+        // `session/fork` (whole session, no cut point; design §3).
+        if harness_id != HarnessId::ClaudeCode && harness_id != HarnessId::Antigravity {
             return None;
         }
         let store = self.inner.native.get()?.clone();
@@ -565,6 +617,9 @@ impl SessionsEngine {
                 });
             }
             store.update(chat_id, |state| state.pending_fork = None);
+        }
+        if harness_id == HarnessId::Antigravity {
+            return None;
         }
         let (session_id, session_cwd) = known?;
         if session_id.is_empty() || session_cwd.is_empty() || session_cwd == request.cwd {
@@ -588,6 +643,7 @@ impl SessionsEngine {
                 store.update(chat_id, |state| {
                     state.pending_handoff = Some(PendingHandoff {
                         to: RUNTIME_CLAUDE.into(),
+                        from: None,
                         since: 0,
                     })
                 });
@@ -606,12 +662,18 @@ impl SessionsEngine {
     ) -> Option<(String, String)> {
         use crate::session::native::{RUNTIME_CLAUDE, RUNTIME_PI};
         let store = self.inner.native.get()?.clone();
-        let (to, from) = if harness_id == HarnessId::ClaudeCode {
-            (RUNTIME_CLAUDE, RUNTIME_PI)
-        } else {
-            (RUNTIME_PI, RUNTIME_CLAUDE)
-        };
+        let to = crate::session::native::runtime_key(harness_id);
         let pending = store.load(chat_id).pending_handoff.filter(|h| h.to == to)?;
+        // States written before Antigravity name no source: the other of
+        // Pi and Claude.
+        let from_key = pending.from.clone().unwrap_or_else(|| {
+            if to == RUNTIME_PI {
+                RUNTIME_CLAUDE.to_owned()
+            } else {
+                RUNTIME_PI.to_owned()
+            }
+        });
+        let from = from_key.as_str();
         let entries = self
             .doc_handle(chat_id)
             .ok()
@@ -1400,7 +1462,13 @@ impl SessionsEngine {
         if !self.inner.is_ephemeral(chat_id)
             && let Some(titles) = self.inner.titles.get()
         {
-            titles.maybe_generate(chat_id, harness_id, &visible_prompt, &request.cwd);
+            titles.maybe_generate(
+                chat_id,
+                harness_id,
+                request.model.as_deref(),
+                &visible_prompt,
+                &request.cwd,
+            );
         }
 
         tokio::spawn(drive_run(
@@ -1511,14 +1579,20 @@ impl SessionsEngine {
         )))
     }
 
-    /// Pi package enablement changed: drop parked children so the next send
-    /// respawns against the new settings, and mark live turns so they do not
-    /// park when they finish. Clean end — no aborted stamp on the transcript.
-    pub async fn recycle_idle_sessions(&self) {
-        self.inner.plugin_epoch.fetch_add(1, Ordering::SeqCst);
+    /// Something runs read at start changed (`what`): drop the parked
+    /// children it affects so their next send respawns against the new
+    /// settings, and mark live turns so they do not park when they finish.
+    /// Other runtimes' parked runs stay (a Pi package change leaves Claude
+    /// and Antigravity alone). Clean end — no aborted stamp on the transcript.
+    pub async fn recycle_idle_sessions(&self, what: Recycle) {
+        match what {
+            Recycle::PiPackages => self.inner.pi_package_epoch.fetch_add(1, Ordering::SeqCst),
+            Recycle::AllRuntimes => self.inner.plugin_epoch.fetch_add(1, Ordering::SeqCst),
+        };
         let idle: Vec<(String, CancellationToken, String)> = {
             lock(&self.inner.runs)
                 .iter()
+                .filter(|&(_id, handle)| what.ends(handle.launch.harness))
                 .filter(|&(id, _handle)| self.inner.run_status(id) == Some(SessionStatus::Idle))
                 .map(|(id, handle)| {
                     (
@@ -1687,6 +1761,17 @@ fn unattended_input(
 }
 
 impl Inner {
+    /// The recycle epoch a run on `harness` watches: every recycle, plus the
+    /// Pi-package ones for a Pi run. A turn parks only while it is unchanged.
+    fn recycle_epoch(&self, harness: HarnessId) -> u64 {
+        let all = self.plugin_epoch.load(Ordering::SeqCst);
+        if Recycle::PiPackages.ends(harness) {
+            all + self.pi_package_epoch.load(Ordering::SeqCst)
+        } else {
+            all
+        }
+    }
+
     /// Whether nobody watches this chat's runs
     /// ([`crate::bots::profile::is_unattended`]).
     fn is_unattended(&self, chat_id: &str) -> bool {
@@ -1969,6 +2054,27 @@ impl Inner {
         self.publish_session(chat_id, &session);
     }
 
+    /// A run refused before its first turn began hands the steers it took in
+    /// back to the owner (agy round 5, owner 2026-12-12; runtimes.md §16.1):
+    /// they are not re-dispatched, so their text rides the chat's session
+    /// notice ([`cypher_proto::returned_steers_notice`]) and every client puts
+    /// it into that chat's composer once. Replaces the refusal's own notice on
+    /// the row (its error card stays in the transcript).
+    fn return_steers(&self, chat_id: &str, steers: &[String]) {
+        let Some(notice) = cypher_proto::returned_steers_notice(steers, Utc::now()) else {
+            return;
+        };
+        let session = {
+            let mut statuses = lock(&self.statuses);
+            let Some(entry) = statuses.get_mut(chat_id) else {
+                return;
+            };
+            entry.notice = Some(notice);
+            entry.clone()
+        };
+        self.publish_session(chat_id, &session);
+    }
+
     /// An extension notice ([`AgentEvent::Notice`]): the chat's latest one
     /// replaces the one before on its session row, the same notice again
     /// is dropped (a bridge re-stating its warning must not refresh the
@@ -1990,6 +2096,7 @@ impl Inner {
                 return;
             }
             entry.notice = Some(cypher_proto::SessionNotice {
+                draft: None,
                 level,
                 text: text.to_owned(),
                 at: Utc::now(),
@@ -2504,6 +2611,7 @@ impl Inner {
             None => (None, 0, None),
         };
         ChildRunEnv {
+            read_only: child.profile.read_only,
             system_prompt: child.profile.system_prompt,
             tools: child.profile.tools,
             model: child.profile.model,
@@ -2574,14 +2682,21 @@ impl Inner {
         let handle = self.doc_host()?.open(&root).ok()?;
         let mirror_id = new_id();
         let permission = ask_permission(&questions);
+        let tone = ask_tone(&questions);
         let questions = questions
             .into_iter()
             .map(|question| UserInputQuestion {
                 // The gated call is in the child's transcript, not the root's.
+                // The card names the subagent in its "Requested by" field
+                // (its header never does): here, once, for every client.
                 permission: question
                     .permission
                     .map(|prompt| cypher_proto::PermissionPrompt {
                         tool_call_id: None,
+                        card: prompt.card.map(|mut card| {
+                            card.name_requester(&agent);
+                            card
+                        }),
                         ..prompt
                     }),
                 asked_by: Some(agent.clone()),
@@ -2627,6 +2742,7 @@ impl Inner {
                 request_id: mirror_id.clone(),
                 asked_at: now_ms(),
                 permission,
+                tone,
                 asked_by: Some(agent.clone()),
                 from_chat_id: Some(chat_id.to_string()),
                 goal: None,

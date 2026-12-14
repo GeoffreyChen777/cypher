@@ -240,31 +240,15 @@ impl ClaudeHarness {
             .get(cypher_proto::FAST_MODEL_OPTION)
             .and_then(Value::as_bool)
             .or_else(|| crate::lock(&self.pending_fast).remove(chat));
-        // A bot thread or a pass: exactly the list Pi's `--tools` gets
-        // (`crate::pi::locked_tools`, the one rule for both runtimes).
+        // A bot thread or a pass connects no owner MCP server when its list
+        // reaches none (`crate::pi::locked_tools`).
         let locked = crate::pi::locked_tools(&host.profile);
-        let tools = match (&locked, &host.profile) {
-            (Some(locked), _) => Some(super::wire::claude_tool_names(&locked.tools)),
-            // As a Pi child's `--tools`: the profile's list, the messaging
-            // tools (the driver offers a child the same trio, §15.16), the
-            // memory tools when the run has memory, `request_permission`
-            // beside file tools.
-            (None, RunProfile::Child(child)) if !child.tools.is_empty() => {
-                let mut tools = child.tools.clone();
-                let memory = cypher_proto::MEMORY_TOOLS
-                    .iter()
-                    .filter(|_| host.memory_prompt.is_some());
-                for tool in crate::pi::MESSAGING_TOOLS.iter().chain(memory) {
-                    if !tools.iter().any(|t| t == tool) {
-                        tools.push(tool.to_string());
-                    }
-                }
-                Some(super::wire::claude_tool_names(
-                    &crate::pi::with_permission_tool(tools),
-                ))
-            }
-            _ => None,
-        };
+        // A bot thread or a pass (Pi's `--tools`, `crate::pi::locked_tools`)
+        // or a child (`crate::pi::child_tools`): the one rule for every
+        // runtime, in Claude's names.
+        let tools = crate::pi::run_tools(host)
+            .as_deref()
+            .map(super::wire::claude_tool_names);
         Ok(StartConfig {
             cwd: request.cwd.clone(),
             model: cc_model(request.model.as_deref()),

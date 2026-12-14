@@ -1,0 +1,17 @@
+{
+  "about": "agy round 5 item 3 (owner, 2026-12-12): a run that errored before its first turn began does not re-dispatch the steers it took in (docs/design/runtimes.md §16.1); their text comes back on the chat's session notice (`draft`) and each client puts it into that chat's composer once, keyed by the notice's `at`. `notice`: crates/proto notice.rs `returned_steers_notice` (null: no notice). `restore`: `restore_draft` — the draft when the composer is empty, the composer unchanged when it already holds the draft, else the composer, a blank line, the draft. Run by crates/proto/tests/returned_steers_vectors.rs and the iPhone's ReturnedSteersTests.",
+  "notice": [
+    { "name": "one message", "steers": ["also check the tests"], "text": "Not sent: your message is back in the composer.", "draft": "also check the tests" },
+    { "name": "two messages, oldest first, one blank line apart", "steers": ["first", "second\nline two"], "text": "Not sent: your 2 messages are back in the composer.", "draft": "first\n\nsecond\nline two" },
+    { "name": "blank steers are not returned", "steers": ["  ", "keep me "], "text": "Not sent: your message is back in the composer.", "draft": "keep me" },
+    { "name": "nothing to return: no notice", "steers": ["", "\n"], "text": null, "draft": null }
+  ],
+  "restore": [
+    { "name": "empty composer: the draft", "existing": "", "draft": "first\n\nsecond", "expect": "first\n\nsecond" },
+    { "name": "whitespace-only composer: the draft", "existing": "  \n", "draft": "first", "expect": "first" },
+    { "name": "text there: kept, then a blank line, then the draft", "existing": "new thought", "draft": "first", "expect": "new thought\n\nfirst" },
+    { "name": "trailing newlines before the draft are folded", "existing": "new thought\n\n\n", "draft": "first", "expect": "new thought\n\nfirst" },
+    { "name": "already there (restored once): unchanged", "existing": "x\n\nfirst\n\nsecond", "draft": "first\n\nsecond", "expect": "x\n\nfirst\n\nsecond" },
+    { "name": "an empty draft changes nothing", "existing": "typed", "draft": "  ", "expect": "typed" }
+  ]
+}

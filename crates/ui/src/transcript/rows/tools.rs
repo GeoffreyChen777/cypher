@@ -158,9 +158,47 @@ fn wrap_cols(line: &str, cols: usize) -> Vec<SharedString> {
         .collect()
 }
 
+/// An MCP or extension call's kept input as readable lines (cypher_proto
+/// `shown_lines`, the catalogue's `keep` column): `Label: value`, a value of
+/// several lines (a list, a long task) under its `Label:` line indented, or
+/// the catalogue's calm line when the call kept nothing. A line the chip
+/// header already shows whole is not repeated; `None` when that was all of
+/// them (the header said it all).
+fn kept_text(call: &ToolCall) -> Option<String> {
+    if cypher_proto::view::kept_lines(call).is_empty() {
+        return Some(cypher_proto::view::kept_none_line().to_owned());
+    }
+    let lines = cypher_proto::view::shown_lines(call, header_whole(call));
+    if lines.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for line in lines {
+        if line.text.contains('\n') {
+            out.push(format!("{}:", line.label));
+            out.extend(line.text.lines().map(|text| format!("  {text}")));
+        } else {
+            out.push(format!("{}: {}", line.label, line.text));
+        }
+    }
+    Some(out.join("\n"))
+}
+
+/// Whether the desktop chip header shows its detail whole. Rows are built
+/// (and cached, with analytic heights) independent of the pane's width, so
+/// the desktop decides by its width class's char budget in the shared table
+/// (`kept.headerChars.desktop`), not by measuring; iOS measures its own.
+fn header_whole(call: &ToolCall) -> bool {
+    let rules = &cypher_proto::view::tool_catalogue().kept;
+    cypher_proto::view::header_whole(call, rules.header_chars(cypher_proto::view::DESKTOP_HEADER))
+}
+
 /// Build a chip's full-invocation block — the complete tool call the header
 /// truncates to one line: the whole command, pattern, or URL, todo items one
-/// per line, MCP/unknown input as pretty-printed JSON. Reuses the output
+/// per line, a script as its code, an MCP or extension call as the labelled
+/// fields the doc keeps of it. A value the chip header already shows whole
+/// (cypher_proto `header_shows`: a short one-line command, an edit's path)
+/// is not repeated, so such a call has no block. Reuses the output
 /// code-block payload so rendering and height stay one implementation.
 pub fn call_block(call: &ToolCall) -> Option<ToolDetail> {
     let text: String = match call {
@@ -187,42 +225,17 @@ pub fn call_block(call: &ToolCall) -> Option<ToolDetail> {
             .map(|i| format!("{} {}", if i.done { "[x]" } else { "[ ]" }, i.text))
             .collect::<Vec<_>>()
             .join("\n"),
-        ToolCall::Mcp {
-            server,
-            tool,
-            input,
-        } => match input {
-            Some(input) => format!(
-                "{server} · {tool}\n{}",
-                serde_json::to_string_pretty(input).unwrap_or_default()
-            ),
-            None => format!("{server} · {tool}\nInput details not retained in chat"),
-        },
         // A script reads as the code it is, not as its JSON-escaped input.
-        ToolCall::Unknown { name, .. } if name == cypher_proto::view::CODEMODE_TOOL => {
-            match cypher_proto::view::codemode_script(call) {
-                Some(code) => code.to_owned(),
-                None => format!("{name}\nInput details not retained in chat"),
-            }
+        ToolCall::Unknown { .. } if cypher_proto::view::codemode_script(call).is_some() => {
+            cypher_proto::view::codemode_script(call)
+                .unwrap_or_default()
+                .to_owned()
         }
-        ToolCall::Unknown { name, input } if name == cypher_proto::view::TOOL_SEARCH_TOOL => {
-            match input
-                .as_ref()
-                .and_then(|input| input.get("query"))
-                .and_then(serde_json::Value::as_str)
-            {
-                Some(query) => query.to_owned(),
-                None => format!("{name}\nInput details not retained in chat"),
-            }
-        }
-        ToolCall::Unknown { name, input } => match input {
-            Some(input) => format!(
-                "{name}\n{}",
-                serde_json::to_string_pretty(input).unwrap_or_default()
-            ),
-            None => format!("{name}\nInput details not retained in chat"),
-        },
+        ToolCall::Mcp { .. } | ToolCall::Unknown { .. } => kept_text(call)?,
     };
+    if cypher_proto::view::header_shows(call, text.trim(), header_whole(call)) {
+        return None;
+    }
     // Blank lines around the invocation are formatting, not content (a
     // model's script routinely opens with a newline).
     let mut lines: Vec<SharedString> = text

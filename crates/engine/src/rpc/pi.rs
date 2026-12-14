@@ -22,7 +22,8 @@ pub(super) async fn install_pi_package(
     crate::pi::packages::install_package(rpc.pi_runtime()?.paths(), &p.source)
         .await
         .map_err(RpcError::Failed)?;
-    rpc.reload_pi_runtime().await;
+    rpc.reload_pi_runtime(crate::session::engine::Recycle::PiPackages)
+        .await;
     RpcReply::value(&crate::pi::packages::list(rpc.pi_runtime()?.paths()))
 }
 
@@ -33,7 +34,8 @@ pub(super) async fn set_pi_package_enabled(
     let p: crate::pi::packages::SetPackageEnabled = parse_params(params)?;
     crate::pi::packages::set_package_enabled(rpc.pi_runtime()?.paths(), p)
         .map_err(RpcError::Failed)?;
-    rpc.reload_pi_runtime().await;
+    rpc.reload_pi_runtime(crate::session::engine::Recycle::PiPackages)
+        .await;
     RpcReply::value(&crate::pi::packages::list(rpc.pi_runtime()?.paths()))
 }
 
@@ -59,7 +61,8 @@ pub(super) async fn save_pi_subagent(rpc: &EngineRpc, params: Value) -> Result<R
     .map_err(RpcError::BadParams)?;
     // The next child spawn has to read the new profile, and the
     // extension loads `agents/` once per process.
-    rpc.reload_pi_runtime().await;
+    rpc.reload_pi_runtime(crate::session::engine::Recycle::AllRuntimes)
+        .await;
     let agents = crate::util::off_runtime(move || crate::pi::subagents::list(&list_paths))
         .await
         .map_err(RpcError::Failed)?;
@@ -78,7 +81,8 @@ pub(super) async fn delete_pi_subagent(
         .await
         .map_err(RpcError::Failed)?
         .map_err(RpcError::BadParams)?;
-    rpc.reload_pi_runtime().await;
+    rpc.reload_pi_runtime(crate::session::engine::Recycle::AllRuntimes)
+        .await;
     let agents = crate::util::off_runtime(move || crate::pi::subagents::list(&list_paths))
         .await
         .map_err(RpcError::Failed)?;
@@ -196,7 +200,8 @@ pub(super) async fn pi_provider(
     let result = crate::pi::providers::request(rpc.pi_runtime()?.paths(), action, args).await;
     // Even a partially completed disk operation needs cache invalidation.
     if action != "list" {
-        rpc.reload_pi_runtime().await;
+        rpc.reload_pi_runtime(crate::session::engine::Recycle::AllRuntimes)
+            .await;
     }
     RpcReply::value(&result.map_err(RpcError::Failed)?)
 }
@@ -256,7 +261,8 @@ pub(super) async fn pi_provider_login(
                 }
             }
         }
-        rpc.reload_pi_runtime().await;
+        rpc.reload_pi_runtime(crate::session::engine::Recycle::AllRuntimes)
+            .await;
     }
     RpcReply::value(&status)
 }

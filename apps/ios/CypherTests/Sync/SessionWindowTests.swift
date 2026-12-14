@@ -138,6 +138,40 @@ final class SessionWindowTests: XCTestCase {
         try await until { store.earlierRounds.count == 118 }
     }
 
+    /// A projection that started while the outline was being read must not
+    /// start another read when it lands: its trailing re-run would start
+    /// while that read is on its way, land after it and start yet another,
+    /// and the rounds above the window would never land (N7: a store whose
+    /// window was released under load never brought `earlierRounds` back).
+    func testAProjectionThatStartedDuringTheOutlineReadLeavesItToThatRead() async throws {
+        let chatId = "window-\(UUID().uuidString.lowercased())"
+        DocDisk.saveChat2(doc: BenchRunner.buildDoc(turns: 120), id: chatId, cursor: 0)
+        let store = SessionStore(chatId: chatId, config: config())
+        defer {
+            store.stop()
+            DocDisk.finishWrites()
+            try? FileManager.default.removeItem(at: DocDisk.chat2URL(for: chatId))
+        }
+        store.start()
+        try await until { store.earlierRounds.count == 118 }
+        store.holdWindow()
+        store.loadEarlier(through: 10)
+        try await until { store.entries.first?.id == "u5" }
+        XCTAssertEqual(store.earlierRounds.count, 5)
+
+        // Each projection's read now outlasts the outline's: the release's
+        // projection finds the outline 225 messages short and reads it, while
+        // the re-run queued behind it (the second release) is on its way.
+        store.projectionPause = .milliseconds(150)
+        let reads = store.outlineReads
+        store.releaseWindow()
+        store.releaseWindow()
+        try await until { store.entries.count == open }
+        try await until { store.earlierRounds.count == 118 }
+        XCTAssertEqual(store.earlierRounds.last?.messageIndex, 234)
+        XCTAssertEqual(store.outlineReads - reads, 1, "One read brings the outline back")
+    }
+
     private func until(
         _ condition: @MainActor () -> Bool, file: StaticString = #filePath, line: UInt = #line
     ) async throws {

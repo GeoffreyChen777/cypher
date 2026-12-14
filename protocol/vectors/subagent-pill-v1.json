@@ -1,0 +1,13 @@
+{
+  "about": "The subagent pill above the composer (round 6 N2, round 7): `lead` is the state its glyph shows (the first present of running, starting, stale, failed; else done), `label` names every state present in that order, and a chat whose subagents all finished counts them by the tool catalogue's `subagent` group (tool-display-v1.json). The same on every runtime (Pi, Claude, Antigravity): the counts come from the shared subagent board. Checked by cypher-proto `tests/subagent_pill_vectors.rs` (view::subagent_pill), cypher-ui `subagents::tests::trigger_label_follows_the_shared_pill_cases` (trigger_label) and iOS `SubagentsTests.testThePillFollowsTheSharedCases` (SubagentCounts.compact / .lead).",
+  "cases": [
+    {"name": "one failed beside one done (the N2 case)", "counts": {"failed": 1, "done": 1}, "lead": "failed", "label": "1 failed · 1 done"},
+    {"name": "all finished, one", "counts": {"done": 1}, "lead": "done", "label": "1 subagent"},
+    {"name": "all finished, five", "counts": {"done": 5}, "lead": "done", "label": "5 subagents"},
+    {"name": "only failures", "counts": {"failed": 3}, "lead": "failed", "label": "3 failed"},
+    {"name": "running with every other state", "counts": {"running": 2, "starting": 1, "stale": 1, "done": 3, "failed": 1}, "lead": "running", "label": "2 running · 1 starting · 1 stale · 1 failed · 3 done"},
+    {"name": "starting beside a stale and a failed run", "counts": {"starting": 2, "stale": 1, "done": 1, "failed": 1}, "lead": "starting", "label": "2 starting · 1 stale · 1 failed · 1 done"},
+    {"name": "only stale, one done", "counts": {"stale": 2, "done": 1}, "lead": "stale", "label": "2 stale · 1 done"},
+    {"name": "running beside finished ones", "counts": {"running": 1, "done": 2}, "lead": "running", "label": "1 running · 2 done"}
+  ]
+}

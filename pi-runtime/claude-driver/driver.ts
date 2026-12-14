@@ -33,14 +33,22 @@ import { Mapper } from "./mapper.ts";
 import type { Line } from "./mapper.ts";
 import { ProcessGroups } from "./pgroups.ts";
 import { CYPHER_PREFIX } from "./tool-kinds.ts";
+import { ARTIFACT_ALLOWED, ARTIFACT_BUILTINS_OFF, ARTIFACT_DISALLOWED, ARTIFACTS_SWITCH } from "../policy/claude-artifacts.ts";
 
 export const WIRE = { major: 1, minor: 0 };
 export const DRIVER_VERSION = "0.1.0";
 
-/** CC's built-ins a Claude chat runs (§4); everything that writes or executes is a Cypher tool. */
-export const BUILTIN_TOOLS = ["Read", "Glob", "WebSearch", "WebFetch", "TodoWrite", "Artifact"];
-/** What CC would add unasked, or must never run here (D3, D4). */
-export const DISALLOWED_TOOLS = ["ArtifactComments", "ArtifactData", "Bash", "BashOutput", "KillShell", "Edit", "MultiEdit", "Write", "NotebookEdit", "Grep", "LS", "Agent", "Task", "ExitPlanMode", "EnterPlanMode", "Skill", "SlashCommand"];
+/** CC's built-ins a Claude chat runs (§4); everything that writes or executes is a Cypher tool. `Artifact`
+ *  switches on CC's `claude-artifacts` server (CLI 2.1.341+), whose tools come from policy/claude-artifacts.ts. */
+export const BUILTIN_TOOLS = ["Read", "Glob", "WebSearch", "WebFetch", "TodoWrite", ARTIFACTS_SWITCH];
+/** What CC would add unasked, or must never run here (D3, D4): the Artifacts tools the table keeps off
+ *  (comments, the database, watch, declare_capabilities) are removed from the model's list here, so they never ask; signed out,
+ *  CC offers the old comment and data built-ins instead, also removed. */
+export const DISALLOWED_TOOLS = [...ARTIFACT_BUILTINS_OFF, "Bash", "BashOutput", "KillShell", "Edit", "MultiEdit", "Write", "NotebookEdit", "Grep", "LS", "Agent", "Task", "ExitPlanMode", "EnterPlanMode", "Skill", "SlashCommand", ...ARTIFACT_DISALLOWED];
+/** The tools CC's init may list for the built-ins the driver asked for (beyond their own names). */
+export function builtinOffers(builtins: readonly string[]): string[] {
+  return builtins.includes(ARTIFACTS_SWITCH) ? [...ARTIFACT_ALLOWED] : [];
+}
 
 export type StartConfig = {
   cwd: string;
@@ -389,6 +397,7 @@ export class Driver {
       complete: this.deps.complete,
       abort: () => void this.interrupt(),
       servers: this.ownerServers,
+      model: () => this.mapper?.initModel ?? config.model ?? undefined,
     });
     this.mapper = new Mapper({
       mint: this.deps.mint ?? (() => randomUUID()),
@@ -466,7 +475,7 @@ export class Driver {
       this.emit(this.mapper.fail(`Cypher's tools could not be set up: ${error instanceof Error ? error.message : String(error)}`));
       return;
     }
-    for (const name of [...builtins, ...server.names]) this.allowed.add(name);
+    for (const name of [...builtins, ...builtinOffers(builtins), ...server.names]) this.allowed.add(name);
 
     const effort = effortOf(config.reasoning);
     // Cypher's prompt blocks in Pi's order (features/prompt-blocks.ts), fixed for the session.
@@ -497,6 +506,10 @@ export class Driver {
         ENABLE_CLAUDEAI_MCP_SERVERS: "false",
         CLAUDE_CODE_ARTIFACT: "1",
         CLAUDE_CODE_ARTIFACT_DELETE: "1",
+        // The CLI offers its Task tools (TaskCreate/TaskUpdate/…) instead of TodoWrite unless this is
+        // false, and only TodoWrite feeds the live plan row (`acp-plan`, mapper.ts); with Tasks on, a
+        // Claude chat had no plan at all (docs/development/scan-and-todo.md, owner decision 12 Dec).
+        CLAUDE_CODE_ENABLE_TASKS: "false",
         CLAUDE_AGENT_SDK_CLIENT_APP: `cypher-claude-driver/${DRIVER_VERSION}`,
         ...(config.configDir ? { CLAUDE_CONFIG_DIR: config.configDir } : {}),
       },

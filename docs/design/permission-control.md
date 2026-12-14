@@ -10,12 +10,15 @@
 > with a concern from a closed list, and never about what the owner's turns already asked
 > for. The floor (§7.3.1, `floor.ts`) is the only thing that asks without it: a secret or
 > credential leaving this machine, a change to the permission system's own files, the
-> owner's own "ask" rule, and no reviewing model. Until round 2 a danger also needed a fact
+> owner's own "ask" rule, and no reviewing model. **Dangerous commands do not always ask**
+> (stated 2026-12, kept by the owner): the reviewing model approves a danger only when the
+> owner clearly asked for it in recent turns; otherwise the owner is asked. Agent-facing tool
+> text and Settings say the same. Until round 2 a danger also needed a fact
 > the code confirmed (§7.3.2, §7.3.3, §7.3.7, §7.3.8); those sections describe the checks,
 > which are evidence now. The earlier layering is in
 > [permission-friction.md](permission-friction.md).
 
-Status: **phases 0–4 implemented** (Runtime 1.1.0.2; off by default since 1.1.0.3; leaving the sandbox since 1.1.0.4, which needs Cypher 0.3.49; §10).
+Status: **phases 0–4 implemented** (Runtime 1.1.0.2; off by default from 1.1.0.3, **on by default again since the Runtime after 1.10.0.1** (December 2026); leaving the sandbox since 1.1.0.4, which needs Cypher 0.3.49; §10).
 
 The Runtime extension `pi-runtime/extensions/cypher-permissions.ts` (the runtime-neutral library in
 `pi-runtime/policy/`, behind a host adapter; [Runtimes](runtimes.md) §5) replaces the npm package
@@ -23,11 +26,25 @@ The Runtime extension `pi-runtime/extensions/cypher-permissions.ts` (the runtime
 dropped from the bundle; the engine prunes its stale `settings.json` entry like any
 retired curated package.
 
-**Master switch.** Permission control is off unless the user's `permissions.json` sets
-`"enabled": true` (the switch at the top of Settings → Permissions; a project's file
-cannot turn it on). The extension reads it when Pi starts, so it applies from the next
-run; while off it registers nothing (no tool overrides, no `request_permission`, no
-commands) and Pi's own tools run unchecked.
+**Master switch.** Permission control is on unless the user's `permissions.json` sets
+`"enabled": false` (the switch at the top of Settings → Permissions; a project's file
+cannot turn it off). A missing or unreadable file, a missing `enabled` or any value but
+the boolean `false` is on. One rule per side: the Runtime's `permissionControlEnabled`
+(`pi-runtime/policy/config.ts`, read by Pi's extension and the Claude and Antigravity
+drivers) and the engine's `control_enabled` (`crates/engine/src/pi/permissions.rs`, read
+by Settings, `AgyStatus.permissionControl` and the workspace bots' tool gate), both
+pinned by [`permission-control-v1.json`](../../protocol/vectors/permission-control-v1.json).
+The extension reads it when Pi starts, so it applies from the next run; while off it
+registers nothing (no tool overrides, no `request_permission`, no commands) and Pi's own
+tools run unchecked, and an Antigravity chat does not start.
+
+From 1.1.0.3 (Cypher 0.3.48, 2026-10-12) to December 2026 only `"enabled": true` turned
+it on. That default came the morning after 0.3.47 shipped permission control always on,
+when a command could not yet leave the sandbox (that came with 1.1.0.4): ssh, `git push`
+with the keychain, `gh`, cloud CLIs and `launchctl` failed below Full access or took
+several approvals per command, and every chat paid a home-folder scan. A device that
+never saved the setting (no file, or a file without `enabled`) turns on when it gets this
+Runtime; one whose owner switched it off keeps `false` and stays off.
 
 ## 1. Goals
 
@@ -172,8 +189,8 @@ reviewing model approves a write to these (`config.ts` `DEFAULT_PERMISSION_SYSTE
 `permissionSystemPatterns`, `PathContext.isPermissionSystem`), whatever the owner wrote.
 Reading them is ordinary work: a diagnosis reads the audit log.
 
-- the policy: `<agent-dir>/permissions.json`, any instance's
-  `~/.cypher*/**/pi-runtime/agent/permissions.json`, `~/.pi/agent/permissions.json`, and a
+- the policy: `<agent-dir>/permissions.json` (the running instance's), the installed app's
+  `~/.cypher/pi-runtime/agent/permissions.json`, `~/.pi/agent/permissions.json`, and a
   project's `**/.pi/permissions.json`;
 - the settings that say which extensions load: `…/agent/settings.json`;
 - the extension's own code: `…/agent/extensions/**` and
@@ -182,6 +199,21 @@ Reading them is ordinary work: a diagnosis reads the audit log.
   `…/agent/cypher-permissions/**`;
 - the session files an approval is restored from: `…/agent/sessions/**` (a chat grant and
   the record of what the task made live there, so a forged line would be a grant).
+- which provider and model review (`…/agent/models.json`): a base URL the agent set could
+  always approve.
+
+Only the running instance's agent directory (`permissionSystemPatterns(agentDir)`) and the
+installed app's (`~/.cypher/pi-runtime/agent/…`) are the permission system (fixes 2026-12,
+item 2). Another instance's (a development copy a task starts and configures) is
+`DEFAULT_PROTECTED`: a write there is guarded and goes to the reviewing model, which approves
+it when the owner asked for that work; another chat's instance is held by the other-task rule
+when the ledger records it. Until 2026-12 every `~/.cypher*/*/pi-runtime/agent` was on the
+floor, so a task configuring its own dev instance always waited for the owner.
+
+The owner's own answer on a `request_permission` card for exactly one of these files (write,
+"Allow for this task" or wider) covers the file tool's write to that file that follows: the
+floor asks the owner, and the owner already answered (`core.ts` `systemFloorPath`). A folder,
+a rule or the reviewing model never stands in for that answer.
 
 ## 4. Default permissions
 

@@ -64,6 +64,11 @@ pub enum ComposerEvent {
     OpenAgentSettings {
         target_device: String,
     },
+    /// Settings → Permissions on that device: its Antigravity chats start
+    /// only while permission control is on there.
+    OpenPermissionSettings {
+        target_device: String,
+    },
     /// Settings → GitHub for the device that answers this project's `#`
     /// lookups.
     OpenGithubSettings {
@@ -619,6 +624,9 @@ pub struct Composer {
     pickers: Entity<Pickers>,
     /// Draft text per chat key ("" = new-chat canvas), surviving navigation.
     drafts: HashMap<String, String>,
+    /// Returned drafts already put back ([`Self::restore_returned_drafts`]),
+    /// by chat and notice time: each is applied once.
+    returned_drafts: HashSet<(String, chrono::DateTime<chrono::Utc>)>,
     /// Staged-but-unsent attachments per chat key (use-attachments.ts `stash`):
     /// navigating away and back restores them; memory-only, like the original.
     attachments: HashMap<String, Vec<StagedAttachment>>,
@@ -997,6 +1005,17 @@ impl Composer {
                     target_device: target_device.clone(),
                 });
             }
+            crate::pickers::PickerEvent::OpenPermissionSettings { target_device } => {
+                cx.emit(ComposerEvent::OpenPermissionSettings {
+                    target_device: target_device.clone(),
+                });
+            }
+            crate::pickers::PickerEvent::ManageAntigravity { target_device } => {
+                cx.emit(ComposerEvent::OpenProviders {
+                    intent: crate::prefs::slash_commands::ProviderIntent::Antigravity,
+                    target_device: Some(target_device.clone()),
+                });
+            }
         });
         let shown_slash_observe = cx
             .observe_global::<crate::prefs::slash_commands::ShownSlashCommands>(
@@ -1099,6 +1118,7 @@ impl Composer {
             input,
             pickers,
             drafts: HashMap::new(),
+            returned_drafts: HashSet::new(),
             attachments: HashMap::new(),
             preview: None,
             preview_focus: cx.focus_handle(),
@@ -1169,6 +1189,12 @@ impl Composer {
             _input_events: input_events,
         };
         composer.prefetch_slash_commands(cx);
+        // A composer made over a state that already holds a refused run's
+        // returned steers (a tile opened onto that chat, a window opened
+        // after the notice arrived) takes them now: the state observer only
+        // fires on the next change, which may never come while the notice
+        // is live.
+        composer.restore_returned_drafts(cx);
         let placeholder = composer.idle_placeholder(cx);
         if placeholder != composer.shown_placeholder {
             composer.shown_placeholder = placeholder.clone();

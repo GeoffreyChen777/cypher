@@ -1314,9 +1314,15 @@ struct SessionView: View {
                                 .accessibilityHidden(true)  // the bar's value reads it
                         }
                     case .errored:
-                        Text("Run failed")
+                        // An Antigravity turn that couldn't start says why
+                        // and where to fix it (the host's warning notice).
+                        let agyError = sessionRow(chat: chat)?.notice
+                            .flatMap { $0.isLive(now: now) ? NoticeText.antigravityTurnError($0.text) : nil }
+                        Text(agyError ?? "Run failed")
                             .font(Theme.sans(11))
                             .foregroundStyle(Theme.danger)
+                            .lineLimit(2)
+                            .accessibilityIdentifier("session-run-failed")
                     default:
                         if let notice {
                             Text(notice.displayText)

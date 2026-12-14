@@ -78,6 +78,12 @@ pub struct ChildAgentProfile {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
+    /// A read-only profile (`readonly: true`, or the call asked for one): the
+    /// child's bash runs in a read-only sandbox on every runtime (project
+    /// files not writable, temp dirs writable; the runtime's policy refuses
+    /// writes and running outside the sandbox). Absent on older rows: false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 /// A synced (device, folder) pair — the unit of organization in the sidebar.
@@ -339,6 +345,9 @@ impl Chat {
         match self.config.as_ref().map(|config| config.harness) {
             Some(HarnessId::Pi) => true,
             Some(HarnessId::ClaudeCode) => self.is_claude_native(),
+            // docs/design/antigravity.md §Q1: a host of this release drives
+            // it (agy's own /compact, §Q6).
+            Some(HarnessId::Antigravity) => true,
             _ => false,
         }
     }
@@ -348,6 +357,9 @@ impl Chat {
     /// which the host forks through its CC session (docs/design/runtimes.md
     /// §9). Same vector, `fork`.
     pub fn is_forkable(&self) -> bool {
+        // An Antigravity chat too (docs/design/antigravity.md §9): agy's
+        // `session/fork` after the newest answer, else a fresh session
+        // briefed with the kept transcript.
         self.is_controllable()
     }
 
@@ -541,6 +553,16 @@ pub struct SessionAsk {
     /// What a permission prompt asks to do; `None` for a question.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<crate::PermissionPromptKind>,
+    /// A permission prompt's tone ([`crate::PermissionPrompt::tone`], the
+    /// card header's rule): the icon Needs you draws for the item, a shield
+    /// or a warning triangle in neutral ink. `None` for a question, and on
+    /// a row from an engine before it (read as neutral).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::agent::lenient_tone"
+    )]
+    pub tone: Option<crate::PermissionTone>,
     /// The subagent that asked, when the question was forwarded from one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked_by: Option<String>,
@@ -585,6 +607,7 @@ impl SessionAsk {
             request_id: format!("{GOAL_ASK_PREFIX}{}", goal.id),
             asked_at: goal.updated_at,
             permission: None,
+            tone: None,
             asked_by: None,
             from_chat_id: None,
             goal: Some(GoalAsk {
@@ -810,6 +833,12 @@ pub struct WorkspaceFileEntry {
 #[serde(rename_all = "camelCase")]
 pub struct TitleModelSettings {
     pub model: Option<String>,
+    /// Read only, from the host (never saved). Round 7 (audit A13): an
+    /// Antigravity chat's title found no model to run on. Never set since agy
+    /// round 8, where every chat's helper has a model (its provider's small
+    /// one, else its own); kept so an older desktop decodes the reply.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agy_unserved: bool,
 }
 
 /// Device-local instructions appended to every chat's system prompt
@@ -1064,6 +1093,23 @@ pub enum TerminalEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An older row has no `readOnly` (a writer); a writer's row never gains one.
+    #[test]
+    fn a_child_profile_is_read_only_only_when_it_says_so() {
+        let old: ChildAgentProfile =
+            serde_json::from_str(r#"{"systemPrompt":"p","tools":["bash"]}"#).unwrap();
+        assert!(!old.read_only);
+        assert!(!serde_json::to_string(&old).unwrap().contains("readOnly"));
+        let reviewer: ChildAgentProfile =
+            serde_json::from_str(r#"{"systemPrompt":"p","readOnly":true}"#).unwrap();
+        assert!(reviewer.read_only);
+        assert!(
+            serde_json::to_string(&reviewer)
+                .unwrap()
+                .contains("\"readOnly\":true")
+        );
+    }
 
     #[test]
     fn the_encryption_mark_reads_the_row_and_survives_a_newer_state() {

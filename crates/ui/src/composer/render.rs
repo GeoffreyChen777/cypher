@@ -150,8 +150,9 @@ impl Composer {
                 .child(div().size(px(11.0)).rounded(px(3.0)).bg(theme.bg))
                 .into_any_element(),
             SendButtonMode::Send | SendButtonMode::Steer => {
-                // Dimmed and inert while no project is picked (`send_blocked`
-                // also gates `on_submit`, so Enter is a no-op too).
+                // Dimmed and inert while no project is picked or the chat's
+                // runtime can't start (`send_blocked` also gates
+                // `on_submit`, so Enter is a no-op too).
                 let blocked = self.send_blocked(cx);
                 div()
                     .id("composer-send")
@@ -500,6 +501,50 @@ impl Composer {
             .when_some(failure, |el, message| {
                 el.child(failure_notice(message, theme, cx))
             });
+        // An Antigravity chat (or a pick onto it) whose host can't start one
+        // yet: said here, before the send, in the status lines' neutral ink,
+        // with the way to turn permission control on.
+        let agy_blocker = if matches!(self.transport, ComposerTransport::Main) {
+            self.pickers.read(cx).agy_send_blocker(cx)
+        } else {
+            None
+        };
+        let container = container.when_some(agy_blocker, |el, (line, device)| {
+            el.child(
+                div()
+                    .id("composer-agy-permission-control")
+                    .debug_selector(|| "composer-agy-permission-control".into())
+                    .mt(px(6.0))
+                    .px(px(12.0))
+                    .flex()
+                    .items_start()
+                    .gap(px(10.0))
+                    .text_size(px(12.0))
+                    .line_height(px(16.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(theme.text_muted)
+                            .child(line),
+                    )
+                    .child(
+                        div()
+                            .id("composer-open-permissions")
+                            .debug_selector(|| "composer-open-permissions".into())
+                            .flex_none()
+                            .cursor_pointer()
+                            .text_color(theme.text)
+                            .hover(|s| s.opacity(0.75))
+                            .child("Open Permissions")
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(ComposerEvent::OpenPermissionSettings {
+                                    target_device: device.clone(),
+                                });
+                            })),
+                    ),
+            )
+        });
         // The chat's goal, above everything that belongs to this message.
         let container = match self.render_goal_strip(theme, cx) {
             Some(strip) => container.child(strip),

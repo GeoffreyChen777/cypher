@@ -1095,7 +1095,13 @@ function gitPushDanger(command: RiskCommand, view: CommandView, facts: RiskFacts
     const name = target.replace(/^refs\/heads\//, "");
     if (target.startsWith("refs/tags/") || (source.startsWith("refs/tags/") && !refspec.includes(":"))) return "pushes a tag (publishes a release)";
     const branch = name === "HEAD" ? git?.current : name;
-    if (!branch || !git) return "pushes to a branch it cannot tell";
+    if (!branch) return "pushes to a branch it cannot tell";
+    // No facts for the repository (a scratch worktree, an agy cwd: fixes 2026-12, item 5): the refspec still names the
+    // branch. A conventional default or a protected target's name is publishing; any other is named, unchecked.
+    if (!git) {
+      if (CONVENTIONAL_DEFAULTS.includes(branch) || facts.protectedTargets.some((glob) => globMatches(glob, branch))) return `publishes to ${branch}`;
+      return `pushes to ${branch}, in a repository Cypher can't read to check whose branch it is`;
+    }
     if (!refspec.includes(":") && !git.isBranch(branch) && name !== "HEAD") return `pushes ${branch}, which is no local branch (a tag publishes a release)`;
     if (isDefault(branch, git, facts)) return `publishes to ${branch}`;
     // `src:dest` writes the remote's `dest`: what is checked is the DESTINATION ref, which must be this task's own branch
@@ -1104,6 +1110,9 @@ function gitPushDanger(command: RiskCommand, view: CommandView, facts: RiskFacts
   }
   return undefined;
 }
+
+/** The default branch's names by convention, for a repository whose own default Cypher can't read. */
+export const CONVENTIONAL_DEFAULTS: readonly string[] = ["main", "master"];
 
 /** A refspec as its shortest spelling: `refs/heads/` dropped, `x:x` and `HEAD:x` (x checked out) as `x`. */
 export function normalRefspec(refspec: string, current: string | undefined): string {

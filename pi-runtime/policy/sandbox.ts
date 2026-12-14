@@ -16,6 +16,8 @@
  */
 
 import { spawnSync } from "node:child_process";
+import { lookup } from "node:dns/promises";
+import { BlockList, isIP } from "node:net";
 import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
@@ -25,12 +27,16 @@ import { grantCovers } from "./grants.ts";
 import type { Grant } from "./grants.ts";
 import type { LevelName, PermissionsConfig } from "./config.ts";
 import { expandHome, isUnder } from "./paths.ts";
+import { readHostFacts, sandboxProblem } from "./sandbox-host.ts";
+import type { HostFacts, SandboxProblem } from "./sandbox-host.ts";
 
 export interface LandstripStatus {
   available: boolean;
   binary?: string;
   implementation?: string;
   error?: string;
+  /** When not available: why, from the host's facts, and the fix command if one is scoped (sandbox-host.ts). */
+  problem?: SandboxProblem;
 }
 
 let cachedStatus: LandstripStatus | undefined;
@@ -44,12 +50,58 @@ export interface FilterProxy {
   stop(): Promise<void>;
 }
 
-/** Landstrip's domain-filtering HTTP(S) proxy (refuses private and loopback destinations). */
+/**
+ * Landstrip's domain-filtering HTTP(S) proxy, refusing private and loopback
+ * destinations.
+ *
+ * Up to Landstrip 0.18.38 the proxy shipped in `@landstrip/landstrip` and
+ * refused them itself. It now lives in `@landstrip/landstrip-api` (0.18.39
+ * split the packages), whose proxy connects to whatever a host resolves to, so
+ * the refusal is kept here: after the domain gate says yes, a host that is, or
+ * resolves to, a non-public address is refused, as before.
+ */
 export function startFilterProxy(options: { isDomainAllowed(domain: string): boolean | Promise<boolean>; authorization: string }): Promise<FilterProxy> {
-  const proxy = requireLandstrip("@landstrip/landstrip/proxy") as {
+  const proxy = requireLandstrip("@landstrip/landstrip-api/proxy") as {
     startFilterProxy(options: { isDomainAllowed(domain: string): boolean | Promise<boolean>; authorization?: string }): Promise<FilterProxy>;
   };
-  return proxy.startFilterProxy(options);
+  return proxy.startFilterProxy({
+    ...options,
+    isDomainAllowed: async (domain) => (await options.isDomainAllowed(domain)) && (await resolvesPublic(domain)),
+  });
+}
+
+/** Destinations the filter proxy never reaches (0.18.38's own list, plus IPv4-mapped IPv6). */
+const NON_PUBLIC = (() => {
+  const list = new BlockList();
+  for (const [network, prefix] of [
+    ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16], ["172.16.0.0", 12],
+    ["192.0.0.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15], ["224.0.0.0", 4], ["240.0.0.0", 4],
+  ] as const) list.addSubnet(network, prefix, "ipv4");
+  for (const [network, prefix] of [["::", 128], ["::1", 128], ["fc00::", 7], ["fe80::", 10], ["ff00::", 8]] as const) list.addSubnet(network, prefix, "ipv6");
+  return list;
+})();
+
+/** Whether `address` (an IP literal) is a public destination. */
+export function isPublicAddress(address: string): boolean {
+  const bare = address.replace(/^\[|\]$/g, "");
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(bare)?.[1];
+  const plain = mapped ?? bare;
+  const family = isIP(plain);
+  if (family === 4) return !NON_PUBLIC.check(plain, "ipv4");
+  if (family === 6) return !NON_PUBLIC.check(plain, "ipv6");
+  return false;
+}
+
+/** Whether `host` is a public IP literal, or a name all of whose addresses are public. */
+async function resolvesPublic(host: string): Promise<boolean> {
+  const bare = host.replace(/^\[|\]$/g, "");
+  if (isIP(bare.replace(/^::ffff:/i, "")) || isIP(bare)) return isPublicAddress(bare);
+  try {
+    const addresses = await lookup(bare, { all: true, verbatim: true });
+    return addresses.length > 0 && addresses.every(({ address }) => isPublicAddress(address));
+  } catch {
+    return false;
+  }
 }
 
 function requireLandstrip(specifier: string): unknown {
@@ -86,22 +138,59 @@ export function landstripStatus(): LandstripStatus {
   try {
     binary = landstripModule().binaryPath();
   } catch (error) {
-    return (cachedStatus = { available: false, error: error instanceof Error ? error.message : String(error) });
+    const message = error instanceof Error ? error.message : String(error);
+    return (cachedStatus = { available: false, error: message, problem: sandboxProblem(message, readHostFacts()) });
   }
   return (cachedStatus = doctor(binary));
 }
 
-function doctor(binary: string): LandstripStatus {
-  if (!existsSync(binary)) return { available: false, error: `Landstrip binary not found at ${binary}` };
+/** Runs `landstrip doctor`; a failure carries its `problem` as this host's facts explain it. */
+export function doctor(binary: string, facts: () => HostFacts = readHostFacts): LandstripStatus {
+  const failed = (status: LandstripStatus & { error: string }): LandstripStatus => ({ ...status, problem: sandboxProblem(status.error, facts(), status.binary) });
+  if (!existsSync(binary)) return failed({ available: false, error: `Landstrip binary not found at ${binary}` });
   const result = spawnSync(binary, ["doctor"], { encoding: "utf8", timeout: 10_000 });
-  const output = `${result.stdout ?? ""}`.trim();
+  const report = parseDoctorReport(`${result.stdout ?? ""}`);
+  if (!report) return failed({ available: false, binary, error: `${result.stderr ?? ""}`.trim() || result.error?.message || "landstrip doctor failed" });
+  if (result.status === 0 && report.ok) return { available: true, binary, implementation: report.implementation };
+  return failed({ available: false, binary, ...(report.implementation ? { implementation: report.implementation } : {}), error: report.message ?? (`${result.stderr ?? ""}`.trim() || "landstrip doctor failed") });
+}
+
+export interface DoctorReport {
+  ok: boolean;
+  implementation?: string;
+  message?: string;
+}
+
+/**
+ * `landstrip doctor`'s last stdout line, in either shape it has had: up to 0.18.x a flat
+ * `{"ok":true,"platform":"macos","implementation":"seatbelt"}`; since 0.20 a Varlink reply,
+ * `{"parameters":{"ok":true,"platform":"macos",...}}` ended by a NUL byte, with `error` (top level or in `parameters`) naming a failure and no
+ * `implementation`, which then comes from the platform (Seatbelt on macOS, Landlock on Linux,
+ * AppContainer on Windows; landstrip(1) "Platform limits"). The engine reads the same report
+ * (crates/engine/src/pi/permissions.rs `doctor`). Undefined when the line is not a JSON object.
+ */
+export function parseDoctorReport(stdout: string): DoctorReport | undefined {
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(output.split("\n").pop() ?? "{}") as { ok?: boolean; implementation?: string; message?: string };
-    if (result.status === 0 && parsed.ok) return { available: true, binary, implementation: parsed.implementation };
-    return { available: false, binary, error: parsed.message ?? (`${result.stderr ?? ""}`.trim() || "landstrip doctor failed") };
+    // A Varlink reply ends with a NUL byte.
+    parsed = JSON.parse(stdout.replaceAll("\0", "\n").trim().split("\n").pop() ?? "");
   } catch {
-    return { available: false, binary, error: `${result.stderr ?? ""}`.trim() || result.error?.message || "landstrip doctor failed" };
+    return undefined;
   }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+  const top = parsed as Record<string, unknown>;
+  const inner = top.parameters && typeof top.parameters === "object" && !Array.isArray(top.parameters) ? (top.parameters as Record<string, unknown>) : {};
+  const text = (value: unknown) => (typeof value === "string" && value.trim() ? value.trim() : undefined);
+  // 0.23 puts a failed probe's text in `parameters.error` (verbatim on ubuntu-24.04, landstrip-doctor-v1.json).
+  const failed = text(top.error) ?? text(inner.error);
+  const ok = !failed && (top.ok === true || inner.ok === true);
+  const platform = text(top.platform) ?? text(inner.platform);
+  const implementation =
+    text(top.implementation) ??
+    text(inner.implementation) ??
+    (platform === "macos" ? "seatbelt" : platform === "linux" ? "landlock" : platform === "windows" ? "appcontainer" : undefined);
+  const message = text(top.message) ?? text(inner.message) ?? text(inner.context) ?? failed;
+  return { ok, ...(implementation ? { implementation } : {}), ...(message ? { message } : {}) };
 }
 
 /** For tests. */
@@ -164,12 +253,12 @@ export interface CompiledPolicy {
  * listed; Linux reaches them through the process's own descriptors, and
  * Landlock rejects a rule on what they resolve to (a pipe).
  */
-const DEVICES =
+export const DEVICES: readonly string[] =
   process.platform === "darwin"
     ? ["/dev/null", "/dev/tty", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/stdout", "/dev/stderr", "/dev/fd", "/dev/dtracehelper"]
     : ["/dev/null", "/dev/tty", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/full"];
 
-/** An anchored single-entry pattern for `path`: matches the entry, not what is beneath it. */
+/** A single-entry glob for `path`. Landstrip 0.23 reads it as a denied subtree (write roots beneath carved out), so the policy no longer emits these as anchors (see `foldedRoot` in compilePolicy). */
 export function entryPattern(path: string): string {
   const escaped = [...path].map((char) => (char === "*" || char === "?" || char === "[" ? `[${char}]` : char === "]" ? "?" : char));
   // Find the last plain character and make it a one-character class.
@@ -182,19 +271,6 @@ export function entryPattern(path: string): string {
     if (char.length > 1 || char === "?") return escaped.join("");
   }
   return escaped.join("");
-}
-
-/** Ancestors of `path` strictly between `root` and `path`, plus `path` itself. */
-function entriesBelow(path: string, root: string): string[] {
-  const out: string[] = [];
-  let current = path;
-  while (current !== root && isUnder(current, root)) {
-    out.push(current);
-    const parent = dirname(current);
-    if (parent === current) break;
-    current = parent;
-  }
-  return out;
 }
 
 /** Whether `path`'s components match the leading components of `pattern`. */
@@ -274,13 +350,6 @@ export function compilePolicy(input: CompileInput): CompiledPolicy {
 
   const denyWrite = new Set<string>();
   const denyRead = new Set<string>();
-  const anchors = new Set<string>();
-  const guardEntries = (path: string) => {
-    for (const root of writeRoots) {
-      if (!isUnder(path, root) || path === root) continue;
-      for (const entry of entriesBelow(dirname(path), root)) anchors.add(entryPattern(entry));
-    }
-  };
 
   if (matrix.sensitive.read !== "allow") {
     for (const path of paths.sensitiveRead) {
@@ -288,7 +357,6 @@ export function compilePolicy(input: CompileInput): CompiledPolicy {
       denyRead.add(path);
       if (insideWritable(path)) {
         denyWrite.add(path);
-        guardEntries(path);
       }
     }
   }
@@ -306,9 +374,32 @@ export function compilePolicy(input: CompileInput): CompiledPolicy {
     for (const path of guarded) {
       if (writeCovered(path) || !insideWritable(path)) continue;
       denyWrite.add(path);
-      guardEntries(path);
+    }
+    // A project inside a root every command writes (a checkout under /tmp: temp dirs stay
+    // writable) is only as writable as the level says: where the workspace is not writable (the
+    // read-only level, a read-only subagent's cap) its roots are denied beneath that root.
+    if (matrix.workspace.write !== "allow") {
+      for (const root of input.roots) {
+        if (writeCovered(root) || !insideWritable(root)) continue;
+        denyWrite.add(root);
+      }
     }
   }
+
+  // Renaming an ancestor would move a denied path out from under its rule. Landstrip (0.23+) refuses
+  // that itself: it anchors every ancestor of a write denial up to the write root, except a write
+  // root's own entry, which it carves out with the root. So a write root inside another (a project
+  // under a temp dir) is folded into the outer one: listed apart, the project could be renamed away
+  // with its secret. It stays listed only where a denial covers it (the chat's own folder in a denied
+  // data dir): there the carve-out is what makes it writable. Cypher used to add its own anchor
+  // patterns on those ancestors; Landstrip 0.23 reads a pattern as a denied subtree, so they refused
+  // every file beside a nested project that the policy's write check calls writable (audit A1:
+  // `date > <tmp>/outside/x` refused in the sandbox, then promoted outside as an inspection).
+  // Proven against Landstrip 0.23.1: cypher-permissions.staged.test.mjs, "nested write roots".
+  const foldedRoot = (path: string) =>
+    !path.startsWith("/dev/") &&
+    writeRoots.some((root) => root !== path && isUnder(path, root)) &&
+    ![...denyWrite].some((denied) => isUnder(path, denied));
 
   let allowRead = ["/"];
   if (matrix.external.read !== "allow") {
@@ -328,19 +419,30 @@ export function compilePolicy(input: CompileInput): CompiledPolicy {
       filesystem: {
         allowRead,
         denyRead: unique(denyRead),
-        allowWrite: unique(allowWrite),
-        denyWrite: unique([...denyWrite, ...anchors]),
+        allowWrite: unique([...allowWrite].filter((path) => !foldedRoot(path))),
+        denyWrite: unique(denyWrite),
       },
       network: {
         allowNetwork,
         allowLocalBinding: !input.readOnly && config.network.localBinding,
         allowAllUnixSockets: false,
-        allowUnixSockets: config.network.unixSockets.map((socket) => expandHome(socket, home)).filter(isSocket),
+        allowUnixSockets: unique([...(allowNetwork ? NAME_RESOLUTION_SOCKETS : []), ...config.network.unixSockets.map((socket) => expandHome(socket, home))]).filter(isSocket),
         ...(viaProxy ? { httpProxyPort: input.proxyPort } : {}),
       },
     },
   };
 }
+
+/**
+ * The sockets a program resolves host names through, per platform. On macOS every lookup
+ * (getaddrinfo, curl, git, npm) asks mDNSResponder over this Unix socket: a sandbox that keeps the
+ * network but refuses the socket fails every name with "Could not resolve host" while connects by
+ * address work (audit A2, proven with Landstrip 0.23.1, which has no DNS allowance of its own). So
+ * the socket goes with the network: allowed exactly when `allowNetwork` is. Filtered mode leaves it
+ * out: the filter proxy resolves names itself, and a lookup the proxy never sees is a channel past it.
+ * Linux resolves over UDP (resolv.conf), which `allowNetwork` already covers.
+ */
+export const NAME_RESOLUTION_SOCKETS: readonly string[] = process.platform === "darwin" ? ["/private/var/run/mDNSResponder"] : [];
 
 function isSocket(path: string): boolean {
   try {

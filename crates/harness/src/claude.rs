@@ -22,13 +22,15 @@
 
 pub mod models;
 pub mod reap;
-mod session;
+pub(crate) mod session;
 mod spawn;
 pub mod transcript;
 pub mod wire;
 
+pub use session::{AGY_NEEDS_SIGN_IN, AGY_RECONNECT};
 pub use spawn::{
-    DRIVER_ENTRY, ENV_LEVEL_FILE, ENV_PID_FILE, NEEDS_RUNTIME_UPDATE, cc_model, pid_file,
+    DRIVER_ENTRY, ENV_LEVEL_FILE, ENV_PID_FILE, NEEDS_RUNTIME_UPDATE, cc_model, owner_mcp_servers,
+    pid_file, safe_component as spawn_safe_component,
 };
 pub use wire::{WIRE_MAJOR, claude_typed_call};
 
@@ -320,13 +322,15 @@ impl Harness for ClaudeHarness {
         let (child, tail, stderr_reader) = self.spawn_driver(&request, &controls.host)?;
         let (event_tx, event_rx) = mpsc::channel::<Result<AgentEvent, HarnessError>>(256);
         tokio::spawn(session::run_session(session::Session {
+            flavor: &session::CLAUDE,
             child,
             tail,
             stderr_reader,
             event_tx,
             controls,
+            resume: start.resume.clone(),
+            start_frame: start.frame(),
             request,
-            start,
             interrupt_grace: self.interrupt_grace,
             kill_grace: self.kill_grace,
             close_grace: self.close_grace,

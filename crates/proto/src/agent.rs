@@ -17,7 +17,25 @@ pub enum HarnessId {
     Pi,
     /// Test harness; never shown in production pickers.
     Mock,
+    /// Google's Antigravity CLI (`agy acp`, the owner's own install), driven
+    /// over ACP by a Node driver in the Runtime bundle
+    /// (docs/design/antigravity.md, `crates/harness/src/agy/`). Off until
+    /// the owner connects it (Settings → Providers → Antigravity). Shipped
+    /// clients (desktop 0.4.11, iOS b53) don't know the id: the chat row
+    /// still loads with `config: None` there and shows read-only (§Q1).
+    Antigravity,
 }
+
+/// `RunRequest.modelOptions` key a client sets (`true`) when the owner
+/// deliberately moves a chat to another runtime (docs/design/antigravity.md
+/// §Q1). Without it the host never hands an Antigravity chat off because a
+/// `Run`'s harness/model differ from the chat's: a shipped client sends its
+/// picker's default for a chat it can't read, which must not move the chat
+/// to Pi. Rides `modelOptions` rather than a new `RunRequest` field so
+/// every `RunRequest` literal (crates/ui among them) keeps compiling and old
+/// hosts ignore it; the host strips it before the options reach a chat's
+/// config.
+pub const SWITCH_RUNTIME_OPTION: &str = "switchRuntime";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -138,6 +156,13 @@ pub struct Model {
     pub reasoning_levels: Vec<ReasoningLevel>,
     #[serde(default)]
     pub options: Vec<ModelOption>,
+    /// A word about the row's whole runtime group, said once in the picker's
+    /// group header, not on every row (agy: the account tier's name,
+    /// "Google AI Ultra"; audit A16c). Every row of a group carries the same
+    /// value; clients read the first row that has one. Absent: no header
+    /// detail (older hosts, and runtimes with nothing to say).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_detail: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -154,6 +179,26 @@ pub struct ModelOption {
 pub struct ModelOptionChoice {
     pub id: String,
     pub label: String,
+}
+
+impl RunRequest {
+    /// Whether the sender asked to move the chat to the picked runtime
+    /// ([`SWITCH_RUNTIME_OPTION`]).
+    pub fn switch_runtime(&self) -> bool {
+        self.model_options
+            .get(SWITCH_RUNTIME_OPTION)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    /// Take the switch flag out of the options (the host does, before the
+    /// options are recorded or reach a harness); returns whether it was set.
+    pub fn take_switch_runtime(&mut self) -> bool {
+        self.model_options
+            .remove(SWITCH_RUNTIME_OPTION)
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -494,9 +539,25 @@ pub struct AnsweredModel {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested: Option<String>,
+    /// The answering model's display name ("Gemini 4 Hydrogen"), recorded
+    /// beside its id when the host's catalogue names it (round 7, A12).
+    /// Clients show it in the message strip and fall back to `model`;
+    /// older docs and clients carry none and ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 impl AnsweredModel {
+    /// What the message strip names this model by: its display name, else
+    /// its id.
+    pub fn shown(&self) -> &str {
+        self.label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .unwrap_or(&self.model)
+    }
+
     /// Whether a different model answered than the one requested. Spellings
     /// of the same model don't count: a dated snapshot
     /// (`gpt-5-2026-09-01`, `claude-opus-5-20261001`, `…@20261001`), a
@@ -643,6 +704,10 @@ pub struct PermissionCard {
     /// How the reviewing model took part: `asked`, `unavailable`, `paused`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<String>,
+    /// Why no reviewing model decided, for `unavailable`: `none`, `auth`,
+    /// `timeout`, `error`, `unreadable` (the card's required line says it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_cause: Option<String>,
     /// The concern the reviewing model asked with (its closed list).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concern: Option<String>,
@@ -683,6 +748,103 @@ impl PermissionCard {
             .map(|segment| segment.text.as_str())
             .collect()
     }
+
+    /// The card's tone: a floor row holds it, or not. The one rule behind
+    /// the card header's icon and the Needs you item's glyph
+    /// ([`SessionAsk::tone`](crate::SessionAsk::tone)); iOS reads the same
+    /// rule, both pinned by the vectors' `tone`.
+    pub fn tone(&self) -> PermissionTone {
+        if self.floor.is_some() {
+            PermissionTone::Warning
+        } else {
+            PermissionTone::Neutral
+        }
+    }
+
+    /// Name the subagent that asked in the card's "Requested by" field: the
+    /// engine does this once, where it forwards a child chat's request into
+    /// the chat the owner looks at, so every client shows it and no header
+    /// needs it (docs/development/permission-card-3b.md). The field is the
+    /// first row of the formal layout (`heading` set; it opens with its label
+    /// segment); the agent's name goes ahead of what the host said
+    /// (`actor · Pi · <model>`), in every language the card carries. An
+    /// earlier card (no heading) has no such field and is left as it is.
+    /// Idempotent.
+    pub fn name_requester(&mut self, agent: &str) {
+        let agent = agent.trim();
+        if agent.is_empty() {
+            return;
+        }
+        let named = format!("{agent} · ");
+        for text in std::iter::once(&mut self.text.en).chain(self.text.zh.as_mut()) {
+            if text.heading.is_none() {
+                continue;
+            }
+            let Some(row) = text.relation.first_mut() else {
+                continue;
+            };
+            if !row.first().is_some_and(|segment| segment.label) {
+                continue;
+            }
+            if row
+                .get(1)
+                .is_some_and(|segment| !segment.label && segment.text.starts_with(&named))
+            {
+                continue;
+            }
+            row.insert(
+                1,
+                CardSegment {
+                    text: named.clone(),
+                    code: false,
+                    label: false,
+                    mark: None,
+                },
+            );
+        }
+    }
+}
+
+impl PermissionPrompt {
+    /// The prompt's tone ([`PermissionCard::tone`]); a prompt without a card
+    /// (an earlier Runtime) is neutral.
+    pub fn tone(&self) -> PermissionTone {
+        self.card
+            .as_ref()
+            .map_or(PermissionTone::Neutral, PermissionCard::tone)
+    }
+}
+
+/// A permission request's tone (docs/development/permission-card-3.md): an
+/// ordinary request, or a floor case the policy never approves on its own.
+/// Clients show it only as an icon in neutral ink — a shield or a warning
+/// triangle — on the card's header and on the Needs you item for it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PermissionTone {
+    #[default]
+    Neutral,
+    Warning,
+}
+
+impl PermissionTone {
+    /// Its name on the wire and in the vectors (`neutral`, `warning`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Neutral => "neutral",
+            Self::Warning => "warning",
+        }
+    }
+}
+
+/// A tone that doesn't decode (a newer engine's) reads as none: the rest of
+/// the row still decodes.
+pub(crate) fn lenient_tone<'de, D>(deserializer: D) -> Result<Option<PermissionTone>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -692,15 +854,31 @@ pub struct CardTexts {
     pub zh: Option<CardText>,
 }
 
-/// One language's sections, in the order a client shows them.
+/// One language's sections (docs/development/permission-card-2.md). A
+/// Runtime with the formal layout sends `heading`: then `relation` holds the
+/// fixed fields (each row opens with its label segment), `why` the
+/// "Approval required" line, `fold` the Details title over `details.body`
+/// (under `body_label`) and the `more` rows. Without `heading` (an older
+/// Runtime) the same keys are the earlier paragraphs, shown in order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CardText {
+    /// The category's label.
     pub risk: String,
     pub title: Vec<CardSegment>,
     pub why: Vec<CardSegment>,
     #[serde(default)]
     pub relation: Vec<Vec<CardSegment>>,
     pub fold: Vec<CardSegment>,
+    /// "Permission request": present in the formal layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heading: Option<String>,
+    /// The label over the details body ("Command", "Path", "Input").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_label: Option<String>,
+    /// Rows inside the fold after the body, each opening with its label.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more: Vec<Vec<CardSegment>>,
 }
 
 /// A run of text: plain, code (`code`), a muted label (`label`), or a marked
@@ -1045,6 +1223,7 @@ mod tests {
         let ev = AgentEvent::AssistantMessageCompleted {
             assistant_message_id: "a1".into(),
             model: Some(AnsweredModel {
+                label: None,
                 model: "gpt-5.4".into(),
                 requested: Some("gpt-6-astra".into()),
             }),
@@ -1061,6 +1240,7 @@ mod tests {
     #[test]
     fn a_spelling_of_the_requested_model_is_not_a_substitute() {
         let answered = |model: &str, requested: Option<&str>| AnsweredModel {
+            label: None,
             model: model.into(),
             requested: requested.map(str::to_owned),
         };

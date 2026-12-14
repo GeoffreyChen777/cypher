@@ -1826,6 +1826,11 @@ impl Shell {
                     this.open_settings(SettingsSection::Harnesses, cx);
                 }),
             )
+            .on_action(cx.listener(
+                |this, _: &crate::shell::menus::OpenPermissionSettings, _, cx| {
+                    this.open_settings(SettingsSection::Permissions, cx);
+                },
+            ))
             // About / updates / adding projects are app-wide: a project
             // window hands them to the main window.
             .on_action(cx.listener(|this, _: &crate::shell::menus::About, _, cx| {

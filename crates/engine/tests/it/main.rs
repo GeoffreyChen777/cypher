@@ -43,6 +43,7 @@ mod repos {
 
 /// End-to-end encrypted chats (docs/design/e2e-chats.md).
 mod e2e {
+    mod boot_recovery;
     mod conversion;
     mod encrypted_chats;
     mod live_edge;
@@ -75,6 +76,7 @@ mod sync {
 /// attachments, restarts and recovery.
 mod turns {
     mod annotated_prompt;
+    mod antigravity;
     mod born_chat2_race;
     mod chat_permission_level;
     mod claude_native;
@@ -96,6 +98,8 @@ mod turns {
     mod model_switch;
     mod projectless;
     mod queue_first_attachments;
+    mod recycle;
+    mod refused_start;
     mod restart_resume;
     mod run_handover;
     mod steer_ledger;

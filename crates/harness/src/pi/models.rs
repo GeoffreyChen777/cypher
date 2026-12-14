@@ -40,6 +40,7 @@ pub(crate) fn model_from_wire(m: &Value) -> Option<Model> {
         None => provider.to_owned(),
     };
     Some(Model {
+        group_detail: None,
         id: format!("{provider}/{model_id}"),
         label: name.to_owned(),
         description: Some(description),

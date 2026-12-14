@@ -23,6 +23,10 @@ pub enum StoreError {
     Io(#[from] std::io::Error),
     #[error("outbox invariant: {0}")]
     Outbox(String),
+    /// An ACK named a batch id that is queued under ANOTHER document.
+    /// Nothing was written and that document's row is kept.
+    #[error("outbox invariant: batch {batch_id} is queued under another document")]
+    ForeignBatch { batch_id: String },
     #[error("stored doc merge: {0}")]
     Merge(String),
 }
@@ -217,6 +221,8 @@ pub const DEFAULT_ROOM: &str = "chat2";
 /// that gives command execution mark-BEFORE-execute idempotence.
 pub struct DocsStore {
     conn: Mutex<Connection>,
+    /// One live chat client per document's outbox (see [`OutboxLeases`]).
+    outbox_leases: std::sync::Arc<crate::OutboxLeases>,
 }
 
 impl DocsStore {
@@ -231,7 +237,14 @@ impl DocsStore {
         migrate(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            outbox_leases: Default::default(),
         })
+    }
+
+    /// The leases a chat client takes before it loads a document's outbox
+    /// from this store ([`crate::ChatDocSink::outbox_owner`]).
+    pub fn outbox_leases(&self) -> &std::sync::Arc<crate::OutboxLeases> {
+        &self.outbox_leases
     }
 
     /// Latest saved snapshot for `doc_id`, if any (deltas merged in).
@@ -290,6 +303,13 @@ impl DocsStore {
     /// batch — ONE transaction, so bytes and cursor can never disagree (the
     /// C2 rule) and a retired batch is always covered by stored content.
     ///
+    /// Retiring a batch this document no longer has queued succeeds: the
+    /// room acknowledged it, so it is durable, and whoever removed the row
+    /// (another client of the chat, the other transport of this one) stored
+    /// content covering it first. Only a batch id queued under ANOTHER
+    /// document is refused ([`StoreError::ForeignBatch`]), with nothing
+    /// written and that row kept.
+    ///
     /// Returns the base generation now stored, or `None` when a `Delta` /
     /// `Unchanged` write named a base that was replaced (nothing written; the
     /// caller rewrites in full). A cursor-less write keeps the row's cursor
@@ -318,10 +338,10 @@ impl DocsStore {
                     |r| r.get(0),
                 )
                 .optional()?;
-            if owner.as_deref() != Some(doc_id) {
-                return Err(StoreError::Outbox(
-                    "ACK does not name this document's queued batch".into(),
-                ));
+            if owner.as_deref().is_some_and(|owner| owner != doc_id) {
+                return Err(StoreError::ForeignBatch {
+                    batch_id: batch_id.to_string(),
+                });
             }
         }
         let generation = match write {
@@ -1077,6 +1097,39 @@ mod tests {
         );
     }
 
+    /// An ACK for a batch another client of the doc already retired is
+    /// success: content and cursor are stored, nothing else is touched. Only
+    /// a batch queued under ANOTHER doc is refused, and its row is kept.
+    #[test]
+    fn retiring_an_already_retired_batch_succeeds_and_a_foreign_one_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DocsStore::open(dir.path()).unwrap();
+        store.enqueue_outbox("c", "b1", b"delta-1").unwrap();
+        store.enqueue_outbox("c", "b2", b"delta-2").unwrap();
+        store.acknowledge_outbox("c", "b1", b"v1", 1, 2).unwrap();
+        // The second client's ACK for the same batch.
+        store.acknowledge_outbox("c", "b1", b"v2", 2, 2).unwrap();
+        assert_eq!(
+            store.load_snapshot_with_cursor("c").unwrap(),
+            Some((b"v2".to_vec(), 2, 2))
+        );
+        assert_eq!(
+            store.load_outbox("c").unwrap(),
+            vec![("b2".into(), b"delta-2".to_vec())]
+        );
+        store.enqueue_outbox("other", "b3", b"delta-3").unwrap();
+        assert!(matches!(
+            store.acknowledge_outbox("c", "b3", b"v3", 3, 2),
+            Err(StoreError::ForeignBatch { .. })
+        ));
+        assert_eq!(
+            store.load_snapshot_with_cursor("c").unwrap(),
+            Some((b"v2".to_vec(), 2, 2)),
+            "nothing written"
+        );
+        assert_eq!(store.load_outbox("other").unwrap().len(), 1, "row kept");
+    }
+
     #[test]
     fn failed_ack_rolls_back_snapshot_and_keeps_all_pending_evidence() {
         let dir = tempfile::tempdir().unwrap();
@@ -1281,16 +1334,18 @@ mod tests {
             .unwrap();
         store.enqueue_outbox("c", "b1", b"one").unwrap();
         store.enqueue_outbox("c", "b2", b"two").unwrap();
-        assert!(
-            store
-                .write_doc(
-                    "c",
-                    DocWrite::Unchanged { generation },
-                    Some((5, 2)),
-                    Some("nope")
-                )
-                .is_err()
-        );
+        // A batch this doc has no row for was retired already (another
+        // client's ACK won): the write lands and nothing else is retired.
+        store
+            .write_doc(
+                "c",
+                DocWrite::Unchanged { generation },
+                Some((3, 2)),
+                Some("nope"),
+            )
+            .unwrap();
+        assert_eq!(store.load_doc("c").unwrap().unwrap().cursor, 3);
+        assert_eq!(store.load_outbox("c").unwrap().len(), 2);
         store
             .write_doc(
                 "c",

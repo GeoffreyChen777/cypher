@@ -1979,6 +1979,11 @@ async fn working_directly_gets_local_roots_a_write_level_and_a_gate() {
         .bots
         .set_pi_runtime(fake_runtime(data.path(), true));
     assert_eq!(gate(bash.clone()).await, "allow");
+    // A device that never saved the setting has it on.
+    let untouched = fake_runtime(data.path(), true);
+    std::fs::remove_file(untouched.agent_dir.join("permissions.json")).unwrap();
+    rig.core.bots.set_pi_runtime(untouched);
+    assert_eq!(gate(bash.clone()).await, "allow", "no file: on");
 
     // Tainted: acting calls wait for the owner; reads don't.
     rig.core.bots.taint_thread(&bot.chat_id, "A peer answered");

@@ -35,27 +35,40 @@ registerHooks({
 test("staged driver: ready (wire 1.0, the bundle's SDK and CLI), close exits 0", async () => {
   const sdkManifest = JSON.parse(readFileSync(join(stage, "npm", "node_modules", "@anthropic-ai", "claude-agent-sdk", "package.json"), "utf8"));
   const child = spawn(join(stage, "bin", "node"), [join(stage, "claude-driver", "main.mjs")], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, CYPHER_PI_RUNTIME_STAGE: "" } });
+  // The driver lives on stdin: a failed assertion below must not leave it running (it would hold this
+  // file's event loop, so the suite never ends, and outlive the run as an orphan).
+  const exited = new Promise((resolve) => child.once("exit", (code) => resolve(code)));
   let stdout = "";
   let stderr = "";
   child.stderr.on("data", (data) => (stderr += data));
-  const first = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`no ready in 20 s; stderr: ${stderr}`)), 20000);
-    child.stdout.on("data", (data) => {
-      stdout += data;
-      if (stdout.includes("\n")) {
+  try {
+    const first = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`no ready in 20 s; stderr: ${stderr}`)), 20000);
+      child.stdout.on("data", (data) => {
+        stdout += data;
+        if (stdout.includes("\n")) {
+          clearTimeout(timer);
+          resolve(stdout.split("\n")[0]);
+        }
+      });
+      exited.then((code) => {
         clearTimeout(timer);
-        resolve(stdout.split("\n")[0]);
-      }
+        reject(new Error(`exited ${code} before ready; stderr: ${stderr}`));
+      });
     });
-    child.once("exit", (code) => reject(new Error(`exited ${code} before ready; stderr: ${stderr}`)));
-  });
-  const ready = JSON.parse(first);
-  assert.deepEqual(ready, { type: "ready", wire: { major: 1, minor: 0 }, driver: "0.1.0", sdk: sdkManifest.version, cli: sdkManifest.claudeCodeVersion });
-  assert.equal(ready.sdk, "0.3.321");
-  child.stdin.write(`${JSON.stringify({ type: "close" })}\n`);
-  const code = await new Promise((resolve) => child.once("exit", resolve));
-  assert.equal(code, 0, stderr);
-  assert.doesNotMatch(stderr, /MODULE_TYPELESS_PACKAGE_JSON.*claude-driver/);
+    const ready = JSON.parse(first);
+    assert.deepEqual(ready, { type: "ready", wire: { major: 1, minor: 0 }, driver: "0.1.0", sdk: sdkManifest.version, cli: sdkManifest.claudeCodeVersion });
+    assert.equal(ready.sdk, JSON.parse(readFileSync(join(repo, "pi-runtime", "package.json"), "utf8")).dependencies["@anthropic-ai/claude-agent-sdk"], "the bundle's SDK is the one pi-runtime/package.json pins");
+    child.stdin.write(`${JSON.stringify({ type: "close" })}\n`);
+    const code = await exited;
+    assert.equal(code, 0, stderr);
+    assert.doesNotMatch(stderr, /MODULE_TYPELESS_PACKAGE_JSON.*claude-driver/);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+      await exited;
+    }
+  }
 });
 
 test("staged SDK adapter: every Claude tool converts to zod and registers with createSdkMcpServer", async () => {
@@ -150,11 +163,11 @@ test("staged Pi read with the driver's tool context: a script's nested read gets
   const context = { cwd: dir, model: piToolModel("claude-haiku-5-5") };
   const result = await read.execute("toolu_read", { path: "notes.txt" }, undefined, undefined, context);
   assert.match(result.content[0].text, /alpha\nbeta/);
-  // The shape the driver sent before (no `input`): Pi's read threw on every file.
-  await assert.rejects(
-    read.execute("toolu_old", { path: "notes.txt" }, undefined, undefined, { cwd: dir, model: { provider: "claude-code", id: "claude-haiku-5-5" } }),
-    /includes/,
-  );
+  // The shape the driver sent before (no `input`) made Pi 1.5.2's read throw (`includes` of
+  // undefined) on every file. Pi 1.6.0 moved the image check to the request, so since then that
+  // shape reads too; the driver keeps sending `input`, which `bash` and the image check still use.
+  const old = await read.execute("toolu_old", { path: "notes.txt" }, undefined, undefined, { cwd: dir, model: { provider: "claude-code", id: "claude-haiku-5-5" } });
+  assert.match(old.content[0].text, /alpha\nbeta/);
 });
 
 test("staged SDK adapter: ask_user's schema reaches Claude Code exactly as the driver's own port sent it", async () => {

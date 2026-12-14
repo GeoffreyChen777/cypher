@@ -105,45 +105,79 @@ impl PermissionRequest {
     }
 }
 
-/// The risk line's tone: neutral ink, or the muted warning tone of a floor
-/// case (one the policy never approves automatically), the card's only colour.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CardTone {
-    Neutral,
-    Warning,
+/// The card's tone: an ordinary request, or a floor case (one the policy
+/// never approves automatically). Only the header's icon shows it — a
+/// shield or a warning triangle, both in neutral ink; no text is coloured.
+/// The rule is the shared one ([`cypher_proto::PermissionCard::tone`]): the
+/// Needs you item for the request draws the same icon from it.
+pub use cypher_proto::PermissionTone as CardTone;
+
+/// A permission card's sections in the order the desktop draws them.
+///
+/// The formal layout (docs/development/permission-card-2.md; `heading` set):
+/// the header ("Permission request · <category>"), the title, the fixed
+/// fields as label/value rows, a thin rule and the "Approval required" line,
+/// then the collapsed Details fold holding the body under its label and the
+/// `more` rows. A card from an earlier Runtime (no heading) draws as before:
+/// the risk label, the title, why, the relation paragraphs, the fold. All of
+/// it is the card's own text in one language; nothing is worded here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardView {
+    pub tone: CardTone,
+    /// "Permission request", in the formal layout.
+    pub heading: Option<String>,
+    /// The category (the wire's `risk` label): the header's second half.
+    pub risk: String,
+    pub title: Vec<CardSegment>,
+    /// The required line (formal) or the why paragraph (earlier).
+    pub why: Vec<CardSegment>,
+    /// The fixed fields (formal) or paragraphs; empty when there are none.
+    pub relation: Vec<Vec<CardSegment>>,
+    pub fold: Vec<CardSegment>,
+    /// The label over the details body, in the formal layout.
+    pub body_label: Option<String>,
+    pub details: Vec<CardSegment>,
+    /// Rows inside the fold after the body (formal layout).
+    pub more: Vec<Vec<CardSegment>>,
+    pub change: Option<String>,
 }
 
-impl CardTone {
+impl CardView {
+    /// Whether the card has the formal layout: its rows are label/value fields.
+    pub fn formal(&self) -> bool {
+        self.heading.is_some()
+    }
+
+    /// The header line's words: "Permission request · <category>", or the
+    /// category alone on an earlier card (whose surfaces put their own
+    /// "Permission request" ahead of it). The vectors' `header`.
     #[cfg(test)]
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Neutral => "neutral",
-            Self::Warning => "warning",
+    pub fn header(&self) -> String {
+        match &self.heading {
+            Some(heading) => format!("{heading} · {}", self.risk),
+            None => self.risk.clone(),
         }
     }
 }
 
-/// The dot ahead of the risk label.
-pub const RISK_DOT: &str = "● ";
-
-/// A permission card's sections in the order the desktop draws them (design
-/// §6.1): the risk label, the consequence, why it asks, how it relates to the
-/// owner's request, then a collapsed fold titled with what the kept option
-/// allows, holding the full command, paths or input (marked) and a write's
-/// change. All of it is the card's own text in one language; nothing is
-/// worded here.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CardView {
-    pub tone: CardTone,
-    /// The risk label, without the dot.
-    pub risk: String,
-    pub title: Vec<CardSegment>,
-    pub why: Vec<CardSegment>,
-    /// Paragraphs; empty when there is nothing to relate.
-    pub relation: Vec<Vec<CardSegment>>,
-    pub fold: Vec<CardSegment>,
-    pub details: Vec<CardSegment>,
-    pub change: Option<String>,
+/// A field row as its label (without the trailing colon) and its value: the
+/// row's opening label segment, the rest. A row that opens with no label
+/// reads as a value without one.
+pub fn field_parts(row: &[CardSegment]) -> (Option<String>, &[CardSegment]) {
+    match row.split_first() {
+        Some((first, rest)) if first.label => (
+            Some(
+                first
+                    .text
+                    .trim_end()
+                    .trim_end_matches([':', '：'])
+                    .trim_end()
+                    .to_owned(),
+            ),
+            rest,
+        ),
+        _ => (None, row),
+    }
 }
 
 /// The card as the desktop shows it: in the card's language, else English.
@@ -158,11 +192,8 @@ pub fn card_view_in(card: &PermissionCard, lang: &str) -> CardView {
         _ => &card.text.en,
     };
     CardView {
-        tone: if card.floor.is_some() {
-            CardTone::Warning
-        } else {
-            CardTone::Neutral
-        },
+        tone: card.tone(),
+        heading: text.heading.clone(),
         risk: text.risk.clone(),
         title: text.title.clone(),
         why: text.why.clone(),
@@ -173,7 +204,14 @@ pub fn card_view_in(card: &PermissionCard, lang: &str) -> CardView {
             .cloned()
             .collect(),
         fold: text.fold.clone(),
+        body_label: text.body_label.clone(),
         details: card.details.body.clone(),
+        more: text
+            .more
+            .iter()
+            .filter(|row| !row.is_empty())
+            .cloned()
+            .collect(),
         change: card
             .details
             .change
@@ -425,14 +463,19 @@ mod tests {
                 let want = &case["lines"][lang];
                 let view = card_view_in(card, lang);
                 let relation: Vec<String> = view.relation.iter().map(|p| flat(p)).collect();
+                let more: Vec<String> = view.more.iter().map(|p| flat(p)).collect();
                 let got = serde_json::json!({
-                    "risk": format!("{RISK_DOT}{}", view.risk),
+                    "heading": view.heading,
+                    "category": view.risk,
+                    "header": view.header(),
                     "tone": view.tone.name(),
                     "title": flat(&view.title),
-                    "why": flat(&view.why),
                     "relation": relation,
+                    "why": flat(&view.why),
                     "fold": flat(&view.fold),
+                    "bodyLabel": view.body_label,
                     "details": flat(&view.details),
+                    "more": more,
                 });
                 let mut want = want.clone();
                 if let Some(change) = want.as_object_mut().unwrap().remove("change") {
@@ -452,7 +495,59 @@ mod tests {
             );
             drawn += 1;
         }
-        assert_eq!(drawn, 9, "every card row");
+        assert_eq!(drawn, 15, "every card row");
+    }
+
+    #[test]
+    fn a_field_row_splits_into_its_label_and_value() {
+        let vectors = vectors();
+        let card: PermissionCard =
+            serde_json::from_value(vectors["cases"][0]["permission"]["card"].clone()).unwrap();
+        let view = card_view_in(&card, "en");
+        assert!(view.formal());
+        assert_eq!(
+            view.header(),
+            "Permission request · Data leaves this machine"
+        );
+        let fields: Vec<(String, String)> = view
+            .relation
+            .iter()
+            .map(|row| {
+                let (label, value) = field_parts(row);
+                (label.unwrap(), plain(value))
+            })
+            .collect();
+        assert_eq!(
+            fields
+                .iter()
+                .map(|(label, _)| label.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Requested by",
+                "Target",
+                "Purpose",
+                "Effect",
+                "Reversibility"
+            ]
+        );
+        let zh = card_view_in(&card, "zh");
+        assert_eq!(field_parts(&zh.relation[0]).0.as_deref(), Some("请求方"));
+        assert_eq!(zh.header(), "权限请求 · 数据离开本机");
+        // An earlier card (no heading) keeps the risk label alone.
+        let mut earlier = card.clone();
+        earlier.text.en.heading = None;
+        assert!(!card_view_in(&earlier, "en").formal());
+        assert_eq!(
+            card_view_in(&earlier, "en").header(),
+            "Data leaves this machine"
+        );
+        let unlabeled = [CardSegment {
+            text: "x".into(),
+            code: false,
+            label: false,
+            mark: None,
+        }];
+        assert_eq!(field_parts(&unlabeled).0, None);
     }
 
     #[test]
@@ -741,6 +836,12 @@ mod tests {
             shortcut_keys(&local),
             [Some("y"), Some("o"), Some("n"), Some("s")],
             "local work: kept for the project, or once"
+        );
+        let quick = labels(&["Always in this chat", "Once", "Deny", "Deny and stop"]);
+        assert_eq!(
+            shortcut_keys(&quick),
+            [Some("y"), Some("o"), Some("n"), Some("s")],
+            "a Quick chat's project reads \"this chat\": still the project's set"
         );
         let dangerous = labels(&["Allow for this task", "Deny", "Deny and stop"]);
         assert_eq!(shortcut_keys(&dangerous), [Some("y"), Some("n"), Some("s")]);

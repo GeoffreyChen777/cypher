@@ -34,9 +34,17 @@ const doctor = spawnSync(landstrip, ["doctor"], { encoding: "utf8" });
 const sandboxed = doctor.status === 0 && doctor.stdout.includes('"ok":true');
 const skip = sandboxed ? false : `Landstrip cannot sandbox on this host: ${doctor.stdout || doctor.stderr}`;
 
+// The Linux release builds load the scoped AppArmor profile first (release-pi-runtime.yml) and set
+// CYPHER_REQUIRE_SANDBOX=1: there a skip would prove nothing, so no sandbox is a failure.
+nodeTest("the staged Landstrip sandboxes where CYPHER_REQUIRE_SANDBOX=1", { skip: process.env.CYPHER_REQUIRE_SANDBOX === "1" ? false : "not required here" }, () => {
+  assert.equal(skip, false, skip || undefined);
+});
+
 // Not under the temp directory: every sandboxed command may write /tmp, and
-// the fake home must be "outside the workspace" for real.
-const scratch = realpathSync(mkdtempSync(join(homedir(), ".cypher-permissions-e2e-")));
+// the fake home must be "outside the workspace" for real. The packaging script
+// passes its own output folder (CYPHER_STAGED_SCRATCH) so a packaging run
+// writes nothing outside its checkout; run by hand it defaults to the home folder.
+const scratch = realpathSync(mkdtempSync(join(process.env.CYPHER_STAGED_SCRATCH || homedir(), ".cypher-permissions-e2e-")));
 after(() => rmSync(scratch, { recursive: true, force: true }));
 
 const home = join(scratch, "home");
@@ -452,9 +460,22 @@ test("full access: no checks and no sandbox", { skip }, async () => {
   assert.match(results[1].text, /hunter2/);
 });
 
-test("off by default: without the switch the extension registers nothing", async () => {
+test("on by default: with no permissions file a sensitive read still asks a human", async () => {
   const config = join(agentDir, "permissions.json");
   rmSync(config, { force: true });
+  try {
+    const { results, dialogs } = await turn([{ tool: "read", args: { path: ".env" } }], { answers: ["Deny"] });
+    assert.equal(dialogs.length, 1, "the extension is on");
+    assert.equal(results[0].isError, true);
+    assert.doesNotMatch(results[0].text, /hunter2/);
+  } finally {
+    writeFileSync(config, enabledConfig);
+  }
+});
+
+test("turned off: with `enabled: false` the extension registers nothing", async () => {
+  const config = join(agentDir, "permissions.json");
+  writeFileSync(config, JSON.stringify({ version: 1, enabled: false }));
   try {
     const { results, dialogs } = await turn([
       { tool: "read", args: { path: ".env" } },
@@ -576,11 +597,22 @@ test("ssh: fails in the sandbox; approving the key files doesn't change that; es
       assert.ok(card.text.en.title.length && card.text.zh.title.length, "both languages");
     }
     const card = (at) => JSON.parse(dialogs[at].title.split("\n").at(-1).slice("cypher-permission: ".length)).card;
-    assert.deepEqual([card(0).category, card(0).text.en.title.map((segment) => segment.text).join("")], ["sensitive-read", "Access ~/.ssh"]);
+    assert.deepEqual([card(0).category, card(0).text.en.title.map((segment) => segment.text).join("")], ["sensitive-read", "Access folder .ssh/ (sensitive)"]);
     assert.equal(card(1).text.en.title[0].text, "Run ");
     assert.deepEqual(card(1).lasting, { option: "Always in app", scope: "project", patterns: ["ssh …"] });
   } finally {
     sshd.stop();
     writeFileSync(join(agentDir, "permissions.json"), enabledConfig);
   }
+});
+
+// Audit A1 (agy round 6): the profile must refuse exactly what the policy's write check refuses. Landstrip 0.23
+// anchors a write denial's ancestors itself, and reads an anchor pattern as a denied subtree (write roots beneath
+// carved out): the anchors Cypher used to add denied everything beside a project nested in a temp dir. A write root
+// listed inside another is carved out of Landstrip's anchoring, so it is folded into the outer one.
+test("nested write roots: files beside a nested project stay writable, secrets and every ancestor's rename stay refused", { skip }, async () => {
+  // The same check runs with no stage on Linux CI (policy/nested-roots.sandbox.test.mjs): one body for both.
+  // The check is test code beside this file (not staged); the policy it compiles is the stage's.
+  const { checkNestedWriteRoots } = await import("../policy/nested-roots-check.mjs");
+  await checkNestedWriteRoots({ policyDir: join(stage, "policy"), landstrip });
 });

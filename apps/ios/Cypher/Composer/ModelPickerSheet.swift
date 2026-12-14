@@ -21,11 +21,22 @@ struct ModelPickerSheet: View {
     let reasoning: String?
     var loading = false
     var onRefresh: (() -> Void)?
+    /// The host's Antigravity when it has no models to offer here
+    /// ("Sign in on the desktop"): a read-only line, never a button — the
+    /// phone doesn't sign agy in (docs/design/antigravity.md §Q7).
+    var antigravityNote: String? = nil
+    /// Why the host's Antigravity chats can't start yet (permission control
+    /// off there; HarnessCatalog.antigravityControlNote), under its group.
+    var antigravityControlNote: String? = nil
+    /// The host whose Settings → Permissions the line opens (over this
+    /// sheet); nil offers no button.
+    var permissionsDeviceId: String? = nil
     let onSelect: (_ modelId: String, _ reasoning: String?) -> Void
 
     /// The provider whose models the list shows; nil = the current model's.
     @State private var pickedProvider: String?
     @Namespace private var thinkingSelection
+    @State private var showPermissions = false
 
     private var groups: [HarnessCatalog.ProviderGroup] { HarnessCatalog.providerGroups(models) }
     private var current: ModelInfo? { models.first { $0.id == modelId } }
@@ -80,7 +91,19 @@ struct ModelPickerSheet: View {
                         }
                         if let viewedGroup {
                             modelCard(viewedGroup)
+                            if viewedGroup.id == HarnessCatalog.antigravity, let antigravityControlNote {
+                                AntigravityControlLine(
+                                    note: antigravityControlNote,
+                                    onOpen: permissionsDeviceId == nil ? nil : { showPermissions = true }
+                                )
+                                .padding(.horizontal, 4)
+                            }
                         }
+                    }
+                    if !loading, let antigravityNote,
+                        !groups.contains(where: { $0.id == HarnessCatalog.antigravity })
+                    {
+                        antigravityNoteRow(antigravityNote)
                     }
                 }
                 .padding(.horizontal, 20)
@@ -121,9 +144,38 @@ struct ModelPickerSheet: View {
                 }
             }
         }
+        .sheet(isPresented: $showPermissions, onDismiss: { onRefresh?() }) {
+            PermissionSettingsView(deviceId: permissionsDeviceId)
+        }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .presentationCornerRadius(32)
+    }
+
+    /// Antigravity's state on the host, read-only.
+    private func antigravityNoteRow(_ note: String) -> some View {
+        HStack(spacing: 10) {
+            HarnessBadge(harness: HarnessCatalog.antigravity, size: 14, neutral: Theme.textMuted)
+            Text("Antigravity")
+                .font(Theme.sans(15, weight: .medium))
+                .foregroundStyle(Theme.textMuted)
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            Text(note)
+                .font(Theme.sans(12.5))
+                .foregroundStyle(Theme.textMuted)
+                .lineLimit(2)
+                .multilineTextAlignment(.trailing)
+        }
+        .padding(.horizontal, 16)
+        .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
+        .background(SheetStyle.cardFill, in: RoundedRectangle(cornerRadius: SheetStyle.cardRadius))
+        .overlay(
+            RoundedRectangle(cornerRadius: SheetStyle.cardRadius)
+                .strokeBorder(whiteAlpha(0.06), lineWidth: 1)
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("model-antigravity-note")
     }
 
     // MARK: Providers
@@ -182,11 +234,12 @@ struct ModelPickerSheet: View {
 
     /// The viewed provider's models in one card, a line each: the name, its
     /// context size, and a check on the current one. With a single provider
-    /// there's no rail, so the card is headed by its name.
+    /// there's no rail, so the card is headed by its name; a group with a
+    /// detail (agy's tier) is headed by name and detail, said once here.
     private func modelCard(_ group: HarnessCatalog.ProviderGroup) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            if groups.count == 1 {
-                SheetLabel(group.name)
+            if groups.count == 1 || group.hasDetail {
+                SheetLabel(group.heading)
             }
             VStack(spacing: 0) {
                 ForEach(Array(group.models.enumerated()), id: \.element.id) { ix, m in

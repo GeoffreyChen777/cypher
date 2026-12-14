@@ -37,6 +37,7 @@
     {"name": "the marker does not revive another retired harness", "harness": "codex", "runtime": "claude-sdk", "expect": {"control": false, "fork": false, "compact": false}},
     {"name": "a legacy codex chat", "harness": "codex", "expect": {"control": false, "fork": false, "compact": false}},
     {"name": "a mock chat", "harness": "mock", "expect": {"control": false, "fork": false, "compact": false}},
-    {"name": "a row without a config", "harness": null, "expect": {"control": false, "fork": false, "compact": false}}
+    {"name": "a row without a config", "harness": null, "expect": {"control": false, "fork": false, "compact": false}},
+    {"name": "an Antigravity chat (docs/design/antigravity.md §Q1, §9: agy's own /compact; fork and rewind through agy's session/fork or a brief)", "harness": "antigravity", "expect": {"control": true, "fork": true, "compact": true}}
   ]
 }

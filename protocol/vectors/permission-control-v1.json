@@ -1,0 +1,20 @@
+{
+  "about": "Permission control's master switch: whether the device's user permissions file (`<agentDir>/permissions.json`) has permission control on. On unless the file is a JSON object whose `enabled` is the boolean `false` (what Settings → Permissions writes when the owner turns it off): a missing file, an unreadable or non-object file, a missing `enabled`, or any value other than `false` means on. Before December 2026 only `true` turned it on. The Runtime decides with pi-runtime/policy/config.ts `permissionControlEnabled` (Pi's cypher-permissions extension, the Claude and Antigravity drivers); the engine with crates/engine/src/pi/permissions.rs `control_enabled` (Settings, `AgyStatus.permissionControl`, the workspace bots' tool gate). `file` is the file's exact text; `null` means there is no file.",
+  "version": 1,
+  "cases": [
+    { "name": "no file", "file": null, "enabled": true },
+    { "name": "empty object", "file": "{}", "enabled": true },
+    { "name": "no enabled field", "file": "{ \"version\": 1, \"approval\": { \"escalate\": \"ask\" } }", "enabled": true },
+    { "name": "explicit true", "file": "{ \"version\": 1, \"enabled\": true }", "enabled": true },
+    { "name": "explicit false: the owner turned it off", "file": "{ \"version\": 1, \"enabled\": false }", "enabled": false },
+    { "name": "explicit false beside other settings", "file": "{ \"version\": 1, \"enabled\": false, \"judge\": { \"model\": \"p/m\" }, \"rules\": [] }", "enabled": false },
+    { "name": "null is not false", "file": "{ \"enabled\": null }", "enabled": true },
+    { "name": "a string is not false", "file": "{ \"enabled\": \"false\" }", "enabled": true },
+    { "name": "zero is not false", "file": "{ \"enabled\": 0 }", "enabled": true },
+    { "name": "a non-boolean truthy value", "file": "{ \"enabled\": \"yes\" }", "enabled": true },
+    { "name": "not JSON", "file": "{ \"enabled\": false", "enabled": true },
+    { "name": "empty file", "file": "", "enabled": true },
+    { "name": "top-level false is not an object", "file": "false", "enabled": true },
+    { "name": "an array is not an object", "file": "[{ \"enabled\": false }]", "enabled": true }
+  ]
+}

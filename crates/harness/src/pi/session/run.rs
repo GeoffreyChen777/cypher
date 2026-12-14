@@ -40,6 +40,7 @@ fn answered_model(message: &Value) -> Option<AnsweredModel> {
     let requested = text("model");
     if let Some(served) = text("responseModel") {
         return Some(AnsweredModel {
+            label: None,
             model: served.to_owned(),
             requested: requested.filter(|r| *r != served).map(str::to_owned),
         });
@@ -52,6 +53,7 @@ fn answered_model(message: &Value) -> Option<AnsweredModel> {
         return None;
     }
     Some(AnsweredModel {
+        label: None,
         model: requested?.to_owned(),
         requested: None,
     })

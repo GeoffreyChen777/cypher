@@ -38,7 +38,7 @@ fn retired_harness_name(id: HarnessId) -> Option<&'static str> {
         HarnessId::Cursor => Some("Cursor"),
         HarnessId::Grok => Some("Grok"),
         HarnessId::Hermes => Some("Hermes"),
-        HarnessId::Pi | HarnessId::Mock => None,
+        HarnessId::Pi | HarnessId::Mock | HarnessId::Antigravity => None,
     }
 }
 
@@ -100,7 +100,21 @@ struct HarnessPrefsFile {
     /// (A `claudeNative` key that Settings → Agents' "Run Claude models
     /// natively" wrote before phase 4b is ignored.)
     enabled: Option<Vec<HarnessId>>,
+    /// Settings → Providers → Antigravity (beta): off unless the owner
+    /// connected it, Connect turning it on (docs/design/antigravity.md).
+    /// Kept apart from `enabled`, whose ids a shipped client decodes
+    /// strictly.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    antigravity: bool,
 }
+
+/// What an Antigravity run says while the setting is off.
+pub const AGY_OFF: &str =
+    "Antigravity is off on this computer. Connect it in Settings → Providers → Antigravity (beta).";
+
+/// Dev override of the agy driver entry point (a worktree's
+/// `pi-runtime/agy-driver/main.mjs`).
+const AGY_DRIVER_ENV: &str = "AGY_DRIVER";
 
 /// Dev override of the driver entry point (a worktree's
 /// `pi-runtime/claude-driver/main.mjs` instead of the installed Runtime's).
@@ -197,11 +211,24 @@ pub struct HarnessRegistry {
     prefs: Mutex<HarnessPrefsFile>,
     /// Where the prefs persist; `None` (tests, bare registries) skips writes.
     prefs_path: Mutex<Option<PathBuf>>,
+    /// The Antigravity harness, when this host has a Runtime: its slot's
+    /// instance, kept typed for Settings (status, sign-in, plugin).
+    agy: Mutex<Option<Arc<cypher_harness::agy::AgyHarness>>>,
+    /// The background model service of helper completions (progress
+    /// readings, titles, summaries); `None` without a Runtime.
+    model_service: Mutex<Option<crate::session::model_service::ModelService>>,
+    /// The display names of the models `ListModels` has answered with, by
+    /// id and by bare id (the part after the provider), for the message
+    /// strip's answered-model label (round 7, A12).
+    model_labels: Mutex<HashMap<String, String>>,
 }
 
 /// Ids whose slot is never listed nor offered (see the module docs).
+/// Antigravity's too: `ListHarnesses` decodes strictly on shipped clients
+/// (an unknown id fails the whole list), so new clients learn of it from
+/// `GetAntigravityStatus` instead.
 fn hidden(id: HarnessId) -> bool {
-    id == HarnessId::ClaudeCode
+    matches!(id, HarnessId::ClaudeCode | HarnessId::Antigravity)
 }
 
 impl Default for HarnessRegistry {
@@ -217,7 +244,89 @@ impl HarnessRegistry {
             order: Mutex::new(Vec::new()),
             prefs: Mutex::new(HarnessPrefsFile::default()),
             prefs_path: Mutex::new(None),
+            agy: Mutex::new(None),
+            model_service: Mutex::new(None),
+            model_labels: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Remember the display names of listed models (round 7, A12).
+    fn note_labels(&self, models: &[cypher_proto::Model]) {
+        let mut labels = lock(&self.model_labels);
+        for model in models {
+            let label = model.label.trim();
+            if label.is_empty() || label == model.id {
+                continue;
+            }
+            labels.insert(model.id.clone(), label.to_owned());
+            if let Some((_, bare)) = model.id.rsplit_once('/') {
+                labels
+                    .entry(bare.to_owned())
+                    .or_insert_with(|| label.to_owned());
+            }
+        }
+    }
+
+    /// The display name of an answering model id, when a listing named it:
+    /// the exact id first, then its bare id (a harness reports `gpt-5` for
+    /// the catalogue's `openai/gpt-5`).
+    pub fn model_label(&self, id: &str) -> Option<String> {
+        let labels = lock(&self.model_labels);
+        labels.get(id).cloned().or_else(|| {
+            id.rsplit_once('/')
+                .and_then(|(_, bare)| labels.get(bare).cloned())
+        })
+    }
+
+    /// Serve helper completions from `service` ([`crate::session::helper_model`]).
+    pub fn set_model_service(&self, service: crate::session::model_service::ModelService) {
+        *lock(&self.model_service) = Some(service);
+    }
+
+    /// The background model service, when this registry has one.
+    pub fn model_service(&self) -> Option<crate::session::model_service::ModelService> {
+        lock(&self.model_service).clone()
+    }
+
+    /// Install the Antigravity harness in its hidden slot.
+    pub fn register_agy(&self, harness: Arc<cypher_harness::agy::AgyHarness>) {
+        *lock(&self.agy) = Some(harness.clone());
+        self.slots().insert(
+            HarnessId::Antigravity,
+            Slot::Ready(harness as Arc<dyn Harness>),
+        );
+    }
+
+    /// The Antigravity harness, whether or not it is enabled.
+    pub fn agy(&self) -> Option<Arc<cypher_harness::agy::AgyHarness>> {
+        lock(&self.agy).clone()
+    }
+
+    /// Settings → Providers → Antigravity (beta): on while connected.
+    pub fn agy_enabled(&self) -> bool {
+        self.prefs().antigravity
+    }
+
+    /// Turn Antigravity on or off and persist. Turning it on needs the
+    /// driver in the Runtime and the owner's agy.
+    pub fn set_agy_enabled(&self, on: bool) -> Result<(), String> {
+        if on {
+            let Some(agy) = self.agy() else {
+                return Err(cypher_harness::agy::NEEDS_RUNTIME_UPDATE.into());
+            };
+            if !agy.driver_present() {
+                return Err(cypher_harness::agy::NEEDS_RUNTIME_UPDATE.into());
+            }
+            if agy.agy_path().is_none() {
+                return Err(cypher_harness::agy::AGY_NOT_INSTALLED.into());
+            }
+        }
+        if let Some(agy) = self.agy() {
+            agy.forget_models();
+        }
+        self.prefs().antigravity = on;
+        self.persist_prefs();
+        Ok(())
     }
 
     fn slots(&self) -> MutexGuard<'_, HashMap<HarnessId, Slot>> {
@@ -294,6 +403,12 @@ impl HarnessRegistry {
         self.prefs().enabled = Some(set);
         self.persist_prefs();
         Ok(())
+    }
+
+    /// Whether `id`'s slot is there and its presence probe passes (a stat or
+    /// two; never spawns).
+    pub fn installed(&self, id: HarnessId) -> bool {
+        self.installed_for(id)
     }
 
     /// Whether the Claude runtime can run here: its slot is there and the
@@ -402,6 +517,12 @@ impl HarnessRegistry {
     }
 
     pub fn resolve(&self, id: HarnessId) -> Result<Arc<dyn Harness>, HarnessError> {
+        // Off by default: no run, model list or command list of the
+        // production agy slot ([`Self::register_agy`]) until the owner turns
+        // it on. (A harness a test registers under the id is its own.)
+        if id == HarnessId::Antigravity && self.agy().is_some() && !self.agy_enabled() {
+            return Err(HarnessError::Unsupported(AGY_OFF.into()));
+        }
         let mut slots = self.slots();
         match slots.get(&id) {
             Some(Slot::Ready(harness)) => Ok(harness.clone()),
@@ -435,6 +556,15 @@ impl HarnessRegistry {
     /// bare list on the wire, so only with no rows at all is Pi's error the
     /// answer, as before.
     pub async fn list_models(
+        &self,
+        id: HarnessId,
+    ) -> Result<Vec<cypher_proto::Model>, HarnessError> {
+        let models = self.list_models_unlabelled(id).await?;
+        self.note_labels(&models);
+        Ok(models)
+    }
+
+    async fn list_models_unlabelled(
         &self,
         id: HarnessId,
     ) -> Result<Vec<cypher_proto::Model>, HarnessError> {
@@ -532,6 +662,10 @@ pub fn default_registry_with_bridge_and_runtime(
     let registry = default_registry_with_runtime(pi_sessions_root.clone(), runtime.clone());
     if let Some(runtime) = &runtime {
         register_claude(&registry, runtime, engine_socket.clone());
+        register_agy(&registry, runtime, engine_socket.clone());
+        registry.set_model_service(crate::session::model_service::ModelService::for_runtime(
+            runtime,
+        ));
     }
     if let Some(url) = engine_socket {
         // Re-arm the plain Pi slot IN PLACE with a bridge-aware PiHarness:
@@ -606,6 +740,42 @@ fn register_claude(
         Box::new(move || probe().installed()),
         Box::new(move || Ok(Arc::new(build()) as Arc<dyn Harness>)),
     );
+}
+
+/// The Antigravity slot (docs/design/antigravity.md): `node <runtime>/
+/// agy-driver/main.mjs` (or `CYPHER_AGY_DRIVER`) over the owner's agy,
+/// per-chat state under the device root, hidden and off until enabled.
+fn register_agy(
+    registry: &HarnessRegistry,
+    runtime: &crate::pi::runtime::PiRuntimePaths,
+    engine_socket: Option<String>,
+) {
+    let state_dir = runtime
+        .root
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| runtime.root.clone());
+    let harness = Arc::new(
+        cypher_harness::agy::AgyHarness::new(state_dir)
+            .with_runtime(runtime.current.clone(), runtime.agent_dir.clone())
+            .with_support_dir(runtime.support_dir())
+            .with_driver(cypher_env::var(AGY_DRIVER_ENV).map(PathBuf::from))
+            .with_engine_bridge(engine_socket),
+    );
+    let sweeper = harness.clone();
+    std::thread::Builder::new()
+        .name("agy-reap".into())
+        .spawn(move || {
+            let reaped = sweeper.sweep_stale_groups();
+            if !reaped.is_empty() {
+                tracing::info!(
+                    groups = reaped.len(),
+                    "reaped Antigravity process groups at boot"
+                );
+            }
+        })
+        .ok();
+    registry.register_agy(harness);
 }
 
 pub fn default_registry(pi_sessions_root: PathBuf) -> HarnessRegistry {
@@ -1192,8 +1362,35 @@ mod tests {
         }
     }
 
+    /// Round 7, A12: what `ListModels` answered names the answering model
+    /// in the message strip, by its id or its bare id.
+    #[test]
+    fn listed_models_name_the_answering_model() {
+        let registry = HarnessRegistry::new();
+        registry.note_labels(&[
+            row("openai-codex/gpt-6-astra", "GPT-6.3 Astra"),
+            row("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+            row("unnamed", "unnamed"),
+        ]);
+        assert_eq!(
+            registry.model_label("gemini-4-hydrogen").as_deref(),
+            Some("Gemini 4 Hydrogen")
+        );
+        assert_eq!(
+            registry.model_label("gpt-6-astra").as_deref(),
+            Some("GPT-6.3 Astra")
+        );
+        assert_eq!(
+            registry.model_label("other/gpt-6-astra").as_deref(),
+            Some("GPT-6.3 Astra")
+        );
+        assert_eq!(registry.model_label("unnamed"), None);
+        assert_eq!(registry.model_label("nobody"), None);
+    }
+
     fn row(id: &str, label: &str) -> cypher_proto::Model {
         cypher_proto::Model {
+            group_detail: None,
             id: id.into(),
             label: label.into(),
             description: None,
@@ -1366,5 +1563,88 @@ mod tests {
         test_slot(&registry, HarnessId::Pi, true);
         assert!(registry.set_enabled(HarnessId::Mock, true).is_err());
         assert_eq!(registry.enabled_set(), vec![HarnessId::Pi]);
+    }
+}
+
+#[cfg(test)]
+mod agy_tests {
+    use super::*;
+
+    fn agy_rig(dir: &Path, with_driver: bool) -> Arc<cypher_harness::agy::AgyHarness> {
+        let runtime = dir.join("rt");
+        std::fs::create_dir_all(runtime.join("agy-driver")).unwrap();
+        if with_driver {
+            std::fs::write(runtime.join("agy-driver/main.mjs"), "").unwrap();
+        }
+        let agy = dir.join("agy");
+        std::fs::write(&agy, "").unwrap();
+        Arc::new(
+            cypher_harness::agy::AgyHarness::new(dir.join("state"))
+                .with_runtime(runtime, dir.join("agent"))
+                .with_agy(Some(agy)),
+        )
+    }
+
+    #[test]
+    fn antigravity_is_hidden_off_by_default_and_persists_when_turned_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = HarnessRegistry::new();
+        registry.load_prefs(dir.path());
+        registry.register_agy(agy_rig(dir.path(), true));
+        // Never listed (shipped clients decode ListHarnesses strictly) nor
+        // in the enabled set.
+        assert!(
+            registry
+                .descriptors()
+                .iter()
+                .all(|d| d.id != HarnessId::Antigravity)
+        );
+        assert!(!registry.enabled_set().contains(&HarnessId::Antigravity));
+        assert!(registry.set_enabled(HarnessId::Antigravity, true).is_err());
+        // Off: nothing resolves.
+        assert!(!registry.agy_enabled());
+        let Err(HarnessError::Unsupported(text)) = registry.resolve(HarnessId::Antigravity) else {
+            panic!("resolved while off");
+        };
+        assert_eq!(text, AGY_OFF);
+        registry.set_agy_enabled(true).unwrap();
+        assert_eq!(
+            registry.resolve(HarnessId::Antigravity).unwrap().id(),
+            HarnessId::Antigravity
+        );
+        let reloaded = HarnessRegistry::new();
+        reloaded.load_prefs(dir.path());
+        assert!(reloaded.agy_enabled());
+        reloaded.set_agy_enabled(false).unwrap();
+        let again = HarnessRegistry::new();
+        again.load_prefs(dir.path());
+        assert!(!again.agy_enabled());
+        // A prefs file of an older engine (no key) reads as off.
+        std::fs::write(
+            dir.path().join("harness-prefs.json"),
+            r#"{"enabled":["pi"]}"#,
+        )
+        .unwrap();
+        let old = HarnessRegistry::new();
+        old.load_prefs(dir.path());
+        assert!(!old.agy_enabled());
+    }
+
+    #[test]
+    fn antigravity_turns_on_only_with_the_driver_and_agy() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = HarnessRegistry::new();
+        assert_eq!(
+            registry.set_agy_enabled(true).unwrap_err(),
+            cypher_harness::agy::NEEDS_RUNTIME_UPDATE
+        );
+        registry.register_agy(agy_rig(dir.path(), false));
+        assert_eq!(
+            registry.set_agy_enabled(true).unwrap_err(),
+            cypher_harness::agy::NEEDS_RUNTIME_UPDATE
+        );
+        assert!(!registry.agy_enabled());
+        // Turning it off always works.
+        registry.set_agy_enabled(false).unwrap();
     }
 }

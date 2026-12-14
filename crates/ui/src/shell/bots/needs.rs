@@ -1,6 +1,7 @@
 //! **Needs you** (§13.1): everything in a workspace that waits on its
 //! owner, in one place. The sidebar card lists the items, most pressing
-//! first, in the amber the sidebar gives a session awaiting input; its rows
+//! first, in the amber the sidebar gives a session awaiting input (a
+//! permission request's glyph is its card header's icon, in neutral ink); its rows
 //! and the pill over the chat's composer open the one page that answers
 //! them.
 //!
@@ -122,6 +123,9 @@ struct NeedItem {
     /// Stable across frames: the row's and the card's key.
     key: String,
     glyph: &'static str,
+    /// The glyph in neutral ink: a permission request's tone icon, as its
+    /// card header draws it. Every other item has the board's amber.
+    neutral: bool,
     /// What is asked, in a line.
     title: String,
     /// Where it comes from: "Fix invoice rounding › Migrate tables".
@@ -130,6 +134,17 @@ struct NeedItem {
     /// Its host device is offline: the question waits for it.
     waiting: bool,
     kind: NeedKind,
+}
+
+impl NeedItem {
+    /// The glyph's ink: neutral for a permission request, else amber.
+    fn ink(&self, theme: &Theme) -> gpui::Hsla {
+        if self.neutral {
+            theme.text_muted
+        } else {
+            theme.warning
+        }
+    }
 }
 
 /// "Plan · 4 steps · web-api · Studio": the place when every step shares it.
@@ -194,6 +209,7 @@ fn need_items(state: &crate::state::AppState, bot: &Bot, needs: Vec<Need>) -> Ve
                 Some(NeedItem {
                     key: CHAT_KEY.into(),
                     glyph: icons::CHAT_ROUND_LINE,
+                    neutral: false,
                     title: format!("{name} asked you something"),
                     source: name.clone(),
                     at: chat.last_message_at,
@@ -212,6 +228,7 @@ fn need_items(state: &crate::state::AppState, bot: &Bot, needs: Vec<Need>) -> Ve
                 Some(NeedItem {
                     key: format!("plan-{id}"),
                     glyph: icons::CHECKLIST,
+                    neutral: false,
                     title: transcript::single_line(&work.title),
                     source: "Plan to approve".into(),
                     at: Some(super::items::at(work.created_at)),
@@ -238,6 +255,7 @@ fn need_items(state: &crate::state::AppState, bot: &Bot, needs: Vec<Need>) -> Ve
                 Some(NeedItem {
                     key: format!("approval-{id}"),
                     glyph: icons::SHIELD_CHECK,
+                    neutral: false,
                     title: transcript::single_line(&approval.action),
                     source: from,
                     at: Some(super::items::at(approval.created_at)),
@@ -270,10 +288,15 @@ fn need_items(state: &crate::state::AppState, bot: &Bot, needs: Vec<Need>) -> Ve
                     (None, None) => title.clone(),
                 };
                 // What the asker waits on: a question, or its blocked goal.
-                let goal = state
+                let ask = state
                     .session_for(&asker)
-                    .and_then(|session| session.asking.as_ref())
-                    .and_then(|ask| Some((ask.request_id.clone(), ask.goal.clone()?)));
+                    .and_then(|session| session.asking.as_ref());
+                let goal = ask.and_then(|ask| Some((ask.request_id.clone(), ask.goal.clone()?)));
+                // A permission prompt: its card header's icon, in neutral ink,
+                // by the shared tone rule (the session row's `tone`).
+                let permission = ask
+                    .filter(|ask| ask.permission.is_some() && ask.goal.is_none())
+                    .map(|ask| ask.tone.unwrap_or_default());
                 let (glyph, kind) = match goal {
                     Some((request_id, ask)) => (
                         icons::FLAG,
@@ -283,11 +306,15 @@ fn need_items(state: &crate::state::AppState, bot: &Bot, needs: Vec<Need>) -> Ve
                             ask,
                         },
                     ),
-                    None => (icons::QUESTION_CIRCLE, NeedKind::Asking { chat_id: asker }),
+                    None => (
+                        permission.map_or(icons::QUESTION_CIRCLE, permission_draw::tone_icon),
+                        NeedKind::Asking { chat_id: asker },
+                    ),
                 };
                 Some(NeedItem {
                     key: format!("ask-{chat_id}"),
                     glyph,
+                    neutral: permission.is_some(),
                     title,
                     source,
                     at: chat.last_message_at,
@@ -306,6 +333,7 @@ fn need_items(state: &crate::state::AppState, bot: &Bot, needs: Vec<Need>) -> Ve
                 Some(NeedItem {
                     key: format!("review-{id}"),
                     glyph: super::items::REVIEW_GLYPH,
+                    neutral: false,
                     title: transcript::single_line(&exchange.question),
                     source: format!("Answer to {peer}, to review"),
                     at: Some(super::items::at(exchange.asked_at)),
@@ -323,6 +351,7 @@ fn need_items(state: &crate::state::AppState, bot: &Bot, needs: Vec<Need>) -> Ve
                 Some(NeedItem {
                     key: format!("device-key-{device_id}"),
                     glyph: icons::LOCK,
+                    neutral: false,
                     title: crate::encryption::device_key_title(device),
                     source: "Encryption".into(),
                     at: device
@@ -626,6 +655,19 @@ impl Shell {
         need_items(state, bot, bot_needs(state, bot, Utc::now()))
     }
 
+    /// Every workspace's Needs you items as (key, glyph, neutral ink), for
+    /// tests.
+    #[cfg(test)]
+    pub(in crate::shell) fn needs_item_marks(&self, cx: &App) -> Vec<(String, &'static str, bool)> {
+        self.state
+            .read(cx)
+            .bots
+            .iter()
+            .flat_map(|bot| self.current_need_items(bot, cx))
+            .map(|item| (item.key, item.glyph, item.neutral))
+            .collect()
+    }
+
     /// How many items wait on the owner beside the chat of the workspace
     /// on the board: everything but the workspace's own question, which
     /// already stands over its composer.
@@ -815,7 +857,7 @@ impl Shell {
                 let key = item.key.clone();
                 card_item(
                     &format!("bot-need-{}", item.key),
-                    Some(card_glyph(item.glyph, theme.warning)),
+                    Some(card_glyph(item.glyph, item.ink(theme))),
                     item.title,
                     if item.waiting {
                         Some(card_corner(WAITING_FOR_DEVICE, None, theme))
@@ -1001,7 +1043,7 @@ impl Shell {
                 icon(item.glyph)
                     .size(px(13.0))
                     .flex_none()
-                    .text_color(theme.warning),
+                    .text_color(item.ink(theme)),
             )
             .child(
                 div()
@@ -1532,13 +1574,16 @@ impl Shell {
                     .flex_col()
                     .child(
                         div()
-                            .mt(px(6.0))
+                            .mt(px(8.0))
                             .debug_selector({
                                 let key = format!("{key}-card");
                                 move || key
                             })
+                            // The header line under the card's title (its
+                            // head's), then the fields.
                             .child(permission_draw::card_head(
                                 &card,
+                                true,
                                 false,
                                 NEEDS_SIZES,
                                 None,
@@ -1561,7 +1606,7 @@ impl Shell {
                             }),
                         )
                     })
-                    .child(buttons);
+                    .child(buttons.mt(px(NEEDS_SIZES.actions_above)));
                 return NeedContent {
                     title: asking_headline(&question),
                     body,

@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// The model picker's row when a chat's host lists no agy models.
+pub(crate) const AGY_NOT_READY: &str = "Antigravity isn\u{2019}t ready on this chat\u{2019}s device. Connect it and sign in under Settings \u{2192} Providers \u{2192} Antigravity.";
+
 impl Pickers {
     /// A picker's trigger chip, one visual slot per [`TriggerChip`] field.
     fn trigger_chip(
@@ -532,6 +535,79 @@ impl Pickers {
             .into_any_element()
     }
 
+    /// The note under Antigravity's rows when the host's permission control
+    /// can't enforce: neutral ink, and the way to turn it on.
+    fn agy_control_row(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let line = self.agy_control_line(cx)?;
+        let target_device = self
+            .space_target(cx)
+            .or_else(|| self.state.read(cx).local_device_id.clone())?;
+        Some(
+            div()
+                .id("model-agy-permission-control")
+                .debug_selector(|| "model-agy-permission-control".into())
+                .flex_none()
+                .mx(px(6.0))
+                .mb(px(6.0))
+                .px(px(8.0))
+                .py(px(6.0))
+                .flex()
+                .items_start()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(11.5))
+                        .line_height(px(16.0))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(line)),
+                )
+                .child(
+                    div()
+                        .id("model-open-permissions")
+                        .debug_selector(|| "model-open-permissions".into())
+                        .flex_none()
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .line_height(px(16.0))
+                        .text_color(theme.text)
+                        .hover(|s| s.opacity(0.75))
+                        .child("Open Permissions")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.close(cx);
+                            cx.emit(PickerEvent::OpenPermissionSettings {
+                                target_device: target_device.clone(),
+                            });
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// An Antigravity chat whose host lists no agy models.
+    fn agy_unavailable_row(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let state = self.state.read(cx);
+        let Some(target_device) = self
+            .space_target(cx)
+            .or_else(|| state.local_device_id.clone())
+        else {
+            return popover::error_row(theme, "The engine is not connected.").into_any_element();
+        };
+        popover::error_row(theme, AGY_NOT_READY)
+            .child(
+                popover::btn_primary(theme, "Open Antigravity settings")
+                    .id("model-open-agy-settings")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.close(cx);
+                        cx.emit(PickerEvent::ManageAntigravity {
+                            target_device: target_device.clone(),
+                        });
+                    })),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn runtime_missing_row(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let state = self.state.read(cx);
         let target_device = self
@@ -820,12 +896,28 @@ impl Pickers {
 
         // The viewed provider's name, in the menus' section heading, outside
         // the scroll list so rows stay its direct children.
-        let heading = model_list_heading(searching, favorites_view, viewed_provider.as_deref())
-            .map(|name| {
-                div()
-                    .px(px(6.0))
-                    .child(popover::menu_heading(&theme, &name))
-            });
+        let detail = group_detail(rows.iter().map(|row| &row.model)).map(str::to_owned);
+        let heading = model_list_heading(
+            searching,
+            favorites_view,
+            viewed_provider.as_deref(),
+            detail.as_deref(),
+        )
+        .map(|name| {
+            div()
+                .px(px(6.0))
+                .child(popover::menu_heading(&theme, &name))
+        });
+
+        // Under Antigravity's list: its chats can't start while the host's
+        // permission control is off (said before the first send). Said once:
+        // a chat already on agy says it in its composer instead.
+        let agy_control = (!searching
+            && !favorites_view
+            && effective != Some(HarnessId::Antigravity)
+            && viewed_provider.as_deref() == Some(ANTIGRAVITY_PROVIDER))
+        .then(|| self.agy_control_row(&theme, cx))
+        .flatten();
 
         // ── rail: icons only — the favorites star, then one mark per
         //    provider. Hidden while a search is live.
@@ -871,7 +963,8 @@ impl Pickers {
                         .track_scroll(&model_scroll)
                         .children(list_children),
                 ),
-            );
+            )
+            .children(agy_control);
 
         div()
             .h(px(MODEL_POPOVER_HEIGHT))
@@ -1190,6 +1283,14 @@ impl Pickers {
                     } else {
                         self.retry_row("model-retry", &message, PickerKind::HarnessModel, theme, cx)
                     }
+                }
+                // The host refused Antigravity's list: off there, signed
+                // out, or the plugin needs reconnecting (its own page says
+                // which).
+                Some(Loadable::Ready(models))
+                    if models.is_empty() && effective == Some(HarnessId::Antigravity) =>
+                {
+                    self.agy_unavailable_row(theme, cx)
                 }
                 Some(Loadable::Ready(models)) if models.is_empty() => empty_list_note(
                     theme,

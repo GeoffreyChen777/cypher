@@ -15,6 +15,9 @@ const ENV_CHANNEL_ROOT: &str = "PI_SUBAGENT_CHANNEL_ROOT";
 const ENV_RUN_ID: &str = "PI_SUBAGENT_RUN_ID";
 const ENV_AGENT: &str = "PI_SUBAGENT_AGENT";
 const ENV_CHILD_INDEX: &str = "PI_SUBAGENT_CHILD_INDEX";
+/// A read-only subagent profile's access, read by the policy library on
+/// every runtime (`pi-runtime/policy/config.ts` `ACCESS_CAPS`).
+pub(crate) const ENV_ACCESS: &str = "CYPHER_SUBAGENT_ACCESS";
 /// The chat id this pi process belongs to (parent or child) — injected by the
 /// harness as `CYPHER_CHAT_ID`, consumed by the subagents extension for the
 /// Cypher bridge.
@@ -132,8 +135,43 @@ pub(crate) fn locked_tools(profile: &RunProfile) -> Option<LockedTools> {
     })
 }
 
+/// A child run's tool list in Pi's names (runtimes.md §15.16), the one rule
+/// Pi, Claude and Antigravity start a child from: its profile's list, the
+/// messaging tools, the memory tools when the run has memory, and
+/// `request_permission` beside file tools. `None` when the profile names no
+/// tools (the run's whole set; Pi then passes the messaging tools alone, as
+/// it always has).
+pub(crate) fn child_tools(child: &crate::ChildRunEnv, memory: bool) -> Option<Vec<String>> {
+    if child.tools.is_empty() {
+        return None;
+    }
+    let mut tools = child.tools.clone();
+    let memory = cypher_proto::MEMORY_TOOLS.iter().filter(|_| memory);
+    for tool in MESSAGING_TOOLS.iter().chain(memory) {
+        if !tools.iter().any(|t| t == tool) {
+            tools.push(tool.to_string());
+        }
+    }
+    Some(with_permission_tool(tools))
+}
+
+/// The tool list a run is held to, in Pi's names: a locked run's
+/// ([`locked_tools`]) or a child's ([`child_tools`]); `None` for the whole
+/// set. What the Claude and Antigravity drivers get as their start config's
+/// `tools` (each maps the names to its own runtime's tools).
+pub(crate) fn run_tools(host: &RunHostContext) -> Option<Vec<String>> {
+    if let Some(locked) = locked_tools(&host.profile) {
+        return Some(locked.tools);
+    }
+    match &host.profile {
+        RunProfile::Child(child) => child_tools(child, host.memory_prompt.is_some()),
+        _ => None,
+    }
+}
+
 /// Every env var a [`RunProfile`] sets; each spawn clears them all first.
-const PROFILE_ENV: [&str; 9] = [
+const PROFILE_ENV: [&str; 10] = [
+    ENV_ACCESS,
     ENV_CYPHER_MEMORY,
     ENV_PERMISSION_SEED,
     ENV_ROLE,
@@ -190,22 +228,10 @@ fn profile_launch(
         // beside file tools), and the child-mode env the subagents extension
         // keys on.
         RunProfile::Child(child) => {
-            let mut tools = child.tools.clone();
-            let extra = MESSAGING_TOOLS.iter().chain(
-                cypher_proto::MEMORY_TOOLS
-                    .iter()
-                    .filter(|_| memory && !child.tools.is_empty()),
-            );
-            for tool in extra {
-                if !tools.iter().any(|t| t == tool) {
-                    tools.push(tool.to_string());
-                }
-            }
-            let tools = with_permission_tool(tools);
-            if !tools.is_empty() {
-                args.push("--tools".into());
-                args.push(tools.join(","));
-            }
+            let tools = child_tools(child, memory)
+                .unwrap_or_else(|| MESSAGING_TOOLS.iter().map(|t| t.to_string()).collect());
+            args.push("--tools".into());
+            args.push(tools.join(","));
             env.push((ENV_ROLE, ROLE_CHILD.to_string()));
             // The messaging channel is host-local and only exists for the
             // initial run; later child turns have no channel and the child's
@@ -216,6 +242,10 @@ fn profile_launch(
             env.push((ENV_RUN_ID, child.run_id.clone()));
             env.push((ENV_AGENT, child.agent.clone()));
             env.push((ENV_CHILD_INDEX, child.child_index.to_string()));
+            // A read-only profile's bash runs in a read-only sandbox (owner, 2026-12-12).
+            if child.read_only {
+                env.push((ENV_ACCESS, "read-only".to_string()));
+            }
         }
         // A bot run: its allowlist above (no shell or file access unless
         // the engine lists them, no subagents, MCP only through codemode or

@@ -96,6 +96,17 @@ impl Pickers {
         if !matches!(self.harnesses, Loadable::Ready(_)) {
             self.harnesses = Loadable::Loading;
         }
+        // A forced reload follows a Settings change (Antigravity turned on
+        // or off, signed in or out): ask for its rows again.
+        if force
+            && !matches!(
+                self.models.get(&HarnessId::Antigravity),
+                Some(Loadable::Loading)
+            )
+        {
+            self.models.remove(&HarnessId::Antigravity);
+            self.retries.succeeded(Some(HarnessId::Antigravity));
+        }
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let mut params = serde_json::Map::new();
             if let Some(target) = &target {
@@ -147,10 +158,19 @@ impl Pickers {
         // Retired harnesses have no driver to list models from. A Claude
         // chat's models come from Pi's catalog ([`native_claude_models`]).
         if let Some(effective) = self.effective_harness(cx).map(catalog_harness)
-            && matches!(effective, HarnessId::Pi | HarnessId::Mock)
+            && matches!(
+                effective,
+                HarnessId::Pi | HarnessId::Mock | HarnessId::Antigravity
+            )
             && !targets.contains(&effective)
         {
             targets.push(effective);
+        }
+        // Antigravity is never in the host's harness list (docs/design/
+        // antigravity.md §9): its rows are asked for whenever the host has a
+        // catalog, and its group shows only when they come back.
+        if self.harnesses.ready().is_some() && !targets.contains(&HarnessId::Antigravity) {
+            targets.push(HarnessId::Antigravity);
         }
         for harness in targets {
             self.ensure_models(harness, cx);
@@ -232,6 +252,85 @@ impl Pickers {
         }
     }
 
+    /// Ask the catalog host whether its Antigravity chats can start
+    /// (`GetAntigravityStatus`, no probe: files and `landstrip doctor`).
+    /// A failed ask says nothing. Re-read whenever something may have
+    /// changed it (round 6 N3): the agy list loading, another chat coming
+    /// to the front, and [`super::AgyControlChanged`].
+    pub(super) fn load_agy_control(&mut self, cx: &mut Context<Self>) {
+        let Some(engine) = self.engine(cx) else {
+            return;
+        };
+        let target = self.space_target(cx);
+        cx.spawn(async move |this, cx| {
+            let mut params = serde_json::Map::new();
+            if let Some(target) = &target {
+                params.insert(
+                    "targetDeviceId".into(),
+                    serde_json::Value::String(target.clone()),
+                );
+            }
+            let result = engine
+                .client()
+                .call(
+                    methods::GET_ANTIGRAVITY_STATUS,
+                    serde_json::Value::Object(params),
+                )
+                .await;
+            let control = result.ok().and_then(|value| {
+                value
+                    .get("permissionControl")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            });
+            this.update(cx, |pickers, cx| {
+                let next = control.map(|control| (target, control));
+                if pickers.agy_control != next {
+                    pickers.agy_control = next;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Whether a selection change re-reads the agy status: only once one
+    /// was read (a host that offered agy models), and only when another
+    /// chat (or the new-chat canvas) comes to the front.
+    pub(super) fn agy_control_reread_wanted(
+        read_before: bool,
+        previous: &Option<String>,
+        next: &Option<String>,
+    ) -> bool {
+        read_before && previous != next
+    }
+
+    /// Why the catalog host's Antigravity chats can't start yet
+    /// ([`crate::settings::antigravity::control_line`]), for its current
+    /// target only.
+    pub fn agy_control_line(&self, cx: &App) -> Option<&'static str> {
+        let (target, control) = self.agy_control.as_ref()?;
+        if *target != self.space_target(cx) {
+            return None;
+        }
+        crate::settings::antigravity::control_line(Some(control))
+    }
+
+    /// The composer's line: [`Self::agy_control_line`] while the chat (or
+    /// the pick waiting for its send) is on Antigravity, with the device
+    /// whose Settings → Permissions turns it on.
+    pub fn agy_send_blocker(&self, cx: &App) -> Option<(&'static str, String)> {
+        if self.effective_harness(cx) != Some(HarnessId::Antigravity) {
+            return None;
+        }
+        let line = self.agy_control_line(cx)?;
+        let device = self
+            .space_target(cx)
+            .or_else(|| self.state.read(cx).local_device_id.clone())?;
+        Some((line, device))
+    }
+
     fn load_models(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
         let Some(engine) = self.engine(cx) else {
             return;
@@ -260,6 +359,16 @@ impl Pickers {
                         Err(err) => Loadable::Error(err.to_string()),
                     },
                     Err(err) => Loadable::Error(err.to_string()),
+                };
+                // Antigravity's refusal (off, signed out, an older host) is
+                // its answer, not a failure: no group, and no retry until a
+                // Settings change reloads the catalog.
+                let loaded = match loaded {
+                    Loadable::Error(error) if harness == HarnessId::Antigravity => {
+                        tracing::debug!(%error, "no Antigravity models");
+                        Loadable::Ready(Vec::new())
+                    }
+                    other => other,
                 };
                 if Self::keeps_current_rows(pickers.models.get(&harness), &loaded) {
                     return;
@@ -300,6 +409,11 @@ impl Pickers {
                             );
                         });
                     }
+                }
+                if harness == HarnessId::Antigravity
+                    && matches!(&loaded, Loadable::Ready(models) if !models.is_empty())
+                {
+                    pickers.load_agy_control(cx);
                 }
                 let previous = pickers.store_models(harness, loaded);
                 // A list that landed while its popover is open re-anchors the

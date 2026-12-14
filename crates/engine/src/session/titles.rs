@@ -6,10 +6,12 @@
 //! 1. skip when the chat already has a title (or has no workspace row);
 //! 2. use this device's selected Pi title model; otherwise pick the run
 //!    harness's cheapest model (small-tier name heuristic, else the last);
-//! 3. run a one-shot, non-streaming-collected titling prompt through the
-//!    [`Harness`] trait (read-only sandbox, minimal reasoning, auto-approve),
-//!    retrying on cypher's short backoff ladder; fall back to the prompt's first
-//!    words when every attempt produces nothing;
+//! 3. ask the background model service for a title (one long-lived process
+//!    for every helper completion, [`crate::session::helper_model`]) — or,
+//!    for a model it does not serve, run a one-shot titling prompt through
+//!    the [`Harness`] trait (read-only sandbox, minimal reasoning,
+//!    auto-approve) — retrying on cypher's short backoff ladder; fall back to
+//!    the prompt's first words when every attempt produces nothing;
 //! 4. write the title only if the chat is still unnamed, check and write in
 //!    one registry mutation (`rename_chat_if_untitled`): a user rename at any
 //!    point before the write wins;
@@ -30,8 +32,8 @@ use futures::StreamExt;
 
 use cypher_harness::{CancellationToken, RunControls, SteerMessage};
 use cypher_proto::{
-    AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SandboxLevel,
-    UserInputAnswer, UserInputQuestion,
+    AgentEvent, DoneStatus, HarnessId, ReasoningLevel, RunRequest, UserInputAnswer,
+    UserInputQuestion,
 };
 
 use crate::EngineError;
@@ -42,13 +44,18 @@ use crate::registry::HarnessRegistry;
 /// Throwaway title runs are cheap but still cross a process boundary — retry a
 /// couple of times with a short backoff before falling back (zeron's ladder).
 const RETRY_DELAYS_MS: &[u64] = &[250, 1_000];
+/// One attempt, a start of the model service or a one-shot run included.
+const ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 struct Inner {
     workspace: WorkspaceHost,
     registry: Arc<HarnessRegistry>,
     repos: Repos,
     settings: Option<crate::session::title_settings::TitleSettingsStore>,
-    /// Chats with a generation under way (one per chat at a time).
+    /// Chats a generation is running for. A chat is titled at send time and
+    /// again when its first turn completes untitled; a turn that ends before
+    /// the first title lands must not start a second helper run for it (on
+    /// an Antigravity chat with no title model, a whole second agy session).
     in_flight: std::sync::Mutex<HashSet<String>>,
     /// `maybe_generate` calls that have finished (ran, or were skipped):
     /// the barrier tests wait on instead of sleeping.
@@ -57,6 +64,23 @@ struct Inner {
     /// written, so a test can land a user rename in that window.
     #[cfg(test)]
     before_title_write: std::sync::Mutex<Option<TitleWriteHook>>,
+}
+
+/// Holds a chat in [`Inner::in_flight`] until its generation ends (also when
+/// the generation task panics).
+struct InFlightTitle {
+    inner: Arc<Inner>,
+    chat_id: String,
+}
+
+impl Drop for InFlightTitle {
+    fn drop(&mut self) {
+        self.inner
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.chat_id);
+    }
 }
 
 #[cfg(test)]
@@ -93,30 +117,60 @@ impl TitleGenerator {
         self
     }
 
-    /// Fire-and-forget: title `chat_id` if it's still untitled. Called at
-    /// dispatch and after a completed exchange; runs detached so it never
-    /// delays anything. Returns false (and does nothing) while another
-    /// generation for the chat is under way.
+    /// This device's title model (Settings → Titles), which progress
+    /// readings share; `None` when unset or unreadable (logged).
+    pub(crate) fn configured_model(&self) -> Option<String> {
+        match self.inner.settings.as_ref()?.load() {
+            Ok(settings) => settings.model,
+            Err(error) => {
+                tracing::warn!(%error, "title preferences unavailable");
+                None
+            }
+        }
+    }
+
+    /// Fire-and-forget: title `chat_id` if it's still untitled. Called by the run
+    /// task after a completed exchange; runs detached so it never delays anything.
+    /// A chat whose generation is still running is left to it (the later call is
+    /// the retry for a generation that failed, not a second one); returns
+    /// false then.
     pub fn maybe_generate(
         &self,
         chat_id: &str,
         harness: HarnessId,
+        model: Option<&str>,
         prompt: &str,
         cwd: &str,
     ) -> bool {
-        let Some(claim) = InFlight::claim(&self.inner, chat_id) else {
+        let started = self
+            .inner
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(chat_id.to_owned());
+        if !started {
+            tracing::debug!(chat = %chat_id, "chat auto-titling already running");
             self.inner.settled.fetch_add(1, Ordering::SeqCst);
             return false;
+        }
+        let held = InFlightTitle {
+            inner: self.inner.clone(),
+            chat_id: chat_id.to_owned(),
         };
         let this = self.clone();
+        let model = model.map(str::to_owned);
         let chat_id = chat_id.to_string();
         let prompt = prompt.to_string();
         let cwd = cwd.to_string();
         tokio::spawn(async move {
-            if let Err(err) = this.generate(&chat_id, harness, &prompt, &cwd).await {
+            let _held = held;
+            if let Err(err) = this
+                .generate(&chat_id, harness, model.as_deref(), &prompt, &cwd)
+                .await
+            {
                 tracing::debug!(chat = %chat_id, error = %err, "chat auto-titling skipped");
             }
-            drop(claim);
+            drop(_held);
             this.inner.settled.fetch_add(1, Ordering::SeqCst);
         });
         true
@@ -133,6 +187,7 @@ impl TitleGenerator {
         &self,
         chat_id: &str,
         harness_id: HarnessId,
+        chat_model: Option<&str>,
         prompt: &str,
         cwd: &str,
     ) -> Result<(), EngineError> {
@@ -145,7 +200,9 @@ impl TitleGenerator {
             return Ok(()); // already named
         }
 
-        let generated = self.run_title_model(harness_id, prompt, cwd).await;
+        let generated = self
+            .run_title_model(harness_id, chat_model, prompt, cwd)
+            .await;
         // Fallback so a chat is always named even if the model run produced nothing.
         let fallback: String = prompt
             .split_whitespace()
@@ -221,15 +278,19 @@ impl TitleGenerator {
     }
 
     /// One-shot titling run: collect TextDeltas until Done; retries on failure.
+    /// The model is the helper rule's ([`crate::session::helper_model::pick`]):
+    /// the title model when set, else the chat's provider's small model, else
+    /// the chat's own model.
     async fn run_title_model(
         &self,
         harness_id: HarnessId,
+        chat_model: Option<&str>,
         prompt: &str,
         cwd: &str,
     ) -> Option<String> {
         let configured = match &self.inner.settings {
             Some(store) => match store.load() {
-                Ok(settings) => settings.model,
+                Ok(settings) => settings.model.filter(|m| !m.trim().is_empty()),
                 Err(error) => {
                     tracing::warn!(%error, "title preferences unavailable; using text fallback");
                     return None;
@@ -237,49 +298,38 @@ impl TitleGenerator {
             },
             None => None,
         };
-        // A configured model runs where it is served: a Claude-subscription
-        // one on the Claude runtime, any other on Pi.
-        let configured = configured.map(|model| self.inner.registry.one_shot_route(&model));
-        let harness_id = match &configured {
-            Some((harness, _)) => *harness,
-            None => harness_id,
-        };
-        let configured = configured.map(|(_, model)| model);
-        let harness = match self.inner.registry.resolve(harness_id) {
-            Ok(harness) => harness,
-            Err(err) => {
-                tracing::debug!(error = %err, "titling harness unavailable");
-                return None;
-            }
-        };
-        let cheap = if configured.is_some() {
-            None // Explicit selection never relies on catalog order or defaults.
-        } else {
-            cheapest_model(&harness.models().await.unwrap_or_default())
-        };
+        let (harness_id, picked) = crate::session::helper_model::pick_for(
+            &self.inner.registry,
+            harness_id,
+            chat_model,
+            configured.as_deref(),
+        )
+        .await;
         let title_prompt = format!(
             "Reply with ONLY a concise 3-5 word title in Title Case (no quotes, no punctuation) \
              for a coding session that begins with this request:\n\n{prompt}"
         );
         for attempt in 0..=RETRY_DELAYS_MS.len() {
-            // Only Automatic may use the default on its last retry. Explicit
-            // choices stay pinned even if unavailable or removed from catalog.
-            let model = title_model_for_attempt(configured.as_deref(), cheap.as_deref(), attempt);
-            let request = RunRequest {
-                prompt: title_prompt.clone(),
-                harness: Some(harness_id),
-                model: model.clone(),
-                reasoning: Some(ReasoningLevel::Minimal),
-                model_options: serde_json::Map::new(),
-                cwd: cwd.to_string(),
-                sandbox: SandboxLevel::ReadOnly,
-                auto_approve: true,
-                attachments: Vec::new(),
-                pending_attachments: Vec::new(),
-                resume: None,
-                worktree: None,
-            };
-            match collect_text(harness.as_ref(), request).await {
+            // Only the automatic pick may fall back, on its last retry, to the
+            // chat's own model. An explicit choice stays pinned even if
+            // unavailable or removed from the catalogue.
+            let model = title_model_for_attempt(
+                configured.is_some(),
+                picked.as_deref(),
+                chat_model,
+                attempt,
+            );
+            let answer = crate::session::helper_model::complete(
+                &self.inner.registry,
+                harness_id,
+                model.as_deref(),
+                title_prompt.clone(),
+                cwd,
+                Some(ReasoningLevel::Minimal),
+                ATTEMPT_TIMEOUT,
+            )
+            .await;
+            match answer {
                 Ok(raw) => {
                     let candidate = clean_title(&raw);
                     if !candidate.is_empty() {
@@ -303,66 +353,19 @@ impl TitleGenerator {
     }
 }
 
-/// A chat's claim on the one generation it may have running; released on drop
-/// (also when the generation task panics).
-struct InFlight {
-    inner: Arc<Inner>,
-    chat_id: String,
-}
-
-impl InFlight {
-    fn claim(inner: &Arc<Inner>, chat_id: &str) -> Option<Self> {
-        inner
-            .in_flight
-            .lock()
-            .unwrap()
-            .insert(chat_id.to_string())
-            .then(|| Self {
-                inner: inner.clone(),
-                chat_id: chat_id.to_string(),
-            })
-    }
-}
-
-impl Drop for InFlight {
-    fn drop(&mut self) {
-        if let Ok(mut set) = self.inner.in_flight.lock() {
-            set.remove(&self.chat_id);
-        }
-    }
-}
-
+/// The model of one title attempt: a pinned title model every time; the
+/// automatic pick until the last retry, which takes the chat's own model.
 fn title_model_for_attempt(
-    configured: Option<&str>,
-    cheap: Option<&str>,
+    pinned: bool,
+    picked: Option<&str>,
+    chat_model: Option<&str>,
     attempt: usize,
 ) -> Option<String> {
-    configured
-        .or_else(|| (attempt < RETRY_DELAYS_MS.len()).then_some(cheap).flatten())
-        .map(str::to_owned)
-}
-
-/// The cheapest model a harness offers (zeron's `cheapestModel` heuristic):
-/// prefer a small-tier name (haiku/mini/nano/flash/small/lite), else the last
-/// listed model; `None` when the catalog is empty (harness picks its default).
-fn cheapest_model(models: &[Model]) -> Option<String> {
-    if models.is_empty() {
-        return None;
+    if pinned || attempt < RETRY_DELAYS_MS.len() {
+        picked.map(str::to_owned)
+    } else {
+        chat_model.map(str::to_owned)
     }
-    let small = models.iter().find(|m| is_callable_small_tier(m));
-    small.or(models.last()).map(|m| m.id.clone())
-}
-
-pub(crate) fn is_callable_small_tier(model: &Model) -> bool {
-    let haystack = format!("{} {}", model.id, model.label).to_lowercase();
-    // Catalog variants like `gpt-5.4-mini-openai-compact` match "mini" but
-    // are not callable as a standalone model.
-    if haystack.contains("compact") || haystack.contains("internal") {
-        return false;
-    }
-    ["haiku", "mini", "nano", "flash", "small", "lite"]
-        .iter()
-        .any(|tier| haystack.contains(tier))
 }
 
 /// First line, stripped of quote/heading dressing, capped at 60 chars.
@@ -426,23 +429,26 @@ pub(crate) async fn collect_text(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cypher_proto::Model;
+    use cypher_proto::{Model, SandboxLevel};
 
     #[test]
     fn explicit_title_model_is_pinned_for_every_retry() {
         for attempt in 0..=RETRY_DELAYS_MS.len() {
             assert_eq!(
-                title_model_for_attempt(Some("provider/chosen"), Some("cheap"), attempt).as_deref(),
+                title_model_for_attempt(true, Some("provider/chosen"), Some("own"), attempt)
+                    .as_deref(),
                 Some("provider/chosen")
             );
         }
         assert_eq!(
-            title_model_for_attempt(None, Some("cheap"), 0).as_deref(),
+            title_model_for_attempt(false, Some("cheap"), Some("own"), 0).as_deref(),
             Some("cheap")
         );
+        // The automatic pick's last retry is the chat's own model.
         assert_eq!(
-            title_model_for_attempt(None, Some("cheap"), RETRY_DELAYS_MS.len()),
-            None
+            title_model_for_attempt(false, Some("cheap"), Some("own"), RETRY_DELAYS_MS.len())
+                .as_deref(),
+            Some("own")
         );
     }
 
@@ -537,6 +543,7 @@ mod tests {
             core.title_settings
                 .save(&cypher_proto::TitleModelSettings {
                     model: Some(model.into()),
+                    ..Default::default()
                 })
                 .unwrap();
             // Even a chat using another harness must use the configured Pi model.
@@ -544,6 +551,7 @@ mod tests {
                 .generate(
                     id,
                     HarnessId::Mock,
+                    None,
                     "Fix the title picker",
                     dir.path().to_str().unwrap(),
                 )
@@ -580,7 +588,7 @@ mod tests {
         );
         // Previously named chats must not be renamed by a changed preference.
         generator
-            .generate("one", HarnessId::Mock, "different prompt", "")
+            .generate("one", HarnessId::Mock, None, "different prompt", "")
             .await
             .unwrap();
         assert_eq!(requests.lock().unwrap().len(), 5);
@@ -604,6 +612,7 @@ mod tests {
         core.title_settings
             .save(&cypher_proto::TitleModelSettings {
                 model: Some("provider/first".into()),
+                ..Default::default()
             })
             .unwrap();
         let generator = TitleGenerator::new(core.workspace.clone(), registry, core.repos.clone())
@@ -635,7 +644,7 @@ mod tests {
         let cwd = dir.path().to_string_lossy().to_string();
         let run = tokio::spawn(async move {
             titler
-                .generate("racy", HarnessId::Pi, "Fix the title picker", &cwd)
+                .generate("racy", HarnessId::Mock, None, "Fix the title picker", &cwd)
                 .await
         });
         entered_rx.await.expect("the titler reached its write");
@@ -660,120 +669,365 @@ mod tests {
         core.shutdown().await;
     }
 
-    async fn settle(generator: &TitleGenerator, calls: u64) {
-        let waited = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            while generator.settled_calls() < calls {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await;
-        assert!(
-            waited.is_ok(),
-            "titling calls settled: {} of {calls}",
-            generator.settled_calls()
-        );
-    }
-
-    /// F2-1: the dispatch-time and Done-time triggers never run two
-    /// generations for one chat at once — the second is a no-op while the
-    /// first is under way, and a later call (a retry) runs again.
+    /// A title model the background service serves goes there, never to a
+    /// one-shot run: one service process names every chat.
     #[tokio::test]
-    async fn one_generation_per_chat_at_a_time() {
+    async fn a_served_title_model_answers_from_the_model_service() {
         let dir = tempfile::tempdir().unwrap();
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let registry = Arc::new(HarnessRegistry::new());
         registry.register(Arc::new(RecordingTitleHarness {
             requests: requests.clone(),
         }));
+        let fake =
+            crate::session::model_service::fake::service(crate::session::model_service::IDLE_AFTER);
+        registry.set_model_service(fake.service.clone());
         let core =
             crate::EngineCore::assemble(dir.path(), registry.clone(), HarnessId::Pi, None).unwrap();
         core.memory.shutdown().await;
+        let generator = TitleGenerator::new(core.workspace.clone(), registry, core.repos.clone())
+            .with_settings(core.title_settings.clone());
         core.title_settings
             .save(&cypher_proto::TitleModelSettings {
                 model: Some("provider/first".into()),
+                ..Default::default()
             })
             .unwrap();
+        for id in ["one", "two", "three"] {
+            core.workspace
+                .create_chat(
+                    id,
+                    None,
+                    Some(&core.device_id),
+                    None,
+                    Some(dir.path().to_string_lossy().into()),
+                )
+                .unwrap();
+            generator
+                .generate(id, HarnessId::Mock, None, "Fix the title picker", "")
+                .await
+                .unwrap();
+            let title = core.workspace.chat(id).unwrap().unwrap().title.unwrap();
+            // The fake answers `<model>|<reasoning>|<prompt>`.
+            assert!(title.starts_with("provider/first|minimal|Reply"), "{title}");
+        }
+        assert!(requests.lock().unwrap().is_empty());
+        assert_eq!(fake.starts(), 1);
+        core.shutdown().await;
+    }
+
+    /// A title run that waits at a gate the test opens: counts the runs that
+    /// reached it.
+    struct GatedTitleHarness {
+        runs: Arc<std::sync::atomic::AtomicUsize>,
+        gate: Arc<tokio::sync::Semaphore>,
+    }
+
+    #[async_trait::async_trait]
+    impl cypher_harness::Harness for GatedTitleHarness {
+        fn id(&self) -> HarnessId {
+            HarnessId::Pi
+        }
+        fn display_name(&self) -> &str {
+            "Gated title fixture"
+        }
+        fn supports_steering(&self) -> bool {
+            false
+        }
+        fn steering_mode(&self) -> cypher_proto::SteeringMode {
+            cypher_proto::SteeringMode::TurnBoundary
+        }
+        fn reasoning_levels(&self) -> &[ReasoningLevel] {
+            &[]
+        }
+        async fn models(&self) -> Result<Vec<Model>, cypher_harness::HarnessError> {
+            Ok(Vec::new())
+        }
+        async fn run(
+            &self,
+            _: RunRequest,
+            _: RunControls,
+        ) -> Result<
+            futures::stream::BoxStream<'static, Result<AgentEvent, cypher_harness::HarnessError>>,
+            cypher_harness::HarnessError,
+        > {
+            self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.gate.acquire().await.unwrap().forget();
+            Ok(futures::stream::iter(vec![
+                Ok(AgentEvent::TextDelta {
+                    text: "Gated Title".into(),
+                }),
+                Ok(AgentEvent::Done {
+                    status: DoneStatus::Completed,
+                    result: None,
+                    error: None,
+                    session_id: None,
+                }),
+            ])
+            .boxed())
+        }
+    }
+
+    /// Agy round 8 step 2 (seen live): a chat is titled at send time and
+    /// again when its first turn completes untitled. A turn that ends before
+    /// the first title lands must not start a second helper run for the same
+    /// chat (on agy with no title model, a second whole agy session). Time is
+    /// paused, so "the second never ran" is the runtime going idle, not a
+    /// wall-clock wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_chat_being_titled_is_not_titled_twice_at_once() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let registry = Arc::new(HarnessRegistry::new());
+        registry.register(Arc::new(GatedTitleHarness {
+            runs: runs.clone(),
+            gate: gate.clone(),
+        }));
+        let core =
+            crate::EngineCore::assemble(dir.path(), registry.clone(), HarnessId::Pi, None).unwrap();
+        core.memory.shutdown().await;
         let generator = TitleGenerator::new(core.workspace.clone(), registry, core.repos.clone())
             .with_settings(core.title_settings.clone());
-        let cwd = dir.path().to_string_lossy().to_string();
-        core.workspace
-            .create_chat("busy", None, Some(&core.device_id), None, Some(cwd.clone()))
-            .unwrap();
-
-        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-        let gate = Arc::new(std::sync::Mutex::new(Some((entered_tx, release_rx))));
-        *generator.inner.before_title_write.lock().unwrap() = Some(Arc::new(move || {
-            let gate = gate.lock().unwrap().take();
-            Box::pin(async move {
-                if let Some((entered, release)) = gate {
-                    let _ = entered.send(());
-                    let _ = release.await;
-                }
+        core.title_settings
+            .save(&cypher_proto::TitleModelSettings {
+                model: Some("provider/slow".into()),
+                ..Default::default()
             })
-        }));
-
-        assert!(generator.maybe_generate("busy", HarnessId::Pi, "Fix it", &cwd));
-        entered_rx
+            .unwrap();
+        core.workspace
+            .create_chat(
+                "one",
+                None,
+                Some(&core.device_id),
+                None,
+                Some(dir.path().to_string_lossy().into()),
+            )
+            .unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let reached = |n: usize| {
+            let runs = runs.clone();
+            async move {
+                while runs.load(Ordering::SeqCst) < n {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }
+        };
+        // Send time: the first generation reaches its run and waits there.
+        generator.maybe_generate("one", HarnessId::Mock, None, "Fix the picker", cwd);
+        tokio::time::timeout(std::time::Duration::from_secs(5), reached(1))
             .await
-            .expect("first generation reached its write");
+            .expect("the first title run starts");
+        // The turn completes while the chat is still untitled.
+        generator.maybe_generate("one", HarnessId::Mock, None, "Fix the picker", cwd);
+        let second = tokio::time::timeout(std::time::Duration::from_secs(5), reached(2)).await;
         assert!(
-            !generator.maybe_generate("busy", HarnessId::Pi, "Fix it", &cwd),
-            "a second generation started while the first was running"
+            second.is_err(),
+            "a second title run started for a chat already being titled"
         );
-        release_tx.send(()).unwrap();
-        settle(&generator, 2).await;
-        assert_eq!(requests.lock().unwrap().len(), 1);
+        gate.add_permits(8);
+        let titled = async {
+            while core.workspace.chat("one").unwrap().unwrap().title.is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), titled)
+            .await
+            .expect("the first run names the chat");
         assert_eq!(
             core.workspace
-                .chat("busy")
+                .chat("one")
                 .unwrap()
                 .unwrap()
                 .title
                 .as_deref(),
-            Some("Chosen Model Title")
+            Some("Gated Title")
         );
-        // Claim released: the next trigger runs (and skips the named chat
-        // without a model run).
-        assert!(generator.maybe_generate("busy", HarnessId::Pi, "Fix it", &cwd));
-        settle(&generator, 3).await;
-        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        core.shutdown().await;
+    }
+
+    /// A runtime with its own catalogue that records what it is asked to run
+    /// and answers `<model> Title`.
+    struct CatalogueHarness {
+        id: HarnessId,
+        models: Vec<Model>,
+        requests: Arc<std::sync::Mutex<Vec<RunRequest>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl cypher_harness::Harness for CatalogueHarness {
+        fn id(&self) -> HarnessId {
+            self.id
+        }
+        fn display_name(&self) -> &str {
+            "Catalogue fixture"
+        }
+        fn supports_steering(&self) -> bool {
+            false
+        }
+        fn steering_mode(&self) -> cypher_proto::SteeringMode {
+            cypher_proto::SteeringMode::TurnBoundary
+        }
+        fn reasoning_levels(&self) -> &[ReasoningLevel] {
+            &[]
+        }
+        async fn models(&self) -> Result<Vec<Model>, cypher_harness::HarnessError> {
+            Ok(self.models.clone())
+        }
+        async fn run(
+            &self,
+            request: RunRequest,
+            controls: RunControls,
+        ) -> Result<
+            futures::stream::BoxStream<'static, Result<AgentEvent, cypher_harness::HarnessError>>,
+            cypher_harness::HarnessError,
+        > {
+            assert!(controls.host.one_shot, "a helper run is one-shot");
+            let text = format!("{} Title", request.model.clone().unwrap_or_default());
+            self.requests.lock().unwrap().push(request);
+            Ok(futures::stream::iter(vec![
+                Ok(AgentEvent::TextDelta { text }),
+                Ok(AgentEvent::Done {
+                    status: DoneStatus::Completed,
+                    result: None,
+                    error: None,
+                    session_id: None,
+                }),
+            ])
+            .boxed())
+        }
+    }
+
+    /// Agy round 8 (owner decision 2026-12-13): with no title model, each
+    /// chat is titled by its own provider's smallest model, else its own
+    /// model; a set title model wins. Claude and Pi picks go to the
+    /// background service; an Antigravity chat's runs on agy itself, a
+    /// one-shot run, never through the service (Antigravity terms cl. 6).
+    #[tokio::test]
+    async fn titles_use_the_chats_provider_small_model_else_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let registry = Arc::new(HarnessRegistry::new());
+        let catalogue = |id: HarnessId, models: &[(&str, &str)]| {
+            Arc::new(CatalogueHarness {
+                id,
+                models: models.iter().map(|(id, label)| model(id, label)).collect(),
+                requests: requests.clone(),
+            })
+        };
+        registry.register(catalogue(
+            HarnessId::Pi,
+            &[
+                ("openai/gpt-6", "GPT-6"),
+                ("openai/gpt-6-mini", "GPT-6 mini"),
+                ("anthropic/claude-sonnet-5-5", "Sonnet"),
+                ("anthropic/claude-haiku-5-5", "Haiku"),
+                ("devin/devin-2", "Devin 2"),
+            ],
+        ));
+        registry.register(catalogue(
+            HarnessId::ClaudeCode,
+            &[
+                ("claude-opus-5-5", "Opus 5.5"),
+                ("claude-haiku-5-5", "Haiku 5.5"),
+            ],
+        ));
+        registry.register(catalogue(
+            HarnessId::Antigravity,
+            &[
+                ("gemini-4-neon", "Gemini 4 Neon"),
+                ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+            ],
+        ));
+        let fake =
+            crate::session::model_service::fake::service(crate::session::model_service::IDLE_AFTER);
+        registry.set_model_service(fake.service.clone());
+        let core =
+            crate::EngineCore::assemble(dir.path(), registry.clone(), HarnessId::Pi, None).unwrap();
+        core.memory.shutdown().await;
+        let generator = TitleGenerator::new(core.workspace.clone(), registry, core.repos.clone())
+            .with_settings(core.title_settings.clone());
+        let title = |id: &'static str, harness: HarnessId, chat_model: &'static str| {
+            let generator = generator.clone();
+            let core = &core;
+            let dir = dir.path().to_string_lossy().to_string();
+            async move {
+                core.workspace
+                    .create_chat(id, None, Some(&core.device_id), None, Some(dir))
+                    .unwrap();
+                generator
+                    .generate(id, harness, Some(chat_model), "Fix the title picker", "")
+                    .await
+                    .unwrap();
+                core.workspace.chat(id).unwrap().unwrap().title.unwrap()
+            }
+        };
+        // The fake service answers `<model>|<reasoning>|<prompt>`.
+        let served = |title: String| title.split('|').next().unwrap().to_owned();
+        assert_eq!(
+            served(title("pi-openai", HarnessId::Pi, "openai/gpt-6").await),
+            "openai/gpt-6-mini"
+        );
+        assert_eq!(
+            served(title("pi-anthropic", HarnessId::Pi, "anthropic/claude-sonnet-5-5").await),
+            "anthropic/claude-haiku-5-5"
+        );
+        // No small model on the chat's provider: its own model.
+        assert_eq!(
+            served(title("pi-devin", HarnessId::Pi, "devin/devin-2").await),
+            "devin/devin-2"
+        );
+        assert_eq!(
+            served(title("claude", HarnessId::ClaudeCode, "claude-opus-5-5").await),
+            "claude-bridge/claude-haiku-5-5"
+        );
+        assert!(requests.lock().unwrap().is_empty(), "all from the service");
+        // agy: Hydrogen, on agy itself, one-shot.
+        assert_eq!(
+            title("agy", HarnessId::Antigravity, "gemini-4-neon").await,
+            "gemini-4-hydrogen Title"
+        );
+        {
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].harness, Some(HarnessId::Antigravity));
+            assert_eq!(requests[0].model.as_deref(), Some("gemini-4-hydrogen"));
+            assert_eq!(requests[0].sandbox, SandboxLevel::ReadOnly);
+        }
+        // A title model set wins, on every runtime.
+        core.title_settings
+            .save(&cypher_proto::TitleModelSettings {
+                model: Some("anthropic/claude-sonnet-5-5".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        for (id, harness, chat_model) in [
+            ("set-agy", HarnessId::Antigravity, "gemini-4-neon"),
+            ("set-claude", HarnessId::ClaudeCode, "claude-opus-5-5"),
+            ("set-pi", HarnessId::Pi, "openai/gpt-6"),
+        ] {
+            assert_eq!(
+                served(title(id, harness, chat_model).await),
+                "anthropic/claude-sonnet-5-5",
+                "{id}"
+            );
+        }
+        assert_eq!(requests.lock().unwrap().len(), 1, "no agy run once set");
+        assert!(!core.title_settings.load_for_page().unwrap().agy_unserved);
         core.shutdown().await;
     }
 
     fn model(id: &str, label: &str) -> Model {
         Model {
+            group_detail: None,
             id: id.into(),
             label: label.into(),
             description: None,
             reasoning_levels: vec![],
             options: vec![],
         }
-    }
-
-    #[test]
-    fn cheapest_prefers_small_tier_then_last() {
-        let models = vec![
-            model("opus-4", "Opus"),
-            model("haiku-3", "Haiku"),
-            model("sonnet-4", "Sonnet"),
-        ];
-        assert_eq!(cheapest_model(&models).as_deref(), Some("haiku-3"));
-        let no_small = vec![model("opus-4", "Opus"), model("sonnet-4", "Sonnet")];
-        assert_eq!(cheapest_model(&no_small).as_deref(), Some("sonnet-4"));
-        assert_eq!(cheapest_model(&[]), None);
-        let with_compact = vec![
-            model(
-                "mvp-lab/gpt-5.4-mini-openai-compact",
-                "GPT 5.4 Mini Compact",
-            ),
-            model("mvp-lab/deepseek-v4-flash-0731", "DeepSeek Flash"),
-            model("mvp-lab/grok-4.6", "Grok"),
-        ];
-        assert_eq!(
-            cheapest_model(&with_compact).as_deref(),
-            Some("mvp-lab/deepseek-v4-flash-0731")
-        );
     }
 
     #[test]

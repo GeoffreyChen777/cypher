@@ -950,6 +950,7 @@ fn a_run_is_live_by_its_status_not_by_what_waits_on_the_owner() {
         request_id: request_id.into(),
         asked_at: 1,
         permission: None,
+        tone: None,
         asked_by: None,
         from_chat_id: None,
         goal: goal.then(|| cypher_proto::GoalAsk {
@@ -2330,6 +2331,7 @@ fn child_chats_hidden_from_root_but_selected_row_works() {
         mode: cypher_proto::SubagentRunMode::Async,
         tool_call_id: None,
         profile: cypher_proto::ChildAgentProfile {
+            read_only: false,
             system_prompt: "You are the planner.".into(),
             tools: vec![],
             model: None,
@@ -2952,6 +2954,7 @@ fn notice_shows_while_live_until_dismissed_and_a_newer_one_shows_again() {
     let mut state = AppState::new();
     let at = Utc::now();
     let notice = |text: &str, at| cypher_proto::SessionNotice {
+        draft: None,
         level: cypher_proto::NoticeLevel::Warning,
         text: text.into(),
         at,

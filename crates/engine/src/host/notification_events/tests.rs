@@ -314,6 +314,7 @@ async fn a_new_question_is_reported_without_a_status_change() {
         request_id: id.into(),
         asked_at: 1,
         permission: None,
+        tone: None,
         asked_by: None,
         from_chat_id: None,
         goal: None,

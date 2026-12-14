@@ -47,6 +47,24 @@ pub mod methods {
     /// Flip a harness's enablement on the target device (Settings → Agents);
     /// replies with the device's fresh `ListHarnesses` catalog.
     pub const SET_HARNESS_ENABLED: &str = "SetHarnessEnabled";
+    /// Settings → Providers → Antigravity (beta) on the target device
+    /// (docs/design/antigravity.md §Q7): `{probe?: bool}` → `AgyStatus`
+    /// (`probe: true` starts agy once to learn the sign-in state; no prompt,
+    /// no quota).
+    pub const GET_ANTIGRAVITY_STATUS: &str = "GetAntigravityStatus";
+    /// `{enabled}` → `AgyStatus`. Off by default; the desktop's Connect
+    /// turns it on and Disconnect off.
+    pub const SET_ANTIGRAVITY_ENABLED: &str = "SetAntigravityEnabled";
+    /// Install Cypher's agy plugin (`agy plugin install`) → `AgyStatus`.
+    pub const CONNECT_ANTIGRAVITY: &str = "ConnectAntigravity";
+    /// Uninstall it (`agy plugin uninstall cypher-antigravity`) → `AgyStatus`.
+    pub const DISCONNECT_ANTIGRAVITY: &str = "DisconnectAntigravity";
+    /// `{method?}`: without a method, `{signInCommand, status}` (the desktop
+    /// opens a terminal running it); with one, ACP `authenticate` through
+    /// the driver (agy opens the browser) → `{status}`.
+    pub const ANTIGRAVITY_SIGN_IN: &str = "AntigravitySignIn";
+    /// ACP `logout` through the driver → `AgyStatus`.
+    pub const ANTIGRAVITY_SIGN_OUT: &str = "AntigravitySignOut";
     pub const LIST_PI_PACKAGES: &str = "ListPiPackages";
     pub const INSTALL_PI: &str = "InstallPi";
     pub const INSTALL_PI_PACKAGE: &str = "InstallPiPackage";
@@ -572,6 +590,12 @@ pub mod methods {
     pub const SPECS: &[MethodSpec] = &[
         MethodSpec::unary(LIST_HARNESSES).forwardable(),
         MethodSpec::unary(SET_HARNESS_ENABLED).forwardable(),
+        MethodSpec::unary(GET_ANTIGRAVITY_STATUS).forwardable(),
+        MethodSpec::unary(SET_ANTIGRAVITY_ENABLED).forwardable(),
+        MethodSpec::unary(CONNECT_ANTIGRAVITY).forwardable(),
+        MethodSpec::unary(DISCONNECT_ANTIGRAVITY).forwardable(),
+        MethodSpec::unary(ANTIGRAVITY_SIGN_IN).forwardable(),
+        MethodSpec::unary(ANTIGRAVITY_SIGN_OUT).forwardable(),
         MethodSpec::unary(LIST_PI_PACKAGES).forwardable(),
         MethodSpec::unary(INSTALL_PI).forwardable(),
         MethodSpec::unary(INSTALL_PI_PACKAGE).forwardable(),
@@ -879,6 +903,12 @@ pub mod methods {
     pub const NOT_CHAT_CONTENT: &[&str] = &[
         LIST_HARNESSES,
         SET_HARNESS_ENABLED,
+        GET_ANTIGRAVITY_STATUS,
+        SET_ANTIGRAVITY_ENABLED,
+        CONNECT_ANTIGRAVITY,
+        DISCONNECT_ANTIGRAVITY,
+        ANTIGRAVITY_SIGN_IN,
+        ANTIGRAVITY_SIGN_OUT,
         LIST_PI_PACKAGES,
         INSTALL_PI,
         INSTALL_PI_PACKAGE,

@@ -40,6 +40,22 @@ pub enum DriverFrame {
         request_id: String,
     },
     Reaped(Value),
+    /// The Antigravity driver (docs/design/antigravity.md §4): agy's sign-in
+    /// state, sent instead of a session when agy wants a sign-in, and as the
+    /// answer to `signIn`/`signOut`. Never carries a credential.
+    Auth {
+        signed_in: bool,
+        methods: Vec<String>,
+    },
+    /// The Antigravity driver: Cypher's agy plugin is `missing` or `stale`
+    /// (`want`: the bundle's version), so no session may start without the
+    /// gate (§Q2).
+    Plugin {
+        state: String,
+        want: Option<String>,
+    },
+    /// The Antigravity driver's answer to `listModels` (§Q5), as sent.
+    AgyModels(Value),
     /// A frame type this harness does not know (logged and ignored: the wire
     /// is forward compatible within a major).
     Unknown(String),
@@ -81,15 +97,27 @@ pub fn decode_frame(value: Value) -> Result<DriverFrame, BadFrame> {
             let wire = value.get("wire");
             let num = |key: &str| wire.and_then(|w| w.get(key)).and_then(Value::as_u64);
             let part = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or("?");
-            DriverFrame::Ready {
-                major: num("major"),
-                minor: num("minor"),
-                versions: format!(
+            // The agy driver names its runtime and sends `agy`/`acp` in
+            // place of `sdk`/`cli` (docs/design/antigravity.md §4).
+            let versions = if value.get("runtime").and_then(Value::as_str) == Some("agy") {
+                format!(
+                    "driver {} agy {} acp {}",
+                    part("driver"),
+                    part("agy"),
+                    value.get("acp").and_then(Value::as_u64).unwrap_or(0)
+                )
+            } else {
+                format!(
                     "driver {} sdk {} cli {}",
                     part("driver"),
                     part("sdk"),
                     part("cli")
-                ),
+                )
+            };
+            DriverFrame::Ready {
+                major: num("major"),
+                minor: num("minor"),
+                versions,
             }
         }
         "event" => {
@@ -122,6 +150,22 @@ pub fn decode_frame(value: Value) -> Result<DriverFrame, BadFrame> {
             request_id: str_field("requestId")?,
         },
         "reaped" => DriverFrame::Reaped(value.get("groups").cloned().unwrap_or(Value::Null)),
+        "auth" => DriverFrame::Auth {
+            signed_in: str_field("state")? == "signedIn",
+            methods: value
+                .get("methods")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+        },
+        "plugin" => DriverFrame::Plugin {
+            state: str_field("state")?,
+            want: value.get("want").and_then(Value::as_str).map(str::to_owned),
+        },
+        "agyModels" => DriverFrame::AgyModels(value),
         _ => DriverFrame::Unknown(kind),
     })
 }

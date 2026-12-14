@@ -323,6 +323,7 @@ async fn what_comes_from_an_encrypted_chat_is_encrypted() {
             cypher_proto::SubagentRunMode::Sync,
             None,
             cypher_proto::ChildAgentProfile {
+                read_only: false,
                 system_prompt: "be brief".into(),
                 tools: vec![],
                 model: None,
@@ -525,6 +526,7 @@ async fn an_encrypted_chats_notification_event_carries_the_stand_in_question() {
         request_id: "goal:g1".into(),
         asked_at: 5,
         permission: None,
+        tone: None,
         asked_by: Some("scout".into()),
         from_chat_id: None,
         goal: Some(cypher_proto::GoalAsk {

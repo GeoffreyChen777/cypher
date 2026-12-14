@@ -37,7 +37,7 @@ final class NotificationNavigationTests: XCTestCase {
         let hostVC = hosted.host
         try await settle("chat pushed") {
             (navigationController(in: hostVC)?.viewControllers.count ?? 0) == 3
-                && navigationController(in: hostVC)?.transitionCoordinator == nil
+                && navigationController(in: hostVC)?.isBetweenScreens == false
         }
         let store = try XCTUnwrap(model.sessionStore(for: XCTUnwrap(model.chat(id: "chat-veil"))))
         try await settle("transcript hydrated") { !store.entries.isEmpty }
@@ -156,7 +156,7 @@ final class NotificationNavigationTests: XCTestCase {
             // at `depth` (a pop followed by a push) is not mistaken for done.
             try await waitUntil(what, line: line) {
                 controller.pendingNavigation == nil && nav.viewControllers.count == depth
-                    && nav.transitionCoordinator == nil
+                    && !nav.isBetweenScreens
             }
         }
         // Cold-start shape: nothing pushed yet.
@@ -196,7 +196,7 @@ final class NotificationNavigationTests: XCTestCase {
         // An input request notification.
         tap("chat-veil", kind: "input")
         try await settle("input open") {
-            controller.pendingNavigation == nil && nav.transitionCoordinator == nil
+            controller.pendingNavigation == nil && !nav.isBetweenScreens
         }
         XCTAssertNil(controller.navigationError)
     }
@@ -250,7 +250,7 @@ extension NotificationNavigationTests {
         let nav = try XCTUnwrap(navigationController(in: hostVC))
         try await settle("the pending tap to open its session") {
             controller.pendingNavigation == nil && nav.viewControllers.count == 2
-                && nav.transitionCoordinator == nil
+                && !nav.isBetweenScreens
         }
     }
 }
@@ -313,7 +313,7 @@ extension NotificationNavigationTests {
         }
         func settled(_ depth: Int) -> Bool {
             controller.pendingNavigation == nil && nav.viewControllers.count == depth
-                && nav.transitionCoordinator == nil
+                && !nav.isBetweenScreens
         }
 
         // The workspace alone: its chat, reported as the one on screen.
@@ -352,7 +352,7 @@ extension NotificationNavigationTests {
         try await settle("the session opens over the workspace") { settled(3) }
         XCTAssertEqual(controller.currentChat, "chat-veil")
         nav.popViewController(animated: false)
-        try await settle("back on the workspace") { nav.viewControllers.count == 2 && nav.transitionCoordinator == nil }
+        try await settle("back on the workspace") { nav.viewControllers.count == 2 && !nav.isBetweenScreens }
         try await settle("the workspace's chat is viewed again") { controller.currentChat == "chat-atlas" }
         XCTAssertNil(controller.navigationError)
     }

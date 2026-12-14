@@ -681,6 +681,11 @@ async fn soft_size_waits_for_a_quiet_quarter_hour() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hard_size_rolls_at_turn_end() {
     let rig = Rig::new().await;
+    // Only this test's own ticks look: an idle chat over the hard cap rolls
+    // at once (`due`), so the host's own loop (woken by the `say`s settling)
+    // looking between `grow` and the queued run would roll the topic before
+    // the turn this test means to hold ever starts.
+    rig.core.bots.hold_topics_host(true);
     let bot = rig.create_bot(false).await;
     rig.say(&bot.chat_id, "the plan for today").await;
     rig.say(&bot.chat_id, "and the next step").await;

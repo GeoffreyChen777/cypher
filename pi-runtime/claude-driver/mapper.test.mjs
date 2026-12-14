@@ -131,11 +131,25 @@ test("usage warnings come as the bridge's do: again past a new 5% step or thresh
   assert.equal(overage[0].event.text, "Claude subscription rate limit reached (seven_day) — requests are now billed to Extra Usage");
 });
 
-test("agent-events-v1: TodoWrite's tool_result is dropped; subagent frames are not the main thread's", () => {
+test("agent-events-v1: TodoWrite's tool_result resolves the live plan row (no output, never its own row); subagent frames are not the main thread's", () => {
   const row = wire.events.find((item) => item.name.startsWith("ToolCall: TodoWrite"));
   const mapper = new Mapper({ mint: () => "a" });
   mapper.map(row.sdk[0]);
-  assert.deepEqual(mapper.map({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_01Todo000000000000000000", content: "ok" }] } }), []);
+  // Before the fix nothing resolved acp-plan: the plan row span after the turn had ended.
+  assert.deepEqual(mapper.map({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_01Todo000000000000000000", content: "ok" }] } }), [
+    { type: "event", event: { type: "toolResult", id: "acp-plan", isError: false } },
+  ]);
+  // A failed update marks it failed; the next good one resolves it again.
+  mapper.map(row.sdk[2]);
+  const failed = mapper.map(row.sdk[3]);
+  assert.deepEqual(failed.map((line) => line.event), [{ type: "toolResult", id: "acp-plan", isError: true }]);
+  mapper.map({ ...row.sdk[2], message: { ...row.sdk[2].message, content: [{ ...row.sdk[2].message.content[0], id: "toolu_again" }] } });
+  assert.deepEqual(mapper.map({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_again", content: "ok" }] } }).map((line) => line.event), [
+    { type: "toolResult", id: "acp-plan", isError: false },
+  ]);
+  // Another tool's result in the same message is its own row.
+  mapper.map({ type: "assistant", message: { id: "m", content: [{ type: "tool_use", id: "toolu_r", name: "Read", input: { file_path: "/a" } }] }, parent_tool_use_id: null });
+  assert.deepEqual(mapper.map({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_r", content: "x" }] } }).map((line) => line.event.id), ["toolu_r"]);
   assert.deepEqual(mapper.map({ ...wire.events[1].sdk[0], parent_tool_use_id: "toolu_x" }), []);
 });
 

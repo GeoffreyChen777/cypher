@@ -11,6 +11,7 @@ use super::*;
 use crate::chat_frames::{decode, encode, frame_type};
 use tokio::sync::Notify;
 
+mod ack_wedge;
 mod recovery;
 mod sealed;
 
@@ -43,11 +44,14 @@ fn failed_or_unrelated_ack_cannot_retire_new_updates_or_advance_cursor() {
     assert!(acknowledge_durable(&shared, &sink, "second", 6).is_err());
     sink.ack_fails.store(true, Ordering::SeqCst);
     assert!(acknowledge_durable(&shared, &sink, "first", 6).is_err());
-    assert_eq!(lock(&shared).cursor, 5);
+    // The room holds it, so the cursor moves; the batch stays queued (and
+    // its outbox row with it) for a retry on a backoff.
+    assert_eq!(lock(&shared).cursor, 6);
     assert_eq!(lock(&shared).pending.len(), 2);
+    assert!(lock(&shared).retry_at.is_some(), "a retry is armed");
     sink.ack_fails.store(false, Ordering::SeqCst);
-    acknowledge_durable(&shared, &sink, "first", 7).unwrap();
-    assert_eq!(lock(&shared).cursor, 5);
+    acknowledge_durable(&shared, &sink, "first", 8).unwrap();
+    assert_eq!(lock(&shared).cursor, 6);
     assert!(lock(&shared).gap_repair);
     assert_eq!(lock(&shared).pending.front().unwrap().batch_id, "second");
     assert_eq!(
@@ -209,7 +213,8 @@ async fn http_persist_failure_blocks_send_and_ack_failure_retries_identical_payl
             .await
             .is_err()
     );
-    assert_eq!(lock(&shared).cursor, 0);
+    // The ACK moved the cursor; the batch waits for its retry.
+    assert_eq!(lock(&shared).cursor, 1);
     assert_eq!(lock(&shared).pending.len(), 1);
     sink.ack_fails.store(false, Ordering::SeqCst);
     http_sync_once(&transport, &shared, &sink, fetcher.as_ref(), &events)
@@ -735,7 +740,7 @@ impl ChatDocSink for RecordingSink {
             None => merge_loro_updates(&[older.to_vec(), newer.to_vec()]),
         }
     }
-    fn acknowledge_outbox(&self, id: &str, cursor: u64) -> Result<(), String> {
+    fn acknowledge_outbox(&self, id: &str, cursor: u64) -> Result<(), AckError> {
         // Clone the hook out so it runs without this sink's lock held.
         let hook = lock(&self.ack_hook).clone();
         if let Some(hook) = hook {

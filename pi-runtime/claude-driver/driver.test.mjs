@@ -138,7 +138,9 @@ test("ready, then start sets the options §3 asks for", async () => {
   await driver.handle({ type: "start", config: { cwd: "/w", model: "claude-haiku-5-5", reasoning: "high", fastMode: false, appendSystemPrompt: "ADDENDUM", mcpServers: { github: { type: "stdio", command: "gh-mcp" } } } });
   const options = sdk.state.options;
   assert.deepEqual(options.tools, ["Read", "Glob", "WebSearch", "WebFetch", "TodoWrite", "Artifact"]);
-  for (const name of ["ArtifactComments", "ArtifactData", "Bash", "Edit", "Write", "Grep", "Agent", "Task"]) assert.ok(options.disallowedTools.includes(name), name);
+  for (const name of ["Bash", "Edit", "Write", "Grep", "Agent", "Task", "mcp__claude-artifacts__db_write", "mcp__claude-artifacts__read_comments", "mcp__claude-artifacts__watch", "mcp__claude-artifacts__declare_capabilities"]) assert.ok(options.disallowedTools.includes(name), name);
+  for (const name of ["ArtifactComments", "ArtifactData"]) assert.ok(options.disallowedTools.includes(name), `${name}: CLI 2.1.346 still offers it signed out`);
+  assert.ok(!options.disallowedTools.includes("mcp__claude-artifacts__publish_files"));
   assert.deepEqual(Object.keys(options.mcpServers).sort(), ["cypher", "github"]);
   assert.deepEqual(options.settingSources, []);
   assert.deepEqual(options.settings, { disableClaudeAiConnectors: true, fastMode: false });
@@ -146,6 +148,7 @@ test("ready, then start sets the options §3 asks for", async () => {
   assert.equal(options.env.ENABLE_CLAUDEAI_MCP_SERVERS, "false");
   assert.equal(options.env.CLAUDE_CODE_ARTIFACT, "1");
   assert.equal(options.env.CLAUDE_CODE_ARTIFACT_DELETE, "1");
+  assert.equal(options.env.CLAUDE_CODE_ENABLE_TASKS, "false", "TodoWrite (the live plan), not the CLI's Task tools");
   assert.equal(options.env.PATH, process.env.PATH, "env is the driver's own plus the switches");
   assert.equal(options.includePartialMessages, true);
   assert.equal(options.systemPrompt.type, "preset");
@@ -157,6 +160,21 @@ test("ready, then start sets the options §3 asks for", async () => {
   assert.equal(options.hooks.PreToolUse.length, 1);
   assert.equal(options.resume, undefined);
   driver.close();
+});
+
+test("the CLI's Task tools stay off even when the driver's own env turns them on", async () => {
+  const before = process.env.CLAUDE_CODE_ENABLE_TASKS;
+  process.env.CLAUDE_CODE_ENABLE_TASKS = "true";
+  try {
+    const { driver, sdk } = harness();
+    driver.ready();
+    await driver.handle({ type: "start", config: { cwd: "/w", model: "claude-haiku-5-5" } });
+    assert.equal(sdk.state.options.env.CLAUDE_CODE_ENABLE_TASKS, "false");
+    driver.close();
+  } finally {
+    if (before === undefined) delete process.env.CLAUDE_CODE_ENABLE_TASKS;
+    else process.env.CLAUDE_CODE_ENABLE_TASKS = before;
+  }
 });
 
 test("a user server named cypher is refused", async () => {

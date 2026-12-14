@@ -80,6 +80,9 @@ pub struct EngineCore {
     /// Reloads Pi discovery + parked sessions after a background Runtime
     /// install (see [`Self::set_pi_runtime`]) — owned so shutdown can end it.
     pi_runtime_reload: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Removes a deleted chat's permission files and Quick-chat rules on this
+    /// host when its row's tombstone arrives ([`pi::forget`]).
+    pi_forget: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Exclusive data-dir lock — held for the engine's lifetime (single-instance).
     _instance_lock: InstanceLock,
 }
@@ -361,6 +364,7 @@ impl EngineCore {
             pi_runtime: Mutex::new(None),
             updater_wake: Mutex::new(None),
             pi_runtime_reload: Mutex::new(None),
+            pi_forget: Mutex::new(None),
             _instance_lock: lock,
         })
     }
@@ -463,13 +467,35 @@ impl EngineCore {
                 });
             }
         }));
+        // Boot recovery ran before the sealer: what it wrote to encrypted
+        // rows without a key was held (`set_sealer` wrote it where a key
+        // opens), and rows it couldn't read were left; finish those now.
+        self.sessions.recover_orphaned_subagents_held();
         // The registry replica flags shipped clients' plain writes over
         // sealed fields as it reads them; seal them again after each change.
+        // A key that opens late (a key sync, a row's key arriving with the
+        // registry) writes what was held for it.
         let workspace = self.workspace.clone();
+        let sessions = self.sessions.clone();
         let mut chats = self.workspace.watch_chats();
+        let mut keys = keyring.watch();
         let task = tokio::spawn(async move {
-            while chats.changed().await.is_ok() {
+            loop {
+                tokio::select! {
+                    changed = chats.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    changed = keys.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                }
                 workspace.reseal_due();
+                workspace.write_held();
+                sessions.recover_orphaned_subagents_held();
             }
         });
         if let Some(previous) = lock(&self.e2e_reseal).replace(task) {
@@ -510,7 +536,9 @@ impl EngineCore {
             async move {
                 tracing::info!("pi runtime replaced; reloading pi discovery and parked sessions");
                 registry.invalidate_discovery(HarnessId::Pi);
-                sessions.recycle_idle_sessions().await;
+                sessions
+                    .recycle_idle_sessions(crate::session::engine::Recycle::AllRuntimes)
+                    .await;
                 // A Runtime with the goal tools arrived: §3.9's carry-over, once.
                 let carry = sessions.clone();
                 if let Ok(carried @ 1..) =
@@ -537,6 +565,14 @@ impl EngineCore {
                 0 => {}
                 carried => tracing::info!(carried, "pi-goal goals carried over as paused"),
             });
+        }
+        // A deleted chat's permission traces go on its host, whichever
+        // device deleted it: the one place every deletion reaches here is
+        // the row's tombstone (pi/forget.rs).
+        if let Some(task) = pi::forget::spawn(self.workspace.clone(), runtime.paths().clone())
+            && let Some(previous) = lock(&self.pi_forget).replace(task)
+        {
+            previous.abort();
         }
         *lock(&self.pi_runtime) = Some(runtime);
     }
@@ -703,6 +739,11 @@ impl EngineCore {
         if let Some(reload) = reload {
             reload.abort();
             let _ = reload.await;
+        }
+        let forget = lock(&self.pi_forget).take();
+        if let Some(forget) = forget {
+            forget.abort();
+            let _ = forget.await;
         }
         let pi_runtime = lock(&self.pi_runtime).take();
         if let Some(runtime) = pi_runtime {

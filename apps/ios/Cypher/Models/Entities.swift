@@ -113,28 +113,33 @@ struct Chat: Identifiable, Hashable {
     /// Claude runtime (a legacy `claude-code` chat is not).
     var isClaudeNative: Bool { runtime == "claude-sdk" }
 
+    /// An Antigravity chat (docs/design/antigravity.md §Q1): its host runs
+    /// it on agy through the Antigravity driver.
+    var isAntigravity: Bool { config?.harness == HarnessCatalog.antigravity }
+
     /// entities.rs `is_controllable`: a chat a runtime of this release
-    /// drives, a Pi chat or a native Claude chat. The phone may send to it,
-    /// steer and stop it, answer its questions, pick its model and effort
-    /// and comment on it; any other (legacy) chat is read-only here.
-    /// protocol/vectors/chat-controls-v1.json `control`.
+    /// drives, a Pi chat, a native Claude chat or an Antigravity chat. The
+    /// phone may send to it, steer and stop it, answer its questions, pick
+    /// its model and effort and comment on it; any other (legacy) chat is
+    /// read-only here. protocol/vectors/chat-controls-v1.json `control`.
     var isControllable: Bool {
         switch config?.harness {
-        case "pi": return true
+        case "pi", HarnessCatalog.antigravity: return true
         case "claude-code": return isClaudeNative
         default: return false
         }
     }
 
     /// entities.rs `is_forkable`: a chat its host can fork or restart from a
-    /// message, a Pi chat or a native Claude chat (its host forks the CC
-    /// session). Same vector, `fork`.
+    /// message, a Pi chat, a native Claude chat (its host forks the CC
+    /// session) or an Antigravity chat (agy's `session/fork`, or a fresh agy
+    /// session with a brief). Same vector, `fork`.
     var isForkable: Bool { isControllable }
 
     /// entities.rs `is_compactable`: a chat whose composer offers Compact
     /// (the context ring's button, which sends `/compact`), a Pi chat or a
     /// native Claude chat, whose `/compact` is Claude Code's own. Same
-    /// vector, `compact`.
+    /// vector, `compact`. An Antigravity chat's `/compact` is agy's own.
     var isCompactable: Bool { isControllable }
 
     /// entities.rs `is_bot`: any workspace marker.
@@ -162,11 +167,24 @@ struct Chat: Identifiable, Hashable {
     /// host's `…/cypher-scratch/<chat id>` folder. The folder shape IS the
     /// identity — there is no flag on the row.
     var isScratch: Bool {
-        guard spaceId == nil, var path = cwd else { return false }
-        while path.hasSuffix("/") { path.removeLast() }
+        guard spaceId == nil, let cwd else { return false }
+        return Self.scratchChatId(cwd) == id
+    }
+
+    /// The chat id a scratch folder was minted for, when `path` has the
+    /// shape `…/cypher-scratch/<chat id>`; nil otherwise. The same rule on
+    /// every side (proto scratch.rs `scratch_chat_id`, the policy's
+    /// scratch.ts): protocol/vectors/scratch-folder-v1.json.
+    static func scratchChatId(_ path: String) -> String? {
+        var path = path
+        while path.hasSuffix("/") || path.hasSuffix("\\") { path.removeLast() }
         let parts = path.split(separator: "/", omittingEmptySubsequences: false)
-        return parts.count >= 2 && parts[parts.count - 1] == Substring(id)
-            && parts[parts.count - 2] == "cypher-scratch"
+        guard parts.count >= 3, parts[parts.count - 2] == "cypher-scratch" else { return nil }
+        let id = parts[parts.count - 1]
+        guard !id.isEmpty, id.count <= 64,
+            id.unicodeScalars.allSatisfy({ $0.isASCII && (CharacterSet.alphanumerics.contains($0) || $0 == "-") })
+        else { return nil }
+        return String(id)
     }
 
     var displayTitle: String {
@@ -267,6 +285,10 @@ struct SessionAsk: Hashable {
     var askedAt: Int64
     /// What a permission prompt asks to do; nil for a question.
     var permission: String? = nil
+    /// A permission prompt's tone (entities.rs `SessionAsk::tone`, the card
+    /// header's rule): `neutral` or `warning`; nil for a question, and from
+    /// an engine before it.
+    var tone: String? = nil
     /// The subagent that asked, when the question was forwarded from one.
     var askedBy: String? = nil
     /// The child chat the question was asked in, when this row mirrors it.
@@ -284,18 +306,20 @@ struct SessionAsk: Hashable {
         self.requestId = requestId
         askedAt = object["askedAt"]?.int64Value ?? 0
         permission = object["permission"]?.stringValue
+        tone = object["tone"]?.stringValue
         askedBy = object["askedBy"]?.stringValue
         fromChatId = object["fromChatId"]?.stringValue
         goal = GoalAsk(object["goal"])
     }
 
     init(
-        requestId: String, askedAt: Int64, permission: String? = nil, askedBy: String? = nil,
-        fromChatId: String? = nil, goal: GoalAsk? = nil
+        requestId: String, askedAt: Int64, permission: String? = nil, tone: String? = nil,
+        askedBy: String? = nil, fromChatId: String? = nil, goal: GoalAsk? = nil
     ) {
         self.requestId = requestId
         self.askedAt = askedAt
         self.permission = permission
+        self.tone = tone
         self.askedBy = askedBy
         self.fromChatId = fromChatId
         self.goal = goal
@@ -479,6 +503,10 @@ struct PermissionPrompt: Hashable, Codable {
     enum CodingKeys: String, CodingKey {
         case kind, toolCallId, card
     }
+
+    /// The kinds proto `PermissionPromptKind` has; a host sends only these
+    /// (the vectors are held to it in AntigravityTests).
+    static let kinds: Set<String> = ["escalate", "access", "network", "tool"]
 }
 
 extension PermissionPrompt {
@@ -531,6 +559,9 @@ struct RenderToolCall: Hashable, @unchecked Sendable {
     var tag: String
     /// Loose payload — only render-relevant fields survive in the doc.
     var fields: [String: AnyHashable]
+    /// What an `unknown` or `mcp` call kept of its input (the tool
+    /// catalogue's `keep` column; ToolKeptInput.swift).
+    var input: [String: KeptValue] = [:]
     var subagent: SubagentCallMetadata? = nil
     var progress: String? = nil
     /// How permission control treated the call (the part's `permission`).
@@ -883,6 +914,15 @@ struct RunProgress: Hashable {
 struct AnsweredModel: Hashable {
     var model: String
     var requested: String?
+    /// The model's display name, recorded beside its id when the host's
+    /// catalogue names it (agent.rs `AnsweredModel::label`, round 7 A12).
+    var label: String? = nil
+
+    /// What the message strip names it by: the display name, else the id.
+    var shown: String {
+        let trimmed = label?.trimmingCharacters(in: .whitespaces) ?? ""
+        return trimmed.isEmpty ? model : trimmed
+    }
 
     /// A different model answered than the one requested. Spellings of the
     /// same model don't count (agent.rs `substituted`).

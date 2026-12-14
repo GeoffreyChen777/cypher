@@ -13,13 +13,13 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve as resolvePath } from "node:path";
 import { AuditLog } from "./audit.ts";
 import type { AuditRecord } from "./audit.ts";
-import { appendCommandRule, appendRule, approvalMode as approvalModeFor, CONFIG_FILE, editUserConfig, loadConfig, ownFolders, readUserConfig, resolveLevel } from "./config.ts";
+import { ACCESS_CAPS, ACCESS_ENV, accessName, appendCommandRule, appendRule, approvalMode as approvalModeFor, capAccess, capLevel, CONFIG_FILE, editUserConfig, loadConfig, ownFolders, readUserConfig, resolveLevel } from "./config.ts";
 import { CREATED_ENTRY, CreatedStore, creationsOf } from "./created.ts";
 import type { CreationFacts, CreationPlan } from "./created.ts";
 import type { CatalogueFacts } from "./catalogue.ts";
 import { genericDestroyer, targetsOf } from "./catalogue.ts";
 import { readTool, remoteEffect } from "./tools.ts";
-import { entryCovers, Ledger, ledgerFile, ledgerKind, OTHER_TASK_FLOOR, taintFile, taskRelation } from "./ledger.ts";
+import { entryCovers, entryGone, Ledger, ledgerFile, ledgerKind, OTHER_TASK_FLOOR, taintFile, taskRelation } from "./ledger.ts";
 import type { LedgerEntity, LedgerEntry } from "./ledger.ts";
 import { Denials, denialsFile, forRecord } from "./denials.ts";
 import type { ActionClass, DenialRecord, DenialScope } from "./denials.ts";
@@ -34,23 +34,26 @@ import type { RuntimeOperand } from "./flow.ts";
 import type { EffectClass } from "./effects.ts";
 import type { LifecycleFacts } from "./lifecycle.ts";
 import type { PullRequestFact } from "./entities.ts";
-import type { Capability, LevelName, PermissionsConfig } from "./config.ts";
+import type { AccessName, Capability, LevelName, PermissionsConfig } from "./config.ts";
 import {
   anchorDirectories,
   dropExceptions,
   expandAbsolute,
-  findRipgrep,
+  FIRST_INDEX_WAIT_MS,
   HomeIndexCache,
   listMatching,
+  ripgrepFor,
   ripgrepGlobs,
   splitPatterns,
 } from "./discover.ts";
+import type { RipgrepFetch } from "./discover.ts";
 import { globBase, hasGlob } from "./glob.ts";
 import { GRANT_ENTRY, GrantStore, newGrant, REVOKE_ENTRY, ROOT_ENTRY, SEED_ENV, seedGrants } from "./grants.ts";
 import type { Grant, GrantScope } from "./grants.ts";
 import { listWords } from "./lexicon.ts";
 import { checkDataConsent, checkExplicit, CONDITION_WORDS, consentText, describeAttribute, describeTarget, KEEP_WORDS, lineTargets, mentions, ownSpeech, ownText, QUESTION, repoName, scanConsents, scanDataConsent, targetOf } from "./explicit.ts";
 import { permissionCard, toolCardRow, toolTargets, urlHosts } from "./card.ts";
+import { isScratchFolder } from "./scratch.ts";
 import type { CardFacts, CardTarget, PermissionCard } from "./card.ts";
 import type { ExplicitClaim, ExplicitFacts, ExplicitResult, LineTargets, OwnerWords, Target, TargetFacts } from "./explicit.ts";
 import { answeredByConsent, conversationContext, judgePrompt, JUDGE_SYSTEM_PROMPT, parseVerdict } from "./judge.ts";
@@ -64,8 +67,9 @@ import type { ChatHost, HostEntry, RequestHost, UiLike } from "./host.ts";
 import type { Classification } from "./paths.ts";
 import { decide, describe } from "./policy.ts";
 import type { Verdict } from "./policy.ts";
-import { compilePolicy, landstripStatus, splitSelf, startFilterProxy, tempDirs } from "./sandbox.ts";
+import { compilePolicy, DEVICES, landstripStatus, splitSelf, startFilterProxy, tempDirs } from "./sandbox.ts";
 import type { CompiledPolicy, ConcretePaths, FilterProxy, LandstripStatus } from "./sandbox.ts";
+import { FIX_LEAD, RECHECK } from "./sandbox-host.ts";
 import { benignEnv, systemLocation, quietSsh, categoryPattern, describePattern, fileSha256, filterInputs, isInert, patternError, patternMatches, resolveProgram, ruleCannotVouch, unwrap } from "./commands.ts";
 import type { CommandRule } from "./commands.ts";
 import { categoryOf, issuerOf, onlyReaches, usesKey } from "./risk.ts";
@@ -210,6 +214,9 @@ const ONCE = "Once";
 /** The prefix of the option that keeps a rule for this project. */
 const ALWAYS_IN = "Always in ";
 
+/** What "Always in …" names when the project is a quick chat's scratch folder (scratch.ts): the chat, not its id. */
+export const THIS_CHAT = "this chat";
+
 /** Dangerous work: until the user's next message. */
 const TASK = "Allow for this task";
 
@@ -231,6 +238,10 @@ const UNANSWERED = "Not run: the owner closed the permission prompt without answ
 
 /** A reviewing model that failed to sign in (an expired session, a missing key). */
 const AUTH_FAILURE = /authenticat|unauthori[sz]ed|\b401\b|\b403\b|expired|log ?in|sign ?in|credential|api key|forbidden/i;
+/** A failure of the account rather than the request (the card's "auth" cause; it does not pause review like a sign-in). */
+const QUOTA_FAILURE = /\b402\b|\b429\b|quota|rate.?limit|billing|insufficient (credit|balance|funds)/i;
+/** A failure that means no reviewing model is set up at all (no provider, no model, no key): not an error of one. */
+const NO_MODEL_FAILURE = /no (reviewing |title |helper )?model|no provider|not configured|no api key|model not found|unknown model|no models? (is |are )?(available|configured)/i;
 
 /** The variable each command the agent runs carries (`ownsProcesses`). */
 export const PROCESS_MARKER = "CYPHER_AGENT_CHAT";
@@ -238,12 +249,35 @@ export const PROCESS_MARKER = "CYPHER_AGENT_CHAT";
 /** How long an approval lasts: a grant's scope, or a rule for this project, or an existing grant or rule. */
 export type Scope = GrantScope | "project" | "rule";
 
+/**
+ * The reviewing model's health file (`<agentDir>/cypher-permissions/judge-health.json`): a pause after failures,
+ * and the last time no reviewing model decided (`lastFailure`, cleared by the next answer). The engine reads
+ * `lastFailure.says` for Settings → Permissions (crates/engine/src/pi/permissions.rs `reviewer_problem`).
+ */
+interface ReviewHealth {
+  pausedUntil?: number;
+  reason?: string;
+  timeouts?: number;
+  lastFailure?: { at: string; cause: NonNullable<Review["cause"]>; says: string };
+}
+
+/** What Settings says when the last review found no working reviewing model, by cause (fixes 2026-12, item 3). */
+export const REVIEW_FAILURE_SAYS: Readonly<Record<NonNullable<Review["cause"]>, string>> = {
+  none: "No working reviewing model: requests the reviewing model would decide go to you. Choose one under Reviewing model.",
+  auth: "The reviewing model couldn't sign in or is out of quota, so requests go to you. Sign in again or choose another model.",
+  timeout: "The reviewing model didn't answer in time, so requests went to you.",
+  error: "The reviewing model failed with an error, so requests went to you.",
+  unreadable: "The reviewing model's answers couldn't be read, so requests went to you.",
+};
+
 /** How a review went: the decision, whether an approval keeps nothing, and the model's answer for the audit. */
 interface Review {
   decision: "approve" | "ask-user";
   once: boolean;
   reason: string;
   state: "approved" | "asked" | "unavailable" | "paused";
+  /** Why no reviewing model decided, for `unavailable` (card.ts `REVIEW_REASONS`, fixes 2026-12 item 3). */
+  cause?: "none" | "auth" | "timeout" | "error" | "unreadable";
   audit?: Pick<AuditRecord, "judgeVerdict">;
   /** What the model quoted and named, for a danger (explicit.ts checks it). */
   claim?: ExplicitClaim;
@@ -637,7 +671,17 @@ export interface PermissionsInit {
   taskId?: string;
   /** The chat's live level file (level.ts); by default the one the engine writes for `chatId`. */
   levelFile?: string;
+  /** A read-only subagent's access (config.ts `ACCESS_CAPS`); by default `CYPHER_SUBAGENT_ACCESS`, as the engine passes it. */
+  access?: AccessName;
+  /**
+   * How ripgrep is fetched when neither the agent dir nor PATH has one (discover.ts `ripgrepFor`): the hosts
+   * pass Pi's own (`piRipgrepFetch`), started at once and waited for before the first index. Tests pass none.
+   */
+  fetchRipgrep?: RipgrepFetch;
 }
+
+/** How long the sensitive-file discovery waits for a ripgrep fetch before it walks without one. */
+const RIPGREP_FETCH_WAIT_MS = 20_000;
 
 /**
  * Every way a request can be allowed (round 6, W1). Each goes through `Permissions.gate` before it allows:
@@ -746,6 +790,8 @@ export class Permissions {
   /** A command prefix from the settings runs before every command (it may export variables). */
   shellPrefix = false;
   private readonly levelEnv: string | undefined;
+  /** A read-only subagent's access: every level tightened, the level capped (config.ts `ACCESS_CAPS`). */
+  readonly access: AccessName | undefined;
   /**
    * The owner's own words (explicit.ts): what a person typed in this chat,
    * and the instruction a plan carries out. The only text a danger may run
@@ -781,10 +827,11 @@ export class Permissions {
    * working directory.
    */
   project = "";
-  private readonly scratchDirs: readonly string[];
+  private scratchDirs: readonly string[];
   /** The user's file as last read, to notice another process's edits. */
   private configStamp = "";
   private readonly homeIndex: HomeIndexCache;
+  private readonly fetchRipgrep: RipgrepFetch | undefined;
   private approvalQueue: Promise<unknown> = Promise.resolve();
   /** Approvals of in-flight calls the Runtime patch hooks consult (apply_patch). */
   readonly inflight = new Map<string, Approved>();
@@ -800,6 +847,7 @@ export class Permissions {
     this.chatId = init.chatId;
     this.home = init.home ?? homedir();
     this.levelEnv = init.levelEnv;
+    this.access = init.access ?? accessName(process.env[ACCESS_ENV]);
     this.levelPath = init.levelFile ?? levelFile(init.agentDir, init.chatId);
     this.ownerWords = init.ownerWords;
     this.cwd = init.cwd;
@@ -812,6 +860,9 @@ export class Permissions {
     this.denials = new Denials(denialsFile(init.agentDir, init.chatId), init.chatId);
     this.status = init.landstrip ?? landstripStatus();
     this.homeIndex = new HomeIndexCache(join(init.agentDir, "cypher-permissions", "home-index.json"), this.home);
+    this.fetchRipgrep = init.fetchRipgrep;
+    // Started now, so it is usually there by the first sandboxed command (`concretePaths` waits for it).
+    if (this.fetchRipgrep && this.status.available) void ripgrepFor(this.agentDir, this.fetchRipgrep, 0);
     this.reload(init.cwd, []);
   }
 
@@ -850,6 +901,7 @@ export class Permissions {
       }
     }
     if (confirmed) next = confirmed;
+    next = capLevel(next, this.access);
     // The engine says otherwise than the file (forged, or written a moment before the engine held the run to
     // it): asked again at the next decision, not taken from the file.
     if (confirmed !== written) this.levelSeen = "";
@@ -864,6 +916,27 @@ export class Permissions {
 
   get roots(): readonly string[] {
     return this.paths.roots;
+  }
+
+  /**
+   * More scratch space (writable like the workspace, `PermissionsInit.scratch`) learned after the
+   * start: a runtime's own working folder it names later, e.g. an Antigravity conversation's
+   * artifact folder (agy-driver/driver.ts `artifactDir`). Canonical where it exists (or its parent).
+   */
+  addScratch(dir: string): void {
+    let canonical = resolvePath(dir);
+    try {
+      canonical = realpathSync.native(canonical);
+    } catch {
+      try {
+        canonical = join(realpathSync.native(dirname(canonical)), basename(canonical));
+      } catch {
+        // Neither exists yet: kept as given (a later realpath that differs falls to the owner).
+      }
+    }
+    if (this.scratchDirs.includes(canonical)) return;
+    this.scratchDirs = [...this.scratchDirs, canonical];
+    if (this.paths) this.loadConfigFor([...this.paths.roots]);
   }
 
   /** Re-read the configuration and the session's grants and roots. */
@@ -898,9 +971,9 @@ export class Permissions {
   private loadConfigFor(roots: string[]): void {
     this.configStamp = this.readStamp();
     const loaded = loadConfig(this.agentDir, roots);
-    this.config = loaded.config;
+    this.config = capAccess(loaded.config, this.access);
     this.warnings = loaded.warnings;
-    this.level = this.liveLevel ?? resolveLevel(this.levelEnv, this.config);
+    this.level = capLevel(this.liveLevel ?? resolveLevel(this.levelEnv, this.config), this.access);
     this.paths = new PathContext({
       roots,
       sensitive: this.config.sensitive,
@@ -980,7 +1053,22 @@ export class Permissions {
    */
   private fileGrant(capability: Capability, path: string): Grant | undefined {
     if (!this.systemWrite(capability, path)) return this.grants.findForFile(capability, path);
+    return this.ownerSystemGrant(path);
+  }
+
+  /** The owner's own grant for writing exactly this file of the permission system (request_permission's card). */
+  private ownerSystemGrant(path: string): Grant | undefined {
     return this.grants.all().find((grant) => grant.pattern === undefined && grant.capability === "write" && grant.approvedBy === "user" && grant.paths.includes(path));
+  }
+
+  /**
+   * The permission-system file this write would hold on the floor: none when the owner themself just
+   * granted writing exactly that file (fixes 2026-12, item 1: the floor asks the owner, and the owner
+   * already answered; a folder, a rule or the reviewing model never stands in for that answer).
+   */
+  private systemFloorPath(capability: Capability, path: string): string | undefined {
+    if (!this.systemWrite(capability, path)) return undefined;
+    return this.ownerSystemGrant(path) ? undefined : path;
   }
 
   /**
@@ -1016,9 +1104,18 @@ export class Permissions {
     return next;
   }
 
-  /** What "Always in …" names: the project's folder. */
+  /**
+   * What "Always in …" names: the project's folder, or "this chat" when the project is a quick chat's
+   * scratch folder (`…/cypher-scratch/<chat id>`, scratch.ts), whose own name is only the chat's id. The
+   * rule it keeps is the same either way: scope `project`, kept for that folder.
+   */
   get projectName(): string {
-    return basename(this.project) || this.project;
+    return this.projectIsChat ? THIS_CHAT : basename(this.project) || this.project;
+  }
+
+  /** Whether the project is a quick chat's scratch folder (scratch.ts): the card names it "this chat". */
+  get projectIsChat(): boolean {
+    return isScratchFolder(this.project);
   }
 
   /**
@@ -1040,7 +1137,7 @@ export class Permissions {
       const canonical = classification.path;
       const verdict = this.verdict(request.capability, classification);
       // Every allow below consults the owner's denials and the floor first (round 6, W1, `gate`): held, it is reviewed.
-      const held = verdict.kind === "deny" ? undefined : await this.gate(verdict.kind === "allow" ? "file:policy" : this.fileGrant(request.capability, canonical) ? "file:grant" : "file:rule", this.fileClass(call.tool, request.capability, [canonical], request.op), { permissionSystemPath: request.capability === "write" && this.paths.isPermissionSystem(canonical) !== undefined ? canonical : undefined });
+      const held = verdict.kind === "deny" ? undefined : await this.gate(verdict.kind === "allow" ? "file:policy" : this.fileGrant(request.capability, canonical) ? "file:grant" : "file:rule", this.fileClass(call.tool, request.capability, [canonical], request.op), { permissionSystemPath: this.systemFloorPath(request.capability, canonical) });
       if (verdict.kind === "allow" && !held) continue;
       if (verdict.kind === "deny") {
         this.audit.write({ tool: call.tool, capability: request.capability, zone: classification.zone, guard: classification.guard, paths: [canonical], decision: "deny", decidedBy: "policy", reason: verdict.reason });
@@ -1209,7 +1306,7 @@ export class Permissions {
     return `Automatic review is paused until ${until}: ${health.reason ?? "the reviewing model kept failing"}.`;
   }
 
-  private readHealth(): { pausedUntil?: number; reason?: string; timeouts?: number } {
+  private readHealth(): ReviewHealth {
     try {
       return JSON.parse(readFileSync(this.healthPath, "utf8"));
     } catch {
@@ -1217,7 +1314,7 @@ export class Permissions {
     }
   }
 
-  private writeHealth(health: { pausedUntil?: number; reason?: string; timeouts?: number }): void {
+  private writeHealth(health: ReviewHealth): void {
     try {
       mkdirSync(dirname(this.healthPath), { recursive: true });
       writeFileSync(this.healthPath, JSON.stringify(health), { mode: 0o600 });
@@ -1233,7 +1330,8 @@ export class Permissions {
    */
   private noteReview(result: "ok" | "timeout" | "auth" | "error", why?: string): void {
     if (result === "ok") {
-      if (this.readHealth().timeouts || this.readHealth().pausedUntil) this.writeHealth({});
+      const health = this.readHealth();
+      if (health.timeouts || health.pausedUntil || health.lastFailure) this.writeHealth({});
       return;
     }
     if (result === "auth") {
@@ -1258,7 +1356,20 @@ export class Permissions {
     request: Omit<JudgeRequest, "level" | "workspaceRoots" | "userMessages" | "recentToolCalls">,
     ctx: RequestContext,
   ): Promise<Review> {
-    if (!ctx.complete) return { decision: "ask-user", once: false, reason: "No reviewing model is available here.", state: "unavailable" };
+    const review = await this.reviewOnce(request, ctx);
+    // No reviewing model decided: kept with the health file for Settings → Permissions (fixes 2026-12, item 3).
+    if (review.state === "unavailable" && review.cause && !ctx.signal?.aborted) {
+      const health = this.readHealth();
+      this.writeHealth({ ...health, lastFailure: { at: new Date().toISOString(), cause: review.cause, says: REVIEW_FAILURE_SAYS[review.cause] } });
+    }
+    return review;
+  }
+
+  private async reviewOnce(
+    request: Omit<JudgeRequest, "level" | "workspaceRoots" | "userMessages" | "recentToolCalls">,
+    ctx: RequestContext,
+  ): Promise<Review> {
+    if (!ctx.complete) return { decision: "ask-user", once: false, reason: "No reviewing model is available here.", state: "unavailable", cause: "none" };
     const paused = this.judgePaused();
     if (paused) return { decision: "ask-user", once: false, reason: paused, state: "paused" };
     const { userMessages, recentToolCalls } = conversationContext(ctx.branch());
@@ -1288,22 +1399,23 @@ export class Permissions {
         ctx.signal?.removeEventListener("abort", onAbort);
       }
       verdict = text === undefined ? undefined : parseVerdict(text);
-      if ((verdict && verdict.kind !== "unreadable") || ctx.signal?.aborted || (failure && AUTH_FAILURE.test(failure))) break;
+      // No retry for a model that cannot sign in, or one that is not there at all (asking again changes nothing).
+      if ((verdict && verdict.kind !== "unreadable") || ctx.signal?.aborted || (failure && (AUTH_FAILURE.test(failure) || NO_MODEL_FAILURE.test(failure)))) break;
     }
     if (text === undefined) {
       if (timedOut) {
         this.noteReview("timeout");
-        return { decision: "ask-user", once: false, reason: `The reviewing model did not answer within ${Math.round(this.config.judge.timeoutMs / 1000)} seconds, twice.`, state: "unavailable" };
+        return { decision: "ask-user", once: false, reason: `The reviewing model did not answer within ${Math.round(this.config.judge.timeoutMs / 1000)} seconds, twice.`, state: "unavailable", cause: "timeout" };
       }
       const short = failure && failure.length > 200 ? `${failure.slice(0, 200)}…` : failure;
       if (failure && AUTH_FAILURE.test(failure)) this.noteReview("auth", short);
       const why = short ? `: ${short}` : ".";
-      return { decision: "ask-user", once: false, reason: `The reviewing model failed${why}`, state: "unavailable" };
+      return { decision: "ask-user", once: false, reason: `The reviewing model failed${why}`, state: "unavailable", cause: failure && (AUTH_FAILURE.test(failure) || QUOTA_FAILURE.test(failure)) ? "auth" : failure && NO_MODEL_FAILURE.test(failure) ? "none" : "error" };
     }
     this.noteReview("ok");
     verdict ??= parseVerdict(text);
     // No readable verdict, twice: no judge decided.
-    if (verdict.kind === "unreadable") return { decision: "ask-user", once: false, reason: `${verdict.reason} (twice)`, state: "unavailable", audit: { judgeVerdict: "unreadable" } };
+    if (verdict.kind === "unreadable") return { decision: "ask-user", once: false, reason: `${verdict.reason} (twice)`, state: "unavailable", cause: "unreadable", audit: { judgeVerdict: "unreadable" } };
     // An ask with no concern from the closed list runs once: caution without a concrete concern is no reason to interrupt the owner.
     if (verdict.kind === "ask-user" && verdict.concern === undefined) {
       return {
@@ -1450,7 +1562,7 @@ export class Permissions {
       const verdict = this.answered(reviewed, evidence);
       base.judge = verdict.state;
       Object.assign(base, verdict.audit);
-      reviewedCard = { state: verdict.state, ...(verdict.concern ? { concern: verdict.concern } : {}), note: verdict.reason };
+      reviewedCard = { state: verdict.state, ...(verdict.concern ? { concern: verdict.concern } : {}), ...(verdict.cause ? { cause: verdict.cause } : {}), note: verdict.reason };
       if (verdict.decision === "approve") {
         // Remembered for the chat, so the same access is not reviewed again; a secret, a danger, the installed app's data, or an approval of this call alone, only once.
         // Held for review (another chat's work, a deferred lift; `gate`): once, as the bash path runs it.
@@ -1558,7 +1670,8 @@ export class Permissions {
     } catch {
       isDir = undefined;
     }
-    return { kind: "path", value, ...(written !== undefined && written !== value ? { written } : {}), action, ...(isDir !== undefined ? { isDir } : {}), ...(mark ? { mark } : {}) };
+    const place = this.paths.inWorkspace(canonical) ? { place: "project" } : {};
+    return { kind: "path", value, ...(written !== undefined && written !== value ? { written } : {}), action, ...(isDir !== undefined ? { isDir } : {}), ...(mark ? { mark } : {}), ...place };
   }
 
   /** A file, domain or tool request's card (`elevate`): its facts, then card.ts's wording. */
@@ -1571,6 +1684,7 @@ export class Permissions {
       // The owner's words as they have written them by now (the card quotes them).
       await this.refreshOwnerWords();
       const facts: CardFacts = { kind: at.kind, tool: request.tool, dangerous: at.tier === "danger" };
+      if (ctx.requester) facts.requester = ctx.requester;
       if (at.floor) facts.floor = { id: at.floor.id, detail: at.floor.detail };
       if (at.review) facts.review = at.review;
       if (request.justification?.trim()) facts.purpose = request.justification;
@@ -1579,6 +1693,7 @@ export class Permissions {
         if (request.command) {
           facts.command = request.command;
           facts.commands = this.commandTexts(request.command, ctx.cwd);
+          facts.cwd = displayPath(ctx.cwd, this.home);
         }
         const host = targetOf({ kind: "host", name: request.domain! } as never, "reach", undefined);
         facts.targets = [{ kind: "host", value: request.domain!, action: "reach", mark: "outside-host" }];
@@ -1602,12 +1717,16 @@ export class Permissions {
           ...(item.guard ? { guard: item.guard } : {}),
           ...(item.match ? { match: item.match } : {}),
           ...(targets[index].isDir !== undefined ? { isDir: targets[index].isDir } : {}),
+          // Whether the path is there yet (pathCardTarget's stat found it): a write to a missing path creates it.
+          exists: targets[index].isDir !== undefined,
+          ...(targets[index].place ? { place: targets[index].place } : {}),
         }));
         facts.targets = targets;
         if (request.diff) facts.diff = request.diff;
         facts.owner = this.ownerCardFacts({ targets: request.classifications.map((item) => targetOf({ kind: "path", name: item.path } as never, action, undefined)) }, ctx);
         facts.lasting = this.keptOption(at.options, targets.map((target) => target.value));
       }
+      if (this.projectIsChat) facts.projectIsChat = true;
       return cardOf(facts);
     } catch {
       return undefined;
@@ -1625,7 +1744,8 @@ export class Permissions {
   ): Promise<PermissionCard | undefined> {
     try {
       await this.refreshOwnerWords();
-      const facts: CardFacts = { kind: "escalate", tool: "bash", command, dangerous: line.tier === "danger" };
+      const facts: CardFacts = { kind: "escalate", tool: "bash", command, cwd: displayPath(cwd, this.home), dangerous: line.tier === "danger" };
+      if (ctx.requester) facts.requester = ctx.requester;
       const commands = this.commandTexts(command, cwd);
       if (commands) facts.commands = commands;
       if (line.kind) facts.finding = { kind: homeRelative(line.kind, this.home), ...(line.category ? { category: line.category } : {}) };
@@ -1681,7 +1801,11 @@ export class Permissions {
       // Whether what it destroys can be undone (grades.ts): said only when the grades say.
       const destroying = known.filter((target) => DESTROYING_ACTIONS.test(target.action));
       if (destroying.length) facts.undoable = !gradesOf(destroying, read?.attributes ?? []).some((grade) => grade.reversible === "irreversible");
+      // The grade of what the line does (push-default, force-push, release …): the card's action row reads it.
+      const grades = known.length ? gradesOf(known, read?.attributes ?? []).map((grade) => grade.action) : [];
+      if (grades.length) facts.grades = grades;
       facts.owner = this.ownerCardFacts(read, ctx);
+      if (this.projectIsChat) facts.projectIsChat = true;
       return cardOf(facts);
     } catch {
       return undefined;
@@ -2248,6 +2372,26 @@ export class Permissions {
     if (!this.systemProgram(item.words[0], item.cwd)) return false;
     if (basename(item.words[0]) === "git" && !this.gitRepositoryTrusted(item.words, item.cwd)) return false;
     return true;
+  }
+
+  /**
+   * Whether a command writes a file nobody approved: a redirection (`>`, `>>`, `&>`) into anything
+   * but a device, unless an explicit grant covers that file. An inspection only reads, so one that
+   * writes is not one: it may not leave the sandbox on its own, escalated or not, however writable the
+   * sandbox says the file is. Outside, it writes wherever the path leads with nobody asked (audit A1);
+   * so it asks instead. The owner's approval of the whole line (requestEscalation) still runs it.
+   */
+  private writesFiles(item: LineCommand): boolean {
+    return item.writes.some((path) => !this.writeExplicitlyAllowed(path, item.cwd));
+  }
+
+  /** A write an inspection may make outside: a device every command writes, or a file an explicit grant covers. */
+  private writeExplicitlyAllowed(path: string, cwd: string | undefined): boolean {
+    if (path === UNKNOWN) return false;
+    if (cwd === undefined && !isAbsolute(path)) return false;
+    const canonical = this.classify(path, cwd).path;
+    if (DEVICES.includes(canonical) || DEVICES.some((device) => device === "/dev/fd" && canonical.startsWith("/dev/fd/"))) return true;
+    return this.fileGrant("write", canonical) !== undefined;
   }
 
   /** An allow rule vouches for a command: it matches, applies here, may see its variables, and its program is the one approved. */
@@ -3218,11 +3362,13 @@ export class Permissions {
       if (allow) {
         used.push(allow);
         needed = true;
-      } else if (!lineDanger && this.inspection(item, assessment)) {
+      } else if (!lineDanger && this.inspection(item, assessment) && !this.writesFiles(item)) {
         inspected = true;
         needed ||= assessment.outside === true;
       } else outside = false;
     }
+    // A read-only subagent: a command rule does not take a command out of the sandbox (inspections still may).
+    if (this.access && !ACCESS_CAPS[this.access].outsideByRule && used.length > 0) outside = false;
     // Inspections the sandbox runs as well stay in it: nothing to leave for.
     if (outside && needed) return { kind: "outside", rules: used, inspected, tier: line.tier, why: line.kind };
     return { kind: "sandbox", tier: line.tier, why: line.kind };
@@ -3254,7 +3400,9 @@ export class Permissions {
     const audit: AuditRecord = { tool: "bash", command, capability: "escalate", decision: "deny", decidedBy: "policy", tier: line.tier, kind: line.kind };
     const finish = (record: Partial<AuditRecord>) => this.audit.write({ ...audit, latencyMs: Date.now() - started, ...record } as AuditRecord);
     if (mode === "deny") {
-      const reason = "Permission denied: running commands outside the sandbox is set to always deny.";
+      const reason = this.access
+        ? `Permission denied: this command may not run outside the sandbox — ${ACCESS_CAPS[this.access].reason}.`
+        : "Permission denied: running commands outside the sandbox is set to always deny.";
       finish({ reason });
       return { ok: false, reason };
     }
@@ -3446,7 +3594,7 @@ export class Permissions {
         }
         review = verdict.reason;
         audit.reviewer = review;
-        reviewedCard = { state: verdict.state, ...(verdict.concern ? { concern: verdict.concern } : {}), note: verdict.reason };
+        reviewedCard = { state: verdict.state, ...(verdict.concern ? { concern: verdict.concern } : {}), ...(verdict.cause ? { cause: verdict.cause } : {}), note: verdict.reason };
       }
       if (!ctx.hasUI) {
         const reason = "Permission denied: running outside the sandbox needs approval and no one is here to approve it.";
@@ -4046,7 +4194,7 @@ export class Permissions {
       if (request.capability !== "write") continue;
       const canonical = this.classify(request.path, ctx.cwd).path;
       const cls = this.fileClass(call.tool, request.capability, [canonical], request.op);
-      const held = await this.gate("file:policy", cls, { permissionSystemPath: this.paths.isPermissionSystem(canonical) !== undefined ? canonical : undefined });
+      const held = await this.gate("file:policy", cls, { permissionSystemPath: this.systemFloorPath(request.capability, canonical) });
       if (!held || held.review) continue;
       const shown = displayPath(canonical, this.home);
       const outcome = await this.askAtFullAccess({ kind: "access", tool: call.tool, paths: [canonical], ...(request.diff ? { diff: request.diff } : {}), lines: [fact("Path", shown), ...(request.diff ? [fact("Change", request.diff.slice(0, 2000))] : [])], cls: () => cls, what: `${call.tool} ${shown}` }, held, ctx);
@@ -4324,7 +4472,8 @@ export class Permissions {
             const entry = JSON.parse(line) as LedgerEntry;
             const kind = entry && typeof entry.kind === "string" ? ledgerKind(entry.kind) : undefined;
             // One task's chats (a workspace and its threads, a plan's sessions) are no other task (round 6, W3).
-            if (kind && typeof entry.name === "string" && (entry.action ?? "create") !== "merge" && taskRelation(this.taskId, entry.task) !== "same") entries.push({ ...entry, kind, chatId: entry.chatId ?? name.replace(/\.jsonl$/, "") });
+            // A place that is gone (a removed worktree, a deleted file) is nobody's work (fixes 2026-12, item 4).
+            if (kind && typeof entry.name === "string" && (entry.action ?? "create") !== "merge" && taskRelation(this.taskId, entry.task) !== "same" && !entryGone({ kind, name: entry.name })) entries.push({ ...entry, kind, chatId: entry.chatId ?? name.replace(/\.jsonl$/, "") });
           } catch {
             // A torn line: skipped.
           }
@@ -4997,7 +5146,7 @@ export class Permissions {
   statusText(): string {
     const lines: string[] = [];
     if (!this.status.available) {
-      lines.push(`Permission control is OFF on this device: ${this.status.error ?? "the OS sandbox does not work"}.`);
+      lines.push(`Permission control is OFF on this device: ${this.status.error ?? "the OS sandbox does not work"}.`, ...unavailableLines(this.status));
       return lines.join("\n");
     }
     const levelName = { "read-only": "Ask before edits", standard: "Edit project", "full-access": "Full access (no restrictions)" }[this.level];
@@ -5055,13 +5204,17 @@ export class Permissions {
     });
   }
 
+  /** How long the first compile waits for the first home index (discover.ts FIRST_INDEX_WAIT_MS; tests set it). */
+  firstIndexWaitMs = FIRST_INDEX_WAIT_MS;
+
   /** Concrete sensitive, protected and self paths for a launch. */
   async concretePaths(signal?: AbortSignal): Promise<ConcretePaths> {
     const key = JSON.stringify([this.roots, this.paths.ownFolders, this.config.sensitive, this.config.protected, this.config.self]);
     if (this.sensitiveCache && this.sensitiveCache.key === key && Date.now() - this.sensitiveCache.at < 1500) {
       return this.sensitiveCache.paths;
     }
-    const rg = findRipgrep(this.agentDir);
+    // A fresh agent dir gets Pi's ripgrep before its first index, not the walk without it.
+    const rg = await ripgrepFor(this.agentDir, this.fetchRipgrep, RIPGREP_FETCH_WAIT_MS);
     const roots = this.roots;
     const sensitive = splitPatterns(this.config.sensitive, roots, this.home);
     const sensitiveRead: string[] = [];
@@ -5079,12 +5232,16 @@ export class Permissions {
     let homeIndex = this.homeIndex.read(indexKey);
     if (!this.homeIndex.isFresh(homeIndex)) {
       const refresh = this.homeIndex.refresh(indexKey, globs, rg);
-      // The first launch ever waits for the index; later ones use the stale copy.
+      // The first launch ever waits for the index a little (a small home is done by then); later ones use
+      // the stale copy. It no longer waits out the whole walk (60 s on a large home, audit A3).
       if (!homeIndex) {
-        await refresh;
+        await Promise.race([refresh, new Promise((resolve) => setTimeout(resolve, this.firstIndexWaitMs).unref?.())]);
         homeIndex = this.homeIndex.read(indexKey);
       }
     }
+    // A missing or partial index gives the files it has. It is never stood in for by a home-wide `**` pattern:
+    // Landstrip expands a deny pattern by walking it at every launch, so `<home>/**/.env` cost each command the
+    // very walk this index exists to do once (30 s and more on a large home; round 6 step 4).
     const [workspaceHits, ...deferredHits] = await Promise.all([
       listMatching(globs, roots, { rg, signal, timeoutMs: 15_000 }),
       ...deferred.map((item) => listMatching([item.glob], [item.base], { rg, signal, timeoutMs: 15_000 })),
@@ -5149,7 +5306,9 @@ export class Permissions {
   /** The Landstrip policy for one bash command or one ripgrep run. */
   async compile(options: { readOnly?: boolean; signal?: AbortSignal; proxyPort?: number }): Promise<CompiledPolicy> {
     const paths = await this.concretePaths(options.signal);
-    const grants = this.grants.forSandbox();
+    // A read-only subagent's sandbox: no grant or rule makes a place writable (config.ts `ACCESS_CAPS`).
+    const writable = (grant: { capability: string }) => !this.access || grant.capability !== "write";
+    const grants = this.grants.forSandbox().filter(writable);
     return compilePolicy({
       config: this.config,
       level: this.level,
@@ -5162,7 +5321,8 @@ export class Permissions {
         // Persistent rules count as unbound non-sensitive grants.
         ...this.config.rules
           .filter((rule) => this.ruleApplies(rule))
-          .map((rule) => newGrant({ capability: rule.capability, paths: [rule.path], scope: "always", approvedBy: "rule" })),
+          .map((rule) => newGrant({ capability: rule.capability, paths: [rule.path], scope: "always", approvedBy: "rule" }))
+          .filter(writable),
       ],
       gitWritable: options.readOnly ? [] : this.gitWritable(),
       readOnly: options.readOnly,
@@ -5174,9 +5334,14 @@ export class Permissions {
   /** The hint appended to a sandboxed command that failed. */
   denialHint(compiled: CompiledPolicy, denials: { kind: string; operation: string; target: string }[]): string {
     const lines = ["[permissions] This command ran in a sandbox."];
+    // What it says follows the run's own level and approval table (a read-only level or a
+    // read-only subagent's cap), not the standard level's wording.
+    const projectWritable = this.config.levels[this.level].workspace.write === "allow";
     if (denials.length) {
       lines.push("Blocked:");
       for (const denial of denials.slice(0, 10)) lines.push(`- ${denial.operation} ${denial.target}`);
+    } else if (!projectWritable) {
+      lines.push("It runs read-only: it can read the project, but writes are blocked everywhere except the temp dirs.");
     } else {
       lines.push(
         "Writes outside the project folders, protected files (.git/config, git hooks, shell startup files), Cypher's own data and sensitive files (.env, keys, ~/.ssh and other credentials) are blocked.",
@@ -5185,7 +5350,9 @@ export class Permissions {
     if (compiled.policy.network.httpProxyPort !== undefined) {
       lines.push("The network goes through a filter (HTTP_PROXY/HTTPS_PROXY): allowed domains pass, new ones ask for approval.");
     }
-    lines.push(ESCALATE_HINT);
+    if (approvalModeFor(this.config, "escalate") !== "deny") lines.push(ESCALATE_HINT);
+    else if (this.access) lines.push(`It cannot run outside the sandbox: ${ACCESS_CAPS[this.access].reason}.`);
+    else lines.push("Running a command outside the sandbox is turned off in the permission settings.");
     return lines.join("\n");
   }
 
@@ -5257,9 +5424,20 @@ export class Permissions {
   noticeUnavailable(entries: readonly Entry[], ui: UiLike): void {
     if (this.status.available) return;
     if (entries.some((entry) => entry.type === "custom" && entry.customType === UNAVAILABLE_ENTRY)) return;
-    ui.notify(`Permission control is unavailable on this device: ${this.status.error ?? "the OS sandbox does not work"}. Commands and file tools run without restrictions.`, "warning");
-    this.appendEntry?.(UNAVAILABLE_ENTRY, { chatId: this.chatId, error: this.status.error });
+    ui.notify(
+      [`Permission control is unavailable on this device: ${this.status.error ?? "the OS sandbox does not work"}. Commands and file tools run without restrictions.`, ...unavailableLines(this.status)].join("\n"),
+      "warning",
+    );
+    this.appendEntry?.(UNAVAILABLE_ENTRY, { chatId: this.chatId, error: this.status.error, ...(this.status.problem ? { reason: this.status.problem.reason } : {}) });
   }
+}
+
+/** After the raw error: why this host can't sandbox and, when one exists, the command that fixes it (sandbox-host.ts). */
+export function unavailableLines(status: LandstripStatus): string[] {
+  const problem = status.problem;
+  if (!problem) return [];
+  if (!problem.command) return ["", problem.why];
+  return ["", problem.why, FIX_LEAD, "", `  ${problem.command}`, "", RECHECK];
 }
 
 function describeAll(classifications: readonly Classification[]): string {

@@ -1,0 +1,20 @@
+{
+  "about": "The permission system's files that belong to one chat, under `<agentDir>/cypher-permissions/`: `<dir>/<name><ext>` for every row of `files`, where `<name>` is the chat id with every character outside ASCII letters, digits, '.', '_' and '-' replaced by '_'. Writers: pi-runtime/policy/ledger.ts `ledgerFile` (provenance ledger) and `taintFile`, denials.ts `denialsFile`, level.ts `levelFile`. When a chat is deleted, its host deletes every one of them (crates/engine/src/pi/permissions.rs `forget_chat`, run by the host's watch on its chat rows, crates/engine/src/pi/forget.rs). A file that is no chat's (another name shape, another directory) is never touched. `names` pins the name rule; `file` is the name without directory or extension.",
+  "version": 1,
+  "root": "cypher-permissions",
+  "files": [
+    { "dir": "ledger", "ext": ".jsonl", "writer": "ledgerFile" },
+    { "dir": "taint", "ext": ".jsonl", "writer": "taintFile" },
+    { "dir": "denials", "ext": ".jsonl", "writer": "denialsFile" },
+    { "dir": "levels", "ext": ".json", "writer": "levelFile" }
+  ],
+  "names": [
+    { "chatId": "493bfeab-0d04-43d1-b6b0-3eb7dae1cac0", "file": "493bfeab-0d04-43d1-b6b0-3eb7dae1cac0" },
+    { "chatId": "chat.1_x-Y", "file": "chat.1_x-Y" },
+    { "chatId": "a/b", "file": "a_b" },
+    { "chatId": "../up", "file": ".._up" },
+    { "chatId": "a b:c", "file": "a_b_c" },
+    { "chatId": "é", "file": "_" },
+    { "chatId": "a😀", "file": "a__", "note": "one '_' per UTF-16 unit, as JavaScript's replace counts them" }
+  ]
+}

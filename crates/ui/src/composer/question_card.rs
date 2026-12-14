@@ -11,9 +11,14 @@
 //! narrowest approval filled, broader ones outlined, Deny quiet, Deny and stop
 //! in red. Every other question lists its options as rows.
 
-use super::permission_card::{self, CardView, FactKind, OptionRole, PermissionRequest};
+use super::permission_card::{self, CardTone, CardView, FactKind, OptionRole, PermissionRequest};
 use super::permission_draw::{self, COMPOSER_SIZES};
 use super::*;
+use gpui::AnyElement;
+
+/// The room the wizard header's 28 px row leaves under its 12.5 px words:
+/// the card's title sits [`COMPOSER_SIZES`]`.title_above` below the words.
+const WIZARD_HEADER_SLACK: f32 = 6.0;
 
 /// How long a new card ignores its shortcuts: a key typed into the composer
 /// as the card appears must not answer it.
@@ -143,30 +148,41 @@ impl Composer {
     /// request), where in a set this page is, and the dismiss button.
     fn wizard_header(&self, frame: &WizardFrame, cx: &mut Context<Self>) -> gpui::Div {
         let theme = &frame.theme;
-        let (icon, tint, title) = match &frame.permission {
-            Some(request) => (
-                crate::kit::icons::SHIELD_CHECK,
-                match &frame.card {
-                    Some(card) => permission_draw::risk_tint(card.tone, theme),
-                    None if request.serious => theme.warning,
-                    None => theme.text_muted,
-                },
-                SharedString::from(match &frame.question.asked_by {
-                    Some(agent) => format!("Permission request from {agent}"),
-                    None => "Permission request".into(),
-                }),
-            ),
+        // A permission request's header is the card's own header line
+        // (option A, docs/development/permission-card-3.md): "Permission
+        // request · <category>", its tone in the icon only, all neutral ink.
+        let (icon, title): (&'static str, AnyElement) = match &frame.permission {
+            Some(request) => {
+                let tone = match &frame.card {
+                    Some(card) => card.tone,
+                    None if request.serious => CardTone::Warning,
+                    None => CardTone::Neutral,
+                };
+                let heading = frame
+                    .card
+                    .as_ref()
+                    .and_then(|card| card.heading.as_deref())
+                    .unwrap_or(permission_draw::DEFAULT_HEADING);
+                (
+                    permission_draw::tone_icon(tone),
+                    permission_draw::header_text(
+                        heading,
+                        frame.card.as_ref().map(|card| card.risk.as_str()),
+                        theme,
+                    )
+                    .into_any_element(),
+                )
+            }
             None if frame.wizard.slash.is_some() => (
                 crate::kit::icons::TUNING,
-                theme.text_muted,
-                frame.chrome_title.clone(),
+                frame.chrome_title.clone().into_any_element(),
             ),
             None => (
                 crate::kit::icons::QUESTION_CIRCLE,
-                theme.text_muted,
-                frame.chrome_title.clone(),
+                frame.chrome_title.clone().into_any_element(),
             ),
         };
+        let tint = theme.text_muted;
         div()
             .flex_none()
             .h(px(28.0))
@@ -182,8 +198,10 @@ impl Composer {
             )
             .child(
                 div()
-                    .flex_none()
-                    .text_size(px(12.5))
+                    .flex_shrink(1.0)
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(COMPOSER_SIZES.header))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(theme.text_muted)
                     .child(title),
@@ -707,13 +725,21 @@ impl Composer {
                 cx.notify();
             }));
         self.scroll_body()
-            .child(div().mt(px(4.0)).child(permission_draw::card_head(
-                card,
-                true,
-                COMPOSER_SIZES,
-                Some((frame.scope, &key)),
-                theme,
-            )))
+            // The wizard header is the card's header line; the room between
+            // its words and the title, less the room its row already leaves
+            // under them.
+            .child(
+                div()
+                    .mt(px(COMPOSER_SIZES.title_above - WIZARD_HEADER_SLACK))
+                    .child(permission_draw::card_head(
+                        card,
+                        false,
+                        true,
+                        COMPOSER_SIZES,
+                        Some((frame.scope, &key)),
+                        theme,
+                    )),
+            )
             .child(fold)
             .when(open, |el| {
                 el.child(permission_draw::fold_body(
@@ -847,7 +873,7 @@ impl Composer {
         broader.reverse();
         div()
             .flex_none()
-            .mt(px(16.0))
+            .mt(px(COMPOSER_SIZES.actions_above))
             .flex()
             .flex_row()
             .flex_wrap()

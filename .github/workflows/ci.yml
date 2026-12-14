@@ -80,6 +80,67 @@ jobs:
       - name: Test the Pi runtime
         run: bash scripts/check.sh runtime
 
+  # The permission policy under a real Landstrip on Linux: nested write roots
+  # are folded so files beside a nested project stay writable while secrets
+  # and every ancestor's rename stay refused (agy round 6 A1; proven on macOS
+  # by the staged suite). Needs no staged Runtime, only Landstrip itself, at
+  # the version pi-runtime pins. A host that cannot sandbox fails the job.
+  #
+  # The stock runners keep Ubuntu's AppArmor restriction on unprivileged user
+  # namespaces, as Ubuntu 23.10+ desktops do, and Landstrip 0.20+ needs them.
+  # The job proves what a user on such a host gets: the Runtime says why and
+  # gives one command; that exact command (a scoped AppArmor profile, never
+  # the global sysctl) then makes Landstrip sandbox while the restriction
+  # stays on (docs/development/linux-userns-sandbox.md).
+  runtime-sandbox-linux:
+    name: Runtime sandbox (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version-file: .node-version
+
+      - name: Install Landstrip alone, where a Runtime install keeps it
+        run: |
+          version="$(node -p 'require("./pi-runtime/package.json").dependencies["@landstrip/landstrip"]')"
+          runtime="$(node -p 'require("./pi-runtime/release.json").version')"
+          prefix="$HOME/.cypher/pi-runtime/versions/$runtime/npm"
+          npm install --no-save --no-package-lock --ignore-scripts \
+            --prefix "$prefix" "@landstrip/landstrip@$version"
+          echo "CYPHER_LANDSTRIP_MODULES=$prefix/node_modules" >> "$GITHUB_ENV"
+
+      - name: With the restriction on, the Runtime says why and gives the fix
+        env:
+          CYPHER_SANDBOX_EXPECT: restricted
+          CYPHER_SANDBOX_FIX_OUT: ${{ runner.temp }}/sandbox-fix.sh
+        run: node --test --test-timeout=60000 pi-runtime/policy/sandbox-host.linux.test.mjs
+
+      - name: Run the command the Runtime gave, as a user would
+        run: |
+          cat "$RUNNER_TEMP/sandbox-fix.sh"
+          sh "$RUNNER_TEMP/sandbox-fix.sh"
+
+      - name: Landstrip sandboxes; the restriction stays on for everything else
+        env:
+          CYPHER_SANDBOX_EXPECT: available
+        run: node --test --test-timeout=60000 pi-runtime/policy/sandbox-host.linux.test.mjs
+
+      - name: Test nested write roots under Landstrip
+        env:
+          CYPHER_REQUIRE_SANDBOX: "1"
+        run: node --test --test-timeout=60000 pi-runtime/policy/nested-roots.sandbox.test.mjs
+
   edge:
     name: Edge
     runs-on: ubuntu-24.04

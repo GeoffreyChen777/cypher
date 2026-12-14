@@ -48,6 +48,7 @@ mod migration;
 mod open;
 mod owner_words;
 mod persist;
+mod rooms;
 mod topics;
 
 pub(crate) use owner_words::{ChatOrigin, plan_card};
@@ -222,6 +223,8 @@ struct DocHostInner {
     /// chat's room, keys and stub. Unset: every chat dials `chat2`.
     e2e: OnceLock<crate::e2e::E2e>,
     converter: Mutex<Option<crate::e2e::Converter>>,
+    /// How many chat rooms are joined at once (`rooms.rs`).
+    room_slots: Arc<rooms::RoomSlots>,
 }
 
 /// Device trust as the command plane uses it (the engine's `device_trust`
@@ -318,6 +321,9 @@ pub struct ChatDocHandle {
     /// it, docs/design/e2e-chats.md §9.3 step 4): the joined room's loop
     /// redials when the answer changed.
     room_check: Arc<tokio::sync::Notify>,
+    /// This chat's share of the room budget while its room is joined or
+    /// dialing (`rooms.rs`); taken back on eviction and purge.
+    room_slot: Mutex<Option<rooms::RoomSlot>>,
     /// Doc subscription (drop = unsubscribe) — bumps the change watch on every commit.
     _sub: loro::Subscription,
 }
@@ -356,6 +362,10 @@ impl ChatDocHandle {
         if let Some(chat2) = lock(&self.chat2).as_ref() {
             chat2.probe();
         }
+        // A join waiting for a room slot looks again: a watched chat
+        // never waits (rooms.rs). A joined room's loop just rechecks its
+        // room, which is unchanged.
+        self.room_check.notify_one();
         // Subscribe BEFORE the dirty check: a commit racing this attach then
         // sees a live receiver and publishes, instead of re-marking dirty
         // after our refresh and leaving the new watcher a cleared mirror.
@@ -570,6 +580,7 @@ impl DocHost {
                 command_trust: Mutex::new(None),
                 e2e: OnceLock::new(),
                 converter: Mutex::new(None),
+                room_slots: rooms::RoomSlots::new(),
             }),
         }
     }
@@ -907,6 +918,14 @@ impl DocHost {
     /// stream end; a racing writer keeps its orphaned doc until the run ends.
     pub fn purge_chat(&self, chat_id: &str) {
         let removed = lock(&self.inner.handles).remove(chat_id);
+        // Its room slot goes back now, even while a racing writer still
+        // holds the handle.
+        if let Some(handle) = &removed {
+            lock(&handle.room_slot).take();
+            // The chat is gone; its client must not hold the outbox for a
+            // racing writer's orphaned doc.
+            lock(&handle.chat2).take();
+        }
         drop(removed);
         if let Err(err) = self.inner.store.delete_snapshot(chat_id) {
             tracing::warn!(chat = %chat_id, error = %err, "snapshot delete failed");
@@ -1025,6 +1044,9 @@ impl DocHost {
         request: &mut cypher_proto::RunRequest,
     ) -> HarnessId {
         use crate::session::native::RuntimeSwitch;
+        // A new client's deliberate runtime switch (docs/design/
+        // antigravity.md §Q1); never recorded in a chat's options.
+        let switch_requested = request.take_switch_runtime();
         let mut harness = self.harness_for_request(chat_id, request);
         let Some(ws) = self.workspace() else {
             return harness;
@@ -1036,15 +1058,101 @@ impl DocHost {
         if let Some(row) = chat.as_ref()
             && let Some(switch) = crate::session::native::runtime_switch(
                 row.is_claude_native(),
-                row.config.as_ref().map(|config| config.harness),
+                crate::session::native::chat_runtime(row),
                 row.harness_session_id.is_none(),
                 harness,
                 request.model.as_deref().unwrap_or(""),
+                switch_requested,
             )
             && (!row.is_child() || switch == RuntimeSwitch::ToClaude)
         {
             harness = self.switch_runtime(sessions, row, switch, request);
             chat = ws.chat(chat_id).ok().flatten();
+        }
+        // The chat runs on agy: a send that picked agy (a first run, or the
+        // hand-off above), or a chat whose conversation lives there and
+        // that this send did not move (§Q1).
+        if let Some(row) = chat.as_ref()
+            && (harness == HarnessId::Antigravity
+                || crate::session::native::chat_runtime(row) == Some(HarnessId::Antigravity))
+        {
+            let picked = request.harness == Some(HarnessId::Antigravity);
+            // §Q8: a peer's question never runs on agy, and never makes the
+            // row an Antigravity chat.
+            let origin = row.bot.as_ref().map(|bot| bot.origin);
+            match crate::session::native::route_peer_run(
+                origin,
+                HarnessId::Antigravity,
+                sessions.pi_available(),
+            ) {
+                crate::session::native::PeerRoute::Pi => {
+                    tracing::info!(chat = %chat_id, "a peer question to an Antigravity workspace runs on Pi");
+                    request.harness = Some(HarnessId::Pi);
+                    request.model = None;
+                    request.resume = None;
+                    return HarnessId::Pi;
+                }
+                crate::session::native::PeerRoute::Refuse => {
+                    request.harness = Some(HarnessId::Antigravity);
+                    return HarnessId::Antigravity;
+                }
+                crate::session::native::PeerRoute::Keep => {}
+            }
+            // The row says where the chat runs: the marker, and a config
+            // naming agy. A config a client rewrote without asking to move
+            // (no `switchRuntime`) is put back, so every client reads the
+            // runtime the chat is really on.
+            let agy_config = row
+                .config
+                .as_ref()
+                .filter(|config| config.harness == HarnessId::Antigravity)
+                .cloned();
+            if agy_config.is_none() {
+                let base = row.config.as_ref();
+                let config = cypher_proto::ChatConfig {
+                    harness: HarnessId::Antigravity,
+                    // A send that picked agy names its model; else agy's
+                    // default (the rewritten config named another runtime's).
+                    model: picked
+                        .then(|| cypher_harness::agy::agy_model(request.model.as_deref()))
+                        .flatten(),
+                    reasoning: if picked {
+                        request.reasoning
+                    } else {
+                        base.and_then(|config| config.reasoning)
+                            .or(request.reasoning)
+                    },
+                    model_options: if picked {
+                        request.model_options.clone()
+                    } else {
+                        Default::default()
+                    },
+                    sandbox: base.map_or(request.sandbox, |config| config.sandbox),
+                };
+                if let Err(err) = ws.set_chat_config(chat_id, &config) {
+                    tracing::warn!(chat = %chat_id, error = %err, "Antigravity config failed");
+                }
+            }
+            if row.runtime.as_deref() != Some(crate::session::native::RUNTIME_AGY)
+                && let Err(err) = ws.set_chat_runtime(chat_id, crate::session::native::RUNTIME_AGY)
+            {
+                tracing::warn!(chat = %chat_id, error = %err, "Antigravity marker failed");
+            }
+            let config = ws
+                .chat(chat_id)
+                .ok()
+                .flatten()
+                .and_then(|row| row.config)
+                .filter(|config| config.harness == HarnessId::Antigravity);
+            // An Antigravity chat runs with its own config unless this send
+            // picked agy: a shipped client's send carries its picker's
+            // default (Pi), never this chat's model (§Q1).
+            if !picked && let Some(config) = config.as_ref() {
+                request.model = config.model.clone();
+                request.reasoning = config.reasoning.or(request.reasoning);
+            }
+            request.harness = Some(HarnessId::Antigravity);
+            return HarnessId::Antigravity;
         }
         let native = chat
             .as_ref()
@@ -1100,23 +1208,13 @@ impl DocHost {
         switch: crate::session::native::RuntimeSwitch,
         request: &mut cypher_proto::RunRequest,
     ) -> HarnessId {
-        use crate::session::native::{
-            PendingHandoff, RUNTIME_CLAUDE, RUNTIME_PI, RuntimeSession, RuntimeSwitch,
-        };
+        use crate::session::native::{PendingHandoff, RuntimeSession, RuntimeSwitch};
         let chat_id = chat.id.as_str();
-        let (to, target) = match switch {
-            RuntimeSwitch::ToPi => (RUNTIME_PI, HarnessId::Pi),
-            RuntimeSwitch::ToClaude => (RUNTIME_CLAUDE, HarnessId::ClaudeCode),
-        };
+        let (to, target) = switch.target();
         // The runtime the chat leaves; a legacy chat's old CLI session is not
         // one either runtime resumes, so it is not kept.
-        let from = if chat.is_claude_native() {
-            Some(RUNTIME_CLAUDE)
-        } else if chat.config.as_ref().map(|c| c.harness) == Some(HarnessId::Pi) {
-            Some(RUNTIME_PI)
-        } else {
-            None
-        };
+        // Read from the marker, never the client-editable config.
+        let from = crate::session::native::chat_runtime_key(chat);
         let entries = self
             .open(chat_id)
             .ok()
@@ -1130,8 +1228,9 @@ impl DocHost {
                 request.model.as_deref(),
                 chat.config.as_ref().and_then(|c| c.model.as_deref()),
             ),
-            // Only a native chat moves to Pi, on a Pi model it picked.
+            // A chat moves to Pi on a Pi model it picked.
             RuntimeSwitch::ToPi => request.model.clone(),
+            RuntimeSwitch::ToAgy => cypher_harness::agy::agy_model(request.model.as_deref()),
         };
         let mut resume: Option<RuntimeSession> = None;
         if let Some(store) = sessions.native_store() {
@@ -1162,6 +1261,7 @@ impl DocHost {
                 let since = earlier.as_ref().map_or(0, |earlier| earlier.doc_entries);
                 state.pending_handoff = (since < now).then(|| PendingHandoff {
                     to: to.to_owned(),
+                    from: from.map(str::to_owned),
                     since,
                 });
                 earlier
@@ -1178,11 +1278,7 @@ impl DocHost {
             ),
         }
         if let Some(ws) = self.workspace() {
-            let marker = if target == HarnessId::ClaudeCode {
-                cypher_proto::CLAUDE_SDK_RUNTIME
-            } else {
-                RUNTIME_PI
-            };
+            let marker = to;
             if let Err(err) = ws.set_chat_runtime(chat_id, marker) {
                 tracing::warn!(chat = %chat_id, error = %err, "runtime marker write failed");
             }

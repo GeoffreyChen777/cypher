@@ -105,9 +105,27 @@ impl SessionsEngine {
         Ok(())
     }
 
-    /// The chat's goal, as its doc holds it.
+    /// The chat's goal, as its doc holds it. A read: a closed chat's stored
+    /// doc answers without opening it (and joining its room).
     pub fn chat_goal(&self, chat_id: &str) -> Option<ChatGoal> {
-        self.doc_handle(chat_id).ok()?.doc().goal()
+        self.peek_doc(chat_id, |doc| doc.goal()).flatten()
+    }
+
+    /// Read a chat's doc without opening it ([`crate::host::DocHost::peek`]):
+    /// `None` when there is no doc host, nothing stored, or the read failed.
+    fn peek_doc<T>(
+        &self,
+        chat_id: &str,
+        read: impl FnOnce(&cypher_doc::SessionDoc) -> T,
+    ) -> Option<T> {
+        let host = self.inner.doc_host()?;
+        match host.peek(chat_id, read) {
+            Ok(value) => value,
+            Err(err) => {
+                tracing::warn!(chat = %chat_id, error = %err, "chat doc unreadable");
+                None
+            }
+        }
     }
 
     /// `PiSessionModes.goal` for shipped badges: `{status, text}`.
@@ -701,6 +719,11 @@ impl SessionsEngine {
     /// rearm their absolute deadline; an active goal whose turn the restart
     /// cut off continues once (after boot recovery settled that turn).
     /// Returns the goals rearmed.
+    ///
+    /// Every hosted chat is only peeked at: opening one joins its room, and
+    /// opening them all at boot dialed one socket per chat at once (0.4.11:
+    /// 233 chats ran the app out of open files). Only a chat with a goal is
+    /// opened.
     pub fn recover_goals(&self) -> usize {
         let Some(ws) = self.inner.workspace() else {
             return 0;
@@ -711,6 +734,9 @@ impl SessionsEngine {
         let mut rearmed = 0;
         for chat in chats {
             if chat.device_id != self.inner.device_id || chat.archived {
+                continue;
+            }
+            if self.peek_doc(&chat.id, |doc| doc.goal().is_some()) != Some(true) {
                 continue;
             }
             let Ok(handle) = self.doc_handle(&chat.id) else {
@@ -786,10 +812,15 @@ impl SessionsEngine {
             if chat.device_id != self.inner.device_id {
                 continue;
             }
-            let Ok(handle) = self.doc_handle(&chat.id) else {
-                continue;
-            };
-            if handle.doc().goal().is_some() || handle.doc().goal_contract().is_some() {
+            // Peeked, not opened (see `recover_goals`): `carry_over` opens
+            // only the chat it carries a goal into. A chat with no stored
+            // doc has no goal either.
+            if self
+                .peek_doc(&chat.id, |doc| {
+                    doc.goal().is_some() || doc.goal_contract().is_some()
+                })
+                .unwrap_or(false)
+            {
                 continue;
             }
             if self.carry_over(&chat).is_some() {

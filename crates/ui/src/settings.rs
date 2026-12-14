@@ -2,6 +2,7 @@
 //! What they edit lives in [`crate::prefs`] (client-local files) or behind
 //! engine RPCs.
 
+pub mod antigravity;
 pub mod appearance;
 pub mod archived;
 pub mod commands;

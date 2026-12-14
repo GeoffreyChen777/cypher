@@ -8,6 +8,7 @@ mod auth_cli;
 mod daemon;
 mod dev_env;
 mod e2e_cli;
+mod fd_limit;
 mod onboarding;
 mod pair_cli;
 mod setup_cli;
@@ -162,10 +163,15 @@ fn main() -> anyhow::Result<()> {
     // overrides the whole filter).
     let long_running = matches!(&cli.command, Some(Command::Headless))
         || (cfg!(feature = "ui") && cli.command.is_none());
+    // The engine's own directives (the agy driver's stderr at debug) join
+    // the long-running default.
     let default_filter = if long_running {
-        "info,loro_internal=warn,loro=warn"
+        std::iter::once("info,loro_internal=warn,loro=warn")
+            .chain(cypher_engine::LOG_DIRECTIVES.iter().copied())
+            .collect::<Vec<_>>()
+            .join(",")
     } else {
-        "warn"
+        "warn".to_owned()
     };
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| default_filter.into());
@@ -201,6 +207,9 @@ fn main() -> anyhow::Result<()> {
             None => registry.init(),
         }
     }
+    // Before the engine dials any room and before gpui/Metal load: a Finder
+    // launch starts with a soft limit of 256 open files.
+    fd_limit::raise_and_log();
 
     match cli.command {
         Some(Command::Setup(options)) => {

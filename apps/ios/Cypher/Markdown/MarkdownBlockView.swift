@@ -6,6 +6,7 @@
 // metrics; syntax highlighting remains a paint-only recolor.
 
 import SwiftUI
+import UIKit
 
 enum MD {
     static let textSize: CGFloat = 14
@@ -32,6 +33,62 @@ enum MD {
     }
 }
 
+// MARK: - Tone
+
+/// How markdown views set their text: the transcript's metrics and inks by
+/// default, so every surface that doesn't say otherwise reads as it always
+/// did. A surface that holds markdown inside chrome of its own (a topic
+/// card) passes its own size and the muted tone through the environment
+/// (`markdownTone`); nested blocks pick it up from there.
+struct MarkdownTone: Equatable {
+    var textSize: CGFloat = MD.textSize
+    var lineHeight: CGFloat = MD.lineHeight
+    var codeTextSize: CGFloat = MD.codeTextSize
+    var blockGap: CGFloat = MD.blockGap
+    /// One quiet, neutral tone (desktop `RenderOptions::muted`): all text in
+    /// the secondary ink, links and code included; list numbers, bullets
+    /// and the quote rail in faint neutral ink; fences as plain code, with
+    /// no syntax or diff colour and no diagram.
+    var muted = false
+
+    static let transcript = MarkdownTone()
+
+    /// A topic card's opened summary: the card's own text size (`size`, as
+    /// Dynamic Type has scaled it), the desktop card's proportions
+    /// (12.5/18, code a point under the body, block gap 6) and the muted
+    /// tone.
+    static func card(size: CGFloat) -> MarkdownTone {
+        MarkdownTone(
+            textSize: size, lineHeight: (size * 18 / 12.5).rounded(), codeTextSize: size - 1,
+            blockGap: 6, muted: true)
+    }
+
+    /// A heading's size and line height, scaled from the transcript's by
+    /// this tone's body size.
+    func heading(_ level: Int) -> (size: CGFloat, line: CGFloat) {
+        let m = MD.headingMetrics(level)
+        return (m.size * textSize / MD.textSize, m.line * lineHeight / MD.lineHeight)
+    }
+
+    /// `text` in this tone's ink: unchanged, or (muted) every glyph in the
+    /// secondary ink. Colours only, never the layout.
+    func ink(_ text: NSAttributedString) -> NSAttributedString {
+        guard muted, text.length > 0 else { return text }
+        let result = NSMutableAttributedString(attributedString: text)
+        result.addAttribute(
+            .foregroundColor, value: UIColor(Theme.textMuted),
+            range: NSRange(location: 0, length: result.length))
+        return result
+    }
+
+    /// A list's numbers and bullets.
+    var markerColor: Color { muted ? Theme.textFaint : Theme.accent.opacity(0.85) }
+}
+
+extension EnvironmentValues {
+    @Entry var markdownTone = MarkdownTone.transcript
+}
+
 // MARK: - Block view
 
 struct MarkdownBlockView: View {
@@ -42,19 +99,29 @@ struct MarkdownBlockView: View {
     /// being written).
     var streaming = false
 
+    @Environment(\.markdownTone) private var tone
+
     var body: some View {
         switch block {
         case .paragraph(let runs):
-            SelectableTranscriptText(attributed: TranscriptTextStyle.inline(runs))
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-        case .heading(let level, let runs):
-            let m = MD.headingMetrics(level)
             SelectableTranscriptText(
-                attributed: TranscriptTextStyle.inline(
-                    runs, size: m.size, weight: .semibold, lineHeight: m.line)
+                attributed: tone.ink(
+                    TranscriptTextStyle.inline(runs, size: tone.textSize, lineHeight: tone.lineHeight))
             )
             .frame(maxWidth: .infinity, alignment: .leading)
+
+        case .heading(let level, let runs):
+            let m = tone.heading(level)
+            SelectableTranscriptText(
+                attributed: tone.ink(
+                    TranscriptTextStyle.inline(
+                        runs, size: m.size, weight: .semibold, lineHeight: m.line))
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+        case .codeBlock(let language, let code, _) where tone.muted:
+            // Muted: a diagram or a diff is its source, in one ink.
+            CodeBlockView(language: language, code: code, cacheKey: cacheKey)
 
         case .codeBlock(let language, let code, let closed):
             if closed, isMermaidFence(language) {
@@ -100,6 +167,7 @@ struct CodeBlockView: View {
 
     /// An HTML or SVG fence's page, opened from its Preview button.
     @State private var page: ArtifactPage?
+    @Environment(\.markdownTone) private var tone
 
     var body: some View {
         Group {
@@ -122,11 +190,11 @@ struct CodeBlockView: View {
                         }
                     }
                 } content: {
-                    HighlightedCodeView(language: language, code: code)
+                    HighlightedCodeView(language: language, code: code, size: tone.codeTextSize)
                 }
             } else {
                 FencePanel(header: nil) {
-                    HighlightedCodeView(language: language, code: code)
+                    HighlightedCodeView(language: language, code: code, size: tone.codeTextSize)
                 }
             }
         }
@@ -186,18 +254,20 @@ struct HighlightedCodeView: View {
     var size: CGFloat = MD.codeTextSize
 
     @State private var spans: [[TokenSpan]] = []
+    @Environment(\.markdownTone) private var tone
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             SelectableTranscriptText(
-                attributed: TranscriptTextStyle.code(code, spans: spans, size: size),
+                attributed: tone.ink(TranscriptTextStyle.code(code, spans: spans, size: size)),
                 wraps: false
             )
             .padding(.horizontal, MD.codePaddingX)
             .padding(.vertical, MD.codePaddingY)
         }
         .task(id: code) {
-            guard let lang = HighlightLanguage.forTag(language) else { return }
+            // Muted code reads in one ink: nothing to highlight.
+            guard !tone.muted, let lang = HighlightLanguage.forTag(language) else { return }
             let source = code
             let result = await Task.detached(priority: .utility) {
                 Highlighter.highlight(code: source, language: lang)
@@ -215,6 +285,8 @@ struct BlockquoteView: View {
     let children: [MDBlock]
     var cacheKey: String = ""
 
+    @Environment(\.markdownTone) private var tone
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(Array(children.enumerated()), id: \.offset) { ix, child in
@@ -231,10 +303,11 @@ struct BlockquoteView: View {
                 topLeadingRadius: 0, bottomLeadingRadius: 0,
                 bottomTrailingRadius: 6, topTrailingRadius: 6
             )
-            .fill(Theme.accent.opacity(0.05))
+            .fill(tone.muted ? Color.clear : Theme.accent.opacity(0.05))
         )
         .overlay(alignment: .leading) {
-            Rectangle().fill(Theme.accent.opacity(0.6)).frame(width: 2)
+            // Muted: a neutral rail.
+            Rectangle().fill(tone.muted ? Theme.border : Theme.accent.opacity(0.6)).frame(width: 2)
         }
     }
 }
@@ -245,6 +318,8 @@ struct ListBlockView: View {
     let orderedStart: Int?
     let items: [MDListItem]
     var cacheKey: String = ""
+
+    @Environment(\.markdownTone) private var tone
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -267,18 +342,18 @@ struct ListBlockView: View {
         if let checked = item.checked {
             Image(systemName: checked ? "checkmark.square.fill" : "square")
                 .font(.system(size: 12))
-                .foregroundStyle(checked ? Theme.accent.opacity(0.85) : Theme.textMuted)
-                .frame(height: MD.lineHeight)
+                .foregroundStyle(checked ? tone.markerColor : Theme.textMuted)
+                .frame(height: tone.lineHeight)
         } else if let start = orderedStart {
             Text("\(start + ix).")
-                .font(Theme.sans(MD.textSize))
-                .foregroundStyle(Theme.accent.opacity(0.85))
-                .frame(height: MD.lineHeight)
+                .font(Theme.sans(tone.textSize))
+                .foregroundStyle(tone.markerColor)
+                .frame(height: tone.lineHeight)
         } else {
             Circle()
-                .fill(Theme.accent.opacity(0.85))
+                .fill(tone.markerColor)
                 .frame(width: 5, height: 5)
-                .frame(height: MD.lineHeight)
+                .frame(height: tone.lineHeight)
         }
     }
 }
@@ -289,6 +364,8 @@ struct TableBlockView: View {
     let header: [[InlineRun]]
     let rows: [[[InlineRun]]]
     let align: [MDAlign]
+
+    @Environment(\.markdownTone) private var tone
 
     var body: some View {
         // Frameless: hairline rules only, no header fill, no outer radius
@@ -324,8 +401,10 @@ struct TableBlockView: View {
             ? (align[column] == .center ? .center : align[column] == .right ? .trailing : .leading)
             : .leading
         return SelectableTranscriptText(
-            attributed: TranscriptTextStyle.inline(
-                runs, weight: weight == .bold ? .bold : .regular), wraps: false, hugsContent: true
+            attributed: tone.ink(
+                TranscriptTextStyle.inline(
+                    runs, size: tone.textSize, weight: weight == .bold ? .bold : .regular,
+                    lineHeight: tone.lineHeight)), wraps: false, hugsContent: true
         )
         .padding(12)
         .frame(minWidth: 48, maxWidth: .infinity, alignment: alignment)

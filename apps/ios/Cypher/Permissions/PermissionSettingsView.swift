@@ -15,6 +15,12 @@ struct PermissionSettingsView: View {
     @State private var error: String?
     @State private var models: [ModelInfo] = []
 
+    /// `deviceId` opens on that device (an Antigravity chat's host, from
+    /// its composer); nil picks the first online one.
+    init(deviceId: String? = nil) {
+        _deviceId = State(initialValue: deviceId)
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -80,6 +86,7 @@ struct PermissionSettingsView: View {
         }
     }
 
+    @ViewBuilder
     private func statusSection(_ snapshot: PermissionSnapshot) -> some View {
         Section {
             Toggle(
@@ -107,6 +114,34 @@ struct PermissionSettingsView: View {
         } footer: {
             Text(statusText(snapshot))
         }
+        if snapshot.status.installed, snapshot.settings.enabled, !snapshot.status.sandboxAvailable {
+            sandboxFixSection(snapshot.status)
+        }
+    }
+
+    /// Under an unavailable sandbox (settings/permissions.rs `sandbox_fix`): the one command that
+    /// fixes that device, to copy and run there, and Check again, which asks the engine again.
+    @ViewBuilder
+    private func sandboxFixSection(_ status: PermissionSnapshot.Status) -> some View {
+        Section {
+            if let command = status.problem?.command {
+                Text(SandboxFixText.fixLead)
+                    .font(Theme.sans(12))
+                    .foregroundStyle(Theme.textMuted)
+                Text(command)
+                    .font(.system(size: 12, design: .monospaced))
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("permissions-sandbox-command")
+                Button(SandboxFixText.copy) { UIPasteboard.general.string = command }
+                    .accessibilityIdentifier("permissions-sandbox-copy")
+            }
+            Button(SandboxFixText.recheck) { Task { await load() } }
+                .accessibilityIdentifier("permissions-sandbox-recheck")
+        } footer: {
+            if status.problem?.command != nil {
+                Text(SandboxFixText.recheckNote)
+            }
+        }
     }
 
     /// settings/permissions.rs `status_card`.
@@ -120,8 +155,7 @@ struct PermissionSettingsView: View {
                 "Agents read, write and run commands without checks or approval requests. Turn it on to sandbox shell commands and check every file access."
         }
         if !status.sandboxAvailable {
-            return
-                "\(status.error ?? "The OS sandbox does not work here.") Commands and file tools run without restrictions."
+            return status.unavailableDetail
         }
         let mechanism: String
         switch status.implementation {
@@ -130,7 +164,10 @@ struct PermissionSettingsView: View {
         case let other?: mechanism = other
         case nil: mechanism = "the OS sandbox"
         }
-        return "Shell commands run in \(mechanism). Each chat's level is set with /permissions in the composer."
+        let base = "Shell commands run in \(mechanism). Each chat's level is set with /permissions in the composer."
+        // No working reviewing model (fixes 2026-12, item 3): what the Runtime last found.
+        if let reviewer = status.reviewer, !reviewer.isEmpty { return "\(base) \(reviewer)" }
+        return base
     }
 
     private static let approvalRows: [(key: String, title: String, detail: String)] = [

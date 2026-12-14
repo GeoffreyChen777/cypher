@@ -26,6 +26,7 @@ struct HomeView: View {
     @State private var showNewSpace = false
     @State private var showNotifications = false
     @State private var showPermissions = false
+    @State private var showProviders = false
     @State private var showPairing = false
     @State private var showEncryption = false
     @State private var showMemory = false
@@ -44,10 +45,10 @@ struct HomeView: View {
     /// When `path` last changed — a push/pop is likely still animating for a
     /// moment afterwards, and a notification route must not land on top of it.
     @State private var lastPathChangeAt: TimeInterval = 0
-    /// The stack's UINavigationController, for `transitionCoordinator`: the
-    /// only honest signal that a push/pop (incl. an interactive back swipe)
-    /// is still in flight — SwiftUI reports a UIKit-driven pop only once it
-    /// has finished.
+    /// The stack's UINavigationController, for `isBetweenScreens`: the only
+    /// honest signal that a push/pop (incl. an interactive back swipe) is
+    /// still in flight or taken and not yet started — SwiftUI reports a
+    /// UIKit-driven pop only once it has finished.
     @State private var navigation = NavigationProbe()
     // "" = All. Sticky across launches; falls back to All if the device's
     // projects are gone.
@@ -436,6 +437,7 @@ struct HomeView: View {
             }
             .sheet(isPresented: $showNotifications) { NotificationSettingsView() }
             .sheet(isPresented: $showPermissions) { PermissionSettingsView() }
+            .sheet(isPresented: $showProviders) { ProvidersSettingsView() }
             .sheet(isPresented: $showPairing) { PairedDevicesView() }
             .sheet(isPresented: $showEncryption) { EncryptionSettingsView() }
             .sheet(isPresented: $showMemory) { MemorySettingsView() }
@@ -632,6 +634,8 @@ struct HomeView: View {
             AppearancePicker()
             Button("Notifications") { showNotifications = true }
             Button("Permissions") { showPermissions = true }
+                .disabled(model.devices.isEmpty)
+            Button("Providers") { showProviders = true }
                 .disabled(model.devices.isEmpty)
             Button("Paired devices") { showPairing = true }
                 .disabled(model.config?.trust == nil)

@@ -24,7 +24,7 @@ impl SessionsEngine {
             // on Pi; a Claude chat is told why.
             Route::Engine(EngineCommand::Goal(_)) if !self.goals_available() => match runtime {
                 Runtime::Pi => None,
-                Runtime::Claude => Some(Route::Unavailable(format!(
+                Runtime::Claude | Runtime::Agy => Some(Route::Unavailable(format!(
                     "/goal: {}",
                     crate::commands::table::GOAL_NEEDS_RUNTIME
                 ))),

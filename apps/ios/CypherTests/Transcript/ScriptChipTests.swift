@@ -52,10 +52,10 @@ final class ScriptChipTests: XCTestCase {
         XCTAssertEqual(bare.chipLabel, "Script")
         XCTAssertEqual(bare.chipDetail, "")
         XCTAssertNil(bare.script)
-        // Other extension tools keep the generic chip.
+        // Other extension tools are named by the catalogue's fallback.
         let other = RenderToolCall(tag: "unknown", fields: ["name": "codemode_helper"])
-        XCTAssertEqual(other.chipLabel, "Tool")
-        XCTAssertEqual(other.chipDetail, "codemode_helper")
+        XCTAssertEqual(other.chipLabel, "Codemode helper")
+        XCTAssertEqual(other.chipDetail, "")
     }
 
     func testToolSearchChipsShowTheirQuery() {
@@ -76,7 +76,7 @@ final class ScriptChipTests: XCTestCase {
             ]),
             "Ran 2 commands and 1 script · read 1 file · 1 failed")
         let search = RenderToolCall(tag: "unknown", fields: ["name": "tool_search"])
-        XCTAssertEqual(toolGroupSummary([item("q", search)]), "1 search")
+        XCTAssertEqual(toolGroupSummary([item("q", search)]), "Searched 1 time")
     }
 
     func testScriptCallsNestUnderTheirScript() {
@@ -161,7 +161,7 @@ final class ScriptChipTests: XCTestCase {
             if case .tool(_, let call, _, _) = part { return call }
             return nil
         }
-        XCTAssertEqual(calls.map(\.chipLabel), ["Script", "Find tools", "Tool"])
+        XCTAssertEqual(calls.map(\.chipLabel), ["Script", "Find tools", "Other"])
         XCTAssertEqual(calls[0].script, "return await tools.read({ path: 'a' });")
         XCTAssertEqual(calls[0].chipDetail, "read")
         XCTAssertEqual(calls[1].chipDetail, "discord")

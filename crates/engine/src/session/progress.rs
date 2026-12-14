@@ -13,9 +13,12 @@
 //! output counts as moving on, so one command that chains several steps
 //! still moves the bar.
 //!
-//! The model is the run harness's small-tier model from the run's own
-//! provider (`provider/model` ids share the prefix), else the run's model
-//! itself. It reads the turn as the transcript has it — the request, the
+//! The model is this device's title model (Settings → Titles) when one is
+//! set; else the run harness's small-tier model from the run's own provider
+//! (`provider/model` ids share the prefix), else the run's model itself. It
+//! answers through the background model service when that serves it
+//! ([`crate::session::helper_model`]): one process for every reading, not an
+//! agent per reading. It reads the turn as the transcript has it — the request, the
 //! agent's words and its tool steps, bounded — plus its previous reading so
 //! the bar moves steadily. Every failure is a silent skip with tracing: a
 //! progress reading must never fail or delay a run.
@@ -29,8 +32,7 @@ use chrono::{DateTime, Utc};
 
 use cypher_doc::{MessagePart, MessageRole, SessionMessageEntry};
 use cypher_proto::{
-    HarnessId, Model, ProgressStage, ReasoningLevel, RunProgress, RunRequest, SandboxLevel,
-    ToolCall, attachment_refs,
+    HarnessId, ProgressStage, ReasoningLevel, RunProgress, ToolCall, attachment_refs,
 };
 
 use crate::registry::HarnessRegistry;
@@ -42,7 +44,8 @@ pub(crate) const FIRST_AFTER: Duration = Duration::from_secs(60);
 pub(crate) const EVERY: Duration = Duration::from_secs(30);
 /// How often the run loop checks whether a reading is due.
 pub(crate) const CHECK_EVERY: Duration = Duration::from_secs(5);
-/// One reading, spawn included. Past this the reading is skipped.
+/// One reading, a start of the service or a one-shot run included. Past
+/// this the reading is skipped.
 const GENERATION_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Bounds on what the model is shown and what it may write.
@@ -480,62 +483,39 @@ pub(crate) fn with_stages(previous: Option<&RunProgress>, mut reading: RunProgre
     reading
 }
 
-/// The model a reading runs on: the harness's small-tier model from the
-/// run's provider, else the run's model (`None` = the harness default).
-pub(crate) fn pick_model(models: &[Model], run_model: Option<&str>) -> Option<String> {
-    let provider = run_model.and_then(|m| m.split_once('/')).map(|(p, _)| p);
-    models
-        .iter()
-        .filter(|m| provider.is_none_or(|p| m.id.split_once('/').is_some_and(|(q, _)| q == p)))
-        .find(|m| crate::session::titles::is_callable_small_tier(m))
-        .map(|m| m.id.clone())
-        .or_else(|| run_model.map(str::to_owned))
-}
-
 /// Ask for one reading. `None` on any failure (logged).
-pub(crate) async fn ask(
+///
+/// `title_model` is this device's title model (Settings → Titles), which
+/// readings share. The model is the helper rule's
+/// ([`crate::session::helper_model::pick`]): the title model when set, else
+/// the run's provider's small model, else the run's own model. The
+/// completion goes to the background model service when that serves the
+/// model; an Antigravity run's reading runs on agy itself, one-shot
+/// ([`crate::session::helper_model::complete`]).
+pub async fn ask(
     registry: &Arc<HarnessRegistry>,
+    title_model: Option<&str>,
     harness_id: HarnessId,
     run_model: Option<&str>,
     cwd: &str,
     prompt: String,
 ) -> Option<RunProgress> {
-    let harness = registry
-        .resolve(harness_id)
-        .inspect_err(|err| tracing::debug!(error = %err, "progress harness unavailable"))
-        .ok()?;
-    let models = harness.models().await.unwrap_or_default();
-    let model = pick_model(&models, run_model);
-    let request = RunRequest {
+    let (harness_id, model) =
+        crate::session::helper_model::pick_for(registry, harness_id, run_model, title_model).await;
+    let raw = match crate::session::helper_model::complete(
+        registry,
+        harness_id,
+        model.as_deref(),
         prompt,
-        harness: Some(harness_id),
-        model: model.clone(),
-        reasoning: Some(ReasoningLevel::Minimal),
-        model_options: serde_json::Map::new(),
-        cwd: cwd.to_owned(),
-        sandbox: SandboxLevel::ReadOnly,
-        auto_approve: true,
-        attachments: Vec::new(),
-        pending_attachments: Vec::new(),
-        resume: None,
-        worktree: None,
-    };
-    let raw = match tokio::time::timeout(
+        cwd,
+        Some(ReasoningLevel::Minimal),
         GENERATION_TIMEOUT,
-        crate::session::titles::collect_text(harness.as_ref(), request),
     )
     .await
     {
-        Ok(Ok(raw)) => raw,
-        Ok(Err(err)) => {
+        Ok(raw) => raw,
+        Err(err) => {
             tracing::debug!(model = model.as_deref().unwrap_or("default"), error = %err, "progress reading failed");
-            return None;
-        }
-        Err(_) => {
-            tracing::debug!(
-                model = model.as_deref().unwrap_or("default"),
-                "progress reading timed out"
-            );
             return None;
         }
     };
@@ -552,10 +532,11 @@ pub(crate) async fn ask(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cypher_proto::TodoItem;
+    use cypher_proto::{Model, TodoItem};
 
     fn model(id: &str) -> Model {
         Model {
+            group_detail: None,
             id: id.into(),
             label: id.into(),
             description: None,
@@ -604,6 +585,251 @@ mod tests {
             diff_stats: None,
             permission: None,
         }
+    }
+
+    /// A Pi harness that lists models and counts (and answers) one-shot runs.
+    struct CatalogHarness {
+        runs: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl cypher_harness::Harness for CatalogHarness {
+        fn id(&self) -> HarnessId {
+            HarnessId::Pi
+        }
+        fn display_name(&self) -> &str {
+            "Catalog fixture"
+        }
+        fn supports_steering(&self) -> bool {
+            false
+        }
+        fn steering_mode(&self) -> cypher_proto::SteeringMode {
+            cypher_proto::SteeringMode::TurnBoundary
+        }
+        fn reasoning_levels(&self) -> &[ReasoningLevel] {
+            &[]
+        }
+        async fn models(&self) -> Result<Vec<Model>, cypher_harness::HarnessError> {
+            Ok(vec![
+                model("fake/large"),
+                model("fake/mini"),
+                model("other/nano"),
+            ])
+        }
+        async fn run(
+            &self,
+            request: cypher_proto::RunRequest,
+            _: cypher_harness::RunControls,
+        ) -> Result<
+            futures::stream::BoxStream<
+                'static,
+                Result<cypher_proto::AgentEvent, cypher_harness::HarnessError>,
+            >,
+            cypher_harness::HarnessError,
+        > {
+            use futures::StreamExt;
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            let current = format!("one-shot {}", request.model.unwrap_or_default());
+            Ok(futures::stream::iter(vec![
+                Ok(cypher_proto::AgentEvent::TextDelta {
+                    text: serde_json::json!({"percent": 10, "current": current}).to_string(),
+                }),
+                Ok(cypher_proto::AgentEvent::Done {
+                    status: cypher_proto::DoneStatus::Completed,
+                    result: None,
+                    error: None,
+                    session_id: None,
+                }),
+            ])
+            .boxed())
+        }
+    }
+
+    fn registry_with(
+        service: Option<crate::session::model_service::ModelService>,
+    ) -> (Arc<HarnessRegistry>, Arc<std::sync::atomic::AtomicUsize>) {
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let registry = Arc::new(HarnessRegistry::new());
+        registry.register(Arc::new(CatalogHarness { runs: runs.clone() }));
+        if let Some(service) = service {
+            registry.set_model_service(service);
+        }
+        (registry, runs)
+    }
+
+    const READING: &str = "<agent_activity>\n(nothing yet)\n</agent_activity>\n";
+
+    /// Readings run on the title model when one is set, all from one service
+    /// process: no agent run per reading.
+    #[tokio::test]
+    async fn readings_use_the_title_model_from_one_service_process() {
+        let fake =
+            crate::session::model_service::fake::service(crate::session::model_service::IDLE_AFTER);
+        let (registry, runs) = registry_with(Some(fake.service.clone()));
+        for _ in 0..6 {
+            let reading = ask(
+                &registry,
+                Some("other/chosen"),
+                HarnessId::Pi,
+                Some("fake/large"),
+                "",
+                READING.into(),
+            )
+            .await
+            .expect("a reading");
+            // The fake service's reading names the model it ran on.
+            assert_eq!(reading.current, "other/chosen");
+        }
+        // A Claude-subscription title model: the service's SDK one-off.
+        let reading = ask(
+            &registry,
+            Some("claude-bridge/claude-haiku-4-5"),
+            HarnessId::Pi,
+            Some("fake/large"),
+            "",
+            READING.into(),
+        )
+        .await
+        .expect("a reading");
+        assert_eq!(reading.current, "claude-bridge/claude-haiku-4-5");
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.starts(), 1);
+    }
+
+    /// No title model: the default rule (the run provider's small tier).
+    #[tokio::test]
+    async fn without_a_title_model_readings_keep_the_default_pick() {
+        let fake =
+            crate::session::model_service::fake::service(crate::session::model_service::IDLE_AFTER);
+        let (registry, runs) = registry_with(Some(fake.service.clone()));
+        let reading = ask(
+            &registry,
+            None,
+            HarnessId::Pi,
+            Some("fake/large"),
+            "",
+            READING.into(),
+        )
+        .await
+        .expect("a reading");
+        assert_eq!(reading.current, "fake/mini");
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+    }
+
+    /// An Antigravity fixture: its catalogue is agy's, and it counts any run.
+    struct AgyFixture {
+        runs: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl cypher_harness::Harness for AgyFixture {
+        fn id(&self) -> HarnessId {
+            HarnessId::Antigravity
+        }
+        fn display_name(&self) -> &str {
+            "Antigravity fixture"
+        }
+        fn supports_steering(&self) -> bool {
+            false
+        }
+        fn steering_mode(&self) -> cypher_proto::SteeringMode {
+            cypher_proto::SteeringMode::TurnBoundary
+        }
+        fn reasoning_levels(&self) -> &[ReasoningLevel] {
+            &[]
+        }
+        async fn models(&self) -> Result<Vec<Model>, cypher_harness::HarnessError> {
+            Ok(vec![model("gemini-4-neon"), model("gemini-4-hydrogen")])
+        }
+        async fn run(
+            &self,
+            request: cypher_proto::RunRequest,
+            controls: cypher_harness::RunControls,
+        ) -> Result<
+            futures::stream::BoxStream<
+                'static,
+                Result<cypher_proto::AgentEvent, cypher_harness::HarnessError>,
+            >,
+            cypher_harness::HarnessError,
+        > {
+            use futures::StreamExt;
+            assert!(controls.host.one_shot, "a reading is a one-shot run");
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            let current = format!("agy {}", request.model.unwrap_or_default());
+            Ok(futures::stream::iter(vec![
+                Ok(cypher_proto::AgentEvent::TextDelta {
+                    text: serde_json::json!({"percent": 10, "current": current}).to_string(),
+                }),
+                Ok(cypher_proto::AgentEvent::Done {
+                    status: cypher_proto::DoneStatus::Completed,
+                    result: None,
+                    error: None,
+                    session_id: None,
+                }),
+            ])
+            .boxed())
+        }
+    }
+
+    /// Agy round 8: a reading of an Antigravity run with no title model runs
+    /// on agy's smallest model (Gemini 4 Hydrogen) on agy itself, one-shot,
+    /// never through the service (Antigravity terms cl. 6); a title model
+    /// set wins and goes to the service.
+    #[tokio::test]
+    async fn an_agy_runs_reading_runs_on_hydrogen_on_agy_unless_a_title_model_is_set() {
+        let fake =
+            crate::session::model_service::fake::service(crate::session::model_service::IDLE_AFTER);
+        let (registry, pi_runs) = registry_with(Some(fake.service.clone()));
+        let agy_runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        registry.register(Arc::new(AgyFixture {
+            runs: agy_runs.clone(),
+        }));
+        let reading = ask(
+            &registry,
+            None,
+            HarnessId::Antigravity,
+            Some("gemini-4-neon"),
+            "",
+            READING.into(),
+        )
+        .await
+        .expect("a reading");
+        assert_eq!(reading.current, "agy gemini-4-hydrogen");
+        assert_eq!(agy_runs.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.starts(), 0, "never through the service");
+        let reading = ask(
+            &registry,
+            Some("other/chosen"),
+            HarnessId::Antigravity,
+            Some("gemini-4-neon"),
+            "",
+            READING.into(),
+        )
+        .await
+        .expect("a reading");
+        assert_eq!(reading.current, "other/chosen");
+        assert_eq!(fake.starts(), 1);
+        assert_eq!(agy_runs.load(Ordering::SeqCst), 1);
+        assert_eq!(pi_runs.load(Ordering::SeqCst), 0);
+    }
+
+    /// A Runtime without the service: the one-shot run, as before.
+    #[tokio::test]
+    async fn without_the_service_a_reading_is_a_one_shot_run() {
+        let unavailable = crate::session::model_service::ModelService::new(Arc::new(|| None));
+        let (registry, runs) = registry_with(Some(unavailable));
+        let reading = ask(
+            &registry,
+            None,
+            HarnessId::Pi,
+            Some("fake/large"),
+            "",
+            READING.into(),
+        )
+        .await
+        .expect("a reading");
+        assert_eq!(reading.current, "one-shot fake/mini");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -923,25 +1149,21 @@ mod tests {
 
     #[test]
     fn the_model_is_a_small_one_from_the_runs_provider() {
+        use crate::session::helper_model::pick;
         let models = vec![
             model("mvp-lab/claude-opus"),
             model("other/gpt-mini"),
             model("mvp-lab/gpt-5.4-mini-openai-compact"),
             model("mvp-lab/deepseek-flash"),
         ];
+        let picked = |run: Option<&str>| pick(HarnessId::Pi, run, None, &models).1;
         assert_eq!(
-            pick_model(&models, Some("mvp-lab/claude-opus")).as_deref(),
+            picked(Some("mvp-lab/claude-opus")).as_deref(),
             Some("mvp-lab/deepseek-flash")
         );
         // No small model in the provider: the run's own model.
-        assert_eq!(
-            pick_model(&models, Some("solo/big")).as_deref(),
-            Some("solo/big")
-        );
-        // Providerless ids (one-provider harnesses): any small model.
-        let plain = vec![model("opus"), model("haiku")];
-        assert_eq!(pick_model(&plain, Some("opus")).as_deref(), Some("haiku"));
-        assert_eq!(pick_model(&plain, None).as_deref(), Some("haiku"));
-        assert_eq!(pick_model(&[], None), None);
+        assert_eq!(picked(Some("solo/big")).as_deref(), Some("solo/big"));
+        // No model named: the runtime's default.
+        assert_eq!(picked(None), None);
     }
 }

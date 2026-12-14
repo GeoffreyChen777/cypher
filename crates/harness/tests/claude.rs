@@ -885,6 +885,7 @@ async fn a_child_run_carries_its_profile_prompt_and_tools() {
     let rig = Rig::new();
     let (mut controls, steer, _token) = with_host(controls_answering("x"), "child-chat");
     controls.host.profile = RunProfile::Child(cypher_harness::ChildRunEnv {
+        read_only: true,
         system_prompt: "You review code. Never edit.".into(),
         tools: vec!["read".into(), "grep".into(), "find".into(), "bash".into()],
         model: None,
@@ -904,6 +905,8 @@ async fn a_child_run_carries_its_profile_prompt_and_tools() {
         ("PI_SUBAGENT_RUN_ID", "run-1"),
         ("PI_SUBAGENT_AGENT", "reviewer#run1"),
         ("PI_SUBAGENT_CHILD_INDEX", "0"),
+        // A read-only profile: the driver's policy holds bash to a read-only sandbox.
+        ("CYPHER_SUBAGENT_ACCESS", "read-only"),
     ] {
         assert_eq!(env_of(&cmd, key), Some(Some(value.into())), "{key}");
     }

@@ -14,8 +14,8 @@
  * mid-run (policy/level.ts). At Full access nothing is sandboxed or
  * reviewed, but the floor still asks the owner.
  *
- * Off unless `permissions.json` says `"enabled": true` (Settings →
- * Permissions). While off the extension registers nothing and Pi's own tools
+ * On unless `permissions.json` says `"enabled": false` (Settings →
+ * Permissions; `permissionControlEnabled`). While off the extension registers nothing and Pi's own tools
  * run. The switch is read when Pi starts, so it applies from the next run.
  *
  * On a host where Landstrip cannot sandbox (Linux without Landlock), the
@@ -38,6 +38,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { patchOps, Permissions, toolOverride } from "../policy/core.ts";
 import type { ChatHost, RequestHost } from "../policy/host.ts";
 import { permissionControlEnabled } from "../policy/config.ts";
+import { piRipgrepFetch } from "../policy/discover.ts";
 import { OWNER_WORDS_ENV, parseOwnerWords } from "../policy/explicit.ts";
 import { piHelperModels } from "../features/claude-one-off.ts";
 import { checkedTools, OWN_TOOLS } from "../tools/checked-tools.ts";
@@ -60,6 +61,8 @@ export default function cypherPermissions(pi: ExtensionAPI): void {
         levelEnv: process.env.CYPHER_PERMISSION_LEVEL,
         // What the owner wrote, as the engine knows it (agent-written briefs and steering left out).
         ownerWords: parseOwnerWords(process.env[OWNER_WORDS_ENV]),
+        // A fresh agent dir gets Pi's ripgrep before the first sensitive-file index.
+        fetchRipgrep: piRipgrepFetch(),
       }),
   );
 }
@@ -149,6 +152,7 @@ export function installPermissions(pi: ExtensionAPI, create: (ctx: { cwd: string
     toolCallId,
     cwd: ctx.cwd,
     hasUI: ctx.hasUI,
+    requester: { runtime: "Pi", ...(typeof (ctx.model as { id?: unknown } | undefined)?.id === "string" ? { model: (ctx.model as { id: string }).id } : {}) },
     ui: ctx.ui,
     signal: signal ?? ctx.signal,
     branch: () => ctx.sessionManager.getBranch(),

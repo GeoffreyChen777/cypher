@@ -19,7 +19,7 @@
  * (catalogue.ts asks `recordable` and checks existence before it runs).
  */
 
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { ENTITY_KINDS } from "./entities.ts";
@@ -62,6 +62,24 @@ export interface LedgerEntry extends LedgerEntity {
   by?: string;
   at?: string;
   chatId?: string;
+}
+
+/**
+ * The kinds whose name is a place on this machine (fixes 2026-12, item 4). An entry of one of them whose place is
+ * gone (the worktree was removed, the file deleted) is nobody's work any more: the ledger is append-only, so
+ * readers drop it (`entryGone`) instead of letting it hold every later command that could reach "a worktree".
+ */
+export const ON_DISK_KINDS: readonly EntityKind[] = ["path", "worktree"];
+
+/** Whether an entry names a place on this machine that no longer exists (a dangling link still exists). */
+export function entryGone(entry: { kind: string; name: string }): boolean {
+  if (!(ON_DISK_KINDS as readonly string[]).includes(entry.kind) || !entry.name.startsWith("/")) return false;
+  try {
+    lstatSync(entry.name);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "ENOENT" || (error as NodeJS.ErrnoException)?.code === "ENOTDIR";
+  }
 }
 
 /**
