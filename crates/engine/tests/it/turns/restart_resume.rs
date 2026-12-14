@@ -9,12 +9,14 @@
 //! - resume is cwd-scoped (harness session stores are keyed by cwd);
 //! - a startup crash retries once with the resume kept, and a helper that is
 //!   down hard never tombstones the stored session id;
+//! - a steer the crashed start's mailbox took in still reaches the agent;
 //! - a steer with no live run after a restart dispatches as a new turn that
 //!   still resumes the prior conversation.
 
 use crate::support;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,7 +25,7 @@ use futures::StreamExt;
 use cypher_doc::{
     MessagePart, MessageRole, MessageStatus, SessionCommandPayload, SessionDoc, SessionMessageEntry,
 };
-use cypher_engine::{EngineCore, RunJournal};
+use cypher_engine::{EngineCore, RunJournal, SteerOutcome};
 use cypher_harness::HarnessError;
 use cypher_proto::{AgentEvent, DoneStatus, HarnessId, RunRequest};
 use cypher_sync::DocsStore;
@@ -600,6 +602,107 @@ async fn startup_crash_retries_once_with_resume_kept() {
     assert_eq!(
         stored_harness_session(&core),
         Some(("hs-next".into(), Some("/tmp".into())))
+    );
+    core.shutdown().await;
+}
+
+/// A steer sent while a start is under way goes into that run's mailbox. When
+/// the start then dies (an errored Done before any session) and the engine
+/// retries it, the steer must follow: its message is already in the
+/// transcript, so it is answered, never silently dropped with the dead run.
+#[tokio::test]
+async fn a_steer_taken_in_by_a_crashed_start_follows_the_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    let requests: RequestLog = Arc::new(Mutex::new(Vec::new()));
+
+    run_one_turn_and_shutdown(&dir, &requests, "hs-live").await;
+
+    // The next start holds until its mailbox takes a steer, confirms
+    // nothing, and dies the way a crashed agent child does. Every later run
+    // answers.
+    let crash_next = Arc::new(AtomicBool::new(true));
+    let holding = Arc::new(AtomicBool::new(false));
+    let harness = {
+        let (log, crash_next, holding) = (requests.clone(), crash_next.clone(), holding.clone());
+        support::TestHarness::new(HarnessId::Mock, "Recording", move |request, controls| {
+            log.lock().expect("request log").push(request.clone());
+            if request.prompt == "second turn" && crash_next.swap(false, Ordering::SeqCst) {
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                let mut steering = controls.steering;
+                holding.store(true, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let _ = steering.recv().await;
+                    let _ = tx.send(AgentEvent::Done {
+                        status: DoneStatus::Errored,
+                        result: None,
+                        error: Some("Recording exited unexpectedly (exit code 1): boom".into()),
+                        session_id: None,
+                    });
+                });
+                return Ok(support::channel_stream(rx));
+            }
+            support::reply(
+                HarnessId::Mock,
+                &request,
+                "hs-next",
+                &format!("ack: {}", request.prompt),
+            )
+        })
+        .steering()
+    };
+    let core = support::engine_at(&dir, harness);
+    queue_run(&core, "second turn", "/tmp", "msg-user-2");
+    wait_for(
+        || holding.load(Ordering::SeqCst),
+        "the start to be under way",
+    )
+    .await;
+    let outcome = core
+        .sessions
+        .steer(CHAT, "and also this", Some("msg-steer".into()))
+        .await
+        .expect("steer");
+    assert_eq!(
+        outcome,
+        SteerOutcome::Accepted,
+        "the starting run takes steers"
+    );
+
+    wait_for(
+        || {
+            entries(&core, CHAT).iter().any(|e| {
+                e.role == MessageRole::Assistant
+                    && e.parts.iter().any(
+                        |p| matches!(p, MessagePart::Text { text, .. } if text.contains("ack: and also this")),
+                    )
+            })
+        },
+        "the steer to be answered after the retry",
+    )
+    .await;
+    {
+        let log = requests.lock().unwrap();
+        assert_eq!(
+            log.iter().filter(|r| r.prompt == "second turn").count(),
+            2,
+            "the crashed start and its one retry"
+        );
+        assert_eq!(
+            log.iter().filter(|r| r.prompt == "and also this").count(),
+            1,
+            "the steer reaches the agent exactly once"
+        );
+    }
+    let users: Vec<_> = entries(&core, CHAT)
+        .into_iter()
+        .filter(|e| e.role == MessageRole::User)
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(
+        users,
+        ["msg-user-1", "msg-user-2", "msg-steer"],
+        "each message once, in order"
     );
     core.shutdown().await;
 }

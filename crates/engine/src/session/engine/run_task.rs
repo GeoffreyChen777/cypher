@@ -1252,11 +1252,7 @@ impl<'r> RunLoop<'r> {
         // Claim any accepted-but-unconfirmed steers BEFORE the handle goes away:
         // a routed send that raced this exit either finds its entry gone (we own
         // it — re-dispatched below) or reclaims it and starts a fresh run itself.
-        let orphans: Vec<RoutedSteer> = lock(&inner.runs)
-            .get(chat_id)
-            .filter(|h| h.run_id == run_id)
-            .map(|h| std::mem::take(&mut *lock(&h.routed_steers)).into())
-            .unwrap_or_default();
+        let orphans = take_routed_steers(inner, chat_id, run_id);
         // The harness owner for this chat has ended (stream EOF/error, interrupt,
         // idle reaper, or a final Done on a non-parked harness). Any subagent run
         // still projected Running can never settle on its own — terminalize it.
@@ -1442,14 +1438,29 @@ fn stale_tool_echo(
     false
 }
 
+/// The steers `run_id`'s mailbox accepted but the run never confirmed with a
+/// Steered boundary, taken out of its ledger (empty once another run owns
+/// the chat). Taken BEFORE the handle goes: their user entries are already
+/// in the transcript, so whoever retires the run must answer them.
+fn take_routed_steers(inner: &Arc<Inner>, chat_id: &str, run_id: &str) -> Vec<RoutedSteer> {
+    lock(&inner.runs)
+        .get(chat_id)
+        .filter(|h| h.run_id == run_id)
+        .map(|h| std::mem::take(&mut *lock(&h.routed_steers)).into())
+        .unwrap_or_default()
+}
+
 /// Retire this run (nothing ever started under it) and dispatch the startup
-/// retry against the same user entry.
+/// retry against the same user entry. Steers its mailbox took in while it
+/// was starting follow the retry (they steer into it, or run after it), or
+/// go back to the composer when no retry run comes.
 fn spawn_startup_retry(scope: &RunScope<'_>, retry: RunRequest, resume_state: RunResumeState) {
     let (inner, chat_id) = (scope.inner, scope.chat_id);
     tracing::warn!(
         chat = %chat_id,
         "run died before session start; retrying once (resume kept)"
     );
+    let steers = take_routed_steers(inner, chat_id, scope.run_id);
     // This harness owner is gone (nothing ever started under it).
     inner.fail_orphaned_subagents(chat_id, "Subagent owner failed to start");
     inner.remove_run(chat_id, scope.run_id);
@@ -1479,7 +1490,13 @@ fn spawn_startup_retry(scope: &RunScope<'_>, retry: RunRequest, resume_state: Ru
             engine
                 .inner
                 .set_status(&chat, SessionStatus::Errored, false);
+            if !steers.is_empty() {
+                let texts: Vec<String> = steers.into_iter().map(|steer| steer.prompt).collect();
+                engine.inner.return_steers(&chat, &texts);
+            }
+            return;
         }
+        redispatch_steers(engine, chat, harness_id, steers).await;
     });
 }
 
@@ -1495,34 +1512,43 @@ fn redispatch_orphans(scope: &RunScope<'_>, orphans: Vec<RoutedSteer>) {
     };
     let chat = scope.chat_id.to_string();
     let harness_id = scope.harness_id;
-    tokio::spawn(async move {
-        for steer in orphans {
-            let Some(mut request) = engine.last_request(&chat) else {
-                tracing::warn!(chat = %chat, "orphaned steer lost: no run config to re-dispatch");
-                break;
-            };
-            request.prompt = steer.prompt.clone();
-            request.resume = None;
-            request.attachments = steer.attachments.clone();
-            tracing::info!(chat = %chat, "re-dispatching steer orphaned by a dying run");
-            if let Err(err) = engine
-                .dispatch_augmented(
-                    &chat,
-                    harness_id,
-                    request,
-                    steer.agent_prompt.clone(),
-                    Some(steer.message_id.clone()),
-                )
-                .await
-            {
-                tracing::warn!(chat = %chat, error = %err, "orphaned steer re-dispatch failed");
-                engine
-                    .inner
-                    .set_status(&chat, SessionStatus::Errored, false);
-                break;
-            }
+    tokio::spawn(redispatch_steers(engine, chat, harness_id, orphans));
+}
+
+/// Dispatch each orphaned steer again, in order: into the chat's live run
+/// when one takes steers, else as a fresh turn.
+async fn redispatch_steers(
+    engine: SessionsEngine,
+    chat: String,
+    harness_id: HarnessId,
+    orphans: Vec<RoutedSteer>,
+) {
+    for steer in orphans {
+        let Some(mut request) = engine.last_request(&chat) else {
+            tracing::warn!(chat = %chat, "orphaned steer lost: no run config to re-dispatch");
+            break;
+        };
+        request.prompt = steer.prompt.clone();
+        request.resume = None;
+        request.attachments = steer.attachments.clone();
+        tracing::info!(chat = %chat, "re-dispatching steer orphaned by a dying run");
+        if let Err(err) = engine
+            .dispatch_augmented(
+                &chat,
+                harness_id,
+                request,
+                steer.agent_prompt.clone(),
+                Some(steer.message_id.clone()),
+            )
+            .await
+        {
+            tracing::warn!(chat = %chat, error = %err, "orphaned steer re-dispatch failed");
+            engine
+                .inner
+                .set_status(&chat, SessionStatus::Errored, false);
+            break;
         }
-    });
+    }
 }
 
 #[cfg(test)]
