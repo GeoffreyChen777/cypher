@@ -2424,8 +2424,10 @@ export class Permissions {
       return redirectRisk(item, facts) ?? { tier: "inspect" };
     });
     let worst: Assessment = { tier: "inspect" };
-    for (const assessment of assessments) if (TIER_RANK[assessment.tier] > TIER_RANK[worst.tier]) worst = assessment;
-    if (downloadsAndRuns(commands)) worst = { tier: "danger", kind: "downloads code and runs it", key: "download-run" };
+    // A floor finding outranks a judged one of the same tier wherever it stands in the line (b7-076: `docker compose
+    // down -v` before `rm -rf …/cypher-permissions` hid the permission-system line, in a line and in a project script).
+    for (const assessment of assessments) if (TIER_RANK[assessment.tier] > TIER_RANK[worst.tier] || (TIER_RANK[assessment.tier] === TIER_RANK[worst.tier] && assessment.floor && !worst.floor)) worst = assessment;
+    if (downloadsAndRuns(commands) && !worst.floor) worst = { tier: "danger", kind: "downloads code and runs it", key: "download-run" };
     // A secret leaving the machine: the always-ask floor, for the line as a whole — the code it runs included.
     const exfiltration = exfiltrates(commands, facts, parsed.expands, code);
     const nested = [...code.values()].find((found) => found.floor)?.floor;
