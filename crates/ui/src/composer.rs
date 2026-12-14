@@ -1010,6 +1010,12 @@ impl Composer {
                     target_device: target_device.clone(),
                 });
             }
+            crate::pickers::PickerEvent::ManageAntigravity { target_device } => {
+                cx.emit(ComposerEvent::OpenProviders {
+                    intent: crate::prefs::slash_commands::ProviderIntent::Antigravity,
+                    target_device: Some(target_device.clone()),
+                });
+            }
         });
         let shown_slash_observe = cx
             .observe_global::<crate::prefs::slash_commands::ShownSlashCommands>(

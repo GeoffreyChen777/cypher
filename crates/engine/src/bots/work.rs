@@ -365,15 +365,11 @@ impl Bots {
             "Pi isn't set up on this device, so shell and file tools are off for workspaces."
                 .to_string()
         })?;
-        let settings_path = crate::pi::permissions::settings_path(&paths);
-        let enabled = off_runtime(move || {
-            std::fs::read(&settings_path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                .is_some_and(|root| crate::pi::permissions::from_json(&root).enabled)
-        })
-        .await
-        .unwrap_or(false);
+        let switch_paths = paths.clone();
+        let enabled =
+            off_runtime(move || crate::pi::permissions::control_enabled_on(&switch_paths))
+                .await
+                .unwrap_or(false);
         if !enabled {
             return Err(
                 "Permission control is off on this device, so workspaces can't use shell and \

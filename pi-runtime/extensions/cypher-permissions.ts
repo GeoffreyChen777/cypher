@@ -14,8 +14,8 @@
  * mid-run (policy/level.ts). At Full access nothing is sandboxed or
  * reviewed, but the floor still asks the owner.
  *
- * Off unless `permissions.json` says `"enabled": true` (Settings →
- * Permissions). While off the extension registers nothing and Pi's own tools
+ * On unless `permissions.json` says `"enabled": false` (Settings →
+ * Permissions; `permissionControlEnabled`). While off the extension registers nothing and Pi's own tools
  * run. The switch is read when Pi starts, so it applies from the next run.
  *
  * On a host where Landstrip cannot sandbox (Linux without Landlock), the

@@ -26,7 +26,7 @@ struct HomeView: View {
     @State private var showNewSpace = false
     @State private var showNotifications = false
     @State private var showPermissions = false
-    @State private var showAntigravity = false
+    @State private var showProviders = false
     @State private var showPairing = false
     @State private var showEncryption = false
     @State private var showMemory = false
@@ -437,7 +437,7 @@ struct HomeView: View {
             }
             .sheet(isPresented: $showNotifications) { NotificationSettingsView() }
             .sheet(isPresented: $showPermissions) { PermissionSettingsView() }
-            .sheet(isPresented: $showAntigravity) { AntigravitySettingsView() }
+            .sheet(isPresented: $showProviders) { ProvidersSettingsView() }
             .sheet(isPresented: $showPairing) { PairedDevicesView() }
             .sheet(isPresented: $showEncryption) { EncryptionSettingsView() }
             .sheet(isPresented: $showMemory) { MemorySettingsView() }
@@ -635,7 +635,7 @@ struct HomeView: View {
             Button("Notifications") { showNotifications = true }
             Button("Permissions") { showPermissions = true }
                 .disabled(model.devices.isEmpty)
-            Button("Antigravity") { showAntigravity = true }
+            Button("Providers") { showProviders = true }
                 .disabled(model.devices.isEmpty)
             Button("Paired devices") { showPairing = true }
                 .disabled(model.config?.trust == nil)

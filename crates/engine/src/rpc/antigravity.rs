@@ -1,5 +1,6 @@
-//! Settings → Agents → Antigravity (beta) (docs/design/antigravity.md §Q2,
-//! §Q7): status, the off-by-default switch, Cypher's agy plugin
+//! Settings → Providers → Antigravity (beta) (docs/design/antigravity.md §Q2,
+//! §Q7): status, the off-by-default switch (the desktop's Connect turns it
+//! on, Disconnect off), Cypher's agy plugin
 //! (Connect/Disconnect) and agy's own sign-in. Cypher never sees a
 //! credential: sign-in is `agy acp --login` in a terminal, or ACP
 //! `authenticate` through the driver, where agy opens the browser itself.
@@ -16,7 +17,8 @@ use super::*;
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgyStatus {
-    /// Settings → Agents → Antigravity (beta) on this device.
+    /// Antigravity is on for this device (Settings → Providers →
+    /// Antigravity: connected).
     pub enabled: bool,
     /// This device's Runtime carries the agy driver.
     pub runtime_ready: bool,

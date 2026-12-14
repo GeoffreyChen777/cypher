@@ -381,6 +381,88 @@ impl ProvidersPage {
         more
     }
 
+    /// The Antigravity (beta) group: its row from the host's `AgyStatus`,
+    /// with Manage opening its dialog. `None` until the status is read, or
+    /// from a host without Antigravity (an older engine).
+    pub(super) fn antigravity_group(
+        &mut self,
+        theme: &Theme,
+        first_group: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        let status = self.antigravity.read(cx).status()?.clone();
+        let busy = self.busy.is_some() || !self.target.read(cx).can_write(cx);
+        let (state, label) = antigravity::row_status(&status);
+        let problem = antigravity::control_line(status.permission_control.as_deref())
+            .filter(|_| status.enabled && status.installed);
+        let details = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(widgets::row_title(theme, "Antigravity").text_size(px(14.0)))
+                    .child(widgets::badge(theme, "Beta"))
+                    .child(
+                        status_pill(theme, state, label)
+                            .debug_selector(|| "provider-agy-status".into()),
+                    ),
+            )
+            .child(
+                caption(theme, antigravity::row_detail(&status))
+                    .text_size(px(11.5))
+                    .debug_selector(|| "provider-agy-detail".into()),
+            )
+            .when_some(problem, |el, line| {
+                el.child(
+                    div()
+                        .mt(px(4.0))
+                        .flex()
+                        .items_start()
+                        .gap(px(6.0))
+                        .child(provider_icon(icons::DANGER_TRIANGLE, 14.0, theme.warning))
+                        .child(caption(theme, line).text_color(theme.warning_muted)),
+                )
+            });
+        let manage = button(
+            theme,
+            "provider-agy-manage",
+            "Manage",
+            ButtonStyle::Secondary,
+            !busy,
+        )
+        .debug_selector(|| "provider-agy-manage".into())
+        .when(!busy, |el| {
+            el.on_click(cx.listener(|page, _, window, cx| page.open_agy_dialog(window, cx)))
+        });
+        let row = div()
+            .id("provider-agy-row")
+            .debug_selector(|| "provider-agy-row".into())
+            .px(px(20.0))
+            .py(px(16.0))
+            .flex()
+            .items_start()
+            .gap(px(12.0))
+            .child(
+                widgets::row_tile(theme, icons::ANTIGRAVITY_MARK)
+                    .size(px(36.0))
+                    .bg(theme.accent.opacity(0.06)),
+            )
+            .child(details)
+            .child(div().flex_none().flex().items_center().child(manage));
+        Some(
+            widgets::section_card(theme)
+                .mt(px(if first_group { 12.0 } else { 24.0 }))
+                .child(row),
+        )
+    }
+
     pub(super) fn render_empty(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         widgets::section_card(theme).mt(px(16.0)).px(px(32.0)).py(px(48.0))
             .items_center().gap(px(12.0))
@@ -406,7 +488,20 @@ impl ProvidersPage {
 
 /// The provider's status pill (with a dot), or "Refreshing…".
 fn provider_status_pill(provider: &PiProviderInfo, refreshing: bool, theme: &Theme) -> gpui::Div {
-    let color = status_color(theme, &provider.state);
+    status_pill(
+        theme,
+        &provider.state,
+        if refreshing {
+            "Refreshing…"
+        } else {
+            status_label(provider)
+        },
+    )
+}
+
+/// A status pill (with a dot) in `state`'s colour.
+fn status_pill(theme: &Theme, state: &str, label: &'static str) -> gpui::Div {
+    let color = status_color(theme, state);
     div()
         .flex_none()
         .flex()
@@ -419,11 +514,7 @@ fn provider_status_pill(provider: &PiProviderInfo, refreshing: bool, theme: &The
         .text_size(px(11.0))
         .text_color(color)
         .child(div().size(px(5.0)).rounded_full().bg(color))
-        .child(SharedString::from(if refreshing {
-            "Refreshing…"
-        } else {
-            status_label(provider)
-        }))
+        .child(SharedString::from(label))
 }
 
 /// A provider row's middle column: title, status and "In use", base URL,

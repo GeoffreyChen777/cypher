@@ -96,6 +96,11 @@ pub enum PickerEvent {
     OpenPermissionSettings {
         target_device: String,
     },
+    /// Settings → Providers → Antigravity on that device (its agy isn't
+    /// connected or signed in).
+    ManageAntigravity {
+        target_device: String,
+    },
 }
 
 impl gpui::EventEmitter<PickerEvent> for Pickers {}

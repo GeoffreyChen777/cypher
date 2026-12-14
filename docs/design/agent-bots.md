@@ -192,8 +192,8 @@ As built (P2), `bots/work.rs`:
 - **The gate.** Pi's own tools run inside Pi, so before each call the bot tools extension
   asks the engine (`BotTool` with the engine-only tool `direct_tool`) and blocks the call
   unless the answer is `allow`; it fails closed. The engine refuses when the bot no longer
-  has *Work directly*, when permission control is off on this device (it is off by
-  default) or Landstrip can't enforce there, and applies the taint rule (§4.3).
+  has *Work directly*, when the owner turned permission control off on this device (it is
+  on by default since December 2026; before, off) or Landstrip can't enforce there, and applies the taint rule (§4.3).
 - **The bot's folder.** It lies inside the profile store, which permission control
   protects as other chats' data and as Cypher's own. For the bot's own threads it is
   their project folder all the same (permission-control.md §3.1, 2026-11-20): a scratch

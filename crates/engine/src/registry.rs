@@ -100,16 +100,17 @@ struct HarnessPrefsFile {
     /// (A `claudeNative` key that Settings → Agents' "Run Claude models
     /// natively" wrote before phase 4b is ignored.)
     enabled: Option<Vec<HarnessId>>,
-    /// Settings → Agents → Antigravity (beta): off unless the owner turned
-    /// it on (docs/design/antigravity.md). Kept apart from `enabled`, whose
-    /// ids a shipped client decodes strictly.
+    /// Settings → Providers → Antigravity (beta): off unless the owner
+    /// connected it, Connect turning it on (docs/design/antigravity.md).
+    /// Kept apart from `enabled`, whose ids a shipped client decodes
+    /// strictly.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     antigravity: bool,
 }
 
 /// What an Antigravity run says while the setting is off.
 pub const AGY_OFF: &str =
-    "Antigravity is off on this computer. Turn it on in Settings → Agents → Antigravity (beta).";
+    "Antigravity is off on this computer. Connect it in Settings → Providers → Antigravity (beta).";
 
 /// Dev override of the agy driver entry point (a worktree's
 /// `pi-runtime/agy-driver/main.mjs`).
@@ -301,7 +302,7 @@ impl HarnessRegistry {
         lock(&self.agy).clone()
     }
 
-    /// Settings → Agents → Antigravity (beta).
+    /// Settings → Providers → Antigravity (beta): on while connected.
     pub fn agy_enabled(&self) -> bool {
         self.prefs().antigravity
     }

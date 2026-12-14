@@ -760,8 +760,8 @@ branch's driver, `CYPHER_CLAUDE_NATIVE=1`, Haiku 5.5 on the owner's subscription
   delete each asking (Allow once; the delete's tool result confirms it), a steer folded into
   the running turn, Stop, and a restart of engine + UI followed by a send that resumed the
   same CC session id.
-- Permission control is off on a fresh device (`permissions.json` without `enabled: true`):
-  then the driver enforces nothing, exactly as Pi without the extension; a secret upload ran
+- Permission control was off on a fresh device at the time (`permissions.json` without
+  `enabled: true`; on by default since December 2026, permission-control.md): then the driver enforces nothing, exactly as Pi without the extension; a secret upload ran
   unasked until it was switched on in Settings → Permissions. The driver reads the switch at
   its start, so a running native chat takes it at its next driver start (Stop or restart).
 - Live bash output: the driver emits ToolProgress (4 ticks seen on its stdout) and the doc
@@ -2002,7 +2002,7 @@ device), using the same text (desktop `settings::antigravity::control_line`, iOS
 
 | where | desktop | iOS |
 |---|---|---|
-| Settings → Agents → Antigravity | a "Permission control" row + Open Permissions | — (the phone has no Antigravity settings; §Q7) |
+| Settings → Agents → Antigravity (Settings → Providers → Antigravity since 2026-12-13, antigravity.md §10) | a "Permission control" row + Open Permissions | — (the phone has no Antigravity settings; §Q7) |
 | a chat on agy, or a pick onto agy | a status line above the composer + Open Permissions | a line above the composer + Permissions (new chats too) |
 | the picker's Antigravity group | a line under the list, only for a chat not yet on agy | a line under the group, likewise |
 

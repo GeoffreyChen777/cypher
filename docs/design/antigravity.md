@@ -88,7 +88,8 @@ events and 2b adds the old-decoder test.
 
 **Decision:** a Cypher-made agy plugin `cypher-antigravity`, shipped in the Runtime bundle at
 `pi-runtime/agy-plugin/` and installed with agy's own `agy plugin install <bundle>/agy-plugin`
-when the owner turns Antigravity on (Settings → Agents → Antigravity → "Connect"), removed with
+when the owner turns Antigravity on (Settings → Providers → Antigravity → "Connect"; Settings → Agents
+until 2026-12-13, §10), removed with
 `agy plugin uninstall cypher-antigravity` ("Disconnect"). agy copies it to
 `~/.gemini/config/plugins/cypher-antigravity/`. Layout (validated with `agy plugin validate --strict`):
 
@@ -334,7 +335,7 @@ See §3. Commands follow commands.md §2.3's pattern for Claude:
   `-32000 Authentication required`; the live check (step 6) must confirm on a signed-out profile
   only if the owner agrees. `agy usage` ("Show account quota usage") is a candidate quota display
   (not run).
-- **Sign in:** desktop Settings → Agents → Antigravity → "Sign in" opens a terminal running
+- **Sign in:** desktop Settings → Providers → Antigravity → "Sign in" opens a terminal running
   `agy acp --login` ("Log in with Google interactively, then exit (ACP terminal auth)", from
   `agy acp --help`), then re-runs the check. ACP `authenticate {methodId}` is the fallback for
   hosts with no terminal (headless Linux): the driver calls it and agy opens the browser itself.
@@ -637,3 +638,36 @@ throwaway scratch folder, not in `~/.gemini` or any repo.
   {harness: "antigravity", table: 1}` reply; engine `it` `turns::commands_table` checks both).
   Class 3 rows are answered by the engine when typed. `/goal` is class 1 (engine) as on Claude,
   answered "Needs a newer Pi Runtime" when the Runtime has no goal tools.
+
+## 10. Antigravity is a provider (2026-12-13)
+
+Owner, looking at a fresh dev app: "antigravity 不应该是个 provider 么？". Antigravity moved from
+Settings → Agents to Settings → Providers (`crates/ui/src/settings/providers/rows.rs`
+`antigravity_group`, dialog in `providers/dialogs.rs`, body and rules in
+`crates/ui/src/settings/antigravity.rs`); Agents keeps the Pi Runtime and its device settings.
+
+- **The row** sits with the subscription sign-ins (after Claude, ChatGPT, Devin): "Antigravity",
+  a Beta mark, a status pill (`row_status`: the first step missing — Not installed, Update needed,
+  Needs Runtime update, Not connected, Reconnect needed, Needs sign-in, Connected, Signed in) and a
+  caption (`row_detail`: "Antigravity · Google AI Ultra" once a signed-in probe named the tier,
+  else "Antigravity app"). Manage opens the dialog: App, Cypher plugin, Account, Permission control.
+  The row is hidden while the status loads and on a host without `GetAntigravityStatus`.
+- **No separate on/off.** Connect is the opt-in: it turns Antigravity on for the device
+  (`SetAntigravityEnabled {enabled: true}`, when off) and installs Cypher's plugin
+  (`ConnectAntigravity`, when not connected); Disconnect removes the plugin and turns it off. The
+  engine's `harness-prefs.json` `antigravity` flag and every RPC are unchanged — only the
+  desktop's buttons drive them. Why the flag stays but the switch goes: the flag is what keeps
+  Cypher from spawning agy, listing its models or offering it in the picker until the owner opts
+  in (§9), and that still matters; but a separate switch only added two useless states — "on but
+  not connected" (no chat can start without the plugin, the driver refuses) and "connected but
+  off" (the plugin is inert outside Cypher, §Q2, so Disconnect is the way to put it away).
+  While off the dialog's plugin row reads "Not connected" whatever plugin agy has.
+- **Shared rule**: `protocol/vectors/agy-status-lines-v1.json` gained `row`, `rowDetail` and
+  `connection`, checked by cypher-ui `agy_status_line_vectors` and iOS
+  `AntigravitySettingsTests.testTheSharedCases`.
+- **iOS**: the account menu's "Antigravity" entry became "Providers" (read-only, per device), with
+  the Antigravity row leading to the read-only detail. The phone had no Providers list before;
+  this one lists only Antigravity (the phone shows no Pi provider state today).
+- **Copy**: the host's texts (`AGY_NEEDS_SIGN_IN`, `AGY_RECONNECT`, `AGY_NOT_INSTALLED`, engine
+  `AGY_OFF`) now name Settings → Providers → Antigravity. Their opening words are unchanged, so
+  a phone matching them by prefix reads an old host's and a new host's texts the same.

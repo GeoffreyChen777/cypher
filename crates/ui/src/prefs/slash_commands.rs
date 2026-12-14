@@ -266,6 +266,9 @@ pub enum ProviderIntent {
     Add,
     Edit(String),
     Logout(String),
+    /// The Antigravity row's Manage dialog (the model picker's "isn't
+    /// ready" row opens it).
+    Antigravity,
 }
 
 pub fn command_intent(text: &str) -> Option<ProviderIntent> {
