@@ -113,7 +113,12 @@ impl MockGithub {
             web_base: self.base.clone(),
             local_fallbacks: false,
             poll_unit: Duration::from_millis(5),
-            preview_timeout: Duration::from_secs(5),
+            // The scripted GitHub always answers; the product's 5 s hover
+            // deadline is a wall-clock budget these tests do not test, and a
+            // stalled machine crossed it (four previews tests at once, 2 of
+            // 16 loaded runs). `a_github_that_never_answers_times_out_quietly`
+            // tests the deadline, on a paused clock.
+            preview_timeout: Duration::MAX,
         }
     }
 
