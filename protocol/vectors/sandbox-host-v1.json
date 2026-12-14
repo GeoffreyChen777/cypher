@@ -1,0 +1,234 @@
+{
+  "about": "Why Landstrip cannot sandbox on a host and the one command that fixes it (pi-runtime/policy/sandbox-host.ts sandboxProblem, crates/engine/src/pi/sandbox_host.rs sandbox_problem). `facts` are the sysctl files /proc/sys/kernel/apparmor_restrict_unprivileged_userns (restrictUserns), /proc/sys/user/max_user_namespaces (maxUserNamespaces) and /proc/sys/kernel/unprivileged_userns_clone (unprivilegedUsernsClone); `problem` is the exact JSON the engine sends as PiPermissionStatus.problem and the phone decodes (apps/ios PermissionSnapshot.Status.problem). `attachments`: the AppArmor path for a binary (a Runtime version folder becomes *; null when the path cannot be named safely). `names`: the profile name, cypher-landstrip- and the attachment's FNV-1a 32-bit hash ('a' is FNV-1a's published e40c292c). The fix was verified on GitHub's ubuntu-24.04 and ubuntu-24.04-arm runners (docs/development/linux-userns-sandbox.md).",
+  "cases": [
+    {
+      "name": "ubuntu-24.04 runner, verbatim (restriction on)",
+      "platform": "linux",
+      "error": "cannot set up sandbox: namespace probe: deny namespace setgroups: Permission denied (os error 13)",
+      "facts": {
+        "restrictUserns": "1",
+        "maxUserNamespaces": "55554",
+        "unprivilegedUsernsClone": "1"
+      },
+      "binary": "/home/u/.cypher/pi-runtime/versions/1.10.0.4/npm/node_modules/@landstrip/landstrip-linux-x64/bin/landstrip",
+      "problem": {
+        "reason": "userns-apparmor",
+        "why": "Ubuntu's AppArmor setting kernel.apparmor_restrict_unprivileged_userns=1 keeps programs from using user namespaces, which Landstrip's sandbox needs.",
+        "command": "printf '%s\\n' 'abi <abi/4.0>,' 'include <tunables/global>' 'profile cypher-landstrip-1806344a \"/home/u/.cypher/pi-runtime/versions/*/npm/node_modules/@landstrip/landstrip-linux-x64/bin/landstrip\" flags=(unconfined) {' '  userns,' '}' | sudo tee /etc/apparmor.d/cypher-landstrip-1806344a >/dev/null && sudo apparmor_parser -r /etc/apparmor.d/cypher-landstrip-1806344a"
+      }
+    },
+    {
+      "name": "arm64 under a data dir with a space",
+      "platform": "linux",
+      "error": "cannot set up sandbox: namespace probe: deny namespace setgroups: Permission denied (os error 13)",
+      "facts": {
+        "restrictUserns": "1"
+      },
+      "binary": "/srv/cypher data/pi-runtime/versions/1.10.0.4/npm/node_modules/@landstrip/landstrip-linux-arm64/bin/landstrip",
+      "problem": {
+        "reason": "userns-apparmor",
+        "why": "Ubuntu's AppArmor setting kernel.apparmor_restrict_unprivileged_userns=1 keeps programs from using user namespaces, which Landstrip's sandbox needs.",
+        "command": "printf '%s\\n' 'abi <abi/4.0>,' 'include <tunables/global>' 'profile cypher-landstrip-51d97df6 \"/srv/cypher data/pi-runtime/versions/*/npm/node_modules/@landstrip/landstrip-linux-arm64/bin/landstrip\" flags=(unconfined) {' '  userns,' '}' | sudo tee /etc/apparmor.d/cypher-landstrip-51d97df6 >/dev/null && sudo apparmor_parser -r /etc/apparmor.d/cypher-landstrip-51d97df6"
+      }
+    },
+    {
+      "name": "the clone itself refused, restriction on",
+      "platform": "linux",
+      "error": "cannot set up sandbox: namespace probe: clone sandbox namespaces: Operation not permitted (os error 1)",
+      "facts": {
+        "restrictUserns": "1"
+      },
+      "binary": "/home/u/.cypher/pi-runtime/versions/1.10.0.4/npm/node_modules/@landstrip/landstrip-linux-x64/bin/landstrip",
+      "problem": {
+        "reason": "userns-apparmor",
+        "why": "Ubuntu's AppArmor setting kernel.apparmor_restrict_unprivileged_userns=1 keeps programs from using user namespaces, which Landstrip's sandbox needs.",
+        "command": "printf '%s\\n' 'abi <abi/4.0>,' 'include <tunables/global>' 'profile cypher-landstrip-1806344a \"/home/u/.cypher/pi-runtime/versions/*/npm/node_modules/@landstrip/landstrip-linux-x64/bin/landstrip\" flags=(unconfined) {' '  userns,' '}' | sudo tee /etc/apparmor.d/cypher-landstrip-1806344a >/dev/null && sudo apparmor_parser -r /etc/apparmor.d/cypher-landstrip-1806344a"
+      }
+    },
+    {
+      "name": "restriction on, but a path the profile cannot name safely: no command",
+      "platform": "linux",
+      "error": "cannot set up sandbox: namespace probe: deny namespace setgroups: Permission denied (os error 13)",
+      "facts": {
+        "restrictUserns": "1"
+      },
+      "binary": "/home/o'neil/.cypher/pi-runtime/versions/1/npm/node_modules/@landstrip/landstrip-linux-x64/bin/landstrip",
+      "problem": {
+        "reason": "userns-apparmor",
+        "why": "Ubuntu's AppArmor setting kernel.apparmor_restrict_unprivileged_userns=1 keeps programs from using user namespaces, which Landstrip's sandbox needs."
+      }
+    },
+    {
+      "name": "restriction on, no binary known: no command",
+      "platform": "linux",
+      "error": "cannot set up sandbox: namespace probe: deny namespace setgroups: Permission denied (os error 13)",
+      "facts": {
+        "restrictUserns": "1"
+      },
+      "binary": null,
+      "problem": {
+        "reason": "userns-apparmor",
+        "why": "Ubuntu's AppArmor setting kernel.apparmor_restrict_unprivileged_userns=1 keeps programs from using user namespaces, which Landstrip's sandbox needs."
+      }
+    },
+    {
+      "name": "a Landstrip outside a Runtime install: the exact path",
+      "platform": "linux",
+      "error": "cannot set up sandbox: namespace probe: deny namespace setgroups: Permission denied (os error 13)",
+      "facts": {
+        "restrictUserns": "1"
+      },
+      "binary": "/opt/landstrip/node_modules/@landstrip/landstrip-linux-x64/bin/landstrip",
+      "problem": {
+        "reason": "userns-apparmor",
+        "why": "Ubuntu's AppArmor setting kernel.apparmor_restrict_unprivileged_userns=1 keeps programs from using user namespaces, which Landstrip's sandbox needs.",
+        "command": "printf '%s\\n' 'abi <abi/4.0>,' 'include <tunables/global>' 'profile cypher-landstrip-5c1eda26 \"/opt/landstrip/node_modules/@landstrip/landstrip-linux-x64/bin/landstrip\" flags=(unconfined) {' '  userns,' '}' | sudo tee /etc/apparmor.d/cypher-landstrip-5c1eda26 >/dev/null && sudo apparmor_parser -r /etc/apparmor.d/cypher-landstrip-5c1eda26"
+      }
+    },
+    {
+      "name": "user namespaces off for everyone",
+      "platform": "linux",
+      "error": "cannot set up sandbox: namespace probe: deny namespace setgroups: Permission denied (os error 13)",
+      "facts": {
+        "restrictUserns": "0",
+        "maxUserNamespaces": "0"
+      },
+      "binary": "/home/u/.cypher/pi-runtime/versions/1.10.0.4/npm/node_modules/@landstrip/landstrip-linux-x64/bin/landstrip",
+      "problem": {
+        "reason": "userns-disabled",
+        "why": "This system turns user namespaces off (user.max_user_namespaces=0 or kernel.unprivileged_userns_clone=0), and Landstrip's sandbox needs them. Only an administrator can turn them on, for the whole system."
+      }
+    },
+    {
+      "name": "Debian's switch off",
+      "platform": "linux",
+      "error": "cannot set up sandbox: namespace probe: deny namespace setgroups: Permission denied (os error 13)",
+      "facts": {
+        "unprivilegedUsernsClone": "0"
+      },
+      "binary": "/home/u/.cypher/pi-runtime/versions/1.10.0.4/npm/node_modules/@landstrip/landstrip-linux-x64/bin/landstrip",
+      "problem": {
+        "reason": "userns-disabled",
+        "why": "This system turns user namespaces off (user.max_user_namespaces=0 or kernel.unprivileged_userns_clone=0), and Landstrip's sandbox needs them. Only an administrator can turn them on, for the whole system."
+      }
+    },
+    {
+      "name": "a namespace failure no fact explains (a container)",
+      "platform": "linux",
+      "error": "cannot set up sandbox: namespace probe: deny namespace setgroups: Permission denied (os error 13)",
+      "facts": {
+        "restrictUserns": "0",
+        "maxUserNamespaces": "15000"
+      },
+      "binary": "/home/u/.cypher/pi-runtime/versions/1.10.0.4/npm/node_modules/@landstrip/landstrip-linux-x64/bin/landstrip",
+      "problem": {
+        "reason": "userns-blocked",
+        "why": "Landstrip's sandbox could not create a user namespace here, for example inside a container that forbids it (cannot set up sandbox: namespace probe: deny namespace setgroups: Permission denied (os error 13))."
+      }
+    },
+    {
+      "name": "the restriction is on but Landlock failed first: the stage decides",
+      "platform": "linux",
+      "error": "cannot set up sandbox: Landlock ABI 4 is older than 6",
+      "facts": {
+        "restrictUserns": "1"
+      },
+      "binary": "/home/u/.cypher/pi-runtime/versions/1.10.0.4/npm/node_modules/@landstrip/landstrip-linux-x64/bin/landstrip",
+      "problem": {
+        "reason": "landlock",
+        "why": "This kernel's Landlock is missing or too old for Landstrip, which needs Landlock ABI 6 (Linux 6.12 or newer) (cannot set up sandbox: Landlock ABI 4 is older than 6)."
+      }
+    },
+    {
+      "name": "macOS never reads the Linux table",
+      "platform": "darwin",
+      "error": "namespace probe failed",
+      "facts": {},
+      "binary": "/Applications/x/landstrip",
+      "problem": {
+        "reason": "other",
+        "why": "namespace probe failed."
+      }
+    },
+    {
+      "name": "no binary at all",
+      "platform": "linux",
+      "error": "Landstrip binary not found at /x/landstrip",
+      "facts": {
+        "restrictUserns": "1"
+      },
+      "binary": null,
+      "problem": {
+        "reason": "other",
+        "why": "Landstrip binary not found at /x/landstrip."
+      }
+    },
+    {
+      "name": "no error text",
+      "platform": "linux",
+      "error": "",
+      "facts": {},
+      "binary": null,
+      "problem": {
+        "reason": "other",
+        "why": "the OS sandbox does not work."
+      }
+    }
+  ],
+  "attachments": [
+    {
+      "binary": "/home/u/.cypher/pi-runtime/versions/1.10.0.4/npm/node_modules/@landstrip/landstrip-linux-x64/bin/landstrip",
+      "attachment": "/home/u/.cypher/pi-runtime/versions/*/npm/node_modules/@landstrip/landstrip-linux-x64/bin/landstrip"
+    },
+    {
+      "binary": "/srv/cypher data/pi-runtime/versions/1.10.0.4/npm/node_modules/@landstrip/landstrip-linux-arm64/bin/landstrip",
+      "attachment": "/srv/cypher data/pi-runtime/versions/*/npm/node_modules/@landstrip/landstrip-linux-arm64/bin/landstrip"
+    },
+    {
+      "binary": "/opt/landstrip/bin/landstrip",
+      "attachment": "/opt/landstrip/bin/landstrip"
+    },
+    {
+      "binary": "/home/u/pi-runtime/versions/landstrip",
+      "attachment": "/home/u/pi-runtime/versions/landstrip"
+    },
+    {
+      "binary": "relative/landstrip",
+      "attachment": null
+    },
+    {
+      "binary": "/home/u/../x/landstrip",
+      "attachment": null
+    },
+    {
+      "binary": "/home/u/[x]/landstrip",
+      "attachment": null
+    },
+    {
+      "binary": "/home/u/x*/landstrip",
+      "attachment": null
+    },
+    {
+      "binary": "/home/u/\"x\"/landstrip",
+      "attachment": null
+    }
+  ],
+  "names": [
+    {
+      "attachment": "a",
+      "name": "cypher-landstrip-e40c292c"
+    },
+    {
+      "attachment": "/home/u/.cypher/pi-runtime/versions/*/npm/node_modules/@landstrip/landstrip-linux-x64/bin/landstrip",
+      "name": "cypher-landstrip-1806344a"
+    }
+  ],
+  "display": {
+    "about": "Settings → Permissions with the sandbox unavailable (crates/ui/src/settings/permissions.rs, apps/ios PermissionSettingsView): detail is the problem's why and this suffix; with a command, fixLead above it, then a Copy action and Check again (which asks the engine again: it re-runs landstrip doctor).",
+    "suffix": " Commands and file tools run without restrictions.",
+    "fixLead": "Run this once in a terminal (it needs sudo). It lets only Cypher's Landstrip use user namespaces; the restriction stays on for everything else.",
+    "copy": "Copy command",
+    "recheck": "Check again",
+    "recheckNote": "Chats started after Check again shows control on are sandboxed."
+  }
+}

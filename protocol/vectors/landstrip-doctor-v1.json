@@ -27,6 +27,16 @@
       "report": { "ok": false, "message": "org.landstrip.PlatformUnsupported" }
     },
     {
+      "name": "0.23.1 on ubuntu-24.04 with AppArmor's user-namespace restriction, verbatim (the error is inside parameters)",
+      "stdout": "{\"parameters\":{\"available\":{\"filesystemTiers\":[],\"networkMediation\":false,\"processIsolation\":false,\"unixSocketFiltering\":false},\"backend\":\"container\",\"error\":\"cannot set up sandbox: namespace probe: deny namespace setgroups: Permission denied (os error 13)\",\"ok\":false,\"platform\":\"linux\",\"supported\":{\"filesystemTiers\":[\"allowWrite\",\"denyWrite\",\"allowRead\",\"denyRead\",\"denyReadAlways\",\"denyWriteAlways\"],\"networkMediation\":true,\"processIsolation\":true,\"unixSocketFiltering\":true}}}\u0000",
+      "report": { "ok": false, "implementation": "landlock", "message": "cannot set up sandbox: namespace probe: deny namespace setgroups: Permission denied (os error 13)" }
+    },
+    {
+      "name": "an error inside parameters is never ok, whatever ok says",
+      "stdout": "{\"parameters\":{\"ok\":true,\"platform\":\"linux\",\"error\":\"probe failed\"}}",
+      "report": { "ok": false, "implementation": "landlock", "message": "probe failed" }
+    },
+    {
       "name": "a Windows report",
       "stdout": "{\"parameters\":{\"ok\":true,\"platform\":\"windows\"}}",
       "report": { "ok": true, "implementation": "appcontainer" }

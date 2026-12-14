@@ -69,6 +69,7 @@ import { decide, describe } from "./policy.ts";
 import type { Verdict } from "./policy.ts";
 import { compilePolicy, DEVICES, landstripStatus, splitSelf, startFilterProxy, tempDirs } from "./sandbox.ts";
 import type { CompiledPolicy, ConcretePaths, FilterProxy, LandstripStatus } from "./sandbox.ts";
+import { FIX_LEAD, RECHECK } from "./sandbox-host.ts";
 import { benignEnv, systemLocation, quietSsh, categoryPattern, describePattern, fileSha256, filterInputs, isInert, patternError, patternMatches, resolveProgram, ruleCannotVouch, unwrap } from "./commands.ts";
 import type { CommandRule } from "./commands.ts";
 import { categoryOf, issuerOf, onlyReaches, usesKey } from "./risk.ts";
@@ -5145,7 +5146,7 @@ export class Permissions {
   statusText(): string {
     const lines: string[] = [];
     if (!this.status.available) {
-      lines.push(`Permission control is OFF on this device: ${this.status.error ?? "the OS sandbox does not work"}.`);
+      lines.push(`Permission control is OFF on this device: ${this.status.error ?? "the OS sandbox does not work"}.`, ...unavailableLines(this.status));
       return lines.join("\n");
     }
     const levelName = { "read-only": "Ask before edits", standard: "Edit project", "full-access": "Full access (no restrictions)" }[this.level];
@@ -5423,9 +5424,20 @@ export class Permissions {
   noticeUnavailable(entries: readonly Entry[], ui: UiLike): void {
     if (this.status.available) return;
     if (entries.some((entry) => entry.type === "custom" && entry.customType === UNAVAILABLE_ENTRY)) return;
-    ui.notify(`Permission control is unavailable on this device: ${this.status.error ?? "the OS sandbox does not work"}. Commands and file tools run without restrictions.`, "warning");
-    this.appendEntry?.(UNAVAILABLE_ENTRY, { chatId: this.chatId, error: this.status.error });
+    ui.notify(
+      [`Permission control is unavailable on this device: ${this.status.error ?? "the OS sandbox does not work"}. Commands and file tools run without restrictions.`, ...unavailableLines(this.status)].join("\n"),
+      "warning",
+    );
+    this.appendEntry?.(UNAVAILABLE_ENTRY, { chatId: this.chatId, error: this.status.error, ...(this.status.problem ? { reason: this.status.problem.reason } : {}) });
   }
+}
+
+/** After the raw error: why this host can't sandbox and, when one exists, the command that fixes it (sandbox-host.ts). */
+export function unavailableLines(status: LandstripStatus): string[] {
+  const problem = status.problem;
+  if (!problem) return [];
+  if (!problem.command) return ["", problem.why];
+  return ["", problem.why, FIX_LEAD, "", `  ${problem.command}`, "", RECHECK];
 }
 
 function describeAll(classifications: readonly Classification[]): string {
