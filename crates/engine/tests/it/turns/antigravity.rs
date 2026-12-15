@@ -738,7 +738,8 @@ async fn input_requested_commits_immediately_to_session_doc() {
     use tokio::sync::mpsc;
 
     let dir = tempfile::tempdir().unwrap();
-    let (ev_tx, ev_rx) = mpsc::unbounded_channel::<Result<AgentEvent, cypher_harness::HarnessError>>();
+    let (ev_tx, ev_rx) =
+        mpsc::unbounded_channel::<Result<AgentEvent, cypher_harness::HarnessError>>();
     let ev_rx = Arc::new(Mutex::new(Some(ev_rx)));
 
     let harness = Arc::new(support::TestHarness::new(
@@ -759,9 +760,10 @@ async fn input_requested_commits_immediately_to_session_doc() {
                 }]);
                 let _ = rx_ans.await;
             });
-            Ok(futures::stream::unfold(rx, |mut rx| async move {
-                rx.recv().await.map(|ev| (ev, rx))
-            })
+            Ok(futures::stream::unfold(
+                rx,
+                |mut rx| async move { rx.recv().await.map(|ev| (ev, rx)) },
+            )
             .boxed())
         },
     ));
@@ -800,7 +802,13 @@ async fn input_requested_commits_immediately_to_session_doc() {
         || {
             support::entries(&core, "c-ask").iter().any(|entry| {
                 entry.parts.iter().any(|part| {
-                    matches!(part, cypher_doc::MessagePart::Input { resolved: false, .. })
+                    matches!(
+                        part,
+                        cypher_doc::MessagePart::Input {
+                            resolved: false,
+                            ..
+                        }
+                    )
                 })
             })
         },
@@ -814,7 +822,11 @@ async fn input_requested_commits_immediately_to_session_doc() {
         .into_iter()
         .find_map(|entry| {
             entry.parts.into_iter().find_map(|part| match part {
-                cypher_doc::MessagePart::Input { request_id, resolved: false, .. } => Some(request_id),
+                cypher_doc::MessagePart::Input {
+                    request_id,
+                    resolved: false,
+                    ..
+                } => Some(request_id),
                 _ => None,
             })
         })
