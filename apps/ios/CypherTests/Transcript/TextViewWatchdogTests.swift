@@ -18,17 +18,12 @@ import XCTest
 ///    instead of mutating only visual color attributes in place.
 @MainActor
 final class TextViewWatchdogTests: XCTestCase {
-    private final class TrackingTextView: UITextView {
+    private final class TrackingTextView: TranscriptUITextView {
         var attributedTextAssignments = 0
         var invalidateIntrinsicContentSizeCalls = 0
 
         override var attributedText: NSAttributedString! {
             didSet { attributedTextAssignments += 1 }
-        }
-
-        override func invalidateIntrinsicContentSize() {
-            invalidateIntrinsicContentSizeCalls += 1
-            super.invalidateIntrinsicContentSize()
         }
     }
 
@@ -61,6 +56,9 @@ final class TextViewWatchdogTests: XCTestCase {
         container.lineFragmentPadding = 0
         layout.addTextContainer(container)
         let view = TrackingTextView(frame: .zero, textContainer: container)
+        view.onInvalidateIntrinsicContentSize = { [weak view] in
+            view?.invalidateIntrinsicContentSizeCalls += 1
+        }
         view.isEditable = false
         view.isSelectable = true
         view.isScrollEnabled = false
@@ -93,7 +91,8 @@ final class TextViewWatchdogTests: XCTestCase {
         coordinator.update(view, attributed: first, drafts: nil)
 
         XCTAssertEqual(view.attributedTextAssignments, 1)
-        XCTAssertEqual(view.invalidateIntrinsicContentSizeCalls, 1)
+        let initialInvalidations = view.invalidateIntrinsicContentSizeCalls
+        XCTAssertGreaterThanOrEqual(initialInvalidations, 1)
         // Precondition check: UIKit's font fixup substitutes fallback fonts for
         // CJK/emoji runs, making post-fixup `view.attributedText` unequal to
         // the pre-fixup input that SwiftUI passes on subsequent renders.
@@ -114,7 +113,7 @@ final class TextViewWatchdogTests: XCTestCase {
 
         XCTAssertEqual(view.attributedTextAssignments, 1, "equal CJK text must not re-assign attributedText")
         XCTAssertEqual(
-            view.invalidateIntrinsicContentSizeCalls, 1,
+            view.invalidateIntrinsicContentSizeCalls, initialInvalidations,
             "equal CJK text must not invalidate intrinsic content size")
         XCTAssertTrue(spy.events.isEmpty, "equal CJK text must not mutate textStorage or re-run font fixup")
         XCTAssertEqual(measurer.layouts - startLayouts, 1, "height cache must survive equal CJK updates")
@@ -130,6 +129,8 @@ final class TextViewWatchdogTests: XCTestCase {
         let (view, spy) = makeTrackingView()
         let coordinator = TranscriptSelectionCoordinator()
         coordinator.update(view, attributed: full, drafts: nil)
+        let initialInvalidations = view.invalidateIntrinsicContentSizeCalls
+        XCTAssertGreaterThanOrEqual(initialInvalidations, 1)
 
         let measurer = TranscriptTextMeasurer.shared
         let startLayouts = measurer.layouts
@@ -148,7 +149,9 @@ final class TextViewWatchdogTests: XCTestCase {
             veil: [VeilFadeSegment(range: tailRange, alpha: 0.35)])
 
         XCTAssertEqual(view.attributedTextAssignments, 1, "veil update must not re-assign attributedText")
-        XCTAssertEqual(view.invalidateIntrinsicContentSizeCalls, 1, "veil update must not invalidate intrinsic size")
+        XCTAssertEqual(
+            view.invalidateIntrinsicContentSizeCalls, initialInvalidations,
+            "veil update must not invalidate intrinsic size")
         XCTAssertEqual(
             coordinator.size(of: view, proposedWidth: 343, wraps: true, hugsContent: false), initialSize)
         XCTAssertEqual(measurer.layouts - startLayouts, 1, "veil update must preserve height cache")
@@ -190,7 +193,7 @@ final class TextViewWatchdogTests: XCTestCase {
                     as? UIColor),
             1.0, accuracy: 0.01)
         XCTAssertEqual(view.attributedTextAssignments, 1)
-        XCTAssertEqual(view.invalidateIntrinsicContentSizeCalls, 1)
+        XCTAssertEqual(view.invalidateIntrinsicContentSizeCalls, initialInvalidations)
         XCTAssertEqual(measurer.layouts - startLayouts, 1)
     }
 
@@ -207,6 +210,8 @@ final class TextViewWatchdogTests: XCTestCase {
         let (view, _) = makeTrackingView()
         let coordinator = TranscriptSelectionCoordinator()
         coordinator.update(view, attributed: plain, drafts: nil)
+        let initialInvalidations = view.invalidateIntrinsicContentSizeCalls
+        XCTAssertGreaterThanOrEqual(initialInvalidations, 1)
 
         let measurer = TranscriptTextMeasurer.shared
         let startLayouts = measurer.layouts
@@ -222,7 +227,9 @@ final class TextViewWatchdogTests: XCTestCase {
         coordinator.update(view, attributed: colored, drafts: nil)
 
         XCTAssertEqual(view.attributedTextAssignments, 1, "syntax recolor must be paint-only")
-        XCTAssertEqual(view.invalidateIntrinsicContentSizeCalls, 1, "syntax recolor must not invalidate size")
+        XCTAssertEqual(
+            view.invalidateIntrinsicContentSizeCalls, initialInvalidations,
+            "syntax recolor must not invalidate size")
         XCTAssertEqual(
             coordinator.size(of: view, proposedWidth: 400, wraps: false, hugsContent: false), initialSize)
         XCTAssertEqual(measurer.layouts - startLayouts, 1, "syntax recolor must preserve height cache")
@@ -255,13 +262,15 @@ final class TextViewWatchdogTests: XCTestCase {
         let (diffView, _) = makeTrackingView()
         let diffCoordinator = TranscriptSelectionCoordinator()
         diffCoordinator.update(diffView, attributed: plainDiff, drafts: nil)
+        let initialDiffInvalidations = diffView.invalidateIntrinsicContentSizeCalls
+        XCTAssertGreaterThanOrEqual(initialDiffInvalidations, 1)
         let diffLayoutsStart = measurer.layouts
         _ = diffCoordinator.size(of: diffView, proposedWidth: 400, wraps: false, hugsContent: false)
         XCTAssertEqual(measurer.layouts - diffLayoutsStart, 1)
 
         diffCoordinator.update(diffView, attributed: coloredDiff, drafts: nil)
         XCTAssertEqual(diffView.attributedTextAssignments, 1)
-        XCTAssertEqual(diffView.invalidateIntrinsicContentSizeCalls, 1)
+        XCTAssertEqual(diffView.invalidateIntrinsicContentSizeCalls, initialDiffInvalidations)
         _ = diffCoordinator.size(of: diffView, proposedWidth: 400, wraps: false, hugsContent: false)
         XCTAssertEqual(measurer.layouts - diffLayoutsStart, 1)
     }
@@ -275,6 +284,8 @@ final class TextViewWatchdogTests: XCTestCase {
         coordinator.update(
             view, attributed: text, drafts: nil,
             veil: [VeilFadeSegment(range: tail, alpha: 0.25)])
+        let initialInvalidations = view.invalidateIntrinsicContentSizeCalls
+        XCTAssertGreaterThanOrEqual(initialInvalidations, 1)
 
         let measurer = TranscriptTextMeasurer.shared
         let startLayouts = measurer.layouts
@@ -295,7 +306,7 @@ final class TextViewWatchdogTests: XCTestCase {
             alpha(of: view.textStorage.attribute(.foregroundColor, at: tail.location, effectiveRange: nil) as? UIColor),
             1.0, accuracy: 0.01)
         XCTAssertEqual(view.attributedTextAssignments, 1)
-        XCTAssertEqual(view.invalidateIntrinsicContentSizeCalls, 1)
+        XCTAssertEqual(view.invalidateIntrinsicContentSizeCalls, initialInvalidations)
         _ = coordinator.size(of: view, proposedWidth: 300, wraps: true, hugsContent: false)
         XCTAssertEqual(measurer.layouts - startLayouts, 1)
     }

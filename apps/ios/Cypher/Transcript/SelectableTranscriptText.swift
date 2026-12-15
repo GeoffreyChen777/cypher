@@ -532,8 +532,20 @@ final class TranscriptTextMeasurer {
     }
 }
 
-final class TranscriptUITextView: UITextView {
+class TranscriptUITextView: UITextView {
     var selectionEnded: (() -> Void)?
+    /// Suppresses UIKit's automatic `invalidateIntrinsicContentSize()` triggered
+    /// by `NSTextStorage.endEditing()` during paint-only color/alpha edits that
+    /// cannot change glyph metrics or line wrapping.
+    var suppressIntrinsicContentSizeInvalidation = false
+    /// Test hook fired right before `super.invalidateIntrinsicContentSize()`.
+    var onInvalidateIntrinsicContentSize: (() -> Void)?
+
+    override func invalidateIntrinsicContentSize() {
+        guard !suppressIntrinsicContentSizeInvalidation else { return }
+        onInvalidateIntrinsicContentSize?()
+        super.invalidateIntrinsicContentSize()
+    }
 
     /// Formulas copy as their TeX source; everything else as UIKit copies.
     override func copy(_ sender: Any?) {
@@ -746,14 +758,11 @@ final class TranscriptSelectionCoordinator: NSObject, UITextViewDelegate {
             if appliedVeil != latestVeil {
                 let changes = Self.veilAlphaChanges(from: appliedVeil, to: latestVeil)
                 if !changes.isEmpty {
-                    applying = true
-                    let storage = view.textStorage
-                    storage.beginEditing()
-                    for change in changes {
-                        Self.applyVeilColor(from: latestBase, in: change.range, alpha: change.alpha, to: storage)
+                    performPaintOnlyEdit(on: view) { storage in
+                        for change in changes {
+                            Self.applyVeilColor(from: latestBase, in: change.range, alpha: change.alpha, to: storage)
+                        }
                     }
-                    storage.endEditing()
-                    applying = false
                 }
                 appliedBase = latestBase
                 appliedVeil = latestVeil
@@ -770,28 +779,25 @@ final class TranscriptSelectionCoordinator: NSObject, UITextViewDelegate {
             let paintChanges = Self.paintOnlyDiff(from: appliedBase, to: latestBase)
         {
             if !paintChanges.isEmpty || !appliedVeil.isEmpty || !latestVeil.isEmpty {
-                applying = true
-                let storage = view.textStorage
-                storage.beginEditing()
-                for change in paintChanges {
-                    if let value = change.value {
-                        storage.addAttribute(change.key, value: value, range: change.range)
-                    } else {
-                        storage.removeAttribute(change.key, range: change.range)
+                performPaintOnlyEdit(on: view) { storage in
+                    for change in paintChanges {
+                        if let value = change.value {
+                            storage.addAttribute(change.key, value: value, range: change.range)
+                        } else {
+                            storage.removeAttribute(change.key, range: change.range)
+                        }
+                    }
+                    if !appliedVeil.isEmpty {
+                        for segment in appliedVeil {
+                            Self.applyVeilColor(from: latestBase, in: segment.range, alpha: 1, to: storage)
+                        }
+                    }
+                    if !latestVeil.isEmpty {
+                        for segment in latestVeil {
+                            Self.applyVeilColor(from: latestBase, in: segment.range, alpha: segment.alpha, to: storage)
+                        }
                     }
                 }
-                if !appliedVeil.isEmpty {
-                    for segment in appliedVeil {
-                        Self.applyVeilColor(from: latestBase, in: segment.range, alpha: 1, to: storage)
-                    }
-                }
-                if !latestVeil.isEmpty {
-                    for segment in latestVeil {
-                        Self.applyVeilColor(from: latestBase, in: segment.range, alpha: segment.alpha, to: storage)
-                    }
-                }
-                storage.endEditing()
-                applying = false
             }
             self.appliedBase = latestBase
             appliedVeil = latestVeil
@@ -835,6 +841,19 @@ final class TranscriptSelectionCoordinator: NSObject, UITextViewDelegate {
         applying = false
         loadThumbnails(in: view)
         prefetchGitRefs(in: view)
+    }
+
+    private func performPaintOnlyEdit(on view: UITextView, _ body: (NSTextStorage) -> Void) {
+        let transcriptView = view as? TranscriptUITextView
+        let wasSuppressed = transcriptView?.suppressIntrinsicContentSizeInvalidation ?? false
+        transcriptView?.suppressIntrinsicContentSizeInvalidation = true
+        applying = true
+        let storage = view.textStorage
+        storage.beginEditing()
+        body(storage)
+        storage.endEditing()
+        applying = false
+        transcriptView?.suppressIntrinsicContentSizeInvalidation = wasSuppressed
     }
 
     private struct PaintChange {
