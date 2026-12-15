@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import vectorFile from "../../../../protocol/vectors/registry-core-v1.json";
 import {
+  FINAL_TOMBSTONE_KINDS,
   applyOp,
   encodeHlc,
   hlcNewer,
@@ -14,6 +15,7 @@ import {
 // The merge cases are the shared vectors in protocol/vectors/registry-core-v1.json,
 // run by the Rust and Swift mirrors too (protocol/README.md).
 interface Vectors {
+  finalTombstones: string[];
   encodeHlc: { name: string; ms: number; counter: number; device: string; hlc: string }[];
   hlcNewer: { name: string; a: string; b: string | null; newer: boolean }[];
   applyOp: { name: string; row: Row | null; steps: { op: Op; changed: boolean; row?: Row }[] }[];
@@ -32,6 +34,10 @@ const permutations = <T>(items: T[]): T[][] =>
       );
 
 describe("shared vectors", () => {
+  it("finalTombstones: the kinds whose tombstone is final", () => {
+    expect([...FINAL_TOMBSTONE_KINDS]).toStrictEqual(vectors.finalTombstones);
+  });
+
   it.each(vectors.encodeHlc)("encodeHlc: $name", (v) => {
     expect(encodeHlc(v.ms, v.counter, v.device)).toBe(v.hlc);
   });

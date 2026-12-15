@@ -777,26 +777,22 @@ async fn failed_promotion_retains_temp_state_and_retries() {
         "chat is still temporary after failed promote"
     );
 
-    // Re-seed the parent and retry: the same chat promotes cleanly.
-    seed_parent(&rig.core).await;
-    let promoted = rpc(
+    // A retry finds the same: a deleted chat's tombstone is final, so the
+    // parent never comes back, and the side chat stays temporary (still
+    // retryable, never a durable row).
+    let again = rpc(
         &rig.core,
         methods::PROMOTE_SIDE_CHAT,
         serde_json::json!({ "sideChatId": side }),
     )
     .await
-    .expect("promote retry succeeds");
-    assert_eq!(
-        promoted.get("chatId").and_then(|v| v.as_str()),
-        Some(side.as_str())
+    .expect_err("the retry fails the same way");
+    assert!(
+        again.to_string().contains("parent chat not found"),
+        "clear error: {again}"
     );
-    let row = rig
-        .core
-        .workspace
-        .chat(&side)
-        .unwrap()
-        .expect("row after retry");
-    assert_eq!(row.device_id, rig.core.device_id);
+    assert!(rig.core.workspace.chat(&side).unwrap().is_none());
+    assert!(rig.core.doc_host.open(&side).unwrap().is_ephemeral());
 
     rig.core.shutdown().await;
 }

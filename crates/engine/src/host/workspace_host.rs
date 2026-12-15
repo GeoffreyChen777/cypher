@@ -36,6 +36,7 @@ use crate::util::now_ms;
 
 mod bot_records;
 pub use bot_records::{Fields, record_fields};
+pub use encryption::DocKey;
 mod encryption;
 mod entities;
 pub(crate) use entities::child_reasoning;
@@ -554,6 +555,13 @@ impl WorkspaceHost {
     /// invisible to the UI until a spaced claim/create lands.
     pub fn claim_chat(&self, chat_id: &str, cwd: Option<&str>) -> Result<(), EngineError> {
         if self.read(|doc| doc.chat(chat_id))?.is_some() {
+            return Ok(());
+        }
+        // A deleted chat stays deleted (its tombstone is final,
+        // `cypher_doc::FINAL_TOMBSTONE_KINDS`): a late run or command of it
+        // claims nothing.
+        if self.read(|doc| doc.chat_is_tombstoned(chat_id)) {
+            tracing::debug!(chat = %chat_id, "claim skipped: the chat was deleted");
             return Ok(());
         }
         let space_id = match cwd {

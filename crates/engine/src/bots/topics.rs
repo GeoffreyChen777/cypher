@@ -115,7 +115,13 @@ pub(super) struct TopicsState {
     pub digest_lock: Mutex<()>,
     /// Tests: the host loop looks only when asked ([`Bots::topics_tick_at`]).
     pub held: std::sync::atomic::AtomicBool,
+    /// Tests: runs inside a failed close pass's settling, after it read the
+    /// topic row and before it writes it ([`Bots::set_topic_pass_failed_hook`]).
+    pub pass_failed_hook: Mutex<Option<PassFailedHook>>,
 }
+
+/// What [`TopicsState::pass_failed_hook`] runs, given the topic's id.
+pub type PassFailedHook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
 impl Bots {
     /// `<store>/topics`: progress files, digests, grants seeds.
@@ -190,6 +196,15 @@ impl Bots {
     #[doc(hidden)]
     pub fn set_topic_fault(&self, fault: Option<TopicFault>) {
         *lock(&self.inner.topics.fault) = fault;
+    }
+
+    /// Tests: run `hook` while a failed close pass settles, between its read
+    /// of the topic row and its write: a write that lands there (the pass's
+    /// own `finish_topic`, the owner's retry) is one the settling must not
+    /// overwrite.
+    #[doc(hidden)]
+    pub fn set_topic_pass_failed_hook(&self, hook: Option<PassFailedHook>) {
+        *lock(&self.inner.topics.pass_failed_hook) = hook;
     }
 
     /// Tests: keep the host loop from looking by itself (explicit ticks
