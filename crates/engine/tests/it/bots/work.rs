@@ -155,6 +155,18 @@ fn billing_only() -> BotScope {
 }
 
 impl Rig {
+    /// Returns once a work-host pass that began after this call has
+    /// finished: what a test asserts a pass left alone, it asserts after
+    /// this, not after a span of time.
+    async fn a_pass(&self) {
+        let (begun, _) = self.core.bots.work_passes();
+        wait_for(
+            || self.core.bots.work_passes().1 > begun,
+            "a work-host pass after the change",
+        )
+        .await;
+    }
+
     fn client(&self) -> cypher_rpc::RpcClient {
         cypher_rpc::memory_client(self.core.rpc_service())
     }
@@ -319,11 +331,15 @@ impl Rig {
             serde_json::json!({ "op": "resolveBotPlan", "workId": work_id, "approve": true }),
         )
         .await;
-        wait_for_some("the orchestration thread", || {
+        // The host marks the work Running (with its thread id) before it
+        // writes the thread's chat row, so a crash in between is repaired
+        // on the next pass: wait for the row the callers read.
+        wait_for_some("the orchestration thread and its chat row", || {
             let work = self.work(work_id);
             (work.state == WorkState::Running)
                 .then_some(work.thread_chat_id)
                 .flatten()
+                .filter(|id| self.core.workspace.chat(id).ok().flatten().is_some())
         })
         .await
     }
@@ -451,14 +467,17 @@ async fn an_approved_plan_runs_in_its_own_thread_from_a_brief() {
     let work = rig.work(&work_id);
     assert_eq!(work.result.as_deref(), Some("All done."));
     assert!(work.ended_at.is_some());
-    assert_eq!(
-        rig.activity(&bot),
-        [
+    // The host logs WorkFinished just after it settles the row.
+    support::wait_eq(
+        "the plan's activity",
+        || rig.activity(&bot),
+        vec![
             ActivityKind::PlanProposed,
             ActivityKind::PlanApproved,
-            ActivityKind::WorkFinished
-        ]
-    );
+            ActivityKind::WorkFinished,
+        ],
+    )
+    .await;
 
     // The bot chat follows up with list_work and get_work.
     let listed = rig
@@ -489,6 +508,99 @@ async fn an_approved_plan_runs_in_its_own_thread_from_a_brief() {
     )
     .await;
     assert!(rig.work(&cancelled).thread_chat_id.is_none());
+    rig.core.shutdown().await;
+}
+
+/// `wait_for_session` reads a session's status row and its transcript in
+/// two steps. A run that ended between them was reported as "finished its
+/// run" without its last answer when the transcript was read first: the run
+/// writes its final entry before its final status. Found in step 2's stress
+/// runs of `a_work_thread_drives_its_sessions_through_commands` (1 in 20,
+/// docs/development/flaky-tests.md). The pause between the reads is injected.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_ending_between_a_waits_reads_comes_with_its_answer() {
+    let rig = rig(false);
+    let bot = rig.bot(coordinate()).await;
+    let work_id = rig.propose(&bot, "Migrate").await;
+    let thread = rig.approve(&work_id).await;
+    let session = session_id_of(
+        &rig.tool(
+            &thread,
+            "start_session",
+            serde_json::json!({
+                "step": 1, "project": "sp-billing", "prompt": "ask", "title": "Migrate tables",
+            }),
+        )
+        .await,
+    );
+    wait_for(
+        || rig.session_status(&session) == Some(SessionStatus::AwaitingInput),
+        "the session to ask",
+    )
+    .await;
+    let asked = rig
+        .tool(
+            &thread,
+            "wait_for_session",
+            serde_json::json!({ "session_id": session, "timeout_s": 5 }),
+        )
+        .await;
+    assert!(asked.contains("is asking a question"), "{asked}");
+
+    // The next wait pauses after its first read; in the pause the question
+    // is answered and the session's run ends (its registry row says Idle).
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+    let gate = Arc::new(Mutex::new(Some((entered_tx, go_rx))));
+    rig.core.bots.set_wait_read_hook(Arc::new(move || {
+        let gate = gate.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some((entered, go)) = gate {
+                let _ = entered.send(());
+                let _ = go.await;
+            }
+        })
+    }));
+    let settle_in_the_pause = async {
+        entered_rx.await.expect("the wait reached its pause");
+        let answered = rig
+            .tool(
+                &thread,
+                "answer_session",
+                serde_json::json!({ "session_id": session, "answers": ["invoices"] }),
+            )
+            .await;
+        assert!(answered.starts_with("Answered session"), "{answered}");
+        support::wait_eq(
+            "the session's registry row to say Idle",
+            || {
+                rig.core
+                    .workspace
+                    .read_sessions()
+                    .unwrap()
+                    .into_iter()
+                    .find(|s| s.chat_id == session)
+                    .map(|s| s.status)
+            },
+            Some(SessionStatus::Idle),
+        )
+        .await;
+        go_tx.send(()).unwrap();
+    };
+    // No timeout_s: the injected pause (an answer and a whole run) is spent
+    // inside this call's budget, and a short one would end the wait as
+    // "still working" on a slow runner. The wait returns as soon as the
+    // session has finished either way.
+    let (waited, ()) = tokio::join!(
+        rig.tool(
+            &thread,
+            "wait_for_session",
+            serde_json::json!({ "session_id": session }),
+        ),
+        settle_in_the_pause
+    );
+    assert!(waited.contains("finished its run"), "{waited}");
+    assert!(waited.contains("Migrated invoices."), "{waited}");
     rig.core.shutdown().await;
 }
 
@@ -682,16 +794,23 @@ async fn a_work_thread_drives_its_sessions_through_commands() {
     let told = notice_runs();
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].contains("one or two sentences"), "{}", told[0]);
-    let kinds = rig.activity(&bot);
-    for kind in [
-        ActivityKind::SessionStarted,
-        ActivityKind::SessionAnswered,
-        ActivityKind::SessionSteered,
-        ActivityKind::SessionStopped,
-        ActivityKind::WorkFinished,
-    ] {
-        assert!(kinds.contains(&kind), "{kind:?} in {kinds:?}");
-    }
+    // WorkFinished is logged just after the row settles.
+    support::wait_until(
+        "every kind of activity",
+        || rig.activity(&bot),
+        |kinds| {
+            [
+                ActivityKind::SessionStarted,
+                ActivityKind::SessionAnswered,
+                ActivityKind::SessionSteered,
+                ActivityKind::SessionStopped,
+                ActivityKind::WorkFinished,
+            ]
+            .iter()
+            .all(|kind| kinds.contains(kind))
+        },
+    )
+    .await;
     // The thread's run is interrupted by nothing; the owner can stop it.
     rig.core.sessions.interrupt(&thread).await.unwrap();
     rig.core.shutdown().await;
@@ -749,9 +868,15 @@ async fn stop_reaches_the_thread_and_every_session() {
     .await;
     let work = rig.work(&work_id);
     assert!(work.steps.iter().all(|s| s.state == StepState::Skipped));
-    assert!(rig.activity(&bot).contains(&ActivityKind::WorkStopped));
+    // The host logs the activity just after it writes the row.
+    support::wait_until(
+        "the WorkStopped activity",
+        || rig.activity(&bot),
+        |kinds| kinds.contains(&ActivityKind::WorkStopped),
+    )
+    .await;
     // A settled thread after Stop leaves the state alone.
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    rig.a_pass().await;
     assert_eq!(rig.work(&work_id).state, WorkState::Stopped);
 
     // Deleted, it takes its background session; the project's stays.
@@ -965,7 +1090,13 @@ async fn however_a_plan_ends_its_open_steps_end_with_it() {
         work.steps.iter().map(|s| s.state).collect::<Vec<_>>(),
         [StepState::Failed, StepState::Skipped]
     );
-    assert!(rig.activity(&bot).contains(&ActivityKind::WorkFailed));
+    // The host logs the activity just after it writes the row.
+    support::wait_until(
+        "the WorkFailed activity",
+        || rig.activity(&bot),
+        |kinds| kinds.contains(&ActivityKind::WorkFailed),
+    )
+    .await;
 
     // A row an older engine left: ended, a step still running. The host
     // closes it on its next pass.
@@ -1154,7 +1285,7 @@ async fn limits_and_refusals_hold() {
     let waiting = rig.propose(&bot, "Plan waiting").await;
     rig.mutate(serde_json::json!({ "op": "resolveBotPlan", "workId": waiting, "approve": true }))
         .await;
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    rig.a_pass().await;
     assert_eq!(rig.work(&waiting).state, WorkState::Proposed, "no slot yet");
     rig.mutate(serde_json::json!({ "op": "stopBotWork", "workId": ids[0] }))
         .await;
@@ -1461,7 +1592,7 @@ async fn a_plans_time_limit_models_and_limits_follow_the_owners_settings() {
     let next = rig.propose(&bot, "Next").await;
     rig.mutate(serde_json::json!({ "op": "resolveBotPlan", "workId": next, "approve": true }))
         .await;
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    rig.a_pass().await;
     assert_eq!(rig.work(&next).state, WorkState::Proposed, "no slot");
 
     // Near its limit the coordinating session is told to wrap up, once.
@@ -1540,7 +1671,7 @@ async fn a_plans_time_limit_models_and_limits_follow_the_owners_settings() {
             .collect(),
         )
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    rig.a_pass().await;
     assert_eq!(
         rig.work(&work_id).state,
         WorkState::Running,
@@ -1607,7 +1738,13 @@ async fn approvals_gate_tainted_threads_and_others_sessions() {
     assert_eq!(approval.thread_chat_id, thread);
     assert_eq!(approval.work_id.as_deref(), Some(work_id.as_str()));
     assert_eq!(approval.action, "Steer the session \"sp-billing work\"");
-    assert!(rig.activity(&bot).contains(&ActivityKind::ApprovalAsked));
+    // The host logs the activity just after it writes the row.
+    support::wait_until(
+        "the ApprovalAsked activity",
+        || rig.activity(&bot),
+        |kinds| kinds.contains(&ActivityKind::ApprovalAsked),
+    )
+    .await;
     rig.mutate(serde_json::json!({ "op": "resolveBotApproval", "approvalId": approval.id, "approve": true }))
         .await;
     let answer = call.await.unwrap();
@@ -2416,7 +2553,13 @@ async fn a_plan_without_its_full_text_never_runs() {
         rig.run_of("Carry out this approved plan").is_none(),
         "nothing ran on the previews"
     );
-    assert!(rig.activity(&bot).contains(&ActivityKind::WorkFailed));
+    // The host logs the activity just after it writes the row.
+    support::wait_until(
+        "the WorkFailed activity",
+        || rig.activity(&bot),
+        |kinds| kinds.contains(&ActivityKind::WorkFailed),
+    )
+    .await;
     // The workspace's chat hears that it failed.
     let post_id = p::work_post_id(&missing);
     wait_for(

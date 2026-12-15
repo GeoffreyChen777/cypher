@@ -660,13 +660,155 @@ fn object_at<'a>(root: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<Str
 /// The engine's two writers of the file — [`save`] (Settings) and
 /// [`forget_rules`] (the host's sweep after a chat is deleted, on another
 /// thread) — each read, edit and replace the whole file; one at a time, so
-/// neither writes back a copy that misses the other's change. (The
-/// Runtime's own appends are another process: `editUserConfig`.)
+/// neither writes back a copy that misses the other's change. Taken inside
+/// [`FileLock`], which also keeps out the Runtime's writers.
 fn write_lock() -> std::sync::MutexGuard<'static, ()> {
     static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     WRITE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The lock every writer of the permission settings file takes, the
+/// Runtime's too (`protocol/vectors/permissions-lock-v1.json`;
+/// `pi-runtime/policy/config.ts` `withFileLock`): `<file>.lock`, made
+/// exclusively, holding `{pid, token, at, by}`; removed by its holder only.
+pub(crate) const LOCK_SUFFIX: &str = ".lock";
+/// A lock older than this (by `at`, else by its mtime) is stale: no writer
+/// holds it that long.
+pub(crate) const LOCK_STALE_MS: u64 = 10_000;
+/// How often a waiting writer looks again.
+pub(crate) const LOCK_POLL_MS: u64 = 10;
+/// How long a writer waits on a live holder before it gives up.
+pub(crate) const LOCK_TIMEOUT_MS: u64 = 15_000;
+
+/// `<file>.lock` beside `file`.
+fn lock_path(file: &Path) -> PathBuf {
+    let mut name = file.as_os_str().to_os_string();
+    name.push(LOCK_SUFFIX);
+    PathBuf::from(name)
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
+/// Whether a lock a waiting writer finds is stale: its holder is gone, or it
+/// is older than [`LOCK_STALE_MS`] (by `at`, else by the file's `mtime_ms`).
+pub(crate) fn lock_is_stale(
+    body: Option<&Value>,
+    mtime_ms: u64,
+    now_ms: u64,
+    alive: impl Fn(i32) -> bool,
+) -> bool {
+    let pid = body
+        .and_then(|body| body.get("pid"))
+        .and_then(Value::as_i64)
+        .and_then(|pid| i32::try_from(pid).ok());
+    if pid.is_some_and(|pid| !alive(pid)) {
+        return true;
+    }
+    let at = body
+        .and_then(|body| body.get("at"))
+        .and_then(Value::as_u64)
+        .unwrap_or(mtime_ms);
+    now_ms.saturating_sub(at) > LOCK_STALE_MS
+}
+
+/// The engine's hold on the permission settings file: the in-process
+/// [`write_lock`] and the cross-process `<file>.lock`; let go on drop.
+struct FileLock {
+    lock: PathBuf,
+    token: String,
+    _thread: std::sync::MutexGuard<'static, ()>,
+}
+
+impl FileLock {
+    fn take(file: &Path) -> Result<Self, String> {
+        let thread = write_lock();
+        let lock = lock_path(file);
+        let token = format!("{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(LOCK_TIMEOUT_MS);
+        let body = serde_json::json!({
+            "pid": std::process::id(),
+            "token": token,
+            "at": now_ms(),
+            "by": "engine",
+        })
+        .to_string();
+        loop {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&lock) {
+                Ok(mut held) => {
+                    use std::io::Write;
+                    held.write_all(body.as_bytes())
+                        .map_err(|err| err.to_string())?;
+                    return Ok(Self {
+                        lock,
+                        token,
+                        _thread: thread,
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(format!("{}: {err}", lock.display())),
+            }
+            let mtime = std::fs::metadata(&lock)
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or_else(now_ms, |since| since.as_millis() as u64);
+            let found = std::fs::read(&lock)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            if lock_is_stale(
+                found.as_ref(),
+                mtime,
+                now_ms(),
+                crate::pi::runtime::process_alive,
+            ) {
+                let _ = std::fs::remove_file(&lock);
+                continue;
+            }
+            if std::time::Instant::now() > deadline {
+                return Err(format!(
+                    "{} is being written by another process ({}); try again",
+                    file.display(),
+                    lock.display()
+                ));
+            }
+            #[cfg(test)]
+            if let Some(hook) = ON_LOCK_WAIT.lock().unwrap().take() {
+                hook();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(LOCK_POLL_MS));
+        }
+    }
+}
+
+#[cfg(test)]
+static ON_LOCK_WAIT: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // Only its own: a lock broken as stale is another writer's now.
+        let ours = std::fs::read(&self.lock)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|body| body.get("token").and_then(Value::as_str) == Some(&self.token));
+        if ours {
+            let _ = std::fs::remove_file(&self.lock);
+        }
+    }
 }
 
 fn read_root(path: &Path) -> (Map<String, Value>, bool) {
@@ -695,7 +837,7 @@ pub fn save(
     settings.validate()?;
     std::fs::create_dir_all(&paths.agent_dir).map_err(|err| err.to_string())?;
     let path = settings_path(paths);
-    let _writing = write_lock();
+    let _writing = FileLock::take(&path)?;
     let (mut root, _) = read_root(&path);
     settings.apply(&mut root);
     let bytes = serde_json::to_vec_pretty(&Value::Object(root)).map_err(|err| err.to_string())?;
@@ -839,7 +981,11 @@ pub fn forget_chat(paths: &PiRuntimePaths, chat_id: &str) -> Result<Forgotten, S
 /// nothing is written. An unreadable file is left alone.
 fn forget_rules(paths: &PiRuntimePaths, chat_id: &str) -> Result<usize, String> {
     let path = settings_path(paths);
-    let _writing = write_lock();
+    // No file, nothing to forget (and no folder to put a lock in).
+    if !path.exists() {
+        return Ok(0);
+    }
+    let _writing = FileLock::take(&path)?;
     let (mut root, unreadable) = read_root(&path);
     if unreadable {
         return Ok(0);
@@ -1724,5 +1870,109 @@ mod tests {
             );
             assert_eq!(root["rules"][0]["project"], project);
         }
+    }
+
+    /// One lock for every writer of permissions.json, the Runtime's too
+    /// (permission-runtime-gaps item 11): the vector's constants and stale
+    /// rule, a lock the Runtime holds waited for, a stale one broken, and
+    /// writers interleaving without losing an edit.
+    #[test]
+    fn the_settings_file_lock_is_the_shared_protocol() {
+        let vector: Value = serde_json::from_str(include_str!(
+            "../../../../protocol/vectors/permissions-lock-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(vector["suffix"], LOCK_SUFFIX);
+        assert_eq!(vector["staleMs"], LOCK_STALE_MS);
+        assert_eq!(vector["pollMs"], LOCK_POLL_MS);
+        assert_eq!(vector["timeoutMs"], LOCK_TIMEOUT_MS);
+        for case in vector["cases"].as_array().unwrap() {
+            let lock = (!case["lock"].is_null()).then(|| case["lock"].clone());
+            let mtime = case["mtime"]
+                .as_u64()
+                .or_else(|| case["lock"]["at"].as_u64())
+                .unwrap_or(0);
+            let alive = case["alive"].as_bool().unwrap();
+            assert_eq!(
+                lock_is_stale(lock.as_ref(), mtime, case["now"].as_u64().unwrap(), |_| {
+                    alive
+                }),
+                case["stale"].as_bool().unwrap(),
+                "{}",
+                case["name"]
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        std::fs::create_dir_all(&paths.agent_dir).unwrap();
+        let file = settings_path(&paths);
+        let lock = lock_path(&file);
+        assert_eq!(lock.file_name().unwrap(), "permissions.json.lock");
+        // The Runtime holds it (a live pid: this process) and writes before
+        // letting go; Settings' save waits, then keeps what it wrote. (A key
+        // Settings doesn't own: its save sets `rules` and `commands` from the
+        // owner's list, the report's open item.)
+        std::fs::write(&file, r#"{ "version": 1 }"#).unwrap();
+        std::fs::write(
+            &lock,
+            serde_json::json!({ "pid": std::process::id(), "token": "runtime-token", "at": now_ms(), "by": "runtime" }).to_string(),
+        )
+        .unwrap();
+        let waited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let (file, lock, waited) = (file.clone(), lock.clone(), waited.clone());
+            *ON_LOCK_WAIT.lock().unwrap() = Some(Box::new(move || {
+                waited.store(true, std::sync::atomic::Ordering::SeqCst);
+                std::fs::write(&file, r#"{ "version": 1, "runtimeKey": "runtime" }"#).unwrap();
+                std::fs::remove_file(&lock).unwrap();
+            }));
+        }
+        let mut settings = load(&paths).settings;
+        settings.enabled = false;
+        save(&paths, settings).unwrap();
+        assert!(
+            waited.load(std::sync::atomic::Ordering::SeqCst),
+            "waited for the Runtime"
+        );
+        let root: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(root["runtimeKey"], "runtime", "the Runtime's write kept");
+        assert_eq!(root["enabled"], false);
+        assert!(!lock.exists(), "the engine let go");
+        // A dead holder's lock is broken at once.
+        std::fs::write(
+            &lock,
+            serde_json::json!({ "pid": 999_999_999, "token": "gone", "at": now_ms(), "by": "runtime" }).to_string(),
+        )
+        .unwrap();
+        save(&paths, load(&paths).settings).unwrap();
+        assert!(!lock.exists());
+        // Writers on several threads interleave with a writer that edits the
+        // file under the lock as the Runtime does; no edit is lost.
+        let writers: Vec<_> = (0..4)
+            .map(|n| {
+                let file = file.clone();
+                std::thread::spawn(move || {
+                    for i in 0..10 {
+                        let _held = FileLock::take(&file).unwrap();
+                        let (mut root, _) = read_root(&file);
+                        let list = root
+                            .entry("commands")
+                            .or_insert_with(|| Value::Array(Vec::new()));
+                        list.as_array_mut()
+                            .unwrap()
+                            .push(serde_json::json!({ "by": n, "i": i }));
+                        std::fs::write(&file, serde_json::to_vec(&Value::Object(root)).unwrap())
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let root: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(root["commands"].as_array().unwrap().len(), 40);
+        assert_eq!(root["runtimeKey"], "runtime");
     }
 }

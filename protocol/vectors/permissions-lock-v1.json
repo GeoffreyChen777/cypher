@@ -1,0 +1,18 @@
+{
+  "about": "One lock for every writer of the permission settings file `<agentDir>/permissions.json` (docs/development/permission-runtime-gaps.md item 11): the engine (crates/engine/src/pi/permissions.rs `FileLock`: Settings' `save`, the deleted-chat sweep's `forget_rules`) and the Runtime (pi-runtime/policy/config.ts `editUserConfig`: \"Always allow\" rules, command rules, migrations), each of which reads, edits and replaces the whole file. A writer takes the lock by creating `<file><suffix>` exclusively (O_CREAT|O_EXCL), holding one JSON object `{pid, token, at, by}` (`at`: ms since the epoch; `token`: random, the holder's own; `by`: `engine` or `runtime`), reads and replaces the file, then removes the lock only if it still holds its own token. A writer that finds the lock waits, polling every `pollMs`, and breaks a stale one: its holder's pid is not alive, or it is older than `staleMs` (by `at`, or by the lock file's mtime when it can't be read). After `timeoutMs` without the lock it fails (the engine returns an error; the Runtime throws) rather than write over a live writer. Both sides read these constants in their tests; `cases` are lock files a waiting writer finds, with whether it breaks them (`now` and `alive` given).",
+  "version": 1,
+  "file": "permissions.json",
+  "suffix": ".lock",
+  "staleMs": 10000,
+  "pollMs": 10,
+  "timeoutMs": 15000,
+  "fields": ["pid", "token", "at", "by"],
+  "cases": [
+    { "name": "a live holder, fresh", "lock": { "pid": 4242, "token": "t1", "at": 1765700000000, "by": "engine" }, "now": 1765700001000, "alive": true, "stale": false },
+    { "name": "a dead holder, fresh", "lock": { "pid": 4242, "token": "t1", "at": 1765700000000, "by": "runtime" }, "now": 1765700000500, "alive": false, "stale": true },
+    { "name": "a live holder, older than staleMs", "lock": { "pid": 4242, "token": "t1", "at": 1765700000000, "by": "runtime" }, "now": 1765700010001, "alive": true, "stale": true },
+    { "name": "a live holder, exactly staleMs old", "lock": { "pid": 4242, "token": "t1", "at": 1765700000000, "by": "engine" }, "now": 1765700010000, "alive": true, "stale": false },
+    { "name": "no pid (a torn or foreign lock), fresh by mtime", "lock": null, "mtime": 1765700000000, "now": 1765700001000, "alive": true, "stale": false },
+    { "name": "no pid, old by mtime", "lock": null, "mtime": 1765700000000, "now": 1765700020000, "alive": true, "stale": true }
+  ]
+}

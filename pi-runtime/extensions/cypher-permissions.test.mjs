@@ -26,6 +26,7 @@ import { judgePrompt, JUDGE_SYSTEM_PROMPT, parseVerdict, conversationContext } f
 import { anchorDirectories, expandAbsolute, splitPatterns } from "../policy/discover.ts";
 import { checkedReadFile, checkedWriteFile, domainMatches, patchPaths, PermissionDenied, Permissions, PROCESS_MARKER } from "../policy/core.ts";
 import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { awkProgramOnlyFilters, categoryPattern, fileSha256, filterInputs, patternError, patternMatches, sedScriptOnlyFilters } from "../policy/commands.ts";
 
 const categoryOf = (line) => categoryPattern(parseShell(line, home).commands[0].words);
@@ -1484,13 +1485,20 @@ test("risk tiers: inspections run outside on their own; secrets, other people's 
   assert.equal(tier("make help"), "inspect");
 });
 
+/**
+ * A node process that idles until its stdin closes (the test's kill, or the test process's end):
+ * no timer of its own, and never outliving the run.
+ */
+const idle = (options) => spawn(process.execPath, ["-e", "process.stdin.resume()"], { ...options, stdio: ["pipe", "ignore", "ignore"] });
+/** Its `spawn` event: the child runs its own image (Node reports it only after the exec), so its environment and working directory are there to read. */
+const running = (child) => once(child, "spawn");
+
 test("risk tiers: stopping a process this chat started needs no question", async () => {
   const { permissions } = engine();
   // Not `sleep`: macOS hides the environment of its own binaries (which then counts as not known).
-  const wait = ["-e", "setTimeout(() => {}, 30000)"];
-  const child = spawn(process.execPath, wait, { env: { ...process.env, [PROCESS_MARKER]: "chat-a" }, stdio: "ignore" });
-  const stranger = spawn(process.execPath, wait, { env: { ...process.env, [PROCESS_MARKER]: "chat-z" }, stdio: "ignore" });
-  await new Promise((resolve) => setTimeout(resolve, 300));
+  const child = idle({ env: { ...process.env, [PROCESS_MARKER]: "chat-a" } });
+  const stranger = idle({ env: { ...process.env, [PROCESS_MARKER]: "chat-z" } });
+  await Promise.all([running(child), running(stranger)]);
   try {
     assert.equal(permissions.ownsProcesses({ pids: [child.pid] }), true);
     assert.equal(permissions.ownsProcesses({ pids: [stranger.pid] }), false);
@@ -2283,9 +2291,9 @@ test("the chat's own processes: in its folders the model decides; the installed 
 test("processFacts reads where a process runs, so one started without the marker in the chat's folder counts", async () => {
   const { permissions } = engine();
   // `env -i` drops the marker, as dev scripts do; the working directory stays.
-  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { cwd: workspace, env: { PATH: process.env.PATH }, stdio: "ignore" });
-  const elsewhere = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { cwd: other, env: { PATH: process.env.PATH }, stdio: "ignore" });
-  await new Promise((resolve) => setTimeout(resolve, 300));
+  const child = idle({ cwd: workspace, env: { PATH: process.env.PATH } });
+  const elsewhere = idle({ cwd: other, env: { PATH: process.env.PATH } });
+  await Promise.all([running(child), running(elsewhere)]);
   try {
     const mine = permissions.processFacts({ pids: [child.pid] });
     assert.equal(mine.inRoots, true);

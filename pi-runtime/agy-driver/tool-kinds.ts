@@ -115,8 +115,9 @@ const firstArg = (input: Json, keys: readonly string[]): unknown => keys.map((ke
 
 /**
  * The call a lazy MCP call makes: its server, tool and arguments (an object, or a JSON string of
- * one), when the server is Cypher's or one this chat passed and both names are readable; else
- * undefined (the call stays itself: the owner decides, the transcript shows `call_mcp_tool`).
+ * one, with agy's label keys dropped), when the server is Cypher's or one this chat passed and
+ * both names are readable; else undefined (the call stays itself: the owner decides, the
+ * transcript shows `call_mcp_tool`).
  */
 export function agyMcpCall(
   row: { server: readonly string[]; tool: readonly string[]; args: readonly string[] },
@@ -136,7 +137,19 @@ export function agyMcpCall(
       inner = undefined;
     }
   }
-  return { server, tool, input: inner && typeof inner === "object" && !Array.isArray(inner) ? (inner as Json) : {} };
+  return { server, tool, input: inner && typeof inner === "object" && !Array.isArray(inner) ? agyInput(inner) : {} };
+}
+
+/**
+ * A lazy MCP call (`AGY_MCP_CALLS`) resolved to its eager form (`mcp_<server>_<tool>` with its
+ * unwrapped arguments) when the server is Cypher's or one this chat passed and both names are
+ * readable; any other call stays itself with agy's label keys dropped. Shared by the policy
+ * (`AgyPolicy.resolveCall`) and the driver's MCP bridge check (`Driver.hookDecision`).
+ */
+export function agyResolvedCall(name: string, args: unknown, servers: readonly string[]): [string, Json] {
+  const row = AGY_MCP_CALLS[name];
+  const call = row ? agyMcpCall(row, args, servers) : undefined;
+  return call ? [`mcp_${call.server}_${call.tool}`, call.input] : [name, agyInput(args)];
 }
 
 /**

@@ -7,7 +7,7 @@
 //! chat's host offers `name` for its harness: pi runs a registered command
 //! (or its built-ins, which the harness lists too) and hands anything else to
 //! the model as text. Until the host's `ListCommands` has answered (or for a
-//! harness that lists none) the strict shape rule of [`command_shaped`]
+//! harness that lists none) the strict shape rule (`cypher_proto::slash_command::command_shaped`)
 //! stands in, so a path, a URL or a lone `/` is never a command.
 //!
 //! Every `ListCommands` answer the app receives is kept in [`KnownCommands`],
@@ -46,24 +46,15 @@ impl CommandNames {
 /// The leading `/command` token of `text` when the message runs as a slash
 /// command, else `None`. `known` is the chat's host catalog for its harness
 /// (`None`: not loaded, or no chat); an empty catalog counts as none.
+/// The rule itself is `cypher_proto::slash_command`, shared with the Pi
+/// harness's fork alignment.
 pub fn slash_command<'a>(text: &'a str, known: Option<&CommandNames>) -> Option<&'a str> {
-    let text = text.trim_start();
-    let token = text.split_whitespace().next()?;
-    let name = token.strip_prefix('/')?;
-    match known.filter(|names| !names.is_empty()) {
-        Some(names) => names.contains(name),
-        None => command_shaped(name),
-    }
-    .then_some(token)
-}
-
-/// The fallback rule: an ASCII letter, then ASCII letters, digits, `_`, `:`
-/// or `-` — what pi's commands, skills (`skill:name`) and prompt templates
-/// look like, and never a path, a URL or prose.
-fn command_shaped(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '-'))
+    let names = known.filter(|names| !names.is_empty());
+    let offers = |name: &str| names.is_some_and(|names| names.contains(name));
+    cypher_proto::slash_command::slash_command(
+        text,
+        names.map(|_| &offers as &dyn Fn(&str) -> bool),
+    )
 }
 
 /// Every host catalog the app has fetched (`ListCommands`), by host device

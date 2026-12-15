@@ -16,11 +16,14 @@ import { allowCommentPreference, askUserTool, FREEFORM_SENTINEL } from "./ask-us
 import { modelFacing } from "./tool.ts";
 import cypherAskUser, { SKILLS_DIR } from "../extensions/cypher-ask-user.ts";
 import { Driver } from "../claude-driver/driver.ts";
+import { progress } from "../test-support/waits.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fixture = JSON.parse(readFileSync(join(here, "fixtures", "pi-ask-user-0.17.2.json"), "utf8"));
 const scratch = mkdtempSync(join(tmpdir(), "cypher-ask-user-"));
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// The driver's frames bump; `until` waits for those, never for time.
+const { bump, until } = progress();
+const nthAsk = (out, n) => out.filter((f) => f.type === "policyAsk")[n];
 
 // The fixture was recorded with no preference set anywhere: the same here.
 for (const key of Object.keys(process.env)) if (key.startsWith("PI_ASK_USER_")) delete process.env[key];
@@ -114,7 +117,10 @@ async function claudeDriver(agentDir = process.env.PI_CODING_AGENT_DIR) {
   const driver = new Driver({
     query: sdk.query,
     sdk: sdk.sdk,
-    write: (frame) => out.push(JSON.parse(JSON.stringify(frame))),
+    write: (frame) => {
+      out.push(JSON.parse(JSON.stringify(frame)));
+      bump();
+    },
     versions: { sdk: "0.3.321", cli: "2.1.321" },
     tools: async () => [askUserTool()],
     permissions: () => ({ async syncLevel() {}, enforcing: false, floorOnly: false, config: { judge: {} }, useHost() {}, reload() {}, setTurn() {}, async stopProxy() {} }),
@@ -156,9 +162,8 @@ for (const scenario of SCENARIOS.filter((entry) => entry.hasUI !== false)) {
     const asked = [];
     const answers = [...scenario.answers];
     for (const _ of expected.asked) {
-      let frame;
-      for (let i = 0; i < 200 && !(frame = out.filter((f) => f.type === "policyAsk")[asked.length]); i++) await sleep(2);
-      assert.ok(frame, `stage ${asked.length + 1} is asked`);
+      await until(() => nthAsk(out, asked.length), `stage ${asked.length + 1} is asked`);
+      const frame = nthAsk(out, asked.length);
       assert.equal(frame.toolUseId, "toolu_1");
       const { id, ...question } = frame.questions[0];
       assert.equal(id, frame.requestId);
@@ -179,8 +184,8 @@ test("Claude: a withdrawn question (the turn stopped) cancels, and the clients' 
   const { driver, sdk, out } = await claudeDriver();
   const controller = new AbortController();
   const pending = sdk.state.tools.get("ask_user").handler({ question: "Ship?", options: ["yes"] }, { _meta: { "claudecode/toolUseId": "toolu_2" }, signal: controller.signal });
-  for (let i = 0; i < 200 && !out.some((f) => f.type === "policyAsk"); i++) await sleep(2);
-  const ask = out.find((f) => f.type === "policyAsk");
+  await until(() => nthAsk(out, 0), "the question");
+  const ask = nthAsk(out, 0);
   assert.deepEqual(ask.questions[0].options, ["yes", FREEFORM_SENTINEL]);
   controller.abort();
   assert.deepEqual(await pending, { content: [{ type: "text", text: "User cancelled the question" }] });
@@ -209,8 +214,8 @@ test("Claude: the owner's ask-user.json turns the comment stage on, as on Pi", a
   const { driver, sdk, out } = await claudeDriver(agentDir);
   const pending = sdk.state.tools.get("ask_user").handler({ question: "Ship?", options: ["yes"] }, { _meta: { "claudecode/toolUseId": "toolu_3" }, signal: new AbortController().signal });
   for (const [seen, label] of ["yes", "soon"].entries()) {
-    let frame;
-    for (let i = 0; i < 200 && !(frame = out.filter((f) => f.type === "policyAsk")[seen]); i++) await sleep(2);
+    await until(() => nthAsk(out, seen), `stage ${seen + 1}`);
+    const frame = nthAsk(out, seen);
     await driver.handle({ type: "answer", requestId: frame.requestId, answers: [{ questionId: frame.requestId, labels: [label] }] });
   }
   assert.deepEqual(await pending, { content: [{ type: "text", text: "User answered: yes — soon" }] });

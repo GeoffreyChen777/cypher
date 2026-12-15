@@ -268,7 +268,7 @@ impl Memory {
         let store_id = self.store_id(scope);
         let guard = self.store_lock(&store_id);
         let _held = guard.lock().await;
-        let handle = self.open_for_write(&store_id).await?;
+        let handle = self.open_for_write(scope, &store_id).await?;
         let store = StoreDoc::new(handle.doc().doc());
         let mut report = ReclaimReport {
             folded: store.fold_log()? as u32,
@@ -288,7 +288,7 @@ impl Memory {
         let archive_id = self.archive_id(scope);
         let archive_guard = self.store_lock(&archive_id);
         let _archive_held = archive_guard.lock().await;
-        let archive_handle = self.open_for_write(&archive_id).await?;
+        let archive_handle = self.open_for_write(scope, &archive_id).await?;
         let archive = StoreDoc::new(archive_handle.doc().doc());
         let archive_undo = doc::version_hex(archive.raw());
         let moved_at = p::now_ms();
@@ -341,6 +341,42 @@ impl Memory {
         Ok(report)
     }
 
+    /// Development and tests: put one note into `scope`'s archive as a
+    /// reclaim moves it there (stamped archived by `pass_id`), without the
+    /// reclaim's choice of notes or the store's side of the move.
+    #[doc(hidden)]
+    pub async fn seed_archive_file(
+        &self,
+        scope: &MemoryScope,
+        path: &str,
+        text: &str,
+        pass_id: &str,
+    ) -> Result<(), EngineError> {
+        let path = super::tool::normalize_file(path)?;
+        let archive_id = self.archive_id(scope);
+        let guard = self.store_lock(&archive_id);
+        let _held = guard.lock().await;
+        let handle = self.open_for_write(scope, &archive_id).await?;
+        let archive = StoreDoc::new(handle.doc().doc());
+        let at = p::now_ms();
+        archive.put_file(
+            &MemoryFile {
+                path,
+                text: text.to_string(),
+                author: MemoryAuthor::Owner,
+                created_at: at,
+                updated_at: at,
+                last_read_at: None,
+                archived_at: None,
+            },
+            Some((at, pass_id)),
+        )?;
+        archive.commit();
+        self.inner.doc_host.flush_chat_sync(&archive_id);
+        self.sync_archive_row(scope, &archive);
+        Ok(())
+    }
+
     /// Rewrite the row's archive counts from the archive doc.
     pub(super) fn sync_archive_row(&self, scope: &MemoryScope, archive: &StoreDoc) {
         let files = archive.files_list();
@@ -364,7 +400,9 @@ impl Memory {
         if row.archive_files == 0 {
             return Ok(Vec::new());
         }
-        let handle = self.open(&self.archive_id(scope))?;
+        let Some(handle) = self.open_owned(&row.id, &self.archive_id(scope))? else {
+            return Ok(Vec::new());
+        };
         Ok(StoreDoc::new(handle.doc().doc()).files_list())
     }
 
@@ -383,7 +421,7 @@ impl Memory {
         let archive_id = self.archive_id(scope);
         let guard = self.store_lock(&archive_id);
         let _held = guard.lock().await;
-        let handle = self.open_for_write(&archive_id).await?;
+        let handle = self.open_for_write(scope, &archive_id).await?;
         let archive = StoreDoc::new(handle.doc().doc());
         let mut back = Vec::new();
         let mut kept = Vec::new();
@@ -431,7 +469,7 @@ impl Memory {
         let archive_id = self.archive_id(scope);
         let guard = self.store_lock(&archive_id);
         let _held = guard.lock().await;
-        let handle = self.open_for_write(&archive_id).await?;
+        let handle = self.open_for_write(scope, &archive_id).await?;
         let archive = StoreDoc::new(handle.doc().doc());
         let paths = [change.path.clone()];
         store.restore_at(store_undo, &paths)?;

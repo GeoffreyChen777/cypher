@@ -190,10 +190,8 @@ async fn the_host_runs_only_commands_device_trust_accepts() {
         SessionCommandStatus::Expired
     );
     let retried = core.doc_host.retry_command(CHAT, "c-expired").unwrap();
-    assert_eq!(
-        resolved(&core, &retried).await.0,
-        SessionCommandStatus::Applied
-    );
+    let (status, why) = resolved(&core, &retried).await;
+    assert_eq!(status, SessionCommandStatus::Applied, "{why}");
 
     // The host's own command, queued the normal way, is signed and runs.
     let id = core
@@ -207,15 +205,27 @@ async fn the_host_runs_only_commands_device_trust_accepts() {
             },
         )
         .unwrap();
-    assert_eq!(resolved(&core, &id).await.0, SessionCommandStatus::Applied);
-    let ran: Vec<_> = prompts
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|p| !p.contains("concise 3-5 word title"))
-        .cloned()
-        .collect();
-    assert_eq!(ran, ["signed and retried", "signed by the host"]);
+    let (status, why) = resolved(&core, &id).await;
+    assert_eq!(status, SessionCommandStatus::Applied, "{why}");
+    // Applied is the dispatch; the harness records the prompt when the run
+    // starts, a moment later.
+    support::wait_eq(
+        "the runs the harness got",
+        || {
+            prompts
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| !p.contains("concise 3-5 word title"))
+                .cloned()
+                .collect::<Vec<_>>()
+        },
+        vec![
+            "signed and retried".to_string(),
+            "signed by the host".to_string(),
+        ],
+    )
+    .await;
     core.shutdown().await;
 }
 
@@ -282,27 +292,29 @@ async fn runs_launch_from_signed_records_not_the_row() {
                 },
             )
             .unwrap();
-        let (core, prompt) = (&core, prompt.to_string());
+        let (core, prompt, levels) = (&core, prompt.to_string(), &levels);
         async move {
             let (status, why) = resolved_in(core, LAUNCH_CHAT, &id).await;
             assert_eq!(status, SessionCommandStatus::Applied, "{prompt}: {why}");
+            // Applied is the dispatch; the harness gets the request when the
+            // run starts, a moment later. The level it ran at:
+            support::wait_for_some(&format!("the run of {prompt:?}"), || {
+                levels
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(p, _)| *p == prompt)
+                    .map(|(_, level)| *level)
+            })
+            .await
         }
-    };
-    let level_of = |prompt: &str| {
-        levels
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(p, _)| p == prompt)
-            .map(|(_, level)| *level)
     };
 
     // Someone edits the row to Full access: runs keep the signed level.
     tamper_level(&core, SandboxLevel::DangerFullAccess);
-    send("after the row edit").await;
     assert_eq!(
-        level_of("after the row edit"),
-        Some(SandboxLevel::WorkspaceWrite)
+        send("after the row edit").await,
+        SandboxLevel::WorkspaceWrite
     );
     // A record from a device the host doesn't trust changes nothing either.
     let raise = cypher_doc::LaunchFact::Config(
@@ -314,10 +326,9 @@ async fn runs_launch_from_signed_records_not_the_row() {
             Some(checksum(b))
         })
         .unwrap();
-    send("after an untrusted record").await;
     assert_eq!(
-        level_of("after an untrusted record"),
-        Some(SandboxLevel::WorkspaceWrite)
+        send("after an untrusted record").await,
+        SandboxLevel::WorkspaceWrite
     );
     // The user changing it here does.
     mutate(
@@ -325,18 +336,16 @@ async fn runs_launch_from_signed_records_not_the_row() {
         serde_json::json!({ "op": "setChatConfig", "chatId": LAUNCH_CHAT, "config": config("read-only") }),
     )
     .await;
-    send("after the user's change").await;
     assert_eq!(
-        level_of("after the user's change"),
-        Some(SandboxLevel::ReadOnly)
+        send("after the user's change").await,
+        SandboxLevel::ReadOnly
     );
 
     // Moving the chat by its row doesn't move it: this device still runs it.
     core.workspace
         .set_chat_host(LAUNCH_CHAT, "dev-other")
         .unwrap();
-    send("after the row move").await;
-    assert_eq!(level_of("after the row move"), Some(SandboxLevel::ReadOnly));
+    assert_eq!(send("after the row move").await, SandboxLevel::ReadOnly);
     core.shutdown().await;
 }
 
@@ -379,6 +388,12 @@ async fn a_chat_without_records_runs_at_most_workspace_write() {
         .unwrap();
     let (status, why) = resolved_in(&core, LAUNCH_CHAT, "c-legacy").await;
     assert_eq!(status, SessionCommandStatus::Applied, "{why}");
-    assert_eq!(levels.lock().unwrap()[..], [SandboxLevel::WorkspaceWrite]);
+    // Applied is the dispatch; the harness gets the request when the run starts.
+    support::wait_eq(
+        "the level the run started at",
+        || levels.lock().unwrap().clone(),
+        vec![SandboxLevel::WorkspaceWrite],
+    )
+    .await;
     core.shutdown().await;
 }

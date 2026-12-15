@@ -78,6 +78,13 @@ pub struct GithubConfig {
 
 impl GithubConfig {
     pub fn detect() -> Self {
+        Self::detect_with(cypher_env::var_raw)
+    }
+
+    /// [`Self::detect`] over `env`, which reads `CYPHER_{suffix}` untrimmed
+    /// (unset = `None`). Tests pass their own instead of changing the
+    /// process environment, which every engine in the test binary reads.
+    pub fn detect_with(env: impl Fn(&str) -> Option<String>) -> Self {
         let nonempty = |value: Option<&str>| {
             value
                 .map(str::trim)
@@ -85,11 +92,11 @@ impl GithubConfig {
                 .map(str::to_string)
         };
         Self {
-            client_id: match cypher_env::var_raw("GITHUB_CLIENT_ID") {
+            client_id: match env("GITHUB_CLIENT_ID") {
                 Some(value) => nonempty(Some(&value)),
                 None => Some(DEFAULT_GITHUB_CLIENT_ID.to_string()),
             },
-            app_slug: cypher_env::var("GITHUB_APP_SLUG")
+            app_slug: nonempty(env("GITHUB_APP_SLUG").as_deref())
                 .or_else(|| nonempty(option_env!("CYPHER_GITHUB_APP_SLUG"))),
             api_base: "https://api.github.com".into(),
             web_base: "https://github.com".into(),

@@ -2,7 +2,7 @@
 // protocol/vectors/agent-events-v1.json (sdk messages → exactly the lines) and every
 // `runtime: "claude"` row of tool-kinds-v1.json (docs/design/runtimes.md §2.1, §4).
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -169,4 +169,28 @@ test("notice-text-v1 compactRefusal: nothing to compact is told apart from a fai
   assert.equal(NOTHING_TO_COMPACT, notices.nothingToCompact);
   assert.ok(notices.compactRefusal.length >= 8);
   for (const row of notices.compactRefusal) assert.equal(isCompactRefusal(row.text), row.refusal, row.name);
+});
+
+test("system subtypes (permission-runtime-gaps item 10): every subtype of the SDK is in the table; a refusal's fallback model is recorded as the one answering", async () => {
+  const { SYSTEM_SUBTYPES } = await import("./mapper.ts");
+  // Every `system` subtype the SDK declares has a row (or is read by `system()` itself): SDK 0.3.346's, as recorded,
+  // and the installed SDK's when there is one (CI's runtime lane has no install).
+  const recorded = ["api_retry", "background_tasks_changed", "commands_changed", "compact_boundary", "control_request_progress", "elicitation_complete", "files_persisted", "hook_progress", "hook_response", "hook_started", "informational", "init", "local_command_output", "memory_recall", "mirror_error", "model_refusal_fallback", "model_refusal_no_fallback", "notification", "permission_denied", "plugin_install", "session_state_changed", "session_writes_lost", "status", "task_notification", "task_progress", "task_started", "task_updated", "thinking_tokens", "worker_shutting_down"];
+  const installed = join(here, "..", "node_modules", "@anthropic-ai", "claude-agent-sdk", "sdk.d.ts");
+  const declared = existsSync(installed) ? [...readFileSync(installed, "utf8").matchAll(/type: 'system';\s*subtype: '([a-z_]+)';/g)].map((match) => match[1]) : [];
+  for (const subtype of [...recorded, ...declared]) assert.ok(subtype === "init" || subtype === "compact_boundary" || SYSTEM_SUBTYPES[subtype], `system/${subtype} has no row`);
+  for (const [subtype, row] of Object.entries(SYSTEM_SUBTYPES)) assert.ok("notice" in row || row.quiet.length > 8, `${subtype}: a quiet row says why`);
+  // The fallback model answers for the session from then on: a message without a model of its own names it.
+  const mapper = new Mapper({ mint: () => "m-1" });
+  mapper.map({ type: "system", subtype: "init", model: "claude-opus-5-5", session_id: "s", tools: [], slash_commands: [] });
+  mapper.map({ type: "system", subtype: "model_refusal_fallback", scope: "session", original_model: "claude-opus-5-5", fallback_model: "claude-sonnet-5-5", content: "" });
+  mapper.map({ type: "stream_event", event: { type: "message_start", message: {} } });
+  const done = mapper.map({ type: "stream_event", event: { type: "message_stop" } });
+  assert.deepEqual(done[0].event.model, { model: "claude-sonnet-5-5", requested: "claude-opus-5-5" });
+  // A side task's fallback (`scope: "local"`) leaves the session's model as it was.
+  const local = new Mapper({ mint: () => "m-2" });
+  local.map({ type: "system", subtype: "init", model: "claude-opus-5-5", session_id: "s", tools: [], slash_commands: [] });
+  const said = local.map({ type: "system", subtype: "model_refusal_fallback", scope: "local", original_model: "claude-opus-5-5", fallback_model: "claude-haiku-5-5", content: "" });
+  assert.match(said[0].event.text, /^A side task came from claude-haiku-5-5/);
+  assert.equal(local.answeringModel, undefined);
 });

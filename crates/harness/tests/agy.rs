@@ -663,3 +663,42 @@ fn the_tiers_default_model_leads_the_catalogue() {
     });
     assert_eq!(models_from_frame(&frame)[0].id, "gemini-4-hydrogen");
 }
+
+#[test]
+fn call_mcp_tool_drops_inner_tool_summary_label() {
+    use cypher_harness::agy::agy_typed_call;
+    let cypher = agy_typed_call(
+        "call_mcp_tool",
+        &serde_json::json!({
+            "ServerName": "cypher",
+            "ToolName": "list_projects",
+            "Arguments": { "toolSummary": "List projects" },
+            "toolSummary": "Call MCP"
+        }),
+        &[],
+    );
+    assert_eq!(
+        cypher,
+        cypher_proto::ToolCall::Unknown {
+            name: "list_projects".into(),
+            input: Some(serde_json::json!({})),
+        }
+    );
+    let mcp = agy_typed_call(
+        "call_mcp_tool",
+        &serde_json::json!({
+            "ServerName": "github",
+            "ToolName": "create_issue",
+            "Arguments": { "title": "bug", "toolSummary": "Create" }
+        }),
+        &["github".into()],
+    );
+    assert_eq!(
+        mcp,
+        cypher_proto::ToolCall::Mcp {
+            server: "github".into(),
+            tool: "create_issue".into(),
+            input: Some(serde_json::json!({ "title": "bug" })),
+        }
+    );
+}

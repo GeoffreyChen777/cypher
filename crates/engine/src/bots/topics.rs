@@ -115,7 +115,13 @@ pub(super) struct TopicsState {
     pub digest_lock: Mutex<()>,
     /// Tests: the host loop looks only when asked ([`Bots::topics_tick_at`]).
     pub held: std::sync::atomic::AtomicBool,
+    /// Tests: runs inside a failed close pass's settling, after it read the
+    /// topic row and before it writes it ([`Bots::set_topic_pass_failed_hook`]).
+    pub pass_failed_hook: Mutex<Option<PassFailedHook>>,
 }
+
+/// What [`TopicsState::pass_failed_hook`] runs, given the topic's id.
+pub type PassFailedHook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
 impl Bots {
     /// `<store>/topics`: progress files, digests, grants seeds.
@@ -192,6 +198,15 @@ impl Bots {
         *lock(&self.inner.topics.fault) = fault;
     }
 
+    /// Tests: run `hook` while a failed close pass settles, between its read
+    /// of the topic row and its write: a write that lands there (the pass's
+    /// own `finish_topic`, the owner's retry) is one the settling must not
+    /// overwrite.
+    #[doc(hidden)]
+    pub fn set_topic_pass_failed_hook(&self, hook: Option<PassFailedHook>) {
+        *lock(&self.inner.topics.pass_failed_hook) = hook;
+    }
+
     /// Tests: keep the host loop from looking by itself (explicit ticks
     /// still run).
     #[doc(hidden)]
@@ -235,11 +250,9 @@ impl Bots {
     pub(crate) fn topic_command(
         &self,
         chat_id: &str,
-        args: &str,
-        message_id: Option<&str>,
         running: bool,
-    ) -> (String, NoticeLevel) {
-        let info = |text: &str| (text.to_string(), NoticeLevel::Info);
+    ) -> (String, NoticeLevel, bool) {
+        let info = |text: &str| (text.to_string(), NoticeLevel::Info, false);
         let ws = &self.inner.workspace;
         let chat = ws.chat(chat_id).ok().flatten();
         let Some(marker) = chat
@@ -262,6 +275,7 @@ impl Bots {
             return (
                 "Answer or stop the open question first.".into(),
                 NoticeLevel::Warning,
+                false,
             );
         }
         // Nothing said here yet: a new topic would close an empty one (an
@@ -269,9 +283,34 @@ impl Bots {
         if !running && self.facts(chat_id, None).is_ok_and(|f| f.owner_said == 0) {
             return info("This topic is new: just write here.");
         }
+        let text = if running {
+            "New topic after this turn."
+        } else {
+            "Started a new topic."
+        };
+        (text.to_string(), NoticeLevel::Info, true)
+    }
+
+    /// The new topic a `/topic` in `chat_id` asked for (`topic_command`
+    /// said yes), registered once its message and reply are in the chat: the
+    /// host closes the topic only after it holds them. Registering it with
+    /// the reply still to be written let the host close and seal the topic
+    /// first (`owner_topic_command`, step 1's Linux rounds).
+    pub(crate) fn request_topic(&self, chat_id: &str, args: &str, message_id: Option<&str>) {
+        let ws = &self.inner.workspace;
+        let Some(bot_id) = ws
+            .chat(chat_id)
+            .ok()
+            .flatten()
+            .and_then(|c| c.bot)
+            .filter(|m| m.is_owner_chat())
+            .map(|m| m.bot_id)
+        else {
+            return;
+        };
         let first = Some(args.trim().to_string()).filter(|t| !t.is_empty());
         lock(&self.inner.topics.requests).insert(
-            bot.id.clone(),
+            bot_id,
             OwnerRequest {
                 chat_id: chat_id.to_string(),
                 first,
@@ -279,11 +318,6 @@ impl Bots {
             },
         );
         self.wake_topics();
-        if running {
-            info("New topic after this turn.")
-        } else {
-            info("Started a new topic.")
-        }
     }
 
     /// The new bot's first row (`seq: 1`, open), written with it.
@@ -452,22 +486,23 @@ impl TopicsLink {
 }
 
 impl crate::session::engine::TopicsHook for TopicsLink {
-    fn topic_command(
-        &self,
-        chat_id: &str,
-        args: &str,
-        message_id: Option<&str>,
-        running: bool,
-    ) -> (String, NoticeLevel) {
+    fn topic_command(&self, chat_id: &str, running: bool) -> (String, NoticeLevel, bool) {
         match self.bots() {
-            Some(bots) => bots.topic_command(chat_id, args, message_id, running),
+            Some(bots) => bots.topic_command(chat_id, running),
             None => (
                 format!(
                     "/topic: {}",
                     crate::commands::table::TOPIC_OUTSIDE_WORKSPACE
                 ),
                 NoticeLevel::Info,
+                false,
             ),
+        }
+    }
+
+    fn topic_requested(&self, chat_id: &str, args: &str, message_id: Option<&str>) {
+        if let Some(bots) = self.bots() {
+            bots.request_topic(chat_id, args, message_id);
         }
     }
 

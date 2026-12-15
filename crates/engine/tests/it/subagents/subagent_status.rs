@@ -719,7 +719,9 @@ async fn settled_runs_survive_owner_death() {
         dir: _dir,
     } = rig;
     drop(feed);
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The run's end terminalizes what is still Running, then removes the
+    // run: once it is gone, that step is behind us.
+    wait_for(|| !core.sessions.has_run(CHAT), "the owner's run to end").await;
     assert_eq!(
         subagents(&core)[0].status,
         SubagentRunStatus::Done,

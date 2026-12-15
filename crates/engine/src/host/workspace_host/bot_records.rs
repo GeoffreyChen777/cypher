@@ -71,6 +71,19 @@ impl WorkspaceHost {
         Ok(self.mutate(|doc| doc.put_record(kind, id, map))?)
     }
 
+    /// Write `value`'s `fields` to the existing `kind` row `id`; `false`
+    /// (nothing written) when there is none, e.g. the owner deleted it.
+    pub fn put_existing_record<T: Serialize>(
+        &self,
+        kind: &str,
+        id: &str,
+        value: &T,
+        fields: Fields<'_>,
+    ) -> Result<bool, EngineError> {
+        let map = record_fields(value, fields)?;
+        Ok(self.mutate(|doc| doc.update_record(kind, id, map))?)
+    }
+
     /// Write raw fields of an existing row; `false` when there is none.
     pub fn update_record(
         &self,
@@ -79,6 +92,36 @@ impl WorkspaceHost {
         fields: Map<String, Value>,
     ) -> Result<bool, EngineError> {
         Ok(self.mutate(|doc| doc.update_record(kind, id, fields))?)
+    }
+
+    /// Read-modify-write of one record in one step under the registry lock,
+    /// so no other write lands between the read and the write: `decide`
+    /// sees the row as it is now (overlay applied, decoded as `T`) and
+    /// returns the row to write and which of its fields, or `None` to leave
+    /// it. `false` when nothing was written (no such row, a row that doesn't
+    /// decode, or `None`).
+    pub fn update_record_with<'f, T>(
+        &self,
+        kind: &str,
+        id: &str,
+        decide: impl FnOnce(T) -> Option<(T, Fields<'f>)>,
+    ) -> Result<bool, EngineError>
+    where
+        T: serde::de::DeserializeOwned + Serialize,
+    {
+        self.mutate(|doc| {
+            let Some(now) = doc
+                .record(kind, id)
+                .and_then(|value| serde_json::from_value::<T>(value).ok())
+            else {
+                return Ok(false);
+            };
+            let Some((next, fields)) = decide(now) else {
+                return Ok(false);
+            };
+            let map = record_fields(&next, fields)?;
+            doc.update_record(kind, id, map).map_err(EngineError::from)
+        })
     }
 
     pub fn delete_records(&self, kind: &str, ids: &[String]) {

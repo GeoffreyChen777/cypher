@@ -11,6 +11,9 @@ use crate::session::engine::questions::Holder;
 pub(crate) const E2E_NO_KEY_OUTCOME: &str =
     "This device can't read encrypted chats. Unlock it in Settings → Encryption.";
 
+/// The outcome of a Run whose chat was deleted before it started.
+pub(crate) const CHAT_DELETED_OUTCOME: &str = "the chat was deleted before this run started";
+
 impl DocHost {
     /// Sign the commands this device queues and check every command before
     /// it runs (see `crate::device_trust`). Without it, commands are neither
@@ -279,7 +282,14 @@ impl DocHost {
         // Claim-on-first-command: a run for a chat with no workspace row
         // creates the row under our device id (we are about to host it).
         if let Some(ws) = self.workspace() {
-            ws.claim_chat(chat_id, Some(&request.cwd))?;
+            // A chat deleted since this Run was queued (a routine deleted
+            // before its run started) stays deleted, and the run does not run.
+            if !ws.claim_chat(chat_id, Some(&request.cwd))? {
+                return Ok((
+                    SessionCommandStatus::Rejected,
+                    Some(CHAT_DELETED_OUTCOME.into()),
+                ));
+            }
             // A pre-existing row (the client's createChat raced ahead)
             // still carries the repo folder — repoint it at the fresh
             // worktree, and stamp the actual `cypher/<name>` branch and
@@ -1063,6 +1073,17 @@ impl DocHost {
         }
         handle.doc.fail_uploads(upload_ids, now_ms())?;
         self.nudge_remote_host(chat_id);
+        Ok(())
+    }
+
+    /// Test seam: one drain pass over `chat_id`'s commands, returning when it
+    /// is done. Called after a command is queued, it is the barrier a test
+    /// waits on before asserting the drain left that command alone (a pass
+    /// that began after the queue looked at it), not a span of time.
+    #[doc(hidden)]
+    pub async fn drain_now(&self, chat_id: &str) -> Result<(), EngineError> {
+        let handle = self.open(chat_id)?;
+        self.drain_commands(&handle).await;
         Ok(())
     }
 

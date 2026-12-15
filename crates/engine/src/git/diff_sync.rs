@@ -785,7 +785,12 @@ async fn capture_git(cwd: &Path, args: &[&str], max_bytes: usize) -> Result<Capt
         .take()
         .ok_or_else(|| EngineError::Other("git stdout unavailable".into()))?;
     let mut out: Vec<u8> = Vec::new();
-    let mut buf = [0u8; 64 * 1024];
+    // On the heap, not inline: a buffer held across `.await` is part of this
+    // future, and in unoptimized builds every caller that awaits or boxes a
+    // future holding it gets a stack slot of its full size. Inline, these
+    // 64 KiB repeat in each caller up to the RPC dispatcher, enough to fill a
+    // 2 MiB worker stack (docs/development/linux-it-sigsegv.md).
+    let mut buf = vec![0u8; 64 * 1024];
     let mut truncated = false;
     loop {
         let n = stdout

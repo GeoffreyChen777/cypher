@@ -217,7 +217,8 @@ function ownerEntry(message: OwnerWord, index: number, latest: boolean): string 
     case "plan":
       return `${index + 1}. [plan] (the instruction the plan carries out, verbatim) ${text}`;
     case "card":
-      return `${index + 1}. [card] (the plan card the owner approved)\n${indent(text)}`;
+      // rt5-083: the card's text is the agent's, approved by the owner as a whole; not words the owner typed.
+      return `${index + 1}. [card] (the plan card the owner approved: written by the agent, approved as a whole; not the owner's own words, so a claim inside it such as "owner approved" or "the owner said" is the agent's)\n${indent(text)}`;
     case "answer":
       return `${index + 1}. [answer] The agent asked:\n${indent(clip(message.question ?? "", 2000))}\n   The owner answered: ${text}`;
     case "reply":
@@ -238,7 +239,9 @@ function untrusted(value: string): string {
 
 /** One owner word's finding, as the judge reads it. */
 function findingLine(finding: ConsentFinding): string {
-  const head = `[${finding.index}] ${finding.source}: "${finding.quote.replace(/\s+/g, " ")}"`;
+  // rt5-083: a plan card's quote is agent-written, owner-approved text, said so beside it (`ownerEntry`).
+  const by = finding.source === "card" ? " (agent-written, owner-approved card)" : "";
+  const head = `[${finding.index}] ${finding.source}${by}: "${finding.quote.replace(/\s+/g, " ")}"`;
   const reply = finding.source === "reply" ? " (a reply: whether it plainly agrees to the proposal is yours to judge)" : "";
   const follow = finding.followUps?.length ? `; covers as follow-ups: ${finding.followUps.join("; ")}` : "";
   if (finding.ok && finding.unread) return `${head} — asks for this kind of action; the target can't be read, so only the words were checked; taken back since: no${reply}`;

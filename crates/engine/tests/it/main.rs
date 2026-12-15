@@ -101,6 +101,7 @@ mod turns {
     mod recycle;
     mod refused_start;
     mod restart_resume;
+    mod run_handover;
     mod steer_ledger;
     mod turn_quiesce;
     mod unarchive_on_send;

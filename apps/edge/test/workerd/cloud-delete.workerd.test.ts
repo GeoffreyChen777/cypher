@@ -171,7 +171,7 @@ describe("deleted chats' cloud data", () => {
     });
   });
 
-  it("keeps a chat whose row is revived within the grace", async () => {
+  it("a late write within the grace can't revive the chat: the wipe still runs", async () => {
     const chat = "wipe-revived";
     await seedChatRoom(chat);
     const own = await seedR2(chat);
@@ -181,18 +181,19 @@ describe("deleted chats' cloud data", () => {
       await h.push([upsertChat(chat, t0)]);
       await h.push(deleteChat(chat, t0 + 1));
       expect(h.entry(chat)?.state).toBe("pending");
-      // A late claim / run write: an upsert newer than the tombstone.
+      // A late claim / run write from a device that hadn't heard of the
+      // delete: an upsert newer than the tombstone. A chat's tombstone is
+      // final (FINAL_TOMBSTONE_KINDS): the row stays deleted.
       h.at(t0 + 1000);
       await h.push([upsertChat(chat, t0 + 1000)]);
-      expect(h.entry(chat)).toBeUndefined();
-      h.at(t0 + 2 * GRACE);
+      const row = [...h.state.storage.sql.exec("SELECT deleted FROM rows WHERE kind = 'chats' AND id = ?", chat)];
+      expect(row).toEqual([{ deleted: 1 }]);
+      expect(h.entry(chat)?.state).toBe("pending");
+      h.at(t0 + GRACE);
       await h.alarm();
-      expect((await chatRoomState(chat)).rows).toBe(2);
-      expect(await present(own)).toEqual(own.map(() => true));
-      // Deleted again later: a fresh wipe, with a fresh grace.
-      h.at(t0 + 3 * GRACE);
-      await h.push(deleteChat(chat, t0 + 3 * GRACE));
-      expect(h.entry(chat)).toMatchObject({ state: "pending", due: t0 + 4 * GRACE });
+      expect(h.entry(chat)).toMatchObject({ state: "wiped" });
+      expect((await chatRoomState(chat)).rows).toBe(0);
+      expect(await present(own)).toEqual(own.map(() => false));
     });
   });
 

@@ -47,6 +47,15 @@
 //! before the first write from an encrypted chat or workspace lands
 //! ([`Converter::encrypt_store_before_write`]).
 //!
+//! **A row's other docs** (a memory store's archive: every doc the row owns
+//! by `cypher_proto::rooms::ROOM_OWNERS` besides its own) follow it. Each one
+//! this host holds is seeded into its `e2e1` room before the row switches,
+//! under the row's key; then it has a conversion of its own (`parent` =
+//! `{kind}/{row id}`) that waits for the switch, drains and posts its stub.
+//! A doc of a row that was switched before its docs followed (an archive of
+//! a store encrypted by an older version) gets the same conversion,
+//! seeded from this host's copy.
+//!
 //! Failed steps retry after [`ConvertOptions::retry`] (1 min, 15 min, 1 h,
 //! then hourly).
 
@@ -418,6 +427,22 @@ impl Converter {
             if state == Some(cypher_e2e::RowState::Converting) || (asked && state.is_none()) {
                 self.create(ConversionRow::new(KIND_MEMORY_STORES, &store.id, true));
             }
+            // A store switched before its other docs followed it (an
+            // archive made by an older version): each one this host holds
+            // that hasn't been stubbed converts now.
+            if state == Some(cypher_e2e::RowState::On)
+                && let Ok(doc_host) = self.doc_host()
+            {
+                for doc_id in owned_docs(KIND_MEMORY_STORES, &store.id) {
+                    if has(KIND_MEMORY_STORES, &doc_id)
+                        || !doc_host.has_doc(&doc_id)
+                        || self.inner.store.stub_posted(&doc_id).unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    self.create(owned_doc_row(KIND_MEMORY_STORES, &store.id, &doc_id));
+                }
+            }
         }
     }
 
@@ -502,6 +527,9 @@ impl Converter {
         if row.kind == KIND_BOTS {
             return self.step_workspace(row, step).await;
         }
+        if let Some((kind, id)) = owned_doc_of(row) {
+            return self.step_owned_doc(row, step, &kind, &id).await;
+        }
         self.step_doc(row, step).await
     }
 
@@ -511,7 +539,7 @@ impl Converter {
     /// conversion this one belongs to is gone.
     fn cancelled(&self, row: &ConversionRow) -> bool {
         match (&row.parent, row.kind.as_str()) {
-            (Some(parent), _) => {
+            (Some(parent), _) if parent.starts_with("bots/") => {
                 let bot = parent.strip_prefix("bots/").unwrap_or(parent);
                 self.inner
                     .store
@@ -522,7 +550,9 @@ impl Converter {
                     && self.inner.workspace.row_e2e(KIND_BOTS, bot).is_none()
             }
             (None, KIND_CHATS) => !self.inner.workspace.encrypt_requested(&row.id),
-            (None, _) => false,
+            // A store isn't cancelled; a doc of a row follows the row
+            // ([`Self::step_owned_doc`]).
+            _ => false,
         }
     }
 
@@ -602,7 +632,11 @@ impl Converter {
                 if e2e.is_none() {
                     return Ok(Progress::Done); // the row went away
                 }
-                self.seed(row).await
+                // The row's other docs go into `e2e1` before it switches.
+                if let Some(wait) = self.seed_owned_docs(row).await? {
+                    return Ok(wait);
+                }
+                self.seed(row, true).await
             }
             Step::Seeded => {
                 if !on {
@@ -622,8 +656,13 @@ impl Converter {
                 }
                 row.switched_at = Some(now_ms());
                 row.state = Step::Switched.as_str().into();
-                // This host's own client follows at once.
-                self.doc_host()?.recheck_room(&row.id);
+                // This host's own client follows at once, for every doc of
+                // the row.
+                let doc_host = self.doc_host()?;
+                for doc_id in cypher_proto::rooms::room_doc_ids(&row.kind, &row.id) {
+                    doc_host.recheck_room(&doc_id);
+                }
+                self.wake();
                 Ok(Progress::Next)
             }
             Step::Switched => {
@@ -646,16 +685,25 @@ impl Converter {
     }
 
     /// §9.3 step 3: the doc at version V, sealed, as the `e2e1` checkpoint.
-    async fn seed(&self, row: &mut ConversionRow) -> Result<Progress, String> {
+    /// `caught_up`: wait until this host's `chat2` client has everything the
+    /// room has (always, before a switch). Without it (a doc whose row
+    /// switched before the doc followed: its client has left `chat2`), the
+    /// seed is this host's copy and the drain forwards every `chat2` row.
+    async fn seed(&self, row: &mut ConversionRow, caught_up: bool) -> Result<Progress, String> {
         let doc_host = &self.doc_host()?;
         let handle = doc_host.open(&row.id).map_err(|e| e.to_string())?;
-        // Caught up on chat2 first: the seed must hold what the room has.
-        let Some((room, stats)) = doc_host.room_stats(&row.id) else {
-            return Ok(Progress::Wait(Duration::from_millis(500)));
+        let cursor = if caught_up {
+            // Caught up on chat2 first: the seed must hold what the room has.
+            let Some((room, stats)) = doc_host.room_stats(&row.id) else {
+                return Ok(Progress::Wait(Duration::from_millis(500)));
+            };
+            if room != "chat2" || !stats.server_known || stats.cursor < stats.head_seq {
+                return Ok(Progress::Wait(Duration::from_millis(500)));
+            }
+            stats.cursor
+        } else {
+            0
         };
-        if room != "chat2" || !stats.server_known || stats.cursor < stats.head_seq {
-            return Ok(Progress::Wait(Duration::from_millis(500)));
-        }
         let doc = handle.doc().doc();
         let version = doc.oplog_vv();
         let snapshot = handle.doc().export_snapshot().map_err(|e| e.to_string())?;
@@ -681,9 +729,99 @@ impl Converter {
                 .await?;
         }
         row.seeded_version = Some(version.encode());
-        row.drain_cursor = stats.cursor;
+        row.drain_cursor = cursor;
         row.state = Step::Seeded.as_str().into();
         Ok(Progress::Next)
+    }
+
+    /// Before `row` switches: seed each other doc of the row this host
+    /// holds into its `e2e1` room, and leave it a conversion of its own
+    /// (seeded; [`Self::step_owned_doc`] takes it from there). `Some` while
+    /// one of them waits for its `chat2` client.
+    async fn seed_owned_docs(&self, row: &ConversionRow) -> Result<Option<Progress>, String> {
+        let doc_host = self.doc_host()?;
+        for doc_id in owned_docs(&row.kind, &row.id) {
+            if !doc_host.has_doc(&doc_id)
+                || self.inner.store.stub_posted(&doc_id).unwrap_or(false)
+                || self
+                    .inner
+                    .store
+                    .conversion(&row.kind, &doc_id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            {
+                continue;
+            }
+            let mut doc = owned_doc_row(&row.kind, &row.id, &doc_id);
+            match self.seed(&mut doc, true).await? {
+                Progress::Next => {
+                    tracing::info!(kind = %row.kind, row = %row.id, doc = %doc_id,
+                        "e2e: a doc of the row seeded; it follows the row's switch");
+                    self.save(&doc);
+                }
+                wait => return Ok(Some(wait)),
+            }
+        }
+        Ok(None)
+    }
+
+    /// One step of the conversion of `owner_kind/owner_id`'s doc `row.id`
+    /// (not the row's own doc): seeded before the row switched (or, for a
+    /// row that switched without it, from this host's copy), then the
+    /// switch's wait, the drain and the stub, as a chat's.
+    async fn step_owned_doc(
+        &self,
+        row: &mut ConversionRow,
+        step: Step,
+        owner_kind: &str,
+        owner_id: &str,
+    ) -> Result<Progress, String> {
+        let workspace = &self.inner.workspace;
+        let Some(e2e) = workspace.row_e2e(owner_kind, owner_id) else {
+            // The row's conversion was given up (or the row is gone): the
+            // doc stays where it is, and its seed goes.
+            if self
+                .inner
+                .store
+                .conversion(owner_kind, owner_id)
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                return Ok(Progress::Wait(Duration::from_millis(200)));
+            }
+            self.rooms().reset(E2E1, &row.id).await?;
+            return Ok(Progress::Done);
+        };
+        let on = e2e.state == cypher_e2e::RowState::On;
+        match step {
+            Step::Requested | Step::Keyed => {
+                if !on {
+                    // Seeded with the row, before its switch.
+                    return Ok(Progress::Wait(Duration::from_millis(200)));
+                }
+                self.seed(row, false).await
+            }
+            Step::Seeded => {
+                if !on {
+                    return Ok(Progress::Wait(Duration::from_millis(200)));
+                }
+                row.switched_at = Some(now_ms());
+                row.state = Step::Switched.as_str().into();
+                self.doc_host()?.recheck_room(&row.id);
+                Ok(Progress::Next)
+            }
+            Step::Switched => {
+                row.state = Step::Draining.as_str().into();
+                Ok(Progress::Next)
+            }
+            Step::Draining => self.drain(row).await,
+            Step::Stubbed => {
+                let _ = self.inner.store.mark_stub_posted(&row.id);
+                Ok(Progress::Done)
+            }
+        }
     }
 
     /// §9.3 step 5: forward what arrives in `chat2` after the seed into
@@ -763,12 +901,14 @@ impl Converter {
                 .flatten()
                 .map(|chat| chat.created_at.timestamp_millis())
                 .unwrap_or(0),
-            _ => self
-                .inner
-                .workspace
-                .record::<MemoryStore>(KIND_MEMORY_STORES, &row.id)
-                .map(|store| store.created_at)
-                .unwrap_or(0),
+            _ => {
+                let owner = owned_doc_of(row).map_or_else(|| row.id.clone(), |(_, id)| id);
+                self.inner
+                    .workspace
+                    .record::<MemoryStore>(KIND_MEMORY_STORES, &owner)
+                    .map(|store| store.created_at)
+                    .unwrap_or(0)
+            }
         };
         let (snapshot, stub_frontier) =
             cypher_doc::e2e_stub(&row.id, created_at).map_err(|e| e.to_string())?;
@@ -1078,6 +1218,33 @@ impl Converter {
         }
         None
     }
+}
+
+// ── a row's other docs ───────────────────────────────────────────────────────
+
+/// The docs `kind/id` owns besides its own (a memory store's archive), by
+/// the room-owner table.
+fn owned_docs(kind: &str, id: &str) -> Vec<String> {
+    cypher_proto::rooms::room_doc_ids(kind, id)
+        .into_iter()
+        .filter(|doc_id| doc_id != id)
+        .collect()
+}
+
+/// The conversion of `kind/id`'s doc `doc_id`: same kind, the doc's id,
+/// `parent` = `{kind}/{id}`.
+fn owned_doc_row(kind: &str, id: &str, doc_id: &str) -> ConversionRow {
+    let mut row = ConversionRow::new(kind, doc_id, true);
+    row.parent = Some(format!("{kind}/{id}"));
+    row
+}
+
+/// The row a doc conversion belongs to ([`owned_doc_row`]): `None` for a
+/// row's own conversion (and a workspace's chats, `parent` = `bots/…`).
+fn owned_doc_of(row: &ConversionRow) -> Option<(String, String)> {
+    let (kind, id) = row.parent.as_deref()?.split_once('/')?;
+    (kind == row.kind && kind != KIND_BOTS && owned_docs(kind, id).contains(&row.id))
+        .then(|| (kind.to_string(), id.to_string()))
 }
 
 // ── the rooms over HTTP ──────────────────────────────────────────────────────

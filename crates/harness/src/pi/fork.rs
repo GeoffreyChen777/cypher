@@ -152,8 +152,12 @@ pub(crate) fn matches_prompt(entry_text: &str, visible: &str) -> bool {
 /// A slash-command prompt is extension input: pi either consumes it
 /// (`/subagents` leaves no user message) or rewrites it (`/goal` becomes a
 /// goal-mode prompt), so its text says nothing about which entry it produced.
+/// Whether a prompt is one is the shared rule (`cypher_proto::slash_command`,
+/// `protocol/vectors/slash-commands-v1.json`) by its shape, as no command
+/// list is at hand here: a path (`/tmp/x is broken`), a URL or `//` is a
+/// prompt like any other, which pi records as the message it is.
 pub(crate) fn is_command_prompt(visible: &str) -> bool {
-    visible.trim_start().starts_with('/')
+    cypher_proto::slash_command::slash_command(visible, None).is_some()
 }
 
 /// Where one Cypher prompt lands in the pi active branch's user entries.
@@ -1157,6 +1161,40 @@ mod tests {
         // A transcript of nothing but commands maps nothing (and succeeds).
         let mapped = map_prompts_to_entries(&users, &prompts(&["/subagents"])).unwrap();
         assert_eq!(mapped, vec![Command]);
+    }
+
+    /// A prompt that starts with `/` but is no command (a path, a URL, `//`)
+    /// is a message pi records as it is, so it anchors the alignment: the
+    /// shared rule (`cypher_proto::slash_command`, permission-runtime-gaps
+    /// item 8), not any leading `/`.
+    #[test]
+    fn a_path_or_url_prompt_is_no_command() {
+        for text in [
+            "/tmp/x is broken",
+            "/Users/me/app/README.md has a typo",
+            "//comment",
+            "/",
+            "/été",
+            "  /var/log/syslog?",
+        ] {
+            assert!(!is_command_prompt(text), "{text}");
+        }
+        for text in [
+            "/goal ship",
+            "/subagents",
+            "  /skill:review now",
+            "/compact",
+        ] {
+            assert!(is_command_prompt(text), "{text}");
+        }
+        let users = vec![
+            user("a", None, "one"),
+            user("b", Some("a"), "/tmp/x is broken"),
+            user("c", Some("b"), "two"),
+        ];
+        let mapped =
+            map_prompts_to_entries(&users, &prompts(&["one", "/tmp/x is broken", "two"])).unwrap();
+        assert_eq!(mapped, vec![Entry(0), Entry(1), Entry(2)]);
     }
 
     #[test]

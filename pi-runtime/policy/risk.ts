@@ -694,6 +694,88 @@ function makesLink(view: CommandView): boolean {
 /** Programs that send a file named `@file` (`curl -d @f`, `-F x=@f`, `http x=@f`). */
 const SENDS_AT_FILES = /^(curl|http|https|xh)$/;
 
+/**
+ * The files one upload argument reads, by one parser for every form a sender takes (round 7, permission gaps):
+ * `@f` and `<f` (curl `-d @f`, `--data-binary @f`), a form field `name=@f` (sends the file) or `name=<f` (sends
+ * what it holds, curl `-F`), httpie's `name@f`, `name=@f` and `name:=@f`, curl `--data-urlencode name@f`; the
+ * file name plain or quoted (`name=@"f"`, with `\"` and `\\` escapes, which may hold `;` and `,`), followed by
+ * curl's and httpie's attributes (`;type=…`, `;filename=…`, `;headers="…"`, `;encoder=…`, any `;key=value`)
+ * and by more files (`name=@a,b`). Undefined when the word is no upload argument; `-` (stdin) is no file.
+ * Every reader of an upload argument (the floor's data flow, the path check, the line scan, links, the card)
+ * goes through this, so a form one of them learns, they all learn.
+ */
+export function uploadFiles(word: string): string[] | undefined {
+  const head = /^(?:[^\s=@<]*=|[^\s=@<:]+(?=@)|[^\s=@<]*:=)?([@<])/.exec(word);
+  if (!head) return undefined;
+  // `<` reads a file only as a field's value or a whole argument (`name=<f`, `<f`): httpie's `name<…` is no form.
+  if (head[1] === "<" && head[0].length > 1 && !head[0].endsWith("=<")) return undefined;
+  const rest = word.slice(head[0].length);
+  const files: string[] = [];
+  let i = 0;
+  /** A quoted run at `i` (on the opening quote): its text, with `i` after the closing quote. */
+  const quoted = (): string => {
+    let out = "";
+    i++;
+    while (i < rest.length && rest[i] !== '"') {
+      if (rest[i] === "\\" && i + 1 < rest.length) i++;
+      out += rest[i++];
+    }
+    i++;
+    return out;
+  };
+  for (;;) {
+    let name = "";
+    if (rest[i] === '"') name = quoted();
+    else while (i < rest.length && rest[i] !== ";" && rest[i] !== ",") name += rest[i++];
+    if (name && name !== "-") files.push(name);
+    // Attributes (`;type=text/plain`, `;headers="X-A: b"`): skipped, quoted values whole.
+    while (rest[i] === ";") {
+      i++;
+      while (i < rest.length && rest[i] !== ";" && rest[i] !== ",") {
+        if (rest[i] === '"') quoted();
+        else i++;
+      }
+    }
+    if (rest[i] !== ",") break;
+    i++;
+  }
+  return files;
+}
+
+/** Options whose value curl sends as written (`--form-string 'note=@home'`, `--data-raw @x`): no file. */
+const SENT_AS_WRITTEN = /^(--form-string|--data-raw)$/;
+
+/** Every file a sender's arguments upload: each upload argument and attached option value (`uploadFiles`), not the values sent as written. */
+function sentByArgs(view: CommandView): string[] {
+  const out: string[] = [];
+  for (const [at, word] of view.args.entries()) {
+    if (word === UNKNOWN || (view.program === "curl" && SENT_AS_WRITTEN.test(view.args[at - 1] ?? ""))) continue;
+    out.push(...(attachedUploads(view.program, word) ?? (word.startsWith("-") ? undefined : uploadFiles(word)) ?? []));
+  }
+  return out;
+}
+
+/** The names a sender's word may stand for as a file: an upload argument's files (`uploadFiles`), else the word itself. */
+export function fileNamesOf(word: string): string[] {
+  return uploadFiles(word) ?? [word];
+}
+
+/**
+ * An option word of a sender with its value attached (`--form=file=@f`, `-Ffile=@f`, `-d@f`, `--upload-file=f`):
+ * the files it uploads, by the TRANSFERS row's options. Undefined when the word is no such option.
+ */
+function attachedUploads(program: string, word: string): string[] | undefined {
+  const row = TRANSFERS.find((item) => item.programs.includes(program) && item.options);
+  if (!row?.options || !word.startsWith("-")) return undefined;
+  const long = /^(--[\w-]+)=(.*)$/s.exec(word);
+  const short = long ? undefined : /^(-[A-Za-z])(.+)$/s.exec(word);
+  const [name, value] = long ? [long[1], long[2]] : short ? [short[1], short[2]] : [undefined, undefined];
+  if (name === undefined || value === undefined || !row.options.test(name)) return undefined;
+  // `-T f`, `--upload-file=f`: the value is the file; a form or data option's value only in an upload form.
+  if (!row.at?.test(name) && !/^(-F|--form)/.test(name)) return [value];
+  return name === "--form-string" ? [] : uploadFiles(value) ?? [];
+}
+
 function pathRisk(command: RiskCommand, view: CommandView, facts: RiskFacts): Assessment | undefined {
   const redirected = redirectRisk(command, facts);
   if (redirected?.tier === "danger") return redirected;
@@ -719,9 +801,7 @@ function pathRisk(command: RiskCommand, view: CommandView, facts: RiskFacts): As
     }
   }
   if (SENDS_AT_FILES.test(view.program)) {
-    for (const word of view.args) {
-      const file = /^(?:[^=@\s]*=)?@([^;]+)/.exec(word)?.[1];
-      if (!file || file === "-") continue;
+    for (const file of sentByArgs(view)) {
       const classification = facts.classify(file, command.cwd);
       // A secret leaving the machine: the floor, never approved by anyone but the user.
       if (classification?.zone === "sensitive") return { tier: "danger", kind: `sends a secret off this machine (${file})`, key: "secret-off-machine", floor: true };
@@ -2283,7 +2363,7 @@ const TAKES_FILE =
 function localOperand(view: CommandView, word: string, before = ""): boolean {
   if (/^[a-z][\w+.-]*:\/\//i.test(word)) return false;
   if (/^(scp|rsync|sftp)$/.test(view.program) && remoteOperand(word) !== undefined) return false;
-  if (/^(curl|wget|http|https|xh|aria2c)$/.test(view.program) && !TAKES_FILE.test(before) && !/^[^=@\s]*=?@/.test(word)) return false;
+  if (/^(curl|wget|http|https|xh|aria2c)$/.test(view.program) && !TAKES_FILE.test(before) && uploadFiles(word) === undefined) return false;
   if (/^(gh|glab)$/.test(view.program) && view.positionals[0] === "api" && word === view.positionals[1]) return false;
   return true;
 }
@@ -2331,6 +2411,12 @@ function fileWords(command: RiskCommand, view: CommandView, patterns: string[] =
       if (pattern !== undefined) patterns.push(pattern);
       continue;
     }
+    // `--form=file=@f`, `-Ffile=@f;type=…`, `-d@f`: an upload option's attached value, by the one parser (`uploadFiles`).
+    const uploads = DOWNLOADERS.has(view.program) ? attachedUploads(view.program, word) : undefined;
+    if (uploads) {
+      out.push(...uploads);
+      continue;
+    }
     // `--post-file=f`, `--upload-file=f`: an option's attached file (round 5 step 2).
     const attached = /^(--[\w-]+)=(.+)$/.exec(word);
     if (attached && DOWNLOADERS.has(view.program) && TAKES_FILE.test(attached[1]) && !WRITES_OUTPUT.test(attached[1])) {
@@ -2343,7 +2429,10 @@ function fileWords(command: RiskCommand, view: CommandView, patterns: string[] =
       continue;
     }
     if (word.startsWith("-") || !localOperand(view, word, before)) continue;
-    out.push(word);
+    // curl sends these values as written (`--form-string 'note=@home'`, `--data-raw @x`): no file.
+    if (view.program === "curl" && SENT_AS_WRITTEN.test(before)) continue;
+    // An upload argument (`file=@.env;type=text/plain`, `f=<"a;b.pem"`) names its files, not itself.
+    out.push(...(DOWNLOADERS.has(view.program) || view.program === "xh" ? fileNamesOf(word) : [word]));
   }
   return out;
 }
@@ -2611,10 +2700,11 @@ export function lineFlow(given: readonly RiskCommand[], facts: RiskFacts, expand
       if (found && !found.anywhere && found.sensitive) secret ??= shownPattern(pattern);
     }
     // A sink's `@file` and `name=@file` values (`gh api -f body=@.env`, `http x=@f`): files it sends.
-    if (row) for (const word of view.args) {
-      const file = /^(?:[^=@\s]*=)?@([^;@]+)$/.exec(word)?.[1];
-      const held = file && file !== "-" ? secretOf(file, command, true) : undefined;
-      if (held !== undefined) secret ??= held;
+    if (row) {
+      for (const file of sentByArgs(view)) {
+        const held = secretOf(file, command, true);
+        if (held !== undefined) secret ??= held;
+      }
     }
     // A push from a repository where this chat staged a secret (`git add -f .env && git commit`, earlier).
     if (row === "git-push" && facts.taintedRepo) {
@@ -2755,7 +2845,7 @@ export function assessOpaque(line: string, facts: RiskFacts, remote = false, cwd
     const file = all.find((word, at) => {
       if (word === UNKNOWN || word.startsWith("-") || (sender !== undefined && usesKey(sender, all[at - 1] ?? ""))) return false;
       // The word, or the file a sender reads it as (`@.env`, `key=@file`), from where the line runs.
-      const names = [word, word.replace(/^[^=@]*=?@/, "")].filter((name, index, list) => name && list.indexOf(name) === index);
+      const names = [word, ...(uploadFiles(word) ?? [])].filter((name, index, list) => name && list.indexOf(name) === index);
       return names.some((name) => {
         const classification = facts.classify(name, cwd);
         return classification?.zone === "sensitive" && present(classification.path);

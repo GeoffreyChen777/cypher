@@ -352,9 +352,12 @@ final class ChatRoomCatchUpTests: XCTestCase {
         let first = await socket(0)
         first.deliver(.data(state()))
         await eventually("no checkpoint request") { CheckpointStub.holding }
-        try? await Task.sleep(for: .milliseconds(100))
+        // No pause for the 4000 bytes: URLSession hands a task's data to its
+        // delegate before the task's end, so the drop cannot overtake them.
         CheckpointStub.drop()
-        await eventually("the first load never gave up") { first.closeCode == .abnormalClosure }
+        await eventually("the first load to give up (requests: \(CheckpointStub.ranges))") {
+            first.closeCode == .abnormalClosure
+        }
         XCTAssertTrue(doc.checkpoints.isEmpty)
         await eventually { clock.hasSleeper(lasting: 250 * Self.ms) }
         clock.advance(nanoseconds: 250 * Self.ms)

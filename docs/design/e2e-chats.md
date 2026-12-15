@@ -918,6 +918,17 @@ converted by its host before the first such write lands (stores are at most 512 
 conversion takes seconds). Without this, facts from encrypted chats would go back to the
 Edge in plaintext through `/you` and `/project` (§15 Q5).
 
+**The store's archive** (`<store id>-archive`, where a reclaim moves cold notes,
+docs/design/memory-reclaim.md) has no row of its own. A doc's encryption is read from the
+row that owns it by the room-owner table (`cypher_proto::rooms::ROOM_OWNERS`,
+`RegistryDoc::doc_owner`): the archive is in `e2e1` exactly when its store is, sealed under
+the store row's keys, and its stub is the store host's to post. A store's conversion
+converts the archive too: if the host holds it, it is seeded into `e2e1` before the store
+switches, then drained and stubbed by a conversion of its own (`parent` =
+`memoryStores/<store id>`). An archive left in `chat2` by an older version under a store
+already encrypted gets the same conversion, seeded from the host's copy
+(docs/development/sync-e2e-gaps.md).
+
 ## 10. Engine and agents
 
 ### 10.1 Plaintext stays on the host
@@ -1628,7 +1639,11 @@ the engine's encryption RPCs: it is a key holder in its own right (§3.5).
 - `RegistryDoc.sealer` (the `E2EKeyCache`): `overlayRow`/`overlayRows` unseal (key row:
   own, the chat of a `sessions` row, the `bots` row of a record's `botId`; sealed only when
   that row's `e2e.state` is `on`), `rawOverlayRow` reads ciphertext. `write` seals through
-  `sealedForWrite`; without a write key the sealed fields are dropped, never written plain.
+  `sealedForWrite`; without a write key it follows the desktop's rule
+  (`protocol/vectors/sealed-writes-v1.json`): a cleared field is written with its sealed
+  twin cleared, a value waits in `RegistryDoc.held` and is written sealed by `writeHeld`
+  when the key ring changes, a value that is its own stand-in is left out. Nothing is ever
+  written plain.
   `resealTitles()` does §6.2 for the one owner text field the phone reseals, chat titles.
 - Hello `caps: ["trust", "e2e1"]` (`RegistryCaps.hello`); `state.clients` becomes
   `RegistryEvent.clients` (→ `E2EKeyring.clients`, the readiness input); `state.trust` and

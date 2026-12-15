@@ -143,6 +143,34 @@ test("flow: producers and filters narrow the possible set by name tests; tests t
   assert.equal(runtimeOperand(apart, 1, apart[1].words).tests.length, 0);
 });
 
+test("flow: a value the reader lost (no producer) is judge's evidence, never the floor, and never this chat's own tree (permission-runtime-gaps item 2)", async () => {
+  // Seen live: `scripts/ci/shellcheck.sh` (`rm -f "$archive"`, set on an earlier line) was refused as acting on another
+  // chat's worktree. A word nothing in its pipeline or substitutions produced says nothing of which entity it is.
+  const theirs = join(home, "wt", "theirs-tree");
+  mkdirSync(theirs, { recursive: true });
+  spawnSync("git", ["init", "-q", theirs]);
+  put(join(workspace, "scripts", "fetch-tool.sh"), '#!/usr/bin/env bash\nset -euo pipefail\ncache="${TMPDIR:-/tmp}/cypher-tool-1.0"\nif [[ ! -x "$cache/tool" ]]; then\n  mkdir -p "$cache"\n  archive="$cache/tool.tar.xz"\n  tar -xJf "$archive" -C "$cache"\n  rm -f "$archive"\nfi\n');
+  for (const [chat, entries] of [
+    ["blind-other", [{ kind: "worktree", name: realpathSync(theirs) }, { kind: "path", name: realpathSync(theirs) }]],
+    // An orchestrating chat made this chat's own working tree: this chat works in it.
+    ["blind-orchestrator", [{ kind: "worktree", name: realpathSync(workspace) }]],
+  ]) otherLedger(chat, entries);
+  for (const command of ['rm -rf "$TARGET_DIR"', 'cd build && rm -rf "$OUT"', "bash scripts/fetch-tool.sh"]) {
+    const hit = await engine().gateLine("bash:sandbox", command, workspace);
+    assert.equal(hit?.id, "other-task", command);
+    assert.equal(hit.review, true, `${command}: evidence for the judge, not the floor`);
+    assert.doesNotMatch(hit.detail ?? "", new RegExp(`worktree ${realpathSync(workspace).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} `), `${command}: not this chat's own tree`);
+  }
+  // A producer that lists worktrees still hands them over: the floor.
+  for (const command of ["git worktree list --porcelain | awk '/^worktree /{print $2}' | xargs rm -rf", "rm -rf $(git worktree list --porcelain | awk '/^worktree /{print $2}')"]) {
+    const hit = await engine().gateLine("bash:sandbox", command, workspace);
+    assert.equal(hit?.id, "other-task", command);
+    assert.ok(!hit.review, `${command}: the floor`);
+  }
+  dropLedger("blind-other");
+  dropLedger("blind-orchestrator");
+});
+
 test("flow: another chat's entity a run-time operand could be handed is the other-task floor; a test that excludes it is not", async () => {
   for (const seed of SEEDS) {
     const r = prng(seed);

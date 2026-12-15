@@ -375,7 +375,7 @@ async fn session_status_transitions_idle_working_idle() {
     );
 
     let mut seen = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     loop {
         let status = tokio::time::timeout_at(deadline, watch.changed())
             .await
@@ -680,9 +680,8 @@ async fn rpc_surface_over_in_memory_transport() {
         .subscribe(cypher_rpc::methods::WATCH_SESSIONS, serde_json::Value::Null)
         .await
         .unwrap();
-    let first_sessions = tokio::time::timeout(Duration::from_secs(5), sessions_stream.recv())
+    let first_sessions = support::within("sessions_stream.recv()", sessions_stream.recv())
         .await
-        .unwrap()
         .unwrap();
     assert_eq!(first_sessions, serde_json::json!([]));
 
@@ -693,9 +692,8 @@ async fn rpc_surface_over_in_memory_transport() {
         )
         .await
         .unwrap();
-    let initial = tokio::time::timeout(Duration::from_secs(5), messages_stream.recv())
+    let initial = support::within("messages_stream.recv()", messages_stream.recv())
         .await
-        .unwrap()
         .unwrap();
     // Delta protocol: the stream opens with a full reset frame.
     assert_eq!(initial, serde_json::json!({ "reset": [] }));
@@ -720,7 +718,7 @@ async fn rpc_surface_over_in_memory_transport() {
     // The doc-messages stream emits delta frames until the transcript settles:
     // user entry + completed assistant entry with the folded parts. Applying
     // each frame client-side mirrors what both viewports do.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     let mut materialized: Vec<SessionMessageEntry> = vec![];
     let settled = loop {
         let item = tokio::time::timeout_at(deadline, messages_stream.recv())
@@ -741,7 +739,7 @@ async fn rpc_surface_over_in_memory_transport() {
     }
 
     // WatchSessions eventually reports the settled Idle session.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     loop {
         let item = tokio::time::timeout_at(deadline, sessions_stream.recv())
             .await
@@ -774,9 +772,8 @@ async fn watch_doc_commands_streams_initial_and_updates() {
         .unwrap();
 
     // The stream opens with the CURRENT ledger — empty for a fresh chat.
-    let initial = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+    let initial = support::within("stream.recv()", stream.recv())
         .await
-        .unwrap()
         .unwrap();
     let initial: Vec<serde_json::Value> = serde_json::from_value(initial).unwrap();
     assert!(initial.is_empty(), "fresh chat has no commands");
@@ -799,7 +796,7 @@ async fn watch_doc_commands_streams_initial_and_updates() {
         .await
         .unwrap();
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     let updated = loop {
         let item = tokio::time::timeout_at(deadline, stream.recv())
             .await
@@ -886,9 +883,8 @@ async fn retry_preserves_sent_at_and_message_identity() {
         .await
         .unwrap();
     // Drain the opening reset (current ledger: the rejected entry).
-    let _ = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+    let _ = support::within("stream.recv()", stream.recv())
         .await
-        .unwrap()
         .unwrap();
 
     let retry_id = core
@@ -932,7 +928,7 @@ async fn retry_preserves_sent_at_and_message_identity() {
     );
 
     // And the stream eventually carries the retried entry with those fields.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     loop {
         let item = tokio::time::timeout_at(deadline, stream.recv())
             .await

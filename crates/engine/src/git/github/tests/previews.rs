@@ -186,7 +186,9 @@ async fn failures_are_quiet_keep_the_link_and_are_not_cached() {
     );
 }
 
-#[tokio::test]
+/// The deadline on a paused clock: the call ends when the 200 ms deadline
+/// does, in the runtime's time, however slow the machine is.
+#[tokio::test(start_paused = true)]
 async fn a_github_that_never_answers_times_out_quietly() {
     // Accepts connections and holds them without a response.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -209,7 +211,7 @@ async fn a_github_that_never_answers_times_out_quietly() {
         preview_timeout: Duration::from_millis(200),
     };
     let github = Github::new(config, data.path());
-    let started = Instant::now();
+    let started = tokio::time::Instant::now();
     assert_eq!(
         github.number_preview("o/r", 9, None).await,
         GitRefResolution::Unavailable {
@@ -217,7 +219,11 @@ async fn a_github_that_never_answers_times_out_quietly() {
             url: Some(format!("{base}/o/r/issues/9")),
         }
     );
-    assert!(started.elapsed() < Duration::from_secs(3));
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_millis(200) && waited < Duration::from_secs(1),
+        "gave up after {waited:?} of runtime time, the deadline is 200 ms"
+    );
     held.abort();
 }
 
