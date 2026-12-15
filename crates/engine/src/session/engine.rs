@@ -1013,6 +1013,31 @@ impl SessionsEngine {
             .is_some_and(|chat| chat.is_claude_native())
     }
 
+    /// Whether `chat_id` runs on Antigravity.
+    pub fn is_antigravity(&self, chat_id: &str) -> bool {
+        self.inner
+            .workspace()
+            .and_then(|ws| ws.chat(chat_id).ok().flatten())
+            .is_some_and(|chat| {
+                chat.config.as_ref().map(|c| c.harness)
+                    == Some(cypher_proto::HarnessId::Antigravity)
+            })
+    }
+
+    /// An Antigravity chat's sidecar JSONL (`agy-runtime/<chat>/sidecar.jsonl`),
+    /// where its `/` modes (`/orchestrate`, `/explain`, `/scripts`), `codemode`
+    /// store and background subagent outbox live. `None` when not an Antigravity
+    /// chat or when the Antigravity harness is not registered.
+    pub fn agy_sidecar_file(&self, chat_id: &str) -> Option<std::path::PathBuf> {
+        if !self.is_antigravity(chat_id) {
+            return None;
+        }
+        self.inner
+            .registry
+            .agy()
+            .map(|harness| harness.sidecar_file(chat_id))
+    }
+
     /// Any run currently working or blocked on input — the auto-updater's
     /// "don't restart from under a session" gate.
     pub fn any_active(&self) -> bool {

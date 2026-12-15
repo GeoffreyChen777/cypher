@@ -65,8 +65,10 @@ export function statusEvent(key: string, value: Json): Json | undefined {
 
 /** What the adapter needs from the driver. */
 export interface TranslationChat {
-  /** The chat's model as Claude Code names it (the start config's `model`). */
+  /** The chat's model as this runtime names it (the start config's `model`). */
   model(): string | undefined;
+  /** Wire provider id for `model()` (default: `claude-bridge`; Antigravity passes `"antigravity"`). */
+  provider?: string;
   sessionId(): string | undefined;
   /** One AgentEvent onto the driver's stdout. */
   event(event: Json): void;
@@ -75,13 +77,13 @@ export interface TranslationChat {
   models: TranslationModels;
 }
 
-/** The module's host over a Claude chat. Always live: the driver only ever runs under Cypher. */
+/** The module's host over a native driver chat. Always live: the driver only ever runs under Cypher. */
 export function claudeTranslationHost(chat: TranslationChat): TranslationHost {
   return {
     get model() {
       const id = chat.model();
-      // As Pi names this runtime's models (the settings' enabledModels, D1: claude-bridge/<id>).
-      return id ? { provider: CLAUDE_BRIDGE, id } : undefined;
+      // As Pi names this runtime's models (the settings' enabledModels, e.g. claude-bridge/<id> or antigravity/<id>).
+      return id ? { provider: chat.provider ?? CLAUDE_BRIDGE, id } : undefined;
     },
     hasUI: true,
     live: true,

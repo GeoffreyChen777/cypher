@@ -298,6 +298,22 @@ pub(super) async fn pi_session_modes(rpc: &EngineRpc, params: Value) -> Result<R
             .and_then(|id| rpc.sessions.goal_badge(id));
         return RpcReply::value(&modes);
     }
+    if let Some(chat_id) = p.chat_id.clone()
+        && sessions.is_antigravity(&chat_id)
+    {
+        let mut modes = crate::util::off_runtime(move || {
+            let sidecar = sessions.agy_sidecar_file(&chat_id);
+            crate::pi::session_modes::read_claude(sidecar.as_deref(), None)
+        })
+        .await
+        .map_err(RpcError::Failed)?;
+        modes.fast = false;
+        modes.goal = p
+            .chat_id
+            .as_deref()
+            .and_then(|id| rpc.sessions.goal_badge(id));
+        return RpcReply::value(&modes);
+    }
     let agent_dir = rpc.pi_runtime()?.paths().agent_dir.clone();
     // The goal is the engine's (docs/design/commands.md §3.1) wherever this
     // host runs goals; an older Runtime's pi-goal keeps its session entry.

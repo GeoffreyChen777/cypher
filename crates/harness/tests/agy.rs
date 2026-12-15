@@ -422,7 +422,15 @@ fn the_harness_names_itself_and_its_commands() {
     let commands = futures::executor::block_on(rig.harness.commands()).unwrap();
     assert_eq!(
         commands.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
-        vec!["compact"]
+        vec![
+            "compact",
+            "explain",
+            "scripts",
+            "orchestrate",
+            "subagents",
+            "subagent-retry",
+            "subagent-status",
+        ]
     );
     // Without a driver in the Runtime the harness is not installed.
     let bare = AgyHarness::new(PathBuf::from("/nonexistent")).with_runtime(
@@ -701,4 +709,46 @@ fn call_mcp_tool_drops_inner_tool_summary_label() {
             input: Some(serde_json::json!({ "title": "bug" })),
         }
     );
+}
+
+#[test]
+fn persistent_spawn_sets_sidecar_and_explain_module_while_one_shot_skips_sidecar() {
+    let rig = Rig::new();
+    let persistent = host("chat-sidecar");
+    let frame = rig
+        .harness
+        .start_frame(&request("hi", None), &persistent)
+        .unwrap();
+    assert!(
+        frame["config"]["explainModule"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("cypher-explain.ts")),
+        "{frame}"
+    );
+    let cmd = rig
+        .harness
+        .spawn_command("/tmp", SandboxLevel::WorkspaceWrite, Some(&persistent))
+        .unwrap();
+    let envs: std::collections::HashMap<_, _> = cmd
+        .as_std()
+        .get_envs()
+        .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v?.to_str()?.to_owned())))
+        .collect();
+    assert_eq!(
+        envs.get(agy::ENV_SIDECAR_FILE).map(PathBuf::from),
+        Some(rig.harness.sidecar_file("chat-sidecar")),
+    );
+
+    // One-shot helper runs must NOT receive CYPHER_AGY_SIDECAR_FILE.
+    let mut one_shot = host("chat-sidecar");
+    one_shot.one_shot = true;
+    let one_shot_cmd = rig
+        .harness
+        .spawn_command("/tmp", SandboxLevel::ReadOnly, Some(&one_shot))
+        .unwrap();
+    let has_sidecar = one_shot_cmd
+        .as_std()
+        .get_envs()
+        .any(|(k, v)| k == agy::ENV_SIDECAR_FILE && v.is_some());
+    assert!(!has_sidecar, "one-shot run must not receive sidecar env");
 }

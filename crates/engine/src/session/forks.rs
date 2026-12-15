@@ -366,6 +366,23 @@ impl SessionForks {
                 self.inner
                     .workspace
                     .set_chat_runtime(&target_id, crate::session::native::RUNTIME_AGY)?;
+                if let Some(from) = self.inner.sessions.agy_sidecar_file(&source.id)
+                    && from.is_file()
+                    && let Some(to) = self.inner.sessions.agy_sidecar_file(&target_id)
+                    && !to.exists()
+                {
+                    if let Some(parent) = to.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if let Err(err) = std::fs::copy(&from, &to) {
+                        tracing::warn!(
+                            source = %source.id,
+                            target = %target_id,
+                            error = %err,
+                            "could not copy Antigravity sidecar for fork"
+                        );
+                    }
+                }
                 self.record_agy_restart(
                     &target_id,
                     &source_session,

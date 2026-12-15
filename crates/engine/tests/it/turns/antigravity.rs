@@ -660,3 +660,193 @@ async fn a_pi_parents_child_and_a_named_model_stay_on_pi() {
         assert_eq!(rig.chat(&child).runtime, None);
     }
 }
+
+/// `PiSessionModes` reads Antigravity's per-chat sidecar (`agy-runtime/<chat>/sidecar.jsonl`)
+/// so `/` menu badges reflect `/orchestrate`, `/explain`, and `/scripts` across restarts, and
+/// forking an Antigravity chat copies its sidecar to the fork.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pi_session_modes_reads_antigravity_sidecar_and_fork_copies_it() {
+    let rig = rig();
+    two_turns(&rig, "c-modes").await;
+    rig.core
+        .registry
+        .register_agy(Arc::new(cypher_harness::agy::AgyHarness::new(
+            rig._dir.path().join("data"),
+        )));
+
+    let sidecar = rig
+        .core
+        .sessions
+        .agy_sidecar_file("c-modes")
+        .expect("agy sidecar path");
+    std::fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
+    std::fs::write(
+        &sidecar,
+        concat!(
+            "{\"type\":\"orchestrator-mode\",\"data\":{\"enabled\":true},\"time\":\"t\"}\n",
+            "{\"type\":\"cypher-explain.state\",\"data\":{\"version\":1,\"enabled\":true,\"focus\":\"auth\"},\"time\":\"t\"}\n",
+            "{\"type\":\"cypher-codemode.state\",\"data\":{\"version\":1,\"enabled\":false},\"time\":\"t\"}\n",
+        ),
+    )
+    .unwrap();
+
+    let modes = rig
+        .client
+        .call(
+            cypher_rpc::methods::PI_SESSION_MODES,
+            serde_json::json!({ "chatId": "c-modes" }),
+        )
+        .await
+        .expect("PiSessionModes");
+    assert_eq!(modes["orchestrate"], true);
+    assert_eq!(modes["explain"], true);
+    assert_eq!(modes["codemode"], false);
+    assert_eq!(modes["fast"], false);
+
+    // Forking copies the sidecar so the fork inherits its modes immediately.
+    let last = entry_ids(&rig, "c-modes").last().unwrap().1.clone();
+    let response = rig
+        .core
+        .session_forks
+        .fork(fork_request("c-modes-fork", "c-modes", &last))
+        .await
+        .unwrap();
+    assert!(
+        matches!(response, cypher_proto::SessionForkResponse::Created(_)),
+        "{response:?}"
+    );
+    let fork_modes = rig
+        .client
+        .call(
+            cypher_rpc::methods::PI_SESSION_MODES,
+            serde_json::json!({ "chatId": "c-modes-fork" }),
+        )
+        .await
+        .expect("PiSessionModes on fork");
+    assert_eq!(fork_modes["orchestrate"], true);
+    assert_eq!(fork_modes["explain"], true);
+    assert_eq!(fork_modes["codemode"], false);
+    assert_eq!(fork_modes["fast"], false);
+}
+
+/// Interactive `InputRequested` / `InputResolved` events flush `SessionDoc`
+/// immediately instead of waiting behind `STREAM_COMMIT_MS`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn input_requested_commits_immediately_to_session_doc() {
+    use cypher_proto::{AgentEvent, DoneStatus, UserInputQuestion};
+    use futures::StreamExt;
+    use tokio::sync::mpsc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel::<Result<AgentEvent, cypher_harness::HarnessError>>();
+    let ev_rx = Arc::new(Mutex::new(Some(ev_rx)));
+
+    let harness = Arc::new(support::TestHarness::new(
+        HarnessId::Antigravity,
+        "AskFlush",
+        move |_req, controls| {
+            let rx = ev_rx.lock().unwrap().take().unwrap();
+            let ask = controls.request_input;
+            tokio::spawn(async move {
+                let rx_ans = ask(vec![UserInputQuestion {
+                    id: "q1".into(),
+                    header: "Approve?".into(),
+                    question: "Run outside sandbox?".into(),
+                    options: vec!["Allow once".into(), "Deny".into()],
+                    multi_select: false,
+                    permission: None,
+                    asked_by: None,
+                }]);
+                let _ = rx_ans.await;
+            });
+            Ok(futures::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|ev| (ev, rx))
+            })
+            .boxed())
+        },
+    ));
+    let core = support::assemble_with(
+        &dir.path().join("data"),
+        HarnessId::Antigravity,
+        vec![harness as Arc<dyn cypher_harness::Harness>],
+    );
+    let client = cypher_rpc::memory_client(core.rpc_service());
+    client
+        .call(
+            cypher_rpc::methods::MUTATE,
+            serde_json::json!({ "op": "createChat", "chatId": "c-ask", "deviceId": core.device_id }),
+        )
+        .await
+        .expect("createChat");
+    core.workspace.rename_chat("c-ask", "Titled").unwrap();
+
+    // Send prompt; wait until the pending input appears on the run handle.
+    let mut cmd = run_request("do work");
+    cmd.model = Some("gemini-4-hydrogen".into());
+    core.doc_host
+        .queue_command(
+            "c-ask",
+            SessionCommandPayload::Run {
+                request: cmd,
+                message_id: "m-1".into(),
+                agent_prompt: None,
+            },
+        )
+        .expect("queue run");
+
+    // As soon as `InputRequested` is handled, the folded Input part must be
+    // committed into SessionDoc immediately (not stuck behind a flush timer).
+    support::wait_for_within(
+        || {
+            support::entries(&core, "c-ask").iter().any(|entry| {
+                entry.parts.iter().any(|part| {
+                    matches!(part, cypher_doc::MessagePart::Input { resolved: false, .. })
+                })
+            })
+        },
+        "unresolved Input part committed immediately",
+        Duration::from_secs(5),
+    )
+    .await;
+
+    // Answer the input and verify InputResolved updates the doc immediately too.
+    let req_id = support::entries(&core, "c-ask")
+        .into_iter()
+        .find_map(|entry| {
+            entry.parts.into_iter().find_map(|part| match part {
+                cypher_doc::MessagePart::Input { request_id, resolved: false, .. } => Some(request_id),
+                _ => None,
+            })
+        })
+        .expect("unresolved request_id");
+    core.sessions
+        .respond_input(
+            "c-ask",
+            &req_id,
+            vec![cypher_proto::UserInputAnswer {
+                question_id: "q1".into(),
+                labels: vec!["Allow once".into()],
+            }],
+        )
+        .expect("respond_input");
+
+    support::wait_for_within(
+        || {
+            support::entries(&core, "c-ask").iter().any(|entry| {
+                entry.parts.iter().any(|part| {
+                    matches!(part, cypher_doc::MessagePart::Input { resolved: true, .. })
+                })
+            })
+        },
+        "resolved Input part committed immediately",
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let _ = ev_tx.send(Ok(AgentEvent::Done {
+        status: DoneStatus::Completed,
+        result: Some("done".into()),
+        error: None,
+        session_id: None,
+    }));
+}

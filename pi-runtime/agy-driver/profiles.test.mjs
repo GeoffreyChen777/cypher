@@ -80,8 +80,10 @@ test("actor's thinking max is agy's xhigh (the harness's agy_level and the drive
   assert.equal(thoughtLevel("xhigh"), "xhigh");
 });
 
-test("agy's commands: one table; Cypher offers exactly the ones its command table runs on agy (commands-v1.json `agy:*`)", () => {
-  const runOnAgy = commands.table.filter((row) => String(row.runtimes?.agy?.run ?? "").startsWith("agy:")).map((row) => row.name);
+test("agy's commands: one table; Cypher passes through exactly the class-2 runtime commands on agy (commands-v1.json `agy:*`)", () => {
+  const runOnAgy = commands.table
+    .filter((row) => row.kind === "runtime" && String(row.runtimes?.agy?.run ?? "").startsWith("agy:"))
+    .map((row) => row.name);
   assert.deepEqual(AGY_OFFERED_COMMANDS, runOnAgy);
   // `shared`: Cypher's table has the name (the user has `/<name>` in Cypher).
   const cypherNames = new Set(commands.table.map((row) => row.name));

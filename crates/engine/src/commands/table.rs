@@ -242,9 +242,6 @@ pub const PERMISSIONS: [ChoiceDef; 3] = [
 
 const PROVIDER: [ChoiceDef; 1] = [choice("add", "Add a provider in Settings")];
 
-/// Class 3 on Antigravity until ported (docs/design/antigravity.md §Q6).
-const NOT_ON_AGY_YET: &str = "Not on Antigravity chats yet";
-
 const OPENS_ON_THE_DESKTOP: &str = "Opens on the desktop";
 
 /// Why `/topic` is greyed outside a workspace's own chat
@@ -303,9 +300,9 @@ pub const TABLE: &[CommandDef] = &[
         runtime_command: false,
         client_note: None,
         pi: Run::Runtime("explain"),
-        // The Claude driver runs the app's explain.ts (commands.md §1.2).
+        // The Claude and Antigravity drivers run the app's explain.ts (commands.md §1.2).
         claude: Run::Runtime("explain"),
-        agy: Run::Unavailable(NOT_ON_AGY_YET),
+        agy: Run::Runtime("explain"),
     },
     CommandDef {
         name: "memory",
@@ -398,9 +395,9 @@ pub const TABLE: &[CommandDef] = &[
         runtime_command: false,
         client_note: None,
         pi: Run::Runtime("codemode"),
-        // Cypher's `codemode` tool on the Claude driver (tools/codemode.ts).
+        // Cypher's `codemode` tool on the Claude and Antigravity drivers (tools/codemode.ts).
         claude: Run::Runtime("codemode"),
-        agy: Run::Unavailable(NOT_ON_AGY_YET),
+        agy: Run::Runtime("codemode"),
     },
     CommandDef {
         name: "orchestrate",
