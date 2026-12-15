@@ -37,7 +37,10 @@ function engine(): Promise<EngineClient> {
   return connecting;
 }
 
-async function memoryTool(tool: string, args: unknown, toolCallId?: string): Promise<string> {
+/** The engine's answer; `isError` when it refused the call or the call failed (rpc/memory.rs, as `BotTool`'s). */
+type Answer = { text: string; isError: boolean };
+
+async function memoryTool(tool: string, args: unknown, toolCallId?: string): Promise<Answer> {
   const client = await engine();
   try {
     const reply = await client.call(
@@ -45,7 +48,7 @@ async function memoryTool(tool: string, args: unknown, toolCallId?: string): Pro
       { chatId: process.env.CYPHER_CHAT_ID, tool, args, toolCallId },
       { timeoutMs: CALL_TIMEOUT_MS },
     );
-    return typeof reply?.text === "string" ? reply.text : JSON.stringify(reply);
+    return { text: typeof reply?.text === "string" ? reply.text : JSON.stringify(reply), isError: reply?.isError === true };
   } catch (error) {
     // A dropped socket is redialed on the next call.
     if (error instanceof Error && error.message.startsWith("Engine IPC")) connecting = undefined;
@@ -55,6 +58,14 @@ async function memoryTool(tool: string, args: unknown, toolCallId?: string): Pro
 
 function text(value: string) {
   return { content: [{ type: "text" as const, text: value }], details: undefined };
+}
+
+/**
+ * A call the engine refused (its words, as they are) or that failed (the tool's label and "failed:"): an error
+ * result (`isError`), so every runtime records a failed call, as the workspace tools do (bot-tools.ts `failure`).
+ */
+function failure(value: string) {
+  return { ...text(value), isError: true as const };
 }
 
 /** A tool's result, as Pi and MCP both read it (pi-runtime/tools/tool.ts `ToolResult`). */
@@ -139,9 +150,10 @@ export const MEMORY_TOOL_DESCRIPTORS: MemoryTool[] = TOOLS.map((tool) => ({
   ...(READ_ONLY.has(tool.name) ? { readOnly: true } : {}),
   async handler(args: unknown, { toolUseId }: ToolCall): Promise<ToolResult> {
     try {
-      return text(await memoryTool(tool.name, args ?? {}, toolUseId));
+      const answer = await memoryTool(tool.name, args ?? {}, toolUseId);
+      return answer.isError ? failure(answer.text) : text(answer.text);
     } catch (error) {
-      return text(`${tool.label} failed: ${error instanceof Error ? error.message : String(error)}`);
+      return failure(`${tool.label} failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   },
 }));

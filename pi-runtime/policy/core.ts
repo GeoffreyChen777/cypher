@@ -72,7 +72,7 @@ import type { CompiledPolicy, ConcretePaths, FilterProxy, LandstripStatus } from
 import { FIX_LEAD, RECHECK } from "./sandbox-host.ts";
 import { benignEnv, systemLocation, quietSsh, categoryPattern, describePattern, fileSha256, filterInputs, isInert, patternError, patternMatches, resolveProgram, ruleCannotVouch, unwrap } from "./commands.ts";
 import type { CommandRule } from "./commands.ts";
-import { categoryOf, issuerOf, onlyReaches, usesKey } from "./risk.ts";
+import { categoryOf, fileNamesOf, issuerOf, onlyReaches, uploadFiles, usesKey } from "./risk.ts";
 import { assessCommand, assessOpaque, credentialSource, downloadsAndRuns, exfiltrates, SINK_PROGRAMS, installedProgram, lineFlow, listingSet, normalRefspec, redirectRisk, runtimeWriteSets, secretName, secretWrites, sinkOf, TIER_RANK, unresolvedWrites } from "./risk.ts";
 import type { PatternFinding } from "./risk.ts";
 import { globsIntersect, resolvePattern, resolveText } from "./resolve.ts";
@@ -313,9 +313,8 @@ export function consentAnswers(concern: Concern | undefined, evidence: JudgeEvid
 
 /** The file a secret's word names for the card: `@.env` and `<.env` are `.env`, and so is a form field `file=@.env;type=text/plain` (curl `-F`). */
 export function secretFileName(word: string): string {
-  const field = /^[^\s=@<]+=[@<](.+)$/.exec(word);
-  const path = field ? field[1].replace(/;(?:type|filename|headers|encoder)=.*$/, "") : word.replace(/^[@<]/, "");
-  return path || word;
+  // One parser for every upload form (risk.ts `uploadFiles`): quoted names, attributes, `<`, httpie's `name@f`.
+  return uploadFiles(word)?.[0] ?? word;
 }
 
 type ElevateOutcome = { allowed: true; scope: Scope; by: Grant["approvedBy"] } | { allowed: false; reason: string; abort?: boolean };
@@ -2425,8 +2424,10 @@ export class Permissions {
       return redirectRisk(item, facts) ?? { tier: "inspect" };
     });
     let worst: Assessment = { tier: "inspect" };
-    for (const assessment of assessments) if (TIER_RANK[assessment.tier] > TIER_RANK[worst.tier]) worst = assessment;
-    if (downloadsAndRuns(commands)) worst = { tier: "danger", kind: "downloads code and runs it", key: "download-run" };
+    // A floor finding outranks a judged one of the same tier wherever it stands in the line (b7-076: `docker compose
+    // down -v` before `rm -rf …/cypher-permissions` hid the permission-system line, in a line and in a project script).
+    for (const assessment of assessments) if (TIER_RANK[assessment.tier] > TIER_RANK[worst.tier] || (TIER_RANK[assessment.tier] === TIER_RANK[worst.tier] && assessment.floor && !worst.floor)) worst = assessment;
+    if (downloadsAndRuns(commands) && !worst.floor) worst = { tier: "danger", kind: "downloads code and runs it", key: "download-run" };
     // A secret leaving the machine: the always-ask floor, for the line as a whole — the code it runs included.
     const exfiltration = exfiltrates(commands, facts, parsed.expands, code);
     const nested = [...code.values()].find((found) => found.floor)?.floor;
@@ -2526,11 +2527,15 @@ export class Permissions {
     const out = commands.map((item) => {
       const rewrite = (whole: string): string => {
         if (whole === UNKNOWN || !links.length) return whole;
-        // A sender's `@file` and `key=@file` forms name the file after the `@`.
-        const at = /^([^=@]*=?@)(.+)$/.exec(whole);
-        if (at) {
-          const inner = rewrite(at[2]);
-          return inner === at[2] ? whole : `${at[1]}${inner}`;
+        // A sender's upload forms (`@file`, `key=@file;type=…`, `key=<"file"`) name their files (risk.ts `uploadFiles`).
+        const sent = uploadFiles(whole);
+        if (sent?.length) {
+          let out = whole;
+          for (const file of sent) {
+            const inner = rewrite(file);
+            if (inner !== file) out = out.replace(file, inner);
+          }
+          return out;
         }
         const word = whole;
         const path = item.cwd === undefined && !isAbsolute(word) ? undefined : this.paths.canonical(word, item.cwd ?? this.cwd);
@@ -2672,7 +2677,9 @@ export class Permissions {
     const facts = this.riskFacts();
     const secretAt = (word: string, cwd: string | undefined): string | undefined => {
       if (word === UNKNOWN || word.startsWith("-") || /^[a-z][\w+.-]*:\/\//i.test(word) || (cwd === undefined && !isAbsolute(word) && !word.startsWith("~"))) return undefined;
-      const name = word.replace(/^[^=@]*=?@/, "").replace(/^@/, "");
+      const names = fileNamesOf(word);
+      if (names.length > 1) return names.map((one) => secretAt(one, cwd)).find(Boolean);
+      const name = names[0];
       if (!name || name.length > 512) return undefined;
       // A glob (iteration 4: `@.[e]nv`, `@.e*`): the files it matches now, a secret among them.
       if (/[*?[]/.test(name)) {
@@ -2740,7 +2747,7 @@ export class Permissions {
           // A tool's own credential option (`--kubeconfig /kube/config`) uses it, as on this machine.
           if (OWN_CREDENTIAL.test(words[at - 1] ?? "") || OWN_CREDENTIAL.test(word) || usesKey(basename(words[at - 2] ?? ""), words[at - 1] ?? "")) continue;
           for (const part of [word, ...word.split(/[\s,=]+/)]) {
-            const name = part.replace(/^[^=@]*=?@/, "").replace(/^@/, "");
+            const name = fileNamesOf(part)[0] ?? part;
             const mount = mounts.find((m) => name === m.to || name.startsWith(`${m.to}/`));
             if (!mount) continue;
             const here = `${mount.from.replace(/\/+$/, "")}${name.slice(mount.to.length)}`;
@@ -4317,9 +4324,9 @@ export class Permissions {
     const found = (): { what: string; why: string; review: boolean }[] => {
       const out: { what: string; why: string; review: boolean }[] = [];
       const seen = new Map<string, { review: boolean }>();
-      const note = (entry: LedgerEntry, how: string, destroyed: string) => {
+      const note = (entry: LedgerEntry, how: string, destroyed: string, blind = false) => {
         const what = `${entry.kind} ${entry.name}`;
-        const review = reviewed(entry, destroyed);
+        const review = blind || reviewed(entry, destroyed);
         const before = seen.get(what);
         // The same entity reached two ways: the floor's way wins.
         if (before) {
@@ -4363,8 +4370,11 @@ export class Permissions {
             // unless the unit has globs (a listing's roots, its own patterns: round 6 narrowing): then by those, as a file.
             if (entry.kind === "path" || (entry.kind === "worktree" && unit.globs?.length) || !operand.kinds.includes(entry.kind)) continue;
             if (this.created.ledger.covers({ kind: entry.kind, name: entry.name })) continue;
+            // A value the reader lost (`blind`: no producer hands it anything) is never this chat's own working tree
+            // (an orchestrating chat may have made it: this chat works in it), and only evidence for the judge elsewhere.
+            if (operand.blind && (entry.kind === "worktree" || entry.kind === "path") && this.inOwnTrees(entry.name)) continue;
             const also = this.entityForms(entry);
-            if (operand.tests.every((test) => passes(test, entry.kind, entry.name, also))) note(entry, `, which \`${operand.by}\` could be handed`, entry.name);
+            if (operand.tests.every((test) => passes(test, entry.kind, entry.name, also))) note(entry, `, which \`${operand.by}\` could be handed`, entry.name, operand.blind === true);
           }
         }
         for (const glob of unit.globs ?? []) {

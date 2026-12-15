@@ -15,7 +15,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { ARTIFACT_ALLOWED, ARTIFACT_BUILTINS_OFF, ARTIFACT_DISALLOWED, ARTIFACT_TOOLS, ARTIFACTS_PREFIX, ARTIFACTS_SWITCH, asksEveryCall } from "../policy/claude-artifacts.ts";
-import { TOOL_CARDS, toolCardRow, toolTargets } from "../policy/card.ts";
+import { permissionCard, TOOL_CARDS, toolCardRow, toolLabel, toolTargets } from "../policy/card.ts";
 import { chatPermissions } from "./claude-host.ts";
 import { BUILTIN_TOOLS, DISALLOWED_TOOLS, Driver } from "./driver.ts";
 
@@ -66,11 +66,38 @@ test("card: every allowed tool has its row (claude.ai), titled from its input", 
   }
   assert.equal(toolCardRow(`${ARTIFACTS_PREFIX}publish_files`, { files: [{ as: "index.html", path: "/w/out/report.html" }] }).en, "Publish `report.html` on claude.ai");
   assert.equal(toolCardRow(`${ARTIFACTS_PREFIX}publish_files`, { title: "Q4 numbers", files: [] }).en, "Publish `Q4 numbers` on claude.ai");
+  // Claude Code's scratch path reads by its file name (permission-runtime-gaps item 5; fixed by the formal layout, 8791ea93).
+  const scratchPath = "/private/tmp/claude-501/-Users-someone-Developer-app/4295f54d-2ad7-4309-b842-7abedca19b79/scratchpad/q4-report.html";
+  assert.equal(toolCardRow(`${ARTIFACTS_PREFIX}publish_files`, { files: [{ path: scratchPath }] }).en, "Publish `q4-report.html` on claude.ai");
+  assert.equal(toolCardRow("Artifact", { action: "publish", file_path: scratchPath }).en, "Publish `q4-report.html` on claude.ai");
   assert.equal(toolCardRow(`${ARTIFACTS_PREFIX}delete_artifact`, { slug: "UeHA", artifact_title: "Old page" }).category, "deletes-remote");
   assert.equal(toolCardRow(`${ARTIFACTS_PREFIX}delete_artifact`, { slug: "UeHA", artifact_title: "Old page" }).en, "Delete published artifact `Old page` on claude.ai");
   assert.equal(toolCardRow(`${ARTIFACTS_PREFIX}list_artifacts`, {}).zh, "列出 claude.ai 上的 Artifact");
   assert.equal(toolCardRow(`${ARTIFACTS_PREFIX}db_write`, {}).category, "uses-tool", "an off tool has no row of its own");
   assert.ok(!TOOL_CARDS.some((card) => card.tool === `${ARTIFACTS_PREFIX}declare_capabilities`), "declare_capabilities is off: no row");
+});
+
+test("card: the tool is named as the transcript names it, never by its wire name (permission-runtime-gaps item 5)", () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const display = JSON.parse(readFileSync(join(here, "..", "..", "protocol", "vectors", "tool-display-v1.json"), "utf8"));
+  // The fallback rule's cases that no catalogue row names (a row's own label is the catalogue's, not this rule's).
+  for (const item of display.fallback.cases.filter((row) => row.icon === "tool" || row.icon === "mcp")) {
+    const got = toolLabel(item.name);
+    assert.deepEqual([got.label, got.server ?? ""], [item.label, item.detail], item.name);
+  }
+  const cards = JSON.parse(readFileSync(join(here, "..", "..", "protocol", "vectors", "permission-card-v1.json"), "utf8"));
+  const base = cards.cases.find((row) => row.name.startsWith("Claude built-in: Artifact delete")).facts;
+  for (const name of ARTIFACT_ALLOWED) {
+    const card = permissionCard({ ...base, tool: name, toolRow: toolCardRow(name, { slug: "UeHA", artifact_title: "Old page" }) });
+    for (const lang of ["en", "zh"]) {
+      const text = JSON.stringify(card.text[lang]);
+      assert.ok(!text.includes(name) && !text.includes("mcp__"), `${name} (${lang}): ${text.slice(0, 200)}`);
+    }
+    assert.match(JSON.stringify(card.text.en.relation), new RegExp(`via ${toolLabel(name).label} \\(claude-artifacts\\)`), name);
+  }
+  // Removed from disallowedTools: no CLI 2.1.346 built-in; BUILTIN_TOOLS is the allowlist.
+  for (const name of ["BashOutput", "MultiEdit", "LS", "SlashCommand"]) assert.ok(!DISALLOWED_TOOLS.includes(name), name);
+  for (const name of ["read_declaration", "describe_capabilities"]) assert.ok(ARTIFACT_ALLOWED.includes(`${ARTIFACTS_PREFIX}${name}`), `${name} stays allowed`);
 });
 
 // --- The driver over a fake query() ---------------------------------------------------------

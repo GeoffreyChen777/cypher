@@ -999,3 +999,41 @@ fn tool_kinds_vectors() {
         );
     }
 }
+
+/// One rule for a child's tools on every runtime (permission-runtime-gaps
+/// item 7): a profile that names no tools runs the whole set (`run_tools`
+/// is `None`: Pi passes no `--tools`, the Claude and Antigravity drivers no
+/// `tools`); one that names some gets them with the messaging tools and
+/// `request_permission` beside file tools.
+#[test]
+fn a_child_profile_with_no_tools_runs_the_whole_set_on_every_runtime() {
+    let child = |tools: &[&str]| crate::RunHostContext {
+        profile: RunProfile::Child(crate::ChildRunEnv {
+            system_prompt: String::new(),
+            tools: tools.iter().map(|tool| tool.to_string()).collect(),
+            model: None,
+            thinking: None,
+            channel_root: None,
+            run_id: "run".into(),
+            agent: "helper".into(),
+            child_index: 0,
+            read_only: false,
+        }),
+        ..Default::default()
+    };
+    assert_eq!(run_tools(&child(&[])), None);
+    assert_eq!(
+        run_tools(&child(&["read"])),
+        Some(
+            [
+                "read",
+                "send_message",
+                "read_inbox",
+                "reply_message",
+                "request_permission"
+            ]
+            .map(String::from)
+            .to_vec()
+        )
+    );
+}

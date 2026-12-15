@@ -33,6 +33,13 @@ export interface RuntimeOperand {
   effects?: EffectClass[];
   /** The group itself as a place, when its row says (`group: "root"`: the folder whose configuration declares it). */
   root?: string;
+  /**
+   * No producer hands it anything (2026-12-14, permission-runtime-gaps item 2): a word the reader couldn't follow
+   * (`rm -f "$archive"`, a variable a script set on an earlier line), not a pipe, a substitution, `find -exec` or
+   * a pattern the program matches. It says nothing of which entity it is, so what it "could be handed" is evidence
+   * for the judge (core.ts `otherTaskOf`: review), never the floor.
+   */
+  blind?: boolean;
 }
 
 /**
@@ -367,10 +374,15 @@ export function runtimeOperand(commands: readonly FlowCommand[], index: number, 
     // What `find` hands on is under its roots: path kinds read it by its globs (core.ts), not by tests.
   }
   if (!kinds.length) return undefined;
+  let producers = 0;
   for (let at = index - 1; at >= 0; at--) {
     const before = commands[at];
     if (before.joint !== undefined && before.joint !== "|") break;
+    producers++;
     tests.push(...testsOf(before.words));
   }
-  return { kinds, tests, by: inner.slice(0, 3).join(" "), ...(stops ? { effects: ["stop"] as EffectClass[] } : {}) };
+  // A word known only when it runs that nothing in its pipeline or substitutions produced (no feeder, no `find`,
+  // no quantifier, no pattern killer): a value the reader lost, not one a listing hands over.
+  const blind = !quantified && !stops && !piped && producers === 0 && !/^(find|gfind)$/.test(program) && !FEEDERS[program];
+  return { kinds, tests, by: inner.slice(0, 3).join(" "), ...(stops ? { effects: ["stop"] as EffectClass[] } : {}), ...(blind ? { blind: true } : {}) };
 }

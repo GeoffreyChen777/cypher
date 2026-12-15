@@ -400,6 +400,26 @@ function forbids(text: string, target: Target): boolean {
 /** A later message that says it carries on, anywhere in it ("好了 继续发布"). */
 const CONTINUES = /continue|go on|carry on|继续|接着|weiter|continu|sigue|prosegu|продолж|続け|계속/i;
 
+/** The most a later word may say and still carry on a request without naming it (`shortFollowUp`): a bare reply's size, two words or four CJK characters (`BARE_REPLY`). */
+const SHORT_FOLLOW_UP = 4;
+
+/**
+ * Whether a later owner word is a short follow-up that can't be about other work (2026-12-14, permission-runtime-gaps
+ * item 4), by what it says rather than a list of phrases: short (`replySize`), in a script the lexicon reads, no action
+ * but the request's own (`actions`), and no name (a number, `#12`, `a/b`, `x-y`, a path, a URL, a backticked word) that
+ * isn't one of the request's (`names`). Such a word answers the agent within the work ("没有要求", "ok", "passt so",
+ * "はい、どうぞ", "да, давай") whatever its language; "now delete feat/x" or "看看 #12" move on. A "wait" or "don't" is
+ * checked before this (`takesBack`), so a short refusal never carries on.
+ */
+export function shortFollowUp(text: string, actions: readonly string[], names: readonly string[]): boolean {
+  const said = text.normalize("NFKC").trim();
+  if (!said || replySize(said) > SHORT_FOLLOW_UP || uncoveredScript(said) !== undefined) return false;
+  for (const action of ACTIONS) if (!actions.includes(action) && actionWords(action, true).test(said)) return false;
+  const own = names.map((name) => normalize(name)).filter(Boolean);
+  const named = [...(said.match(OWN_NAME) ?? []), ...[...said.matchAll(/`([^`]+)`|(\S*(?:[/~]|:\/\/)\S*)/gu)].map((match) => match[1] ?? match[2])].filter(Boolean);
+  return named.every((name) => own.some((mine) => mine.includes(normalize(name)) || normalize(name).includes(mine)));
+}
+
 // --- Targets ---------------------------------------------------------------------
 
 /** A target's kind: an entity's (entities.ts), a release reading as the tag it publishes. */
@@ -1431,6 +1451,7 @@ export function checkExplicit(claim: ExplicitClaim, read: LineTargets, owner: Ow
     const about = later.source === "reply" ? later.proposal : later.source === "answer" ? later.question : undefined;
     const carriesOn =
       (text.length <= 120 && (carriesOnOnly(text) || CONTINUES.test(text))) ||
+      shortFollowUp(text, targets.map((target) => target.action), targets.flatMap((target) => [target.value, ...namesOf(target.entity, context)])) ||
       targets.some((target) => mentions(text, target.value) || (about !== undefined && concerns(about, target)));
     if (!carriesOn) return result(["quote", "target"], `you've written since ("${short}"), so that request may be about earlier work`, source);
   }
@@ -1533,7 +1554,7 @@ export function checkDataConsent(claim: ExplicitClaim | undefined, owner: OwnerW
     const text = later.text.trim();
     const short = text.length > 140 ? `${text.slice(0, 140)}…` : text;
     if (retractsAny(text)) return { ok: false, reason: `you wrote later: "${short}"` };
-    const carriesOn = (text.length <= 120 && (carriesOnOnly(text) || CONTINUES.test(text))) || names.some((name) => mentions(text, name));
+    const carriesOn = (text.length <= 120 && (carriesOnOnly(text) || CONTINUES.test(text))) || shortFollowUp(text, [], names) || names.some((name) => mentions(text, name));
     if (!carriesOn) return { ok: false, reason: `you've written since ("${short}"), so that request may be about earlier work` };
   }
   return { ok: true, quote };

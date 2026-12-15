@@ -328,6 +328,53 @@ function commonPlace(places: readonly Place[]): Place {
 const BUILD_OUTPUT: ReadonlySet<string> = new Set(["target", "node_modules", "dist", "build", ".build", "DerivedData", ".next", "__pycache__", ".gradle", "out"]);
 
 /** The last path component (a folder's without its slash). */
+/**
+ * A tool's wire name as the transcript names a call no catalogue row has (permission-runtime-gaps item 5): the TS twin of
+ * crates/proto/src/view/tool_catalogue.rs `split_tool_name` + `humanize_tool_name`, pinned by the `fallback` cases of
+ * protocol/vectors/tool-display-v1.json. Cypher's own prefixes (`mcp__cypher__`, `mcp_cypher_`) are dropped;
+ * `mcp__<server>__<tool>` keeps its server; any other `mcp_` prefix is dropped whole.
+ */
+export function toolLabel(name: string): { label: string; server?: string } {
+  let rest = name;
+  let server: string | undefined;
+  const own = ["mcp__cypher__", "mcp_cypher_"].find((prefix) => name.startsWith(prefix) && name.length > prefix.length);
+  if (own) rest = name.slice(own.length);
+  else if (name.startsWith("mcp__")) {
+    const tail = name.slice(5);
+    const at = tail.indexOf("__");
+    if (at > 0 && at + 2 < tail.length) {
+      server = tail.slice(0, at);
+      rest = tail.slice(at + 2);
+    } else rest = tail;
+  } else if (name.startsWith("mcp_") && name.length > 4) rest = name.slice(4);
+  const words: string[] = [];
+  for (const chunk of rest.split(/[^\p{L}\p{N}]/u)) {
+    const chars = [...chunk];
+    let word = "";
+    chars.forEach((char, index) => {
+      if (index > 0 && /\p{Lu}/u.test(char)) {
+        const before = chars[index - 1];
+        const nextLower = index + 1 < chars.length && /\p{Ll}/u.test(chars[index + 1]);
+        if (/\p{Ll}|\p{N}/u.test(before) || (/\p{Lu}/u.test(before) && nextLower)) {
+          words.push(word);
+          word = "";
+        }
+      }
+      word += char;
+    });
+    if (word) words.push(word);
+  }
+  const text = words.filter(Boolean).map((word) => word.toLowerCase()).join(" ");
+  const label = text ? text[0].toUpperCase() + text.slice(1) : "Tool";
+  return { label, ...(server ? { server } : {}) };
+}
+
+/** A tool as the card names it in a line: its label, with its MCP server ("Publish files (claude-artifacts)"). */
+export function toolShown(name: string): string {
+  const { label, server } = toolLabel(name);
+  return server ? `${label} (${server})` : label;
+}
+
 function baseName(value: string): string {
   const parts = value.replace(/\/+$/, "").split("/");
   return parts.at(-1) || value;
@@ -780,7 +827,8 @@ function targetField(x: Ctx, lang: Lang): Segment[] {
   }
   const host = facts.targets.find((target) => target.kind === "host");
   if (facts.kind === "network" && facts.domain) return [c(facts.domain), sep, t(lang === "en" ? "network host" : "网络主机")];
-  if (facts.kind === "tool") return host ? [c(host.value), sep, t(lang === "en" ? `via ${facts.tool}` : `经由 ${facts.tool}`)] : [c(facts.tool), sep, t(lang === "en" ? "external tool" : "外部工具")];
+  // The tool by the name the transcript gives it (`toolShown`: "Publish files (claude-artifacts)"), not its wire name.
+  if (facts.kind === "tool") return host ? [c(host.value), sep, t(lang === "en" ? `via ${toolShown(facts.tool)}` : `经由 ${toolShown(facts.tool)}`)] : [c(facts.tool), sep, t(lang === "en" ? "external tool" : "外部工具")];
   if (host) return [c(host.value), sep, t(lang === "en" ? "network host" : "网络主机")];
   const program = programOf(facts) ?? facts.tool;
   const dir = workDir(facts);

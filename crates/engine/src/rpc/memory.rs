@@ -28,7 +28,8 @@ struct EditParams {
 }
 
 /// A refusal is an answer the model should read, so tool failures come
-/// back as text; only a malformed call is an RPC error.
+/// back as text, marked `isError` (as `BotTool`'s, rpc/bots.rs) so the run
+/// records a failed call; only a malformed call is an RPC error.
 pub(super) async fn memory_tool(
     rpc: &EngineRpc,
     params: serde_json::Value,
@@ -40,11 +41,17 @@ pub(super) async fn memory_tool(
         p.args
     };
     let call = p.tool_call_id.filter(|id| !id.is_empty());
-    let text = match rpc.memory()?.tool(&p.chat_id, &p.tool, args, call).await {
-        Ok(text) => text,
-        Err(err) => err.to_string(),
-    };
-    RpcReply::value(&serde_json::json!({ "text": text }))
+    RpcReply::value(&memory_tool_reply(
+        rpc.memory()?.tool(&p.chat_id, &p.tool, args, call).await,
+    ))
+}
+
+/// `{text}`, or `{text, isError: true}` for a refusal or failure.
+fn memory_tool_reply<E: std::fmt::Display>(result: Result<String, E>) -> serde_json::Value {
+    match result {
+        Ok(text) => serde_json::json!({ "text": text }),
+        Err(err) => serde_json::json!({ "text": err.to_string(), "isError": true }),
+    }
 }
 
 pub(super) fn watch_memory(
@@ -85,4 +92,21 @@ pub(super) async fn edit_memory(
     let p: EditParams = parse_params(params)?;
     let text = rpc.memory()?.edit(p.scope, p.edit).await.map_err(failed)?;
     RpcReply::value(&serde_json::json!({ "text": text }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::memory_tool_reply;
+
+    #[test]
+    fn a_failed_memory_call_is_marked_as_an_error() {
+        assert_eq!(
+            memory_tool_reply::<String>(Ok("saved".into())),
+            serde_json::json!({ "text": "saved" })
+        );
+        assert_eq!(
+            memory_tool_reply::<String>(Err("no such file: /project/x.md".into())),
+            serde_json::json!({ "text": "no such file: /project/x.md", "isError": true })
+        );
+    }
 }
