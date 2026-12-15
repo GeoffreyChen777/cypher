@@ -83,8 +83,17 @@ impl Bots {
     /// A close pass's run env: its three tools and its instructions.
     pub(crate) fn topic_pass_env(&self, chat: &Chat) -> Option<BotRunEnv> {
         let pass = self.pass_of(chat)?;
+        let bot_name = self
+            .inner
+            .workspace
+            .bot(&pass.bot_id)
+            .ok()
+            .flatten()
+            .map(|bot| bot.name.trim().to_owned())
+            .filter(|name| !name.is_empty());
         Some(BotRunEnv {
             bot_id: pass.bot_id,
+            bot_name,
             origin: BotOrigin::Owner,
             tools: PASS_TOOLS.iter().map(|t| t.to_string()).collect(),
             system_prompt: pass_prompt(),

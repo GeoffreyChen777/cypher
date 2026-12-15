@@ -220,6 +220,7 @@ fn run_profiles_spawn_exact_args() {
         "PI_SUBAGENT_AGENT",
         "PI_SUBAGENT_CHILD_INDEX",
         "CYPHER_BOT_ID",
+        "CYPHER_BOT_NAME",
         "CYPHER_BOT_WORKSPACE_ROOTS",
         "CYPHER_MEMORY",
     ];
@@ -385,6 +386,7 @@ fn run_profiles_spawn_exact_args() {
         // A read-only profile: its policy holds bash to a read-only sandbox.
         ("CYPHER_SUBAGENT_ACCESS", Some("read-only")),
         ("CYPHER_BOT_ID", None),
+        ("CYPHER_BOT_NAME", None),
         ("CYPHER_BOT_WORKSPACE_ROOTS", None),
     ] {
         assert_eq!(env_of(&cmd, key), Some(value.map(String::from)), "{key}");
@@ -400,6 +402,7 @@ fn run_profiles_spawn_exact_args() {
             one_shot: false,
             profile: RunProfile::Bot(BotRunEnv {
                 bot_id: "bot-1".into(),
+                bot_name: Some("  cypher  ".into()),
                 origin,
                 tools: cypher_proto::BOT_TOOLS.map(String::from).to_vec(),
                 system_prompt: "You are a bot.".into(),
@@ -439,6 +442,7 @@ fn run_profiles_spawn_exact_args() {
         for key in profile_env {
             let value = match key {
                 "CYPHER_BOT_ID" => Some("bot-1".to_string()),
+                "CYPHER_BOT_NAME" => Some("cypher".to_string()),
                 // Always set for a bot, so stale roots are dropped.
                 "CYPHER_BOT_WORKSPACE_ROOTS" => Some("[]".to_string()),
                 _ => None,
@@ -462,6 +466,7 @@ fn run_profiles_spawn_exact_args() {
                     one_shot: false,
                     profile: RunProfile::Bot(BotRunEnv {
                         bot_id: "bot-1".into(),
+                        bot_name: Some("   ".into()),
                         origin: BotOrigin::Owner,
                         tools: Vec::new(),
                         system_prompt: String::new(),
@@ -503,6 +508,7 @@ fn run_profiles_spawn_exact_args() {
                         one_shot: false,
                         profile: RunProfile::Bot(BotRunEnv {
                             bot_id: "bot-1".into(),
+                            bot_name: None,
                             origin: BotOrigin::Owner,
                             tools: vec!["list_projects".into(), discovery.into()],
                             system_prompt: String::new(),
@@ -534,6 +540,7 @@ fn run_profiles_spawn_exact_args() {
         one_shot: false,
         profile: RunProfile::Bot(BotRunEnv {
             bot_id: "bot-1".into(),
+            bot_name: None,
             origin: BotOrigin::Peer,
             tools: Vec::new(),
             system_prompt: String::new(),
@@ -542,11 +549,15 @@ fn run_profiles_spawn_exact_args() {
         message_id: None,
         permission_seed: None,
     };
-    let args = args_of(
-        &harness
-            .spawn_command(None, &empty, Some(&prompt))
-            .expect("command builds"),
+    let cmd = harness
+        .spawn_command(None, &empty, Some(&prompt))
+        .expect("command builds");
+    assert_eq!(
+        env_of(&cmd, "CYPHER_BOT_NAME"),
+        Some(None),
+        "unnamed bot clears CYPHER_BOT_NAME"
     );
+    let args = args_of(&cmd);
     assert!(
         args.windows(2).any(|pair| pair == ["--tools", ""]),
         "{args:?}"
@@ -2974,6 +2985,7 @@ fn a_bot_working_directly_gets_its_roots_and_level() {
         one_shot: false,
         profile: RunProfile::Bot(BotRunEnv {
             bot_id: "bot-1".into(),
+            bot_name: Some("Billing".into()),
             origin: BotOrigin::Owner,
             tools: tools.clone(),
             system_prompt: "You are a bot.".into(),

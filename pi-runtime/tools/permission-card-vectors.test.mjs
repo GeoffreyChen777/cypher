@@ -30,6 +30,8 @@ const OPTION_SETS = [
   ["Always in cypher", "Once", "Deny", "Deny and stop"],
   // A Quick chat's project is its scratch folder (policy/scratch.ts): the same set, named "this chat".
   ["Always in this chat", "Once", "Deny", "Deny and stop"],
+  // A Workspace chat's project is its bot folder (policy/scratch.ts): named by the workspace or "this workspace".
+  ["Always in this workspace", "Once", "Deny", "Deny and stop"],
   ["Allow once", "Allow for this chat", "Deny", "Deny and stop"],
   ["Allow once", "Allow for this chat", "Always allow", "Deny", "Deny and stop"],
   ["Allow for this command", "Allow for this chat", "Always allow", "Deny", "Deny and stop"],

@@ -68,7 +68,7 @@ final class PermissionCardVectorTests: XCTestCase {
             XCTAssertEqual(
                 PermissionRequest.shownOptions(prompt.options).map(\.label).sorted(), prompt.options.sorted(), name)
         }
-        XCTAssertEqual(rendered, 30, "fifteen card rows, two languages each")
+        XCTAssertEqual(rendered, 34, "seventeen card rows, two languages each")
     }
 
     /// The formal layout's rows split into label and value, as the desktop's

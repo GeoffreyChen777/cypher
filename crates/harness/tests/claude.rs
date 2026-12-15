@@ -684,6 +684,7 @@ fn per_chat_env_and_start_config() {
     );
     assert_eq!(env_of(&cmd, "CYPHER_MEMORY"), Some(Some("1".into())));
     assert_eq!(env_of(&cmd, "CYPHER_BOT_ID"), Some(None), "cleared");
+    assert_eq!(env_of(&cmd, "CYPHER_BOT_NAME"), Some(None), "cleared");
     assert_eq!(env_of(&cmd, "CLAUDE_CONFIG_DIR"), Some(None), "cleared");
     assert_eq!(
         env_of(&cmd, "CYPHER_CLAUDE_PID_FILE"),
@@ -742,6 +743,7 @@ fn per_chat_env_and_start_config() {
     // A bot thread gets the bot tools file and the bot env.
     host.profile = RunProfile::Bot(BotRunEnv {
         bot_id: "bot-1".into(),
+        bot_name: Some("cypher".into()),
         origin: BotOrigin::Owner,
         tools: vec!["bash".into()],
         system_prompt: "You are a bot.".into(),
@@ -761,6 +763,7 @@ fn per_chat_env_and_start_config() {
     assert_eq!(start["config"]["mcpServers"], serde_json::json!({}));
     let cmd = harness.spawn_command(&req, &host).unwrap();
     assert_eq!(env_of(&cmd, "CYPHER_BOT_ID"), Some(Some("bot-1".into())));
+    assert_eq!(env_of(&cmd, "CYPHER_BOT_NAME"), Some(Some("cypher".into())));
 
     // Settings → Agents → System prompt (APPEND_SYSTEM.md) reaches every
     // ordinary chat, beside its memory section (step 5 found the memory
@@ -969,6 +972,7 @@ async fn a_bot_threads_allowlist_is_its_whole_set_on_the_driver_as_on_pi() {
     let bot = |tools: &[&str]| {
         RunProfile::Bot(BotRunEnv {
             bot_id: "bot-1".into(),
+            bot_name: Some("cypher".into()),
             origin: BotOrigin::Owner,
             tools: tools.iter().map(|t| t.to_string()).collect(),
             system_prompt: "You are a bot.".into(),

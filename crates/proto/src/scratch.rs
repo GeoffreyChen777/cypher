@@ -43,6 +43,88 @@ pub fn is_scratch_cwd_for(cwd: &str, chat_id: &str) -> bool {
     scratch_chat_id(cwd) == Some(chat_id)
 }
 
+/// A sanitized org/user/profile folder segment (engine `profile.rs` `sanitize_path_id`, or `local`).
+fn valid_store_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= 128
+        && segment != "."
+        && segment != ".."
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// A bot id as a directory name (UUIDv4 in production; alphanumeric, `-` and `_` in fixtures).
+fn valid_bot_folder_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// A memory store id (`MemoryScope::store_id`: `mem-<kind>-…`).
+fn valid_memory_store_id(id: &str) -> bool {
+    id.len() > 4
+        && id.len() <= 128
+        && id.starts_with("mem-")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// Extract `<id>` when `cwd` matches Cypher's store-scoped internal folder shape:
+/// `<data>/orgs/<org>/<user>/<kind>/<id>` or `<data>/profiles/<name>/<kind>/<id>`.
+/// Twin of `pi-runtime/policy/scratch.ts` `storeFolderId`.
+fn store_folder_id<'a>(cwd: &'a str, kind: &str, valid_id: fn(&str) -> bool) -> Option<&'a str> {
+    let trimmed = cwd.trim_end_matches(['/', '\\']);
+    let (rest, prefix_min) = if let Some(rest) = trimmed.strip_prefix('/') {
+        (rest, 1usize)
+    } else {
+        (trimmed.strip_prefix("~/")?, 0usize)
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts
+        .iter()
+        .any(|part| part.is_empty() || *part == "." || *part == "..")
+    {
+        return None;
+    }
+    let n = parts.len();
+    if n >= prefix_min + 5
+        && parts[n - 5] == "orgs"
+        && parts[n - 2] == kind
+        && valid_store_segment(parts[n - 4])
+        && valid_store_segment(parts[n - 3])
+        && valid_id(parts[n - 1])
+    {
+        return Some(parts[n - 1]);
+    }
+    if n >= prefix_min + 4
+        && parts[n - 4] == "profiles"
+        && parts[n - 2] == kind
+        && valid_store_segment(parts[n - 3])
+        && valid_id(parts[n - 1])
+    {
+        return Some(parts[n - 1]);
+    }
+    None
+}
+
+/// The bot id a workspace bot folder was minted for when `cwd` matches Cypher's
+/// bot-folder shape (`…/orgs/<org>/<user>/bots/<id>` or `…/profiles/<name>/bots/<id>`).
+/// Twin of `pi-runtime/policy/scratch.ts` `workspaceBotId`.
+pub fn workspace_bot_id(cwd: &str) -> Option<&str> {
+    store_folder_id(cwd, "bots", valid_bot_folder_id)
+}
+
+/// The store id a memory-pass folder was minted for when `cwd` matches Cypher's
+/// memory-pass folder shape (`…/orgs/<org>/<user>/memory/mem-…` or `…/profiles/<name>/memory/mem-…`).
+/// Twin of `pi-runtime/policy/scratch.ts` `memoryPassStoreId`.
+pub fn memory_store_id(cwd: &str) -> Option<&str> {
+    store_folder_id(cwd, "memory", valid_memory_store_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,6 +179,62 @@ mod tests {
         for case in cases {
             let path = case["path"].as_str().expect("path");
             assert_eq!(scratch_chat_id(path), case["chatId"].as_str(), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn workspace_bot_and_memory_folder_shapes_match_and_reject_impostors() {
+        let uuid = "29050547-3f26-4126-bb5d-d1b1d13fbb4d";
+        assert_eq!(
+            workspace_bot_id(&format!("/Users/me/.cypher/orgs/org-1/user-1/bots/{uuid}")),
+            Some(uuid)
+        );
+        assert_eq!(
+            workspace_bot_id(&format!("~/.cypher/orgs/org_1/user_1/bots/{uuid}/")),
+            Some(uuid)
+        );
+        assert_eq!(
+            workspace_bot_id(&format!("/tmp/dev/profiles/local/bots/{uuid}")),
+            Some(uuid)
+        );
+        assert_eq!(
+            workspace_bot_id("~/profiles/local/bots/bot_1"),
+            Some("bot_1")
+        );
+        for cwd in [
+            "~",
+            "/Users/me/src/29050547-3f26-4126-bb5d-d1b1d13fbb4d",
+            "/orgs/org-1/user-1/bots/bot-1",
+            "/profiles/local/bots/bot-1",
+            "orgs/org-1/user-1/bots/bot-1",
+            "profiles/local/bots/bot-1",
+            "/Users/me/.cypher/orgs/org-1/bots/bot-1",
+            "/Users/me/.cypher/orgs/org-1/user-1/bots/bot-1/sub",
+            "/Users/me/.cypher/orgs/../user-1/bots/bot-1",
+            "/Users/me/.cypher/profiles/local/bots/a b",
+            "/Users/me/.cypher/profiles/local/bots/..",
+        ] {
+            assert_eq!(workspace_bot_id(cwd), None, "{cwd}");
+        }
+
+        let store = "mem-w-29050547-3f26-4126-bb5d-d1b1d13fbb4d";
+        assert_eq!(
+            memory_store_id(&format!(
+                "/Users/me/.cypher/orgs/org-1/user-1/memory/{store}"
+            )),
+            Some(store)
+        );
+        assert_eq!(
+            memory_store_id("~/.cypher/profiles/local/memory/mem-u-abcdef01/"),
+            Some("mem-u-abcdef01")
+        );
+        for cwd in [
+            "/Users/me/src/profiles/local/memory/notes",
+            "/Users/me/.cypher/orgs/org-1/user-1/memory/mem-",
+            "/memory/mem-u-1234",
+            "/Users/me/.cypher/orgs/org-1/user-1/bots/mem-w-1234",
+        ] {
+            assert_eq!(memory_store_id(cwd), None, "{cwd}");
         }
     }
 }
