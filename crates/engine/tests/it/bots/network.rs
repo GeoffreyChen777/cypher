@@ -289,8 +289,19 @@ async fn an_invite_connects_both_bots_and_auto_answers_flow_back() {
         "the invite counts its use",
     )
     .await;
-    assert_eq!(activity(&alice, ActivityKind::ConnectionAdded).len(), 1);
-    assert_eq!(activity(&bob, ActivityKind::ConnectionAdded).len(), 1);
+    // Each host logs the activity just after it writes the connection row.
+    support::wait_eq(
+        "Alice's ConnectionAdded activity",
+        || activity(&alice, ActivityKind::ConnectionAdded).len(),
+        1,
+    )
+    .await;
+    support::wait_eq(
+        "Bob's ConnectionAdded activity",
+        || activity(&bob, ActivityKind::ConnectionAdded).len(),
+        1,
+    )
+    .await;
 
     let listed = tool(
         &bob.core,
@@ -693,8 +704,19 @@ async fn revoking_disconnects_both_sides() {
         "Alice's host learns of it",
     )
     .await;
-    assert_eq!(activity(&bob, ActivityKind::ConnectionRevoked).len(), 1);
-    assert_eq!(activity(&alice, ActivityKind::ConnectionRevoked).len(), 1);
+    // Each host logs the activity just after it writes the row.
+    support::wait_eq(
+        "Bob's ConnectionRevoked activity",
+        || activity(&bob, ActivityKind::ConnectionRevoked).len(),
+        1,
+    )
+    .await;
+    support::wait_eq(
+        "Alice's ConnectionRevoked activity",
+        || activity(&alice, ActivityKind::ConnectionRevoked).len(),
+        1,
+    )
+    .await;
     let refused = tool(
         &bob.core,
         &bob.bot.chat_id,
