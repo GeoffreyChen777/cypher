@@ -211,6 +211,50 @@ impl WorkspaceHost {
         Ok(self.mutate(|doc| doc.rename_chat(chat_id, title))?)
     }
 
+    /// Name the chat only while it is still unnamed — the check and the write
+    /// under one registry lock, so a name set in between (the user's rename,
+    /// another titler) is never overwritten. Returns whether it wrote.
+    pub fn rename_chat_if_untitled(&self, chat_id: &str, title: &str) -> Result<bool, EngineError> {
+        Ok(self.mutate(|doc| match doc.chat(chat_id)? {
+            Some(chat) if chat.title.as_deref().is_none_or(|t| t.trim().is_empty()) => {
+                doc.rename_chat(chat_id, title)
+            }
+            _ => Ok(false),
+        })?)
+    }
+
+    /// Edit a chat row and write it back as one registry mutation: the row
+    /// is read under the lock the write holds, so a write landing between
+    /// the caller's request and this edit (a rename, a status) is kept,
+    /// never replaced by a stale copy (F2-2, docs/development/flaky-tests.md).
+    /// Returns false when the chat doesn't exist.
+    pub(crate) fn edit_chat(
+        &self,
+        chat_id: &str,
+        edit: impl FnOnce(&mut Chat),
+    ) -> Result<bool, EngineError> {
+        #[cfg(test)]
+        {
+            let hook = lock(&self.inner.edit_hook).clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        Ok(self.mutate(|doc| -> Result<bool, cypher_doc::DocError> {
+            let Some(mut chat) = doc.chat(chat_id)? else {
+                return Ok(false);
+            };
+            edit(&mut chat);
+            doc.upsert_chat(&chat)?;
+            Ok(true)
+        })?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_edit_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *lock(&self.inner.edit_hook) = Some(hook);
+    }
+
     /// Backdate a chat's activity timestamps (epoch ms). Returns false when
     /// the chat doesn't exist.
     pub fn set_chat_activity(
@@ -219,19 +263,16 @@ impl WorkspaceHost {
         last_message_at: Option<i64>,
         created_at: Option<i64>,
     ) -> Result<bool, EngineError> {
-        let Some(mut chat) = self.read(|doc| doc.chat(chat_id))? else {
-            return Ok(false);
-        };
-        if let Some(ms) = last_message_at {
-            chat.last_message_at = chrono::DateTime::<Utc>::from_timestamp_millis(ms);
-        }
-        if let Some(ms) = created_at
-            && let Some(at) = chrono::DateTime::<Utc>::from_timestamp_millis(ms)
-        {
-            chat.created_at = at;
-        }
-        self.mutate(|doc| doc.upsert_chat(&chat))?;
-        Ok(true)
+        self.edit_chat(chat_id, |chat| {
+            if let Some(ms) = last_message_at {
+                chat.last_message_at = chrono::DateTime::<Utc>::from_timestamp_millis(ms);
+            }
+            if let Some(ms) = created_at
+                && let Some(at) = chrono::DateTime::<Utc>::from_timestamp_millis(ms)
+            {
+                chat.created_at = at;
+            }
+        })
     }
 
     /// Session migration: move the chat to another project (and host) in
@@ -244,12 +285,7 @@ impl WorkspaceHost {
     /// real move goes through [`Self::rehome_chat`]). Returns false when the
     /// chat doesn't exist.
     pub fn set_chat_host(&self, chat_id: &str, device_id: &str) -> Result<bool, EngineError> {
-        let Some(mut chat) = self.read(|doc| doc.chat(chat_id))? else {
-            return Ok(false);
-        };
-        chat.device_id = device_id.to_string();
-        self.mutate(|doc| doc.upsert_chat(&chat))?;
-        Ok(true)
+        self.edit_chat(chat_id, |chat| chat.device_id = device_id.to_string())
     }
 
     /// Upsert a chat row copied verbatim from another profile (local→synced
@@ -332,10 +368,12 @@ impl WorkspaceHost {
         parent: &Chat,
         title: &str,
     ) -> Result<bool, EngineError> {
-        if self.read(|doc| doc.chat(side_chat_id))?.is_some() {
-            return Ok(false);
-        }
-        self.mutate(|doc| {
+        // Existence check and create under one lock: two retries racing
+        // never both write.
+        Ok(self.mutate(|doc| -> Result<bool, cypher_doc::DocError> {
+            if doc.chat(side_chat_id)?.is_some() {
+                return Ok(false);
+            }
             doc.upsert_chat_with(
                 &Chat {
                     pinned: false,
@@ -366,9 +404,9 @@ impl WorkspaceHost {
                     from: Some(&parent.id),
                     encrypted: None,
                 },
-            )
-        })?;
-        Ok(true)
+            )?;
+            Ok(true)
+        })?)
     }
 
     /// Session Fork (v1): create the NEW durable root chat row for a fork.
@@ -394,11 +432,13 @@ impl WorkspaceHost {
         harness_session_cwd: Option<&str>,
         last_message_preview: Option<String>,
     ) -> Result<(), EngineError> {
-        if self.read(|doc| doc.chat(fork_chat_id))?.is_some() {
-            return Ok(()); // idempotent: a retry never duplicates
-        }
         let now = Utc::now();
-        self.mutate(|doc| {
+        // Idempotent: the existence check and the create are one mutation,
+        // so a retry racing the first call never writes a second row.
+        self.mutate(|doc| -> Result<(), cypher_doc::DocError> {
+            if doc.chat(fork_chat_id)?.is_some() {
+                return Ok(());
+            }
             doc.upsert_chat_with(
                 &Chat {
                     pinned: false,

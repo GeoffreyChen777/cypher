@@ -113,7 +113,12 @@ impl MockGithub {
             web_base: self.base.clone(),
             local_fallbacks: false,
             poll_unit: Duration::from_millis(5),
-            preview_timeout: Duration::from_secs(5),
+            // The scripted GitHub always answers; the product's 5 s hover
+            // deadline is a wall-clock budget these tests do not test, and a
+            // stalled machine crossed it (four previews tests at once, 2 of
+            // 16 loaded runs). `a_github_that_never_answers_times_out_quietly`
+            // tests the deadline, on a paused clock.
+            preview_timeout: Duration::MAX,
         }
     }
 
@@ -557,23 +562,28 @@ async fn snapshots_read_the_newest_comment_pages() {
 
 #[test]
 fn the_cypher_app_is_the_default_and_env_can_override_or_disable_it() {
-    // SAFETY: tests in this module don't read these variables concurrently.
-    unsafe { std::env::remove_var("CYPHER_GITHUB_CLIENT_ID") };
+    // Through an injected lookup: this binary's other tests assemble engines
+    // that read the real environment, so no test may change it.
+    let with = |client_id: Option<&str>| {
+        GithubConfig::detect_with(|suffix| match suffix {
+            "GITHUB_CLIENT_ID" => client_id.map(str::to_string),
+            _ => None,
+        })
+    };
     assert_eq!(
-        GithubConfig::detect().client_id.as_deref(),
+        with(None).client_id.as_deref(),
         Some(DEFAULT_GITHUB_CLIENT_ID)
     );
-    // SAFETY: as above.
-    unsafe { std::env::set_var("CYPHER_GITHUB_CLIENT_ID", "Iv1.other") };
     assert_eq!(
-        GithubConfig::detect().client_id.as_deref(),
+        with(Some("Iv1.other")).client_id.as_deref(),
         Some("Iv1.other")
     );
-    // SAFETY: as above.
-    unsafe { std::env::set_var("CYPHER_GITHUB_CLIENT_ID", "") };
-    assert_eq!(GithubConfig::detect().client_id, None);
-    // SAFETY: as above.
-    unsafe { std::env::remove_var("CYPHER_GITHUB_CLIENT_ID") };
+    assert_eq!(with(Some("")).client_id, None);
+    assert_eq!(with(Some("  ")).client_id, None);
+    let slug = GithubConfig::detect_with(|suffix| {
+        (suffix == "GITHUB_APP_SLUG").then(|| " cypher-app ".to_string())
+    });
+    assert_eq!(slug.app_slug.as_deref(), Some("cypher-app"));
 }
 
 #[test]

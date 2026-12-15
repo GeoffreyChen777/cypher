@@ -250,11 +250,9 @@ impl Bots {
     pub(crate) fn topic_command(
         &self,
         chat_id: &str,
-        args: &str,
-        message_id: Option<&str>,
         running: bool,
-    ) -> (String, NoticeLevel) {
-        let info = |text: &str| (text.to_string(), NoticeLevel::Info);
+    ) -> (String, NoticeLevel, bool) {
+        let info = |text: &str| (text.to_string(), NoticeLevel::Info, false);
         let ws = &self.inner.workspace;
         let chat = ws.chat(chat_id).ok().flatten();
         let Some(marker) = chat
@@ -277,6 +275,7 @@ impl Bots {
             return (
                 "Answer or stop the open question first.".into(),
                 NoticeLevel::Warning,
+                false,
             );
         }
         // Nothing said here yet: a new topic would close an empty one (an
@@ -284,9 +283,34 @@ impl Bots {
         if !running && self.facts(chat_id, None).is_ok_and(|f| f.owner_said == 0) {
             return info("This topic is new: just write here.");
         }
+        let text = if running {
+            "New topic after this turn."
+        } else {
+            "Started a new topic."
+        };
+        (text.to_string(), NoticeLevel::Info, true)
+    }
+
+    /// The new topic a `/topic` in `chat_id` asked for (`topic_command`
+    /// said yes), registered once its message and reply are in the chat: the
+    /// host closes the topic only after it holds them. Registering it with
+    /// the reply still to be written let the host close and seal the topic
+    /// first (`owner_topic_command`, step 1's Linux rounds).
+    pub(crate) fn request_topic(&self, chat_id: &str, args: &str, message_id: Option<&str>) {
+        let ws = &self.inner.workspace;
+        let Some(bot_id) = ws
+            .chat(chat_id)
+            .ok()
+            .flatten()
+            .and_then(|c| c.bot)
+            .filter(|m| m.is_owner_chat())
+            .map(|m| m.bot_id)
+        else {
+            return;
+        };
         let first = Some(args.trim().to_string()).filter(|t| !t.is_empty());
         lock(&self.inner.topics.requests).insert(
-            bot.id.clone(),
+            bot_id,
             OwnerRequest {
                 chat_id: chat_id.to_string(),
                 first,
@@ -294,11 +318,6 @@ impl Bots {
             },
         );
         self.wake_topics();
-        if running {
-            info("New topic after this turn.")
-        } else {
-            info("Started a new topic.")
-        }
     }
 
     /// The new bot's first row (`seq: 1`, open), written with it.
@@ -467,22 +486,23 @@ impl TopicsLink {
 }
 
 impl crate::session::engine::TopicsHook for TopicsLink {
-    fn topic_command(
-        &self,
-        chat_id: &str,
-        args: &str,
-        message_id: Option<&str>,
-        running: bool,
-    ) -> (String, NoticeLevel) {
+    fn topic_command(&self, chat_id: &str, running: bool) -> (String, NoticeLevel, bool) {
         match self.bots() {
-            Some(bots) => bots.topic_command(chat_id, args, message_id, running),
+            Some(bots) => bots.topic_command(chat_id, running),
             None => (
                 format!(
                     "/topic: {}",
                     crate::commands::table::TOPIC_OUTSIDE_WORKSPACE
                 ),
                 NoticeLevel::Info,
+                false,
             ),
+        }
+    }
+
+    fn topic_requested(&self, chat_id: &str, args: &str, message_id: Option<&str>) {
+        if let Some(bots) = self.bots() {
+            bots.request_topic(chat_id, args, message_id);
         }
     }
 

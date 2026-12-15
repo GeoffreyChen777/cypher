@@ -284,14 +284,15 @@ async fn seed_source(core: &EngineCore) {
             )
             .await
             .expect("dispatch");
-        support::wait_blocking(
+        support::wait_for(
             || {
                 core.sessions
                     .session_status(SOURCE)
                     .is_some_and(|s| s.status == SessionStatus::Idle)
             },
             "turn to settle idle",
-        );
+        )
+        .await;
     }
 }
 
@@ -644,7 +645,7 @@ async fn live_session_is_unavailable() {
         )
         .await
         .unwrap();
-    support::wait_blocking(
+    support::wait_for(
         || {
             let working = core
                 .sessions
@@ -658,7 +659,8 @@ async fn live_session_is_unavailable() {
             working && sessioned
         },
         "run to go Working with a stored session",
-    );
+    )
+    .await;
     let value = rpc(
         &core,
         methods::FORK_SESSION,
@@ -1040,14 +1042,15 @@ async fn lost_reply_retry_returns_existing_even_when_source_live() {
         )
         .await
         .expect("dispatch");
-    support::wait_blocking(
+    support::wait_for(
         || {
             core.sessions
                 .session_status(SOURCE)
                 .is_some_and(|s| s.status == SessionStatus::Idle)
         },
         "first turn to settle idle",
-    );
+    )
+    .await;
 
     // Create the fork while the source is Idle.
     let first = fork(&core, "fork-live-retry", "m1").await;
@@ -1078,14 +1081,15 @@ async fn lost_reply_retry_returns_existing_even_when_source_live() {
         )
         .await
         .expect("dispatch");
-    support::wait_blocking(
+    support::wait_for(
         || {
             core.sessions
                 .session_status(SOURCE)
                 .is_some_and(|s| s.status == SessionStatus::Working)
         },
         "turn to go Working",
-    );
+    )
+    .await;
 
     let retry = fork(&core, "fork-live-retry", "m1").await;
     let SessionForkResponse::Created(created) = &retry else {
@@ -1473,7 +1477,7 @@ async fn deleting_a_chat_deletes_its_session_file() {
     let path = seed_session_file(&rig, "source.jsonl");
 
     delete_chat(&rig.core, SOURCE).await;
-    support::wait_blocking(|| !path.exists(), "the session file to be deleted");
+    support::wait_for(|| !path.exists(), "the session file to be deleted").await;
 }
 
 /// A session file another chat row still names survives the delete.
@@ -1492,7 +1496,7 @@ async fn deleting_a_chat_keeps_a_session_file_another_chat_names() {
     assert!(path.exists(), "the twin still names the file");
 
     delete_chat(&rig.core, "chat-twin").await;
-    support::wait_blocking(|| !path.exists(), "the last chat's session file to go");
+    support::wait_for(|| !path.exists(), "the last chat's session file to go").await;
 }
 
 /// A live turn owns the transcript tail and the session: refuse.
@@ -1541,7 +1545,7 @@ async fn live_session_rewind_is_unavailable() {
         )
         .await
         .unwrap();
-    support::wait_blocking(
+    support::wait_for(
         || {
             let working = core
                 .sessions
@@ -1557,7 +1561,8 @@ async fn live_session_rewind_is_unavailable() {
             working && sessioned
         },
         "the run to be working with a stored session",
-    );
+    )
+    .await;
     let response = rewind(&core, "m1").await;
     let SessionRewindResponse::Unavailable(unavailable) = &response else {
         panic!("expected Unavailable, got {response:?}");

@@ -1,7 +1,7 @@
 // Unit tests for the subagent host (`subagent-host.ts`), against a fake
 // engine client — no engine, Pi, or network. Run: node --test <this file>.
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 
 import {
   CypherHostUnavailable,
@@ -257,10 +257,27 @@ test("a detached watch (the parent's process ends under a background run) leaves
 });
 
 test("a timeout interrupts the child and reports exit 124", async () => {
+  // The run's timeout is the module's own timer: mocked, and run out. (Its other timers, the
+  // start and command limits and the teardown cap, are longer and never reached.)
+  mock.timers.enable({ apis: ["setTimeout"] });
   const engine = fakeEngine();
-  const run = spawnCypherHostedSubagent(options({ timeoutMs: 1000 }), { mode: "async" }, { env: ENV, connect: async () => engine.client });
-  setTimeout(() => engine.emit({ type: "done", status: "interrupted", result: null, error: null, sessionId: null }), 1100);
-  const result = await run;
+  let result;
+  try {
+    const run = spawnCypherHostedSubagent(options({ timeoutMs: 1000 }), { mode: "async" }, { env: ENV, connect: async () => engine.client });
+    // The run is started and its timeout armed: everything before it is promise chains on the fake.
+    await tick();
+    mock.timers.tick(999);
+    await tick();
+    assert.deepEqual(engine.commands, [], "not before its time");
+    mock.timers.tick(1);
+    await tick();
+    assert.deepEqual(engine.commands, [{ kind: "interrupt" }], "the timeout interrupts the child");
+    // The child's chat ends the turn the interrupt stopped.
+    engine.emit({ type: "done", status: "interrupted", result: null, error: null, sessionId: null });
+    result = await run;
+  } finally {
+    mock.timers.reset();
+  }
   assert.equal(result.exitCode, 124);
   assert.match(result.errorMessage, /timed out/);
   assert.deepEqual(engine.commands, [{ kind: "interrupt" }]);
@@ -292,10 +309,21 @@ test("a dropped event stream re-subscribes and still sees the end", async () => 
   await tick();
   engine.emit({ type: "textDelta", text: "partial " });
   await tick();
-  engine.drop();
-  await new Promise((resolve) => setTimeout(resolve, 600));
-  engine.emit({ type: "textDelta", text: "answer" }, { type: "done", status: "completed", result: null, error: null, sessionId: null });
-  const result = await run;
+  // The pause before re-subscribing is the module's own timer (RESUBSCRIBE_DELAY_MS): mocked.
+  mock.timers.enable({ apis: ["setTimeout"] });
+  let result;
+  try {
+    engine.drop();
+    await tick(); // the stream ended; the pause is armed (promise chains only)
+    assert.equal(engine.subscriptions, 1, "not before the pause");
+    mock.timers.tick(500);
+    await tick();
+    assert.equal(engine.subscriptions, 2, "re-subscribed after the pause");
+    engine.emit({ type: "textDelta", text: "answer" }, { type: "done", status: "completed", result: null, error: null, sessionId: null });
+    result = await run;
+  } finally {
+    mock.timers.reset();
+  }
   assert.equal(engine.subscriptions, 2);
   assert.deepEqual(
     result.messages.map((m) => m.content[0].text),

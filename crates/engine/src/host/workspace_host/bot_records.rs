@@ -71,6 +71,19 @@ impl WorkspaceHost {
         Ok(self.mutate(|doc| doc.put_record(kind, id, map))?)
     }
 
+    /// Write `value`'s `fields` to the existing `kind` row `id`; `false`
+    /// (nothing written) when there is none, e.g. the owner deleted it.
+    pub fn put_existing_record<T: Serialize>(
+        &self,
+        kind: &str,
+        id: &str,
+        value: &T,
+        fields: Fields<'_>,
+    ) -> Result<bool, EngineError> {
+        let map = record_fields(value, fields)?;
+        Ok(self.mutate(|doc| doc.update_record(kind, id, map))?)
+    }
+
     /// Write raw fields of an existing row; `false` when there is none.
     pub fn update_record(
         &self,

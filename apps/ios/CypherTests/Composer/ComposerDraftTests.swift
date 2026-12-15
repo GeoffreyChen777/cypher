@@ -57,7 +57,7 @@ final class ComposerDraftTests: XCTestCase {
         try await settle("empty focused composer must show toolbar") { height > 100 }
         XCTAssertTrue(field.isFirstResponder, "Expansion must preserve editor identity and focus")
         host.rootView = FocusComposerFixture(draft: draft) { height = $0 }
-        try await Task.sleep(for: .milliseconds(100))
+        await nextFrames()
         host.view.layoutIfNeeded()
         XCTAssertTrue(editor(host.view) === field, "A parent/session refresh must preserve the editor")
         XCTAssertTrue(field.isFirstResponder)
@@ -98,8 +98,9 @@ final class ComposerDraftTests: XCTestCase {
         let old = try XCTUnwrap(editors(host.view).first { text($0) == draft.text })
         old.becomeFirstResponder()
         try await settle { old.isFirstResponder }
-        // Let SwiftUI receive the native focus update before retiring it.
-        try await Task.sleep(for: .milliseconds(50))
+        // Let SwiftUI receive the native focus update (in its next update)
+        // before retiring it.
+        await nextFrames()
         draft.clearAfterSend()
         try await settle {
             let current = editors(host.view)

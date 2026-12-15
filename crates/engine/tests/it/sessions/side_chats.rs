@@ -170,14 +170,15 @@ async fn seed_parent(core: &EngineCore) {
         )
         .await
         .expect("parent dispatch");
-    support::wait_blocking(
+    support::wait_for(
         || {
             core.sessions
                 .session_status(PARENT)
                 .is_some_and(|s| s.status == SessionStatus::Idle)
         },
         "parent run to settle",
-    );
+    )
+    .await;
 }
 
 async fn start_side_chat(core: &EngineCore) -> String {
@@ -253,10 +254,11 @@ async fn start_send_promote_flow() {
     )
     .await
     .expect("SendSideChat ok");
-    support::wait_blocking(
+    support::wait_for(
         || rig.requests.lock().unwrap().len() == before + 1,
         "side run to reach the harness",
-    );
+    )
+    .await;
     let first = rig.requests.lock().unwrap()[before].clone();
     assert!(
         side_context(&first.prompt)["selectedText"] == SELECTED,
@@ -275,7 +277,7 @@ async fn start_send_promote_flow() {
         "effective prompt ends with the visible user request untouched: {}",
         first.prompt
     );
-    support::wait_blocking(
+    support::wait_for(
         || {
             rig.core
                 .sessions
@@ -283,7 +285,8 @@ async fn start_send_promote_flow() {
                 .is_some_and(|s| s.status == SessionStatus::Idle)
         },
         "side run to settle",
-    );
+    )
+    .await;
     // Public session list never sees the temporary chat.
     let public = rig.core.sessions.watch_sessions().borrow().clone();
     assert!(
@@ -361,20 +364,22 @@ async fn start_send_promote_flow() {
     )
     .await
     .expect("second SendSideChat ok");
-    support::wait_blocking(
+    support::wait_for(
         || rig.requests.lock().unwrap().len() == before2 + 1,
         "second side run to reach the harness",
-    );
+    )
+    .await;
     assert_eq!(
         rig.requests.lock().unwrap()[before2].prompt,
         "side question two"
     );
-    support::wait_blocking(
+    support::wait_for(
         || statuses.lock().unwrap().iter().any(|s| s == "working"),
         "status watch to stream Working",
-    );
+    )
+    .await;
     let _ = release.send(());
-    support::wait_blocking(
+    support::wait_for(
         || {
             rig.core
                 .sessions
@@ -382,11 +387,13 @@ async fn start_send_promote_flow() {
                 .is_some_and(|s| s.status == SessionStatus::Idle)
         },
         "second side run to settle",
-    );
-    support::wait_blocking(
+    )
+    .await;
+    support::wait_for(
         || statuses.lock().unwrap().last().is_some_and(|s| s == "idle"),
         "status watch to stream the settled Idle",
-    );
+    )
+    .await;
 
     // Promote: normal root chat with a quote-derived title + the parent's
     // device/cwd/config, on chat2.
@@ -505,7 +512,7 @@ async fn dispose_tears_down_without_remnants() {
     )
     .await
     .expect("SendSideChat ok");
-    support::wait_blocking(
+    support::wait_for(
         || {
             rig.core
                 .sessions
@@ -514,7 +521,8 @@ async fn dispose_tears_down_without_remnants() {
                 || !rig.requests.lock().unwrap().is_empty()
         },
         "side run to start",
-    );
+    )
+    .await;
 
     rpc(
         &rig.core,
@@ -578,10 +586,11 @@ async fn shutdown_reaps_unpromoted_side_chats() {
     )
     .await
     .expect("SendSideChat ok");
-    support::wait_blocking(
+    support::wait_for(
         || !rig.requests.lock().unwrap().is_empty(),
         "side run to start",
-    );
+    )
+    .await;
 
     // Shutdown reaps the unpromoted side chat: no row, no status, no doc.
     rig.core.shutdown().await;
@@ -650,10 +659,11 @@ async fn failed_dispatch_keeps_first_send_context_for_retry() {
     )
     .await
     .expect("retry SendSideChat ok");
-    support::wait_blocking(
+    support::wait_for(
         || rig.requests.lock().unwrap().len() == before + 1,
         "retry to reach the harness",
-    );
+    )
+    .await;
     let first = rig.requests.lock().unwrap()[before].clone();
     assert!(
         side_context(&first.prompt)["selectedText"] == SELECTED,
@@ -823,10 +833,11 @@ async fn first_send_injects_quote_with_empty_parent_context() {
     )
     .await
     .expect("SendSideChat ok");
-    support::wait_blocking(
+    support::wait_for(
         || rig.requests.lock().unwrap().len() == before + 1,
         "side run to reach the harness",
-    );
+    )
+    .await;
     let first = rig.requests.lock().unwrap()[before].clone();
     assert!(
         side_context(&first.prompt)["selectedText"] == SELECTED,
@@ -917,10 +928,11 @@ async fn concurrent_promotes_are_idempotent() {
     )
     .await
     .expect("SendSideChat ok");
-    support::wait_blocking(
+    support::wait_for(
         || requests.lock().unwrap().len() == before + 1,
         "side run to reach the harness",
-    );
+    )
+    .await;
 
     let mut handles = Vec::new();
     for _ in 0..8 {
@@ -1116,10 +1128,11 @@ async fn promoted_chat_send_dispatches_as_normal_chat() {
     )
     .await
     .expect("post-promote send ok");
-    support::wait_blocking(
+    support::wait_for(
         || rig.requests.lock().unwrap().len() == before + 1,
         "post-promote run to reach the harness",
-    );
+    )
+    .await;
     let req = rig.requests.lock().unwrap()[before].clone();
     assert_eq!(req.prompt, "after promote", "no injection after promote");
 
@@ -1166,10 +1179,11 @@ async fn first_send_quotes_the_original_of_a_translated_selection() {
     )
     .await
     .expect("SendSideChat ok");
-    support::wait_blocking(
+    support::wait_for(
         || rig.requests.lock().unwrap().len() == before + 1,
         "side run to reach the harness",
-    );
+    )
+    .await;
     let first = rig.requests.lock().unwrap()[before].clone();
     let context = side_context(&first.prompt);
     assert_eq!(context["selectedText"], "Second paragraph, long.");
@@ -1206,10 +1220,11 @@ async fn first_send_prompt_frames_context_as_untrusted_reference() {
     )
     .await
     .expect("SendSideChat ok");
-    support::wait_blocking(
+    support::wait_for(
         || rig.requests.lock().unwrap().len() == before + 1,
         "side run to reach the harness",
-    );
+    )
+    .await;
     let first = rig.requests.lock().unwrap()[before].clone();
     // The anti-instruction framing is present and explicit.
     assert!(

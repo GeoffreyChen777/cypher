@@ -304,7 +304,7 @@ async fn a_granted_project_root_lists_reads_writes_searches_and_shows_git() {
 
     rig.core.diff_sync.reconcile_now().await;
     let mut diffs = rig.core.diff_sync.watch_diffs();
-    let watched = tokio::time::timeout(Duration::from_secs(20), async {
+    let watched = support::within("the granted project's diff is published", async {
         loop {
             if let Some(diff) = diffs.borrow_and_update().iter().find(|d| d.cwd == path) {
                 break diff.clone();
@@ -312,8 +312,7 @@ async fn a_granted_project_root_lists_reads_writes_searches_and_shows_git() {
             diffs.changed().await.expect("watch alive");
         }
     })
-    .await
-    .expect("the granted project's diff is published");
+    .await;
     assert!(watched.patch.contains("+saved"));
     let secret = canonical(&rig.secret);
     assert!(
@@ -595,13 +594,12 @@ async fn the_diff_watch_follows_a_scope_edit() {
     let granted = canonical(&rig.granted);
     let mut diffs = rig.core.diff_sync.watch_diffs();
     // Settled: the first grant is watched and the rows have stopped moving.
-    tokio::time::timeout(Duration::from_secs(20), async {
+    support::within("the first grant is watched", async {
         while !diffs.borrow_and_update().iter().any(|d| d.cwd == granted) {
             diffs.changed().await.expect("watch alive");
         }
     })
-    .await
-    .expect("the first grant is watched");
+    .await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(!diffs.borrow().iter().any(|d| d.cwd == secret));
     // A scope-only edit (no chat row changes with it), and no reconcile by
@@ -619,7 +617,7 @@ async fn the_diff_watch_follows_a_scope_edit() {
             },
         )
         .unwrap();
-    let watched = tokio::time::timeout(Duration::from_secs(20), async {
+    let watched = support::within("a newly granted project is watched", async {
         loop {
             if let Some(diff) = diffs.borrow_and_update().iter().find(|d| d.cwd == secret) {
                 break diff.clone();
@@ -627,8 +625,7 @@ async fn the_diff_watch_follows_a_scope_edit() {
             diffs.changed().await.expect("watch alive");
         }
     })
-    .await
-    .expect("a newly granted project is watched");
+    .await;
     assert!(watched.patch.contains("plans.txt"), "{}", watched.patch);
     assert_eq!(rig.roots(&rig.bot.chat_id).await.len(), 3);
     rig.core.shutdown().await;

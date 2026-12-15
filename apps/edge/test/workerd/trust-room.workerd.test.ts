@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import vectors from "../../../../protocol/vectors/device-trust-v1.json";
 import { AUTH_USER_HEADER } from "../../src/env";
 import { TrustRoom } from "../../src/trust/trust-room";
+import { bump, until, watchedState } from "./e2e-support";
 
 // TrustRoom on real Durable Object SQLite, fed the shared vector chain
 // (protocol/vectors/device-trust-v1.json).
@@ -92,16 +93,13 @@ describe("TrustRoom → RegistryRoom chain head", () => {
     const frames: Record<string, unknown>[] = [];
     ws.addEventListener("message", (event) => {
       frames.push(JSON.parse(event.data as string));
+      bump();
     });
     ws.accept();
     ws.send(JSON.stringify({ t: "hello", cursor: null, device: "d", ...hello }));
     return { frames, close: () => ws.close(1000, "bye") };
   };
 
-  const until = async (check: () => boolean) => {
-    for (let i = 0; i < 200 && !check(); i++) await new Promise((r) => setTimeout(r, 10));
-    expect(check()).toBe(true);
-  };
 
   const append = (user: string, entry: unknown) =>
     trustRoom(user).fetch(
@@ -168,7 +166,9 @@ describe("TrustRoom → RegistryRoom chain head", () => {
       })
     };
     const fakeEnv = { REGISTRY_ROOMS: registries } as unknown as import("../../src/env").Env;
-    await runInDurableObject(env.TEST_LOG.get(env.TEST_LOG.idFromName("trust-retry")), async (_, state) => {
+    await runInDurableObject(env.TEST_LOG.get(env.TEST_LOG.idFromName("trust-retry")), async (_, real) => {
+      // The append's push to the registries runs in waitUntil: awaited, not polled.
+      const { state, settled } = watchedState(real);
       const room = new TrustRoom(state, fakeEnv);
       expect((await room.fetch(new Request("https://trust/head?subscribe=reg1/o/u"))).status).toBe(200);
       const before = Date.now();
@@ -180,8 +180,9 @@ describe("TrustRoom → RegistryRoom chain head", () => {
         })
       );
       expect(response.status).toBe(200);
-      await until(() => calls.length === 1);
-      await until(() => [...state.storage.sql.exec("SELECT 1 FROM subscribers WHERE pending = 1")].length === 1);
+      await settled();
+      expect(calls.length).toBe(1);
+      expect([...state.storage.sql.exec("SELECT 1 FROM subscribers WHERE pending = 1")].length).toBe(1);
       const first = (await state.storage.getAlarm())!;
       expect(first - before).toBeGreaterThanOrEqual(5_000);
       expect(first - before).toBeLessThan(6_000);

@@ -74,8 +74,11 @@ stage_lint() {
 
 # Every headless crate in one invocation, so each is compiled once.
 # cypher-sync's registry transport suites need its in-process server.
+# --no-fail-fast: every test binary runs and reports even after one fails,
+# so one failure (a flake) never hides another; the stage still fails. No
+# retries (docs/development/flaky-tests.md).
 stage_rust_test() {
-  run "$CARGO" test --locked --no-default-features "${HEADLESS[@]}" \
+  run "$CARGO" test --locked --no-fail-fast --no-default-features "${HEADLESS[@]}" \
     --features cypher-sync/mock-server
 }
 
@@ -104,6 +107,7 @@ stage_edge() {
 
 stage_scripts() {
   run "$PYTHON" -m unittest discover -s scripts/ci -p 'test_*.py'
+  run "$PYTHON" scripts/ci/check-test-sleeps.py
   run "$PYTHON" scripts/ci/check-production-profile.py
   run "$PYTHON" scripts/tests/test-linux-cli.py
   run "$NODE" --test scripts/tests/test-landing.mjs
@@ -138,7 +142,7 @@ stage_macos_test() {
   run bash scripts/tests/test-macos-icon.sh
   # cypher-sync's library holds the Rust side of the preview vectors; testing
   # it with cypher-ui compiles their shared crates once.
-  run "$CARGO" test --locked -p cypher-ui -p cypher-sync --lib
+  run "$CARGO" test --locked --no-fail-fast -p cypher-ui -p cypher-sync --lib
   local out
   out="$(mktemp -d)"
   run xcrun swiftc apps/ios/Cypher/Sync/ChatFrames.swift apps/ios/Cypher/Sync/StreamPreview.swift \

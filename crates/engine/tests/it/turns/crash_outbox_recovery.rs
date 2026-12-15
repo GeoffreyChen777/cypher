@@ -128,10 +128,7 @@ async fn crash_engine_child() {
         .append(CHAT, &AgentEvent::TextDelta { text: TAIL.into() })
         .unwrap();
     doc.push_message(&entry(TAIL)).unwrap();
-    let bytes = tokio::time::timeout(Duration::from_secs(5), received)
-        .await
-        .unwrap()
-        .unwrap();
+    let bytes = support::within("received", received).await.unwrap();
     assert!(!bytes.is_empty());
     assert_eq!(client.stats().pending_pushes, 1);
     assert_eq!(client.stats().cursor, 1);
@@ -177,7 +174,7 @@ async fn sigkill_recovers_journal_and_unacked_outbox() {
             .stderr(log)
             .spawn()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + support::WAIT_BUDGET;
         while !dir.path().join("ready").exists() {
             if let Some(status) = child.try_wait().unwrap() {
                 panic!(

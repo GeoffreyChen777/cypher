@@ -7,7 +7,6 @@
 use crate::support;
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use cypher_proto::{PlanBody, PlanResult, WorkBodies};
 use cypher_rpc::methods;
@@ -23,9 +22,8 @@ fn body(detail: &str) -> PlanBody {
 }
 
 async fn next(rx: &mut tokio::sync::mpsc::Receiver<serde_json::Value>) -> WorkBodies {
-    let item = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+    let item = support::within("a frame in time", rx.recv())
         .await
-        .expect("a frame in time")
         .expect("the stream is open");
     serde_json::from_value(item).expect("a {plan?, result?} frame")
 }
@@ -87,9 +85,7 @@ async fn the_watch_sends_the_entry_now_and_each_time_it_changes() {
         )
         .await
         .expect("the call itself");
-    let ended = tokio::time::timeout(Duration::from_secs(5), refused.recv())
-        .await
-        .expect("an answer in time");
+    let ended = support::within("an answer in time", refused.recv()).await;
     assert_eq!(ended, None, "no frame without a workId");
     drop(rx);
     core.shutdown().await;

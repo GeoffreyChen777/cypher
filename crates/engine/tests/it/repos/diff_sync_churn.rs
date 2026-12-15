@@ -24,7 +24,7 @@ async fn init_dirty_repo(dir: &Path) {
 }
 
 async fn wait_for_diff(sync: &CheckoutDiffSync) -> cypher_proto::CheckoutDiff {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     loop {
         if let Some(diff) = sync.watch_diffs().borrow().first().cloned() {
             return diff;
@@ -38,7 +38,7 @@ async fn wait_for_diff(sync: &CheckoutDiffSync) -> cypher_proto::CheckoutDiff {
 }
 
 async fn wait_for_chat(core: &EngineCore, chat_id: &str, present: bool) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     loop {
         let found = core
             .workspace

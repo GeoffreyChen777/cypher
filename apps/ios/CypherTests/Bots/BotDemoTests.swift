@@ -163,9 +163,10 @@ final class BotDemoTests: XCTestCase {
         _ = try await demo.editMemory(scope: scope, edit: .runPass)
         let store = try XCTUnwrap(demo.memoryStore(scope: scope))
         XCTAssertTrue(MemoryFormat.passWaiting(store))
-        try await Task.sleep(for: .seconds(2))
+        try await waitUntil("the host to run the pass") {
+            demo.memoryStore(scope: scope).map { !MemoryFormat.passWaiting($0) } ?? false
+        }
         let ended = try XCTUnwrap(demo.memoryStore(scope: scope))
-        XCTAssertFalse(MemoryFormat.passWaiting(ended), "the host ran it")
         XCTAssertEqual(ended.lastPass?.outcome, .skipped)
         XCTAssertEqual(ended.lastPass?.manual, true)
     }

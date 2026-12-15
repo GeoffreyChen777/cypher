@@ -164,6 +164,10 @@ struct WorkspaceHostInner {
     /// heartbeat of one that never left.
     presence_alive: Mutex<std::collections::HashSet<String>>,
     relay_probe_backoff: Mutex<std::collections::HashMap<String, RelayProbeRetry>>,
+    /// Test seam: runs when a row edit has been asked for, before the
+    /// registry lock is taken (where the old read-then-write code read).
+    #[cfg(test)]
+    edit_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     relay_probe_wake: Arc<tokio::sync::Notify>,
     /// Called with a device id when its presence heartbeats resume — wired to
     /// `LinkCache::reset_cooldown` so a peer that comes back is dialed
@@ -256,6 +260,8 @@ impl WorkspaceHost {
                 trust_hook: Mutex::new(None),
                 e2e_hook: Mutex::new(None),
                 presence_watch: Mutex::new(PresenceWatch::default()),
+                #[cfg(test)]
+                edit_hook: Mutex::new(None),
             }),
         };
         // Persist immediately: after this boot the migration source is never
@@ -553,23 +559,40 @@ impl WorkspaceHost {
     /// SpacesSync corrects on its next pass). A cwd-less claim (e.g. note_message
     /// racing ahead of the run command) leaves `spaceId` unset; the row is
     /// invisible to the UI until a spaced claim/create lands.
-    pub fn claim_chat(&self, chat_id: &str, cwd: Option<&str>) -> Result<(), EngineError> {
+    ///
+    /// A deleted chat is never claimed back: a run queued before the delete
+    /// and started after it, or a run still going on this host while another
+    /// device deletes its chat, would otherwise bring the row back with its
+    /// next write (`delete_routine`, flaky-tests.md F2-6). Returns whether
+    /// the row exists afterwards: `false` only for a deleted chat.
+    pub fn claim_chat(&self, chat_id: &str, cwd: Option<&str>) -> Result<bool, EngineError> {
         if self.read(|doc| doc.chat(chat_id))?.is_some() {
-            return Ok(());
+            return Ok(true);
         }
         // A deleted chat stays deleted (its tombstone is final,
         // `cypher_doc::FINAL_TOMBSTONE_KINDS`): a late run or command of it
         // claims nothing.
-        if self.read(|doc| doc.chat_is_tombstoned(chat_id)) {
+        if self.chat_is_tombstoned(chat_id) {
             tracing::debug!(chat = %chat_id, "claim skipped: the chat was deleted");
-            return Ok(());
+            return Ok(false);
         }
         let space_id = match cwd {
             Some(cwd) => Some(self.space_for_path(cwd)?),
             None => None,
         };
-        self.mutate(|doc| doc.claim_chat(chat_id, cwd, space_id.as_deref(), Utc::now()));
-        Ok(())
+        // Checked again under the write's lock: a row created meanwhile (the
+        // run command's own create) is never claimed over, and a delete that
+        // landed meanwhile stands.
+        Ok(self.mutate(|doc| -> Result<bool, cypher_doc::DocError> {
+            if doc.chat(chat_id)?.is_some() {
+                return Ok(true);
+            }
+            if doc.chat_is_tombstoned(chat_id) {
+                return Ok(false);
+            }
+            doc.claim_chat(chat_id, cwd, space_id.as_deref(), Utc::now());
+            Ok(true)
+        })?)
     }
 
     /// An own-device space whose path matches, else one at the path's parent
@@ -643,7 +666,10 @@ impl WorkspaceHost {
     /// message's text. Claims the row first so a pre-workspace chat gains one.
     pub fn note_message(&self, chat_id: &str, text: &str) {
         let preview: String = text.chars().take(120).collect();
-        let result = self.claim_chat(chat_id, None).and_then(|_| {
+        let result = self.claim_chat(chat_id, None).and_then(|exists| {
+            if !exists {
+                return Ok(false); // deleted: a late write does not bring it back
+            }
             self.mutate(|doc| doc.set_chat_last_message(chat_id, &preview, Utc::now()))
                 .map_err(EngineError::from)
         });
@@ -654,7 +680,10 @@ impl WorkspaceHost {
 
     /// Activity bump without a preview (`RegistryDoc::touch_chat_activity`).
     pub fn touch_chat_activity(&self, chat_id: &str) {
-        let result = self.claim_chat(chat_id, None).and_then(|_| {
+        let result = self.claim_chat(chat_id, None).and_then(|exists| {
+            if !exists {
+                return Ok(false); // deleted: a late write does not bring it back
+            }
             self.mutate(|doc| doc.touch_chat_activity(chat_id, Utc::now()))
                 .map_err(EngineError::from)
         });

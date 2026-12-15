@@ -457,14 +457,15 @@ async fn idle_gap_starts_a_new_topic() {
         assert_eq!(rig.bot(&bot.id).chat_id, bot.chat_id, "5 h: not yet");
         rig.tick(now() + 7 * H).await;
         let (old, new) = assert_rolled(&rig, &bot, SegmentReason::Idle);
-        // A close pass picks the closed topic up.
-        wait_for(
-            || {
-                rig.rows(&bot.id)
-                    .iter()
-                    .any(|s| s.id == old && s.summary_state != SummaryState::Pending)
-            },
+        // A close pass picks the closed topic up: the row records the pass
+        // when it starts and keeps it. (This rig's pass ends without
+        // finish_topic, so the row is Running only until the host settles
+        // the pass and then Pending again, its retry 15 min away; waiting to
+        // see it not Pending caught that window or timed out.)
+        support::wait_until(
             "the close pass",
+            || rig.rows(&bot.id).into_iter().find(|s| s.id == old),
+            |row| row.as_ref().is_some_and(|s| s.pass.is_some()),
         )
         .await;
         // The pass ran on the workspace's runtime: a native Claude chat's
@@ -1115,6 +1116,20 @@ async fn close_a_topic(rig: &Rig, bot: &Bot, title: &str, quote: Option<&str>) -
         "the close pass's summary",
     )
     .await;
+    // `finish_topic` writes the topic's row, then names its chat.
+    support::wait_eq(
+        "the closed topic's chat to take its title",
+        || {
+            rig.core
+                .workspace
+                .chat(&chat)
+                .ok()
+                .flatten()
+                .and_then(|c| c.title)
+        },
+        Some(title.to_string()),
+    )
+    .await;
     new
 }
 
@@ -1252,7 +1267,16 @@ async fn a_blocked_goal_in_a_plan_session_needs_the_owner() {
     )
     .await;
     rig.say(&bot.chat_id, "what waits on me?").await;
-    let prompt = rig.seen_in(&bot.chat_id).last().unwrap().prompt.clone();
+    // The owner's own turn: the host may post a plan notice into the bot
+    // chat as a turn of its own before or after it (the fixture's running
+    // plan has no thread yet, so the host starts and settles one).
+    let prompt = rig
+        .seen_in(&bot.chat_id)
+        .into_iter()
+        .rev()
+        .find(|seen| seen.prompt.ends_with("what waits on me?"))
+        .expect("the owner's turn")
+        .prompt;
     assert!(
         prompt.contains("Needs you (1): a plan session's goal is blocked (in \"Import the CSVs\")"),
         "{prompt}"
@@ -1536,16 +1560,15 @@ async fn a_failed_pass_leaves_a_summary_that_landed_meanwhile() {
     };
     // The silent pass ends without finish_topic; a later tick settles it as
     // failed.
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    while !fired.load(std::sync::atomic::Ordering::SeqCst) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the pass never failed: {:?}",
-            row(&rig)
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        rig.tick(now() + 7 * H).await;
-    }
+    support::wait_until_async(
+        "the pass failed",
+        || async {
+            rig.tick(now() + 7 * H).await;
+            (fired.load(std::sync::atomic::Ordering::SeqCst), row(&rig))
+        },
+        |(did_fire, _)| *did_fire,
+    )
+    .await;
     rig.core.bots.set_topic_pass_failed_hook(None);
     let row = row(&rig);
     assert_eq!(row.summary_state, SummaryState::Done, "{row:?}");

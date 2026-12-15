@@ -280,8 +280,9 @@ mod tests {
     #[test]
     fn a_gone_leaders_background_job_is_swept() {
         use std::os::unix::process::CommandExt;
-        let dir = std::env::temp_dir().join(format!("cypher-reap-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        // A fresh directory, removed even when an assertion fails.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
         let pids = dir.join("pids.jsonl");
         let marker = dir.join("bg.pid");
         let started = std::time::SystemTime::now()
@@ -319,7 +320,6 @@ mod tests {
         // SAFETY: probing a pid with signal 0.
         assert_ne!(unsafe { libc::kill(background, 0) }, 0);
         assert_eq!(std::fs::read_to_string(&pids).unwrap(), "");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

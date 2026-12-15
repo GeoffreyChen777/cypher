@@ -48,7 +48,7 @@ async fn drain_until(
     events: &mut Vec<TerminalEvent>,
     predicate: impl Fn(&[TerminalEvent]) -> bool,
 ) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     while !predicate(events) {
         let event = tokio::time::timeout_at(deadline, rx.recv())
             .await
@@ -680,7 +680,7 @@ async fn spaces_sync_stamps_git_presence_and_reacts_to_git_init() {
     core.spaces_sync.reconcile_now().await;
 
     let mut spaces_rx = core.workspace.watch_spaces();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     let space = loop {
         {
             let spaces = spaces_rx.borrow().clone();
@@ -702,7 +702,7 @@ async fn spaces_sync_stamps_git_presence_and_reacts_to_git_init() {
     // `git init` later flips the stamp (watcher and/or explicit recheck).
     git(&folder, &["init", "-b", "main"]).await;
     core.spaces_sync.reconcile_now().await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     let space = loop {
         {
             let spaces = spaces_rx.borrow().clone();
@@ -783,7 +783,7 @@ async fn diff_sync_publishes_and_updates_chat_branch() {
 
     // Initial snapshot lands after the debounce; poll the watch.
     let mut diffs_rx = core.diff_sync.watch_diffs();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     let diff = loop {
         {
             let diffs = diffs_rx.borrow().clone();
@@ -813,7 +813,7 @@ async fn diff_sync_publishes_and_updates_chat_branch() {
     // File watcher path: another edit re-publishes without a manual kick.
     let before = diff.checksum.clone();
     std::fs::write(repo_dir.join("watched.txt"), "fresh untracked\n").expect("new file");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     loop {
         {
             let diffs = diffs_rx.borrow().clone();
@@ -1516,9 +1516,8 @@ async fn rpc_watch_checkout_diffs_streams_the_current_set() {
         .subscribe(methods::WATCH_CHECKOUT_DIFFS, serde_json::Value::Null)
         .await
         .expect("WatchCheckoutDiffs");
-    let first = tokio::time::timeout(Duration::from_secs(5), diffs_stream.recv())
+    let first = support::within("first diffs item", diffs_stream.recv())
         .await
-        .expect("first diffs item")
         .expect("stream alive");
     assert!(first.is_array());
 
@@ -1582,7 +1581,7 @@ async fn rpc_terminals_open_in_the_chat_checkout() {
         )
         .await
         .expect("WriteTerminal");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     let mut transcript = Vec::new();
     loop {
         let item = tokio::time::timeout_at(deadline, stream.recv())
