@@ -53,6 +53,11 @@ pub struct AgyStatus {
     /// Runtime to ask. Clients say so before the first send.
     #[serde(default)]
     pub permission_control: Option<String>,
+    /// The owner explicitly clicked Disconnect (`harness-prefs.json`
+    /// `"antigravity": false`): suppresses auto-connect until they click
+    /// Connect again.
+    #[serde(default)]
+    pub auto_connect_disabled: bool,
 }
 
 /// The precondition the agy driver enforces before it starts agy
@@ -110,12 +115,16 @@ async fn status(rpc: &EngineRpc) -> AgyStatus {
         }
         Err(_) => None,
     };
-    let plugin = detect::home_dir().map(|home| {
-        detect::plugin_status(
-            &home,
-            harness.as_ref().and_then(|h| h.plugin_bundle()).as_deref(),
-        )
-    });
+    let plugin = harness
+        .as_ref()
+        .and_then(|h| h.plugins_home())
+        .or_else(detect::home_dir)
+        .map(|home| {
+            detect::plugin_status(
+                &home,
+                harness.as_ref().and_then(|h| h.plugin_bundle()).as_deref(),
+            )
+        });
     AgyStatus {
         enabled: registry.agy_enabled(),
         runtime_ready: harness.as_ref().is_some_and(|h| h.driver_present()),
@@ -139,6 +148,7 @@ async fn status(rpc: &EngineRpc) -> AgyStatus {
             .map(|p| vec![p.display().to_string(), "acp".into(), "--login".into()]),
         error: None,
         permission_control: control,
+        auto_connect_disabled: registry.agy_explicitly_disabled(),
     }
 }
 
@@ -169,10 +179,15 @@ pub(super) async fn get_status(rpc: &EngineRpc, params: Value) -> Result<RpcRepl
     if p.probe
         && out.runtime_ready
         && out.installed
-        && let Some(harness) = rpc.registry.agy()
+        && let Some(outcome) = rpc.registry.probe_and_auto_connect_agy(false).await
     {
-        let cwd = std::env::temp_dir().display().to_string();
-        apply(&mut out, harness.list_models(&cwd).await);
+        // Re-read status after the probe so auto-connect's plugin install and
+        // enabled flip are reflected in this very response.
+        out = status(rpc).await;
+        apply(&mut out, outcome.reply);
+        if out.error.is_none() {
+            out.error = outcome.plugin_error;
+        }
     }
     RpcReply::value(&out)
 }
@@ -331,6 +346,7 @@ mod tests {
             "signInCommand",
             "error",
             "permissionControl",
+            "autoConnectDisabled",
         ] {
             assert!(wire.get(key).is_some(), "{key}");
         }

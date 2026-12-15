@@ -98,8 +98,11 @@ struct ProvidersSettingsView: View {
         // The Pi providers and Antigravity are asked for at once; either can
         // answer without the other.
         async let rows = providerRows(deviceId: deviceId)
+        var shouldProbe = false
         do {
-            status = try await model.antigravityStatus(deviceId: deviceId, probe: probe)
+            let loaded = try await model.antigravityStatus(deviceId: deviceId, probe: probe)
+            status = loaded
+            shouldProbe = !probe && loaded.shouldAutoProbe
         } catch {
             if !probe { status = nil }
             self.error = "Couldn't reach this device's Antigravity: \(error.localizedDescription)"
@@ -109,6 +112,19 @@ struct ProvidersSettingsView: View {
         case .failure(let failure):
             if !probe { providers = nil }
             providersError = "Couldn't read this device's providers: \(failure.localizedDescription)"
+        }
+        if shouldProbe {
+            await probeAntigravity(deviceId: deviceId)
+        }
+    }
+
+    private func probeAntigravity(deviceId: String) async {
+        checking = true
+        defer { checking = false }
+        if let probed = try? await model.antigravityStatus(deviceId: deviceId, probe: true),
+            self.deviceId == deviceId
+        {
+            status = probed
         }
     }
 

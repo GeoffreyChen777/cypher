@@ -129,6 +129,9 @@ pub struct AgyHarness {
     engine_socket: Option<String>,
     /// Test seam / override: the agy binary (else [`detect::find_agy`]).
     agy_override: Option<PathBuf>,
+    /// Test seam / override: home dir whose `.gemini/config/plugins/` holds
+    /// Cypher's Antigravity plugin (else `$HOME`).
+    plugins_home: Option<PathBuf>,
     interrupt_grace: Duration,
     kill_grace: Duration,
     close_grace: Duration,
@@ -150,6 +153,7 @@ impl AgyHarness {
             support_dir: None,
             engine_socket: None,
             agy_override: None,
+            plugins_home: None,
             interrupt_grace: Duration::from_secs(6),
             kill_grace: Duration::from_secs(3),
             close_grace: Duration::from_secs(3),
@@ -185,6 +189,18 @@ impl AgyHarness {
     pub fn with_agy(mut self, agy: Option<PathBuf>) -> Self {
         self.agy_override = agy;
         self
+    }
+
+    /// Use this home directory for plugin detection instead of `$HOME`.
+    pub fn with_plugins_home(mut self, home: Option<PathBuf>) -> Self {
+        self.plugins_home = home;
+        self
+    }
+
+    /// The home directory whose `.gemini/config/plugins/` holds Cypher's
+    /// Antigravity plugin (override in tests, else `$HOME`).
+    pub fn plugins_home(&self) -> Option<PathBuf> {
+        self.plugins_home.clone().or_else(detect::home_dir)
     }
 
     /// Test seam: spawn `program args…` instead of `node <driver>`.
@@ -259,6 +275,14 @@ impl AgyHarness {
     /// Drop the cached model list (sign-in, sign-out, enablement).
     pub fn forget_models(&self) {
         *crate::lock(&self.catalogue) = None;
+    }
+
+    /// Cache models parsed from a `listModels` probe frame so an immediately
+    /// following `Harness::models()` call reuses them without a second spawn.
+    pub fn cache_models_from_frame(&self, frame: &serde_json::Value) -> Vec<Model> {
+        let models = models_from_frame(frame);
+        *crate::lock(&self.catalogue) = Some(models.clone());
+        models
     }
 
     /// Test seam: the `start` frame a run would write.

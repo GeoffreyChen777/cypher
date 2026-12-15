@@ -1002,10 +1002,13 @@ mod tests {
     }
 
     /// A host with Antigravity installed: its status follows the RPCs the
-    /// dialog sends; a probe finds the owner signed in.
+    /// dialog sends; a probe finds the owner signed in (and auto-connects
+    /// unless explicitly disconnected).
     #[derive(Default)]
     struct AgyFixture {
+        device_id: &'static str,
         state: std::sync::Mutex<(bool, &'static str, Option<bool>)>,
+        auto_connect_disabled: std::sync::Mutex<bool>,
         /// The host's `permissionControl`; `None` reads as `on`.
         control: std::sync::Mutex<Option<&'static str>>,
         requests: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
@@ -1014,6 +1017,7 @@ mod tests {
     impl AgyFixture {
         fn status(&self) -> serde_json::Value {
             let (enabled, plugin, signed_in) = *self.state.lock().unwrap();
+            let auto_connect_disabled = *self.auto_connect_disabled.lock().unwrap();
             let control = self.control.lock().unwrap().unwrap_or("on");
             serde_json::json!({
                 "enabled": enabled, "runtimeReady": true, "installed": true,
@@ -1022,7 +1026,8 @@ mod tests {
                 "signedIn": signed_in,
                 "tier": signed_in.filter(|s| *s).map(|_| "Google AI Ultra"),
                 "signInCommand": ["/opt/homebrew/bin/agy", "acp", "--login"],
-                "error": null, "permissionControl": control
+                "error": null, "permissionControl": control,
+                "autoConnectDisabled": auto_connect_disabled
             })
         }
     }
@@ -1040,7 +1045,8 @@ mod tests {
                 .push((method.into(), params.clone()));
             let value = match method {
                 methods::ENGINE_INFO => serde_json::json!({
-                    "deviceId": "agy-test", "workspaceScope": "local"
+                    "deviceId": if self.device_id.is_empty() { "agy-test" } else { self.device_id },
+                    "workspaceScope": "local"
                 }),
                 methods::ENGINE_READY => serde_json::json!({}),
                 methods::LIST_PI_PROVIDERS => serde_json::json!({"providers": [{
@@ -1050,12 +1056,20 @@ mod tests {
                 }]}),
                 methods::GET_ANTIGRAVITY_STATUS => {
                     if params["probe"] == true {
-                        self.state.lock().unwrap().2 = Some(true);
+                        let disabled = *self.auto_connect_disabled.lock().unwrap();
+                        let mut st = self.state.lock().unwrap();
+                        st.2 = Some(true);
+                        if !disabled {
+                            st.0 = true;
+                            st.1 = "connected";
+                        }
                     }
                     self.status()
                 }
                 methods::SET_ANTIGRAVITY_ENABLED => {
-                    self.state.lock().unwrap().0 = params["enabled"] == true;
+                    let on = params["enabled"] == true;
+                    self.state.lock().unwrap().0 = on;
+                    *self.auto_connect_disabled.lock().unwrap() = !on;
                     self.status()
                 }
                 methods::CONNECT_ANTIGRAVITY => {
@@ -1086,6 +1100,7 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let fixture = Arc::new(AgyFixture::default());
         *fixture.state.lock().unwrap() = (false, "missing", None);
+        *fixture.auto_connect_disabled.lock().unwrap() = true;
         std::fs::write(data.path().join("device-id"), "agy-test").unwrap();
         let port = cypher_env::ipc_socket(data.path()).unwrap();
         let listener = runtime
@@ -1139,6 +1154,12 @@ mod tests {
         assert_eq!(antigravity::row_status(&off).1, "Not connected");
         assert_eq!(antigravity::row_detail(&off), "Antigravity app");
         assert!(visual.debug_bounds("provider-agy-dialog").is_none());
+        // Regression guard: opening Providers with a non-null `signInCommand`
+        // must never trigger sign-in or open Terminal.
+        cx.update(|cx| {
+            assert!(!agy.read(cx).waiting_sign_in());
+            assert_eq!(agy.read(cx).sign_in_hint(), None);
+        });
 
         let manage = visual.debug_bounds("provider-agy-manage").unwrap();
         visual.simulate_click(manage.center(), Default::default());
@@ -1167,6 +1188,10 @@ mod tests {
             antigravity::row_detail(&on),
             "Antigravity \u{b7} Google AI Ultra"
         );
+        cx.update(|cx| {
+            assert!(!agy.read(cx).waiting_sign_in());
+            assert_eq!(agy.read(cx).sign_in_hint(), None);
+        });
         redraw(&mut visual);
         assert!(visual.debug_bounds("agy-sign-out").is_some());
         assert!(
@@ -1210,6 +1235,79 @@ mod tests {
                 "SetAntigravityEnabled false",
             ]
         );
+        cx.update(|cx| {
+            assert!(!agy.read(cx).waiting_sign_in());
+            assert_eq!(agy.read(cx).sign_in_hint(), None);
+        });
+    }
+
+    /// An untouched host (never explicitly disconnected) whose local agy CLI
+    /// is signed in auto-probes and connects as soon as Providers opens,
+    /// without clicking Connect or opening Terminal.
+    #[gpui::test]
+    fn the_antigravity_row_auto_connects_when_cli_is_signed_in(cx: &mut gpui::TestAppContext) {
+        use crate::settings::setup::tests::pump_until;
+        use gpui::AppContext as _;
+        use std::sync::Arc;
+
+        cx.background_executor.allow_parking();
+        let data = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fixture = Arc::new(AgyFixture {
+            device_id: "agy-auto-test",
+            ..Default::default()
+        });
+        *fixture.state.lock().unwrap() = (false, "missing", None);
+        *fixture.auto_connect_disabled.lock().unwrap() = false;
+        std::fs::write(data.path().join("device-id"), "agy-auto-test").unwrap();
+        let port = cypher_env::ipc_socket(data.path()).unwrap();
+        let listener = runtime
+            .block_on(cypher_rpc::LocalListener::bind(&port))
+            .unwrap();
+        runtime.spawn(listener.serve(fixture.clone()));
+        let state = cx.update(|cx| {
+            gpui_tokio::init(cx);
+            cx.set_global(Theme::for_appearance(crate::kit::theme::Appearance::Dark));
+            let state = cx.new(|_| AppState::new());
+            AppState::bootstrap(
+                state.clone(),
+                data.path().join("preferences"),
+                crate::state::EngineBootConfig {
+                    data_dir: data.path().into(),
+                    ipc_socket: port.clone(),
+                    edge_url: "http://127.0.0.1:1".into(),
+                    edge_token: None,
+                    org_id: None,
+                    workos_client_id: None,
+                    default_harness: cypher_proto::HarnessId::Mock,
+                },
+                cx,
+            );
+            state
+        });
+        pump_until(cx, || cx.update(|cx| state.read(cx).engine().is_some()));
+        let target = cx.update(|cx| cx.new(|cx| DeviceTarget::new(state.clone(), cx)));
+        pump_until(cx, || cx.update(|cx| target.read(cx).can_write(cx)));
+        let window = cx.open_window(gpui::size(px(1000.0), px(900.0)), |_, cx| {
+            ProvidersPage::new(state, target.clone(), ProviderIntent::List, cx)
+        });
+        let page = window.root(cx).unwrap();
+        let agy = cx.update(|cx| page.read(cx).antigravity.clone());
+        let status = |cx: &gpui::TestAppContext| cx.update(|cx| agy.read(cx).status().cloned());
+        pump_until(cx, || {
+            status(cx)
+                .is_some_and(|s| s.enabled && s.plugin == "connected" && s.signed_in == Some(true))
+        });
+        let on = status(cx).unwrap();
+        assert_eq!(antigravity::row_status(&on), ("connected", "Signed in"));
+        assert_eq!(
+            antigravity::row_detail(&on),
+            "Antigravity \u{b7} Google AI Ultra"
+        );
+        cx.update(|cx| {
+            assert!(!agy.read(cx).waiting_sign_in());
+            assert_eq!(agy.read(cx).sign_in_hint(), None);
+        });
     }
 
     /// Every row the page shows reads as the shared vector says, and the

@@ -54,6 +54,10 @@ pub struct AgyStatus {
     /// all (the host's permission control); `None` from an older host.
     #[serde(default)]
     pub permission_control: Option<String>,
+    /// The owner explicitly clicked Disconnect: suppresses auto-connect until
+    /// they click Connect again.
+    #[serde(default)]
+    pub auto_connect_disabled: bool,
 }
 
 /// Why this device's Antigravity chats can't start yet, said before the
@@ -291,6 +295,43 @@ fn answer_status(value: &serde_json::Value) -> &serde_json::Value {
     value.get("status").unwrap_or(value)
 }
 
+/// The terminal sign-in command to launch from an RPC reply: ONLY an explicit
+/// `AgyAction::SignIn` (`AntigravitySignIn`) `{signInCommand, status}` wrapper
+/// may open Terminal. Every other RPC returns `AgyStatus` directly, whose own
+/// top-level `signInCommand` is passive metadata and must never open Terminal.
+fn sign_in_command_for(
+    action: Option<AgyAction>,
+    value: &serde_json::Value,
+) -> Option<Vec<String>> {
+    if action != Some(AgyAction::SignIn) || value.get("status").is_none() {
+        return None;
+    }
+    value
+        .get("signInCommand")
+        .and_then(|c| serde_json::from_value::<Vec<String>>(c.clone()).ok())
+}
+
+/// Whether `AntigravityControl` should follow a status load/Connect with a
+/// live sign-in probe (`GetAntigravityStatus { probe: true }`). Runs both
+/// when Antigravity is already on and when the host is untouched (not
+/// explicitly disconnected), so a locally signed-in `agy` CLI is detected
+/// and connected automatically.
+pub fn should_auto_probe(
+    status: &AgyStatus,
+    load: bool,
+    enabling: bool,
+    auto_probed: bool,
+) -> bool {
+    let already = auto_probed && !enabling;
+    (load || enabling)
+        && !already
+        && status.installed
+        && status.supported
+        && status.runtime_ready
+        && status.signed_in.is_none()
+        && (status.enabled || !status.auto_connect_disabled)
+}
+
 pub struct AntigravityControl {
     state: Entity<AppState>,
     target: Entity<DeviceTarget>,
@@ -352,6 +393,16 @@ impl AntigravityControl {
         self.status.ready()
     }
 
+    #[cfg(test)]
+    pub(crate) fn waiting_sign_in(&self) -> bool {
+        self.waiting_sign_in
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sign_in_hint(&self) -> Option<&str> {
+        self.sign_in_hint.as_deref()
+    }
+
     /// Read the status again (no probe).
     pub fn load(&mut self, cx: &mut Context<Self>) {
         self.run(None, cx);
@@ -405,11 +456,10 @@ impl AntigravityControl {
                     return;
                 }
                 page.busy = None;
-                let command = result.as_ref().ok().and_then(|value| {
-                    value
-                        .get("signInCommand")
-                        .and_then(|c| serde_json::from_value::<Vec<String>>(c.clone()).ok())
-                });
+                let command = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|value| sign_in_command_for(action, value));
                 let status = result.map(|value| {
                     serde_json::from_value::<AgyStatus>(answer_status(&value).clone())
                 });
@@ -446,13 +496,14 @@ impl AntigravityControl {
         cx: &mut Context<Self>,
     ) {
         let changed = !matches!(&self.status, Loadable::Ready(old) if old == &status);
-        // The sign-in state is only known from a probe: run it once when
-        // the page first finds Antigravity on.
-        let probe = (load || enabling)
-            && !self.auto_probed
-            && status.enabled
-            && status.installed
-            && status.signed_in.is_none();
+        if status.signed_in == Some(true) && self.waiting_sign_in {
+            self.waiting_sign_in = false;
+            self.sign_in_hint = None;
+        }
+        // The sign-in state is only known from a probe: run it once when the
+        // page finds an installed, supported agy (either already on or
+        // untouched so a signed-in local CLI connects automatically).
+        let probe = should_auto_probe(&status, load, enabling, self.auto_probed);
         let status = {
             let mut last = LAST_ACCOUNT.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(signed_in) = status.signed_in {
@@ -566,6 +617,7 @@ fn placeholder() -> AgyStatus {
         sign_in_command: None,
         error: None,
         permission_control: None,
+        auto_connect_disabled: false,
     }
 }
 
@@ -878,6 +930,91 @@ mod tests {
         assert_eq!(answer_status(&answer)["enabled"], true);
         let plain = serde_json::json!({"enabled": false});
         assert_eq!(answer_status(&plain)["enabled"], false);
+    }
+
+    /// Regression test: `GetAntigravityStatus` (and Connect/Disconnect/Check/
+    /// SignOut) always carry `AgyStatus.signInCommand` at top level. Only an
+    /// explicit `AgyAction::SignIn` wrapped `{signInCommand, status}` reply
+    /// may launch Terminal.
+    #[test]
+    fn sign_in_command_only_fires_on_sign_in_action() {
+        let bare_status = serde_json::json!({
+            "enabled": true,
+            "installed": true,
+            "signInCommand": ["/opt/homebrew/bin/agy", "acp", "--login"],
+        });
+        for action in [
+            None,
+            Some(AgyAction::Check),
+            Some(AgyAction::Connect),
+            Some(AgyAction::Disconnect),
+            Some(AgyAction::SignOut),
+            Some(AgyAction::SignIn),
+        ] {
+            assert_eq!(
+                sign_in_command_for(action, &bare_status),
+                None,
+                "bare AgyStatus must never launch Terminal for {action:?}"
+            );
+        }
+        let wrapped = serde_json::json!({
+            "signInCommand": ["/opt/homebrew/bin/agy", "acp", "--login"],
+            "status": bare_status,
+        });
+        for action in [
+            None,
+            Some(AgyAction::Check),
+            Some(AgyAction::Connect),
+            Some(AgyAction::Disconnect),
+            Some(AgyAction::SignOut),
+        ] {
+            assert_eq!(sign_in_command_for(action, &wrapped), None);
+        }
+        assert_eq!(
+            sign_in_command_for(Some(AgyAction::SignIn), &wrapped),
+            Some(vec![
+                "/opt/homebrew/bin/agy".into(),
+                "acp".into(),
+                "--login".into()
+            ])
+        );
+        // ACP authenticate path returns `{status}` with no signInCommand.
+        let acp_only = serde_json::json!({ "status": bare_status });
+        assert_eq!(
+            sign_in_command_for(Some(AgyAction::SignIn), &acp_only),
+            None
+        );
+    }
+
+    #[test]
+    fn auto_probe_runs_for_untouched_hosts_and_skips_disconnected() {
+        let untouched = status(serde_json::json!({
+            "enabled": false,
+            "autoConnectDisabled": false,
+        }));
+        assert!(should_auto_probe(&untouched, true, false, false));
+        assert!(!should_auto_probe(&untouched, true, false, true));
+
+        let disconnected = status(serde_json::json!({
+            "enabled": false,
+            "autoConnectDisabled": true,
+        }));
+        assert!(!should_auto_probe(&disconnected, true, false, false));
+        // Clicking Connect re-enables and probes even if an earlier load probed.
+        let enabled = status(serde_json::json!({ "enabled": true }));
+        assert!(should_auto_probe(&enabled, false, true, true));
+
+        let unsupported = status(serde_json::json!({
+            "enabled": false,
+            "supported": false,
+        }));
+        assert!(!should_auto_probe(&unsupported, true, false, false));
+
+        let old_rt = status(serde_json::json!({
+            "enabled": false,
+            "runtimeReady": false,
+        }));
+        assert!(!should_auto_probe(&old_rt, true, false, false));
     }
 
     /// protocol/vectors/agy-status-lines-v1.json: the rows read the same on
