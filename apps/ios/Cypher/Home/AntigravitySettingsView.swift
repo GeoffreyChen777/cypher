@@ -25,6 +25,17 @@ struct AntigravityStatus: Decodable, Equatable, Sendable {
     var error: String? = nil
     /// `on` | `off` | `unavailable`; nil from an older host.
     var permissionControl: String? = nil
+    /// The owner explicitly clicked Disconnect on the desktop: suppresses
+    /// auto-connect until they click Connect again.
+    var autoConnectDisabled: Bool? = nil
+
+    /// antigravity.rs `should_auto_probe`: whether Providers should follow a
+    /// status load with a live probe (detecting and auto-connecting a signed-in
+    /// local CLI unless the owner explicitly disconnected).
+    var shouldAutoProbe: Bool {
+        installed && supported == true && runtimeReady != false && signedIn == nil
+            && (enabled || autoConnectDisabled != true)
+    }
 
     /// antigravity.rs `install_line`.
     var installLine: String {

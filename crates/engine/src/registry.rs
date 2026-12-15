@@ -100,12 +100,22 @@ struct HarnessPrefsFile {
     /// (A `claudeNative` key that Settings → Agents' "Run Claude models
     /// natively" wrote before phase 4b is ignored.)
     enabled: Option<Vec<HarnessId>>,
-    /// Settings → Providers → Antigravity (beta): off unless the owner
-    /// connected it, Connect turning it on (docs/design/antigravity.md).
+    /// Settings → Providers → Antigravity (beta): `None` until either auto-
+    /// connected (when the local agy CLI is already signed in) or explicitly
+    /// turned off (`Some(false)` via Disconnect). Persisting `Some(false)`
+    /// ensures Cypher respects Disconnect instead of reconnecting on its own.
     /// Kept apart from `enabled`, whose ids a shipped client decodes
     /// strictly.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    antigravity: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    antigravity: Option<bool>,
+}
+
+/// Outcome of [`HarnessRegistry::probe_and_auto_connect_agy`].
+pub struct AgyProbeOutcome {
+    pub reply: Result<cypher_harness::agy::probe::ProbeReply, HarnessError>,
+    /// Set when the CLI was signed in and auto-connect tried to install or
+    /// update Cypher's agy plugin, and `agy plugin install` failed.
+    pub plugin_error: Option<String>,
 }
 
 /// What an Antigravity run says while the setting is off.
@@ -214,6 +224,13 @@ pub struct HarnessRegistry {
     /// The Antigravity harness, when this host has a Runtime: its slot's
     /// instance, kept typed for Settings (status, sign-in, plugin).
     agy: Mutex<Option<Arc<cypher_harness::agy::AgyHarness>>>,
+    /// Serializes Antigravity probes and auto-connect plugin installs so
+    /// concurrent `ListModels` and `GetAntigravityStatus` calls never race
+    /// `agy plugin install` or double-spawn probes.
+    agy_connect_lock: tokio::sync::Mutex<()>,
+    /// Last time a passive auto-connect probe saw agy signed out or failed,
+    /// so repeated picker opens don't spam-spawn agy while signed out.
+    agy_last_miss: Mutex<Option<std::time::Instant>>,
     /// The background model service of helper completions (progress
     /// readings, titles, summaries); `None` without a Runtime.
     model_service: Mutex<Option<crate::session::model_service::ModelService>>,
@@ -245,6 +262,8 @@ impl HarnessRegistry {
             prefs: Mutex::new(HarnessPrefsFile::default()),
             prefs_path: Mutex::new(None),
             agy: Mutex::new(None),
+            agy_connect_lock: tokio::sync::Mutex::new(()),
+            agy_last_miss: Mutex::new(None),
             model_service: Mutex::new(None),
             model_labels: Mutex::new(HashMap::new()),
         }
@@ -304,12 +323,35 @@ impl HarnessRegistry {
 
     /// Settings → Providers → Antigravity (beta): on while connected.
     pub fn agy_enabled(&self) -> bool {
-        self.prefs().antigravity
+        self.prefs().antigravity == Some(true)
+    }
+
+    /// Whether the owner explicitly clicked Disconnect (`"antigravity": false`
+    /// in `harness-prefs.json`). Suppresses auto-connect until they Connect.
+    pub fn agy_explicitly_disabled(&self) -> bool {
+        self.prefs().antigravity == Some(false)
+    }
+
+    /// Whether Cypher may automatically connect Antigravity when the local
+    /// `agy` CLI is signed in: true unless the owner explicitly disconnected.
+    pub fn agy_auto_connect_allowed(&self) -> bool {
+        !self.agy_explicitly_disabled()
     }
 
     /// Turn Antigravity on or off and persist. Turning it on needs the
     /// driver in the Runtime and the owner's agy.
     pub fn set_agy_enabled(&self, on: bool) -> Result<(), String> {
+        self.validate_agy_enable(on)?;
+        if let Some(agy) = self.agy() {
+            agy.forget_models();
+        }
+        *lock(&self.agy_last_miss) = None;
+        self.prefs().antigravity = Some(on);
+        self.persist_prefs();
+        Ok(())
+    }
+
+    fn validate_agy_enable(&self, on: bool) -> Result<(), String> {
         if on {
             let Some(agy) = self.agy() else {
                 return Err(cypher_harness::agy::NEEDS_RUNTIME_UPDATE.into());
@@ -321,12 +363,117 @@ impl HarnessRegistry {
                 return Err(cypher_harness::agy::AGY_NOT_INSTALLED.into());
             }
         }
-        if let Some(agy) = self.agy() {
-            agy.forget_models();
-        }
-        self.prefs().antigravity = on;
+        Ok(())
+    }
+
+    /// Enable Antigravity after auto-connect without dropping the freshly
+    /// cached model list from the probe that just succeeded.
+    fn enable_agy_keeping_cache(&self) -> Result<(), String> {
+        self.validate_agy_enable(true)?;
+        *lock(&self.agy_last_miss) = None;
+        self.prefs().antigravity = Some(true);
         self.persist_prefs();
         Ok(())
+    }
+
+    /// Whether Cypher's agy plugin needs installing or updating for `harness`.
+    fn agy_plugin_needs_connect(harness: &cypher_harness::agy::AgyHarness) -> bool {
+        harness.plugins_home().as_deref().is_some_and(|home| {
+            cypher_harness::agy::detect::plugin_status(home, harness.plugin_bundle().as_deref())
+                .state
+                != "connected"
+        })
+    }
+
+    /// Probe the local `agy` CLI over ACP (`listModels`, no prompt, no quota,
+    /// never reading tokens) and, when the CLI is signed in and the owner has
+    /// not explicitly disconnected, automatically install/update Cypher's
+    /// gate plugin and enable Antigravity.
+    ///
+    /// When `passive` is true (called from `ListModels`), returns `None`
+    /// without spawning if auto-connect is suppressed, already connected with
+    /// an up-to-date plugin, within the 30s signed-out cooldown, or if `agy`
+    /// is missing/unsupported. When `passive` is false (explicit Settings
+    /// probe), always probes live and still auto-connects when allowed.
+    pub async fn probe_and_auto_connect_agy(&self, passive: bool) -> Option<AgyProbeOutcome> {
+        const COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
+        let _guard = self.agy_connect_lock.lock().await;
+        let harness = self.agy()?;
+        if !harness.driver_present() {
+            return None;
+        }
+        let agy_path = harness.agy_path()?;
+        if passive {
+            if !self.agy_auto_connect_allowed() {
+                return None;
+            }
+            if self.agy_enabled() && !Self::agy_plugin_needs_connect(&harness) {
+                return None;
+            }
+            if lock(&self.agy_last_miss).is_some_and(|at| at.elapsed() < COOLDOWN) {
+                return None;
+            }
+        }
+        let version = cypher_harness::agy::detect::agy_version(&agy_path).await;
+        let supported = version.as_deref().is_some_and(|v| {
+            cypher_harness::agy::detect::version_at_least(
+                v,
+                cypher_harness::agy::detect::MIN_AGY_VERSION,
+            )
+        });
+        if passive && !supported {
+            return None;
+        }
+        let cwd = std::env::temp_dir().display().to_string();
+        let reply = harness.list_models(&cwd).await;
+        let mut plugin_error = None;
+        match &reply {
+            Ok(cypher_harness::agy::probe::ProbeReply::Models(frame)) => {
+                *lock(&self.agy_last_miss) = None;
+                harness.cache_models_from_frame(frame);
+                if self.agy_auto_connect_allowed() && supported {
+                    let mut plugin_ok = true;
+                    if Self::agy_plugin_needs_connect(&harness) {
+                        match harness.plugin_bundle() {
+                            Some(bundle) => {
+                                if let Err(err) =
+                                    cypher_harness::agy::detect::connect_plugin(&agy_path, &bundle)
+                                        .await
+                                {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "Antigravity auto-connect plugin install failed"
+                                    );
+                                    plugin_error = Some(err);
+                                    plugin_ok = false;
+                                }
+                            }
+                            None => {
+                                plugin_ok = false;
+                            }
+                        }
+                    }
+                    if plugin_ok && !self.agy_enabled() {
+                        if let Err(err) = self.enable_agy_keeping_cache() {
+                            tracing::warn!(error = %err, "Antigravity auto-connect enable failed");
+                        } else {
+                            tracing::info!("Antigravity auto-connected (local CLI signed in)");
+                        }
+                    }
+                }
+            }
+            Ok(cypher_harness::agy::probe::ProbeReply::Auth {
+                signed_in: false, ..
+            })
+            | Err(_) => {
+                *lock(&self.agy_last_miss) = Some(std::time::Instant::now());
+            }
+            Ok(_) => {}
+        }
+        Some(AgyProbeOutcome {
+            reply,
+            plugin_error,
+        })
     }
 
     fn slots(&self) -> MutexGuard<'_, HashMap<HarnessId, Slot>> {
@@ -568,6 +715,9 @@ impl HarnessRegistry {
         &self,
         id: HarnessId,
     ) -> Result<Vec<cypher_proto::Model>, HarnessError> {
+        if id == HarnessId::Antigravity && self.agy().is_some() {
+            let _ = self.probe_and_auto_connect_agy(true).await;
+        }
         let harness = self.resolve(id)?;
         if id != HarnessId::Pi {
             return harness.models().await;
@@ -1619,7 +1769,10 @@ mod agy_tests {
         let again = HarnessRegistry::new();
         again.load_prefs(dir.path());
         assert!(!again.agy_enabled());
-        // A prefs file of an older engine (no key) reads as off.
+        assert!(again.agy_explicitly_disabled());
+        assert!(!again.agy_auto_connect_allowed());
+        // A prefs file of an older engine (no key) reads as off, and remains
+        // eligible for auto-connect.
         std::fs::write(
             dir.path().join("harness-prefs.json"),
             r#"{"enabled":["pi"]}"#,
@@ -1628,6 +1781,240 @@ mod agy_tests {
         let old = HarnessRegistry::new();
         old.load_prefs(dir.path());
         assert!(!old.agy_enabled());
+        assert!(!old.agy_explicitly_disabled());
+        assert!(old.agy_auto_connect_allowed());
+    }
+
+    #[cfg(unix)]
+    fn fake_agy_script(dir: &Path, version: &str, home: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join("fake-agy.sh");
+        let target = cypher_harness::agy::detect::installed_plugin_dir(home);
+        let script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then echo \"{version}\"; exit 0; fi\n\
+             if [ \"$1\" = \"plugin\" ] && [ \"$2\" = \"install\" ]; then\n\
+               mkdir -p \"{target}\"\n\
+               cp \"$3/plugin.json\" \"{target}/plugin.json\"\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+            target = target.display()
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    fn fake_driver_script(dir: &Path, reply_json: &str, count_file: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join("fake-driver.sh");
+        let script = format!(
+            "#!/bin/sh\n\
+             echo x >> \"{count}\"\n\
+             printf '{{\"type\":\"ready\",\"wire\":{{\"major\":1,\"minor\":1}},\"driver\":\"0.1.0-fake\",\"runtime\":\"agy\",\"agy\":\"1.5.25\",\"acp\":1}}\\n'\n\
+             IFS= read -r _line\n\
+             printf '%s\\n' '{reply}'\n\
+             exit 0\n",
+            count = count_file.display(),
+            reply = reply_json
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    fn auto_connect_rig(
+        dir: &Path,
+        agy_version: &str,
+        reply_json: &str,
+        bundle_version: &str,
+    ) -> (Arc<cypher_harness::agy::AgyHarness>, PathBuf, PathBuf) {
+        let runtime = dir.join("rt");
+        let home = dir.join("home");
+        std::fs::create_dir_all(runtime.join("agy-driver")).unwrap();
+        std::fs::create_dir_all(runtime.join("agy-plugin")).unwrap();
+        std::fs::write(runtime.join("agy-driver/main.mjs"), "").unwrap();
+        std::fs::write(
+            runtime.join("agy-plugin/plugin.json"),
+            format!(r#"{{"name":"cypher-antigravity","version":"{bundle_version}"}}"#),
+        )
+        .unwrap();
+        let agy = fake_agy_script(dir, agy_version, &home);
+        let count_file = dir.join("probe-count");
+        let driver = fake_driver_script(dir, reply_json, &count_file);
+        let harness = Arc::new(
+            cypher_harness::agy::AgyHarness::new(dir.join("state"))
+                .with_runtime(runtime, dir.join("agent"))
+                .with_agy(Some(agy))
+                .with_plugins_home(Some(home.clone()))
+                .with_command(driver, Vec::new()),
+        );
+        (harness, home, count_file)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn signed_in_local_cli_auto_connects_and_caches_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let reply = r#"{"type":"agyModels","models":[{"id":"gemini-4-neon","name":"Gemini 4 Neon","levels":["high"]}],"tier":{"name":"Google AI Ultra","id":"ultra"}}"#;
+        let (harness, home, count_file) = auto_connect_rig(dir.path(), "1.5.25", reply, "1.0.2");
+        let registry = HarnessRegistry::new();
+        registry.load_prefs(dir.path());
+        registry.register_agy(harness);
+
+        assert!(!registry.agy_enabled());
+        assert!(registry.agy_auto_connect_allowed());
+
+        let models = registry
+            .list_models(HarnessId::Antigravity)
+            .await
+            .expect("signed-in CLI auto-connects");
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "gemini-4-neon");
+        assert!(registry.agy_enabled());
+        assert_eq!(
+            cypher_harness::agy::detect::plugin_status(
+                &home,
+                Some(&dir.path().join("rt/agy-plugin"))
+            )
+            .state,
+            "connected"
+        );
+        // Probed once; a second list_models serves from cache without respawning.
+        let again = registry.list_models(HarnessId::Antigravity).await.unwrap();
+        assert_eq!(again.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&count_file)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        // Persisted across restart.
+        let reloaded = HarnessRegistry::new();
+        reloaded.load_prefs(dir.path());
+        assert!(reloaded.agy_enabled());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn signed_out_local_cli_stays_off_without_installing_plugin() {
+        let dir = tempfile::tempdir().unwrap();
+        let reply = r#"{"type":"auth","state":"signedOut","methods":["oauth-personal"]}"#;
+        let (harness, home, count_file) = auto_connect_rig(dir.path(), "1.5.25", reply, "1.0.2");
+        let registry = HarnessRegistry::new();
+        registry.load_prefs(dir.path());
+        registry.register_agy(harness);
+
+        let Err(HarnessError::Unsupported(msg)) =
+            registry.list_models(HarnessId::Antigravity).await
+        else {
+            panic!("signed-out CLI must not connect");
+        };
+        assert_eq!(msg, AGY_OFF);
+        assert!(!registry.agy_enabled());
+        // Still eligible for auto-connect once the user signs in later.
+        assert!(registry.agy_auto_connect_allowed());
+        assert_eq!(
+            cypher_harness::agy::detect::plugin_status(
+                &home,
+                Some(&dir.path().join("rt/agy-plugin"))
+            )
+            .state,
+            "missing"
+        );
+        // Second immediate list_models hits the signed-out cooldown (no spam).
+        let _ = registry.list_models(HarnessId::Antigravity).await;
+        assert_eq!(
+            std::fs::read_to_string(&count_file)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn explicit_disconnect_suppresses_auto_connect() {
+        let dir = tempfile::tempdir().unwrap();
+        let reply = r#"{"type":"agyModels","models":[{"id":"gemini-4-neon","name":"Gemini 4 Neon","levels":["high"]}]}"#;
+        let (harness, home, count_file) = auto_connect_rig(dir.path(), "1.5.25", reply, "1.0.2");
+        let registry = HarnessRegistry::new();
+        registry.load_prefs(dir.path());
+        registry.register_agy(harness);
+
+        registry.set_agy_enabled(false).unwrap();
+        assert!(registry.agy_explicitly_disabled());
+        let Err(HarnessError::Unsupported(msg)) =
+            registry.list_models(HarnessId::Antigravity).await
+        else {
+            panic!("explicitly disconnected host must stay off");
+        };
+        assert_eq!(msg, AGY_OFF);
+        assert!(
+            !count_file.exists(),
+            "must not spawn probe when disconnected"
+        );
+        assert_eq!(
+            cypher_harness::agy::detect::plugin_status(
+                &home,
+                Some(&dir.path().join("rt/agy-plugin"))
+            )
+            .state,
+            "missing"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stale_plugin_repairs_automatically_when_signed_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let reply = r#"{"type":"agyModels","models":[{"id":"gemini-4-neon","name":"Gemini 4 Neon","levels":["high"]}]}"#;
+        let (harness, home, _) = auto_connect_rig(dir.path(), "1.5.25", reply, "1.0.2");
+        let installed = cypher_harness::agy::detect::installed_plugin_dir(&home);
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::write(
+            installed.join("plugin.json"),
+            r#"{"name":"cypher-antigravity","version":"1.0.1"}"#,
+        )
+        .unwrap();
+
+        let registry = HarnessRegistry::new();
+        registry.load_prefs(dir.path());
+        registry.register_agy(harness);
+        registry.set_agy_enabled(true).unwrap();
+
+        let models = registry.list_models(HarnessId::Antigravity).await.unwrap();
+        assert_eq!(models.len(), 1);
+        let status = cypher_harness::agy::detect::plugin_status(
+            &home,
+            Some(&dir.path().join("rt/agy-plugin")),
+        );
+        assert_eq!(status.state, "connected");
+        assert_eq!(status.installed.as_deref(), Some("1.0.2"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unsupported_agy_version_does_not_auto_connect() {
+        let dir = tempfile::tempdir().unwrap();
+        let reply = r#"{"type":"agyModels","models":[{"id":"gemini-4-neon","name":"Gemini 4 Neon","levels":["high"]}]}"#;
+        let (harness, _home, count_file) = auto_connect_rig(dir.path(), "1.4.0", reply, "1.0.2");
+        let registry = HarnessRegistry::new();
+        registry.load_prefs(dir.path());
+        registry.register_agy(harness);
+
+        let Err(HarnessError::Unsupported(msg)) =
+            registry.list_models(HarnessId::Antigravity).await
+        else {
+            panic!("unsupported agy version must not auto-connect");
+        };
+        assert_eq!(msg, AGY_OFF);
+        assert!(!count_file.exists());
     }
 
     #[test]

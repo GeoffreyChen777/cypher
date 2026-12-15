@@ -78,6 +78,15 @@ final class AntigravitySettingsTests: XCTestCase {
         XCTAssertEqual(AntigravityStatus.shellWord("a b"), "'a b'")
     }
 
+    func testShouldAutoProbeMatchesDesktopRule() throws {
+        XCTAssertTrue(try status(#", "enabled": false, "autoConnectDisabled": false"#).shouldAutoProbe)
+        XCTAssertFalse(try status(#", "enabled": false, "autoConnectDisabled": true"#).shouldAutoProbe)
+        XCTAssertTrue(try status(#", "enabled": true"#).shouldAutoProbe)
+        XCTAssertFalse(try status(#", "enabled": false, "supported": false"#).shouldAutoProbe)
+        XCTAssertFalse(try status(#", "enabled": false, "runtimeReady": false"#).shouldAutoProbe)
+        XCTAssertFalse(try status(#", "enabled": true, "signedIn": true"#).shouldAutoProbe)
+    }
+
     /// protocol/vectors/agy-status-lines-v1.json, which the desktop's
     /// `agy_status_line_vectors` runs too.
     func testTheSharedCases() throws {
