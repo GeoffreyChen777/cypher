@@ -451,6 +451,69 @@ final class E2ERegistryTests: XCTestCase {
         XCTAssertEqual(op.set?["archived"], .bool(true))
     }
 
+    /// The desktop's rule (protocol/vectors/sealed-writes-v1.json): without a
+    /// write key a cleared sealed field still lands, with its sealed twin
+    /// cleared; a value waits and is written sealed once the key opens.
+    func testWithoutAKeyAClearLandsAndAValueWaitsForTheKey() throws {
+        let key = E2EContentKey.generate()
+        let doc = RegistryDoc(deviceId: "phone")
+        doc.applyState(
+            seq: 1, full: true, gcFloor: 0,
+            rows: [row("chats", "c1", ["id": .string("c1"), "e2e": try e2e(key, kind: "chats", id: "c1")])])
+        XCTAssertTrue(doc.lacksWriteKey(kind: "chats", id: "c1"))
+
+        doc.write(kind: "chats", id: "c1", op: .update, set: ["lastMessagePreview": .null])
+        let clear = try XCTUnwrap(doc.pending.last?.ops.first)
+        XCTAssertEqual(clear.set?["lastMessagePreview"], .null, "the clear is written")
+        XCTAssertEqual(clear.set?["lastMessagePreviewSealed"], .null, "with its sealed twin")
+
+        doc.write(kind: "chats", id: "c1", op: .update, set: ["title": .string("Secret plan")])
+        let value = try XCTUnwrap(doc.pending.last?.ops.first)
+        XCTAssertNil(value.set?["title"])
+        XCTAssertNil(value.set?["titleSealed"])
+        XCTAssertEqual(doc.held[.init(kind: "chats", id: "c1")]?["title"]?.value, .string("Secret plan"))
+        XCTAssertEqual(doc.writeHeld(), 0, "still no key: it keeps waiting")
+
+        doc.sealer = cache
+        XCTAssertEqual(doc.writeHeld(), 1)
+        let sealed = try XCTUnwrap(doc.pending.last?.ops.first)
+        XCTAssertEqual(sealed.set?["title"], .string(E2EFields.chatTitle))
+        let ciphertext = try XCTUnwrap(sealed.set?["titleSealed"]?.stringValue)
+        let opened = try E2EEnvelope.openField(
+            ciphertext, keys: [key], rowKind: "chats", rowId: "c1", fieldName: "title")
+        XCTAssertEqual(String(decoding: opened, as: UTF8.self), "\"Secret plan\"")
+        XCTAssertTrue(doc.held.isEmpty)
+        XCTAssertEqual(doc.writeHeld(), 0, "written once")
+    }
+
+    /// A held value gives way to another device's newer write of the field,
+    /// and a later write of the field by this phone replaces it.
+    func testAHeldValueGivesWayToANewerWrite() throws {
+        let key = E2EContentKey.generate()
+        let doc = RegistryDoc(deviceId: "phone")
+        let e2eField = try e2e(key, kind: "chats", id: "c1")
+        doc.applyState(
+            seq: 1, full: true, gcFloor: 0,
+            rows: [row("chats", "c1", ["id": .string("c1"), "e2e": e2eField])])
+        doc.write(kind: "chats", id: "c1", op: .update, set: ["title": .string("Mine")])
+        doc.write(kind: "chats", id: "c1", op: .update, set: ["title": .string("Mine, later")])
+        XCTAssertEqual(doc.held[.init(kind: "chats", id: "c1")]?["title"]?.value, .string("Mine, later"))
+        // The desktop renames it (sealed, a newer clock) before the key opens here.
+        doc.applyState(
+            seq: 2, full: true, gcFloor: 0,
+            rows: [
+                row(
+                    "chats", "c1",
+                    [
+                        "id": .string("c1"), "e2e": e2eField, "title": .string(E2EFields.chatTitle),
+                        "titleSealed": .string("e2e1:from-the-desktop"),
+                    ], clock: "9999999999999-000000-mac")
+            ])
+        doc.sealer = cache
+        XCTAssertEqual(doc.writeHeld(), 0, "the newer write wins")
+        XCTAssertTrue(doc.held.isEmpty)
+    }
+
     func testRecordsAndSessionsUseTheirParentsKey() throws {
         let key = E2EContentKey.generate()
         let wk = E2EContentKey.generate()

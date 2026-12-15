@@ -37,7 +37,7 @@ import { AgyMapper } from "./mapper.ts";
 import type { Line } from "./mapper.ts";
 import { AGY_POINTERS, AgyPolicy, SUBAGENT_DENIAL, pointerText } from "./policy-host.ts";
 import { AGY_COMMANDS, commandsNote, refusedCommandText } from "./commands.ts";
-import { AGY_CAP_NOTES, AGY_CYPHER_PREFIX, CYPHER_SERVER, agyDenyReason, agyInput, agyToolDescription } from "./tool-kinds.ts";
+import { AGY_CAP_NOTES, AGY_CYPHER_PREFIX, CYPHER_SERVER, agyDenyReason, agyInput, agyResolvedCall, agyToolDescription } from "./tool-kinds.ts";
 
 export const WIRE = { major: 1, minor: 1 };
 export const DRIVER_VERSION = "0.1.0";
@@ -717,7 +717,10 @@ export class Driver {
     const answer = await this.hookDecision(input, signal);
     const call = input?.toolCall ?? {};
     if (answer.decision === "auto_approve" && call.id) this.allowedCalls.add(String(call.id));
-    this.log(`policy: hook ${call.id ?? "-"} ${call.name ?? "-"} → ${answer.decision}${answer.reason ? ` (${answer.reason})` : ""}`);
+    const rawName = String(call.name ?? "");
+    const [resolvedName] = rawName ? agyResolvedCall(rawName, call.args, this.ownerServers) : [""];
+    const label = rawName && resolvedName !== rawName ? `${rawName} (${resolvedName})` : rawName || "-";
+    this.log(`policy: hook ${call.id ?? "-"} ${label} → ${answer.decision}${answer.reason ? ` (${answer.reason})` : ""}`);
     // Every refusal reads as Cypher's decision, not agy's "denied by pre-tool hook" plumbing (audit A21).
     return answer.decision === "deny" ? { ...answer, reason: agyDenyReason(answer.reason ?? "Permission denied.") } : answer;
   }
@@ -738,17 +741,22 @@ export class Driver {
     const name = String(call.name ?? "");
     if (!id || !name) return { decision: "deny", reason: "Cypher policy: the call has no id or name." };
     if (this.broken) return { decision: "deny", reason: this.broken };
-    this.hookCalls.set(id, { name, args: canonical(agyInput(call.args)), used: false });
+    // Resolve lazy MCP wrappers (e.g. call_mcp_tool) with the same table the policy uses so the
+    // MCP bridge's tools/call (`name`, unwrapped `args`) matches the PreToolUse decision.
+    const [resolvedName, resolvedArgs] = agyResolvedCall(name, call.args, this.ownerServers);
+    this.hookCalls.set(id, { name: resolvedName, args: canonical(resolvedArgs), used: false });
     return this.policy!.hook(id, name, call.args ?? {}, { ...(signal ? { signal } : {}), ownerWaitMs: (this.budget ?? hookBudget(this.pluginsDir)).ownerMs });
   }
 
-  /** A Cypher tool agy calls through the MCP bridge: only one the hook decided (matched by name and args). */
+  /** A Cypher tool agy calls through the MCP bridge: only one the hook allowed (matched by name and args). */
   private async callTool(name: string, args: Record<string, unknown>, abandoned?: AbortSignal): Promise<object> {
     const tool = this.tools.find((item) => item.name === name);
     this.trace(`tools/call ${name} (offered: ${Boolean(tool)})`);
     if (!tool) return { content: [{ type: "text", text: `Unknown tool ${name}.` }], isError: true };
     const key = canonical(agyInput(args));
-    const match = [...this.hookCalls.entries()].find(([, record]) => !record.used && record.name === `${AGY_CYPHER_PREFIX}${name}` && record.args === key);
+    const match = [...this.hookCalls.entries()].find(
+      ([id, record]) => !record.used && this.allowedCalls.has(id) && record.name === `${AGY_CYPHER_PREFIX}${name}` && record.args === key,
+    );
     this.trace(`tools/call ${name} matched hook call ${match?.[0] ?? "none"}`);
     if (!match) return { content: [{ type: "text", text: "Permission denied: this call was not checked by Cypher's permission policy." }], isError: true };
     match[1].used = true;

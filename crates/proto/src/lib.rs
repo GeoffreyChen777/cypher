@@ -17,6 +17,7 @@ mod bot;
 mod bot_records;
 mod bot_topics;
 mod bot_wire;
+pub mod chat_tree;
 pub mod command_templates;
 mod commands;
 mod context_recovery;

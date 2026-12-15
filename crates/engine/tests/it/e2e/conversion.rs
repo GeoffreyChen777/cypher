@@ -622,6 +622,53 @@ async fn a_cancel_from_a_device_that_hears_of_the_chat_late_still_lands() {
     cancel_before_the_switch(Some(Duration::from_secs(1))).await;
 }
 
+/// `encryptChat` / `cancelEncryptChat` on a chat whose row this device
+/// doesn't have (it hasn't synced here yet) wrote nothing: the RPC says so
+/// instead of answering OK. Once the row is there, both land.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_encryption_request_on_a_chat_this_device_lacks_is_refused() {
+    let edge = MockEdge::start().await;
+    let (a, b, _rig) = pair(&edge, fast(Some(Step::Requested))).await;
+    edge.delay_registry_to("dev-b", Duration::from_secs(2));
+    let chat = "c-not-here-yet";
+    a.core
+        .workspace
+        .create_chat(chat, Some("sp"), None, None, None)
+        .unwrap();
+    let client = cypher_rpc::memory_client(b.core.rpc_service());
+    let client = &client;
+    let mutate = |op: &str| {
+        client.call(
+            cypher_rpc::methods::MUTATE,
+            serde_json::json!({ "op": op, "chatId": chat }),
+        )
+    };
+    assert!(
+        b.core.workspace.chat(chat).unwrap().is_none(),
+        "B lacks the row"
+    );
+    let encrypt = mutate("encryptChat").await;
+    assert!(
+        encrypt.is_err(),
+        "encryptChat on a missing row: {encrypt:?}"
+    );
+    let cancel = mutate("cancelEncryptChat").await;
+    assert!(
+        cancel.is_err(),
+        "cancelEncryptChat on a missing row: {cancel:?}"
+    );
+    assert!(!b.core.workspace.encrypt_requested(chat));
+    wait_for(
+        || b.core.workspace.chat(chat).unwrap().is_some(),
+        "B gets the row",
+    )
+    .await;
+    mutate("encryptChat").await.expect("encryptChat lands");
+    assert!(b.core.workspace.encrypt_requested(chat));
+    mutate("cancelEncryptChat").await.expect("cancel lands");
+    assert!(!b.core.workspace.encrypt_requested(chat));
+}
+
 /// A converts a chat and halts after seeding `e2e1`; B cancels. With
 /// `b_late`, the registry reaches B that late.
 async fn cancel_before_the_switch(b_late: Option<Duration>) {
@@ -921,4 +968,189 @@ async fn a_memory_store_is_encrypted_before_an_encrypted_chat_writes_to_it() {
         found.is_empty(),
         "the store's preview on the Edge in {found:?}"
     );
+}
+
+/// The `/you` store's row on `device`.
+fn you_store(device: &Device) -> cypher_proto::MemoryStore {
+    device
+        .core
+        .workspace
+        .records::<cypher_proto::MemoryStore>(cypher_proto::KIND_MEMORY_STORES)
+        .into_iter()
+        .find(|store| store.scope == cypher_proto::MemoryScope::You)
+        .expect("the /you store")
+}
+
+/// What `device`'s app shows of the `/you` store's archive.
+async fn archive_text(device: &Device) -> String {
+    let client = cypher_rpc::memory_client(device.core.rpc_service());
+    let mut frames = client
+        .subscribe(
+            cypher_rpc::methods::WATCH_MEMORY,
+            serde_json::json!({ "scope": cypher_proto::MemoryScope::You }),
+        )
+        .await
+        .expect("WatchMemory");
+    let frame = tokio::time::timeout(Duration::from_secs(5), frames.recv())
+        .await
+        .expect("a frame")
+        .expect("open");
+    let view: cypher_proto::MemoryView = serde_json::from_value(frame).expect("a MemoryView");
+    view.archive
+        .iter()
+        .map(|file| file.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// An encrypted chat writes to `/you`: the store is encrypted first.
+async fn encrypted_write_to_you(a: &Device, chat: &str, text: &str) {
+    a.core
+        .workspace
+        .create_chat_encrypted(chat, Some("sp"), None, None, None, Some(true))
+        .unwrap();
+    let client = cypher_rpc::memory_client(a.core.rpc_service());
+    let answer = client
+        .call(
+            cypher_rpc::methods::MEMORY_TOOL,
+            serde_json::json!({
+                "chatId": chat,
+                "tool": "memory",
+                "args": { "command": "create", "path": "/you/MEMORY.md", "file_text": text },
+            }),
+        )
+        .await
+        .expect("MemoryTool answers");
+    assert!(
+        answer["text"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("Created"),
+        "{answer}"
+    );
+}
+
+/// §9.5 with the archive: an encrypted memory store's archive (the doc its
+/// reclaim moves cold notes into, `<store>-archive`) is encrypted with it.
+/// What goes into it syncs sealed in `e2e1` under the store's keys, the
+/// other device reads it, and no plaintext of it reaches the Edge.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_encrypted_stores_archive_is_encrypted_too() {
+    let edge = MockEdge::start().await;
+    let (a, b, _rig) = pair(&edge, fast(None)).await;
+    encrypted_write_to_you(&a, "c-secret", "- MEMORY-CANARY-41\n").await;
+    let store = you_store(&a);
+    assert!(a.core.workspace.doc_encrypted(&store.id));
+    let archive = format!("{}-archive", store.id);
+    a.core
+        .memory
+        .seed_archive_file(
+            &cypher_proto::MemoryScope::You,
+            "/old.md",
+            "- ARCHIVE-CANARY-44 cold note\n",
+            "pass-1",
+        )
+        .await
+        .unwrap();
+    assert!(
+        a.core.workspace.doc_encrypted(&archive),
+        "the archive follows its store"
+    );
+    wait_for(
+        || edge.room_rows(&format!("e2e1/{archive}")) >= 1,
+        "the archive's write reaches e2e1",
+    )
+    .await;
+    wait_for(
+        || {
+            edge.room_mode(&format!("chat2/{archive}"))
+                .is_none_or(|mode| mode == Mode::Stub)
+        },
+        "no plaintext archive room",
+    )
+    .await;
+    wait_for(
+        || you_store(&b).archive_files == 1,
+        "B sees the archive's row",
+    )
+    .await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let text = archive_text(&b).await;
+        if text.contains("ARCHIVE-CANARY-44") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "B reads the archive: {text:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    edge.backup_now();
+    let found = edge.find("ARCHIVE-CANARY-44");
+    assert!(
+        found.is_empty(),
+        "the archive's note on the Edge in {found:?}"
+    );
+}
+
+/// A plaintext store that already has an archive is converted whole: its
+/// archive is seeded into `e2e1` before the store switches, then drained
+/// and stubbed like the store, so neither room keeps plaintext.
+#[tokio::test(flavor = "multi_thread")]
+async fn converting_a_store_converts_its_archive() {
+    let edge = MockEdge::start().await;
+    let (a, b, _rig) = pair(&edge, fast(None)).await;
+    let you = cypher_proto::MemoryScope::You;
+    a.core
+        .memory
+        .seed_file(&you, "/you/notes.md", "- PLAIN-STORE-52\n", 1_000)
+        .await
+        .unwrap();
+    a.core
+        .memory
+        .seed_archive_file(&you, "/old.md", "- PLAIN-ARCHIVE-55 cold note\n", "pass-1")
+        .await
+        .unwrap();
+    let store = you_store(&a);
+    let archive = format!("{}-archive", store.id);
+    assert!(!a.core.workspace.doc_encrypted(&archive));
+    wait_for(
+        || edge.room_rows(&format!("chat2/{archive}")) >= 1,
+        "the plaintext archive synced",
+    )
+    .await;
+
+    encrypted_write_to_you(&a, "c-secret", "- MEMORY-CANARY-53\n").await;
+    assert!(a.core.workspace.doc_encrypted(&store.id));
+    assert!(a.core.workspace.doc_encrypted(&archive));
+    wait_for(|| no_conversions(&a), "every conversion is over").await;
+    for doc in [&store.id, &archive] {
+        assert!(
+            edge.room_has_checkpoint(&format!("e2e1/{doc}")),
+            "{doc} seeded"
+        );
+        assert_eq!(
+            edge.room_mode(&format!("chat2/{doc}")),
+            Some(Mode::Stub),
+            "{doc}'s plaintext room is a stub"
+        );
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let text = archive_text(&b).await;
+        if text.contains("PLAIN-ARCHIVE-55") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "B reads the archive: {text:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    edge.backup_now();
+    for canary in ["PLAIN-STORE-52", "PLAIN-ARCHIVE-55", "MEMORY-CANARY-53"] {
+        let found = edge.find(canary);
+        assert!(found.is_empty(), "{canary} on the Edge in {found:?}");
+    }
 }

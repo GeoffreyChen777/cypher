@@ -4,6 +4,16 @@
 
 use super::*;
 
+/// The registry row whose `e2e` field keys a synced doc
+/// ([`WorkspaceHost::doc_e2e`]).
+#[derive(Debug, Clone)]
+pub struct DocKey {
+    pub kind: &'static str,
+    /// The row's id: the doc's own, or the store's for its archive.
+    pub id: String,
+    pub e2e: cypher_e2e::RowE2e,
+}
+
 impl WorkspaceHost {
     /// Give the replica its key opener (the engine's key ring). Readers see
     /// encrypted rows in plaintext from now on, writes to them are sealed.
@@ -21,23 +31,29 @@ impl WorkspaceHost {
         self.read(|doc| doc.chat_encrypted(chat_id))
     }
 
-    /// The row that keys a synced doc and its `e2e` field: the chat's own
-    /// `chats` row, or a memory store's `memoryStores` row (§9.5).
-    pub fn doc_e2e(&self, doc_id: &str) -> Option<(&'static str, cypher_e2e::RowE2e)> {
+    /// The row that keys a synced doc, and its `e2e` field: the row that
+    /// owns the doc by the room-owner table (`cypher_proto::rooms`): the
+    /// chat's own `chats` row, or a memory store's `memoryStores` row, for
+    /// the store's doc and for its archive's (§9.5). An archive is
+    /// encrypted exactly when its store is, under the store's keys.
+    pub fn doc_e2e(&self, doc_id: &str) -> Option<DocKey> {
         self.read(|doc| {
-            if let Some(e2e) = doc.row_e2e("chats", doc_id) {
-                return Some(("chats", e2e));
-            }
-            doc.row_e2e(cypher_proto::KIND_MEMORY_STORES, doc_id)
-                .map(|e2e| (cypher_proto::KIND_MEMORY_STORES, e2e))
+            let (kind, id) = doc.doc_owner(doc_id)?;
+            let e2e = doc.row_e2e(kind, &id)?;
+            Some(DocKey { kind, id, e2e })
         })
+    }
+
+    /// The live row that owns the synced doc `doc_id` (its kind and id).
+    pub fn doc_owner(&self, doc_id: &str) -> Option<(&'static str, String)> {
+        self.read(|doc| doc.doc_owner(doc_id))
     }
 
     /// Whether the doc `doc_id` (a chat or a memory store) lives in its
     /// `e2e1` room.
     pub fn doc_encrypted(&self, doc_id: &str) -> bool {
         self.doc_e2e(doc_id)
-            .is_some_and(|(_, e2e)| e2e.state == cypher_e2e::RowState::On)
+            .is_some_and(|key| key.e2e.state == cypher_e2e::RowState::On)
     }
 
     /// §9.3 step 4: switch a converting row to `on` and seal its text and

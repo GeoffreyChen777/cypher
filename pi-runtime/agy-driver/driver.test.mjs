@@ -1426,7 +1426,7 @@ test("schedule: a workspace chat (save_routine offered) is pointed at it; a proj
   }
 });
 
-test("call_mcp_tool is decided as the call it makes: Cypher's own tool through the hook, a tool outside the run's list denied, an unknown server asks the owner", async () => {
+test("call_mcp_tool is decided as the call it makes: Cypher's own tool runs through the hook and MCP bridge, a tool outside the run's list is denied, an unknown server asks the owner", async () => {
   const h = harness({ tools: cypherTools("bash", "request_permission", "goal_complete") });
   await h.start({ tools: ["read", "bash", "request_permission"] });
   await h.send('tool call_mcp_tool {"ServerName":"cypher","ToolName":"bash","Arguments":{"command":"ls"}}\ntool call_mcp_tool {"ServerName":"cypher","ToolName":"goal_complete","Arguments":{}}\nsay done');
@@ -1435,7 +1435,49 @@ test("call_mcp_tool is decided as the call it makes: Cypher's own tool through t
   assert.deepEqual(hooks[0], { decision: "auto_approve" });
   assert.equal(hooks[1].decision, "deny");
   assert.match(hooks[1].reason, /mcp_cypher_goal_complete is not available here/);
+  const results = h.events("toolResult");
+  assert.equal(results[0].isError, false, JSON.stringify(results[0]));
+  assert.equal(results[1].isError, true);
   await h.close();
+
+  const lazy = harness({
+    tools: async () => [
+      echoTool,
+      {
+        name: "list_projects",
+        label: "List projects",
+        description: "List projects.",
+        parameters: { type: "object" },
+        async handler() {
+          return { content: [{ type: "text", text: "projects: cypher, mvp-engine" }] };
+        },
+      },
+    ],
+  });
+  await lazy.start();
+  await lazy.send(
+    [
+      'tool call_mcp_tool {"ServerName":"cypher","ToolName":"list_projects","Arguments":{}}',
+      'tool call_mcp_tool {"ServerName":"cypher","ToolName":"list_projects"}',
+      'tool call_mcp_tool {"ServerName":"cypher","ToolName":"echo","Arguments":{"text":"lazy-obj","toolSummary":"Echo obj"},"toolSummary":"Call echo"}',
+      'tool call_mcp_tool {"ServerName":"cypher","ToolName":"echo","Arguments":"{\\"text\\":\\"lazy-str\\"}"}',
+      "say all-lazy-ok",
+    ].join("\n"),
+  );
+  await lazy.done();
+  const lazyResults = lazy.events("toolResult");
+  assert.equal(lazyResults.length, 4, JSON.stringify(lazyResults));
+  assert.deepEqual(
+    lazyResults.map((item) => ({ isError: item.isError, output: item.output })),
+    [
+      { isError: false, output: "projects: cypher, mvp-engine" },
+      { isError: false, output: "projects: cypher, mvp-engine" },
+      { isError: false, output: "echo: lazy-obj" },
+      { isError: false, output: "echo: lazy-str" },
+    ],
+  );
+  assert.ok(lazy.events("toolProgress").some((item) => item.output === "echoing lazy-obj"));
+  await lazy.close();
 
   const o = harness();
   await o.start();

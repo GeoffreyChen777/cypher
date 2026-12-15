@@ -1520,6 +1520,63 @@ async fn the_close_pass_summarizes_and_catches_missed_decisions() {
     ));
 }
 
+/// A failed close pass settles its topic in one read-check-write. A
+/// `finish_topic` that lands between the failure's read of the row and its
+/// write (injected through the test hook) keeps its title and summary, and
+/// the topic stays done: the failure never writes back what it read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_pass_leaves_a_summary_that_landed_meanwhile() {
+    let rig = Rig::new().await;
+    let bot = rig.create_bot(false).await;
+    let closed = rig.bot(&bot.id).chat_id;
+    rig.a_day(&closed).await;
+    *rig.pass.lock().unwrap() = PassMode::Silent;
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (ws, hook_fired) = (rig.core.workspace.clone(), fired.clone());
+    rig.core
+        .bots
+        .set_topic_pass_failed_hook(Some(Arc::new(move |id: &str| {
+            // What the pass's `finish_topic` writes.
+            let fields = serde_json::json!({
+                "title": "LANDED-TITLE",
+                "summary": "LANDED-SUMMARY",
+                "summaryState": "done",
+            });
+            ws.update_record(
+                p::KIND_BOT_SEGMENTS,
+                id,
+                fields.as_object().unwrap().clone(),
+            )
+            .unwrap();
+            hook_fired.store(true, std::sync::atomic::Ordering::SeqCst);
+        })));
+    rig.tick(now() + 7 * H).await;
+    assert_ne!(rig.bot(&bot.id).chat_id, closed, "the topic closed");
+    let row = |rig: &Rig| {
+        rig.rows(&bot.id)
+            .into_iter()
+            .find(|s| s.id == closed)
+            .unwrap()
+    };
+    // The silent pass ends without finish_topic; a later tick settles it as
+    // failed.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !fired.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the pass never failed: {:?}",
+            row(&rig)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        rig.tick(now() + 7 * H).await;
+    }
+    rig.core.bots.set_topic_pass_failed_hook(None);
+    let row = row(&rig);
+    assert_eq!(row.summary_state, SummaryState::Done, "{row:?}");
+    assert_eq!(row.title.as_deref(), Some("LANDED-TITLE"));
+    assert_eq!(row.summary.as_deref(), Some("LANDED-SUMMARY"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn search_reaches_every_topic() {
     let rig = Rig::new().await;

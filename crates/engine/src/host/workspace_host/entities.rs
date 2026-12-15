@@ -332,6 +332,13 @@ impl WorkspaceHost {
         Ok(self.mutate(|doc| doc.delete_chat(chat_id))?)
     }
 
+    /// Tombstone a chat and every chat below it in one batch
+    /// ([`cypher_doc::RegistryDoc::delete_chat_tree`]); the ids, the chat
+    /// first.
+    pub fn delete_chat_tree(&self, chat_id: &str) -> Result<Vec<String>, EngineError> {
+        Ok(self.mutate(|doc| doc.delete_chat_tree(chat_id))?)
+    }
+
     /// Sidebar freshness with an explicit timestamp: set the promoted Side
     /// Chat's preview + last-message activity from its transcript's newest
     /// message (a promoted chat must not land blank in the

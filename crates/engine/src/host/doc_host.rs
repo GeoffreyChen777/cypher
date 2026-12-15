@@ -753,6 +753,12 @@ impl DocHost {
         Some((room, stats))
     }
 
+    /// Whether this device holds doc `doc_id`: open now, or stored.
+    pub(crate) fn has_doc(&self, doc_id: &str) -> bool {
+        lock(&self.inner.handles).contains_key(doc_id)
+            || self.inner.store.has_snapshot(doc_id).unwrap_or(false)
+    }
+
     /// Ask an open chat to look again at which room it lives in (a
     /// conversion just switched it).
     pub(crate) fn recheck_room(&self, chat_id: &str) {
