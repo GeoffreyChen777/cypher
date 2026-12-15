@@ -22,6 +22,9 @@
  */
 import { ClaudePolicy } from "../claude-driver/claude-host.ts";
 import type { ClaudeHostInit } from "../claude-driver/claude-host.ts";
+import type { ToolPermission } from "../claude-driver/mapper.ts";
+import { decideCommand } from "../policy/decide.ts";
+import type { Predecided } from "../policy/decide.ts";
 import type { FloorHit } from "../policy/floor.ts";
 import type { RequestHost } from "../policy/host.ts";
 import { AGY_CYPHER_PREFIX, AGY_MCP_CALLS, CYPHER_SERVER, agyInput, agyMcpParts, agyResolvedCall } from "./tool-kinds.ts";
@@ -226,14 +229,35 @@ export interface AgyHostInit extends ClaudeHostInit {
   cypherTools?: () => readonly string[];
   /** The subagent profile's name (a child run: PI_SUBAGENT_AGENT, set by the harness), for that reason. */
   agent?: string;
+  /** Optional command decider override for tests; defaults to the shared `policy/decide.ts` `decideCommand`. */
+  decideCommand?: typeof decideCommand;
 }
 
 export class AgyPolicy extends ClaudePolicy {
   declare readonly init: AgyHostInit;
+  /** Decisions already settled in PreToolUse for Cypher's `bash` / `request_permission` (consumed once by the handler). */
+  private readonly predecided = new Map<string, Predecided>();
 
   constructor(init: AgyHostInit) {
     // The card's "Requested by" names this runtime, not the Claude adapter it reuses.
     super({ runtime: "Antigravity", ...init });
+  }
+
+  /** Consume a Cypher tool decision already settled in PreToolUse, so the MCP handler does not ask or audit twice. */
+  takePredecided(toolUseId: string): Predecided | undefined {
+    const hit = this.predecided.get(toolUseId);
+    if (hit) this.predecided.delete(toolUseId);
+    return hit;
+  }
+
+  override forget(toolUseId: string): void {
+    super.forget(toolUseId);
+    this.predecided.delete(toolUseId);
+  }
+
+  override withdrawAll(): void {
+    super.withdrawAll();
+    this.predecided.clear();
   }
 
   /**
@@ -294,7 +318,15 @@ export class AgyPolicy extends ClaudePolicy {
       const reason = outsideProfileReason(name, agyProfileTools(only, this.init.cypherTools?.() ?? []), this.init.agent);
       return { ok: false, reason, permission: { outcome: "denied", scope: "rule" } };
     }
-    if (name.startsWith(AGY_CYPHER_PREFIX)) return { ok: true };
+    if (name.startsWith(AGY_CYPHER_PREFIX)) {
+      const cypherTool = name.slice(AGY_CYPHER_PREFIX.length);
+      // Decide `bash` and `request_permission` inside PreToolUse (24-hour owner wait budget,
+      // hook-watchdog paused while a card is open) instead of inside MCP tools/call, which agy
+      // cuts at 3 minutes. Both eager (`mcp_cypher_*`) and lazy (`call_mcp_tool`) arrive here.
+      if (cypherTool === "bash") return this.cypherBash(input, host);
+      if (cypherTool === "request_permission") return this.cypherRequestPermission(input, host);
+      return { ok: true };
+    }
     const row = AGY_POLICY_TOOLS[name];
     if (!row) {
       const parts = agyMcpParts(name, this.init.servers ?? []);
@@ -344,6 +376,54 @@ export class AgyPolicy extends ClaudePolicy {
     const reads = row.reads.flatMap((key) => (Array.isArray(input[key]) ? (input[key] as unknown[]) : typeof input[key] === "string" ? [input[key]] : []));
     if (reads.some((path) => typeof path !== "string" || !path)) return this.owner(name, input, host, "Cypher cannot read which file it touches");
     return this.files("write", [{ capability: "write", path: dir }, ...(reads as string[]).map((path) => ({ capability: "read" as const, path }))], host);
+  }
+
+  /** Decide `mcp_cypher_bash` inside PreToolUse and stash the result once for `checked-tools.ts` `runBash`. */
+  private async cypherBash(input: Input, host: RequestHost): Promise<Decision> {
+    const st = this.init.permissions();
+    await st.syncLevel();
+    const command = String(input.command ?? "");
+    const callId = host.toolCallId ?? "";
+    if (!st.enforcing) {
+      if (st.floorOnly) {
+        const held = await st.fullAccessCommand(command, this.init.cwd, host);
+        if (!held.ok) return { ok: false, reason: held.reason, permission: { outcome: "denied" }, abort: held.abort };
+      }
+      if (callId) this.predecided.set(callId, { kind: "bash-full-access" });
+      return { ok: true };
+    }
+    const escalate =
+      input.escalate && typeof input.escalate === "object"
+        ? (input.escalate as { label?: string; reason?: string; patterns?: string[][] })
+        : undefined;
+    const decider = this.init.decideCommand ?? decideCommand;
+    const decided = await decider(st, command, this.init.cwd, escalate, this.init.branch(), () => host);
+    if (!decided.ok) {
+      return {
+        ok: false,
+        reason: decided.reason,
+        permission: { outcome: "denied", ...(decided.purpose ? { purpose: decided.purpose } : {}) },
+        abort: decided.abort,
+      };
+    }
+    if (callId) this.predecided.set(callId, { kind: "bash", decision: decided });
+    return { ok: true, ...(decided.outside ? { permission: decided.outside.record as ToolPermission } : {}) };
+  }
+
+  /** Decide `mcp_cypher_request_permission` inside PreToolUse and stash the outcome once for its handler. */
+  private async cypherRequestPermission(input: Input, host: RequestHost): Promise<Decision> {
+    const st = this.init.permissions();
+    await st.syncLevel();
+    const capability = input.capability === "write" ? "write" : "read";
+    const paths = Array.isArray(input.paths) ? input.paths.filter((path): path is string => typeof path === "string") : [];
+    const reason = typeof input.reason === "string" ? input.reason : undefined;
+    const outcome = await st.requestPermission({ capability, paths, reason }, host);
+    const callId = host.toolCallId ?? "";
+    if (!outcome.ok) {
+      return { ok: false, reason: outcome.text, permission: { outcome: "denied" }, abort: outcome.abort };
+    }
+    if (callId) this.predecided.set(callId, { kind: "request_permission", outcome });
+    return { ok: true, ...(outcome.record ? { permission: outcome.record as ToolPermission } : {}) };
   }
 
   /** The owner decides every call of a tool Cypher cannot check (an unknown agy tool, an unreadable path). */

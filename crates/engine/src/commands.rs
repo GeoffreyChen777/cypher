@@ -273,6 +273,8 @@ mod tests {
             "permissions",
             "topic",
             "memory",
+            "explain",
+            "scripts",
             "orchestrate",
             "subagents",
             "subagent-status",
@@ -283,16 +285,12 @@ mod tests {
         ] {
             assert_eq!(class(name), 1, "{name}");
         }
-        for name in [
-            "fast",
-            "explain",
-            "scripts",
-            "export-html",
-            "subagent-config",
-        ] {
+        for name in ["fast", "export-html", "subagent-config"] {
             assert_eq!(class(name), 3, "{name}");
         }
         assert_eq!(route(Agy, "/compact focus"), Route::Runtime);
+        assert_eq!(route(Agy, "/explain status"), Route::Runtime);
+        assert_eq!(route(Agy, "/scripts off"), Route::Runtime);
         assert!(matches!(route(Agy, "/fast on"), Route::Unavailable(_)));
         assert!(matches!(
             route(Agy, "/goal ship it"),
@@ -300,11 +298,15 @@ mod tests {
         ));
         // Not a table row: to the driver, which refuses agy's own commands.
         assert_eq!(route(Agy, "/schedule daily"), Route::Runtime);
-        let listed = vec![SlashCommand {
-            name: "compact".into(),
-            description: "Compact the conversation context (Antigravity built-in)".into(),
-            ..Default::default()
-        }];
+        let listed: Vec<SlashCommand> = cypher_harness::agy::NATIVE_COMMANDS
+            .iter()
+            .map(|(name, description, hint)| SlashCommand {
+                name: (*name).into(),
+                description: (*description).into(),
+                input_hint: hint.map(str::to_owned),
+                ..Default::default()
+            })
+            .collect();
         let rows = table_listing(Agy, &listed, None, &[]);
         // No private rows, and the commands agy never runs are left out
         // (A18): /fast, /export-html, /subagent-config.
@@ -316,12 +318,12 @@ mod tests {
             ));
         }
         assert_eq!(rows.len(), TABLE.len() - 3);
-        // What will come is greyed with its reason.
         let explain = rows.iter().find(|row| row.name == "explain").unwrap();
-        assert_eq!(
-            explain.unavailable.as_deref(),
-            Some("Not on Antigravity chats yet")
-        );
+        assert_eq!(explain.run.as_deref(), Some("agy:explain"));
+        assert_eq!(explain.unavailable, None);
+        let scripts = rows.iter().find(|row| row.name == "scripts").unwrap();
+        assert_eq!(scripts.run.as_deref(), Some("agy:codemode"));
+        assert_eq!(scripts.unavailable, None);
         let compact = rows.iter().find(|row| row.name == "compact").unwrap();
         assert_eq!(compact.run.as_deref(), Some("agy:compact"));
         assert_eq!(compact.unavailable, None);

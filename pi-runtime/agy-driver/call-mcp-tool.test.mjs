@@ -9,9 +9,12 @@ import { AgyMapper } from "./mapper.ts";
 import { AgyPolicy } from "./policy-host.ts";
 import { agyResolvedCall } from "./tool-kinds.ts";
 
-function makeDriver({ only, servers = [], ownerAllows = false, tools } = {}) {
+function makeDriver({ only, servers = [], ownerAllows = false, ownerAbort = false, enforcing = true, floorOnly = false, tools } = {}) {
   const frames = [];
   const logs = [];
+  let aborted = 0;
+  let askCount = 0;
+  let bashDecisions = 0;
   const driver = new Driver({
     write: (frame) => frames.push(frame),
     permissions: () => ({ status: { available: true } }),
@@ -37,8 +40,27 @@ function makeDriver({ only, servers = [], ownerAllows = false, tools } = {}) {
       description: "Run bash",
       parameters: { type: "object" },
       async handler(args, call) {
+        const pre = call.chat?.predecided?.(call.toolUseId);
         call.progress?.({ content: [{ type: "text", text: `running:${args.command}` }] });
-        return { content: [{ type: "text", text: `ran(${call.toolUseId}):${JSON.stringify(args)}` }] };
+        return {
+          content: [{ type: "text", text: `ran(${call.toolUseId}):${JSON.stringify(args)}` }],
+          details: pre?.kind === "bash" && pre.decision.ok && pre.decision.outside ? { cypherPermissions: pre.decision.outside.record } : undefined,
+        };
+      },
+    },
+    {
+      name: "request_permission",
+      description: "Request permission",
+      parameters: { type: "object" },
+      async handler(_args, call) {
+        const pre = call.chat?.predecided?.(call.toolUseId);
+        if (pre?.kind === "request_permission") {
+          return {
+            content: [{ type: "text", text: pre.outcome.text }],
+            details: pre.outcome.record ? { cypherPermissions: pre.outcome.record } : undefined,
+          };
+        }
+        return { content: [{ type: "text", text: "unexpected-unpredecided" }], isError: true };
       },
     },
     {
@@ -51,19 +73,59 @@ function makeDriver({ only, servers = [], ownerAllows = false, tools } = {}) {
     },
   ];
   driver.tools = offered;
+  const stubPermissions = {
+    status: { available: true },
+    enforcing,
+    floorOnly,
+    projectName: "test-project",
+    audit: { write() {} },
+    setTurn() {},
+    async syncLevel() {},
+    checkCommand(command) {
+      bashDecisions++;
+      if (/^deny-me/.test(command)) return { kind: "deny", reason: "Permission denied: rule blocks deny-me." };
+      return { kind: "sandbox" };
+    },
+    async gateLine() {
+      return undefined;
+    },
+    async fullAccessCommand(command, _cwd, host) {
+      if (!/floor-hit/.test(command)) return { ok: true };
+      const picked = await host.ui.select("Run this command?", ["Run once", "Deny", "Deny and stop"]);
+      if (picked === "Run once") return { ok: true };
+      if (picked === "Deny and stop") return { ok: false, reason: "The user denied this and stopped the turn.", abort: true };
+      return { ok: false, reason: "Permission denied by the owner." };
+    },
+    async requestEscalation(command, _proposal, host) {
+      const picked = await host.ui.select(`Run ${command}?`, ["Allow once", "Deny", "Deny and stop"]);
+      if (picked === "Allow once") return { ok: true, scope: "once", by: "user" };
+      if (picked === "Deny and stop") return { ok: false, reason: "The user denied this and stopped the turn.", abort: true };
+      return { ok: false, reason: "The user denied running this outside the sandbox." };
+    },
+    async requestPermission(input, host) {
+      const picked = await host.ui.select(`Allow ${input.capability} on ${input.paths?.join(", ")}?`, ["Allow once", "Deny", "Deny and stop"]);
+      if (picked === "Allow once") return { ok: true, text: `Approved (once) for ${input.paths?.join(", ")}`, record: { outcome: "allowed", scope: "once" } };
+      if (picked === "Deny and stop") return { ok: false, text: "The user denied this and stopped the turn.", abort: true };
+      return { ok: false, text: "Permission denied by the owner." };
+    },
+    async requestToolUse() {
+      return ownerAllows ? { ok: true } : { ok: false, reason: "Permission denied by the owner." };
+    },
+    async gateTool() {
+      return undefined;
+    },
+  };
   driver.policy = new AgyPolicy({
     cwd: process.cwd(),
-    permissions: () => ({
-      status: { available: true },
-      audit: { write() {} },
-      async requestToolUse() {
-        return ownerAllows ? { ok: true } : { ok: false, reason: "Permission denied by the owner." };
-      },
-      async gateTool() {
-        return undefined;
-      },
-    }),
-    ask: async () => undefined,
+    permissions: () => stubPermissions,
+    ask: async () => {
+      askCount++;
+      if (ownerAbort) return ["Deny and stop"];
+      return ownerAllows ? ["Allow once"] : ["Deny"];
+    },
+    abort: () => {
+      aborted++;
+    },
     notify() {},
     branch: () => [],
     servers,
@@ -71,7 +133,14 @@ function makeDriver({ only, servers = [], ownerAllows = false, tools } = {}) {
     cypherTools: () => offered.map((tool) => tool.name),
   });
   driver.mapper = new AgyMapper({ mint: () => "msg-1", servers });
-  return { driver, frames, logs };
+  return {
+    driver,
+    frames,
+    logs,
+    aborted: () => aborted,
+    askCount: () => askCount,
+    bashDecisions: () => bashDecisions,
+  };
 }
 
 const preToolUse = (id, name, args) => ({
@@ -198,4 +267,78 @@ test("fail closed: replay, argument mismatch, profile-denied call, and non-cyphe
   const crossServer = await driver.socketRequest({ type: "tools/call", name: "bash", arguments: { command: "pwd" } });
   assert.equal(crossServer.result.isError, true);
   assert.match(crossServer.result.content[0].text, /not checked by Cypher's permission policy/);
+});
+
+test("mcp_cypher_bash and mcp_cypher_request_permission ask the owner inside PreToolUse (24h budget) and hand predecided result once to tools/call", async () => {
+  // 1. Escalated bash approved by owner inside PreToolUse (lazy call_mcp_tool form):
+  const allowed = makeDriver({ ownerAllows: true });
+  const hookRes = await allowed.driver.hook(
+    preToolUse("b1", "call_mcp_tool", {
+      ServerName: "cypher",
+      ToolName: "bash",
+      Arguments: { command: "git push origin feature", escalate: { label: "Push branch", reason: "needs ssh" } },
+    }),
+  );
+  assert.deepEqual(hookRes, { decision: "auto_approve" });
+  assert.equal(allowed.askCount(), 1, "owner asked inside PreToolUse");
+  assert.equal(allowed.bashDecisions(), 1);
+  assert.equal(allowed.driver.policy.permissionOf("b1")?.outcome, "outside");
+  // Handler consumes predecided once without asking again:
+  const callRes = await allowed.driver.socketRequest({
+    type: "tools/call",
+    name: "bash",
+    arguments: { command: "git push origin feature", escalate: { label: "Push branch", reason: "needs ssh" } },
+  });
+  assert.equal(callRes.result.isError, undefined);
+  assert.equal(allowed.askCount(), 1, "not asked a second time in tools/call");
+  assert.equal(allowed.driver.policy.takePredecided("b1"), undefined, "predecided consumed once");
+
+  // 2. Escalated bash denied by owner inside PreToolUse (eager mcp_cypher_bash form):
+  const denied = makeDriver({ ownerAllows: false });
+  const denyRes = await denied.driver.hook(
+    preToolUse("b2", "mcp_cypher_bash", { command: "git push", escalate: { label: "Push", reason: "ssh" } }),
+  );
+  assert.equal(denyRes.decision, "deny");
+  assert.match(denyRes.reason, /denied running this outside the sandbox/);
+  assert.equal(denied.askCount(), 1);
+  assert.equal(denied.driver.policy.takePredecided("b2"), undefined);
+  // tools/call refuses because hook denied:
+  const blocked = await denied.driver.socketRequest({ type: "tools/call", name: "bash", arguments: { command: "git push", escalate: { label: "Push", reason: "ssh" } } });
+  assert.equal(blocked.result.isError, true);
+
+  // 3. "Deny and stop" aborts the turn from PreToolUse:
+  const stopped = makeDriver({ ownerAbort: true });
+  const stopRes = await stopped.driver.hook(
+    preToolUse("b3", "mcp_cypher_bash", { command: "rm -rf /tmp/x", escalate: { label: "Clean", reason: "cleanup" } }),
+  );
+  assert.equal(stopRes.decision, "deny");
+  assert.equal(stopped.aborted(), 1, "Deny and stop invokes abort()");
+
+  // 4. mcp_cypher_request_permission asks inside PreToolUse and hands predecided outcome to tools/call:
+  const perm = makeDriver({ ownerAllows: true });
+  const permHook = await perm.driver.hook(
+    preToolUse("p1", "call_mcp_tool", {
+      ServerName: "cypher",
+      ToolName: "request_permission",
+      Arguments: { capability: "read", paths: ["/tmp/.env"], reason: "inspect config" },
+    }),
+  );
+  assert.deepEqual(permHook, { decision: "auto_approve" });
+  assert.equal(perm.askCount(), 1);
+  const permCall = await perm.driver.socketRequest({
+    type: "tools/call",
+    name: "request_permission",
+    arguments: { capability: "read", paths: ["/tmp/.env"], reason: "inspect config" },
+  });
+  assert.equal(permCall.result.isError, undefined);
+  assert.match(permCall.result.content[0].text, /Approved \(once\) for \/tmp\/\.env/);
+  assert.equal(perm.askCount(), 1);
+
+  // 5. mcp_cypher_request_permission Deny and stop aborts the turn:
+  const permStop = makeDriver({ ownerAbort: true });
+  const permStopRes = await permStop.driver.hook(
+    preToolUse("p2", "mcp_cypher_request_permission", { capability: "write", paths: ["/tmp/.env"], reason: "edit" }),
+  );
+  assert.equal(permStopRes.decision, "deny");
+  assert.equal(permStop.aborted(), 1);
 });

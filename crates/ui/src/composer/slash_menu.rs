@@ -845,11 +845,10 @@ mod tests {
     }
 
     /// docs/design/antigravity.md §Q6: an Antigravity chat's menu is the
-    /// engine's table with its agy column: agy's own `/compact` and the
-    /// engine's `/goal` and `/permissions` run; `/explain` and `/scripts`,
-    /// still to come, are greyed with the reason the host gives; `/fast`,
-    /// `/export-html` and `/subagent-config`, which agy never runs, are not
-    /// listed at all (round 7, A18).
+    /// engine's table with its agy column: agy's own `/compact`, the driver's
+    /// `/explain`, `/scripts`, `/orchestrate`, and the engine's `/goal` and
+    /// `/permissions` run; `/fast`, `/export-html` and `/subagent-config`,
+    /// which agy never runs, are not listed at all (round 7, A18).
     #[test]
     fn an_antigravity_chats_menu_follows_the_agy_column() {
         let vector = commands_vector();
@@ -861,12 +860,15 @@ mod tests {
                 .find(|c| c.name == name)
                 .unwrap_or_else(|| panic!("no /{name} row"))
         };
-        for name in ["compact", "goal", "permissions"] {
+        for name in [
+            "compact",
+            "explain",
+            "scripts",
+            "orchestrate",
+            "goal",
+            "permissions",
+        ] {
             assert!(row_enabled(row(name)), "/{name} runs on agy");
-        }
-        for name in ["explain", "scripts"] {
-            assert!(!row_enabled(row(name)), "/{name} is greyed on agy");
-            assert!(!row_detail(row(name)).is_empty(), "/{name} says why");
         }
         for name in ["fast", "export-html", "subagent-config"] {
             assert!(

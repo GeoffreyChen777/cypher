@@ -27,11 +27,17 @@ import { extname, join } from "node:path";
 
 import type { Permissions } from "../policy/core.ts";
 import type { HostEntry } from "../policy/host.ts";
+import { claudeAppend } from "../features/prompt-blocks.ts";
+import { CODEMODE_TOOL, codemodeTool } from "../tools/codemode.ts";
+import type { CodemodeApi } from "../tools/codemode.ts";
+import type { CommandReply } from "../tools/subagent.ts";
 import type { CypherTool, ToolResult } from "../tools/tool.ts";
 import { promptAddendum } from "../tools/sdk.ts";
+import type { ChatModes, ModeReply } from "../claude-driver/chat-modes.ts";
 import { ClaudeChatHost, dialogUi } from "../claude-driver/claude-host.ts";
 import { ProcessGroups } from "../claude-driver/pgroups.ts";
 import type { Question } from "../claude-driver/claude-host.ts";
+import type { ChatTranslation } from "../claude-driver/translation.ts";
 import { AcpClient, RpcError, isAuthError } from "./acp-client.ts";
 import { AgyMapper } from "./mapper.ts";
 import type { Line } from "./mapper.ts";
@@ -75,10 +81,14 @@ export type StartConfig = {
   sandbox?: string | null;
   resume?: string | null;
   forkFrom?: string | null;
+  persistSession?: boolean | null;
   appendSystemPrompt?: string | null;
   mcpServers?: Record<string, any> | null;
   botToolsModule?: string | null;
   memoryToolsModule?: string | null;
+  chatRenderingModule?: string | null;
+  explainModule?: string | null;
+  judgeModel?: string | null;
   agyPath?: string | null;
   peerRun?: boolean | null;
   nativeCommands?: string[] | null;
@@ -103,6 +113,24 @@ export interface DriverDeps {
   mint?: () => string;
   agentDir?: string;
   chatId?: string;
+  /** Per-chat sidecar JSONL (`CYPHER_AGY_SIDECAR_FILE`, set by Rust per persistent chat). */
+  sidecarFile?: string;
+  /** App-shipped prompt blocks, project context files, `/explain`, `/scripts` (claude-driver/chat-modes.ts). */
+  modes?: ChatModes;
+  /** QuickJS sandbox library for Cypher's `codemode` tool (`@earendil-works/pi-codemode`). */
+  codemode?: CodemodeApi;
+  /** Called once after the chat's first prompt is sent (recovers durable background subagent outbox). */
+  started?(driver: Driver): void;
+  /** Delegation section appended to the system prompt at session start (agy-driver/subagents.ts). */
+  promptSection?(driver: Driver): string | undefined;
+  /** Mid-session `<system-reminder>` notes (orchestrate / explain / scripts toggles) prepended to the next prompt. */
+  note?(driver: Driver): string | undefined;
+  /** Driver-handled slash commands (`/orchestrate`, `/subagents`, `/subagent-status`, `/subagent-retry`). */
+  command?(name: string, args: string, driver: Driver): CommandReply | undefined;
+  /** Chat translation (claude-driver/translation.ts), built on start for persistent chats. */
+  translation?(driver: Driver): Promise<ChatTranslation | undefined> | ChatTranslation | undefined;
+  /** Cleanup hook when the driver closes (shuts down subagent router). */
+  closed?(driver: Driver): void;
   exit?(code: number): void;
   /** Every ACP frame (tests). */
   acpFrame?(frame: any, direction: "in" | "out"): void;
@@ -303,6 +331,11 @@ export class Driver {
   private broken: string | undefined;
   private assistantText = "";
   private assistantCalls: any[] = [];
+  /** Current assistant text since the last tool call / turn boundary, for step & final translation. */
+  private stepText = "";
+  private translation: ChatTranslation | undefined;
+  private outboxRecovered = false;
+  private stops = 0;
   /** Cypher's bash runs each command in its own recorded process group (as on Claude, runtimes.md §6.3). */
   private groupsMade: ProcessGroups | undefined;
 
@@ -347,9 +380,29 @@ export class Driver {
   private note(line: Line): void {
     const body = (line as any).event;
     if (!body) return;
-    if (body.type === "textDelta") this.assistantText += body.text;
-    else if (body.type === "toolCall") this.assistantCalls.push({ type: "toolCall", id: body.id, name: body.call?.name ?? body.call?.kind, arguments: body.call });
-    else if (body.type === "done" || body.type === "steered") this.flushAssistant();
+    if (body.type === "textDelta") {
+      this.assistantText += body.text;
+      this.stepText += body.text;
+    } else if (body.type === "toolCall") {
+      if (this.translation && this.stepText.trim()) {
+        const text = this.stepText;
+        this.stepText = "";
+        void this.translation.assistant({
+          message: {
+            content: [
+              { type: "text", text },
+              { type: "tool_use", id: body.id, name: body.call?.name ?? body.call?.kind ?? "tool", input: body.call ?? {} },
+            ],
+          },
+        });
+      } else {
+        this.stepText = "";
+      }
+      this.assistantCalls.push({ type: "toolCall", id: body.id, name: body.call?.name ?? body.call?.kind, arguments: body.call });
+    } else if (body.type === "done" || body.type === "steered") {
+      this.stepText = "";
+      this.flushAssistant();
+    }
   }
 
   /**
@@ -490,6 +543,9 @@ export class Driver {
     this.config = config;
     this.ownerServers = Object.keys(config.mcpServers ?? {});
     this.chatHost = new ClaudeChatHost(() => this.conversation);
+    if (config.persistSession !== false && this.deps.sidecarFile) {
+      this.chatHost.attach(this.deps.sidecarFile);
+    }
     this.policy = new AgyPolicy({
       cwd: config.cwd,
       permissions: () => this.permissions(),
@@ -512,10 +568,26 @@ export class Driver {
     });
     this.mapper = new AgyMapper({ mint: this.deps.mint ?? (() => randomUUID()), servers: this.ownerServers, permissionOf: (id) => this.policy!.permissionOf(id) as never });
     try {
+      await this.deps.modes?.load(config);
+    } catch (error) {
+      process.stderr.write(`agy-driver: the app's prompt files could not be loaded: ${String(error)}\n`);
+    }
+    if (config.persistSession !== false) {
+      try {
+        this.translation = await this.deps.translation?.(this);
+      } catch (error) {
+        process.stderr.write(`agy-driver: translation is off for this chat: ${String(error)}\n`);
+      }
+    }
+    try {
       const tools = (await this.deps.tools?.(config, this)) ?? [];
       // A run held to a list (a child's profile, a workspace thread's tools: Pi's `--tools`) is
       // offered only the Cypher tools it names; the hook denies the rest too (policy-host.ts `agyProfileAllows`).
-      this.tools = Array.isArray(config.tools) ? tools.filter((tool) => config.tools!.includes(tool.name)) : tools;
+      const filtered = Array.isArray(config.tools) ? tools.filter((tool) => config.tools!.includes(tool.name)) : [...tools];
+      const scripts = Boolean(this.deps.codemode && (!Array.isArray(config.tools) || config.tools.includes(CODEMODE_TOOL)));
+      if (scripts) filtered.push(this.codemodeTool(this.deps.codemode!, filtered));
+      this.deps.modes?.scriptsOffered(scripts);
+      this.tools = filtered;
     } catch (error) {
       return this.failStart(`Cypher's tools could not be set up: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -627,9 +699,38 @@ export class Driver {
     return { name: CYPHER_SERVER, command: this.deps.node, args: [this.deps.mcpBridge], env: [{ name: "CYPHER_AGY_SOCKET", value: this.socketPath ?? "" }] };
   }
 
+  /**
+   * Cypher's `codemode` tool (tools/codemode.ts): scripts call the chat's other Cypher tools inside
+   * QuickJS. `bash` and `request_permission` enforce inside their own handlers here (avoiding any
+   * `predecided` key collision under `Promise.all`); other tools run through `policy.decide`.
+   */
+  private codemodeTool(api: CodemodeApi, tools: readonly CypherTool<any, any>[]): CypherTool<any, any> {
+    const callable = tools.filter((tool) => tool.exposure !== "model-only" && tool.name !== CODEMODE_TOOL);
+    return codemodeTool(api, {
+      callable: () => callable,
+      enabled: () => this.deps.modes?.scriptsEnabled(this) ?? true,
+      check: async (name, args, { signal, toolUseId }) => {
+        if (name === "bash" || name === "request_permission") return undefined;
+        const decision = await this.policy!.decide(`${AGY_CYPHER_PREFIX}${name}`, (args ?? {}) as Record<string, unknown>, this.policy!.request(signal, toolUseId));
+        return decision.ok ? undefined : decision.reason;
+      },
+      entries: () => this.chatHost?.transcript() ?? [],
+      appendEntry: (type, data) => this.chatHost!.appendEntry(type, data),
+    });
+  }
+
   private addendum(): string {
     const notes = promptAddendum(this.tools).replaceAll("mcp__cypher__", AGY_CYPHER_PREFIX);
-    return [this.config?.appendSystemPrompt ?? "", toolSplitNote(this.tools.map((tool) => tool.name)), commandsNote(this.agyCommands), notes].filter((part) => part.trim()).join("\n\n");
+    const toolNotes = [toolSplitNote(this.tools.map((tool) => tool.name)), commandsNote(this.agyCommands), notes].filter((part) => part.trim()).join("\n\n");
+    const parts = this.deps.modes?.promptParts(this);
+    return claudeAppend({
+      chatRendering: parts?.chatRendering,
+      own: this.config?.appendSystemPrompt,
+      toolNotes,
+      delegation: this.deps.promptSection?.(this),
+      explain: parts?.explain,
+      contextFiles: parts?.contextFiles,
+    });
   }
 
   // --- The socket: the plugin's hook and the MCP bridge -----------------------------------------
@@ -802,6 +903,11 @@ export class Driver {
     for (const id of [...this.runningCalls.keys()]) this.abandon(id, why);
   }
 
+  /** The models agy's session announced (`[id, label]` pairs), for helper/judge model selection. */
+  modelEntries(): [string, string][] {
+    return [...this.modelNames.entries()];
+  }
+
   /** The chat a Cypher tool's handler gets (as the Claude driver's `checkedChat`). */
   toolChat(): any {
     const cwd = this.config!.cwd;
@@ -813,6 +919,7 @@ export class Driver {
       shell: () => ({ shell: existsSync("/bin/bash") ? "/bin/bash" : "bash" }),
       // A call returns when its shell exits; what it started with `cmd &` keeps running (pgroups.ts).
       bashOperations: (toolUseId: string) => this.traced("bashOperations", this.groups.operations(toolUseId, existsSync("/bin/bash") ? "/bin/bash" : "bash")),
+      predecided: (toolUseId: string) => this.policy?.takePredecided(toolUseId),
       factoryContext: { cwd, sessionManager: { getSessionId: () => this.sessionId ?? "", getSessionFile: () => undefined, getBranch: () => this.conversation }, thinkingLevel: this.config?.reasoning ?? undefined },
       dialogs: (toolUseId: string) => dialogUi(this.ask, toolUseId || null),
       agentDir: this.deps.agentDir,
@@ -934,8 +1041,16 @@ export class Driver {
     if (this.sends++ > 0 && !this.mapper.turnOpen) this.emit(this.mapper.parkedSend());
     const text = frame.text ?? "";
     const command = COMMAND.exec(text.trim());
+    const reply: ModeReply | undefined = command
+      ? (this.deps.command?.(command[1]!, command[2] ?? "", this) ?? this.deps.modes?.command(command[1]!, command[2] ?? "", this))
+      : undefined;
+    if (reply && !("prompt" in reply)) {
+      return this.commandReply(reply);
+    }
     const native = this.config.nativeCommands ?? ["compact"];
-    if (command && this.agyCommands.has(command[1]!) && !native.includes(command[1]!)) return this.commandReply(refusedCommandText(command[1]!));
+    if (!reply && command && this.agyCommands.has(command[1]!) && !native.includes(command[1]!)) {
+      return this.commandReply({ text: refusedCommandText(command[1]!), level: "warning" });
+    }
     if (this.broken && !this.mapper.turnOpen) {
       // Checked again on the next send: a plugin that is back in place lets the chat go on.
       if (pluginState(this.pluginsDir).state === "ok") this.broken = undefined;
@@ -947,7 +1062,18 @@ export class Driver {
       if (this.needsRestart) return;
     }
     if (!this.acp || this.acp.isClosed) return void this.emit(this.mapper.fail("Antigravity is not running."));
-    this.prompt(text, frame.attachments ?? [], Boolean(command && command[1] === "compact" && native.includes("compact")));
+    const compact = !reply && Boolean(command && command[1] === "compact" && native.includes("compact"));
+    let promptText = reply ? reply.prompt : text;
+    if (!reply && !compact && this.translation) {
+      const stops = this.stops;
+      promptText = await this.translation.input(promptText);
+      if (this.closing || this.stops !== stops) return;
+    }
+    this.prompt(promptText, reply ? [] : (frame.attachments ?? []), compact);
+    if (!this.outboxRecovered) {
+      this.outboxRecovered = true;
+      this.deps.started?.(this);
+    }
   }
 
   /**
@@ -964,6 +1090,10 @@ export class Driver {
   private prompt(text: string, attachments: string[], compact: boolean): void {
     this.conversation.push({ type: "message", message: { role: "user", content: text } });
     const prompt: any[] = [{ type: "text", text }];
+    if (!compact) {
+      const note = this.deps.note?.(this);
+      if (note) prompt.unshift({ type: "text", text: `${note}\n\n` });
+    }
     // agy keeps a cancelled prompt in its history with no reply, and answered it first at the next
     // send (audit A9: a stopped 400-word story written out before the new request). The next prompt
     // says so, in a part of its own ahead of the owner's words, as Pi and Claude leave a stop alone.
@@ -1007,20 +1137,46 @@ export class Driver {
       clearTimeout(this.interruptTimer);
       this.interruptTimer = undefined;
     }
+    if (this.translation) {
+      const doneLine = out.find((line: any) => line?.event?.type === "done") as any;
+      const steered = out.some((line: any) => line?.event?.type === "steered");
+      if ((doneLine || steered) && this.stepText.trim()) {
+        const text = this.stepText;
+        this.stepText = "";
+        void this.translation.assistant({ message: { content: [{ type: "text", text }] } });
+      }
+      if (doneLine) {
+        const aborted = doneLine.event?.status === "interrupted";
+        void this.translation
+          .settle(aborted)
+          .catch(() => {})
+          .finally(() => this.emit(out));
+        return;
+      }
+    }
     this.emit(out);
   }
 
-  /** A refused command: its text as the reply of a turn of its own (as the Claude driver's commandReply). */
-  private commandReply(text: string): void {
+  /** A driver-handled or refused command's answer (mirrors claude-driver/driver.ts `commandReply`). */
+  private commandReply(reply: string | { text: string; level: "info" | "warning" | "error" }): void {
+    const { text, level } = typeof reply === "string" ? { text: reply, level: "warning" as const } : reply;
+    const done = (result: string | null) =>
+      this.deps.write({ type: "event", event: { type: "done", status: "completed", result, error: null, sessionId: this.mapper!.sessionId ?? null } });
+    if (level === "error") {
+      this.deps.write({ type: "event", event: { type: "error", message: text } });
+      if (!this.mapper!.turnOpen) done(null);
+      return;
+    }
     if (this.mapper!.turnOpen) {
-      this.deps.write({ type: "event", event: { type: "notice", level: "warning", text } });
+      this.deps.write({ type: "event", event: { type: "notice", level, text } });
       return;
     }
     this.deps.write({ type: "event", event: { type: "textDelta", text } });
-    this.deps.write({ type: "event", event: { type: "done", status: "completed", result: text, error: null, sessionId: this.mapper!.sessionId ?? null } });
+    done(text);
   }
 
   async interrupt(): Promise<void> {
+    this.stops++;
     this.withdrawAll();
     this.abandonAll("the owner interrupted");
     // The running bash calls' groups; background jobs (`cmd &`) stay until the driver closes (§6.3).
@@ -1098,6 +1254,7 @@ export class Driver {
     }
     this.stopAgy();
     this.groupsMade?.reapAll();
+    this.deps.closed?.(this);
     this.server?.close();
     if (this.runDir) rmSync(this.runDir, { recursive: true, force: true });
     this.deps.exit?.(0);

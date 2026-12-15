@@ -1,29 +1,41 @@
 /**
- * The agy driver's real dependencies (the permission library, Cypher's tools, the judge through
- * Pi's model runtime) and its stdio loop. main.mjs installs the module resolution first.
+ * The agy driver's real dependencies (the permission library, Cypher's tools, the judge) and its
+ * stdio loop. main.mjs installs the module resolution first.
  *
- * The judge (the reviewing model of runtimes.md §5) never runs on agy: agy is an agent, not a
- * model endpoint Cypher may call (antigravity.md §0). It runs on the policy's configured judge
- * model (`judge.model`, `provider/id` through Pi's model runtime, or `claude-bridge/<id>` as a
- * one-off Claude Code query), else on the start config's `judgeModel` (the engine's pick, e.g. the
- * owner's default Pi model); with neither, there is no judge and reviews go to the owner.
+ * The judge (the reviewing model of runtimes.md §5) runs on the policy's configured judge model
+ * (`judge.model`: `provider/id` through Pi's model runtime, `claude-bridge/<id>` as a one-off
+ * Claude Code query, or `antigravity/<id>` as a tool-less `agy -p` completion), else on the start
+ * config's `judgeModel`, else on unmodified `agy -p` using the smallest Antigravity model
+ * (`pickAgyJudgeModel`, scoped strictly to the owner's own Antigravity chats — never Pi/Claude
+ * chats or peer runs, antigravity.md §0).
  */
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { CodemodeSandbox, parseCodemodeSource, renderToolSample, toCodemodeIdentifier } from "@earendil-works/pi-codemode";
+import { getAgentDir, loadProjectContextFiles } from "@earendil-works/pi-coding-agent";
 
 import { permissionControlEnabled } from "../policy/config.ts";
 import { offeredCheckedTools } from "../tools/checked-tools.ts";
 import { goalTools } from "../tools/goal.ts";
 import type { CypherTool } from "../tools/tool.ts";
+import { chatModes } from "../claude-driver/chat-modes.ts";
 import { chatPermissions } from "../claude-driver/claude-host.ts";
 import { piModelRegistry } from "../claude-driver/models.ts";
-import { CLAUDE_BRIDGE, oneOffDir, oneOffEnv, sdkStream } from "../features/claude-one-off.ts";
+import { ChatTranslation } from "../claude-driver/translation.ts";
+import { CLAUDE_BRIDGE, lazyQuery, oneOffDir, oneOffEnv, sdkStream, translationModels } from "../features/claude-one-off.ts";
+import type { TranslationModel, TranslationModels } from "../features/translation.ts";
 import { bundledAgentsDir } from "../tools/subagent.ts";
 import { Driver } from "./driver.ts";
+import { ANTIGRAVITY_PROVIDER, agyPrintComplete, agyPrintStream, pickAgyJudgeModel } from "./judge.ts";
+import type { AgyPrintOptions } from "./judge.ts";
 import { agySubagents } from "./subagents.ts";
 import type { AgySubagents } from "./subagents.ts";
 import type { StartConfig } from "./driver.ts";
+import { AGY_CYPHER_PREFIX } from "./tool-kinds.ts";
+
+/** How long a start waits for Pi's model runtime (translation through a Pi provider). */
+const REGISTRY_WAIT_MS = 10_000;
+const AGY_PRINT_API = "antigravity-print";
 
 /** Descriptors an app-shipped file exports (`BOT_TOOL_DESCRIPTORS`, `MEMORY_TOOL_DESCRIPTORS`, runtimes.md §6.1). */
 async function descriptorsFrom(module: string | null | undefined, name: string): Promise<CypherTool<any, any>[]> {
@@ -66,15 +78,28 @@ export async function agyTools(config: StartConfig, driver?: Driver, subagents?:
  */
 export const NO_REVIEWING_MODEL = "No reviewing model is set up for this chat.";
 
-export function judge(runtime: string, cwd: () => string, model: () => string | undefined) {
+export function judge(
+  runtime: string,
+  cwd: () => string,
+  model: () => string | undefined,
+  agyFallback?: () => AgyPrintOptions | undefined,
+) {
   let registry: Promise<any> | undefined;
   return async (system: string, prompt: string, signal: AbortSignal): Promise<string | undefined> => {
     const id = model();
-    if (!id) throw new Error(NO_REVIEWING_MODEL);
+    if (!id) {
+      const fallback = agyFallback?.();
+      if (!fallback) throw new Error(NO_REVIEWING_MODEL);
+      return agyPrintComplete(system, prompt, signal, fallback);
+    }
     const slash = id.indexOf("/");
     if (slash <= 0) throw new Error(`${NO_REVIEWING_MODEL} (${id} is not a provider/model id)`);
     const provider = id.slice(0, slash);
     const modelId = id.slice(slash + 1);
+    if (provider === ANTIGRAVITY_PROVIDER) {
+      const base = agyFallback?.();
+      return agyPrintComplete(system, prompt, signal, { ...base, model: modelId });
+    }
     const request = { systemPrompt: system, messages: [{ role: "user", content: prompt, timestamp: Date.now() }] };
     let stream: any;
     if (provider === CLAUDE_BRIDGE) {
@@ -100,10 +125,42 @@ export function judge(runtime: string, cwd: () => string, model: () => string | 
   };
 }
 
+/** Translation models for an Antigravity chat: `antigravity/<id>` via `agy -p`, `claude-bridge/<id>` via SDK, rest via Pi registry. */
+function agyTranslationModels(deps: {
+  base: TranslationModels;
+  agyOptions: () => AgyPrintOptions;
+}): TranslationModels {
+  return {
+    find(provider, modelId) {
+      if (provider === ANTIGRAVITY_PROVIDER) {
+        return modelId ? ({ provider, id: modelId, api: AGY_PRINT_API, reasoning: false } as unknown as TranslationModel) : undefined;
+      }
+      return deps.base.find(provider, modelId);
+    },
+    stream(model, request, options) {
+      if ((model as { api?: string }).api === AGY_PRINT_API) {
+        return agyPrintStream((model as { id: string }).id, request, {
+          ...deps.agyOptions(),
+          signal: options.signal as AbortSignal | undefined,
+        });
+      }
+      return deps.base.stream(model, request, options);
+    },
+  };
+}
+
 export async function runDriver({ runtime, here }: { runtime: string; here: string }): Promise<void> {
   const write = (frame: object) => process.stdout.write(`${JSON.stringify(frame)}\n`);
   let driver: Driver;
   const subagents = agySubagents({ agentDirs: () => [bundledAgentsDir(), join(getAgentDir(), "agents")], write });
+  const modes = chatModes({
+    contextFiles: (cwd) => loadProjectContextFiles({ cwd, agentDir: getAgentDir() }),
+    toolPrefix: AGY_CYPHER_PREFIX,
+  });
+  const claudeQuery = lazyQuery(async () => {
+    const sdk = await import("@anthropic-ai/claude-agent-sdk");
+    return sdk.query as never;
+  });
   driver = new Driver({
     write,
     node: process.execPath,
@@ -118,9 +175,42 @@ export async function runDriver({ runtime, here }: { runtime: string; here: stri
       runtime,
       () => driver.config?.cwd ?? process.cwd(),
       () => driver.permissions().config.judge.model ?? ((driver.config as { judgeModel?: string } | undefined)?.judgeModel || undefined),
+      () => ({
+        agyPath: driver.config?.agyPath || "agy",
+        model: pickAgyJudgeModel(driver.modelEntries(), driver.config?.model ?? undefined),
+      }),
     ),
     agentDir: getAgentDir(),
     chatId: process.env.CYPHER_CHAT_ID || undefined,
+    sidecarFile: process.env.CYPHER_AGY_SIDECAR_FILE || undefined,
+    modes,
+    codemode: { CodemodeSandbox: CodemodeSandbox as never, parseCodemodeSource, renderToolSample: renderToolSample as never, toCodemodeIdentifier },
+    started: subagents.started,
+    promptSection: subagents.promptSection,
+    note: (self) => [subagents.note(self), modes.note(self)].filter(Boolean).join("\n\n") || undefined,
+    command: subagents.command,
+    closed: () => subagents.closed(),
+    async translation(self: Driver) {
+      const cwd = self.config!.cwd;
+      let registry: Awaited<ReturnType<typeof piModelRegistry>>;
+      const built = piModelRegistry(runtime, getAgentDir(), cwd).then(
+        (made) => void (registry = made),
+        (error) => void process.stderr.write(`agy-driver: Pi's model runtime is unavailable for translation: ${String(error)}\n`),
+      );
+      await Promise.race([built, new Promise((resolve) => setTimeout(resolve, REGISTRY_WAIT_MS).unref())]);
+      const base = translationModels({ query: claudeQuery, registry: () => registry, env: oneOffEnv, cwd: oneOffDir });
+      return new ChatTranslation({
+        provider: ANTIGRAVITY_PROVIDER,
+        model: () => self.config?.model ?? undefined,
+        sessionId: () => self.mapper?.sessionId ?? self.config?.resume ?? undefined,
+        event: (event) => write({ type: "event", event }),
+        appendEntry: (type, data) => self.chatHost!.appendEntry(type, data),
+        models: agyTranslationModels({
+          base,
+          agyOptions: () => ({ agyPath: self.config?.agyPath || "agy" }),
+        }),
+      });
+    },
     ...(process.env.PI_SUBAGENT_AGENT ? { agent: process.env.PI_SUBAGENT_AGENT } : {}),
     exit: (code) => {
       // The subagents' channel and board end with the chat's driver.

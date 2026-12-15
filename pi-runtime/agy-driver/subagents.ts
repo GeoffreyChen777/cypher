@@ -7,23 +7,34 @@
  * (`StartSubagent`, the env the engine gives every runtime: CYPHER_ENGINE_SOCKET, CYPHER_CHAT_ID,
  * CYPHER_ENGINE_CLIENT_MODULE). A child run gets the child's messaging tools, as on Pi and Claude.
  *
- * Differences from the Claude adapter (claude-driver/subagents.ts), stated plainly:
+ * Parity with the Claude adapter (claude-driver/subagents.ts):
+ * - Background runs default to async on agy (staying clear of agy's 3-minute MCP tools/call cap).
+ * - The background runs' outbox and `/orchestrate` state persist in the chat's sidecar
+ *   (`agy-runtime/<chat>/sidecar.jsonl`), recovered after the first prompt (`started`).
+ * - `/orchestrate`, `/subagents`, `/subagent-status`, `/subagent-retry` are answered directly
+ *   through the shared feature (`command`).
+ * - The delegation prompt section (`promptSection`) is included at session start, and mid-session
+ *   `/orchestrate` toggles reach the model via a `<system-reminder>` note (`note`) tracked by
+ *   `DELEGATION_GIVEN_ENTRY` in the sidecar.
  * - No parent model is passed from here: the engine starts a child whose call and profile name no
- *   model where its parent runs (agy-fixes-3, engine `child_launch`): an agy chat's child is an agy
- *   chat on the parent's model, held by this driver to its profile's tools (start config `tools`,
- *   policy-host.ts `agyProfileAllows`). A model the profile names runs on Pi, as before.
- * - The background runs' outbox lives in the driver's memory (ClaudeChatHost with no sidecar):
- *   a background result that finishes after this driver closed is not delivered on resume.
- * - `/orchestrate`, `/subagents` and the delegation prompt section are not wired (agy chats
- *   refuse unknown commands through the engine's table).
+ *   model where its parent runs (`child_launch`), holding it to its profile's tools.
  */
 import type { CypherTool } from "../tools/tool.ts";
 import { childMessagingTools } from "../tools/subagent-messages.ts";
-import { isChildRun, subagents } from "../tools/subagent.ts";
+import {
+  delegationSection,
+  isChildRun,
+  ORCHESTRATOR_PROMPT_MARKER,
+  orchestratorMode,
+  subagents,
+} from "../tools/subagent.ts";
+import type { CommandReply, Subagents } from "../tools/subagent.ts";
 import { subagentStatusEvent } from "../tools/subagent-status.ts";
-import type { Subagents } from "../tools/subagent.ts";
+import { DELEGATION_GIVEN_ENTRY, delegationNote } from "../claude-driver/subagents.ts";
 import type { Driver, StartConfig } from "./driver.ts";
 import { AGY_CYPHER_INPUT_DEFAULTS } from "./tool-kinds.ts";
+
+export { DELEGATION_GIVEN_ENTRY, delegationNote };
 
 export interface AgySubagentsOptions {
   /** Where the profiles are: the Runtime's built-in ones, then the owner's. */
@@ -42,13 +53,31 @@ export interface AgySubagents {
   readonly child: boolean;
   readonly feature: Subagents | undefined;
   tools(config: StartConfig, driver: Driver): CypherTool<any, any>[];
+  started(driver: Driver): void;
+  promptSection(driver: Driver): string | undefined;
+  note(driver: Driver): string | undefined;
+  command(name: string, args: string, driver: Driver): CommandReply | undefined;
   closed(): void;
+}
+
+type Entry = { type?: unknown; customType?: unknown; data?: unknown };
+
+function givenMode(entries: readonly unknown[]): boolean | undefined {
+  let given: boolean | undefined;
+  for (const entry of entries as Entry[]) {
+    const data = entry?.data as { orchestrate?: unknown } | undefined;
+    if (entry?.type === "custom" && entry.customType === DELEGATION_GIVEN_ENTRY && typeof data?.orchestrate === "boolean") given = data.orchestrate;
+  }
+  return given;
 }
 
 export function agySubagents(options: AgySubagentsOptions): AgySubagents {
   const env = options.env ?? process.env;
   const child = isChildRun(env);
   let feature: Subagents | undefined;
+  let started: boolean | undefined;
+  const entries = (driver: Driver) => driver.chatHost?.transcript() ?? [];
+
   return {
     child,
     get feature() {
@@ -57,6 +86,9 @@ export function agySubagents(options: AgySubagentsOptions): AgySubagents {
     tools(config, driver) {
       // A child delegates no further (as on Pi and Claude): it gets the messaging channel only.
       if (child) return childMessagingTools();
+      // A run locked to a tool list that omits `subagent` (one-shot helper runs, restricted profiles)
+      // starts no subagent router and gets no delegation prompt section.
+      if (Array.isArray(config.tools) && !config.tools.includes("subagent")) return [];
       feature = subagents({
         agentDirs: options.agentDirs,
         cwd: () => config.cwd,
@@ -69,7 +101,7 @@ export function agySubagents(options: AgySubagentsOptions): AgySubagents {
         inject: (message) => {
           if (!driver.deliver(message.content)) throw new Error("The parent chat is closing.");
         },
-        store: { entries: () => driver.chatHost?.transcript() ?? [], append: (type, data) => driver.chatHost?.appendEntry(type, data) },
+        store: { entries: () => entries(driver), append: (type, data) => driver.chatHost?.appendEntry(type, data) },
         status: (text) => options.write({ type: "event", event: subagentStatusEvent(text) }),
         env,
         ...(options.connect ? { connect: options.connect } : {}),
@@ -79,6 +111,28 @@ export function agySubagents(options: AgySubagentsOptions): AgySubagents {
       feature.start({ id: env.CYPHER_CHAT_ID || config.resume || "chat" });
       return [feature.tool, ...feature.messagingTools()];
     },
+    started: () => void feature?.recover(),
+    promptSection(driver) {
+      if (!feature) return undefined;
+      const base = driver.config?.appendSystemPrompt ?? "";
+      const section = delegationSection(entries(driver), base);
+      started = base.includes(ORCHESTRATOR_PROMPT_MARKER) ? undefined : orchestratorMode(entries(driver));
+      return section;
+    },
+    note(driver) {
+      if (!feature || started === undefined || !driver.chatHost) return undefined;
+      const all = entries(driver);
+      const now = orchestratorMode(all);
+      const given = givenMode(all);
+      const told = given ?? started;
+      if (now === told) {
+        if (given === undefined) driver.chatHost.appendEntry(DELEGATION_GIVEN_ENTRY, { orchestrate: told });
+        return undefined;
+      }
+      driver.chatHost.appendEntry(DELEGATION_GIVEN_ENTRY, { orchestrate: now });
+      return delegationNote(now);
+    },
+    command: (name, args) => feature?.command(name, args),
     closed() {
       feature?.shutdown();
     },

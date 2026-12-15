@@ -22,7 +22,19 @@ import { pathToFileURL } from "node:url";
 
 import { CODEMODE_TOOL, SCRIPTS_STATE_ENTRY, scriptsState, scriptsStateData } from "../tools/codemode.ts";
 import type { ContextFile } from "../features/prompt-blocks.ts";
-import type { Driver, StartConfig } from "./driver.ts";
+import type { ClaudeChatHost } from "./claude-host.ts";
+
+/** Minimal driver surface needed by `chatModes` (shared by both Claude and Antigravity drivers). */
+export interface ModesDriver {
+  config?: { cwd: string } | undefined;
+  chatHost?: ClaudeChatHost | undefined;
+}
+
+/** Config fields `chatModes.load` reads from a driver's StartConfig. */
+export interface ModesConfig {
+  chatRenderingModule?: string | null;
+  explainModule?: string | null;
+}
 
 /** The sidecar entry naming what the model was told last about the explainer (`{enabled, focus?}`). */
 export const EXPLAIN_GIVEN_ENTRY = "cypher-explain.given";
@@ -50,21 +62,23 @@ export interface ChatModesOptions {
   contextFiles?(cwd: string): ContextFile[];
   /** Tests: the modules, instead of importing the config's paths. */
   modules?: { chatRendering?: string; explain?: ExplainModule };
+  /** MCP tool name prefix used in `/scripts` system reminders (default: `"mcp__cypher__"`). */
+  toolPrefix?: string;
 }
 
 export interface ChatModes {
   /** Import the app's files the start config names. */
-  load(config: StartConfig): Promise<void>;
+  load(config: ModesConfig): Promise<void>;
   /** The prompt's parts at start: the chat-rendering block, the explainer's block when on, the context files. */
-  promptParts(driver: Driver): { chatRendering?: string; explain?: string; contextFiles: ContextFile[] };
+  promptParts(driver: ModesDriver): { chatRendering?: string; explain?: string; contextFiles: ContextFile[] };
   /** Whether scripts are on for the chat now (the `codemode` tool's switch). */
-  scriptsEnabled(driver: Driver): boolean;
+  scriptsEnabled(driver: ModesDriver): boolean;
   /** The driver registered the `codemode` tool (a child's profile may leave it out). */
   scriptsOffered(offered: boolean): void;
   /** A change since the model was last told, once. */
-  note(driver: Driver): string | undefined;
+  note(driver: ModesDriver): string | undefined;
   /** `/explain`, `/scripts`; undefined: not one of them. */
-  command(name: string, args: string, driver: Driver): ModeReply | undefined;
+  command(name: string, args: string, driver: ModesDriver): ModeReply | undefined;
 }
 
 const sameExplain = (a: ExplainState, b: ExplainState) => a.enabled === b.enabled && (!a.enabled || (a.focus ?? "") === (b.focus ?? ""));
@@ -87,21 +101,22 @@ export function explainNote(module: ExplainModule, state: ExplainState): string 
 }
 
 /** The note a change of the scripts switch is told the model with. */
-export function scriptsNote(enabled: boolean): string {
+export function scriptsNote(enabled: boolean, toolPrefix = "mcp__cypher__"): string {
   const body = enabled
-    ? `The owner turned scripts back on for this chat (/scripts on): mcp__cypher__${CODEMODE_TOOL} runs again.`
-    : `The owner turned scripts off for this chat (/scripts off): don't call mcp__cypher__${CODEMODE_TOOL}; call the tools directly.`;
+    ? `The owner turned scripts back on for this chat (/scripts on): ${toolPrefix}${CODEMODE_TOOL} runs again.`
+    : `The owner turned scripts off for this chat (/scripts off): don't call ${toolPrefix}${CODEMODE_TOOL}; call the tools directly.`;
   return ["<system-reminder>", body, "</system-reminder>"].join("\n");
 }
 
 export function chatModes(options: ChatModesOptions = {}): ChatModes {
   let chatRendering = options.modules?.chatRendering;
   let explain = options.modules?.explain;
+  const toolPrefix = options.toolPrefix ?? "mcp__cypher__";
   /** The explainer's state the prompt was started with. */
   let started: ExplainState = { enabled: false };
   let offered = false;
-  const entries = (driver: Driver) => (driver.chatHost?.transcript() ?? []) as unknown[];
-  const explainState = (driver: Driver): ExplainState => (explain ? explain.sessionState(entries(driver)) : { enabled: false });
+  const entries = (driver: ModesDriver) => (driver.chatHost?.transcript() ?? []) as unknown[];
+  const explainState = (driver: ModesDriver): ExplainState => (explain ? explain.sessionState(entries(driver)) : { enabled: false });
 
   const load = async (path: string | null | undefined) => (path ? await import(pathToFileURL(path).href) : undefined);
 
@@ -152,7 +167,7 @@ export function chatModes(options: ChatModesOptions = {}): ChatModes {
         const now = scriptsState(all) ?? true;
         const given = lastGiven<{ enabled?: unknown }>(all, SCRIPTS_GIVEN_ENTRY);
         const told = typeof given?.enabled === "boolean" ? given.enabled : true;
-        if (now !== told) notes.push(scriptsNote(now));
+        if (now !== told) notes.push(scriptsNote(now, toolPrefix));
         if (!given || now !== told) driver.chatHost.appendEntry(SCRIPTS_GIVEN_ENTRY, { enabled: now });
       }
       return notes.length ? notes.join("\n\n") : undefined;

@@ -760,6 +760,21 @@ impl<'r> RunLoop<'r> {
             };
         }
 
+        if matches!(
+            event,
+            AgentEvent::InputRequested { .. } | AgentEvent::InputResolved { .. }
+        ) {
+            // Permission cards and questions are interactive gates waiting on a
+            // human: commit the folded input part and flush chat sync right away
+            // instead of sitting behind STREAM_COMMIT_MS + ChatClient's 2s
+            // coalescing debounce.
+            self.on_flush_tick();
+            if let Some(host) = inner.doc_host() {
+                host.flush_chat_sync(chat_id);
+            }
+            return Flow::Continue;
+        }
+
         self.seg.schedule_flush();
         Flow::Continue
     }

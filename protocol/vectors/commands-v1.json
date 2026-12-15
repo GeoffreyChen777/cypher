@@ -83,8 +83,8 @@
      "run": "claude:explain"
     },
     "agy": {
-     "class": 3,
-     "unavailable": "Not on Antigravity chats yet"
+     "class": 1,
+     "run": "agy:explain"
     }
    }
   },
@@ -283,8 +283,8 @@
      "run": "claude:codemode"
     },
     "agy": {
-     "class": 3,
-     "unavailable": "Not on Antigravity chats yet"
+     "class": 1,
+     "run": "agy:codemode"
     }
    }
   },
@@ -1171,8 +1171,8 @@
      "icon": "document",
      "kind": "cypher",
      "name": "explain",
-     "shownByDefault": true,
-     "unavailable": "Not on Antigravity chats yet"
+     "run": "agy:explain",
+     "shownByDefault": true
     },
     {
      "description": "What agents remember for this session's project",
@@ -1270,8 +1270,8 @@
      "icon": "code",
      "kind": "cypher",
      "name": "scripts",
-     "shownByDefault": true,
-     "unavailable": "Not on Antigravity chats yet"
+     "run": "agy:codemode",
+     "shownByDefault": true
     },
     {
      "badge": "orchestrate",
@@ -2011,7 +2011,7 @@
    ]
   },
   {
-   "name": "iOS, Antigravity chat, nothing typed (docs/design/antigravity.md §Q6: agy's own /compact; /explain and /scripts, still to come, greyed with their reason; /fast, which agy never runs, left out: round 7 A18)",
+   "name": "iOS, Antigravity chat, nothing typed (docs/design/antigravity.md §Q6: agy's own /compact, plus /explain and /scripts on the driver; /fast, which agy never runs, left out: round 7 A18)",
    "platform": "ios",
    "listing": "table, Antigravity",
    "query": "",
@@ -2027,8 +2027,8 @@
       },
       {
        "label": "/explain",
-       "enabled": false,
-       "detail": "Not on Antigravity chats yet"
+       "enabled": true,
+       "detail": "Explain this session's work in a page that keeps up with the chat"
       },
       {
        "label": "/memory",
@@ -2052,8 +2052,8 @@
       },
       {
        "label": "/scripts",
-       "enabled": false,
-       "detail": "Not on Antigravity chats yet"
+       "enabled": true,
+       "detail": "Let the agent run several tools in one script. Faster, and uses less context."
       },
       {
        "label": "/orchestrate",

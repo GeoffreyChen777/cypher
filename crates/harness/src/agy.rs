@@ -52,6 +52,8 @@ pub const DRIVER_ENTRY: [&str; 2] = ["agy-driver", "main.mjs"];
 pub const PLUGIN_DIR: &str = "agy-plugin";
 /// The per-chat pid file the driver may append process groups to.
 pub const ENV_PID_FILE: &str = "CYPHER_AGY_PID_FILE";
+/// The per-chat policy/mode sidecar JSONL (`agy-runtime/<chat>/sidecar.jsonl`).
+pub const ENV_SIDECAR_FILE: &str = "CYPHER_AGY_SIDECAR_FILE";
 
 /// What a run on a Runtime without the agy driver says.
 pub const NEEDS_RUNTIME_UPDATE: &str = "Antigravity chats need a newer Pi Runtime on this device (one with the Antigravity driver). Cypher installs it automatically when it is available; Settings → Agents → Pi Runtime shows the update.";
@@ -62,14 +64,44 @@ pub const PEER_REFUSED: &str =
     "This workspace's agent runs on Antigravity, which answers only its owner.";
 
 /// The commands an Antigravity chat's host lists (`ListCommands` for
-/// `antigravity`, docs/design/antigravity.md §Q6): agy's own `/compact`,
-/// passed through as a prompt. Every other agy command is refused by the
-/// driver (`nativeCommands`).
-pub const NATIVE_COMMANDS: [(&str, &str, Option<&str>); 1] = [(
-    "compact",
-    "Compact the conversation context (Antigravity built-in)",
-    Some("custom instructions"),
-)];
+/// `antigravity`, docs/design/antigravity.md §Q6): agy's own `/compact`
+/// (passed through as a prompt), plus `/explain`, `/scripts`, `/orchestrate`,
+/// `/subagents`, `/subagent-retry`, `/subagent-status` answered directly by
+/// the driver through the shared modules (mirroring `claude::NATIVE_COMMANDS`).
+/// Every other agy command is refused by the driver (`nativeCommands`).
+pub const NATIVE_COMMANDS: [(&str, &str, Option<&str>); 7] = [
+    (
+        "compact",
+        "Compact the conversation context (Antigravity built-in)",
+        Some("custom instructions"),
+    ),
+    (
+        "explain",
+        "Explain this session's work in a page that keeps up with the chat",
+        None,
+    ),
+    (
+        "scripts",
+        "Let the agent run several tools in one script. Faster, and uses less context.",
+        None,
+    ),
+    (
+        "orchestrate",
+        "Enable/disable adaptive subagent delegation (on|off|status, default off)",
+        None,
+    ),
+    ("subagents", "List available subagents", None),
+    (
+        "subagent-retry",
+        "Retry an interrupted, failed, or cancelled background task",
+        None,
+    ),
+    (
+        "subagent-status",
+        "Show live subagent tasks and current-branch task history",
+        None,
+    ),
+];
 
 /// The agy commands the driver passes through (start config
 /// `nativeCommands`).
@@ -273,6 +305,16 @@ impl AgyHarness {
             .join("pids.jsonl")
     }
 
+    /// Per-chat sidecar JSONL (`agy-runtime/<chat>/sidecar.jsonl`), storing
+    /// `/orchestrate`, `/explain`, `/scripts` modes, `codemode` store entries,
+    /// background subagent outbox, and permission records across restarts.
+    pub fn sidecar_file(&self, chat_id: &str) -> PathBuf {
+        self.state_dir
+            .join("agy-runtime")
+            .join(crate::claude::spawn_safe_component(chat_id))
+            .join("sidecar.jsonl")
+    }
+
     /// The driver's command, with the per-chat env a Pi child of the same
     /// chat gets (`crate::pi::spawn`); `host: None` for a probe driver.
     #[doc(hidden)]
@@ -298,6 +340,7 @@ impl AgyHarness {
             crate::claude::ENV_LEVEL_FILE,
             crate::claude::ENV_PID_FILE,
             ENV_PID_FILE,
+            ENV_SIDECAR_FILE,
             "CYPHER_ENGINE_WS_URL",
             // The hook's env is the driver's to set per chat (§2); never an
             // inherited one.
@@ -334,6 +377,11 @@ impl AgyHarness {
                 cmd.env("CYPHER_OWNER_WORDS", words);
             }
             cmd.env(ENV_PID_FILE, self.pid_file(chat));
+            if !host.one_shot
+                && let Some(chat) = chat
+            {
+                cmd.env(ENV_SIDECAR_FILE, self.sidecar_file(chat));
+            }
             let support = crate::pi::support_dir(self.support_dir.as_deref())?;
             crate::pi::apply_profile_env(&mut cmd, host, &support);
         }
@@ -398,6 +446,7 @@ impl AgyHarness {
                     .display()
                     .to_string(),
             ),
+            explain_module: Some(crate::pi::explain_module(&support).display().to_string()),
             agy_path: agy.display().to_string(),
             peer_run: is_peer_run(host),
         })

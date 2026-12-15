@@ -193,6 +193,7 @@ pub struct StartConfig {
     pub bot_tools_module: Option<String>,
     pub memory_tools_module: Option<String>,
     pub chat_rendering_module: Option<String>,
+    pub explain_module: Option<String>,
     /// The owner's agy (Rust's detection).
     pub agy_path: String,
     /// Always false for a run that reaches a driver (§Q8; the harness
@@ -218,6 +219,7 @@ impl StartConfig {
                 "botToolsModule": self.bot_tools_module,
                 "memoryToolsModule": self.memory_tools_module,
                 "chatRenderingModule": self.chat_rendering_module,
+                "explainModule": self.explain_module,
                 "agyPath": self.agy_path,
                 "peerRun": self.peer_run,
                 "nativeCommands": super::AGY_COMMANDS,
