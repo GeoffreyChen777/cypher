@@ -284,6 +284,32 @@ struct DiffFenceRow: Hashable {
 
 // MARK: - View
 
+/// Caches a diff fence's attributed code column across layout/button state
+/// updates (e.g. `width` geometry reports, Copy feedback) so unchanged renders
+/// hit pointer equality in `SelectableTranscriptText` and async highlight spans
+/// apply paint-only.
+@MainActor
+final class DiffFenceTextMemo {
+    struct Key: Equatable {
+        var rows: [DiffFenceRow]
+        var spans: [Int: [TokenSpan]]
+    }
+
+    private var kept: (key: Key, attributed: NSAttributedString)?
+    private(set) var builds = 0
+
+    func resolve(rows: [DiffFenceRow], spans: [Int: [TokenSpan]], make: () -> NSAttributedString) -> NSAttributedString
+    {
+        let key = Key(rows: rows, spans: spans)
+        if let kept, kept.key == key { return kept.attributed }
+        builds += 1
+        let built = make()
+        let immutable = (built.copy() as? NSAttributedString) ?? NSAttributedString(attributedString: built)
+        kept = (key, immutable)
+        return immutable
+    }
+}
+
 struct DiffFenceView: View {
     let code: String
 
@@ -292,6 +318,7 @@ struct DiffFenceView: View {
     @State private var spans: [Int: [TokenSpan]] = [:]
     @State private var width: CGFloat = 0
     @State private var copied = false
+    @State private var textMemo = DiffFenceTextMemo()
 
     init(code: String) {
         self.code = code
@@ -357,7 +384,7 @@ struct DiffFenceView: View {
             let rows = rows
             let result = await Task.detached(priority: .utility) { Self.highlight(rows) }.value
             guard !Task.isCancelled else { return }
-            spans = result
+            if spans != result { spans = result }
         }
     }
 
@@ -460,6 +487,12 @@ struct DiffFenceView: View {
     /// The code column: every row's text on its own line, muted where it is
     /// a strip or a hunk header, syntax-colored where highlighting reached.
     private var codeText: NSAttributedString {
+        textMemo.resolve(rows: rows, spans: spans) {
+            Self.buildCodeText(rows: rows, spans: spans)
+        }
+    }
+
+    static func buildCodeText(rows: [DiffFenceRow], spans: [Int: [TokenSpan]]) -> NSAttributedString {
         let paragraph = NSMutableParagraphStyle()
         paragraph.minimumLineHeight = MD.codeLineHeight
         paragraph.maximumLineHeight = MD.codeLineHeight
@@ -479,15 +512,26 @@ struct DiffFenceView: View {
                         .font: muted ? Theme.monoUI(11) : Theme.monoUI(MD.codeTextSize),
                         .foregroundColor: UIColor(muted ? Theme.textMuted : Theme.text.opacity(0.9)),
                     ]))
-            let characters = Array(row.text)
-            for span in spans[ix] ?? [] {
-                let lower = span.range.lowerBound
-                let upper = min(span.range.upperBound, characters.count)
-                guard lower >= 0, lower < upper else { continue }
-                let range = NSRange(
-                    location: start + String(characters[..<lower]).utf16.count,
-                    length: String(characters[lower..<upper]).utf16.count)
-                result.addAttribute(.foregroundColor, value: UIColor(Self.tokenColor(span.cls)), range: range)
+            let rowSpans = spans[ix] ?? []
+            if !rowSpans.isEmpty {
+                var utf16Offsets: [Int] = []
+                utf16Offsets.reserveCapacity(row.text.count + 1)
+                var utf16 = 0
+                utf16Offsets.append(0)
+                for ch in row.text {
+                    utf16 += ch.utf16.count
+                    utf16Offsets.append(utf16)
+                }
+                let charCount = utf16Offsets.count - 1
+                for span in rowSpans {
+                    let lower = span.range.lowerBound
+                    let upper = min(span.range.upperBound, charCount)
+                    guard lower >= 0, lower < upper else { continue }
+                    let range = NSRange(
+                        location: start + utf16Offsets[lower],
+                        length: utf16Offsets[upper] - utf16Offsets[lower])
+                    result.addAttribute(.foregroundColor, value: UIColor(Self.tokenColor(span.cls)), range: range)
+                }
             }
         }
         result.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: result.length))

@@ -552,6 +552,8 @@ struct WorkspaceCodeView: UIViewRepresentable {
         view.isScrollEnabled = true
         view.alwaysBounceVertical = true
         view.dataDetectorTypes = []
+        view.backgroundColor = UIColor(Theme.bg)
+        view.tintColor = UIColor(Theme.accent)
         view.textContainerInset = UIEdgeInsets(top: 12, left: 8, bottom: 24, right: 8)
         view.accessibilityIdentifier = "workspace-code"
         view.delegate = context.coordinator
@@ -560,41 +562,8 @@ struct WorkspaceCodeView: UIViewRepresentable {
     func updateUIView(_ view: UITextView, context: Context) {
         let coordinator = context.coordinator
         coordinator.comment = comment
-        guard coordinator.text != text || coordinator.scheme != colorScheme || coordinator.readerStyle != readerStyle
-        else { return }
-        coordinator.text = text
-        coordinator.scheme = colorScheme
-        coordinator.readerStyle = readerStyle
-        view.backgroundColor = UIColor(Theme.bg)
-        view.tintColor = UIColor(Theme.accent)
-        view.textContainerInset = UIEdgeInsets(
-            top: 12, left: readerStyle ? 16 : 8, bottom: 24, right: readerStyle ? 16 : 8)
-        view.textContainer.lineFragmentPadding = readerStyle ? 0 : 5
-        let paragraph = NSMutableParagraphStyle()
-        if readerStyle {
-            paragraph.minimumLineHeight = 20
-            paragraph.maximumLineHeight = 20
-        }
-        let value = NSMutableAttributedString(
-            string: text,
-            attributes: [
-                .font: readerStyle ? UIFont.monospacedSystemFont(ofSize: 12, weight: .regular) : Theme.monoUI(12),
-                .foregroundColor: UIColor(Theme.text), .paragraphStyle: paragraph,
-            ])
-        let lineRange = highlight.flatMap { Self.characterRange(of: $0, in: text) }
-        if let lineRange {
-            value.addAttribute(.backgroundColor, value: UIColor(Theme.accent.opacity(0.14)), range: lineRange)
-        }
-        let selection = view.selectedRange
-        view.attributedText = value
-        if NSMaxRange(selection) <= value.length { view.selectedRange = selection }
-        if let lineRange, !coordinator.revealed {
-            coordinator.revealed = true
-            DispatchQueue.main.async { [weak view] in
-                view?.layoutIfNeeded()
-                view?.scrollRangeToVisible(lineRange)
-            }
-        }
+        coordinator.apply(
+            to: view, text: text, readerStyle: readerStyle, highlight: highlight, colorScheme: colorScheme)
     }
 
     /// The UTF-16 range lines `lines` (1-based) take in `text`.
@@ -615,12 +584,100 @@ struct WorkspaceCodeView: UIViewRepresentable {
         }
         return nil
     }
+    @MainActor
     final class Coordinator: NSObject, UITextViewDelegate {
         var text: String?
         var scheme: ColorScheme?
         var readerStyle = false
-        var revealed = false
+        var highlight: ClosedRange<Int>?
+        var highlightedRange: NSRange?
+        var revealedHighlight: ClosedRange<Int>?
         var comment: ((String) -> Void)?
+
+        func apply(
+            to view: UITextView, text: String, readerStyle: Bool,
+            highlight: ClosedRange<Int>?, colorScheme: ColorScheme
+        ) {
+            let contentChanged = self.text != text || self.readerStyle != readerStyle
+            if !contentChanged {
+                if self.highlight != highlight {
+                    let nextRange = highlight.flatMap { WorkspaceCodeView.characterRange(of: $0, in: text) }
+                    let storage = view.textStorage
+                    let full = NSRange(location: 0, length: storage.length)
+                    storage.beginEditing()
+                    if let oldRange = highlightedRange {
+                        let clampedOld = NSIntersectionRange(oldRange, full)
+                        if clampedOld.length > 0 {
+                            storage.removeAttribute(.backgroundColor, range: clampedOld)
+                        }
+                    }
+                    if let nextRange {
+                        let clampedNew = NSIntersectionRange(nextRange, full)
+                        if clampedNew.length > 0 {
+                            storage.addAttribute(
+                                .backgroundColor, value: UIColor(Theme.accent.opacity(0.14)), range: clampedNew)
+                        }
+                    }
+                    storage.endEditing()
+                    self.highlight = highlight
+                    highlightedRange = nextRange
+                    if let nextRange, let highlight, revealedHighlight != highlight {
+                        revealedHighlight = highlight
+                        DispatchQueue.main.async { [weak view] in
+                            view?.layoutIfNeeded()
+                            view?.scrollRangeToVisible(nextRange)
+                        }
+                    } else if highlight == nil {
+                        revealedHighlight = nil
+                    }
+                }
+                if scheme != colorScheme {
+                    scheme = colorScheme
+                    // All attributed colors are dynamic UIColors: repaint in place
+                    // without rebuilding up to 512 KB of text or re-running font fixup.
+                    view.setNeedsDisplay()
+                }
+                return
+            }
+
+            self.text = text
+            scheme = colorScheme
+            self.readerStyle = readerStyle
+            self.highlight = highlight
+            view.backgroundColor = UIColor(Theme.bg)
+            view.tintColor = UIColor(Theme.accent)
+            view.textContainerInset = UIEdgeInsets(
+                top: 12, left: readerStyle ? 16 : 8, bottom: 24, right: readerStyle ? 16 : 8)
+            view.textContainer.lineFragmentPadding = readerStyle ? 0 : 5
+            let paragraph = NSMutableParagraphStyle()
+            if readerStyle {
+                paragraph.minimumLineHeight = 20
+                paragraph.maximumLineHeight = 20
+            }
+            let value = NSMutableAttributedString(
+                string: text,
+                attributes: [
+                    .font: readerStyle ? UIFont.monospacedSystemFont(ofSize: 12, weight: .regular) : Theme.monoUI(12),
+                    .foregroundColor: UIColor(Theme.text), .paragraphStyle: paragraph,
+                ])
+            let lineRange = highlight.flatMap { WorkspaceCodeView.characterRange(of: $0, in: text) }
+            if let lineRange {
+                value.addAttribute(.backgroundColor, value: UIColor(Theme.accent.opacity(0.14)), range: lineRange)
+            }
+            highlightedRange = lineRange
+            let selection = view.selectedRange
+            view.attributedText = value
+            if NSMaxRange(selection) <= value.length { view.selectedRange = selection }
+            if let lineRange, let highlight {
+                revealedHighlight = highlight
+                DispatchQueue.main.async { [weak view] in
+                    view?.layoutIfNeeded()
+                    view?.scrollRangeToVisible(lineRange)
+                }
+            } else {
+                revealedHighlight = nil
+            }
+        }
 
         func textView(
             _ textView: UITextView, editMenuForTextIn range: NSRange, suggestedActions: [UIMenuElement]

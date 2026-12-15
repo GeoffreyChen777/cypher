@@ -257,34 +257,110 @@ struct RecoveryCard: View {
 
 // MARK: - Prose row with veil
 
+/// Caches a prose row's base `NSAttributedString` (and its lazy character-to-UTF-16
+/// table for veil fade ranges) so animation ticks and parent re-renders never
+/// rebuild `TranscriptTextStyle.prose(blocks)` when the blocks and tone have not
+/// changed. Non-`@Observable` reference type held in `@State` (like
+/// `TopicAbstractMemo`), so updates during `body` trigger no SwiftUI state warning.
+@MainActor
+final class ProseTextMemo {
+    struct Key: Equatable {
+        var blocks: [MDBlock]
+        var muted: Bool
+    }
+
+    private struct Entry {
+        var key: Key
+        var attributed: NSAttributedString
+        var characterCount: Int
+        var utf16Offsets: [Int]?
+    }
+
+    private var entry: Entry?
+    /// How many times `TranscriptTextStyle.prose` has been built (tests).
+    private(set) var builds = 0
+
+    func resolve(blocks: [MDBlock], muted: Bool) -> NSAttributedString {
+        let key = Key(blocks: blocks, muted: muted)
+        if let entry, entry.key == key { return entry.attributed }
+        builds += 1
+        var built = TranscriptTextStyle.prose(blocks)
+        if muted { built = TranscriptTextStyle.muted(built) }
+        let immutable = (built.copy() as? NSAttributedString) ?? NSAttributedString(attributedString: built)
+        entry = Entry(key: key, attributed: immutable, characterCount: immutable.string.count, utf16Offsets: nil)
+        return immutable
+    }
+
+    var characterCount: Int { entry?.characterCount ?? 0 }
+
+    /// Converts `veil`'s actively fading character-offset segments at `date`
+    /// into UTF-16 `VeilFadeSegment`s for paint-only application.
+    func veilSegments(for veil: RowVeil, at date: Date) -> [VeilFadeSegment] {
+        guard var current = entry, current.characterCount > 0 else { return [] }
+        let segments = veil.segments(totalLength: current.characterCount, at: date)
+        var fading: [VeilFadeSegment] = []
+        for segment in segments where segment.alpha < 1 {
+            let lower = max(0, segment.range.lowerBound)
+            let upper = min(current.characterCount, segment.range.upperBound)
+            guard lower < upper else { continue }
+            let offsets: [Int]
+            if let cached = current.utf16Offsets {
+                offsets = cached
+            } else {
+                var table: [Int] = []
+                table.reserveCapacity(current.characterCount + 1)
+                var utf16 = 0
+                table.append(0)
+                for ch in current.attributed.string {
+                    utf16 += ch.utf16.count
+                    table.append(utf16)
+                }
+                current.utf16Offsets = table
+                entry = current
+                offsets = table
+            }
+            let range = NSRange(location: offsets[lower], length: offsets[upper] - offsets[lower])
+            if range.length > 0 {
+                fading.append(VeilFadeSegment(range: range, alpha: segment.alpha))
+            }
+        }
+        return fading
+    }
+}
+
 /// A run of prose blocks as one selectable text, so a drag selection can
 /// cross its paragraphs, headings and list items. While streaming, the
-/// row's appended text fades in (paint only).
+/// row's appended text fades in (paint only), and the timeline stops ticking
+/// as soon as the latest chunk finishes fading.
 struct ProseRowView: View {
     let row: TranscriptRow
     let blocks: [MDBlock]
     let streaming: Bool
     let veils: VeilStore
+    @State private var memo = ProseTextMemo()
 
     var body: some View {
+        let base = memo.resolve(blocks: blocks, muted: row.muted)
+        let veil = streaming ? veils.veil(for: row.id, seeded: false) : nil
+        let deadline: Date?
+        if let veil {
+            let now = Date()
+            veil.noteLength(memo.characterCount, now: now)
+            deadline = veil.activeUntil(at: now)
+        } else {
+            deadline = nil
+        }
         // Keep the native text view's identity when a live block settles,
         // so an active selection is not destroyed.
-        TimelineView(.animation(paused: !streaming)) { _ in
-            SelectableTranscriptText(attributed: text)
+        return TimelineView(VeilTimelineSchedule(deadline: deadline)) { context in
+            let segments = veil.map { memo.veilSegments(for: $0, at: context.date) } ?? []
+            SelectableTranscriptText(attributed: base, veil: segments)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .onChange(of: streaming) { _, isStreaming in
+            if !isStreaming { veils.drop(row.id) }
+        }
         .onDisappear { veils.drop(row.id) }
-    }
-
-    private var text: NSAttributedString {
-        var prose = TranscriptTextStyle.prose(blocks)
-        if row.muted { prose = TranscriptTextStyle.muted(prose) }
-        guard streaming else { return prose }
-        let veil = veils.veil(for: row.id, seeded: false)
-        let faded = NSMutableAttributedString(attributedString: prose)
-        veil.noteLength(faded.string.count)
-        TranscriptTextStyle.applyVeil(veil, to: faded)
-        return faded
     }
 }
 

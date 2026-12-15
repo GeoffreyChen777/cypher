@@ -147,6 +147,7 @@ struct ComposerTextInput: UIViewRepresentable {
         layout.addTextContainer(container)
         let view = ComposerUITextView(frame: .zero, textContainer: container)
         view.backgroundColor = .clear
+        view.tintColor = UIColor(Theme.text)
         view.font = Theme.sansUI(Self.fontSize)
         view.textContainerInset = .zero
         view.textContainer.lineFragmentPadding = 0
@@ -170,10 +171,9 @@ struct ComposerTextInput: UIViewRepresentable {
             guard let coordinator, let view else { return }
             coordinator.splice(view, token: token, link: link)
         }
-        view.accessibilityIdentifier = editorID
-        view.accessibilityLabel = placeholder
-        view.tintColor = UIColor(Theme.text)
-        view.isEditable = enabled
+        if view.accessibilityIdentifier != editorID { view.accessibilityIdentifier = editorID }
+        if view.accessibilityLabel != placeholder { view.accessibilityLabel = placeholder }
+        if view.isEditable != enabled { view.isEditable = enabled }
         // Never replace native marked text during Chinese/Japanese input.
         // Accepted sends retire the entire editor via editorRevision instead.
         if coordinator.raw(of: view) != text, view.markedTextRange == nil {
