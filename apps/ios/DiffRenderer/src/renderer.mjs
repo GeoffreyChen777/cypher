@@ -431,6 +431,10 @@ async function render(input) {
     await currentPool.initialize();
     if (ticket !== generation) return;
     if (!currentPool.isWorkingPool()) throw new Error("worker");
+    // Reset scroll before setting up the virtualizer and mounting cards so
+    // switching from the bottom of a large file never mounts the next file
+    // off-screen (where its <pre> stays unmounted until a later scroll event).
+    window.scrollTo(0, 0);
     virtualizer = new Virtualizer({ overscrollSize: 400, intersectionObserverMargin: 400 });
     virtualizer.setup(document);
     const options = {

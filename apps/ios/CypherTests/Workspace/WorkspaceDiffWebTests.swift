@@ -194,7 +194,7 @@ final class WorkspaceDiffWebTests: XCTestCase {
         try await waitUntil(
             "the final line", in: web,
             script:
-                "document.querySelector('diffs-container').shadowRoot.querySelector('pre').textContent.includes('let value3000 = 3000')"
+                "document.querySelector('diffs-container')?.shadowRoot?.querySelector('pre')?.textContent?.includes('let value3000 = 3000') ?? false"
         )
         let bottomNodes =
             try await web.evaluateJavaScript(
