@@ -111,9 +111,12 @@ describe("e2e1 room: envelopes only", () => {
     a.send(FRAME.presence, { at: 1 }, plaintext("presence"));
     a.send(FRAME.presence, { at: 2 }, new Uint8Array());
     a.send(FRAME.presence, { at: 3 }, envelope("presence"));
-    await until(() => b.frames.filter((f) => f.type === FRAME.presence).length === 2);
-    await new Promise((r) => setTimeout(r, 50));
-    expect(b.frames.filter((f) => f.type === FRAME.presence).map((f) => f.header.at)).toEqual([2, 3]);
+    // Barrier, not a wait: one more presence, relayed to b after the three
+    // above (one socket in, one socket out, in order); once b has it, b has
+    // whatever of the three was relayed.
+    a.send(FRAME.presence, { at: 4 }, envelope("presence"));
+    await until(() => b.frames.some((f) => f.type === FRAME.presence && f.header.at === 4));
+    expect(b.frames.filter((f) => f.type === FRAME.presence).map((f) => f.header.at)).toEqual([2, 3, 4]);
 
     const rows = await pulled(await call(stub, "GET", "/rows?after=0"));
     expect(rows.filter((f) => f.type === FRAME.row).map((f) => f.header.batchId)).toEqual(["sealed-1"]);

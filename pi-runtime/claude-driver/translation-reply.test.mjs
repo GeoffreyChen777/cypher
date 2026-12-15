@@ -19,15 +19,14 @@ import { Driver } from "./driver.ts";
 import { translationModels } from "./models.ts";
 import { ChatTranslation } from "./translation.ts";
 import { scriptLanguage, translationPayload } from "../features/translation.ts";
+import { progress } from "../test-support/waits.mjs";
 
 // Never a real engine's socket from a test.
 delete process.env.CYPHER_ENGINE_CLIENT_MODULE;
 delete process.env.CYPHER_ENGINE_SOCKET;
 const scratch = mkdtempSync(join(tmpdir(), "cypher-claude-reply-test-"));
-const settle = async () => {
-  for (let i = 0; i < 40; i++) await new Promise((resolve) => setImmediate(resolve));
-  await new Promise((resolve) => setTimeout(resolve, 20));
-};
+// The driver's frames and the prompts it pushes bump; `until` waits for those, never for time.
+const { bump, until } = progress();
 
 function fakeZ() {
   const chain = () => {
@@ -48,7 +47,10 @@ function fakeSdk() {
   };
   const query = ({ prompt }) => {
     (async () => {
-      for await (const message of prompt) state.pushed.push(message);
+      for await (const message of prompt) {
+        state.pushed.push(message);
+        bump();
+      }
     })();
     return {
       async *[Symbol.asyncIterator]() {
@@ -112,7 +114,10 @@ function harness(dictionary) {
   const driver = new Driver({
     query: sdk.query,
     sdk: sdk.sdk,
-    write: (frame) => out.push(JSON.parse(JSON.stringify(frame))),
+    write: (frame) => {
+      out.push(JSON.parse(JSON.stringify(frame)));
+      bump();
+    },
     versions: { sdk: "0.3.321", cli: "2.1.321" },
     tools: async () => [],
     permissions: () => ({ async syncLevel() {}, enforcing: false, floorOnly: false, config: { tools: { overrides: {}, mcp: "elevate" }, judge: {} }, async gateTool() {}, useHost() {}, reload() {}, setTurn() {}, async stopProxy() {} }),
@@ -126,7 +131,10 @@ function harness(dictionary) {
       new ChatTranslation({
         model: () => self.config?.model ?? undefined,
         sessionId: () => self.mapper?.sessionId ?? undefined,
-        event: (event) => out.push({ type: "event", event: JSON.parse(JSON.stringify(event)) }),
+        event: (event) => {
+          out.push({ type: "event", event: JSON.parse(JSON.stringify(event)) });
+          bump();
+        },
         appendEntry: (type, data) => self.chatHost.appendEntry(type, data),
         models: translationModels({ query: haiku(dictionary, asked), env: () => ({}), cwd: () => scratch }),
       }),
@@ -147,9 +155,11 @@ async function turn(prompt, english, dictionary) {
   const chat = harness(dictionary);
   await chat.driver.handle({ type: "start", config: { cwd: "/w", configDir: join(scratch, "cc"), model: "claude-haiku-5-5", reasoning: "low" } });
   await chat.driver.handle({ type: "send", uuid: "u-1", text: prompt });
-  await settle();
+  // The prompt goes out once translated.
+  await until(() => chat.sdk.state.pushed.length === 1, "the (translated) prompt");
   chat.sdk.state.feed(init(), ...answer(english));
-  await settle();
+  // The turn's Done comes after every translation frame (they hold it).
+  await until(() => chat.events("done").length === 1, "the turn's done");
   chat.driver.close();
   return chat;
 }

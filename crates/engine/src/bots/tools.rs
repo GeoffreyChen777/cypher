@@ -795,10 +795,17 @@ pub(super) fn find(
             Default::default()
         });
         let mut unindexed: Vec<&Chat> = Vec::new();
+        // Chats the index's last pass found no copy of. One may have a copy
+        // by now (its first snapshot was still unsaved, or it synced since);
+        // the next pass may be minutes away, as nothing but a chat row's
+        // change wakes it. They are read after the unindexed ones, while the
+        // scan budget lasts; a chat still without a copy costs one store
+        // lookup and is counted as before.
+        let mut uncopied: Vec<&Chat> = Vec::new();
         for chat in candidates {
             match lookup.indexed.get(&chat.id) {
                 Some(true) => {}
-                Some(false) => unstored += 1,
+                Some(false) => uncopied.push(chat),
                 None => unindexed.push(chat),
             }
         }
@@ -820,7 +827,13 @@ pub(super) fn find(
             }
         }
         not_searched = unindexed.len().saturating_sub(SEARCH_SCAN_MAX);
-        for chat in unindexed.into_iter().take(SEARCH_SCAN_MAX) {
+        let budget = SEARCH_SCAN_MAX.saturating_sub(unindexed.len());
+        unstored += uncopied.len().saturating_sub(budget);
+        for chat in unindexed
+            .into_iter()
+            .take(SEARCH_SCAN_MAX)
+            .chain(uncopied.into_iter().take(budget))
+        {
             match read(&chat.id) {
                 Ok(Some(entries)) => {
                     let mut excerpts = Vec::new();

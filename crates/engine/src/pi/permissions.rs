@@ -785,10 +785,18 @@ impl FileLock {
                     lock.display()
                 ));
             }
+            #[cfg(test)]
+            if let Some(hook) = ON_LOCK_WAIT.lock().unwrap().take() {
+                hook();
+            }
             std::thread::sleep(std::time::Duration::from_millis(LOCK_POLL_MS));
         }
     }
 }
+
+#[cfg(test)]
+static ON_LOCK_WAIT: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
 
 impl Drop for FileLock {
     fn drop(&mut self) {
@@ -1911,21 +1919,20 @@ mod tests {
             serde_json::json!({ "pid": std::process::id(), "token": "runtime-token", "at": now_ms(), "by": "runtime" }).to_string(),
         )
         .unwrap();
-        let runtime = {
-            let (file, lock) = (file.clone(), lock.clone());
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(300));
+        let waited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let (file, lock, waited) = (file.clone(), lock.clone(), waited.clone());
+            *ON_LOCK_WAIT.lock().unwrap() = Some(Box::new(move || {
+                waited.store(true, std::sync::atomic::Ordering::SeqCst);
                 std::fs::write(&file, r#"{ "version": 1, "runtimeKey": "runtime" }"#).unwrap();
                 std::fs::remove_file(&lock).unwrap();
-            })
-        };
-        let started = std::time::Instant::now();
+            }));
+        }
         let mut settings = load(&paths).settings;
         settings.enabled = false;
         save(&paths, settings).unwrap();
-        runtime.join().unwrap();
         assert!(
-            started.elapsed() >= std::time::Duration::from_millis(250),
+            waited.load(std::sync::atomic::Ordering::SeqCst),
             "waited for the Runtime"
         );
         let root: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();

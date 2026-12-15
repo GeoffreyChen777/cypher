@@ -261,6 +261,38 @@ enum E2EFields {
         field + "Sealed"
     }
 
+    /// A write of `kind` to a switched row this device has no write key for
+    /// (protocol/vectors/sealed-writes-v1.json; `seal_set` in
+    /// crates/doc/src/registry/sealing.rs). `write` goes out now: the plain
+    /// fields, and each cleared sealed field with its sealed twin cleared (a
+    /// clear needs no key, and a stale sealed value must not outlive it).
+    /// `held` waits for the key. `dropped` is a value that is its own
+    /// stand-in: what a read without the key gives, which sealed later would
+    /// replace the real value. Nothing goes out in plaintext.
+    static func keylessWrite(kind: String, fields: [String: Any]) -> (
+        write: [String: Any], held: [String: Any], dropped: [String]
+    ) {
+        guard let rule = rule(kind) else { return (fields, [:], []) }
+        var write: [String: Any] = [:]
+        var held: [String: Any] = [:]
+        var dropped: [String] = []
+        for (field, value) in fields {
+            guard let standIn = rule.standIn(field) else {
+                write[field] = value
+                continue
+            }
+            if value is NSNull {
+                write[field] = NSNull()
+                write[sealedName(field)] = NSNull()
+            } else if standIn.isStandIn(value) {
+                dropped.append(field)
+            } else {
+                held[field] = value
+            }
+        }
+        return (write, held, dropped.sorted())
+    }
+
     /// JSON equality of two `JSONSerialization` values.
     static func same(_ a: Any?, _ b: Any?) -> Bool {
         let a = a ?? NSNull()

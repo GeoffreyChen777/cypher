@@ -250,7 +250,7 @@ async fn a_legacy_claude_code_chat_is_not_dispatched() {
         err.to_string(),
         "Claude Code chats are no longer supported; start a new Pi chat"
     );
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Refused while resolving the harness, before any run exists.
     assert!(rig.runs.lock().unwrap().is_empty());
 }
 

@@ -41,7 +41,6 @@ final class NotificationNavigationTests: XCTestCase {
         }
         let store = try XCTUnwrap(model.sessionStore(for: XCTUnwrap(model.chat(id: "chat-veil"))))
         try await settle("transcript hydrated") { !store.entries.isEmpty }
-        try await Task.sleep(for: .milliseconds(1200))
         func findEditor() -> UITextView? {
             views(of: UITextView.self, in: window).first {
                 $0.accessibilityIdentifier?.hasPrefix("composer-editor-") == true
@@ -53,7 +52,8 @@ final class NotificationNavigationTests: XCTestCase {
         // Focus like a real tap (keyboard up, expanded layout), then type a
         // long draft the way the keyboard does: native text + delegate.
         XCTAssertTrue(editor.becomeFirstResponder())
-        try await Task.sleep(for: .milliseconds(800))
+        try await settle("the editor focused") { editor.isFirstResponder }
+        await nextFrames()
         for text in [
             ((1...18).map { "Line \($0) of a long message that keeps going for a while." }.joined(separator: "\n")),
             (String(repeating: "这是一段很长的中文输入，用来测试输入框在文字很多的时候是否会和下面的模型选择以及发送按钮重叠。", count: 6)),
@@ -61,19 +61,28 @@ final class NotificationNavigationTests: XCTestCase {
         ] {
             editor.text = text
             editor.delegate?.textViewDidChange?(editor)
-            try await Task.sleep(for: .milliseconds(600))
+            await nextFrames()
             window.layoutIfNeeded()
-            try await Task.sleep(for: .milliseconds(400))
         }
 
-        let editorFrame = editor.convert(editor.bounds, to: window)
         let lineHeight = editor.font?.lineHeight ?? 20
         // The chips rail is the short horizontal UIScrollView under the editor.
-        let chips = views(of: UIScrollView.self, in: window).filter { view in
-            view !== editor && !(view is UITextView)
-                && view.bounds.height < 60 && view.convert(view.bounds, to: window).minY >= editorFrame.minY
+        func chipsRail(below editorFrame: CGRect) -> CGRect? {
+            views(of: UIScrollView.self, in: window).first { view in
+                view !== editor && !(view is UITextView)
+                    && view.bounds.height < 60 && view.convert(view.bounds, to: window).minY >= editorFrame.minY
+            }.map { $0.convert($0.bounds, to: window) }
         }
-        let chipsFrame = chips.first.map { $0.convert($0.bounds, to: window) }
+        // The composer takes the last draft's height over its next updates:
+        // wait for the laid-out state the assertions below describe.
+        var editorFrame = CGRect.zero
+        try await settle("the long draft laid out (editor \(editorFrame))") {
+            window.layoutIfNeeded()
+            editorFrame = editor.convert(editor.bounds, to: window)
+            guard let chips = chipsRail(below: editorFrame) else { return false }
+            return editorFrame.height <= ceil(lineHeight * 7) + 1 && editorFrame.maxY <= chips.minY + 0.5
+        }
+        let chipsFrame = chipsRail(below: editorFrame)
         XCTAssertLessThanOrEqual(
             editorFrame.height, ceil(lineHeight * 7) + 1,
             "the editor must cap at seven lines and scroll inside")
@@ -126,7 +135,9 @@ final class NotificationNavigationTests: XCTestCase {
         let hostVC = hosted.host
         try await settle("home mounted") { navigationController(in: hostVC) != nil }
         let nav = try XCTUnwrap(navigationController(in: hostVC))
-        try await Task.sleep(for: .milliseconds(300))
+        // SwiftUI takes one write of a path per frame: let the stack's own
+        // first one land before a tap writes it.
+        await nextFrames()
 
         func tap(_ chat: String, project: String = "space-cypher", kind: String = "completed") {
             let payload = PushPayload(
@@ -286,7 +297,7 @@ extension NotificationNavigationTests {
         let hostVC = hosted.host
         try await settle("home mounted") { navigationController(in: hostVC) != nil }
         let nav = try XCTUnwrap(navigationController(in: hostVC))
-        try await Task.sleep(for: .milliseconds(300))
+        await nextFrames()
 
         func tap(_ item: PushItem?) {
             controller.receive(
@@ -324,8 +335,10 @@ extension NotificationNavigationTests {
 
         // A gone item: the workspace's chat, no board, no error.
         tap(.approval("approval-gone"))
-        try await settle("a gone item stays on the chat") { settled(2) }
-        try await Task.sleep(for: .milliseconds(900))
+        try await settle("a gone item stays on the chat") { settled(2) && controller.pendingBoard == nil }
+        // A board would be presented in SwiftUI's next update after the tap
+        // was consumed; the plan's above was.
+        await nextFrames()
         XCTAssertNil(presented(), "no board for an item that is gone")
         XCTAssertNil(controller.navigationError)
 

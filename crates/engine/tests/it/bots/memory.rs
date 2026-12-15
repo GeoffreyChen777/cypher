@@ -111,7 +111,7 @@ async fn rig() -> Rig {
             let reclaim = request.prompt.starts_with("Make room");
             let write = futures::stream::once(async move {
                 let client = rpc.get().expect("client set");
-                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                let deadline = std::time::Instant::now() + support::WAIT_BUDGET;
                 while gate.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
@@ -236,9 +236,8 @@ impl Rig {
             )
             .await
             .expect("WatchMemory");
-        let frame = tokio::time::timeout(Duration::from_secs(5), frames.recv())
+        let frame = support::within("a frame", frames.recv())
             .await
-            .expect("a frame")
             .expect("open");
         serde_json::from_value(frame).expect("a MemoryView")
     }
@@ -1009,7 +1008,7 @@ async fn a_failed_pass_says_why_and_retries_by_itself() {
     rig.run("c-web-1", "fix the build").await;
     rig.failing_passes.store(2, Ordering::SeqCst);
     let settled = |after: i64| {
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + support::WAIT_BUDGET;
         loop {
             let row = rig.rows().into_iter().find(|r| r.scope == scope).unwrap();
             if let Some(pass) = row
@@ -1256,6 +1255,92 @@ async fn reading_a_file_marks_it_read_without_changing_it() {
     .await;
     let again = rig.view(&scope).await;
     assert_eq!(file(&again, "/testing.md").last_read_at, Some(read_at));
+}
+
+/// Every memory doc the engine opens belongs to a `memoryStores` row: the
+/// Edge's orphan sweep keeps a memory room only through that row
+/// (docs/design/cloud-delete.md §5.1), and opening a doc dials its room.
+/// Reading a store no one has written (the app's view, a run's memory
+/// prompt, the memory tool) opens nothing and makes no row; the first write
+/// makes the row, then opens the doc.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_store_with_a_row_opens_its_room() {
+    let rig = rig().await;
+    let path = rig._dir.path().canonicalize().unwrap().join("quiet");
+    std::fs::create_dir_all(&path).unwrap();
+    rig.core
+        .workspace
+        .create_space(
+            "sp-quiet",
+            &rig.core.device_id,
+            path.to_str().unwrap(),
+            None,
+            false,
+        )
+        .unwrap();
+    rig.core
+        .workspace
+        .create_chat("c-quiet", Some("sp-quiet"), None, None, None)
+        .unwrap();
+    let scope = project("sp-quiet");
+    let unowned = |rig: &Rig| -> Vec<String> {
+        let owned: Vec<String> = rig
+            .rows()
+            .iter()
+            .flat_map(|row| {
+                cypher_proto::rooms::room_doc_ids(cypher_proto::KIND_MEMORY_STORES, &row.id)
+            })
+            .collect();
+        rig.core
+            .doc_host
+            .sync_statuses()
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| id.starts_with("mem-") && !owned.contains(id))
+            .collect()
+    };
+
+    let view = rig.view(&scope).await;
+    assert!(view.files.is_empty() && view.changes.is_empty());
+    rig.run("c-quiet", "Anything to remember?").await;
+    let listed = rig
+        .tool(
+            "c-quiet",
+            serde_json::json!({ "command": "view", "path": "/project" }),
+        )
+        .await;
+    let found = rig
+        .tool(
+            "c-quiet",
+            serde_json::json!({ "command": "search", "query": "anything" }),
+        )
+        .await;
+    assert!(
+        !rig.rows().iter().any(|row| row.scope == scope),
+        "a read makes no row ({listed} / {found})"
+    );
+    assert_eq!(unowned(&rig), Vec::<String>::new(), "rooms no row owns");
+
+    rig.tool(
+        "c-quiet",
+        serde_json::json!({
+            "command": "create",
+            "path": "/project/MEMORY.md",
+            "file_text": "- QUIET-NOTE\n",
+        }),
+    )
+    .await;
+    assert!(
+        rig.rows().iter().any(|row| row.scope == scope),
+        "written: a row"
+    );
+    assert_eq!(unowned(&rig), Vec::<String>::new());
+    let view = rig.view(&scope).await;
+    assert!(
+        view.files.iter().any(|f| f.text.contains("QUIET-NOTE")),
+        "{:?}",
+        view.files
+    );
 }
 
 const DAY_MS: i64 = 24 * 3_600_000;
@@ -1549,7 +1634,7 @@ async fn wait_for_pass(
     scope: &MemoryScope,
     matches: impl Fn(&cypher_proto::MemoryPass) -> bool,
 ) -> cypher_proto::MemoryPass {
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let deadline = std::time::Instant::now() + support::WAIT_BUDGET;
     loop {
         let row = rig.rows().into_iter().find(|r| &r.scope == scope).unwrap();
         if let Some(pass) = row.last_pass.clone().filter(|p| matches(p)) {

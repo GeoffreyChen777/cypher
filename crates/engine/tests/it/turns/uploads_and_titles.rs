@@ -6,7 +6,6 @@ use crate::support;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -255,7 +254,14 @@ async fn titling_e2e_names_chat_and_renames_worktree_branch() {
         .dispatch(chat_id, HarnessId::Mock, request, None)
         .await
         .expect("second dispatch");
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    // Every titling trigger of both runs (one at dispatch, one at Done, per
+    // run) has finished: the late ones found the user's name and kept it.
+    let titles = core.sessions.titles().expect("titler wired");
+    support::wait_for(
+        || titles.settled_calls() >= 4,
+        "all four titling calls settled",
+    )
+    .await;
     let chat = core.workspace.chat(chat_id).expect("chat").expect("row");
     assert_eq!(chat.title.as_deref(), Some("My Custom Name"));
     core.shutdown().await;

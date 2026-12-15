@@ -826,17 +826,21 @@ function appendTo(agentDir: string, key: "rules" | "commands", entry: Rule | Com
 }
 
 /** Edit the user's file in place, keeping everything the edit does not touch; under the file's lock (`withFileLock`), as the engine's writers are. */
-export function editUserConfig(agentDir: string, edit: (root: Json) => void): void {
+export function editUserConfig(agentDir: string, edit: (root: Json) => void, onWait?: () => void): void {
   const path = join(agentDir, CONFIG_FILE);
   mkdirSync(dirname(path), { recursive: true });
-  withFileLock(path, () => {
-    const raw = readJson(path);
-    const root: Json = isObject(raw) ? raw : { version: 1 };
-    edit(root);
-    const temporary = `${path}.tmp-${process.pid}`;
-    writeFileSync(temporary, `${JSON.stringify(root, null, 2)}\n`, { mode: 0o600 });
-    renameSync(temporary, path);
-  });
+  withFileLock(
+    path,
+    () => {
+      const raw = readJson(path);
+      const root: Json = isObject(raw) ? raw : { version: 1 };
+      edit(root);
+      const temporary = `${path}.tmp-${process.pid}`;
+      writeFileSync(temporary, `${JSON.stringify(root, null, 2)}\n`, { mode: 0o600 });
+      renameSync(temporary, path);
+    },
+    onWait,
+  );
 }
 
 /**
@@ -869,7 +873,7 @@ function processAlive(pid: number): boolean {
 const SLEEPER = new Int32Array(new SharedArrayBuffer(4));
 
 /** Run `write` holding `<path>.lock` (`FILE_LOCK`); throws when a live writer holds it past `timeoutMs`. */
-export function withFileLock<T>(path: string, write: () => T): T {
+export function withFileLock<T>(path: string, write: () => T, onWait?: () => void): T {
   const lock = `${path}${FILE_LOCK.suffix}`;
   const token = `${process.pid}-${randomBytes(8).toString("hex")}`;
   const deadline = Date.now() + FILE_LOCK.timeoutMs;
@@ -898,6 +902,7 @@ export function withFileLock<T>(path: string, write: () => T): T {
       continue;
     }
     if (Date.now() > deadline) throw new Error(`${path} is being written by another process (${lock}); try again`);
+    onWait?.();
     Atomics.wait(SLEEPER, 0, 0, FILE_LOCK.pollMs);
   }
   try {

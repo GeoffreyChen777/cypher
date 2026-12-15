@@ -124,6 +124,12 @@ struct WorkspaceDiffWebView: UIViewRepresentable {
     /// on a loaded CI runner has taken 23s to launch a WebContent process.
     static var renderDeadline: Duration = .seconds(15)
 
+    /// How long the page's highlighting worker may take to start, and to
+    /// finish highlighting once busy, before the page falls back to the error
+    /// state. Tests raise it with `renderDeadline`, so only a test of that
+    /// path meets it.
+    static var highlightDeadline: Duration = .seconds(8)
+
     static var resourceURL: URL? {
         Bundle.main.url(forResource: "DiffRenderer", withExtension: "bundle")?
             .appendingPathComponent("index.html")
@@ -234,6 +240,7 @@ struct WorkspaceDiffWebView: UIViewRepresentable {
                 "id": id, "path": pending.path, "patch": pending.patch,
                 "split": pending.split, "dark": pending.dark,
                 "canLoadContext": loadSources != nil,
+                "highlightDeadline": Int(WorkspaceDiffWebView.highlightDeadline / .milliseconds(1)),
             ]
             if let entries = pending.entries {
                 payload["files"] = entries.prefix(250).map(\.arguments)

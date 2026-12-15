@@ -1,0 +1,51 @@
+{
+  "about": [
+    "Which chats a chat's delete removes (docs/design/cloud-delete.md §2): the chat and every chat below it through `child.parentChatId`, at any depth. The desktop's `Mutate deleteChat` (crates/proto/src/chat_tree.rs) and the phone's delete (apps/ios/Cypher/Sync/WorkspaceStore.swift `chatAndDescendants`) tombstone all of them, with their `sessions` rows, in one batch.",
+    "cases: {name, chats: [{id, parent?}], delete, removes}. `chats` are the rows a device has (`parent` = `child.parentChatId`, absent for a top-level chat). `removes` lists the deleted chat first, then its descendants breadth first, each level in the order of `chats`. A chat the device doesn't have is still removed (its own tombstone), with whatever children it has here; a parent cycle ends at the first chat met twice."
+  ],
+  "cases": [
+    {
+      "name": "a chat without children removes itself only",
+      "chats": [{"id": "a"}, {"id": "b"}, {"id": "c", "parent": "b"}],
+      "delete": "a",
+      "removes": ["a"]
+    },
+    {
+      "name": "children, grandchildren and deeper go with it",
+      "chats": [
+        {"id": "p"},
+        {"id": "c1", "parent": "p"},
+        {"id": "g1", "parent": "c1"},
+        {"id": "other"},
+        {"id": "c2", "parent": "p"},
+        {"id": "gg", "parent": "g1"},
+        {"id": "x", "parent": "other"}
+      ],
+      "delete": "p",
+      "removes": ["p", "c1", "c2", "g1", "gg"]
+    },
+    {
+      "name": "deleting a child leaves its parent and siblings",
+      "chats": [
+        {"id": "p"},
+        {"id": "c1", "parent": "p"},
+        {"id": "c2", "parent": "p"},
+        {"id": "g1", "parent": "c1"}
+      ],
+      "delete": "c1",
+      "removes": ["c1", "g1"]
+    },
+    {
+      "name": "a chat this device doesn't have still goes, with the children it has here",
+      "chats": [{"id": "c1", "parent": "gone"}, {"id": "g1", "parent": "c1"}],
+      "delete": "gone",
+      "removes": ["gone", "c1", "g1"]
+    },
+    {
+      "name": "a parent cycle ends",
+      "chats": [{"id": "a", "parent": "b"}, {"id": "b", "parent": "a"}, {"id": "c", "parent": "b"}],
+      "delete": "a",
+      "removes": ["a", "b", "c"]
+    }
+  ]
+}

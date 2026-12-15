@@ -95,6 +95,20 @@ interface ApplyResult {
 }
 
 /**
+ * Row kinds whose tombstone is final (`finalTombstones` in
+ * protocol/vectors/registry-core-v1.json, mirrored by `FINAL_TOMBSTONE_KINDS`
+ * in crates/doc/src/registry/core.rs and RegistryCore.swift): a deleted chat
+ * and its session row stay deleted. Their ids are never reused, so an upsert
+ * after the delete comes from a writer that hadn't heard of it (a run on
+ * another device claiming the chat, a queued command, an offline backlog;
+ * docs/design/cloud-delete.md "Tombstone-then-revive"). A delete of such a
+ * row wins whatever the clocks say, and nothing revives it.
+ */
+export const FINAL_TOMBSTONE_KINDS: readonly string[] = ["chats", "sessions"];
+
+export const tombstoneIsFinal = (kind: string): boolean => FINAL_TOMBSTONE_KINDS.includes(kind);
+
+/**
  * Apply one op to a row (absent = undefined). Pure; returns the (possibly new)
  * row and whether anything changed. Callers stamp `row.seq` on change.
  *
@@ -103,10 +117,13 @@ interface ApplyResult {
  * - `update` never creates or revives a row ("never invent rows");
  * - `upsert` creates, and revives a tombstone iff newer than `delHlc`;
  * - `delete` tombstones iff newer than `delHlc`, clearing fields/clocks;
+ * - a kind whose tombstone is final (`FINAL_TOMBSTONE_KINDS`): `delete`
+ *   tombstones a live row whatever its clocks, and nothing revives it;
  * - re-applying any op is a no-op (strict `>`), so re-pushes are idempotent.
  */
 export const applyOp = (row: Row | undefined, op: Op): ApplyResult => {
   const clockFor = (field: string): Hlc => op.clocks?.[field] ?? op.hlc;
+  const finalTombstone = tombstoneIsFinal(op.kind);
 
   if (op.op === "delete") {
     if (row === undefined) {
@@ -116,7 +133,7 @@ export const applyOp = (row: Row | undefined, op: Op): ApplyResult => {
         changed: true
       };
     }
-    if (row.deleted ? hlcNewer(op.hlc, row.delHlc) : hlcNewer(op.hlc, maxClock(row))) {
+    if (row.deleted ? hlcNewer(op.hlc, row.delHlc) : finalTombstone || hlcNewer(op.hlc, maxClock(row))) {
       return {
         row: { ...row, deleted: true, delHlc: op.hlc, fields: {}, clocks: {} },
         changed: true
@@ -130,7 +147,7 @@ export const applyOp = (row: Row | undefined, op: Op): ApplyResult => {
     if (op.op === "update") return { row: undefined, changed: false };
     base = { kind: op.kind, id: op.id, seq: 0, deleted: false, fields: {}, clocks: {} };
   } else if (row.deleted) {
-    if (op.op === "update") return { row, changed: false };
+    if (finalTombstone || op.op === "update") return { row, changed: false };
     if (!hlcNewer(op.hlc, row.delHlc)) return { row, changed: false };
     // Revival: the tombstone loses wholesale; the upsert's fields are the row.
     base = { kind: row.kind, id: row.id, seq: row.seq, deleted: false, delHlc: row.delHlc, fields: {}, clocks: {} };

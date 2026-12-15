@@ -297,3 +297,14 @@ test("A14a: Cypher's subagent called without async is a background run in the ch
   const bash = agyToolCall("mcp_cypher_bash", { command: "ls" }, []);
   assert.ok(!("async" in (bash.input ?? bash)), "no other tool gets it");
 });
+
+test("call_mcp_tool drops agy's toolSummary label inside Arguments as well as on the wrapper", () => {
+  assert.deepEqual(
+    agyToolCall("call_mcp_tool", { ServerName: "cypher", ToolName: "list_projects", Arguments: { toolSummary: "List projects" }, toolSummary: "Call MCP" }, []),
+    { kind: "unknown", name: "list_projects", input: {} },
+  );
+  assert.deepEqual(
+    agyToolCall("call_mcp_tool", { ServerName: "github", ToolName: "create_issue", Arguments: { title: "bug", toolSummary: "Create" } }, ["github"]),
+    { kind: "mcp", server: "github", tool: "create_issue", input: { title: "bug" } },
+  );
+});

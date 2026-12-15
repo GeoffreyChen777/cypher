@@ -159,20 +159,17 @@ func settle() async {
     for _ in 0..<10 { try? await Task.sleep(nanoseconds: 1_000_000) }
 }
 
-/// Polls `condition` until it holds or ten seconds pass. It returns the
-/// moment it holds; the budget only bounds a failure, and two seconds ran out
-/// on a loaded CI runner.
+/// `waitUntil` for the room tests, which carry on after a failure it
+/// records. Its own 10 s wall-clock loop failed a test once (CI, 2026-11-26):
+/// the process stalled 11 s while it slept, and it gave up on waking without
+/// checking the condition again; `waitUntil` checks once more past its
+/// deadline, on the shared budget.
 @MainActor
 func eventually(
-    _ message: String = "condition never held", file: StaticString = #filePath, line: UInt = #line,
-    _ condition: () async -> Bool
+    _ message: @autoclosure () -> String = "condition never held", file: StaticString = #filePath,
+    line: UInt = #line, _ condition: () async -> Bool
 ) async {
-    let deadline = Date().addingTimeInterval(10)
-    while Date() < deadline {
-        if await condition() { return }
-        try? await Task.sleep(nanoseconds: 1_000_000)
-    }
-    XCTFail(message, file: file, line: line)
+    try? await waitUntil(message(), file: file, line: line) { await condition() }
 }
 
 /// `RoomSocketLifecycle.Timing.livenessTickNs`: the only timer that sleeps

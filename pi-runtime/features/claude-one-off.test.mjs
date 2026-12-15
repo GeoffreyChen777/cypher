@@ -10,6 +10,7 @@ import { after, test } from "node:test";
 
 import { agentSdkEntry, lazyQuery, oneOffEnv, piHelperModels, SDK_API } from "./claude-one-off.ts";
 import { piTranslationHost } from "../extensions/cypher-translation.ts";
+import { deferred } from "../test-support/waits.mjs";
 
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "claude-one-off-")));
 after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -86,6 +87,7 @@ test("Pi's translation host reaches a claude-bridge translation model through th
 test("the SDK loads once, on the first call, and a close before it loaded still closes the run", async () => {
   let loads = 0;
   let closed = 0;
+  const closing = deferred();
   const query = lazyQuery(async () => {
     loads += 1;
     return (args) => ({
@@ -95,6 +97,7 @@ test("the SDK loads once, on the first call, and a close before it loaded still 
       async interrupt() {},
       close() {
         closed += 1;
+        closing.resolve();
       },
     });
   });
@@ -106,7 +109,8 @@ test("the SDK loads once, on the first call, and a close before it loaded still 
   assert.equal(loads, 1);
   const early = query({ prompt: "three", options: {} });
   early.close();
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  // The close waits for the SDK's load, then reaches the run: the fake's close is the event.
+  await closing.promise;
   assert.equal(closed, 1);
 });
 

@@ -823,10 +823,12 @@ async fn a_project_routine_runs_as_a_plain_session_in_its_own_worktree() {
     )
     .await;
     let second = routine(&core, &id).manual_chat_id.unwrap();
-    assert!(
-        core.workspace.chat(&manual).unwrap().is_none(),
-        "the last manual run's session is replaced"
-    );
+    // The last manual run's session is replaced (removed as its own step).
+    wait_for(
+        || core.workspace.chat(&manual).unwrap().is_none(),
+        "the last manual run's session to be removed",
+    )
+    .await;
     let again = core.workspace.chat(&second).unwrap().unwrap();
     assert_eq!(
         again.cwd.as_deref(),
@@ -1072,7 +1074,9 @@ async fn a_post_waits_for_the_bot_chats_turn() {
         "the routine run",
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    // The routine host posts in its pass: one that runs now, after the run
+    // settled, holds the post while the bot chat's turn goes on.
+    core.bots.schedule_now().await;
     assert!(posts(&core, &bot.chat_id).is_empty(), "held for the turn");
 
     hold.notify_one();
@@ -1155,7 +1159,7 @@ async fn a_run_cut_off_by_a_restart_settles_on_the_next_start() {
 
 /// Scheduler passes until the routine's run has settled; its outcome.
 async fn run_to_its_end(core: &EngineCore, id: &str) -> RunOutcome {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     loop {
         core.bots.schedule_now().await;
         if let Some(outcome) = last_outcome(core, id).filter(|o| *o != RunOutcome::Running) {
@@ -1576,6 +1580,118 @@ async fn a_routine_deleted_mid_run_stops_the_run() {
         Some(p::SessionStatus::Working)
     );
     assert!(core.workspace.chat(&session).unwrap().is_none());
+}
+
+/// A Run that reaches the host after its routine and session were deleted
+/// (queued before the delete, synced after it, or queued while the delete
+/// ran) never starts and never brings the session back: the run's start
+/// claimed a missing chat row, the deleted one included (F2-6,
+/// docs/development/flaky-tests.md).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_for_a_deleted_routine_session_never_starts() {
+    let Rig {
+        core,
+        runs,
+        dir: _dir,
+        ..
+    } = rig().await;
+    let bot = create_bot(&core, false).await;
+    save_routine(
+        &core,
+        &routine_def("r1", &bot, "Tell me what's stuck.", Schedule::Manual),
+    )
+    .await;
+    bot_tool(
+        &core,
+        &bot.chat_id,
+        "run_routine",
+        serde_json::json!({ "id": "r1" }),
+    )
+    .await;
+    core.bots.schedule_now().await;
+    let session = routine(&core, "r1")
+        .manual_chat_id
+        .expect("its run's session");
+    assert_eq!(run_to_its_end(&core, "r1").await, RunOutcome::Done);
+    mutate(
+        &core,
+        serde_json::json!({ "op": "deleteBotRoutine", "routineId": "r1" }),
+    )
+    .await;
+    assert!(core.workspace.chat(&session).unwrap().is_none());
+
+    let id = core
+        .doc_host
+        .queue_command(
+            &session,
+            cypher_doc::SessionCommandPayload::Run {
+                request: support::run_request("a run queued before the delete"),
+                message_id: "msg-late".into(),
+                agent_prompt: None,
+            },
+        )
+        .unwrap();
+    let (status, why) = support::wait_for_some("the late run's verdict", || {
+        support::command_statuses(&core, &session)
+            .into_iter()
+            .find(|(c, s, _)| *c == id && *s != cypher_doc::SessionCommandStatus::Pending)
+            .map(|(_, s, why)| (s, why))
+    })
+    .await;
+    assert_eq!(
+        status,
+        cypher_doc::SessionCommandStatus::Rejected,
+        "{why:?}"
+    );
+    assert!(
+        core.workspace.chat(&session).unwrap().is_none(),
+        "the deleted session came back"
+    );
+    assert!(
+        !runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(request, _)| request.prompt.contains("a run queued before the delete")),
+        "the late run ran"
+    );
+}
+
+/// Another device deletes the routine while its run goes on here. That
+/// device cannot stop the run (it runs on this host); what reaches this host
+/// is the rows' tombstones. The run's later writes (its answer's preview)
+/// claimed the missing chat row back, so the deleted session reappeared.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routine_deleted_on_another_device_mid_run_stays_deleted() {
+    let Rig {
+        core,
+        hold,
+        dir: _dir,
+        ..
+    } = rig().await;
+    let bot = create_bot(&core, false).await;
+    let session = held_run(&core, &bot).await;
+    // The other device's delete, as it arrives here: tombstones, no interrupt.
+    core.workspace
+        .delete_records(p::KIND_BOT_ROUTINES, &["r1".to_string()]);
+    core.workspace.delete_chat(&session).unwrap();
+    hold.notify_one();
+    wait_for(
+        || support::status(&core, &session) != Some(p::SessionStatus::Working),
+        "the run to end",
+    )
+    .await;
+    core.bots.schedule_now().await;
+    assert!(
+        core.workspace.chat(&session).unwrap().is_none(),
+        "the run's answer brought the deleted session back"
+    );
+    assert!(
+        core.workspace
+            .record::<serde_json::Value>(p::KIND_BOT_ROUTINES, "r1")
+            .is_none(),
+        "the deleted routine came back"
+    );
 }
 
 /// The routine page's Delete does the same: the rows go at once, and the run

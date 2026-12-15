@@ -26,9 +26,49 @@ export const plaintext = (text = "hello"): Uint8Array => new TextEncoder().encod
 
 export const b64 = (bytes: Uint8Array): string => btoa(String.fromCharCode(...bytes));
 
-export const until = async (check: () => boolean, tries = 200): Promise<void> => {
-  for (let i = 0; i < tries && !check(); i++) await new Promise((r) => setTimeout(r, 10));
-  expect(check()).toBe(true);
+// Waits on events, never on time (docs/development/flaky-tests.md, F2-8):
+// every test socket bumps when a frame or a close arrives, and `until`
+// checks again after each bump. The one clock is a failure limit, so that a
+// wait that never comes true fails naming its check instead of hanging.
+const FAILURE_LIMIT_MS = 10_000;
+let waiters: (() => void)[] = [];
+/** A test socket got something: wake every `until`. */
+export const bump = (): void => {
+  const woken = waiters;
+  waiters = [];
+  for (const wake of woken) wake();
+};
+export const until = async (check: () => boolean): Promise<void> => {
+  if (check()) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`never happened (${FAILURE_LIMIT_MS} ms): ${check.toString()}`)), FAILURE_LIMIT_MS);
+  });
+  try {
+    while (!check()) await Promise.race([new Promise<void>((resolve) => waiters.push(resolve)), limit]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+};
+
+/**
+ * A DurableObjectState whose `waitUntil` promises the test can await: the
+ * work a request left running (a push to the registries) is then an event,
+ * not a time.
+ */
+export const watchedState = (state: DurableObjectState): { state: DurableObjectState; settled: () => Promise<unknown> } => {
+  const work: Promise<unknown>[] = [];
+  const proxy = new Proxy(state, {
+    get(target, key) {
+      if (key === "waitUntil") return (promise: Promise<unknown>) => {
+        work.push(promise);
+        target.waitUntil(promise);
+      };
+      const value = Reflect.get(target, key) as unknown;
+      return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+    }
+  });
+  return { state: proxy, settled: () => Promise.all(work) };
 };
 
 /** A ChatRoom socket speaking chat frames. */
@@ -49,10 +89,12 @@ export const chatSocket = async (stub: DurableObjectStub, query: string, user: s
     reading = reading.then(async () => {
       const frame = decodeFrame(new Uint8Array(data instanceof Blob ? await data.arrayBuffer() : (data as ArrayBuffer)));
       if (frame) frames.push(frame);
+      bump();
     });
   });
   ws.addEventListener("close", (event) => {
     closes.push(event.code);
+    bump();
   });
   ws.accept();
   const send = (type: (typeof FRAME)[keyof typeof FRAME], header: Record<string, unknown>, payload?: Uint8Array) => {

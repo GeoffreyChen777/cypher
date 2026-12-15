@@ -24,7 +24,7 @@ async fn init_dirty_repo(dir: &Path) {
 }
 
 async fn wait_for_diff(sync: &CheckoutDiffSync) -> cypher_proto::CheckoutDiff {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     loop {
         if let Some(diff) = sync.watch_diffs().borrow().first().cloned() {
             return diff;
@@ -38,7 +38,7 @@ async fn wait_for_diff(sync: &CheckoutDiffSync) -> cypher_proto::CheckoutDiff {
 }
 
 async fn wait_for_chat(core: &EngineCore, chat_id: &str, present: bool) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     loop {
         let found = core
             .workspace
@@ -156,10 +156,12 @@ async fn chat_flap_keeps_entry_until_absence_is_sustained() {
         "one missing pass only marks the entry orphaned"
     );
 
+    // A chat on the checkout again before the grace runs out (a deleted
+    // chat stays deleted, so the flap comes back as another chat there).
     core.workspace
-        .create_chat("chat", Some("space"), None, None, None)
-        .expect("chat restored");
-    wait_for_chat(&core, "chat", true).await;
+        .create_chat("chat-2", Some("space"), None, None, None)
+        .expect("a chat on the checkout again");
+    wait_for_chat(&core, "chat-2", true).await;
     sync.reconcile_now().await;
     tokio::time::sleep(NO_RECAPTURE_WINDOW).await;
     let after = sync

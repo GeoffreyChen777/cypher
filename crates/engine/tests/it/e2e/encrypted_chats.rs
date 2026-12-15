@@ -591,14 +591,17 @@ async fn the_recovery_passphrase_unlocks_a_device_without_an_envelope() {
     );
     c.keyring.unlock(PASSPHRASE).await.expect("unlock");
     assert!(c.keyring.holds_key());
-    // C, a full-control member, wrote its own envelope.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(
-        edge.trust
-            .envelopes
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|e| e.to == "dev-c")
-    );
+    // C, a full-control member, writes its own envelope after the unlock.
+    support::wait_for(
+        || {
+            edge.trust
+                .envelopes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.to == "dev-c")
+        },
+        "C's own envelope",
+    )
+    .await;
 }

@@ -305,7 +305,7 @@ async fn the_owner_changes_a_running_plans_level_in_every_session_at_once() {
         serde_json::json!({ "step": 1, "state": "running", "note": "level: danger-full-access" }),
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    rig.a_pass().await;
     let work = rig.work(&work_id);
     assert_eq!(
         work.level,
@@ -343,7 +343,13 @@ async fn the_owner_changes_a_running_plans_level_in_every_session_at_once() {
     assert_eq!(agent_level(&rig, &thread).await, "danger-full-access");
     // Still the same processes: nothing was restarted for it.
     assert_eq!(rig.session_status(&first), Some(SessionStatus::Working));
-    assert!(rig.activity(&bot).contains(&ActivityKind::PlanLevelChanged));
+    // The host logs the activity just after it writes the row.
+    support::wait_until(
+        "the PlanLevelChanged activity",
+        || rig.activity(&bot),
+        |kinds| kinds.contains(&ActivityKind::PlanLevelChanged),
+    )
+    .await;
     let line = rig
         .core
         .workspace

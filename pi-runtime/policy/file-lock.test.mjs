@@ -46,23 +46,25 @@ test("a lock the engine holds is waited for; a stale one is broken; a live one p
   const file = join(agent, vector.file);
   const lock = file + vector.suffix;
   editUserConfig(agent, (root) => (root.version = 1));
-  // The engine holds it (its pid: this test's parent, alive), and writes its own edit before letting go.
+  // The engine holds it (its pid: this test's parent, alive), and writes its own edit before letting go on the first contended wait.
   writeFileSync(lock, JSON.stringify({ pid: process.ppid, token: "engine-token", at: Date.now(), by: "engine" }));
-  const release = setTimeout(() => {
-    const root = JSON.parse(readFileSync(file, "utf8"));
-    root.engine = "saved";
-    writeFileSync(file, JSON.stringify(root));
-    rmSync(lock);
-  }, 300);
-  // editUserConfig waits synchronously: run it in another process so this one can let go.
-  const started = Date.now();
-  await new Promise((resolve, reject) => {
-    const code = `const { editUserConfig } = await import(${JSON.stringify(pathToFileURL(join(here, "config.ts")).href)}); editUserConfig(${JSON.stringify(agent)}, (root) => { root.runtime = "saved"; });`;
-    const child = spawn(process.execPath, ["--input-type=module", "-e", code], { stdio: "inherit" });
-    child.on("exit", (status) => (status === 0 ? resolve() : reject(new Error(`exit ${status}`))));
-  });
-  clearTimeout(release);
-  assert.ok(Date.now() - started >= 250, "waited for the engine");
+  let waited = 0;
+  editUserConfig(
+    agent,
+    (root) => {
+      root.runtime = "saved";
+    },
+    () => {
+      waited += 1;
+      if (waited === 1) {
+        const root = JSON.parse(readFileSync(file, "utf8"));
+        root.engine = "saved";
+        writeFileSync(file, JSON.stringify(root));
+        rmSync(lock);
+      }
+    },
+  );
+  assert.equal(waited, 1, "waited for the engine");
   assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { version: 1, engine: "saved", runtime: "saved" }, "both edits kept");
   // A dead holder's lock is broken at once.
   writeFileSync(lock, JSON.stringify({ pid: 999_999_999, token: "gone", at: Date.now(), by: "engine" }));
