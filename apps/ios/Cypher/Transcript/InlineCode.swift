@@ -45,6 +45,37 @@ enum InlineCodeBox {
         text.addAttribute(.kern, value: padX, range: last)
     }
 
+    /// Set in the first line of every paragraph of `text` (within `range`,
+    /// all of it by default) that starts with inline code by `padX` past the
+    /// paragraph's own text edge (its `headIndent`), so the code's box starts
+    /// at that edge with its left padding inside the view rather than cut
+    /// off by the view's edge. A paragraph whose first line is set in that
+    /// far already (a list item's marker line) is left alone, and a line
+    /// that wraps onto code mid-paragraph is not set in. The permission card
+    /// sets its text in the same way (`InlineCodeText.leadingInset`).
+    static func setInLeadingCode(_ text: NSMutableAttributedString, in range: NSRange? = nil) {
+        let string = text.string as NSString
+        let range = range ?? NSRange(location: 0, length: string.length)
+        var at = range.location
+        while at < NSMaxRange(range) {
+            let paragraph = NSIntersectionRange(string.paragraphRange(for: NSRange(location: at, length: 0)), range)
+            guard paragraph.length > 0 else { break }
+            at = NSMaxRange(paragraph)
+            guard text.attribute(.cypherInlineCode, at: paragraph.location, effectiveRange: nil) != nil else {
+                continue
+            }
+            let current =
+                text.attribute(.paragraphStyle, at: paragraph.location, effectiveRange: nil)
+                as? NSParagraphStyle
+            let edge = current?.headIndent ?? 0
+            guard (current?.firstLineHeadIndent ?? 0) < edge + padX else { continue }
+            let style =
+                (current?.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
+            style.firstLineHeadIndent = edge + padX
+            text.addAttribute(.paragraphStyle, value: style, range: paragraph)
+        }
+    }
+
     /// The box around `code` (a whole run of inline code), one per line it
     /// spans, in the container's coordinates: `heightEm` of the code's size,
     /// centered on its cap height but kept inside its line, `padX` past its
@@ -170,6 +201,16 @@ enum InlineCodeText {
             }
         }
         return out
+    }
+
+    /// How far a text of these pieces is set in from its edge: `padX` when
+    /// it starts with a washed piece, so that box starts at the text's edge
+    /// with its padding inside it instead of hanging past the edge (the
+    /// permission card's value column; desktop `CodeWashes::lead_inset`),
+    /// else 0.
+    static func leadingInset(_ pieces: [Piece]) -> CGFloat {
+        guard let first = pieces.first(where: { !$0.text.characters.isEmpty }), first.code != nil else { return 0 }
+        return InlineCodeBox.padX
     }
 
     /// The pieces as one `Text`, code marked for `InlineCodeRenderer`; draw

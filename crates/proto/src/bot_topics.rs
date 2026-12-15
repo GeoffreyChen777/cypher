@@ -534,6 +534,43 @@ fn is_wide(c: char) -> bool {
         | 0x20000..=0x3FFFD)
 }
 
+/// A topic's card says this in its summary's place while a close pass is
+/// queued or running.
+pub const TOPIC_SUMMARIZING: &str = "Summarizing\u{2026}";
+/// ... and this while a pass failed and the host waits to try again (the
+/// engine's retries: minutes, then hours apart), so the card doesn't claim
+/// to be summarizing all that time.
+pub const TOPIC_SUMMARY_RETRYING: &str = "Summary didn\u{2019}t finish \u{b7} trying again later";
+
+/// What a topic's card and its panel show in place of a summary it doesn't
+/// have yet: [`TOPIC_SUMMARIZING`] while its close pass is queued or running,
+/// [`TOPIC_SUMMARY_RETRYING`] between a failed pass and the next attempt
+/// (`pending`, with a pass that has tried and holds no chat), nothing once it
+/// has a summary or no pass is coming. iOS `BotSegment.summaryNote`.
+pub fn topic_summary_note(segment: &BotSegment) -> Option<&'static str> {
+    if segment
+        .summary
+        .as_deref()
+        .is_some_and(|summary| !summary.trim().is_empty())
+    {
+        return None;
+    }
+    match segment.summary_state {
+        SummaryState::Running => Some(TOPIC_SUMMARIZING),
+        SummaryState::Pending => match &segment.pass {
+            Some(pass) if pass.attempts > 0 && pass.chat_id.is_empty() => {
+                Some(TOPIC_SUMMARY_RETRYING)
+            }
+            _ => Some(TOPIC_SUMMARIZING),
+        },
+        _ => None,
+    }
+}
+
+/// The columns an abstract cut mid-sentence keeps free for the '…' it ends
+/// in: a cell, as a CJK font draws it.
+pub const TOPIC_ABSTRACT_ELLIPSIS_COLS: usize = 2;
+
 /// Columns per line of a card's abstract on a wide card: 46 CJK characters,
 /// 92 Latin ones. It is what the desktop's resting card has (about 575 px of
 /// text at 12.5 px, [`topic_abstract_cols`]) and what the vectors' wide cases
@@ -1176,6 +1213,14 @@ fn one_paragraph(summary: &str) -> String {
 /// word (it falls back to the last space), and never between a character and
 /// the punctuation that trails it.
 ///
+/// Lines are filled as a client wraps them, a CJK cell never straddling a
+/// line's end (a column it leaves at the end of a line is used), and a text
+/// cut mid-sentence keeps
+/// [`TOPIC_ABSTRACT_ELLIPSIS_COLS`] free for the '…' it ends in: without them
+/// a card's own clamp cut the rule's text again at some widths (the full
+/// stop of a whole sentence, or the rule's last character, became gpui's
+/// '…').
+///
 /// A cut abstract reports `true` and ends in '…', unless it already ends on
 /// a sentence's own mark ([`topic_abstract_ends_sentence`]), which no '…'
 /// follows. So `true` is the only honest answer to "was anything left out":
@@ -1188,23 +1233,40 @@ pub fn topic_summary_abstract(summary: &str, lines: usize, cols: usize) -> (Stri
     if text.is_empty() {
         return (String::new(), false);
     }
-    let budget = lines.saturating_mul(cols);
+    let per_line = cols;
+    let budget = lines.saturating_mul(per_line);
     if budget == 0 {
         return (String::new(), true);
     }
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let char_at = |n: usize| chars.get(n).map(|&(_, c)| c);
-    // The columns up to and including each character, and the byte it ends at.
+    // Where each character ends, in columns counted line after line: a
+    // CJK cell never straddles a line's end, so one that doesn't fit what is
+    // left of a line starts the next and the column it leaves counts as
+    // used (two 45-column lines hold 44 CJK columns each, not 90 between
+    // them). Latin is counted a column a character, as before.
     let mut cols = Vec::with_capacity(chars.len());
-    let mut total = 0usize;
+    let (mut line, mut x) = (0usize, 0usize);
     for &(_, c) in &chars {
-        total += char_cols(c);
-        cols.push(total);
+        let width = char_cols(c);
+        if x > 0 && x + width > per_line {
+            line += 1;
+            x = 0;
+        }
+        x += width;
+        cols.push(line.saturating_mul(per_line).saturating_add(x));
     }
+    let total = cols.last().copied().unwrap_or(0);
     let ends_at = |n: usize| chars.get(n + 1).map_or(text.len(), |&(byte, _)| byte);
     if total <= budget {
         return (text, false);
     }
+    // A text cut mid-sentence ends in the rule's '…', which a CJK font
+    // draws a cell wide: room for it, so the client's clamp never takes the
+    // rule's last character for its own ellipsis
+    // ([`TOPIC_ABSTRACT_ELLIPSIS_COLS`]). Whole sentences end on their own
+    // mark and need no such room.
+    let cut_budget = budget.saturating_sub(TOPIC_ABSTRACT_ELLIPSIS_COLS);
     // Where whole sentences end: the sentence end plus the closers it takes.
     let mut sentence: Option<usize> = None;
     for n in 0..chars.len() {
@@ -1244,7 +1306,7 @@ pub fn topic_summary_abstract(summary: &str, lines: usize, cols: usize) -> (Stri
     let mut cut: Option<usize> = None;
     let mut space: Option<usize> = None;
     for n in 0..chars.len() {
-        if cols[n] > budget {
+        if cols[n] > cut_budget {
             break;
         }
         if chars[n].1 == ' ' {

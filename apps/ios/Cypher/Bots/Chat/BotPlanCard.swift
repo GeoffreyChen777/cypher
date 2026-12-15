@@ -232,10 +232,13 @@ struct BotPostNotice: Equatable {
     /// nil for a source this app doesn't know.
     init?(_ from: BotPost, now: Int64 = nowMs()) {
         switch from {
-        case .routine(_, let name, let outcome, let runAt, _):
+        case .routine(_, let name, let outcome, let runAt, _, let endedAt):
             symbol = "clock"
             title = name
-            subtitle = "Routine · \(BotTime.past(runAt, now: now))"
+            // When the run ended (rows.rs `post_card`); an older engine's
+            // payload has only its start.
+            let at = endedAt.flatMap { $0 > 0 ? $0 : nil } ?? runAt
+            subtitle = "Routine · \(BotTime.past(at, now: now))"
             status = outcome == .failed ? BotStatusLabel("Failed", .failed) : BotStatusLabel("Done", .done)
         case .work(_, let title, let outcome, let startedAt, let endedAt):
             symbol = "checklist"

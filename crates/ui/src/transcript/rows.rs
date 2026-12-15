@@ -260,6 +260,7 @@ pub(super) fn post_card(entry_id: &str, from: &cypher_proto::BotPost) -> Option<
             name,
             outcome,
             run_at,
+            ended_at,
             ..
         } => Some(RowKind::BotPost {
             entry: entry_id.to_owned().into(),
@@ -270,7 +271,9 @@ pub(super) fn post_card(entry_id: &str, from: &cypher_proto::BotPost) -> Option<
             } else {
                 PostOutcome::Done
             },
-            at: *run_at,
+            // When the run ended, where the engine says so; an older
+            // engine's payload has only its start.
+            at: ended_at.filter(|ended| *ended > 0).unwrap_or(*run_at),
             took_ms: None,
         }),
         cypher_proto::BotPost::Work {

@@ -42,6 +42,7 @@ import { DENIAL_TEXT, parseDenials, scrubEnv, wrapCommand, writePolicyFile } fro
 import { isUnder } from "../policy/paths.ts";
 import { describePattern } from "../policy/commands.ts";
 import { fromPiDefinition } from "./tool.ts";
+import { offersCheckedTool } from "./offered.ts";
 import type { CypherTool, ToolResult } from "./tool.ts";
 
 /** The names these tools register under (the permission extension decides every other tool in `tool_call`). */
@@ -125,6 +126,15 @@ const run = (tool: Executable, id: string, params: unknown, signal: AbortSignal 
  */
 export function checkedTools(): Tool[] {
   return [readTool(), writeTool(), editTool(), lsTool(), findTool(), grepTool(), bashTool(), requestPermissionTool()];
+}
+
+/**
+ * The checked tools a chat is offered, by the one rule of tools/offered.ts (permission-runtime-gaps item 6): with
+ * permission control off, no `request_permission`. `names`: the runtime's subset (Antigravity's
+ * `AGY_CHECKED_TOOLS`), in table order.
+ */
+export function offeredCheckedTools(controlEnabled: boolean, names?: readonly string[]): Tool[] {
+  return checkedTools().filter((tool) => (names === undefined || names.includes(tool.name)) && offersCheckedTool(tool.name, controlEnabled));
 }
 
 // --- File tools --------------------------------------------------------------

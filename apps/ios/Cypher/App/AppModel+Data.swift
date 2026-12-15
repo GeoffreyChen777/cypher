@@ -242,6 +242,12 @@ extension AppModel {
         antigravityControl[deviceId] = control
     }
 
+    /// A device's Pi providers (Settings → Providers, read only).
+    func piProviders(deviceId: String) async throws -> [PiProviderRow] {
+        guard let data else { throw RelayError.hostOffline }
+        return try await data.piProviders(deviceId: deviceId)
+    }
+
     /// A device's permission settings (Settings → Permissions).
     func permissionSettings(deviceId: String) async throws -> PermissionSnapshot {
         guard let data else { throw RelayError.hostOffline }

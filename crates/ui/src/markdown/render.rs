@@ -1077,6 +1077,24 @@ pub(crate) struct CodeWashes {
 }
 
 impl CodeWashes {
+    /// How far a text these washes paint under is set in from its edge:
+    /// [`INLINE_CODE_PAD_X`] when the text starts with a washed range, so
+    /// that range's box starts at the text's edge with its padding inside
+    /// it, instead of hanging past the edge (the permission card's value
+    /// column); 0 otherwise. iOS sets its card's text in the same way
+    /// (`InlineCodeText.leadingInset`).
+    pub(crate) fn lead_inset(&self) -> f32 {
+        if self
+            .ranges
+            .iter()
+            .any(|range| range.start == 0 && !range.is_empty())
+        {
+            INLINE_CODE_PAD_X
+        } else {
+            0.0
+        }
+    }
+
     pub(crate) fn paint(&self, window: &mut Window, layout: &gpui::TextLayout) {
         for range in &self.ranges {
             let band = code_band_at(window, layout, &self.mono, self.scale, range.start);
@@ -2287,6 +2305,7 @@ pub(crate) fn code_washed_element(
         };
     }
     let sel_theme = theme.clone();
+    let inset = washes.lead_inset();
     let underlay = canvas(
         |_, _, _| (),
         move |_, _, window, _| {
@@ -2301,8 +2320,11 @@ pub(crate) fn code_washed_element(
     )
     .absolute()
     .size_full();
+    // Text that starts with code is set in by the box's padding: the box
+    // starts at the column's edge, not 4 px past it.
     div()
         .relative()
+        .when(inset > 0.0, |el| el.pl(px(inset)))
         .child(underlay)
         .child(element)
         .into_any_element()

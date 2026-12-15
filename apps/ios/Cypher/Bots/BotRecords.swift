@@ -480,7 +480,11 @@ extension RunRecord: Codable {
 /// `post` message part, tag `kind`): a routine's output, or how a plan
 /// ended (bot_records.rs `BotPost`).
 enum BotPost: Hashable, Sendable {
-    case routine(routineId: String, name: String, outcome: RunOutcome, runAt: Int64, threadChatId: String?)
+    /// A routine's run: `endedAt` is when it ended, nil from an engine
+    /// before it (bot_records.rs `BotPost::Routine.ended_at`).
+    case routine(
+        routineId: String, name: String, outcome: RunOutcome, runAt: Int64, threadChatId: String?,
+        endedAt: Int64? = nil)
     /// A plan's end: `outcome` is done, failed or stopped; the post's text
     /// is its result.
     case work(workId: String, title: String, outcome: WorkState, startedAt: Int64?, endedAt: Int64)
@@ -498,12 +502,14 @@ enum BotPost: Hashable, Sendable {
     static let eventPrefix = "bot-event-"
 
     /// When the job this post is about ended, for the sources whose payload
-    /// says so (bot_records.rs `BotPost::ended_at`): a plan's does, a
-    /// routine's carries only when its run started.
+    /// says so (bot_records.rs `BotPost::ended_at`): a plan's does, and a
+    /// routine's from an engine that writes it (an older one's carries only
+    /// when its run started).
     var endedAt: Int64? {
         switch self {
         case .work(_, _, _, _, let endedAt): endedAt
-        case .routine, .topic, .unknown: nil
+        case .routine(_, _, _, _, _, let endedAt): endedAt
+        case .topic, .unknown: nil
         }
     }
 
@@ -535,7 +541,8 @@ extension BotPost: Codable {
                 name: try c.decode(String.self, forKey: .name),
                 outcome: try c.decode(RunOutcome.self, forKey: .outcome),
                 runAt: try c.decode(Int64.self, forKey: .runAt),
-                threadChatId: try c.decodeIfPresent(String.self, forKey: .threadChatId))
+                threadChatId: try c.decodeIfPresent(String.self, forKey: .threadChatId),
+                endedAt: try c.decodeIfPresent(Int64.self, forKey: .endedAt))
         case "work":
             self = .work(
                 workId: try c.decode(String.self, forKey: .workId),
@@ -556,13 +563,14 @@ extension BotPost: Codable {
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         switch self {
-        case .routine(let routineId, let name, let outcome, let runAt, let threadChatId):
+        case .routine(let routineId, let name, let outcome, let runAt, let threadChatId, let endedAt):
             try c.encode("routine", forKey: .kind)
             try c.encode(routineId, forKey: .routineId)
             try c.encode(name, forKey: .name)
             try c.encode(outcome, forKey: .outcome)
             try c.encode(runAt, forKey: .runAt)
             try c.encodeIfPresent(threadChatId, forKey: .threadChatId)
+            try c.encodeIfPresent(endedAt, forKey: .endedAt)
         case .work(let workId, let title, let outcome, let startedAt, let endedAt):
             try c.encode("work", forKey: .kind)
             try c.encode(workId, forKey: .workId)

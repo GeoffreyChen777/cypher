@@ -225,7 +225,7 @@ async fn wait_for<T: Clone + PartialEq>(
     rx: &mut tokio::sync::watch::Receiver<T>,
     check: impl Fn(&T) -> bool,
 ) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    support::within("the auth state", async {
         loop {
             if check(&rx.borrow()) {
                 return;
@@ -233,8 +233,7 @@ async fn wait_for<T: Clone + PartialEq>(
             rx.changed().await.expect("state channel open");
         }
     })
-    .await
-    .expect("state reached in time");
+    .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -629,12 +628,11 @@ async fn sign_out_invalidates_pending_and_in_flight_oauth_callbacks() {
     let callback_request = tokio::spawn(reqwest::get(format!(
         "{callback}?code=in-flight&state={second_state}"
     )));
-    tokio::time::timeout(
-        Duration::from_secs(5),
+    support::within(
+        "the exchange to start",
         edge.state.exchange_started.notified(),
     )
-    .await
-    .expect("exchange did not start");
+    .await;
 
     auth.sign_out();
     edge.state.release_exchange.notify_one();

@@ -747,7 +747,7 @@ fn the_task_id_reaches_the_permission_extension() {
 #[test]
 fn subagents_with_file_tools_can_request_permission() {
     let harness = harness();
-    let tools_arg = |tools: &[&str]| {
+    let tools_arg = |tools: &[&str]| -> Option<String> {
         let host = RunHostContext {
             chat_id: Some("child-chat".into()),
             memory_prompt: None,
@@ -777,26 +777,27 @@ fn subagents_with_file_tools_can_request_permission() {
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
-        let at = args
-            .iter()
-            .position(|arg| arg == "--tools")
-            .expect("--tools");
-        args[at + 1].clone()
+        let at = args.iter().position(|arg| arg == "--tools")?;
+        Some(args[at + 1].clone())
     };
     assert_eq!(
-        tools_arg(&["read", "grep", "find", "ls", "bash"]),
-        "read,grep,find,ls,bash,send_message,read_inbox,reply_message,request_permission"
+        tools_arg(&["read", "grep", "find", "ls", "bash"]).as_deref(),
+        Some("read,grep,find,ls,bash,send_message,read_inbox,reply_message,request_permission")
     );
     assert_eq!(
-        tools_arg(&["bash", "request_permission"]),
-        "bash,request_permission,send_message,read_inbox,reply_message",
+        tools_arg(&["bash", "request_permission"]).as_deref(),
+        Some("bash,request_permission,send_message,read_inbox,reply_message"),
         "named once"
     );
     assert_eq!(
-        tools_arg(&["bash"]),
-        "bash,send_message,read_inbox,reply_message",
+        tools_arg(&["bash"]).as_deref(),
+        Some("bash,send_message,read_inbox,reply_message"),
         "bash escalates instead"
     );
+    // A profile that names no tools runs the whole set, as on Claude and
+    // Antigravity (their start config's `tools` is null): no allowlist that
+    // would leave the child only its messaging tools.
+    assert_eq!(tools_arg(&[]), None, "the whole set");
 }
 
 /// Every Pi, chat or discovery, loads the app's extensions: the one that

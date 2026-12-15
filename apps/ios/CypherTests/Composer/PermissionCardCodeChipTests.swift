@@ -45,6 +45,72 @@ final class PermissionCardCodeChipTests: XCTestCase {
         }
     }
 
+    /// Text that starts with code is set in by the box's padding, so its box
+    /// starts at the text's edge instead of hanging past it (desktop
+    /// `CodeWashes::lead_inset`); text that starts with prose is not.
+    func testTextThatStartsWithCodeIsSetInByThePadding() {
+        let raw = { (spans: [Span]) in
+            PermissionCardModel.pieces(spans, size: 14, code: false, muted: false) { Theme.sans($0) }
+        }
+        let target = raw([Span(text: ".env", style: .code), Span(text: " · in project", style: .plain)])
+        XCTAssertEqual(InlineCodeText.leadingInset(target), InlineCodeBox.padX)
+        let mark = raw([Span(text: "registry.npmjs.org", style: .mark("domain"))])
+        XCTAssertEqual(InlineCodeText.leadingInset(mark), InlineCodeBox.padX)
+        let title = raw([Span(text: "Read credentials file ", style: .plain), Span(text: ".env", style: .code)])
+        XCTAssertEqual(InlineCodeText.leadingInset(title), 0)
+        // Inside a monospace base code doesn't wash, so nothing is set in.
+        let details = PermissionCardModel.pieces(
+            [Span(text: "cat .env", style: .code)], size: 14, code: true, muted: false
+        ) { Theme.sans($0) }
+        XCTAssertEqual(InlineCodeText.leadingInset(details), 0)
+    }
+
+    /// The transcript: a paragraph that starts with inline code is set in by
+    /// `padX` on its first line, so the box keeps its left padding inside
+    /// the view (it was cut off at the view's edge); other paragraphs keep
+    /// no indent, and one already set in further is left alone.
+    func testATranscriptParagraphThatStartsWithCodeIsSetIn() throws {
+        let text = NSMutableAttributedString()
+        let wash: [NSAttributedString.Key: Any] = [.cypherInlineCode: UIColor.gray]
+        text.append(NSAttributedString(string: "cargo test", attributes: wash))
+        text.append(NSAttributedString(string: " runs it.\nThen "))
+        text.append(NSAttributedString(string: "fmt", attributes: wash))
+        text.append(NSAttributedString(string: "\n"))
+        text.append(NSAttributedString(string: "npm", attributes: wash))
+        let base = NSMutableParagraphStyle()
+        base.minimumLineHeight = 22
+        text.addAttribute(.paragraphStyle, value: base, range: NSRange(location: 0, length: text.length))
+        let indented = NSMutableParagraphStyle()
+        indented.firstLineHeadIndent = 20
+        let last = (text.string as NSString).range(of: "npm")
+        text.addAttribute(.paragraphStyle, value: indented, range: last)
+        InlineCodeBox.setInLeadingCode(text)
+        let indent = { (at: Int) in
+            (text.attribute(.paragraphStyle, at: at, effectiveRange: nil) as? NSParagraphStyle)?.firstLineHeadIndent
+        }
+        XCTAssertEqual(indent(0), InlineCodeBox.padX)
+        XCTAssertEqual(
+            (text.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)?.minimumLineHeight, 22)
+        XCTAssertEqual(indent((text.string as NSString).range(of: "Then").location), 0)
+        XCTAssertEqual(indent(last.location), 20)
+
+        // Through the transcript's own builder (which sets each paragraph's
+        // style itself): a paragraph that starts with code is set in, the
+        // next one is not, and a list item's marker line keeps its indent.
+        let prose = TranscriptTextStyle.prose(
+            MarkdownParser.parse("`registry_reconnect` flakes.\n\nThen `fmt`.\n\n- `npm` item").map(\.block))
+        let built = { (needle: String) -> NSParagraphStyle? in
+            let at = (prose.string as NSString).range(of: needle).location
+            return prose.attribute(.paragraphStyle, at: at, effectiveRange: nil) as? NSParagraphStyle
+        }
+        let first = try XCTUnwrap(built("registry_reconnect"))
+        XCTAssertEqual(first.firstLineHeadIndent, first.headIndent + InlineCodeBox.padX)
+        let then = try XCTUnwrap(built("Then"))
+        XCTAssertEqual(then.firstLineHeadIndent, then.headIndent)
+        let item = try XCTUnwrap(built("npm"))
+        XCTAssertLessThan(item.firstLineHeadIndent, item.headIndent, "the marker line is untouched")
+    }
+
     func testInsideAMonospaceBaseOnlyMarksWash() {
         let details = pieces(
             [

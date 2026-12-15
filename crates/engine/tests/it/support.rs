@@ -453,17 +453,20 @@ pub fn rig(harness: impl Harness + 'static) -> Rig {
 /// loaded CI runner, not for how long the step takes.
 pub const WAIT_BUDGET: Duration = Duration::from_secs(30);
 
-/// Poll `predicate` until it holds, for [`WAIT_BUDGET`] at most.
+/// Poll `predicate` until it holds, for [`WAIT_BUDGET`] at most. When the
+/// condition is about a value, prefer [`wait_until`]/[`wait_eq`]: a failure
+/// then shows the value it last saw.
 pub async fn wait_for(predicate: impl FnMut() -> bool, what: &str) {
     wait_for_within(predicate, what, WAIT_BUDGET).await;
 }
 
 pub async fn wait_for_within(mut predicate: impl FnMut() -> bool, what: &str, budget: Duration) {
-    let deadline = tokio::time::Instant::now() + budget;
+    let started = tokio::time::Instant::now();
     while !predicate() {
         assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for {what}"
+            started.elapsed() < budget,
+            "timed out after {:?} waiting for {what}",
+            started.elapsed()
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -471,17 +474,90 @@ pub async fn wait_for_within(mut predicate: impl FnMut() -> bool, what: &str, bu
 
 /// Poll `probe` until it yields a value, for [`WAIT_BUDGET`] at most.
 pub async fn wait_for_some<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
-    let deadline = tokio::time::Instant::now() + WAIT_BUDGET;
+    let started = tokio::time::Instant::now();
     loop {
         if let Some(value) = probe() {
             return value;
         }
         assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for {what}"
+            started.elapsed() < WAIT_BUDGET,
+            "timed out after {:?} waiting for {what} (the probe never yielded a value)",
+            started.elapsed()
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// Poll async `probe` until its value satisfies `done`, for [`WAIT_BUDGET`] at
+/// most, and return that value. A timeout reports the last value seen, so a
+/// CI failure says what state the system was in.
+pub async fn wait_until_async<T, Fut>(
+    what: &str,
+    mut probe: impl FnMut() -> Fut,
+    mut done: impl FnMut(&T) -> bool,
+) -> T
+where
+    T: std::fmt::Debug,
+    Fut: std::future::Future<Output = T>,
+{
+    let started = tokio::time::Instant::now();
+    loop {
+        let value = probe().await;
+        if done(&value) {
+            return value;
+        }
+        assert!(
+            started.elapsed() < WAIT_BUDGET,
+            "timed out after {:?} waiting for {what}; last value: {value:#?}",
+            started.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Poll `probe` until its value satisfies `done`, for [`WAIT_BUDGET`] at
+/// most, and return that value. A timeout reports the last value seen, so a
+/// CI failure says what state the system was in.
+pub async fn wait_until<T: std::fmt::Debug>(
+    what: &str,
+    mut probe: impl FnMut() -> T,
+    done: impl FnMut(&T) -> bool,
+) -> T {
+    wait_until_async(what, || std::future::ready(probe()), done).await
+}
+
+/// `future`, failing after [`WAIT_BUDGET`] with `what`: for a wait that is
+/// an event (a stream's item, a task's end, a watch's change) rather than a
+/// state to poll. Tests used to carry their own 5 s `timeout`s here, which a
+/// loaded machine crossed (a headless engine took 4.1 s to listen).
+pub async fn within<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
+    match tokio::time::timeout(WAIT_BUDGET, future).await {
+        Ok(value) => value,
+        Err(_) => panic!("timed out after {WAIT_BUDGET:?} waiting for {what}"),
+    }
+}
+
+/// An IPC client of the engine listening on `socket`, once it accepts one.
+pub async fn connect_ipc(socket: &std::path::Path) -> cypher_rpc::RpcClient {
+    within("the engine's IPC to accept a client", async {
+        loop {
+            if let Ok(client) = cypher_rpc::connect_local(socket).await {
+                return client;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+}
+
+/// Wait until `probe()` equals `expected` (see [`wait_until`]): the
+/// assertion itself is the condition, never a proxy written earlier.
+pub async fn wait_eq<T: std::fmt::Debug + PartialEq>(
+    what: &str,
+    probe: impl FnMut() -> T,
+    expected: T,
+) {
+    wait_until(what, probe, |value| *value == expected).await;
 }
 
 /// One bot tool call from `chat_id`, as the bot tools extension makes it;
@@ -508,17 +584,6 @@ pub async fn mutate(core: &EngineCore, op: serde_json::Value) {
         .call(cypher_rpc::methods::MUTATE, op)
         .await
         .expect("Mutate");
-}
-
-/// Poll `cond` by blocking the calling thread (400 × 25ms).
-pub fn wait_blocking(cond: impl Fn() -> bool, what: &str) {
-    for _ in 0..400 {
-        if cond() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    panic!("timed out waiting for {what}");
 }
 
 /// Tolerant transcript read: a snapshot mid-segment-write deserializes with

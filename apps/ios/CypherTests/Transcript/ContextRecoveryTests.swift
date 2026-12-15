@@ -1,4 +1,5 @@
 import Loro
+import Observation
 import XCTest
 
 @testable import Cypher
@@ -128,6 +129,28 @@ final class ContextRecoveryTests: XCTestCase {
         XCTAssertEqual(captions("chat-recovery-limit"), ["Restarted with context \u{b7} attempt 3"])
     }
 
+    /// Records each stage the strip would show, re-reading it after every
+    /// change to what `read` reads: a sampler on a timer missed a stage
+    /// shorter than its period.
+    @MainActor
+    private final class StageRecorder {
+        private(set) var stages: [RecoveryStage] = []
+        private let read: @MainActor () -> RecoveryStage?
+
+        init(_ read: @escaping @MainActor () -> RecoveryStage?) {
+            self.read = read
+            observe()
+        }
+
+        private func observe() {
+            withObservationTracking {
+                if let stage = read(), stages.last != stage { stages.append(stage) }
+            } onChange: { [weak self] in
+                Task { @MainActor in self?.observe() }
+            }
+        }
+    }
+
     func testTheReplayRewindsAndResendsWithTheContext() async throws {
         let demo = DemoDataset.standard()
         let chatId = DemoDataset.recoveryReplayChatId
@@ -136,18 +159,9 @@ final class ContextRecoveryTests: XCTestCase {
         demo.playRecoveryStory(store: store, chatId: chatId, prompt: "Deploy it.")
         let replay = try XCTUnwrap(demo.recoveryTask)
         // The stages the strip shows on the way.
-        let sampler = Task { @MainActor in
-            var stages: [RecoveryStage] = []
-            while !Task.isCancelled {
-                if let stage = demo.sessions[chatId]?.recovery?.stage, stages.last != stage { stages.append(stage) }
-                try? await Task.sleep(nanoseconds: 50_000_000)
-            }
-            return stages
-        }
+        let recorder = StageRecorder { demo.sessions[chatId]?.recovery?.stage }
         await replay.value
-        sampler.cancel()
-        let stages = await sampler.value
-        XCTAssertEqual(stages, [.writingContext, .restarting])
+        XCTAssertEqual(recorder.stages, [.writingContext, .restarting])
         let entries = store.entries
         XCTAssertEqual(entries.count, 4, "The failed prompt and reply left the transcript")
         let resent = try XCTUnwrap(entries[2].recovery)

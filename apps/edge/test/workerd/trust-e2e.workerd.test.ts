@@ -32,7 +32,7 @@ import {
 } from "../../src/e2e/e2e-records";
 import { AUTH_USER_HEADER, type Env } from "../../src/env";
 import { TrustRoom } from "../../src/trust/trust-room";
-import { device, randomB64url, randomHex, sign, until } from "./e2e-support";
+import { bump, device, randomB64url, randomHex, sign, until } from "./e2e-support";
 
 const room = (name: string) => env.TRUST.get(env.TRUST.idFromName(name));
 const call = (stub: DurableObjectStub | TrustRoom, method: string, path: string, body?: unknown) =>
@@ -243,10 +243,11 @@ describe("TrustRoom → RegistryRoom e2e head", () => {
     const frames: Record<string, unknown>[] = [];
     ws.addEventListener("message", (event) => {
       frames.push(JSON.parse(event.data as string));
+      bump();
     });
     ws.accept();
     ws.send(JSON.stringify({ t: "hello", cursor: null, device: `d-${caps.join("-") || "none"}`, caps }));
-    return { frames, close: () => ws.close(1000, "bye") };
+    return { frames, close: () => ws.close(1000, "bye"), send: (frame: unknown) => ws.send(JSON.stringify(frame)) };
   };
   const owner = (user: string, method: string, path: string, body?: unknown) =>
     trustRoom(user).fetch(new Request(`https://trust${path}`, {
@@ -268,8 +269,12 @@ describe("TrustRoom → RegistryRoom e2e head", () => {
     expect(e2e.frames.filter((f) => f.t === "trust").at(-1)).toEqual({
       t: "trust", length: entries.length, e2e: { keys: 0, recoveryRev: 0, policyRev: 1, rev: 1 }
     });
-    await new Promise((r) => setTimeout(r, 50));
-    expect(trust.frames.length).toBe(trustFrames);
+    // Barrier, not a wait: a probe on the trust-only socket is answered after
+    // the push was handled (the e2e socket has it), on the same socket, so
+    // anything that push had sent this socket would come before the answer.
+    trust.send({ t: "probe" });
+    await until(() => trust.frames.some((f) => f.t === "probe-ok"));
+    expect(trust.frames.slice(trustFrames).map((f) => f.t)).toEqual(["probe-ok"]);
 
     const late = await join(user, ["trust", "e2e1"]);
     const lateTrust = await join(user, ["trust"]);

@@ -463,13 +463,18 @@ impl DocHost {
         if delta == 0 || !e2e.keyring.seal_budget_spent(total) || !self.is_host_of(handle) {
             return;
         }
-        let Some((kind, row)) = workspace.doc_e2e(&handle.chat_id) else {
+        let Some(crate::host::workspace_host::DocKey {
+            kind,
+            id: row_id,
+            e2e: row,
+        }) = workspace.doc_e2e(&handle.chat_id)
+        else {
             return;
         };
         // A store's `e2e` is its row's host's to write.
         if kind == cypher_proto::KIND_MEMORY_STORES
             && workspace
-                .record::<cypher_proto::MemoryStore>(kind, &handle.chat_id)
+                .record::<cypher_proto::MemoryStore>(kind, &row_id)
                 .is_none_or(|store| store.host_device_id != self.inner.config.device_id)
         {
             return;
@@ -477,8 +482,8 @@ impl DocHost {
         if row.keys.last().map(|last| last.id) != Some(key) {
             return; // already re-keyed
         }
-        if let Some(next) = e2e.keyring.rekey_row_now(kind, &handle.chat_id, &row)
-            && workspace.set_row_e2e(kind, &handle.chat_id, &next)
+        if let Some(next) = e2e.keyring.rekey_row_now(kind, &row_id, &row)
+            && workspace.set_row_e2e(kind, &row_id, &next)
         {
             tracing::info!(chat = %handle.chat_id, total,
                 "e2e: a chat key sealed its budget of rows; the chat has a fresh key");
@@ -519,10 +524,13 @@ impl DocHost {
         if store.converting(chat_id).unwrap_or(false) {
             return;
         }
-        // A memory store's stub is its row's host's to post (every device
-        // reads as the "host" of a store doc).
+        // A memory store's stub, and its archive's, is the store row's
+        // host's to post (every device reads as the "host" of a store doc).
         if let Some(store_row) = self.workspace().and_then(|ws| {
-            ws.record::<cypher_proto::MemoryStore>(cypher_proto::KIND_MEMORY_STORES, chat_id)
+            let (kind, id) = ws.doc_owner(chat_id)?;
+            (kind == cypher_proto::KIND_MEMORY_STORES)
+                .then(|| ws.record::<cypher_proto::MemoryStore>(kind, &id))
+                .flatten()
         }) && store_row.host_device_id != self.inner.config.device_id
         {
             return;

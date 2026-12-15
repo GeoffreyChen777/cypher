@@ -125,10 +125,12 @@ impl ChatRoomKeys {
     fn load(&self) {
         // A chat's keys are on its `chats` row, a memory store's on its
         // `memoryStores` row (§9.5).
+        // The keys of the row that owns the doc: a chat's own, a memory
+        // store's for the store and its archive.
         let opened = self
             .workspace
             .doc_e2e(&self.chat_id)
-            .map(|(kind, e2e)| self.keyring.row_keys(kind, &self.chat_id, &e2e))
+            .map(|key| self.keyring.row_keys(key.kind, &key.id, &key.e2e))
             .unwrap_or_default();
         *lock(&self.cache) = opened;
     }

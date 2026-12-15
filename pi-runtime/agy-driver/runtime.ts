@@ -13,7 +13,7 @@ import { pathToFileURL } from "node:url";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
 import { permissionControlEnabled } from "../policy/config.ts";
-import { checkedTools } from "../tools/checked-tools.ts";
+import { offeredCheckedTools } from "../tools/checked-tools.ts";
 import { goalTools } from "../tools/goal.ts";
 import type { CypherTool } from "../tools/tool.ts";
 import { chatPermissions } from "../claude-driver/claude-host.ts";
@@ -47,7 +47,8 @@ export const AGY_CHECKED_TOOLS = ["bash", "request_permission"];
 
 export async function agyTools(config: StartConfig, driver?: Driver, subagents?: AgySubagents): Promise<CypherTool<any, any>[]> {
   return [
-    ...checkedTools().filter((tool) => AGY_CHECKED_TOOLS.includes(tool.name)),
+    // `request_permission` only while permission control is on, as on Pi (checked-tools.ts `offeredCheckedTools`).
+    ...offeredCheckedTools(permissionControlEnabled(getAgentDir()), AGY_CHECKED_TOOLS),
     ...goalTools({ terminate: false }),
     // Cypher's subagent tool (N5): the shared definition, child chats on the engine (agy-driver/subagents.ts).
     ...(subagents && driver ? subagents.tools(config, driver) : []),

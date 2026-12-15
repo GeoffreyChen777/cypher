@@ -187,7 +187,9 @@ extension DemoDataset: WorkspaceData {
         try? await Task.sleep(nanoseconds: 200_000_000)
         return PermissionSnapshot(
             settings: demoPermissionSettings,
-            status: .init(installed: true, sandboxAvailable: true, implementation: "seatbelt", error: nil),
+            status: .init(
+                installed: true, sandboxAvailable: demoSandboxProblem == nil,
+                implementation: demoSandboxProblem == nil ? "seatbelt" : nil, error: nil, problem: demoSandboxProblem),
             unreadable: false)
     }
 

@@ -42,6 +42,13 @@ pub struct SandboxProblem {
     /// scoped fix exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// The one line that turns user namespaces back on where this system
+    /// turns them off (`userns-disabled`): a sysctl for the whole system,
+    /// every program and not only Landstrip, which Settings labels as such.
+    /// Its own field, so a client that only knows `command` (whose words
+    /// promise a fix scoped to Landstrip) shows nothing rather than that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_command: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -103,6 +110,44 @@ const ROWS: &[Row] = &[
     ("landlock", Stage::Landlock, None),
 ];
 
+/// The system-wide switches that turn user namespaces off: the fact, its
+/// sysctl key, the value that is off and the value that turns it back on
+/// (`user.max_user_namespaces`: 15000, the value Red Hat documents for
+/// turning them back on; Debian's `kernel.unprivileged_userns_clone`: 1).
+const SWITCHES: &[(Fact, &str, &str, &str)] = &[
+    (
+        Fact::MaxUserNamespaces,
+        "user.max_user_namespaces",
+        "0",
+        "15000",
+    ),
+    (
+        Fact::UnprivilegedUsernsClone,
+        "kernel.unprivileged_userns_clone",
+        "0",
+        "1",
+    ),
+];
+
+/// Where [`sysctl_command`] writes its settings, so they hold after a reboot.
+pub const SYSCTL_FILE: &str = "/etc/sysctl.d/99-cypher-userns.conf";
+
+/// One line that turns on every switch in [`SWITCHES`] that reads off here,
+/// for good: written to [`SYSCTL_FILE`], then loaded. `None` when none does.
+pub fn sysctl_command(facts: &HostFacts) -> Option<String> {
+    let lines: Vec<String> = SWITCHES
+        .iter()
+        .filter(|(fact, _, off, _)| fact.read(facts) == Some(*off))
+        .map(|(_, key, _, on)| format!("'{key}={on}'"))
+        .collect();
+    (!lines.is_empty()).then(|| {
+        format!(
+            "printf '%s\\n' {} | sudo tee {SYSCTL_FILE} >/dev/null && sudo sysctl -p {SYSCTL_FILE}",
+            lines.join(" ")
+        )
+    })
+}
+
 fn why(reason: &str, error: &str) -> String {
     match reason {
         "userns-apparmor" => "Ubuntu's AppArmor setting kernel.apparmor_restrict_unprivileged_userns=1 keeps programs from using user namespaces, which Landstrip's sandbox needs.".into(),
@@ -141,10 +186,14 @@ pub fn sandbox_problem(
     let command = (reason == "userns-apparmor")
         .then(|| binary.and_then(apparmor_command))
         .flatten();
+    let system_command = (reason == "userns-disabled")
+        .then(|| sysctl_command(facts))
+        .flatten();
     SandboxProblem {
         reason: reason.into(),
         why: why(reason, said),
         command,
+        system_command,
     }
 }
 

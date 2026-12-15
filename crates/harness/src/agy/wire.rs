@@ -265,10 +265,24 @@ pub const AGY_STEP_STATUS: &[(&str, bool, bool)] = &[
 pub const AGY_MCP_CALLS: &[(&str, &str, &str, &str)] =
     &[("call_mcp_tool", "ServerName", "ToolName", "Arguments")];
 
+/// Drop agy's own label (`toolSummary`), which is never part of a call's input
+/// (the driver's `agyInput`).
+fn strip_agy_labels(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| key.as_str() != "toolSummary")
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 /// The call a lazy MCP call makes, `(server, tool, arguments)`: when the
 /// server is Cypher's or one of `mcp_servers` and both names are readable;
-/// the arguments an object or a JSON string of one (else `{}`). The driver's
-/// `agyMcpCall`, which the policy decides by too.
+/// the arguments an object or a JSON string of one (else `{}`), with agy's
+/// label keys dropped. The driver's `agyMcpCall`, which the policy decides by too.
 fn agy_mcp_call(
     name: &str,
     input: &Value,
@@ -285,6 +299,7 @@ fn agy_mcp_call(
         other => other.cloned(),
     }
     .filter(Value::is_object)
+    .map(|value| strip_agy_labels(&value))
     .unwrap_or_else(|| Value::Object(Default::default()));
     Some((server.to_owned(), tool.to_owned(), args))
 }
@@ -336,15 +351,7 @@ pub fn agy_typed_call(name: &str, input: &Value, mcp_servers: &[String]) -> cyph
             .map(str::to_owned)
     };
     // agy's own label on every call is never part of a call's input (as the driver's `agyInput`).
-    let input = &match input {
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .filter(|(key, _)| key.as_str() != "toolSummary")
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect(),
-        ),
-        other => other.clone(),
-    };
+    let input = &strip_agy_labels(input);
     // A lazy MCP call is the call it makes, as its eager `mcp_<server>_<tool>` form.
     if let Some((server, tool, args)) = agy_mcp_call(name, input, mcp_servers) {
         return if server == "cypher" {

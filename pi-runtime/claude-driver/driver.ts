@@ -44,7 +44,10 @@ export const BUILTIN_TOOLS = ["Read", "Glob", "WebSearch", "WebFetch", "TodoWrit
 /** What CC would add unasked, or must never run here (D3, D4): the Artifacts tools the table keeps off
  *  (comments, the database, watch, declare_capabilities) are removed from the model's list here, so they never ask; signed out,
  *  CC offers the old comment and data built-ins instead, also removed. */
-export const DISALLOWED_TOOLS = [...ARTIFACT_BUILTINS_OFF, "Bash", "BashOutput", "KillShell", "Edit", "MultiEdit", "Write", "NotebookEdit", "Grep", "LS", "Agent", "Task", "ExitPlanMode", "EnterPlanMode", "Skill", "SlashCommand", ...ARTIFACT_DISALLOWED];
+export const DISALLOWED_TOOLS = [...ARTIFACT_BUILTINS_OFF, "Bash", "KillShell", "Edit", "Write", "NotebookEdit", "Grep", "Agent", "Task", "ExitPlanMode", "EnterPlanMode", "Skill", ...ARTIFACT_DISALLOWED];
+// Removed 2026-12-14 (docs/development/permission-runtime-gaps.md item 5): BashOutput, MultiEdit, LS and SlashCommand,
+// no CLI 2.1.346 built-ins (claude-sdk-artifacts.md §9 item 8). `tools` (BUILTIN_TOOLS) is the allowlist, so a name
+// outside it is never offered whether or not it is listed here.
 /** The tools CC's init may list for the built-ins the driver asked for (beyond their own names). */
 export function builtinOffers(builtins: readonly string[]): string[] {
   return builtins.includes(ARTIFACTS_SWITCH) ? [...ARTIFACT_ALLOWED] : [];

@@ -161,6 +161,43 @@ final class ToolKeptInputTests: XCTestCase {
         XCTAssertEqual(routine.string("name"), "save_routine", "a kept `name` never shadows the tool's")
     }
 
+    /// A typed call's row opens onto its typed fields (the vector's `typed`,
+    /// cypher-proto `typed_text_vectors`), decoded from a doc part as the
+    /// phone reads it; it never opens onto the kept-input lines. Before,
+    /// typed rows never expanded on the phone at all.
+    func testTypedCallsOpenOntoTheirTypedText() throws {
+        var typed = 0
+        for vector in try cases() {
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let kept = try XCTUnwrap(vector["kept"] as? [String: Any])
+            let call = try decoded(kept, id: "t\(typed)")
+            XCTAssertEqual(call.typedText, vector["typed"] as? String, name)
+            guard let text = vector["typed"] as? String else { continue }
+            typed += 1
+            XCTAssertFalse(call.opensOntoKeptInput(headerWhole: false), name)
+            // A header that cuts its detail (or shows something else, like a
+            // plan's count) leaves the text to the expansion.
+            XCTAssertEqual(call.opensOntoTypedText(headerWhole: false), !text.isEmpty, name)
+        }
+        XCTAssertGreaterThanOrEqual(typed, 10)
+        // A short command the header shows whole: nothing to open onto.
+        let short = try decoded(["kind": "exec", "command": "ls -la"] as [String: Any], id: "short")
+        XCTAssertFalse(short.opensOntoTypedText(headerWhole: true))
+        XCTAssertTrue(short.opensOntoTypedText(headerWhole: false))
+        // A search's header names its pattern in its folder; a plan's says
+        // how far it got, so its items are below it.
+        let plan = try decoded(
+            ["kind": "todo", "items": [["text": "Fix", "done": true], ["text": "Ship", "done": false]]]
+                as [String: Any],
+            id: "plan")
+        XCTAssertEqual(plan.typedText, "[x] Fix\n[ ] Ship")
+        XCTAssertTrue(plan.opensOntoTypedText(headerWhole: true))
+        // A script stays a script.
+        XCTAssertFalse(
+            try decoded(["kind": "unknown", "name": "codemode", "input": ["code": "1"]] as [String: Any], id: "s2")
+                .opensOntoTypedText(headerWhole: false))
+    }
+
     func testACallThatKeptNothingSaysSoCalmly() throws {
         let call = try decoded(["kind": "unknown", "name": "list_projects"] as [String: Any], id: "n")
         XCTAssertTrue(call.opensOntoKeptInput(headerWhole: false))

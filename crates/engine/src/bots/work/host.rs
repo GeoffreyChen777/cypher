@@ -63,9 +63,12 @@ pub(super) async fn run(bots: Bots, cancel: CancellationToken) {
     // Orphaned plan bodies go at start, then hourly (plan-body.md §8).
     let mut next_cleanup = tokio::time::Instant::now();
     loop {
+        let [begun, finished] = &bots.inner.work.passes;
+        begun.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if let Err(err) = bots.reconcile_work() {
             tracing::warn!(error = %err, "bot work pass failed");
         }
+        finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if tokio::time::Instant::now() >= next_cleanup {
             let bots = bots.clone();
             let cleaned =

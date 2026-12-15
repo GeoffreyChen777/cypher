@@ -753,6 +753,12 @@ impl DocHost {
         Some((room, stats))
     }
 
+    /// Whether this device holds doc `doc_id`: open now, or stored.
+    pub(crate) fn has_doc(&self, doc_id: &str) -> bool {
+        lock(&self.inner.handles).contains_key(doc_id)
+            || self.inner.store.has_snapshot(doc_id).unwrap_or(false)
+    }
+
     /// Ask an open chat to look again at which room it lives in (a
     /// conversion just switched it).
     pub(crate) fn recheck_room(&self, chat_id: &str) {
@@ -853,6 +859,17 @@ impl DocHost {
         // Flip BEFORE the room join: the join's own writes/checkpoints must
         // observe a normal (non-ephemeral) handle.
         handle.ephemeral.store(false, Ordering::Release);
+        // Anything written or queued between publishing the row (topic
+        // rollover step 4, side-chat promote, session fork) and this flip was
+        // skipped by `save_snapshot` and `drain_commands` while ephemeral:
+        // persist and drain it now so the first send after promotion is never
+        // stranded Pending.
+        self.save_snapshot(&handle);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let host = self.clone();
+            let handle = handle.clone();
+            self.spawn_worker_on(&runtime, async move { host.drain_commands(&handle).await });
+        }
         if let Some(edge) = &self.inner.config.edge {
             // Subscription BEFORE the dial: every local commit
             // lands in the client when connected, else in the pending buffer

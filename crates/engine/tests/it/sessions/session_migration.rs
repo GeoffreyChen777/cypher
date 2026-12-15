@@ -231,10 +231,7 @@ async fn migrate(client: &RpcClient, params: serde_json::Value) -> Vec<ChatMigra
         .await
         .expect("MigrateChats");
     let mut events = Vec::new();
-    while let Some(item) = tokio::time::timeout(Duration::from_secs(30), rx.recv())
-        .await
-        .expect("migration progress")
-    {
+    while let Some(item) = support::within("migration progress", rx.recv()).await {
         let event: ChatMigrationEvent = serde_json::from_value(item).expect("typed event");
         let done = matches!(event, ChatMigrationEvent::Done { .. });
         events.push(event);
@@ -267,7 +264,7 @@ fn done(events: &[ChatMigrationEvent]) -> (usize, usize) {
 /// Wait until A's link to `device` answers (the host relay dials with
 /// backoff).
 async fn wait_for_link(client: &RpcClient, device: &str) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let deadline = tokio::time::Instant::now() + support::WAIT_BUDGET;
     loop {
         match client
             .call(

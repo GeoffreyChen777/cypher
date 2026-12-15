@@ -70,6 +70,7 @@ fn round_trips_post_parts_and_older_readers_see_their_text() {
             outcome: cypher_proto::RunOutcome::Done,
             run_at: 7,
             thread_chat_id: Some("thread-1".into()),
+            ended_at: Some(9),
         },
     };
     let mut entry = user_entry("m1", "");
@@ -1496,4 +1497,124 @@ fn launch_records_round_trip_with_their_signing_bytes() {
     };
     let (latest_host, _) = latest_launch([records[0].clone(), newer.clone()]);
     assert_eq!(latest_host.unwrap(), newer);
+}
+
+/// What a reader on another thread saw while this thread wrote: entries
+/// queued or pushed must never be read half-written (flaky-tests.md: under
+/// load the host rejected its own signed command as "unsigned", and a
+/// forwarded question was read with no questions). Each writer here takes
+/// several Loro operations; the reader polls the whole time.
+fn torn_reads(
+    doc: std::sync::Arc<SessionDoc>,
+    write: impl Fn(&SessionDoc, usize),
+    torn: impl Fn(&SessionDoc) -> usize + Send + 'static,
+) -> (usize, usize) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let reader = {
+        let (doc, stop) = (doc.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let (mut seen, mut reads) = (0, 0);
+            while !stop.load(Ordering::SeqCst) {
+                seen += torn(&doc);
+                reads += 1;
+            }
+            (seen, reads)
+        })
+    };
+    for i in 0..300 {
+        write(&doc, i);
+    }
+    stop.store(true, Ordering::SeqCst);
+    reader.join().unwrap()
+}
+
+#[test]
+fn a_signed_command_is_never_read_without_its_signature() {
+    use crate::commands::{SessionCommandPayload, SessionCommandStatus};
+    let doc = std::sync::Arc::new(SessionDoc::init("chat-1").unwrap());
+    let (torn, reads) = torn_reads(
+        doc,
+        |doc, i| {
+            let entry = SessionCommandEntry {
+                id: format!("c{i}"),
+                payload: SessionCommandPayload::Steer {
+                    prompt: "go on".into(),
+                    message_id: Some(format!("m{i}")),
+                    agent_prompt: None,
+                },
+                issued_by: "dev-a".into(),
+                issued_at: i as i64,
+                based_on: None,
+                expires_at: None,
+                status: SessionCommandStatus::Pending,
+                resolution: None,
+                sent_at: None,
+                dismissed: false,
+                author: None,
+                forwarded_from: None,
+            };
+            doc.queue_signed_command("chat-1", &entry, |_| Some([7; 64]))
+                .unwrap();
+        },
+        |doc| {
+            doc.read_commands_with_auth("chat-1")
+                .unwrap()
+                .iter()
+                .filter(|(_, auth)| auth.sig != crate::CommandSig::Present([7; 64]))
+                .count()
+        },
+    );
+    assert_eq!(torn, 0, "{torn} unsigned reads in {reads} reads");
+}
+
+#[test]
+fn a_pushed_question_is_never_read_without_its_questions() {
+    let doc = std::sync::Arc::new(SessionDoc::init("chat-1").unwrap());
+    let (torn, reads) = torn_reads(
+        doc,
+        |doc, i| {
+            doc.push_message(&SessionMessageEntry {
+                id: format!("m{i}"),
+                role: MessageRole::Assistant,
+                parts: vec![MessagePart::Input {
+                    id: format!("r{i}"),
+                    request_id: format!("r{i}"),
+                    questions: vec![cypher_proto::UserInputQuestion {
+                        id: "q".into(),
+                        header: "Pick".into(),
+                        question: "Which one?".into(),
+                        options: vec!["a".into(), "b".into()],
+                        multi_select: false,
+                        permission: None,
+                        asked_by: None,
+                    }],
+                    resolved: false,
+                }],
+                created_at: 1,
+                device_id: "dev-a".into(),
+                status: Some(MessageStatus::Complete),
+                continuation_of: None,
+                completed_at: None,
+                comments: Vec::new(),
+                models: Vec::new(),
+                turn_changes: None,
+                recovery: None,
+            })
+            .unwrap();
+        },
+        |doc| {
+            doc.read_entries()
+                .unwrap()
+                .iter()
+                .filter(|e| {
+                    e.parts.is_empty()
+                        || e.parts.iter().any(
+                            |p| matches!(p, MessagePart::Input { questions, .. } if questions.is_empty()),
+                        )
+                })
+                .count()
+        },
+    );
+    assert_eq!(torn, 0, "{torn} half-written entries in {reads} reads");
 }

@@ -75,7 +75,8 @@ pub struct RegistryRow {
     pub seq: u64,
     #[serde(default)]
     pub deleted: bool,
-    /// Tombstone clock — an upsert newer than this revives the row.
+    /// Tombstone clock — an upsert newer than this revives the row (never
+    /// for a kind whose tombstone is final, [`FINAL_TOMBSTONE_KINDS`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub del_hlc: Option<String>,
     #[serde(default)]
@@ -113,11 +114,12 @@ impl RegistryRow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OpKind {
-    /// Creates, and revives tombstones when newer.
+    /// Creates, and revives tombstones when newer (not final ones).
     Upsert,
     /// Never creates or revives ("never invent rows").
     Update,
-    /// Tombstones when causally newer than the row.
+    /// Tombstones when causally newer than the row (always, for a kind
+    /// whose tombstone is final).
     Delete,
 }
 
@@ -148,10 +150,28 @@ impl RowOp {
     }
 }
 
+/// Row kinds whose tombstone is final (`finalTombstones` in
+/// `protocol/vectors/registry-core-v1.json`): a deleted chat, and the
+/// session row that goes with it, stay deleted. Their ids are never reused,
+/// and every upsert of such a row after its delete comes from a writer that
+/// hadn't heard of the delete: a run on another device claiming the chat,
+/// a queued command draining late, an offline device's backlog
+/// (docs/design/cloud-delete.md, "Tombstone-then-revive"). So for these
+/// kinds a delete wins whatever the clocks say, and nothing revives the
+/// row. The order of ops doesn't matter: a row is deleted as soon as any
+/// delete of it was applied, with the newest delete's clock.
+pub const FINAL_TOMBSTONE_KINDS: [&str; 2] = ["chats", "sessions"];
+
+/// Whether `kind`'s tombstones are final ([`FINAL_TOMBSTONE_KINDS`]).
+pub fn tombstone_is_final(kind: &str) -> bool {
+    FINAL_TOMBSTONE_KINDS.contains(&kind)
+}
+
 /// Apply one op to a row — the 1:1 mirror of `applyOp` in
 /// `apps/edge/src/registry/registry-core.ts`. Returns the new row (`None` only for an
 /// `update` on a missing row) and whether anything changed.
 pub fn apply_op(row: Option<&RegistryRow>, op: &RowOp) -> (Option<RegistryRow>, bool) {
+    let final_tombstone = tombstone_is_final(&op.kind);
     if op.op == OpKind::Delete {
         return match row {
             // Tombstone-on-missing guards against a late create racing the delete.
@@ -163,7 +183,7 @@ pub fn apply_op(row: Option<&RegistryRow>, op: &RowOp) -> (Option<RegistryRow>, 
                 let beats = if row.deleted {
                     hlc_newer(&op.hlc, row.del_hlc.as_deref())
                 } else {
-                    hlc_newer(&op.hlc, row.max_clock())
+                    final_tombstone || hlc_newer(&op.hlc, row.max_clock())
                 };
                 if beats {
                     let mut gone = row.clone();
@@ -195,7 +215,10 @@ pub fn apply_op(row: Option<&RegistryRow>, op: &RowOp) -> (Option<RegistryRow>, 
             }
         }
         Some(row) if row.deleted => {
-            if op.op == OpKind::Update || !hlc_newer(&op.hlc, row.del_hlc.as_deref()) {
+            if final_tombstone
+                || op.op == OpKind::Update
+                || !hlc_newer(&op.hlc, row.del_hlc.as_deref())
+            {
                 return (Some(row.clone()), false);
             }
             // Revival: the tombstone loses wholesale; the upsert's fields are

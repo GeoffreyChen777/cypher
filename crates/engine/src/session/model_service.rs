@@ -402,6 +402,15 @@ serve(service, process.stdin, () => process.exit(0));
                 .filter(|line| line.starts_with("start "))
                 .count()
         }
+
+        /// The pid of each process started so far, oldest first.
+        pub fn pids(&self) -> Vec<u32> {
+            std::fs::read_to_string(&self.log)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| line.strip_prefix("start ")?.trim().parse().ok())
+                .collect()
+        }
     }
 
     pub(crate) fn service(idle_after: Duration) -> Fake {
@@ -528,18 +537,16 @@ mod tests {
     #[tokio::test]
     async fn an_idle_process_stops_and_the_next_request_starts_it_again() {
         let fake = service(Duration::from_millis(300));
-        fake.service
-            .complete(completion("fake/m", "one"))
-            .await
-            .unwrap();
-        let first = fake.service.pid().await.unwrap();
-        // A request in flight keeps it up past the idle time.
+        // A request in flight keeps it up past the idle time: one process
+        // answers a request three idle times long. (Reading the pid after a
+        // request instead raced the idle stop itself on a loaded machine.)
         let long = fake
             .service
             .complete(completion("fake/m", "sleep 900 long"))
             .await;
         assert!(long.is_ok(), "{long:?}");
-        assert_eq!(fake.service.pid().await, Some(first));
+        assert_eq!(fake.service.starts(), 1);
+        let first = fake.pids()[0];
         until("the idle stop", async || fake.service.pid().await.is_none()).await;
         until("the stopped process to go", async || gone(first)).await;
         fake.service

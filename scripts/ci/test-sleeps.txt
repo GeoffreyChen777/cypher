@@ -1,0 +1,103 @@
+# Sleeps left in test code, per file: `<count> <path>`.
+#
+# Checked by scripts/ci/check-test-sleeps.py (scripts/check.sh scripts, CI's
+# "Scripts and workflows" job). A file may hold at most its count and an
+# unlisted file none; a count only goes down, in the change that removes the
+# sleep. Why each remaining sleep is there (a paused clock, the poll interval
+# of a bounded wait, a simulated slow peer, ...) is listed in
+# docs/development/flaky-tests.md ("Remaining test sleeps"). Never raise a
+# count: wait on the condition the test asserts instead.
+
+1 apps/cypher/src/pair_cli.rs
+1 apps/edge/test/workerd/e2e-support.ts
+1 apps/ios/CypherTests/TestSupport+RoomSockets.swift
+1 apps/ios/CypherTests/TestSupport.swift
+2 apps/ios/CypherTests/Workspace/WorkspaceDiffWebTests.swift
+1 apps/ios/CypherUITests/DesktopParityUITests.swift
+2 apps/ios/CypherUITests/IPadLayoutUITests.swift
+1 apps/ios/CypherUITests/MermaidUITests.swift
+1 apps/ios/CypherUITests/ModelPickerUITests.swift
+1 apps/ios/CypherUITests/QuestionPanelUITests.swift
+4 apps/ios/CypherUITests/ScreenshotRigUITests.swift
+1 apps/ios/CypherUITests/ScriptChipUITests.swift
+4 apps/ios/CypherUITests/WorkspaceBrowserUITests.swift
+1 apps/ios/CypherUITests/WorkspaceChatUITests.swift
+3 crates/doc/src/registry/tests.rs
+17 crates/engine/src/device_trust/tests.rs
+1 crates/engine/src/git/github/tests.rs
+1 crates/engine/src/host/doc_host.rs
+1 crates/engine/src/host/doc_host/cache.rs
+2 crates/engine/src/host/doc_host/rooms.rs
+1 crates/engine/src/pi/forget.rs
+1 crates/engine/src/registry.rs
+2 crates/engine/src/session/model_service.rs
+2 crates/engine/src/session/titles.rs
+1 crates/engine/tests/it/bots/file_roots.rs
+4 crates/engine/tests/it/bots/memory.rs
+6 crates/engine/tests/it/bots/network.rs
+4 crates/engine/tests/it/bots/routines.rs
+1 crates/engine/tests/it/bots/topics.rs
+3 crates/engine/tests/it/bots/work.rs
+3 crates/engine/tests/it/e2e/conversion.rs
+1 crates/engine/tests/it/e2e/encrypted_chats.rs
+4 crates/engine/tests/it/e2e/live_edge.rs
+4 crates/engine/tests/it/repos/diff_sync_churn.rs
+1 crates/engine/tests/it/repos/turn_changes.rs
+1 crates/engine/tests/it/sessions/session_forks.rs
+1 crates/engine/tests/it/sessions/session_migration.rs
+1 crates/engine/tests/it/subagents/child_bridge.rs
+1 crates/engine/tests/it/subagents/subagent_status.rs
+4 crates/engine/tests/it/support.rs
+2 crates/engine/tests/it/support/e2e_edge.rs
+1 crates/engine/tests/it/sync/auth.rs
+4 crates/engine/tests/it/sync/device_routing.rs
+1 crates/engine/tests/it/sync/local_first.rs
+1 crates/engine/tests/it/sync/local_profiles.rs
+2 crates/engine/tests/it/sync/workspace_sync.rs
+1 crates/engine/tests/it/turns/chat_permission_level.rs
+1 crates/engine/tests/it/turns/claude_native_phase3.rs
+2 crates/engine/tests/it/turns/context_recovery.rs
+1 crates/engine/tests/it/turns/crash_outbox_recovery.rs
+4 crates/engine/tests/it/turns/e2e.rs
+1 crates/engine/tests/it/turns/follow_up_attachments.rs
+2 crates/engine/tests/it/turns/goals.rs
+1 crates/engine/tests/it/turns/lost_runs.rs
+1 crates/engine/tests/it/turns/model_switch.rs
+1 crates/engine/tests/it/turns/refused_start.rs
+1 crates/engine/tests/it/turns/restart_resume.rs
+1 crates/engine/tests/it/turns/steer_ledger.rs
+9 crates/engine/tests/it/turns/turn_quiesce.rs
+1 crates/harness/src/claude/reap.rs
+1 crates/harness/tests/agy.rs
+4 crates/harness/tests/claude.rs
+1 crates/harness/tests/pi.rs
+1 crates/rpc/src/lib.rs
+7 crates/rpc/tests/device_room.rs
+9 crates/sync/src/chat_client/tests.rs
+1 crates/sync/src/chat_client/tests/ack_wedge.rs
+7 crates/sync/src/chat_client/tests/recovery.rs
+2 crates/sync/src/chat_client/tests/sealed.rs
+4 crates/sync/src/registry/backoff_tests.rs
+1 crates/sync/tests/common/mod.rs
+3 crates/sync/tests/registry_client.rs
+1 crates/sync/tests/registry_edge.rs
+8 crates/sync/tests/registry_transport.rs
+1 crates/ui/src/composer/send.rs
+1 crates/ui/src/settings/setup.rs
+2 crates/ui/src/shell/tests.rs
+1 crates/ui/src/state/tests.rs
+5 crates/ui/src/transcript/scroll/tests.rs
+6 crates/update/src/tests.rs
+1 pi-runtime/agy-driver/bash.staged.test.mjs
+1 pi-runtime/agy-driver/driver.staged.test.mjs
+8 pi-runtime/agy-driver/driver.test.mjs
+1 pi-runtime/claude-driver/driver.staged.test.mjs
+1 pi-runtime/extensions/cypher-permissions-proxy.staged.test.mjs
+1 pi-runtime/extensions/cypher-permissions.staged.test.mjs
+4 pi-runtime/extensions/cypher-subagents.staged.test.mjs
+1 pi-runtime/mcp-login.staged.test.mjs
+2 pi-runtime/model-service.staged.test.mjs
+2 pi-runtime/model-service.test.mjs
+1 pi-runtime/policy/ripgrep-fetch.test.mjs
+2 pi-runtime/provider-service.test.mjs
+1 pi-runtime/test-support/waits.mjs

@@ -189,6 +189,7 @@ impl Shell {
                     outcome,
                     run_at,
                     thread_chat_id,
+                    ..
                 } => {
                     let failed = *outcome == RunOutcome::Failed;
                     let known = self
@@ -340,6 +341,7 @@ mod tests {
             outcome: RunOutcome::Done,
             run_at: 5,
             thread_chat_id: None,
+            ended_at: None,
         };
         let entries = vec![
             cypher_doc::SessionMessageEntry {

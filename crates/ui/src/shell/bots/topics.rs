@@ -200,11 +200,10 @@ impl Shell {
                 .iter()
                 .find(|s| s.id == segment_id && s.bot_id == bot.id)?
                 .clone();
-            let decisions = records
-                .decisions
-                .iter()
-                .filter(|d| d.segment_id == segment.id)
-                .count();
+            // The topic's ACTIVE decisions, as its card counts them: an
+            // undone or superseded one is not a decision any more.
+            let decisions =
+                cypher_proto::topic_card_decisions(&records.decisions, &bot.id, &segment.id).len();
             (segment, decisions)
         };
         let card = crate::transcript::topic_card(
@@ -306,10 +305,9 @@ impl Shell {
             );
         }
         self.set_panel_actions(actions);
-        let summary = match (&card.summary, card.summarizing) {
-            (Some(text), _) => Some(text.clone()),
-            (None, true) => Some("Summarizing…".to_string()),
-            (None, false) => None,
+        let summary = match &card.summary {
+            Some(text) => Some(text.clone()),
+            None => card.summary_note.map(str::to_owned),
         };
         let body = div()
             .size_full()

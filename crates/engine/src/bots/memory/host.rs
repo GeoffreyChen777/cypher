@@ -294,9 +294,12 @@ impl Bots {
         Ok(watching)
     }
 
-    fn write_routine(&self, routine: &mut BotRoutine) -> Result<(), EngineError> {
+    /// The host's fields of `routine`, onto its row. Never recreates a row
+    /// the owner deleted meanwhile (`put_record` would, with the host's
+    /// fields alone): `false` then.
+    fn write_routine(&self, routine: &mut BotRoutine) -> Result<bool, EngineError> {
         routine.clamp();
-        self.inner.workspace.put_record(
+        self.inner.workspace.put_existing_record(
             p::KIND_BOT_ROUTINES,
             &routine.id,
             &*routine,
@@ -373,7 +376,11 @@ impl Bots {
             chat_id: Some(session.clone()),
             manual,
         });
-        self.write_routine(routine)?;
+        if !self.write_routine(routine)? {
+            // Deleted while this run was being set up: it does not run.
+            tracing::info!(routine = %routine.id, "routine deleted before its run started");
+            return Ok(());
+        }
         // A Run now's note applies to that run alone.
         let note = manual
             .then(|| routine.note_for(routine.run_requested_at))
@@ -778,6 +785,7 @@ impl Bots {
                 outcome,
                 run_at: run.at,
                 thread_chat_id: run.chat_id.clone(),
+                ended_at: run.ended_at,
             },
             text,
             wake: Some(Wake {

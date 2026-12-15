@@ -88,7 +88,8 @@ CI skips the heavy Rust jobs or the iOS job when a change cannot affect them;
 first use. `CARGO=…`, `PYTHON=…` and `NODE=…` substitute the tools, for example
 a wrapper that serializes heavy builds.
 
-Tests per platform:
+Tests per platform (why tests flaked, every flake since September and the rules
+for fixing one: [flaky-tests.md](flaky-tests.md)):
 
 - **Rust**: inline `#[cfg(test)] mod tests`, `foo/tests.rs` for larger suites,
   integration tests in `<crate>/tests/`. The engine's are one binary,
@@ -217,6 +218,11 @@ to verify them) is in
 12. RPC methods: a new method is one constant in `cypher_rpc::methods` plus one entry in
     `methods::SPECS` (forwardable, streaming, auth-handled, …); the engine derives its routing
     from that table and a test fails if a constant has no spec.
+13. Futures stay small: a buffer or array held across `.await` goes on the heap (`vec!`),
+    not inline. Inline it becomes part of the future, and in development builds every
+    caller that awaits or boxes that future gets a stack slot of its full size; on a
+    tokio worker the copies add up to its 2 MiB stack
+    ([linux-it-sigsegv.md](linux-it-sigsegv.md)).
 
 Lints live in `[workspace.lints]` in the root `Cargo.toml` (clippy settings in `clippy.toml`);
 every package opts in with `[lints] workspace = true`, and CI runs clippy with `-D warnings`.

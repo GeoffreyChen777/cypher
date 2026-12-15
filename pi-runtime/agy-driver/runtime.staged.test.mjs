@@ -51,3 +51,31 @@ test("A11: with no reviewing model set up, agy's judge says so (the policy's `no
   await assert.rejects(judge("/nonexistent", () => scratch, () => "gemini-4-hydrogen")("s", "p", signal), /No reviewing model is set up .*not a provider\/model id/);
   assert.match(NO_REVIEWING_MODEL, /no (reviewing )?model/i, "core.ts NO_MODEL_FAILURE reads it as cause none");
 });
+
+test("item 6: request_permission only while permission control is on, as on Pi (permission-runtime-gaps)", async () => {
+  const { writeFileSync, mkdirSync } = await import("node:fs");
+  const agent = join(scratch, "agent-control");
+  mkdirSync(agent, { recursive: true });
+  const before = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agent;
+  try {
+    const { agyTools } = await import("./runtime.ts");
+    const { offeredCheckedTools } = await import("../tools/checked-tools.ts");
+    const { default: cypherPermissions } = await import("../extensions/cypher-permissions.ts");
+    const names = (tools) => tools.map((tool) => tool.name);
+    writeFileSync(join(agent, "permissions.json"), JSON.stringify({ enabled: false }));
+    assert.ok(!names(await agyTools({ cwd: scratch })).includes("request_permission"), "agy, control off");
+    assert.ok(!names(offeredCheckedTools(false)).includes("request_permission"), "Claude's checked tools, control off");
+    assert.ok(names(offeredCheckedTools(false)).includes("bash"));
+    // Pi: the permission extension registers nothing with control off.
+    const registered = [];
+    cypherPermissions(new Proxy({}, { get: (_target, key) => (key === "registerTool" ? (tool) => registered.push(tool.name) : () => undefined) }));
+    assert.deepEqual(registered, []);
+    writeFileSync(join(agent, "permissions.json"), JSON.stringify({ enabled: true }));
+    assert.ok(names(await agyTools({ cwd: scratch })).includes("request_permission"), "agy, control on");
+    assert.ok(names(offeredCheckedTools(true)).includes("request_permission"), "Claude's checked tools, control on");
+  } finally {
+    if (before === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = before;
+  }
+});

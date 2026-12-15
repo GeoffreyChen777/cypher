@@ -321,16 +321,20 @@ exit 1
                 ),
             );
             let start = Instant::now();
-            let path = snapshot_path(&shell, Duration::from_millis(400)).unwrap();
+            // The product's own budget per attempt. A 400 ms one here also
+            // bounded the healthy fallback attempt (spawning `sh` and `env`),
+            // which a loaded machine took longer than (3 of 18 stress rounds:
+            // `None`, unwrap at this line).
+            let path = snapshot_path(&shell, super::ATTEMPT_TIMEOUT).unwrap();
             assert!(
                 path.to_string_lossy()
                     .starts_with("/cypher-test/fallback/bin"),
                 "got: {}",
                 path.to_string_lossy()
             );
-            // First attempt burned ~400ms then was killed; the whole resolve
-            // must not have waited out the sleep.
-            assert!(start.elapsed() < Duration::from_secs(5));
+            // The interactive attempt was killed at its budget: the resolve
+            // did not wait out the 60 s the hung shell sleeps.
+            assert!(start.elapsed() < Duration::from_secs(30));
         }
 
         #[test]

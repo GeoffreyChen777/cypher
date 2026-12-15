@@ -12,7 +12,6 @@
 use crate::support;
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use base64::Engine as _;
 
@@ -116,8 +115,8 @@ async fn queue_then_commit_seal_releases_the_run_with_final_path() {
         .await
         .expect("QueueCommand");
 
-    // Give the drain a moment: it must NOT execute while unsealed.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // A drain pass after the queue: it must NOT execute while unsealed.
+    core.doc_host.drain_now(CHAT).await.unwrap();
     assert!(
         requests.lock().unwrap().is_empty(),
         "Run must not execute before its attachments are sealed"
@@ -426,7 +425,8 @@ async fn grace_end_alone_expires_the_waiting_run_and_releases_the_queue() {
         .queue_command(CHAT, plain_run("msg-behind", "behind the image"))
         .expect("queue run behind it");
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // A drain pass after both were queued.
+    core.doc_host.drain_now(CHAT).await.unwrap();
     assert!(
         !ran(&requests, "behind the image"),
         "a later Run waits behind the one waiting for its upload"
@@ -483,7 +483,8 @@ async fn reported_upload_failure_rejects_the_run_and_releases_the_queue() {
         )
         .await
         .expect("QueueCommand behind");
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // A drain pass after both were queued.
+    core.doc_host.drain_now(CHAT).await.unwrap();
     assert!(
         !ran(&requests, "the next message"),
         "held behind the upload"

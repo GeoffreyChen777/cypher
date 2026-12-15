@@ -24,7 +24,7 @@ import { ClaudePolicy } from "../claude-driver/claude-host.ts";
 import type { ClaudeHostInit } from "../claude-driver/claude-host.ts";
 import type { FloorHit } from "../policy/floor.ts";
 import type { RequestHost } from "../policy/host.ts";
-import { AGY_CYPHER_PREFIX, AGY_MCP_CALLS, CYPHER_SERVER, agyInput, agyMcpCall, agyMcpParts } from "./tool-kinds.ts";
+import { AGY_CYPHER_PREFIX, AGY_MCP_CALLS, CYPHER_SERVER, agyInput, agyMcpParts, agyResolvedCall } from "./tool-kinds.ts";
 
 type Decision = Awaited<ReturnType<ClaudePolicy["decide"]>>;
 type Input = Record<string, unknown>;
@@ -281,11 +281,8 @@ export class AgyPolicy extends ClaudePolicy {
    * passed and both names are readable; anything else stays `call_mcp_tool` (the owner decides).
    */
   private resolveCall(name: string, rawInput: Record<string, unknown>): [string, Record<string, unknown>] {
-    const row = AGY_POLICY_TOOLS[name];
-    if (row?.as !== "mcp-call") return [name, rawInput];
-    // The same resolution as the transcript's (tool-kinds.ts agyMcpCall).
-    const call = agyMcpCall(row, rawInput, this.init.servers ?? []);
-    return call ? [`mcp_${call.server}_${call.tool}`, call.input as Input] : [name, rawInput];
+    // The same resolution as the transcript's and driver's MCP bridge check (tool-kinds.ts agyResolvedCall).
+    return agyResolvedCall(name, rawInput, this.init.servers ?? []);
   }
 
   private async decideAgy(name: string, rawInput: Record<string, unknown>, host: RequestHost): Promise<Decision> {

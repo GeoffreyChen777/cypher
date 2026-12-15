@@ -65,6 +65,9 @@ impl SessionsEngine {
         message_id: Option<String>,
         route: Route,
     ) -> Result<String, EngineError> {
+        // A `/topic` that asked for a new topic: registered once its message
+        // and reply are in this chat (below), so the topic it closes holds them.
+        let mut topic_request: Option<String> = None;
         let (text, level) = match route {
             Route::Runtime => {
                 return Err(EngineError::Other(
@@ -82,7 +85,11 @@ impl SessionsEngine {
                     .is_some_and(|session| session.status == SessionStatus::Working);
                 match self.topics() {
                     Some(topics) => {
-                        topics.topic_command(chat_id, &args, message_id.as_deref(), running)
+                        let (text, level, requested) = topics.topic_command(chat_id, running);
+                        if requested {
+                            topic_request = Some(args);
+                        }
+                        (text, level)
                     }
                     None => (
                         format!("/topic: {}", table::TOPIC_OUTSIDE_WORKSPACE),
@@ -108,6 +115,9 @@ impl SessionsEngine {
             writer.finish(&parts, MessageStatus::Complete)?;
         }
         self.inner.note_message(chat_id, prompt);
+        if let (Some(args), Some(topics)) = (topic_request, self.topics()) {
+            topics.topic_requested(chat_id, &args, Some(&user_id));
+        }
         Ok(user_id)
     }
 

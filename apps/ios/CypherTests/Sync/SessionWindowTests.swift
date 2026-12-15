@@ -122,8 +122,9 @@ final class SessionWindowTests: XCTestCase {
         store.holdWindow()
         store.loadEarlier()
         store.loadEarlier()  // a page is on its way: no second one
+        // The second call was refused on the spot (the window had already
+        // moved), so no other page can land after this one.
         try await until { store.entries.count == open + page }
-        try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(store.entries.count, open + page)
         XCTAssertEqual(store.entries.first?.id, "a97")
         XCTAssertNotNil(store.transcriptCache.settledParses["a97#t0"])

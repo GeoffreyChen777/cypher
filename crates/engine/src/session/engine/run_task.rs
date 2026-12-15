@@ -1267,7 +1267,17 @@ impl<'r> RunLoop<'r> {
         };
         inner.fail_orphaned_subagents(chat_id, owner_reason);
         inner.remove_run(chat_id, run_id);
-        inner.set_status(chat_id, final_status, false);
+        inner.finish_point(chat_id, FinishPoint::Removed);
+        // Only while this run still owns the row: a run dispatched since the
+        // removal above shows its own status, not this one's end.
+        inner.settle_status(chat_id, run_id, final_status);
+        self.hand_back_orphans(final_status, orphans);
+        inner.finish_point(chat_id, FinishPoint::Done);
+    }
+
+    /// Re-dispatches the steers this run took in but never answered, or,
+    /// for a run refused before any turn began, hands them back.
+    fn hand_back_orphans(&self, final_status: SessionStatus, orphans: Vec<RoutedSteer>) {
         if self.interrupted || orphans.is_empty() {
             return;
         }
@@ -1279,13 +1289,14 @@ impl<'r> RunLoop<'r> {
         // chat, above the refusal, which answers them all once, and their
         // text goes back into the owner's composer as a draft (round 5).
         if !self.turn_began && final_status == SessionStatus::Errored {
+            let chat_id = self.scope.chat_id;
             tracing::info!(
                 chat = %chat_id,
                 steers = orphans.len(),
                 "run refused before any turn began; its steers are not re-dispatched, they go back to the composer"
             );
             let texts: Vec<String> = orphans.into_iter().map(|steer| steer.prompt).collect();
-            inner.return_steers(chat_id, &texts);
+            self.scope.inner.return_steers(chat_id, &texts);
             return;
         }
         redispatch_orphans(&self.scope, orphans);

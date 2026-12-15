@@ -100,6 +100,9 @@ struct BotSegment: Codable, Hashable, Identifiable, Sendable {
     var title: String?
     var summary: String?
     var summaryState: SummaryState = .none
+    /// Its close pass: the pass's chat while one runs (empty between
+    /// attempts) and how many attempts it has had.
+    var pass: TopicPass?
     var prev: String?
     var next: String?
 
@@ -114,12 +117,40 @@ struct BotSegment: Codable, Hashable, Identifiable, Sendable {
 
     /// Its close pass is queued or running.
     var summarizing: Bool { summaryState == .pending || summaryState == .running }
+
+    /// What its card shows in place of a summary it doesn't have yet
+    /// (bot_topics.rs `topic_summary_note`, on the vector's `summaryNote`):
+    /// "Summarizing…" while a close pass is queued or running, that the host
+    /// will try again between a failed pass and the next attempt, nothing
+    /// once it has a summary or no pass is coming.
+    var summaryNote: String? {
+        if let summary, !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return nil }
+        switch summaryState {
+        case .running: return Self.summarizingNote
+        case .pending:
+            if let pass, pass.attempts > 0, pass.chatId.isEmpty { return Self.retryingNote }
+            return Self.summarizingNote
+        default: return nil
+        }
+    }
+
+    /// bot_topics.rs `TOPIC_SUMMARIZING`.
+    static let summarizingNote = "Summarizing\u{2026}"
+    /// bot_topics.rs `TOPIC_SUMMARY_RETRYING`.
+    static let retryingNote = "Summary didn\u{2019}t finish \u{b7} trying again later"
+}
+
+/// A topic's close pass (bot_topics.rs `TopicPass`).
+struct TopicPass: Codable, Hashable, Sendable {
+    var chatId: String
+    var at: Int64
+    var attempts: Int
 }
 
 extension BotSegment {
     private enum CodingKeys: String, CodingKey {
         case id, botId, chatId, seq, state, reason, openedAt, closedAt, range, firstAt, lastAt
-        case entries, ownerMessages, bytes, title, summary, summaryState, prev, next
+        case entries, ownerMessages, bytes, title, summary, summaryState, pass, prev, next
     }
 
     init(from decoder: Decoder) throws {
@@ -141,6 +172,9 @@ extension BotSegment {
         title = try c.decodeIfPresent(String.self, forKey: .title)
         summary = try c.decodeIfPresent(String.self, forKey: .summary)
         summaryState = try c.decode(.summaryState, or: .none)
+        // A pass this build can't read is no pass: the note falls back to
+        // what the state says.
+        pass = try? c.decodeIfPresent(TopicPass.self, forKey: .pass)
         prev = try c.decodeIfPresent(String.self, forKey: .prev)
         next = try c.decodeIfPresent(String.self, forKey: .next)
     }
@@ -338,6 +372,9 @@ func topicDecisionsLabel(_ count: Int) -> String {
 /// Unicode scalars rather than Swift `Character`s so that a column and a
 /// cut land exactly where the engine's `char` loop puts them.
 enum TopicAbstract {
+    /// bot_topics.rs `TOPIC_ABSTRACT_ELLIPSIS_COLS`: the columns an
+    /// abstract cut mid-sentence keeps free for the '…' it ends in.
+    static let ellipsisCols = 2
     /// `is_sentence_end`: a sentence ends here (ASCII and CJK both, the
     /// full-width full stop among them).
     static let sentenceEnds = Set(".!?。．！？；…".unicodeScalars)
@@ -426,20 +463,37 @@ func topicAbstractEndsSentence(_ text: String) -> Bool {
 func topicSummaryAbstract(_ summary: String?, lines: Int, cols perLine: Int) -> (text: String, cut: Bool) {
     let text = topicPlainParagraph(summary ?? "")
     if text.isEmpty { return ("", false) }
-    let (product, overflow) = max(lines, 0).multipliedReportingOverflow(by: max(perLine, 0))
-    let budget = overflow ? Int.max : product
-    if budget == 0 { return ("", true) }
+    let perLine = max(perLine, 0)
+    let (product, overflow) = max(lines, 0).multipliedReportingOverflow(by: perLine)
+    let fits = overflow ? Int.max : product
+    if fits == 0 { return ("", true) }
     let chars = Array(text.unicodeScalars)
     func char(_ n: Int) -> Unicode.Scalar? { chars.indices.contains(n) ? chars[n] : nil }
-    // The columns up to and including each character.
+    // Where each character ends, in columns counted line after line
+    // (bot_topics.rs): a CJK cell never straddles a line's end, so one that
+    // doesn't fit what is left of a line starts the next, and the column it
+    // leaves counts as used.
     var cols: [Int] = []
     cols.reserveCapacity(chars.count)
-    var total = 0
+    var line = 0
+    var x = 0
     for c in chars {
-        total += TopicAbstract.columns(c)
-        cols.append(total)
+        let width = TopicAbstract.columns(c)
+        if x > 0 && x + width > perLine {
+            line += 1
+            x = 0
+        }
+        x += width
+        let (start, over) = line.multipliedReportingOverflow(by: perLine)
+        cols.append(over ? Int.max : start &+ x)
     }
-    if total <= budget { return (text, false) }
+    let total = cols.last ?? 0
+    if total <= fits { return (text, false) }
+    let budget = fits
+    // A text cut mid-sentence keeps room for its '…', a cell wide in a CJK
+    // font (bot_topics.rs `TOPIC_ABSTRACT_ELLIPSIS_COLS`); whole sentences
+    // end on their own mark.
+    let cutBudget = max(0, fits - TopicAbstract.ellipsisCols)
     // Where whole sentences end: the sentence end plus the closers it takes.
     var sentence: Int?
     for n in chars.indices where TopicAbstract.sentenceEnds.contains(chars[n]) {
@@ -465,7 +519,7 @@ func topicSummaryAbstract(_ summary: String?, lines: Int, cols perLine: Int) -> 
     var cut: Int?
     var space: Int?
     for n in chars.indices {
-        if cols[n] > budget { break }
+        if cols[n] > cutBudget { break }
         if chars[n] == " " { space = n }
         let nextTrails = char(n + 1).map { TopicAbstract.trailing.contains($0) } ?? false
         if !nextTrails { cut = n + 1 }
@@ -628,6 +682,8 @@ struct TopicCardModel: Hashable, Identifiable, Sendable {
         segment.summary.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
     }
     var summarizing: Bool { segment.summarizing }
+    /// What it says in place of a summary it doesn't have yet.
+    var summaryNote: String? { segment.summaryNote }
     var fallback: Bool { segment.summaryState == .fallback }
     /// How many decisions the topic stands for.
     var decisions: Int { decisionRows.count }

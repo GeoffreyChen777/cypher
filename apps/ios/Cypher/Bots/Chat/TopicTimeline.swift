@@ -180,8 +180,8 @@ struct TopicCardView: View {
                 } action: {
                     abstractWidth = $0
                 }
-        } else if card.summarizing {
-            Text("Summarizing…")
+        } else if let note = card.summaryNote {
+            Text(note)
                 .font(Theme.sans(13, relativeTo: .footnote))
                 .foregroundStyle(Theme.textFaint)
         }

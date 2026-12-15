@@ -735,7 +735,9 @@ async fn a_second_answer_to_a_live_question_never_starts_a_turn() {
     let (status, reason) = outcome(&core, "cmd-answer-2").await;
     assert_eq!(status, SessionCommandStatus::Rejected, "{reason:?}");
     wait_for(|| !core.sessions.has_run(CHAT), "the answered turn to end").await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // A duplicate turn could only come from the second answer, and its
+    // command resolved Rejected above: its execution is over, nothing later
+    // can start one.
     assert_eq!(requests.lock().unwrap().len(), 1, "no duplicate turn");
     assert_eq!(asking(&core), None);
     core.shutdown().await;

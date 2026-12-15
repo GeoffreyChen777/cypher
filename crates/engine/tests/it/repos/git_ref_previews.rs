@@ -29,7 +29,10 @@ async fn resolve_git_ref_answers_for_the_chats_checkout() {
             web_base: "https://github.com".into(),
             local_fallbacks: false,
             poll_unit: Duration::from_millis(5),
-            preview_timeout: Duration::from_secs(2),
+            // Not under test here (the engine lib tests the deadline on a
+            // paused clock): a loaded machine must not turn "no credential"
+            // into "unreachable".
+            preview_timeout: Duration::MAX,
         },
         &data,
     );

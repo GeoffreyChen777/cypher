@@ -88,6 +88,11 @@ The vectors are in `protocol/vectors/registry-core-v1.json`; see
   field (still a clocked write).
 - `update` ops never create or revive rows; `upsert` creates, and revives a tombstone iff
   newer than `delHlc`.
+- Except for kinds whose tombstone is final (`finalTombstones` in
+  `protocol/vectors/registry-core-v1.json`: `chats`, `sessions`): their delete wins whatever
+  the row's clocks, and no op revives them. A chat id is never reused, so every write after
+  its delete comes from a writer that hadn't heard of it (docs/design/cloud-delete.md,
+  "Tombstone-then-revive").
 - `delete` tombstones iff newer than `delHlc`; fields and clocks are cleared. Tombstones GC after 30 days (daily alarm); `gcFloor` forces a full resync for
   cursors older than the horizon.
 - Re-applying any op is a no-op (`>` compare) — reconnect re-pushes are idempotent by

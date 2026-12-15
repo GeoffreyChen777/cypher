@@ -38,8 +38,19 @@ struct PermissionSnapshot: Decodable, Equatable, Sendable {
         /// `userns-apparmor` | `userns-disabled` | `userns-blocked` | `landlock` | `other`.
         var reason: String
         var why: String
-        /// One line to paste in a terminal on that device (needs sudo once).
+        /// One line to paste in a terminal on that device (needs sudo once), scoped to Landstrip.
         var command: String?
+        /// The sysctl that turns user namespaces on for the whole system where it turns them off
+        /// (`userns-disabled`); its own field, so builds that only know `command` show nothing.
+        var systemCommand: String? = nil
+
+        /// What Settings offers (settings/permissions.rs `sandbox_fix_lines`): the scoped command
+        /// under its lead, else the system-wide one under the lead that says it is system-wide.
+        var fix: (lead: String, command: String)? {
+            if let command { return (SandboxFixText.fixLead, command) }
+            if let systemCommand { return (SandboxFixText.fixLeadSystem, systemCommand) }
+            return nil
+        }
     }
 }
 
@@ -49,6 +60,9 @@ enum SandboxFixText {
     static let suffix = " Commands and file tools run without restrictions."
     static let fixLead =
         "Run this once in a terminal (it needs sudo). It lets only Cypher's Landstrip use user namespaces; the restriction stays on for everything else."
+    /// Above a system-wide command (`userns-disabled`).
+    static let fixLeadSystem =
+        "This changes a setting for the whole system: user namespaces go on for every program on this computer, not only Cypher's sandbox. If that is acceptable here, run this once in a terminal (it needs sudo)."
     static let copy = "Copy command"
     static let recheck = "Check again"
     static let recheckNote = "Chats started after Check again shows control on are sandboxed."

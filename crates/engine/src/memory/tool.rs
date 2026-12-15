@@ -465,12 +465,15 @@ impl Memory {
 
     /// `root`'s files: its store's, or for an archive root its archive's.
     pub(super) fn read_files(&self, root: &Root) -> Result<Vec<MemoryFile>, EngineError> {
+        let store_id = self.store_id(&root.scope);
         let id = if root.archive {
             self.archive_id(&root.scope)
         } else {
-            self.store_id(&root.scope)
+            store_id.clone()
         };
-        let handle = self.open(&id)?;
+        let Some(handle) = self.open_owned(&store_id, &id)? else {
+            return Ok(Vec::new());
+        };
         Ok(StoreDoc::new(handle.doc().doc()).files_list())
     }
 
@@ -488,6 +491,9 @@ impl Memory {
             let guard = self.store_lock(&store_id);
             let _held = guard.lock().await;
             let marked = self.open(&store_id).and_then(|handle| {
+                let Some(handle) = handle else {
+                    return Ok(0);
+                };
                 let store = StoreDoc::new(handle.doc().doc());
                 let marked = store.mark_read(&paths, cypher_proto::now_ms(), READ_MARK_GAP_MS)?;
                 if marked > 0 {

@@ -614,8 +614,13 @@ async fn an_unattended_run_that_asks_stops_failed() {
             .any(|p| matches!(p, MessagePart::Text { text, .. } if text.contains("Carried on"))),
         "the run stopped: {parts:?}"
     );
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    assert_eq!(status(&core, "work-thread"), Some(SessionStatus::Errored));
+    // The run writes its last entry, then its final status.
+    support::wait_eq(
+        "the run's final status",
+        || status(&core, "work-thread"),
+        Some(SessionStatus::Errored),
+    )
+    .await;
 }
 
 /// Attended threads are unchanged: the owner's thread parks the approval
