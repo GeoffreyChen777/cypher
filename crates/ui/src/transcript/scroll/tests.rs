@@ -91,6 +91,14 @@ impl Rig {
         }
     }
 
+    /// Advance `n` real-time frames (wall-clock eased scroll animations).
+    fn realtime_frames(&mut self, n: usize) {
+        for _ in 0..n {
+            std::thread::sleep(Duration::from_millis(16));
+            self.frames(1);
+        }
+    }
+
     /// Real-time frames until the own-send glide (wall-clock eased) lands the
     /// prompt at its hold.
     fn land_hold(&mut self) {
@@ -102,8 +110,7 @@ impl Rig {
                 self.frames(2);
                 return;
             }
-            std::thread::sleep(Duration::from_millis(16));
-            self.frames(1);
+            self.realtime_frames(1);
         }
         panic!("the own-send glide never landed");
     }
@@ -686,10 +693,7 @@ fn a_card_after_the_column_resized_under_a_held_prompt_leaves_it_visible(
         rig.transcript.update(&mut rig.visual, |t, cx| {
             t.set_bottom_clearance(clearance, cx)
         });
-        for _ in 0..30 {
-            std::thread::sleep(Duration::from_millis(16));
-            rig.frames(1);
-        }
+        rig.realtime_frames(30);
         let visible = rig.visible_above_clearance(clearance);
         assert!(
             visible.iter().any(|id| id.starts_with("sent")),
@@ -714,17 +718,11 @@ fn a_card_under_a_released_reservation_at_the_bottom_leaves_content_visible(
             t.set_scroll_task(gpui::Task::ready(()));
             t.jump_to_bottom(cx);
         });
-        for _ in 0..30 {
-            std::thread::sleep(Duration::from_millis(16));
-            rig.frames(1);
-        }
+        rig.realtime_frames(30);
         rig.transcript.update(&mut rig.visual, |t, cx| {
             t.set_bottom_clearance(clearance, cx)
         });
-        for _ in 0..30 {
-            std::thread::sleep(Duration::from_millis(16));
-            rig.frames(1);
-        }
+        rig.realtime_frames(30);
         let visible = rig.visible_above_clearance(clearance);
         assert!(
             visible.iter().any(|id| id.starts_with("sent")),
@@ -770,17 +768,11 @@ fn a_card_under_a_hold_armed_before_the_first_column_size_leaves_the_prompt_visi
             assert!(t.viewport_size.is_none(), "no column size yet");
             t.set_viewport_size(800.0, first_height, cx)
         });
-        for _ in 0..30 {
-            std::thread::sleep(Duration::from_millis(16));
-            rig.frames(1);
-        }
+        rig.realtime_frames(30);
         rig.transcript.update(&mut rig.visual, |t, cx| {
             t.set_bottom_clearance(clearance, cx)
         });
-        for _ in 0..30 {
-            std::thread::sleep(Duration::from_millis(16));
-            rig.frames(1);
-        }
+        rig.realtime_frames(30);
         let visible = rig.visible_above_clearance(clearance);
         assert!(
             visible.iter().any(|id| id.starts_with("sent")),

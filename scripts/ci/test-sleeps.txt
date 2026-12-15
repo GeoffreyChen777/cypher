@@ -86,7 +86,7 @@
 1 crates/ui/src/settings/setup.rs
 2 crates/ui/src/shell/tests.rs
 1 crates/ui/src/state/tests.rs
-5 crates/ui/src/transcript/scroll/tests.rs
+2 crates/ui/src/transcript/scroll/tests.rs
 6 crates/update/src/tests.rs
 1 pi-runtime/agy-driver/bash.staged.test.mjs
 1 pi-runtime/agy-driver/driver.staged.test.mjs
