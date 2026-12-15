@@ -142,6 +142,8 @@ export class PathContext {
   readonly permissionSystem: CompiledPattern[];
   readonly scratch: readonly string[];
   readonly ownFolders: readonly string[];
+  /** Per-assessment cache of `existingMatches` results (re-entrant via `withMatchCache`). */
+  private matchCache: Map<string, string[]> | undefined;
 
   constructor(input: PathContextInput) {
     this.scratch = input.scratch ?? [];
@@ -176,11 +178,33 @@ export class PathContext {
     return linked === undefined ? undefined : `${matchPatterns(linked, this.permissionSystem) ?? "the permission system"} (a hard link of ${linked})`;
   }
 
+  /**
+   * Run `fn` with a short-lived `existingMatches` cache so a single line assessment (`rm -rf a b c …`)
+   * walks each rooted permission-system wildcard at most once without ever going stale between calls.
+   */
+  withMatchCache<T>(fn: () => T): T {
+    if (this.matchCache) return fn();
+    this.matchCache = new Map();
+    try {
+      return fn();
+    } finally {
+      this.matchCache = undefined;
+    }
+  }
+
+  private cachedExistingMatches(place: string): string[] {
+    const hit = this.matchCache?.get(place);
+    if (hit) return hit;
+    const paths = existingMatches(place).paths;
+    this.matchCache?.set(place, paths);
+    return paths;
+  }
+
   /** The permission system's files that exist now (rooted patterns only; bounded by `existingMatches`). */
   private *permissionFiles(): Generator<string> {
     for (const pattern of this.permissionSystem) {
       if (pattern.exception || floating(pattern.glob)) continue;
-      yield* existingMatches(pattern.glob).paths;
+      yield* this.cachedExistingMatches(pattern.glob);
     }
   }
 
@@ -222,7 +246,7 @@ export class PathContext {
     const base = globBase(place);
     if (globsIntersect(inside, escapeGlob(base)) || globsIntersect(glob, escapeGlob(base))) return true;
     if (base === place) return false;
-    return existingMatches(place).paths.some((path) => globsIntersect(inside, escapeGlob(path)) || globsIntersect(glob, escapeGlob(path)));
+    return this.cachedExistingMatches(place).some((path) => globsIntersect(inside, escapeGlob(path)) || globsIntersect(glob, escapeGlob(path)));
   }
 
   /** What a glob could be (`PatternClassification`): a literal path is one too, with `subtree` for what lies below it. */

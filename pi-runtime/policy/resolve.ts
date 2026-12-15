@@ -26,6 +26,7 @@
  */
 
 import { lstatSync, readdirSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import type { Dirent } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
@@ -527,22 +528,25 @@ export function existingMatches(glob: string): { paths: string[]; complete: bool
   const found = new Set<string>();
   let visited = 0;
   let complete = true;
-  const list = (dir: string): string[] => {
+  const list = (dir: string): Dirent[] => {
     if (visited > MAX_VISITED) {
       complete = false;
       return [];
     }
     try {
-      const names = readdirSync(dir);
-      visited += names.length;
-      return names;
+      const entries = readdirSync(dir, { withFileTypes: true });
+      visited += entries.length;
+      return entries;
     } catch {
       return [];
     }
   };
-  const isDir = (path: string) => {
+  const isDir = (dir: string, entry: Dirent): boolean => {
+    if (entry.isDirectory()) return true;
+    if (entry.isFile() || entry.isFIFO() || entry.isSocket() || entry.isCharacterDevice() || entry.isBlockDevice()) return false;
+    // Symlink (or unknown dirent type on some filesystems): follow links with one statSync.
     try {
-      return lstatSync(path).isDirectory() || lstatSync(realpathSync.native(path)).isDirectory();
+      return statSync(join(dir, entry.name)).isDirectory();
     } catch {
       return false;
     }
@@ -567,9 +571,8 @@ export function existingMatches(glob: string): { paths: string[]; complete: bool
         complete = false;
         return;
       }
-      for (const name of list(dir)) {
-        const path = join(dir, name);
-        if (isDir(path)) walk(path, at, depth + 1);
+      for (const entry of list(dir)) {
+        if (isDir(dir, entry)) walk(join(dir, entry.name), at, depth + 1);
       }
       return;
     }
@@ -584,7 +587,7 @@ export function existingMatches(glob: string): { paths: string[]; complete: bool
       return;
     }
     const regex = segmentRegex(segment);
-    for (const name of list(dir)) if (regex.test(name)) walk(join(dir, name), at + 1, depth);
+    for (const entry of list(dir)) if (regex.test(entry.name)) walk(join(dir, entry.name), at + 1, depth);
   };
   walk("/", 0, 0);
   return { paths: [...found], complete };

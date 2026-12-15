@@ -402,6 +402,7 @@ async function throughAgy(m, item, probe, pi) {
       factoryContext: { cwd: prepared.cwd, sessionManager: { getSessionId: () => "parity", getSessionFile: () => undefined, getBranch: () => prepared.branch } },
       // As the agy driver's chat (driver.ts toolChat): bash in a recorded process group, here the shell that runs nothing.
       bashOperations: (toolUseId) => agyGroups.operations(toolUseId, shellPath),
+      predecided: (toolUseId) => policy.takePredecided(toolUseId),
     };
     const result = await tool.handler(input, { toolUseId: id, chat, signal: new AbortController().signal });
     ok = result?.details?.cypherPermissions?.outcome !== "denied";

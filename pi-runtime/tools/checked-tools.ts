@@ -40,10 +40,14 @@ import type { AccessRequest, PermissionRecord } from "../policy/core.ts";
 import type { RequestHost } from "../policy/host.ts";
 import { DENIAL_TEXT, parseDenials, scrubEnv, wrapCommand, writePolicyFile } from "../policy/sandbox.ts";
 import { isUnder } from "../policy/paths.ts";
-import { describePattern } from "../policy/commands.ts";
+import { decideCommand } from "../policy/decide.ts";
+import type { CommandDecision, Predecided } from "../policy/decide.ts";
 import { fromPiDefinition } from "./tool.ts";
 import { offersCheckedTool } from "./offered.ts";
 import type { CypherTool, ToolResult } from "./tool.ts";
+
+export { decideCommand };
+export type { CommandDecision, Predecided };
 
 /** The names these tools register under (the permission extension decides every other tool in `tool_call`). */
 export const OWN_TOOLS = new Set(["read", "write", "edit", "ls", "grep", "find", "bash", "request_permission"]);
@@ -66,6 +70,11 @@ export interface CheckedChat {
    * The Claude driver runs each command in a recorded process group (docs/design/runtimes.md §6.3).
    */
   bashOperations?(toolUseId: string): unknown;
+  /**
+   * A decision already made in Antigravity's PreToolUse hook (which has a 24-hour owner wait budget,
+   * unlike agy's 3-minute MCP tools/call cap). Consumed once so the handler neither asks nor audits twice.
+   */
+  predecided?(toolUseId: string): Predecided | undefined;
 }
 
 type AnyResult = ToolResult;
@@ -362,17 +371,25 @@ async function runBash(params: any, { signal, progress: onUpdate, toolUseId: id,
   const operations = chat.bashOperations?.(id) as never;
   const outside = () =>
     createBashToolDefinition(chat.cwd, { shellPath, commandPrefix, operations, spawnHook: (context) => ({ ...context, env: marked(context.env) }) });
-  await st.syncLevel();
-  if (!st.enforcing) {
-    if (st.floorOnly) {
-      const held = await st.fullAccessCommand(String(params.command ?? ""), chat.cwd, chat.request(signal, id));
-      if (!held.ok) return refused(held.reason);
-    }
-    return run(outside(), id, bashParams, signal, onUpdate, chat);
-  }
   const command = String(params.command ?? "");
-  st.shellPrefix = Boolean(commandPrefix);
-  const decided = await decideCommand(st, command, chat.cwd, escalate, chat.branch(), () => chat.request(signal, id));
+  const pre = chat.predecided?.(id);
+  let decided: CommandDecision;
+  if (pre?.kind === "bash-full-access") {
+    return run(outside(), id, bashParams, signal, onUpdate, chat);
+  } else if (pre?.kind === "bash") {
+    decided = pre.decision;
+  } else {
+    await st.syncLevel();
+    if (!st.enforcing) {
+      if (st.floorOnly) {
+        const held = await st.fullAccessCommand(command, chat.cwd, chat.request(signal, id));
+        if (!held.ok) return refused(held.reason);
+      }
+      return run(outside(), id, bashParams, signal, onUpdate, chat);
+    }
+    st.shellPrefix = Boolean(commandPrefix);
+    decided = await decideCommand(st, command, chat.cwd, escalate, chat.branch(), () => chat.request(signal, id));
+  }
   if (!decided.ok) return refused(decided.reason, { purpose: decided.purpose });
   const ranOutside = decided.outside;
   // What it makes is this task's own from now on (created.ts): planned before it runs, settled on its result.
@@ -390,72 +407,6 @@ async function runBash(params: any, { signal, progress: onUpdate, toolUseId: id,
     }
   }
   return runSandboxed(st, chat, command, id, bashParams, signal, onUpdate, shellPath, commandPrefix, shell, operations, marked, creations);
-}
-
-/** What the policy decided for a command: refused (why), sandboxed, or outside the sandbox (why, the record). */
-export type CommandDecision = { ok: false; reason: string; purpose?: string } | { ok: true; outside?: { note: string; record: PermissionRecord } };
-
-/**
- * The bash tool's decision for one command, without running it: the deny rules, the owner's
- * denials and the floor, rule-allowed and inspecting lines, an escalation's review (the judge,
- * then the owner). Pi's and Claude's `bash` run it before their command; the Antigravity hook
- * runs it for agy's `run_command` (agy-driver/policy-host.ts), so the three ask the same thing.
- */
-export async function decideCommand(
-  st: ReturnType<CheckedChat["permissions"]>,
-  command: string,
-  cwd: string,
-  escalate: { label?: string; reason?: string; patterns?: string[][] } | undefined,
-  branch: unknown,
-  request: () => RequestHost,
-): Promise<CommandDecision> {
-  st.setTurn(branch as never);
-  const check = st.checkCommand(command, cwd, { escalated: escalate !== undefined });
-  const purpose = escalate?.label?.trim() || undefined;
-  if (check.kind === "deny") {
-    st.audit.write({ tool: "bash", command, capability: "escalate", decision: "deny", decidedBy: "rule", reason: check.reason });
-    return { ok: false, reason: check.reason, purpose };
-  }
-  // Outside the sandbox: commands the user allowed, or this one if the
-  // user approves the agent's request now.
-  let ranOutside: { note: string; record: PermissionRecord } | undefined;
-  // Every path consults the owner's denials and the floor (round 6, W1, core.ts `gate`): a rule-allowed line
-  // that is held is reviewed as an escalation; a sandboxed one is refused with what holds it.
-  const held = check.kind === "outside" ? await st.gateLine("bash:outside", command, cwd) : !escalate ? await st.gateLine("bash:sandbox", command, cwd) : undefined;
-  if (held && check.kind !== "outside" && !escalate) {
-    const reason = held.review
-      ? `Permission denied: ${held.reason} (${held.detail}). Run it again with \`escalate\` to have it reviewed.`
-      : `Permission denied: ${held.reason} (${held.detail}). Only the user can allow this: run it again with \`escalate\` to ask them.`;
-    st.audit.write({ tool: "bash", command, capability: "escalate", decision: "deny", decidedBy: "policy", reason, prompted: false });
-    return { ok: false, reason, purpose };
-  }
-  if (check.kind === "outside" && !held) {
-    const rules = [...new Set(check.rules.map((rule) => describePattern(rule.match)))];
-    st.audit.write({ tool: "bash", command, capability: "escalate", decision: "allow", decidedBy: rules.length ? "rule" : "inspect", tier: check.tier, prompted: false });
-    const why = [...(check.inspected ? ["it only inspects"] : []), ...(rules.length ? [`allowed by ${rules.map((rule) => `\`${rule}\``).join(", ")}`] : [])];
-    ranOutside = {
-      note: why.join("; "),
-      record: { outcome: "outside", scope: "rule", rule: rules.length ? rules.join(", ") : "inspection", purpose: check.rules.find((rule) => rule.label)?.label },
-    };
-  } else if (escalate || held) {
-    const outcome = await st.requestEscalation(command, escalate ?? { label: purpose ?? "a command your rules allow", reason: `${held!.reason}: ${held!.detail}` }, request());
-    if (!outcome.ok) return { ok: false, reason: outcome.reason, purpose };
-    const by = outcome.by === "judge" ? " by the reviewing model" : "";
-    ranOutside = {
-      note:
-        outcome.scope === "once"
-          ? `approved once${by}${outcome.by === "judge" ? " (it remembers this kind of command for the chat)" : ""}${outcome.onceOnly ? `; no rule could cover it, because ${outcome.onceOnly}. Next time, escalate only the command that needs it and do the rest in the sandbox` : ""}`
-          : outcome.scope === "rule"
-            ? "allowed by an approval given meanwhile"
-            : outcome.scope === "task"
-              ? "approved for this task: commands like it with the same danger run until the user's next message"
-              : outcome.scope === "project"
-                ? `approved always in ${st.projectName}`
-                : `approved ${outcome.scope === "chat" ? "for this chat" : "always"}`,
-      record: { outcome: "outside", scope: outcome.scope === "project" ? "always" : outcome.scope === "task" ? "once" : outcome.scope, purpose },
-    };
-  }
-  return { ok: true, ...(ranOutside ? { outside: ranOutside } : {}) };
 }
 
 /** A command the policy left in the sandbox: run under Landstrip, the network through the proxy. */
@@ -560,9 +511,15 @@ function requestPermissionTool(): Tool {
       reason: Type.String({ description: "Why this access serves the user's request" }),
     }),
     async handler(params, { signal, toolUseId: id, chat }) {
-      const st = chat.permissions();
-      await st.syncLevel();
-      const outcome = await st.requestPermission(params, chat.request(signal, id));
+      const pre = chat.predecided?.(id);
+      let outcome: Awaited<ReturnType<Permissions["requestPermission"]>>;
+      if (pre?.kind === "request_permission") {
+        outcome = pre.outcome;
+      } else {
+        const st = chat.permissions();
+        await st.syncLevel();
+        outcome = await st.requestPermission(params, chat.request(signal, id));
+      }
       if (!outcome.ok) return refused(outcome.text);
       return withRecord({ content: [{ type: "text", text: outcome.text }], details: undefined }, outcome.record);
     },

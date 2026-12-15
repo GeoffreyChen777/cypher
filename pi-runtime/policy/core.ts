@@ -2408,6 +2408,10 @@ export class Permissions {
 
   /** The risk tier of a whole line: its most dangerous command (risk.ts). */
   assess(command: string, cwd: string, depth = 0): LineAssessment {
+    return this.paths.withMatchCache(() => this.assessUncached(command, cwd, depth));
+  }
+
+  private assessUncached(command: string, cwd: string, depth = 0): LineAssessment {
     const parsed = this.parse(command, cwd);
     if (parsed.kind === "opaque") return { ...assessOpaque(command, this.riskFacts(), false, cwd), commands: [], parsed };
     const commands = this.commandsOf(parsed.commands, cwd);
@@ -3338,10 +3342,14 @@ export class Permissions {
    * grant covers that danger), none could turn out to match a `deny` or
    * `ask`, and its redirections reach only files the sandbox allows.
    */
-  checkCommand(command: string, cwd: string, options: { escalated?: boolean } = {}): CommandCheck {
+  checkCommand(command: string, cwd: string, options: { escalated?: boolean; line?: LineAssessment } = {}): CommandCheck {
     if (!this.enforcing) return { kind: "sandbox" };
     this.refresh();
-    const line = this.assess(command, cwd);
+    const line = options.line ?? this.assess(command, cwd);
+    return this.checkCommandLine(line, options);
+  }
+
+  private checkCommandLine(line: LineAssessment, options: { escalated?: boolean } = {}): CommandCheck {
     // A line the parser cannot read cannot match a rule: it runs in the
     // sandbox unless it is approved as written.
     if (line.parsed.kind === "opaque") return { kind: "sandbox", tier: line.tier, why: line.kind };
@@ -3399,11 +3407,12 @@ export class Permissions {
     command: string,
     proposal: EscalationProposal,
     ctx: RequestContext,
+    options: { line?: LineAssessment } = {},
   ): Promise<EscalationOutcome> {
     const started = Date.now();
     this.refresh();
     const mode = approvalModeFor(this.config, "escalate");
-    const line = this.assess(command, ctx.cwd);
+    const line = options.line ?? this.assess(command, ctx.cwd);
     const audit: AuditRecord = { tool: "bash", command, capability: "escalate", decision: "deny", decidedBy: "policy", tier: line.tier, kind: line.kind };
     const finish = (record: Partial<AuditRecord>) => this.audit.write({ ...audit, latencyMs: Date.now() - started, ...record } as AuditRecord);
     if (mode === "deny") {
@@ -3413,13 +3422,13 @@ export class Permissions {
       finish({ reason });
       return { ok: false, reason };
     }
-    const check = this.checkCommand(command, ctx.cwd, { escalated: true });
+    const check = this.checkCommandLine(line, { escalated: true });
     if (check.kind === "deny") {
       finish({ decidedBy: "rule", reason: check.reason, prompted: false });
       return { ok: false, reason: check.reason };
     }
     // A rule or an inspection allows it without review, unless a denial or the floor holds it (round 6, W1).
-    const heldOutside = check.kind === "outside" ? await this.gateLine("bash:outside", command, ctx.cwd) : undefined;
+    const heldOutside = check.kind === "outside" ? await this.gateLine("bash:outside", command, ctx.cwd, line) : undefined;
     if (check.kind === "outside" && !heldOutside) {
       finish({ decision: "allow", decidedBy: check.rules.length ? "rule" : "inspect", prompted: false });
       return { ok: true, scope: "rule", by: "rule" };
@@ -3500,8 +3509,10 @@ export class Permissions {
 
     return this.serialized(async () => {
       // An earlier dialog in the queue may have allowed it meanwhile.
+      const beforeStamp = this.configStamp;
       this.refresh();
-      if (!heldOutside && this.checkCommand(command, ctx.cwd, { escalated: true }).kind === "outside" && !(await this.gateLine("bash:outside", command, ctx.cwd))) {
+      const currentLine = this.configStamp === beforeStamp ? line : this.assess(command, ctx.cwd);
+      if (!heldOutside && this.checkCommandLine(currentLine, { escalated: true }).kind === "outside" && !(await this.gateLine("bash:outside", command, ctx.cwd, currentLine))) {
         finish({ decision: "allow", decidedBy: "rule", prompted: false });
         return { ok: true, scope: "rule", by: "rule" } as const;
       }
@@ -4153,16 +4164,16 @@ export class Permissions {
    * runs in the sandbox (`bash:sandbox`: denials and other tasks' work; the sandbox itself keeps secrets and
    * the permission system out of its reach). Reads the line only when a denial or another chat's ledger exists.
    */
-  async gateLine(entry: "bash:outside" | "bash:sandbox" | "bash:escalate", command: string, cwd: string): Promise<FloorHit | undefined> {
-    const line = entry === "bash:outside" ? this.assess(command, cwd) : undefined;
+  async gateLine(entry: "bash:outside" | "bash:sandbox" | "bash:escalate", command: string, cwd: string, assessed?: LineAssessment): Promise<FloorHit | undefined> {
+    const line = entry === "bash:outside" ? (assessed ?? this.assess(command, cwd)) : undefined;
     const own = line ? this.alwaysAsk(line) : undefined;
     // Cheap first: with no denial, only a line that destroys something can meet another chat's work.
-    const read = line ?? (this.denials.any() || this.othersMade().length ? this.assess(command, cwd) : undefined);
+    const read = line ?? (this.denials.any() || this.othersMade().length ? (assessed ?? this.assess(command, cwd)) : undefined);
     if (!own && !this.denials.any() && (!read || !this.othersMade().length || !read.commands.some((item, index) => this.destroys(item) || this.runtimeOf(read.commands, index, cwd) !== undefined || this.runsScript(item) || gitDiscards(unwrapped(item.words)) !== undefined))) {
       this.gated?.push({ entry });
       return undefined;
     }
-    const cls = this.lineClass(read ?? this.assess(command, cwd), command, cwd, undefined);
+    const cls = this.lineClass(read ?? assessed ?? this.assess(command, cwd), command, cwd, undefined);
     const hit = await this.gate(entry, cls);
     return own ?? hit;
   }
