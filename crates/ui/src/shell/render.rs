@@ -1571,6 +1571,16 @@ impl Render for Shell {
 }
 
 impl Shell {
+    /// The chat this window reports as on screen, which holds that chat's
+    /// phone pushes back while the window is in front: main's selection,
+    /// which follows the focused tile or, on the Botboard, the workspace's
+    /// own chat; none behind Settings.
+    pub(super) fn viewed_chat(&self, cx: &App) -> Option<String> {
+        matches!(self.route, Route::Chat)
+            .then(|| self.state.read(cx).selected_chat.clone())
+            .flatten()
+    }
+
     /// Feed this frame's foreground/selection into the notification activity
     /// sampler; returns the scroll observer that marks interaction.
     fn sample_notification_activity(
@@ -1579,9 +1589,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let foreground = window.is_window_active();
-        let selected = matches!(self.route, Route::Chat)
-            .then(|| self.state.read(cx).selected_chat.clone())
-            .flatten();
+        let selected = self.viewed_chat(cx);
         if let Some(activity) = self.attention.notification_activity.sample(
             foreground,
             selected,

@@ -91,6 +91,14 @@ impl Rig {
         }
     }
 
+    /// Advance `n` real-time frames (wall-clock eased scroll animations).
+    fn realtime_frames(&mut self, n: usize) {
+        for _ in 0..n {
+            std::thread::sleep(Duration::from_millis(16));
+            self.frames(1);
+        }
+    }
+
     /// Real-time frames until the own-send glide (wall-clock eased) lands the
     /// prompt at its hold.
     fn land_hold(&mut self) {
@@ -102,8 +110,7 @@ impl Rig {
                 self.frames(2);
                 return;
             }
-            std::thread::sleep(Duration::from_millis(16));
-            self.frames(1);
+            self.realtime_frames(1);
         }
         panic!("the own-send glide never landed");
     }
@@ -686,10 +693,7 @@ fn a_card_after_the_column_resized_under_a_held_prompt_leaves_it_visible(
         rig.transcript.update(&mut rig.visual, |t, cx| {
             t.set_bottom_clearance(clearance, cx)
         });
-        for _ in 0..30 {
-            std::thread::sleep(Duration::from_millis(16));
-            rig.frames(1);
-        }
+        rig.realtime_frames(30);
         let visible = rig.visible_above_clearance(clearance);
         assert!(
             visible.iter().any(|id| id.starts_with("sent")),
@@ -714,21 +718,65 @@ fn a_card_under_a_released_reservation_at_the_bottom_leaves_content_visible(
             t.set_scroll_task(gpui::Task::ready(()));
             t.jump_to_bottom(cx);
         });
-        for _ in 0..30 {
-            std::thread::sleep(Duration::from_millis(16));
-            rig.frames(1);
-        }
+        rig.realtime_frames(30);
         rig.transcript.update(&mut rig.visual, |t, cx| {
             t.set_bottom_clearance(clearance, cx)
         });
-        for _ in 0..30 {
-            std::thread::sleep(Duration::from_millis(16));
-            rig.frames(1);
-        }
+        rig.realtime_frames(30);
         let visible = rig.visible_above_clearance(clearance);
         assert!(
             visible.iter().any(|id| id.starts_with("sent")),
             "the prompt is not above a {clearance}px card: visible {visible:?}"
+        );
+    }
+}
+
+/// A20 probe (leftover audit, 2026-12-14): the one shape the earlier probes
+/// left out. A freshly created tab's transcript gets the send (and its
+/// own-turn hold) BEFORE its first column size, so that first
+/// [`Transcript::set_viewport_size`] takes the early return and never re-kicks
+/// the hold; then the card comes. The prompt must stay above the card.
+#[gpui::test]
+fn a_card_under_a_hold_armed_before_the_first_column_size_leaves_the_prompt_visible(
+    cx: &mut gpui::TestAppContext,
+) {
+    for (first_height, clearance) in [(600.0, 300.0), (600.0, 420.0), (480.0, 300.0)] {
+        let mut entries = history(6);
+        let state = cx.update(|cx| {
+            cx.set_global(Theme::for_appearance(crate::kit::theme::Appearance::Dark));
+            let state = cx.new(|_| AppState::new());
+            state.update(cx, |s, _| {
+                s.selected_chat = Some("chat".into());
+                s.set_transcript(entries.clone());
+            });
+            state
+        });
+        let window = cx.open_window(gpui::size(px(800.0), px(600.0)), |_, cx| {
+            Transcript::new(state.clone(), gpui::WeakEntity::new_invalid(), cx)
+        });
+        let transcript = window.root(cx).unwrap();
+        let mut rig = Rig {
+            state,
+            transcript,
+            visual: VisualTestContext::from_window(window.into(), cx),
+        };
+        rig.transcript.update(&mut rig.visual, |t, cx| t.sync(cx));
+        // The send lands before the tab's column was ever measured.
+        rig.own_send(&mut entries, "sent");
+        rig.frames(1);
+        rig.transcript.update(&mut rig.visual, |t, cx| {
+            assert!(t.viewport_size.is_none(), "no column size yet");
+            t.set_viewport_size(800.0, first_height, cx)
+        });
+        rig.realtime_frames(30);
+        rig.transcript.update(&mut rig.visual, |t, cx| {
+            t.set_bottom_clearance(clearance, cx)
+        });
+        rig.realtime_frames(30);
+        let visible = rig.visible_above_clearance(clearance);
+        assert!(
+            visible.iter().any(|id| id.starts_with("sent")),
+            "the prompt is not above a {clearance}px card after a first column of {first_height}px: visible {visible:?}"
         );
     }
 }

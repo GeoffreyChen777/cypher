@@ -451,6 +451,17 @@ test("card-2: a package install escalates as its action, with the network it nee
   assert.equal(got.en.relation[4], "Reversibility: Recoverable (remove the installed packages and restore the lock file)");
 });
 
+test("card-2: a reason that is a sentence of its own follows the label as a sentence", async () => {
+  const { permissionCard } = await import("../policy/card.ts");
+  const purpose = (label, reason, lang = "en") =>
+    permissionCard({ kind: "escalate", tool: "bash", command: "git push origin main", commands: ["git push origin main"], cwd: "~/app", purpose: label, reason })
+      .text[lang].relation[2].map((s) => s.text).join("");
+  assert.equal(purpose("Push commits to origin", "The user explicitly asked to push"), "Purpose: Push commits to origin. The user explicitly asked to push (stated by the agent)");
+  assert.equal(purpose("Push commits to origin.", "The user asked"), "Purpose: Push commits to origin. The user asked (stated by the agent)");
+  assert.equal(purpose("Commit", "the index is outside"), "Purpose: Commit; the index is outside (stated by the agent)", "a clause keeps the semicolon");
+  assert.equal(purpose("推送", "The user asked", "zh"), "用途：推送；The user asked（agent 说明）");
+});
+
 test("card-2: a bare command's target names the folder the line moves into, else its cwd", async () => {
   const { permissionCard } = await import("../policy/card.ts");
   const target = (facts) => permissionCard({ kind: "escalate", tool: "bash", ...facts }).text.en.relation[1].map((s) => (s.code ? `\`${s.text}\`` : s.text)).join("");

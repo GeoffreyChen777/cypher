@@ -148,19 +148,10 @@ final class SideChatStore {
         let parent = parent
         return SessionStore.DirectTransport(
             send: { [weak self] prompt, messageId in
-                // The side chat has no row, so the request must name the
-                // harness and model itself (else the host's default harness).
-                let request = RunRequest(
-                    prompt: prompt, harness: parent.config?.harness,
-                    model: parent.config?.model,
-                    reasoning: parent.config?.reasoning,
-                    modelOptions: parent.config?.modelOptions ?? [:],
-                    cwd: parent.cwd ?? "",
-                    sandbox: parent.config?.sandbox ?? "workspace-write")
                 self?.call(
                     "SendSideChat",
                     [
-                        "sideChatId": id, "request": Self.json(request),
+                        "sideChatId": id, "request": Self.json(Self.sendRequest(prompt: prompt, parent: parent)),
                         "messageId": messageId,
                     ], failure: "Couldn't send")
                 return true
@@ -183,6 +174,24 @@ final class SideChatStore {
                 }
                 return self?.relay != nil
             })
+    }
+
+    /// What a side chat's send (and its live steer, which rides the same
+    /// call) asks the host to run. The side chat has no row, so the request
+    /// names the parent's harness and model itself (else the host's default
+    /// harness). Its attachments are the paths the prompt's refs trailer
+    /// lists, as the host reads a steer's (`attachment_refs::paths`) and the
+    /// desktop sends them: without them the agent gets the paths as text but
+    /// never the images themselves.
+    static func sendRequest(prompt: String, parent: Chat) -> RunRequest {
+        RunRequest(
+            prompt: prompt, harness: parent.config?.harness,
+            model: parent.config?.model,
+            reasoning: parent.config?.reasoning,
+            modelOptions: parent.config?.modelOptions ?? [:],
+            cwd: parent.cwd ?? "",
+            sandbox: parent.config?.sandbox ?? "workspace-write",
+            attachments: parseUserMessageImages(prompt).attachments.map(\.path))
     }
 
     private func call(

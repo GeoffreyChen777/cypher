@@ -291,6 +291,29 @@ test("the outbox on Pi: a result Pi already took before the process died is reco
   assert.match(feature.statusText(), /Interrupted:\n- actor#cccccccc · runtime ended before completion · Owning runtime ended before the subagent's chat was created\.\n  Retry: \/subagent-retry cccccccc3/);
 });
 
+test("the outbox on Pi: a run watched again still ends at its recorded time limit; its child is stopped and the timeout is owed", async () => {
+  const engine = fakeEngine();
+  const session = piSession();
+  const now = Date.now();
+  // Recorded by a process that ended: running in its child chat, its limit 40 ms away.
+  engine.journals.set("child-slow", { events: [], wakers: [] });
+  session.branch.push({
+    type: "custom",
+    customType: TASK_STATE_ENTRY,
+    data: { version: 1, runId: "dddddddd4", address: "actor#dddddddd", agent: "actor", task: "slow job", cwd: "/x", readOnly: false, mode: "async", status: "running", childChatId: "child-slow", startedAt: now - 60_000, updatedAt: now - 60_000, timeoutAt: now + 40, ownerRuntimeId: "gone" },
+  });
+  const { feature } = piParent({ engine, dir: agentsDir(), session });
+  const recovering = feature.recover();
+  await until(() => session.sent.length === 1, "the timeout, owed to the parent");
+  await recovering;
+  assert.deepEqual(engine.watches, ["child-slow"], "watched again");
+  assert.deepEqual(engine.queued, [{ chatId: "child-slow", command: { kind: "interrupt" } }], "the child's turn is stopped, as the first process would have");
+  const state = taskStates(session.branch).get("dddddddd4");
+  assert.equal(state.status, "cancelled");
+  assert.match(state.error, /timed out after 60s/);
+  assert.match(session.sent[0].text, /timed out after 60s/);
+});
+
 test("a failed background run is owed too; /subagent-retry starts it again with its record's task and cwd", async () => {
   const engine = fakeEngine();
   let n = 0;
