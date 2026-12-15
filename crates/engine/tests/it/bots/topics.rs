@@ -1560,16 +1560,15 @@ async fn a_failed_pass_leaves_a_summary_that_landed_meanwhile() {
     };
     // The silent pass ends without finish_topic; a later tick settles it as
     // failed.
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    while !fired.load(std::sync::atomic::Ordering::SeqCst) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the pass never failed: {:?}",
-            row(&rig)
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        rig.tick(now() + 7 * H).await;
-    }
+    support::wait_until_async(
+        "the pass failed",
+        || async {
+            rig.tick(now() + 7 * H).await;
+            (fired.load(std::sync::atomic::Ordering::SeqCst), row(&rig))
+        },
+        |(did_fire, _)| *did_fire,
+    )
+    .await;
     rig.core.bots.set_topic_pass_failed_hook(None);
     let row = row(&rig);
     assert_eq!(row.summary_state, SummaryState::Done, "{row:?}");

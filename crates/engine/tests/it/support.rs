@@ -488,17 +488,21 @@ pub async fn wait_for_some<T>(what: &str, mut probe: impl FnMut() -> Option<T>) 
     }
 }
 
-/// Poll `probe` until its value satisfies `done`, for [`WAIT_BUDGET`] at
+/// Poll async `probe` until its value satisfies `done`, for [`WAIT_BUDGET`] at
 /// most, and return that value. A timeout reports the last value seen, so a
 /// CI failure says what state the system was in.
-pub async fn wait_until<T: std::fmt::Debug>(
+pub async fn wait_until_async<T, Fut>(
     what: &str,
-    mut probe: impl FnMut() -> T,
+    mut probe: impl FnMut() -> Fut,
     mut done: impl FnMut(&T) -> bool,
-) -> T {
+) -> T
+where
+    T: std::fmt::Debug,
+    Fut: std::future::Future<Output = T>,
+{
     let started = tokio::time::Instant::now();
     loop {
-        let value = probe();
+        let value = probe().await;
         if done(&value) {
             return value;
         }
@@ -509,6 +513,17 @@ pub async fn wait_until<T: std::fmt::Debug>(
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// Poll `probe` until its value satisfies `done`, for [`WAIT_BUDGET`] at
+/// most, and return that value. A timeout reports the last value seen, so a
+/// CI failure says what state the system was in.
+pub async fn wait_until<T: std::fmt::Debug>(
+    what: &str,
+    mut probe: impl FnMut() -> T,
+    done: impl FnMut(&T) -> bool,
+) -> T {
+    wait_until_async(what, || std::future::ready(probe()), done).await
 }
 
 /// `future`, failing after [`WAIT_BUDGET`] with `what`: for a wait that is

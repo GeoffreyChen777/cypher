@@ -1074,18 +1074,12 @@ async fn an_encrypted_stores_archive_is_encrypted_too() {
         "B sees the archive's row",
     )
     .await;
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        let text = archive_text(&b).await;
-        if text.contains("ARCHIVE-CANARY-44") {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "B reads the archive: {text:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    support::wait_until_async(
+        "B reads the archive",
+        || archive_text(&b),
+        |text| text.contains("ARCHIVE-CANARY-44"),
+    )
+    .await;
     edge.backup_now();
     let found = edge.find("ARCHIVE-CANARY-44");
     assert!(
@@ -1136,18 +1130,12 @@ async fn converting_a_store_converts_its_archive() {
             "{doc}'s plaintext room is a stub"
         );
     }
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        let text = archive_text(&b).await;
-        if text.contains("PLAIN-ARCHIVE-55") {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "B reads the archive: {text:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    support::wait_until_async(
+        "B reads the archive",
+        || archive_text(&b),
+        |text| text.contains("PLAIN-ARCHIVE-55"),
+    )
+    .await;
     edge.backup_now();
     for canary in ["PLAIN-STORE-52", "PLAIN-ARCHIVE-55", "MEMORY-CANARY-53"] {
         let found = edge.find(canary);

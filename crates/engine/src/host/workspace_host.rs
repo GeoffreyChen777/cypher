@@ -569,15 +569,12 @@ impl WorkspaceHost {
         if self.read(|doc| doc.chat(chat_id))?.is_some() {
             return Ok(true);
         }
-        if self.chat_is_tombstoned(chat_id) {
-            return Ok(false);
-        }
         // A deleted chat stays deleted (its tombstone is final,
         // `cypher_doc::FINAL_TOMBSTONE_KINDS`): a late run or command of it
         // claims nothing.
-        if self.read(|doc| doc.chat_is_tombstoned(chat_id)) {
+        if self.chat_is_tombstoned(chat_id) {
             tracing::debug!(chat = %chat_id, "claim skipped: the chat was deleted");
-            return Ok(());
+            return Ok(false);
         }
         let space_id = match cwd {
             Some(cwd) => Some(self.space_for_path(cwd)?),
