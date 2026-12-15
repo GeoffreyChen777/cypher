@@ -7,7 +7,7 @@
 
 import Foundation
 
-enum TokenClass {
+enum TokenClass: Hashable {
     case keyword
     case stringLit
     case comment
@@ -15,7 +15,7 @@ enum TokenClass {
 }
 
 /// A classified span within a single line (character offsets).
-struct TokenSpan {
+struct TokenSpan: Hashable {
     var range: Range<Int>
     var cls: TokenClass
 }

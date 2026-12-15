@@ -245,6 +245,32 @@ extension FencePanel where Header == EmptyView {
     }
 }
 
+/// Caches a code block's attributed string across parent re-renders so
+/// `SelectableTranscriptText` hits pointer equality when unchanged and applies
+/// async syntax-highlight spans via its paint-only path when they land.
+@MainActor
+final class CodeTextMemo {
+    struct Key: Equatable {
+        var code: String
+        var spans: [[TokenSpan]]
+        var size: CGFloat
+        var muted: Bool
+    }
+
+    private var kept: (key: Key, attributed: NSAttributedString)?
+    private(set) var builds = 0
+
+    func resolve(code: String, spans: [[TokenSpan]], size: CGFloat, tone: MarkdownTone) -> NSAttributedString {
+        let key = Key(code: code, spans: spans, size: size, muted: tone.muted)
+        if let kept, kept.key == key { return kept.attributed }
+        builds += 1
+        let built = tone.ink(TranscriptTextStyle.code(code, spans: spans, size: size))
+        let immutable = (built.copy() as? NSAttributedString) ?? NSAttributedString(attributedString: built)
+        kept = (key, immutable)
+        return immutable
+    }
+}
+
 /// A code block's body without its frame: selectable, scrolling sideways
 /// rather than wrapping, highlighted off the main thread. Also the body of a
 /// tool chip that shows code (a Script's).
@@ -254,26 +280,36 @@ struct HighlightedCodeView: View {
     var size: CGFloat = MD.codeTextSize
 
     @State private var spans: [[TokenSpan]] = []
+    @State private var memo = CodeTextMemo()
     @Environment(\.markdownTone) private var tone
+
+    private struct HighlightKey: Equatable {
+        var code: String
+        var language: String?
+        var muted: Bool
+    }
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             SelectableTranscriptText(
-                attributed: tone.ink(TranscriptTextStyle.code(code, spans: spans, size: size)),
+                attributed: memo.resolve(code: code, spans: spans, size: size, tone: tone),
                 wraps: false
             )
             .padding(.horizontal, MD.codePaddingX)
             .padding(.vertical, MD.codePaddingY)
         }
-        .task(id: code) {
+        .task(id: HighlightKey(code: code, language: language, muted: tone.muted)) {
             // Muted code reads in one ink: nothing to highlight.
-            guard !tone.muted, let lang = HighlightLanguage.forTag(language) else { return }
+            guard !tone.muted, let lang = HighlightLanguage.forTag(language) else {
+                if !spans.isEmpty { spans = [] }
+                return
+            }
             let source = code
             let result = await Task.detached(priority: .utility) {
                 Highlighter.highlight(code: source, language: lang)
             }.value
             guard !Task.isCancelled else { return }
-            spans = result
+            if spans != result { spans = result }
         }
     }
 

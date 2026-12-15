@@ -226,15 +226,26 @@ enum TranscriptTextStyle {
 
     /// Fade the streamed tail: `veil`'s segments are character offsets into
     /// `result`, and only text colors change, never the layout.
-    static func applyVeil(_ veil: RowVeil, to result: NSMutableAttributedString) {
-        let characters = Array(result.string)
-        for segment in veil.segments(totalLength: characters.count) where segment.alpha < 1 {
+    static func applyVeil(_ veil: RowVeil, to result: NSMutableAttributedString, at now: Date = Date()) {
+        let string = result.string
+        let count = string.count
+        guard count > 0 else { return }
+        let segments = veil.segments(totalLength: count, at: now).filter { $0.alpha < 1 }
+        guard !segments.isEmpty else { return }
+        var utf16Offsets: [Int] = []
+        utf16Offsets.reserveCapacity(count + 1)
+        var utf16 = 0
+        utf16Offsets.append(0)
+        for ch in string {
+            utf16 += ch.utf16.count
+            utf16Offsets.append(utf16)
+        }
+        for segment in segments {
             let lower = max(0, segment.range.lowerBound)
-            let upper = min(characters.count, segment.range.upperBound)
+            let upper = min(count, segment.range.upperBound)
             guard lower < upper else { continue }
-            let start = String(characters[..<lower]).utf16.count
-            let length = String(characters[lower..<upper]).utf16.count
-            let range = NSRange(location: start, length: length)
+            let range = NSRange(location: utf16Offsets[lower], length: utf16Offsets[upper] - utf16Offsets[lower])
+            guard range.length > 0 else { continue }
             var colors: [(NSRange, UIColor)] = []
             result.enumerateAttribute(.foregroundColor, in: range) { value, part, _ in
                 if let color = value as? UIColor {
@@ -398,24 +409,36 @@ enum TranscriptTextStyle {
                 .foregroundColor: UIColor(Theme.text.opacity(0.9)),
                 .paragraphStyle: paragraph,
             ])
+        guard !spans.isEmpty else { return result }
         var offset = 0
-        for (index, line) in source.components(separatedBy: "\n").enumerated() {
-            let characters = Array(line)
-            for span in index < spans.count ? spans[index] : [] {
-                let lower = span.range.lowerBound
-                let upper = min(span.range.upperBound, characters.count)
-                guard lower >= 0, lower < upper else { continue }
-                let range = NSRange(
-                    location: offset + String(characters[..<lower]).utf16.count,
-                    length: String(characters[lower..<upper]).utf16.count)
-                let color: Color
-                switch span.cls {
-                case .keyword: color = Theme.tokenKeyword
-                case .stringLit: color = Theme.tokenString
-                case .number: color = Theme.tokenNumber
-                case .comment: color = Theme.textFaint
+        for (index, line) in source.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+            let lineSpans = index < spans.count ? spans[index] : []
+            if !lineSpans.isEmpty {
+                var utf16Offsets: [Int] = []
+                utf16Offsets.reserveCapacity(line.count + 1)
+                var utf16 = 0
+                utf16Offsets.append(0)
+                for ch in line {
+                    utf16 += ch.utf16.count
+                    utf16Offsets.append(utf16)
                 }
-                result.addAttribute(.foregroundColor, value: UIColor(color), range: range)
+                let charCount = utf16Offsets.count - 1
+                for span in lineSpans {
+                    let lower = span.range.lowerBound
+                    let upper = min(span.range.upperBound, charCount)
+                    guard lower >= 0, lower < upper else { continue }
+                    let range = NSRange(
+                        location: offset + utf16Offsets[lower],
+                        length: utf16Offsets[upper] - utf16Offsets[lower])
+                    let color: Color
+                    switch span.cls {
+                    case .keyword: color = Theme.tokenKeyword
+                    case .stringLit: color = Theme.tokenString
+                    case .number: color = Theme.tokenNumber
+                    case .comment: color = Theme.textFaint
+                    }
+                    result.addAttribute(.foregroundColor, value: UIColor(color), range: range)
+                }
             }
             offset += line.utf16.count + 1
         }
@@ -531,10 +554,22 @@ final class TranscriptUITextView: UITextView {
     }
 }
 
+/// A UTF-16 range whose foreground opacity is temporarily scaled by `alpha`
+/// (`0..<1`) while streamed text dissolves in. Paint-only: never changes
+/// font fallback, line breaking, or intrinsic content size.
+struct VeilFadeSegment: Equatable {
+    var range: NSRange
+    var alpha: Double
+}
+
 struct SelectableTranscriptText: UIViewRepresentable {
     let attributed: NSAttributedString
     var wraps = true
     var hugsContent = false
+    /// Paint-only opacity fades on the trailing streamed chunks, applied in
+    /// place on `textStorage` without copying the base attributed string or
+    /// re-running git-ref scanning / layout measurement.
+    var veil: [VeilFadeSegment] = []
     @Environment(\.commentDrafts) private var drafts
     @Environment(\.transcriptEntry) private var entry
     @Environment(\.transcriptSelectionActions) private var actions
@@ -583,7 +618,7 @@ struct SelectableTranscriptText: UIViewRepresentable {
         context.coordinator.openSession = openSession
         context.coordinator.imageFiles = imageFiles
         context.coordinator.gitRefs = gitRefs
-        context.coordinator.update(view, attributed: attributed, drafts: drafts)
+        context.coordinator.update(view, attributed: attributed, drafts: drafts, veil: veil)
         return view
     }
 
@@ -595,7 +630,7 @@ struct SelectableTranscriptText: UIViewRepresentable {
         context.coordinator.openSession = openSession
         context.coordinator.imageFiles = imageFiles
         context.coordinator.gitRefs = gitRefs
-        context.coordinator.update(view, attributed: attributed, drafts: drafts)
+        context.coordinator.update(view, attributed: attributed, drafts: drafts, veil: veil)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: TranscriptUITextView, context: Context) -> CGSize? {
@@ -625,7 +660,19 @@ final class TranscriptSelectionCoordinator: NSObject, UITextViewDelegate {
         var context: ((String) -> [String])?
         var snippet: ((WorkspaceReference) async throws -> FileReferenceSnippet)?
     }
-    private var latest: NSAttributedString?
+    /// The most recent pre-fixup base attributed string (after git-ref decoration)
+    /// and its optional veil fade segments.
+    private var latestBase: NSAttributedString?
+    private var latestVeil: [VeilFadeSegment] = []
+    /// The pre-fixup base attributed string and veil segments currently reflected
+    /// in the view's `textStorage`. Comparing against `appliedBase` instead of
+    /// UIKit's post-fixup `view.attributedText` prevents Latin-only webfonts
+    /// (`Geist` / `Geist Mono`) from failing equality on CJK/emoji runs after
+    /// UIKit's `fixFontAttributeInRange:` substitutes fallback fonts.
+    private var appliedBase: NSAttributedString?
+    private var appliedVeil: [VeilFadeSegment] = []
+    private var loadedThumbnailsForApplied = false
+    private var prefetchedGitRefsForApplied = false
     private weak var drafts: CommentDrafts?
     private var applying = false
     /// The text the view shows, as UIKit holds it; nil until measured since
@@ -677,26 +724,263 @@ final class TranscriptSelectionCoordinator: NSObject, UITextViewDelegate {
         return width
     }
 
-    func update(_ view: UITextView, attributed: NSAttributedString, drafts: CommentDrafts?) {
-        latest = withGitRefs(attributed)
+    func update(
+        _ view: UITextView, attributed: NSAttributedString, drafts: CommentDrafts?,
+        veil: [VeilFadeSegment] = []
+    ) {
+        let resolved = Self.immutableCopy(withGitRefs(attributed))
+        latestBase = resolved
+        latestVeil = Self.normalizedVeil(veil, length: resolved.length)
         self.drafts = drafts
         applyLatest(to: view)
     }
 
     func applyLatest(to view: UITextView) {
-        guard !applying, view.selectedRange.length == 0, let latest,
-            !(view.attributedText?.isEqual(to: latest) ?? false)
-        else { return }
+        guard !applying, view.selectedRange.length == 0, let latestBase else { return }
+        let storageMatchesLength = view.textStorage.length == latestBase.length
+        let baseUnchanged =
+            storageMatchesLength
+            && (appliedBase === latestBase || (appliedBase?.isEqual(to: latestBase) ?? false))
+
+        if baseUnchanged {
+            if appliedVeil != latestVeil {
+                let changes = Self.veilAlphaChanges(from: appliedVeil, to: latestVeil)
+                if !changes.isEmpty {
+                    applying = true
+                    let storage = view.textStorage
+                    storage.beginEditing()
+                    for change in changes {
+                        Self.applyVeilColor(from: latestBase, in: change.range, alpha: change.alpha, to: storage)
+                    }
+                    storage.endEditing()
+                    applying = false
+                }
+                appliedBase = latestBase
+                appliedVeil = latestVeil
+            }
+            if !loadedThumbnailsForApplied { loadThumbnails(in: view) }
+            if !prefetchedGitRefsForApplied { prefetchGitRefs(in: view) }
+            return
+        }
+
+        // Paint-only updates (syntax-highlight recoloring, muted ink, direct veil
+        // fades) mutate only visual color attributes in place, preserving UIKit's
+        // fixed fallback fonts and the height/width layout cache.
+        if let appliedBase, storageMatchesLength,
+            let paintChanges = Self.paintOnlyDiff(from: appliedBase, to: latestBase)
+        {
+            if !paintChanges.isEmpty || !appliedVeil.isEmpty || !latestVeil.isEmpty {
+                applying = true
+                let storage = view.textStorage
+                storage.beginEditing()
+                for change in paintChanges {
+                    if let value = change.value {
+                        storage.addAttribute(change.key, value: value, range: change.range)
+                    } else {
+                        storage.removeAttribute(change.key, range: change.range)
+                    }
+                }
+                if !appliedVeil.isEmpty {
+                    for segment in appliedVeil {
+                        Self.applyVeilColor(from: latestBase, in: segment.range, alpha: 1, to: storage)
+                    }
+                }
+                if !latestVeil.isEmpty {
+                    for segment in latestVeil {
+                        Self.applyVeilColor(from: latestBase, in: segment.range, alpha: segment.alpha, to: storage)
+                    }
+                }
+                storage.endEditing()
+                applying = false
+            }
+            self.appliedBase = latestBase
+            appliedVeil = latestVeil
+            if !loadedThumbnailsForApplied { loadThumbnails(in: view) }
+            if !prefetchedGitRefsForApplied { prefetchGitRefs(in: view) }
+            return
+        }
+
+        // Initial empty view already matches an empty input: record without
+        // triggering redundant layout invalidation.
+        if appliedBase == nil, view.textStorage.length == 0, latestBase.length == 0 {
+            appliedBase = latestBase
+            appliedVeil = latestVeil
+            loadedThumbnailsForApplied = imageFiles != nil
+            prefetchedGitRefsForApplied = gitRefs != nil
+            return
+        }
+
+        let toAssign: NSAttributedString
+        if latestVeil.isEmpty {
+            toAssign = latestBase
+        } else {
+            let faded = NSMutableAttributedString(attributedString: latestBase)
+            for segment in latestVeil {
+                Self.applyVeilColor(from: latestBase, in: segment.range, alpha: segment.alpha, to: faded)
+            }
+            toAssign = faded
+        }
+
         applying = true
-        view.attributedText = latest
+        view.attributedText = toAssign
+        appliedBase = latestBase
+        appliedVeil = latestVeil
         displayed = nil
         naturalWidth = nil
         heights.removeAll()
+        loadedThumbnailsForApplied = false
+        prefetchedGitRefsForApplied = false
         view.selectedRange = NSRange(location: 0, length: 0)
         view.invalidateIntrinsicContentSize()
         applying = false
         loadThumbnails(in: view)
         prefetchGitRefs(in: view)
+    }
+
+    private struct PaintChange {
+        var range: NSRange
+        var key: NSAttributedString.Key
+        var value: Any?
+    }
+
+    /// Attributes that affect only glyph/box paint and never alter font fallback,
+    /// line metrics, wrapping, or hit-testable links/attachments.
+    private static let paintOnlyKeys: Set<NSAttributedString.Key> = [
+        .foregroundColor,
+        .backgroundColor,
+        .underlineColor,
+        .strikethroughColor,
+    ]
+
+    /// Returns an immutable snapshot (O(1) retain for already-immutable inputs)
+    /// so later external mutation cannot invalidate equality checks.
+    private static func immutableCopy(_ text: NSAttributedString) -> NSAttributedString {
+        (text.copy() as? NSAttributedString) ?? NSAttributedString(attributedString: text)
+    }
+
+    private static func attributesEqual(_ lhs: Any?, _ rhs: Any?) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil):
+            return true
+        case (let a as NSObject, let b as NSObject):
+            return a === b || a.isEqual(b)
+        default:
+            return false
+        }
+    }
+
+    /// If `old` and `new` have the exact same UTF-16 characters and identical
+    /// non-paint attributes everywhere, returns the minimal list of changed
+    /// paint-only attributes; otherwise returns `nil`.
+    private static func paintOnlyDiff(from old: NSAttributedString, to new: NSAttributedString) -> [PaintChange]? {
+        let length = old.length
+        guard length == new.length, old.string == new.string else { return nil }
+        guard length > 0 else { return [] }
+        var changes: [PaintChange] = []
+        var position = 0
+        var oldRange = NSRange()
+        var newRange = NSRange()
+        while position < length {
+            let oldAttrs = old.attributes(at: position, effectiveRange: &oldRange)
+            let newAttrs = new.attributes(at: position, effectiveRange: &newRange)
+            let end = min(NSMaxRange(oldRange), NSMaxRange(newRange))
+            guard end > position else { return nil }
+            for (key, oldVal) in oldAttrs where !paintOnlyKeys.contains(key) {
+                guard let newVal = newAttrs[key], attributesEqual(oldVal, newVal) else { return nil }
+            }
+            for key in newAttrs.keys where !paintOnlyKeys.contains(key) {
+                guard oldAttrs[key] != nil else { return nil }
+            }
+            let subrange = NSRange(location: position, length: end - position)
+            for key in paintOnlyKeys {
+                let oldVal = oldAttrs[key]
+                let newVal = newAttrs[key]
+                if !attributesEqual(oldVal, newVal) {
+                    changes.append(PaintChange(range: subrange, key: key, value: newVal))
+                }
+            }
+            position = end
+        }
+        return changes
+    }
+
+    private static func normalizedVeil(_ segments: [VeilFadeSegment], length: Int) -> [VeilFadeSegment] {
+        guard length > 0, !segments.isEmpty else { return [] }
+        let full = NSRange(location: 0, length: length)
+        var out: [VeilFadeSegment] = []
+        out.reserveCapacity(segments.count)
+        for segment in segments {
+            let clamped = NSIntersectionRange(segment.range, full)
+            let alpha = min(max(segment.alpha, 0), 1)
+            guard clamped.length > 0, alpha < 1 else { continue }
+            out.append(VeilFadeSegment(range: clamped, alpha: alpha))
+        }
+        out.sort { $0.range.location < $1.range.location }
+        return out
+    }
+
+    /// Elementary UTF-16 intervals whose veil opacity changed between `old` and
+    /// `new` (including finished spans returning to `alpha = 1`).
+    static func veilAlphaChanges(
+        from old: [VeilFadeSegment], to new: [VeilFadeSegment]
+    ) -> [(range: NSRange, alpha: Double)] {
+        guard !old.isEmpty || !new.isEmpty else { return [] }
+        var boundaries: [Int] = []
+        boundaries.reserveCapacity((old.count + new.count) * 2)
+        for segment in old {
+            boundaries.append(segment.range.location)
+            boundaries.append(NSMaxRange(segment.range))
+        }
+        for segment in new {
+            boundaries.append(segment.range.location)
+            boundaries.append(NSMaxRange(segment.range))
+        }
+        boundaries.sort()
+
+        func alpha(at location: Int, in segments: [VeilFadeSegment]) -> Double {
+            for segment in segments where location >= segment.range.location && location < NSMaxRange(segment.range) {
+                return segment.alpha
+            }
+            return 1
+        }
+
+        var changes: [(range: NSRange, alpha: Double)] = []
+        for ix in 0..<(boundaries.count - 1) {
+            let start = boundaries[ix]
+            let end = boundaries[ix + 1]
+            guard end > start else { continue }
+            let oldAlpha = alpha(at: start, in: old)
+            let newAlpha = alpha(at: start, in: new)
+            guard abs(oldAlpha - newAlpha) > 1e-6 else { continue }
+            let range = NSRange(location: start, length: end - start)
+            if let last = changes.last, NSMaxRange(last.range) == start, abs(last.alpha - newAlpha) <= 1e-6 {
+                changes[changes.count - 1].range = NSUnionRange(last.range, range)
+            } else {
+                changes.append((range: range, alpha: newAlpha))
+            }
+        }
+        return changes
+    }
+
+    private static func applyVeilColor(
+        from base: NSAttributedString, in range: NSRange, alpha: Double, to target: NSMutableAttributedString
+    ) {
+        let clamped = NSIntersectionRange(range, NSRange(location: 0, length: min(base.length, target.length)))
+        guard clamped.length > 0 else { return }
+        base.enumerateAttribute(.foregroundColor, in: clamped) { value, part, _ in
+            if alpha >= 1 {
+                if let color = value as? UIColor {
+                    target.addAttribute(.foregroundColor, value: color, range: part)
+                } else {
+                    target.removeAttribute(.foregroundColor, range: part)
+                }
+            } else if let color = value as? UIColor {
+                target.addAttribute(
+                    .foregroundColor,
+                    value: color.withAlphaComponent(color.cgColor.alpha * alpha),
+                    range: part)
+            }
+        }
     }
 
     /// A reply's git refs marked as links, in a chat with a checkout.
@@ -705,8 +989,9 @@ final class TranscriptSelectionCoordinator: NSObject, UITextViewDelegate {
         if let decorated, decorated.given === attributed || decorated.given.isEqual(to: attributed) {
             return decorated.shown
         }
-        let shown = GitRefText.decorate(attributed)
-        decorated = (attributed, shown)
+        let given = Self.immutableCopy(attributed)
+        let shown = Self.immutableCopy(GitRefText.decorate(given))
+        decorated = (given, shown)
         return shown
     }
 
@@ -714,6 +999,7 @@ final class TranscriptSelectionCoordinator: NSObject, UITextViewDelegate {
     /// so the tap knows at once whether there is a card; a few per block.
     private func prefetchGitRefs(in view: UITextView) {
         guard let gitRefs else { return }
+        prefetchedGitRefsForApplied = true
         for ref in GitRefText.refs(in: view.textStorage).prefix(6)
         where GitRefStore.shared.cached(ref, refs: gitRefs) == nil {
             Task { @MainActor in _ = await GitRefStore.shared.resolve(ref, refs: gitRefs) }
@@ -777,6 +1063,7 @@ final class TranscriptSelectionCoordinator: NSObject, UITextViewDelegate {
     /// chip shows its file glyph until then (and if it can't be read).
     private func loadThumbnails(in view: UITextView) {
         guard let files = imageFiles, let layout = view.layoutManager as? TranscriptTextLayoutManager else { return }
+        loadedThumbnailsForApplied = true
         let storage = view.textStorage
         var raws: [String] = []
         storage.enumerateAttribute(.cypherFileRef, in: NSRange(location: 0, length: storage.length)) { value, _, _ in
