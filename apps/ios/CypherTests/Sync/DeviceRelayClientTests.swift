@@ -287,4 +287,56 @@ final class DeviceRelayClientTests: XCTestCase {
         let models = try await call.value
         XCTAssertEqual(models, ["model-1"])
     }
+
+    func testResetAfterSuspensionDropsIdleLinkSoNextCallDialsFreshImmediately() async throws {
+        let client = client()
+        let firstCall = Task { try await client.call(method: "ListHarnesses", params: [:]) as [String] }
+        await eventually("first call never left") { self.transport.last?.sentData.count == 1 }
+        let first = try XCTUnwrap(transport.last)
+        try answer(first, request: 0, ok: [Any]())
+        _ = try await firstCall.value
+
+        await client.resetAfterSuspension()
+        XCTAssertEqual(first.closeCode, .goingAway)
+        XCTAssertEqual(transport.sockets.count, 1, "idle relay must not eagerly redial")
+
+        let secondCall = Task { try await client.call(method: "ListModels", params: [:]) as [String] }
+        await eventually("next call after suspension did not open a fresh link immediately") {
+            self.transport.sockets.count == 2 && self.transport.last?.sentData.count == 1
+        }
+        try answer(try XCTUnwrap(transport.last), request: 0, ok: ["model-fresh"])
+        let models = try await secondCall.value
+        XCTAssertEqual(models, ["model-fresh"])
+    }
+
+    func testResetAfterSuspensionIsNoOpWhenNotConnected() async throws {
+        let client = client()
+        await client.resetAfterSuspension()
+        XCTAssertTrue(transport.sockets.isEmpty)
+
+        let call = Task { try await client.call(method: "ListModels", params: [:]) as [String] }
+        await eventually { self.transport.sockets.count == 1 && self.transport.last?.sentData.count == 1 }
+        try answer(try XCTUnwrap(transport.last), request: 0, ok: ["model-1"])
+        let models = try await call.value
+        XCTAssertEqual(models, ["model-1"])
+    }
+
+    func testResetAfterSuspensionRetriesInFlightCallOnFreshLinkImmediately() async throws {
+        let client = client()
+        let call = Task { try await client.call(method: "ListModels", params: [:]) as [String] }
+        await eventually { self.transport.last?.sentData.count == 1 }
+        let first = try XCTUnwrap(transport.last)
+
+        // Reset right away without advancing through quietNs (3s) + probeDeadlineNs (4s).
+        await client.resetAfterSuspension()
+        XCTAssertEqual(first.closeCode, .goingAway)
+
+        await passRetryPause()
+        await eventually {
+            self.transport.sockets.count == 2 && self.transport.last?.sentData.count == 1
+        }
+        try answer(try XCTUnwrap(transport.last), request: 0, ok: ["model-retried"])
+        let models = try await call.value
+        XCTAssertEqual(models, ["model-retried"])
+    }
 }

@@ -132,6 +132,7 @@ actor RegistryClient {
         case .ping: await life.pingTick(gen: gen, owner: self)
         case .liveness: await life.livenessTick(gen: gen, owner: self)
         case .reconnect: if gen == life.generation { connect() }
+        case .reconnectGrace: await life.reconnectGraceExpired(gen: gen, owner: self)
         case .timer: await presenceTick(gen: gen)
         case .poll: if life.shouldPoll { await pullSync() }
         // A registry that never synced has nothing to show: pull beside the dial.
@@ -189,14 +190,24 @@ actor RegistryClient {
         await pushPending()
     }
 
-    /// Foreground hook (the registry twin of ChatRoomClient.kick): suspension
-    /// kills the socket without running any failure path. A dead or unjoined
-    /// session redials NOW on fresh backoff; a joined one gets an immediate
-    /// deadline-checked probe (post-suspend sockets are half-open more often
-    /// than not).
-    func kick() async {
+    /// Foreground hook (the registry twin of ChatRoomClient.kick):
+    /// - `afterSuspension == false`: the process stayed live (short background
+    ///   switch before keep-alive expiration, or network-path kick). Dead or
+    ///   unjoined sessions redial now on fresh backoff; joined ones get a
+    ///   non-disruptive deadline-checked probe.
+    /// - `afterSuspension == true`: iOS genuinely suspended the process so any
+    ///   open socket is almost certainly half-open/dead. Release any in-flight
+    ///   batches, tear down the suspended socket immediately, and dial fresh
+    ///   without waiting out `probeDeadlineNs`.
+    func kick(afterSuspension: Bool = false) async {
         guard !life.closed else { return }
         life.resetBackoff()
+        if afterSuspension {
+            await delegate.resetPushable()
+            guard !life.closed else { return }
+            connect(afterSuspension: true)
+            return
+        }
         if life.socket == nil || !life.joined {
             connect()
             return
@@ -212,15 +223,15 @@ actor RegistryClient {
         life.scheduleReconnect(gen: life.generation, owner: self)
     }
 
-    private func connect() {
-        guard let gen = life.beginDial() else { return }
+    private func connect(afterSuspension: Bool = false) {
+        guard let gen = life.beginDial(preserveConnectedGrace: afterSuspension, owner: self) else { return }
         Task {
             guard let url = await urlProvider() else {
                 // No URL = no token (refresh failed or signed out) — the most
                 // confusing silent failure: everything cached renders, nothing
                 // syncs. Say so and back off.
                 roomLog.error("registry: no socket URL (token unavailable); backing off")
-                self.life.scheduleReconnect(gen: gen, owner: self)
+                await self.life.dialUnavailable(gen: gen, owner: self)
                 return
             }
             await self.openSocket(url: url, gen: gen)

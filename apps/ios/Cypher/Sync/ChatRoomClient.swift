@@ -187,6 +187,7 @@ actor ChatRoomClient {
         case .ping: await life.pingTick(gen: gen, owner: self)
         case .liveness: await livenessTick(gen: gen)
         case .reconnect: if gen == life.generation { connect() }
+        case .reconnectGrace: await life.reconnectGraceExpired(gen: gen, owner: self)
         case .timer: break
         // A socket mid-catch-up has proven the room answers: a pull now would
         // only fetch the same rows over a link that is already the bottleneck.
@@ -379,14 +380,25 @@ actor ChatRoomClient {
         }
     }
 
-    /// Foreground hook (the chat2 twin of RegistryClient.kick): suspension
-    /// kills the socket without running any failure path. A dead or unjoined
-    /// session redials NOW on fresh backoff; a joined one gets an immediate
-    /// deadline-checked probe (post-suspend sockets are half-open more often
-    /// than not).
-    func kick() async {
+    /// Foreground hook (the chat2 twin of RegistryClient.kick):
+    /// - `afterSuspension == false`: the process stayed live (short background
+    ///   switch before keep-alive expiration, or network-path kick). Dead
+    ///   sessions dial immediately; in-flight handshakes/backfills are left to
+    ///   their own deadlines; joined sessions get a non-disruptive probe.
+    /// - `afterSuspension == true`: iOS genuinely suspended the process so any
+    ///   open socket is almost certainly half-open/dead. Tear it down and
+    ///   redial immediately on fresh backoff without waiting out
+    ///   `probeDeadlineNs`.
+    func kick(afterSuspension: Bool = false) async {
         guard !life.closed else { return }
         life.resetBackoff()
+        if afterSuspension {
+            if previewEnabled { _ = await delegate.preview(nil) }
+            guard !life.closed else { return }
+            connect(afterSuspension: true)
+            await reportCatchUp()
+            return
+        }
         if life.socket == nil {
             connect()
             return
@@ -406,8 +418,8 @@ actor ChatRoomClient {
         await life.sendProbe(owner: self)
     }
 
-    private func connect() {
-        guard let gen = life.beginDial() else { return }
+    private func connect(afterSuspension: Bool = false) {
+        guard let gen = life.beginDial(preserveConnectedGrace: afterSuspension, owner: self) else { return }
         backfillProgressAt = nil
         gapRepair = false
         gapRepairs = 0
@@ -422,7 +434,7 @@ actor ChatRoomClient {
                 // confusing silent failure: everything cached renders,
                 // nothing syncs. Say so and back off.
                 roomLog.error("chat2 \(self.chatId, privacy: .public): no socket URL (token unavailable); backing off")
-                self.life.scheduleReconnect(gen: gen, owner: self)
+                await self.life.dialUnavailable(gen: gen, owner: self)
                 return
             }
             await self.openSocket(url: url, gen: gen)

@@ -35,6 +35,11 @@ final class WorkspaceStore: WorkspaceData {
     /// client's 30s TTL, measured from RECEIPT — beats carry the sender's
     /// wall clock, which we never trust for freshness).
     static let presenceTtlMs: Int64 = 30_000
+    /// Grace window during a post-suspension registry redial: devices that were
+    /// online right before suspension remain tentatively online until either
+    /// the fresh `.state` frame arrives, `.disconnected` fires, or this window
+    /// elapses, avoiding transient "Device offline" flashes on fast reconnects.
+    static let postSuspensionPresenceGraceMs: Int64 = 2_000
 
     /// Chats being deleted: hidden at once while the host is told first
     /// (see `deleteChat`), so the list never waits on the network.
@@ -57,6 +62,9 @@ final class WorkspaceStore: WorkspaceData {
     @ObservationIgnored private var client: RegistryClient?
     @ObservationIgnored private var saver: RegistrySaver?
     @ObservationIgnored private var presenceReceivedAt: [String: Int64] = [:]
+    @ObservationIgnored private var preSuspensionOnlineDevices: Set<String> = []
+    @ObservationIgnored private var postSuspensionPresenceGraceUntil: Int64?
+    @ObservationIgnored var clockMs: () -> Int64 = nowMs
     private let config: AppConfig
 
     /// `pendingActivity` lets the registry room's presence beat carry the
@@ -147,11 +155,35 @@ final class WorkspaceStore: WorkspaceData {
         saver?.flush()
     }
 
-    /// Foreground hook: revive the room after a suspension (see
-    /// RegistryClient.kick).
-    func kickRoom() {
+    /// Backgrounding / expiration hook: snapshot currently online devices so a
+    /// fast post-suspension redial does not briefly flash "Device offline"
+    /// before the fresh `.state` presence beats arrive.
+    func snapshotOnlineDevicesForSuspension() {
+        guard connected else {
+            preSuspensionOnlineDevices.removeAll()
+            return
+        }
+        let now = clockMs()
+        preSuspensionOnlineDevices = Set(
+            presenceReceivedAt.compactMap { deviceId, received in
+                now - received < Self.presenceTtlMs ? deviceId : nil
+            })
+    }
+
+    /// Foreground hook: revive the room (see `RegistryClient.kick`).
+    func kickRoom(afterSuspension: Bool = false) {
+        if afterSuspension {
+            if connected, !preSuspensionOnlineDevices.isEmpty {
+                postSuspensionPresenceGraceUntil = clockMs() + Self.postSuspensionPresenceGraceMs
+            } else {
+                clearPostSuspensionPresenceGrace()
+            }
+            for relay in relayClients.values {
+                Task { await relay.resetAfterSuspension() }
+            }
+        }
         guard let client else { return }
-        Task { await client.kick() }
+        Task { await client.kick(afterSuspension: afterSuspension) }
     }
 
     func stop() {
@@ -160,13 +192,23 @@ final class WorkspaceStore: WorkspaceData {
             Task { await client.stop() }
         }
         client = nil
+        for relay in relayClients.values {
+            Task { await relay.close() }
+        }
+        relayClients.removeAll()
         connected = false
+        clearPostSuspensionPresenceGrace()
         config.trust?.registryLeft()
+    }
+
+    private func clearPostSuspensionPresenceGrace() {
+        postSuspensionPresenceGraceUntil = nil
+        preSuspensionOnlineDevices.removeAll()
     }
 
     // MARK: Server events (delivered in frame order — rows before ack)
 
-    private func handle(_ event: RegistryEvent) {
+    func handle(_ event: RegistryEvent) {
         switch event {
         case .state(let seq, let full, let gcFloor, let rows, let beats):
             // On a state frame with full=true and seq < our cursor (server
@@ -177,7 +219,8 @@ final class WorkspaceStore: WorkspaceData {
             if outcome == .reseeded {
                 roomLog.info("registry: server behind local state; re-seeding")
             }
-            let now = nowMs()
+            clearPostSuspensionPresenceGrace()
+            let now = clockMs()
             for (device, at) in beats {
                 presence[device] = at
                 presenceReceivedAt[device] = now
@@ -213,9 +256,10 @@ final class WorkspaceStore: WorkspaceData {
             saver?.poke()
         case .presence(let device, let at):
             presence[device] = at
-            presenceReceivedAt[device] = nowMs()
+            presenceReceivedAt[device] = clockMs()
         case .disconnected:
             connected = false
+            clearPostSuspensionPresenceGrace()
             doc.markDisconnected()
             config.trust?.registryLeft()
         }
@@ -237,8 +281,16 @@ final class WorkspaceStore: WorkspaceData {
     // MARK: Presence
 
     func deviceOnline(_ deviceId: String) -> Bool {
-        guard let received = presenceReceivedAt[deviceId] else { return false }
-        return nowMs() - received < Self.presenceTtlMs
+        let now = clockMs()
+        if let received = presenceReceivedAt[deviceId], now - received < Self.presenceTtlMs {
+            return true
+        }
+        if let graceUntil = postSuspensionPresenceGraceUntil, now < graceUntil,
+            preSuspensionOnlineDevices.contains(deviceId)
+        {
+            return true
+        }
+        return false
     }
 
     // MARK: Projection (rows → typed entities)

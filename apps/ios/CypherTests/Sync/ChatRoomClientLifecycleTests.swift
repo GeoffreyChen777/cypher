@@ -210,4 +210,109 @@ final class ChatRoomClientLifecycleTests: XCTestCase {
         XCTAssertEqual(transport.sockets.count, 2, "the superseded backoff timer must not dial again")
         XCTAssertNil(transport.sockets[1].closeCode)
     }
+
+    func testKickAfterSuspensionImmediatelyRedialsJoinedSessionWithoutProbeWait() async {
+        let first = await open()
+        await join(first)
+
+        await client.kick(afterSuspension: true)
+        await eventually("post-suspension kick did not dial immediately") { transport.sockets.count == 2 }
+        XCTAssertEqual(first.closeCode, .goingAway)
+        XCTAssertEqual(probes(first), 0, "suspended socket must be replaced directly, not probed")
+
+        let second = transport.sockets[1]
+        await waitForHello(second)
+        await join(second)
+        XCTAssertEqual(log.count("disconnected"), 0, "fast post-suspension redial must not flash disconnected")
+    }
+
+    func testKickAfterSuspensionRedialsStalledHandshakeAndResetsBackoff() async {
+        let first = await open()
+        first.fail()
+        await expectRedial(after: 250, sockets: 2)
+        let second = transport.sockets[1]
+        await waitForHello(second)
+
+        // Unlike `kick(afterSuspension: false)`, a post-suspension kick tears
+        // down a stalled handshake immediately instead of waiting out 15s.
+        await client.kick(afterSuspension: true)
+        await eventually { transport.sockets.count == 3 }
+        XCTAssertEqual(second.closeCode, .goingAway)
+
+        // Backoff was reset to base (250ms, not 500ms).
+        let third = transport.sockets[2]
+        await waitForHello(third)
+        third.fail()
+        await expectRedial(after: 250, sockets: 4)
+    }
+
+    func testKickAfterSuspensionSurfacesDisconnectedWhenGraceWindowExpires() async {
+        let graceNs = RoomSocketLifecycle<ChatRoomClient>.Timing().reconnectGraceNs
+        let first = await open()
+        await join(first)
+
+        await client.kick(afterSuspension: true)
+        await eventually { transport.sockets.count == 2 }
+        await eventually("reconnect grace timer never armed") { clock.hasSleeper(lasting: graceNs) }
+
+        clock.advance(nanoseconds: graceNs - 1)
+        await settle()
+        XCTAssertEqual(log.count("disconnected"), 0, "must stay quiet inside grace window")
+
+        clock.advance(nanoseconds: 1)
+        await eventually("grace expiry must surface disconnected") { log.count("disconnected") == 1 }
+
+        // Even if the hello later times out on the same generation, don't emit a duplicate disconnect.
+        await advance(upTo: 16) { transport.sockets[1].closeCode == .abnormalClosure }
+        await settle()
+        XCTAssertEqual(log.count("disconnected"), 1)
+    }
+
+    func testKickAfterSuspensionSurfacesDisconnectedImmediatelyWhenTokenUnavailable() async {
+        final class URLToggle: @unchecked Sendable {
+            private let lock = NSLock()
+            private var allow = true
+            var enabled: Bool {
+                get { lock.withLock { allow } }
+                set { lock.withLock { allow = newValue } }
+            }
+        }
+        let toggle = URLToggle()
+        let localLog = EventLog()
+        let cursor = Cursor()
+        let delegate = ChatRoomClient.Delegate(
+            cursor: { cursor.value },
+            containsFrontier: { _ in true },
+            applyCheckpoint: { _, _ in true },
+            applyRow: { _, seq in cursor.value = seq },
+            advanceCursor: { cursor.value = $0 },
+            clampCursor: { cursor.value = $0 },
+            setCursor: { cursor.value = $0 },
+            event: { localLog.append($0) })
+        let localTransport = FakeWebSocketTransport()
+        let localClock = ManualRoomClock()
+        let localClient = ChatRoomClient(
+            chatId: "chat-offline", device: "phone",
+            urlProvider: {
+                toggle.enabled ? URL(string: "wss://edge.test/chat2/chat-offline/ws") : nil
+            },
+            checkpointRequest: { nil }, rowsRequest: { _ in nil }, pushRequest: { _ in nil },
+            delegate: delegate, transport: localTransport, clock: localClock)
+
+        await localClient.start()
+        await eventually { localTransport.sockets.count == 1 }
+        let first = localTransport.sockets[0]
+        await waitForHello(first)
+        first.deliver(.data(Self.state))
+        await eventually { self.kinds(first).contains(ChatFrameType.rowsReq) }
+        first.deliver(.data(Self.rowsDone))
+        await eventually { localLog.count("connected") == 1 }
+
+        toggle.enabled = false
+        await localClient.kick(afterSuspension: true)
+        await eventually("missing URL during post-suspension redial must report disconnected") {
+            localLog.count("disconnected") == 1
+        }
+        await localClient.stop()
+    }
 }

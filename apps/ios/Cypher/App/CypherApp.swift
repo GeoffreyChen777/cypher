@@ -43,13 +43,12 @@ struct CypherApp: App {
                 .onChange(of: scenePhase) { _, phase in
                     model.notifications.setForeground(phase == .active)
                     if phase == .background {
-                        model.flushDocs()
+                        model.didEnterBackground()
                     } else if phase == .active {
-                        // Suspension kills sockets without running any
-                        // failure path — without this kick the workspace
-                        // room stays dead after foregrounding while chat
-                        // views reconnect on open (frozen sidebar/Working
-                        // indicators against live transcripts).
+                        // Case A (short switch before keep-alive expiration):
+                        // sockets stayed live — non-disruptive check only.
+                        // Case B (after suspension): tear down dead sockets
+                        // and redial immediately in parallel.
                         model.foregrounded()
                     }
                 }

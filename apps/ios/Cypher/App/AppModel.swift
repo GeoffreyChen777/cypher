@@ -43,6 +43,11 @@ final class AppModel {
     var profile: AccountProfile? = AccountProfile.load()
     @ObservationIgnored var pathMonitor: NWPathMonitor?
     @ObservationIgnored var lastPathKey: String?
+    @ObservationIgnored let backgroundKeepAlive: BackgroundKeepAlive
+
+    init(backgroundKeepAlive: BackgroundKeepAlive? = nil) {
+        self.backgroundKeepAlive = backgroundKeepAlive ?? BackgroundKeepAlive()
+    }
 
     // Persisted connection settings.
     @ObservationIgnored @AppStorage("edgeURL") var edgeURLString = "https://edge.letscypher.app"
