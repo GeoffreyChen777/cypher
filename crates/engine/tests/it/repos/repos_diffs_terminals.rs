@@ -832,44 +832,83 @@ async fn diff_sync_publishes_and_updates_chat_branch() {
     core.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn checkout_file_diff_text_rpc_fits_the_default_worker_stack() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let repo_dir = tmp.path().join("repo");
-    init_repo(&repo_dir).await;
-    std::fs::write(repo_dir.join("a.txt"), "one\ntwo edited\n").expect("dirty tree");
+/// Half of tokio's default 2 MiB worker stack.
+const HALF_A_WORKER_STACK: usize = 1024 * 1024;
 
-    let core = support::assemble_mock(&tmp.path().join("data"));
-    let identity = core
-        .repos
-        .checkout_identity(&repo_dir)
-        .await
-        .expect("checkout identity");
-    let snapshot = capture_diff(&core.repos, &repo_dir)
-        .await
-        .expect("diff snapshot");
-    let client = cypher_rpc::memory_client(core.rpc_service());
+/// The diff RPCs run git several futures deep on a tokio worker, and in an
+/// unoptimized build every future awaited or boxed on the way takes a stack
+/// slot of its full size, so one large future (a buffer held across an await)
+/// is paid again in every caller. Near the end of a worker's stack, a signal
+/// landing there (git's SIGCHLD goes to the thread that spawned it) has no
+/// room for its frame and the kernel kills the process with SIGSEGV, now and
+/// then (docs/development/linux-it-sigsegv.md). On workers with half the
+/// default stack these calls must still finish, so a real worker keeps at
+/// least half of its stack free on this path; a regression aborts the binary
+/// with "thread 'half-stack-worker' has overflowed its stack" on every run.
+#[test]
+fn checkout_diff_rpcs_fit_in_half_a_worker_stack() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("half-stack-worker")
+        .thread_stack_size(HALF_A_WORKER_STACK)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_dir = tmp.path().join("repo");
+        // init_repo commits `first`; a second commit, then an edit on top.
+        let (first, second, edited) = (
+            "one\ntwo\n",
+            "one\ntwo\nthree\n",
+            "one\ntwo\nthree edited\n",
+        );
+        init_repo(&repo_dir).await;
+        std::fs::write(repo_dir.join("a.txt"), second).expect("second commit");
+        git(&repo_dir, &["add", "a.txt"]).await;
+        git(&repo_dir, &["commit", "-m", "second"]).await;
+        let sha = git(&repo_dir, &["rev-parse", "HEAD"]).await;
+        std::fs::write(repo_dir.join("a.txt"), edited).expect("dirty tree");
 
-    let response = client
-        .call(
-            methods::GET_CHECKOUT_FILE_DIFF_TEXT,
-            serde_json::json!({
-                "checkoutId": identity.id,
-                "cwd": repo_dir,
-                "path": "a.txt",
-                "mode": "working",
-                "diffChecksum": snapshot.checksum,
-            }),
-        )
-        .await
-        .expect("GetCheckoutFileDiffText");
-    let response: cypher_proto::CheckoutFileDiffText =
-        serde_json::from_value(response).expect("typed response");
-    assert_eq!(response.old_text.as_deref(), Some("one\ntwo\n"));
-    assert_eq!(response.new_text.as_deref(), Some("one\ntwo edited\n"));
-    assert!(!response.stale);
+        let core = support::assemble_mock(&tmp.path().join("data"));
+        let identity = core
+            .repos
+            .checkout_identity(&repo_dir)
+            .await
+            .expect("checkout identity");
+        let client = cypher_rpc::memory_client(core.rpc_service());
 
-    core.shutdown().await;
+        for (mode, base, old, new) in [
+            ("working", None, second, edited),
+            ("branch", Some(("baseRef", "HEAD~1")), first, edited),
+            ("commit", Some(("commitSha", sha.as_str())), first, second),
+        ] {
+            let mut params = serde_json::json!({ "cwd": repo_dir, "mode": mode });
+            if let Some((key, value)) = base {
+                params[key] = serde_json::json!(value);
+            }
+            let diff = client
+                .call(methods::GET_CHECKOUT_DIFF, params.clone())
+                .await
+                .unwrap_or_else(|err| panic!("GetCheckoutDiff {mode}: {err}"));
+            let diff: cypher_proto::CheckoutDiff =
+                serde_json::from_value(diff).expect("typed diff");
+            params["checkoutId"] = serde_json::json!(identity.id);
+            params["path"] = serde_json::json!("a.txt");
+            params["diffChecksum"] = serde_json::json!(diff.checksum);
+            let text = client
+                .call(methods::GET_CHECKOUT_FILE_DIFF_TEXT, params)
+                .await
+                .unwrap_or_else(|err| panic!("GetCheckoutFileDiffText {mode}: {err}"));
+            let text: cypher_proto::CheckoutFileDiffText =
+                serde_json::from_value(text).expect("typed response");
+            assert_eq!(text.old_text.as_deref(), Some(old), "{mode}");
+            assert_eq!(text.new_text.as_deref(), Some(new), "{mode}");
+            assert!(!text.stale, "{mode}");
+        }
+
+        core.shutdown().await;
+    });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
