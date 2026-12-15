@@ -196,9 +196,23 @@ async function toolCall(session, name, args, options = {}) {
     }
     update(sessionId, { sessionUpdate: "tool_call_update", ...base, status: "in_progress" });
   }
+  let cypherCall = null;
   if (name.startsWith("mcp_cypher_")) {
+    cypherCall = { tool: name.slice("mcp_cypher_".length), args };
+  } else if (name === "call_mcp_tool" && args?.ServerName === "cypher" && typeof args?.ToolName === "string" && args.ToolName) {
+    let inner = args.Arguments;
+    if (typeof inner === "string") {
+      try {
+        inner = JSON.parse(inner);
+      } catch {
+        inner = {};
+      }
+    }
+    cypherCall = { tool: args.ToolName, args: inner && typeof inner === "object" && !Array.isArray(inner) ? inner : {} };
+  }
+  if (cypherCall) {
     const server = session.mcpServers.find((item) => item.name === "cypher");
-    const result = await mcpCall(server, name.slice("mcp_cypher_".length), args);
+    const result = await mcpCall(server, cypherCall.tool, cypherCall.args);
     const text = (result?.content ?? []).map((part) => part.text ?? "").join("\n");
     return update(sessionId, { sessionUpdate: "tool_call_update", ...base, status: result?.isError ? "failed" : "completed", rawOutput: text, content: [{ type: "content", content: { type: "text", text } }] });
   }
