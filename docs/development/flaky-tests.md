@@ -981,6 +981,8 @@ of 12-14 too). It was a local full `CypherTests` run in another session
 | `bots::memory::sessions_share_their_projects_memory_and_start_with_it` (here: 1 of 12 loaded whole-binary runs, "No past conversations match "invoice_rounding"") | **product**: the search index's pass ran between the chat's creation and its first stored snapshot and recorded "no copy"; `find` never read such a chat, and only a chat row change or the 2-minute rescan wakes the next pass, so a new chat was unsearchable for up to two minutes | `find` reads "no copy" chats after the unindexed ones while the scan budget lasts | new case in `bots::tests::search_falls_back_to_scanning_unindexed_chats`: old `find` fails (`["indexed", "titled"]`), new passes; lib 577/0, `it` 457/0, `bots::memory` 3×5 0 | `a6a52552` |
 | `cypher-harness` `shell_env::unix::tests::falls_back_when_interactive_attempt_hangs` (here: 3 of 18 crate-wide parallel rounds, `unwrap()` on `None`) | wall-clock budget: one 400 ms budget per attempt meant to cut the hung interactive attempt short also bounded the healthy `-lc` fallback, which a loaded machine (spawning `sh` and `env`) took longer than; the product gives each attempt 5 s | the test uses the product's `ATTEMPT_TIMEOUT` and asserts what it means (the 60 s hang was not waited out); it takes ~5 s | harness lib 3×6 after, 0 (a lighter load than the rounds that showed it) | `c10de0f0` |
 | `subagents::child_bridge::a_parent_between_turns_still_gets_the_question` (here: 1 in 6 whole-binary runs beside the other crates; `index out of bounds` at `child_bridge.rs:1306`) | **torn local read**: `push_message` writes an entry as several Loro operations (entry map, fields, parts list, each part's nested lists) and commits at the end; Loro applies each at once, so a reader on another thread saw the forwarded Input part before its question list was filled | the test helper takes an open question once its questions are there (5 call sites). Product side open (below) | `child_bridge` 2×10 beside the whole binary 2×2 after, 0 | `76d7a4fc` |
+| torn local reads of a chat doc (product; behind the `child_bridge` row above) | `push_message` wrote an entry as several Loro operations and committed after the last; a reader on another thread saw it half-built | `SessionDoc` holds one `RwLock`: `push_message` and `queue_signed_command` hold it for their operations (commit after), `read_entries`, `read_commands`, `read_commands_with_auth` while they read | new `cypher-doc` tests with a polling reader thread: `a_pushed_question_is_never_read_without_its_questions` old 20/20 fail (e.g. 4 half-written entries in 7 reads), new 20/20 pass; `a_signed_command_is_never_read_without_its_signature` 20/20 pass either way (that attach is already one operation); doc 163/0, sync green, engine lib 577/0, `it` 457/0 | `d3c628e5` |
+| `bots::network::revoking_disconnects_both_sides` (here: 1 in a heavy mixed run, `network.rs:697` count 0 vs 1) | test proxy (F2-3's class): each host writes the connection row, then logs its activity | wait for each count; also the `ConnectionAdded` counts of `an_invite_connects_both_bots…` | `bots::network` 3×5: revoking 15/15 | `43fd11fe` |
 | pi-runtime `agy-driver/driver.test.mjs` "N2: an owner who does not answer within the plugin's hook timeout" (step 4, load ~120) | test raced two clocks: with a 2 s plugin timeout the driver withdraws at 1.8 s and denies at 1.9 s from the hook's connection, the fake agy killed the hook at 2 s from its spawn; a slow hook start ate the margin (production margins: 5 s and 10 s) | the fake agy no longer kills in this test (what it checks is Cypher's own withdraw and deny; the margins' order is `hookBudget`'s arithmetic, tested beside it) | 400 ms busy start injected into the hook process: with the kill 3/3 fail (`Cannot read properties of null (reading 'decision')`), without 3/3 pass; final 10/10, file 89/89 | `ee891407` |
 
 #### The delete_routine gaps (product)
@@ -1033,6 +1035,8 @@ needs a pause inside the routine host's pass).
 | whole `it` binary, 3 copies (`a6a52552`) | 12 | 0 |
 | whole `it` binary 2 × 3 beside one copy of the other crates' binaries × 3 | 6 + 3 | 1: `child_bridge::a_parent_between_turns…` (`76d7a4fc`, product side open) |
 | `child_bridge` 2 × 10 beside the whole binary 2 × 2 (`76d7a4fc`) | 24 | 0 |
+| whole `it` 3 × 3 beside one copy of the other crates × 3 (`e5d27255`) | 9 + 3 | 3: `runs_launch_from_signed_records_not_the_row` (unexplained, below), `revoking_disconnects_both_sides` (fixed, `43fd11fe`), `cypher-sync` backoff dial count (open, below) |
+| `bots::network`, 3 copies (`43fd11fe`) | 15 | 1: `the_owners_photo_reaches…` (open) |
 | every other headless crate's test binaries (48: doc, sync, rpc, update, harness, net, e2e, …), 2 copies × 3 rounds, then 3 × 4 | 6 + 12 | 3, all `shell_env::…falls_back_when_interactive_attempt_hangs` (fixed, `c10de0f0`) |
 
 ### F2-4 and F2-7: sleeps and local waits
@@ -1175,7 +1179,7 @@ pi-runtime test.
 | `turns::command_signatures::runs_launch_from_signed_records_not_the_row` | step 1 ×1, step 6 (1 of 10 alone) | 3/75 | fixed, `bf1f64ad` |
 | `bots::network::a_push_room_is_pulled_on_nudges_not_every_minute` | step 1 ×2 | — | fixed on this branch by F2-3 (`66be0926`, the ack wait; it failed this way in step 2's own run); main lacks it |
 | `bots::network::an_engine_start_pulls_every_room` | step 1 ×1, CI 12-13 | — | same, `66be0926` |
-| `bots::network::the_owners_photo_reaches_connections_and_follows_changes` | step 1 ×2 | 0/66 | seen on runners, not reproduced locally |
+| `bots::network::the_owners_photo_reaches_connections_and_follows_changes` | step 1 ×2 | 0/66, then 1 in 15 `bots::network` runs | reproduced, not analysed: "timed out after 30 s waiting for the new photo reaches the connection" (Alice's changed photo, published by a new invite, never reached Bob's connection row) |
 | `bots::work::approvals_gate_tainted_threads_and_others_sessions` | step 1 ×1 | 0/66 | probably fixed by F2-3 (`66be0926`): an earlier session (2026-11-28) traced it to the activity row read right after the approval row, the proxy F2-3 converted; which assert failed on the runner is not in its log |
 | `bots::work::however_a_plan_ends_its_open_steps_end_with_it` | step 1 ×1 | 0/66 | seen on runners, not reproduced locally |
 | `bots::work::plan_level::the_owner_changes_a_running_plans_level_in_every_session_at_once` | step 1 ×1 | 0/66 | seen on runners, not reproduced locally |
@@ -1195,19 +1199,25 @@ messages.
 
 ### Still flaky, or not shown fixed
 
-- **Torn local reads of a chat doc (product, open).** Any reader of a
-  `SessionDoc` on another thread can see an entry half-written by
-  `push_message` (and, by the same shape, the other multi-operation writers
-  in `crates/doc/src/schema.rs`): Loro applies each operation to the shared
-  state at once and `commit()` comes after the last. `read_entries` skips
-  malformed entries (it was written for torn *imports*), but a well-formed
-  partial one — an Input part with no questions yet — passes. Remote
-  clients only see committed updates; engine-internal readers (questions,
-  history, the transcript watch) can see the torn state for the length of
-  one write. Fix to consider: one lock in `SessionDoc` that every
-  multi-operation write and every read takes, or entries built detached and
-  attached in one operation (if Loro applies that atomically). Evidence:
-  the `child_bridge` failure above.
+- **Torn local reads of a chat doc: fixed for new entries and commands
+  (`d3c628e5`), open for the other writers.** The segment writer's
+  streaming updates and `set_command_status` (status, then resolution)
+  still write in several operations outside the lock; their half states are
+  partial streaming text or a status a moment before its resolution.
+- `turns::command_signatures::runs_launch_from_signed_records_not_the_row`
+  failed once more after `bf1f64ad`, in a heavy mixed run, as the step-2
+  stress saw it originally: the host's **own** queued command rejected
+  `reason=unsigned` (engine log, "after an untrusted record"). Not
+  explained: `DocHost::queue_command` signs through `queue_signed_command`,
+  whose entry is attached in one operation (the new `cypher-doc` test reads
+  it torn 0 times in 20 runs), the trust is set before the first send and
+  always signs, and no command writer removes a signature. Something else
+  presented the drain an unsigned copy; a user would see a send rejected.
+- `cypher-sync` `chat_client::tests::recovery::local_writes_during_a_backoff_go_over_https_without_redialing`:
+  1 in ~20 crate-wide rounds, "6 dials in 4s under a write every 100ms; the
+  backoff allows 5", on a paused clock. Not analysed (a paused clock should
+  make this deterministic; something in the path runs on real time or
+  another thread).
 - `turns::custom_commands::a_custom_command_syncs_lists_and_runs_on_pi_and_claude`:
   1 of 6 whole-binary parallel runs ("timed out after 30 s waiting for the
   space on A": two engines over the mock registry server); 0 of 90 alone. Not
