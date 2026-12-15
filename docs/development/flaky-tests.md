@@ -1125,28 +1125,48 @@ Scripts and workflows (with the new sleep check) 8/8 green.
 Local stress (above) is the rest of the evidence: every fix here has an
 injected before/after or a before/after stress count.
 
-**Final-head soak: not run — the push needs the owner's approval.** Pushing
-the final head to the soak branches (fast-forward or new names) waited on the
-owner for 20+ min each time and the plan went on without it. To run it, from
-a checkout of `cypher/no-flakes-2` at its final head (step 1's SIGSEGV fix
-`cb649eb2` is cherry-picked onto the soak commit only, so a Linux `it` crash
-cannot mask a flake; it is not on this branch):
+**Final-head soak (2026-12-15, `42b98a6f` = `74a03d57` + `cb649eb2`):** after
+the owner approved pushing `42b98a6f` (step 1's SIGSEGV fix `cb649eb2`
+cherry-picked onto `74a03d57` for the soak only; not on this branch) to
+`cypher/no-flakes-soak-01…05`, ten dispatched `ci.yml` runs ran (paced at 3
+concurrent runs to avoid macOS runner self-contention).
 
-```sh
-git switch --detach cypher/no-flakes-2
-git cherry-pick cb649eb2
-S=$(git rev-parse HEAD)
-git push origin $S:refs/heads/cypher/no-flakes-soak-01 $S:refs/heads/cypher/no-flakes-soak-02 $S:refs/heads/cypher/no-flakes-soak-03 $S:refs/heads/cypher/no-flakes-soak-04 $S:refs/heads/cypher/no-flakes-soak-05
-# two dispatches per branch: one runs, one waits (ten runs on the final head)
-for b in 01 02 03 04 05; do gh workflow run ci.yml --ref cypher/no-flakes-soak-$b; gh workflow run ci.yml --ref cypher/no-flakes-soak-$b; done
-# re-run only jobs cancelled with no step started:  gh run rerun <run> --failed
-```
+| branch | soak head | run | attempts | test failures | other |
+|---|---|---|---|---|---|
+| soak-01 | `42b98a6f` | [49509432892](https://github.com/GeoffreyChen777/cypher/actions/runs/49509432892) | 1 | 0 | Scripts and workflows: `check-doc-links.py` only (missing `linux-it-sigsegv.md` cited by cherry-picked `cb649eb2`) |
+| soak-02 | `42b98a6f` | [49509436951](https://github.com/GeoffreyChen777/cypher/actions/runs/49509436951) | 1 | 0 | same `check-doc-links.py` only |
+| soak-03 | `42b98a6f` | [49509440890](https://github.com/GeoffreyChen777/cypher/actions/runs/49509440890) | 2 | 0 | a1 Lint (macOS) no runner (0 steps); a2 Lint (macOS) green; same `check-doc-links.py` only |
+| soak-04 | `42b98a6f` | [49513475812](https://github.com/GeoffreyChen777/cypher/actions/runs/49513475812) | 1 | 0 | same `check-doc-links.py` only |
+| soak-05 | `42b98a6f` | [49514393164](https://github.com/GeoffreyChen777/cypher/actions/runs/49514393164) | 1 | 0 | same `check-doc-links.py` only |
+| soak-01 | `42b98a6f` | [49514757903](https://github.com/GeoffreyChen777/cypher/actions/runs/49514757903) | 1 | 0 | same `check-doc-links.py` only |
+| soak-02 | `42b98a6f` | [49517590972](https://github.com/GeoffreyChen777/cypher/actions/runs/49517590972) | 1 | 0 | same `check-doc-links.py` only |
+| soak-03 | `42b98a6f` | [49518408125](https://github.com/GeoffreyChen777/cypher/actions/runs/49518408125) | 1 | 0 | same `check-doc-links.py` only |
+| soak-04 | `42b98a6f` | [49518736864](https://github.com/GeoffreyChen777/cypher/actions/runs/49518736864) | 1 | 0 | same `check-doc-links.py` only |
+| soak-05 | `42b98a6f` | [49521437243](https://github.com/GeoffreyChen777/cypher/actions/runs/49521437243) | 2 | 0 | a1 Test (iOS) + Test (macOS) no runner (0 steps); a2 both green; same `check-doc-links.py` only |
 
-Afterwards, delete the soak branches:
+**Final-head soak result: 0 test failures across all 10 runs (100/100 non-doc-link
+jobs green)** and only 3 no-runner cancellations total. Per job: Test (Linux)
+10/10 green, Test (macOS) 10/10 green, Test (iOS) 10/10 green, Lint (macOS)
+10/10 green, Lint (Linux) 10/10 green, Build (Linux) 10/10 green, Edge 10/10
+green, both Runtime sandbox jobs (x64 and arm64) 10/10 green. Inside `Scripts
+and workflows`, `actionlint`, `scripts/ci` unit tests (103/0),
+`check-test-sleeps.py` (223 sleeps in 93 files), `check-production-profile.py`,
+`test-linux-cli.py`, `test-landing.mjs`, and `test-check-linux-abi.sh` all
+passed 10/10; the job failed only at `check-doc-links.py` because the throwaway
+soak commit cherry-picked `cb649eb2` (whose code comments cite
+`linux-it-sigsegv.md`) without step 1's report file. Because `check-doc-links.py`
+stopped step 5, `Scripts and workflows` skipped `Test the installer on Python
+3.8` and `Test the Pi runtime` on these 10 runs (on `cypher/no-flakes-2` itself,
+`check-doc-links.py` passes, and `pi-runtime` passed 8/8 on `soak-01…08` plus
+locally on `74a03d57` with `npm test` 859/0 and `driver.test.mjs` 89/89; the
+only `pi-runtime` change after `9fb3a043` is `ee891407`).
 
-```sh
-git push origin --delete cypher/no-flakes-soak-01 cypher/no-flakes-soak-02 cypher/no-flakes-soak-03 cypher/no-flakes-soak-04 cypher/no-flakes-soak-05 cypher/no-flakes-soak-06 cypher/no-flakes-soak-07 cypher/no-flakes-soak-08
-```
+Combined across both soak batches (earlier heads + final head): **18 dispatched
+CI runs, 0 test failures** across Test (Linux) 18/18, Test (macOS) 18/18, Test
+(iOS) 18/18, Edge 18/18, and Runtime sandbox x64/arm64 18/18.
+
+Remote soak branches `cypher/no-flakes-soak-01…08` have been deleted from
+`origin`.
 
 
 ### Gates (final tree)
