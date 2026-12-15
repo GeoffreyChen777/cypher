@@ -1,6 +1,6 @@
 {
  "version": 1,
- "about": "Workspace chat topics (docs/design/workspace-segments.md): rows, timeline, decisions, search hits, the migration cut, quote matching. `rows`: registry rows as written (kind + fields) and what a reader derives (`cardTitle` = cypher_proto::card_title, `state`/`reason`/`summaryState` as decoded, unknown values read `unknown`; `shownText` = BotDecision::shown_text, `active` = is_active). `threads`: a chat row's `bot` marker (`shippedReadsAs`: what desktop 0.4.10 / iOS 52 decode it as). `posts`: a `post` part whose `from` is a topic post: new clients draw a divider for `divider` and not the text. `timeline`: cypher_proto::timeline over `bot` and `segments` (`[kind, id]` items: card, divider, current). `decisionsOrder`: active_decisions ids. `searchHits`: one SearchWorkspaceHistory hit and where a client opens it (`open`: the chat to load; `range`: the legacy range's entry bounds when the topic is one, from its row in `rows`; `scrollTo`: the entry). `cut`: cut_ranges over `entries` (epoch-ms `at`, `owner`, `bytes`) with `idleMinutes`, as inclusive `[from, to]` entry indexes. `quotes`: find_quote over `messages` (oldest first): the index of the newest message holding `quote` after normalize_quote_text (whitespace collapsed, full-width ASCII and the ideographic space as ASCII, no space beside a CJK character), or null. `labels`: the words a card and a divider say, in the owner's time zone (`utcOffsetMinutes`): `quiet` = topic_quiet_words, `spans` = topic_span (first, last), `dividers` = topic_divider_label, `reasons` = topic_divider_reason (the topic's row and the one before it, or null), `counts` = topic_messages_label (`messages`; null = no size shown) and topic_decisions_label (`decisions`). The quiet card (option A) reads five more rules, in the owner's time zone (`utcOffsetMinutes`): `cardDate` = topic_card_date (`at` on the card, `now` the client's clock: the year shows only when it differs from `now`'s; empty for `at` ≤ 0), `abstractCols` = topic_abstract_cols (`widthPx` of text drawn at `fontPx`: how many columns one line of a card holds, floor(2 × width ÷ font), 0 for a width or size that is not positive — a column is half an em, so a Latin character costs 1 and a CJK or full-width one 2), `summaryAbstract` = topic_summary_abstract over `summary` (null = the row has none) for `lines` lines of `cols` columns each — the columns the card drawing it really has, from `abstractCols`; 92 is a wide desktop card and about 51 an iPhone's, and the budget is `lines` × `cols` columns with a CJK or full-width character costing 2 and every other 1. `expect` is the abstract and `cut` whether anything was left out: it is cut at the last whole sentence that fits, else at the budget (never inside a Latin word or between a character and the punctuation trailing it), and a cut abstract ends in '…' unless it already ends on a sentence's own mark (.!? ．。！？；… under any closing quote or bracket), which no '…' follows. A client passing a wide card's columns on a phone is what made the abstract cut twice, the second time mid-word. `cardDetail` = topic_card_detail over `segment` and a count of `decisions` (the expanded card's line; `expectTitle` = card_title where the vector names it), `cardDecisions` = topic_card_decisions over `decisions` for `bot` and `segmentId` (`expect`: every active one oldest first, ties by id — the list the expanded card shows; a resting card lists none). `summaryAbstract`'s `summary` is markdown: the abstract is cut from topic_plain_paragraph of it. `plainText` = markdown as card text: `text` = topic_plain_text (one line per line that says something: what an expanded card shows of a summary), `paragraph` = topic_plain_paragraph (those lines as one paragraph, no space after CJK punctuation or between two CJK characters, a heading without its own punctuation taking ':' or '：'; what an abstract is cut from and how a decision and the owner's words show). Markers dropped: fences (their lines kept verbatim), blank lines, thematic breaks, setext underlines, table alignment rows, leading > # - * + 1. 1) [ ] [x]; table cells joined with ' · '; escapes, code spans (text kept), links/images/autolinks (text kept), and emphasis * ** *** _ __ ___ ~~ only where an opening run meets a closing run of the same length and is not between two word-or-path characters (ASCII letters/digits / . _ -), an `_` run never with a letter or digit on its outer side. Where a span's marks went (a code span, a link's or image's text, an autolink, a pair of emphasis or strikethrough runs) the unescaped whitespace run right before or after it goes too when the two characters it stands between meet tight: both set with no space in Chinese/Japanese (ideographs, kana, bopomofo, CJK punctuation, full- and half-width forms U+FF01–FF9F; not hangul, Korean spaces words), or either one CJK/full-width punctuation (U+3000–303F, FE30–FE4F, FF01–FF0F, FF1A–FF20, FF3B–FF40, FF5B–FF65). '讨论了 `磁盘空间` 和 `target/`' reads '讨论了磁盘空间和 target/': a Latin word beside CJK keeps its space, as it does unmarked; spaces where no mark was removed, escapes and a code span's own spaces stay. `cardLanguage` = topic_text_is_chinese (a Han character and no fewer Han characters than Latin words). `countLine` = topic_card_count_line(decisions, chinese): a resting card's last, faintest line, none for 0. `restingCard` = the whole resting shape from a row's `title`, `summary` and `decisions` ({text, words}) at `cols`: `abstract` (2 lines), `chinese` = topic_text_is_chinese of title, summary and every decision's text, joined by newlines, `countLine`, and `decisions` = each decision's text and words as topic_plain_paragraph (what the expanded card lists). Readers: crates/proto/tests/topics_vectors.rs (every section, plus the shipped decoders), the desktop's topics_vectors test, iOS TopicsVectorTests.",
+ "about": "Workspace chat topics (docs/design/workspace-segments.md): rows, timeline, decisions, search hits, the migration cut, quote matching. `rows`: registry rows as written (kind + fields) and what a reader derives (`cardTitle` = cypher_proto::card_title, `state`/`reason`/`summaryState` as decoded, unknown values read `unknown`; `shownText` = BotDecision::shown_text, `active` = is_active). `threads`: a chat row's `bot` marker (`shippedReadsAs`: what desktop 0.4.10 / iOS 52 decode it as). `posts`: a `post` part whose `from` is a topic post: new clients draw a divider for `divider` and not the text. `timeline`: cypher_proto::timeline over `bot` and `segments` (`[kind, id]` items: card, divider, current). `decisionsOrder`: active_decisions ids. `searchHits`: one SearchWorkspaceHistory hit and where a client opens it (`open`: the chat to load; `range`: the legacy range's entry bounds when the topic is one, from its row in `rows`; `scrollTo`: the entry). `cut`: cut_ranges over `entries` (epoch-ms `at`, `owner`, `bytes`) with `idleMinutes`, as inclusive `[from, to]` entry indexes. `quotes`: find_quote over `messages` (oldest first): the index of the newest message holding `quote` after normalize_quote_text (whitespace collapsed, full-width ASCII and the ideographic space as ASCII, no space beside a CJK character), or null. `labels`: the words a card and a divider say, in the owner's time zone (`utcOffsetMinutes`): `quiet` = topic_quiet_words, `spans` = topic_span (first, last), `dividers` = topic_divider_label, `reasons` = topic_divider_reason (the topic's row and the one before it, or null), `counts` = topic_messages_label (`messages`; null = no size shown) and topic_decisions_label (`decisions`). The quiet card (option A) reads five more rules, in the owner's time zone (`utcOffsetMinutes`): `cardDate` = topic_card_date (`at` on the card, `now` the client's clock: the year shows only when it differs from `now`'s; empty for `at` ≤ 0), `abstractCols` = topic_abstract_cols (`widthPx` of text drawn at `fontPx`: how many columns one line of a card holds, floor(2 × width ÷ font), 0 for a width or size that is not positive — a column is half an em, so a Latin character costs 1 and a CJK or full-width one 2), `summaryAbstract` = topic_summary_abstract over `summary` (null = the row has none) for `lines` lines of `cols` columns each — the columns the card drawing it really has, from `abstractCols`; 92 is a wide desktop card and about 51 an iPhone's, and the budget is `lines` × `cols` columns with a CJK or full-width character costing 2 and every other 1. `expect` is the abstract and `cut` whether anything was left out: it is cut at the last whole sentence that fits, else at the budget (never inside a Latin word or between a character and the punctuation trailing it), and a cut abstract ends in '…' unless it already ends on a sentence's own mark (.!? ．。！？；… under any closing quote or bracket), which no '…' follows. A client passing a wide card's columns on a phone is what made the abstract cut twice, the second time mid-word. `cardDetail` = topic_card_detail over `segment` and a count of `decisions` (the expanded card's line; `expectTitle` = card_title where the vector names it), `cardDecisions` = topic_card_decisions over `decisions` for `bot` and `segmentId` (`expect`: every active one oldest first, ties by id — the list the expanded card shows; a resting card lists none). `summaryAbstract`'s `summary` is markdown: the abstract is cut from topic_plain_paragraph of it. `plainText` = markdown as card text: `text` = topic_plain_text (one line per line that says something: what an expanded card shows of a summary), `paragraph` = topic_plain_paragraph (those lines as one paragraph, no space after CJK punctuation or between two CJK characters, a heading without its own punctuation taking ':' or '：'; what an abstract is cut from and how a decision and the owner's words show). Markers dropped: fences (their lines kept verbatim), blank lines, thematic breaks, setext underlines, table alignment rows, leading > # - * + 1. 1) [ ] [x]; table cells joined with ' · '; escapes, code spans (text kept), links/images/autolinks (text kept), and emphasis * ** *** _ __ ___ ~~ only where an opening run meets a closing run of the same length and is not between two word-or-path characters (ASCII letters/digits / . _ -), an `_` run never with a letter or digit on its outer side. Where a span's marks went (a code span, a link's or image's text, an autolink, a pair of emphasis or strikethrough runs) the unescaped whitespace run right before or after it goes too when the two characters it stands between meet tight: both set with no space in Chinese/Japanese (ideographs, kana, bopomofo, CJK punctuation, full- and half-width forms U+FF01–FF9F; not hangul, Korean spaces words), or either one CJK/full-width punctuation (U+3000–303F, FE30–FE4F, FF01–FF0F, FF1A–FF20, FF3B–FF40, FF5B–FF65). '讨论了 `磁盘空间` 和 `target/`' reads '讨论了磁盘空间和 target/': a Latin word beside CJK keeps its space, as it does unmarked; spaces where no mark was removed, escapes and a code span's own spaces stay. `cardLanguage` = topic_text_is_chinese (a Han character and no fewer Han characters than Latin words). `countLine` = topic_card_count_line(decisions, chinese): a resting card's last, faintest line, none for 0. `restingCard` = the whole resting shape from a row's `title`, `summary` and `decisions` ({text, words}) at `cols`: `abstract` (2 lines), `chinese` = topic_text_is_chinese of title, summary and every decision's text, joined by newlines, `countLine`, and `decisions` = each decision's text and words as topic_plain_paragraph (what the expanded card lists). Readers: crates/proto/tests/topics_vectors.rs (every section, plus the shipped decoders), the desktop's topics_vectors test, iOS TopicsVectorTests. `summaryNote`: what a topic's card and panel show in place of a summary it doesn't have yet (bot_topics.rs `topic_summary_note`, iOS `BotSegment.summaryNote`): \"Summarizing…\" while a close pass is queued or running, the retry line between a failed pass and the next attempt, nothing otherwise.",
  "rows": [
   {
    "name": "closed topic with summary",
@@ -1583,7 +1583,7 @@
    "summary": "这一轮我们把权限判定、话题收束、决定记录和内存回收四件事一起改了，顺带把表驱动的规则抽到 protocol/vectors 里让桌面端和 iOS 端共用，并且把 CI 里那个只在 Linux 上出现的竞态也一并修好了，所以这段话一直没有句号",
    "lines": 2,
    "cols": 92,
-   "expect": "这一轮我们把权限判定、话题收束、决定记录和内存回收四件事一起改了，顺带把表驱动的规则抽到 protocol/vectors 里让桌面端和 iOS 端共用，并且把 CI 里那个只在 Linux 上出现的竞态也一并修好了，…",
+   "expect": "这一轮我们把权限判定、话题收束、决定记录和内存回收四件事一起改了，顺带把表驱动的规则抽到 protocol/vectors 里让桌面端和 iOS 端共用，并且把 CI 里那个只在 Linux 上出现的竞态也一并修好…",
    "cut": true
   },
   {
@@ -1607,7 +1607,7 @@
    "summary": "We shipped desktop 0.4.11 and Runtime 1.5.2.7 together, e.g. the card redesign rides on both of them, which is why the engine was left alone in this step and why the vectors carry the rules instead of either client, and the line keeps going past the budget without a full stop",
    "lines": 2,
    "cols": 92,
-   "expect": "We shipped desktop 0.4.11 and Runtime 1.5.2.7 together, e.g. the card redesign rides on both of them, which is why the engine was left alone in this step and why the vectors carry the…",
+   "expect": "We shipped desktop 0.4.11 and Runtime 1.5.2.7 together, e.g. the card redesign rides on both of them, which is why the engine was left alone in this step and why the vectors carry…",
    "cut": true
   },
   {
@@ -1655,7 +1655,7 @@
    "summary": "你决定把折叠的话题卡片改成安静的一版：一行日期和标题，两行摘要，再往下是你自己说过的决定。旧卡片把摘要压成三行，经常在半个词上截断，比如把“有两个 i”切开，中文里这件事更明显。我们先把四条规则写进 proto，再让桌面端和 iOS 端都按它们渲染，向量文件同时为两端作证。大小、时间和消息条数都移到展开后的那一行，因为它们是事后取证用的，决定才是会留下来的东西。",
    "lines": 1,
    "cols": 51,
-   "expect": "你决定把折叠的话题卡片改成安静的一版：一行日期和标…",
+   "expect": "你决定把折叠的话题卡片改成安静的一版：一行日期和…",
    "cut": true
   },
   {
@@ -1737,6 +1737,30 @@
    "lines": 2,
    "name": "Latin markdown: heading and emphasis",
    "summary": "## Root cause\n\nThe idle bill came from **alarms** the rooms kept setting for themselves. The `heartbeat` each device sent made up the rest."
+  },
+  {
+   "name": "45 columns: a 90-column sentence takes three lines, since each line holds 22 CJK cells",
+   "summary": "我们把话题卡片的摘要规则改成按行计算宽度，每行只放得下整格的汉字，所以奇数列的最后一格总。后面还有一句，说明这段话还没有结束。",
+   "lines": 2,
+   "cols": 45,
+   "expect": "我们把话题卡片的摘要规则改成按行计算宽度，每行只放得下整格的汉字，所以奇数列的最后一格…",
+   "cut": true
+  },
+  {
+   "name": "46 columns: the same sentence fits two lines whole",
+   "summary": "我们把话题卡片的摘要规则改成按行计算宽度，每行只放得下整格的汉字，所以奇数列的最后一格总。后面还有一句，说明这段话还没有结束。",
+   "lines": 2,
+   "cols": 46,
+   "expect": "我们把话题卡片的摘要规则改成按行计算宽度，每行只放得下整格的汉字，所以奇数列的最后一格总。",
+   "cut": true
+  },
+  {
+   "name": "a cut mid-sentence leaves a cell for its '…'",
+   "summary": "这一句很长很长很长很长很长很长没有句号也没有逗号一直写下去直到超过预算",
+   "lines": 1,
+   "cols": 20,
+   "expect": "这一句很长很长很长…",
+   "cut": true
   }
  ],
  "cardDetail": [
@@ -2476,6 +2500,175 @@
    "name": "Chinese markdown, many decisions",
    "summary": "## 结论\n\n**根因**是 `num_workers_per_rank` 设得太大：每个 worker 都在 `/dev/shm` 里留一份 `data/rank_*.pt` 的副本。我们把它降到 4，并在启动脚本里加了 `--shm-size=64g`。\n\n- 第一轮 1024 卡任务已经稳定跑过 2000 步；\n- [吞吐看板](https://hw:8090/d/train) 上 MFU 回到 41%。",
    "title": "1024 卡任务"
+  }
+ ],
+ "summaryNote": [
+  {
+   "name": "queued: no pass yet",
+   "segment": {
+    "id": "chat-a:2",
+    "botId": "bot-a",
+    "chatId": "chat-a",
+    "seq": 2,
+    "state": "closed",
+    "reason": "idle",
+    "openedAt": 1796400000000,
+    "closedAt": 1796403600000,
+    "entries": 40,
+    "summaryState": "pending"
+   },
+   "expect": "Summarizing…"
+  },
+  {
+   "name": "its pass is running",
+   "segment": {
+    "id": "chat-a:2",
+    "botId": "bot-a",
+    "chatId": "chat-a",
+    "seq": 2,
+    "state": "closed",
+    "reason": "idle",
+    "openedAt": 1796400000000,
+    "closedAt": 1796403600000,
+    "entries": 40,
+    "summaryState": "running",
+    "pass": {
+     "chatId": "pass-1",
+     "at": 1796403700000,
+     "attempts": 1
+    }
+   },
+   "expect": "Summarizing…"
+  },
+  {
+   "name": "a pass failed; the host waits to try again",
+   "segment": {
+    "id": "chat-a:2",
+    "botId": "bot-a",
+    "chatId": "chat-a",
+    "seq": 2,
+    "state": "closed",
+    "reason": "idle",
+    "openedAt": 1796400000000,
+    "closedAt": 1796403600000,
+    "entries": 40,
+    "summaryState": "pending",
+    "pass": {
+     "chatId": "",
+     "at": 1796403900000,
+     "attempts": 1
+    }
+   },
+   "expect": "Summary didn’t finish · trying again later"
+  },
+  {
+   "name": "two passes failed",
+   "segment": {
+    "id": "chat-a:2",
+    "botId": "bot-a",
+    "chatId": "chat-a",
+    "seq": 2,
+    "state": "closed",
+    "reason": "idle",
+    "openedAt": 1796400000000,
+    "closedAt": 1796403600000,
+    "entries": 40,
+    "summaryState": "pending",
+    "pass": {
+     "chatId": "",
+     "at": 1796407500000,
+     "attempts": 2
+    }
+   },
+   "expect": "Summary didn’t finish · trying again later"
+  },
+  {
+   "name": "a pass about to start holds its chat",
+   "segment": {
+    "id": "chat-a:2",
+    "botId": "bot-a",
+    "chatId": "chat-a",
+    "seq": 2,
+    "state": "closed",
+    "reason": "idle",
+    "openedAt": 1796400000000,
+    "closedAt": 1796403600000,
+    "entries": 40,
+    "summaryState": "pending",
+    "pass": {
+     "chatId": "pass-2",
+     "at": 1796407500000,
+     "attempts": 2
+    }
+   },
+   "expect": "Summarizing…"
+  },
+  {
+   "name": "summarized",
+   "segment": {
+    "id": "chat-a:2",
+    "botId": "bot-a",
+    "chatId": "chat-a",
+    "seq": 2,
+    "state": "closed",
+    "reason": "idle",
+    "openedAt": 1796400000000,
+    "closedAt": 1796403600000,
+    "entries": 40,
+    "summaryState": "done",
+    "summary": "We fixed the build."
+   },
+   "expect": null
+  },
+  {
+   "name": "a fallback summary asked again keeps its text, no note",
+   "segment": {
+    "id": "chat-a:2",
+    "botId": "bot-a",
+    "chatId": "chat-a",
+    "seq": 2,
+    "state": "closed",
+    "reason": "idle",
+    "openedAt": 1796400000000,
+    "closedAt": 1796403600000,
+    "entries": 40,
+    "summaryState": "pending",
+    "summary": "Topic 2: the build."
+   },
+   "expect": null
+  },
+  {
+   "name": "a blank summary is none",
+   "segment": {
+    "id": "chat-a:2",
+    "botId": "bot-a",
+    "chatId": "chat-a",
+    "seq": 2,
+    "state": "closed",
+    "reason": "idle",
+    "openedAt": 1796400000000,
+    "closedAt": 1796403600000,
+    "entries": 40,
+    "summaryState": "running",
+    "summary": "  "
+   },
+   "expect": "Summarizing…"
+  },
+  {
+   "name": "an open topic has no note",
+   "segment": {
+    "id": "chat-a:2",
+    "botId": "bot-a",
+    "chatId": "chat-a",
+    "seq": 2,
+    "state": "open",
+    "reason": "idle",
+    "openedAt": 1796400000000,
+    "closedAt": 1796403600000,
+    "entries": 40,
+    "summaryState": "none"
+   },
+   "expect": null
   }
  ]
 }

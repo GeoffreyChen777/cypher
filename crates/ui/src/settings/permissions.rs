@@ -171,6 +171,9 @@ pub struct PermissionsPage {
 /// sandbox is unavailable: protocol/vectors/sandbox-host-v1.json `display`.
 const UNAVAILABLE_SUFFIX: &str = " Commands and file tools run without restrictions.";
 const FIX_LEAD: &str = "Run this once in a terminal (it needs sudo). It lets only Cypher's Landstrip use user namespaces; the restriction stays on for everything else.";
+/// Above a `systemCommand` (`userns-disabled`): it turns user namespaces on
+/// for the whole system, which the owner should know before running it.
+const FIX_LEAD_SYSTEM: &str = "This changes a setting for the whole system: user namespaces go on for every program on this computer, not only Cypher's sandbox. If that is acceptable here, run this once in a terminal (it needs sudo).";
 const COPY_LABEL: &str = "Copy command";
 const RECHECK_LABEL: &str = "Check again";
 const RECHECK_NOTE: &str = "Chats started after Check again shows control on are sandboxed.";
@@ -185,6 +188,20 @@ fn unavailable_detail(status: &PiPermissionStatus) -> String {
         .or_else(|| status.error.clone())
         .unwrap_or_else(|| "The OS sandbox does not work here.".into());
     format!("{why}{UNAVAILABLE_SUFFIX}")
+}
+
+/// The fix Settings offers under an unavailable sandbox: the lead that says
+/// what the command does, and the command. A scoped `command` (only
+/// Landstrip) comes first; a `systemCommand` (the whole system) is said to be
+/// one. `None` when the host has neither.
+fn sandbox_fix_lines(
+    problem: &cypher_engine::pi::sandbox_host::SandboxProblem,
+) -> Option<(&'static str, String)> {
+    match (&problem.command, &problem.system_command) {
+        (Some(command), _) => Some((FIX_LEAD, command.clone())),
+        (None, Some(command)) => Some((FIX_LEAD_SYSTEM, command.clone())),
+        (None, None) => None,
+    }
 }
 
 fn lines(text: &str) -> Vec<String> {
@@ -716,10 +733,7 @@ impl PermissionsPage {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let command = status
-            .problem
-            .as_ref()
-            .and_then(|problem| problem.command.clone());
+        let fix = status.problem.as_ref().and_then(sandbox_fix_lines);
         let hover = theme.clone();
         let recheck = widgets::ghost_action(theme)
             .id("permissions-sandbox-recheck")
@@ -737,7 +751,7 @@ impl PermissionsPage {
             .flex()
             .flex_col()
             .gap(px(8.0));
-        if let Some(command) = command {
+        if let Some((lead, command)) = fix {
             let hover = theme.clone();
             let copy_text = command.clone();
             block = block
@@ -746,7 +760,7 @@ impl PermissionsPage {
                         .text_size(px(12.0))
                         .line_height(px(17.0))
                         .text_color(theme.text_muted)
-                        .child(FIX_LEAD),
+                        .child(lead),
                 )
                 .child(
                     div()
@@ -1571,6 +1585,7 @@ mod tests {
         let display = &vectors["display"];
         assert_eq!(display["suffix"], UNAVAILABLE_SUFFIX);
         assert_eq!(display["fixLead"], FIX_LEAD);
+        assert_eq!(display["fixLeadSystem"], FIX_LEAD_SYSTEM);
         assert_eq!(display["copy"], COPY_LABEL);
         assert_eq!(display["recheck"], RECHECK_LABEL);
         assert_eq!(display["recheckNote"], RECHECK_NOTE);
@@ -1589,6 +1604,24 @@ mod tests {
                 unavailable_detail(&status),
                 format!("{}{UNAVAILABLE_SUFFIX}", problem.why)
             );
+            // The fix: the scoped command under the scoped lead, the
+            // system-wide one under the lead that says it is system-wide
+            // (`userns-disabled`), nothing for the rest.
+            let fix = sandbox_fix_lines(&problem);
+            let name = case["name"].as_str().unwrap();
+            match (
+                case["problem"]["command"].as_str(),
+                case["problem"]["systemCommand"].as_str(),
+            ) {
+                (Some(command), _) => {
+                    assert_eq!(fix, Some((FIX_LEAD, command.to_owned())), "{name}")
+                }
+                (None, Some(command)) => {
+                    assert_eq!(problem.reason, "userns-disabled", "{name}");
+                    assert_eq!(fix, Some((FIX_LEAD_SYSTEM, command.to_owned())), "{name}")
+                }
+                (None, None) => assert_eq!(fix, None, "{name}"),
+            }
         }
         let older = PiPermissionStatus {
             installed: true,

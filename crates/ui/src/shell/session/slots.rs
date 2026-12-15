@@ -160,6 +160,16 @@ impl Shell {
             );
         });
         let composer = cx.new(|cx| Composer::new(state.clone(), cx));
+        // Tab after the history's last topic card goes on to this composer.
+        transcript.update(cx, |transcript, _| {
+            let composer = composer.downgrade();
+            transcript.set_tab_out(std::rc::Rc::new(move |window, cx| {
+                if let Some(composer) = composer.upgrade() {
+                    let handle = gpui::Focusable::focus_handle(composer.read(cx), cx);
+                    window.focus(&handle, cx);
+                }
+            }));
+        });
         let subagents = cx.new(|cx| SubagentsPanel::new(state.clone(), cx));
         // "PaletteSearch" context: ↵ / ⇧↵ / esc stay unbound so they bubble
         // to the bar's frame (`find_key`) as match navigation instead of

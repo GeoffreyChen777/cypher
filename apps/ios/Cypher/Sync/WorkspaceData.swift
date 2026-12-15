@@ -71,6 +71,8 @@ protocol WorkspaceData: AnyObject {
     /// The device's `GetAntigravityStatus` (Settings → Providers → Antigravity, read
     /// only); `probe` asks agy for the sign-in state (no prompt, no quota).
     func antigravityStatus(deviceId: String, probe: Bool) async throws -> AntigravityStatus
+    /// The device's `ListPiProviders` (Settings → Providers, read only).
+    func piProviders(deviceId: String) async throws -> [PiProviderRow]
     /// A device's permission settings (Settings → Permissions).
     func permissionSettings(deviceId: String) async throws -> PermissionSnapshot
     /// Save them; the engine answers with what it saved.
@@ -186,6 +188,9 @@ extension WorkspaceData {
     /// A data source without hosts (demo) has no Antigravity.
     func antigravityModels(deviceId: String) async -> AntigravityModels { AntigravityModels() }
     func antigravityStatus(deviceId: String, probe: Bool) async throws -> AntigravityStatus {
+        throw RelayError.hostOffline
+    }
+    func piProviders(deviceId: String) async throws -> [PiProviderRow] {
         throw RelayError.hostOffline
     }
 

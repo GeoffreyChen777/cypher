@@ -123,7 +123,7 @@ The reason comes from a table, first match wins, Linux only (`pi-runtime/policy/
 | reason | doctor failed in | host fact | command |
 |---|---|---|---|
 | `userns-apparmor` | the namespace stage (`namespace`/`setgroups`/`uid_map`/`gid_map`) | `apparmor_restrict_unprivileged_userns` = 1 | the scoped profile |
-| `userns-disabled` | namespace stage | `max_user_namespaces` = 0, or `unprivileged_userns_clone` = 0 | none (only a system-wide switch exists) |
+| `userns-disabled` | namespace stage | `max_user_namespaces` = 0, or `unprivileged_userns_clone` = 0 | no scoped one; since `cypher/ui-leftovers` the system-wide sysctl as `systemCommand`, labelled as system-wide (see `docs/development/ui-leftovers.md`) |
 | `userns-blocked` | namespace stage | none of the above (e.g. a container) | none |
 | `landlock` | the Landlock probe | — | none (kernel too old) |
 | `other` | anything else, every other platform | — | none |
@@ -306,7 +306,8 @@ worktree) and helper files were removed to give the disk back.
 4. **The 0.4.13 release notes** tell Linux users to run the global sysctl; the next notes should replace
    that with "Settings → Permissions shows the one command" (not edited here: 0.4.13 is released).
 5. `userns-disabled` (Debian's switch or `max_user_namespaces=0`) gets no command by design, because only a
-   system-wide switch exists; should it show the sysctl line anyway, labelled as system-wide?
+   system-wide switch exists; should it show the sysctl line anyway, labelled as system-wide? (Owner default:
+   yes. Done on `cypher/ui-leftovers` as `systemCommand`; see `docs/development/ui-leftovers.md`.)
 6. **The engine `it` SIGSEGV on Linux** (above) is pre-existing on main and needs its own root-cause fix;
    until then `Test (Linux)` can fail on any PR that touches Rust. Should it be the next task?
 7. Not done, small: Settings → Providers → Antigravity's "can't start on this device" line (desktop

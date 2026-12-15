@@ -87,6 +87,49 @@ extension RenderToolCall {
         return keptLines.isEmpty || !shownLines(headerWhole: headerWhole).isEmpty
     }
 
+    /// What a typed call's expanded row shows (tool_kept.rs `typed_text`, on
+    /// the shared vector's `typed`): its typed fields as one text — the
+    /// command, the path, "pattern in path", the URL, the query, or the
+    /// plan's items one per line. nil for an unknown or MCP call (its row
+    /// shows `keptLines`).
+    var typedText: String? {
+        switch tag {
+        case "exec": return string("command") ?? ""
+        case "readFile", "editFile": return string("path") ?? ""
+        case "writeFile":
+            let path = string("path") ?? ""
+            return string("content").map { "\(path)\n\($0)" } ?? path
+        case "applyPatch": return string("path") ?? "workspace"
+        case "search":
+            let pattern = string("pattern") ?? ""
+            return string("path").map { "\(pattern) in \($0)" } ?? pattern
+        case "glob": return string("pattern") ?? ""
+        case "webFetch":
+            let url = string("url") ?? ""
+            return string("prompt").map { "\(url)\n\($0)" } ?? url
+        case "webSearch": return string("query") ?? ""
+        case "todo":
+            let items = fields["items"] as? [AnyHashable] ?? []
+            return items.compactMap { item -> String? in
+                guard let item = item as? [String: AnyHashable] else { return nil }
+                let done = (item["done"] as? Bool) == true
+                return "\(done ? "[x]" : "[ ]") \(item["text"] as? String ?? "")"
+            }
+            .joined(separator: "\n")
+        default: return nil
+        }
+    }
+
+    /// Whether a typed chip opens onto its typed text (rows/tools.rs
+    /// `call_block`): it has one, and the header doesn't already show it
+    /// whole (`headerShows`) — a command or path the header cuts at this
+    /// width, a search's folder, a plan's items.
+    func opensOntoTypedText(headerWhole: Bool) -> Bool {
+        guard !isScript, let text = typedText?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty
+        else { return false }
+        return !headerShows(text, headerWhole: headerWhole)
+    }
+
     /// The chip header's one-line detail, as the rule compares it.
     private var headerDetail: String {
         chipDetail.split(whereSeparator: \.isWhitespace).joined(separator: " ")

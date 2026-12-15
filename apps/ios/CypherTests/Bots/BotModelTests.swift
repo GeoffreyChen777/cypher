@@ -277,6 +277,20 @@ final class BotModelTests: XCTestCase {
             post, .routine(routineId: "r", name: "Morning brief", outcome: .done, runAt: 5, threadChatId: "t"))
         XCTAssertEqual(
             try decodeFixture(BotPost.self, String(decoding: JSONEncoder().encode(post), as: UTF8.self)), post)
+        // A newer engine's routine post says when its run ended, and may carry
+        // a field this build doesn't know: both decode, and `endedAt`
+        // round-trips (an older build's decoder ignores it, as it ignores
+        // any unknown key).
+        let ended = try decodeFixture(
+            BotPost.self,
+            #"{"kind":"routine","routineId":"r","name":"Morning brief","outcome":"done","runAt":5,"endedAt":9,"later":{"x":1}}"#
+        )
+        XCTAssertEqual(
+            ended,
+            .routine(routineId: "r", name: "Morning brief", outcome: .done, runAt: 5, threadChatId: nil, endedAt: 9))
+        XCTAssertEqual(ended.endedAt, 9)
+        XCTAssertEqual(
+            try decodeFixture(BotPost.self, String(decoding: JSONEncoder().encode(ended), as: UTF8.self)), ended)
     }
 
     /// docs/design/workspace-segments.md: a closed topic's marker, a

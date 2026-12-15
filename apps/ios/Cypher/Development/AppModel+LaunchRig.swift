@@ -9,6 +9,10 @@ extension AppModel {
     func applyDemoLaunchArguments(_ args: [String]) {
         enterDemoMode()
         if args.contains("-demo-many") { demo?.addManyProjects() }
+        // DemoDataset+Providers.swift: Settings → Permissions with the sandbox unavailable.
+        if let ix = args.firstIndex(of: "-demo-sandbox"), ix + 1 < args.count {
+            demo?.setDemoSandboxProblem(args[ix + 1])
+        }
         if args.contains("-demo-history") { demo?.addSessionHistory() }
         if args.contains("-demo-needs") || args.contains("-demo-needs-many") {
             // DemoDataset+NeedsYou.swift: a permission prompt, a long title.

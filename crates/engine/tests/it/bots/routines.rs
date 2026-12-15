@@ -534,6 +534,8 @@ async fn a_due_routine_runs_in_its_thread_and_posts_to_the_bot_chat() {
                 outcome: RunOutcome::Done,
                 run_at: run.at,
                 thread_chat_id: Some(thread_id.clone()),
+                // The card shows when the run ended, not when it was posted.
+                ended_at: Some(run.ended_at.expect("the run ended")),
             }
         )]
     );

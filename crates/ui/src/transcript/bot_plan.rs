@@ -1280,6 +1280,7 @@ mod tests {
                 outcome: cypher_proto::RunOutcome::Failed,
                 run_at: 5,
                 thread_chat_id: None,
+                ended_at: None,
             },
         );
         let rows = rows_for_entry(&routine, false, &mut parse);
@@ -1374,15 +1375,28 @@ mod tests {
         // An end time after the card, or none at all: the entry's time.
         assert_eq!(strip(&post(work(written + 1))), Some(written));
         assert_eq!(strip(&post(work(0))), Some(written));
-        // A routine's payload has no end time, an unknown source no job.
-        let routine = cypher_proto::BotPost::Routine {
+        // An older engine's routine payload has no end time, an unknown
+        // source no job.
+        let routine = |ended_at: Option<i64>| cypher_proto::BotPost::Routine {
             routine_id: "r".into(),
             name: "Morning brief".into(),
             outcome: cypher_proto::RunOutcome::Done,
-            run_at: ended,
+            run_at: ended - 60_000,
             thread_chat_id: None,
+            ended_at,
         };
-        assert_eq!(strip(&post(routine)), Some(written));
+        assert_eq!(strip(&post(routine(None))), Some(written));
+        // One that says when its run ended: the strip and the card's own
+        // time are that, not when the card was written.
+        assert_eq!(strip(&post(routine(Some(ended)))), Some(ended));
+        assert!(matches!(
+            crate::transcript::rows::post_card("routine-r", &routine(Some(ended))),
+            Some(RowKind::BotPost { at, .. }) if at == ended
+        ));
+        assert!(matches!(
+            crate::transcript::rows::post_card("routine-r", &routine(None)),
+            Some(RowKind::BotPost { at, .. }) if at == ended - 60_000
+        ));
         assert_eq!(strip(&post(cypher_proto::BotPost::Unknown)), Some(written));
         // An ordinary answer is on its own time, as ever.
         let answer = SessionMessageEntry {

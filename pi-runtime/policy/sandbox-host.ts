@@ -39,6 +39,13 @@ export interface SandboxProblem {
   why: string;
   /** One line to paste in a terminal (needs sudo once); absent when no scoped fix exists. */
   command?: string;
+  /**
+   * The one line that turns user namespaces back on where this system turns them off
+   * (`userns-disabled`): a sysctl for the whole system, every program and not only Landstrip,
+   * which Settings labels as such. Its own field, so a client that only knows `command` (whose
+   * words promise a fix scoped to Landstrip) shows nothing rather than that.
+   */
+  systemCommand?: string;
 }
 
 /** The stage of a failed `doctor` that needed a user namespace (namespace.rs's contexts). */
@@ -71,6 +78,26 @@ const WHY: Record<SandboxReason, (error: string) => string> = {
   other: (error) => `${error}.`,
 };
 
+/**
+ * The system-wide switches that turn user namespaces off: the fact, its sysctl key, the value
+ * that is off and the value that turns it back on (`user.max_user_namespaces`: 15000, the value
+ * Red Hat documents for turning them back on; Debian's `kernel.unprivileged_userns_clone`: 1).
+ */
+const SWITCHES: readonly { fact: "maxUserNamespaces" | "unprivilegedUsernsClone"; key: string; off: string; on: string }[] = [
+  { fact: "maxUserNamespaces", key: "user.max_user_namespaces", off: "0", on: "15000" },
+  { fact: "unprivilegedUsernsClone", key: "kernel.unprivileged_userns_clone", off: "0", on: "1" },
+];
+
+/** Where `sysctlCommand` writes its settings, so they hold after a reboot. */
+export const SYSCTL_FILE = "/etc/sysctl.d/99-cypher-userns.conf";
+
+/** One line that turns on every switch that reads off here, for good; undefined when none does. */
+export function sysctlCommand(facts: HostFacts): string | undefined {
+  const lines = SWITCHES.filter((s) => facts[s.fact] === s.off).map((s) => `'${s.key}=${s.on}'`);
+  if (lines.length === 0) return undefined;
+  return `printf '%s\\n' ${lines.join(" ")} | sudo tee ${SYSCTL_FILE} >/dev/null && sudo sysctl -p ${SYSCTL_FILE}`;
+}
+
 /** Why `doctor` failed here, and the fix command when the reason has a scoped one. */
 export function sandboxProblem(error: string | undefined, facts: HostFacts, binary?: string): SandboxProblem {
   const said = (error ?? "").trim().replace(/\.$/, "") || "the OS sandbox does not work";
@@ -80,7 +107,8 @@ export function sandboxProblem(error: string | undefined, facts: HostFacts, bina
       : undefined;
   const reason = row?.reason ?? "other";
   const command = reason === "userns-apparmor" && binary ? apparmorCommand(binary) : undefined;
-  return { reason, why: WHY[reason](said), ...(command ? { command } : {}) };
+  const systemCommand = reason === "userns-disabled" ? sysctlCommand(facts) : undefined;
+  return { reason, why: WHY[reason](said), ...(command ? { command } : {}), ...(systemCommand ? { systemCommand } : {}) };
 }
 
 /** Reads the facts on this host; a missing file is an absent fact. */
@@ -145,6 +173,10 @@ export function apparmorCommand(binary: string): string | undefined {
 
 /** Above the command (the vector's `display.fixLead`, shared with Settings on the desktop and the phone). */
 export const FIX_LEAD = "Run this once in a terminal (it needs sudo). It lets only Cypher's Landstrip use user namespaces; the restriction stays on for everything else.";
+
+/** Above a system-wide command (`userns-disabled`; the vector's `display.fixLeadSystem`). */
+export const FIX_LEAD_SYSTEM =
+  "This changes a setting for the whole system: user namespaces go on for every program on this computer, not only Cypher's sandbox. If that is acceptable here, run this once in a terminal (it needs sudo).";
 
 /** What a chat says after the command: how to re-check. */
 export const RECHECK = "After it has run, use Check again in Settings → Permissions; chats started from then on are sandboxed.";

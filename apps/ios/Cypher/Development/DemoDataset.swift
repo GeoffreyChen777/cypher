@@ -13,6 +13,9 @@ final class DemoDataset {
     var spaces: [Space]
     var chats: [Chat]
     var sessions: [String: SessionRow]
+    /// `-demo-sandbox <reason>`: Settings → Permissions shows the sandbox
+    /// unavailable for that reason (DemoDataset+Providers.swift).
+    var demoSandboxProblem: PermissionSnapshot.SandboxProblem?
     /// Settings → Permissions in demo mode: on, with command rules of each kind.
     var demoPermissionSettings = PermissionSettings(raw: [
         "enabled": .bool(true),

@@ -146,7 +146,7 @@ final class TopicCardAbstractTests: XCTestCase {
     /// When the drawing says the rule's text needs a line too many, the
     /// rule is asked again on fewer columns — the text never comes from
     /// anywhere else — and a text that fits is taken as it is.
-    func testTheFitAsksTheRuleAgainOnFewerColumns() {
+    func testTheFitAsksTheRuleAgainOnFewerColumns() throws {
         // Fits as estimated: the rule's own answer, asked once.
         var asked = 0
         let first = topicFittedAbstract(seen, lines: 2, cols: 51) { _ in
@@ -168,8 +168,13 @@ final class TopicCardAbstractTests: XCTestCase {
         XCTAssertTrue(seen.hasPrefix(String(short.text.dropLast())))
         XCTAssertEqual(measured.first, firstSentence)
         XCTAssertEqual(Set(measured).count, measured.count, "only a text that changed is measured again")
+        // The rule's own text, on the widest columns whose text fits.
+        let landed = (1...51).reversed().first {
+            topicSummaryAbstract(seen, lines: 2, cols: $0).text.unicodeScalars.count <= 40
+        }
         XCTAssertEqual(
-            short.text, topicSummaryAbstract(seen, lines: 2, cols: 39).text, "the rule's own text, on 39 columns")
+            short.text, topicSummaryAbstract(seen, lines: 2, cols: try XCTUnwrap(landed)).text,
+            "the rule's own text, on the widest columns that fit")
         // English steps back a word at a time, never into one.
         let english =
             "We moved the permission rules, the topic close pass, the decision rows and the memory reclaim into one "

@@ -590,7 +590,9 @@ struct HomeView: View {
         }
     }
 
-    /// Launch rig: `-sheet encryption` opens Account › Encryption, `-sheet
+    /// Launch rig: `-sheet encryption` opens Account › Encryption,
+    /// `-sheet providers` and `-sheet permissions` Settings › Providers and
+    /// Settings › Permissions, `-sheet
     /// memory[:<store>]` opens Memory (the view takes
     /// the store itself), `-sheet bot-new` a new workspace's settings and
     /// `-sheet bot-settings:<botId>` a workspace's. (`-sheet bot-settings`
@@ -603,6 +605,12 @@ struct HomeView: View {
         } else if spec == "encryption" {
             model.launchSheet = nil
             showEncryption = true
+        } else if spec == "providers" {
+            model.launchSheet = nil
+            showProviders = true
+        } else if spec == "permissions" {
+            model.launchSheet = nil
+            showPermissions = true
         } else if spec.hasPrefix("memory:") {
             showMemory = true
         } else if spec == "bot-new" {

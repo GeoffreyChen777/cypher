@@ -625,10 +625,13 @@ struct PermissionCardSections: View {
         _ spans: [PermissionCardModel.Span], size: CGFloat, weight: Font.Weight, code: Bool = false,
         muted: Bool = false
     ) -> some View {
-        InlineCodeText.text(
-            PermissionCardModel.pieces(spans, size: size, code: code, muted: muted) { sans($0, weight) }
-        )
-        .textRenderer(InlineCodeRenderer(color: Theme.inlineCodeWash))
+        let pieces = PermissionCardModel.pieces(spans, size: size, code: code, muted: muted) { sans($0, weight) }
+        return InlineCodeText.text(pieces)
+            .textRenderer(InlineCodeRenderer(color: Theme.inlineCodeWash))
+            // Text that starts with code is set in by the box's padding, so
+            // the box starts at the value column's edge (desktop
+            // `CodeWashes::lead_inset`).
+            .padding(.leading, InlineCodeText.leadingInset(pieces))
     }
 }
 

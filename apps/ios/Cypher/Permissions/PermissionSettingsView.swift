@@ -124,8 +124,8 @@ struct PermissionSettingsView: View {
     @ViewBuilder
     private func sandboxFixSection(_ status: PermissionSnapshot.Status) -> some View {
         Section {
-            if let command = status.problem?.command {
-                Text(SandboxFixText.fixLead)
+            if let (lead, command) = status.problem?.fix {
+                Text(lead)
                     .font(Theme.sans(12))
                     .foregroundStyle(Theme.textMuted)
                 Text(command)
@@ -138,7 +138,7 @@ struct PermissionSettingsView: View {
             Button(SandboxFixText.recheck) { Task { await load() } }
                 .accessibilityIdentifier("permissions-sandbox-recheck")
         } footer: {
-            if status.problem?.command != nil {
+            if status.problem?.fix != nil {
                 Text(SandboxFixText.recheckNote)
             }
         }

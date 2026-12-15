@@ -136,6 +136,15 @@ extension WorkspaceStore {
                 timeoutSeconds: probe ? 30 : 10)
     }
 
+    /// The host's Pi providers (`ListPiProviders`), read only: the phone
+    /// never connects or signs a provider in.
+    func piProviders(deviceId: String) async throws -> [PiProviderRow] {
+        guard deviceOnline(deviceId) else { throw RelayError.hostOffline }
+        let reply: PiProvidersReply = try await relayClient(for: deviceId)
+            .call(method: "ListPiProviders", params: [:], timeoutSeconds: 20)
+        return reply.providers
+    }
+
     /// Raw RPC also used by the isolated mock E2E rig. Production UI calls
     /// listPiModels, which applies the installed/enabled Pi gate first.
     func listModels(deviceId: String, harness: String) async throws -> [ModelInfo] {

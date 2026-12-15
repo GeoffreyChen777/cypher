@@ -531,13 +531,14 @@ struct ToolChipRow: View {
         // header cuts at this width is (a phone's header holds far fewer
         // chars than the desktop's).
         let opensOntoKeptInput = tool.call.opensOntoKeptInput(headerWhole: headerWhole)
+        let opensOntoTypedText = tool.call.opensOntoTypedText(headerWhole: headerWhole)
         return VStack(alignment: .leading, spacing: 0) {
             if script != nil {
                 Button(action: toggle) { header(expandable: true) }
                     .buttonStyle(PressWashButtonStyle(cornerRadius: Self.radius))
                     .accessibilityHint(open ? "Hides the script" : "Shows the script")
                     .accessibilityIdentifier("script-chip")
-            } else if opensOntoKeptInput {
+            } else if opensOntoKeptInput || opensOntoTypedText {
                 Button(action: toggle) { header(expandable: true) }
                     .buttonStyle(PressWashButtonStyle(cornerRadius: Self.radius))
                     .accessibilityHint(open ? "Hides the details" : "Shows the details")
@@ -560,6 +561,9 @@ struct ToolChipRow: View {
             } else if open, opensOntoKeptInput {
                 Rectangle().fill(whiteAlpha(0.05)).frame(height: 1)
                 KeptInputBody(lines: tool.call.shownLines(headerWhole: headerWhole))
+            } else if open, opensOntoTypedText, let text = tool.call.typedText {
+                Rectangle().fill(whiteAlpha(0.05)).frame(height: 1)
+                TypedInputBody(text: text)
             }
         }
         .background(whiteAlpha(0.03))
@@ -675,6 +679,37 @@ struct KeptInputBody: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .accessibilityIdentifier("tool-kept-input")
+    }
+}
+
+/// A typed call's expanded text (`RenderToolCall.typedText`): the command,
+/// path, pattern or plan it ran, in the tool bodies' code face (desktop
+/// `ToolDetail::Output`), at most `maxLines` lines with how many more.
+struct TypedInputBody: View {
+    let text: String
+    /// rows/tools.rs `OUTPUT_DETAIL_MAX_LINES`.
+    static let maxLines = 24
+
+    var body: some View {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+            .drop(while: { $0.trimmingCharacters(in: .whitespaces).isEmpty })
+        let shown = lines.prefix(Self.maxLines).joined(separator: "\n")
+        VStack(alignment: .leading, spacing: 4) {
+            Text(shown.trimmingCharacters(in: .newlines))
+                .font(Theme.mono(11.5))
+                .foregroundStyle(Theme.text.opacity(0.85))
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            if lines.count > Self.maxLines {
+                Text("… \(lines.count - Self.maxLines) more lines")
+                    .font(Theme.sans(11))
+                    .foregroundStyle(Theme.textFaint)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .accessibilityIdentifier("tool-typed-input")
     }
 }
 
