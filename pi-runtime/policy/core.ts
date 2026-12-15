@@ -52,8 +52,8 @@ import { GRANT_ENTRY, GrantStore, newGrant, REVOKE_ENTRY, ROOT_ENTRY, SEED_ENV, 
 import type { Grant, GrantScope } from "./grants.ts";
 import { listWords } from "./lexicon.ts";
 import { checkDataConsent, checkExplicit, CONDITION_WORDS, consentText, describeAttribute, describeTarget, KEEP_WORDS, lineTargets, mentions, ownSpeech, ownText, QUESTION, repoName, scanConsents, scanDataConsent, targetOf } from "./explicit.ts";
-import { permissionCard, toolCardRow, toolTargets, urlHosts } from "./card.ts";
-import { isScratchFolder } from "./scratch.ts";
+import { capped, permissionCard, toolCardRow, toolTargets, urlHosts } from "./card.ts";
+import { isMemoryPassFolder, isScratchFolder, isWorkspaceBotFolder } from "./scratch.ts";
 import type { CardFacts, CardTarget, PermissionCard } from "./card.ts";
 import type { ExplicitClaim, ExplicitFacts, ExplicitResult, LineTargets, OwnerWords, Target, TargetFacts } from "./explicit.ts";
 import { answeredByConsent, conversationContext, judgePrompt, JUDGE_SYSTEM_PROMPT, parseVerdict } from "./judge.ts";
@@ -216,6 +216,25 @@ const ALWAYS_IN = "Always in ";
 
 /** What "Always in …" names when the project is a quick chat's scratch folder (scratch.ts): the chat, not its id. */
 export const THIS_CHAT = "this chat";
+
+/** Fallback label for "Always in …" when the project is a workspace bot folder without a display name. */
+export const THIS_WORKSPACE = "this workspace";
+
+/** Cap on a workspace display name on permission options/cards (`BOT_NAME_MAX_CHARS`). */
+const WORKSPACE_NAME_MAX = 40;
+
+/**
+ * Clean a workspace display name (`CYPHER_BOT_NAME`) for a permission button ("Always in <name>"):
+ * strip control characters, collapse whitespace onto a single line, trim, and cap length.
+ */
+export function sanitizeWorkspaceName(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const clean = raw
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return clean ? capped(clean, WORKSPACE_NAME_MAX) : undefined;
+}
 
 /** Dangerous work: until the user's next message. */
 const TASK = "Allow for this task";
@@ -670,6 +689,10 @@ export interface PermissionsInit {
   taskId?: string;
   /** The chat's live level file (level.ts); by default the one the engine writes for `chatId`. */
   levelFile?: string;
+  /** The workspace bot id (`CYPHER_BOT_ID`), when this run belongs to one. */
+  botId?: string;
+  /** The workspace's display name (`CYPHER_BOT_NAME`), when this run belongs to one. */
+  botName?: string;
   /** A read-only subagent's access (config.ts `ACCESS_CAPS`); by default `CYPHER_SUBAGENT_ACCESS`, as the engine passes it. */
   access?: AccessName;
   /**
@@ -789,6 +812,10 @@ export class Permissions {
   /** A command prefix from the settings runs before every command (it may export variables). */
   shellPrefix = false;
   private readonly levelEnv: string | undefined;
+  /** The workspace bot id (`CYPHER_BOT_ID`), when set by the engine. */
+  private readonly botId: string | undefined;
+  /** Sanitized workspace display name (`CYPHER_BOT_NAME`), when set by the engine. */
+  private readonly botName: string | undefined;
   /** A read-only subagent's access: every level tightened, the level capped (config.ts `ACCESS_CAPS`). */
   readonly access: AccessName | undefined;
   /**
@@ -846,6 +873,8 @@ export class Permissions {
     this.chatId = init.chatId;
     this.home = init.home ?? homedir();
     this.levelEnv = init.levelEnv;
+    this.botId = ("botId" in init ? init.botId : process.env.CYPHER_BOT_ID) || undefined;
+    this.botName = sanitizeWorkspaceName("botName" in init ? init.botName : process.env.CYPHER_BOT_NAME);
     this.access = init.access ?? accessName(process.env[ACCESS_ENV]);
     this.levelPath = init.levelFile ?? levelFile(init.agentDir, init.chatId);
     this.ownerWords = init.ownerWords;
@@ -1104,17 +1133,34 @@ export class Permissions {
   }
 
   /**
-   * What "Always in …" names: the project's folder, or "this chat" when the project is a quick chat's
-   * scratch folder (`…/cypher-scratch/<chat id>`, scratch.ts), whose own name is only the chat's id. The
-   * rule it keeps is the same either way: scope `project`, kept for that folder.
+   * What "Always in …" names: the project's folder, "this chat" when the project is a quick chat's
+   * scratch folder (`…/cypher-scratch/<chat id>`, scratch.ts) or a memory-pass folder, or the
+   * workspace's display name (`CYPHER_BOT_NAME`, falling back to "this workspace") when the project
+   * is a workspace bot's internal folder (`…/bots/<bot id>`). The rule it keeps is unchanged either
+   * way: scope `project`, keyed by the canonical folder path.
    */
   get projectName(): string {
-    return this.projectIsChat ? THIS_CHAT : basename(this.project) || this.project;
+    if (this.projectIsChat) return THIS_CHAT;
+    if (this.projectIsWorkspace) return this.botName ?? THIS_WORKSPACE;
+    if (isMemoryPassFolder(this.project)) return THIS_CHAT;
+    return basename(this.project) || this.project;
   }
 
   /** Whether the project is a quick chat's scratch folder (scratch.ts): the card names it "this chat". */
   get projectIsChat(): boolean {
     return isScratchFolder(this.project);
+  }
+
+  /**
+   * Whether the project is a workspace bot's internal folder: detected via `ownFolders` under the
+   * running instance's data root, with fallbacks when `agentDir` is absent/custom (`CYPHER_BOT_ID`
+   * matching `…/bots/<id>`, or the general store bot-folder shape in scratch.ts).
+   */
+  get projectIsWorkspace(): boolean {
+    if (this.projectIsChat) return false;
+    if (this.agentDir && ownFolders([this.project], this.agentDir).length > 0) return true;
+    if (this.botId && basename(this.project) === this.botId && basename(dirname(this.project)) === "bots") return true;
+    return isWorkspaceBotFolder(this.project);
   }
 
   /**
@@ -1725,7 +1771,8 @@ export class Permissions {
         facts.owner = this.ownerCardFacts({ targets: request.classifications.map((item) => targetOf({ kind: "path", name: item.path } as never, action, undefined)) }, ctx);
         facts.lasting = this.keptOption(at.options, targets.map((target) => target.value));
       }
-      if (this.projectIsChat) facts.projectIsChat = true;
+      if (this.projectIsChat || isMemoryPassFolder(this.project)) facts.projectIsChat = true;
+      else if (this.projectIsWorkspace) facts.projectIsWorkspace = true;
       return cardOf(facts);
     } catch {
       return undefined;
@@ -1804,7 +1851,8 @@ export class Permissions {
       const grades = known.length ? gradesOf(known, read?.attributes ?? []).map((grade) => grade.action) : [];
       if (grades.length) facts.grades = grades;
       facts.owner = this.ownerCardFacts(read, ctx);
-      if (this.projectIsChat) facts.projectIsChat = true;
+      if (this.projectIsChat || isMemoryPassFolder(this.project)) facts.projectIsChat = true;
+      else if (this.projectIsWorkspace) facts.projectIsWorkspace = true;
       return cardOf(facts);
     } catch {
       return undefined;

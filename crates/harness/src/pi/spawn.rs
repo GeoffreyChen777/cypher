@@ -58,6 +58,9 @@ const ENV_PACKAGE_DIR: &str = "PI_PACKAGE_DIR";
 /// Set only in agent-bot runs; the bot tools extension registers its tools
 /// only when it sees this.
 const ENV_CYPHER_BOT_ID: &str = "CYPHER_BOT_ID";
+/// The workspace's display name in agent-bot runs; read by the permission
+/// policy so options and cards name the workspace instead of its folder UUID.
+const ENV_CYPHER_BOT_NAME: &str = "CYPHER_BOT_NAME";
 /// A bot run's workspace roots (a JSON array of absolute paths): the bot
 /// tools extension records them as the permission extension's extra roots
 /// for this chat before that extension loads them, and removes stale ones.
@@ -170,7 +173,7 @@ pub(crate) fn run_tools(host: &RunHostContext) -> Option<Vec<String>> {
 }
 
 /// Every env var a [`RunProfile`] sets; each spawn clears them all first.
-const PROFILE_ENV: [&str; 10] = [
+const PROFILE_ENV: [&str; 11] = [
     ENV_ACCESS,
     ENV_CYPHER_MEMORY,
     ENV_PERMISSION_SEED,
@@ -180,6 +183,7 @@ const PROFILE_ENV: [&str; 10] = [
     ENV_AGENT,
     ENV_CHILD_INDEX,
     ENV_CYPHER_BOT_ID,
+    ENV_CYPHER_BOT_NAME,
     ENV_CYPHER_BOT_WORKSPACE_ROOTS,
 ];
 
@@ -261,6 +265,14 @@ fn profile_launch(
             args.push("-e".into());
             args.push(support.join(support::BOT_TOOLS).display().to_string());
             env.push((ENV_CYPHER_BOT_ID, bot.bot_id.clone()));
+            if let Some(name) = bot
+                .bot_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                env.push((ENV_CYPHER_BOT_NAME, name.to_string()));
+            }
             // Always set, even empty: the extension then drops roots an
             // earlier run of this chat recorded.
             env.push((
@@ -306,15 +318,21 @@ fn inject_engine_client(cmd: &mut Command, support: &Path) {
     );
 }
 
-/// The run profile's env (bot id and roots, memory switch, child role) and
-/// the engine client module, on another runtime's process: the Claude
+/// Clear every [`RunProfile`] env var on `cmd`, so no child (including
+/// discovery/probe processes) inherits another role's variables.
+pub(crate) fn clear_profile_env(cmd: &mut Command) {
+    for key in PROFILE_ENV {
+        cmd.env_remove(key);
+    }
+}
+
+/// The run profile's env (bot id, name and roots, memory switch, child role)
+/// and the engine client module, on another runtime's process: the Claude
 /// driver loads the same app-shipped bot/memory tool files Pi does, and
 /// they key on the same variables. Cleared first, as for Pi. `support` is
 /// the checked support folder ([`support_dir`]).
 pub(crate) fn apply_profile_env(cmd: &mut Command, host: &RunHostContext, support: &Path) {
-    for key in PROFILE_ENV {
-        cmd.env_remove(key);
-    }
+    clear_profile_env(cmd);
     for (key, value) in profile_launch(host, None, support).env {
         cmd.env(key, value);
     }

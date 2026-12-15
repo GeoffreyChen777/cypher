@@ -495,7 +495,7 @@ mod tests {
             );
             drawn += 1;
         }
-        assert_eq!(drawn, 15, "every card row");
+        assert_eq!(drawn, 17, "every card row");
     }
 
     #[test]
@@ -842,6 +842,12 @@ mod tests {
             shortcut_keys(&quick),
             [Some("y"), Some("o"), Some("n"), Some("s")],
             "a Quick chat's project reads \"this chat\": still the project's set"
+        );
+        let workspace = labels(&["Always in this workspace", "Once", "Deny", "Deny and stop"]);
+        assert_eq!(
+            shortcut_keys(&workspace),
+            [Some("y"), Some("o"), Some("n"), Some("s")],
+            "a workspace chat's fallback option keeps the project's set"
         );
         let dangerous = labels(&["Allow for this task", "Deny", "Deny and stop"]);
         assert_eq!(shortcut_keys(&dangerous), [Some("y"), Some("n"), Some("s")]);

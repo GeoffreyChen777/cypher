@@ -213,6 +213,10 @@ impl RunProfile {
 #[derive(Debug, Clone)]
 pub struct BotRunEnv {
     pub bot_id: String,
+    /// The workspace's display name (trimmed, non-empty), passed to the
+    /// runtime as `CYPHER_BOT_NAME` so permission cards name the workspace
+    /// instead of its internal folder UUID.
+    pub bot_name: Option<String>,
     pub origin: BotOrigin,
     /// The run's whole tool allowlist (`--tools`), derived from the origin.
     pub tools: Vec<String>,

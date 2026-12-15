@@ -1278,6 +1278,7 @@ impl PermissionsPage {
                 )
                 .into_any_element();
         }
+        let bots = self.state.read(cx).bots.clone();
         for (index, rule) in settings.commands.iter().enumerate() {
             let pattern = command_pattern_text(&rule.pattern);
             let title = rule.label.clone().unwrap_or_else(|| pattern.clone());
@@ -1288,7 +1289,7 @@ impl PermissionsPage {
             };
             let mut notes = String::new();
             if let Some(project) = &rule.project {
-                notes.push_str(&format!(" · in {}", project_place(project)));
+                notes.push_str(&format!(" · in {}", project_place(project, &bots)));
             }
             if !rule.env.is_empty() {
                 notes.push_str(&format!(" · with {}", rule.env.join(", ")));
@@ -1372,6 +1373,7 @@ impl PermissionsPage {
                 )
                 .into_any_element();
         }
+        let bots = self.state.read(cx).bots.clone();
         for (index, rule) in settings.rules.iter().enumerate() {
             let (title, detail) = match (
                 rule.path.strip_prefix("tool:"),
@@ -1389,7 +1391,7 @@ impl PermissionsPage {
                 ),
             };
             let detail = match &rule.project {
-                Some(project) => format!("{detail} · in {}", project_place(project)),
+                Some(project) => format!("{detail} · in {}", project_place(project, &bots)),
                 None => detail,
             };
             let target = rule.clone();
@@ -1539,12 +1541,27 @@ impl Render for PermissionsPage {
 }
 
 /// Where a rule kept for a project applies, as its row names it: the
-/// project folder's name, or "a Quick chat" for a quick chat's scratch
-/// folder, whose own name is only the chat's id (the policy's option read
-/// "Always in this chat"; protocol/vectors/scratch-folder-v1.json).
-fn project_place(project: &str) -> String {
+/// project folder's name, "a Quick chat" for a quick chat's scratch folder,
+/// the workspace's display name (or "a workspace" when unknown/deleted) for a
+/// workspace bot's internal folder, or "a memory pass" for a memory-pass
+/// folder — never a raw internal UUID.
+fn project_place(project: &str, bots: &[cypher_proto::Bot]) -> String {
     if cypher_proto::scratch::scratch_chat_id(project).is_some() {
         return "a Quick chat".into();
+    }
+    if let Some(bot_id) = cypher_proto::scratch::workspace_bot_id(project) {
+        if let Some(name) = bots
+            .iter()
+            .find(|bot| bot.id == bot_id)
+            .map(|bot| bot.name.trim())
+            .filter(|name| !name.is_empty())
+        {
+            return name.to_owned();
+        }
+        return "a workspace".into();
+    }
+    if cypher_proto::scratch::memory_store_id(project).is_some() {
+        return "a memory pass".into();
     }
     project
         .rsplit('/')
@@ -1652,15 +1669,62 @@ mod tests {
 
     #[test]
     fn a_rule_kept_in_a_quick_chat_names_the_chat_not_its_id() {
+        let bot = cypher_proto::Bot {
+            id: "29050547-3f26-4126-bb5d-d1b1d13fbb4d".into(),
+            name: "  cypher  ".into(),
+            icon: None,
+            color: None,
+            host_device_id: "dev".into(),
+            chat_id: "chat-1".into(),
+            instructions: None,
+            scope: Default::default(),
+            capabilities: Default::default(),
+            paused: false,
+            created_at: chrono::DateTime::from_timestamp_millis(0).unwrap(),
+            plans: Default::default(),
+            session_choice: Default::default(),
+            topics: Default::default(),
+        };
+        let bots = [bot];
         assert_eq!(
             project_place(
-                "/private/var/folders/x1/T/cypher-scratch/493bfeab-0d04-43d1-b6b0-3eb7dae1cac0"
+                "/private/var/folders/x1/T/cypher-scratch/493bfeab-0d04-43d1-b6b0-3eb7dae1cac0",
+                &bots,
             ),
             "a Quick chat"
         );
-        assert_eq!(project_place("/Users/me/src/cypher/"), "cypher");
         assert_eq!(
-            project_place("/Users/me/src/493bfeab-0d04-43d1-b6b0-3eb7dae1cac0"),
+            project_place(
+                "/Users/me/.cypher/orgs/org-1/user-1/bots/29050547-3f26-4126-bb5d-d1b1d13fbb4d",
+                &bots,
+            ),
+            "cypher"
+        );
+        assert_eq!(
+            project_place(
+                "/Users/me/.cypher/profiles/local/bots/29050547-3f26-4126-bb5d-d1b1d13fbb4d/",
+                &bots,
+            ),
+            "cypher"
+        );
+        assert_eq!(
+            project_place(
+                "/Users/me/.cypher/orgs/org-1/user-1/bots/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                &bots,
+            ),
+            "a workspace",
+            "deleted or unknown workspace falls back cleanly instead of showing a UUID"
+        );
+        assert_eq!(
+            project_place(
+                "/Users/me/.cypher/orgs/org-1/user-1/memory/mem-w-29050547-3f26-4126-bb5d-d1b1d13fbb4d",
+                &bots,
+            ),
+            "a memory pass"
+        );
+        assert_eq!(project_place("/Users/me/src/cypher/", &bots), "cypher");
+        assert_eq!(
+            project_place("/Users/me/src/493bfeab-0d04-43d1-b6b0-3eb7dae1cac0", &bots),
             "493bfeab-0d04-43d1-b6b0-3eb7dae1cac0",
             "an ordinary folder keeps its name"
         );

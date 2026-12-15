@@ -565,3 +565,165 @@ test("card-3: in a Quick chat's scratch folder the kept option reads \"Always in
   await other.requestEscalation("git commit -m wip", { label: "Commit" }, asked2);
   assert.deepEqual(asked2.asked[0].options, [`Always in ${id}`, "Once", "Deny", "Deny and stop"]);
 });
+
+test("workspace bot folder: option and card name the workspace (or \"this workspace\"), never the bot UUID", async () => {
+  const { workspaceBotId, isWorkspaceBotFolder, memoryPassStoreId, isMemoryPassFolder } = await import("../policy/scratch.ts");
+  const { sanitizeWorkspaceName } = await import("../policy/core.ts");
+  const { decideCommand } = await import("../policy/decide.ts");
+  const { chatPermissions } = await import("../claude-driver/claude-host.ts");
+
+  const botUuid = "29050547-3f26-4126-bb5d-d1b1d13fbb4d";
+
+  // Pure folder-shape checks: orgs + profiles bot folders and memory-pass folders.
+  assert.equal(workspaceBotId(`~/.cypher/orgs/org-1/user-1/bots/${botUuid}`), botUuid);
+  assert.equal(workspaceBotId(`/Users/me/.cypher/profiles/local/bots/${botUuid}/`), botUuid);
+  assert.equal(isWorkspaceBotFolder(`/tmp/dev/orgs/o/u/bots/${botUuid}`), true);
+  for (const bad of [
+    `/Users/me/projects/${botUuid}`,
+    `/orgs/o/u/bots/${botUuid}`,
+    `/profiles/local/bots/${botUuid}`,
+    `orgs/o/u/bots/${botUuid}`,
+    `/Users/me/.cypher/orgs/o/u/bots/${botUuid}/sub`,
+    `/Users/me/.cypher/orgs/../u/bots/${botUuid}`,
+  ]) {
+    assert.equal(workspaceBotId(bad), undefined, bad);
+  }
+  assert.equal(memoryPassStoreId(`~/.cypher/orgs/o/u/memory/mem-w-${botUuid}`), `mem-w-${botUuid}`);
+  assert.equal(isMemoryPassFolder("/tmp/data/profiles/local/memory/mem-u-abcdef"), true);
+  assert.equal(memoryPassStoreId("/Users/me/src/profiles/local/memory/notes"), undefined);
+
+  // Name sanitization: trim, collapse multiline/control chars, cap at 40 chars, empty -> undefined.
+  assert.equal(sanitizeWorkspaceName("  cypher  "), "cypher");
+  assert.equal(sanitizeWorkspaceName("Alpha\n\t  Beta\x07"), "Alpha Beta");
+  assert.equal(sanitizeWorkspaceName("   \n\t  "), undefined);
+  assert.equal(sanitizeWorkspaceName("a".repeat(60)), `${"a".repeat(39)}…`);
+
+  // Real instance layout: <data>/pi-runtime/agent beside <data>/orgs/<org>/<user>/bots/<botUuid>.
+  const data = mkdtempSync(join(scratch, "data-"));
+  const instanceAgent = join(data, "pi-runtime", "agent");
+  const orgBot = join(data, "orgs", "org-1", "user-1", "bots", botUuid);
+  const localBot = join(data, "profiles", "local", "bots", botUuid);
+  const customBot = join(scratch, "custom-store", "bots", botUuid);
+  const memPass = join(data, "orgs", "org-1", "user-1", "memory", `mem-w-${botUuid}`);
+  const plainProject = join(scratch, "projects", botUuid);
+  for (const dir of [instanceAgent, orgBot, localBot, customBot, memPass, plainProject]) mkdirSync(dir, { recursive: true });
+
+  const makePerms = (cwd, opts = {}) => {
+    const permissions = new Permissions({
+      agentDir: opts.agentDir ?? mkdtempSync(join(scratch, "agent-")),
+      chatId: "chat-ws",
+      cwd,
+      home,
+      landstrip: { available: true, binary: "/nonexistent/landstrip" },
+      scratch: [],
+      ...opts,
+    });
+    permissions.appendEntry = () => {};
+    return permissions;
+  };
+  const flat = (segments) => segments.map((segment) => (segment.code ? `\`${segment.text}\`` : segment.text)).join("");
+  const parseCard = (title) => JSON.parse(title.split("\n").at(-1).replace(/^cypher-permission: /, "")).card;
+
+  // 1. Named workspace (CYPHER_BOT_NAME = "cypher") in orgs bot folder.
+  const named = makePerms(orgBot, { agentDir: instanceAgent, botId: botUuid, botName: "cypher" });
+  assert.equal(named.projectIsWorkspace, true);
+  assert.equal(named.projectIsChat, false);
+  assert.equal(named.projectName, "cypher");
+
+  const askedNamed = { ...ctx({ choice: "Always in cypher" }), cwd: orgBot };
+  assert.deepEqual(await named.requestEscalation("npm install", { label: "Install deps" }, askedNamed), { ok: true, scope: "project", by: "user" });
+  assert.deepEqual(askedNamed.asked[0].options, ["Always in cypher", "Once", "Deny", "Deny and stop"]);
+  const namedCard = parseCard(askedNamed.asked[0].title);
+  assert.deepEqual(namedCard.lasting, { option: "Always in cypher", scope: "project", patterns: ["npm install …"] });
+  assert.equal(flat(namedCard.text.en.relation[1]), "Target: `npm install` in this workspace's folder");
+  assert.equal(flat(namedCard.text.zh.relation[1]), "对象：`npm install`，位于本工作区的文件夹");
+  assert.equal(flat(namedCard.text.en.more.at(-1)), "Lasting approval: “Always in cypher” allows `npm install …` in this workspace");
+  assert.equal(flat(namedCard.text.zh.more.at(-1)), "持续授权：选择“Always in cypher”将在本工作区内允许 `npm install …`");
+  // No UUID anywhere above the fold or in the lasting row (only in Details -> Working directory).
+  const aboveFold = JSON.stringify({
+    title: namedCard.text.en.title,
+    relation: namedCard.text.en.relation,
+    why: namedCard.text.en.why,
+    lastingEn: namedCard.text.en.more.at(-1),
+    lastingZh: namedCard.text.zh.more.at(-1),
+    zhRelation: namedCard.text.zh.relation,
+  });
+  assert.ok(!aboveFold.includes(botUuid.slice(0, 8)), "bot UUID never appears outside Working directory");
+  // Rule is persisted keyed by the canonical bot folder path and matches subsequent calls.
+  assert.equal(named.checkCommand("npm install", orgBot).kind, "outside");
+  assert.equal(named.config.commands.at(-1)?.project, named.project);
+
+  // 2. Command that `cd`s into a real checkout from a workspace bot folder shows that checkout's folder name,
+  // not "in this workspace's folder".
+  const realRepo = join(scratch, "my-app");
+  mkdirSync(realRepo, { recursive: true });
+  const askedCd = { ...ctx({ choice: "Deny" }), cwd: orgBot };
+  await named.requestEscalation(`cd ${realRepo} && yarn install`, { label: "Install in my-app" }, askedCd);
+  const cdCard = parseCard(askedCd.asked[0].title);
+  assert.equal(flat(cdCard.text.en.relation[1]), "Target: `yarn install` in my-app/");
+  assert.equal(flat(cdCard.text.zh.relation[1]), "对象：`yarn install`，位于 my-app/");
+
+  // 3. File access card (`authorize` for external write) in a workspace bot folder: zero UUID anywhere in card JSON.
+  const outsideFile = join(home, "external-note.txt");
+  const askedAccess = { ...ctx({ choice: "Deny" }), cwd: orgBot };
+  await named.authorize([{ capability: "write", path: outsideFile }], { tool: "write", justification: "Save note" }, askedAccess);
+  assert.deepEqual(askedAccess.asked[0].options, ["Always in cypher", "Once", "Deny", "Deny and stop"]);
+  const accessCard = parseCard(askedAccess.asked[0].title);
+  assert.equal(flat(accessCard.text.en.more.at(-1)), "Lasting approval: “Always in cypher” allows `~/external-note.txt` in this workspace");
+  assert.equal(flat(accessCard.text.zh.more.at(-1)), "持续授权：选择“Always in cypher”将在本工作区内允许 `~/external-note.txt`");
+  assert.ok(!JSON.stringify(accessCard).includes(botUuid.slice(0, 8)), "file access card carries zero bot UUID");
+
+  // 4. Unnamed fallback (older engine / deleted bot / blank name) in profiles/local/bots/<uuid> with detached agentDir.
+  const unnamed = makePerms(localBot, { botId: undefined, botName: undefined });
+  assert.equal(unnamed.projectIsWorkspace, true);
+  assert.equal(unnamed.projectName, "this workspace");
+  const askedFallback = { ...ctx({ choice: "Always in this workspace" }), cwd: localBot };
+  const decided = await decideCommand(unnamed, "cargo build", localBot, { label: "Build project" }, [], () => askedFallback);
+  assert.equal(decided.ok, true);
+  assert.equal(decided.outside?.note, "approved always in this workspace");
+  assert.deepEqual(askedFallback.asked[0].options, ["Always in this workspace", "Once", "Deny", "Deny and stop"]);
+  const fallbackCard = parseCard(askedFallback.asked[0].title);
+  assert.equal(flat(fallbackCard.text.en.relation[1]), "Target: `cargo build` in this workspace's folder");
+  assert.equal(flat(fallbackCard.text.zh.relation[1]), "对象：`cargo build`，位于本工作区的文件夹");
+  assert.equal(flat(fallbackCard.text.en.more.at(-1)), "Lasting approval: “Always in this workspace” allows `cargo build …` in this workspace");
+  assert.equal(flat(fallbackCard.text.zh.more.at(-1)), "持续授权：选择“Always in this workspace”将在本工作区内允许 `cargo build …`");
+
+  // 5. Custom folder layout detected via CYPHER_BOT_ID fallback even without orgs/profiles shape or matching agentDir.
+  const byId = makePerms(customBot, { botId: botUuid, botName: "Ops" });
+  assert.equal(byId.projectIsWorkspace, true);
+  assert.equal(byId.projectName, "Ops");
+
+  // 6. Non-bot project folder ignores CYPHER_BOT_NAME and keeps its basename.
+  const ordinary = makePerms(plainProject, { botId: botUuid, botName: "cypher" });
+  assert.equal(ordinary.projectIsWorkspace, false);
+  assert.equal(ordinary.projectName, botUuid);
+
+  // 7. Memory pass folder never leaks `mem-…`.
+  const mem = makePerms(memPass, { agentDir: instanceAgent, botId: undefined, botName: undefined });
+  assert.equal(mem.projectIsWorkspace, false);
+  assert.equal(mem.projectName, "this chat");
+
+  // 8. Env inheritance across all three runtimes: Pi (`new Permissions`), Claude & Antigravity (`chatPermissions`).
+  const prevId = process.env.CYPHER_BOT_ID;
+  const prevName = process.env.CYPHER_BOT_NAME;
+  try {
+    process.env.CYPHER_BOT_ID = botUuid;
+    process.env.CYPHER_BOT_NAME = "cypher";
+    const piPerms = new Permissions({ agentDir: instanceAgent, cwd: orgBot, home, landstrip: { available: true, binary: "/nonexistent/landstrip" }, scratch: [] });
+    const driverPerms = chatPermissions({ agentDir: instanceAgent, cwd: orgBot, enabled: true });
+    assert.equal(piPerms.projectName, "cypher");
+    assert.equal(piPerms.projectIsWorkspace, true);
+    assert.equal(driverPerms.projectName, "cypher");
+    assert.equal(driverPerms.projectIsWorkspace, true);
+
+    delete process.env.CYPHER_BOT_NAME;
+    const fallbackDriver = chatPermissions({ agentDir: instanceAgent, cwd: orgBot, enabled: true });
+    assert.equal(fallbackDriver.projectName, "this workspace");
+    assert.equal(fallbackDriver.projectIsWorkspace, true);
+  } finally {
+    if (prevId === undefined) delete process.env.CYPHER_BOT_ID;
+    else process.env.CYPHER_BOT_ID = prevId;
+    if (prevName === undefined) delete process.env.CYPHER_BOT_NAME;
+    else process.env.CYPHER_BOT_NAME = prevName;
+  }
+});

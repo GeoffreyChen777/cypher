@@ -84,8 +84,14 @@ pub fn bot_env(workspace: &WorkspaceHost, chat: &Chat) -> Option<BotRunEnv> {
             }
         }
     }
+    let bot_name = bot
+        .as_ref()
+        .map(|bot| bot.name.trim())
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
     Some(BotRunEnv {
         bot_id: marker.bot_id.clone(),
+        bot_name,
         origin: marker.origin,
         tools,
         system_prompt,
@@ -587,5 +593,43 @@ mod tests {
         for prompt in ["/goal x", "/compact", "/scripts on"] {
             refuse_widening_command(&session, prompt).expect("a routine session runs it");
         }
+    }
+
+    #[tokio::test]
+    async fn bot_env_populates_trimmed_bot_name_and_omits_blank_or_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = WorkspaceHost::open(
+            std::sync::Arc::new(cypher_sync::DocsStore::open(dir.path()).unwrap()),
+            crate::host::workspace_host::WorkspaceHostConfig {
+                device_id: "dev".into(),
+                device_name: "Local".into(),
+                platform: "linux".into(),
+                org_id: "org".into(),
+                user_id: "user".into(),
+                edge: None,
+                allow_device_rejoin: false,
+            },
+        )
+        .unwrap();
+        let mut named = bot_row();
+        named.id = "b-named".into();
+        named.name = "  cypher  ".into();
+        let mut blank = bot_row();
+        blank.id = "b-blank".into();
+        blank.name = "   ".into();
+        ws.batch(|doc| -> Result<(), cypher_doc::DocError> {
+            doc.upsert_bot(&named)?;
+            doc.upsert_bot(&blank)
+        })
+        .unwrap();
+
+        let env = bot_env(&ws, &chat(Some(BotChat::owner("b-named")))).unwrap();
+        assert_eq!(env.bot_name.as_deref(), Some("cypher"));
+
+        let env = bot_env(&ws, &chat(Some(BotChat::owner("b-blank")))).unwrap();
+        assert_eq!(env.bot_name, None);
+
+        let env = bot_env(&ws, &chat(Some(BotChat::owner("b-deleted")))).unwrap();
+        assert_eq!(env.bot_name, None);
     }
 }

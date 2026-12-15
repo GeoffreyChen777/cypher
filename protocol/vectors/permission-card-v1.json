@@ -5472,6 +5472,707 @@
       }
     },
     {
+      "name": "workspace chat escalate: npm install in a named workspace bot folder, kept as \"Always in cypher\"",
+      "source": {
+        "audit": "none (constructed)",
+        "line": 0,
+        "time": "2026-12-15T00:00:00.000Z",
+        "note": "Observed live on iOS & desktop as \"Always in 29050547-3f26-4126-bb5d-d1b1d13fbb4d\". A workspace chat's project is its internal bot folder (<data>/orgs/<org>/<user>/bots/<bot id>); the engine passes CYPHER_BOT_NAME (\"cypher\") so the button names the workspace, while Target reads \"in this workspace's folder\" and Lasting approval reads \"in this workspace\" without exposing the UUID. Persisted rules remain keyed by the canonical bot folder path."
+      },
+      "facts": {
+        "kind": "escalate",
+        "tool": "bash",
+        "command": "npm install",
+        "commands": [
+          "npm install"
+        ],
+        "cwd": "~/.cypher/orgs/org-1/user-1/bots/29050547-3f26-4126-bb5d-d1b1d13fbb4d",
+        "dangerous": false,
+        "requester": {
+          "runtime": "Claude Code",
+          "model": "claude-sonnet-5-5"
+        },
+        "review": {
+          "state": "unavailable",
+          "cause": "none"
+        },
+        "purpose": "Install the project's dependencies",
+        "reason": "the sandbox blocks registry.npmjs.org",
+        "owner": {
+          "words": [
+            {
+              "text": "Install the dependencies and run the test suite",
+              "source": "typed"
+            }
+          ],
+          "checked": true,
+          "consent": null
+        },
+        "lasting": {
+          "option": "Always in cypher",
+          "scope": "project",
+          "patterns": [
+            "npm install"
+          ]
+        },
+        "projectIsWorkspace": true
+      },
+      "question": "Run this command outside the sandbox?\n\nContext:\nPurpose: Install the project's dependencies\nCommand: npm install\nPattern: npm install\nReason: the sandbox blocks registry.npmjs.org\nReview: No working reviewing model is set up here.",
+      "options": [
+        "Always in cypher",
+        "Once",
+        "Deny",
+        "Deny and stop"
+      ],
+      "permission": {
+        "kind": "escalate",
+        "toolCallId": "call-1",
+        "card": {
+          "version": 1,
+          "lang": "en",
+          "category": "outside-sandbox",
+          "review": "unavailable",
+          "reviewCause": "none",
+          "text": {
+            "en": {
+              "risk": "Run outside sandbox",
+              "title": [
+                {
+                  "text": "Install npm dependencies (network access)"
+                }
+              ],
+              "why": [
+                {
+                  "text": "Approval required: ",
+                  "label": true
+                },
+                {
+                  "text": "Automatic review unavailable (no working reviewing model is configured)."
+                }
+              ],
+              "relation": [
+                [
+                  {
+                    "text": "Requested by: ",
+                    "label": true
+                  },
+                  {
+                    "text": "Claude Code · claude-sonnet-5-5"
+                  }
+                ],
+                [
+                  {
+                    "text": "Target: ",
+                    "label": true
+                  },
+                  {
+                    "text": "npm install",
+                    "code": true
+                  },
+                  {
+                    "text": " in this workspace's folder"
+                  }
+                ],
+                [
+                  {
+                    "text": "Purpose: ",
+                    "label": true
+                  },
+                  {
+                    "text": "Install the project's dependencies; the sandbox blocks registry.npmjs.org"
+                  },
+                  {
+                    "text": " (stated by the agent)",
+                    "label": true
+                  }
+                ],
+                [
+                  {
+                    "text": "Effect: ",
+                    "label": true
+                  },
+                  {
+                    "text": "Downloads packages and updates the project's dependency folder and lock file"
+                  }
+                ],
+                [
+                  {
+                    "text": "Reversibility: ",
+                    "label": true
+                  },
+                  {
+                    "text": "Recoverable (remove the installed packages and restore the lock file)"
+                  }
+                ]
+              ],
+              "fold": [
+                {
+                  "text": "Details"
+                }
+              ],
+              "heading": "Permission request",
+              "bodyLabel": "Command",
+              "more": [
+                [
+                  {
+                    "text": "Working directory: ",
+                    "label": true
+                  },
+                  {
+                    "text": "~/.cypher/orgs/org-1/user-1/bots/29050547-3f26-4126-bb5d-d1b1d13fbb4d",
+                    "code": true
+                  }
+                ],
+                [
+                  {
+                    "text": "Lasting approval: ",
+                    "label": true
+                  },
+                  {
+                    "text": "“Always in cypher” allows "
+                  },
+                  {
+                    "text": "npm install",
+                    "code": true
+                  },
+                  {
+                    "text": " in this workspace"
+                  }
+                ]
+              ]
+            },
+            "zh": {
+              "risk": "沙盒外运行",
+              "title": [
+                {
+                  "text": "安装 npm 依赖（需网络访问）"
+                }
+              ],
+              "why": [
+                {
+                  "text": "需确认原因：",
+                  "label": true
+                },
+                {
+                  "text": "自动审核不可用（未配置可用的审核模型）。"
+                }
+              ],
+              "relation": [
+                [
+                  {
+                    "text": "请求方：",
+                    "label": true
+                  },
+                  {
+                    "text": "Claude Code · claude-sonnet-5-5"
+                  }
+                ],
+                [
+                  {
+                    "text": "对象：",
+                    "label": true
+                  },
+                  {
+                    "text": "npm install",
+                    "code": true
+                  },
+                  {
+                    "text": "，位于本工作区的文件夹"
+                  }
+                ],
+                [
+                  {
+                    "text": "用途：",
+                    "label": true
+                  },
+                  {
+                    "text": "Install the project's dependencies；the sandbox blocks registry.npmjs.org"
+                  },
+                  {
+                    "text": "（agent 说明）",
+                    "label": true
+                  }
+                ],
+                [
+                  {
+                    "text": "影响：",
+                    "label": true
+                  },
+                  {
+                    "text": "下载软件包，并更新项目的依赖目录和锁文件"
+                  }
+                ],
+                [
+                  {
+                    "text": "可撤销性：",
+                    "label": true
+                  },
+                  {
+                    "text": "可恢复（删除已安装的软件包并恢复锁文件）"
+                  }
+                ]
+              ],
+              "fold": [
+                {
+                  "text": "详情"
+                }
+              ],
+              "heading": "权限请求",
+              "bodyLabel": "命令",
+              "more": [
+                [
+                  {
+                    "text": "工作目录：",
+                    "label": true
+                  },
+                  {
+                    "text": "~/.cypher/orgs/org-1/user-1/bots/29050547-3f26-4126-bb5d-d1b1d13fbb4d",
+                    "code": true
+                  }
+                ],
+                [
+                  {
+                    "text": "持续授权：",
+                    "label": true
+                  },
+                  {
+                    "text": "选择“Always in cypher”将在本工作区内允许 "
+                  },
+                  {
+                    "text": "npm install",
+                    "code": true
+                  }
+                ]
+              ]
+            }
+          },
+          "targets": [],
+          "details": {
+            "body": [
+              {
+                "text": "npm install"
+              }
+            ]
+          },
+          "purpose": "Install the project's dependencies",
+          "owner": {
+            "quote": "Install the dependencies and run the test suite",
+            "source": "typed",
+            "match": "unknown"
+          },
+          "lasting": {
+            "option": "Always in cypher",
+            "scope": "project",
+            "patterns": [
+              "npm install"
+            ]
+          }
+        }
+      },
+      "lines": {
+        "en": {
+          "heading": "Permission request",
+          "category": "Run outside sandbox",
+          "header": "Permission request · Run outside sandbox",
+          "tone": "neutral",
+          "title": "Install npm dependencies (network access)",
+          "relation": [
+            "Requested by: Claude Code · claude-sonnet-5-5",
+            "Target: `npm install` in this workspace's folder",
+            "Purpose: Install the project's dependencies; the sandbox blocks registry.npmjs.org (stated by the agent)",
+            "Effect: Downloads packages and updates the project's dependency folder and lock file",
+            "Reversibility: Recoverable (remove the installed packages and restore the lock file)"
+          ],
+          "why": "Approval required: Automatic review unavailable (no working reviewing model is configured).",
+          "fold": "Details",
+          "bodyLabel": "Command",
+          "details": "npm install",
+          "more": [
+            "Working directory: `~/.cypher/orgs/org-1/user-1/bots/29050547-3f26-4126-bb5d-d1b1d13fbb4d`",
+            "Lasting approval: “Always in cypher” allows `npm install` in this workspace"
+          ]
+        },
+        "zh": {
+          "heading": "权限请求",
+          "category": "沙盒外运行",
+          "header": "权限请求 · 沙盒外运行",
+          "tone": "neutral",
+          "title": "安装 npm 依赖（需网络访问）",
+          "relation": [
+            "请求方：Claude Code · claude-sonnet-5-5",
+            "对象：`npm install`，位于本工作区的文件夹",
+            "用途：Install the project's dependencies；the sandbox blocks registry.npmjs.org（agent 说明）",
+            "影响：下载软件包，并更新项目的依赖目录和锁文件",
+            "可撤销性：可恢复（删除已安装的软件包并恢复锁文件）"
+          ],
+          "why": "需确认原因：自动审核不可用（未配置可用的审核模型）。",
+          "fold": "详情",
+          "bodyLabel": "命令",
+          "details": "npm install",
+          "more": [
+            "工作目录：`~/.cypher/orgs/org-1/user-1/bots/29050547-3f26-4126-bb5d-d1b1d13fbb4d`",
+            "持续授权：选择“Always in cypher”将在本工作区内允许 `npm install`"
+          ]
+        }
+      }
+    },
+    {
+      "name": "workspace chat escalate (fallback): cargo build in an unnamed workspace bot folder, kept as \"Always in this workspace\"",
+      "source": {
+        "audit": "none (constructed)",
+        "line": 0,
+        "time": "2026-12-15T00:00:00.000Z",
+        "note": "Fallback when CYPHER_BOT_NAME is absent (older engine, blank name, or deleted bot) in a local-profile workspace bot folder (<data>/profiles/local/bots/<bot id>): the button falls back to \"Always in this workspace\", Target renders \"in this workspace's folder\", and Lasting approval renders \"in this workspace\" / \"在本工作区内\" — never the raw bot UUID."
+      },
+      "facts": {
+        "kind": "escalate",
+        "tool": "bash",
+        "command": "cargo build",
+        "commands": [
+          "cargo build"
+        ],
+        "cwd": "~/.cypher/profiles/local/bots/29050547-3f26-4126-bb5d-d1b1d13fbb4d",
+        "dangerous": false,
+        "requester": {
+          "runtime": "Pi",
+          "model": "claude-sonnet-5-5"
+        },
+        "review": {
+          "state": "unavailable",
+          "cause": "none"
+        },
+        "purpose": "Build the project outside the sandbox",
+        "reason": "the build needs a local daemon outside the sandbox",
+        "owner": {
+          "words": [
+            {
+              "text": "帮我编译一下看看",
+              "source": "typed"
+            }
+          ],
+          "checked": true,
+          "consent": null
+        },
+        "lasting": {
+          "option": "Always in this workspace",
+          "scope": "project",
+          "patterns": [
+            "cargo build …"
+          ]
+        },
+        "projectIsWorkspace": true
+      },
+      "question": "Run this command outside the sandbox?\n\nContext:\nPurpose: Build the project outside the sandbox\nCommand: cargo build\nPattern: cargo build …\nReason: the build needs a local daemon outside the sandbox\nReview: No working reviewing model is set up here.",
+      "options": [
+        "Always in this workspace",
+        "Once",
+        "Deny",
+        "Deny and stop"
+      ],
+      "permission": {
+        "kind": "escalate",
+        "toolCallId": "call-1",
+        "card": {
+          "version": 1,
+          "lang": "zh",
+          "category": "outside-sandbox",
+          "review": "unavailable",
+          "reviewCause": "none",
+          "text": {
+            "en": {
+              "risk": "Run outside sandbox",
+              "title": [
+                {
+                  "text": "Run "
+                },
+                {
+                  "text": "cargo build",
+                  "code": true
+                },
+                {
+                  "text": " outside the sandbox"
+                }
+              ],
+              "why": [
+                {
+                  "text": "Approval required: ",
+                  "label": true
+                },
+                {
+                  "text": "Automatic review unavailable (no working reviewing model is configured)."
+                }
+              ],
+              "relation": [
+                [
+                  {
+                    "text": "Requested by: ",
+                    "label": true
+                  },
+                  {
+                    "text": "Pi · claude-sonnet-5-5"
+                  }
+                ],
+                [
+                  {
+                    "text": "Target: ",
+                    "label": true
+                  },
+                  {
+                    "text": "cargo build",
+                    "code": true
+                  },
+                  {
+                    "text": " in this workspace's folder"
+                  }
+                ],
+                [
+                  {
+                    "text": "Purpose: ",
+                    "label": true
+                  },
+                  {
+                    "text": "Build the project outside the sandbox; the build needs a local daemon outside the sandbox"
+                  },
+                  {
+                    "text": " (stated by the agent)",
+                    "label": true
+                  }
+                ],
+                [
+                  {
+                    "text": "Effect: ",
+                    "label": true
+                  },
+                  {
+                    "text": "Runs with your account's files, keys and network"
+                  }
+                ],
+                [
+                  {
+                    "text": "Reversibility: ",
+                    "label": true
+                  },
+                  {
+                    "text": "Depends on the command (see Details)"
+                  }
+                ]
+              ],
+              "fold": [
+                {
+                  "text": "Details"
+                }
+              ],
+              "heading": "Permission request",
+              "bodyLabel": "Command",
+              "more": [
+                [
+                  {
+                    "text": "Working directory: ",
+                    "label": true
+                  },
+                  {
+                    "text": "~/.cypher/profiles/local/bots/29050547-3f26-4126-bb5d-d1b1d13fbb4d",
+                    "code": true
+                  }
+                ],
+                [
+                  {
+                    "text": "Lasting approval: ",
+                    "label": true
+                  },
+                  {
+                    "text": "“Always in this workspace” allows "
+                  },
+                  {
+                    "text": "cargo build …",
+                    "code": true
+                  },
+                  {
+                    "text": " in this workspace"
+                  }
+                ]
+              ]
+            },
+            "zh": {
+              "risk": "沙盒外运行",
+              "title": [
+                {
+                  "text": "在沙盒外运行 "
+                },
+                {
+                  "text": "cargo build",
+                  "code": true
+                }
+              ],
+              "why": [
+                {
+                  "text": "需确认原因：",
+                  "label": true
+                },
+                {
+                  "text": "自动审核不可用（未配置可用的审核模型）。"
+                }
+              ],
+              "relation": [
+                [
+                  {
+                    "text": "请求方：",
+                    "label": true
+                  },
+                  {
+                    "text": "Pi · claude-sonnet-5-5"
+                  }
+                ],
+                [
+                  {
+                    "text": "对象：",
+                    "label": true
+                  },
+                  {
+                    "text": "cargo build",
+                    "code": true
+                  },
+                  {
+                    "text": "，位于本工作区的文件夹"
+                  }
+                ],
+                [
+                  {
+                    "text": "用途：",
+                    "label": true
+                  },
+                  {
+                    "text": "Build the project outside the sandbox；the build needs a local daemon outside the sandbox"
+                  },
+                  {
+                    "text": "（agent 说明）",
+                    "label": true
+                  }
+                ],
+                [
+                  {
+                    "text": "影响：",
+                    "label": true
+                  },
+                  {
+                    "text": "以你的账户运行，可访问你的文件、密钥和网络"
+                  }
+                ],
+                [
+                  {
+                    "text": "可撤销性：",
+                    "label": true
+                  },
+                  {
+                    "text": "取决于命令（见详情）"
+                  }
+                ]
+              ],
+              "fold": [
+                {
+                  "text": "详情"
+                }
+              ],
+              "heading": "权限请求",
+              "bodyLabel": "命令",
+              "more": [
+                [
+                  {
+                    "text": "工作目录：",
+                    "label": true
+                  },
+                  {
+                    "text": "~/.cypher/profiles/local/bots/29050547-3f26-4126-bb5d-d1b1d13fbb4d",
+                    "code": true
+                  }
+                ],
+                [
+                  {
+                    "text": "持续授权：",
+                    "label": true
+                  },
+                  {
+                    "text": "选择“Always in this workspace”将在本工作区内允许 "
+                  },
+                  {
+                    "text": "cargo build …",
+                    "code": true
+                  }
+                ]
+              ]
+            }
+          },
+          "targets": [],
+          "details": {
+            "body": [
+              {
+                "text": "cargo build"
+              }
+            ]
+          },
+          "purpose": "Build the project outside the sandbox",
+          "owner": {
+            "quote": "帮我编译一下看看",
+            "source": "typed",
+            "match": "unknown"
+          },
+          "lasting": {
+            "option": "Always in this workspace",
+            "scope": "project",
+            "patterns": [
+              "cargo build …"
+            ]
+          }
+        }
+      },
+      "lines": {
+        "en": {
+          "heading": "Permission request",
+          "category": "Run outside sandbox",
+          "header": "Permission request · Run outside sandbox",
+          "tone": "neutral",
+          "title": "Run `cargo build` outside the sandbox",
+          "relation": [
+            "Requested by: Pi · claude-sonnet-5-5",
+            "Target: `cargo build` in this workspace's folder",
+            "Purpose: Build the project outside the sandbox; the build needs a local daemon outside the sandbox (stated by the agent)",
+            "Effect: Runs with your account's files, keys and network",
+            "Reversibility: Depends on the command (see Details)"
+          ],
+          "why": "Approval required: Automatic review unavailable (no working reviewing model is configured).",
+          "fold": "Details",
+          "bodyLabel": "Command",
+          "details": "cargo build",
+          "more": [
+            "Working directory: `~/.cypher/profiles/local/bots/29050547-3f26-4126-bb5d-d1b1d13fbb4d`",
+            "Lasting approval: “Always in this workspace” allows `cargo build …` in this workspace"
+          ]
+        },
+        "zh": {
+          "heading": "权限请求",
+          "category": "沙盒外运行",
+          "header": "权限请求 · 沙盒外运行",
+          "tone": "neutral",
+          "title": "在沙盒外运行 `cargo build`",
+          "relation": [
+            "请求方：Pi · claude-sonnet-5-5",
+            "对象：`cargo build`，位于本工作区的文件夹",
+            "用途：Build the project outside the sandbox；the build needs a local daemon outside the sandbox（agent 说明）",
+            "影响：以你的账户运行，可访问你的文件、密钥和网络",
+            "可撤销性：取决于命令（见详情）"
+          ],
+          "why": "需确认原因：自动审核不可用（未配置可用的审核模型）。",
+          "fold": "详情",
+          "bodyLabel": "命令",
+          "details": "cargo build",
+          "more": [
+            "工作目录：`~/.cypher/profiles/local/bots/29050547-3f26-4126-bb5d-d1b1d13fbb4d`",
+            "持续授权：选择“Always in this workspace”将在本工作区内允许 `cargo build …`"
+          ]
+        }
+      }
+    },
+    {
       "name": "fallback: no card (an older Runtime); clients parse the plain text as today",
       "source": {
         "audit": "~/.cypher/pi-runtime/agent/permission-audit.jsonl",

@@ -350,6 +350,7 @@ impl AgyHarness {
         ] {
             cmd.env_remove(key);
         }
+        crate::pi::clear_profile_env(&mut cmd);
         cmd.env("CYPHER_PERMISSION_LEVEL", sandbox.wire());
         if let Some(socket) = self.engine_socket.as_deref().filter(|s| !s.is_empty()) {
             cmd.env("CYPHER_ENGINE_SOCKET", socket);

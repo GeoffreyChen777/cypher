@@ -380,6 +380,7 @@ async fn a_peer_question_never_reaches_agy() {
     controls.host = RunHostContext {
         profile: RunProfile::Bot(BotRunEnv {
             bot_id: "bot-1".into(),
+            bot_name: Some("cypher".into()),
             origin: BotOrigin::Peer,
             tools: vec!["read".into()],
             system_prompt: "answer".into(),
@@ -397,6 +398,7 @@ async fn a_peer_question_never_reaches_agy() {
     let owner = RunHostContext {
         profile: RunProfile::Bot(BotRunEnv {
             bot_id: "bot-1".into(),
+            bot_name: Some("cypher".into()),
             origin: BotOrigin::Owner,
             tools: vec!["read".into()],
             system_prompt: "work".into(),
@@ -410,6 +412,40 @@ async fn a_peer_question_never_reaches_agy() {
         .start_frame(&request("hi", None), &owner)
         .unwrap();
     assert_eq!(frame["config"]["peerRun"], false);
+    let env_of = |cmd: &tokio::process::Command, key: &str| {
+        cmd.as_std()
+            .get_envs()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+    };
+    let bot_cmd = rig
+        .harness
+        .spawn_command("", cypher_proto::SandboxLevel::WorkspaceWrite, Some(&owner))
+        .unwrap();
+    assert_eq!(
+        env_of(&bot_cmd, "CYPHER_BOT_ID"),
+        Some(Some("bot-1".into()))
+    );
+    assert_eq!(
+        env_of(&bot_cmd, "CYPHER_BOT_NAME"),
+        Some(Some("cypher".into()))
+    );
+    let plain_cmd = rig
+        .harness
+        .spawn_command(
+            "",
+            cypher_proto::SandboxLevel::WorkspaceWrite,
+            Some(&host("chat-plain")),
+        )
+        .unwrap();
+    assert_eq!(env_of(&plain_cmd, "CYPHER_BOT_ID"), Some(None));
+    assert_eq!(env_of(&plain_cmd, "CYPHER_BOT_NAME"), Some(None));
+    let probe_cmd = rig
+        .harness
+        .spawn_command("", cypher_proto::SandboxLevel::ReadOnly, None)
+        .unwrap();
+    assert_eq!(env_of(&probe_cmd, "CYPHER_BOT_ID"), Some(None));
+    assert_eq!(env_of(&probe_cmd, "CYPHER_BOT_NAME"), Some(None));
 }
 
 #[test]
