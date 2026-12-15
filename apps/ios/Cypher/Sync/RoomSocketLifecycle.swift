@@ -18,6 +18,8 @@ enum RoomSocketWake: Sendable {
     case liveness
     /// A backoff delay elapsed; redial if the generation is still current.
     case reconnect
+    /// A post-suspension redial hasn't rejoined within `Timing.reconnectGraceNs`.
+    case reconnectGrace
     /// One of the owner's extra timers (`Hooks.timers`, by index).
     case timer(Int)
     /// The HTTPS fallback interval elapsed.
@@ -46,6 +48,10 @@ final class RoomSocketLifecycle<Owner: Actor> {
         var httpPollNs: UInt64 = 20_000_000_000
         /// The first fallback poll after `start` (C1: the dial's hedge).
         var firstPollNs: UInt64 = 1_500_000_000
+        /// Brief grace window when a post-suspension redial replaces a joined
+        /// socket: keeps cached UI quiet while a fast redial completes, then
+        /// surfaces `.disconnected` if the room still hasn't rejoined.
+        var reconnectGraceNs: UInt64 = 2_000_000_000
     }
 
     /// The client-specific parts. Each closure is handed the owner, so none
@@ -71,14 +77,22 @@ final class RoomSocketLifecycle<Owner: Actor> {
     private(set) var socket: (any WebSocketConnection)?
     private var tasks: [Task<Void, Never>] = []
     private var pollTask: Task<Void, Never>?
+    private var graceTask: Task<Void, Never>?
     private(set) var generation = 0
     private(set) var closed = false
     private(set) var joined = false
+    /// Set when a post-suspension redial silently superseded a joined socket:
+    /// stays true until the fresh dial joins (zero disconnect flicker) or
+    /// fails / passes `Timing.reconnectGraceNs` (emits `.disconnected` once).
+    private var awaitingReconnectGrace = false
     /// The generation whose failure is being reported. `fail` awaits the owner,
     /// so a second report for the same session (a liveness deadline racing the
     /// socket's receive error) can arrive meanwhile; it must not notify or back
     /// off twice.
     private var failingGeneration: Int?
+    /// Generation that has already notified the delegate `.disconnected` (e.g.,
+    /// via `reconnectGraceExpired`), so a later `fail` does not duplicate it.
+    private var disconnectedGeneration: Int?
     private(set) var backoffMs: Int
     /// Transport clock — pongs count, so a healthy socket never trips it.
     private var lastInbound: UInt64
@@ -137,24 +151,54 @@ final class RoomSocketLifecycle<Owner: Actor> {
         cancelTasks()
         pollTask?.cancel()
         pollTask = nil
+        graceTask?.cancel()
+        graceTask = nil
         socket?.cancel(with: .goingAway, reason: nil)
         socket = nil
         joined = false
+        awaitingReconnectGrace = false
+        failingGeneration = nil
+        disconnectedGeneration = nil
     }
 
     /// Starts a dial and returns its generation (nil once stopped). A socket
     /// it supersedes (a kick over a live one) is closed and its timers
     /// stopped rather than left running unowned.
-    func beginDial() -> Int? {
+    ///
+    /// When `preserveConnectedGrace` is true and this session was previously
+    /// joined (or still inside an active grace window), the delegate keeps its
+    /// connected state for up to `Timing.reconnectGraceNs` so a fast
+    /// post-suspension redial causes zero UI flicker; if the dial fails or
+    /// exceeds the grace window, `.disconnected` is delivered once.
+    func beginDial(preserveConnectedGrace: Bool = false, owner: Owner? = nil) -> Int? {
         guard !closed else { return nil }
+        let keepGrace = preserveConnectedGrace && (joined || awaitingReconnectGrace)
         socket?.cancel(with: .goingAway, reason: nil)
         socket = nil
         cancelTasks()
+        graceTask?.cancel()
+        graceTask = nil
         generation += 1
         joined = false
+        failingGeneration = nil
+        disconnectedGeneration = nil
         helloSentAt = nil
         probeSentAt = nil
         lastProtocolRx = clock.now()
+        if keepGrace, let owner {
+            awaitingReconnectGrace = true
+            let gen = generation
+            let hooks = hooks
+            let clock = clock
+            let grace = timing.reconnectGraceNs
+            graceTask = Task { [weak owner] in
+                await clock.sleep(nanoseconds: grace)
+                guard let owner, !Task.isCancelled else { return }
+                await hooks.wake(owner, .reconnectGrace, gen)
+            }
+        } else {
+            awaitingReconnectGrace = false
+        }
         return generation
     }
 
@@ -229,6 +273,10 @@ final class RoomSocketLifecycle<Owner: Actor> {
     func didJoin() {
         joined = true
         backoffMs = timing.backoffBaseMs
+        graceTask?.cancel()
+        graceTask = nil
+        awaitingReconnectGrace = false
+        disconnectedGeneration = nil
     }
 
     func resetBackoff() {
@@ -259,7 +307,43 @@ final class RoomSocketLifecycle<Owner: Actor> {
             "\(self.hooks.label, privacy: .public): session ended (joined=\(self.joined)); redialing in \(self.backoffMs)ms"
         )
         joined = false
-        await hooks.disconnected(owner)
+        graceTask?.cancel()
+        graceTask = nil
+        awaitingReconnectGrace = false
+        if disconnectedGeneration != gen {
+            disconnectedGeneration = gen
+            await hooks.disconnected(owner)
+        }
+        scheduleReconnect(gen: gen, owner: owner)
+    }
+
+    /// A post-suspension redial did not rejoin before `Timing.reconnectGraceNs`:
+    /// surface `.disconnected` once while the dial continues under its own
+    /// handshake/backfill deadlines.
+    nonisolated(nonsending) func reconnectGraceExpired(gen: Int, owner: Owner) async {
+        guard gen == generation, !closed, !joined, awaitingReconnectGrace else { return }
+        awaitingReconnectGrace = false
+        graceTask = nil
+        if disconnectedGeneration != gen {
+            disconnectedGeneration = gen
+            await hooks.disconnected(owner)
+        }
+    }
+
+    /// A dial could not open a socket (for example `urlProvider` returned nil
+    /// because token refresh failed while offline): end any post-suspension
+    /// grace immediately so the UI does not stay claiming connected, then back
+    /// off.
+    nonisolated(nonsending) func dialUnavailable(gen: Int, owner: Owner) async {
+        guard gen == generation, !closed else { return }
+        let shouldNotify = awaitingReconnectGrace
+        awaitingReconnectGrace = false
+        graceTask?.cancel()
+        graceTask = nil
+        if shouldNotify, disconnectedGeneration != gen {
+            disconnectedGeneration = gen
+            await hooks.disconnected(owner)
+        }
         scheduleReconnect(gen: gen, owner: owner)
     }
 

@@ -447,24 +447,46 @@ extension AppModel {
         data?.markSeen(chatId: chatId)
     }
 
-    /// Persist every open doc now (app backgrounding).
+    /// Whether live sync rooms are active (signed in, not offline demo).
+    var hasActiveRooms: Bool {
+        workspace != nil || !sessionStores.isEmpty
+    }
+
+    /// Persist every open doc now (app backgrounding and keep-alive expiration).
     func flushDocs() {
         workspace?.flushToDisk()
         sessionStores.values.forEach { $0.flushToDisk() }
     }
 
-    /// Foreground hook: kick every room NOW (see ChatRoomClient.kick) — after
-    /// a suspension the workspace room in particular stays dead while chat
-    /// views reconnect on open, freezing sidebar rows and Working indicators
-    /// against perfectly live transcripts.
-    func foregrounded() {
-        trimSessionStores()
-        kickAllRooms()
+    /// Backgrounding hook: persist immediately, then hold a short UIKit
+    /// background task (~25-30s) while signed in so WebSockets stay live across
+    /// brief app switches. When iOS expires the task before foregrounding,
+    /// flush updates synced during the grace window and mark suspension so the
+    /// next foreground immediately redials instead of probing dead sockets.
+    func didEnterBackground() {
+        flushDocs()
+        workspace?.snapshotOnlineDevicesForSuspension()
+        backgroundKeepAlive.didEnterBackground(hasActiveRooms: hasActiveRooms) { [weak self] in
+            guard let self else { return }
+            self.workspace?.snapshotOnlineDevicesForSuspension()
+            self.flushDocs()
+        }
     }
 
-    private func kickAllRooms() {
-        workspace?.kickRoom()
-        sessionStores.values.forEach { $0.kickRoom() }
+    /// Foreground hook: end any active background task and wake every room.
+    /// - Case A (returned before keep-alive expiration / short switch): sockets
+    ///   stayed live — lightweight non-disruptive kick with zero teardown.
+    /// - Case B (after suspension): immediately tear down suspended sockets and
+    ///   redial in parallel across workspace, open sessions, and host relays.
+    func foregrounded() {
+        let resume = backgroundKeepAlive.didBecomeActive()
+        trimSessionStores()
+        kickAllRooms(afterSuspension: resume.afterSuspension)
+    }
+
+    private func kickAllRooms(afterSuspension: Bool = false) {
+        workspace?.kickRoom(afterSuspension: afterSuspension)
+        sessionStores.values.forEach { $0.kickRoom(afterSuspension: afterSuspension) }
     }
 
     /// Kick rooms the moment the network path recovers or hops interfaces

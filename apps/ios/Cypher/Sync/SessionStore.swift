@@ -617,12 +617,15 @@ final class SessionStore {
         DocDisk.finishWrites()
     }
 
-    /// Foreground hook: revive the room after a suspension (see
-    /// ChatRoomClient.kick), or dial it if it never started.
-    func kickRoom() {
+    /// Foreground hook: revive the room (see `ChatRoomClient.kick`), or dial it
+    /// if it never started.
+    func kickRoom(afterSuspension: Bool = false) {
+        if afterSuspension, let relay = hostRelay?.client {
+            Task { await relay.resetAfterSuspension() }
+        }
         connectIfReady()
         guard let chatRoom else { return }
-        Task { await chatRoom.kick() }
+        Task { await chatRoom.kick(afterSuspension: afterSuspension) }
     }
 
     /// Whether local commits are still waiting on the room (unacked pushes or
@@ -644,6 +647,10 @@ final class SessionStore {
             Task { await chatRoom.stop() }
         }
         chatRoom = nil
+        if let relay = hostRelay?.client {
+            Task { await relay.close() }
+        }
+        hostRelay = nil
         connected = false
         previewProjection.disconnect()
         entries = previewProjection.overlay(durableEntries, coverage: durablePreviewCoverage)

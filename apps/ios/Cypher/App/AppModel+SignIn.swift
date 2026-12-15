@@ -111,6 +111,7 @@ extension AppModel {
     }
 
     func signOut() {
+        backgroundKeepAlive.reset()
         config?.trust?.stop()
         // A device that signs out deletes its key ring (§3.8).
         config?.e2e?.forget()

@@ -123,6 +123,10 @@ actor DeviceRelayClient {
     /// One connect at a time: a second caller waits for the first instead of
     /// opening a parallel socket mid-handshake.
     private var connecting: Task<Void, Error>?
+    /// Socket currently running `open()` / Noise handshake before becoming
+    /// `socket`, so `resetAfterSuspension()` can abort a stuck handshake at
+    /// once.
+    private var openingSocket: (any WebSocketConnection)?
     /// The Noise session when the host is a paired device.
     private var session: NoiseSession?
     /// Every outgoing frame, in sealing order; one task sends them.
@@ -163,6 +167,7 @@ actor DeviceRelayClient {
 
     private func open() async throws {
         guard let token = await config.currentToken() else { throw RelayError.notConnected }
+        guard !Task.isCancelled else { throw RelayError.notConnected }
         // The host's key, when this phone and the host are both in the group.
         var secure: (local: Curve25519.KeyAgreement.PrivateKey, host: Curve25519.KeyAgreement.PublicKey)?
         var requirePaired = false
@@ -171,6 +176,7 @@ actor DeviceRelayClient {
             let found = await MainActor.run {
                 (trust.hostKey(for: deviceId), trust.localKey, trust.requirePaired)
             }
+            guard !Task.isCancelled else { throw RelayError.notConnected }
             if let host = found.0 { secure = (found.1, host) }
             requirePaired = found.2
         }
@@ -192,13 +198,21 @@ actor DeviceRelayClient {
             URLQueryItem(name: "token", value: token),
         ]
         let task = transport.open(URLRequest(url: components.url!))
+        openingSocket = task
         if let secure {
             do {
                 session = try await handshake(task, local: secure.local, host: secure.host)
             } catch {
+                if openingSocket === task { openingSocket = nil }
                 task.cancel(with: .goingAway, reason: nil)
                 throw error
             }
+        }
+        if openingSocket === task { openingSocket = nil }
+        guard !Task.isCancelled else {
+            task.cancel(with: .goingAway, reason: nil)
+            session = nil
+            throw RelayError.notConnected
         }
         socket = task
         connected = true
@@ -331,6 +345,21 @@ actor DeviceRelayClient {
     }
 
     func close() {
+        connecting?.cancel()
+        openingSocket?.cancel(with: .goingAway, reason: nil)
+        openingSocket = nil
+        teardown(error: .notConnected)
+    }
+
+    /// Drops a link left open across iOS process suspension without eagerly
+    /// redialing: an idle relay opens a fresh socket on the next RPC (avoiding
+    /// the 3s quiet + 4s probe wait on a half-open socket), and any in-flight
+    /// unary call retries immediately on a new link.
+    func resetAfterSuspension() {
+        guard connected || socket != nil || connecting != nil || openingSocket != nil else { return }
+        connecting?.cancel()
+        openingSocket?.cancel(with: .goingAway, reason: nil)
+        openingSocket = nil
         teardown(error: .notConnected)
     }
 
