@@ -845,6 +845,59 @@ async fn owner_topic_command() {
     assert_eq!(first.forwarded_from.as_ref().unwrap().chat_id, new);
 }
 
+/// Regression for `owner_topic_command` timing out waiting for the reply on a
+/// freshly rolled topic: rollover step 4 (`publish_new_topic`) moves
+/// `Bot.chatId` to the new topic while its handle is still ephemeral, and step
+/// 5 (`finish_promotion`) flips `ephemeral` to false. A command queued in that
+/// window is skipped by `drain_commands` while ephemeral; `finish_promotion`
+/// must kick a drain (and persist a snapshot) or that first send stays Pending
+/// forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_command_queued_before_topic_promotion_finishes_still_drains() {
+    let rig = Rig::new().await;
+    let bot = rig.create_bot(false).await;
+    rig.a_day(&bot.chat_id).await;
+    // Stop rollover right after step 4: the new topic is published, still
+    // ephemeral.
+    rig.core
+        .bots
+        .set_topic_fault(Some(TopicFault::RolloverAfter(4)));
+    rig.tick(now() + 7 * H).await;
+    let new = rig.bot(&bot.id).chat_id;
+    assert_ne!(new, bot.chat_id, "step 4 published the new topic");
+    assert!(
+        rig.core.doc_host.open(&new).unwrap().is_ephemeral(),
+        "step 5 has not promoted the handle yet"
+    );
+    // Queue a command in the window between step 4 and step 5; while
+    // ephemeral, a drain pass leaves it pending.
+    rig.send(&new, "/topic", "m-between-4-and-5");
+    rig.core.doc_host.drain_now(&new).await.unwrap();
+    assert!(
+        !support::entries(&rig.core, &new).iter().any(|e| {
+            e.parts.iter().any(|p| {
+                matches!(p, MessagePart::Text { text, .. } if text == "This topic is new: just write here.")
+            })
+        }),
+        "skipped while still ephemeral"
+    );
+    // Step 5 finishes promotion; the already-queued command drains without
+    // needing any later write to wake the doc.
+    rig.core.bots.set_topic_fault(None);
+    rig.tick(now() + 7 * H).await;
+    wait_for(
+        || {
+            support::entries(&rig.core, &new).iter().any(|e| {
+                e.parts.iter().any(|p| {
+                    matches!(p, MessagePart::Text { text, .. } if text == "This topic is new: just write here.")
+                })
+            })
+        },
+        "the reply after finish_promotion",
+    )
+    .await;
+}
+
 // ── a closed topic ──────────────────────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
