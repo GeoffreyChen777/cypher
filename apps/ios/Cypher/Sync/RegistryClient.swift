@@ -46,11 +46,25 @@ enum RegistryEvent: Sendable {
     case clients([E2EReadinessInput.Client])
 }
 
+enum RegistryNotifyError: Error, Equatable, Sendable {
+    /// Socket is not joined, stopped, or the server did not advertise `notify`.
+    case unavailable
+    /// Socket dropped or was replaced while the request was in flight.
+    case disconnected
+    /// No `notified` reply arrived before the timeout.
+    case timedOut
+    /// Invalid `path` or `body` (must be a JSON object <= 16 KiB).
+    case invalidBody
+    /// Sending the `notify` frame failed on the socket.
+    case sendFailed
+}
+
 actor RegistryClient {
     // Constants mirrored from crates/sync/src/registry.rs; the socket
     // timings shared with the chat client live in RoomSocketLifecycle.Timing.
     static let presenceIntervalNs: UInt64 = 15_000_000_000
     static let maxHttpPullBytes = 8 * 1024 * 1024
+    static let maxNotifyBodyBytes = 16_384
 
     /// MainActor-isolated bridge to the store's RegistryDoc.
     struct Delegate: Sendable {
@@ -74,6 +88,13 @@ actor RegistryClient {
     private let pushRequest: @Sendable () async -> URLRequest?
     private let delegate: Delegate
     private let life: RoomSocketLifecycle<RegistryClient>
+    private struct PendingNotify {
+        let gen: Int
+        let continuation: CheckedContinuation<(Int, Data), Error>
+        var timeoutTask: Task<Void, Never>?
+    }
+    private var pendingNotifies: [String: PendingNotify] = [:]
+    private var serverSupportsNotify = false
 
     private struct HTTPPull: Decodable {
         let seq: UInt64
@@ -113,7 +134,10 @@ actor RegistryClient {
                 label: "registry",
                 wake: { client, wake, gen in await client.lifecycle(wake, gen: gen) },
                 probe: { client in await client.send(ProbeFrame()) },
-                disconnected: { client in await client.delegate.event(.disconnected) },
+                disconnected: { client in
+                    await client.failPendingNotifies()
+                    await client.delegate.event(.disconnected)
+                },
                 timers: [RegistryClient.presenceIntervalNs]))
     }
 
@@ -128,7 +152,7 @@ actor RegistryClient {
     private func lifecycle(_ wake: RoomSocketWake, gen: Int) async {
         switch wake {
         case .message(let message): await handleInbound(message, gen: gen)
-        case .failed: await life.fail(gen: gen, owner: self)
+        case .failed: await failSession(gen: gen)
         case .ping: await life.pingTick(gen: gen, owner: self)
         case .liveness: await life.livenessTick(gen: gen, owner: self)
         case .reconnect: if gen == life.generation { connect() }
@@ -181,7 +205,100 @@ actor RegistryClient {
     }
 
     func stop() {
+        failPendingNotifies()
         life.stop()
+    }
+
+    /// Send a notification `event` or `activity` report over the joined
+    /// registry socket when the Worker negotiated `notify` (N2,
+    /// docs/design/do-cost.md). Fails immediately when disconnected, when the
+    /// server did not advertise `notify: true`, or if the socket drops
+    /// mid-flight so the caller can fall back to HTTP.
+    func notify(path: String, body: Data, timeout: Duration = .seconds(5)) async throws -> (Int, Data) {
+        guard !life.closed, life.joined, serverSupportsNotify, let socket = life.socket else {
+            throw RegistryNotifyError.unavailable
+        }
+        guard path == "event" || path == "activity",
+            body.count <= Self.maxNotifyBodyBytes,
+            let parsed = try? JSONDecoder().decode(JSONValue.self, from: body),
+            case .object = parsed
+        else {
+            throw RegistryNotifyError.invalidBody
+        }
+        let id = UUID().uuidString.lowercased()
+        let frame = NotifyFrame(id: id, path: path, body: parsed)
+        guard let encoded = try? JSONEncoder().encode(frame),
+            let text = String(data: encoded, encoding: .utf8)
+        else {
+            throw RegistryNotifyError.invalidBody
+        }
+        let gen = life.generation
+        let timeoutNs = Self.nanoseconds(for: timeout)
+        let clock = life.clock
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                let timeoutTask = Task { [weak self] in
+                    await clock.sleep(nanoseconds: timeoutNs)
+                    guard !Task.isCancelled else { return }
+                    await self?.failNotify(id: id, error: RegistryNotifyError.timedOut)
+                }
+                pendingNotifies[id] = PendingNotify(gen: gen, continuation: continuation, timeoutTask: timeoutTask)
+                Task { [weak self] in
+                    do {
+                        try await socket.send(.string(text))
+                    } catch {
+                        await self?.failNotify(id: id, error: RegistryNotifyError.sendFailed)
+                    }
+                }
+            }
+        } onCancel: {
+            Task { [weak self] in
+                await self?.failNotify(id: id, error: CancellationError())
+            }
+        }
+    }
+
+    private func resolveNotify(id: String, status: Int, body: Data) {
+        guard let pending = pendingNotifies.removeValue(forKey: id) else { return }
+        pending.timeoutTask?.cancel()
+        pending.continuation.resume(returning: (status, body))
+    }
+
+    private func failNotify(id: String, error: Error) {
+        guard let pending = pendingNotifies.removeValue(forKey: id) else { return }
+        pending.timeoutTask?.cancel()
+        pending.continuation.resume(throwing: error)
+    }
+
+    private func failPendingNotifies(_ error: Error = RegistryNotifyError.disconnected) {
+        serverSupportsNotify = false
+        let pending = pendingNotifies
+        pendingNotifies.removeAll()
+        for entry in pending.values {
+            entry.timeoutTask?.cancel()
+            entry.continuation.resume(throwing: error)
+        }
+    }
+
+    private func failSession(gen: Int) async {
+        if gen == life.generation {
+            failPendingNotifies()
+        }
+        await life.fail(gen: gen, owner: self)
+    }
+
+    private static func nanoseconds(for duration: Duration) -> UInt64 {
+        let (seconds, attoseconds) = duration.components
+        if seconds < 0 { return 0 }
+        let secNs = UInt64(seconds).multipliedReportingOverflow(by: 1_000_000_000)
+        if secNs.overflow { return .max }
+        let subNs = UInt64(max(0, attoseconds) / 1_000_000_000)
+        let total = secNs.partialValue.addingReportingOverflow(subNs)
+        return total.overflow ? .max : total.partialValue
     }
 
     /// Local writes were enqueued — push pending batches now.
@@ -220,11 +337,13 @@ actor RegistryClient {
     /// only proves liveness; it cannot repair rows that were missed.
     func redial() {
         guard !life.closed else { return }
+        failPendingNotifies()
         life.scheduleReconnect(gen: life.generation, owner: self)
     }
 
     private func connect(afterSuspension: Bool = false) {
         guard let gen = life.beginDial(preserveConnectedGrace: afterSuspension, owner: self) else { return }
+        failPendingNotifies()
         Task {
             guard let url = await urlProvider() else {
                 // No URL = no token (refresh failed or signed out) — the most
@@ -269,16 +388,17 @@ actor RegistryClient {
             // Protocol breakdown — same as the Rust client: redial rather
             // than run blind against a server we can't parse.
             roomLog.error("registry: unparseable frame (\(String(describing: error), privacy: .public)); redialing")
-            await life.fail(gen: gen, owner: self)
+            await failSession(gen: gen)
             return
         }
         life.noteProtocolFrame()
 
         switch frame {
-        case .state(let seq, let full, let gcFloor, let rows, let presence, let trust, let clients):
+        case .state(let seq, let full, let gcFloor, let rows, let presence, let trust, let clients, let notify):
             life.helloAnswered()
             let wasJoined = life.joined
             life.didJoin()
+            serverSupportsNotify = notify
             await delegate.event(
                 .state(
                     seq: seq, full: full, gcFloor: gcFloor,
@@ -309,6 +429,9 @@ actor RegistryClient {
         case .trust(let length, let e2e):
             await delegate.event(.trust(length: length, e2e: e2e))
 
+        case .notified(let id, let status, let body):
+            resolveNotify(id: id, status: status, body: body)
+
         case .error(let code, let message):
             // Rejections are server-attributed per device; surface loudly —
             // a silent reject looks exactly like a working app.
@@ -335,7 +458,7 @@ actor RegistryClient {
 
 // MARK: - Wire frames (JSON text; mirror apps/edge/src/registry/registry-room.ts)
 
-private struct HelloFrame: Encodable {
+struct HelloFrame: Encodable {
     var t = "hello"
     var cursor: UInt64?
     var device: String
@@ -344,6 +467,8 @@ private struct HelloFrame: Encodable {
     /// on a frame type it does not know; an older room ignores the field.
     /// `e2e1`: it reads and writes encrypted chats (docs/design/e2e-chats.md
     /// §8.2): the room answers with `state.clients` and key heads.
+    /// `notify`: it understands the `notify` / `notified` request-reply pair
+    /// for notification reports (N2, docs/design/do-cost.md).
     var caps = RegistryCaps.hello
 
     // Explicit null for a nil cursor (synthesized Codable would omit the key;
@@ -361,7 +486,14 @@ private struct HelloFrame: Encodable {
 
 /// What this client declares in its hello (`registry::frames::CAPS`).
 enum RegistryCaps {
-    static let hello = ["trust", "e2e1"]
+    static let hello = ["trust", "e2e1", "notify"]
+}
+
+struct NotifyFrame: Encodable {
+    var t = "notify"
+    var id: String
+    var path: String
+    var body: JSONValue
 }
 
 private struct PushFrame: Encodable {
@@ -417,20 +549,21 @@ private struct ProbeFrame: Encodable {
     var t = "probe"
 }
 
-private enum ServerFrame: Decodable {
+enum RegistryServerFrame: Decodable {
     case state(
         seq: UInt64, full: Bool, gcFloor: UInt64, rows: [RegistryRow], presence: [String: Int64], trust: TrustHead?,
-        clients: [E2EReadinessInput.Client]?)
+        clients: [E2EReadinessInput.Client]?, notify: Bool)
     case rows(seq: UInt64, rows: [RegistryRow])
     case ack(batch: String, seq: UInt64, applied: UInt64)
     case presence(device: String, at: Int64)
     case probeOk
     case error(code: String, message: String)
     case trust(length: UInt64, e2e: E2EHead?)
+    case notified(id: String, status: Int, body: Data)
 
     private enum Keys: String, CodingKey {
         case t, seq, full, gcFloor, rows, presence, batch, applied, device, at, code, message, trust, length, e2e,
-            clients
+            clients, notify, id, status, body
     }
 
     struct TrustHead: Decodable {
@@ -458,7 +591,8 @@ private enum ServerFrame: Decodable {
                 presence: try c.decodeIfPresent([String: Int64].self, forKey: .presence) ?? [:],
                 trust: try c.decodeIfPresent(TrustHead.self, forKey: .trust),
                 // A malformed list costs the readiness lines, never the join.
-                clients: (try? c.decodeIfPresent([E2EReadinessInput.Client].self, forKey: .clients)) ?? nil)
+                clients: (try? c.decodeIfPresent([E2EReadinessInput.Client].self, forKey: .clients)) ?? nil,
+                notify: (try? c.decodeIfPresent(Bool.self, forKey: .notify)) ?? false)
         case "trust":
             self = .trust(
                 length: try c.decode(UInt64.self, forKey: .length),
@@ -478,6 +612,12 @@ private enum ServerFrame: Decodable {
                 at: try c.decode(Int64.self, forKey: .at))
         case "probe-ok":  // the tag has a hyphen — bit the Rust side too
             self = .probeOk
+        case "notified":
+            let id = try c.decode(String.self, forKey: .id)
+            let status = try c.decode(Int.self, forKey: .status)
+            let bodyValue = try c.decodeIfPresent(JSONValue.self, forKey: .body) ?? .object([:])
+            let bodyData = try JSONEncoder().encode(bodyValue)
+            self = .notified(id: id, status: status, body: bodyData)
         case "error":
             self = .error(
                 code: try c.decodeIfPresent(String.self, forKey: .code) ?? "unknown",
@@ -490,3 +630,5 @@ private enum ServerFrame: Decodable {
         }
     }
 }
+
+private typealias ServerFrame = RegistryServerFrame

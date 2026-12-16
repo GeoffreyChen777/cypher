@@ -137,6 +137,8 @@ struct PushBinding: Codable {
     var bindingId: String
     var lease: String
     var epoch: Int
+    var token: String? = nil
+    var environment: String? = nil
 }
 struct PushRevocation: Codable, Identifiable {
     var id = UUID()

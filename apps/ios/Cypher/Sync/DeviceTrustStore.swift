@@ -12,13 +12,27 @@ import CryptoKit
 import Foundation
 import Observation
 
+/// `GET /trust/chain`: the verified device trust log plus the TrustRoom's
+/// piggybacked E2E key head (`e2eHead`, omitted by older Workers).
+struct TrustChainResponse: Sendable {
+    var entries: [TrustEntry]
+    var e2eHead: E2EHead?
+}
+
 /// What the store needs from the edge's TrustRoom (`/trust/*`). Tests
 /// substitute an in-memory edge.
 protocol TrustEdge: Sendable {
     func chain() async throws -> [TrustEntry]
+    func chainResponse() async throws -> TrustChainResponse
     func put(mailbox: String, slot: String, body: Data) async throws
     func get(mailbox: String, slot: String) async throws -> Data?
     func delete(mailbox: String) async throws
+}
+
+extension TrustEdge {
+    func chainResponse() async throws -> TrustChainResponse {
+        TrustChainResponse(entries: try await chain(), e2eHead: nil)
+    }
 }
 
 enum TrustEdgeError: LocalizedError {
@@ -51,11 +65,28 @@ struct HTTPTrustEdge: TrustEdge {
         return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
     }
 
-    func chain() async throws -> [TrustEntry] {
-        struct Chain: Decodable { let entries: [TrustEntry] }
+    func chainResponse() async throws -> TrustChainResponse {
+        struct Chain: Decodable {
+            let entries: [TrustEntry]
+            let e2eHead: E2EHead?
+
+            private enum Keys: String, CodingKey { case entries, e2eHead }
+
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: Keys.self)
+                entries = try c.decode([TrustEntry].self, forKey: .entries)
+                // A malformed or absent e2eHead costs only the hint, never the chain read.
+                e2eHead = (try? c.decodeIfPresent(E2EHead.self, forKey: .e2eHead)) ?? nil
+            }
+        }
         let (data, status) = try await request("GET", "chain")
         guard status == 200 else { throw TrustEdgeError.http(status) }
-        return try JSONDecoder().decode(Chain.self, from: data).entries
+        let decoded = try JSONDecoder().decode(Chain.self, from: data)
+        return TrustChainResponse(entries: decoded.entries, e2eHead: decoded.e2eHead)
+    }
+
+    func chain() async throws -> [TrustEntry] {
+        try await chainResponse().entries
     }
 
     func put(mailbox: String, slot: String, body: Data) async throws {
@@ -200,7 +231,7 @@ struct KeychainTrustKeyStore: TrustKeyStore {
 
 /// When the phone reads the trust chain next (T1, docs/design/do-cost.md),
 /// the same rules as the engine's background sync (device_trust.rs):
-/// every minute, or every 15 minutes while the joined registry session
+/// every minute, or every 30 minutes while the joined registry session
 /// carries chain heads; at once when a head differs from the local chain; a
 /// minute after the session ends, unless a rejoin's head matches. So the
 /// phone is never more than a minute without either a joined session that
@@ -208,7 +239,7 @@ struct KeychainTrustKeyStore: TrustKeyStore {
 /// verifies the chain and adopts only an extension of the phone's own.
 struct TrustSyncPacer {
     static let resync: Duration = .seconds(60)
-    static let safety: Duration = .seconds(15 * 60)
+    static let safety: Duration = .seconds(30 * 60)
 
     typealias Instant = ContinuousClock.Instant
 
@@ -288,6 +319,9 @@ final class DeviceTrustStore {
     /// Told after the phone adopts a new chain (E2EKeyring re-reads its
     /// records against it).
     @ObservationIgnored var onChainChange: (() -> Void)?
+    /// Told when `GET /trust/chain` carries the TrustRoom's `e2eHead` hint
+    /// (T2, docs/design/do-cost.md).
+    @ObservationIgnored var onE2EHead: ((E2EHead) -> Void)?
 
     init(
         deviceId: String, deviceName: String, userId: String, edge: TrustEdge,
@@ -396,7 +430,7 @@ final class DeviceTrustStore {
         onChainChange?()
     }
 
-    /// Sync now, then every minute while the app runs — every 15 minutes
+    /// Sync now, then every minute while the app runs — every 30 minutes
     /// while the registry session pushes chain heads, and at once when a
     /// pushed head differs from the phone's chain (TrustSyncPacer).
     func start() {
@@ -455,7 +489,8 @@ final class DeviceTrustStore {
     @discardableResult
     func sync() async -> Bool {
         do {
-            let remote = try await edge.chain()
+            let response = try await edge.chainResponse()
+            let remote = response.entries
             if !chain.entries.isEmpty {
                 switch try chain.compare(remote) {
                 case .same, .behind:
@@ -469,6 +504,9 @@ final class DeviceTrustStore {
             } else {
                 groupExists = !remote.isEmpty
                 project()
+            }
+            if let e2eHead = response.e2eHead {
+                onE2EHead?(e2eHead)
             }
             if error != nil, !joining { error = nil }
         } catch let refusal as TrustRefusal where refusal.reason == "diverged" {
@@ -563,8 +601,10 @@ final class DeviceTrustStore {
             PairingCode.same(code.welcomeMac(seq: welcome.seq, entry: entryHash, device: me), mac)
         else { throw JoinFailure("The approval failed verification. Pair again with a new code.") }
         let verified: TrustChain
+        let response: TrustChainResponse
         do {
-            verified = try TrustChain.verify(try await edge.chain())
+            response = try await edge.chainResponse()
+            verified = try TrustChain.verify(response.entries)
         } catch let refusal as TrustRefusal {
             throw JoinFailure("The server's device list is invalid (\(refusal.reason)).")
         }
@@ -578,6 +618,9 @@ final class DeviceTrustStore {
             throw JoinFailure("This iPhone was removed right after being added.")
         }
         adopt(verified)
+        if let e2eHead = response.e2eHead {
+            onE2EHead?(e2eHead)
+        }
     }
 }
 

@@ -31,6 +31,8 @@ final class NotificationController {
     var pendingBoard: NotificationBoardRequest?
     var navigationError: String?
     private(set) var currentChat: String?
+    static let settingsRefreshMinInterval: Duration = .seconds(5 * 60)
+
     private var foreground = true
     private var generation = UUID()
     private var config: AppConfig?
@@ -40,6 +42,7 @@ final class NotificationController {
     private var seenEvents = Set<String>()
     private var deferredTap: PushPayload?
     private var settingsRevision = 0
+    private var lastSettingsRefreshAt: ContinuousClock.Instant?
     private var activityClientId = ""
     @ObservationIgnored private var heartbeat: Task<Void, Never>?
     @ObservationIgnored private var revokeTask: Task<Void, Never>?
@@ -54,6 +57,10 @@ final class NotificationController {
     @ObservationIgnored var perform: (URLRequest) async throws -> (Data, URLResponse) = {
         try await URLSession.shared.data(for: $0)
     }
+    /// Optional RegistryRoom WebSocket transport for `activity` transitions
+    /// (N2, docs/design/do-cost.md). Falls back to HTTP when nil, unavailable,
+    /// throwing, or returning a non-2xx status.
+    @ObservationIgnored var notifyOverSocket: ((String, Data) async throws -> (Int, Data))?
     @ObservationIgnored var authorization: () async -> UNAuthorizationStatus = {
         await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
     }
@@ -69,6 +76,10 @@ final class NotificationController {
     }
     @ObservationIgnored var setBadge: (Int) async -> Void = { count in
         try? await UNUserNotificationCenter.current().setBadgeCount(count)
+    }
+    @ObservationIgnored var monotonicNow: () -> ContinuousClock.Instant = { ContinuousClock.now }
+    @ObservationIgnored var apnsEnvironment: () -> String? = {
+        Bundle.main.object(forInfoDictionaryKey: "CypherAPNSEnvironment") as? String
     }
     private static let storageKey = "push-registration-v1"
 
@@ -114,10 +125,12 @@ final class NotificationController {
         available = false
         settings = NotificationPreferences()
         seenEvents = []
+        lastSettingsRefreshAt = nil
+        pendingActivity = nil
         completeDeferredTap()
         heartbeat?.cancel()
         heartbeat = Task { [weak self] in
-            await self?.refresh()
+            await self?.refresh(force: true)
             var elapsed = 0
             while !Task.isCancelled {
                 // Transitions report themselves (`setForeground`, `viewing`),
@@ -161,14 +174,16 @@ final class NotificationController {
         pendingBoard = nil
         deferredTap = nil
         currentChat = nil
+        lastSettingsRefreshAt = nil
+        pendingActivity = nil
         clearDelivered()
         drainRevocations()
     }
 
-    func setForeground(_ active: Bool) {
+    func setForeground(_ active: Bool, afterSuspension: Bool = false) {
         foreground = active
         if active {
-            Task { await refresh() }
+            Task { await refresh(force: afterSuspension) }
             drainRevocations()
         }
         reportActivity()
@@ -195,49 +210,59 @@ final class NotificationController {
         else { throw RelayError.notConnected }
         return data
     }
-    func refresh() async {
+    func refresh(force: Bool = false) async {
         guard let config, !busy else { return }
         let ticket = generation
-        settingsRevision += 1
-        let revision = settingsRevision
-        struct Reply: Decodable {
-            let available: Bool
-            let scope: String
-            let settings: NotificationPreferences
-            var badgeCount: Int?
-            var badgeRevision: Int?
+        let now = monotonicNow()
+        let hadError = error != nil
+        let withinThrottle =
+            !force && available && !hadError
+            && lastSettingsRefreshAt.map { now - $0 < Self.settingsRefreshMinInterval } == true
+        var revision = settingsRevision
+        if !withinThrottle {
+            settingsRevision += 1
+            revision = settingsRevision
+            struct Reply: Decodable {
+                let available: Bool
+                let scope: String
+                let settings: NotificationPreferences
+                var badgeCount: Int?
+                var badgeRevision: Int?
+            }
+            do {
+                let reply = try JSONDecoder().decode(Reply.self, from: await request(config, action: "settings"))
+                guard ticket == generation, revision == settingsRevision else { return }
+                available = reply.available
+                scope = reply.scope
+                lastSettingsRefreshAt = monotonicNow()
+                if let count = reply.badgeCount, let badgeRev = reply.badgeRevision {
+                    receiveBadge(NotificationBadge(scope: reply.scope, badgeCount: count, badgeRevision: badgeRev))
+                }
+                completeDeferredTap()
+                settings = reply.settings
+                reportActivity()
+                error = available ? nil : "Push notifications aren't configured on this server yet."
+            } catch {
+                guard ticket == generation, revision == settingsRevision else { return }
+                available = false
+                lastSettingsRefreshAt = nil
+                self.error = "Notifications are unavailable. Check the server connection and retry."
+                return
+            }
         }
-        do {
-            let reply = try JSONDecoder().decode(Reply.self, from: await request(config, action: "settings"))
-            guard ticket == generation, revision == settingsRevision else { return }
-            available = reply.available
-            scope = reply.scope
-            if let count = reply.badgeCount, let revision = reply.badgeRevision {
-                receiveBadge(NotificationBadge(scope: reply.scope, badgeCount: count, badgeRevision: revision))
-            }
-            completeDeferredTap()
-            settings = reply.settings
-            reportActivity()
-            error = available ? nil : "Push notifications aren't configured on this server yet."
-            let status = await authorization()
-            let badges = await badgeAuthorization()
-            guard ticket == generation, revision == settingsRevision else { return }
-            updatePermission(status)
-            badgesAllowed = badges
-            if status == .denied, saved.binding != nil {
-                saved.retire()
-                registered = false
-                persist()
-                drainRevocations()
-            }
-            if available && [.authorized, .provisional, .ephemeral].contains(status) {
-                registerWithOS()
-                await registerToken()
-            }
-        } catch {
-            guard ticket == generation, revision == settingsRevision else { return }
-            available = false
-            self.error = "Notifications are unavailable. Check the server connection and retry."
+        let status = await authorization()
+        let badges = await badgeAuthorization()
+        guard ticket == generation, revision == settingsRevision else { return }
+        updatePermission(status)
+        badgesAllowed = badges
+        if status == .denied, saved.binding != nil {
+            saved.retire()
+            registered = false
+            persist()
+            drainRevocations()
+        }
+        if available && [.authorized, .provisional, .ephemeral].contains(status) {
+            await ensureRegistered(force: force && hadError)
         }
     }
     private func updatePermission(_ status: UNAuthorizationStatus) {
@@ -260,8 +285,7 @@ final class NotificationController {
             guard ticket == generation else { return }
             badgesAllowed = badges
             if granted {
-                registerWithOS()
-                await registerToken()
+                await ensureRegistered(force: error != nil)
             }
         } catch { if ticket == generation { self.error = "Couldn't request notification permission." } }
     }
@@ -276,10 +300,10 @@ final class NotificationController {
             guard ticket == generation else { return }
             if let badge = try? JSONDecoder().decode(NotificationBadge.self, from: reply) { receiveBadge(badge) }
             settings = next
+            lastSettingsRefreshAt = monotonicNow()
             error = nil
             if permission == "Allowed" {
-                registerWithOS()
-                await registerToken()
+                await ensureRegistered()
             }
         } catch { if ticket == generation { self.error = "Couldn't save notification settings. Please retry." } }
     }
@@ -297,16 +321,57 @@ final class NotificationController {
             guard persist() else { return }
         }
         drainRevocations()
+        if let config, let environment = apnsEnvironment(),
+            isCurrentRegistration(account: account(config), token: token, environment: environment)
+        {
+            return
+        }
         Task { await registerToken() }
     }
     func registrationFailed() { error = "APNs registration failed. Check Push signing and the network." }
 
-    private func registerToken() async {
+    private func isCurrentRegistration(account: String, token: String, environment: String) -> Bool {
+        guard registered, let binding = saved.binding else { return false }
+        return binding.account == account && binding.token == token && binding.environment == environment
+    }
+
+    private func ensureRegistered(force: Bool = false) async {
+        guard let config, available else { return }
+        let currentAccount = account(config)
+        if !force, let token = saved.token, let environment = apnsEnvironment(),
+            isCurrentRegistration(account: currentAccount, token: token, environment: environment)
+        {
+            return
+        }
+        if saved.token == nil {
+            registerWithOS()
+            // On real iOS `registerWithOS()` delivers asynchronously via
+            // `receivedToken(_:)`. If a test stub delivered synchronously,
+            // finish registering before returning; the Task queued by
+            // `receivedToken(_:)` will see `registering`/`registered` and skip.
+            if saved.token != nil && !registering && !registered {
+                await registerToken(force: force)
+            }
+            return
+        }
+        await registerToken(force: force)
+        if registered {
+            // Ask iOS once after binding in case APNs rotated the token; an
+            // unchanged token callback is skipped by `isCurrentRegistration`.
+            registerWithOS()
+        }
+    }
+
+    private func registerToken(force: Bool = false) async {
         guard available, !registering, let config, let token = saved.token else { return }
-        guard let environment = Bundle.main.object(forInfoDictionaryKey: "CypherAPNSEnvironment") as? String,
+        guard let environment = apnsEnvironment(),
             ["development", "production"].contains(environment)
         else {
             error = "The build has no valid APNs environment."
+            return
+        }
+        let currentAccount = account(config)
+        if !force && isCurrentRegistration(account: currentAccount, token: token, environment: environment) {
             return
         }
         let ticket = generation
@@ -317,13 +382,24 @@ final class NotificationController {
                 Task { await registerToken() }
             }
         }
-        let existing = saved.binding?.account == account(config) ? saved.binding : nil
+        if let binding = saved.binding, binding.account == currentAccount,
+            (binding.token != nil && binding.token != token)
+                || (binding.environment != nil && binding.environment != environment)
+        {
+            saved.retire()
+            registered = false
+            persist()
+            drainRevocations()
+        }
+        let existing = saved.binding?.account == currentAccount ? saved.binding : nil
         let epoch = existing?.epoch ?? saved.nextEpoch()
         guard persist() else { return }
         struct Reply: Decodable {
             let scope: String
             let bindingId: String
             let lease: String
+            var badgeCount: Int?
+            var badgeRevision: Int?
         }
         do {
             let body = try JSONSerialization.data(withJSONObject: [
@@ -332,8 +408,9 @@ final class NotificationController {
             let reply = try JSONDecoder().decode(
                 Reply.self, from: await request(config, action: "register", method: "POST", body: body))
             let binding = PushBinding(
-                account: account(config), baseURL: config.edgeURL,
-                scope: reply.scope, bindingId: reply.bindingId, lease: reply.lease, epoch: epoch)
+                account: currentAccount, baseURL: config.edgeURL,
+                scope: reply.scope, bindingId: reply.bindingId, lease: reply.lease, epoch: epoch,
+                token: token, environment: environment)
             guard ticket == generation, saved.token == token else {
                 saved.epoch = max(saved.epoch, epoch)
                 let revokeEpoch = saved.nextEpoch()
@@ -346,6 +423,10 @@ final class NotificationController {
             guard persist() else { return }
             scope = reply.scope
             registered = true
+            error = nil
+            if let count = reply.badgeCount, let badgeRev = reply.badgeRevision {
+                receiveBadge(NotificationBadge(scope: reply.scope, badgeCount: count, badgeRevision: badgeRev))
+            }
         } catch {
             if ticket == generation {
                 registered = false
@@ -408,9 +489,10 @@ final class NotificationController {
             foreground: foreground, interactionAgeMs: 0,
             chatId: currentChat)
         // A refresh of the same state rides the presence beat this room is
-        // already sending every 15s, where inbound messages bill 20:1. Only a
-        // transition spends an HTTP request, because only a transition needs
-        // the reply carrying readEventIds and the badge.
+        // already sending every 15s, where inbound messages bill 20:1. A
+        // transition needs the reply carrying readEventIds and the badge:
+        // send it over the registry socket when available (N2, 1/20 cost) and
+        // fall back seamlessly to HTTP when disconnected or on older Workers.
         let transition = report.isTransition(from: pendingActivity)
         pendingActivity = report
         guard transition else { return }
@@ -424,7 +506,18 @@ final class NotificationController {
                 var badgeCount: Int?
                 var badgeRevision: Int?
             }
-            guard let response = try? await request(config, action: "activity", method: "POST", body: data),
+            var responseData: Data?
+            if let notifyOverSocket,
+                let (status, wsData) = try? await notifyOverSocket("activity", data),
+                (200..<300).contains(status), wsData.count < 32_768
+            {
+                responseData = wsData
+            }
+            if responseData == nil {
+                guard ticket == generation, self.config === config else { return }
+                responseData = try? await request(config, action: "activity", method: "POST", body: data)
+            }
+            guard let response = responseData,
                 ticket == generation, self.config === config,
                 let reply = try? JSONDecoder().decode(Reply.self, from: response),
                 let responseScope = reply.scope, responseScope == scope

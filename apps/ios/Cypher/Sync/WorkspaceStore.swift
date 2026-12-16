@@ -186,6 +186,13 @@ final class WorkspaceStore: WorkspaceData {
         Task { await client.kick(afterSuspension: afterSuspension) }
     }
 
+    /// Send a notification report (`event` / `activity`) over the joined
+    /// registry socket when negotiated (N2, docs/design/do-cost.md).
+    func notify(path: String, body: Data) async throws -> (Int, Data) {
+        guard let client else { throw RegistryNotifyError.unavailable }
+        return try await client.notify(path: path, body: body)
+    }
+
     func stop() {
         saver?.flush()
         if let client {
@@ -199,6 +206,7 @@ final class WorkspaceStore: WorkspaceData {
         connected = false
         clearPostSuspensionPresenceGrace()
         config.trust?.registryLeft()
+        config.e2e?.registryLeft()
     }
 
     private func clearPostSuspensionPresenceGrace() {
@@ -231,6 +239,7 @@ final class WorkspaceStore: WorkspaceData {
         case .connected:
             connected = true
             config.trust?.registryJoined()
+            config.e2e?.registryJoined()
         case .trust(let length, let e2e):
             config.trust?.registryHead(length)
             if let e2e { config.e2e?.registryHead(e2e) }
@@ -262,6 +271,7 @@ final class WorkspaceStore: WorkspaceData {
             clearPostSuspensionPresenceGrace()
             doc.markDisconnected()
             config.trust?.registryLeft()
+            config.e2e?.registryLeft()
         }
     }
 
