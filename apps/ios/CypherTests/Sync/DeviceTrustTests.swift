@@ -21,6 +21,7 @@ private func decode<T: Decodable>(_ type: T.Type, _ value: Any?) throws -> T {
 /// The edge's TrustRoom in memory. Appends are validated like the real one.
 private actor FakeTrustEdge: TrustEdge {
     var entries: [TrustEntry] = []
+    var e2eHead: E2EHead?
     var mailboxes: [String: Data] = [:]
 
     /// Chain reads served.
@@ -30,6 +31,11 @@ private actor FakeTrustEdge: TrustEdge {
         reads += 1
         return entries
     }
+    func chainResponse() async throws -> TrustChainResponse {
+        reads += 1
+        return TrustChainResponse(entries: entries, e2eHead: e2eHead)
+    }
+    func setE2EHead(_ head: E2EHead?) { e2eHead = head }
     func put(mailbox: String, slot: String, body: Data) async throws { mailboxes["\(mailbox)/\(slot)"] = body }
     func get(mailbox: String, slot: String) async throws -> Data? { mailboxes["\(mailbox)/\(slot)"] }
     func delete(mailbox: String) async throws { mailboxes = mailboxes.filter { !$0.key.hasPrefix(mailbox) } }
@@ -209,6 +215,22 @@ final class DeviceTrustStoreTests: XCTestCase {
         trust.registryJoined()
         trust.registryHead(2)
         try await waitUntil("the read for the moved head", timeout: .seconds(5)) { await edge.reads == 2 }
+    }
+
+    func testChainSyncForwardsPiggybackedE2EHead() async throws {
+        let desktop = Desktop(id: "mac-1")
+        let edge = try await founded(by: desktop)
+        let trust = store(edge)
+        var received: [E2EHead] = []
+        trust.onE2EHead = { received.append($0) }
+
+        await trust.sync()
+        XCTAssertTrue(received.isEmpty, "absent e2eHead from older Worker forwards nothing")
+
+        let head = E2EHead(keys: 2, recoveryRev: 1, policyRev: 3, rev: 7)
+        await edge.setE2EHead(head)
+        await trust.sync()
+        XCTAssertEqual(received, [head])
     }
 
     func testSharedCommandSigningVectors() throws {

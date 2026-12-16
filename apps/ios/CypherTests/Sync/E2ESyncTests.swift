@@ -612,7 +612,7 @@ final class E2ERegistryTests: XCTestCase {
         let hello = try XCTUnwrap(transport.sockets[0].sentStrings.first { $0.contains(#""t":"hello""#) })
         let caps = try XCTUnwrap(
             (try JSONSerialization.jsonObject(with: Data(hello.utf8)) as? [String: Any])?["caps"] as? [String])
-        XCTAssertEqual(caps, ["trust", "e2e1"])
+        XCTAssertEqual(caps, ["trust", "e2e1", "notify"])
         transport.sockets[0].deliver(
             .string(
                 #"{"t":"state","seq":1,"full":true,"rows":[],"clients":[{"device":"mac","at":5,"caps":["trust","e2e1"]},{"device":"ios-old","at":4,"caps":["trust"]}],"trust":{"length":7,"e2e":{"keys":2,"recoveryRev":1,"policyRev":0,"rev":9}}}"#
@@ -645,6 +645,7 @@ private final class FakeTrustSource: E2ETrustSource {
 
 private actor FakeE2EEdge: E2EEdge {
     var snapshot: E2ESnapshot
+    private(set) var reads = 0
     private(set) var posted: [(expect: UInt32, key: E2EAkRecord, envelopes: [E2EKeyEnvelope])] = []
     private(set) var putEnvelopesCalls: [[E2EKeyEnvelope]] = []
     private(set) var recoveries: [E2ERecoveryRecord] = []
@@ -656,7 +657,10 @@ private actor FakeE2EEdge: E2EEdge {
 
     func set(_ snapshot: E2ESnapshot) { self.snapshot = snapshot }
 
-    func e2e() async throws -> E2ESnapshot { snapshot }
+    func e2e() async throws -> E2ESnapshot {
+        reads += 1
+        return snapshot
+    }
 
     func postKey(expect: UInt32, key: E2EAkRecord, envelopes: [E2EKeyEnvelope]) async throws -> E2ESwap {
         guard expect == snapshot.head.keys else { return .conflict }
@@ -954,6 +958,63 @@ final class E2EKeyringTests: XCTestCase {
         keyring.forget()
         XCTAssertFalse(keyring.cache.holdsKey)
         XCTAssertNil(storage.load(userId: "user"))
+    }
+
+    func testKeyringPushPacingSkipsUnchangedReconnectAndWakesOnHeadMove() async throws {
+        let edge = FakeE2EEdge(snapshot())
+        let keyring = try keyring(edge)
+        let t0 = ContinuousClock.now
+        var clock = t0
+        keyring.monotonicNow = { clock }
+
+        keyring.start()
+        defer { keyring.stop() }
+        try await waitUntil("initial startup sync") { await edge.reads == 1 }
+        XCTAssertEqual(keyring.pacer.lastSyncedRev, 1)
+        XCTAssertFalse(keyring.pacer.carried)
+        XCTAssertEqual(keyring.pacer.due, t0 + E2ESyncPacer.resync)
+
+        // Joined registry reports the same rev: skips GET /trust/e2e and paces to 60 min.
+        clock = t0 + .seconds(2)
+        keyring.registryJoined()
+        keyring.registryHead(E2EHead(keys: 2, recoveryRev: 0, policyRev: 0, rev: 1))
+        await Task.yield()
+        let readsAfterMatch = await edge.reads
+        XCTAssertEqual(readsAfterMatch, 1)
+        XCTAssertTrue(keyring.pacer.carried)
+        XCTAssertEqual(keyring.pacer.due, t0 + E2ESyncPacer.safety)
+
+        // Disconnect falls back to 5 min; unchanged reconnect restores 60 min without a fetch.
+        clock = t0 + .seconds(600)
+        keyring.registryLeft()
+        XCTAssertFalse(keyring.pacer.carried)
+        XCTAssertEqual(keyring.pacer.due, clock + E2ESyncPacer.resync)
+
+        clock = t0 + .seconds(605)
+        keyring.registryJoined()
+        keyring.registryHead(E2EHead(keys: 2, recoveryRev: 0, policyRev: 0, rev: 1))
+        await Task.yield()
+        let readsAfterReconnect = await edge.reads
+        XCTAssertEqual(readsAfterReconnect, 1)
+        XCTAssertTrue(keyring.pacer.carried)
+        XCTAssertEqual(keyring.pacer.due, t0 + E2ESyncPacer.safety)
+
+        // Disconnected chainHead does not mark carried, but wakes immediately on rev mismatch.
+        clock = t0 + .seconds(700)
+        keyring.registryLeft()
+        keyring.chainHead(E2EHead(keys: 2, recoveryRev: 0, policyRev: 0, rev: 1))
+        XCTAssertFalse(keyring.pacer.carried)
+        let readsAfterMatchingChainHead = await edge.reads
+        XCTAssertEqual(readsAfterMatchingChainHead, 1)
+
+        var updated = snapshot()
+        updated.head.rev = 2
+        await edge.set(updated)
+        clock = t0 + .seconds(710)
+        keyring.chainHead(updated.head)
+        try await waitUntil("woke on chain-piggybacked rev mismatch", timeout: .seconds(5)) { await edge.reads == 2 }
+        XCTAssertEqual(keyring.pacer.lastSyncedRev, 2)
+        XCTAssertFalse(keyring.pacer.carried)
     }
 }
 

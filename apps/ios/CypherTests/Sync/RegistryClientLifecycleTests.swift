@@ -102,7 +102,7 @@ final class RegistryClientLifecycleTests: XCTestCase {
         XCTAssertEqual(transport.sockets.count, 1)
     }
 
-    func testBackoffDoublesPerFailureAndResetsOnJoin() async {
+    func testBackoffDoublesPerFailureAndResetsOnlyAfterHealthySession() async {
         let first = await open()
         first.fail()
         await expectRedial(after: 250, sockets: 2)
@@ -111,8 +111,18 @@ final class RegistryClientLifecycleTests: XCTestCase {
         let third = transport.sockets[2]
         await eventually { third.sentStrings.contains { $0.contains(#""t":"hello""#) } }
         await join(third)
+        // Dropped before 30s healthy-session threshold: backoff keeps doubling (1000ms).
+        clock.advance(nanoseconds: 10_000_000_000)
         third.fail()
-        await expectRedial(after: 250, sockets: 4)
+        await expectRedial(after: 1000, sockets: 4)
+
+        let fourth = transport.sockets[3]
+        await eventually { fourth.sentStrings.contains { $0.contains(#""t":"hello""#) } }
+        await join(fourth)
+        // Stayed connected for >= 30s: healthy session resets backoff to 250ms.
+        clock.advance(nanoseconds: 30_000_000_000)
+        fourth.fail()
+        await expectRedial(after: 250, sockets: 5)
     }
 
     func testKickRedialsAnUnjoinedSessionImmediately() async {
@@ -190,10 +200,10 @@ final class RegistryClientLifecycleTests: XCTestCase {
 
     // MARK: Chain-head pushes (T1, docs/design/do-cost.md)
 
-    func testHelloDeclaresTheTrustAndE2e1Capabilities() async {
+    func testHelloDeclaresTheTrustE2e1AndNotifyCapabilities() async {
         let socket = await open()
         let hello = socket.sentStrings.first { $0.contains(#""t":"hello""#) } ?? ""
-        XCTAssertTrue(hello.contains(#""caps":["trust","e2e1"]"#), hello)
+        XCTAssertTrue(hello.contains(#""caps":["trust","e2e1","notify"]"#), hello)
     }
 
     func testStateTrustAndTrustFramesBecomeTrustEvents() async {
@@ -388,6 +398,154 @@ final class RegistryClientLifecycleTests: XCTestCase {
         XCTAssertEqual(probes(socket), 1)
         XCTAssertNil(socket.closeCode)
         XCTAssertEqual(transport.sockets.count, 1)
+    }
+
+    // MARK: Notification reports over registry WebSocket (N2, docs/design/do-cost.md)
+
+    func testNotifyAndNotifiedWireFrameCodecRoundTrip() throws {
+        let helloData = try JSONEncoder().encode(HelloFrame(cursor: nil, device: "phone"))
+        let hello = try XCTUnwrap(JSONSerialization.jsonObject(with: helloData) as? [String: Any])
+        XCTAssertEqual(hello["caps"] as? [String], ["trust", "e2e1", "notify"])
+
+        let report = ActivityReport(
+            clientId: "install-1", sequence: 42, foreground: true, interactionAgeMs: 0, chatId: nil)
+        let reportData = try JSONEncoder().encode(report)
+        let parsedBody = try JSONDecoder().decode(JSONValue.self, from: reportData)
+        let notifyData = try JSONEncoder().encode(NotifyFrame(id: "req-1", path: "activity", body: parsedBody))
+        let notifyObj = try XCTUnwrap(JSONSerialization.jsonObject(with: notifyData) as? [String: Any])
+        XCTAssertEqual(notifyObj["t"] as? String, "notify")
+        XCTAssertEqual(notifyObj["id"] as? String, "req-1")
+        XCTAssertEqual(notifyObj["path"] as? String, "activity")
+        let bodyObj = try XCTUnwrap(notifyObj["body"] as? [String: Any])
+        XCTAssertEqual(bodyObj["clientId"] as? String, "install-1")
+        XCTAssertEqual(bodyObj["sequence"] as? Int, 42)
+        XCTAssertEqual(bodyObj["foreground"] as? Bool, true)
+        XCTAssertTrue(bodyObj["chatId"] is NSNull)
+
+        let stateWithNotify = try JSONDecoder().decode(
+            RegistryServerFrame.self,
+            from: Data(#"{"t":"state","seq":1,"full":true,"rows":[],"notify":true}"#.utf8))
+        if case .state(_, _, _, _, _, _, _, let notify) = stateWithNotify {
+            XCTAssertTrue(notify)
+        } else {
+            XCTFail("expected state frame")
+        }
+
+        let stateLegacy = try JSONDecoder().decode(
+            RegistryServerFrame.self,
+            from: Data(#"{"t":"state","seq":1,"full":true,"rows":[]}"#.utf8))
+        if case .state(_, _, _, _, _, _, _, let notify) = stateLegacy {
+            XCTAssertFalse(notify)
+        } else {
+            XCTFail("expected state frame")
+        }
+
+        let notified = try JSONDecoder().decode(
+            RegistryServerFrame.self,
+            from: Data(
+                #"{"t":"notified","id":"req-1","status":200,"body":{"ok":true,"available":true,"scope":"aaaa","readEventIds":["e1"],"badgeCount":2,"badgeRevision":9}}"#
+                    .utf8))
+        if case .notified(let id, let status, let rawBody) = notified {
+            XCTAssertEqual(id, "req-1")
+            XCTAssertEqual(status, 200)
+            let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: rawBody) as? [String: Any])
+            XCTAssertEqual(decoded["ok"] as? Bool, true)
+            XCTAssertEqual(decoded["scope"] as? String, "aaaa")
+            XCTAssertEqual(decoded["readEventIds"] as? [String], ["e1"])
+            XCTAssertEqual(decoded["badgeCount"] as? Int, 2)
+            XCTAssertEqual(decoded["badgeRevision"] as? Int, 9)
+        } else {
+            XCTFail("expected notified frame")
+        }
+    }
+
+    func testNotifyResolvesOnMatchingNotifiedReply() async throws {
+        let socket = await open()
+        socket.deliver(.string(#"{"t":"state","seq":1,"full":true,"rows":[],"notify":true}"#))
+        await eventually { log.count("connected") == 1 }
+
+        let payload = try JSONEncoder().encode(
+            ActivityReport(clientId: "c1", sequence: 7, foreground: true, interactionAgeMs: 0, chatId: "chat-1"))
+        let client = client!
+        let call = Task { try await client.notify(path: "activity", body: payload) }
+
+        await eventually("notify frame sent") {
+            socket.sentStrings.contains { $0.contains(#""t":"notify""#) }
+        }
+        let sentText = try XCTUnwrap(socket.sentStrings.first { $0.contains(#""t":"notify""#) })
+        let sent = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(sentText.utf8)) as? [String: Any])
+        let id = try XCTUnwrap(sent["id"] as? String)
+        XCTAssertEqual(sent["path"] as? String, "activity")
+        XCTAssertEqual((sent["body"] as? [String: Any])?["chatId"] as? String, "chat-1")
+
+        let replyJSON =
+            #"{"t":"notified","id":"\#(id)","status":200,"body":{"ok":true,"available":true,"scope":"s1","readEventIds":[],"badgeCount":3,"badgeRevision":5}}"#
+        socket.deliver(.string(replyJSON))
+
+        let (status, body) = try await call.value
+        XCTAssertEqual(status, 200)
+        let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(decoded["scope"] as? String, "s1")
+        XCTAssertEqual(decoded["badgeCount"] as? Int, 3)
+        XCTAssertEqual(decoded["badgeRevision"] as? Int, 5)
+    }
+
+    func testNotifyFailsImmediatelyWhenNotJoinedOrLegacyWorker() async throws {
+        let payload = Data(#"{"clientId":"c1","sequence":1}"#.utf8)
+        do {
+            _ = try await client.notify(path: "activity", body: payload)
+            XCTFail("expected unavailable while disconnected")
+        } catch let error as RegistryNotifyError {
+            XCTAssertEqual(error, .unavailable)
+        }
+
+        // Legacy Worker: state omits `notify: true`.
+        let socket = await open()
+        await join(socket)
+        do {
+            _ = try await client.notify(path: "activity", body: payload)
+            XCTFail("expected unavailable when server omitted notify")
+        } catch let error as RegistryNotifyError {
+            XCTAssertEqual(error, .unavailable)
+        }
+        XCTAssertFalse(socket.sentStrings.contains { $0.contains(#""t":"notify""#) })
+    }
+
+    func testNotifyFailsInFlightWhenSocketDropsAndOnTimeout() async throws {
+        let socket = await open()
+        socket.deliver(.string(#"{"t":"state","seq":1,"full":true,"rows":[],"notify":true}"#))
+        await eventually { log.count("connected") == 1 }
+
+        let payload = Data(#"{"clientId":"c1","sequence":2}"#.utf8)
+        let client = client!
+        let inflight = Task { try await client.notify(path: "activity", body: payload, timeout: .seconds(5)) }
+        await eventually("notify frame sent") {
+            socket.sentStrings.contains { $0.contains(#""t":"notify""#) }
+        }
+        socket.fail()
+        do {
+            _ = try await inflight.value
+            XCTFail("expected disconnected error on socket drop")
+        } catch let error as RegistryNotifyError {
+            XCTAssertEqual(error, .disconnected)
+        }
+
+        // Reconnect and verify deterministic timeout via ManualRoomClock.
+        await expectRedial(after: 250, sockets: 2)
+        let second = transport.sockets[1]
+        await eventually { second.sentStrings.contains { $0.contains(#""t":"hello""#) } }
+        second.deliver(.string(#"{"t":"state","seq":1,"full":true,"rows":[],"notify":true}"#))
+        await eventually { log.count("connected") == 2 }
+
+        let timedOut = Task { try await client.notify(path: "activity", body: payload, timeout: .seconds(5)) }
+        await eventually("timeout sleeper armed") { clock.hasSleeper(lasting: 5_000_000_000) }
+        clock.advance(nanoseconds: 5_000_000_000)
+        do {
+            _ = try await timedOut.value
+            XCTFail("expected timedOut error")
+        } catch let error as RegistryNotifyError {
+            XCTAssertEqual(error, .timedOut)
+        }
     }
 }
 

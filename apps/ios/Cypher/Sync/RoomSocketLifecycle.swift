@@ -45,6 +45,10 @@ final class RoomSocketLifecycle<Owner: Actor> {
         var livenessTickNs: UInt64 = 1_000_000_000
         var backoffBaseMs = 250
         var backoffCapMs = 30_000
+        /// A joined session must stay connected at least this long before its
+        /// end resets reconnect backoff to `backoffBaseMs` (G1a,
+        /// docs/design/do-cost.md).
+        var healthySessionNs: UInt64 = 30_000_000_000
         var httpPollNs: UInt64 = 20_000_000_000
         /// The first fallback poll after `start` (C1: the dial's hedge).
         var firstPollNs: UInt64 = 1_500_000_000
@@ -81,6 +85,8 @@ final class RoomSocketLifecycle<Owner: Actor> {
     private(set) var generation = 0
     private(set) var closed = false
     private(set) var joined = false
+    /// Timestamp when the current session joined (`didJoin`); nil while not joined.
+    private(set) var joinedAt: UInt64?
     /// Set when a post-suspension redial silently superseded a joined socket:
     /// stays true until the fresh dial joins (zero disconnect flicker) or
     /// fails / passes `Timing.reconnectGraceNs` (emits `.disconnected` once).
@@ -156,6 +162,7 @@ final class RoomSocketLifecycle<Owner: Actor> {
         socket?.cancel(with: .goingAway, reason: nil)
         socket = nil
         joined = false
+        joinedAt = nil
         awaitingReconnectGrace = false
         failingGeneration = nil
         disconnectedGeneration = nil
@@ -180,6 +187,7 @@ final class RoomSocketLifecycle<Owner: Actor> {
         graceTask = nil
         generation += 1
         joined = false
+        joinedAt = nil
         failingGeneration = nil
         disconnectedGeneration = nil
         helloSentAt = nil
@@ -271,8 +279,10 @@ final class RoomSocketLifecycle<Owner: Actor> {
     }
 
     func didJoin() {
+        if !joined {
+            joinedAt = clock.now()
+        }
         joined = true
-        backoffMs = timing.backoffBaseMs
         graceTask?.cancel()
         graceTask = nil
         awaitingReconnectGrace = false
@@ -281,6 +291,12 @@ final class RoomSocketLifecycle<Owner: Actor> {
 
     func resetBackoff() {
         backoffMs = timing.backoffBaseMs
+    }
+
+    private func resetBackoffIfHealthySession() {
+        if let joinedAt, clock.now() >= joinedAt, clock.now() - joinedAt >= timing.healthySessionNs {
+            backoffMs = timing.backoffBaseMs
+        }
     }
 
     /// Anything arrived, pongs included.
@@ -303,10 +319,12 @@ final class RoomSocketLifecycle<Owner: Actor> {
     nonisolated(nonsending) func fail(gen: Int, owner: Owner) async {
         guard gen == generation, !closed, socket != nil, failingGeneration != gen else { return }
         failingGeneration = gen
+        resetBackoffIfHealthySession()
         roomLog.warning(
             "\(self.hooks.label, privacy: .public): session ended (joined=\(self.joined)); redialing in \(self.backoffMs)ms"
         )
         joined = false
+        joinedAt = nil
         graceTask?.cancel()
         graceTask = nil
         awaitingReconnectGrace = false
@@ -351,6 +369,9 @@ final class RoomSocketLifecycle<Owner: Actor> {
     /// the current backoff, which then doubles up to the cap.
     func scheduleReconnect(gen: Int, owner: Owner) {
         guard gen == generation, !closed else { return }
+        resetBackoffIfHealthySession()
+        joined = false
+        joinedAt = nil
         socket?.cancel(with: .abnormalClosure, reason: nil)
         socket = nil
         cancelTasks()

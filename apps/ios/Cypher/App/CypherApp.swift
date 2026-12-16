@@ -41,15 +41,18 @@ struct CypherApp: App {
                 }
                 .modifier(AppAppearanceModifier())
                 .onChange(of: scenePhase) { _, phase in
-                    model.notifications.setForeground(phase == .active)
                     if phase == .background {
+                        model.notifications.setForeground(false)
                         model.didEnterBackground()
                     } else if phase == .active {
                         // Case A (short switch before keep-alive expiration):
                         // sockets stayed live — non-disruptive check only.
                         // Case B (after suspension): tear down dead sockets
                         // and redial immediately in parallel.
-                        model.foregrounded()
+                        let resume = model.foregrounded()
+                        model.notifications.setForeground(true, afterSuspension: resume.afterSuspension)
+                    } else {
+                        model.notifications.setForeground(false)
                     }
                 }
         }

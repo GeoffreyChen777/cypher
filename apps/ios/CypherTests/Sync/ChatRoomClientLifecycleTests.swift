@@ -133,7 +133,7 @@ final class ChatRoomClientLifecycleTests: XCTestCase {
         XCTAssertEqual(transport.sockets.count, 1)
     }
 
-    func testBackoffDoublesPerFailureAndResetsOnJoin() async {
+    func testBackoffDoublesPerFailureAndResetsOnlyAfterHealthySession() async {
         let first = await open()
         first.fail()
         await expectRedial(after: 250, sockets: 2)
@@ -142,8 +142,18 @@ final class ChatRoomClientLifecycleTests: XCTestCase {
         let third = transport.sockets[2]
         await waitForHello(third)
         await join(third)
+        // Dropped before 30s healthy-session threshold: backoff keeps doubling (1000ms).
+        clock.advance(nanoseconds: 10_000_000_000)
         third.fail()
-        await expectRedial(after: 250, sockets: 4)
+        await expectRedial(after: 1000, sockets: 4)
+
+        let fourth = transport.sockets[3]
+        await waitForHello(fourth)
+        await join(fourth)
+        // Stayed connected for >= 30s: healthy session resets backoff to 250ms.
+        clock.advance(nanoseconds: 30_000_000_000)
+        fourth.fail()
+        await expectRedial(after: 250, sockets: 5)
     }
 
     func testKickNeverRedialsOverAHandshakeInFlight() async {

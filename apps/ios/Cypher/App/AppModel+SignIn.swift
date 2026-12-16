@@ -116,6 +116,7 @@ extension AppModel {
         // A device that signs out deletes its key ring (§3.8).
         config?.e2e?.forget()
         config?.invalidate()
+        notifications.notifyOverSocket = nil
         notifications.disconnect()
         workspace?.stop()
         workspace = nil
@@ -171,18 +172,25 @@ extension AppModel {
         let keyring = E2EKeyring(userId: userId, source: trust, edge: trustEdge)
         config.e2e = keyring
         trust.onChainChange = { [weak keyring] in keyring?.chainChanged() }
+        trust.onE2EHead = { [weak keyring] head in keyring?.chainHead(head) }
         keyring.onKeysChanged = { [weak self] in
             self?.workspace?.keysChanged()
             self?.reconsiderRooms()
         }
         trust.start()
         keyring.start()
-        if !DevelopmentProfile.enabled { notifications.bind(config) }
         let store = WorkspaceStore(
             config: config,
             pendingActivity: { [notifications] in notifications.pendingActivity })
         store.onProject = { [weak self] in self?.reconsiderRooms() }
         workspace = store
+        notifications.notifyOverSocket = { [weak self, weak config] path, body in
+            guard let self, let config, self.config === config, let store = self.workspace else {
+                throw RegistryNotifyError.unavailable
+            }
+            return try await store.notify(path: path, body: body)
+        }
+        if !DevelopmentProfile.enabled { notifications.bind(config) }
         store.start()
         phase = .ready
     }

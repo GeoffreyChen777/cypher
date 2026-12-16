@@ -58,6 +58,6 @@ final class PushAppDelegate: NSObject, UIApplicationDelegate, @preconcurrency UN
         if let controller { controller.receive(payload, tapped: true) } else { pendingTap = payload }
         // Tapping an old delivered alert is not an authoritative unread
         // count. Refresh from the authenticated server after navigation.
-        if let controller { Task { await controller.refresh() } }
+        if let controller { Task { await controller.refresh(force: true) } }
     }
 }
