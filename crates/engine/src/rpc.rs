@@ -618,11 +618,29 @@ impl RpcService for AuthRpc {
                 if self
                     .auth
                     .notification_identity_matches(&p.expected_user_id, &p.expected_org_id)
-                    && self.auth.viewport_activity().beat_now()
                 {
-                    return RpcReply::value(
-                        &serde_json::json!({ "ok": true, "viaPresence": true }),
-                    );
+                    if self.auth.viewport_activity().beat_now() {
+                        return RpcReply::value(
+                            &serde_json::json!({ "ok": true, "viaPresence": true }),
+                        );
+                    }
+                    // When not carried by presence, try the registry socket's
+                    // `notify` frame (N2, 20:1) before spending an HTTP POST.
+                    if let Ok((status, body)) = self
+                        .auth
+                        .viewport_activity()
+                        .notify_activity(&p.expected_user_id, &p.expected_org_id, activity.clone())
+                        .await
+                    {
+                        if (200..=299).contains(&status) {
+                            return RpcReply::value(&body);
+                        }
+                        if (400..=499).contains(&status) {
+                            return Err(failed(crate::EngineError::Other(
+                                "notification activity unavailable".into(),
+                            )));
+                        }
+                    }
                 }
                 let response = self
                     .auth

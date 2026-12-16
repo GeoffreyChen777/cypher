@@ -19,16 +19,58 @@ pub(super) const RELAY_PROBE_INTERVAL_MS: u64 = 30_000;
 /// Per-request timeout for a relay-status probe.
 const RELAY_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Ceiling on the negative-cache delay for a peer that keeps answering
-/// `hostConnected=false`. This sets the floor rate of the whole probe path:
-/// an org's long-offline devices are polled forever at exactly this interval,
-/// once per running engine, and that was the account's second largest source
-/// of Durable Object requests. A returning device does not wait it out — its
-/// presence beat clears the backoff the moment it arrives, and a registry
-/// reconnect, a foreground retry, or a system wake re-probes at once — so the
-/// cap only bounds the FALLBACK path, for the case where presence itself is
-/// unavailable.
+/// `hostConnected=false` when offline for less than 24 hours (D2).
 pub(super) const RELAY_PROBE_BACKOFF_CAP: std::time::Duration =
     std::time::Duration::from_secs(1_800);
+/// Offline backoff cap for peers offline between 24 hours and 7 days (D2).
+pub(super) const RELAY_PROBE_BACKOFF_CAP_DAY: std::time::Duration =
+    std::time::Duration::from_secs(7_200);
+/// Offline backoff cap for peers offline 7 days or longer (D2).
+pub(super) const RELAY_PROBE_BACKOFF_CAP_WEEK: std::time::Duration =
+    std::time::Duration::from_secs(21_600);
+
+pub(super) const OFFLINE_TIER_HOUR_MS: i64 = 60 * 60 * 1_000;
+pub(super) const OFFLINE_TIER_DAY_MS: i64 = 24 * OFFLINE_TIER_HOUR_MS;
+pub(super) const OFFLINE_TIER_WEEK_MS: i64 = 7 * OFFLINE_TIER_DAY_MS;
+
+/// Age-tiered offline backoff cap (D2):
+/// `< 24h` → 30 min, `24h .. 7d` → 2 h, `>= 7d` → 6 h.
+pub(super) fn offline_backoff_cap(offline_age_ms: i64) -> std::time::Duration {
+    if offline_age_ms >= OFFLINE_TIER_WEEK_MS {
+        RELAY_PROBE_BACKOFF_CAP_WEEK
+    } else if offline_age_ms >= OFFLINE_TIER_DAY_MS {
+        RELAY_PROBE_BACKOFF_CAP_DAY
+    } else {
+        RELAY_PROBE_BACKOFF_CAP
+    }
+}
+
+/// Which backed-off peers an expedite wake may pull forward (D3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExpediteScope {
+    /// Window focus (`WorkspaceHost::probe`): only peers last verified alive
+    /// or offline for less than 1 hour.
+    RecentOnly,
+    /// System wake or registry reconnect: peers last verified alive or offline
+    /// for less than 24 hours.
+    RecentDay,
+}
+
+impl ExpediteScope {
+    fn max_offline_ms(self) -> i64 {
+        match self {
+            Self::RecentOnly => OFFLINE_TIER_HOUR_MS,
+            Self::RecentDay => OFFLINE_TIER_DAY_MS,
+        }
+    }
+
+    pub(super) fn includes(self, retry: &RelayProbeRetry, wall_now: i64) -> bool {
+        retry.verified_at.is_some()
+            || retry
+                .offline_since
+                .is_none_or(|since| wall_now.saturating_sub(since) < self.max_offline_ms())
+    }
+}
 
 /// Minimum spacing between honored probe resets (foreground retry, system
 /// wake, registry reconnect). Window activation alone fires a reset many
@@ -56,18 +98,33 @@ pub(super) struct RelayProbeRetry {
     /// heartbeat, and drop the very backoff we just set — leaving a healthy but
     /// presence-quiet device polled forever at the sweep interval.
     pub(super) verified_at: Option<i64>,
+    /// Wall-clock ms when this peer went offline (seeded from `device.last_seen_at`
+    /// or `presence_seen` if present, else the first offline answer; D2).
+    pub(super) offline_since: Option<i64>,
 }
 
 impl RelayProbeRetry {
-    pub(super) fn offline(previous: Option<&Self>, now: tokio::time::Instant) -> Self {
-        let delay = previous
-            .filter(|retry| retry.verified_at.is_none())
-            .map(|retry| (retry.delay * 2).min(RELAY_PROBE_BACKOFF_CAP))
-            .unwrap_or(std::time::Duration::from_millis(RELAY_PROBE_INTERVAL_MS));
+    pub(super) fn offline(
+        previous: Option<&Self>,
+        now: tokio::time::Instant,
+        wall_now: i64,
+        last_seen_ms: Option<i64>,
+    ) -> Self {
+        let prev_offline = previous.filter(|retry| retry.verified_at.is_none());
+        let offline_since = prev_offline
+            .and_then(|retry| retry.offline_since)
+            .or(last_seen_ms)
+            .unwrap_or(wall_now)
+            .min(wall_now);
+        let cap = offline_backoff_cap(wall_now.saturating_sub(offline_since));
+        let delay = prev_offline
+            .map(|retry| (retry.delay * 2).min(cap))
+            .unwrap_or_else(|| std::time::Duration::from_millis(RELAY_PROBE_INTERVAL_MS).min(cap));
         Self {
             delay,
             retry_at: now + delay,
             verified_at: None,
+            offline_since: Some(offline_since),
         }
     }
 
@@ -95,6 +152,7 @@ impl RelayProbeRetry {
             delay,
             retry_at: now + delay,
             verified_at: Some(stamped),
+            offline_since: None,
         }
     }
 }
@@ -313,21 +371,25 @@ pub(super) async fn relay_probe_task(weak: Weak<WorkspaceHostInner>) {
     };
     let mut last_reset: Option<tokio::time::Instant> = None;
     loop {
-        let reset = tokio::select! {
-            _ = tick.tick() => false,
-            _ = probe_wake.notified() => true,
-            _ = system_wake.recv() => true,
+        let scope = tokio::select! {
+            _ = tick.tick() => None,
+            _ = probe_wake.notified() => {
+                weak.upgrade()
+                    .and_then(|inner| lock(&inner.relay_probe_wake_scope).take())
+                    .or(Some(ExpediteScope::RecentOnly))
+            }
+            _ = system_wake.recv() => Some(ExpediteScope::RecentDay),
         };
         let Some(inner) = weak.upgrade() else { return };
         let Some(edge) = inner.config.edge.clone() else {
             return;
         };
         let now = tokio::time::Instant::now();
-        if reset
+        if let Some(scope) = scope
             && last_reset.is_none_or(|at| now.duration_since(at) >= RELAY_PROBE_RESET_MIN_INTERVAL)
         {
             last_reset = Some(now);
-            inner.expedite_relay_probes(now);
+            inner.expedite_relay_probes(now, scope);
         }
         let stale = inner.relay_probe_candidates(now);
         drop(inner);
@@ -435,11 +497,46 @@ impl WorkspaceHostInner {
             .collect()
     }
 
-    /// Make every backed-off peer due now, keeping its delay: the next answer
-    /// continues the ladder instead of restarting it at the sweep interval.
-    pub(super) fn expedite_relay_probes(&self, now: tokio::time::Instant) {
+    /// Wake the relay probe sweep with `scope` when at least one backed-off
+    /// peer is eligible under that scope (D3). Coalesced wakes keep the wider
+    /// scope (`RecentDay` dominates `RecentOnly`).
+    pub(super) fn wake_relay_probe(&self, scope: ExpediteScope) {
+        let wall_now = now_ms();
+        let any_eligible = lock(&self.relay_probe_backoff)
+            .values()
+            .any(|retry| scope.includes(retry, wall_now));
+        if !any_eligible {
+            return;
+        }
+        {
+            let mut slot = lock(&self.relay_probe_wake_scope);
+            *slot = match (*slot, scope) {
+                (Some(ExpediteScope::RecentDay), _) | (_, ExpediteScope::RecentDay) => {
+                    Some(ExpediteScope::RecentDay)
+                }
+                _ => Some(ExpediteScope::RecentOnly),
+            };
+        }
+        self.relay_probe_wake.notify_one();
+    }
+
+    /// Make eligible backed-off peers due now, keeping each peer's delay so
+    /// another offline answer continues its ladder instead of restarting at
+    /// 30s. Long-offline peers outside `scope` are left untouched (D3).
+    pub(super) fn expedite_relay_probes(&self, now: tokio::time::Instant, scope: ExpediteScope) {
+        self.expedite_relay_probes_at(now, now_ms(), scope);
+    }
+
+    pub(super) fn expedite_relay_probes_at(
+        &self,
+        now: tokio::time::Instant,
+        wall_now: i64,
+        scope: ExpediteScope,
+    ) {
         for retry in lock(&self.relay_probe_backoff).values_mut() {
-            retry.retry_at = retry.retry_at.min(now);
+            if scope.includes(retry, wall_now) {
+                retry.retry_at = retry.retry_at.min(now);
+            }
         }
     }
 
@@ -449,10 +546,32 @@ impl WorkspaceHostInner {
         connected: Option<bool>,
         now: tokio::time::Instant,
     ) -> bool {
+        self.record_relay_probe_at(device, connected, now, now_ms())
+    }
+
+    pub(super) fn record_relay_probe_at(
+        &self,
+        device: &str,
+        connected: Option<bool>,
+        now: tokio::time::Instant,
+        wall_now: i64,
+    ) -> bool {
         let Some(connected) = connected else {
             return false;
         };
-        let wall_now = now_ms();
+        // Read `device.last_seen_at` before taking `presence_seen` /
+        // `relay_probe_backoff` to preserve lock order (`reg` first).
+        let device_last_seen_ms = if connected {
+            None
+        } else {
+            lock(&self.reg).read_devices().ok().and_then(|devices| {
+                devices
+                    .into_iter()
+                    .find(|d| d.id == device)
+                    .and_then(|d| d.last_seen_at)
+                    .map(|at| at.timestamp_millis())
+            })
+        };
         let mut seen = lock(&self.presence_seen);
         let mut backoff = lock(&self.relay_probe_backoff);
         if connected {
@@ -471,7 +590,13 @@ impl WorkspaceHostInner {
             .get(device)
             .is_some_and(|at| wall_now.saturating_sub(*at) < PRESENCE_FRESH_MS)
         {
-            let retry = RelayProbeRetry::offline(backoff.get(device), now);
+            let last_seen_ms = seen
+                .get(device)
+                .copied()
+                .into_iter()
+                .chain(device_last_seen_ms)
+                .max();
+            let retry = RelayProbeRetry::offline(backoff.get(device), now, wall_now, last_seen_ms);
             backoff.insert(device.to_string(), retry);
         }
         false

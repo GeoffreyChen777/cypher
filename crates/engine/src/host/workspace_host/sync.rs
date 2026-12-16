@@ -115,11 +115,10 @@ impl WorkspaceHost {
                                             inner.signal_trust(
                                                 crate::device_trust::RegistryTrust::Joined,
                                             );
+                                            inner.signal_e2e(crate::e2e::RegistryE2e::Joined);
                                         }
-                                        if event == cypher_sync::RegistryEvent::Connected
-                                            && !lock(&inner.relay_probe_backoff).is_empty()
-                                        {
-                                            inner.relay_probe_wake.notify_one();
+                                        if event == cypher_sync::RegistryEvent::Connected {
+                                            inner.wake_relay_probe(ExpediteScope::RecentDay);
                                         }
                                         if lock(&inner.room)
                                             .as_ref()
@@ -134,20 +133,19 @@ impl WorkspaceHost {
                                         let Some(inner) = weak.upgrade() else { return };
                                         inner.publish();
                                     }
-                                    Ok(cypher_sync::RegistryEvent::Trust(length)) => {
+                                    Ok(cypher_sync::RegistryEvent::Trust { length, e2e }) => {
                                         let Some(inner) = weak.upgrade() else { return };
                                         inner.signal_trust(
                                             crate::device_trust::RegistryTrust::Head(length),
                                         );
-                                        // Key records changed too, maybe
-                                        // (docs/design/e2e-chats.md §3.9).
-                                        if let Some(hook) = lock(&inner.e2e_hook).clone() {
-                                            hook();
+                                        if let Some(head) = e2e {
+                                            inner.signal_e2e(crate::e2e::RegistryE2e::Head(head));
                                         }
                                     }
                                     Ok(cypher_sync::RegistryEvent::Disconnected) => {
                                         let Some(inner) = weak.upgrade() else { return };
                                         inner.signal_trust(crate::device_trust::RegistryTrust::Left);
+                                        inner.signal_e2e(crate::e2e::RegistryE2e::Left);
                                     }
                                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                         let Some(inner) = weak.upgrade() else { return };
@@ -201,10 +199,22 @@ impl WorkspaceHostInner {
         }
     }
 
-    /// Report the current registry session from scratch: joined or not, and
-    /// the head it carries. Used where an event may have been missed (the
-    /// join before the pump subscribed, a lagged pump, a late hook).
+    fn signal_e2e(&self, signal: crate::e2e::RegistryE2e) {
+        let hook = lock(&self.e2e_hook).clone();
+        if let Some(hook) = hook {
+            hook(signal);
+        }
+    }
+
+    /// Report the current registry session from scratch to both trust and E2E
+    /// hooks: joined or not, and the heads it carries. Used where an event may
+    /// have been missed (the join before the pump subscribed, a lagged pump).
     pub(super) fn report_trust_session(&self) {
+        self.report_trust_only();
+        self.report_e2e_session();
+    }
+
+    pub(super) fn report_trust_only(&self) {
         use crate::device_trust::RegistryTrust;
         let room = lock(&self.room).clone();
         match room {
@@ -215,6 +225,20 @@ impl WorkspaceHostInner {
                 }
             }
             _ => self.signal_trust(RegistryTrust::Left),
+        }
+    }
+
+    pub(super) fn report_e2e_session(&self) {
+        use crate::e2e::RegistryE2e;
+        let room = lock(&self.room).clone();
+        match room {
+            Some(room) if room.stats().connected => {
+                self.signal_e2e(RegistryE2e::Joined);
+                if let Some(head) = room.trust_e2e_head() {
+                    self.signal_e2e(RegistryE2e::Head(head));
+                }
+            }
+            _ => self.signal_e2e(RegistryE2e::Left),
         }
     }
 

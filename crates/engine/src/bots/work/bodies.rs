@@ -77,8 +77,13 @@ impl Bots {
         if work.body_rev.is_none() && work.result_rev.is_none() {
             return Ok(None);
         }
-        let handle = self.inner.doc_host.open(&work.chat_id)?;
-        Ok(handle.doc().plan_body(&work.id).map(|body| body.intact()))
+        Ok(self
+            .inner
+            .doc_host
+            .read_local_readonly(&work.chat_id, |doc| {
+                doc.plan_body(&work.id).map(|body| body.intact())
+            })?
+            .flatten())
     }
 
     /// `work`'s text with its body: the full text where the body is here

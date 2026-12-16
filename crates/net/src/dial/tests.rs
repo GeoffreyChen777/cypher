@@ -364,3 +364,81 @@ fn the_bearer_header_is_marked_sensitive() {
     lift_bearer(&mut request).unwrap();
     assert!(request.headers()["authorization"].is_sensitive());
 }
+
+#[test]
+fn dial_room_key_normalizes_scheme_host_port_and_strips_query() {
+    let key = |url: &str| {
+        let req = url.into_client_request().unwrap();
+        room_key(req.uri()).unwrap()
+    };
+    assert_eq!(
+        key("wss://edge.letscypher.app/registry/org1/ws?token=abc&device=d1"),
+        "wss://edge.letscypher.app:443/registry/org1/ws"
+    );
+    assert_eq!(
+        key("WSS://EDGE.LETSCYPHER.APP:443/registry/org1/ws?token=different"),
+        "wss://edge.letscypher.app:443/registry/org1/ws"
+    );
+    assert_eq!(
+        key("ws://edge.example/chat2/c1/ws?token=1"),
+        "ws://edge.example:80/chat2/c1/ws"
+    );
+    assert_eq!(
+        key("wss://[2001:db8::1]:8443/chat2/c1/ws?token=1"),
+        "wss://[2001:db8::1]:8443/chat2/c1/ws"
+    );
+}
+
+#[test]
+fn dial_limiter_allows_burst_refills_and_caps_buckets() {
+    let limiter = DialLimiter::new(DIAL_BURST, DIAL_REFILL, 4);
+    let t0 = Instant::now();
+    let room = "wss://edge.example:443/chat2/c1/ws";
+
+    // First 12 dials (burst) proceed with zero delay.
+    for i in 0..DIAL_BURST {
+        assert_eq!(
+            limiter.take_at(room, t0),
+            Duration::ZERO,
+            "burst dial {i} should not wait"
+        );
+    }
+    // 13th and 14th dials are paced at 1 per 10s (delay, never fail).
+    assert_eq!(limiter.take_at(room, t0), Duration::from_secs(10));
+    assert_eq!(limiter.take_at(room, t0), Duration::from_secs(20));
+
+    // Fresh room has its own independent bucket.
+    let other = "wss://edge.example:443/chat2/c2/ws";
+    assert_eq!(limiter.take_at(other, t0), Duration::ZERO);
+
+    // Refill check: starting fresh on a third room, drain burst, advance 10s -> 1 token available.
+    let refill_room = "wss://edge.example:443/chat2/c3/ws";
+    for _ in 0..DIAL_BURST {
+        assert_eq!(limiter.take_at(refill_room, t0), Duration::ZERO);
+    }
+    assert_eq!(
+        limiter.take_at(refill_room, t0 + Duration::from_secs(10)),
+        Duration::ZERO
+    );
+    assert_eq!(
+        limiter.take_at(refill_room, t0 + Duration::from_secs(10)),
+        Duration::from_secs(10)
+    );
+    // Advancing a full burst window after the last debt restores the full burst.
+    let recovered = t0 + Duration::from_secs(200);
+    for i in 0..DIAL_BURST {
+        assert_eq!(
+            limiter.take_at(refill_room, recovered),
+            Duration::ZERO,
+            "recovered burst dial {i}"
+        );
+    }
+
+    // Eviction: stale full buckets are purged and map never exceeds max_buckets (4).
+    let later = recovered + Duration::from_secs(200);
+    for i in 0..10 {
+        let key = format!("wss://edge.example:443/chat2/room-{i}/ws");
+        assert_eq!(limiter.take_at(&key, later), Duration::ZERO);
+        assert!(limiter.len() <= 4, "len={} exceeded cap 4", limiter.len());
+    }
+}

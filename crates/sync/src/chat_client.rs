@@ -87,6 +87,12 @@ pub struct ChatTuning {
     /// How long a sent PUSH may wait for its ACK before the link is treated
     /// as dead (transport pongs do not prove the write reached the room).
     pub push_ack_deadline: Duration,
+    /// CH2: hedge the initial connect with C1's `HEDGE_DELAY` (1.5s) instead
+    /// of firing an eager HTTP `GET/POST /rows` before the first WebSocket
+    /// dial can complete. Set for newly created / locally hosted chats; left
+    /// `false` for genuine cold *remote* viewers so cold-open latency stays
+    /// unchanged.
+    pub hedge_initial_connect: bool,
 }
 
 impl Default for ChatTuning {
@@ -95,6 +101,7 @@ impl Default for ChatTuning {
             probe_quiet: PROBE_QUIET_DEFAULT,
             http_timeout: HTTP_SYNC_TIMEOUT,
             push_ack_deadline: PUSH_ACK_DEADLINE,
+            hedge_initial_connect: false,
         }
     }
 }
@@ -766,6 +773,28 @@ impl ChatClient {
         initial_cursor: u64,
         transport: Arc<dyn ChatTransport>,
     ) -> Result<Self, SyncError> {
+        Self::connect_via_transport_tuned(
+            provider,
+            sink,
+            fetcher,
+            device_id,
+            initial_cursor,
+            ChatTuning::default(),
+            transport,
+        )
+        .await
+    }
+
+    /// Tunable variant of [`Self::connect_via_transport`].
+    pub async fn connect_via_transport_tuned(
+        provider: Arc<dyn UrlProvider>,
+        sink: Arc<dyn ChatDocSink>,
+        fetcher: Arc<dyn CheckpointFetcher>,
+        device_id: &str,
+        initial_cursor: u64,
+        tuning: ChatTuning,
+        transport: Arc<dyn ChatTransport>,
+    ) -> Result<Self, SyncError> {
         let connector = Arc::new(WsBinConnector {
             url: provider,
             preview: sink.preview(),
@@ -777,7 +806,7 @@ impl ChatClient {
             fetcher,
             device_id,
             initial_cursor,
-            ChatTuning::default(),
+            tuning,
             Some(transport),
         )
         .await
@@ -796,6 +825,31 @@ impl ChatClient {
         transport: Arc<dyn ChatTransport>,
         cipher: Arc<RoomCipher>,
     ) -> Result<Self, SyncError> {
+        Self::connect_sealed_via_transport_tuned(
+            provider,
+            sink,
+            fetcher,
+            device_id,
+            initial_cursor,
+            ChatTuning::default(),
+            transport,
+            cipher,
+        )
+        .await
+    }
+
+    /// Tunable variant of [`Self::connect_sealed_via_transport`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_sealed_via_transport_tuned(
+        provider: Arc<dyn UrlProvider>,
+        sink: Arc<dyn ChatDocSink>,
+        fetcher: Arc<dyn CheckpointFetcher>,
+        device_id: &str,
+        initial_cursor: u64,
+        tuning: ChatTuning,
+        transport: Arc<dyn ChatTransport>,
+        cipher: Arc<RoomCipher>,
+    ) -> Result<Self, SyncError> {
         let connector = Arc::new(WsBinConnector {
             url: provider,
             preview: None,
@@ -807,7 +861,7 @@ impl ChatClient {
             fetcher,
             device_id,
             initial_cursor,
-            ChatTuning::default(),
+            tuning,
             Some(transport),
             Some(cipher),
         )

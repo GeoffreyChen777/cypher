@@ -17,8 +17,14 @@ pub const CAP_TRUST: &str = "trust";
 /// answers such a hello with `state.clients`, the readiness rule's input.
 pub const CAP_E2E: &str = cypher_e2e::policy::CAP_E2E;
 
+/// Hello capability: this client sends notification `event` / `activity`
+/// reports over the registry socket (`notify` / `notified`, N2 in
+/// docs/design/do-cost.md). The room answers `state.notify = true` only when
+/// negotiated; older rooms omit it and clients fall back to HTTP.
+pub const CAP_NOTIFY: &str = "notify";
+
 /// Every capability this client declares.
-pub const CAPS: &[&str] = &[CAP_TRUST, CAP_E2E];
+pub const CAPS: &[&str] = &[CAP_TRUST, CAP_E2E, CAP_NOTIFY];
 
 #[derive(Serialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
@@ -42,6 +48,12 @@ pub enum ClientFrame<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         activity: Option<&'a serde_json::Value>,
     },
+    /// Notification `event` or `activity` report over the registry socket (N2).
+    Notify {
+        id: &'a str,
+        path: &'a str,
+        body: &'a serde_json::Value,
+    },
     Probe,
 }
 
@@ -64,6 +76,10 @@ pub enum ServerFrame {
         /// hellos that declared [`CAP_E2E`]. Absent from older rooms.
         #[serde(default)]
         clients: Option<Vec<cypher_e2e::policy::ClientSeen>>,
+        /// True when the room negotiated [`CAP_NOTIFY`] and accepts `notify`
+        /// frames on this socket (N2). Omitted by older rooms.
+        #[serde(default)]
+        notify: bool,
     },
     Rows {
         seq: u64,
@@ -88,16 +104,45 @@ pub enum ServerFrame {
         code: String,
         message: String,
     },
-    /// The user's trust chain grew (sent only to sockets with [`CAP_TRUST`]).
-    /// A hint: the client still reads and verifies the chain over HTTPS.
+    /// Reply to a [`ClientFrame::Notify`] request, sent to the requesting
+    /// socket only (N2). Carries the exact HTTP status and JSON body that
+    /// `POST /registry/:org/notifications/{event,activity}` would return.
+    Notified {
+        id: String,
+        status: u16,
+        body: serde_json::Value,
+    },
+    /// The user's trust chain or E2E key records changed (sent only to sockets
+    /// with [`CAP_TRUST`]; `e2e` is populated for sockets that also declared
+    /// [`CAP_E2E`]). A hint: the client still reads and verifies over HTTPS.
     Trust {
         length: u64,
+        #[serde(default)]
+        e2e: Option<E2eHead>,
     },
+}
+
+/// The account's E2E state head as TrustRoom and RegistryRoom report it
+/// (`apps/edge/src/trust/trust-e2e.ts` `E2eHead`, T2).
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct E2eHead {
+    /// Newest account-key version, 0 = none.
+    pub keys: u32,
+    /// Recovery record revision, 0 = none.
+    #[serde(rename = "recoveryRev")]
+    pub recovery_rev: u64,
+    /// Policy record revision, 0 = none.
+    #[serde(rename = "policyRev")]
+    pub policy_rev: u64,
+    /// Monotonic counter bumped by every accepted E2E record change.
+    pub rev: u64,
 }
 
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrustHead {
     pub length: u64,
+    #[serde(default)]
+    pub e2e: Option<E2eHead>,
 }
 
 // ── transport plumbing (text-frame sibling of chat_client's BinPipe) ───────
@@ -116,14 +161,70 @@ mod tests {
         .unwrap();
         assert_eq!(
             hello,
-            serde_json::json!({"t":"hello","cursor":4,"device":"dev-a","caps":["trust","e2e1"]})
+            serde_json::json!({"t":"hello","cursor":4,"device":"dev-a","caps":["trust","e2e1","notify"]})
         );
+    }
+
+    #[test]
+    fn notify_and_notified_frames_round_trip() {
+        let body = serde_json::json!({"chatId": "c1", "status": "idle"});
+        let req = serde_json::to_value(ClientFrame::Notify {
+            id: "n-1",
+            path: "event",
+            body: &body,
+        })
+        .unwrap();
+        assert_eq!(
+            req,
+            serde_json::json!({"t":"notify","id":"n-1","path":"event","body":{"chatId":"c1","status":"idle"}})
+        );
+        let reply: ServerFrame = serde_json::from_str(
+            r#"{"t":"notified","id":"n-1","status":200,"body":{"ok":true,"queued":true}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            reply,
+            ServerFrame::Notified {
+                ref id,
+                status: 200,
+                ref body,
+            } if id == "n-1" && body["ok"] == true && body["queued"] == true
+        ));
+        let state: ServerFrame =
+            serde_json::from_str(r#"{"t":"state","seq":1,"full":true,"rows":[],"notify":true}"#)
+                .unwrap();
+        assert!(matches!(state, ServerFrame::State { notify: true, .. }));
+        let legacy: ServerFrame =
+            serde_json::from_str(r#"{"t":"state","seq":1,"full":true,"rows":[]}"#).unwrap();
+        assert!(matches!(legacy, ServerFrame::State { notify: false, .. }));
     }
 
     #[test]
     fn trust_frame_and_state_trust_parse() {
         let frame: ServerFrame = serde_json::from_str(r#"{"t":"trust","length":7}"#).unwrap();
-        assert!(matches!(frame, ServerFrame::Trust { length: 7 }));
+        assert!(matches!(
+            frame,
+            ServerFrame::Trust {
+                length: 7,
+                e2e: None
+            }
+        ));
+        let frame_e2e: ServerFrame = serde_json::from_str(
+            r#"{"t":"trust","length":7,"e2e":{"keys":2,"recoveryRev":1,"policyRev":3,"rev":9}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            frame_e2e,
+            ServerFrame::Trust {
+                length: 7,
+                e2e: Some(E2eHead {
+                    keys: 2,
+                    recovery_rev: 1,
+                    policy_rev: 3,
+                    rev: 9,
+                }),
+            }
+        ));
         let state: ServerFrame = serde_json::from_str(
             r#"{"t":"state","seq":1,"full":true,"gcFloor":0,"rows":[],"presence":{},"trust":{"length":3}}"#,
         )
@@ -131,7 +232,29 @@ mod tests {
         assert!(matches!(
             state,
             ServerFrame::State {
-                trust: Some(TrustHead { length: 3 }),
+                trust: Some(TrustHead {
+                    length: 3,
+                    e2e: None
+                }),
+                ..
+            }
+        ));
+        let state_e2e: ServerFrame = serde_json::from_str(
+            r#"{"t":"state","seq":1,"full":true,"gcFloor":0,"rows":[],"presence":{},"trust":{"length":3,"e2e":{"keys":1,"recoveryRev":2,"policyRev":0,"rev":5}}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            state_e2e,
+            ServerFrame::State {
+                trust: Some(TrustHead {
+                    length: 3,
+                    e2e: Some(E2eHead {
+                        keys: 1,
+                        recovery_rev: 2,
+                        policy_rev: 0,
+                        rev: 5,
+                    }),
+                }),
                 ..
             }
         ));

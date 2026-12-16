@@ -159,6 +159,17 @@ fn only_a_real_receipt_is_delivered_and_ignored_is_its_own_answer() {
         classify(&serde_json::json!({"ok":true,"ignored":true,"reason":"archived"})),
         Reply::Ignored
     );
+    for reason in ["chat", "archived", "device", "space"] {
+        assert_eq!(
+            classify(&serde_json::json!({"ok":true,"ignored":true,"reason":reason})),
+            Reply::Ignored,
+            "reason={reason}"
+        );
+    }
+    assert_eq!(
+        classify(&serde_json::json!({"ok":true,"ignored":true,"reason":"hidden"})),
+        Reply::PermanentIgnore
+    );
     assert_eq!(classify(&serde_json::json!({"ok":true})), Reply::Delivered);
     assert_eq!(
         classify(&serde_json::json!({"ok":true,"duplicate":true})),
@@ -337,4 +348,184 @@ async fn a_new_question_is_reported_without_a_status_change() {
         sent[1].asking.as_ref().map(|a| a.request_id.as_str()),
         Some("r2")
     );
+}
+
+/// N1: `reason: "hidden"` permanently suppresses that chat for the life of the
+/// process — zero retries, queued transitions dropped, and future transitions
+/// never trigger HTTP/WS calls — while other chats are unaffected.
+#[tokio::test(start_paused = true)]
+async fn hidden_chat_is_permanently_ignored_with_zero_retries_or_future_calls() {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (record, release) = (sent.clone(), gate.clone());
+    let hook = reporter(Arc::new(move |session| {
+        let hidden = session.chat_id == "hidden-chat";
+        lock(&record).push(session);
+        let release = release.clone();
+        Box::pin(async move {
+            if hidden {
+                release.notified().await;
+                Reply::PermanentIgnore
+            } else {
+                Reply::Delivered
+            }
+        })
+    }));
+
+    let mut hidden = session();
+    hidden.chat_id = "hidden-chat".into();
+    hidden.subagents.clear();
+    hook(&hidden);
+    settle().await;
+    // Queue a second transition while the first attempt is in flight.
+    hidden.status = SessionStatus::Idle;
+    hook(&hidden);
+    settle().await;
+    assert_eq!(lock(&sent).len(), 1);
+
+    // Release the first attempt -> PermanentIgnore drops the queued Idle too.
+    gate.notify_one();
+    settle().await;
+    tokio::time::advance(Duration::from_secs(60)).await;
+    settle().await;
+    assert_eq!(
+        lock(&sent).len(),
+        1,
+        "zero in-loop retries and queued transitions dropped"
+    );
+
+    // Subsequent brand-new transitions and heartbeats for hidden-chat make zero calls.
+    hidden.status = SessionStatus::Working;
+    hidden.started_at = Some(chrono::Utc::now());
+    hidden.updated_at = chrono::Utc::now();
+    hook(&hidden);
+    hidden.status = SessionStatus::Errored;
+    hook(&hidden);
+    heartbeat_for(&hook, &mut hidden, 1800).await;
+    assert_eq!(
+        lock(&sent).len(),
+        1,
+        "hidden chat stays suppressed for the life of the process"
+    );
+
+    // Another chat still delivers normally.
+    let mut normal = session();
+    normal.chat_id = "normal-chat".into();
+    hook(&normal);
+    settle().await;
+    assert_eq!(lock(&sent).len(), 2);
+}
+
+/// N2: `deliver_event` uses the registry WebSocket (`path = "event"`) when
+/// connected to a `notify`-capable room (zero HTTP calls) and falls back to
+/// HTTP on legacy Workers without `notify: true` or when disconnected.
+#[tokio::test]
+async fn deliver_event_uses_registry_ws_and_falls_back_to_http_on_legacy_or_disconnect() {
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Tiny counting HTTP server standing in for `/registry/{org}/notifications/event`.
+    let http_hits = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = listener.local_addr().unwrap();
+    let hits = http_hits.clone();
+    let http_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let hits = hits.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                hits.fetch_add(1, Ordering::SeqCst);
+                let body = r#"{"ok":true,"via":"http"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let auth =
+        Auth::for_test_signed_in(format!("http://{http_addr}"), dir.path(), "user-1", "org-1");
+
+    let ws_server = cypher_sync::registry::mock_server::MockRegistryServer::start().await;
+    ws_server.set_notify_handler(|path, body| {
+        Some((
+            200,
+            serde_json::json!({"ok": true, "via": "ws", "path": path, "chatId": body["chatId"]}),
+        ))
+    });
+    let workspace = WorkspaceHost::open(
+        Arc::new(cypher_sync::DocsStore::open(dir.path()).unwrap()),
+        crate::host::workspace_host::WorkspaceHostConfig {
+            device_id: "dev-a".into(),
+            device_name: "A".into(),
+            platform: "macos".into(),
+            org_id: "org-1".into(),
+            user_id: "user-1".into(),
+            edge: None,
+            allow_device_rejoin: false,
+        },
+    )
+    .unwrap();
+    workspace.connect_registry_url(&ws_server.url());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !workspace.connected() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("workspace connected");
+
+    let current = session();
+    let reply = deliver_event(&auth, &workspace, "user-1", "org-1", &current)
+        .await
+        .expect("WS notify succeeds");
+    assert_eq!(reply["via"], "ws");
+    assert_eq!(reply["path"], "event");
+    assert_eq!(http_hits.load(Ordering::SeqCst), 0, "zero HTTP calls on WS");
+
+    // Legacy Worker (no `notify: true`): falls back cleanly to HTTP.
+    let legacy_ws = cypher_sync::registry::mock_server::MockRegistryServer::start().await;
+    legacy_ws.set_notify_supported(false);
+    let dir2 = tempfile::tempdir().unwrap();
+    let legacy_workspace = WorkspaceHost::open(
+        Arc::new(cypher_sync::DocsStore::open(dir2.path()).unwrap()),
+        crate::host::workspace_host::WorkspaceHostConfig {
+            device_id: "dev-b".into(),
+            device_name: "B".into(),
+            platform: "macos".into(),
+            org_id: "org-1".into(),
+            user_id: "user-1".into(),
+            edge: None,
+            allow_device_rejoin: false,
+        },
+    )
+    .unwrap();
+    legacy_workspace.connect_registry_url(&legacy_ws.url());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !legacy_workspace.connected() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("legacy workspace connected");
+
+    let fallback = deliver_event(&auth, &legacy_workspace, "user-1", "org-1", &current)
+        .await
+        .expect("HTTP fallback succeeds");
+    assert_eq!(fallback["via"], "http");
+    assert_eq!(http_hits.load(Ordering::SeqCst), 1);
+
+    // Disconnected workspace also falls back to HTTP.
+    workspace.disconnect_edge();
+    let fallback2 = deliver_event(&auth, &workspace, "user-1", "org-1", &current)
+        .await
+        .expect("disconnected fallback succeeds");
+    assert_eq!(fallback2["via"], "http");
+    assert_eq!(http_hits.load(Ordering::SeqCst), 2);
+
+    http_task.abort();
 }

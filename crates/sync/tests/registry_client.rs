@@ -473,13 +473,17 @@ async fn trust_head_arrives_in_state_and_in_trust_frames() {
     wait_until(|| client.trust_head() == Some(3)).await;
     assert_eq!(
         server.hello_caps(),
-        vec![vec!["trust".to_string(), "e2e1".to_string()]]
+        vec![vec![
+            "trust".to_string(),
+            "e2e1".to_string(),
+            "notify".to_string(),
+        ]]
     );
 
     server.push_trust_head(4);
     let seen = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let Ok(RegistryEvent::Trust(length)) = events.recv().await {
+            if let Ok(RegistryEvent::Trust { length, .. }) = events.recv().await {
                 return length;
             }
         }
@@ -496,7 +500,7 @@ async fn trust_head_arrives_in_state_and_in_trust_frames() {
         loop {
             match events.recv().await {
                 Ok(RegistryEvent::Disconnected) => disconnected = true,
-                Ok(RegistryEvent::Trust(length)) if disconnected => return length,
+                Ok(RegistryEvent::Trust { length, .. }) if disconnected => return length,
                 _ => {}
             }
         }
@@ -526,7 +530,162 @@ async fn room_without_chain_heads_never_reports_one() {
     wait_until(|| server.row_count() == 1).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     while let Ok(event) = events.try_recv() {
-        assert!(!matches!(event, RegistryEvent::Trust(_)), "{event:?}");
+        assert!(!matches!(event, RegistryEvent::Trust { .. }), "{event:?}");
     }
     assert_eq!(client.trust_head(), None);
+}
+
+/// T2: `state.trust.e2e` and `trust.e2e` propagate through `RegistryEvent::Trust`
+/// and `RegistryClient::trust_e2e_head()`, and clear on disconnect.
+#[tokio::test]
+async fn trust_e2e_head_propagates_and_clears_on_disconnect() {
+    use cypher_sync::E2eHead;
+
+    let server = MockRegistryServer::start().await;
+    let head1 = E2eHead {
+        keys: 1,
+        recovery_rev: 1,
+        policy_rev: 0,
+        rev: 2,
+    };
+    server.set_trust_head(Some(2));
+    server.set_trust_e2e_head(Some(head1));
+    let client = RegistryClient::connect(&server.url(), new_doc("dev-a"), "dev-a")
+        .await
+        .expect("connects");
+    let mut events = client.events();
+    wait_until(|| client.trust_e2e_head() == Some(head1)).await;
+    assert_eq!(client.trust_head(), Some(2));
+
+    let head2 = E2eHead {
+        keys: 2,
+        recovery_rev: 1,
+        policy_rev: 1,
+        rev: 5,
+    };
+    server.push_trust_e2e_head(2, head2);
+    let seen = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(RegistryEvent::Trust {
+                length: 2,
+                e2e: Some(e2e),
+            }) = events.recv().await
+            {
+                return e2e;
+            }
+        }
+    })
+    .await
+    .expect("e2e trust event");
+    assert_eq!(seen, head2);
+    assert_eq!(client.trust_e2e_head(), Some(head2));
+
+    // Disconnect clears both trust_head and trust_e2e_head, then rejoin restores them.
+    client.redial();
+    let rejoined = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut saw_disconnect = false;
+        loop {
+            match events.recv().await {
+                Ok(RegistryEvent::Disconnected) => saw_disconnect = true,
+                Ok(RegistryEvent::Trust {
+                    length: 2,
+                    e2e: Some(e2e),
+                }) if saw_disconnect => return e2e,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("rejoin e2e head");
+    assert_eq!(rejoined, head2);
+    client.shutdown().await;
+}
+
+/// N2: `RegistryClient::notify` sends `t: "notify"` over the live WebSocket,
+/// returns `(status, body)` for both 200 and 400 without closing the socket,
+/// fails immediately on legacy servers without `notify: true`, and fails
+/// in-flight waiters immediately when the socket disconnects.
+#[tokio::test]
+async fn notify_over_ws_happy_path_legacy_and_disconnect_cancellation() {
+    let server = MockRegistryServer::start().await;
+    server.set_notify_handler(|path, body| {
+        if path == "event" && body["chatId"] == "bad" {
+            Some((400, serde_json::json!({"error": "invalid_request"})))
+        } else {
+            Some((200, serde_json::json!({"ok": true, "path": path})))
+        }
+    });
+    let client = RegistryClient::connect(&server.url(), new_doc("dev-a"), "dev-a")
+        .await
+        .expect("connects");
+    wait_until(|| client.stats().connected).await;
+
+    let (status, body) = client
+        .notify(
+            "event",
+            &serde_json::json!({"chatId": "c1", "status": "idle"}),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("notify succeeds");
+    assert_eq!(status, 200);
+    assert_eq!(body, serde_json::json!({"ok": true, "path": "event"}));
+
+    // 400 invalid body returns cleanly without closing the socket.
+    let (status, body) = client
+        .notify(
+            "event",
+            &serde_json::json!({"chatId": "bad"}),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("400 returns structured status");
+    assert_eq!(status, 400);
+    assert_eq!(body["error"], "invalid_request");
+    assert_eq!(client.stats().disconnects, 0, "400 must not close socket");
+
+    // In-flight waiter fails immediately on disconnect (far below the 30s timeout).
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+    let seen_tx = Arc::new(Mutex::new(Some(seen_tx)));
+    server.set_notify_handler(move |_path, _body| {
+        if let Some(tx) = seen_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        None // hold reply so disconnect cancels the in-flight waiter
+    });
+    let payload = serde_json::json!({"clientId": "c"});
+    let notify_fut = client.notify("activity", &payload, Duration::from_secs(30));
+    let cancel_fut = async {
+        tokio::time::timeout(Duration::from_secs(5), seen_rx)
+            .await
+            .expect("server received notify")
+            .expect("oneshot");
+        server.disconnect_all();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(notify_fut, cancel_fut)
+    })
+    .await
+    .expect("disconnect must cancel in-flight notify immediately");
+    assert!(result.is_err(), "expected Closed error on disconnect");
+    client.shutdown().await;
+
+    // Legacy Worker without `notify: true`: immediate error so callers fall back to HTTP.
+    let legacy = MockRegistryServer::start().await;
+    legacy.set_notify_supported(false);
+    let legacy_client = RegistryClient::connect(&legacy.url(), new_doc("dev-b"), "dev-b")
+        .await
+        .expect("connects");
+    wait_until(|| legacy_client.stats().connected).await;
+    let err = legacy_client
+        .notify(
+            "event",
+            &serde_json::json!({"chatId": "c1"}),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, cypher_sync::SyncError::Closed), "{err:?}");
+    assert!(legacy.notifies().is_empty());
+    legacy_client.shutdown().await;
 }

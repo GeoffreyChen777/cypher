@@ -9,7 +9,10 @@ use cypher_proto::{Session, SessionStatus, SubagentRunMode, SubagentRunStatus};
 use futures::future::BoxFuture;
 
 use crate::util::lock;
-use crate::{auth::Auth, host::workspace_host::NotificationEventHook};
+use crate::{
+    auth::Auth,
+    host::workspace_host::{NotificationEventHook, WorkspaceHost},
+};
 
 #[derive(PartialEq)]
 struct Signature {
@@ -46,10 +49,14 @@ impl From<&Session> for Signature {
 enum Reply {
     /// Recorded, or a duplicate of what is recorded: a delivery receipt.
     Delivered,
-    /// The Worker declined to act on this chat (`ignored`): no registry row
-    /// yet, archived, hosted on another device, its space is gone, or a
-    /// hidden workspace thread / memory pass that never notifies.
+    /// The Worker declined to act on this chat (`ignored`) for a potentially
+    /// transient reason: no registry row yet (`"chat"`), `"archived"`,
+    /// `"device"`, `"space"`, or unspecified.
     Ignored,
+    /// The Worker permanently ignored this chat (`ignored: true, reason:
+    /// "hidden"` — N1): its hidden markers are immutable at birth, so the
+    /// chat will never notify for the life of the process.
+    PermanentIgnore,
     /// Anything else: transport failure, rejection, an obsolete or malformed
     /// reply. Not evidence about the chat either way.
     Failed,
@@ -80,14 +87,19 @@ struct Ignored {
 struct Delivery {
     delivered: Option<Signature>,
     ignored: Option<Ignored>,
+    /// Set once the Worker answered `ignored: true, reason: "hidden"` (N1):
+    /// drop all pending and future transitions for this chat with zero retries.
+    permanent_ignore: bool,
     pending: VecDeque<Session>,
     running: bool,
 }
 
 impl Delivery {
-    /// Nothing new to say: already delivered, or ignored and still backing off.
+    /// Nothing new to say: permanently ignored, already delivered, or
+    /// transiently ignored and still backing off.
     fn settled(&self, signature: &Signature, now: tokio::time::Instant) -> bool {
-        self.delivered.as_ref() == Some(signature)
+        self.permanent_ignore
+            || self.delivered.as_ref() == Some(signature)
             || self
                 .ignored
                 .as_ref()
@@ -97,22 +109,39 @@ impl Delivery {
 
 type Report = Arc<dyn Fn(Session) -> BoxFuture<'static, Reply> + Send + Sync>;
 
-pub(crate) fn hook(auth: Auth, user: String, org: String) -> NotificationEventHook {
+pub(crate) fn hook(
+    auth: Auth,
+    workspace: WorkspaceHost,
+    user: String,
+    org: String,
+) -> NotificationEventHook {
     reporter(Arc::new(move |session| {
-        let (auth, user, org) = (auth.clone(), user.clone(), org.clone());
+        let (auth, workspace, user, org) =
+            (auth.clone(), workspace.clone(), user.clone(), org.clone());
         Box::pin(async move {
-            match auth.report_notification_event(&user, &org, &session).await {
+            let outcome = deliver_event(&auth, &workspace, &user, &org, &session).await;
+            match outcome {
                 Ok(value) => {
                     let reply = classify(&value);
-                    if reply == Reply::Ignored {
-                        // Bounded by the backoff, so this is a handful of
-                        // lines an hour per chat, and it is the only place a
-                        // host can see WHY a chat is not notifying.
-                        tracing::info!(
-                            chat = %session.chat_id,
-                            reason = value["reason"].as_str().unwrap_or("unspecified"),
-                            "notification event ignored by the edge; backing off"
-                        );
+                    match reply {
+                        Reply::PermanentIgnore => {
+                            tracing::info!(
+                                chat = %session.chat_id,
+                                reason = "hidden",
+                                "notification event permanently ignored by the edge; suppressing chat"
+                            );
+                        }
+                        Reply::Ignored => {
+                            // Bounded by the backoff, so this is a handful of
+                            // lines an hour per chat, and it is the only place a
+                            // host can see WHY a chat is not notifying.
+                            tracing::info!(
+                                chat = %session.chat_id,
+                                reason = value["reason"].as_str().unwrap_or("unspecified"),
+                                "notification event ignored by the edge; backing off"
+                            );
+                        }
+                        Reply::Delivered | Reply::Failed => {}
                     }
                     reply
                 }
@@ -125,11 +154,47 @@ pub(crate) fn hook(auth: Auth, user: String, org: String) -> NotificationEventHo
     }))
 }
 
+/// Try sending the notification event over the registry WebSocket (`path =
+/// "event"`, N2) when identity matches, falling back to HTTP when the socket
+/// is unavailable, unsupported (older Worker), or fails mid-flight.
+async fn deliver_event(
+    auth: &Auth,
+    workspace: &WorkspaceHost,
+    user: &str,
+    org: &str,
+    session: &Session,
+) -> Result<serde_json::Value, crate::EngineError> {
+    if auth.notification_identity_matches(user, org)
+        && workspace.user_id() == user
+        && workspace.org_id() == org
+    {
+        let body = crate::auth::notification_event_body(session);
+        match workspace
+            .notify_via_socket("event", &body, Duration::from_secs(5))
+            .await
+        {
+            Ok((200..=299, value)) => return Ok(value),
+            Ok((400..=499, _)) => {
+                // Same validation as HTTP: an authoritative 4xx rejection
+                // would fail identically over HTTP.
+                return Err(crate::EngineError::Other(
+                    "notification event rejected".into(),
+                ));
+            }
+            Ok(_) | Err(_) => {}
+        }
+    }
+    auth.report_notification_event(user, org, session).await
+}
+
 fn classify(value: &serde_json::Value) -> Reply {
     if value["ok"] != true {
         return Reply::Failed;
     }
     if value["ignored"] == true {
+        if value["reason"].as_str() == Some("hidden") {
+            return Reply::PermanentIgnore;
+        }
         return Reply::Ignored;
     }
     // An obsolete report is not a receipt. It needs no backoff of its own:
@@ -148,6 +213,9 @@ fn reporter(report: Report) -> NotificationEventHook {
             .or_default()
             .clone();
         let mut state = lock(&delivery);
+        if state.permanent_ignore {
+            return;
+        }
         let signature = Signature::from(session);
         if !state.running && state.settled(&signature, tokio::time::Instant::now()) {
             return;
@@ -173,6 +241,11 @@ fn reporter(report: Report) -> NotificationEventHook {
             loop {
                 let session = {
                     let mut state = lock(&delivery);
+                    if state.permanent_ignore {
+                        state.pending.clear();
+                        state.running = false;
+                        return;
+                    }
                     let Some(session) = state.pending.pop_front() else {
                         state.running = false;
                         return;
@@ -212,6 +285,15 @@ fn reporter(report: Report) -> NotificationEventHook {
                             state.delivered = Some(Signature::from(&session));
                             state.ignored = None;
                             break;
+                        }
+                        Reply::PermanentIgnore => {
+                            let mut state = lock(&delivery);
+                            state.permanent_ignore = true;
+                            state.delivered = None;
+                            state.ignored = None;
+                            state.pending.clear();
+                            state.running = false;
+                            return;
                         }
                         Reply::Ignored if !first_ignore => break,
                         Reply::Ignored | Reply::Failed => {}

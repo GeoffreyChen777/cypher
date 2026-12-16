@@ -22,11 +22,12 @@
 //! HTTPS request would work while every socket failed, and the clients would
 //! silently degrade to HTTP polling.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -38,6 +39,104 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 /// Delay before starting the next address attempt while one is still pending
 /// (RFC 8305 §5's "Connection Attempt Delay"; 250ms is its recommended value).
 const STAGGER: Duration = Duration::from_millis(250);
+
+/// Per-room WebSocket dial token bucket defaults (G1c, docs/design/do-cost.md):
+/// allow a short burst of 12 dials per normalized room URL, then pace further
+/// attempts to 1 per 10 seconds so a reconnect bug can never storm a Durable
+/// Object. Delay-only (never fails a dial).
+const DIAL_BURST: u32 = 12;
+const DIAL_REFILL: Duration = Duration::from_secs(10);
+/// Hard cap on tracked room buckets; stale full buckets are swept first so
+/// memory stays bounded even across thousands of chats.
+const DIAL_BUCKET_CAP: usize = 256;
+
+/// Token bucket keyed by normalized room URL (`scheme://host:port/path`).
+///
+/// Tracks `full_at`, the instant at which the bucket will have refilled to full
+/// capacity (`burst` tokens). A bucket with `full_at <= now` is full (zero
+/// debt) and safe to evict; each dial adds `refill` to `full_at`, and must wait
+/// only when `full_at` exceeds `now + burst * refill`.
+pub(crate) struct DialLimiter {
+    burst: u32,
+    refill: Duration,
+    max_buckets: usize,
+    buckets: Mutex<HashMap<String, Instant>>,
+}
+
+impl DialLimiter {
+    pub(crate) fn new(burst: u32, refill: Duration, max_buckets: usize) -> Self {
+        Self {
+            burst: burst.max(1),
+            refill,
+            max_buckets: max_buckets.max(1),
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn take(&self, key: &str) -> Duration {
+        self.take_at(key, Instant::now())
+    }
+
+    pub(crate) fn take_at(&self, key: &str, now: Instant) -> Duration {
+        let mut buckets = self
+            .buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !buckets.contains_key(key) && buckets.len() >= self.max_buckets {
+            buckets.retain(|_, full_at| *full_at > now);
+            if buckets.len() >= self.max_buckets
+                && let Some(oldest_key) = buckets
+                    .iter()
+                    .min_by_key(|(_, full_at)| *full_at)
+                    .map(|(k, _)| k.clone())
+            {
+                buckets.remove(&oldest_key);
+            }
+        }
+        let full_at = buckets.entry(key.to_owned()).or_insert(now);
+        let base = (*full_at).max(now);
+        let next = base + self.refill;
+        *full_at = next;
+        let window = self.refill.saturating_mul(self.burst);
+        let limit = now + window;
+        next.saturating_duration_since(limit)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+}
+
+fn global_dial_limiter() -> &'static DialLimiter {
+    static LIMITER: OnceLock<DialLimiter> = OnceLock::new();
+    LIMITER.get_or_init(|| DialLimiter::new(DIAL_BURST, DIAL_REFILL, DIAL_BUCKET_CAP))
+}
+
+/// Normalize a WebSocket URI to `scheme://host:port/path`, stripping query
+/// parameters (rotating `?token=` / `?device=`) so every dial to the same
+/// Durable Object room shares one token bucket.
+fn room_key(uri: &tokio_tungstenite::tungstenite::http::Uri) -> Option<String> {
+    let scheme = uri.scheme_str().unwrap_or("ws").to_ascii_lowercase();
+    let host = uri
+        .host()?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    let port = uri.port_u16().unwrap_or(match scheme.as_str() {
+        "wss" => 443,
+        _ => 80,
+    });
+    let path = uri.path();
+    if host.contains(':') {
+        Some(format!("{scheme}://[{host}]:{port}{path}"))
+    } else {
+        Some(format!("{scheme}://{host}:{port}{path}"))
+    }
+}
 
 pub type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -65,6 +164,22 @@ pub async fn connect_request(
         Some("wss") => 443,
         _ => 80,
     });
+    // Per-room dial storm guard (G1c): pace rapid reconnect loops to the same
+    // remote room URL without ever failing a dial. Loopback hosts stay
+    // unthrottled (like `proxy_for`) so local dev/test bursts aren't slowed.
+    if !is_loopback(&host)
+        && let Some(key) = room_key(uri)
+    {
+        let wait = global_dial_limiter().take(&key);
+        if !wait.is_zero() {
+            tracing::debug!(
+                room = %key,
+                wait_ms = wait.as_millis() as u64,
+                "WebSocket dial rate-limited; pacing reconnect"
+            );
+            tokio::time::sleep(wait).await;
+        }
+    }
     let proxy = proxy_for(uri.scheme_str(), &host, port, |name| {
         std::env::var(name).ok()
     });

@@ -53,10 +53,20 @@ impl Bots {
         chat_id: &str,
         segment: Option<&BotSegment>,
     ) -> Result<OwnerMessages, EngineError> {
-        let handle = self.inner.doc_host.open(chat_id)?;
-        let commands = handle.doc().read_commands()?;
+        let Some((commands, entries)) = self
+            .inner
+            .doc_host
+            .read_local_readonly(chat_id, |doc| {
+                Ok::<_, EngineError>((
+                    doc.read_commands()?,
+                    cypher_doc::join_continuation_entries(doc.read_entries()?),
+                ))
+            })?
+            .transpose()?
+        else {
+            return Ok(Vec::new());
+        };
         let agents = agent_message_ids(&commands);
-        let entries = cypher_doc::join_continuation_entries(handle.doc().read_entries()?);
         let entries = match segment.and_then(|s| s.range.as_ref()) {
             Some(range) => super::search::range_slice(&entries, range).to_vec(),
             None => entries,

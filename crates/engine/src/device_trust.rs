@@ -42,15 +42,30 @@ const RESYNC: Duration = Duration::from_secs(60);
 /// Background re-sync while the registry session pushes chain heads (T1,
 /// docs/design/do-cost.md): changes arrive as [`RegistryTrust::Head`], so
 /// this only bounds how long a lost push can go unnoticed.
-const SAFETY: Duration = Duration::from_secs(15 * 60);
-/// A client the host doesn't recognise triggers at most one refresh per this.
+const SAFETY: Duration = Duration::from_secs(30 * 60);
+/// A client the host doesn't recognise triggers at most one refresh per this,
+/// doubling up to [`MISS_REFRESH_CAP`] on unchanged refreshes (G1d).
 const MISS_REFRESH: Duration = Duration::from_secs(15);
+const MISS_REFRESH_CAP: Duration = Duration::from_secs(300);
+
+/// Hook invoked whenever a `GET /trust/chain` response carries an `e2eHead`
+/// (T2): lets the E2E keyring observe the latest E2E head on every chain read
+/// without an extra `GET /trust/e2e`.
+pub type E2eHeadHook = Arc<dyn Fn(cypher_sync::E2eHead) + Send + Sync>;
 
 /// What the engine asks of the edge's TrustRoom. [`HttpEdge`] is the real
 /// one; tests substitute an in-memory edge.
 #[async_trait]
 pub trait TrustEdge: Send + Sync + 'static {
     async fn chain(&self) -> Result<Vec<TrustEntry>, String>;
+    /// `GET /trust/chain` returning both entries and the optional piggybacked
+    /// `e2eHead` (T2). Older Workers and test doubles that only implement
+    /// [`Self::chain`] return `None` for the head.
+    async fn chain_with_e2e(
+        &self,
+    ) -> Result<(Vec<TrustEntry>, Option<cypher_sync::E2eHead>), String> {
+        Ok((self.chain().await?, None))
+    }
     async fn append(&self, entry: &TrustEntry) -> Result<Append, String>;
     async fn put(&self, mailbox: &str, slot: &str, body: serde_json::Value) -> Result<(), String>;
     async fn get(&self, mailbox: &str, slot: &str) -> Result<Option<serde_json::Value>, String>;
@@ -121,9 +136,17 @@ impl HttpEdge {
 #[async_trait]
 impl TrustEdge for HttpEdge {
     async fn chain(&self) -> Result<Vec<TrustEntry>, String> {
+        Ok(self.chain_with_e2e().await?.0)
+    }
+
+    async fn chain_with_e2e(
+        &self,
+    ) -> Result<(Vec<TrustEntry>, Option<cypher_sync::E2eHead>), String> {
         #[derive(Deserialize)]
         struct Chain {
             entries: Vec<TrustEntry>,
+            #[serde(rename = "e2eHead", default)]
+            e2e_head: Option<cypher_sync::E2eHead>,
         }
         let response = self
             .request(reqwest::Method::GET, "chain")
@@ -133,11 +156,8 @@ impl TrustEdge for HttpEdge {
             .map_err(|e| e.to_string())?
             .error_for_status()
             .map_err(|e| e.to_string())?;
-        Ok(response
-            .json::<Chain>()
-            .await
-            .map_err(|e| e.to_string())?
-            .entries)
+        let parsed = response.json::<Chain>().await.map_err(|e| e.to_string())?;
+        Ok((parsed.entries, parsed.e2e_head))
     }
 
     async fn append(&self, entry: &TrustEntry) -> Result<Append, String> {
@@ -274,6 +294,20 @@ struct State {
     pairing: Option<Pairing>,
 }
 
+struct MissRefresh {
+    last: Option<tokio::time::Instant>,
+    delay: Duration,
+}
+
+impl Default for MissRefresh {
+    fn default() -> Self {
+        Self {
+            last: None,
+            delay: MISS_REFRESH,
+        }
+    }
+}
+
 struct Inner {
     device_id: String,
     device_name: String,
@@ -284,7 +318,9 @@ struct Inner {
     state: Mutex<State>,
     changes: watch::Sender<u64>,
     sync_lock: tokio::sync::Mutex<()>,
-    last_miss_refresh: Mutex<Option<Instant>>,
+    miss_refresh: Mutex<MissRefresh>,
+    e2e_head_hook: Mutex<Option<E2eHeadHook>>,
+    last_e2e_head: Mutex<Option<cypher_sync::E2eHead>>,
     pairing_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     background: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// [`RegistryTrust`] signals for the background sync (`spawn_sync`).
@@ -373,7 +409,9 @@ impl DeviceTrust {
                 }),
                 changes,
                 sync_lock: tokio::sync::Mutex::new(()),
-                last_miss_refresh: Mutex::new(None),
+                miss_refresh: Mutex::new(MissRefresh::default()),
+                e2e_head_hook: Mutex::new(None),
+                last_e2e_head: Mutex::new(None),
                 pairing_task: Mutex::new(None),
                 background: Mutex::new(None),
                 registry_tx,
@@ -382,8 +420,41 @@ impl DeviceTrust {
         })
     }
 
+    /// Observe every `e2eHead` piggybacked on `GET /trust/chain` responses
+    /// (T2). Replays the last observed head immediately if one is already
+    /// known.
+    pub fn set_e2e_head_hook(&self, hook: E2eHeadHook) {
+        let last = *lock(&self.inner.last_e2e_head);
+        *lock(&self.inner.e2e_head_hook) = Some(hook.clone());
+        if let Some(head) = last {
+            hook(head);
+        }
+    }
+
+    fn report_e2e_head(&self, head: cypher_sync::E2eHead) {
+        *lock(&self.inner.last_e2e_head) = Some(head);
+        if let Some(hook) = lock(&self.inner.e2e_head_hook).clone() {
+            hook(head);
+        }
+    }
+
+    async fn fetch_chain(&self) -> Result<Vec<TrustEntry>, String> {
+        let (entries, e2e_head) = self.inner.edge.chain_with_e2e().await?;
+        if let Some(head) = e2e_head {
+            self.report_e2e_head(head);
+        }
+        Ok(entries)
+    }
+
     /// Feed the background sync what the registry session reports.
     pub fn registry_signal(&self, signal: RegistryTrust) {
+        if let RegistryTrust::Head(length) = signal
+            && length > self.chain_len()
+        {
+            let mut state = lock(&self.inner.miss_refresh);
+            state.delay = MISS_REFRESH;
+            state.last = None;
+        }
         let _ = self.inner.registry_tx.send(signal);
     }
 
@@ -573,10 +644,17 @@ impl DeviceTrust {
         if let Err(err) = cypher_secrets::write_private(&chain_path(&self.inner.dir), &bytes) {
             tracing::warn!(error = %err, "trust: failed to save the chain");
         }
-        let mut state = lock(&self.inner.state);
-        state.group_exists = true;
-        state.conflict = false;
-        state.chain = chain;
+        let grew = {
+            let mut state = lock(&self.inner.state);
+            let grew = chain.entries().len() > state.chain.entries().len();
+            state.group_exists = true;
+            state.conflict = false;
+            state.chain = chain;
+            grew
+        };
+        if grew {
+            lock(&self.inner.miss_refresh).delay = MISS_REFRESH;
+        }
     }
 
     /// Bring this device's copy of the chain in step with the edge.
@@ -599,7 +677,7 @@ impl DeviceTrust {
 
     async fn sync_locked(&self) -> Result<(), String> {
         for _ in 0..3 {
-            let remote = self.inner.edge.chain().await?;
+            let remote = self.fetch_chain().await?;
             let local = lock(&self.inner.state).chain.clone();
             if !local.is_empty() {
                 match local.compare(remote) {
@@ -650,7 +728,7 @@ impl DeviceTrust {
 
     /// Push the entries the server lacks, in order.
     async fn republish(&self, local: &TrustChain) -> Result<(), String> {
-        let have = self.inner.edge.chain().await?.len();
+        let have = self.fetch_chain().await?.len();
         for entry in &local.entries()[have.min(local.entries().len())..] {
             match self.inner.edge.append(entry).await? {
                 Append::Done => {}
@@ -804,7 +882,7 @@ impl DeviceTrust {
         self.cancel_pairing().await;
         // Keys the group has seen before (this device was removed) cannot be
         // added again: make new ones.
-        let seen = self.inner.edge.chain().await?;
+        let seen = self.fetch_chain().await?;
         let keys = self.keys();
         if seen.iter().any(|entry| {
             entry.device.sign_pub == keys.public("").sign_pub
@@ -862,7 +940,7 @@ impl DeviceTrust {
         code.verify_welcome(&welcome, public).map_err(|_| {
             "The approval failed verification. Pair again with a new code.".to_string()
         })?;
-        let remote = self.inner.edge.chain().await?;
+        let remote = self.fetch_chain().await?;
         let chain = TrustChain::verify(remote).map_err(|e| e.to_string())?;
         // The welcome vouches for the log up to the entry adding this device;
         // the rest is signed by members of that log.
@@ -978,16 +1056,31 @@ impl DeviceTrust {
         Ok(self.status())
     }
 
-    /// Re-sync after a miss, at most once per [`MISS_REFRESH`].
+    /// Re-sync after a miss, starting at [`MISS_REFRESH`] (15 s) and doubling
+    /// up to [`MISS_REFRESH_CAP`] (5 min) whenever a refresh succeeds without
+    /// growing the chain (G1d). Resets back to [`MISS_REFRESH`] when the chain
+    /// grows or [`RegistryTrust::Head`] reports a larger length.
     async fn refresh_after_miss(&self) {
+        let now = tokio::time::Instant::now();
         {
-            let mut last = lock(&self.inner.last_miss_refresh);
-            if last.is_some_and(|at| at.elapsed() < MISS_REFRESH) {
+            let mut state = lock(&self.inner.miss_refresh);
+            if state
+                .last
+                .is_some_and(|at| now.saturating_duration_since(at) < state.delay)
+            {
                 return;
             }
-            *last = Some(Instant::now());
+            state.last = Some(now);
         }
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.sync()).await;
+        let before_len = self.chain_len();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), self.sync()).await;
+        let after_len = self.chain_len();
+        let mut state = lock(&self.inner.miss_refresh);
+        if after_len > before_len {
+            state.delay = MISS_REFRESH;
+        } else if matches!(outcome, Ok(Ok(()))) {
+            state.delay = (state.delay * 2).min(MISS_REFRESH_CAP);
+        }
     }
 }
 

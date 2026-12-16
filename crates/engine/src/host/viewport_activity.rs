@@ -20,6 +20,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use futures::future::BoxFuture;
+
 /// A slot holding the latest activity report until the next presence beat.
 ///
 /// Cloneable and shared: `Auth` hands it to whichever RPC service is live, and
@@ -30,9 +32,21 @@ pub struct ViewportActivity {
     /// Set by the workspace host: send the pending report on the registry
     /// socket now, returning whether a live socket carried it.
     immediate: Arc<Mutex<Option<ImmediateBeat>>>,
+    /// Set by the workspace host: send an `activity` report via the registry
+    /// socket's `notify` frame (N2) when presence did not carry it.
+    notify: Arc<Mutex<Option<NotifySender>>>,
 }
 
 type ImmediateBeat = Arc<dyn Fn() -> bool + Send + Sync>;
+type NotifySender = Arc<
+    dyn Fn(
+            String,
+            String,
+            serde_json::Value,
+        ) -> BoxFuture<'static, Result<(u16, serde_json::Value), String>>
+        + Send
+        + Sync,
+>;
 
 impl ViewportActivity {
     /// Store the latest report, returning `true` when it is a *transition* —
@@ -68,6 +82,45 @@ impl ViewportActivity {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         beat.is_some_and(|beat| beat())
+    }
+
+    /// Register how to send an `activity` report over the registry WebSocket
+    /// `notify` request-reply frame (N2) when presence did not carry it.
+    pub fn set_notify_sender(
+        &self,
+        sender: impl Fn(
+            String,
+            String,
+            serde_json::Value,
+        ) -> BoxFuture<'static, Result<(u16, serde_json::Value), String>>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        *self.notify.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(sender));
+    }
+
+    /// Try sending an `activity` report over the registry socket's `notify`
+    /// frame (N2). Returns `Err` when no host is registered, identity differs,
+    /// the socket is down, or the server did not negotiate `notify: true`.
+    pub async fn notify_activity(
+        &self,
+        expected_user: &str,
+        expected_org: &str,
+        activity: serde_json::Value,
+    ) -> Result<(u16, serde_json::Value), String> {
+        let sender = self
+            .notify
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| "no registry socket".to_string())?;
+        sender(
+            expected_user.to_string(),
+            expected_org.to_string(),
+            activity,
+        )
+        .await
     }
 
     /// The report to carry on the next presence beat, if any.
@@ -176,5 +229,36 @@ mod tests {
         let b = a.clone();
         a.record(report(7, true, Some("chat-z")));
         assert_eq!(b.pending().expect("shared")["sequence"], 7);
+    }
+
+    #[tokio::test]
+    async fn notify_activity_forwards_to_registered_sender_and_errors_when_unset() {
+        let slot = ViewportActivity::default();
+        assert!(
+            slot.notify_activity("u1", "org1", report(1, true, Some("chat-a")))
+                .await
+                .is_err()
+        );
+
+        let seen = Arc::new(Mutex::new(None));
+        let seen_c = seen.clone();
+        slot.set_notify_sender(move |user, org, body| {
+            let seen = seen_c.clone();
+            Box::pin(async move {
+                *seen.lock().unwrap() = Some((user, org, body));
+                Ok((200, json!({ "ok": true })))
+            })
+        });
+
+        let (status, body) = slot
+            .notify_activity("u1", "org1", report(2, false, Some("chat-b")))
+            .await
+            .expect("registered sender succeeds");
+        assert_eq!(status, 200);
+        assert_eq!(body["ok"], true);
+        let captured = seen.lock().unwrap().clone().expect("captured call");
+        assert_eq!(captured.0, "u1");
+        assert_eq!(captured.1, "org1");
+        assert_eq!(captured.2["chatId"], "chat-b");
     }
 }

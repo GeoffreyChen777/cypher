@@ -689,3 +689,137 @@ async fn local_writes_during_a_backoff_go_over_https_without_redialing() {
     );
     client.shutdown().await;
 }
+
+/// CH2: a newly created / locally seeded chat (cursor 0 with pending ops or
+/// `hedge_initial_connect`) lets C1's 1.5s hedge run instead of firing eager
+/// HTTP GET/POST before the WebSocket joins; WS carries everything at 20:1.
+#[tokio::test(start_paused = true)]
+async fn fresh_local_chat_hedges_initial_connect_and_pushes_over_ws() {
+    let (pipe, mut end) = pipe_pair();
+    let server = tokio::spawn(async move {
+        serve_join(&mut end, state(0), &[], vec![], false).await;
+        let push = expect_kind(&mut end, frame_type::PUSH).await;
+        send(
+            &end,
+            frame_type::ACK,
+            serde_json::json!({"batchId": push.header["batchId"], "seq": 1}),
+            &[],
+        )
+        .await;
+        (push.payload, end)
+    });
+    let sink = Arc::new(RecordingSink::default());
+    sink.enqueue_outbox("seed-batch", b"seed").unwrap();
+    let http = Arc::new(CountingTransport::default());
+    let (fetch, _) = fetcher(b"");
+    let client = ChatClient::connect_with_transport(
+        connector(vec![pipe]),
+        sink,
+        fetch,
+        "dev-a",
+        0,
+        ChatTuning {
+            hedge_initial_connect: true,
+            ..ChatTuning::default()
+        },
+        Some(http.clone()),
+    )
+    .await
+    .unwrap();
+    // Simulate DocHost draining local seed / first message while dial runs.
+    let (payload, _end) = server.await.unwrap();
+    settle().await;
+    assert_eq!(payload, b"seed");
+    assert_eq!(client.stats().pending_pushes, 0);
+    assert_eq!(
+        http.pulls.load(Ordering::SeqCst),
+        0,
+        "fresh local chat must not fire eager HTTP GET /rows"
+    );
+    assert_eq!(
+        http.posts.load(Ordering::SeqCst),
+        0,
+        "fresh local chat must not fire eager HTTP POST /rows"
+    );
+    client.shutdown().await;
+}
+
+/// CH2: when a fresh local chat's WebSocket stalls, a nudge during the dial
+/// respects the 1.5s hedge and then falls back to HTTP at HEDGE_DELAY.
+#[tokio::test(start_paused = true)]
+async fn fresh_local_chat_falls_back_to_http_at_hedge_when_ws_stalls() {
+    let sink = Arc::new(RecordingSink::default());
+    let http = Arc::new(CountingTransport::default());
+    let (fetch, _) = fetcher(b"");
+    let client = ChatClient::connect_with_transport(
+        Arc::new(StalledConnector),
+        sink,
+        fetch,
+        "dev-a",
+        0,
+        ChatTuning {
+            hedge_initial_connect: true,
+            ..ChatTuning::default()
+        },
+        Some(http.clone()),
+    )
+    .await
+    .unwrap();
+    client.enqueue_update(b"seed".to_vec());
+    settle().await;
+    tokio::time::advance(crate::hedge::HEDGE_DELAY - Duration::from_millis(100)).await;
+    settle().await;
+    assert_eq!(http.pulls.load(Ordering::SeqCst), 0, "hedged before 1.5s");
+    assert_eq!(http.posts.load(Ordering::SeqCst), 0, "hedged before 1.5s");
+
+    tokio::time::advance(Duration::from_millis(200)).await;
+    settle().await;
+    assert_eq!(http.posts.load(Ordering::SeqCst), 1, "HTTP POST at 1.5s");
+    assert_eq!(http.pulls.load(Ordering::SeqCst), 1, "HTTP GET at 1.5s");
+    client.shutdown().await;
+}
+
+/// G1b: sibling-dial `Waited::Online` wakes in ChatClient are rate-limited to
+/// at most once per 10 seconds per actor.
+#[tokio::test(start_paused = true)]
+async fn chat_online_wakes_are_rate_limited_to_once_per_ten_seconds() {
+    let (client, connector, _http) = offline_chat().await;
+    settle().await;
+    // Step through 7 failed-dial backoffs (250ms -> 30s) so the actor is parked
+    // in a 24..36s wait (> 10s).
+    for _ in 0..7 {
+        tokio::time::advance(Duration::from_secs(20)).await;
+        settle().await;
+    }
+    let before = connector.dials.load(Ordering::SeqCst);
+    assert!(before >= 7, "expected escalated backoff, got {before}");
+
+    cypher_net::wake::notify_online();
+    settle().await;
+    assert_eq!(
+        connector.dials.load(Ordering::SeqCst),
+        before + 1,
+        "first sibling wake is honored"
+    );
+
+    for _ in 0..9 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        cypher_net::wake::notify_online();
+        settle().await;
+    }
+    assert_eq!(
+        connector.dials.load(Ordering::SeqCst),
+        before + 1,
+        "flapping sibling within 10s must not tight-loop chat2 dials"
+    );
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    cypher_net::wake::notify_online();
+    settle().await;
+    assert_eq!(
+        connector.dials.load(Ordering::SeqCst),
+        before + 2,
+        "sibling wake after 10s cooldown is honored"
+    );
+    client.shutdown().await;
+}

@@ -158,10 +158,20 @@ impl Actor {
             if let Some(ready) = ready.take() {
                 let _ = ready.send(Ok(()));
             }
-            if lock(&self.shared).cursor == 0 {
-                // A cold chat: nothing local to show, so the pull beside the
-                // dial is the fastest first row (and a never-synced chat is
-                // rare next to reconnects).
+            let (cursor, has_pending) = {
+                let shared = lock(&self.shared);
+                (shared.cursor, !shared.pending.is_empty())
+            };
+            if self.tuning.hedge_initial_connect || (cursor == 0 && has_pending) {
+                // CH2: newly created or locally seeded chats hedge their first
+                // dial (1.5 s) instead of firing eager HTTP GET/POST before the
+                // WebSocket can join. If the socket joins in time, hello + WS
+                // push carries everything at 20:1; dial failure or stall runs
+                // HTTP immediately.
+                self.hedge.arm();
+            } else if cursor == 0 {
+                // A cold remote viewer: nothing local to show, so the pull
+                // beside the dial is the fastest first row.
                 self.hedged_sync();
             } else {
                 self.pull_or_hedge();
@@ -172,6 +182,7 @@ impl Actor {
         // network still waited out the full accumulated delay.
         let mut wake = cypher_net::wake::subscribe();
         let mut online = cypher_net::wake::subscribe_online();
+        let mut last_online_wake: Option<tokio::time::Instant> = None;
         loop {
             if let Some(preview) = self.sink.preview() {
                 let cursor = lock(&self.shared).cursor;
@@ -189,7 +200,16 @@ impl Actor {
                 let hedge_at = self.hedge.due_at();
                 tokio::select! {
                     result = &mut dial => break Some(result),
-                    _ = self.nudge_rx.recv() => self.hedged_sync(),
+                    _ = self.nudge_rx.recv() => {
+                        // While the connect hedge is active (within HEDGE_DELAY
+                        // of starting the dial), let the in-flight WS dial carry
+                        // the write at 20:1 instead of firing an eager HTTP
+                        // POST+GET milliseconds before WS joins (CH2). Dial
+                        // failure or the 1.5 s hedge still triggers HTTP.
+                        if self.hedge.due_at().is_none() {
+                            self.hedged_sync();
+                        }
+                    }
                     _ = self.http_sync_rx.recv() => self.hedged_sync(),
                     _ = crate::hedge::until(hedge_at) => self.hedged_sync(),
                     _ = &mut deadline => break None,
@@ -210,11 +230,14 @@ impl Actor {
                     tracing::warn!(error = %err, "chat2 dial failed; backing off");
                     self.hedged_sync();
                     match self
-                        .wait_backoff(&mut wake, &mut online, backoff, true)
+                        .wait_backoff(&mut wake, &mut online, backoff, true, &mut last_online_wake)
                         .await
                     {
                         Waited::Shutdown => return,
-                        Waited::Woke => backoff = BACKOFF_BASE,
+                        Waited::Woke => {
+                            backoff = BACKOFF_BASE;
+                            last_online_wake = None;
+                        }
                         Waited::Online | Waited::Elapsed => {
                             backoff = (backoff * 2).min(BACKOFF_CAP)
                         }
@@ -229,11 +252,14 @@ impl Actor {
                     tracing::warn!("chat2 dial timed out; backing off");
                     self.hedged_sync();
                     match self
-                        .wait_backoff(&mut wake, &mut online, backoff, true)
+                        .wait_backoff(&mut wake, &mut online, backoff, true, &mut last_online_wake)
                         .await
                     {
                         Waited::Shutdown => return,
-                        Waited::Woke => backoff = BACKOFF_BASE,
+                        Waited::Woke => {
+                            backoff = BACKOFF_BASE;
+                            last_online_wake = None;
+                        }
                         Waited::Online | Waited::Elapsed => {
                             backoff = (backoff * 2).min(BACKOFF_CAP)
                         }
@@ -286,11 +312,20 @@ impl Actor {
                         self.hedged_sync();
                     }
                     match self
-                        .wait_backoff(&mut wake, &mut online, backoff, !joined)
+                        .wait_backoff(
+                            &mut wake,
+                            &mut online,
+                            backoff,
+                            !joined,
+                            &mut last_online_wake,
+                        )
                         .await
                     {
                         Waited::Shutdown => return,
-                        Waited::Woke => backoff = BACKOFF_BASE,
+                        Waited::Woke => {
+                            backoff = BACKOFF_BASE;
+                            last_online_wake = None;
+                        }
                         Waited::Online | Waited::Elapsed => {
                             backoff = (backoff * 2).min(BACKOFF_CAP)
                         }
@@ -407,18 +442,34 @@ impl Actor {
         online: &mut tokio::sync::broadcast::Receiver<()>,
         wait: Duration,
         dial_failed: bool,
+        last_online_wake: &mut Option<tokio::time::Instant>,
     ) -> Waited {
         // Drain stale events: only wakes/successes DURING this wait count,
         // or our own last dial would cut every wait to zero.
         while wake.try_recv().is_ok() {}
         while online.try_recv().is_ok() {}
-        let deadline = tokio::time::sleep(wait);
+        let deadline = tokio::time::sleep(crate::backoff::jitter_backoff(wait));
         tokio::pin!(deadline);
+        let mut online_enabled = dial_failed;
         loop {
             tokio::select! {
                 _ = &mut deadline => return Waited::Elapsed,
                 _ = wake.recv() => return Waited::Woke,
-                _ = online.recv(), if dial_failed => return Waited::Online,
+                res = online.recv(), if online_enabled => match res {
+                    Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let now = tokio::time::Instant::now();
+                        if last_online_wake.is_none_or(|at| {
+                            now.saturating_duration_since(at)
+                                >= crate::backoff::ONLINE_WAKE_MIN_INTERVAL
+                        }) {
+                            *last_online_wake = Some(now);
+                            return Waited::Online;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        online_enabled = false;
+                    }
+                },
                 Some(()) = self.nudge_rx.recv() => self.hedged_sync(),
                 Some(()) = self.http_sync_rx.recv() => self.hedged_sync(),
                 changed = self.shutdown.changed() => {

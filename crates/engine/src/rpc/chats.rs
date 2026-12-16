@@ -353,20 +353,20 @@ impl EngineRpc {
             // it must have been queued to dispatch.
             return Ok(true);
         }
-        match self.doc_host.open(child_id) {
-            Ok(handle) => {
-                let commands = handle.doc().read_commands().map_err(failed)?;
-                Ok(commands.iter().any(|c| {
-                    matches!(c.payload, SessionCommandPayload::Run { .. })
-                        && matches!(
-                            c.status,
-                            SessionCommandStatus::Pending | SessionCommandStatus::Applied
-                        )
-                }))
-            }
+        match self
+            .doc_host
+            .read_local_readonly(child_id, |doc| doc.read_commands())
+        {
+            Ok(Some(Ok(commands))) => Ok(commands.iter().any(|c| {
+                matches!(c.payload, SessionCommandPayload::Run { .. })
+                    && matches!(
+                        c.status,
+                        SessionCommandStatus::Pending | SessionCommandStatus::Applied
+                    )
+            })),
             // No (readable) ledger — treat as an orphan: the caller recovers by
             // queueing the initial Run rather than leaving the row stuck.
-            Err(_) => Ok(false),
+            Ok(None) | Ok(Some(Err(_))) | Err(_) => Ok(false),
         }
     }
 

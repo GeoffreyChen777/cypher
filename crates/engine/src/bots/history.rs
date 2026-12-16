@@ -269,10 +269,8 @@ impl Bots {
         let commands = self
             .inner
             .doc_host
-            .open(chat_id)
+            .read_local_readonly(chat_id, |doc| doc.read_commands().unwrap_or_default())
             .ok()?
-            .doc()
-            .read_commands()
             .unwrap_or_default();
         let command = commands.iter().rev().find(|c| {
             c.issued_at >= run_at && matches!(c.payload, SessionCommandPayload::Run { .. })
