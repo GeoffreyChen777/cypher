@@ -1,0 +1,40 @@
+# Checks Cloudflare Workers Paid billing-cycle projections and yesterday's
+# per-class Durable Object billed requests against the prior 7-day median
+# (G2, docs/design/do-cost.md).
+name: Cloudflare Usage Guard
+
+on:
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  usage:
+    name: Check daily Cloudflare usage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Run Cloudflare usage and anomaly check
+        env:
+          CLOUDFLARE_OBSERVE_API_TOKEN: ${{ secrets.CLOUDFLARE_OBSERVE_API_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          if [ -n "${CLOUDFLARE_OBSERVE_API_TOKEN:-}" ]; then
+            unset CLOUDFLARE_API_TOKEN
+          elif [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
+            echo "::notice::Skipping Cloudflare usage guard: neither CLOUDFLARE_OBSERVE_API_TOKEN nor CLOUDFLARE_API_TOKEN is configured."
+            exit 0
+          fi
+          python3 scripts/ops/cf-usage.py --fail-at 80 --daily-check

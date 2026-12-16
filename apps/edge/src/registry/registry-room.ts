@@ -31,6 +31,7 @@ import { applyOp, validateOp, type Op, type Row } from "./registry-core";
 import { KEPT_ROOM_KINDS, roomDocIds } from "./room-owners";
 import { AUTH_USER_HEADER, type Env } from "../env";
 import { Notifications } from "../notifications/notifications";
+import { MAX_NOTIFICATION_BODY_BYTES } from "../notifications/notifications-model";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** Tombstones older than this are purged; cursors from before the purge
@@ -54,6 +55,9 @@ interface SocketState {
   /** The hello declared `caps: ["e2e1"]`: this client reads encrypted chats
    * and gets `state.clients` and the E2E head (`trust.e2e`). */
   e2e1?: boolean;
+  /** The hello declared `caps: ["notify"]`: this client understands the
+   * `notify` / `notified` request-reply pair (N2, docs/design/do-cost.md). */
+  notify?: boolean;
 }
 
 /** The E2E head the user's TrustRoom pushes with its chain length
@@ -73,6 +77,8 @@ export const SWEEP_BACKFILL_PATH = "/internal/backfill";
 const CAP_TRUST = "trust";
 /** Hello capability: end-to-end encrypted chats (docs/design/e2e-chats.md §8.2). */
 const CAP_E2E1 = "e2e1";
+/** Hello capability: notification reports over the registry socket (N2, docs/design/do-cost.md). */
+const CAP_NOTIFY = "notify";
 /** `device_seen`: a device's row is rewritten at most this often (its caps
  * changing writes at once), kept this long, and listed this many at most. */
 const SEEN_WRITE_MS = 60 * 60 * 1000;
@@ -395,6 +401,9 @@ export class RegistryRoom implements DurableObject {
       case "presence":
         this.handlePresence(ws, state, frame);
         return;
+      case "notify":
+        this.handleNotify(ws, state, frame);
+        return;
       case "probe":
         send(ws, { t: "probe-ok", seq: this.seq() });
         return;
@@ -422,6 +431,7 @@ export class RegistryRoom implements DurableObject {
     const caps = helloCaps(frame.caps);
     state.trust = caps.includes(CAP_TRUST);
     state.e2e1 = caps.includes(CAP_E2E1);
+    state.notify = caps.includes(CAP_NOTIFY);
     ws.serializeAttachment(state);
     this.recordSeen(state.device, caps);
     const trustLength = state.trust ? this.trustLength() : undefined;
@@ -446,7 +456,8 @@ export class RegistryRoom implements DurableObject {
       presence: Object.fromEntries(this.presence),
       ...(trustLength === undefined ? {} : { trust: { length: trustLength, ...(e2eHead ? { e2e: e2eHead } : {}) } }),
       // Shipped clients get the `state` they always got (§8.2).
-      ...(state.e2e1 ? { clients: this.clients() } : {})
+      ...(state.e2e1 ? { clients: this.clients() } : {}),
+      ...(state.notify ? { notify: true } : {})
     });
   }
 
@@ -742,6 +753,32 @@ export class RegistryRoom implements DurableObject {
       if (!socketState?.ready) continue;
       send(socket, { t: "presence", device: state.device, at });
     }
+  }
+
+  /** Notification `event` / `activity` report over the registry socket (N2):
+   * identical validation and state transitions to HTTP `/notifications/*`,
+   * replying to the sender only and never closing a healthy socket on an
+   * invalid report body. */
+  private handleNotify(ws: WebSocket, state: SocketState, frame: Record<string, unknown>): void {
+    if (!state.ready || !state.notify) {
+      send(ws, { t: "error", code: "bad_frame", message: "notify requires hello with notify capability" });
+      return;
+    }
+    const id = frame.id;
+    const path = frame.path;
+    if (typeof id !== "string" || id.length === 0 || id.length > 128 ||
+        (path !== "event" && path !== "activity")) {
+      send(ws, { t: "error", code: "bad_frame", message: "invalid notify frame" });
+      return;
+    }
+    const body = frame.body;
+    if (typeof body !== "object" || body === null || Array.isArray(body) ||
+        new TextEncoder().encode(JSON.stringify(body)).byteLength > MAX_NOTIFICATION_BODY_BYTES) {
+      send(ws, { t: "notified", id, status: 400, body: { error: "invalid_request" } });
+      return;
+    }
+    const reply = this.notifications.handleReport(path, body);
+    send(ws, { t: "notified", id, status: reply.status, body: reply.body });
   }
 
   /** Rebuild the counters from the table once per instance (one read). */

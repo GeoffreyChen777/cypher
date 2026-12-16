@@ -2,7 +2,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 import { Notifications } from "../../src/notifications/notifications";
 import { PushDevice } from "../../src/notifications/push-device";
-import { defaultNotificationSettings } from "../../src/notifications/notifications-model";
+import { ACTIVITY_LEASE_MS, defaultNotificationSettings } from "../../src/notifications/notifications-model";
 import type { Row } from "../../src/registry/registry-core";
 import { AUTH_USER_HEADER, type Env } from "../../src/env";
 import { RegistryRoom } from "../../src/registry/registry-room";
@@ -28,8 +28,183 @@ describe("notification outbox on real Durable Object SQLite", () => {
       const clock = vi.spyOn(Date, "now").mockReturnValue(start + 11_000);
       try {
         await service.flush(); expect(sends).toHaveLength(0);
+        // N3: desktop lease cannot expire before target.at + ACTIVITY_LEASE_MS,
+        // so the notice reschedules past lease expiry rather than waking in 15s.
+        expect(service.nextDue()).toBe(start + ACTIVITY_LEASE_MS + 1_000);
         clock.mockReturnValue(start + 60_000);
         await service.flush(); expect(sends).toHaveLength(1);
+      } finally { clock.mockRestore(); }
+    });
+  });
+  it("N3: defers past desktop lease expiry without 15s alarm storms and sends immediately once expired", async () => {
+    const stub = env.TEST_LOG.get(env.TEST_LOG.idFromName("notifications-n3-desktop-lease"));
+    await runInDurableObject(stub, async (_, state) => {
+      const start = Date.now(), sends: unknown[] = [];
+      const rows = new Map<string, Row>([
+        ["chats/chat", row("chats", "chat", { deviceId: "host", spaceId: "project" })],
+        ["spaces/project", row("spaces", "project", {})]
+      ]);
+      const service = new Notifications(state, recordingPushEnv(sends), (kind, id) => rows.get(`${kind}/${id}`), () => {});
+      seedRecipient(state.storage.sql, start, "desktop", "desktop");
+      const running = row("sessions", "chat", { chatId: "chat", deviceId: "host", status: "working",
+        startedAt: start - 60_000, updatedAt: start });
+      const asking = row("sessions", "chat", { ...running.fields, status: "awaitingInput" });
+      rows.set("sessions/chat", asking);
+      const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+      try {
+        service.observe([{ before: running, after: asking }], "host");
+        // First flush at +11s: desktop target.at=start, lease expires at start+45s.
+        // BadgeJob flushes at +11s and clears; remaining nextDue is the notice.
+        clock.mockReturnValue(start + 11_000);
+        await service.flush();
+        expect(sends).toHaveLength(0);
+        expect(service.nextDue()).toBe(start + ACTIVITY_LEASE_MS + 1_000);
+
+        // Desktop refreshes its activity at +40s, right before the wakeup.
+        clock.mockReturnValue(start + 40_000);
+        service.applyActivity({
+          clientId: "desktop", platform: "desktop", foreground: true,
+          sequence: 1, interactionAgeMs: 0, chatId: "chat"
+        });
+        // Wakeup fires at start + 46s: desktop lease now expires at start + 85s.
+        clock.mockReturnValue(start + ACTIVITY_LEASE_MS + 1_000);
+        await service.flush();
+        expect(sends).toHaveLength(0);
+        expect(service.nextDue()).toBe(start + 40_000 + ACTIVITY_LEASE_MS + 1_000);
+
+        // When target.at is near expiry (now + 15s > target.at + lease + 1s),
+        // defer falls back to now + 15s.
+        clock.mockReturnValue(start + 40_000 + ACTIVITY_LEASE_MS - 5_000);
+        // Force a check while still within lease (e.g., overdue alarm at +80s).
+        state.storage.sql.exec("UPDATE notify_events SET due = ?", start + 40_000 + ACTIVITY_LEASE_MS - 5_000);
+        await service.flush();
+        expect(sends).toHaveLength(0);
+        expect(service.nextDue()).toBe(start + 40_000 + ACTIVITY_LEASE_MS - 5_000 + 15_000);
+
+        // Once the desktop stops refreshing and the scheduled time arrives, send immediately.
+        clock.mockReturnValue(service.nextDue()!);
+        await service.flush();
+        expect(sends).toHaveLength(1);
+        expect(service.nextDue()).toBeUndefined();
+      } finally { clock.mockRestore(); }
+    });
+  });
+  it("PD2: short-circuits idempotent /register with zero PushDevice calls and returns inline badge", async () => {
+    const stub = env.TEST_LOG.get(env.TEST_LOG.idFromName("notifications-pd2-register"));
+    await runInDurableObject(stub, async (_, state) => {
+      const start = Date.now();
+      const rows = new Map<string, Row>([
+        ["chats/chat", row("chats", "chat", { deviceId: "host", spaceId: "project" })],
+        ["spaces/project", row("spaces", "project", {})]
+      ]);
+      let deviceRegisterCalls = 0;
+      let scheduleCalls = 0;
+      let leaseNum = 0;
+      const pushDevices = {
+        idFromName: (name: string) => ({ toString: () => `do:${name}` }),
+        idFromString: (id: string) => ({ toString: () => id }),
+        get: () => ({
+          fetch: async (req: Request) => {
+            if (new URL(req.url).pathname === "/register") {
+              deviceRegisterCalls += 1;
+              leaseNum += 1;
+              return Response.json({ lease: `lease-${leaseNum}` });
+            }
+            return Response.json({ sent: true });
+          }
+        })
+      };
+      const config = { ...APNS_TEST_ENV, PUSH_DEVICES: pushDevices } as unknown as Env;
+      const service = new Notifications(state, config, (kind, id) => rows.get(`${kind}/${id}`), () => {
+        scheduleCalls += 1;
+      });
+      const post = (path: string, body: unknown) =>
+        service.fetch(new Request("https://test", { method: "POST", body: JSON.stringify(body) }), path);
+      const token = "a".repeat(64);
+      const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+      try {
+        // 1. Genuine first registration: hits PushDevice, queues badge, returns inline badge.
+        const firstRes = await post("register", {
+          installationId: "phone", epoch: 1, token, environment: "production"
+        });
+        expect(firstRes.status).toBe(200);
+        const first = await firstRes.json() as Record<string, unknown>;
+        expect(first).toEqual({
+          scope: state.id.toString(),
+          bindingId: `do:apns/production/${token}`,
+          lease: "lease-1",
+          badgeCount: 0,
+          badgeRevision: 0
+        });
+        expect(deviceRegisterCalls).toBe(1);
+        expect(scheduleCalls).toBe(1);
+        expect(service.nextDue()).toBeDefined();
+
+        // Flush the initial badge job so nothing is pending.
+        await service.flush();
+        expect(service.nextDue()).toBeUndefined();
+
+        // Add an unread conversation so badgeCount/badgeRevision are non-zero.
+        await post("event", { chatId: "chat", deviceId: "host", status: "working", startedAt: start - 60_000, updatedAt: start });
+        await post("event", { chatId: "chat", deviceId: "host", status: "awaitingInput", startedAt: start - 60_000, updatedAt: start + 1 });
+        clock.mockReturnValue(start + 12_000);
+        await service.flush();
+        expect(service.nextDue()).toBeUndefined();
+
+        const scheduleBeforeIdempotent = scheduleCalls;
+        // 2. Idempotent re-registration: ZERO PushDevice calls, ZERO schedule/badgeJob, inline badge returned.
+        const againRes = await post("register", {
+          installationId: "phone", epoch: 1, token, environment: "production"
+        });
+        expect(againRes.status).toBe(200);
+        const again = await againRes.json() as Record<string, unknown>;
+        expect(again).toEqual({
+          scope: state.id.toString(),
+          bindingId: `do:apns/production/${token}`,
+          lease: "lease-1",
+          badgeCount: 1,
+          badgeRevision: 1
+        });
+        expect(deviceRegisterCalls).toBe(1);
+        expect(scheduleCalls).toBe(scheduleBeforeIdempotent);
+        expect(service.nextDue()).toBeUndefined();
+
+        // 3. Genuine epoch bump: hits PushDevice, schedules badge, returns inline badge.
+        const nextRes = await post("register", {
+          installationId: "phone", epoch: 2, token, environment: "production"
+        });
+        expect(nextRes.status).toBe(200);
+        expect(await nextRes.json()).toEqual({
+          scope: state.id.toString(),
+          bindingId: `do:apns/production/${token}`,
+          lease: "lease-2",
+          badgeCount: 1,
+          badgeRevision: 1
+        });
+        expect(deviceRegisterCalls).toBe(2);
+        expect(scheduleCalls).toBe(scheduleBeforeIdempotent + 1);
+        expect(service.nextDue()).toBeDefined();
+
+        // 4. Stale epoch rejected without calling PushDevice.
+        const staleRes = await post("register", {
+          installationId: "phone", epoch: 1, token, environment: "production"
+        });
+        expect(staleRes.status).toBe(409);
+        expect(deviceRegisterCalls).toBe(2);
+
+        // 5. Different token at same epoch does NOT short-circuit.
+        const token2 = "b".repeat(64);
+        const rotatedRes = await post("register", {
+          installationId: "phone", epoch: 2, token: token2, environment: "production"
+        });
+        expect(rotatedRes.status).toBe(200);
+        expect(await rotatedRes.json()).toMatchObject({
+          bindingId: `do:apns/production/${token2}`,
+          lease: "lease-3",
+          badgeCount: 1,
+          badgeRevision: 1
+        });
+        expect(deviceRegisterCalls).toBe(3);
       } finally { clock.mockRestore(); }
     });
   });

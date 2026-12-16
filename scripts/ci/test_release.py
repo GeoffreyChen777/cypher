@@ -1091,9 +1091,9 @@ class Policies(unittest.TestCase):
                         "      - name: Bare\n        uses: actions/checkout@{}\n".format("a" * 40)]:
             with self.assertRaises(ValueError, msg=invalid):
                 workflow_policy.check_conventions("ci.yml", invalid)
-        for name in ("ci.yml", "ci-ios.yml", "deploy.yml", "release-pi-runtime.yml"):
+        for name in ("ci.yml", "ci-ios.yml", "deploy.yml", "release-pi-runtime.yml", "cf-usage-guard.yml"):
             self.assertTrue(workflow_policy.FILE_NAME.fullmatch(name), name)
-        for name in ("linux.yml", "release.yml", "CI.yml", "ci.yaml"):
+        for name in ("linux.yml", "release.yml", "guard.yml", "CI.yml", "ci.yaml"):
             self.assertFalse(workflow_policy.FILE_NAME.fullmatch(name), name)
 
     def test_ci_node_is_the_node_the_runtime_bundles(self):

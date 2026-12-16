@@ -42,7 +42,7 @@ def check_queue(text):
     return queues
 
 
-FILE_NAME = re.compile(r"(ci(-[a-z0-9]+)*|deploy|release-[a-z0-9]+(-[a-z0-9]+)*)\.yml")
+FILE_NAME = re.compile(r"(ci(-[a-z0-9]+)*|deploy|release-[a-z0-9]+(-[a-z0-9]+)*|[a-z0-9]+(-[a-z0-9]+)*-guard)\.yml")
 # A step is a list item that opens with one of a step's keys; `name` comes first.
 UNNAMED_STEP = re.compile(r"\s*- (uses|run|id|if|env|with|shell|working-directory"
                           r"|continue-on-error|timeout-minutes):")
@@ -66,7 +66,7 @@ def main():
     github = Path(__file__).resolve().parents[2] / ".github"
     for path in sorted((github / "workflows").iterdir()):
         if not FILE_NAME.fullmatch(path.name):
-            raise ValueError(path.name + " is not named ci*.yml, deploy.yml or release-<target>.yml")
+            raise ValueError(path.name + " is not named ci*.yml, deploy.yml, release-<target>.yml or <subject>-guard.yml")
         text = path.read_text()
         check_conventions(path.name, text)
         # Every workflow that writes the production channel holds the lock.

@@ -13,12 +13,15 @@ function fixture(state: DurableObjectState) {
   for (const id of ["one", "two"]) rows.set(`chats/${id}`, row("chats", id, { spaceId: "project", deviceId: "host" }));
   rows.set("spaces/project", row("spaces", "project", {}));
   const calls: PushMessage[] = [];
+  const sentTo: { lease: string; message: PushMessage }[] = [];
   let sendHook: ((message: PushMessage) => Promise<void>) | undefined;
+  let sendResult: (message: PushMessage, lease: string) => { sent?: boolean; permanent?: boolean } = () => ({ sent: true });
   const config = pushEnv(async r => {
-    const body = await r.json() as { message: PushMessage };
+    const body = await r.json() as { lease: string; message: PushMessage };
     calls.push(body.message);
+    sentTo.push({ lease: body.lease, message: body.message });
     await sendHook?.(body.message);
-    return Response.json({ sent: true });
+    return Response.json(sendResult(body.message, body.lease));
   });
   const make = () => new Notifications(state, config, (kind, id) => rows.get(`${kind}/${id}`), () => {});
   let service = make();
@@ -35,12 +38,14 @@ function fixture(state: DurableObjectState) {
     return response.json() as Promise<BadgeSnapshot & { readEventIds?: string[] }>;
   };
   return {
-    rows, calls, config, request,
+    rows, calls, sentTo, config, request,
     restart: () => { service = make(); },
     flush: () => service.flush(),
+    nextDue: () => service.nextDue(),
     snapshot: () => request("settings", "GET"),
     settings: (body: unknown) => request("settings", "PUT", body),
     onSend: (hook: (message: PushMessage) => Promise<void>) => { sendHook = hook; },
+    onSendResult: (hook: (message: PushMessage, lease: string) => { sent?: boolean; permanent?: boolean }) => { sendResult = hook; },
     /** Another device (the desktop) opened the chat: its synced seen marker
      * lands as a chat-row write through the registry, like any push. */
     seen: (chatId: string, at: number, lastMessageAt?: number) => {
@@ -76,7 +81,10 @@ describe("durable unread-conversation badges", () => {
         clock.mockReturnValue(start + 12_000);
         await f.flush();
         expect(f.calls.filter(m => m.kind !== "badge").map(m => m.badgeCount)).toEqual([2, 2]);
-        expect(f.calls.filter(m => m.kind === "badge").map(m => m.badgeCount)).toEqual([2, 2]);
+        // PD1: phone ("lease-a") already got the alerts at this badgeRevision,
+        // so only phone2 ("lease-b") receives the badge-only push.
+        expect(f.sentTo.filter(s => s.message.kind === "badge").map(s => [s.lease, s.message.badgeCount]))
+          .toEqual([["lease-b", 2]]);
         f.restart();
         expect((await f.snapshot()).badgeCount).toBe(2);
         expect((await f.view(null, 1)).badgeCount).toBe(2); // Home does not read all
@@ -118,7 +126,8 @@ describe("durable unread-conversation badges", () => {
         await f.flush();
         const alerts = f.calls.filter(m => m.kind !== "badge");
         expect(alerts.map(m => "chatId" in m ? m.chatId : undefined)).toEqual(["two"]);
-        expect(f.calls.filter(m => m.kind === "badge").map(m => m.badgeCount)).toEqual([1, 1]);
+        expect(f.sentTo.filter(s => s.message.kind === "badge").map(s => [s.lease, s.message.badgeCount]))
+          .toEqual([["lease-b", 1]]);
         // After delivery too: the phones get a badge-only update to zero.
         f.seen("two", start + 12_000);
         await f.flush();
@@ -323,6 +332,97 @@ describe("durable unread-conversation badges", () => {
         expect(f.calls).toHaveLength(0);
         expect((await f.snapshot()).badgeCount).toBe(1);
         expect((await f.view("one", 1)).badgeCount).toBe(0);
+      } finally { clock.mockRestore(); }
+    });
+  });
+
+  it("PD1: skips badge-only push when all recipients got the alert at that revision and clears badgeJob", async () => {
+    const stub = env.TEST_LOG.get(env.TEST_LOG.idFromName("badges-pd1-all-covered"));
+    await runInDurableObject(stub, async (_, state) => {
+      const f = fixture(state), start = Date.now();
+      // Single recipient: the alert covers every registration in the account.
+      state.storage.sql.exec("UPDATE notify_kv SET value=? WHERE key='recipients'", JSON.stringify([
+        { id: "a".repeat(64), installationId: "phone", lease: "lease-a", epoch: 1 }
+      ]));
+      const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+      try {
+        await f.enqueue("one");
+        const snap = await f.snapshot();
+        expect(snap).toMatchObject({ badgeCount: 1, badgeRevision: 1 });
+        clock.mockReturnValue(start + 11_000);
+        await f.flush();
+        expect(f.sentTo.map(s => [s.lease, s.message.kind, s.message.badgeCount, s.message.badgeRevision]))
+          .toEqual([["lease-a", "completed", 1, 1]]);
+        expect(f.nextDue()).toBeUndefined();
+        expect(state.storage.sql.exec("SELECT value FROM notify_kv WHERE key='badgeJob'").one().value).toBe("null");
+
+        // A transient alert failure must NOT skip the badge push.
+        clock.mockReturnValue(start + 120_000);
+        await f.enqueue("two", "awaitingInput");
+        f.onSendResult(m => m.kind === "input" ? { sent: false } : { sent: true });
+        clock.mockReturnValue(start + 131_000);
+        await f.flush();
+        expect(f.sentTo.slice(-2).map(s => [s.lease, s.message.kind, s.message.badgeCount, s.message.badgeRevision]))
+          .toEqual([["lease-a", "input", 2, 2], ["lease-a", "badge", 2, 2]]);
+      } finally { clock.mockRestore(); }
+    });
+  });
+
+  it("PD1: updating an already-unread chat does not bump badgeRevision or queue a badgeJob", async () => {
+    const stub = env.TEST_LOG.get(env.TEST_LOG.idFromName("badges-pd1-noop-unread"));
+    await runInDurableObject(stub, async (_, state) => {
+      const f = fixture(state), start = Date.now();
+      state.storage.sql.exec("UPDATE notify_kv SET value=? WHERE key='recipients'", JSON.stringify([
+        { id: "a".repeat(64), installationId: "phone", lease: "lease-a", epoch: 1 }
+      ]));
+      const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+      try {
+        await f.enqueue("one");
+        const first = await f.snapshot();
+        expect(first).toMatchObject({ badgeCount: 1, badgeRevision: 1 });
+        clock.mockReturnValue(start + 11_000);
+        await f.flush();
+        expect(state.storage.sql.exec("SELECT value FROM notify_kv WHERE key='badgeJob'").one().value).toBe("null");
+
+        // Second transition on the same already-unread chat keeps badgeCount=1:
+        // badgeRevision must not bump and no new badgeJob may be queued.
+        clock.mockReturnValue(start + 120_000);
+        await f.enqueue("one", "errored");
+        const second = await f.snapshot();
+        expect(second).toMatchObject({ badgeCount: 1, badgeRevision: 1 });
+        expect(state.storage.sql.exec("SELECT value FROM notify_kv WHERE key='badgeJob'").one().value).toBe("null");
+
+        // Opening the chat still clears the updated unread row and bumps revision.
+        const afterRead = await f.view("one", 1);
+        expect(afterRead).toMatchObject({ badgeCount: 0, badgeRevision: 2 });
+      } finally { clock.mockRestore(); }
+    });
+  });
+
+  it("PD1: a read during alert delivery bumps badgeRevision so the alerted recipient still receives the new badge", async () => {
+    const stub = env.TEST_LOG.get(env.TEST_LOG.idFromName("badges-pd1-rev-bump-during-alert"));
+    await runInDurableObject(stub, async (_, state) => {
+      const f = fixture(state), start = Date.now();
+      state.storage.sql.exec("UPDATE notify_kv SET value=? WHERE key='recipients'", JSON.stringify([
+        { id: "a".repeat(64), installationId: "phone", lease: "lease-a", epoch: 1 }
+      ]));
+      const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+      try {
+        await f.enqueue("one");
+        f.onSend(async message => {
+          if (message.kind === "completed") {
+            await f.view("one", 1);
+          }
+        });
+        clock.mockReturnValue(start + 11_000);
+        await f.flush();
+        // Alert carried rev 1, read bumped to rev 2 during await -> flushBadge
+        // must send badge (count=0, rev=2) to phone rather than skipping it.
+        expect(f.sentTo.map(s => [s.lease, s.message.kind, s.message.badgeCount, s.message.badgeRevision]))
+          .toEqual([
+            ["lease-a", "completed", 1, 1],
+            ["lease-a", "badge", 0, 2]
+          ]);
       } finally { clock.mockRestore(); }
     });
   });
