@@ -28,6 +28,17 @@ function asyncChildren(fields: Row["fields"] | undefined) {
 /** `notify_kv` keys written per chat as `{prefix}:{chatId}` (forgetChat). */
 const CHAT_STATE_KEYS = ["enqueued", "enqueuedAt", "eventState", "eventStatus", "resumedAt", "run", "target"] as const;
 
+const recipientKey = (recipient: { id: string; lease: string }): string =>
+  `${recipient.id}:${recipient.lease}`;
+
+/** Next wakeup for a deferred notice: while a desktop client holds an active
+ * lease on the chat, wait until that lease can actually expire rather than
+ * waking every 15s for guaranteed no-op alarms (N3). */
+const deferDue = (now: number, target: SessionTarget | undefined): number =>
+  target?.platform === "desktop" && now - target.at <= ACTIVITY_LEASE_MS
+    ? Math.max(now + 15_000, target.at + ACTIVITY_LEASE_MS + 1_000)
+    : now + 15_000;
+
 /** Per-user, durable policy/outbox. Writes run inside the registry's row
  * mutation event, not a best-effort network callback after committing it. */
 export class Notifications {
@@ -318,9 +329,12 @@ export class Notifications {
     return readEventIds;
   }
   private scope(): string { return this.ctx.id.toString(); }
+  private unreadCount(): number {
+    return Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS count FROM notify_unread").one().count);
+  }
   private badge(): BadgeSnapshot {
     return {
-      badgeCount: Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS count FROM notify_unread").one().count),
+      badgeCount: this.unreadCount(),
       badgeRevision: this.get<number>("badgeRevision") ?? 0
     };
   }
@@ -335,13 +349,16 @@ export class Notifications {
   }
   private markUnread(notice: Notice): void {
     if (notificationDecision(notice, this.settings(), [], Date.now()) === "drop") return;
+    const before = this.unreadCount();
     const unread: UnreadEvent = { id: notice.id, chatId: notice.chatId, projectId: notice.projectId,
       kind: notice.kind, child: notice.child, eventAt: notice.eventAt,
       ...(notice.workspace ? { workspace: true } : {}), ...(notice.item ? { item: notice.item } : {}),
       ...(notice.from ? { from: notice.from } : {}) };
     this.ctx.storage.sql.exec("INSERT INTO notify_unread(chat_id,value) VALUES(?,?) ON CONFLICT(chat_id) DO UPDATE SET value=excluded.value",
       notice.chatId, JSON.stringify(unread));
-    this.badgeChanged(Date.now() + NOTICE_DELAY_MS);
+    if (this.unreadCount() !== before) {
+      this.badgeChanged(Date.now() + NOTICE_DELAY_MS);
+    }
   }
   private clearUnread(chatId: string, eventId?: string): string | undefined {
     const row = [...this.ctx.storage.sql.exec("SELECT value FROM notify_unread WHERE chat_id=?", chatId)][0];
@@ -423,6 +440,155 @@ export class Notifications {
     }
   }
 
+  /** Handle an `event` or `activity` report from either HTTP or the registry
+   * WebSocket (`t: "notify"`), returning the exact status and JSON payload so
+   * both transports behave identically (N2). */
+  handleReport(path: "event" | "activity", rawBody: unknown): { status: number; body: Record<string, unknown> } {
+    try {
+      const body = object(rawBody);
+      return {
+        status: 200,
+        body: path === "activity" ? this.handleActivityReport(body) : this.handleEventReport(body)
+      };
+    } catch {
+      return { status: 400, body: { error: "invalid_request" } };
+    }
+  }
+
+  private handleActivityReport(body: Record<string, unknown>): Record<string, unknown> {
+    if (!notificationsAvailable(this.env)) return { ok: true, available: false };
+    const readEventIds = this.applyActivity(body);
+    if (readEventIds === undefined) {
+      return { ok: true, available: true, scope: this.scope(), readEventIds: [], ...this.badge() };
+    }
+    return { ok: true, available: true, scope: this.scope(), readEventIds, ...this.badge() };
+  }
+
+  private handleEventReport(body: Record<string, unknown>): Record<string, unknown> {
+    const chatId = identifier(body.chatId), deviceId = identifier(body.deviceId);
+    const reported = String(body.status);
+    // The open question (plan-asks.md §6), absent on old hosts: while one
+    // is open the chat awaits input, whatever its status says.
+    const question = questionOf(body.asking);
+    const status = String(askingStatus(reported, question));
+    if (!["idle", "working", "awaitingInput", "errored"].includes(reported) ||
+        typeof body.updatedAt !== "number" || !Number.isSafeInteger(body.updatedAt) ||
+        Math.abs(Date.now() - body.updatedAt) > 300_000) throw new Error();
+    const chat = this.row("chats", chatId);
+    const attention = chat ? this.attention(chat) : "none";
+    // A hidden plan or routine thread is not the owner's to open, but its
+    // question is theirs: it waits in its workspace's Needs you.
+    const asking = chat && attention === "none" ? askingThreadOf(chat.fields) : undefined;
+    const place = chat && attention !== "none" ? this.placeOf(chat) : undefined;
+    // A plan's session (or a subagent's chat under one) asks through its
+    // workspace's Needs you too.
+    const plan = chat && attention !== "none" ? this.planQuestion(chat) : undefined;
+    if (!chat || chat.deleted || chat.fields.archived || chat.fields.deviceId !== deviceId ||
+        (attention !== "none" && !place) || (asking && !this.workspaceOf(asking))) {
+      // Name the rule that fired, in the order above: it lets a host tell a
+      // registry row that has not arrived yet from a chat that will never
+      // notify, and makes an ignored chat diagnosable from the host's log.
+      // `space`: neither a live project nor (for a workspace's own chat
+      // or thread) a live workspace.
+      const reason = !chat || chat.deleted ? "chat"
+        : chat.fields.archived ? "archived"
+        : chat.fields.deviceId !== deviceId ? "device"
+        : "space";
+      return { ok: true, ignored: true, reason };
+    }
+    // Other hidden threads and memory passes never reach the owner. Their
+    // markers are written at birth and never change, so the host may
+    // back off as for any other ignored chat.
+    if (attention === "none" && !asking) return { ok: true, ignored: true, reason: "hidden" };
+    const subagents = (Array.isArray(body.subagents) ? body.subagents : []).slice(0, 32).map(value => {
+      const run = object(value);
+      if (!["async", "sync", "message"].includes(String(run.mode)) ||
+          !["running", "done", "error"].includes(String(run.status)) ||
+          typeof run.updatedAt !== "number") throw new Error();
+      return { mode: String(run.mode), status: String(run.status), updatedAt: run.updatedAt };
+    });
+    const eventFields = { status: reported, subagents, asking: question ?? null } as Row["fields"];
+    const last = this.get<Row["fields"]>(`eventState:${chatId}`);
+    if (last && typeof last.updatedAt === "number" && last.updatedAt >= body.updatedAt) {
+      return { ok: true, stale: true };
+    }
+    this.set(`eventState:${chatId}`, { ...eventFields, updatedAt: body.updatedAt });
+    const previous = this.get<string>(`eventStatus:${chatId}`);
+    const children = asyncChildren(eventFields);
+    const childrenSettled = status === "idle" && previous === "idle" &&
+      asyncChildren(last).live && !children.live;
+    // A new question is news even while the status stays awaiting input
+    // (a subagent asks while the session's own prompt is open).
+    const newQuestion = !!question && question.requestId !== questionOf(last?.asking)?.requestId;
+    if (previous === status && !childrenSettled && !newQuestion) return { ok: true, duplicate: true };
+    this.set(`eventStatus:${chatId}`, status);
+    if (status === "working") {
+      this.resumed(chatId, body.updatedAt);
+      this.set(`run:${chatId}`, typeof body.startedAt === "number" ? String(body.startedAt) : crypto.randomUUID());
+      if (attention === "input") { this.settle(chatId); this.schedule(); }
+      if (asking) { this.settleItem({ kind: "asking", id: chatId }); this.schedule(); }
+      if (plan) { this.retireAnswered(plan.item); this.schedule(); }
+      return { ok: true };
+    }
+    let kind: NoticeKind | undefined;
+    if (status === "awaitingInput") kind = "input";
+    else if (status === "errored") kind = "failed";
+    else if (status === "idle" && !children.live &&
+      (previous === "working" || previous === "awaitingInput" || childrenSettled)) {
+      kind = children.failed ? "failed" : "completed";
+    }
+    if (!kind) return { ok: true };
+    if (asking) {
+      const item: NeedsItem = { kind: "asking", id: chatId };
+      if (kind !== "input") { this.settleItem(item); this.schedule(); return { ok: true, hidden: true }; }
+      const run = this.get<string>(`run:${chatId}`) ?? crypto.randomUUID();
+      if (!this.recipients().length) return { ok: true, noRecipients: true };
+      // The thread's own dedupe state: each question of a run, once.
+      if (!this.claim(chatId, run, kind, body.updatedAt, question?.requestId)) return { ok: true, duplicate: true };
+      const outcome = this.queueItem(this.workspaceOf(asking)!.chat, asking, item, body.updatedAt);
+      this.schedule();
+      return { ok: true, [outcome ?? "noRecipients"]: true };
+    }
+    if (plan) {
+      if (kind !== "input") { this.retireAnswered(plan.item); this.schedule(); return { ok: true, hidden: true }; }
+      const run = this.get<string>(`run:${chatId}`) ?? crypto.randomUUID();
+      if (!this.recipients().length) return { ok: true, noRecipients: true };
+      // Mirrored into the chat above it: that chat's report is the one.
+      if (this.mirrored(chat)) return { ok: true, mirrored: true };
+      if (!this.claim(chatId, run, kind, body.updatedAt, question?.requestId)) {
+        return { ok: true, duplicate: true };
+      }
+      const outcome = this.queueItem(this.workspaceOf(plan.botId)!.chat, plan.botId, plan.item, body.updatedAt, chatId);
+      this.schedule();
+      return { ok: true, [outcome ?? "noRecipients"]: true };
+    }
+    if (!attends(attention, kind)) { this.settle(chatId); this.schedule(); return { ok: true, hidden: true }; }
+    const run = this.get<string>(`run:${chatId}`) ?? crypto.randomUUID();
+    const startedAt = typeof body.startedAt === "number" ? body.startedAt : Number(run);
+    if (kind === "completed" && Number.isFinite(startedAt) && Date.now() - startedAt < SHORT_RUN_MS) {
+      return { ok: true, short: true };
+    }
+    const recipients = this.recipients().map(({ id, lease }) => ({ id, lease }));
+    if (!recipients.length) return { ok: true, noRecipients: true };
+    if (kind === "input" && this.mirrored(chat)) return { ok: true, mirrored: true };
+    const notice: Notice = {
+      id: crypto.randomUUID(), chatId, projectId: place!.projectId, kind,
+      child: !!chat.fields.child, run, at: Date.now(),
+      expires: Date.now() + (kind === "input" ? INPUT_EXPIRY_MS : 600_000),
+      recipients, attempt: 0, sessionStatus: status, source: "event", eventAt: body.updatedAt,
+      ...(place!.workspace ? { workspace: true } : {})
+    };
+    if (!this.claim(chatId, run, kind, body.updatedAt, kind === "input" ? question?.requestId : undefined)) {
+      return { ok: true, duplicate: true };
+    }
+    // A subagent's question mirrored here: this is its one alert, so the
+    // child's own (if it was reported first) is withdrawn.
+    if (kind === "input" && question?.fromChatId) this.settle(question.fromChatId);
+    const outcome = this.enqueue(notice);
+    this.schedule();
+    return { ok: true, [outcome]: true };
+  }
+
   async fetch(request: Request, path: string): Promise<Response> {
     if (path === "settings" && request.method === "GET") {
       this.pruneUnread();
@@ -437,137 +603,9 @@ export class Notifications {
         this.schedule();
         return json({ settings: this.settings(), scope: this.scope(), ...this.badge() });
       }
-      if (path === "activity" && request.method === "POST") {
-        if (!notificationsAvailable(this.env)) return json({ ok: true, available: false });
-        const readEventIds = this.applyActivity(body);
-        if (readEventIds === undefined) {
-          return json({ ok: true, available: true, scope: this.scope(), readEventIds: [], ...this.badge() });
-        }
-        return json({ ok: true, available: true, scope: this.scope(), readEventIds, ...this.badge() });
-      }
-      if (path === "event" && request.method === "POST") {
-        const chatId = identifier(body.chatId), deviceId = identifier(body.deviceId);
-        const reported = String(body.status);
-        // The open question (plan-asks.md §6), absent on old hosts: while one
-        // is open the chat awaits input, whatever its status says.
-        const question = questionOf(body.asking);
-        const status = String(askingStatus(reported, question));
-        if (!["idle", "working", "awaitingInput", "errored"].includes(reported) ||
-            typeof body.updatedAt !== "number" || !Number.isSafeInteger(body.updatedAt) ||
-            Math.abs(Date.now() - body.updatedAt) > 300_000) throw new Error();
-        const chat = this.row("chats", chatId);
-        const attention = chat ? this.attention(chat) : "none";
-        // A hidden plan or routine thread is not the owner's to open, but its
-        // question is theirs: it waits in its workspace's Needs you.
-        const asking = chat && attention === "none" ? askingThreadOf(chat.fields) : undefined;
-        const place = chat && attention !== "none" ? this.placeOf(chat) : undefined;
-        // A plan's session (or a subagent's chat under one) asks through its
-        // workspace's Needs you too.
-        const plan = chat && attention !== "none" ? this.planQuestion(chat) : undefined;
-        if (!chat || chat.deleted || chat.fields.archived || chat.fields.deviceId !== deviceId ||
-            (attention !== "none" && !place) || (asking && !this.workspaceOf(asking))) {
-          // Name the rule that fired, in the order above: it lets a host tell a
-          // registry row that has not arrived yet from a chat that will never
-          // notify, and makes an ignored chat diagnosable from the host's log.
-          // `space`: neither a live project nor (for a workspace's own chat
-          // or thread) a live workspace.
-          const reason = !chat || chat.deleted ? "chat"
-            : chat.fields.archived ? "archived"
-            : chat.fields.deviceId !== deviceId ? "device"
-            : "space";
-          return json({ ok: true, ignored: true, reason });
-        }
-        // Other hidden threads and memory passes never reach the owner. Their
-        // markers are written at birth and never change, so the host may
-        // back off as for any other ignored chat.
-        if (attention === "none" && !asking) return json({ ok: true, ignored: true, reason: "hidden" });
-        const subagents = (Array.isArray(body.subagents) ? body.subagents : []).slice(0, 32).map(value => {
-          const run = object(value);
-          if (!["async", "sync", "message"].includes(String(run.mode)) ||
-              !["running", "done", "error"].includes(String(run.status)) ||
-              typeof run.updatedAt !== "number") throw new Error();
-          return { mode: String(run.mode), status: String(run.status), updatedAt: run.updatedAt };
-        });
-        const eventFields = { status: reported, subagents, asking: question ?? null } as Row["fields"];
-        const last = this.get<Row["fields"]>(`eventState:${chatId}`);
-        if (last && typeof last.updatedAt === "number" && last.updatedAt >= body.updatedAt) {
-          return json({ ok: true, stale: true });
-        }
-        this.set(`eventState:${chatId}`, { ...eventFields, updatedAt: body.updatedAt });
-        const previous = this.get<string>(`eventStatus:${chatId}`);
-        const children = asyncChildren(eventFields);
-        const childrenSettled = status === "idle" && previous === "idle" &&
-          asyncChildren(last).live && !children.live;
-        // A new question is news even while the status stays awaiting input
-        // (a subagent asks while the session's own prompt is open).
-        const newQuestion = !!question && question.requestId !== questionOf(last?.asking)?.requestId;
-        if (previous === status && !childrenSettled && !newQuestion) return json({ ok: true, duplicate: true });
-        this.set(`eventStatus:${chatId}`, status);
-        if (status === "working") {
-          this.resumed(chatId, body.updatedAt);
-          this.set(`run:${chatId}`, typeof body.startedAt === "number" ? String(body.startedAt) : crypto.randomUUID());
-          if (attention === "input") { this.settle(chatId); this.schedule(); }
-          if (asking) { this.settleItem({ kind: "asking", id: chatId }); this.schedule(); }
-          if (plan) { this.retireAnswered(plan.item); this.schedule(); }
-          return json({ ok: true });
-        }
-        let kind: NoticeKind | undefined;
-        if (status === "awaitingInput") kind = "input";
-        else if (status === "errored") kind = "failed";
-        else if (status === "idle" && !children.live &&
-          (previous === "working" || previous === "awaitingInput" || childrenSettled)) {
-          kind = children.failed ? "failed" : "completed";
-        }
-        if (!kind) return json({ ok: true });
-        if (asking) {
-          const item: NeedsItem = { kind: "asking", id: chatId };
-          if (kind !== "input") { this.settleItem(item); this.schedule(); return json({ ok: true, hidden: true }); }
-          const run = this.get<string>(`run:${chatId}`) ?? crypto.randomUUID();
-          if (!this.recipients().length) return json({ ok: true, noRecipients: true });
-          // The thread's own dedupe state: each question of a run, once.
-          if (!this.claim(chatId, run, kind, body.updatedAt, question?.requestId)) return json({ ok: true, duplicate: true });
-          const outcome = this.queueItem(this.workspaceOf(asking)!.chat, asking, item, body.updatedAt);
-          this.schedule();
-          return json({ ok: true, [outcome ?? "noRecipients"]: true });
-        }
-        if (plan) {
-          if (kind !== "input") { this.retireAnswered(plan.item); this.schedule(); return json({ ok: true, hidden: true }); }
-          const run = this.get<string>(`run:${chatId}`) ?? crypto.randomUUID();
-          if (!this.recipients().length) return json({ ok: true, noRecipients: true });
-          // Mirrored into the chat above it: that chat's report is the one.
-          if (this.mirrored(chat)) return json({ ok: true, mirrored: true });
-          if (!this.claim(chatId, run, kind, body.updatedAt, question?.requestId)) {
-            return json({ ok: true, duplicate: true });
-          }
-          const outcome = this.queueItem(this.workspaceOf(plan.botId)!.chat, plan.botId, plan.item, body.updatedAt, chatId);
-          this.schedule();
-          return json({ ok: true, [outcome ?? "noRecipients"]: true });
-        }
-        if (!attends(attention, kind)) { this.settle(chatId); this.schedule(); return json({ ok: true, hidden: true }); }
-        const run = this.get<string>(`run:${chatId}`) ?? crypto.randomUUID();
-        const startedAt = typeof body.startedAt === "number" ? body.startedAt : Number(run);
-        if (kind === "completed" && Number.isFinite(startedAt) && Date.now() - startedAt < SHORT_RUN_MS) {
-          return json({ ok: true, short: true });
-        }
-        const recipients = this.recipients().map(({ id, lease }) => ({ id, lease }));
-        if (!recipients.length) return json({ ok: true, noRecipients: true });
-        if (kind === "input" && this.mirrored(chat)) return json({ ok: true, mirrored: true });
-        const notice: Notice = {
-          id: crypto.randomUUID(), chatId, projectId: place!.projectId, kind,
-          child: !!chat.fields.child, run, at: Date.now(),
-          expires: Date.now() + (kind === "input" ? INPUT_EXPIRY_MS : 600_000),
-          recipients, attempt: 0, sessionStatus: status, source: "event", eventAt: body.updatedAt,
-          ...(place!.workspace ? { workspace: true } : {})
-        };
-        if (!this.claim(chatId, run, kind, body.updatedAt, kind === "input" ? question?.requestId : undefined)) {
-          return json({ ok: true, duplicate: true });
-        }
-        // A subagent's question mirrored here: this is its one alert, so the
-        // child's own (if it was reported first) is withdrawn.
-        if (kind === "input" && question?.fromChatId) this.settle(question.fromChatId);
-        const outcome = this.enqueue(notice);
-        this.schedule();
-        return json({ ok: true, [outcome]: true });
+      if ((path === "activity" || path === "event") && request.method === "POST") {
+        const result = this.handleReport(path, body);
+        return json(result.body, result.status);
       }
       if (path === "register" && request.method === "POST") {
         if (!notificationsAvailable(this.env)) return json({ error: "push_unavailable" }, 503);
@@ -578,23 +616,31 @@ export class Notifications {
             !["development", "production"].includes(String(body.environment))) throw new Error();
         const key = `epoch:${installationId}`, lastEpoch = this.get<number>(key) ?? 0;
         if (epoch < lastEpoch) return json({ error: "stale" }, 409);
-        if (this.recipients().filter(r => r.installationId !== installationId).length >= 16) {
+        const recipients = this.recipients();
+        if (recipients.filter(r => r.installationId !== installationId).length >= 16) {
           return json({ error: "too_many_devices" }, 409);
         }
-        this.set(key, epoch);
         const ns = this.env.PUSH_DEVICES!;
         const id = ns.idFromName(`apns/${body.environment}/${body.token}`);
+        const targetId = id.toString();
+        const existing = epoch === lastEpoch
+          ? recipients.find(r => r.installationId === installationId && r.id === targetId && r.epoch === epoch)
+          : undefined;
+        if (existing) {
+          return json({ scope: this.scope(), bindingId: existing.id, lease: existing.lease, ...this.badge() });
+        }
+        this.set(key, epoch);
         const response = await ns.get(id).fetch(new Request("https://push/register", {
           method: "POST", body: JSON.stringify({ ...body, scope: this.scope() })
         }));
         if (!response.ok) return json({ error: "registration_failed" }, 409);
         const reply = await response.json() as { lease: string };
         if (this.get<number>(key) !== epoch) return json({ error: "stale" }, 409);
-        const recipient: Recipient = { id: id.toString(), lease: reply.lease, installationId, epoch };
+        const recipient: Recipient = { id: targetId, lease: reply.lease, installationId, epoch };
         this.set("recipients", [...this.recipients().filter(r => r.installationId !== installationId), recipient]);
         this.queueBadge();
         this.schedule();
-        return json({ scope: this.scope(), bindingId: recipient.id, lease: recipient.lease });
+        return json({ scope: this.scope(), bindingId: recipient.id, lease: recipient.lease, ...this.badge() });
       }
       if (path === "unregister" && request.method === "POST") {
         const installationId = identifier(body.installationId);
@@ -766,6 +812,7 @@ export class Notifications {
     if (!notificationsAvailable(this.env)) { this.clearPending(); return; }
     this.pruneUnread();
     const now = Date.now();
+    const deliveredBadgeRev = new Map<string, number>();
     // At most 32 recipient calls per alarm, also within the free-tier
     // subrequest budget. Remaining due work gets another alarm.
     for (const { notice, due } of this.events().slice(0, 2)) {
@@ -786,8 +833,8 @@ export class Notifications {
         }
         continue;
       }
-      if (decision === "defer") { this.put(notice, now + 15_000); continue; }
       const target = this.target(notice.chatId);
+      if (decision === "defer") { this.put(notice, deferDue(now, target)); continue; }
       // A workspace's own chat has a target while a client shows it: the
       // iPhone's workspace screen, or a desktop whose Botboard (or tab) has
       // it in front (main's selection follows it). Without one its notices
@@ -799,7 +846,7 @@ export class Notifications {
           : [];
       if (!recipients.length) {
         if (target?.platform === "desktop" && now - target.at <= ACTIVITY_LEASE_MS) {
-          this.put(notice, now + 15_000);
+          this.put(notice, deferDue(now, target));
         } else {
           this.remove(notice.id);
         }
@@ -821,14 +868,19 @@ export class Notifications {
         // Logout/rotation removes the old local receipt. Cross-account
         // rebinding is additionally checked by the global token DO.
         if (!this.recipients().some(r => r.id === recipient.id && r.lease === recipient.lease)) continue;
+        const badge = this.badge();
         try {
           const response = await this.deviceCall(recipient, "/send", { message: {
             id: notice.id, scope: this.scope(), chatId: notice.chatId, projectId: notice.projectId,
-            kind: notice.kind, expires: notice.expires, ...this.badge(),
+            kind: notice.kind, expires: notice.expires, ...badge,
             ...(notice.workspace ? { workspaceId: notice.projectId } : {}),
             ...(notice.item ? { itemKind: notice.item.kind, itemId: notice.item.id } : {})
           } });
           const outcome = await response.json() as { sent?: boolean; permanent?: boolean };
+          if (outcome.sent) {
+            const key = recipientKey(recipient);
+            deliveredBadgeRev.set(key, Math.max(deliveredBadgeRev.get(key) ?? -1, badge.badgeRevision));
+          }
           if (!outcome.sent && !outcome.permanent) retry = true;
           if (outcome.permanent) this.set("recipients", this.recipients().filter(r => r.id !== recipient.id || r.lease !== recipient.lease));
         } catch { retry = true; }
@@ -840,19 +892,26 @@ export class Notifications {
         this.put(notice, now + Math.min(120_000, 5_000 * 2 ** notice.attempt));
       } else this.remove(notice.id);
     }
-    await this.flushBadge();
+    await this.flushBadge(deliveredBadgeRev);
   }
 
-  private async flushBadge(): Promise<void> {
+  private async flushBadge(deliveredBadgeRev: ReadonlyMap<string, number> = new Map()): Promise<void> {
     const job = this.get<BadgeJob>("badgeJob"), now = Date.now();
-    if (!job || job.due > now) return;
+    if (!job) return;
+    const recipients = this.recipients().slice(0, 16);
+    if (recipients.length > 0 && recipients.every(r => deliveredBadgeRev.get(recipientKey(r)) === job.badgeRevision)) {
+      this.set("badgeJob", null);
+      return;
+    }
+    if (job.due > now) return;
     if (job.expires <= now) { this.set("badgeJob", null); return; }
     let retry = false;
     // Badge-only updates reach every registration in the account, including
     // background phones that did not receive the session's targeted alert.
     // Together with 32 alert calls above, this stays below 50 subrequests.
-    for (const recipient of this.recipients().slice(0, 16)) {
+    for (const recipient of recipients) {
       if (this.get<BadgeJob>("badgeJob")?.id !== job.id) return;
+      if (deliveredBadgeRev.get(recipientKey(recipient)) === job.badgeRevision) continue;
       if (!this.recipients().some(r => r.id === recipient.id && r.lease === recipient.lease)) continue;
       try {
         const response = await this.deviceCall(recipient, "/send", { message: {

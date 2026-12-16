@@ -268,8 +268,9 @@ impl EngineRpc {
     pub(super) fn featured_file_paths(&self, chat_id: &str) -> Vec<String> {
         let mut paths = Vec::new();
         let mut seen = HashSet::new();
-        if let Ok(handle) = self.doc_host.open(chat_id)
-            && let Ok(entries) = handle.doc().read_entries()
+        if let Ok(Some(Ok(entries))) = self
+            .doc_host
+            .read_local_readonly(chat_id, |doc| doc.read_entries())
         {
             for entry in entries.into_iter().rev() {
                 for part in entry.parts.into_iter().rev() {

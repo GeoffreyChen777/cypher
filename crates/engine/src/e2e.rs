@@ -27,7 +27,7 @@ use cypher_sync::chat_client::ChatKeys;
 
 pub use convert::{ConvertOptions, Converter, Step};
 pub use edge::{E2eEdge, E2eSnapshot, HttpE2eEdge, Swap};
-pub use keyring::{Keyring, TrustView};
+pub use keyring::{Keyring, RegistryE2e, TrustView};
 
 use crate::host::workspace_host::WorkspaceHost;
 use crate::util::lock;

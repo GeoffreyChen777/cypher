@@ -309,12 +309,96 @@ struct E2EStatus: Equatable {
     var writePath: Bool { switchValue != "off" }
 }
 
+// MARK: Sync pacer (T2, docs/design/do-cost.md)
+
+/// When the phone reads `/trust/e2e` next (T2, docs/design/do-cost.md):
+/// every 5 minutes when disconnected or on an older Worker that does not
+/// carry E2E heads, or every 60 minutes while the joined registry session
+/// carries `trust.e2e` heads; at once when a reported head's `rev` differs
+/// from the last synced revision; within 5 minutes after the session ends,
+/// unless a rejoin's head matches. The first sync always runs at startup so
+/// the phone reads the server's `newChats` rollout switch and initial records.
+struct E2ESyncPacer {
+    static let resync: Duration = .seconds(5 * 60)
+    static let safety: Duration = .seconds(60 * 60)
+
+    typealias Instant = ContinuousClock.Instant
+
+    private(set) var due: Instant
+    /// The joined registry session has reported an E2E head.
+    private(set) var carried = false
+    private var lastSync: Instant?
+    /// `head.rev` from the last successful `/trust/e2e` sync.
+    private(set) var lastSyncedRev: UInt64?
+    /// Latest `head.rev` reported by the registry or piggybacked on `/trust/chain`.
+    private var observedRev: UInt64?
+
+    init(due: Instant) { self.due = due }
+
+    /// A `/trust/e2e` read finished. A failed one retries within `resync`
+    /// even while heads are carried.
+    mutating func synced(rev: UInt64?, at now: Instant, ok: Bool = true) {
+        guard ok else {
+            due = now + Self.resync
+            return
+        }
+        lastSync = now
+        lastSyncedRev = rev
+        if let rev, let observedRev, observedRev > rev {
+            due = now
+        } else {
+            if let rev { observedRev = rev }
+            due = now + (carried ? Self.safety : Self.resync)
+        }
+    }
+
+    mutating func joined(at now: Instant) { dropCarried(at: now) }
+
+    mutating func left(at now: Instant) { dropCarried(at: now) }
+
+    /// The joined registry session reported the TrustRoom's E2E head
+    /// (`state.trust.e2e` or `trust.e2e`). Marks `carried = true`.
+    mutating func registryHead(_ head: E2EHead, at now: Instant) {
+        carried = true
+        observeHead(head, at: now, extendToSafety: true)
+    }
+
+    /// `GET /trust/chain` piggybacked `e2eHead`: never flips `carried` to true
+    /// (the registry socket may be disconnected), but still wakes immediately
+    /// when `head.rev` differs from the last synced revision.
+    mutating func chainHead(_ head: E2EHead, at now: Instant) {
+        observeHead(head, at: now, extendToSafety: carried)
+    }
+
+    /// Schedule an immediate read (startup or trust chain change).
+    mutating func wake(at now: Instant) {
+        due = now
+    }
+
+    private mutating func observeHead(_ head: E2EHead, at now: Instant, extendToSafety: Bool) {
+        observedRev = head.rev
+        // Never delay the initial startup sync before the first read succeeds.
+        guard let lastSync, let lastSyncedRev else { return }
+        if head.rev != lastSyncedRev {
+            due = now
+        } else if extendToSafety {
+            due = lastSync + Self.safety
+        }
+    }
+
+    private mutating func dropCarried(at now: Instant) {
+        carried = false
+        due = min(due, now + Self.resync)
+    }
+}
+
 // MARK: The ring
 
 @MainActor
 @Observable
 final class E2EKeyring {
-    static let resync: Duration = .seconds(5 * 60)
+    static let resync: Duration = E2ESyncPacer.resync
+    static let safety: Duration = E2ESyncPacer.safety
 
     private(set) var status = E2EStatus()
     /// An owner action (set up, unlock, change, the default) is running.
@@ -335,7 +419,7 @@ final class E2EKeyring {
     private(set) var confirmedPlain: Set<String> = []
     @ObservationIgnored private var lastError: String?
     @ObservationIgnored private var synced = false
-    @ObservationIgnored private var headRev: UInt64?
+    @ObservationIgnored private(set) var pacer = E2ESyncPacer(due: ContinuousClock.now)
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var sleeper: Task<Void, Never>?
     @ObservationIgnored private var inFlight: Task<Bool, Never>?
@@ -347,6 +431,7 @@ final class E2EKeyring {
     /// sealed registry fields open.
     @ObservationIgnored var onKeysChanged: (() -> Void)?
     @ObservationIgnored var now: () -> UInt64 = { UInt64(max(0, nowMs())) }
+    @ObservationIgnored var monotonicNow: () -> ContinuousClock.Instant = { ContinuousClock.now }
 
     init(
         userId: String, source: any E2ETrustSource, edge: E2EEdge,
@@ -365,38 +450,60 @@ final class E2EKeyring {
 
     // MARK: Background sync
 
-    /// Sync now, then every five minutes, on every chain change and on every
-    /// registry report of a changed key head.
+    /// Sync now, then every five minutes (or every 60 minutes while the joined
+    /// registry session carries E2E heads), on every chain change and at once
+    /// when a pushed or chain-piggybacked key head moves (E2ESyncPacer).
     func start() {
         guard loop == nil else { return }
+        pacer.wake(at: monotonicNow())
         loop = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let self else { return }
-                await self.sync()
-                let sleeper = Task { _ = try? await Task.sleep(for: Self.resync) }
-                self.sleeper = sleeper
+            // The keyring is held only for each step, never across the wait.
+            while !Task.isCancelled, let sleeper = await self?.syncStep() {
                 await sleeper.value
             }
         }
+    }
+
+    private func syncStep() async -> Task<Void, Never> {
+        if monotonicNow() >= pacer.due {
+            _ = await sync()
+        }
+        let due = pacer.due
+        let sleeper = Task { _ = try? await Task.sleep(until: due, clock: .continuous) }
+        self.sleeper = sleeper
+        return sleeper
     }
 
     func stop() {
         loop?.cancel()
         loop = nil
         sleeper?.cancel()
+        sleeper = nil
     }
 
     /// The chain changed (paired, a member added or removed).
     func chainChanged() {
         project()
-        sleeper?.cancel()
+        replan { $0.wake(at: $1) }
     }
 
-    /// The registry reported the TrustRoom's key head: read again when it
-    /// moved.
-    func registryHead(_ head: E2EHead) {
-        guard head.rev != headRev else { return }
-        headRev = head.rev
+    /// The registry session joined; until it reports an E2E head it carries none.
+    func registryJoined() { replan { $0.joined(at: $1) } }
+
+    /// The registry session ended: fall back to the 5-minute resync cadence.
+    func registryLeft() { replan { $0.left(at: $1) } }
+
+    /// The joined registry session reported the TrustRoom's key head: skip
+    /// `/trust/e2e` and pace at `safety` when unchanged, or wake at once when
+    /// it moved.
+    func registryHead(_ head: E2EHead) { replan { $0.registryHead(head, at: $1) } }
+
+    /// `GET /trust/chain` piggybacked `e2eHead`: informs the pacer without
+    /// treating the registry as carrying pushes; wakes immediately on mismatch.
+    func chainHead(_ head: E2EHead) { replan { $0.chainHead(head, at: $1) } }
+
+    private func replan(_ change: (inout E2ESyncPacer, ContinuousClock.Instant) -> Void) {
+        change(&pacer, monotonicNow())
         sleeper?.cancel()
     }
 
@@ -406,6 +513,9 @@ final class E2EKeyring {
         storage.delete()
         cache.clear()
         if let stateURL { try? FileManager.default.removeItem(at: stateURL) }
+        snapshot = nil
+        synced = false
+        pacer = E2ESyncPacer(due: monotonicNow())
         policy = nil
         seenEncrypted = []
     }
@@ -424,18 +534,22 @@ final class E2EKeyring {
 
     private func runSync() async -> Bool {
         do {
+            var latestRev: UInt64?
             for _ in 0..<3 {
                 let snapshot = try await edge.e2e()
+                latestRev = snapshot.head.rev
                 adopt(snapshot)
                 guard try await act() else { break }
             }
             synced = true
             lastError = nil
             project()
+            pacer.synced(rev: latestRev ?? snapshot?.head.rev, at: monotonicNow(), ok: true)
             return true
         } catch {
             lastError = Self.describe(error)
             project()
+            pacer.synced(rev: nil, at: monotonicNow(), ok: false)
             return false
         }
     }

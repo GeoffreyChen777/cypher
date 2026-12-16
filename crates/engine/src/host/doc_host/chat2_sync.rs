@@ -156,12 +156,20 @@ impl DocHost {
                         0
                     }
                 };
-                if let Some(handle) = weak.upgrade() {
+                let local_host = if let Some(handle) = weak.upgrade() {
                     *lock(&handle.e2e_cipher) = cipher.clone();
-                    if cipher.is_some() && host.is_host_of(&handle) {
+                    let is_host = host.is_host_of(&handle);
+                    if cipher.is_some() && is_host {
                         host.spawn_stub(&chat);
                     }
-                }
+                    is_host
+                } else {
+                    false
+                };
+                let tuning = cypher_sync::ChatTuning {
+                    hedge_initial_connect: local_host,
+                    ..cypher_sync::ChatTuning::default()
+                };
                 let fetcher = Arc::new(
                     crate::host::chat2_host::EdgeCheckpointFetcher::new(
                         http.clone(),
@@ -183,23 +191,25 @@ impl DocHost {
                 let connect = async {
                     match &cipher {
                         None => {
-                            cypher_sync::ChatClient::connect_via_transport(
+                            cypher_sync::ChatClient::connect_via_transport_tuned(
                                 url.clone(),
                                 sink.clone(),
                                 fetcher.clone(),
                                 &device,
                                 cursor,
+                                tuning,
                                 transport.clone(),
                             )
                             .await
                         }
                         Some(cipher) => {
-                            cypher_sync::ChatClient::connect_sealed_via_transport(
+                            cypher_sync::ChatClient::connect_sealed_via_transport_tuned(
                                 url.clone(),
                                 sink.clone(),
                                 fetcher.clone(),
                                 &device,
                                 cursor,
+                                tuning,
                                 transport.clone(),
                                 cipher.clone(),
                             )

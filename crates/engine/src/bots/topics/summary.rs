@@ -257,13 +257,21 @@ impl Bots {
     /// answers, the decisions recorded in it, the topic before it.
     fn pass_request(&self, row: &BotSegment) -> Result<String, EngineError> {
         let ws = &self.inner.workspace;
-        let handle = self.inner.doc_host.open(&row.chat_id)?;
-        let entries = cypher_doc::join_continuation_entries(handle.doc().read_entries()?);
+        let (entries, commands) = self
+            .inner
+            .doc_host
+            .read_local_readonly(&row.chat_id, |doc| {
+                Ok::<_, EngineError>((
+                    cypher_doc::join_continuation_entries(doc.read_entries()?),
+                    doc.read_commands()?,
+                ))
+            })?
+            .transpose()?
+            .unwrap_or_default();
         let entries = match &row.range {
             Some(range) => super::search::range_slice(&entries, range).to_vec(),
             None => entries,
         };
-        let commands = handle.doc().read_commands()?;
         let mut out = vec![format!(
             "Summarize topic {} of this workspace chat (session_id {}): {} messages, {} from your \
              owner{}.",

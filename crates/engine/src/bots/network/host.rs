@@ -753,7 +753,14 @@ impl Bots {
         chat_id: &str,
         message_id: &str,
     ) -> Result<Option<Result<String, EngineError>>, EngineError> {
-        let entries = self.inner.doc_host.open(chat_id)?.doc().read_entries()?;
+        let Some(entries) = self
+            .inner
+            .doc_host
+            .read_local_readonly(chat_id, |doc| doc.read_entries())?
+            .transpose()?
+        else {
+            return Ok(None);
+        };
         let Some(start) = entries.iter().position(|e| e.id == message_id) else {
             return Ok(None);
         };

@@ -5,8 +5,10 @@ use cypher_proto::{Device, Session, SessionStatus};
 use cypher_sync::DocsStore;
 
 use super::presence::{
-    PRESENCE_FRESH_MS, RELAY_PROBE_ALIVE_CAP, RELAY_PROBE_BACKOFF_CAP, RELAY_PROBE_INTERVAL_MS,
-    RelayProbeRetry, relay_probe_answer,
+    ExpediteScope, OFFLINE_TIER_DAY_MS, OFFLINE_TIER_HOUR_MS, OFFLINE_TIER_WEEK_MS,
+    PRESENCE_FRESH_MS, RELAY_PROBE_ALIVE_CAP, RELAY_PROBE_BACKOFF_CAP, RELAY_PROBE_BACKOFF_CAP_DAY,
+    RELAY_PROBE_BACKOFF_CAP_WEEK, RELAY_PROBE_INTERVAL_MS, RelayProbeRetry, offline_backoff_cap,
+    relay_probe_answer,
 };
 use super::{
     WorkspaceHost, WorkspaceHostConfig, device_name_on_boot, linked_worktree_root, merge_sessions,
@@ -357,7 +359,8 @@ async fn expedited_probe_keeps_the_backoff_ladder() {
     assert!(host.inner.relay_probe_candidates(now).is_empty());
 
     // A reset makes the peer due at once...
-    host.inner.expedite_relay_probes(now);
+    host.inner
+        .expedite_relay_probes(now, ExpediteScope::RecentOnly);
     assert_eq!(host.inner.relay_probe_candidates(now), vec!["peer"]);
     // ...but another "offline" answer resumes at the cap, not at 30s.
     host.inner.record_relay_probe("peer", Some(false), now);
@@ -574,15 +577,16 @@ fn going_offline_restarts_the_backoff_from_the_sweep_interval() {
     }
     assert_eq!(alive.delay, RELAY_PROBE_ALIVE_CAP);
 
-    let offline = RelayProbeRetry::offline(Some(&alive), now);
+    let offline = RelayProbeRetry::offline(Some(&alive), now, 10_000, None);
     assert_eq!(
         offline.delay,
         std::time::Duration::from_millis(RELAY_PROBE_INTERVAL_MS)
     );
     assert_eq!(offline.verified_at, None);
+    assert_eq!(offline.offline_since, Some(10_000));
 
     // Repeated offline answers still double as before.
-    let again = RelayProbeRetry::offline(Some(&offline), now);
+    let again = RelayProbeRetry::offline(Some(&offline), now, 40_000, None);
     assert_eq!(again.delay, offline.delay * 2);
 }
 
@@ -652,5 +656,220 @@ async fn a_row_edit_keeps_a_write_that_landed_before_it() {
     assert_eq!(
         chat.last_message_at.map(|at| at.timestamp_millis()),
         Some(1_700_000_000_000)
+    );
+}
+
+/// D2: offline probe backoff cap scales with offline age:
+/// `< 24h` -> 30 min, `24h .. 7d` -> 2 h, `>= 7d` -> 6 h; `offline_since` is
+/// seeded from `device.last_seen_at` when present, else first offline answer.
+#[tokio::test]
+async fn relay_probe_backoff_tiers_by_offline_age() {
+    use std::time::Duration;
+
+    assert_eq!(
+        offline_backoff_cap(OFFLINE_TIER_DAY_MS - 1),
+        RELAY_PROBE_BACKOFF_CAP
+    );
+    assert_eq!(
+        offline_backoff_cap(OFFLINE_TIER_DAY_MS),
+        RELAY_PROBE_BACKOFF_CAP_DAY
+    );
+    assert_eq!(
+        offline_backoff_cap(OFFLINE_TIER_WEEK_MS - 1),
+        RELAY_PROBE_BACKOFF_CAP_DAY
+    );
+    assert_eq!(
+        offline_backoff_cap(OFFLINE_TIER_WEEK_MS),
+        RELAY_PROBE_BACKOFF_CAP_WEEK
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let host = open_host(dir.path(), "self", false);
+    let wall_now = crate::util::now_ms();
+    // Seed three peers with distinct last_seen_at ages: recent, 3d old, 10d old.
+    for (id, age_ms) in [
+        ("recent", Some(30 * 60 * 1_000)),
+        ("days-old", Some(3 * OFFLINE_TIER_DAY_MS)),
+        ("week-old", Some(10 * OFFLINE_TIER_DAY_MS)),
+        ("never-seen", None),
+    ] {
+        host.mutate(|doc| {
+            doc.upsert_device(&Device {
+                id: id.into(),
+                name: id.into(),
+                platform: "linux".into(),
+                last_seen_at: age_ms
+                    .and_then(|age| chrono::DateTime::<Utc>::from_timestamp_millis(wall_now - age)),
+                created_at: None,
+                version: None,
+            })
+        })
+        .unwrap();
+    }
+
+    let now = tokio::time::Instant::now();
+    // Drive enough offline answers to hit every peer's tier cap.
+    for step in 0..12u64 {
+        let t = now + Duration::from_secs(step * 60);
+        for id in ["recent", "days-old", "week-old", "never-seen"] {
+            host.inner
+                .record_relay_probe_at(id, Some(false), t, wall_now);
+        }
+    }
+    {
+        let backoff = super::lock(&host.inner.relay_probe_backoff);
+        assert_eq!(backoff["recent"].delay, RELAY_PROBE_BACKOFF_CAP);
+        assert_eq!(backoff["days-old"].delay, RELAY_PROBE_BACKOFF_CAP_DAY);
+        assert_eq!(backoff["week-old"].delay, RELAY_PROBE_BACKOFF_CAP_WEEK);
+        assert_eq!(backoff["never-seen"].delay, RELAY_PROBE_BACKOFF_CAP);
+        assert_eq!(backoff["never-seen"].offline_since, Some(wall_now));
+    }
+
+    // As wall clock advances past 24h and 7d, `never-seen` escalates to 2h then 6h.
+    let after_day = wall_now + OFFLINE_TIER_DAY_MS + 1;
+    for _ in 0..4 {
+        host.inner
+            .record_relay_probe_at("never-seen", Some(false), now, after_day);
+    }
+    assert_eq!(
+        super::lock(&host.inner.relay_probe_backoff)["never-seen"].delay,
+        RELAY_PROBE_BACKOFF_CAP_DAY
+    );
+    let after_week = wall_now + OFFLINE_TIER_WEEK_MS + 1;
+    for _ in 0..4 {
+        host.inner
+            .record_relay_probe_at("never-seen", Some(false), now, after_week);
+    }
+    assert_eq!(
+        super::lock(&host.inner.relay_probe_backoff)["never-seen"].delay,
+        RELAY_PROBE_BACKOFF_CAP_WEEK
+    );
+
+    // A genuine presence beat clears the backoff immediately.
+    super::lock(&host.inner.presence_seen).insert("week-old".into(), crate::util::now_ms());
+    let mut devices = host.read_devices().unwrap();
+    host.inner.overlay_presence(&mut devices);
+    assert!(
+        !super::lock(&host.inner.relay_probe_backoff).contains_key("week-old"),
+        "genuine presence clears even week-old backoff immediately"
+    );
+}
+
+/// D3: window focus (`ExpediteScope::RecentOnly`) only expedites alive-verified
+/// peers or peers offline < 1h; wake/reconnect (`ExpediteScope::RecentDay`)
+/// expedites alive-verified or offline < 24h; long-offline peers stay asleep.
+#[tokio::test]
+async fn expedite_relay_probes_respects_focus_vs_wake_scopes() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let host = open_host(dir.path(), "self", false);
+    let wall_now = crate::util::now_ms();
+    for (id, age_ms) in [
+        ("alive-verified", None),
+        ("offline-30m", Some(30 * 60 * 1_000)),
+        ("offline-2h", Some(2 * OFFLINE_TIER_HOUR_MS)),
+        ("offline-30h", Some(30 * OFFLINE_TIER_HOUR_MS)),
+    ] {
+        host.mutate(|doc| {
+            doc.upsert_device(&Device {
+                id: id.into(),
+                name: id.into(),
+                platform: "linux".into(),
+                last_seen_at: age_ms
+                    .and_then(|age| chrono::DateTime::<Utc>::from_timestamp_millis(wall_now - age)),
+                created_at: None,
+                version: None,
+            })
+        })
+        .unwrap();
+    }
+
+    let now = tokio::time::Instant::now();
+    // Put all four peers into future retry_at states.
+    host.inner
+        .record_relay_probe_at("alive-verified", Some(true), now, wall_now);
+    // Expire its self-granted freshness so candidate checks inspect retry_at.
+    super::lock(&host.inner.presence_seen)
+        .insert("alive-verified".into(), wall_now - PRESENCE_FRESH_MS - 1);
+    for id in ["offline-30m", "offline-2h", "offline-30h"] {
+        for _ in 0..10 {
+            host.inner
+                .record_relay_probe_at(id, Some(false), now, wall_now);
+        }
+    }
+
+    // Window focus (RecentOnly): only alive-verified + offline-30m are expedited.
+    host.inner
+        .expedite_relay_probes_at(now, wall_now, ExpediteScope::RecentOnly);
+    {
+        let backoff = super::lock(&host.inner.relay_probe_backoff);
+        assert!(backoff["alive-verified"].retry_at <= now);
+        assert!(backoff["offline-30m"].retry_at <= now);
+        assert!(
+            backoff["offline-2h"].retry_at > now,
+            "focus must not expedite >= 1h offline peer"
+        );
+        assert!(
+            backoff["offline-30h"].retry_at > now,
+            "focus must not expedite >= 24h offline peer"
+        );
+    }
+
+    // Re-arm all backoffs, then test wake/reconnect (RecentDay): expedites < 24h,
+    // still leaves >= 24h offline peer untouched.
+    let later = now + Duration::from_secs(10);
+    host.inner
+        .record_relay_probe_at("alive-verified", Some(true), later, wall_now);
+    for id in ["offline-30m", "offline-2h", "offline-30h"] {
+        host.inner
+            .record_relay_probe_at(id, Some(false), later, wall_now);
+    }
+    host.inner
+        .expedite_relay_probes_at(later, wall_now, ExpediteScope::RecentDay);
+    {
+        let backoff = super::lock(&host.inner.relay_probe_backoff);
+        assert!(backoff["alive-verified"].retry_at <= later);
+        assert!(backoff["offline-30m"].retry_at <= later);
+        assert!(
+            backoff["offline-2h"].retry_at <= later,
+            "wake/reconnect expedites < 24h offline peer"
+        );
+        assert!(
+            backoff["offline-30h"].retry_at > later,
+            "wake/reconnect must not expedite >= 24h offline peer"
+        );
+    }
+
+    // When ONLY a >= 1h offline peer is backed off, window focus `probe()`
+    // does not even wake `relay_probe_wake`.
+    let dir2 = tempfile::tempdir().unwrap();
+    let host2 = open_host(dir2.path(), "self", false);
+    host2
+        .mutate(|doc| {
+            doc.upsert_device(&Device {
+                id: "stale-peer".into(),
+                name: "Stale".into(),
+                platform: "linux".into(),
+                last_seen_at: chrono::DateTime::<Utc>::from_timestamp_millis(
+                    wall_now - 2 * OFFLINE_TIER_HOUR_MS,
+                ),
+                created_at: None,
+                version: None,
+            })
+        })
+        .unwrap();
+    host2
+        .inner
+        .record_relay_probe_at("stale-peer", Some(false), now, wall_now);
+    host2.probe();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(10),
+            host2.inner.relay_probe_wake.notified()
+        )
+        .await
+        .is_err(),
+        "focus probe must not wake sweep when only >= 1h offline peers exist"
     );
 }

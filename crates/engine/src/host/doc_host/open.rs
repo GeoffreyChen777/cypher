@@ -240,23 +240,21 @@ impl DocHost {
 }
 
 impl DocHost {
-    /// Read a chat's doc without opening it: the open handle's doc when
-    /// there is one, else a throwaway doc loaded from the stored snapshot
-    /// (base + deltas) and the outbox, as [`Self::open`] would load it.
-    /// Registers no handle, joins no room, starts no task and leaves the
-    /// warm-doc cache alone, so a pass over every chat (boot's goal
-    /// recovery) costs no socket per chat. `None` when this device stores
-    /// nothing for the chat, or only a pre-chat2 doc that an online open
-    /// would discard. Writes to the throwaway doc go nowhere: whoever finds
-    /// something to change opens the chat. Blocking (SQLite).
-    pub fn peek<T>(
+    /// Read a chat's local doc without opening it or dialing its room (CH1):
+    /// if `chat_id` is already in warm `handles`, reads from it without
+    /// triggering eviction; otherwise loads from `store.load_doc(chat_id)` and
+    /// replays `store.load_outbox(chat_id)` into a transient `SessionDoc`
+    /// without inserting into `handles` and without calling `spawn_chat2_join`.
+    /// `None` when this device stores nothing for the chat (or holds only a
+    /// pre-chat2 doc that an online open would discard). Blocking (SQLite).
+    pub fn read_local_readonly<T>(
         &self,
         chat_id: &str,
-        read: impl FnOnce(&SessionDoc) -> T,
+        f: impl FnOnce(&SessionDoc) -> T,
     ) -> Result<Option<T>, EngineError> {
         let open = lock(&self.inner.handles).get(chat_id).cloned();
         if let Some(handle) = open {
-            return Ok(Some(read(handle.doc())));
+            return Ok(Some(f(handle.doc())));
         }
         let raw = loro::LoroDoc::new();
         let mut found = false;
@@ -277,7 +275,17 @@ impl DocHost {
         if !found {
             return Ok(None);
         }
-        Ok(Some(read(&SessionDoc::from_doc(raw))))
+        Ok(Some(f(&SessionDoc::from_doc(raw))))
+    }
+
+    /// Read a chat's doc without opening it. Alias for
+    /// [`Self::read_local_readonly`].
+    pub fn peek<T>(
+        &self,
+        chat_id: &str,
+        read: impl FnOnce(&SessionDoc) -> T,
+    ) -> Result<Option<T>, EngineError> {
+        self.read_local_readonly(chat_id, read)
     }
 
     /// Open (or return) a temporary Side Chat doc: a FRESH

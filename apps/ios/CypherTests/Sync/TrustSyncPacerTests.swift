@@ -28,12 +28,14 @@ final class TrustSyncPacerTests: XCTestCase {
     }
 
     func testAMatchingHeadDefersToTheSafetyPoll() {
+        XCTAssertEqual(TrustSyncPacer.resync, .seconds(60))
+        XCTAssertEqual(TrustSyncPacer.safety, .seconds(30 * 60))
         var pacer = synced()
         pacer.joined(at: at(1))
         pacer.head(1, local: 1, at: at(1))
-        XCTAssertEqual(pacer.due, at(15 * 60))
-        pacer.synced(at: at(15 * 60))
-        XCTAssertEqual(pacer.due, at(30 * 60), "safety cadence while heads are carried")
+        XCTAssertEqual(pacer.due, at(30 * 60))
+        pacer.synced(at: at(30 * 60))
+        XCTAssertEqual(pacer.due, at(60 * 60), "safety cadence while heads are carried")
     }
 
     func testADifferentHeadReadsAtOnce() {
@@ -53,7 +55,7 @@ final class TrustSyncPacerTests: XCTestCase {
         var rejoined = pacer
         rejoined.joined(at: at(310))
         rejoined.head(1, local: 1, at: at(310))
-        XCTAssertEqual(rejoined.due, at(15 * 60), "the rejoin's head matched")
+        XCTAssertEqual(rejoined.due, at(30 * 60), "the rejoin's head matched")
 
         var oldWorker = pacer
         oldWorker.joined(at: at(310))

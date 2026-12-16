@@ -4,8 +4,11 @@ Where the Edge's Durable Object (DO) requests come from, and how to cut them wit
 changing what the app does. Measurement tools and the earlier cost rules are in
 [Cloudflare billing and measurement](../operations/cloudflare-billing.md).
 
-Status: analysis and design only. Nothing below is built, deployed or measured live. Source
-for every number: one usage snapshot, 2026-10-24..2026-11-23, and the code at `53c34485`.
+Status: **Wave 1** (`T1`, `B1`, `C1`, `D1`; PR #91) shipped; **Wave 2** (`T2`, `T1-tune`,
+`N1`–`N3`, `PD1`–`PD2`, `D2`–`D3`, `CH1`–`CH2`, `G1a`–`d`, `G2`) is built on branch
+`cypher/do-cost-wave2` and measured locally against `wrangler dev`, not yet deployed or
+measured live. The original analysis and attribution sections below preserve the
+2026-10-24..2026-11-23 baseline snapshot (`53c34485`).
 
 ## Summary
 
@@ -238,6 +241,99 @@ What this run cannot show:
 - Production incidents (request storms, the Nov 6–11 kind), Cloudflare's sampling, and
   whether text `ping` bills (M1): local workerd answers pings without an invocation, like
   production, so they are absent from both columns.
+
+### Wave 2 built (`cypher/do-cost-wave2`)
+
+#### Post-`0.4.11` clean baseline (2026-12-15)
+
+After Wave 1 (`T1`, `B1`, `C1`, `D1`; PR #91) shipped alongside end-to-end encrypted chats,
+quiet-day production analytics (2026-12-07, 12-08, 12-10, 12-13) extrapolated to a
+**~775k billed DO requests/month** steady-state baseline:
+
+| Class | Quiet-day extrapolated billed / month | Main remaining driver |
+|---|---:|---|
+| TrustRoom | ~256k | 5 min `/trust/e2e` polling + `/trust/e2e` on every registry reconnect + 15 min T1 safety poll |
+| RegistryRoom | ~213k | Notification HTTP (`event` / `activity` / `register`), hidden-chat retries, 15 s desktop-defer alarms, presence |
+| ChatRoom | ~188k | Read-only local doc opens dialing rooms (`WARM_DOC_CAP = 12`), new local chat pending-op HTTP pull+push |
+| DeviceRoom | ~73k | Long-offline peer `GET /status` probes (30 min cap) + window-focus full-peer re-probes |
+| PushDevice | ~33k | Duplicate badge-only `/send` after alerts + repeated `/notifications/register` subrequests/alarms |
+| BotRoom | ~13k | Already cut by Wave 1 `B1` |
+| **Total** | **~775k** | |
+
+In addition, **~1.04M incident-related billable DO requests** fell inside the 2026-11-24..12-15
+window, motivating the storm guards (`G1a`–`d`, `G2`) alongside the steady-state cuts.
+
+#### Implemented cuts
+
+| Cut | Change | Where it lives |
+|---|---|---|
+| **T2** | Pace `/trust/e2e` from 5 min (+ every reconnect) to **60 min safety** while the joined registry socket carries `trust.e2e` (`keys`, `recoveryRev`, `policyRev`, `rev`), waking immediately on revision change or `GET /trust/chain` piggybacked `e2eHead`; 1 startup read, 0 on unchanged reconnects. (Edge `TrustRoom`/`RegistryRoom` already carried `e2eHead` and `trust.e2e` on `origin/main`.) | `crates/sync/src/registry/{frames,actor}.rs`, `crates/sync/src/registry.rs`, `crates/engine/src/device_trust.rs`, `crates/engine/src/e2e/keyring.rs`, `crates/engine/src/host/workspace_host/{sync,encryption}.rs`, `crates/engine/src/core.rs`, `apps/ios/Cypher/Sync/{RegistryClient,DeviceTrustStore,E2EKeyring,WorkspaceStore}.swift`, `apps/ios/Cypher/App/AppModel+SignIn.swift` |
+| **T1-tune** | Widen T1 trust-chain safety poll while socket pushes are active from **15 min → 30 min** (60 s fallback while disconnected unchanged). | `crates/engine/src/device_trust.rs`, `apps/ios/Cypher/Sync/DeviceTrustStore.swift` |
+| **N1** | Permanently suppress `/notifications/event` for chats the Edge answered with `ignored: true, reason: "hidden"` (immutable markers), eliminating the 3× retry loop per transition. | `crates/engine/src/host/notification_events.rs` |
+| **N2** | Capability-gated `notify` (`hello.caps` includes `"notify"` → `state.notify: true`) carrying notification `event` and `activity` reports over the live `RegistryRoom` WebSocket (`notify` → `notified` to sender only, exact HTTP semantics, 20:1 billing), with seamless HTTP fallback when disconnected or against older Workers. | `apps/edge/src/registry/registry-room.ts`, `apps/edge/src/notifications/{notifications,notifications-model}.ts`, `crates/sync/src/registry/{frames,actor}.rs`, `crates/sync/src/registry.rs`, `crates/engine/src/{auth,rpc}.rs`, `crates/engine/src/host/{notification_events,viewport_activity,workspace_host}.rs`, `apps/ios/Cypher/Sync/{RegistryClient,WorkspaceStore}.swift`, `apps/ios/Cypher/Notifications/NotificationController.swift`, `apps/ios/Cypher/App/AppModel+SignIn.swift` |
+| **N3** | Defer desktop-active Needs-you notices to `max(now + 15s, target.at + ACTIVITY_LEASE_MS + 1s)` instead of re-arming alarms every 15 s while a desktop lease is active. | `apps/edge/src/notifications/notifications.ts` |
+| **PD1** | Track delivered `badgeRevision` per recipient during `Notifications.flush()`; skip duplicate badge-only `PushDevice /send` calls for recipients that just received an alert at the same revision, clear `badgeJob` when all recipients are covered, and skip no-op `badgeRevision` bumps when re-marking an already-unread chat. | `apps/edge/src/notifications/notifications.ts` |
+| **PD2** | Short-circuit idempotent `POST /notifications/register` (same `installationId`, token, and `epoch`) with 0 `PushDevice` subrequests and 0 alarms, returning inline `badgeCount` and `badgeRevision` on both idempotent and genuine registrations; on iOS, throttle non-suspension foreground `GET /notifications/settings` to 5 min and skip unchanged re-registrations. | `apps/edge/src/notifications/notifications.ts`, `apps/ios/Cypher/Notifications/{NotificationController,NotificationModels}.swift`, `apps/ios/Cypher/App/{AppModel+Data,CypherApp}.swift` |
+| **D2** | Age-tiered offline `GET /device/{id}/status` backoff cap: `< 24 h` → 30 min, `24 h..7 d` → 2 h, `>= 7 d` → 6 h (presence beats and wakes still clear immediately). | `crates/engine/src/host/workspace_host/presence.rs` |
+| **D3** | Scope window-focus `probe()` expediting to recently-seen peers (`< 1 h` offline) and registry-reconnect expediting to `< 24 h`, leaving long-offline peers on their tiered D2 backoff. | `crates/engine/src/host/workspace_host.rs`, `crates/engine/src/host/workspace_host/{presence,sync}.rs` |
+| **CH1** | Raise `WARM_DOC_CAP` from 12 → 24 and route local read-only doc inspections (`read_local_readonly` in `owner_words`, bot history/topics/work/network, orphan checks, featured file paths) through local SQLite + outbox without inserting handles, evicting warm docs, or dialing `ChatRoom` WebSockets. | `crates/engine/src/host/doc_host/{cache,open,owner_words}.rs`, `crates/engine/src/bots/{history,network/host,topics/decisions,topics/summary,work/bodies}.rs`, `crates/engine/src/rpc/{chats,files}.rs` |
+| **CH2** | Hedge initial `ChatRoom` HTTP pull/push by `HEDGE_DELAY` (1.5 s) for locally-hosted chats with pending ops (`hedge_initial_connect: local_host`), so a newly created local chat pushes over the WebSocket (`hello` + `push`) instead of also firing HTTP `GET /rows` + `POST /rows`. | `crates/sync/src/chat_client.rs`, `crates/sync/src/chat_client/actor.rs`, `crates/engine/src/host/doc_host/chat2_sync.rs` |
+| **G1a** | Require a 30 s `HEALTHY_SESSION` before resetting reconnect backoff on registry and chat2 sockets (Rust and iOS). | `crates/sync/src/{registry,chat_client}.rs`, `crates/sync/src/{registry,chat_client}/actor.rs`, `apps/ios/Cypher/Sync/RoomSocketLifecycle.swift` |
+| **G1b** | ±20% decorrelation jitter on registry and chat2 reconnect backoff waits plus 10 s minimum spacing between honored sibling-dial (`Waited::Online`) wakes. | `crates/sync/src/backoff.rs`, `crates/sync/src/{registry,chat_client}/actor.rs` |
+| **G1c** | Per-room WebSocket dial token bucket (`burst = 12`, `refill = 1 / 10 s`, max 256 buckets, delay-only, loopback exempt) keyed by normalized `scheme://host:port/path`. | `crates/net/src/dial.rs` |
+| **G1d** | Exponential backoff (`15 s → 300 s`) on unchanged `refresh_after_miss` trust reads after an unknown peer dials, reset on any chain growth or T1 head advance. | `crates/engine/src/device_trust.rs` |
+| **G2** | Daily per-class DO billed anomaly check (`--daily-check`, `> 2×` prior 7-day median) with `CLOUDFLARE_OBSERVE_API_TOKEN` fallback and scheduled workflow. | `scripts/ops/cf-usage.py`, `scripts/tests/test-cf-usage.py`, `.github/workflows/cf-usage-guard.yml` |
+
+#### Deliberately left untouched
+
+- **Presence 15 s beat / 45 s offline detection (`P1` deferred)**: slowing the beat or widening the
+  45 s window directly degrades offline-detection latency and presence freshness margins; beats
+  already bill at 20:1.
+- **Auto-answered text `ping` (`K1`)**: the 2026-11-24 invoice reconciliation did not show
+  auto-answered pings billing on the DO request meter, so changing keepalive framing is not
+  justified.
+- **Session freshness from host presence (`S1`)**: requires a coordinated version gate across
+  desktop UI, iOS, and engine; it primarily cuts SQL rows written (relevant at 20×+ scale) rather
+  than today's DO request meter.
+- **R2 buckets**: R2 operations are metered separately from Durable Object requests.
+
+#### Local before/after billing measurements (`wrangler dev`)
+
+Measured locally with `scripts/ops/edge-billing-local.mjs --json` against isolated local
+`wrangler dev` (`AUTH_MODE=dev`, `--local`, separate `--persist-to` directories) comparing
+**before** (`origin/main` @ `a037e91e`) vs **after** (`cypher/do-cost-wave2`). No live
+Cloudflare API or APNs network calls were made; for the notification-flush scenarios (`PD1`, `N3`),
+a measurement-only wrapper stubbed `APNsSender` locally to return `{ result: "sent" }` while
+running all Durable Object classes and Worker routes verbatim. `Billed` follows
+`edge-billing-local.mjs`: `DO HTTP (1:1) + WS events / 20 + setAlarm/deleteAlarm (1:1)`.
+
+| Scenario | Before (DO HTTP / WS / alarm sets → billed) | After (DO HTTP / WS / alarm sets → billed) | Delta | Notes |
+|---|---:|---:|---:|---|
+| **A2. 2 unchanged Registry WS reconnects** (`T2`) | 4 / 4 / 0 → **4.20** | 2 / 4 / 0 → **2.20** | **−48%** (TrustRoom **−100%**: 2 → 0) | `after` receives `state.trust.e2e` (`keys`, `recoveryRev`, `policyRev`, `rev`) and skips `/trust/e2e` |
+| **A1. 1 h idle cadence + 2 reconnects** (`T2` + `T1-tune`) | 20 / 5 / 0 → **20.25** | 5 / 5 / 0 → **5.25** | **−74%** (TrustRoom **−83%**: 18 → 3) | Before: 4× `/trust/chain` (15 m) + 14× `/trust/e2e` (5 m + 2 reconnects). After: 2× `/trust/chain` (30 m) + 1× `/trust/e2e` (60 m) |
+| **B1. Hidden chat, 4 transitions** (`N1` + `N2`) | 12 / 0 / 0 → **12.00** | 0 / 1 / 0 → **0.05** | **−99.6%** (`N1` HTTP-only: **−91.7%**, 12 → 1) | Before: 4 × 3 HTTP retries on `ignored: hidden`. After: 1 WS `notify` gets `ignored: hidden`, suppresses chat permanently |
+| **B2. 20 live-socket reports** (10 `event` + 10 `activity`, `N2`) | 20 / 0 / 0 → **20.00** | 0 / 20 / 0 → **1.00** | **−95.0%** | Exact 20:1 WS billing; identical SQL rows written (51) and JSON replies |
+| **B3. Desktop-active deferred Needs-you, 58 s real-time** (`N3` + `N2`) | 4 / 0 / 5 → **9.00** (4 alarm deliveries) | 2 / 2 / 3 → **5.10** (2 alarm deliveries) | **−43%** (**−50%** alarm deliveries: 4 → 2) | Desktop stops refreshing at `t=0`: before wakes at 10/25/40/55 s; after defers 10 s → 46 s and delivers 9 s sooner |
+| **B4. Needs-you alert + badge flush** (`PD1` + `N2`) | 3 / 0 / 2 → **5.00** (2 `PushDevice /send`) | 1 / 1 / 2 → **3.05** (1 `PushDevice /send`) | **−39%** (`PushDevice /send` **−50%**: 2 → 1) | Alert carries `badgeRevision`; `flushBadge` skips already-delivered recipient and clears `badgeJob` |
+| **B5. 5× idempotent `/notifications/register`** (`PD2`) | 11 / 0 / 6 → **17.00** (22 rows written) | 5 / 0 / 0 → **5.00** (0 rows written) | **−71%** (**−100%** `PushDevice`, alarms, writes) | Inline `badgeCount`/`badgeRevision` returned; iOS client-side `PD2` skips unchanged foreground calls altogether |
+| **C2. New local chat with pending op** (`CH2`) | 3 / 1 / 1 → **4.05** (3.05 excl. 1st backup alarm) | 1 / 2 / 1 → **2.10** (1.10 excl. 1st backup alarm) | **−48%** (**−64%** excl. shared backup alarm) | Before: WS upgrade + `GET /rows` + `POST /rows` + WS `hello`. After: WS upgrade + WS `hello` + WS `push` |
+
+What was verified by **deterministic unit/integration tests** rather than local `wrangler dev`
+(and what remains **unmeasured live**):
+
+- **Deterministic Rust/Edge/iOS tests**: `CH1` zero-dial read-only local reads and `WARM_DOC_CAP = 24`
+  (`crates/engine/src/host/doc_host/cache.rs`); `CH2` `hedge_initial_connect` actor behavior
+  (`crates/sync/src/chat_client/tests/recovery.rs`); `D2`/`D3` age-tiered offline backoff and
+  window-focus/reconnect expedite scopes (`crates/engine/src/host/workspace_host/tests.rs`);
+  `G1a`–`d` backoff, jitter, sibling-wake spacing, dial budget, and miss-refresh backoff
+  (`crates/sync/src/registry/backoff_tests.rs`, `crates/sync/src/backoff.rs`,
+  `crates/net/src/dial/tests.rs`, `crates/engine/src/device_trust/tests.rs`); Edge `N2`/`N3`/`PD1`/`PD2`
+  workerd suites; `G2` daily guard unit tests (`scripts/tests/test-cf-usage.py`); iOS `T2`, `PD2`,
+  `N2`, `G1a` suites (`apps/ios/CypherTests/` — syntax- and type-checked locally with `swiftc`,
+  XCTest execution left to CI `Test (iOS)`).
+- **Unmeasured live**: actual production fleet traffic mix, live Cloudflare sampling after deploy
+  and client rollout, iOS on-device/Simulator runs, and any legacy `< 0.4.9` devices still polling
+  on old cadences.
 
 ### At 10× devices
 

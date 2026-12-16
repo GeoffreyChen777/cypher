@@ -110,6 +110,7 @@ stage_scripts() {
   run "$PYTHON" scripts/ci/check-test-sleeps.py
   run "$PYTHON" scripts/ci/check-production-profile.py
   run "$PYTHON" scripts/tests/test-linux-cli.py
+  run "$PYTHON" scripts/tests/test-cf-usage.py
   run "$NODE" --test scripts/tests/test-landing.mjs
   run bash scripts/tests/test-check-linux-abi.sh
   run "$PYTHON" scripts/tests/check-doc-links.py

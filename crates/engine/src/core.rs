@@ -380,6 +380,7 @@ impl EngineCore {
         let expected_org = workspace.org_id().to_string();
         workspace.set_notification_event_hook(host::notification_events::hook(
             auth.clone(),
+            workspace.clone(),
             expected_user,
             expected_org,
         ));
@@ -426,6 +427,13 @@ impl EngineCore {
         let signals = trust.clone();
         self.workspace
             .set_trust_hook(Arc::new(move |signal| signals.registry_signal(signal)));
+        // If E2E was already attached, wire chain-piggybacked e2eHead hints too.
+        if let Some(e2e) = self.e2e() {
+            let ring = e2e.keyring;
+            trust.set_e2e_head_hook(Arc::new(move |head| {
+                ring.registry_signal(crate::e2e::RegistryE2e::ChainHead(head));
+            }));
+        }
         *lock(&self.trust) = Some(trust);
     }
 
@@ -455,18 +463,17 @@ impl EngineCore {
             converter.start();
             self.doc_host.set_converter(converter);
         }
-        // Key changes arrive as head reports on the registry socket.
+        // E2E heads pushed over the registry socket (T2) pace the key sync.
         let ring = keyring.clone();
-        self.workspace.set_e2e_hook(Arc::new(move || {
-            let ring = ring.clone();
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                runtime.spawn(async move {
-                    if let Err(err) = ring.sync().await {
-                        tracing::debug!(error = %err, "e2e: key sync after a head report failed");
-                    }
-                });
-            }
-        }));
+        self.workspace
+            .set_e2e_hook(Arc::new(move |signal| ring.registry_signal(signal)));
+        // Every `GET /trust/chain` also piggybacks `e2eHead` for free.
+        if let Some(trust) = self.trust() {
+            let ring = keyring.clone();
+            trust.set_e2e_head_hook(Arc::new(move |head| {
+                ring.registry_signal(crate::e2e::RegistryE2e::ChainHead(head));
+            }));
+        }
         // Boot recovery ran before the sealer: what it wrote to encrypted
         // rows without a key was held (`set_sealer` wrote it where a key
         // opens), and rows it couldn't read were left; finish those now.

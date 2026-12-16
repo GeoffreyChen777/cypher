@@ -15,6 +15,8 @@ pub(super) struct Actor {
     pub(super) probe_rx: mpsc::Receiver<()>,
     pub(super) redial_rx: mpsc::Receiver<()>,
     pub(super) presence_rx: mpsc::Receiver<(i64, Option<serde_json::Value>)>,
+    pub(super) notify_rx: mpsc::Receiver<NotifyRequest>,
+    pub(super) notify_waiters: HashMap<String, oneshot::Sender<NotifyReply>>,
     pub(super) presence: Arc<Mutex<HashMap<String, (i64, tokio::time::Instant)>>>,
     pub(super) stats: Arc<Stats>,
     pub(super) transport: Option<Arc<dyn RegistryTransport>>,
@@ -70,6 +72,7 @@ impl Actor {
         // network still waited out the full accumulated delay.
         let mut wake = cypher_net::wake::subscribe();
         let mut online = cypher_net::wake::subscribe_online();
+        let mut last_online_wake: Option<tokio::time::Instant> = None;
         loop {
             if *self.shutdown.borrow() {
                 return;
@@ -85,6 +88,9 @@ impl Actor {
                     result = &mut dial => break Some(result),
                     _ = self.nudge_rx.recv() => self.hedged_sync(),
                     _ = self.sync_rx.recv() => self.hedged_sync(),
+                    Some(req) = self.notify_rx.recv() => {
+                        let _ = req.reply.send(Err(SyncError::Closed));
+                    }
                     _ = crate::hedge::until(hedge_at) => self.hedged_sync(),
                     _ = &mut deadline => break None,
                     _ = self.shutdown.changed() => {
@@ -103,9 +109,15 @@ impl Actor {
                     }
                     tracing::warn!(error = %err, "registry dial failed; backing off");
                     self.hedged_sync();
-                    match self.wait_backoff(&mut wake, &mut online, backoff).await {
+                    match self
+                        .wait_backoff(&mut wake, &mut online, backoff, true, &mut last_online_wake)
+                        .await
+                    {
                         Waited::Shutdown => return,
-                        Waited::Woke => backoff = BACKOFF_BASE,
+                        Waited::Woke => {
+                            backoff = BACKOFF_BASE;
+                            last_online_wake = None;
+                        }
                         Waited::Online | Waited::Elapsed => {
                             backoff = (backoff * 2).min(BACKOFF_CAP)
                         }
@@ -119,9 +131,15 @@ impl Actor {
                     }
                     tracing::warn!("registry dial timed out; backing off");
                     self.hedged_sync();
-                    match self.wait_backoff(&mut wake, &mut online, backoff).await {
+                    match self
+                        .wait_backoff(&mut wake, &mut online, backoff, true, &mut last_online_wake)
+                        .await
+                    {
                         Waited::Shutdown => return,
-                        Waited::Woke => backoff = BACKOFF_BASE,
+                        Waited::Woke => {
+                            backoff = BACKOFF_BASE;
+                            last_online_wake = None;
+                        }
                         Waited::Online | Waited::Elapsed => {
                             backoff = (backoff * 2).min(BACKOFF_CAP)
                         }
@@ -130,23 +148,29 @@ impl Actor {
                 }
             };
 
+            let session_started = tokio::time::Instant::now();
             match self.run_session(pipe, &mut ready).await {
-                SessionEnd::Stop => return,
+                SessionEnd::Stop => {
+                    self.fail_notify_waiters();
+                    return;
+                }
                 SessionEnd::Reconnect => {
                     lock(&self.doc).mark_disconnected();
-                    // A session that had joined resets the backoff — without
-                    // this, ~7 flaps pinned every future reconnect at the cap
-                    // for the life of the client.
                     let joined = self
                         .stats
                         .connected
                         .swap(false, std::sync::atomic::Ordering::Relaxed);
+                    self.stats
+                        .notify_supported
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    self.fail_notify_waiters();
                     self.stats
                         .disconnects
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     self.stats
                         .trust_head
                         .store(NO_TRUST_HEAD, std::sync::atomic::Ordering::Relaxed);
+                    *lock(&self.stats.trust_e2e_head) = None;
                     let _ = self.events.send(RegistryEvent::Disconnected);
                     if ready.is_some() {
                         // Handshake failed on the very first session.
@@ -157,7 +181,10 @@ impl Actor {
                         return;
                     }
                     let stalled = std::mem::take(&mut self.stalled);
-                    if joined {
+                    // Only a session that stayed up resets the backoff (G1a):
+                    // one that dies right after every join otherwise redialed
+                    // every 250ms forever.
+                    if joined && session_started.elapsed() >= HEALTHY_SESSION {
                         backoff = BACKOFF_BASE;
                     }
                     if joined && !stalled {
@@ -169,9 +196,21 @@ impl Actor {
                         // whose socket stalled recovers over HTTPS at once.
                         self.hedged_sync();
                     }
-                    match self.wait_backoff(&mut wake, &mut online, backoff).await {
+                    match self
+                        .wait_backoff(
+                            &mut wake,
+                            &mut online,
+                            backoff,
+                            !joined,
+                            &mut last_online_wake,
+                        )
+                        .await
+                    {
                         Waited::Shutdown => return,
-                        Waited::Woke => backoff = BACKOFF_BASE,
+                        Waited::Woke => {
+                            backoff = BACKOFF_BASE;
+                            last_online_wake = None;
+                        }
                         Waited::Online | Waited::Elapsed => {
                             backoff = (backoff * 2).min(BACKOFF_CAP)
                         }
@@ -334,20 +373,40 @@ impl Actor {
         wake: &mut tokio::sync::broadcast::Receiver<()>,
         online: &mut tokio::sync::broadcast::Receiver<()>,
         wait: Duration,
+        dial_failed: bool,
+        last_online_wake: &mut Option<tokio::time::Instant>,
     ) -> Waited {
         // Drain stale events: only wakes/successes DURING this wait count,
         // or our own last dial would cut every wait to zero.
         while wake.try_recv().is_ok() {}
         while online.try_recv().is_ok() {}
-        let deadline = tokio::time::sleep(wait);
+        let deadline = tokio::time::sleep(crate::backoff::jitter_backoff(wait));
         tokio::pin!(deadline);
+        let mut online_enabled = dial_failed;
         loop {
             tokio::select! {
                 _ = &mut deadline => return Waited::Elapsed,
                 _ = wake.recv() => return Waited::Woke,
-                _ = online.recv() => return Waited::Online,
+                res = online.recv(), if online_enabled => match res {
+                    Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let now = tokio::time::Instant::now();
+                        if last_online_wake.is_none_or(|at| {
+                            now.saturating_duration_since(at)
+                                >= crate::backoff::ONLINE_WAKE_MIN_INTERVAL
+                        }) {
+                            *last_online_wake = Some(now);
+                            return Waited::Online;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        online_enabled = false;
+                    }
+                },
                 Some(()) = self.nudge_rx.recv() => self.hedged_sync(),
                 Some(()) = self.sync_rx.recv() => self.hedged_sync(),
+                Some(req) = self.notify_rx.recv() => {
+                    let _ = req.reply.send(Err(SyncError::Closed));
+                }
                 changed = self.shutdown.changed() => {
                     if changed.is_err() || *self.shutdown.borrow() {
                         return Waited::Shutdown;
@@ -416,6 +475,7 @@ impl Actor {
             presence,
             trust,
             clients,
+            notify,
         })) = state
         else {
             tracing::warn!("registry: no state frame within deadline");
@@ -441,10 +501,12 @@ impl Actor {
             }
         }
         // Before `connected`: a reader that sees the session joined also sees
-        // its head (or its absence).
+        // its head and negotiated capabilities.
         self.stats
             .trust_head
             .store(trust.map_or(NO_TRUST_HEAD, |head| head.length), Relaxed);
+        *lock(&self.stats.trust_e2e_head) = trust.and_then(|head| head.e2e);
+        self.stats.notify_supported.store(notify, Relaxed);
         if clients.is_some() {
             *lock(&self.stats.clients) = clients;
         }
@@ -459,7 +521,10 @@ impl Actor {
         }
         let _ = self.events.send(RegistryEvent::Connected);
         if let Some(head) = trust {
-            let _ = self.events.send(RegistryEvent::Trust(head.length));
+            let _ = self.events.send(RegistryEvent::Trust {
+                length: head.length,
+                e2e: head.e2e,
+            });
         }
         let _ = self.events.send(RegistryEvent::Applied);
 
@@ -518,6 +583,25 @@ impl Actor {
                         .expect("presence serializes");
                         if pipe.tx.send(frame).await.is_err() {
                             return SessionEnd::Reconnect;
+                        }
+                    }
+                }
+                req = self.notify_rx.recv() => {
+                    if let Some(req) = req {
+                        if !self.stats.notify_supported.load(Relaxed) {
+                            let _ = req.reply.send(Err(SyncError::Closed));
+                        } else {
+                            self.notify_waiters.retain(|_, tx| !tx.is_closed());
+                            let frame = serde_json::to_string(&ClientFrame::Notify {
+                                id: &req.id,
+                                path: &req.path,
+                                body: &req.body,
+                            })
+                            .expect("notify serializes");
+                            self.notify_waiters.insert(req.id, req.reply);
+                            if pipe.tx.send(frame).await.is_err() {
+                                return SessionEnd::Reconnect;
+                            }
                         }
                     }
                 }
@@ -583,8 +667,19 @@ impl Actor {
         true
     }
 
+    /// Fail every in-flight and queued `notify` waiter immediately so callers
+    /// fall back to HTTP without waiting out their request timeouts.
+    fn fail_notify_waiters(&mut self) {
+        for (_, reply) in self.notify_waiters.drain() {
+            let _ = reply.send(Err(SyncError::Closed));
+        }
+        while let Ok(req) = self.notify_rx.try_recv() {
+            let _ = req.reply.send(Err(SyncError::Closed));
+        }
+    }
+
     /// Apply one inbound protocol frame. False = protocol breakdown, redial.
-    fn handle_frame(&self, text: &str) -> bool {
+    fn handle_frame(&mut self, text: &str) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let frame = match serde_json::from_str::<ServerFrame>(text) {
             Ok(frame) => frame,
@@ -626,7 +721,9 @@ impl Actor {
                 presence,
                 trust,
                 clients,
+                notify,
             } => {
+                self.stats.notify_supported.store(notify, Relaxed);
                 if clients.is_some() {
                     *lock(&self.stats.clients) = clients;
                 }
@@ -634,7 +731,11 @@ impl Actor {
                 // late duplicate is harmless and simpler than special-casing.
                 if let Some(head) = trust {
                     self.stats.trust_head.store(head.length, Relaxed);
-                    let _ = self.events.send(RegistryEvent::Trust(head.length));
+                    *lock(&self.stats.trust_e2e_head) = head.e2e;
+                    let _ = self.events.send(RegistryEvent::Trust {
+                        length: head.length,
+                        e2e: head.e2e,
+                    });
                 }
                 let mut doc = lock(&self.doc);
                 doc.apply_state(seq, full, gc_floor, rows);
@@ -651,9 +752,17 @@ impl Actor {
                 self.stats.rejected.fetch_add(1, Relaxed);
                 tracing::warn!(code, message, "registry: server rejected a frame");
             }
-            ServerFrame::Trust { length } => {
+            ServerFrame::Notified { id, status, body } => {
+                if let Some(reply) = self.notify_waiters.remove(&id) {
+                    let _ = reply.send(Ok((status, body)));
+                }
+            }
+            ServerFrame::Trust { length, e2e } => {
                 self.stats.trust_head.store(length, Relaxed);
-                let _ = self.events.send(RegistryEvent::Trust(length));
+                if e2e.is_some() {
+                    *lock(&self.stats.trust_e2e_head) = e2e;
+                }
+                let _ = self.events.send(RegistryEvent::Trust { length, e2e });
             }
         }
         true

@@ -586,6 +586,69 @@ async fn registry_session_reports_chain_heads_to_the_trust_hook() {
     );
 }
 
+#[tokio::test]
+async fn registry_session_reports_e2e_heads_to_the_e2e_hook() {
+    use cypher_engine::e2e::RegistryE2e;
+    use cypher_sync::E2eHead;
+    let record = |core: &EngineCore| {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<RegistryE2e>::new()));
+        let sink = seen.clone();
+        core.workspace
+            .set_e2e_hook(Arc::new(move |signal| sink.lock().unwrap().push(signal)));
+        seen
+    };
+    let has = |seen: &std::sync::Mutex<Vec<RegistryE2e>>, signal: RegistryE2e| {
+        seen.lock().unwrap().contains(&signal)
+    };
+
+    let head1 = E2eHead {
+        keys: 2,
+        recovery_rev: 1,
+        policy_rev: 3,
+        rev: 6,
+    };
+    let head2 = E2eHead {
+        keys: 3,
+        recovery_rev: 1,
+        policy_rev: 3,
+        rev: 7,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let core = support::assemble_device(dir.path(), "dev-a", registry());
+    let server = cypher_sync::registry::mock_server::MockRegistryServer::start().await;
+    server.set_trust_head(Some(2));
+    server.set_trust_e2e_head(Some(head1));
+    core.workspace.connect_registry_url(&server.url());
+    wait_for(|| core.workspace.registry_synced(), "joined").await;
+    // Set after the join: report_trust_session() replays the current e2e head at once.
+    let seen = record(&core);
+    wait_for(
+        || has(&seen, RegistryE2e::Head(head1)),
+        "e2e head from state",
+    )
+    .await;
+    server.push_trust_e2e_head(3, head2);
+    wait_for(|| has(&seen, RegistryE2e::Head(head2)), "pushed e2e head").await;
+
+    // A legacy Worker (trust head without e2e): reports Joined, never Head.
+    let old_dir = tempfile::tempdir().unwrap();
+    let old = support::assemble_device(old_dir.path(), "dev-b", registry());
+    let seen_old = record(&old);
+    let old_server = cypher_sync::registry::mock_server::MockRegistryServer::start().await;
+    old_server.set_trust_head(Some(2));
+    old.workspace.connect_registry_url(&old_server.url());
+    wait_for(|| has(&seen_old, RegistryE2e::Joined), "joined legacy room").await;
+    assert!(
+        !seen_old
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| matches!(s, RegistryE2e::Head(_))),
+        "{:?}",
+        seen_old.lock().unwrap()
+    );
+}
+
 /// A child of `parent` on `core` (a subagent's chat row), its id.
 fn child_of(core: &EngineCore, parent: &str, run: &str) -> String {
     let parent = core.workspace.chat(parent).unwrap().expect("parent row");

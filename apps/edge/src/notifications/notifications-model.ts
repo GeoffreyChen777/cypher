@@ -226,6 +226,7 @@ export function noticeText(kind: NoticeKind, workspace = false): { title: string
   const title = { completed: "Task completed", failed: "Task failed", input: "Your input is needed" }[kind];
   return { title, body: workspace ? "Open Cypher to view the workspace." : "Open Cypher to view the session." };
 }
+export const MAX_NOTIFICATION_BODY_BYTES = 16_384;
 export async function readNotificationJSON(request: Request): Promise<unknown> {
   if (!request.body) throw new Error("missing body");
   const reader = request.body.getReader();
@@ -235,7 +236,7 @@ export async function readNotificationJSON(request: Request): Promise<unknown> {
     const result = await reader.read();
     if (result.done) break;
     length += result.value.byteLength;
-    if (length > 16_384) { await reader.cancel(); throw new Error("body too large"); }
+    if (length > MAX_NOTIFICATION_BODY_BYTES) { await reader.cancel(); throw new Error("body too large"); }
     chunks.push(result.value);
   }
   const bytes = new Uint8Array(length);

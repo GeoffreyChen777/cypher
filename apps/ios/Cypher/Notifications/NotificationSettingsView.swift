@@ -56,7 +56,7 @@ struct NotificationSettingsView: View {
                     }
                     if let error = controller.error {
                         Text(error).font(Theme.sans(12)).foregroundStyle(Theme.textMuted)
-                        Button("Retry") { Task { await controller.refresh() } }
+                        Button("Retry") { Task { await controller.refresh(force: true) } }
                     }
                     if model.demo != nil { Text("Notifications are not sent in Demo mode.") }
                 }
@@ -107,7 +107,7 @@ struct NotificationSettingsView: View {
             .navigationTitle("Notifications")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
-            .task { await controller.refresh() }
+            .task { await controller.refresh(force: true) }
         }
     }
 }

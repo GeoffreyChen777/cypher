@@ -6,7 +6,7 @@ use super::*;
 /// beyond this (and beyond [`cypher_doc::DOC_LRU_BYTE_BUDGET`]) is evicted
 /// oldest-access-first — reopening from the SQLite snapshot measured within
 /// ~11ms of a warm doc, so the cap trades no perceptible open latency.
-const WARM_DOC_CAP: usize = 12;
+const WARM_DOC_CAP: usize = 24;
 
 /// Resident-memory estimate per compressed snapshot byte. Loro snapshots are
 /// columnar+compressed; the in-memory doc plus mirror runs well above the blob
@@ -415,5 +415,156 @@ mod tests {
         assert!(open.contains(&"chat-00".to_string()), "{open:?}");
         assert!(!open.contains(&"chat-01".to_string()), "{open:?}");
         rig.assert_never_asked_under_lock();
+    }
+
+    /// CH1: `WARM_DOC_CAP` is 24, and `read_local_readonly` (plus local
+    /// read-only callers like `owner_words_env`) reads stored + outbox data
+    /// without inserting into `handles`, without evicting warm handles, and
+    /// without dialing any ChatRoom sockets.
+    #[test]
+    fn local_readonly_reads_without_eviction_or_chatroom_sockets() {
+        assert_eq!(WARM_DOC_CAP, 24);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+
+        // Seed a stored local doc + an uncompacted outbox update for `cold-local`.
+        let seeded = SessionDoc::init("cold-local").unwrap();
+        seeded
+            .queue_command(&SessionCommandEntry {
+                id: "cmd-1".into(),
+                payload: SessionCommandPayload::Run {
+                    request: cypher_proto::RunRequest {
+                        prompt: "ship the release".into(),
+                        harness: Some(HarnessId::Pi),
+                        model: None,
+                        reasoning: None,
+                        model_options: serde_json::Map::new(),
+                        cwd: "/tmp".into(),
+                        sandbox: cypher_proto::SandboxLevel::WorkspaceWrite,
+                        auto_approve: false,
+                        resume: None,
+                        attachments: Vec::new(),
+                        pending_attachments: Vec::new(),
+                        worktree: None,
+                    },
+                    message_id: "msg-1".into(),
+                    agent_prompt: None,
+                },
+                issued_by: "this-device".into(),
+                issued_at: now_ms(),
+                based_on: None,
+                expires_at: None,
+                status: SessionCommandStatus::Applied,
+                resolution: None,
+                sent_at: None,
+                dismissed: false,
+                author: None,
+                forwarded_from: None,
+            })
+            .unwrap();
+        let snap = seeded.doc().export(loro::ExportMode::Snapshot).unwrap();
+        store
+            .save_snapshot_with_cursor("cold-local", &snap, 1, 2)
+            .unwrap();
+        let vv = seeded.doc().oplog_vv();
+        seeded
+            .push_message(&SessionMessageEntry {
+                id: "msg-outbox".into(),
+                role: cypher_doc::MessageRole::User,
+                parts: vec![MessagePart::Text {
+                    id: "p1".into(),
+                    text: "outbox-only line".into(),
+                    agent_text: None,
+                }],
+                status: Some(MessageStatus::Complete),
+                device_id: "this-device".into(),
+                created_at: now_ms(),
+                continuation_of: None,
+                completed_at: None,
+                comments: Vec::new(),
+                models: Vec::new(),
+                turn_changes: None,
+                recovery: None,
+            })
+            .unwrap();
+        let outbox_bytes = seeded.doc().export(loro::ExportMode::updates(&vv)).unwrap();
+        store
+            .enqueue_outbox("cold-local", "b-outbox", &outbox_bytes)
+            .unwrap();
+
+        // Bind a counting TCP listener as the fake Edge so any accidental WS/HTTP dial shows up.
+        let dials = Arc::new(AtomicUsize::new(0));
+        let (addr, server_task) = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let count = dials.clone();
+            let task = tokio::spawn(async move {
+                while let Ok((_stream, _)) = listener.accept().await {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            (addr, task)
+        });
+
+        let _entered = runtime.enter();
+        // Fill the warm cache to WARM_DOC_CAP on an edge-less host first, then
+        // verify read_local_readonly on a second host WITH EdgeConfig dials 0.
+        let host = DocHost::new(
+            store.clone(),
+            DocHostConfig {
+                device_id: "this-device".into(),
+                default_harness: HarnessId::Pi,
+                edge: Some(EdgeConfig::with_static_token(
+                    format!("http://{addr}"),
+                    "tok",
+                )),
+            },
+        );
+        // Pre-populate WARM_DOC_CAP ephemeral warm handles so eviction would trip on open().
+        for i in 0..WARM_DOC_CAP {
+            let h = host.open_ephemeral(&format!("warm-{i:02}")).unwrap();
+            age(&h, 600);
+        }
+        assert_eq!(lock(&host.inner.handles).len(), WARM_DOC_CAP);
+
+        // Read `cold-local` via `read_local_readonly`: sees both snapshot command and outbox message.
+        let (cmds, entries) = host
+            .read_local_readonly("cold-local", |doc| {
+                (
+                    doc.read_commands().unwrap().len(),
+                    doc.read_entries().unwrap().len(),
+                )
+            })
+            .unwrap()
+            .expect("stored doc found");
+        assert_eq!(cmds, 1);
+        assert_eq!(entries, 1);
+
+        // Calling `owner_words_env` also uses the local read-only path.
+        let words = host
+            .owner_words_env("cold-local", &crate::host::doc_host::ChatOrigin::default())
+            .expect("owner words read");
+        assert!(words.contains("ship the release"), "{words}");
+
+        // Zero handles added, zero warm handles evicted, zero sockets dialed!
+        assert_eq!(lock(&host.inner.handles).len(), WARM_DOC_CAP);
+        assert!(!lock(&host.inner.handles).contains_key("cold-local"));
+        runtime.block_on(async {
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+        });
+        assert_eq!(
+            dials.load(Ordering::SeqCst),
+            0,
+            "local read-only reads must dial 0 ChatRoom sockets"
+        );
+        server_task.abort();
+        runtime.shutdown_background();
     }
 }

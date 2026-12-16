@@ -478,10 +478,12 @@ extension AppModel {
     ///   stayed live — lightweight non-disruptive kick with zero teardown.
     /// - Case B (after suspension): immediately tear down suspended sockets and
     ///   redial in parallel across workspace, open sessions, and host relays.
-    func foregrounded() {
+    @discardableResult
+    func foregrounded() -> BackgroundKeepAlive.ForegroundResult {
         let resume = backgroundKeepAlive.didBecomeActive()
         trimSessionStores()
         kickAllRooms(afterSuspension: resume.afterSuspension)
+        return resume
     }
 
     private func kickAllRooms(afterSuspension: Bool = false) {

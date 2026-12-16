@@ -11,11 +11,16 @@ private final class NotificationFixture {
     var registrations: [[String: Any]] = []
     var revocations: [URLRequest] = []
     var activities: [[String: Any]] = []
+    var settingsReads = 0
     var readEventIds: [String] = []
     var badgeCount = 0
     var badgeRevision = 0
+    var includeRegisterBadge = false
     var appliedBadges: [Int] = []
     var badgesOn = true
+    var osToken = Data(repeating: 7, count: 32)
+    var environment = "development"
+    var clock: ContinuousClock.Instant = ContinuousClock.now
     var leases: [String: String] = [:]
     init() {
         controller.readRegistration = { [weak self] in self?.storage }
@@ -28,10 +33,15 @@ private final class NotificationFixture {
             self?.permission = .authorized
             return true
         }
-        controller.registerWithOS = { [weak self] in self?.controller.receivedToken(Data(repeating: 7, count: 32)) }
+        controller.registerWithOS = { [weak self] in
+            guard let self else { return }
+            self.controller.receivedToken(self.osToken)
+        }
         controller.clearDelivered = {}
         controller.setBadge = { [weak self] count in self?.appliedBadges.append(count) }
         controller.badgeAuthorization = { [weak self] in self?.badgesOn ?? true }
+        controller.monotonicNow = { [weak self] in self?.clock ?? ContinuousClock.now }
+        controller.apnsEnvironment = { [weak self] in self?.environment }
         controller.perform = { [weak self] request in
             guard let self, let url = request.url else { throw RelayError.notConnected }
             let scope = String(
@@ -41,6 +51,8 @@ private final class NotificationFixture {
             if url.path.hasSuffix("/settings") {
                 if request.httpMethod == "PUT", let data = request.httpBody {
                     preferences = try JSONDecoder().decode(NotificationPreferences.self, from: data)
+                } else {
+                    settingsReads += 1
                 }
                 let settings = try JSONSerialization.jsonObject(with: JSONEncoder().encode(preferences))
                 body = ["scope": scope, "available": true, "settings": settings]
@@ -51,6 +63,10 @@ private final class NotificationFixture {
                 let lease = leases[key] ?? UUID().uuidString.lowercased()
                 leases[key] = lease
                 body = ["scope": scope, "bindingId": String(repeating: "c", count: 64), "lease": lease]
+                if includeRegisterBadge {
+                    body["badgeCount"] = badgeCount
+                    body["badgeRevision"] = badgeRevision
+                }
             } else if url.path.hasSuffix("/revoke") {
                 revocations.append(request)
             } else if url.path.hasSuffix("/activity"), let data = request.httpBody {
@@ -312,5 +328,145 @@ final class NotificationControllerTests: XCTestCase {
         f.controller.disconnect()
         release?.resume()
         try await wait { f.appliedBadges.last == 0 && f.appliedBadges.contains(7) }
+    }
+
+    func testSkipDuplicateRegisterOnForegroundAndDuplicateTokenCallbacks() async throws {
+        let f = NotificationFixture()
+        defer { f.controller.disconnect() }
+        f.bind()
+        try await wait { f.controller.available }
+
+        // First enable registers exactly once (no double POST from registerWithOS + registerToken).
+        await f.controller.enable()
+        try await wait { f.controller.registered }
+        await Task.yield()
+        XCTAssertEqual(f.registrations.count, 1)
+
+        // Foreground refresh, forced Settings open (no error), and duplicate APNs callback all skip register.
+        await f.controller.refresh(force: false)
+        await f.controller.refresh(force: true)
+        f.controller.receivedToken(Data(repeating: 7, count: 32))
+        await Task.yield()
+        XCTAssertEqual(f.registrations.count, 1)
+
+        // Token rotation still retires and registers the new token.
+        f.osToken = Data(repeating: 9, count: 32)
+        f.controller.receivedToken(f.osToken)
+        try await wait { f.registrations.count == 2 }
+        XCTAssertEqual(f.registrations.last?["token"] as? String, String(repeating: "09", count: 32))
+
+        // Explicit retry after an error re-registers.
+        f.controller.registrationFailed()
+        XCTAssertNotNil(f.controller.error)
+        await f.controller.refresh(force: true)
+        try await wait { f.registrations.count == 3 }
+        XCTAssertNil(f.controller.error)
+    }
+
+    func testRegisterReplyInlineBadgeUpdatesSystemBadge() async throws {
+        let f = NotificationFixture()
+        defer { f.controller.disconnect() }
+        f.badgeCount = 0
+        f.badgeRevision = 1
+        f.bind()
+        try await wait { f.controller.available }
+
+        f.includeRegisterBadge = true
+        f.badgeCount = 4
+        f.badgeRevision = 5
+        await f.controller.enable()
+        try await wait { f.appliedBadges.last == 4 }
+        XCTAssertEqual(f.controller.badgeCount, 4)
+    }
+
+    func testShortForegroundThrottlesSettingsRefreshWhileForceAndExpiryRefresh() async throws {
+        let f = NotificationFixture()
+        defer { f.controller.disconnect() }
+        f.bind()
+        try await wait { f.settingsReads == 1 && !f.activities.isEmpty }
+        let baselineActivities = f.activities.count
+
+        // Short background/foreground switch (< 5 min): skips GET /settings, keeps activity transitions.
+        f.clock = f.clock + .seconds(15)
+        f.controller.setForeground(false)
+        try await wait { f.activities.count == baselineActivities + 1 }
+        f.clock = f.clock + .seconds(15)
+        f.controller.setForeground(true, afterSuspension: false)
+        try await wait { f.activities.count == baselineActivities + 2 }
+        await f.controller.refresh(force: false)
+        XCTAssertEqual(f.settingsReads, 1, "short foreground switch must skip GET /notifications/settings")
+
+        // Settings open passes force: true and refreshes immediately.
+        await f.controller.refresh(force: true)
+        XCTAssertEqual(f.settingsReads, 2)
+
+        // Post-suspension foreground passes afterSuspension: true -> force: true.
+        f.controller.setForeground(false)
+        f.controller.setForeground(true, afterSuspension: true)
+        try await wait { f.settingsReads == 3 }
+
+        // After >= 5 minutes, unforced refresh reads /settings again.
+        f.clock = f.clock + NotificationController.settingsRefreshMinInterval
+        await f.controller.refresh(force: false)
+        XCTAssertEqual(f.settingsReads, 4)
+    }
+
+    func testActivityTransitionsUseWebSocketNotifyFirstAndFallBackToHTTP() async throws {
+        let f = NotificationFixture()
+        defer { f.controller.disconnect() }
+        let scope = String(repeating: "a", count: 64)
+        var wsCalls: [(path: String, body: [String: Any])] = []
+        var wsMode: String = "ok"
+        let readEvent = payload()
+
+        f.controller.notifyOverSocket = { path, data in
+            let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+            wsCalls.append((path, obj))
+            switch wsMode {
+            case "ok":
+                let reply: [String: Any] = [
+                    "ok": true, "available": true, "scope": scope,
+                    "readEventIds": [readEvent.eventId], "badgeCount": 2, "badgeRevision": 12,
+                ]
+                return (200, try JSONSerialization.data(withJSONObject: reply))
+            case "errorStatus":
+                return (500, Data(#"{"error":"unavailable"}"#.utf8))
+            default:
+                throw RegistryNotifyError.disconnected
+            }
+        }
+
+        f.bind()
+        try await wait { f.controller.available && wsCalls.count == 1 }
+        XCTAssertEqual(wsCalls[0].path, "activity")
+        XCTAssertTrue(f.activities.isEmpty, "WS notify succeeded so HTTP /activity must not be called")
+        try await wait { f.appliedBadges.last == 2 }
+
+        // Transition to a chat uses WS notify and applies readEventIds + badge.
+        f.controller.viewing("chat")
+        try await wait { wsCalls.count == 2 }
+        XCTAssertEqual(wsCalls[1].body["chatId"] as? String, "chat")
+        XCTAssertTrue(f.activities.isEmpty)
+        await Task.yield()
+        f.controller.receive(readEvent, tapped: false)
+        XCTAssertNil(f.controller.banner, "WS readEventIds must suppress already-read banner")
+
+        // WS throws -> seamless HTTP fallback.
+        wsMode = "throw"
+        f.badgeCount = 1
+        f.badgeRevision = 13
+        f.controller.viewing(nil)
+        try await wait { f.activities.count == 1 && f.appliedBadges.last == 1 }
+        XCTAssertEqual(wsCalls.count, 3)
+        XCTAssertTrue(f.activities[0]["chatId"] is NSNull)
+
+        // WS returns non-2xx -> seamless HTTP fallback.
+        wsMode = "errorStatus"
+        f.badgeCount = 0
+        f.badgeRevision = 14
+        f.controller.viewing("chat")
+        try await wait { f.activities.count == 2 && f.appliedBadges.last == 0 }
+        XCTAssertEqual(wsCalls.count, 4)
+        XCTAssertEqual(f.activities[1]["chatId"] as? String, "chat")
     }
 }

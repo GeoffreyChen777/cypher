@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+mod backoff;
 pub mod chat_client;
 pub mod chat_frames;
 mod hedge;
@@ -27,6 +28,7 @@ pub use chat_client::{
     CheckpointFetcher,
 };
 pub use outbox_lease::{OutboxLease, OutboxLeases};
+pub use registry::frames::E2eHead;
 pub use registry::{RegistryClient, RegistryEvent, RegistryTransport, RegistryTuning};
 pub use store::{ConversionRow, DocWrite, DocsStore, StoreError, StoredDoc};
 pub use types::{RoomStatsSnapshot, StaticUrl, SyncError, UrlProvider};

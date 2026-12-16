@@ -790,6 +790,31 @@ impl Auth {
         Ok(())
     }
 
+    /// Test-only helper: dev-mode [`Auth`] already signed into `(user_id, org_id)`.
+    #[cfg(test)]
+    pub(crate) fn for_test_signed_in(
+        edge_url: impl Into<String>,
+        data_dir: impl Into<PathBuf>,
+        user_id: impl Into<String>,
+        org_id: impl Into<String>,
+    ) -> Self {
+        let user_id = user_id.into();
+        let org_id = org_id.into();
+        let mut cfg = AuthConfig::new(edge_url, data_dir);
+        cfg.dev_user_id = user_id.clone();
+        let auth = Self::new(cfg);
+        auth.inner.state_tx.send_replace(AuthState::SignedIn {
+            user: AuthUser {
+                id: user_id.clone(),
+                email: user_id,
+                name: None,
+                avatar_url: None,
+            },
+            org_id: Some(org_id),
+        });
+        auth
+    }
+
     /// Is the viewport reporting as the identity this engine is signed in as?
     /// A UI whose account view is stale must not report activity into the
     /// account that replaced it, whichever path the report takes.
@@ -870,20 +895,7 @@ impl Auth {
             .post(url)
             .bearer_auth(token)
             .timeout(std::time::Duration::from_secs(5))
-            .json(&serde_json::json!({
-                "chatId": session.chat_id,
-                "deviceId": session.device_id,
-                "status": session.status,
-                "startedAt": session.started_at.map(|x| x.timestamp_millis()),
-                "updatedAt": session.updated_at.timestamp_millis(),
-                "subagents": session.subagents.iter().take(32).map(|run| serde_json::json!({
-                    "mode": run.mode,
-                    "status": run.status,
-                    "updatedAt": run.updated_at,
-                })).collect::<Vec<_>>(),
-                // The open question (plan-asks.md §6); absent while none.
-                "asking": session.asking,
-            }))
+            .json(&notification_event_body(session))
             .send()
             .await
             .map_err(|_| EngineError::Other("notification event unavailable".into()))?
@@ -950,6 +962,25 @@ impl Auth {
         tracing::info!(port, "auth: sign-in callback listening");
         Ok(port)
     }
+}
+
+/// Wire JSON body shared by HTTP `POST /notifications/event` and WebSocket
+/// `t: "notify"` (`path = "event"`, N2).
+pub(crate) fn notification_event_body(session: &cypher_proto::Session) -> serde_json::Value {
+    serde_json::json!({
+        "chatId": session.chat_id,
+        "deviceId": session.device_id,
+        "status": session.status,
+        "startedAt": session.started_at.map(|x| x.timestamp_millis()),
+        "updatedAt": session.updated_at.timestamp_millis(),
+        "subagents": session.subagents.iter().take(32).map(|run| serde_json::json!({
+            "mode": run.mode,
+            "status": run.status,
+            "updatedAt": run.updated_at,
+        })).collect::<Vec<_>>(),
+        // The open question (plan-asks.md §6); absent while none.
+        "asking": session.asking,
+    })
 }
 
 fn state_for(user: AuthUser, org_id: Option<String>) -> AuthState {

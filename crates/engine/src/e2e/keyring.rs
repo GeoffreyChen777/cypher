@@ -31,8 +31,35 @@ use tokio::sync::watch;
 use super::edge::{E2eEdge, E2eSnapshot, Swap};
 use crate::util::lock;
 
-/// Background re-read cadence when nothing prompts one.
+/// Background re-read cadence when no live registry E2E head pushes arrive
+/// (disconnected, or an older Worker without T2).
 const RESYNC: Duration = Duration::from_secs(5 * 60);
+/// Background re-read cadence while the registry session pushes E2E heads
+/// (T2, docs/design/do-cost.md): changes arrive as [`RegistryE2e::Head`], so
+/// this only bounds how long a lost push can go unnoticed.
+const E2E_SAFETY: Duration = Duration::from_secs(60 * 60);
+
+/// What the workspace registry session (or a `GET /trust/chain` response)
+/// tells the E2E keyring's background sync about the account's E2E head (T2).
+///
+/// The head is a hint only: a sync still reads `/trust/e2e` over HTTPS and
+/// verifies every record against the local trust chain, so a wrong or missing
+/// hint can only delay a sync, never weaken verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistryE2e {
+    /// The registry session (re)joined. Until it reports an E2E head, it does
+    /// not carry them (a Worker without T2 never does).
+    Joined,
+    /// The joined registry session reported the E2E head (`state.trust.e2e` or
+    /// a `trust` frame after a key-record change).
+    Head(cypher_sync::E2eHead),
+    /// A `GET /trust/chain` response piggybacked `e2eHead`. Advances knowledge
+    /// of the server's E2E revision and wakes on mismatch, without claiming
+    /// that the registry socket is pushing live heads.
+    ChainHead(cypher_sync::E2eHead),
+    /// The registry session ended.
+    Left,
+}
 
 /// What the keyring needs of device trust. [`crate::device_trust::DeviceTrust`]
 /// is the real one.
@@ -146,6 +173,9 @@ struct Inner {
     clients: Mutex<Option<ClientsHook>>,
     rotated: Mutex<Option<RotatedHook>>,
     background: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// [`RegistryE2e`] signals for the background sync (`spawn_sync`).
+    registry_tx: tokio::sync::mpsc::UnboundedSender<RegistryE2e>,
+    registry_rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<RegistryE2e>>>,
     /// Argon2id parameters for new recovery records (tests lower them).
     kdf: Mutex<Option<KdfParams>>,
 }
@@ -214,6 +244,7 @@ impl Keyring {
             .unwrap_or_default();
         let device_id = trust.device_keys().device_id.clone();
         let (changes, _) = watch::channel(0);
+        let (registry_tx, registry_rx) = tokio::sync::mpsc::unbounded_channel();
         Ok(Self {
             inner: Arc::new(Inner {
                 device_id,
@@ -247,6 +278,8 @@ impl Keyring {
                 clients: Mutex::new(None),
                 rotated: Mutex::new(None),
                 background: Mutex::new(None),
+                registry_tx,
+                registry_rx: Arc::new(tokio::sync::Mutex::new(registry_rx)),
                 kdf: Mutex::new(None),
             }),
         })
@@ -399,32 +432,122 @@ impl Keyring {
 
     // ── sync ────────────────────────────────────────────────────────────────
 
-    /// Sync now, then on every chain change and every [`RESYNC`].
+    /// Feed the background sync what the registry session (or a chain read)
+    /// reports about the account's E2E head (T2).
+    pub fn registry_signal(&self, signal: RegistryE2e) {
+        let _ = self.inner.registry_tx.send(signal);
+    }
+
+    fn sync_rev(&self) -> (bool, Option<u64>) {
+        let state = lock(&self.inner.state);
+        (state.synced, state.snapshot.rev)
+    }
+
+    fn trust_fingerprint(&self) -> (usize, Option<[u8; 32]>, [u8; 32]) {
+        let chain = self.inner.trust.chain();
+        let dh_pub = self.inner.trust.device_keys().dh_public();
+        (chain.entries().len(), chain.head(), dh_pub)
+    }
+
+    /// Sync once on startup (to learn `E2E_NEW_CHATS` and initial snapshot),
+    /// then pace reads by [`RegistryE2e`] head signals ([`E2E_SAFETY`] while
+    /// the registry session carries E2E heads, [`RESYNC`] otherwise) and wake
+    /// immediately whenever the trust chain itself changes or a reported E2E
+    /// head revision differs from the last synced snapshot.
     pub fn spawn_sync(&self) {
         let weak = Arc::downgrade(&self.inner);
+        let registry_rx = self.inner.registry_rx.clone();
         let mut chain_changes = self.inner.trust.changes();
+        let mut last_trust = self.trust_fingerprint();
         let task = tokio::spawn(async move {
+            // A replaced task releases the receiver when it is aborted.
+            let mut signals = registry_rx.lock_owned().await;
             let mut delay = Duration::from_secs(5);
+            // The joined registry session has reported an E2E head.
+            let mut carried = false;
+            let mut due = tokio::time::Instant::now();
+            let mut last_ok: Option<tokio::time::Instant> = None;
+            let mut failing = false;
             loop {
-                let Some(inner) = weak.upgrade() else { return };
-                let keyring = Keyring { inner };
-                let wait = match keyring.sync().await {
-                    Ok(()) => {
-                        delay = Duration::from_secs(5);
-                        RESYNC
-                    }
-                    Err(err) => {
-                        tracing::debug!(error = %err, "e2e: key sync failed");
-                        delay = (delay * 2).min(Duration::from_secs(300));
-                        delay
-                    }
-                };
-                drop(keyring);
                 tokio::select! {
-                    _ = tokio::time::sleep(wait) => {}
+                    _ = tokio::time::sleep_until(due) => {
+                        let Some(inner) = weak.upgrade() else { return };
+                        let keyring = Keyring { inner };
+                        last_trust = keyring.trust_fingerprint();
+                        let ok = match keyring.sync().await {
+                            Ok(()) => true,
+                            Err(err) => {
+                                tracing::debug!(error = %err, "e2e: key sync failed");
+                                false
+                            }
+                        };
+                        drop(keyring);
+                        let now = tokio::time::Instant::now();
+                        if ok {
+                            delay = Duration::from_secs(5);
+                            failing = false;
+                            last_ok = Some(now);
+                            due = now + if carried { E2E_SAFETY } else { RESYNC };
+                        } else {
+                            delay = (delay * 2).min(Duration::from_secs(300));
+                            failing = true;
+                            due = now + delay;
+                        }
+                    }
+                    signal = signals.recv() => {
+                        let Some(signal) = signal else { return };
+                        let now = tokio::time::Instant::now();
+                        match signal {
+                            RegistryE2e::Head(head) => {
+                                carried = true;
+                                let Some(inner) = weak.upgrade() else { return };
+                                let (synced, last_rev) = Keyring { inner }.sync_rev();
+                                if !synced || last_rev != Some(head.rev) {
+                                    tracing::debug!(
+                                        rev = head.rev,
+                                        last_rev = ?last_rev,
+                                        synced,
+                                        "e2e: head moved; syncing"
+                                    );
+                                    due = now;
+                                } else if !failing && let Some(at) = last_ok {
+                                    // In step: the registry head carries changes.
+                                    due = at + E2E_SAFETY;
+                                }
+                            }
+                            RegistryE2e::ChainHead(head) => {
+                                let Some(inner) = weak.upgrade() else { return };
+                                let (synced, last_rev) = Keyring { inner }.sync_rev();
+                                if !synced || last_rev != Some(head.rev) {
+                                    tracing::debug!(
+                                        rev = head.rev,
+                                        last_rev = ?last_rev,
+                                        synced,
+                                        "e2e: chain-piggybacked head moved; syncing"
+                                    );
+                                    due = now;
+                                } else if carried && !failing && let Some(at) = last_ok {
+                                    due = at + E2E_SAFETY;
+                                }
+                            }
+                            RegistryE2e::Joined | RegistryE2e::Left => {
+                                carried = false;
+                                due = due.min(now + RESYNC);
+                            }
+                        }
+                    }
                     changed = chain_changes.changed() => {
                         if changed.is_err() {
                             return;
+                        }
+                        let Some(inner) = weak.upgrade() else { return };
+                        let current = Keyring { inner }.trust_fingerprint();
+                        // Only wake when the chain or local keys actually changed;
+                        // routine no-op trust polls still tick `changes`, and their
+                        // piggybacked `e2eHead` arrives as `RegistryE2e::ChainHead`.
+                        if current != last_trust {
+                            last_trust = current;
+                            due = tokio::time::Instant::now();
                         }
                     }
                 }
@@ -1362,5 +1485,196 @@ mod tests {
         assert!(keyring.seal_budget_spent(7));
         keyring.forget();
         assert!(!dir.path().join("trust/user-1/e2e-rows.json").exists());
+    }
+
+    struct MutableTrust {
+        keys: Arc<DeviceKeys>,
+        chain: Mutex<TrustChain>,
+        changes: watch::Sender<u64>,
+    }
+
+    impl TrustView for MutableTrust {
+        fn device_keys(&self) -> Arc<DeviceKeys> {
+            self.keys.clone()
+        }
+        fn chain(&self) -> TrustChain {
+            lock(&self.chain).clone()
+        }
+        fn changes(&self) -> watch::Receiver<u64> {
+            self.changes.subscribe()
+        }
+    }
+
+    struct CountingE2eEdge {
+        fetches: std::sync::atomic::AtomicUsize,
+        rev: std::sync::atomic::AtomicU64,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    impl CountingE2eEdge {
+        fn new(rev: u64) -> Arc<Self> {
+            Arc::new(Self {
+                fetches: std::sync::atomic::AtomicUsize::new(0),
+                rev: std::sync::atomic::AtomicU64::new(rev),
+                fail: std::sync::atomic::AtomicBool::new(false),
+            })
+        }
+
+        fn fetches(&self) -> usize {
+            self.fetches.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl E2eEdge for CountingE2eEdge {
+        async fn fetch(&self) -> Result<E2eSnapshot, String> {
+            self.fetches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("offline".into());
+            }
+            Ok(E2eSnapshot {
+                rev: Some(self.rev.load(std::sync::atomic::Ordering::SeqCst)),
+                new_chats: Switch::Manual,
+                ..E2eSnapshot::default()
+            })
+        }
+        async fn post_key(&self, _: u32, _: &AkRecord, _: &[KeyEnvelope]) -> Result<Swap, String> {
+            Ok(Swap::Done)
+        }
+        async fn put_envelopes(&self, _: &[KeyEnvelope]) -> Result<(), String> {
+            Ok(())
+        }
+        async fn put_recovery(
+            &self,
+            _: u32,
+            _: &RecoveryRecord,
+            _: &[KeyEnvelope],
+        ) -> Result<Swap, String> {
+            Ok(Swap::Done)
+        }
+        async fn put_policy(&self, _: u32, _: &PolicyRecord) -> Result<Swap, String> {
+            Ok(Swap::Done)
+        }
+        async fn post_stub(&self, _: &str, _: &[u8], _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    async fn settle() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn head(rev: u64) -> cypher_sync::E2eHead {
+        cypher_sync::E2eHead {
+            keys: 1,
+            recovery_rev: 1,
+            policy_rev: 1,
+            rev,
+        }
+    }
+
+    /// T2: once synced, matching `RegistryE2e::Head` skips `GET /trust/e2e`
+    /// (including across registry reconnects!) and stretches cadence to 60 min;
+    /// a moved rev syncs immediately; a legacy server without `e2e` keeps 5 min.
+    #[tokio::test(start_paused = true)]
+    async fn e2e_head_pushes_pace_keyring_and_skip_unchanged_reconnects() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(DeviceKeys::generate("dev-a"));
+        let chain = TrustChain::genesis(&keys, "dev-a", 1).unwrap();
+        let trust = Arc::new(MutableTrust {
+            keys: keys.clone(),
+            chain: Mutex::new(chain),
+            changes: watch::channel(0).0,
+        });
+        let edge = CountingE2eEdge::new(4);
+        let keyring = Keyring::open(dir.path(), "user-1", trust.clone(), edge.clone()).unwrap();
+        keyring.spawn_sync();
+        settle().await;
+        assert_eq!(edge.fetches(), 1, "initial startup sync runs once");
+
+        // Registry joins and carries matching rev=4: no fetch, cadence becomes 60 min.
+        keyring.registry_signal(RegistryE2e::Joined);
+        keyring.registry_signal(RegistryE2e::Head(head(4)));
+        settle().await;
+        assert_eq!(edge.fetches(), 1, "matching head does not re-fetch");
+
+        // Reconnect with the same rev=4: still zero extra GET /trust/e2e!
+        tokio::time::advance(Duration::from_secs(10 * 60)).await;
+        settle().await;
+        keyring.registry_signal(RegistryE2e::Left);
+        settle().await;
+        keyring.registry_signal(RegistryE2e::Joined);
+        keyring.registry_signal(RegistryE2e::Head(head(4)));
+        settle().await;
+        assert_eq!(edge.fetches(), 1, "unchanged reconnect must not fetch");
+
+        // Routine no-op trust notify (chain unchanged) must not fetch either.
+        trust.changes.send_modify(|n| *n += 1);
+        settle().await;
+        assert_eq!(edge.fetches(), 1, "no-op trust tick does not fetch");
+
+        // Advance almost to E2E_SAFETY (60m): still 1 fetch; crossing 60m does 1 safety fetch.
+        tokio::time::advance(E2E_SAFETY - Duration::from_secs(10 * 60 + 5)).await;
+        settle().await;
+        assert_eq!(edge.fetches(), 1);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        settle().await;
+        assert_eq!(edge.fetches(), 2, "60 min safety poll fires once");
+
+        // Head moves to rev=5: immediate fetch!
+        edge.rev.store(5, std::sync::atomic::Ordering::SeqCst);
+        keyring.registry_signal(RegistryE2e::Head(head(5)));
+        settle().await;
+        assert_eq!(edge.fetches(), 3, "moved rev fetches immediately");
+
+        // Real trust chain growth triggers immediate fetch even without an E2E head move.
+        {
+            let mut chain = lock(&trust.chain);
+            let peer = DeviceKeys::generate("dev-b");
+            let add = chain.propose_add(&keys, peer.public("dev-b"), 2).unwrap();
+            chain.append(add).unwrap();
+        }
+        trust.changes.send_modify(|n| *n += 1);
+        settle().await;
+        assert_eq!(edge.fetches(), 4, "real chain change wakes keyring");
+
+        // Legacy server (Joined without Head) or disconnect falls back to 5 min RESYNC.
+        keyring.registry_signal(RegistryE2e::Left);
+        keyring.registry_signal(RegistryE2e::Joined);
+        settle().await;
+        // A chain-piggybacked matching head while not carried must NOT switch to 60 min!
+        keyring.registry_signal(RegistryE2e::ChainHead(head(5)));
+        settle().await;
+        assert_eq!(edge.fetches(), 4, "matching chain head does not fetch");
+        tokio::time::advance(RESYNC + Duration::from_secs(1)).await;
+        settle().await;
+        assert_eq!(
+            edge.fetches(),
+            5,
+            "legacy/un-carried session keeps 5 min fallback cadence"
+        );
+
+        // A moved chain-piggybacked head wakes immediately even while disconnected.
+        edge.rev.store(6, std::sync::atomic::Ordering::SeqCst);
+        keyring.registry_signal(RegistryE2e::ChainHead(head(6)));
+        settle().await;
+        assert_eq!(edge.fetches(), 6, "moved chain-piggybacked head wakes");
+
+        // Failure backoff (5s -> 10s -> ... -> 300s) stays intact.
+        edge.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        keyring.registry_signal(RegistryE2e::Head(head(7)));
+        settle().await;
+        assert_eq!(edge.fetches(), 7);
+        tokio::time::advance(Duration::from_secs(9)).await;
+        settle().await;
+        assert_eq!(edge.fetches(), 7, "waiting out 10s failure backoff");
+        tokio::time::advance(Duration::from_secs(2)).await;
+        settle().await;
+        assert_eq!(edge.fetches(), 8, "retried after failure backoff");
+
+        keyring.shutdown();
     }
 }

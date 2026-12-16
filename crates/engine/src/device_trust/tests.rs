@@ -10,6 +10,8 @@ struct FakeEdge {
     mailboxes: Mutex<HashMap<(String, String), serde_json::Value>>,
     /// Chain reads served (`GET /trust/chain`).
     reads: std::sync::atomic::AtomicUsize,
+    /// Optional piggybacked `e2eHead` returned by `chain_with_e2e` (T2).
+    e2e_head: Mutex<Option<cypher_sync::E2eHead>>,
 }
 
 #[async_trait]
@@ -18,6 +20,14 @@ impl TrustEdge for FakeEdge {
         self.reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(lock(&self.entries).clone())
+    }
+
+    async fn chain_with_e2e(
+        &self,
+    ) -> Result<(Vec<TrustEntry>, Option<cypher_sync::E2eHead>), String> {
+        let entries = self.chain().await?;
+        let head = *lock(&self.e2e_head);
+        Ok((entries, head))
     }
 
     async fn append(&self, entry: &TrustEntry) -> Result<Append, String> {
@@ -596,4 +606,108 @@ async fn a_session_without_heads_keeps_the_minute_cadence() {
     a.trust.registry_signal(RegistryTrust::Joined);
     tokio::time::sleep(RESYNC + Duration::from_secs(1)).await;
     assert_eq!(reads(&edge), base + 4);
+}
+
+#[test]
+fn trust_safety_poll_is_thirty_minutes() {
+    assert_eq!(SAFETY, Duration::from_secs(30 * 60));
+    assert_eq!(RESYNC, Duration::from_secs(60));
+}
+
+/// T2: `GET /trust/chain` piggybacks `e2eHead` to the E2E hook on every chain
+/// read and replays the last observed head to a hook installed afterward.
+#[tokio::test(start_paused = true)]
+async fn chain_reads_surface_piggybacked_e2e_head_and_replay_to_late_hooks() {
+    let edge = Arc::new(FakeEdge::default());
+    let head1 = cypher_sync::E2eHead {
+        keys: 1,
+        recovery_rev: 1,
+        policy_rev: 0,
+        rev: 3,
+    };
+    *lock(&edge.e2e_head) = Some(head1);
+    let a = device("dev-a", &edge);
+    a.trust.sync().await.unwrap();
+
+    // Hook set after the first chain read immediately learns `head1`.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = seen.clone();
+    a.trust
+        .set_e2e_head_hook(Arc::new(move |head| lock(&record).push(head)));
+    assert_eq!(*lock(&seen), vec![head1]);
+
+    // Later chain read surfaces the updated head.
+    let head2 = cypher_sync::E2eHead {
+        keys: 2,
+        recovery_rev: 1,
+        policy_rev: 1,
+        rev: 6,
+    };
+    *lock(&edge.e2e_head) = Some(head2);
+    a.trust.sync().await.unwrap();
+    assert_eq!(*lock(&seen), vec![head1, head2]);
+}
+
+/// G1d: unchanged `refresh_after_miss` doubles its per-miss delay from 15s up
+/// to 300s (5 min), and resets back to 15s when the chain grows or
+/// `RegistryTrust::Head` reports a larger length.
+#[tokio::test(start_paused = true)]
+async fn refresh_after_miss_backs_off_to_five_minutes_and_resets_on_growth() {
+    let edge = Arc::new(FakeEdge::default());
+    let a = device("dev-a", &edge);
+    a.trust.sync().await.unwrap();
+    let base = reads(&edge);
+
+    // First miss refreshes immediately (sync succeeds, chain len unchanged -> delay doubles 15s -> 30s).
+    assert!(!a.trust.is_member("unknown", &[9; 32]).await);
+    assert_eq!(reads(&edge), base + 1);
+
+    // Expected doubling ladder: 30s, 60s, 120s, 240s, 300s, 300s.
+    let mut expected_reads = base + 1;
+    for expected_wait in [30u64, 60, 120, 240, 300, 300] {
+        tokio::time::advance(Duration::from_secs(expected_wait - 1)).await;
+        assert!(!a.trust.is_member("unknown", &[9; 32]).await);
+        assert_eq!(
+            reads(&edge),
+            expected_reads,
+            "must not re-sync before {expected_wait}s elapsed"
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!a.trust.is_member("unknown", &[9; 32]).await);
+        expected_reads += 1;
+        assert_eq!(
+            reads(&edge),
+            expected_reads,
+            "must re-sync once {expected_wait}s elapsed"
+        );
+    }
+
+    // RegistryTrust::Head reporting a larger length resets back to 15s (and allows immediate refresh).
+    a.trust.registry_signal(RegistryTrust::Head(2));
+    assert_eq!(lock(&a.trust.inner.miss_refresh).delay, MISS_REFRESH);
+    assert!(!a.trust.is_member("unknown", &[9; 32]).await);
+    expected_reads += 1;
+    assert_eq!(reads(&edge), expected_reads);
+
+    // Back off again (now 30s), then grow the actual chain on the server so
+    // `adopt()` resets delay back to MISS_REFRESH (15s).
+    tokio::time::advance(Duration::from_secs(30)).await;
+    let b = DeviceKeys::generate("dev-b");
+    let chain = a.trust.chain();
+    let add_entry = chain
+        .propose_add(&a.trust.keys(), b.public("dev-b"), now_ms())
+        .unwrap();
+    assert_eq!(edge.append(&add_entry).await.unwrap(), Append::Done);
+    assert!(a.trust.is_member("dev-b", &b.dh_public()).await);
+    expected_reads += 1;
+    assert_eq!(reads(&edge), expected_reads);
+    assert_eq!(
+        lock(&a.trust.inner.miss_refresh).delay,
+        MISS_REFRESH,
+        "chain growth resets miss-refresh delay back to 15s"
+    );
+    // Wait 15s (MISS_REFRESH) -> next miss refreshes right on schedule.
+    tokio::time::advance(MISS_REFRESH).await;
+    assert!(!a.trust.is_member("still-unknown", &[8; 32]).await);
+    assert_eq!(reads(&edge), expected_reads + 1);
 }

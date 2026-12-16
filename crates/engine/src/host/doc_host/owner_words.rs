@@ -181,14 +181,22 @@ impl DocHost {
     }
 
     fn owner_words_of(&self, chat_id: &str, origin: &ChatOrigin) -> Option<OwnerWords> {
-        let handle = self.open(chat_id).ok()?;
-        if handle.is_ephemeral() {
+        if crate::util::lock(&self.inner.handles)
+            .get(chat_id)
+            .is_some_and(|handle| handle.is_ephemeral())
+        {
             return None;
         }
-        let commands = handle.doc.read_commands().ok()?;
-        // The transcript only adds context (what a reply answers, what a
-        // question asked): unreadable, the words stand without it.
-        let entries = join_continuation_entries(handle.doc.read_entries().unwrap_or_default());
+        let (commands, entries) = self
+            .read_local_readonly(chat_id, |doc| {
+                let commands = doc.read_commands().ok()?;
+                // The transcript only adds context (what a reply answers, what
+                // a question asked): unreadable, the words stand without it.
+                let entries = join_continuation_entries(doc.read_entries().unwrap_or_default());
+                Some((commands, entries))
+            })
+            .ok()?
+            .unwrap_or_else(|| Some((Vec::new(), Vec::new())))?;
         let ran = |command: &SessionCommandEntry| {
             self.inner.store.is_processed(&command.id).unwrap_or(false)
         };

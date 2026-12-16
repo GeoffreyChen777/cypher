@@ -31,6 +31,7 @@ mod actor;
 pub mod frames;
 
 use actor::Actor;
+use frames::E2eHead;
 
 use crate::{lock, now_ms};
 
@@ -51,6 +52,10 @@ const PROBE_DEADLINE: Duration = Duration::from_secs(10);
 const PRESENCE_TTL: Duration = Duration::from_secs(30);
 const BACKOFF_BASE: Duration = Duration::from_millis(250);
 const BACKOFF_CAP: Duration = Duration::from_secs(30);
+/// A joined session must stay up this long before its end resets the dial
+/// backoff (G1a, matching `chat_client`). A session that dies right after
+/// joining otherwise redialed every [`BACKOFF_BASE`] forever.
+const HEALTHY_SESSION: Duration = Duration::from_secs(30);
 const HTTP_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
 /// Registry pulls are JSON and buffered in memory. The Edge endpoint returns
 /// the current table, so refuse an unexpectedly large body before decoding.
@@ -90,11 +95,13 @@ pub enum RegistryEvent {
     Applied,
     /// A remote device's presence beat arrived.
     Presence,
-    /// The room reported the user's trust chain length: in the join's
-    /// `state` (right after [`Self::Connected`]) or in a `trust` frame after
-    /// an append. A session that never sends this is on a room without
-    /// chain-head pushes. See [`RegistryClient::trust_head`].
-    Trust(u64),
+    /// The room reported the user's trust chain length (and, on T2-capable
+    /// rooms with `e2e1`, the E2E head): in the join's `state` (right after
+    /// [`Self::Connected`]) or in a `trust` frame after a chain or key-record
+    /// change. A session that never sends this is on a room without
+    /// chain-head pushes. See [`RegistryClient::trust_head`] and
+    /// [`RegistryClient::trust_e2e_head`].
+    Trust { length: u64, e2e: Option<E2eHead> },
 }
 
 /// Plain-HTTPS pull/push transport used when the WebSocket is unavailable.
@@ -192,6 +199,8 @@ async fn pump(
 struct Stats {
     connected: std::sync::atomic::AtomicBool,
     server_known: std::sync::atomic::AtomicBool,
+    /// True while the current session negotiated `notify: true` in `state` (N2).
+    notify_supported: std::sync::atomic::AtomicBool,
     last_pushed_ms: std::sync::atomic::AtomicI64,
     last_ack_ms: std::sync::atomic::AtomicI64,
     rejoins: std::sync::atomic::AtomicU64,
@@ -202,6 +211,9 @@ struct Stats {
     /// The current session's trust chain length; [`NO_TRUST_HEAD`] while not
     /// joined or when the room has not reported one.
     trust_head: std::sync::atomic::AtomicU64,
+    /// The current session's E2E head (`state.trust.e2e` / `trust.e2e`);
+    /// `None` while not joined or on an older room without T2.
+    trust_e2e_head: Mutex<Option<E2eHead>>,
     /// The last `state.clients` (devices seen, with caps).
     clients: Mutex<Option<Vec<cypher_e2e::policy::ClientSeen>>>,
 }
@@ -227,6 +239,15 @@ impl Stats {
 
 // ── the client ──────────────────────────────────────────────────────────────
 
+pub(super) type NotifyReply = Result<(u16, serde_json::Value), SyncError>;
+
+pub(super) struct NotifyRequest {
+    pub(super) id: String,
+    pub(super) path: String,
+    pub(super) body: serde_json::Value,
+    pub(super) reply: oneshot::Sender<NotifyReply>,
+}
+
 /// A live registry-room membership for one [`RegistryDoc`].
 ///
 /// Owns a background actor that keeps the doc converged with the room. The
@@ -240,6 +261,8 @@ pub struct RegistryClient {
     probe: mpsc::Sender<()>,
     redial: mpsc::Sender<()>,
     presence_out: mpsc::Sender<(i64, Option<serde_json::Value>)>,
+    notify_out: mpsc::Sender<NotifyRequest>,
+    notify_seq: std::sync::atomic::AtomicU64,
     presence: Arc<Mutex<HashMap<String, (i64, tokio::time::Instant)>>>,
     stats: Arc<Stats>,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -331,9 +354,11 @@ impl RegistryClient {
         let (redial_tx, redial_rx) = mpsc::channel(1);
         let (sync_tx, sync_rx) = mpsc::channel(1);
         let (presence_tx, presence_rx) = mpsc::channel(4);
+        let (notify_tx, notify_rx) = mpsc::channel(64);
         let presence = Arc::new(Mutex::new(HashMap::new()));
         let stats = Arc::new(Stats {
             trust_head: std::sync::atomic::AtomicU64::new(NO_TRUST_HEAD),
+            trust_e2e_head: Mutex::new(None),
             clients: Mutex::new(None),
             ..Stats::default()
         });
@@ -349,6 +374,8 @@ impl RegistryClient {
             probe_rx,
             redial_rx,
             presence_rx,
+            notify_rx,
+            notify_waiters: HashMap::new(),
             presence: presence.clone(),
             stats: stats.clone(),
             transport,
@@ -370,6 +397,8 @@ impl RegistryClient {
                 probe: probe_tx,
                 redial: redial_tx,
                 presence_out: presence_tx,
+                notify_out: notify_tx,
+                notify_seq: std::sync::atomic::AtomicU64::new(0),
                 presence,
                 stats,
                 task: Some(task),
@@ -427,6 +456,38 @@ impl RegistryClient {
             && self.presence_out.try_send((at, Some(activity))).is_ok()
     }
 
+    /// Send a notification `event` or `activity` report over the live registry
+    /// WebSocket (N2, 20:1 billing). Returns an error immediately when
+    /// disconnected or when the room did not advertise `notify: true` in its
+    /// `state` frame, and fails in-flight waiters immediately if the socket
+    /// drops so callers fall back to HTTP cleanly.
+    pub async fn notify(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+        timeout: Duration,
+    ) -> Result<(u16, serde_json::Value), SyncError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.stats.connected.load(Relaxed) || !self.stats.notify_supported.load(Relaxed) {
+            return Err(SyncError::Closed);
+        }
+        let id = format!("n-{}", self.notify_seq.fetch_add(1, Relaxed) + 1);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.notify_out
+            .try_send(NotifyRequest {
+                id,
+                path: path.to_string(),
+                body: body.clone(),
+                reply: reply_tx,
+            })
+            .map_err(|_| SyncError::Closed)?;
+        match tokio::time::timeout(timeout, reply_rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(SyncError::Closed),
+            Err(_) => Err(SyncError::Protocol("registry notify timed out".into())),
+        }
+    }
+
     /// Remote devices' live presence beats (entries within the 30s TTL),
     /// device → beat epoch ms.
     pub fn presence(&self) -> HashMap<String, i64> {
@@ -464,6 +525,12 @@ impl RegistryClient {
             NO_TRUST_HEAD => None,
             length => Some(length),
         }
+    }
+
+    /// The E2E head the joined room last reported (`state.trust.e2e` or
+    /// `trust.e2e`), `None` while not joined or on a room without T2.
+    pub fn trust_e2e_head(&self) -> Option<E2eHead> {
+        *lock(&self.stats.trust_e2e_head)
     }
 
     /// The devices the room last reported seeing (`state.clients`, §8.2 of

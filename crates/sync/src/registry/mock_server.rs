@@ -16,7 +16,10 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use cypher_doc::{RegistryRow, RowOp, apply_op};
 
+use super::frames::E2eHead;
 use crate::lock;
+
+type NotifyHandler = Arc<dyn Fn(&str, &Value) -> Option<(u16, Value)> + Send + Sync>;
 
 #[derive(Default)]
 struct Shared {
@@ -29,6 +32,16 @@ struct Shared {
     /// The trust chain length the room reports (`state.trust`, `trust`
     /// frames); `None` behaves like a Worker without chain-head pushes.
     trust: Option<u64>,
+    /// The E2E head the room reports inside `state.trust.e2e` and `trust.e2e`
+    /// to sockets that declared both `trust` and `e2e1`.
+    trust_e2e: Option<E2eHead>,
+    /// When true, behave like an older Worker that does not negotiate `notify`.
+    notify_disabled: bool,
+    /// Optional custom handler for `t: "notify"` frames; returning `None`
+    /// suppresses the reply (e.g. to simulate a dropped socket mid-flight).
+    notify_handler: Option<NotifyHandler>,
+    /// Recorded `(path, body)` for every accepted `t: "notify"` frame.
+    notifies: Vec<(String, Value)>,
     /// Every hello's `caps`, in arrival order.
     hello_caps: Vec<Vec<String>>,
     /// Devices seen saying hello: `device → (at, caps)` (the RegistryRoom's
@@ -42,7 +55,8 @@ struct Shared {
 pub struct MockRegistryServer {
     addr: std::net::SocketAddr,
     state: Arc<Mutex<Shared>>,
-    trust_tx: broadcast::Sender<u64>,
+    trust_tx: broadcast::Sender<(u64, Option<E2eHead>)>,
+    drop_tx: broadcast::Sender<()>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -53,9 +67,11 @@ impl MockRegistryServer {
         let state = Arc::new(Mutex::new(Shared::default()));
         let (tx, _) = broadcast::channel(1024);
         let (trust_tx, _) = broadcast::channel(64);
+        let (drop_tx, _) = broadcast::channel(16);
         let accept_state = state.clone();
         let accept_tx = tx.clone();
         let accept_trust = trust_tx.clone();
+        let accept_drop = drop_tx.clone();
         let task = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
@@ -64,11 +80,12 @@ impl MockRegistryServer {
                 let state = accept_state.clone();
                 let bcast = accept_tx.clone();
                 let trust = accept_trust.subscribe();
+                let drop_rx = accept_drop.subscribe();
                 tokio::spawn(async move {
                     let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
                         return;
                     };
-                    serve(ws, state, bcast, trust).await;
+                    serve(ws, state, bcast, trust, drop_rx).await;
                 });
             }
         });
@@ -76,6 +93,7 @@ impl MockRegistryServer {
             addr,
             state,
             trust_tx,
+            drop_tx,
             task,
         }
     }
@@ -85,11 +103,31 @@ impl MockRegistryServer {
         lock(&self.state).trust = length;
     }
 
+    /// Start reporting an E2E head inside `state.trust.e2e` / `trust.e2e`.
+    pub fn set_trust_e2e_head(&self, e2e: Option<E2eHead>) {
+        lock(&self.state).trust_e2e = e2e;
+    }
+
     /// The chain grew: store `length` and send the `trust` frame to every
     /// ready socket whose hello declared the capability.
     pub fn push_trust_head(&self, length: u64) {
-        lock(&self.state).trust = Some(length);
-        let _ = self.trust_tx.send(length);
+        let e2e = {
+            let mut state = lock(&self.state);
+            state.trust = Some(length);
+            state.trust_e2e
+        };
+        let _ = self.trust_tx.send((length, e2e));
+    }
+
+    /// The chain or E2E records changed: store both and send the `trust` frame
+    /// to ready sockets (carrying `e2e` to `e2e1` sockets).
+    pub fn push_trust_e2e_head(&self, length: u64, e2e: E2eHead) {
+        {
+            let mut state = lock(&self.state);
+            state.trust = Some(length);
+            state.trust_e2e = Some(e2e);
+        }
+        let _ = self.trust_tx.send((length, Some(e2e)));
     }
 
     /// Hold every hello's `state` answer for `delay` (zero: answer at once),
@@ -105,6 +143,31 @@ impl MockRegistryServer {
             device.to_string(),
             (at, caps.iter().map(|c| c.to_string()).collect()),
         );
+    }
+
+    /// Enable or disable `notify` capability negotiation (`false` simulates an
+    /// older Worker that omits `state.notify`).
+    pub fn set_notify_supported(&self, supported: bool) {
+        lock(&self.state).notify_disabled = !supported;
+    }
+
+    /// Install a handler for `t: "notify"` frames. Returning `None` drops the
+    /// reply without closing the socket (or combine with [`Self::disconnect_all`]).
+    pub fn set_notify_handler(
+        &self,
+        handler: impl Fn(&str, &Value) -> Option<(u16, Value)> + Send + Sync + 'static,
+    ) {
+        lock(&self.state).notify_handler = Some(Arc::new(handler));
+    }
+
+    /// Every `(path, body)` received on `t: "notify"` frames so far.
+    pub fn notifies(&self) -> Vec<(String, Value)> {
+        lock(&self.state).notifies.clone()
+    }
+
+    /// Drop every currently connected socket immediately.
+    pub fn disconnect_all(&self) {
+        let _ = self.drop_tx.send(());
     }
 
     /// Every hello's `caps` so far.
@@ -166,15 +229,19 @@ async fn serve(
     ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
     state: Arc<Mutex<Shared>>,
     bcast: broadcast::Sender<String>,
-    mut trust_rx: broadcast::Receiver<u64>,
+    mut trust_rx: broadcast::Receiver<(u64, Option<E2eHead>)>,
+    mut drop_rx: broadcast::Receiver<()>,
 ) {
     let (mut sink, mut stream) = ws.split();
     let mut rx = bcast.subscribe();
     let mut device = String::new();
     let mut ready = false;
     let mut trust_capable = false;
+    let mut e2e_capable = false;
+    let mut notify_capable = false;
     loop {
         tokio::select! {
+            _ = drop_rx.recv() => return,
             frame = stream.next() => {
                 let text = match frame {
                     Some(Ok(WsMessage::Text(text))) => text.to_string(),
@@ -209,10 +276,12 @@ async fn serve(
                             })
                             .unwrap_or_default();
                         trust_capable = caps.iter().any(|c| c == "trust");
+                        e2e_capable = caps.iter().any(|c| c == "e2e1");
                         let reply = {
                             let mut state = lock(&state);
+                            notify_capable =
+                                !state.notify_disabled && caps.iter().any(|c| c == "notify");
                             state.hello_caps.push(caps.clone());
-                            let e2e_capable = caps.iter().any(|c| c == "e2e1");
                             state
                                 .seen
                                 .insert(device.clone(), (crate::now_ms(), caps));
@@ -234,7 +303,13 @@ async fn serve(
                                 "presence": state.presence,
                             });
                             if let Some(length) = state.trust.filter(|_| trust_capable) {
-                                reply["trust"] = json!({ "length": length });
+                                let mut trust = json!({ "length": length });
+                                if e2e_capable
+                                    && let Some(e2e) = state.trust_e2e
+                                {
+                                    trust["e2e"] = serde_json::to_value(e2e).unwrap();
+                                }
+                                reply["trust"] = trust;
                             }
                             if e2e_capable {
                                 let mut clients: Vec<Value> = state
@@ -248,6 +323,9 @@ async fn serve(
                                     a["device"].as_str().cmp(&b["device"].as_str())
                                 });
                                 reply["clients"] = Value::Array(clients);
+                            }
+                            if notify_capable {
+                                reply["notify"] = json!(true);
                             }
                             (reply.to_string(), state.state_delay)
                         };
@@ -337,6 +415,62 @@ async fn serve(
                             json!({"t":"presence","device":device,"at":at}).to_string(),
                         );
                     }
+                    Some("notify") => {
+                        if !ready || !notify_capable {
+                            let _ = sink
+                                .send(WsMessage::Text(
+                                    json!({"t":"error","code":"bad_frame","message":"notify requires hello with notify capability"})
+                                        .to_string(),
+                                ))
+                                .await;
+                            continue;
+                        }
+                        let id = frame.get("id").and_then(Value::as_str);
+                        let path = frame.get("path").and_then(Value::as_str);
+                        let Some((id, path)) = id.zip(path).filter(|(id, path)| {
+                            !id.is_empty()
+                                && id.len() <= 128
+                                && (*path == "event" || *path == "activity")
+                        }) else {
+                            let _ = sink
+                                .send(WsMessage::Text(
+                                    json!({"t":"error","code":"bad_frame","message":"invalid notify frame"})
+                                        .to_string(),
+                                ))
+                                .await;
+                            continue;
+                        };
+                        let body = frame.get("body").cloned().unwrap_or(Value::Null);
+                        if !body.is_object() {
+                            let _ = sink
+                                .send(WsMessage::Text(
+                                    json!({"t":"notified","id":id,"status":400,"body":{"error":"invalid_request"}})
+                                        .to_string(),
+                                ))
+                                .await;
+                            continue;
+                        }
+                        let handler = {
+                            let mut state = lock(&state);
+                            state.notifies.push((path.to_string(), body.clone()));
+                            state.notify_handler.clone()
+                        };
+                        let outcome = match handler {
+                            Some(handler) => handler(path, &body),
+                            None => Some((200, json!({"ok": true}))),
+                        };
+                        if let Some((status, reply_body)) = outcome
+                            && sink
+                                .send(WsMessage::Text(
+                                    json!({"t":"notified","id":id,"status":status,"body":reply_body})
+                                        .to_string(),
+                                ))
+                                .await
+                                .is_err()
+                        {
+                            return;
+                        }
+                    }
                     Some("probe") => {
                         let seq = lock(&state).seq;
                         if sink
@@ -359,19 +493,19 @@ async fn serve(
                     }
                 }
             }
-            length = trust_rx.recv() => {
-                match length {
-                    Ok(length) => {
-                        if ready
-                            && trust_capable
-                            && sink
-                                .send(WsMessage::Text(
-                                    json!({"t":"trust","length":length}).to_string(),
-                                ))
-                                .await
-                                .is_err()
-                        {
-                            return;
+            pushed = trust_rx.recv() => {
+                match pushed {
+                    Ok((length, e2e)) => {
+                        if ready && trust_capable {
+                            let mut frame = json!({"t":"trust","length":length});
+                            if e2e_capable
+                                && let Some(e2e) = e2e
+                            {
+                                frame["e2e"] = serde_json::to_value(e2e).unwrap();
+                            }
+                            if sink.send(WsMessage::Text(frame.to_string())).await.is_err() {
+                                return;
+                            }
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {}

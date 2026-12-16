@@ -171,9 +171,12 @@ impl WorkspaceHost {
         self.read(|doc| doc.sealed_unopened(kind, id))
     }
 
-    /// Called on every chain or key-head report of the registry session.
-    pub fn set_e2e_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+    /// Report the registry session to the E2E keyring: joins, leaves and the
+    /// E2E heads it carries (T2, docs/design/do-cost.md). Replays the current
+    /// session immediately so a hook set after join stays accurate.
+    pub fn set_e2e_hook(&self, hook: E2eHook) {
         *lock(&self.inner.e2e_hook) = Some(hook);
+        self.inner.report_e2e_session();
     }
 
     /// The devices the registry room last reported seeing (§8.2).

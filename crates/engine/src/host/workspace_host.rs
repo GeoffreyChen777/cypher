@@ -45,7 +45,7 @@ mod presence;
 mod sync;
 mod transport;
 
-use presence::{PresenceWatch, RelayProbeRetry, relay_probe_task};
+use presence::{ExpediteScope, PresenceWatch, RelayProbeRetry, relay_probe_task};
 use sync::workspace_task;
 use transport::{EdgeRegistryTransport, token_revoked};
 
@@ -169,6 +169,7 @@ struct WorkspaceHostInner {
     #[cfg(test)]
     edit_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     relay_probe_wake: Arc<tokio::sync::Notify>,
+    relay_probe_wake_scope: Mutex<Option<ExpediteScope>>,
     /// Called with a device id when its presence heartbeats resume — wired to
     /// `LinkCache::reset_cooldown` so a peer that comes back is dialed
     /// immediately instead of waiting out the failure backoff.
@@ -179,9 +180,8 @@ struct WorkspaceHostInner {
     notification_event: Mutex<Option<NotificationEventHook>>,
     /// Where the registry session's chain-head reports go (device trust).
     trust_hook: Mutex<Option<TrustHook>>,
-    /// Told on every `trust` report of the registry session: a room that
-    /// knows end-to-end keys sends one after every key change too.
-    e2e_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Where the registry session's E2E-head reports go (keyring, T2).
+    e2e_hook: Mutex<Option<E2eHook>>,
     /// Deaf-socket tripwire state — see `check_presence_deafness`.
     presence_watch: Mutex<PresenceWatch>,
 }
@@ -192,6 +192,9 @@ pub type NotificationEventHook = Arc<dyn Fn(&Session) + Send + Sync>;
 /// Registry session join/leave and chain-head reports — see
 /// `WorkspaceHost::set_trust_hook`.
 pub type TrustHook = Arc<dyn Fn(crate::device_trust::RegistryTrust) + Send + Sync>;
+/// Registry session join/leave and E2E-head reports — see
+/// `WorkspaceHost::set_e2e_hook`.
+pub type E2eHook = Arc<dyn Fn(crate::e2e::RegistryE2e) + Send + Sync>;
 /// Given a chat id and its row's config, the config its runs launch with —
 /// `doc_host`'s signed launch records under "Only paired devices".
 pub type LaunchHook = Arc<dyn Fn(&str, Option<ChatConfig>) -> Option<ChatConfig> + Send + Sync>;
@@ -254,6 +257,7 @@ impl WorkspaceHost {
                 presence_alive: Mutex::new(std::collections::HashSet::new()),
                 relay_probe_backoff: Mutex::new(std::collections::HashMap::new()),
                 relay_probe_wake: Arc::new(tokio::sync::Notify::new()),
+                relay_probe_wake_scope: Mutex::new(None),
                 peer_alive: Mutex::new(None),
                 launch: Mutex::new(None),
                 notification_event: Mutex::new(None),
@@ -278,6 +282,23 @@ impl WorkspaceHost {
                 weak.upgrade()
                     .is_some_and(|inner| inner.beat_activity_now())
             });
+            let weak_notify = Arc::downgrade(&host.inner);
+            edge.viewport_activity
+                .set_notify_sender(move |user, org, body| {
+                    let weak = weak_notify.clone();
+                    Box::pin(async move {
+                        let inner = weak
+                            .upgrade()
+                            .ok_or_else(|| "no workspace host".to_string())?;
+                        if inner.config.user_id != user || inner.config.org_id != org {
+                            return Err("notification identity changed".into());
+                        }
+                        inner
+                            .notify_via_socket("activity", &body, std::time::Duration::from_secs(5))
+                            .await
+                            .map_err(|e| e.to_string())
+                    })
+                });
         }
         tokio::spawn(workspace_task(Arc::downgrade(&host.inner), changed_rx));
         if host.inner.config.edge.is_some() {
@@ -346,7 +367,7 @@ impl WorkspaceHost {
     /// learns it.
     pub fn set_trust_hook(&self, hook: TrustHook) {
         *lock(&self.inner.trust_hook) = Some(hook);
-        self.inner.report_trust_session();
+        self.inner.report_trust_only();
     }
 
     pub fn notify_session_event(&self, session: &Session) {
@@ -405,15 +426,25 @@ impl WorkspaceHost {
     /// deadline-checked in the client: an unanswered probe tears the session
     /// down for a fresh socket, so a deaf-receiving room heals within seconds of the user looking at the app.
     pub fn probe(&self) {
-        // Foreground/manual retry bypasses negative-cache delays. The task
-        // consumes this after any in-flight request, so a late false reply
-        // cannot swallow the user's reset.
-        if !lock(&self.inner.relay_probe_backoff).is_empty() {
-            self.inner.relay_probe_wake.notify_one();
-        }
+        // Window focus expedites only recently-seen / alive-verified peers
+        // (`RecentOnly`: < 1h offline), leaving long-offline peers on their
+        // tiered backoff (D3).
+        self.inner.wake_relay_probe(ExpediteScope::RecentOnly);
         if let Some(room) = lock(&self.inner.room).as_ref() {
             room.probe();
         }
+    }
+
+    /// Send a notification `event` or `activity` report over the live registry
+    /// WebSocket (`t: "notify"`, N2). Fails immediately when disconnected or
+    /// on an older Worker without `notify: true`, so callers fall back to HTTP.
+    pub async fn notify_via_socket(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+        timeout: std::time::Duration,
+    ) -> Result<(u16, serde_json::Value), cypher_sync::SyncError> {
+        self.inner.notify_via_socket(path, body, timeout).await
     }
 
     /// Registry room introspection for SyncStatus / `cypher sync`.
@@ -785,6 +816,18 @@ fn publish_if_changed<T: PartialEq>(tx: &watch::Sender<Vec<T>>, next: Vec<T>) {
 }
 
 impl WorkspaceHostInner {
+    pub(super) async fn notify_via_socket(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+        timeout: std::time::Duration,
+    ) -> Result<(u16, serde_json::Value), cypher_sync::SyncError> {
+        let room = lock(&self.room)
+            .clone()
+            .ok_or(cypher_sync::SyncError::Closed)?;
+        room.notify(path, body, timeout).await
+    }
+
     fn bump_changed(&self) {
         self.changed_tx.send_modify(|v| *v = v.wrapping_add(1));
     }
