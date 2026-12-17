@@ -122,7 +122,7 @@ struct ActivityRow: View {
     var body: some View {
         let parts = entry.parts
         HStack(alignment: .firstTextBaseline, spacing: 10) {
-            BoardGlyph(symbol: Self.symbol(entry.kind.group))
+            BoardGlyph(symbol: Self.symbol(entry.kind))
                 .frame(width: 18)
                 .alignmentGuide(.firstTextBaseline) { [markLift] in $0[VerticalAlignment.center] + markLift }
             VStack(alignment: .leading, spacing: 2) {
@@ -163,7 +163,12 @@ struct ActivityRow: View {
         return verb + object
     }
 
-    static func symbol(_ group: ActivityGroup) -> String {
+    nonisolated static func symbol(_ kind: ActivityKind) -> String {
+        if kind == .hostMoved { return "arrow.left.arrow.right" }
+        return symbol(kind.group)
+    }
+
+    nonisolated static func symbol(_ group: ActivityGroup) -> String {
         switch group {
         case .plans: "checklist"
         case .sessions: "bubble.left"

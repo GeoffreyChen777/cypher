@@ -38,7 +38,7 @@ struct Bot: Codable, Hashable, Identifiable, Sendable {
     var icon: String?
     /// Avatar colour key from the project colour set; nil = neutral.
     var color: String?
-    /// The engine that runs the workspace. Fixed at creation.
+    /// The engine that runs the workspace. Moves only via host migration.
     var hostDeviceId: String
     /// The workspace's own conversation, hosted on `hostDeviceId`.
     var chatId: String
@@ -58,6 +58,13 @@ struct Bot: Codable, Hashable, Identifiable, Sendable {
     var sessionChoice = SessionChoice()
     /// When its chat starts a new topic (docs/design/workspace-segments.md).
     var topics = TopicSettings()
+    /// Synced Edge `BotRoom` id for workspace networking; used by a
+    /// destination host to take over the room on host migration.
+    var botRoomId: String?
+    /// Host-transfer watermark (epoch ms): set when the workspace moves to a
+    /// new host so the destination's notice ledger does not replay stale
+    /// pre-migration results.
+    var migratedAt: Int64?
 }
 
 extension Bot {
@@ -84,6 +91,8 @@ extension Bot {
         self.plans = plans.validationError == nil ? plans : PlanSettings()
         sessionChoice = ((try? c.decodeIfPresent(SessionChoice.self, forKey: .sessionChoice)) ?? nil) ?? SessionChoice()
         topics = ((try? c.decodeIfPresent(TopicSettings.self, forKey: .topics)) ?? nil) ?? TopicSettings()
+        botRoomId = try c.decodeIfPresent(String.self, forKey: .botRoomId)
+        migratedAt = try c.decodeIfPresent(Int64.self, forKey: .migratedAt)
         if let ms = try? c.decodeIfPresent(Int64.self, forKey: .createdAt) {
             createdAt = ms
         } else if let text = try? c.decodeIfPresent(String.self, forKey: .createdAt) {
@@ -462,4 +471,57 @@ struct CreateBotRequest: Encodable, Hashable, Sendable {
     var reasoning: String?
     /// nil = a new workspace's defaults (`BotCapabilities.newBot`).
     var capabilities: BotCapabilities?
+}
+
+// MARK: - Migrate
+
+/// `MigrateBot` parameters (crates/proto/src/bot.rs `MigrateBotRequest`,
+/// which refuses unknown fields). Routed via `targetDeviceId` to the
+/// destination host.
+struct MigrateBotRequest: Encodable, Hashable, Sendable {
+    var botId: String
+    var forceOffline = false
+    var scope: BotScope?
+
+    private enum CodingKeys: String, CodingKey { case botId, forceOffline, scope }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(botId, forKey: .botId)
+        if forceOffline { try c.encode(forceOffline, forKey: .forceOffline) }
+        try c.encodeIfPresent(scope, forKey: .scope)
+    }
+}
+
+/// `MigrateBot` reply (crates/proto/src/bot.rs `MigrateBotReply`).
+struct MigrateBotReply: Codable, Hashable, Sendable {
+    var bot: Bot
+    var previousHostDeviceId: String
+    var previousChatId: String
+    var newChatId: String
+    var warnings: [String] = []
+
+    private enum CodingKeys: String, CodingKey {
+        case bot, previousHostDeviceId, previousChatId, newChatId, warnings
+    }
+
+    init(
+        bot: Bot, previousHostDeviceId: String, previousChatId: String, newChatId: String,
+        warnings: [String] = []
+    ) {
+        self.bot = bot
+        self.previousHostDeviceId = previousHostDeviceId
+        self.previousChatId = previousChatId
+        self.newChatId = newChatId
+        self.warnings = warnings
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        bot = try c.decode(Bot.self, forKey: .bot)
+        previousHostDeviceId = try c.decode(String.self, forKey: .previousHostDeviceId)
+        previousChatId = try c.decode(String.self, forKey: .previousChatId)
+        newChatId = try c.decode(String.self, forKey: .newChatId)
+        warnings = try c.decode(.warnings, or: [])
+    }
 }

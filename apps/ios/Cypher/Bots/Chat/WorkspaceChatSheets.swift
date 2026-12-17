@@ -31,6 +31,10 @@ struct WorkspaceChatSheets: ViewModifier {
     let delete: (Bot) -> Void
     /// The settings sheet deleted the workspace: leave its screen.
     let deleted: () -> Void
+    /// The settings sheet moved the workspace to another host.
+    var migrated: ((MigrateBotReply) -> Void)? = nil
+    /// The settings sheet dismissed: apply any deferred path updates.
+    var settingsDismissed: (() -> Void)? = nil
     /// The launch rig's sheet, once the screen is up.
     let launch: () async -> Void
 
@@ -48,8 +52,8 @@ struct WorkspaceChatSheets: ViewModifier {
                     .environment(\.openBotRoute, openRoute)
                     .environment(\.seedComposer, seedComposer)
             }
-            .sheet(item: $botSettings) { target in
-                BotSettingsSheet(botId: target.botId, onDeleted: deleted)
+            .sheet(item: $botSettings, onDismiss: settingsDismissed) { target in
+                BotSettingsSheet(botId: target.botId, onDeleted: deleted, onMigrated: migrated)
             }
             .sheet(isPresented: $showMemorySettings) {
                 MemorySettingsView()

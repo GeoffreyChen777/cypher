@@ -368,6 +368,18 @@ struct ActivityParts: Equatable {
             self.init(verb: verb, subject: short ? rest : nil, detail: short ? nil : rest)
             return
         }
+        // `Moved workspace host from MacBook to Linux box`
+        if text.hasPrefix("Moved workspace host from ") {
+            let rest = text.dropFirst("Moved workspace host from ".count)
+            if let to = rest.range(of: " to ", options: .backwards) {
+                let from = rest[..<to.lowerBound].trimmingCharacters(in: .whitespaces)
+                let dest = rest[to.upperBound...].trimmingCharacters(in: .whitespaces)
+                if !from.isEmpty, !dest.isEmpty {
+                    self.init(verb: "Moved host to", subject: dest, detail: "from \(from)")
+                    return
+                }
+            }
+        }
         // `Created worktree /…/swift-onyx (cypher/swift-onyx) in invoice-demo`
         if let at = text.range(of: " /") {
             let pathStart = text.index(after: at.lowerBound)

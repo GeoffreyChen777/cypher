@@ -10,20 +10,62 @@ struct BotView: View {
     let botId: String
     @Binding var path: [Route]
 
+    /// Settings sheet owned above `.id(chatId)` so a host migration (which
+    /// advances `bot.chatId` to the new topic as soon as the registry syncs)
+    /// keeps the sheet mounted while warnings or completion display.
+    @State private var botSettings: BoardTarget?
+    /// Explicit chat id override from `MigrateBotReply` until the synced
+    /// `bots` row catches up from `from` to `to`.
+    @State private var migratedChat: (from: String, to: String)?
+
     var body: some View {
-        if let bot = model.bot(id: botId) {
-            SessionView(chatId: bot.chatId, path: $path, route: .bot(botId))
-                .id(bot.chatId)
-                // A new topic (docs/design/workspace-segments.md §8.2): the
-                // screen is the new chat's, and the draft goes with it.
+        Group {
+            if let bot = model.bot(id: botId) {
+                let chatId = activeChatId(for: bot)
+                SessionView(
+                    chatId: chatId, path: $path, route: .bot(botId),
+                    openBotSettings: { botSettings = BoardTarget(botId: $0, page: .overview) }
+                )
+                .id(chatId)
+                // A new topic (docs/design/workspace-segments.md §8.2) or a
+                // host migration: the screen is the new chat's, and the
+                // draft goes with it.
                 .onChange(of: bot.chatId) { old, new in
+                    if migratedChat?.from == old { migratedChat = nil }
                     guard let draft = TopicDraftCarry.shared.take(botId: botId, from: old) else { return }
                     model.offerDraft(draft, chatId: new)
                 }
-        } else {
-            ContentUnavailableView(
-                "No Workspace", systemImage: "questionmark.square.dashed",
-                description: Text("It may have been deleted on another device."))
+            } else {
+                ContentUnavailableView(
+                    "No Workspace", systemImage: "questionmark.square.dashed",
+                    description: Text("It may have been deleted on another device."))
+            }
         }
+        .sheet(item: $botSettings) { target in
+            BotSettingsSheet(
+                botId: target.botId,
+                onDeleted: {
+                    if let ix = path.lastIndex(of: .bot(botId)) {
+                        path = Array(path.prefix(ix))
+                    }
+                },
+                onMigrated: { reply in
+                    if model.bot(id: botId)?.chatId == reply.previousChatId {
+                        migratedChat = (from: reply.previousChatId, to: reply.newChatId)
+                    }
+                    if let draft = TopicDraftCarry.shared.take(botId: botId, from: reply.previousChatId) {
+                        model.offerDraft(draft, chatId: reply.newChatId)
+                    }
+                    path = SessionNavigation.replacingMigratedChat(
+                        from: reply.previousChatId, toBotId: reply.bot.id, in: path)
+                })
+        }
+    }
+
+    private func activeChatId(for bot: Bot) -> String {
+        if let migratedChat, bot.chatId == migratedChat.from {
+            return migratedChat.to
+        }
+        return bot.chatId
     }
 }
