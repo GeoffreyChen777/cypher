@@ -4519,3 +4519,385 @@ fn a_routine_question_of_every_kind_is_answered_in_its_needs_you_card(
         );
     }
 }
+
+/// Post-migration chat switching: applying `MigrateBotReply` closes any stale
+/// binding to `previous_chat_id`, switches the active board slot and selection
+/// to `new_chat_id`, carries over any unsent composer draft, survives an
+/// intervening pre-sync chats frame without snapping back, renders a
+/// `HostTransfer` divider once segments arrive, and surfaces non-fatal warnings.
+#[gpui::test]
+fn bot_migration_switches_chat_carries_draft_and_surfaces_warnings(cx: &mut gpui::TestAppContext) {
+    let (shell, vcx, old_sid) = workspace_board(cx);
+    let old_composer =
+        shell.read_with(vcx, |shell, _| shell.tiles.slots[&old_sid].composer.clone());
+    old_composer.update(vcx, |composer, cx| {
+        composer.seed_draft("bob-chat", "pick up on new host".into(), cx);
+    });
+
+    let mut moved_bot = test_bot("bob");
+    moved_bot.host_device_id = "linux-b".into();
+    moved_bot.chat_id = "bob-chat-new".into();
+    let reply = cypher_proto::MigrateBotReply {
+        bot: moved_bot.clone(),
+        previous_host_device_id: "dev".into(),
+        previous_chat_id: "bob-chat".into(),
+        new_chat_id: "bob-chat-new".into(),
+        warnings: vec!["Selected project grants (Billing) live on another host device.".into()],
+    };
+
+    shell.update(vcx, |shell, cx| shell.apply_bot_migration(reply, cx));
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    // Active board chat and main selection switched cleanly to new_chat_id;
+    // the closed previous_chat_id slot was disposed, not kept.
+    assert_eq!(board_chat(&shell, vcx).as_deref(), Some("bob-chat-new"));
+    assert!(shell.read_with(vcx, |shell, _| !shell.tiles.slots.contains_key(&old_sid)));
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+    assert_eq!(
+        state.read_with(vcx, |s, _| s.selected_chat.clone()),
+        Some("bob-chat-new".into())
+    );
+    assert_eq!(
+        state.read_with(vcx, |s, _| s
+            .bots
+            .iter()
+            .find(|b| b.id == "bob")
+            .map(|b| (b.host_device_id.clone(), b.chat_id.clone()))),
+        Some(("linux-b".into(), "bob-chat-new".into()))
+    );
+
+    // Unsent composer draft moved to the new topic chat; warnings surfaced.
+    let (new_composer, transcript) = shell.read_with(vcx, |shell, _| {
+        let slot = &shell.tiles.slots[&shell.board.slot.unwrap()];
+        (slot.composer.clone(), slot.transcript.clone())
+    });
+    assert_eq!(
+        new_composer.read_with(vcx, |c, cx| c.current_draft(cx)),
+        "pick up on new host"
+    );
+    assert_eq!(
+        shell.read_with(vcx, |shell, _| shell.board.migration_warnings.clone()),
+        Some((
+            "bob".into(),
+            vec!["Selected project grants (Billing) live on another host device.".into()]
+        ))
+    );
+
+    // An unrelated pre-sync WatchChats snapshot (before bob-chat-new lands)
+    // must not snap the board back to the closed previous_chat_id.
+    state.update(vcx, |s, cx| {
+        s.apply_chats(vec![test_chat("a", false), topic_chat("bob-chat", true)]);
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    assert_eq!(board_chat(&shell, vcx).as_deref(), Some("bob-chat-new"));
+
+    // Once the synced chats and HostTransfer segments arrive, the transcript
+    // renders the closed topic card followed by the HostTransfer divider.
+    state.update(vcx, |s, cx| {
+        let mut new_chat = topic_chat("bob-chat-new", false);
+        new_chat.device_id = "linux-b".into();
+        s.apply_chats(vec![
+            test_chat("a", false),
+            topic_chat("bob-chat", true),
+            new_chat,
+        ]);
+        let mut moved_seg = topic_row("bob-chat-new", 2, "open");
+        moved_seg.reason = cypher_proto::SegmentReason::HostTransfer;
+        s.apply_bot_records(cypher_proto::BotRecords {
+            segments: vec![topic_row("bob-chat", 1, "closed"), moved_seg],
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    let ids = row_ids(&transcript, vcx);
+    assert_eq!(
+        ids.get(..2),
+        Some(
+            &[
+                "topic-card:bob-chat".to_string(),
+                "topic-divider:bob-chat-new".to_string(),
+            ][..]
+        ),
+        "{ids:?}"
+    );
+}
+
+/// Opening the edit-workspace dialog and stepping into the migration sub-view
+/// reflects offline current-host status and returns cleanly to Settings.
+#[gpui::test]
+fn bot_dialog_migration_subview_opens_and_closes_cleanly(cx: &mut gpui::TestAppContext) {
+    let (shell, vcx, _) = workspace_board(cx);
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+    let now = chrono::Utc::now();
+    state.update(vcx, |s, cx| {
+        s.local_device_id = Some("linux-b".into());
+        s.apply_devices(vec![
+            cypher_proto::Device {
+                id: "dev".into(),
+                name: "Old Mac".into(),
+                platform: "macos".into(),
+                // Stale heartbeat => current host is offline.
+                last_seen_at: Some(now - chrono::TimeDelta::hours(2)),
+                created_at: None,
+                version: Some("0.4.16".into()),
+            },
+            cypher_proto::Device {
+                id: "linux-b".into(),
+                name: "Linux Box".into(),
+                platform: "linux".into(),
+                last_seen_at: Some(now),
+                created_at: None,
+                version: Some("0.4.16".into()),
+            },
+            cypher_proto::Device {
+                id: "phone".into(),
+                name: "iPhone".into(),
+                platform: "ios".into(),
+                last_seen_at: Some(now),
+                created_at: None,
+                version: Some("0.4.16".into()),
+            },
+        ]);
+        cx.notify();
+    });
+    vcx.run_until_parked();
+
+    shell.update(vcx, |shell, cx| {
+        shell.open_bot_dialog(Some("bob".into()), cx);
+    });
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    shell.update(vcx, |shell, cx| shell.open_bot_migrate(cx));
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    // Migration sub-view pre-selected the online desktop target (not mobile
+    // or current host) and flagged offline_required because Old Mac is offline.
+    let snapshot = shell.read_with(vcx, |shell, _| {
+        let flow = shell.dialogs.bot.as_ref()?.migrate.as_ref()?;
+        Some((
+            flow.destination.clone(),
+            flow.offline_required,
+            flow.confirm_offline,
+        ))
+    });
+    assert_eq!(snapshot, Some((Some("linux-b".into()), true, false)));
+
+    // Stepping back returns to workspace settings without closing the dialog.
+    shell.update(vcx, |shell, cx| shell.close_bot_migrate(cx));
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    assert!(shell.read_with(vcx, |shell, _| {
+        shell
+            .dialogs
+            .bot
+            .as_ref()
+            .is_some_and(|d| d.migrate.is_none())
+    }));
+}
+
+/// End-to-end `submit_bot_migrate` over an in-memory RPC service:
+/// 1) Destination returns `migrate_bot_offline_host` when local presence still
+///    thought the old host was online -> sub-view stays open, strips prefix,
+///    and activates the explicit offline-takeover confirmation gate.
+/// 2) Owner confirms offline takeover and submits -> sends `MigrateBot` with
+///    `targetDeviceId: "linux-b"`, `botId: "bob"`, `forceOffline: true`.
+/// 3) Reply closes the dialog, switches active chat to `newChatId`, and
+///    surfaces returned non-fatal warnings.
+#[gpui::test]
+fn bot_migration_rpc_handles_offline_refusal_and_completes_takeover(cx: &mut gpui::TestAppContext) {
+    use cypher_rpc::{RpcError, RpcReply, RpcService, methods};
+    use std::sync::{Arc, Mutex};
+
+    cx.background_executor.allow_parking();
+
+    struct MigrateStub {
+        calls: Mutex<Vec<(String, serde_json::Value)>>,
+        handled: std::sync::mpsc::Sender<()>,
+    }
+
+    #[async_trait::async_trait]
+    impl RpcService for MigrateStub {
+        async fn handle(
+            &self,
+            method: &str,
+            params: serde_json::Value,
+        ) -> Result<RpcReply, RpcError> {
+            if method != methods::MIGRATE_BOT {
+                return Err(RpcError::UnknownMethod(method.into()));
+            }
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.to_string(), params.clone()));
+            let _ = self.handled.send(());
+            if !params
+                .get("forceOffline")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+            {
+                return Err(RpcError::Failed(format!(
+                    "{}: The current host device is offline. Confirm offline takeover to move this workspace here anyway.",
+                    cypher_proto::MIGRATE_BOT_OFFLINE_HOST
+                )));
+            }
+            let mut moved = test_bot("bob");
+            moved.host_device_id = "linux-b".into();
+            moved.chat_id = "bob-chat-moved".into();
+            RpcReply::value(&cypher_proto::MigrateBotReply {
+                bot: moved,
+                previous_host_device_id: "dev".into(),
+                previous_chat_id: "bob-chat".into(),
+                new_chat_id: "bob-chat-moved".into(),
+                warnings: vec!["Previous host was offline.".into()],
+            })
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (handled_tx, handled_rx) = std::sync::mpsc::channel();
+    let stub = Arc::new(MigrateStub {
+        calls: Mutex::new(Vec::new()),
+        handled: handled_tx,
+    });
+    let engine = {
+        let _guard = rt.enter();
+        crate::state::EngineHandle::for_service(stub.clone())
+    };
+
+    let (shell, vcx, _) = workspace_board(cx);
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+    let now = chrono::Utc::now();
+    state.update(vcx, |s, cx| {
+        s.set_engine_for_test(engine);
+        s.local_device_id = Some("linux-b".into());
+        s.apply_devices(vec![
+            cypher_proto::Device {
+                id: "dev".into(),
+                name: "Old Mac".into(),
+                platform: "macos".into(),
+                last_seen_at: Some(now),
+                created_at: None,
+                version: Some("0.4.16".into()),
+            },
+            cypher_proto::Device {
+                id: "linux-b".into(),
+                name: "Linux Box".into(),
+                platform: "linux".into(),
+                last_seen_at: Some(now),
+                created_at: None,
+                version: Some("0.4.16".into()),
+            },
+        ]);
+        cx.notify();
+    });
+    vcx.run_until_parked();
+
+    shell.update(vcx, |shell, cx| {
+        shell.open_bot_dialog(Some("bob".into()), cx);
+        shell.open_bot_migrate(cx);
+        shell.submit_bot_migrate(cx);
+    });
+    vcx.run_until_parked();
+    handled_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("first RPC reached stub");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while shell.read_with(vcx, |shell, _| {
+        shell.dialogs.bot.as_ref().is_some_and(|d| d.busy)
+    }) {
+        vcx.run_until_parked();
+        assert!(std::time::Instant::now() < deadline, "first RPC timed out");
+        std::thread::yield_now();
+    }
+
+    // Server refused with migrate_bot_offline_host -> offline confirmation
+    // toggle is now required and internal code prefix is stripped.
+    let after_refusal = shell.read_with(vcx, |shell, _| {
+        let flow = shell.dialogs.bot.as_ref()?.migrate.as_ref()?;
+        Some((
+            flow.offline_required,
+            flow.confirm_offline,
+            flow.error.as_ref().map(|s| s.to_string()),
+        ))
+    });
+    assert_eq!(
+        after_refusal,
+        Some((
+            true,
+            false,
+            Some(
+                "The current host device is offline. Confirm offline takeover to move this workspace here anyway."
+                    .into()
+            )
+        ))
+    );
+
+    // Confirm offline takeover and submit again.
+    shell.update(vcx, |shell, cx| {
+        shell
+            .dialogs
+            .bot
+            .as_mut()
+            .unwrap()
+            .migrate
+            .as_mut()
+            .unwrap()
+            .confirm_offline = true;
+        shell.submit_bot_migrate(cx);
+    });
+    vcx.run_until_parked();
+    handled_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("second RPC reached stub");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while shell.read_with(vcx, |shell, _| shell.dialogs.bot.is_some()) {
+        vcx.run_until_parked();
+        assert!(std::time::Instant::now() < deadline, "second RPC timed out");
+        std::thread::yield_now();
+    }
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    // Dialog closed, active chat switched, warnings surfaced, wire params exact.
+    assert!(shell.read_with(vcx, |shell, _| shell.dialogs.bot.is_none()));
+    assert_eq!(board_chat(&shell, vcx).as_deref(), Some("bob-chat-moved"));
+    assert_eq!(
+        shell.read_with(vcx, |shell, _| shell.board.migration_warnings.clone()),
+        Some(("bob".into(), vec!["Previous host was offline.".into()]))
+    );
+    let calls = stub.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[0],
+        (
+            methods::MIGRATE_BOT.to_string(),
+            serde_json::json!({
+                "targetDeviceId": "linux-b",
+                "botId": "bob",
+            })
+        )
+    );
+    assert_eq!(
+        calls[1],
+        (
+            methods::MIGRATE_BOT.to_string(),
+            serde_json::json!({
+                "targetDeviceId": "linux-b",
+                "botId": "bob",
+                "forceOffline": true,
+            })
+        )
+    );
+}

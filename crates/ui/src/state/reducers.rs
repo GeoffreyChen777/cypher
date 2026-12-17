@@ -232,6 +232,67 @@ impl AppState {
         self.bots_synced = true;
     }
 
+    /// Optimistic local echo of a successful `MigrateBot` reply: update the
+    /// workspace's host and active topic chat immediately so board sync and
+    /// composer routing switch to `new_chat_id` on the new host before the
+    /// authoritative `WatchBots` / `WatchChats` frames arrive. Does not bump
+    /// `chats_generation`, so `expected_chats` keeps guarding `new_chat_id`
+    /// until the real chats watch frame lists it.
+    pub fn apply_bot_migration_optimistic(&mut self, reply: &cypher_proto::MigrateBotReply) {
+        if let Some(existing) = self.bots.iter_mut().find(|b| b.id == reply.bot.id) {
+            *existing = reply.bot.clone();
+        } else {
+            self.bots.push(reply.bot.clone());
+        }
+        let mut old_pinned = false;
+        let mut old_config = None;
+        let mut old_runtime = None;
+        let mut old_encryption = None;
+        if let Some(prev) = self
+            .chats
+            .iter_mut()
+            .find(|c| c.id == reply.previous_chat_id)
+        {
+            old_pinned = prev.pinned;
+            old_config = prev.config.clone();
+            old_runtime = prev.runtime.clone();
+            old_encryption = prev.encryption;
+            prev.bot = Some(cypher_proto::BotChat::thread(
+                &reply.bot.id,
+                cypher_proto::BotOrigin::Owner,
+                cypher_proto::BotThread::Segment,
+            ));
+        }
+        if !self.chats.iter().any(|c| c.id == reply.new_chat_id) {
+            let now = Utc::now();
+            self.chats.push(cypher_proto::Chat {
+                id: reply.new_chat_id.clone(),
+                device_id: reply.bot.host_device_id.clone(),
+                title: Some(reply.bot.name.clone()),
+                archived: false,
+                pinned: old_pinned,
+                cwd: None,
+                branch: None,
+                checkout_id: None,
+                config: old_config,
+                last_message_preview: None,
+                last_message_at: None,
+                created_at: now,
+                harness_session_id: None,
+                harness_session_cwd: None,
+                space_id: None,
+                last_seen_at: Some(now),
+                room_gen: Some(2),
+                child: None,
+                bot: Some(cypher_proto::BotChat::owner(&reply.bot.id)),
+                memory: None,
+                started_by: None,
+                runtime: old_runtime,
+                encryption: old_encryption,
+            });
+        }
+    }
+
     pub fn apply_bot_records(&mut self, mut records: cypher_proto::BotRecords) {
         // A plan that ended takes its open steps with it. Its host closes
         // them in the row; one written by an older host, which didn't,

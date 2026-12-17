@@ -91,6 +91,7 @@ impl Shell {
     fn render_board_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::of(cx).clone();
         let header = self.render_board_header(&theme, cx);
+        let migration_warnings = self.render_migration_warnings(&theme, cx);
         let body = match self.board.slot {
             Some(sid) => self.render_session(sid, window, cx),
             None => self.render_board_placeholder(&theme, cx),
@@ -129,9 +130,89 @@ impl Shell {
             .overflow_hidden()
             .relative()
             .child(header)
+            .children(migration_warnings)
             .child(div().flex_1().min_h_0().relative().flex().child(body))
             .children(rail)
             .into_any_element()
+    }
+
+    /// Quiet, dismissible strip for non-fatal warnings returned by `MigrateBot`
+    /// for the currently displayed workspace.
+    fn render_migration_warnings(
+        &self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let current = self.settings.botboard_bot.as_deref()?;
+        let (bot_id, warnings) = self.board.migration_warnings.as_ref()?;
+        if bot_id != current || warnings.is_empty() {
+            return None;
+        }
+        let right =
+            board_header_right_inset(self.board.slot.is_some(), cfg!(target_os = "windows"));
+        Some(
+            div()
+                .id("bot-migration-warnings")
+                .flex_none()
+                .w_full()
+                .pl(px(14.0))
+                .pr(px(right))
+                .py(px(8.0))
+                .border_b_1()
+                .border_color(crate::kit::theme::hairline(0.06))
+                .bg(crate::kit::theme::ink(0.025))
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(8.0))
+                .child(
+                    div().flex_none().mt(px(5.0)).child(
+                        div()
+                            .size(px(6.0))
+                            .rounded_full()
+                            .bg(theme.warning.opacity(0.9)),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .children(warnings.iter().map(|warning| {
+                            div()
+                                .text_size(px(12.0))
+                                .line_height(px(17.0))
+                                .text_color(theme.text_muted)
+                                .child(SharedString::from(warning.clone()))
+                        })),
+                )
+                .child(
+                    div()
+                        .id("bot-migration-warnings-dismiss")
+                        .role(gpui::Role::Button)
+                        .aria_label("Dismiss")
+                        .flex_none()
+                        .size(px(22.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(crate::kit::theme::ink(0.07)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.board.migration_warnings = None;
+                            cx.notify();
+                        }))
+                        .child(
+                            icon(icons::CLOSE)
+                                .size(px(12.0))
+                                .text_color(theme.text_muted),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     /// The card's header: the bot's avatar and name where a tile has its
