@@ -85,7 +85,7 @@ impl Bots {
     }
 
     /// Run a scheduler pass soon.
-    pub(super) fn wake_schedule(&self) {
+    pub(in crate::bots) fn wake_schedule(&self) {
         self.inner.schedule.wake.notify_one();
     }
 
@@ -625,7 +625,7 @@ impl Bots {
         let Some(chat) = workspace.chat(id)? else {
             return Ok(None);
         };
-        if chat.bot.as_ref() != Some(marker) {
+        if chat.device_id != self.device_id() || chat.bot.as_ref() != Some(marker) {
             return Ok(None);
         }
         if chat.title.as_deref() != Some(name) {
@@ -753,10 +753,9 @@ impl Bots {
         if !matches!(outcome, RunOutcome::Done | RunOutcome::Failed) {
             return false;
         }
-        if run
-            .ended_at
-            .is_none_or(|ended| now_ms - ended > POST_WITHIN_MS)
-        {
+        if run.ended_at.is_none_or(|ended| {
+            now_ms - ended > POST_WITHIN_MS || crate::bots::notice::before_migration(bot, ended)
+        }) {
             return false;
         }
         let entry_id = post_entry_id(&routine.id, run.at);

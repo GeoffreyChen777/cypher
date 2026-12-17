@@ -321,6 +321,7 @@ impl Bots {
                 WorkState::Done | WorkState::Failed | WorkState::Stopped
             )
             || now_ms - ended > NOTICE_WITHIN_MS
+            || crate::bots::notice::before_migration(bot, ended)
         {
             return;
         }
@@ -991,6 +992,8 @@ mod tests {
             plans,
             session_choice: Default::default(),
             topics: Default::default(),
+            bot_room_id: None,
+            migrated_at: None,
         }
     }
 

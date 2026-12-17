@@ -346,3 +346,31 @@ fn an_encrypted_workspace_keeps_its_row_and_drops_its_records() {
         "0.4.10 drops a plan it can't read instead of showing or approving it"
     );
 }
+
+#[test]
+fn a_migrated_encrypted_workspace_with_room_and_watermark_still_decodes_on_0410() {
+    let mut doc = encrypted_rows();
+    assert!(
+        doc.transfer_bot_host(
+            "w1",
+            "dev-dest",
+            "c2",
+            1_764_270_000_000,
+            Some("room-w1"),
+            None,
+        )
+        .unwrap()
+    );
+    let raw = raw_fields(&doc, "bots", "w1");
+    assert!(!raw.to_string().contains("Acquisition") && !raw.to_string().contains("quiet"));
+    assert_eq!(raw["hostDeviceId"], "dev-dest");
+    assert_eq!(raw["chatId"], "c2");
+    assert_eq!(raw["botRoomId"], "room-w1");
+    assert_eq!(raw["migratedAt"], 1_764_270_000_000i64);
+    let bot: RawBot0410 =
+        serde_json::from_value(raw).expect("0.4.10 ignores botRoomId and migratedAt");
+    assert_eq!(bot.host_device_id, "dev-dest");
+    assert_eq!(bot.chat_id, "c2");
+    assert_eq!(bot.name, WORKSPACE_NAME);
+    assert_eq!(bot.instructions, None);
+}

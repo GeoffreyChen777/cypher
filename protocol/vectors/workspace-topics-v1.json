@@ -78,6 +78,26 @@
    }
   },
   {
+   "name": "topic opened by host transfer",
+   "kind": "botSegments",
+   "fields": {
+    "id": "c3",
+    "botId": "b",
+    "chatId": "c3",
+    "seq": 3,
+    "state": "open",
+    "reason": "hostTransfer",
+    "openedAt": 1764270000000,
+    "prev": "c2"
+   },
+   "expect": {
+    "cardTitle": "Topic 3",
+    "state": "open",
+    "reason": "hostTransfer",
+    "summaryState": "none"
+   }
+  },
+  {
    "name": "unknown future values",
    "kind": "botSegments",
    "fields": {
@@ -277,6 +297,25 @@
    },
    "expect": {
     "divider": "c7",
+    "showText": false,
+    "shippedReadsAs": "unknown"
+   }
+  },
+  {
+   "name": "topic post after host transfer",
+   "part": {
+    "id": "topic-c8",
+    "kind": "post",
+    "text": "New topic.",
+    "from": {
+     "kind": "topic",
+     "segmentId": "c8",
+     "prevSegmentId": "c7",
+     "reason": "hostTransfer"
+    }
+   },
+   "expect": {
+    "divider": "c8",
     "showText": false,
     "shippedReadsAs": "unknown"
    }
@@ -1386,6 +1425,20 @@
     },
     "prev": null,
     "expect": "you started it"
+   },
+   {
+    "name": "host transfer",
+    "segment": {
+     "id": "c3",
+     "botId": "b",
+     "chatId": "c3",
+     "seq": 3,
+     "state": "open",
+     "reason": "hostTransfer",
+     "openedAt": 1
+    },
+    "prev": null,
+    "expect": "moved to a new host"
    },
    {
     "name": "a legacy range: its gap",

@@ -67,6 +67,7 @@ impl Bots {
         let weak = Arc::downgrade(&self.inner);
         let network = self.inner.network.clone();
         let mut records = self.inner.workspace.watch_bot_records();
+        let mut bot_rows = self.inner.workspace.watch_bots();
         let cancel = self.hosts_cancelled();
         let task = tokio::spawn(async move {
             // Engine start pulls every room, once a pass has an Edge to ask.
@@ -92,9 +93,12 @@ impl Bots {
                     _ = cancel.cancelled() => break,
                     _ = network.wake.notified() => {}
                     changed = records.changed() => if changed.is_err() { break },
+                    changed = bot_rows.changed() => if changed.is_err() { break },
                     _ = tokio::time::sleep(poll) => {}
                 }
                 tokio::time::sleep(DEBOUNCE).await;
+                records.borrow_and_update();
+                bot_rows.borrow_and_update();
             }
         });
         self.keep_host_task(task);
@@ -115,6 +119,12 @@ impl Bots {
             .into_iter()
             .filter(|bot| bot.host_device_id == me)
             .collect();
+        // Sync local room files with `bot.bot_room_id` before acting on owner
+        // edits or polling, so a newly migrated host takes over its room
+        // immediately and an existing host backfills `botRoomId`.
+        for bot in &bots {
+            let _ = self.sync_room_file_for_host(bot);
+        }
         self.act_on_owner_edits(&bots).await;
         let due: std::collections::HashSet<String> =
             std::mem::take(&mut *lock(&self.inner.network.due));
@@ -184,8 +194,10 @@ impl Bots {
                 && self.room_of(bot_id).is_some()
         };
         for connection in &records.connections {
+            let owned = hosted(&connection.bot_id).is_some();
             let revoke = connection.revoked_at.is_none()
-                && (connection.revoke_requested_at.is_some() || deleted(&connection.bot_id));
+                && ((owned && connection.revoke_requested_at.is_some())
+                    || deleted(&connection.bot_id));
             if !revoke {
                 continue;
             }
@@ -808,6 +820,7 @@ impl Bots {
         let workspace = &self.inner.workspace;
         if let Some(id) = &connection.thread_chat_id
             && let Some(chat) = workspace.chat(id)?
+            && chat.device_id == self.device_id()
         {
             return Ok(chat);
         }

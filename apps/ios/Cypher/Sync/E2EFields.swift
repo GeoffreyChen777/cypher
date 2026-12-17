@@ -170,7 +170,7 @@ enum E2EFields {
             kind: "bots", key: .own, sealed: [("name", .text(workspaceName)), ("instructions", .null)],
             plain: [
                 "id", "icon", "color", "hostDeviceId", "chatId", "scope", "capabilities", "paused", "createdAt",
-                "plans", "sessionChoice", "topics", "e2e",
+                "plans", "sessionChoice", "topics", "botRoomId", "migratedAt", "e2e",
             ]),
         E2ERowRule(
             kind: "botWork", key: .bot,

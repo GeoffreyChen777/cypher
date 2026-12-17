@@ -864,13 +864,15 @@ enum ActivityKind: String, Hashable, Sendable {
     case peerAsked, peerAnswered, connectionAdded, connectionRevoked
     /// The owner changed a plan's permission level.
     case planLevelChanged
+    /// The workspace moved to another host device.
+    case hostMoved
     /// A kind from a newer engine.
     case other
 
     var group: ActivityGroup {
         switch self {
         case .planProposed, .planApproved, .planCancelled, .workFinished, .workFailed, .workStopped,
-            .approvalAsked, .planLevelChanged, .other:
+            .approvalAsked, .planLevelChanged, .hostMoved, .other:
             return .plans
         case .sessionStarted, .sessionSteered, .sessionAnswered, .sessionStopped, .worktreeCreated:
             return .sessions

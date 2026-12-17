@@ -38,6 +38,7 @@ mod git;
 mod history;
 mod index;
 mod memory;
+mod migrate;
 mod network;
 mod notice;
 pub mod profile;
@@ -169,6 +170,8 @@ struct Inner {
     notices: notice::NoticeState,
     /// The workspace chats' topics (docs/design/workspace-segments.md).
     topics: topics::TopicsState,
+    /// Serializes concurrent `MigrateBot` requests on this host.
+    migrate: tokio::sync::Mutex<()>,
 }
 
 struct Indexer {
@@ -197,6 +200,7 @@ impl Bots {
                 schedule: Default::default(),
                 notices,
                 topics: Default::default(),
+                migrate: Default::default(),
             }),
         }
     }
@@ -307,6 +311,8 @@ impl Bots {
                 choice
             },
             topics: Default::default(),
+            bot_room_id: None,
+            migrated_at: None,
         };
         bot.validate().map_err(EngineError::Other)?;
         let folder = self.inner.root.join(&bot.id);

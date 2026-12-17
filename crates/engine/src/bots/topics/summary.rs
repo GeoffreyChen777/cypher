@@ -164,7 +164,7 @@ impl Bots {
             .max_by(|a, b| a.opened_at.cmp(&b.opened_at).then(a.seq.cmp(&b.seq)));
         if let Some(row) = next {
             let attempts = row.pass.as_ref().map_or(0, |p| p.attempts) + 1;
-            if let Err(err) = self.start_pass(row, attempts, now) {
+            if let Err(err) = self.start_pass(row, attempts, now).await {
                 tracing::warn!(topic = %row.id, error = %err, "close pass didn't start");
                 self.pass_failed(row, attempts, now).await?;
             }
@@ -172,7 +172,40 @@ impl Bots {
         Ok(())
     }
 
-    fn start_pass(&self, row: &BotSegment, attempts: u32, now: i64) -> Result<(), EngineError> {
+    /// Best-effort pull of a closed topic's doc onto this host before building
+    /// its close pass or fallback summary (e.g. after a workspace moves to a
+    /// new host that has not cached the closing topic locally yet).
+    async fn ensure_topic_doc(&self, row: &BotSegment) {
+        if !self.inner.doc_host.syncs() {
+            return;
+        }
+        let local_entries = self
+            .inner
+            .doc_host
+            .read_local_readonly(&row.chat_id, |doc| doc.read_entries())
+            .ok()
+            .flatten()
+            .and_then(Result::ok)
+            .map(|e| e.len())
+            .unwrap_or(0);
+        if local_entries > 0 || (row.entries == 0 && self.inner.doc_host.has_doc(&row.chat_id)) {
+            return;
+        }
+        let _ = self
+            .inner
+            .doc_host
+            .sync_doc_best_effort(&row.chat_id, std::time::Duration::from_secs(5))
+            .await;
+    }
+
+    async fn start_pass(
+        &self,
+        row: &BotSegment,
+        attempts: u32,
+        now: i64,
+    ) -> Result<(), EngineError> {
+        self.ensure_topic_doc(row).await;
+        let prompt = self.pass_request(row)?;
         let ws = &self.inner.workspace;
         let closed = ws.chat(&row.chat_id)?;
         let (config, runtime) = crate::memory::passes::pass_launch(closed.as_ref());
@@ -234,7 +267,6 @@ impl Bots {
             &running,
             Fields::Only(&["summaryState", "pass"]),
         )?;
-        let prompt = self.pass_request(row)?;
         let request = self
             .inner
             .doc_host
@@ -272,6 +304,15 @@ impl Bots {
             Some(range) => super::search::range_slice(&entries, range).to_vec(),
             None => entries,
         };
+        if entries.is_empty()
+            && (row.entries > 0
+                || row.last_at.is_some()
+                || (!self.inner.doc_host.has_doc(&row.chat_id) && self.inner.doc_host.syncs()))
+        {
+            return Err(EngineError::Other(
+                "closed topic transcript is not cached locally yet".into(),
+            ));
+        }
         let mut out = vec![format!(
             "Summarize topic {} of this workspace chat (session_id {}): {} messages, {} from your \
              owner{}.",
@@ -415,6 +456,7 @@ impl Bots {
         // host lacks.
         let fallback = attempts >= MAX_ATTEMPTS;
         let fields: &[&str] = if fallback {
+            self.ensure_topic_doc(&next).await;
             self.fallback_summary(&mut next)?;
             &["summaryState", "pass", "title", "summary"]
         } else {

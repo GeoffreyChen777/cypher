@@ -33,7 +33,7 @@ const TAIL_MAX: usize = 8_000;
 
 /// What the triggers read about the current topic.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub(super) struct Facts {
+pub(in crate::bots) struct Facts {
     pub bytes: u64,
     pub entries: u32,
     pub owner_messages: u32,
@@ -242,7 +242,11 @@ impl Bots {
 
     /// What the triggers read about `chat_id` now. `ignore` is a message id
     /// whose command doesn't count as pending (the `/topic` being handled).
-    pub(super) fn facts(&self, chat_id: &str, ignore: Option<&str>) -> Result<Facts, EngineError> {
+    pub(in crate::bots) fn facts(
+        &self,
+        chat_id: &str,
+        ignore: Option<&str>,
+    ) -> Result<Facts, EngineError> {
         let doc_host = &self.inner.doc_host;
         let handle = doc_host.open(chat_id)?;
         let doc = handle.doc();
@@ -523,9 +527,12 @@ impl Bots {
             }
         }
         doc_host.prepare_promotion(&progress.to)?;
-        let tail = matches!(progress.reason, SegmentReason::Size | SegmentReason::Owner)
-            .then(|| self.tail_of(&progress.from))
-            .flatten();
+        let tail = matches!(
+            progress.reason,
+            SegmentReason::Size | SegmentReason::Owner | SegmentReason::HostTransfer
+        )
+        .then(|| self.tail_of(&progress.from))
+        .flatten();
         self.write_digest(bot, &progress.to, Some(&progress.prev), tail, progress.at)?;
         Ok(())
     }
@@ -533,7 +540,7 @@ impl Bots {
     /// The last turns of `chat_id`, verbatim (§5.3).
     /// Each turn gets a third of the budget, from its start (the owner's
     /// message, then what answered it).
-    fn tail_of(&self, chat_id: &str) -> Option<String> {
+    pub(in crate::bots) fn tail_of(&self, chat_id: &str) -> Option<String> {
         let entries = self.inner.doc_host.read_transcript(chat_id).ok()??;
         let turns = crate::session::native::brief_turns(&entries);
         let start = turns.len().saturating_sub(TAIL_TURNS);
@@ -547,7 +554,7 @@ impl Bots {
     }
 
     /// The plans of `bot` proposed in `chat_id` that still run or wait.
-    fn live_plans_of(&self, bot: &Bot, chat_id: &str) -> Vec<p::BotWork> {
+    pub(in crate::bots) fn live_plans_of(&self, bot: &Bot, chat_id: &str) -> Vec<p::BotWork> {
         self.inner
             .workspace
             .read_bot_records()
@@ -1049,6 +1056,8 @@ mod tests {
             plans: Default::default(),
             session_choice: Default::default(),
             topics: Default::default(),
+            bot_room_id: None,
+            migrated_at: None,
         };
         let new = new_topic_chat(&bot, &from, "y", 5_000);
         assert_eq!(new.config, from.config);

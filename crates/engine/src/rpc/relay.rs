@@ -213,6 +213,7 @@ mod tests {
                 methods::SEARCH_WORKSPACE_HISTORY,
                 serde_json::json!({"botId": "w-enc"}),
             ),
+            (methods::MIGRATE_BOT, serde_json::json!({"botId": "w-enc"})),
             (methods::GET_ENCRYPTION_STATE, serde_json::json!({})),
         ] {
             assert!(
@@ -229,6 +230,10 @@ mod tests {
             (
                 methods::WATCH_DOC_MESSAGES,
                 serde_json::json!({"chatId": "c-plain"}),
+            ),
+            (
+                methods::MIGRATE_BOT,
+                serde_json::json!({"botId": "w-plain"}),
             ),
             (
                 methods::OPEN_TERMINAL,

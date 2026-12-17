@@ -250,6 +250,10 @@ pub(crate) struct RawBot {
     /// Raw like `scope`: unreadable topic settings read as the defaults.
     #[serde(default)]
     topics: Option<serde_json::Value>,
+    #[serde(default)]
+    bot_room_id: Option<String>,
+    #[serde(default)]
+    migrated_at: Option<i64>,
 }
 
 impl From<RawBot> for Bot {
@@ -292,6 +296,8 @@ impl From<RawBot> for Bot {
                 .topics
                 .and_then(|value| serde_json::from_value(value).ok())
                 .unwrap_or_default(),
+            bot_room_id: raw.bot_room_id,
+            migrated_at: raw.migrated_at,
         }
     }
 }

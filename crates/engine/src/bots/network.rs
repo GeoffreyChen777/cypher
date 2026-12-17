@@ -155,6 +155,11 @@ impl Bots {
         self.network_pass(true).await;
     }
 
+    /// Wake the network host loop now (e.g. right after host migration).
+    pub(super) fn wake_network(&self) {
+        self.inner.network.wake.notify_one();
+    }
+
     /// `CreateBotInvite`: publish the bot's room if needed, create an invite
     /// there and record it.
     pub async fn create_invite(&self, bot_id: &str) -> Result<InviteReply, EngineError> {
@@ -276,21 +281,77 @@ impl Bots {
         self.room_file(bot_id).map(|file| file.room_id)
     }
 
+    /// Keep `<store>/bots-network/<bot_id>.json` and the synced `bots.botRoomId`
+    /// field aligned for a workspace hosted on this device:
+    /// - If the local room file already exists, backfill `bot.bot_room_id`
+    ///   when missing or stale.
+    /// - If the local room file is absent and `bot.bot_room_id` is set (a
+    ///   migrated workspace), materialize `RoomFile { room_id, published: None }`
+    ///   and queue a pull so the destination host takes over the Edge room.
+    pub(super) fn sync_room_file_for_host(&self, bot: &Bot) -> Option<String> {
+        if let Some(file) = self.room_file(&bot.id) {
+            if bot.bot_room_id.as_deref() != Some(file.room_id.as_str())
+                && let Err(err) = self.inner.workspace.set_bot_room_id(&bot.id, &file.room_id)
+            {
+                tracing::warn!(bot = %bot.id, room = %file.room_id, error = %err, "botRoomId backfill failed");
+            }
+            return Some(file.room_id);
+        }
+        let room_id = bot.bot_room_id.as_deref().filter(|id| !id.is_empty())?;
+        let file = RoomFile {
+            room_id: room_id.to_string(),
+            published: None,
+        };
+        if let Err(err) = self.save_room_file(&bot.id, &file) {
+            tracing::warn!(bot = %bot.id, room = %room_id, error = %err, "materializing migrated room file failed");
+            return None;
+        }
+        lock(&self.inner.network.due).insert(room_id.to_string());
+        Some(room_id.to_string())
+    }
+
+    /// Prepare this device to take over `bot`'s Edge `BotRoom` right after a
+    /// host migration: materialize or reset `<store>/bots-network/<bot_id>.json`
+    /// with `published: None` so `ensure_room` always re-publishes with this
+    /// device as `hostDeviceId` (even on a round-trip migration back to a host
+    /// that still has a stale local room file).
+    pub(super) fn prepare_room_takeover(&self, bot: &Bot) -> Option<String> {
+        let room_id = bot
+            .bot_room_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.room_of(&bot.id))?;
+        let file = RoomFile {
+            room_id: room_id.clone(),
+            published: None,
+        };
+        if let Err(err) = self.save_room_file(&bot.id, &file) {
+            tracing::warn!(bot = %bot.id, room = %room_id, error = %err, "preparing migrated room file failed");
+            return None;
+        }
+        lock(&self.inner.network.due).insert(room_id.clone());
+        Some(room_id)
+    }
+
     /// The bot's room id, publishing (or republishing a changed profile)
-    /// first. A room id someone else claimed is replaced by a fresh one.
+    /// first. A brand-new room id someone else claimed is replaced by a fresh
+    /// one; a synced `botRoomId` taken over via host migration is kept.
     async fn ensure_room(&self, bot: &Bot) -> Result<String, EngineError> {
         let edge = self.edge()?;
+        let synced_room = bot.bot_room_id.as_deref().filter(|id| !id.is_empty());
         let mut file = match self.room_file(&bot.id) {
             Some(file) => file,
             None => {
                 let file = RoomFile {
-                    room_id: new_id(),
+                    room_id: synced_room.map(str::to_string).unwrap_or_else(new_id),
                     published: None,
                 };
                 self.save_room_file(&bot.id, &file)?;
                 file
             }
         };
+        let took_over = synced_room == Some(file.room_id.as_str());
         // A moment signed out must not publish an empty owner: keep what
         // was published.
         let owner = Some(self.owner()).filter(|owner| !owner.name.is_empty());
@@ -316,10 +377,13 @@ impl Bots {
             paused: bot.paused,
         };
         if file.published.as_ref() == Some(&profile) {
+            if bot.bot_room_id.as_deref() != Some(file.room_id.as_str()) {
+                let _ = self.inner.workspace.set_bot_room_id(&bot.id, &file.room_id);
+            }
             return Ok(file.room_id);
         }
         match edge.publish(&file.room_id, &profile).await {
-            Err(err) if err.status == Some(403) && file.published.is_none() => {
+            Err(err) if err.status == Some(403) && file.published.is_none() && !took_over => {
                 file.room_id = new_id();
                 edge.publish(&file.room_id, &profile).await.map_err(net)?;
             }
@@ -327,6 +391,11 @@ impl Bots {
         }
         file.published = Some(profile);
         self.save_room_file(&bot.id, &file)?;
+        if bot.bot_room_id.as_deref() != Some(file.room_id.as_str())
+            && let Err(err) = self.inner.workspace.set_bot_room_id(&bot.id, &file.room_id)
+        {
+            tracing::warn!(bot = %bot.id, room = %file.room_id, error = %err, "botRoomId sync failed");
+        }
         tracing::info!(bot = %bot.id, room = %file.room_id, "bot room published");
         Ok(file.room_id)
     }

@@ -59,7 +59,7 @@ enum SegmentState: String, LenientEnum {
 }
 
 enum SegmentReason: String, LenientEnum {
-    case first, idle, size, owner, migration, unknown
+    case first, idle, size, owner, migration, hostTransfer, unknown
     static var unknownCase: Self { .unknown }
 }
 
@@ -345,6 +345,7 @@ func topicDividerReason(_ segment: BotSegment, previous: BotSegment?) -> String?
     case .size: return "the last one grew long"
     case .owner: return "you started it"
     case .migration: return gap
+    case .hostTransfer: return "moved to a new host"
     case .first, .unknown: return nil
     }
 }

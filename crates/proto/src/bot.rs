@@ -97,7 +97,7 @@ pub struct Bot {
     /// Avatar colour key from the project-colour set; `None` = neutral.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
-    /// The engine that runs the bot. Fixed at creation.
+    /// The engine that runs the bot. Moves only via host migration.
     pub host_device_id: String,
     /// The bot's own conversation, hosted on `host_device_id`: its current
     /// topic (docs/design/workspace-segments.md §4.2), written only by the
@@ -126,6 +126,16 @@ pub struct Bot {
     /// When its chat starts a new topic (docs/design/workspace-segments.md).
     #[serde(default, skip_serializing_if = "crate::TopicSettings::is_default")]
     pub topics: crate::TopicSettings,
+    /// Synced Edge `BotRoom` id for workspace networking (formerly local-only
+    /// in `<store>/bots-network/<bot_id>.json`). Backfilled by the host and
+    /// used by a destination host to take over the room on host migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_room_id: Option<String>,
+    /// Host-transfer watermark (epoch ms): set when the workspace moves to a
+    /// new host so the destination host's empty notice ledger does not replay
+    /// stale pre-migration results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migrated_at: Option<i64>,
 }
 
 impl Bot {
@@ -142,6 +152,40 @@ impl Bot {
         self.plans.validate()?;
         self.scope.validate()
     }
+}
+
+/// Stable error prefixes returned by `MigrateBot` (clients match on the
+/// prefix before `: ` to drive confirmation prompts and error banners).
+pub const MIGRATE_BOT_NOT_FOUND: &str = "migrate_bot_not_found";
+pub const MIGRATE_BOT_ALREADY_HOST: &str = "migrate_bot_already_host";
+pub const MIGRATE_BOT_E2E_LOCKED: &str = "migrate_bot_e2e_locked";
+pub const MIGRATE_BOT_E2E_CONVERTING: &str = "migrate_bot_e2e_converting";
+pub const MIGRATE_BOT_BUSY: &str = "migrate_bot_busy";
+pub const MIGRATE_BOT_OFFLINE_HOST: &str = "migrate_bot_offline_host";
+
+/// `MigrateBot` request parameters (routed via `targetDeviceId` to the
+/// destination host).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MigrateBotRequest {
+    pub bot_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force_offline: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<BotScope>,
+}
+
+/// `MigrateBot` reply returned by the destination host once the workspace
+/// transfer commits atomically.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrateBotReply {
+    pub bot: Bot,
+    pub previous_host_device_id: String,
+    pub previous_chat_id: String,
+    pub new_chat_id: String,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// A trimmed, non-empty name of at most [`BOT_NAME_MAX_CHARS`] characters.
@@ -687,5 +731,107 @@ mod tests {
         assert!(validate_name("  ").is_err());
         assert!(validate_name("Billing bot").is_ok());
         assert!(validate_name(&"x".repeat(BOT_NAME_MAX_CHARS + 1)).is_err());
+    }
+
+    #[test]
+    fn migrate_bot_wire_shapes_round_trip() {
+        let minimal: MigrateBotRequest =
+            serde_json::from_value(serde_json::json!({"botId": "b1"})).unwrap();
+        assert_eq!(minimal.bot_id, "b1");
+        assert!(!minimal.force_offline);
+        assert_eq!(minimal.scope, None);
+        assert_eq!(
+            serde_json::to_value(&minimal).unwrap(),
+            serde_json::json!({"botId": "b1"})
+        );
+
+        let full = MigrateBotRequest {
+            bot_id: "b1".into(),
+            force_offline: true,
+            scope: Some(BotScope {
+                projects: ProjectGrant::All,
+                ..Default::default()
+            }),
+        };
+        let encoded = serde_json::to_value(&full).unwrap();
+        assert_eq!(encoded["botId"], "b1");
+        assert_eq!(encoded["forceOffline"], true);
+        assert_eq!(
+            encoded["scope"]["projects"],
+            serde_json::json!({"mode": "all"})
+        );
+        assert_eq!(
+            serde_json::from_value::<MigrateBotRequest>(encoded).unwrap(),
+            full
+        );
+        // Unknown fields are rejected on the request.
+        assert!(
+            serde_json::from_value::<MigrateBotRequest>(
+                serde_json::json!({"botId": "b1", "extra": 1})
+            )
+            .is_err()
+        );
+
+        let bot = Bot {
+            id: "b1".into(),
+            name: "Ops".into(),
+            icon: None,
+            color: None,
+            host_device_id: "dev-dest".into(),
+            chat_id: "c2".into(),
+            instructions: None,
+            scope: BotScope::default(),
+            capabilities: crate::BotCapabilities::default(),
+            paused: false,
+            created_at: DateTime::<Utc>::UNIX_EPOCH,
+            plans: crate::PlanSettings::default(),
+            session_choice: crate::SessionChoice::default(),
+            topics: crate::TopicSettings::default(),
+            bot_room_id: Some("room-1".into()),
+            migrated_at: Some(1_764_270_000_000),
+        };
+        let reply = MigrateBotReply {
+            bot: bot.clone(),
+            previous_host_device_id: "dev-src".into(),
+            previous_chat_id: "c1".into(),
+            new_chat_id: "c2".into(),
+            warnings: Vec::new(),
+        };
+        let encoded = serde_json::to_value(&reply).unwrap();
+        assert_eq!(encoded["previousHostDeviceId"], "dev-src");
+        assert_eq!(encoded["previousChatId"], "c1");
+        assert_eq!(encoded["newChatId"], "c2");
+        assert_eq!(encoded["warnings"], serde_json::json!([]));
+        assert_eq!(encoded["bot"]["botRoomId"], "room-1");
+        assert_eq!(encoded["bot"]["migratedAt"], 1_764_270_000_000i64);
+        assert_eq!(
+            serde_json::from_value::<MigrateBotReply>(encoded).unwrap(),
+            reply
+        );
+    }
+
+    #[test]
+    fn host_transfer_enums_serialize_as_camel_case() {
+        assert_eq!(
+            serde_json::to_value(crate::SegmentReason::HostTransfer).unwrap(),
+            serde_json::json!("hostTransfer")
+        );
+        assert_eq!(
+            serde_json::from_value::<crate::SegmentReason>(serde_json::json!("hostTransfer"))
+                .unwrap(),
+            crate::SegmentReason::HostTransfer
+        );
+        assert_eq!(
+            serde_json::to_value(crate::ActivityKind::HostMoved).unwrap(),
+            serde_json::json!("hostMoved")
+        );
+        assert_eq!(
+            serde_json::from_value::<crate::ActivityKind>(serde_json::json!("hostMoved")).unwrap(),
+            crate::ActivityKind::HostMoved
+        );
+        assert_eq!(
+            crate::ActivityKind::HostMoved.group(),
+            crate::ActivityGroup::Plans
+        );
     }
 }

@@ -50,7 +50,7 @@ pub(crate) fn turn_block_head() -> &'static str {
 /// A topic's digest file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct DigestFile {
+pub(in crate::bots) struct DigestFile {
     pub chat_id: String,
     /// The frozen block; empty when there was nothing to say.
     pub frozen: String,
@@ -98,7 +98,7 @@ impl Bots {
 
     /// Build and keep `chat_id`'s digest as its topic opens (`prev`: the
     /// topic before it, closing now).
-    pub(super) fn write_digest(
+    pub(in crate::bots) fn write_digest(
         &self,
         bot: &Bot,
         chat_id: &str,
@@ -795,6 +795,8 @@ mod tests {
             plans: Default::default(),
             session_choice: Default::default(),
             topics: Default::default(),
+            bot_room_id: None,
+            migrated_at: None,
         };
         let work = |id: &str, state: WorkState, ended: Option<i64>| p::BotWork {
             id: id.into(),
