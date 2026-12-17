@@ -571,6 +571,108 @@ async fn a_peer_question_picked_on_antigravity_runs_on_pi() {
     assert_ne!(chat.runtime.as_deref(), Some("antigravity"));
 }
 
+/// §Q8 on peer threads that already have history (on Pi or Claude Code): a
+/// later Antigravity pick must never stamp `runtime = "antigravity"` or run on
+/// Antigravity; a Claude Code peer thread hands off cleanly to Pi's default
+/// model instead of feeding Claude's session id to Pi.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_existing_peer_thread_never_hands_off_to_antigravity() {
+    let rig = rig();
+
+    // Existing peer thread on Pi.
+    rig.create_chat("c-peer-pi", "pi", "openai/gpt-6").await;
+    let mut row = rig.chat("c-peer-pi");
+    row.bot = Some(cypher_proto::BotChat::new(
+        "bot-1",
+        cypher_proto::BotOrigin::Peer,
+    ));
+    rig.core.workspace.import_chat_row(&row).unwrap();
+    rig.send(
+        "c-peer-pi",
+        "m-1",
+        RunRequest {
+            harness: Some(HarnessId::Pi),
+            model: Some("openai/gpt-6".into()),
+            ..run_request("m-1")
+        },
+    );
+    assert_eq!(rig.nth_run(0).await.0, HarnessId::Pi);
+    rig.ran_once("c-peer-pi").await;
+    support::wait_for_within(
+        || {
+            support::complete_assistant_count(&rig.core, "c-peer-pi") == 1
+                && support::status(&rig.core, "c-peer-pi")
+                    != Some(cypher_proto::SessionStatus::Working)
+        },
+        "Pi peer turn 1 settled",
+        Duration::from_secs(20),
+    )
+    .await;
+
+    rig.set_config("c-peer-pi", "antigravity", "gemini-4-hydrogen")
+        .await;
+    rig.send("c-peer-pi", "m-2", agy_send("m-2"));
+    let (harness, request) = rig.nth_run(1).await;
+    assert_eq!(harness, HarnessId::Pi);
+    assert_eq!(request.model, None);
+    assert_ne!(
+        rig.chat("c-peer-pi").runtime.as_deref(),
+        Some("antigravity")
+    );
+
+    // Existing peer thread on Claude Code.
+    rig.create_chat("c-peer-cc", "claude-code", "claude-opus-5-5")
+        .await;
+    let mut cc_row = rig.chat("c-peer-cc");
+    cc_row.bot = Some(cypher_proto::BotChat::new(
+        "bot-1",
+        cypher_proto::BotOrigin::Peer,
+    ));
+    rig.core.workspace.import_chat_row(&cc_row).unwrap();
+    rig.send(
+        "c-peer-cc",
+        "m-1",
+        RunRequest {
+            harness: Some(HarnessId::ClaudeCode),
+            model: Some("claude-opus-5-5".into()),
+            ..run_request("m-1")
+        },
+    );
+    assert_eq!(rig.nth_run(2).await.0, HarnessId::ClaudeCode);
+    rig.ran_once("c-peer-cc").await;
+    support::wait_for_within(
+        || {
+            support::complete_assistant_count(&rig.core, "c-peer-cc") == 1
+                && support::status(&rig.core, "c-peer-cc")
+                    != Some(cypher_proto::SessionStatus::Working)
+        },
+        "Claude peer turn 1 settled",
+        Duration::from_secs(20),
+    )
+    .await;
+    assert_eq!(
+        rig.chat("c-peer-cc").runtime.as_deref(),
+        Some(cypher_proto::CLAUDE_SDK_RUNTIME)
+    );
+
+    rig.set_config("c-peer-cc", "antigravity", "gemini-4-hydrogen")
+        .await;
+    rig.send("c-peer-cc", "m-2", agy_send("m-2"));
+    let (harness, request) = rig.nth_run(3).await;
+    assert_eq!(harness, HarnessId::Pi);
+    assert_eq!(request.model, None);
+    assert_eq!(request.resume, None, "must not resume Claude session on Pi");
+    assert_eq!(rig.chat("c-peer-cc").runtime.as_deref(), Some("pi"));
+    assert!(
+        rig.runs
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(id, _)| *id != HarnessId::Antigravity),
+        "Antigravity never runs for peer threads"
+    );
+}
+
 /// agy-fixes-3 (§6.4): a child whose call and profile name no model runs
 /// where its parent's conversation lives: an Antigravity parent's child is
 /// an Antigravity chat on the parent's agy model (it ran on Pi with Pi's

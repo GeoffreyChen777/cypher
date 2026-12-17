@@ -13,8 +13,9 @@ use cypher_doc::MessageRole;
 use cypher_engine::EngineCore;
 use cypher_engine::HarnessRegistry;
 use cypher_proto::{
-    ActivityKind, Bot, BotConnection, BotExchange, BotOrigin, BotScope, BotThread,
-    ExchangeDirection, ExchangeState, HarnessId, ProjectGrant, RunRequest,
+    ActivityKind, Bot, BotConnection, BotExchange, BotOrigin, BotScope, BotThread, ChatConfig,
+    ExchangeDirection, ExchangeState, HarnessId, ProjectGrant, ReasoningLevel, RunRequest,
+    SWITCH_RUNTIME_OPTION, SandboxLevel, SessionStatus,
 };
 
 use bot_edge::FakeHub;
@@ -1074,4 +1075,794 @@ async fn an_engine_start_pulls_every_room() {
     alice.core.bots.set_pull_cadence(POLL, SAFETY);
     wait_for(|| has_incoming(&alice, "ex-while-down"), "the start's pull").await;
     support::wait_eq("the ask acknowledged", || hub.pending_asks(&room), 0).await;
+}
+
+// ── peer threads follow the workspace main agent's model choice ──────────────
+
+type MultiRuns = Arc<Mutex<Vec<(HarnessId, RunRequest, Option<cypher_harness::BotRunEnv>)>>>;
+
+struct MultiSide {
+    core: EngineCore,
+    bot: Bot,
+    runs: MultiRuns,
+    _dir: tempfile::TempDir,
+}
+
+fn multi_harness(id: HarnessId, runs: MultiRuns) -> Arc<dyn cypher_harness::Harness> {
+    Arc::new(support::TestHarness::new(
+        id,
+        "BotMulti",
+        move |request, controls| {
+            if !request.prompt.contains("concise 3-5 word title") {
+                runs.lock().unwrap().push((
+                    id,
+                    request.clone(),
+                    controls.host.profile.bot().cloned(),
+                ));
+            }
+            let is_peer = controls
+                .host
+                .profile
+                .bot()
+                .is_some_and(|b| b.origin == BotOrigin::Peer);
+            let text = if is_peer { PEER_REPLY } else { "Noted." };
+            support::reply(id, &request, &format!("sess-{id:?}"), text)
+        },
+    ))
+}
+
+async fn multi_side(hub: &Arc<FakeHub>, user: &str, owner: &str, bot_name: &str) -> MultiSide {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let device = format!("dev-{user}");
+    std::fs::write(data.join("device-id"), &device).unwrap();
+    let runs = MultiRuns::default();
+    let registry = HarnessRegistry::new();
+    for id in [HarnessId::Pi, HarnessId::ClaudeCode, HarnessId::Antigravity] {
+        registry.register(multi_harness(id, runs.clone()));
+    }
+    let core = support::test_engine(|| {
+        EngineCore::assemble(&data, Arc::new(registry), HarnessId::Pi, None)
+    });
+    let owner_name = owner.to_string();
+    core.bots.set_owner(Arc::new(move || {
+        Some(cypher_engine::bots::Owner {
+            name: owner_name.clone(),
+            avatar_url: None,
+        })
+    }));
+    core.bots.attach_network(hub.client(user));
+    hub.register_device(&device, user, core.bots.clone());
+    let bot: Bot = serde_json::from_value(
+        call(
+            &core,
+            cypher_rpc::methods::CREATE_BOT,
+            serde_json::json!({
+                "targetDeviceId": core.device_id,
+                "name": bot_name,
+                "scope": BotScope { projects: ProjectGrant::All, ..Default::default() },
+            }),
+        )
+        .await,
+    )
+    .unwrap();
+    MultiSide {
+        core,
+        bot,
+        runs,
+        _dir: dir,
+    }
+}
+
+async fn multi_pair() -> (Arc<FakeHub>, MultiSide, MultiSide, String) {
+    let hub = FakeHub::new();
+    let alice = multi_side(&hub, "alice", "Alice", "Billing bot").await;
+    let bob = multi_side(&hub, "bob", "Bob", "Release bot").await;
+    let invite = call(
+        &alice.core,
+        cypher_rpc::methods::CREATE_BOT_INVITE,
+        serde_json::json!({ "targetDeviceId": alice.core.device_id, "botId": alice.bot.id }),
+    )
+    .await;
+    let code = invite["code"].as_str().expect("code").to_string();
+    let connection: BotConnection = serde_json::from_value(
+        call(
+            &bob.core,
+            cypher_rpc::methods::REDEEM_BOT_INVITE,
+            serde_json::json!({
+                "targetDeviceId": bob.core.device_id,
+                "botId": bob.bot.id,
+                "code": code,
+            }),
+        )
+        .await,
+    )
+    .unwrap();
+    wait_for(
+        || {
+            alice
+                .core
+                .workspace
+                .read_bot_records()
+                .connections
+                .iter()
+                .any(|c| c.bot_id == alice.bot.id && c.id == connection.id)
+        },
+        "Alice learns of the connection",
+    )
+    .await;
+    (hub, alice, bob, connection.id)
+}
+
+fn multi_peer_runs(side: &MultiSide) -> Vec<(HarnessId, RunRequest)> {
+    side.runs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, _, env)| env.as_ref().is_some_and(|b| b.origin == BotOrigin::Peer))
+        .map(|(id, req, _)| (*id, req.clone()))
+        .collect()
+}
+
+fn peer_thread_id(side: &MultiSide, connection_id: &str) -> String {
+    side.core
+        .workspace
+        .read_bot_records()
+        .connections
+        .into_iter()
+        .find(|c| c.id == connection_id)
+        .and_then(|c| c.thread_chat_id)
+        .expect("peer thread recorded")
+}
+
+async fn set_chat_config(side: &MultiSide, chat_id: &str, config: &ChatConfig) {
+    mutate(
+        &side.core,
+        serde_json::json!({
+            "op": "setChatConfig",
+            "chatId": chat_id,
+            "config": config,
+        }),
+    )
+    .await;
+}
+
+async fn ask_billing(bob: &MultiSide, question: &str) {
+    let answer = tool(
+        &bob.core,
+        &bob.bot.chat_id,
+        "ask_bot",
+        serde_json::json!({ "bot": "Billing bot", "question": question, "wait_s": 30 }),
+    )
+    .await;
+    assert!(
+        answer.contains("Billing is green: invoices v2 shipped."),
+        "{answer}"
+    );
+}
+
+async fn settle_thread(side: &MultiSide, thread_id: &str) {
+    wait_for(
+        || {
+            let chat = side.core.workspace.chat(thread_id).unwrap();
+            let idle = support::status(&side.core, thread_id)
+                .is_none_or(|status| status != SessionStatus::Working);
+            chat.is_some_and(|c| c.harness_session_id.is_some()) && idle
+        },
+        "peer thread settles with a session id",
+    )
+    .await;
+}
+
+fn fast_options(on: bool) -> serde_json::Map<String, serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    map.insert("fast".into(), serde_json::Value::Bool(on));
+    map
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_thread_follows_main_model_reasoning_options_and_enforces_readonly() {
+    let (_hub, alice, bob, connection_id) = multi_pair().await;
+
+    // Initial main config: Pi + gpt-5 + Low + fast=false + WorkspaceWrite.
+    set_chat_config(
+        &alice,
+        &alice.bot.chat_id,
+        &ChatConfig {
+            harness: HarnessId::Pi,
+            model: Some("openai/gpt-5".into()),
+            reasoning: Some(ReasoningLevel::Low),
+            model_options: fast_options(false),
+            sandbox: SandboxLevel::WorkspaceWrite,
+        },
+    )
+    .await;
+
+    ask_billing(&bob, "Question 1").await;
+    let thread_id = peer_thread_id(&alice, &connection_id);
+    settle_thread(&alice, &thread_id).await;
+
+    let runs = multi_peer_runs(&alice);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].0, HarnessId::Pi);
+    assert_eq!(runs[0].1.model.as_deref(), Some("openai/gpt-5"));
+    assert_eq!(runs[0].1.reasoning, Some(ReasoningLevel::Low));
+    assert_eq!(runs[0].1.model_options, fast_options(false));
+    assert_eq!(runs[0].1.sandbox, SandboxLevel::ReadOnly);
+    let cfg1 = alice
+        .core
+        .workspace
+        .chat(&thread_id)
+        .unwrap()
+        .unwrap()
+        .config
+        .unwrap();
+    assert_eq!(cfg1.model.as_deref(), Some("openai/gpt-5"));
+    assert_eq!(cfg1.reasoning, Some(ReasoningLevel::Low));
+    assert_eq!(cfg1.model_options, fast_options(false));
+    assert_eq!(cfg1.sandbox, SandboxLevel::ReadOnly);
+
+    // Update main chat: new model, XHigh reasoning, Fast mode ON, WorkspaceWrite.
+    set_chat_config(
+        &alice,
+        &alice.bot.chat_id,
+        &ChatConfig {
+            harness: HarnessId::Pi,
+            model: Some("openai/gpt-6".into()),
+            reasoning: Some(ReasoningLevel::XHigh),
+            model_options: fast_options(true),
+            sandbox: SandboxLevel::WorkspaceWrite,
+        },
+    )
+    .await;
+
+    ask_billing(&bob, "Question 2").await;
+    assert_eq!(
+        peer_thread_id(&alice, &connection_id),
+        thread_id,
+        "reuses existing peer thread"
+    );
+    settle_thread(&alice, &thread_id).await;
+
+    let runs = multi_peer_runs(&alice);
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[1].0, HarnessId::Pi);
+    assert_eq!(runs[1].1.model.as_deref(), Some("openai/gpt-6"));
+    assert_eq!(runs[1].1.reasoning, Some(ReasoningLevel::XHigh));
+    assert_eq!(runs[1].1.model_options, fast_options(true));
+    assert_eq!(runs[1].1.sandbox, SandboxLevel::ReadOnly);
+    let cfg2 = alice
+        .core
+        .workspace
+        .chat(&thread_id)
+        .unwrap()
+        .unwrap()
+        .config
+        .unwrap();
+    assert_eq!(cfg2.model.as_deref(), Some("openai/gpt-6"));
+    assert_eq!(cfg2.reasoning, Some(ReasoningLevel::XHigh));
+    assert_eq!(cfg2.model_options, fast_options(true));
+    assert_eq!(cfg2.sandbox, SandboxLevel::ReadOnly);
+
+    // Update main chat again: different model, reasoning cleared, Fast mode cleared, DangerFullAccess.
+    set_chat_config(
+        &alice,
+        &alice.bot.chat_id,
+        &ChatConfig {
+            harness: HarnessId::Pi,
+            model: Some("anthropic/claude-sonnet-5".into()),
+            reasoning: None,
+            model_options: Default::default(),
+            sandbox: SandboxLevel::DangerFullAccess,
+        },
+    )
+    .await;
+
+    ask_billing(&bob, "Question 3").await;
+    settle_thread(&alice, &thread_id).await;
+
+    let runs = multi_peer_runs(&alice);
+    assert_eq!(runs.len(), 3);
+    assert_eq!(runs[2].0, HarnessId::Pi);
+    assert_eq!(
+        runs[2].1.model.as_deref(),
+        Some("anthropic/claude-sonnet-5")
+    );
+    assert_eq!(runs[2].1.reasoning, None);
+    assert!(runs[2].1.model_options.is_empty());
+    assert_eq!(runs[2].1.sandbox, SandboxLevel::ReadOnly);
+    let cfg3 = alice
+        .core
+        .workspace
+        .chat(&thread_id)
+        .unwrap()
+        .unwrap()
+        .config
+        .unwrap();
+    assert_eq!(cfg3.model.as_deref(), Some("anthropic/claude-sonnet-5"));
+    assert_eq!(cfg3.reasoning, None);
+    assert!(cfg3.model_options.is_empty());
+    assert_eq!(cfg3.sandbox, SandboxLevel::ReadOnly);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_thread_follows_cross_runtime_switches_and_respects_antigravity_rules() {
+    let (_hub, alice, bob, connection_id) = multi_pair().await;
+
+    // 1. Start on Pi.
+    set_chat_config(
+        &alice,
+        &alice.bot.chat_id,
+        &ChatConfig {
+            harness: HarnessId::Pi,
+            model: Some("openai/gpt-5".into()),
+            reasoning: Some(ReasoningLevel::Low),
+            model_options: Default::default(),
+            sandbox: SandboxLevel::WorkspaceWrite,
+        },
+    )
+    .await;
+    ask_billing(&bob, "Step 1: Pi").await;
+    let thread_id = peer_thread_id(&alice, &connection_id);
+    settle_thread(&alice, &thread_id).await;
+    let runs = multi_peer_runs(&alice);
+    assert_eq!(runs[0].0, HarnessId::Pi);
+    assert_eq!(runs[0].1.model.as_deref(), Some("openai/gpt-5"));
+
+    // 2. Pi -> ClaudeCode: hands off cleanly with new model/reasoning/options and ReadOnly.
+    set_chat_config(
+        &alice,
+        &alice.bot.chat_id,
+        &ChatConfig {
+            harness: HarnessId::ClaudeCode,
+            model: Some("claude-opus-5-5".into()),
+            reasoning: Some(ReasoningLevel::High),
+            model_options: fast_options(true),
+            sandbox: SandboxLevel::DangerFullAccess,
+        },
+    )
+    .await;
+    ask_billing(&bob, "Step 2: ClaudeCode").await;
+    settle_thread(&alice, &thread_id).await;
+    let runs = multi_peer_runs(&alice);
+    assert_eq!(runs[1].0, HarnessId::ClaudeCode);
+    assert_eq!(runs[1].1.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(runs[1].1.reasoning, Some(ReasoningLevel::High));
+    assert_eq!(runs[1].1.model_options, fast_options(true));
+    assert_eq!(runs[1].1.sandbox, SandboxLevel::ReadOnly);
+    let chat = alice.core.workspace.chat(&thread_id).unwrap().unwrap();
+    assert_eq!(
+        chat.runtime.as_deref(),
+        Some(cypher_proto::CLAUDE_SDK_RUNTIME)
+    );
+    let cfg = chat.config.unwrap();
+    assert_eq!(cfg.harness, HarnessId::ClaudeCode);
+    assert_eq!(cfg.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(cfg.sandbox, SandboxLevel::ReadOnly);
+    assert!(!cfg.model_options.contains_key(SWITCH_RUNTIME_OPTION));
+
+    // 3. ClaudeCode -> Pi (concrete model).
+    set_chat_config(
+        &alice,
+        &alice.bot.chat_id,
+        &ChatConfig {
+            harness: HarnessId::Pi,
+            model: Some("openai/gpt-6".into()),
+            reasoning: Some(ReasoningLevel::Medium),
+            model_options: Default::default(),
+            sandbox: SandboxLevel::WorkspaceWrite,
+        },
+    )
+    .await;
+    ask_billing(&bob, "Step 3: back to Pi").await;
+    settle_thread(&alice, &thread_id).await;
+    let runs = multi_peer_runs(&alice);
+    assert_eq!(runs[2].0, HarnessId::Pi);
+    assert_eq!(runs[2].1.model.as_deref(), Some("openai/gpt-6"));
+    assert_eq!(runs[2].1.reasoning, Some(ReasoningLevel::Medium));
+    assert!(runs[2].1.model_options.is_empty());
+    assert_eq!(runs[2].1.sandbox, SandboxLevel::ReadOnly);
+    let chat = alice.core.workspace.chat(&thread_id).unwrap().unwrap();
+    assert_eq!(chat.runtime.as_deref(), Some("pi"));
+    assert_eq!(chat.config.unwrap().harness, HarnessId::Pi);
+
+    // 4. Pi -> Antigravity: config follows main, §Q8 routes peer execution to Pi default model
+    //    and never marks the peer thread as `runtime = "antigravity"`.
+    set_chat_config(
+        &alice,
+        &alice.bot.chat_id,
+        &ChatConfig {
+            harness: HarnessId::Antigravity,
+            model: Some("gemini-4-hydrogen".into()),
+            reasoning: Some(ReasoningLevel::High),
+            model_options: Default::default(),
+            sandbox: SandboxLevel::WorkspaceWrite,
+        },
+    )
+    .await;
+    ask_billing(&bob, "Step 4: main on Antigravity").await;
+    settle_thread(&alice, &thread_id).await;
+    let runs = multi_peer_runs(&alice);
+    assert_eq!(runs[3].0, HarnessId::Pi);
+    assert_eq!(runs[3].1.model, None);
+    assert_eq!(runs[3].1.sandbox, SandboxLevel::ReadOnly);
+    let chat = alice.core.workspace.chat(&thread_id).unwrap().unwrap();
+    assert_ne!(chat.runtime.as_deref(), Some("antigravity"));
+    let cfg = chat.config.unwrap();
+    assert_eq!(cfg.harness, HarnessId::Antigravity);
+    assert_eq!(cfg.model.as_deref(), Some("gemini-4-hydrogen"));
+    assert_eq!(cfg.sandbox, SandboxLevel::ReadOnly);
+
+    // 5. ClaudeCode -> Pi with default/unset model (`model: None`).
+    set_chat_config(
+        &alice,
+        &alice.bot.chat_id,
+        &ChatConfig {
+            harness: HarnessId::ClaudeCode,
+            model: Some("claude-sonnet-5".into()),
+            reasoning: None,
+            model_options: Default::default(),
+            sandbox: SandboxLevel::WorkspaceWrite,
+        },
+    )
+    .await;
+    ask_billing(&bob, "Step 5a: ClaudeCode before default Pi").await;
+    settle_thread(&alice, &thread_id).await;
+    assert_eq!(multi_peer_runs(&alice)[4].0, HarnessId::ClaudeCode);
+    set_chat_config(
+        &alice,
+        &alice.bot.chat_id,
+        &ChatConfig {
+            harness: HarnessId::Pi,
+            model: None,
+            reasoning: None,
+            model_options: Default::default(),
+            sandbox: SandboxLevel::WorkspaceWrite,
+        },
+    )
+    .await;
+    ask_billing(&bob, "Step 5b: default Pi").await;
+    settle_thread(&alice, &thread_id).await;
+    let runs = multi_peer_runs(&alice);
+    assert_eq!(runs[5].0, HarnessId::Pi);
+    assert_eq!(runs[5].1.model, None);
+    assert!(!runs[5].1.model_options.contains_key(SWITCH_RUNTIME_OPTION));
+    let chat = alice.core.workspace.chat(&thread_id).unwrap().unwrap();
+    assert_eq!(chat.runtime.as_deref(), Some("pi"));
+    assert!(
+        !chat
+            .config
+            .unwrap()
+            .model_options
+            .contains_key(SWITCH_RUNTIME_OPTION)
+    );
+
+    // 6. Pre-existing Antigravity-marked peer thread -> Pi:
+    //    `SWITCH_RUNTIME_OPTION = true` moves it cleanly off Antigravity without
+    //    persisting `SWITCH_RUNTIME_OPTION` in `Chat.config.model_options`.
+    alice
+        .core
+        .workspace
+        .set_chat_runtime(&thread_id, "antigravity")
+        .unwrap();
+    alice
+        .core
+        .workspace
+        .set_chat_harness_session(&thread_id, "sess-agy", "/tmp");
+    set_chat_config(
+        &alice,
+        &thread_id,
+        &ChatConfig {
+            harness: HarnessId::Antigravity,
+            model: Some("gemini-4-hydrogen".into()),
+            reasoning: Some(ReasoningLevel::High),
+            model_options: Default::default(),
+            sandbox: SandboxLevel::ReadOnly,
+        },
+    )
+    .await;
+    set_chat_config(
+        &alice,
+        &alice.bot.chat_id,
+        &ChatConfig {
+            harness: HarnessId::Pi,
+            model: Some("openai/gpt-6".into()),
+            reasoning: Some(ReasoningLevel::High),
+            model_options: fast_options(true),
+            sandbox: SandboxLevel::WorkspaceWrite,
+        },
+    )
+    .await;
+    ask_billing(&bob, "Step 6: off Antigravity to Pi").await;
+    settle_thread(&alice, &thread_id).await;
+    let runs = multi_peer_runs(&alice);
+    assert_eq!(runs[6].0, HarnessId::Pi);
+    assert_eq!(runs[6].1.model.as_deref(), Some("openai/gpt-6"));
+    assert_eq!(runs[6].1.reasoning, Some(ReasoningLevel::High));
+    assert_eq!(runs[6].1.model_options, fast_options(true));
+    assert!(!runs[6].1.model_options.contains_key(SWITCH_RUNTIME_OPTION));
+    assert_eq!(runs[6].1.sandbox, SandboxLevel::ReadOnly);
+    let chat = alice.core.workspace.chat(&thread_id).unwrap().unwrap();
+    assert_eq!(chat.runtime.as_deref(), Some("pi"));
+    let cfg = chat.config.unwrap();
+    assert_eq!(cfg.harness, HarnessId::Pi);
+    assert_eq!(cfg.model.as_deref(), Some("openai/gpt-6"));
+    assert_eq!(cfg.model_options, fast_options(true));
+    assert!(!cfg.model_options.contains_key(SWITCH_RUNTIME_OPTION));
+
+    // 7. Pre-existing Antigravity-marked peer thread -> ClaudeCode:
+    alice
+        .core
+        .workspace
+        .set_chat_runtime(&thread_id, "antigravity")
+        .unwrap();
+    alice
+        .core
+        .workspace
+        .set_chat_harness_session(&thread_id, "sess-agy", "/tmp");
+    set_chat_config(
+        &alice,
+        &thread_id,
+        &ChatConfig {
+            harness: HarnessId::Antigravity,
+            model: Some("gemini-4-hydrogen".into()),
+            reasoning: None,
+            model_options: Default::default(),
+            sandbox: SandboxLevel::ReadOnly,
+        },
+    )
+    .await;
+    set_chat_config(
+        &alice,
+        &alice.bot.chat_id,
+        &ChatConfig {
+            harness: HarnessId::ClaudeCode,
+            model: Some("claude-opus-5-5".into()),
+            reasoning: Some(ReasoningLevel::XHigh),
+            model_options: fast_options(true),
+            sandbox: SandboxLevel::DangerFullAccess,
+        },
+    )
+    .await;
+    ask_billing(&bob, "Step 7: off Antigravity to ClaudeCode").await;
+    settle_thread(&alice, &thread_id).await;
+    let runs = multi_peer_runs(&alice);
+    assert_eq!(runs[7].0, HarnessId::ClaudeCode);
+    assert_eq!(runs[7].1.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(runs[7].1.reasoning, Some(ReasoningLevel::XHigh));
+    assert_eq!(runs[7].1.model_options, fast_options(true));
+    assert!(!runs[7].1.model_options.contains_key(SWITCH_RUNTIME_OPTION));
+    assert_eq!(runs[7].1.sandbox, SandboxLevel::ReadOnly);
+    let chat = alice.core.workspace.chat(&thread_id).unwrap().unwrap();
+    assert_eq!(
+        chat.runtime.as_deref(),
+        Some(cypher_proto::CLAUDE_SDK_RUNTIME)
+    );
+    let cfg = chat.config.unwrap();
+    assert_eq!(cfg.harness, HarnessId::ClaudeCode);
+    assert_eq!(cfg.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(cfg.sandbox, SandboxLevel::ReadOnly);
+    assert!(!cfg.model_options.contains_key(SWITCH_RUNTIME_OPTION));
+
+    // §Q8 invariant across the whole run: Antigravity never executed a peer question.
+    assert!(
+        runs.iter().all(|(id, _)| *id != HarnessId::Antigravity),
+        "Antigravity must never execute peer questions: {runs:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_thread_follows_the_new_topic_after_rollover() {
+    let (_hub, alice, bob, connection_id) = multi_pair().await;
+    let old_topic = alice.bot.chat_id.clone();
+
+    set_chat_config(
+        &alice,
+        &old_topic,
+        &ChatConfig {
+            harness: HarnessId::Pi,
+            model: Some("openai/gpt-5".into()),
+            reasoning: Some(ReasoningLevel::Low),
+            model_options: Default::default(),
+            sandbox: SandboxLevel::WorkspaceWrite,
+        },
+    )
+    .await;
+    ask_billing(&bob, "Before topic rollover").await;
+    let thread_id = peer_thread_id(&alice, &connection_id);
+    settle_thread(&alice, &thread_id).await;
+    let runs = multi_peer_runs(&alice);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].1.model.as_deref(), Some("openai/gpt-5"));
+    assert_eq!(runs[0].1.reasoning, Some(ReasoningLevel::Low));
+
+    // Say something in the main chat and roll over to a new topic with `/topic`.
+    alice
+        .core
+        .doc_host
+        .queue_command(
+            &old_topic,
+            cypher_doc::SessionCommandPayload::Run {
+                request: RunRequest {
+                    harness: Some(HarnessId::Pi),
+                    model: Some("openai/gpt-5".into()),
+                    ..support::run_request("hello topic 1")
+                },
+                message_id: "m-topic-seed".into(),
+                agent_prompt: None,
+            },
+        )
+        .unwrap();
+    wait_for(
+        || {
+            support::complete_assistant_count(&alice.core, &old_topic) >= 1
+                && support::status(&alice.core, &old_topic) != Some(SessionStatus::Working)
+        },
+        "first topic turn settles",
+    )
+    .await;
+    alice
+        .core
+        .doc_host
+        .queue_command(
+            &old_topic,
+            cypher_doc::SessionCommandPayload::Run {
+                request: support::run_request("/topic"),
+                message_id: "m-topic-roll".into(),
+                agent_prompt: None,
+            },
+        )
+        .unwrap();
+    wait_for(
+        || {
+            alice
+                .core
+                .workspace
+                .bot(&alice.bot.id)
+                .unwrap()
+                .is_some_and(|b| b.chat_id != old_topic)
+        },
+        "workspace rolls over to a new topic",
+    )
+    .await;
+    let new_topic = alice
+        .core
+        .workspace
+        .bot(&alice.bot.id)
+        .unwrap()
+        .unwrap()
+        .chat_id;
+    assert_ne!(new_topic, old_topic);
+
+    // Change the model on the NEW topic while leaving the closed topic untouched.
+    set_chat_config(
+        &alice,
+        &new_topic,
+        &ChatConfig {
+            harness: HarnessId::Pi,
+            model: Some("openai/gpt-6".into()),
+            reasoning: Some(ReasoningLevel::XHigh),
+            model_options: fast_options(true),
+            sandbox: SandboxLevel::WorkspaceWrite,
+        },
+    )
+    .await;
+    assert_eq!(
+        alice
+            .core
+            .workspace
+            .chat(&old_topic)
+            .unwrap()
+            .unwrap()
+            .config
+            .unwrap()
+            .model
+            .as_deref(),
+        Some("openai/gpt-5")
+    );
+
+    ask_billing(&bob, "After topic rollover").await;
+    settle_thread(&alice, &thread_id).await;
+    let runs = multi_peer_runs(&alice);
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[1].0, HarnessId::Pi);
+    assert_eq!(runs[1].1.model.as_deref(), Some("openai/gpt-6"));
+    assert_eq!(runs[1].1.reasoning, Some(ReasoningLevel::XHigh));
+    assert_eq!(runs[1].1.model_options, fast_options(true));
+    assert_eq!(runs[1].1.sandbox, SandboxLevel::ReadOnly);
+    let cfg = alice
+        .core
+        .workspace
+        .chat(&thread_id)
+        .unwrap()
+        .unwrap()
+        .config
+        .unwrap();
+    assert_eq!(cfg.model.as_deref(), Some("openai/gpt-6"));
+    assert_eq!(cfg.reasoning, Some(ReasoningLevel::XHigh));
+    assert_eq!(cfg.model_options, fast_options(true));
+    assert_eq!(cfg.sandbox, SandboxLevel::ReadOnly);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_thread_falls_back_to_its_own_readonly_config_when_main_has_none() {
+    let (_hub, alice, bob, connection_id) = multi_pair().await;
+
+    set_chat_config(
+        &alice,
+        &alice.bot.chat_id,
+        &ChatConfig {
+            harness: HarnessId::Pi,
+            model: Some("openai/gpt-5".into()),
+            reasoning: Some(ReasoningLevel::Medium),
+            model_options: fast_options(true),
+            sandbox: SandboxLevel::WorkspaceWrite,
+        },
+    )
+    .await;
+    ask_billing(&bob, "Before main config cleared").await;
+    let thread_id = peer_thread_id(&alice, &connection_id);
+    settle_thread(&alice, &thread_id).await;
+
+    // Clear `main.config` to `None`, and widen the peer thread's persisted
+    // sandbox + add a stray SWITCH_RUNTIME_OPTION to verify fallback still
+    // enforces ReadOnly and strips transient flags.
+    let mut main_chat = alice
+        .core
+        .workspace
+        .chat(&alice.bot.chat_id)
+        .unwrap()
+        .unwrap();
+    main_chat.config = None;
+    alice.core.workspace.import_chat_row(&main_chat).unwrap();
+    assert!(
+        alice
+            .core
+            .workspace
+            .chat(&alice.bot.chat_id)
+            .unwrap()
+            .unwrap()
+            .config
+            .is_none()
+    );
+
+    let mut widened_options = fast_options(true);
+    widened_options.insert(SWITCH_RUNTIME_OPTION.into(), serde_json::Value::Bool(true));
+    set_chat_config(
+        &alice,
+        &thread_id,
+        &ChatConfig {
+            harness: HarnessId::Pi,
+            model: Some("openai/gpt-5".into()),
+            reasoning: Some(ReasoningLevel::Medium),
+            model_options: widened_options,
+            sandbox: SandboxLevel::DangerFullAccess,
+        },
+    )
+    .await;
+
+    ask_billing(&bob, "With main config None").await;
+    settle_thread(&alice, &thread_id).await;
+
+    let runs = multi_peer_runs(&alice);
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[1].0, HarnessId::Pi);
+    assert_eq!(runs[1].1.model.as_deref(), Some("openai/gpt-5"));
+    assert_eq!(runs[1].1.reasoning, Some(ReasoningLevel::Medium));
+    assert_eq!(runs[1].1.model_options, fast_options(true));
+    assert_eq!(runs[1].1.sandbox, SandboxLevel::ReadOnly);
+    let cfg = alice
+        .core
+        .workspace
+        .chat(&thread_id)
+        .unwrap()
+        .unwrap()
+        .config
+        .unwrap();
+    assert_eq!(cfg.model.as_deref(), Some("openai/gpt-5"));
+    assert_eq!(cfg.reasoning, Some(ReasoningLevel::Medium));
+    assert_eq!(cfg.model_options, fast_options(true));
+    assert!(!cfg.model_options.contains_key(SWITCH_RUNTIME_OPTION));
+    assert_eq!(cfg.sandbox, SandboxLevel::ReadOnly);
 }
