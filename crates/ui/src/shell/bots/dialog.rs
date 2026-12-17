@@ -11,16 +11,16 @@ use super::*;
 use crate::kit::theme::MonoStyled as _;
 
 /// The form's inset, and the heights of the glass header and footer bands.
-const PAD: f32 = 18.0;
-const HEADER_H: f32 = 46.0;
-const FOOTER_H: f32 = 48.0;
+pub(super) const PAD: f32 = 18.0;
+pub(super) const HEADER_H: f32 = 46.0;
+pub(super) const FOOTER_H: f32 = 48.0;
 /// Backdrop blur under the glass bands.
-const GLASS_BLUR: f32 = 20.0;
+pub(super) const GLASS_BLUR: f32 = 20.0;
 /// The palette card's rounding (the Quick Chat palette's), which the glass
 /// bands follow.
-const CARD_RADIUS: f32 = 14.0;
-const CARD_W: f32 = 760.0;
-const RAIL_W: f32 = 228.0;
+pub(super) const CARD_RADIUS: f32 = 14.0;
+pub(super) const CARD_W: f32 = 760.0;
+pub(super) const RAIL_W: f32 = 228.0;
 
 /// Which projects the bot is granted (the dialog's three-way pick).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,13 +32,16 @@ enum Grant {
 
 pub(in crate::shell) struct BotDialog {
     /// `None` creates a bot; `Some` edits that bot.
-    bot_id: Option<String>,
-    name: Entity<TextInput>,
+    pub(super) bot_id: Option<String>,
+    pub(super) name: Entity<TextInput>,
     instructions: Entity<TextInput>,
-    icon: Option<String>,
-    color: Option<String>,
-    /// The host to create on; fixed (and only shown) when editing.
-    host: Option<String>,
+    pub(super) icon: Option<String>,
+    pub(super) color: Option<String>,
+    /// The host to create on, or the current host when editing.
+    pub(super) host: Option<String>,
+    /// Snapshot of the existing workspace's scope at dialog open, used to
+    /// detect whether scope edits should ride along on `MigrateBot`.
+    pub(super) initial_scope: BotScope,
     grant: Grant,
     selected: Vec<String>,
     /// Kept as they were: the dialog does not edit single-session overrides.
@@ -54,25 +57,28 @@ pub(in crate::shell) struct BotDialog {
     pub(super) choice: super::choice::ChoicePicker,
     /// When its chat starts a new topic (an existing workspace's only).
     topics: cypher_proto::TopicSettings,
-    error: Option<SharedString>,
-    busy: bool,
+    /// Active host-transfer sub-view while editing an existing workspace.
+    pub(in crate::shell) migrate: Option<super::migrate::MigrateFlow>,
+    pub(super) error: Option<SharedString>,
+    pub(in crate::shell) busy: bool,
     focus_pending: bool,
     _events: Vec<Subscription>,
 }
 
 /// One device the dialog offers as a host.
-struct BotHost {
-    id: String,
-    name: String,
-    laptop: bool,
-    local: bool,
-    online: bool,
+#[derive(Debug, Clone)]
+pub(super) struct BotHost {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) laptop: bool,
+    pub(super) local: bool,
+    pub(super) online: bool,
     /// Online, a desktop engine, and new enough (see [`can_host`]).
-    ok: bool,
+    pub(super) ok: bool,
 }
 
 impl BotDialog {
-    fn scope(&self) -> BotScope {
+    pub(super) fn scope(&self) -> BotScope {
         BotScope {
             projects: match self.grant {
                 Grant::None => ProjectGrant::None,
@@ -91,25 +97,12 @@ impl BotDialog {
 
 impl Shell {
     /// Devices that can host a bot, local first.
-    fn bot_hosts(&self, cx: &App) -> Vec<BotHost> {
+    pub(super) fn bot_hosts(&self, cx: &App) -> Vec<BotHost> {
         let now = Utc::now();
         let state = self.state.read(cx);
-        let local = state.local_device_id.clone();
-        let mut devices: Vec<BotHost> = state
-            .devices
-            .iter()
-            .filter(|d| !matches!(d.platform.as_str(), "ios" | "android"))
-            .map(|d| BotHost {
-                id: d.id.clone(),
-                name: d.name.clone(),
-                laptop: matches!(d.platform.as_str(), "macos" | "darwin"),
-                local: local.as_deref() == Some(d.id.as_str()),
-                online: state.device_online(&d.id, now),
-                ok: can_host(d, local.as_deref(), state.device_online(&d.id, now)),
-            })
-            .collect();
-        devices.sort_by_key(|h| (!h.local, h.name.to_lowercase()));
-        devices
+        super::migrate::build_bot_hosts(&state.devices, state.local_device_id.as_deref(), |id| {
+            state.device_online(id, now)
+        })
     }
 
     pub(in crate::shell) fn open_bot_dialog(
@@ -176,6 +169,7 @@ impl Shell {
                 .unwrap_or_default(),
             cx,
         );
+        let initial_scope = scope.clone();
         self.dialogs.bot = Some(BotDialog {
             bot_id,
             name,
@@ -189,6 +183,7 @@ impl Shell {
                 None => Some(fresh_color.to_string()),
             },
             host,
+            initial_scope,
             grant,
             selected,
             include_sessions: scope.include_sessions,
@@ -203,6 +198,7 @@ impl Shell {
             plans: existing.as_ref().map(|b| b.plans).unwrap_or_default(),
             topics: existing.as_ref().map(|b| b.topics).unwrap_or_default(),
             choice,
+            migrate: None,
             error: None,
             busy: false,
             focus_pending: true,
@@ -211,7 +207,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn close_bot_dialog(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_bot_dialog(&mut self, cx: &mut Context<Self>) {
         self.dialogs.bot = None;
         self.bot_task = None;
         cx.notify();
@@ -221,7 +217,7 @@ impl Shell {
         let Some(dialog) = self.dialogs.bot.as_ref() else {
             return;
         };
-        if dialog.busy {
+        if dialog.busy || dialog.migrate.is_some() {
             return;
         }
         let name = dialog.name.read(cx).text().trim().to_string();
@@ -302,18 +298,20 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        self.dialogs.bot.as_ref()?;
+        if self.dialogs.bot.as_ref()?.migrate.is_some() {
+            return self.render_bot_migrate_dialog(viewport, theme, cx);
+        }
         let hosts = self.bot_hosts(cx);
         // Drawn first: it needs the shell, the rest of the form the dialog.
         let host_device = self.dialogs.bot.as_ref().and_then(|d| d.host.clone());
         let session_choice = self.render_choice(
             super::choice::ChoiceSlot::BotDialog,
-            host_device,
+            host_device.clone(),
             "Default: the workspace chat's.",
             theme,
             cx,
         );
-        let (projects, access) = {
+        let (projects, access, fallback_host_name) = {
             let state = self.state.read(cx);
             let projects: Vec<(String, String, String)> = state
                 .spaces_sorted()
@@ -341,7 +339,11 @@ impl Shell {
                     .count();
                 (sessions, spaces)
             });
-            (projects, access)
+            let fallback_host_name = host_device
+                .as_deref()
+                .and_then(|id| state.device_name(id))
+                .map(str::to_string);
+            (projects, access, fallback_host_name)
         };
         let dialog = self.dialogs.bot.as_mut()?;
         if std::mem::take(&mut dialog.focus_pending) {
@@ -1066,7 +1068,7 @@ impl Shell {
                 dialog.instructions.clone().into_any_element(),
             ));
 
-        // ── The devices rail: where the bot runs, fixed once created ────────
+        // ── The devices rail: host selection on create, host & move on edit ─
         let host_row = |ix: usize, host: &BotHost, active: bool, pickable: bool| {
             let pick = host.id.clone();
             let caption = match (host.local, host.online, host.ok) {
@@ -1148,10 +1150,12 @@ impl Shell {
                         ),
                 )
         };
-        let rail = div()
+        let mut rail = div()
+            .id("bot-dialog-rail")
             .w(px(RAIL_W))
             .flex_none()
             .h_full()
+            .overflow_y_scroll()
             .border_l_1()
             .border_color(hairline)
             .pt(px(HEADER_H + 8.0))
@@ -1166,33 +1170,91 @@ impl Shell {
                     .pt(px(2.0))
                     .pb(px(4.0))
                     .child(label("Run on device")),
-            )
-            .children(hosts.iter().enumerate().map(|(ix, host)| {
-                let active = dialog.host.as_deref() == Some(host.id.as_str());
-                host_row(ix, host, active, !editing && host.ok)
-            }))
-            .when(hosts.is_empty(), |el| {
-                el.child(
-                    div()
-                        .px(px(8.0))
-                        .text_size(px(12.0))
-                        .text_color(theme.text_muted)
-                        .child(SharedString::from("No device can host a workspace.")),
-                )
-            })
-            .child(
-                div()
-                    .mt(px(6.0))
-                    .px(px(8.0))
-                    .text_size(px(11.0))
-                    .line_height(px(15.0))
-                    .text_color(theme.text_faint)
-                    .child(SharedString::from(if editing {
-                        "A workspace stays on the device it was created on."
-                    } else {
-                        "Mac and Linux devices that are online. Fixed once created."
-                    })),
             );
+        if editing {
+            let current_host_id = dialog.host.as_deref().unwrap_or_default();
+            let current_host = hosts
+                .iter()
+                .find(|h| h.id == current_host_id)
+                .cloned()
+                .unwrap_or_else(|| BotHost {
+                    id: current_host_id.to_string(),
+                    name: fallback_host_name.unwrap_or_else(|| "Unknown device".to_string()),
+                    laptop: false,
+                    local: false,
+                    online: false,
+                    ok: false,
+                });
+            let targets = super::migrate::migration_targets(&hosts, current_host_id);
+            let disabled_reason = super::migrate::move_entry_disabled_reason(&targets);
+            let can_move = disabled_reason.is_none() && !dialog.busy;
+            rail = rail
+                .child(host_row(0, &current_host, true, false))
+                .child(
+                    div()
+                        .id("bot-dialog-move")
+                        .mt(px(10.0))
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(hairline)
+                        .bg(crate::kit::theme::ink(0.035))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(if can_move {
+                            theme.text
+                        } else {
+                            theme.text_muted
+                        })
+                        .when(!can_move, |el| el.opacity(0.5))
+                        .when(can_move, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.bg(crate::kit::theme::ink(0.07)))
+                                .on_click(cx.listener(|this, _, _, cx| this.open_bot_migrate(cx)))
+                        })
+                        .child(SharedString::from("Move to another device\u{2026}")),
+                )
+                .when_some(disabled_reason, |el, reason| {
+                    el.child(
+                        div()
+                            .mt(px(6.0))
+                            .px(px(6.0))
+                            .text_size(px(11.0))
+                            .line_height(px(15.0))
+                            .text_color(theme.text_faint)
+                            .child(SharedString::from(reason)),
+                    )
+                });
+        } else {
+            rail = rail
+                .children(hosts.iter().enumerate().map(|(ix, host)| {
+                    let active = dialog.host.as_deref() == Some(host.id.as_str());
+                    host_row(ix, host, active, host.ok)
+                }))
+                .when(hosts.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .px(px(8.0))
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .child(SharedString::from("No device can host a workspace.")),
+                    )
+                })
+                .child(
+                    div()
+                        .mt(px(6.0))
+                        .px(px(8.0))
+                        .text_size(px(11.0))
+                        .line_height(px(15.0))
+                        .text_color(theme.text_faint)
+                        .child(SharedString::from("Mac and Linux devices that are online.")),
+                );
+        }
 
         // ── Glass bands: the header and footer over the scrolling form ──────
         // A thin tint of the card's own fill under the palette band, so the
