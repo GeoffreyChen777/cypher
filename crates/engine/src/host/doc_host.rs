@@ -1083,8 +1083,37 @@ impl DocHost {
             )
             && (!row.is_child() || switch == RuntimeSwitch::ToClaude)
         {
-            harness = self.switch_runtime(sessions, row, switch, request);
-            chat = ws.chat(chat_id).ok().flatten();
+            // §Q8: a peer's question never runs on agy and never makes the row
+            // an Antigravity chat. When a peer thread with history receives an
+            // Antigravity pick, never hand off to agy: if it was on Claude Code
+            // and Pi is available, hand off to Pi's default model instead; else
+            // skip the ToAgy handoff and let the peer guard below route/refuse.
+            let peer_route = (switch == RuntimeSwitch::ToAgy).then(|| {
+                crate::session::native::route_peer_run(
+                    row.bot.as_ref().map(|bot| bot.origin),
+                    HarnessId::Antigravity,
+                    sessions.pi_available(),
+                )
+            });
+            match peer_route {
+                Some(crate::session::native::PeerRoute::Pi) if row.is_claude_native() => {
+                    tracing::info!(
+                        chat = %chat_id,
+                        "a peer question to an Antigravity workspace hands off from Claude to Pi"
+                    );
+                    request.model = None;
+                    harness = self.switch_runtime(sessions, row, RuntimeSwitch::ToPi, request);
+                    chat = ws.chat(chat_id).ok().flatten();
+                }
+                Some(
+                    crate::session::native::PeerRoute::Pi
+                    | crate::session::native::PeerRoute::Refuse,
+                ) => {}
+                None | Some(crate::session::native::PeerRoute::Keep) => {
+                    harness = self.switch_runtime(sessions, row, switch, request);
+                    chat = ws.chat(chat_id).ok().flatten();
+                }
+            }
         }
         // The chat runs on agy: a send that picked agy (a first run, or the
         // hand-off above), or a chat whose conversation lives there and

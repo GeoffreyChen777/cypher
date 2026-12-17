@@ -348,7 +348,11 @@ pub fn runtime_switch(
     }
     if native {
         // A model of the other class: any Pi model but a Claude-subscription one.
-        return (request_harness == HarnessId::Pi && !picked.is_empty() && !subscription)
+        // An explicit `switchRuntime` also moves a native chat to Pi's default
+        // model (e.g. a peer thread following a workspace switched back to Pi).
+        return (request_harness == HarnessId::Pi
+            && (!picked.is_empty() || switch_requested)
+            && !subscription)
             .then_some(RuntimeSwitch::ToPi);
     }
     // A legacy (unmarked) `claude-code` chat hands off on its next send (D1).
@@ -979,6 +983,16 @@ mod agy_routing_tests {
         assert_eq!(
             runtime_switch(true, Some(ClaudeCode), false, Pi, "openai/gpt-6", false),
             Some(RuntimeSwitch::ToPi)
+        );
+        assert_eq!(
+            runtime_switch(true, Some(ClaudeCode), false, Pi, "", false),
+            None,
+            "an unmarked model-less Pi send keeps a native Claude chat on Claude"
+        );
+        assert_eq!(
+            runtime_switch(true, Some(ClaudeCode), false, Pi, "", true),
+            Some(RuntimeSwitch::ToPi),
+            "an explicit switchRuntime moves a native Claude chat to Pi's default model"
         );
         assert_eq!(
             runtime_switch(
