@@ -18,6 +18,9 @@ struct SessionView: View {
     /// The route this screen is in `path` as, when not `.chat(chatId)` (a
     /// workspace's chat is `.bot(id)`).
     var route: Route? = nil
+    /// Opens workspace settings above `BotView`'s `.id(chatId)` boundary so
+    /// host migration keeps the sheet alive across the topic switch.
+    var openBotSettings: ((String) -> Void)? = nil
 
     /// Reserve room around the native title slot for Back and child-session
     /// actions. A bounded title avoids an unbounded custom title-view proposal.
@@ -73,6 +76,7 @@ struct SessionView: View {
     /// A session the board asked for, opened once its sheet is gone.
     @State private var openAfterBoard: Route?
     @State private var botSettings: BoardTarget?
+    @State private var migratedBot: MigrateBotReply?
     @State private var deletingBot: Bot?
     @State private var showMemorySettings = false
     /// The workspace chat's history search (docs/design/workspace-segments.md §8.3).
@@ -378,7 +382,7 @@ struct SessionView: View {
                     setPaused(bot, !bot.paused)
                 }
                 Button("Settings…", systemImage: "slider.horizontal.3") {
-                    botSettings = BoardTarget(botId: bot.id, page: .overview)
+                    presentBotSettings(bot.id)
                 }
                 Divider()
                 Button("Delete…", systemImage: "trash", role: .destructive) { deletingBot = bot }
@@ -454,6 +458,16 @@ struct SessionView: View {
         return nil
     }
 
+    /// Opens workspace settings via `BotView` when hosted there (keeping the
+    /// sheet alive across host migration), falling back to a local sheet.
+    private func presentBotSettings(_ botId: String) {
+        if let openBotSettings {
+            openBotSettings(botId)
+        } else {
+            botSettings = BoardTarget(botId: botId, page: .overview)
+        }
+    }
+
     private func workspaceStart(_ bot: Bot, chat: Chat, store: SessionStore) -> some View {
         let spaces = model.data.map { $0.grantedSpaces(of: bot) } ?? []
         return WorkspaceStartView(
@@ -465,7 +479,7 @@ struct SessionView: View {
             ask: { question in
                 controlError = sendRequest(question, chat: chat, store: store) ? nil : "Couldn't send. Please retry."
             },
-            openSettings: { botSettings = BoardTarget(botId: bot.id, page: .overview) })
+            openSettings: { presentBotSettings(bot.id) })
     }
 
     private func deleteBot(_ bot: Bot) {
@@ -562,7 +576,7 @@ struct SessionView: View {
         if sheet == "bot-settings" {
             model.launchSheet = nil
             try? await Task.sleep(for: .milliseconds(700))
-            botSettings = BoardTarget(botId: bot.id, page: .overview)
+            presentBotSettings(bot.id)
         } else if let page = BotPage(launchSpec: spec, botId: bot.id) {
             model.launchSheet = nil
             try? await Task.sleep(for: .milliseconds(700))
@@ -703,6 +717,18 @@ struct SessionView: View {
             },
             delete: deleteBot,
             deleted: leave,
+            migrated: { reply in
+                migratedBot = reply
+                if let draft = TopicDraftCarry.shared.take(botId: reply.bot.id, from: reply.previousChatId) {
+                    model.offerDraft(draft, chatId: reply.newChatId)
+                }
+            },
+            settingsDismissed: {
+                guard let reply = migratedBot else { return }
+                migratedBot = nil
+                path = SessionNavigation.replacingMigratedChat(
+                    from: reply.previousChatId, toBotId: reply.bot.id, in: path)
+            },
             launch: applyWorkspaceLaunchSheet)
     }
 

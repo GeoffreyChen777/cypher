@@ -121,6 +121,10 @@ protocol WorkspaceData: AnyObject {
 
     /// Create a workspace hosted on `deviceId`; returns it.
     func createBot(_ request: CreateBotRequest, on deviceId: String) async throws -> Bot
+    /// Move an existing workspace in place onto `targetDeviceId` (`MigrateBot`).
+    func migrateBot(
+        botId: String, targetDeviceId: String, forceOffline: Bool, scope: BotScope?
+    ) async throws -> MigrateBotReply
     /// The settings form's save: every editable field at once (nil clears
     /// an optional one; nil capabilities leave them alone).
     func updateBot(
@@ -211,6 +215,12 @@ extension WorkspaceData {
 
     func runRoutine(routineId: String) async throws {
         try await runRoutine(routineId: routineId, note: nil)
+    }
+
+    func migrateBot(
+        botId: String, targetDeviceId: String, forceOffline: Bool = false
+    ) async throws -> MigrateBotReply {
+        try await migrateBot(botId: botId, targetDeviceId: targetDeviceId, forceOffline: forceOffline, scope: nil)
     }
 
     func updateBot(

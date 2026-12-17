@@ -36,6 +36,8 @@ struct HomeView: View {
     @State private var botSettings: BotSettingsTarget?
     /// A workspace the settings sheet created: opened once it's gone.
     @State private var createdBot: String?
+    /// A workspace moved to another host from settings: switch stale routes once gone.
+    @State private var migratedBot: MigrateBotReply?
     @State private var deletingBot: Bot?
     /// Why a workspace delete from its row didn't go through.
     @State private var botError: String?
@@ -450,9 +452,17 @@ struct HomeView: View {
                         createdBot = nil
                         open(.bot(id))
                     }
+                    if let reply = migratedBot {
+                        migratedBot = nil
+                        path = SessionNavigation.replacingMigratedChat(
+                            from: reply.previousChatId, toBotId: reply.bot.id, in: path)
+                    }
                 }
             ) { target in
-                BotSettingsSheet(botId: target.botId, onCreated: { createdBot = $0 })
+                BotSettingsSheet(
+                    botId: target.botId,
+                    onCreated: { createdBot = $0 },
+                    onMigrated: { migratedBot = $0 })
             }
             .botDeletePrompt($deletingBot) { bot in
                 Task { @MainActor in

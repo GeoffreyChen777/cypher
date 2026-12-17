@@ -39,4 +39,17 @@ enum SessionNavigation {
         }
         return path + [route]
     }
+
+    /// Replace any route pointing at a workspace's closed pre-migration chat
+    /// with the workspace route (`.bot(botId)`), avoiding duplicates.
+    static func replacingMigratedChat(
+        from previousChatId: String, toBotId botId: String, in path: [Route]
+    ) -> [Route] {
+        var out: [Route] = []
+        for route in path {
+            let next: Route = route == .chat(previousChatId) ? .bot(botId) : route
+            if !out.contains(next) { out.append(next) }
+        }
+        return out
+    }
 }

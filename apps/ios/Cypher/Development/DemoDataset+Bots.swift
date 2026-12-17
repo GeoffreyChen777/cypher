@@ -194,6 +194,88 @@ extension DemoDataset {
         return bot
     }
 
+    func migrateBot(
+        botId: String, targetDeviceId: String, forceOffline: Bool = false, scope: BotScope? = nil
+    ) async throws -> MigrateBotReply {
+        guard let ix = bots.firstIndex(where: { $0.id == botId }) else {
+            throw BotActionError("This workspace no longer exists.", migrationCode: .notFound)
+        }
+        let targetName = botDeviceName(targetDeviceId)
+        let previousHostId = bots[ix].hostDeviceId
+        if previousHostId == targetDeviceId {
+            throw BotActionError("This workspace is already hosted on \(targetName).", migrationCode: .alreadyHost)
+        }
+        if let error = scope?.validationError { throw BotActionError(error) }
+        guard deviceOnline(targetDeviceId) else { throw BotActionError("\(targetName) is offline.") }
+        var warnings: [String] = []
+        if !deviceOnline(previousHostId) {
+            guard forceOffline else {
+                throw BotActionError(
+                    "The current host device is offline. Confirm offline takeover to move this workspace here anyway.",
+                    migrationCode: .offlineHost)
+            }
+            warnings.append(
+                "The previous host device was offline; local files in its private workspace folder or unsynced transcript updates on that device were not transferred."
+            )
+        }
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        let now = nowMs()
+        let previousChatId = bots[ix].chatId
+        let newChatId = "chat-\(botId)-\(UUID().uuidString.lowercased().prefix(6))"
+        let oldChat = chat(id: previousChatId)
+        if let oldIx = chats.firstIndex(where: { $0.id == previousChatId }) {
+            chats[oldIx].bot = BotChatMarker(botId: botId, origin: .owner, thread: .segment)
+        }
+        bots[ix].hostDeviceId = targetDeviceId
+        bots[ix].chatId = newChatId
+        bots[ix].migratedAt = now
+        if let scope { bots[ix].scope = scope }
+        let updatedBot = bots[ix]
+        chats.append(
+            Chat(
+                id: newChatId, deviceId: targetDeviceId, title: updatedBot.name, archived: false,
+                cwd: "/Users/dev/.cypher/bots/\(botId)", branch: nil, checkoutId: nil,
+                config: oldChat?.config ?? ChatConfig(harness: "pi", model: "demo/pi"),
+                lastMessagePreview: nil, lastMessageAt: nil, createdAt: now, spaceId: nil, lastSeenAt: now,
+                bot: BotChatMarker(botId: botId)))
+        if let memIx = botRecords.memoryStores.firstIndex(where: { $0.scope == .workspace(botId: botId) }) {
+            botRecords.memoryStores[memIx].hostDeviceId = targetDeviceId
+        }
+        let existing = botRecords.segments.filter { $0.botId == botId }
+        let nextSeq = (existing.map(\.seq).max() ?? 0) + 1
+        if let prevSegIx = botRecords.segments.firstIndex(where: { $0.id == previousChatId }) {
+            botRecords.segments[prevSegIx].state = .closed
+            botRecords.segments[prevSegIx].closedAt = now
+            botRecords.segments[prevSegIx].next = newChatId
+        } else {
+            botRecords.segments.append(
+                BotSegment(
+                    id: previousChatId, botId: botId, chatId: previousChatId, seq: nextSeq, state: .closed,
+                    reason: .first, openedAt: oldChat?.createdAt ?? updatedBot.createdAt, closedAt: now,
+                    next: newChatId))
+        }
+        let openSeq = (botRecords.segments.filter { $0.botId == botId }.map(\.seq).max() ?? 0) + 1
+        botRecords.segments.append(
+            BotSegment(
+                id: newChatId, botId: botId, chatId: newChatId, seq: openSeq, state: .open, reason: .hostTransfer,
+                openedAt: now, prev: previousChatId))
+        logActivity(
+            botId, .hostMoved, "Moved workspace host from \(botDeviceName(previousHostId)) to \(targetName)",
+            chatId: newChatId)
+        if case .selected(let spaceIds) = updatedBot.scope.projects {
+            let remote = spaces.filter { spaceIds.contains($0.id) && $0.deviceId != targetDeviceId }
+                .map(\.displayName)
+            if !remote.isEmpty {
+                warnings.append(
+                    "Selected project grants (\(remote.joined(separator: ", "))) live on another host device and cannot be edited via Work directly from this host. Review this workspace's project scope if needed."
+                )
+            }
+        }
+        return MigrateBotReply(
+            bot: updatedBot, previousHostDeviceId: previousHostId, previousChatId: previousChatId,
+            newChatId: newChatId, warnings: warnings)
+    }
+
     func updateBot(
         botId: String, name: String, icon: String?, color: String?, instructions: String?,
         scope: BotScope, capabilities: BotCapabilities?, plans: PlanSettings?, sessionChoice: SessionChoice?

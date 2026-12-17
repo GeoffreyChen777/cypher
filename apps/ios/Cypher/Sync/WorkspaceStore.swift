@@ -463,6 +463,11 @@ final class WorkspaceStore: WorkspaceData {
         return client
     }
 
+    /// Injects a test relay client for `deviceId`.
+    func setRelayClient(_ client: DeviceRelayClient, for deviceId: String) {
+        relayClients[deviceId] = client
+    }
+
     // MARK: Writes (viewer-device discipline → op batches)
 
     /// Mint a new chat onto a space (workspace_host.rs create_chat shape):
