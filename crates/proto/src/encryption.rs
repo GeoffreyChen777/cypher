@@ -5,6 +5,11 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Stable error prefix returned over a plaintext relay link when a forwarded
+/// call names end-to-end encrypted chat or workspace content
+/// (docs/design/e2e-chats.md §10.3).
+pub const E2E_REQUIRES_PAIRED: &str = "e2e_requires_paired";
+
 /// `GetEncryptionState` (and the answer of every encryption mutation).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -73,6 +73,12 @@ final class BotMigrationTests: XCTestCase {
         XCTAssertEqual(
             entry.parts,
             ActivityParts(verb: "Moved host to", subject: "Linux Box", detail: "from MacBook Pro"))
+        let special = BotActivity(
+            id: "act-2", botId: "b1", at: 1_764_270_000_001, kind: .hostMoved,
+            text: "Moved workspace host from Lab: Mac to Go to Studio", chatId: "c3")
+        XCTAssertEqual(
+            special.parts,
+            ActivityParts(verb: "Moved host to", subject: "Studio", detail: "from Lab: Mac to Go"))
     }
 
     func testE2EFieldsBotsRuleMatchesProtocolVector() throws {
@@ -130,6 +136,9 @@ final class BotMigrationTests: XCTestCase {
 
         // No online destinations available.
         let allOffline = [BotHostOption(id: "attic", name: "Attic Mac", online: false, laptop: true)]
+        XCTAssertTrue(BotMigrationDraft.canOpenMigration(hosts: hosts))
+        XCTAssertFalse(BotMigrationDraft.canOpenMigration(hosts: allOffline))
+        XCTAssertFalse(BotMigrationDraft.canOpenMigration(hosts: []))
         let noneOnline = BotMigrationDraft(currentHostId: "mac", hosts: allOffline)
         XCTAssertNil(noneOnline.targetDeviceId)
         XCTAssertFalse(noneOnline.canMigrate(hosts: allOffline, currentHostOnline: true))

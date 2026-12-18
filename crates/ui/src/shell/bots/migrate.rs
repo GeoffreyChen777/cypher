@@ -7,13 +7,10 @@ use super::dialog::{BotHost, CARD_RADIUS, CARD_W, FOOTER_H, GLASS_BLUR, HEADER_H
 use super::*;
 use crate::kit::theme::MonoStyled as _;
 use cypher_proto::{
-    MIGRATE_BOT_ALREADY_HOST, MIGRATE_BOT_BUSY, MIGRATE_BOT_E2E_CONVERTING, MIGRATE_BOT_E2E_LOCKED,
-    MIGRATE_BOT_NOT_FOUND, MIGRATE_BOT_OFFLINE_HOST, MigrateBotReply, MigrateBotRequest,
+    E2E_REQUIRES_PAIRED, MIGRATE_BOT_ALREADY_HOST, MIGRATE_BOT_BUSY, MIGRATE_BOT_E2E_CONVERTING,
+    MIGRATE_BOT_E2E_LOCKED, MIGRATE_BOT_NOT_FOUND, MIGRATE_BOT_OFFLINE_HOST, MigrateBotReply,
+    MigrateBotRequest,
 };
-
-/// Plaintext relay error prefix returned by `crates/engine/src/rpc/relay.rs`
-/// when a forwarded encrypted workspace call arrives over an unpaired link.
-pub(super) const E2E_REQUIRES_PAIRED: &str = "e2e_requires_paired";
 
 /// Migration sub-view state hosted inside `BotDialog` while editing an
 /// existing workspace.
@@ -46,13 +43,16 @@ pub(super) fn build_bot_hosts(
 ) -> Vec<BotHost> {
     let mut hosts: Vec<BotHost> = devices
         .iter()
-        .filter(|d| !matches!(d.platform.as_str(), "ios" | "android"))
+        .filter(|d| {
+            !d.platform.eq_ignore_ascii_case("ios") && !d.platform.eq_ignore_ascii_case("android")
+        })
         .map(|d| {
             let online = is_online(&d.id);
             BotHost {
                 id: d.id.clone(),
                 name: d.name.clone(),
-                laptop: matches!(d.platform.as_str(), "macos" | "darwin"),
+                laptop: d.platform.eq_ignore_ascii_case("macos")
+                    || d.platform.eq_ignore_ascii_case("darwin"),
                 local: local == Some(d.id.as_str()),
                 online,
                 ok: can_host(d, local, online),
@@ -229,7 +229,10 @@ pub(super) fn format_migrate_error(raw: &str, target_name: &str) -> MigrateError
         .unwrap_or(raw.trim())
         .trim();
     let lower = cleaned.to_ascii_lowercase();
-    if lower.contains("unknown method") || lower.contains("method not found") {
+    if lower.contains("unknown method")
+        || lower.contains("method not found")
+        || lower.contains("unsupported method")
+    {
         return MigrateError::Message(format!(
             "Update Cypher on {device} to move this workspace there"
         ));
@@ -242,6 +245,20 @@ pub(super) fn format_migrate_error(raw: &str, target_name: &str) -> MigrateError
             capitalize_sentence(msg)
         };
         return MigrateError::OfflineHost(text);
+    }
+    if let Some(msg) = strip_code(cleaned, E2E_REQUIRES_PAIRED) {
+        let text = if msg.is_empty()
+            || msg
+                .to_ascii_lowercase()
+                .starts_with("this chat is end-to-end encrypted")
+        {
+            format!(
+                "This workspace is end-to-end encrypted; pair this device with {device} to move it."
+            )
+        } else {
+            capitalize_sentence(msg)
+        };
+        return MigrateError::Message(text);
     }
     let known = [
         (
@@ -258,12 +275,6 @@ pub(super) fn format_migrate_error(raw: &str, target_name: &str) -> MigrateError
             MIGRATE_BOT_E2E_CONVERTING,
             "This workspace is currently being encrypted; wait for encryption to finish before moving it."
                 .to_string(),
-        ),
-        (
-            E2E_REQUIRES_PAIRED,
-            format!(
-                "This workspace is end-to-end encrypted; pair {device} before moving it there."
-            ),
         ),
         (
             MIGRATE_BOT_ALREADY_HOST,
@@ -1426,6 +1437,10 @@ mod tests {
             format_migrate_error("RPC error: Method Not Found", "Linux Box"),
             MigrateError::Message("Update Cypher on Linux Box to move this workspace there".into())
         );
+        assert_eq!(
+            format_migrate_error("unsupported method", "Linux Box"),
+            MigrateError::Message("Update Cypher on Linux Box to move this workspace there".into())
+        );
 
         // Offline host refusal activates offline takeover mode and strips prefix.
         assert_eq!(
@@ -1482,7 +1497,8 @@ mod tests {
         assert_eq!(
             unpaired,
             MigrateError::Message(
-                "This chat is end-to-end encrypted; pair this device to open it.".into()
+                "This workspace is end-to-end encrypted; pair this device with Linux Box to move it."
+                    .into()
             )
         );
         assert_eq!(

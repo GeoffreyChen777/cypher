@@ -122,6 +122,21 @@ fn path_parts(path: &str) -> (String, Option<String>) {
 pub(super) fn parts_of(text: &str) -> Parts {
     let text = transcript::single_line(text).replace('`', "");
     let text = text.trim();
+    // `Moved workspace host from MacBook Pro to Linux Box` (checked before
+    // generic quote/colon splits so device names containing `:` or `"` parse
+    // intact; splits on the last `" to "` to match iOS `ActivityParts`).
+    if let Some(rest) = text.strip_prefix("Moved workspace host from ")
+        && let Some((from, to)) = rest.rsplit_once(" to ")
+    {
+        let (from, to) = (from.trim(), to.trim());
+        if !from.is_empty() && !to.is_empty() {
+            return Parts {
+                verb: "Moved host to".into(),
+                subject: Some(to.to_string()),
+                detail: Some(format!("from {from}")),
+            };
+        }
+    }
     // `"Morning brief" failed: why`, `"Ledger" (Dana's workspace) disconnected`
     if let Some((subject, rest)) = quoted(text) {
         let rest = rest.trim();
@@ -182,19 +197,6 @@ pub(super) fn parts_of(text: &str) -> Parts {
             subject: short.then(|| rest.to_string()),
             detail: (!short).then(|| rest.to_string()),
         };
-    }
-    // `Moved workspace host from MacBook Pro to Linux Box`
-    if let Some(rest) = text.strip_prefix("Moved workspace host from ")
-        && let Some((from, to)) = rest.split_once(" to ")
-    {
-        let (from, to) = (from.trim(), to.trim());
-        if !from.is_empty() && !to.is_empty() {
-            return Parts {
-                verb: "Moved to".into(),
-                subject: Some(to.to_string()),
-                detail: Some(format!("from {from}")),
-            };
-        }
     }
     // `Created worktree /…/swift-onyx (cypher/swift-onyx) in invoice-demo`
     if let Some(at) = text.find(" /") {
@@ -571,7 +573,11 @@ mod tests {
             ),
             (
                 "Moved workspace host from MacBook Pro to Linux Box",
-                parts("Moved to", Some("Linux Box"), Some("from MacBook Pro")),
+                parts("Moved host to", Some("Linux Box"), Some("from MacBook Pro")),
+            ),
+            (
+                "Moved workspace host from Lab: Mac to Go to Studio",
+                parts("Moved host to", Some("Studio"), Some("from Lab: Mac to Go")),
             ),
             (
                 "Something else entirely",

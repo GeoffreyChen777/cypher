@@ -277,6 +277,13 @@ struct BotMigrationDraft: Equatable {
         problem(hosts: hosts, currentHostOnline: currentHostOnline) == nil
     }
 
+    /// Whether Workspace Settings should enable "Move to another device…":
+    /// matches desktop `move_entry_disabled_reason` by requiring at least one
+    /// online desktop destination.
+    static func canOpenMigration(hosts: [BotHostOption]) -> Bool {
+        hosts.contains(where: \.online)
+    }
+
     /// Projects granted via `ProjectGrant.selected` that reside on the old host
     /// (and won't be local for `Work directly` on the new host).
     static func oldHostSelectedProjects(

@@ -223,7 +223,7 @@ struct BotSettingsSheet: View {
             let hostId = draft.wrappedValue.hostDeviceId ?? ""
             let hostOnline = model.deviceOnline(hostId)
             let destinations = migrationHosts(excluding: hostId)
-            let canOpenMigration = !destinations.isEmpty && !busy
+            let canOpenMigration = BotMigrationDraft.canOpenMigration(hosts: destinations) && !busy
             Section {
                 BotFact(label: "Runs on") {
                     HStack(spacing: 6) {

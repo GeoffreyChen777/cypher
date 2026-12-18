@@ -293,7 +293,10 @@ fn can_host(device: &cypher_proto::Device, local: Option<&str>, online: bool) ->
     if local == Some(device.id.as_str()) {
         return true;
     }
-    if matches!(device.platform.as_str(), "ios" | "android") || !online {
+    if device.platform.eq_ignore_ascii_case("ios")
+        || device.platform.eq_ignore_ascii_case("android")
+        || !online
+    {
         return false;
     }
     device

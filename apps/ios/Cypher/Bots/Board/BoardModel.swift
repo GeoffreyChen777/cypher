@@ -327,6 +327,20 @@ struct ActivityParts: Equatable {
     init(_ text: String) {
         let text = singleLine(text).replacingOccurrences(of: "`", with: "")
             .trimmingCharacters(in: .whitespaces)
+        // `Moved workspace host from MacBook Pro to Linux Box` (checked before
+        // generic quote/colon splits so device names containing `:` or `"` parse
+        // intact, matching desktop `activity.rs`).
+        if text.hasPrefix("Moved workspace host from ") {
+            let rest = text.dropFirst("Moved workspace host from ".count)
+            if let to = rest.range(of: " to ", options: .backwards) {
+                let from = rest[..<to.lowerBound].trimmingCharacters(in: .whitespaces)
+                let dest = rest[to.upperBound...].trimmingCharacters(in: .whitespaces)
+                if !from.isEmpty, !dest.isEmpty {
+                    self.init(verb: "Moved host to", subject: dest, detail: "from \(from)")
+                    return
+                }
+            }
+        }
         // `"Morning brief" failed: why`, `"Ledger" (Dana's workspace) disconnected`
         if case (let subject, let rest)? = Self.quoted(text[...]) {
             let rest = rest.trimmingCharacters(in: .whitespaces)
@@ -367,18 +381,6 @@ struct ActivityParts: Equatable {
             let short = rest.count <= Self.subjectMax && !rest.contains(". ")
             self.init(verb: verb, subject: short ? rest : nil, detail: short ? nil : rest)
             return
-        }
-        // `Moved workspace host from MacBook to Linux box`
-        if text.hasPrefix("Moved workspace host from ") {
-            let rest = text.dropFirst("Moved workspace host from ".count)
-            if let to = rest.range(of: " to ", options: .backwards) {
-                let from = rest[..<to.lowerBound].trimmingCharacters(in: .whitespaces)
-                let dest = rest[to.upperBound...].trimmingCharacters(in: .whitespaces)
-                if !from.isEmpty, !dest.isEmpty {
-                    self.init(verb: "Moved host to", subject: dest, detail: "from \(from)")
-                    return
-                }
-            }
         }
         // `Created worktree /…/swift-onyx (cypher/swift-onyx) in invoice-demo`
         if let at = text.range(of: " /") {
