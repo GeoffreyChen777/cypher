@@ -219,12 +219,32 @@ impl Bots {
             );
         }
 
-        // 4. Best-effort pull of the closing topic doc so tail turns, counts,
-        //    and close-pass summarization have the transcript locally.
+        // 4. Best-effort pull of the closing topic doc and (when it already
+        //    has a registry row) the workspace memory store doc (+ archive if
+        //    populated), so tail turns, counts, close-pass summarization,
+        //    WatchMemory, and the first prompt on the new host all have the
+        //    current content locally right when migration completes.
         if doc_host.syncs() {
-            let _ = doc_host
-                .sync_doc_best_effort(&previous_chat_id, DOC_PULL_TIMEOUT)
-                .await;
+            let mem_store = records.memory_stores.iter().find(|s| s.id == mem_store_id);
+            let archive_id = mem_store
+                .filter(|s| s.archive_files > 0)
+                .map(|s| p::rooms::MEMORY_ARCHIVE.apply(&s.id));
+            let pull_topic = doc_host.sync_doc_best_effort(&previous_chat_id, DOC_PULL_TIMEOUT);
+            let pull_memory = async {
+                if mem_store.is_some() {
+                    let _ = doc_host
+                        .sync_doc_best_effort(&mem_store_id, DOC_PULL_TIMEOUT)
+                        .await;
+                }
+            };
+            let pull_archive = async {
+                if let Some(archive_id) = &archive_id {
+                    let _ = doc_host
+                        .sync_doc_best_effort(archive_id, DOC_PULL_TIMEOUT)
+                        .await;
+                }
+            };
+            let _ = tokio::join!(pull_topic, pull_memory, pull_archive);
         }
 
         let old_has_doc = doc_host.has_doc(&previous_chat_id);
