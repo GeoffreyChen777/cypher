@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 use cypher_doc::{MessagePart, MessageRole, SessionCommandPayload};
 use cypher_proto::{
     AckRequest, ActivityKind, AnswerRequest, AnswerStatus, Bot, BotChat, BotConnection,
-    BotExchange, BotFrame, BotInvite, BotOrigin, BotThread, Chat, ExchangeDirection, ExchangeState,
-    LinkOp, ReplyMode, SessionStatus, StateAck, StateRequest, WIRE_ANSWER_MAX_BYTES, WireState,
+    BotExchange, BotFrame, BotInvite, BotOrigin, BotThread, Chat, ChatConfig, ExchangeDirection,
+    ExchangeState, HarnessId, LinkOp, ReplyMode, RunRequest, SandboxLevel, SessionStatus, StateAck,
+    StateRequest, WIRE_ANSWER_MAX_BYTES, WireState,
 };
 
 use super::{Bots, is_settled, net, one_line, peer_label, scrub::scrub};
@@ -719,7 +720,7 @@ impl Bots {
         exchange: &BotExchange,
         question: &str,
     ) -> Result<String, EngineError> {
-        let thread = self.peer_thread(bot, connection)?;
+        let mut thread = self.peer_thread(bot, connection)?;
         let handle = self.inner.doc_host.open(&thread.id)?;
         let message_id = format!("peer-{}", exchange.id);
         let asked_already = handle
@@ -730,10 +731,11 @@ impl Bots {
         if !asked_already {
             let asking = peer_label(&connection.peer);
             let prompt = format!("Question from {asking}:\n\n{question}");
+            let request = self.prepare_peer_run_request(bot, &mut thread, prompt)?;
             self.inner.doc_host.queue_agent_command(
                 &thread.id,
                 SessionCommandPayload::Run {
-                    request: run_request(&thread, prompt),
+                    request,
                     message_id: message_id.clone(),
                     agent_prompt: None,
                 },
@@ -814,16 +816,72 @@ impl Bots {
         })))
     }
 
+    /// Sync `thread`'s config with the workspace's current main chat config
+    /// (stripping transient runtime-switch flags and always enforcing
+    /// `SandboxLevel::ReadOnly`) and build the `RunRequest` for a peer
+    /// question.
+    fn prepare_peer_run_request(
+        &self,
+        bot: &Bot,
+        thread: &mut Chat,
+        prompt: String,
+    ) -> Result<RunRequest, EngineError> {
+        let workspace = &self.inner.workspace;
+        // Re-read the bot row so topic rollovers (which move `bot.chat_id`)
+        // always resolve the current main chat.
+        let current_bot = workspace.bot(&bot.id)?.unwrap_or_else(|| bot.clone());
+        let main_config = workspace
+            .chat(&current_bot.chat_id)?
+            .and_then(|chat| chat.config);
+        // Inspect the peer thread's active runtime before mutating
+        // `thread.config`, since `chat_runtime` falls back to `config.harness`
+        // when `thread.runtime` is unset.
+        let prior_runtime = crate::session::native::chat_runtime(thread);
+        let effective = main_config
+            .as_ref()
+            .or(thread.config.as_ref())
+            .map(peer_thread_config);
+        if let Some(effective_config) = effective
+            && thread.config.as_ref() != Some(&effective_config)
+        {
+            // If this thread previously ran on Pi without an explicit
+            // `runtime` marker and is now switching to another harness, stamp
+            // `runtime = "pi"` before rewriting `config.harness` so
+            // `doc_host::route_run` -> `switch_runtime` preserves the prior Pi
+            // session and records `from = "pi"`.
+            let has_session = thread
+                .harness_session_id
+                .as_deref()
+                .is_some_and(|id| !id.is_empty());
+            if thread.runtime.is_none()
+                && has_session
+                && prior_runtime == Some(HarnessId::Pi)
+                && effective_config.harness != HarnessId::Pi
+            {
+                workspace.set_chat_runtime(&thread.id, crate::session::native::RUNTIME_PI)?;
+                thread.runtime = Some(crate::session::native::RUNTIME_PI.to_string());
+            }
+            workspace.set_chat_config(&thread.id, &effective_config)?;
+            thread.config = Some(effective_config);
+        }
+        Ok(build_peer_run_request(thread, prior_runtime, prompt))
+    }
+
     /// The connection's hidden peer thread, created on first use: the bot's
     /// folder as cwd, the bot chat's config, origin *peer* (§4.1).
     fn peer_thread(&self, bot: &Bot, connection: &BotConnection) -> Result<Chat, EngineError> {
         let workspace = &self.inner.workspace;
-        if let Some(id) = &connection.thread_chat_id
-            && let Some(chat) = workspace.chat(id)?
+        let thread_id = self
+            .connection(&connection.id)
+            .and_then(|c| c.thread_chat_id)
+            .or_else(|| connection.thread_chat_id.clone());
+        if let Some(id) = thread_id
+            && let Some(chat) = workspace.chat(&id)?
             && chat.device_id == self.device_id()
         {
             return Ok(chat);
         }
+        let bot = workspace.bot(&bot.id)?.unwrap_or_else(|| bot.clone());
         let main = workspace
             .chat(&bot.chat_id)?
             .ok_or_else(|| EngineError::Other("the workspace's chat is gone".into()))?;
@@ -837,10 +895,7 @@ impl Bots {
             cwd: main.cwd.clone(),
             branch: None,
             checkout_id: None,
-            config: main.config.clone().map(|mut config| {
-                config.sandbox = cypher_proto::SandboxLevel::ReadOnly;
-                config
-            }),
+            config: main.config.as_ref().map(peer_thread_config),
             last_message_preview: None,
             last_message_at: None,
             created_at: now,
@@ -872,6 +927,50 @@ impl Bots {
     }
 }
 
+/// Derive a peer thread's persisted `ChatConfig` from a base config (the
+/// workspace's current main chat config, or the peer thread's own fallback
+/// config when the main chat has none): strips transient runtime-switch flags
+/// and always enforces `SandboxLevel::ReadOnly`.
+fn peer_thread_config(base: &ChatConfig) -> ChatConfig {
+    let mut config = base.clone();
+    config
+        .model_options
+        .remove(cypher_proto::SWITCH_RUNTIME_OPTION);
+    config.sandbox = SandboxLevel::ReadOnly;
+    config
+}
+
+/// Build the `RunRequest` for a peer question from a synced `thread`,
+/// attaching the transient `SWITCH_RUNTIME_OPTION` flag when handing off off
+/// Antigravity (or from Claude Code to Pi's default model) so
+/// `session::native::runtime_switch` performs the cross-runtime handoff
+/// without retaining the flag in persisted `Chat.config`.
+fn build_peer_run_request(
+    thread: &Chat,
+    prior_runtime: Option<HarnessId>,
+    prompt: String,
+) -> RunRequest {
+    let mut request = run_request(thread, prompt);
+    request.sandbox = SandboxLevel::ReadOnly;
+    request
+        .model_options
+        .remove(cypher_proto::SWITCH_RUNTIME_OPTION);
+    let switching_off_agy = prior_runtime == Some(HarnessId::Antigravity)
+        && request
+            .harness
+            .is_some_and(|harness| harness != HarnessId::Antigravity);
+    let switching_claude_to_default_pi = prior_runtime == Some(HarnessId::ClaudeCode)
+        && request.harness == Some(HarnessId::Pi)
+        && request.model.is_none();
+    if switching_off_agy || switching_claude_to_default_pi {
+        request.model_options.insert(
+            cypher_proto::SWITCH_RUNTIME_OPTION.into(),
+            serde_json::Value::Bool(true),
+        );
+    }
+    request
+}
+
 /// `text` cut to at most `max` UTF-8 bytes on a character boundary.
 fn clip_bytes(text: &str, max: usize) -> String {
     if text.len() <= max {
@@ -887,6 +986,41 @@ fn clip_bytes(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cypher_proto::{ReasoningLevel, SWITCH_RUNTIME_OPTION};
+
+    fn test_chat(config: Option<ChatConfig>, runtime: Option<&str>, session: Option<&str>) -> Chat {
+        Chat {
+            id: "peer-thread".into(),
+            device_id: "dev".into(),
+            title: None,
+            archived: false,
+            pinned: false,
+            cwd: Some("/tmp/bot".into()),
+            branch: None,
+            checkout_id: None,
+            config,
+            last_message_preview: None,
+            last_message_at: None,
+            created_at: chrono::Utc::now(),
+            harness_session_id: session.map(str::to_owned),
+            harness_session_cwd: session.map(|_| "/tmp/bot".into()),
+            space_id: None,
+            last_seen_at: None,
+            room_gen: Some(2),
+            child: None,
+            memory: None,
+            started_by: None,
+            bot: Some(BotChat::thread(
+                "bot-1",
+                BotOrigin::Peer,
+                BotThread::Peer {
+                    connection_id: "conn-1".into(),
+                },
+            )),
+            runtime: runtime.map(str::to_owned),
+            encryption: None,
+        }
+    }
 
     #[test]
     fn answers_are_clipped_on_a_character_boundary() {
@@ -894,5 +1028,155 @@ mod tests {
         let clipped = clip_bytes(&"é".repeat(10), 9);
         assert!(clipped.len() <= 9, "{clipped}");
         assert!(clipped.ends_with('…'));
+    }
+
+    #[test]
+    fn peer_thread_config_copies_model_settings_strips_switch_flag_and_enforces_readonly() {
+        let mut options = serde_json::Map::new();
+        options.insert("fast".into(), serde_json::Value::Bool(true));
+        options.insert(SWITCH_RUNTIME_OPTION.into(), serde_json::Value::Bool(true));
+
+        for sandbox in [
+            SandboxLevel::ReadOnly,
+            SandboxLevel::WorkspaceWrite,
+            SandboxLevel::DangerFullAccess,
+        ] {
+            let main = ChatConfig {
+                harness: HarnessId::ClaudeCode,
+                model: Some("claude-opus-5-5".into()),
+                reasoning: Some(ReasoningLevel::XHigh),
+                model_options: options.clone(),
+                sandbox,
+            };
+            let peer = peer_thread_config(&main);
+            assert_eq!(peer.harness, HarnessId::ClaudeCode);
+            assert_eq!(peer.model.as_deref(), Some("claude-opus-5-5"));
+            assert_eq!(peer.reasoning, Some(ReasoningLevel::XHigh));
+            assert_eq!(peer.sandbox, SandboxLevel::ReadOnly);
+            assert_eq!(
+                peer.model_options.get("fast"),
+                Some(&serde_json::json!(true))
+            );
+            assert!(
+                !peer.model_options.contains_key(SWITCH_RUNTIME_OPTION),
+                "transient switch flag must never persist in ChatConfig"
+            );
+        }
+    }
+
+    #[test]
+    fn build_peer_run_request_sets_switch_runtime_only_when_needed() {
+        let mut options = serde_json::Map::new();
+        options.insert("fast".into(), serde_json::Value::Bool(true));
+
+        // Leaving Antigravity -> Pi sets SWITCH_RUNTIME_OPTION on the request only.
+        let thread = test_chat(
+            Some(ChatConfig {
+                harness: HarnessId::Pi,
+                model: Some("openai/gpt-6".into()),
+                reasoning: Some(ReasoningLevel::High),
+                model_options: options.clone(),
+                sandbox: SandboxLevel::ReadOnly,
+            }),
+            Some(crate::session::native::RUNTIME_AGY),
+            Some("sess-agy"),
+        );
+        let req = build_peer_run_request(&thread, Some(HarnessId::Antigravity), "q".into());
+        assert_eq!(req.harness, Some(HarnessId::Pi));
+        assert_eq!(req.model.as_deref(), Some("openai/gpt-6"));
+        assert_eq!(req.reasoning, Some(ReasoningLevel::High));
+        assert_eq!(req.sandbox, SandboxLevel::ReadOnly);
+        assert_eq!(
+            req.model_options.get("fast"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            req.model_options.get(SWITCH_RUNTIME_OPTION),
+            Some(&serde_json::json!(true))
+        );
+        assert!(
+            !thread
+                .config
+                .as_ref()
+                .unwrap()
+                .model_options
+                .contains_key(SWITCH_RUNTIME_OPTION)
+        );
+
+        // Leaving Antigravity -> ClaudeCode also sets SWITCH_RUNTIME_OPTION.
+        let thread_cc = test_chat(
+            Some(ChatConfig {
+                harness: HarnessId::ClaudeCode,
+                model: Some("claude-opus-5-5".into()),
+                reasoning: None,
+                model_options: Default::default(),
+                sandbox: SandboxLevel::ReadOnly,
+            }),
+            Some(crate::session::native::RUNTIME_AGY),
+            Some("sess-agy"),
+        );
+        let req_cc = build_peer_run_request(&thread_cc, Some(HarnessId::Antigravity), "q".into());
+        assert_eq!(
+            req_cc.model_options.get(SWITCH_RUNTIME_OPTION),
+            Some(&serde_json::json!(true))
+        );
+
+        // Staying on Antigravity does not set SWITCH_RUNTIME_OPTION.
+        let thread_agy = test_chat(
+            Some(ChatConfig {
+                harness: HarnessId::Antigravity,
+                model: Some("gemini-4-hydrogen".into()),
+                reasoning: None,
+                model_options: Default::default(),
+                sandbox: SandboxLevel::ReadOnly,
+            }),
+            Some(crate::session::native::RUNTIME_AGY),
+            Some("sess-agy"),
+        );
+        let req_agy = build_peer_run_request(&thread_agy, Some(HarnessId::Antigravity), "q".into());
+        assert!(!req_agy.model_options.contains_key(SWITCH_RUNTIME_OPTION));
+
+        // Pi -> ClaudeCode and ClaudeCode -> Pi (with concrete model) do not need it.
+        let req_pi_to_cc = build_peer_run_request(&thread_cc, Some(HarnessId::Pi), "q".into());
+        assert!(
+            !req_pi_to_cc
+                .model_options
+                .contains_key(SWITCH_RUNTIME_OPTION)
+        );
+        let req_cc_to_pi = build_peer_run_request(&thread, Some(HarnessId::ClaudeCode), "q".into());
+        assert!(
+            !req_cc_to_pi
+                .model_options
+                .contains_key(SWITCH_RUNTIME_OPTION)
+        );
+
+        // ClaudeCode -> Pi (with default/unset model) sets SWITCH_RUNTIME_OPTION.
+        let thread_pi_default = test_chat(
+            Some(ChatConfig {
+                harness: HarnessId::Pi,
+                model: None,
+                reasoning: None,
+                model_options: Default::default(),
+                sandbox: SandboxLevel::ReadOnly,
+            }),
+            Some(crate::session::native::RUNTIME_CLAUDE),
+            Some("sess-cc"),
+        );
+        let req_cc_to_default_pi =
+            build_peer_run_request(&thread_pi_default, Some(HarnessId::ClaudeCode), "q".into());
+        assert_eq!(
+            req_cc_to_default_pi
+                .model_options
+                .get(SWITCH_RUNTIME_OPTION),
+            Some(&serde_json::json!(true))
+        );
+
+        // Fallback with `config: None` always enforces ReadOnly and no switch flag.
+        let thread_none = test_chat(None, None, None);
+        let req_none = build_peer_run_request(&thread_none, None, "q".into());
+        assert_eq!(req_none.sandbox, SandboxLevel::ReadOnly);
+        assert_eq!(req_none.harness, None);
+        assert_eq!(req_none.model, None);
+        assert!(!req_none.model_options.contains_key(SWITCH_RUNTIME_OPTION));
     }
 }
