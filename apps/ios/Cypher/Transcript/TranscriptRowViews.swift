@@ -411,26 +411,12 @@ struct ToolGroupView: View {
     }
 
     private var header: some View {
-        Button(action: toggle) {
-            HStack(spacing: 8) {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(Theme.textMuted)
-                    .rotationEffect(.degrees(open ? 90 : 0))
-                    .frame(width: 18, height: 18)
-                    .background(whiteAlpha(0.06), in: RoundedRectangle(cornerRadius: 5))
-                Text(toolGroupSummary(tools))
-                    .font(Theme.sans(12))
-                    .foregroundStyle(Theme.textMuted)
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-            }
-            .frame(height: 26)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(PressWashButtonStyle(cornerRadius: 6))
-        .accessibilityValue(open ? "Expanded" : "Collapsed")
-        .accessibilityIdentifier("tool-group-toggle")
+        SummaryHeaderToggle(
+            open: open,
+            summary: toolGroupSummary(tools),
+            items: toolGroupSummaryItems(tools),
+            identifier: "tool-group-toggle",
+            toggle: toggle)
     }
 }
 
@@ -513,6 +499,212 @@ struct ThoughtChipRow: View {
         .padding(.vertical, 4)
         .accessibilityValue(open ? "Expanded" : "Collapsed")
         .accessibilityIdentifier("thought-chip")
+    }
+}
+
+/// Layout metrics and overflow folding for the compact single-line `[icon] count`
+/// summary header (mirroring Desktop's `fit_summary_items` in
+/// `crates/ui/src/transcript/chips.rs`), so narrow widths fold cleanly into `+N`
+/// without wrapping or clipping mid-number.
+enum SummaryHeaderMetrics {
+    static let iconSize: CGFloat = 12
+    static let sfSymbolPointSize: CGFloat = 11
+    static let pairGap: CGFloat = 3.5
+    static let itemGap: CGFloat = 10
+    static let separatorWidth: CGFloat = 1
+    static let separatorHeight: CGFloat = 10
+    /// Conservative width per tabular 12pt digit (Geist `tnum` is ~7.2pt) so
+    /// narrow widths fold into `+N` before ever clipping mid-number.
+    static let digitWidth: CGFloat = 8
+    static let fallbackIconWidth: CGFloat = 18
+    static let itemPad: CGFloat = 1.5
+
+    static func digitCount(_ n: Int) -> Int {
+        let value = abs(n)
+        if value < 10 { return 1 }
+        if value < 100 { return 2 }
+        if value < 1000 { return 3 }
+        return String(value).count
+    }
+
+    static func iconWidth(for item: ToolSummaryItem) -> CGFloat {
+        if item.kind.outcome != nil {
+            return iconSize
+        }
+        let symbol = ToolCatalogue.shared.icon(item.icon).sfSymbol
+        let config = UIImage.SymbolConfiguration(pointSize: sfSymbolPointSize, weight: .regular)
+        if let width = UIImage(systemName: symbol, withConfiguration: config)?.size.width {
+            return max(iconSize, ceil(width))
+        }
+        return fallbackIconWidth
+    }
+
+    static func itemWidth(_ item: ToolSummaryItem) -> CGFloat {
+        iconWidth(for: item) + pairGap + CGFloat(digitCount(item.count)) * digitWidth + itemPad
+    }
+
+    static func overflowWidth(hidden: Int) -> CGFloat {
+        CGFloat(1 + digitCount(hidden)) * digitWidth + 2
+    }
+
+    /// Subtle vertical separator before the first status/permission badge
+    /// (`failed`, `outside`, `blocked`, `denied`) following a group or thought.
+    static func needsSeparator(in items: [ToolSummaryItem], at index: Int) -> Bool {
+        index > 0 && items[index].kind.isStatus && !items[index - 1].kind.isStatus
+    }
+
+    static func prefixWidth(
+        _ items: [ToolSummaryItem],
+        count: Int,
+        measureItem: (ToolSummaryItem) -> CGFloat = itemWidth
+    ) -> CGFloat {
+        var width: CGFloat = 0
+        for ix in 0..<min(count, items.count) {
+            if ix > 0 {
+                width += itemGap
+                if needsSeparator(in: items, at: ix) {
+                    width += separatorWidth + itemGap
+                }
+            }
+            width += measureItem(items[ix])
+        }
+        return width
+    }
+
+    /// How many leading items fit cleanly within `availableWidth` (the strip's
+    /// own width, excluding the chevron tile); trailing items fold into `+N`.
+    static func fitCount(
+        _ items: [ToolSummaryItem],
+        availableWidth: CGFloat,
+        measureItem: (ToolSummaryItem) -> CGFloat = itemWidth,
+        measureOverflow: (Int) -> CGFloat = overflowWidth
+    ) -> Int {
+        if items.count <= 1 { return items.count }
+        let avail = max(0, availableWidth)
+        if prefixWidth(items, count: items.count, measureItem: measureItem) <= avail {
+            return items.count
+        }
+        for k in stride(from: items.count - 1, through: 1, by: -1) {
+            let hidden = items.count - k
+            let needed =
+                prefixWidth(items, count: k, measureItem: measureItem)
+                + itemGap + measureOverflow(hidden)
+            if needed <= avail {
+                return k
+            }
+        }
+        return 1
+    }
+}
+
+/// Shared compact single-line `[icon] count` summary header for both
+/// `ToolGroupView` and `.activity` work runs (desktop `summary_header` in
+/// `crates/ui/src/transcript/comments.rs`). Preserves the 26pt row height and
+/// exposes the full human-readable `summary` sentence to VoiceOver.
+struct SummaryHeaderToggle: View {
+    let open: Bool
+    let summary: String
+    let items: [ToolSummaryItem]
+    let identifier: String
+    let toggle: () -> Void
+
+    var body: some View {
+        Button(action: toggle) {
+            HStack(spacing: 8) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Theme.textMuted)
+                    .rotationEffect(.degrees(open ? 90 : 0))
+                    .frame(width: 18, height: 18)
+                    .background(whiteAlpha(0.06), in: RoundedRectangle(cornerRadius: 5))
+                SummaryHeaderStrip(items: items)
+            }
+            .frame(height: 26)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressWashButtonStyle(cornerRadius: 6))
+        .accessibilityLabel(summary)
+        .accessibilityValue(open ? "Expanded" : "Collapsed")
+        .accessibilityIdentifier(identifier)
+    }
+}
+
+/// Single-line `[icon] count` strip that folds trailing items cleanly into `+N`
+/// at narrow widths without wrapping or clipping mid-number.
+struct SummaryHeaderStrip: View {
+    let items: [ToolSummaryItem]
+    @State private var availableWidth: CGFloat?
+
+    /// Compact iPhone portrait strip width fallback before first layout
+    /// measurement (375pt screen - 32pt row padding - 18pt chevron - 8pt gap).
+    private static let fallbackWidth: CGFloat = 317
+
+    var body: some View {
+        let width = availableWidth ?? Self.fallbackWidth
+        let shown = SummaryHeaderMetrics.fitCount(items, availableWidth: width)
+        let visible = Array(items.prefix(shown))
+        let hidden = items.count - shown
+
+        HStack(spacing: SummaryHeaderMetrics.itemGap) {
+            ForEach(Array(visible.enumerated()), id: \.offset) { ix, item in
+                if SummaryHeaderMetrics.needsSeparator(in: visible, at: ix) {
+                    Rectangle()
+                        .fill(Theme.textMuted.opacity(0.24))
+                        .frame(
+                            width: SummaryHeaderMetrics.separatorWidth,
+                            height: SummaryHeaderMetrics.separatorHeight)
+                }
+                itemPair(item)
+            }
+            if hidden > 0 {
+                Text("+\(hidden)")
+                    .font(Theme.sans(12))
+                    .monospacedDigit()
+                    .foregroundStyle(Theme.textFaint)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+        }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        .clipped()
+        .onGeometryChange(for: CGFloat.self) {
+            $0.size.width
+        } action: { newWidth in
+            if newWidth > 0, abs((availableWidth ?? 0) - newWidth) > 0.5 {
+                availableWidth = newWidth
+            }
+        }
+    }
+
+    private func itemPair(_ item: ToolSummaryItem) -> some View {
+        // Failures stay quiet in the header (individual chips carry Theme.danger);
+        // `outside` takes Theme.warning matching `PermissionBadge` and desktop.
+        let tint = item.kind == .outside ? Theme.warning : Theme.textMuted
+        return HStack(spacing: SummaryHeaderMetrics.pairGap) {
+            iconView(for: item, tint: tint)
+            Text("\(item.count)")
+                .font(Theme.sans(12))
+                .monospacedDigit()
+                .foregroundStyle(tint)
+                .lineLimit(1)
+                .fixedSize()
+        }
+        .fixedSize()
+    }
+
+    @ViewBuilder
+    private func iconView(for item: ToolSummaryItem, tint: Color) -> some View {
+        if let outcome = item.kind.outcome {
+            LineIconView(PermissionBadge.icon(outcome), size: SummaryHeaderMetrics.iconSize, color: tint)
+        } else {
+            Image(systemName: ToolCatalogue.shared.icon(item.icon).sfSymbol)
+                .font(.system(size: SummaryHeaderMetrics.sfSymbolPointSize, weight: .regular))
+                .foregroundStyle(tint)
+                .frame(
+                    minWidth: SummaryHeaderMetrics.iconSize,
+                    minHeight: SummaryHeaderMetrics.iconSize,
+                    maxHeight: SummaryHeaderMetrics.iconSize)
+        }
     }
 }
 

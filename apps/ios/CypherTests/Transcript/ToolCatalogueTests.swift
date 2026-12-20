@@ -52,6 +52,29 @@ final class ToolCatalogueTests: XCTestCase {
                 }
             }
         }
+        var groupDesktops: [String: String] = [:]
+        var groupSfSymbols: [String: String] = [:]
+        for group in catalogue.groups {
+            for text in [group.verb, group.one, group.many] {
+                XCTAssertFalse(text.contains("_"), "\(group.id): \(text)")
+            }
+            XCTAssertTrue(icons.contains(group.icon), "\(group.id): group icon \(group.icon)")
+            let resolved = catalogue.icon(group.icon)
+            if let prev = groupDesktops[resolved.desktop] {
+                XCTAssertEqual(
+                    prev, group.icon,
+                    "group icons \(prev) and \(group.icon) share desktop SVG \(resolved.desktop)")
+            } else {
+                groupDesktops[resolved.desktop] = group.icon
+            }
+            if let prev = groupSfSymbols[resolved.sfSymbol] {
+                XCTAssertEqual(
+                    prev, group.icon,
+                    "group icons \(prev) and \(group.icon) share SF Symbol \(resolved.sfSymbol)")
+            } else {
+                groupSfSymbols[resolved.sfSymbol] = group.icon
+            }
+        }
     }
 
     func testFallbackCasesMatchTheDesktop() {

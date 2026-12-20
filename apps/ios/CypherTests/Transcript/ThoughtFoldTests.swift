@@ -109,11 +109,17 @@ final class ThoughtFoldTests: XCTestCase {
                 "m1#r3.thought", "m1#r3.0", "m1#g1",
                 "m1#r5.thought", "m1#r5.0", "m1#t6.0",
             ])
-        guard case .activity(let covered, let summary, let autoOpen) = built[0].kind else {
+        guard case .activity(let covered, let summary, let items, let autoOpen) = built[0].kind else {
             return XCTFail("the run opens on its toggle")
         }
         XCTAssertEqual(covered, 8)
         XCTAssertEqual(summary, "Ran 3 commands · 3 thoughts")
+        XCTAssertEqual(
+            items,
+            [
+                ToolSummaryItem(kind: .group, icon: "terminal", count: 3, label: "Ran 3 commands"),
+                ToolSummaryItem(kind: .thought, icon: "thought", count: 3, label: "3 thoughts"),
+            ])
         XCTAssertFalse(autoOpen)
         XCTAssertTrue(built[0].turnStart)
         XCTAssertFalse(built[1].turnStart)
@@ -144,7 +150,7 @@ final class ThoughtFoldTests: XCTestCase {
                 [exec("x0", "ls"), .reasoning(id: "r1", text: "Hmm")],
                 status: .streaming)
         ])
-        guard case .activity(_, _, true) = working[0].kind else { return XCTFail("open while live") }
+        guard case .activity(_, _, _, true) = working[0].kind else { return XCTFail("open while live") }
         guard case .thought(_, true, _) = working[2].kind else { return XCTFail("live thought") }
         XCTAssertEqual(TranscriptRowBuilder.foldClosedToggles(working, pins: [:]).count, 3)
         // A tap pins it closed.
@@ -187,6 +193,26 @@ final class ThoughtFoldTests: XCTestCase {
         XCTAssertEqual(
             TranscriptRowBuilder.foldClosedToggles(split, pins: [:]).map(\.id),
             ["m1#r0.thought", "m1#t1.0", "m1#g0", "m1#t3.0"])
+    }
+
+    func testActivityVersionChangesWhenSummaryItemsChange() {
+        let one = buildRows([
+            entry([
+                .reasoning(id: "r0", text: "Plan"),
+                exec("x1", "ls"),
+                .text(id: "t2", text: "Done."),
+            ])
+        ])
+        let two = buildRows([
+            entry([
+                .reasoning(id: "r0", text: "Plan"),
+                exec("x1", "ls"),
+                exec("x2", "pwd"),
+                .text(id: "t3", text: "Done."),
+            ])
+        ])
+        XCTAssertEqual(one[0].id, two[0].id)
+        XCTAssertNotEqual(one[0].version, two[0].version)
     }
 
     func testThoughtPreviewsDropTitleMarkup() {
