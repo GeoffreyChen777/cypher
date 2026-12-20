@@ -22,7 +22,7 @@ pub struct ToolIcon {
 }
 
 /// One `groups` row: a summary segment, `verb` + `one`/`many` (`{n}` the
-/// count).
+/// count) and its canonical `icon` id for compact icon-strip headers.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolGroup {
@@ -30,6 +30,7 @@ pub struct ToolGroup {
     pub verb: String,
     pub one: String,
     pub many: String,
+    pub icon: String,
     #[serde(default)]
     pub distinct_by: Option<String>,
 }
@@ -561,9 +562,36 @@ mod tests {
                 }
             }
         }
+        let mut group_desktops: HashMap<&str, &str> = HashMap::new();
+        let mut group_sf_symbols: HashMap<&str, &str> = HashMap::new();
         for group in &catalogue.groups {
             for text in [&group.verb, &group.one, &group.many] {
                 assert!(!text.contains('_'), "{}: {text}", group.id);
+            }
+            assert!(
+                icons.contains(&group.icon.as_str()),
+                "{}: group icon {}",
+                group.id,
+                group.icon
+            );
+            let resolved = tool_icon(&group.icon);
+            if let Some(prev) =
+                group_desktops.insert(resolved.desktop.as_str(), group.icon.as_str())
+            {
+                assert_eq!(
+                    prev, group.icon,
+                    "group icons {prev} and {} share desktop SVG {}",
+                    group.icon, resolved.desktop
+                );
+            }
+            if let Some(prev) =
+                group_sf_symbols.insert(resolved.sf_symbol.as_str(), group.icon.as_str())
+            {
+                assert_eq!(
+                    prev, group.icon,
+                    "group icons {prev} and {} share SF Symbol {}",
+                    group.icon, resolved.sf_symbol
+                );
             }
         }
         assert!(icons.contains(&catalogue.fallback.icon.as_str()));

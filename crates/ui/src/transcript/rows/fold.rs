@@ -46,16 +46,25 @@ pub(super) fn fold_work_run(
         }
     }
     let summary = crate::transcript::chips::tools_summary(&tools, thoughts);
+    let items = std::sync::Arc::new(crate::transcript::chips::tools_summary_items(
+        &tools, thoughts,
+    ));
     let count = rows.len() - start;
+    let mut version_hash = fnv1a(summary.as_bytes()) ^ count as u64;
+    for item in items.iter() {
+        version_hash =
+            version_hash.rotate_left(7) ^ fnv1a(item.icon.as_bytes()) ^ (item.count as u64);
+    }
     rows.insert(
         start,
         Row {
             id: format!("{}#{}.activity", entry.id, first_part).into(),
-            version: (fnv1a(summary.as_bytes()) ^ count as u64) << 1 | auto_open as u64,
+            version: (version_hash << 1) | auto_open as u64,
             turn_start: false,
             kind: RowKind::Activity {
                 rows: count,
                 summary: summary.into(),
+                items,
                 auto_open,
             },
             entry_id: entry.id.clone().into(),

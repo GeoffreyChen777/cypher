@@ -15,13 +15,13 @@ pub fn tool_group_summary(tools: &[ToolItem]) -> String {
     tools_summary(tools, 0)
 }
 
-/// A run's summary line over its tools and thoughts, by the shared rule
-/// (`protocol/vectors/tool-summary-v1.json`, cypher_proto `run_summary`): a
-/// call permission control held back is not a failure, a denied call counts
-/// only as denied, and outcomes are counted on their own:
-/// "Ran 3 commands · 2 outside the sandbox · 1 denied".
-pub fn tools_summary(tools: &[ToolItem], thoughts: usize) -> String {
-    let tools: Vec<cypher_proto::view::SummaryTool<'_>> = tools
+/// Structured `[icon] count` items for a ToolGroup header.
+pub fn tool_group_summary_items(tools: &[ToolItem]) -> Vec<cypher_proto::view::SummaryItem> {
+    tools_summary_items(tools, 0)
+}
+
+fn as_summary_tools(tools: &[ToolItem]) -> Vec<cypher_proto::view::SummaryTool<'_>> {
+    tools
         .iter()
         .map(|t| cypher_proto::view::SummaryTool {
             call: &t.call,
@@ -29,8 +29,107 @@ pub fn tools_summary(tools: &[ToolItem], thoughts: usize) -> String {
             outcome: t.permission.as_ref().map(|p| p.outcome),
             blocked_first: t.blocked_first,
         })
-        .collect();
-    cypher_proto::view::run_summary(&tools, thoughts)
+        .collect()
+}
+
+/// A run's summary line over its tools and thoughts, by the shared rule
+/// (`protocol/vectors/tool-summary-v1.json`, cypher_proto `run_summary`): a
+/// call permission control held back is not a failure, a denied call counts
+/// only as denied, and outcomes are counted on their own:
+/// "Ran 3 commands · 2 outside the sandbox · 1 denied".
+pub fn tools_summary(tools: &[ToolItem], thoughts: usize) -> String {
+    cypher_proto::view::run_summary(&as_summary_tools(tools), thoughts)
+}
+
+/// Structured `[icon] count` items for a run or tool-group summary header
+/// (`protocol/vectors/tool-summary-v1.json`, cypher_proto `run_summary_items`).
+pub fn tools_summary_items(
+    tools: &[ToolItem],
+    thoughts: usize,
+) -> Vec<cypher_proto::view::SummaryItem> {
+    cypher_proto::view::run_summary_items(&as_summary_tools(tools), thoughts)
+}
+
+/// Layout metrics for the compact icon-based summary header (single 26px row).
+pub(super) const SUMMARY_ICON_SIZE: f32 = 12.0;
+pub(super) const SUMMARY_PAIR_GAP: f32 = 3.5;
+pub(super) const SUMMARY_ITEM_GAP: f32 = 10.0;
+pub(super) const SUMMARY_SEP_W: f32 = 1.0;
+/// Chevron box (8px) + gap after chevron (8px) + trailing padding (4px).
+pub(super) const SUMMARY_CHEVRON_OVERHEAD: f32 = super::render::CHEVRON_BOX + 8.0 + 4.0;
+/// Conservative width per tabular 12px digit (Geist `tnum` is ~7.2px) so a
+/// narrow pane folds into `+N` before ever clipping mid-number.
+const SUMMARY_DIGIT_W: f32 = 8.0;
+const SUMMARY_ITEM_PAD: f32 = 1.5;
+
+fn digit_count(n: usize) -> usize {
+    if n < 10 {
+        1
+    } else if n < 100 {
+        2
+    } else if n < 1000 {
+        3
+    } else {
+        n.to_string().len()
+    }
+}
+
+fn summary_item_width(item: &cypher_proto::view::SummaryItem) -> f32 {
+    SUMMARY_ICON_SIZE
+        + SUMMARY_PAIR_GAP
+        + digit_count(item.count) as f32 * SUMMARY_DIGIT_W
+        + SUMMARY_ITEM_PAD
+}
+
+fn summary_overflow_width(hidden: usize) -> f32 {
+    (1 + digit_count(hidden)) as f32 * SUMMARY_DIGIT_W + 2.0
+}
+
+fn summary_prefix_width(items: &[cypher_proto::view::SummaryItem], count: usize) -> f32 {
+    let mut width = 0.0;
+    for (ix, item) in items.iter().take(count).enumerate() {
+        if ix > 0 {
+            width += SUMMARY_ITEM_GAP;
+            if item.kind.is_status() && !items[ix - 1].kind.is_status() {
+                width += SUMMARY_SEP_W + SUMMARY_ITEM_GAP;
+            }
+        }
+        width += summary_item_width(item);
+    }
+    width
+}
+
+/// How many leading summary items fit cleanly within `column_px` on a single
+/// 26px row; trailing items beyond the returned count fold into `+N`.
+pub(super) fn fit_summary_items(
+    items: &[cypher_proto::view::SummaryItem],
+    column_px: f32,
+) -> usize {
+    if items.len() <= 1 {
+        return items.len();
+    }
+    let avail = (column_px - SUMMARY_CHEVRON_OVERHEAD).max(0.0);
+    if summary_prefix_width(items, items.len()) <= avail {
+        return items.len();
+    }
+    for k in (1..items.len()).rev() {
+        let hidden = items.len() - k;
+        let needed =
+            summary_prefix_width(items, k) + SUMMARY_ITEM_GAP + summary_overflow_width(hidden);
+        if needed <= avail {
+            return k;
+        }
+    }
+    1
+}
+
+/// Hover tooltip for a narrow header's `+N` overflow badge.
+pub(super) fn summary_overflow_tooltip(hidden: &[cypher_proto::view::SummaryItem]) -> String {
+    hidden
+        .iter()
+        .map(|item| item.label.as_str())
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 // `single_line` and the per-kind chip label/detail are shared with the terminal

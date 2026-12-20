@@ -454,11 +454,13 @@ pub fn work_summary(tools: &[(crate::ToolCall, bool)], thoughts: usize) -> Strin
     capitalize_joined(&segments)
 }
 
-/// The segments a run's calls make under their tool catalogue groups, in the
-/// catalogue's order ("ran 3 commands", "edited 2 files").
-pub(super) fn kind_segments<'a>(calls: impl Iterator<Item = &'a crate::ToolCall>) -> Vec<String> {
+/// Per-group call counts, honouring `distinctBy: "path"` (a file edited twice
+/// is one edited file).
+pub(super) fn group_counts<'a>(
+    calls: impl Iterator<Item = &'a crate::ToolCall>,
+) -> std::collections::HashMap<&'static str, usize> {
     use crate::ToolCall;
-    let mut counts: std::collections::HashMap<&str, usize> = Default::default();
+    let mut counts: std::collections::HashMap<&'static str, usize> = Default::default();
     // Groups that count distinct paths (`distinctBy: "path"`): a file edited
     // twice is one edited file.
     let mut seen: Vec<(&str, &str)> = Vec::new();
@@ -481,7 +483,13 @@ pub(super) fn kind_segments<'a>(calls: impl Iterator<Item = &'a crate::ToolCall>
         }
         *counts.entry(group).or_default() += 1;
     }
-    super::group_segments(&counts)
+    counts
+}
+
+/// The segments a run's calls make under their tool catalogue groups, in the
+/// catalogue's order ("ran 3 commands", "edited 2 files").
+pub(super) fn kind_segments<'a>(calls: impl Iterator<Item = &'a crate::ToolCall>) -> Vec<String> {
+    super::group_segments(&group_counts(calls))
 }
 
 /// Segments joined with " · ", the first letter capitalised (zeron's style).

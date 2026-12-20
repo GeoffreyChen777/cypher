@@ -88,6 +88,7 @@ pub enum RowKind {
     Activity {
         rows: usize,
         summary: SharedString,
+        items: Arc<Vec<cypher_proto::view::SummaryItem>>,
         auto_open: bool,
     },
     /// The settled turn's work rule: a hairline labelled "Worked for 1m 32s",
