@@ -1011,6 +1011,7 @@ impl RpcService for EngineRpc {
             methods::OWNER_WORDS => chats::owner_words(self, params),
             methods::PERMISSION_LEVEL => chats::permission_level(self, params),
             methods::CREATE_BOT => bots::create_bot(self, params),
+            methods::MIGRATE_BOT => Box::pin(bots::migrate_bot(self, params)).await,
             methods::WATCH_BOTS => Ok(RpcReply::Stream(watch_stream(self.workspace.watch_bots()))),
             methods::WATCH_BOT_RECORDS => Ok(RpcReply::Stream(watch_stream(
                 self.workspace.watch_bot_records(),

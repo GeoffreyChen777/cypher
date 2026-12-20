@@ -619,6 +619,12 @@ impl WorkspaceHost {
         Ok(self.mutate(|doc| doc.delete_bot(bot_id))?)
     }
 
+    /// Backfill the synced Edge `BotRoom` id on `bot_id` (used by the host so
+    /// a destination host can take over the room on host migration).
+    pub fn set_bot_room_id(&self, bot_id: &str, room_id: &str) -> Result<bool, EngineError> {
+        Ok(self.mutate(|doc| doc.set_bot_room_id(bot_id, room_id))?)
+    }
+
     pub fn rename_device(&self, device_id: &str, name: &str) -> Result<bool, EngineError> {
         Ok(self.mutate(|doc| doc.rename_device(device_id, name))?)
     }

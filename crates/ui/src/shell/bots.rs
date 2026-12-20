@@ -25,6 +25,7 @@ pub(super) mod history;
 mod items;
 mod kept;
 pub(super) mod memory;
+mod migrate;
 mod needs;
 mod network;
 mod panel;
@@ -183,6 +184,10 @@ pub(super) struct BoardUi {
     /// The workspace chat's topics: the History panel, the Decisions page,
     /// a jump waiting for an earlier topic to load ([`topics`]).
     topics: topics::TopicsUi,
+    /// Non-fatal warnings returned by the most recent `MigrateBot` call:
+    /// `(bot_id, warnings)` shown as a dismissible strip under the workspace
+    /// chat header.
+    pub(super) migration_warnings: Option<(String, Vec<String>)>,
     /// Tests: the engine calls the board made (method, params), in order.
     #[cfg(test)]
     pub(super) calls: Vec<(String, serde_json::Value)>,
@@ -288,7 +293,10 @@ fn can_host(device: &cypher_proto::Device, local: Option<&str>, online: bool) ->
     if local == Some(device.id.as_str()) {
         return true;
     }
-    if matches!(device.platform.as_str(), "ios" | "android") || !online {
+    if device.platform.eq_ignore_ascii_case("ios")
+        || device.platform.eq_ignore_ascii_case("android")
+        || !online
+    {
         return false;
     }
     device
@@ -474,11 +482,27 @@ impl Shell {
                 .slot
                 .and_then(|sid| self.tiles.slots.get(&sid))
                 .is_some_and(|slot| !slot.transcript.read(cx).is_pinned());
+        // Carry the terminal across a same-host topic rollover, but close it
+        // when the workspace moved to another host device.
+        let keep_terminal = handover.as_ref().is_some_and(|(from, to)| {
+            let state = self.state.read(cx);
+            let from_dev = state
+                .chats
+                .iter()
+                .find(|c| c.id == *from)
+                .map(|c| c.device_id.as_str());
+            let to_dev = state
+                .chats
+                .iter()
+                .find(|c| c.id == *to)
+                .map(|c| c.device_id.as_str());
+            from_dev.zip(to_dev).is_none_or(|(a, b)| a == b)
+        });
         if let Some(sid) = self.board.slot.take() {
             self.stash_board_slot(sid, cx);
         }
         if let Some((from, to)) = &handover {
-            self.hand_over_topic(from, to, reading, cx);
+            self.hand_over_topic(from, to, reading, keep_terminal, cx);
         }
         if let Some(chat_id) = chat.filter(|_| self.botboard()) {
             self.show_board_slot(chat_id, cx);

@@ -32,7 +32,7 @@ struct BotSettingsDraft: Equatable {
     var name = ""
     var icon: String?
     var color: String?
-    /// The host to create on; fixed (and only shown) when editing.
+    /// The host to create on, or the workspace's current host when editing.
     var hostDeviceId: String?
     var access: ProjectAccess = .selected
     var selected: [String] = []
@@ -193,11 +193,103 @@ struct BotSettingsDraft: Equatable {
     /// Devices that can host a workspace: desktop engines, not phones;
     /// online ones first, then by name.
     static func hosts(_ devices: [DeviceRow], online: (String) -> Bool) -> [BotHostOption] {
-        devices.filter { !["ios", "android"].contains($0.platform) }
+        devices.filter { !["ios", "android"].contains($0.platform.lowercased()) }
             .map {
                 BotHostOption(
-                    id: $0.id, name: $0.name, online: online($0.id), laptop: ["macos", "darwin"].contains($0.platform))
+                    id: $0.id, name: $0.name, online: online($0.id),
+                    laptop: ["macos", "darwin"].contains($0.platform.lowercased()))
             }
             .sorted { ($0.online ? 0 : 1, $0.name.lowercased()) < ($1.online ? 0 : 1, $1.name.lowercased()) }
+    }
+
+    /// Desktop engines eligible as migration destinations: excludes mobile
+    /// devices and `currentHostId`, sorted online first then by name.
+    static func migrationHosts(
+        _ devices: [DeviceRow], currentHostId: String, online: (String) -> Bool
+    ) -> [BotHostOption] {
+        hosts(devices, online: online).filter { $0.id != currentHostId }
+    }
+}
+
+/// Pure state and validation for moving a workspace to another desktop host.
+struct BotMigrationDraft: Equatable {
+    var currentHostId: String
+    var targetDeviceId: String?
+    /// Explicit user confirmation when moving away from an offline host.
+    var confirmOfflineTakeover = false
+    /// Set when the destination engine answers `migrate_bot_offline_host` even
+    /// if local presence initially showed the previous host as online.
+    var serverRequiresOfflineConfirmation = false
+
+    init(currentHostId: String, hosts: [BotHostOption] = []) {
+        self.currentHostId = currentHostId
+        targetDeviceId = hosts.first { $0.online }?.id
+    }
+
+    /// Whether explicit offline-takeover confirmation is required.
+    func needsOfflineConfirmation(currentHostOnline: Bool) -> Bool {
+        !currentHostOnline || serverRequiresOfflineConfirmation
+    }
+
+    /// Whether `MigrateBot` should be sent with `forceOffline: true`.
+    func forceOffline(currentHostOnline: Bool) -> Bool {
+        needsOfflineConfirmation(currentHostOnline: currentHostOnline) && confirmOfflineTakeover
+    }
+
+    /// Reconciles `targetDeviceId` against the current eligible host list,
+    /// selecting the first online host if none is chosen or the choice left.
+    mutating func syncTarget(with hosts: [BotHostOption]) {
+        if let selected = targetDeviceId, hosts.contains(where: { $0.id == selected }) {
+            return
+        }
+        targetDeviceId = hosts.first { $0.online }?.id
+    }
+
+    /// Records a `migrate_bot_offline_host` refusal so the sheet requires an
+    /// explicit confirmation before retrying with `forceOffline: true`.
+    mutating func noteOfflineHostError() {
+        serverRequiresOfflineConfirmation = true
+        confirmOfflineTakeover = false
+    }
+
+    /// Why migration cannot start yet, or nil when ready.
+    func problem(hosts: [BotHostOption], currentHostOnline: Bool) -> String? {
+        guard let targetId = targetDeviceId,
+            let target = hosts.first(where: { $0.id == targetId })
+        else {
+            return hosts.contains(where: \.online)
+                ? "Pick an online destination device."
+                : "No other online desktop device is available."
+        }
+        if target.id == currentHostId {
+            return "This workspace is already hosted on that device."
+        }
+        if !target.online {
+            return "\(target.name) is offline."
+        }
+        if needsOfflineConfirmation(currentHostOnline: currentHostOnline), !confirmOfflineTakeover {
+            return "Confirm offline takeover before moving from an offline host."
+        }
+        return nil
+    }
+
+    func canMigrate(hosts: [BotHostOption], currentHostOnline: Bool) -> Bool {
+        problem(hosts: hosts, currentHostOnline: currentHostOnline) == nil
+    }
+
+    /// Whether Workspace Settings should enable "Move to another device…":
+    /// matches desktop `move_entry_disabled_reason` by requiring at least one
+    /// online desktop destination.
+    static func canOpenMigration(hosts: [BotHostOption]) -> Bool {
+        hosts.contains(where: \.online)
+    }
+
+    /// Projects granted via `ProjectGrant.selected` that reside on the old host
+    /// (and won't be local for `Work directly` on the new host).
+    static func oldHostSelectedProjects(
+        scope: BotScope, currentHostId: String, spaces: [Space]
+    ) -> [Space] {
+        guard case .selected(let ids) = scope.projects else { return [] }
+        return spaces.filter { ids.contains($0.id) && $0.deviceId == currentHostId }
     }
 }

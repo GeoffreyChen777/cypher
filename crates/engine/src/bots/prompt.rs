@@ -362,6 +362,8 @@ mod tests {
             plans: Default::default(),
             session_choice: Default::default(),
             topics: Default::default(),
+            bot_room_id: None,
+            migrated_at: None,
         }
     }
 

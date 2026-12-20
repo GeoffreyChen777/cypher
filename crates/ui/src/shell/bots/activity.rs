@@ -55,6 +55,13 @@ fn group_glyph(group: ActivityGroup) -> &'static str {
     }
 }
 
+pub(super) fn entry_glyph(kind: cypher_proto::ActivityKind) -> &'static str {
+    match kind {
+        cypher_proto::ActivityKind::HostMoved => icons::MONITOR,
+        other => group_glyph(other.group()),
+    }
+}
+
 /// What an entry opens: its work in the panel, else its session.
 /// An entry split for reading: what was done (`verb`, muted), what it was
 /// done to (`subject`, full strength) and the rest (`detail`: where, why,
@@ -115,6 +122,21 @@ fn path_parts(path: &str) -> (String, Option<String>) {
 pub(super) fn parts_of(text: &str) -> Parts {
     let text = transcript::single_line(text).replace('`', "");
     let text = text.trim();
+    // `Moved workspace host from MacBook Pro to Linux Box` (checked before
+    // generic quote/colon splits so device names containing `:` or `"` parse
+    // intact; splits on the last `" to "` to match iOS `ActivityParts`).
+    if let Some(rest) = text.strip_prefix("Moved workspace host from ")
+        && let Some((from, to)) = rest.rsplit_once(" to ")
+    {
+        let (from, to) = (from.trim(), to.trim());
+        if !from.is_empty() && !to.is_empty() {
+            return Parts {
+                verb: "Moved host to".into(),
+                subject: Some(to.to_string()),
+                detail: Some(format!("from {from}")),
+            };
+        }
+    }
     // `"Morning brief" failed: why`, `"Ledger" (Dana's workspace) disconnected`
     if let Some((subject, rest)) = quoted(text) {
         let rest = rest.trim();
@@ -308,7 +330,7 @@ impl Shell {
         row.items_start()
             .py(px(7.0))
             .child(div().pt(px(1.5)).child(mark_cell(glyph(
-                group_glyph(entry.kind.group()),
+                entry_glyph(entry.kind),
                 theme.text_muted.opacity(0.85),
             ))))
             .child(text)
@@ -550,12 +572,44 @@ mod tests {
                 ),
             ),
             (
+                "Moved workspace host from MacBook Pro to Linux Box",
+                parts("Moved host to", Some("Linux Box"), Some("from MacBook Pro")),
+            ),
+            (
+                "Moved workspace host from Lab: Mac to Go to Studio",
+                parts("Moved host to", Some("Studio"), Some("from Lab: Mac to Go")),
+            ),
+            (
                 "Something else entirely",
                 parts("Something else entirely", None, None),
             ),
         ] {
             assert_eq!(parts_of(text), want, "{text}");
         }
+    }
+
+    #[test]
+    fn host_moved_activity_filters_under_plans_and_uses_device_glyph() {
+        let mut records = cypher_proto::BotRecords::default();
+        let mut moved = entry("moved", ActivityKind::HostMoved, 10);
+        moved.text = "Moved workspace host from MacBook Pro to Linux Box".into();
+        moved.chat_id = Some("new-chat".into());
+        records.activity = vec![entry("plan", ActivityKind::PlanProposed, 5), moved];
+
+        let all: Vec<&str> = activity_of(&records, "b", None)
+            .into_iter()
+            .map(|a| a.id.as_str())
+            .collect();
+        assert_eq!(all, ["moved", "plan"]);
+
+        let plans: Vec<&str> = activity_of(&records, "b", Some(ActivityGroup::Plans))
+            .into_iter()
+            .map(|a| a.id.as_str())
+            .collect();
+        assert_eq!(plans, ["moved", "plan"]);
+
+        assert_eq!(entry_glyph(ActivityKind::HostMoved), icons::MONITOR);
+        assert_eq!(entry_glyph(ActivityKind::PlanProposed), icons::CHECKLIST);
     }
 
     #[test]

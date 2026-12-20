@@ -1,9 +1,9 @@
 // A workspace's settings, or a new workspace (the desktop's bot palette,
 // crates/ui/src/shell/bots/dialog.rs): name and avatar, the device it runs
-// on (picked once, at creation), permissions (projects, conversations,
-// archived sessions; work directly, coordinate, steer) with the access they
-// add up to, instructions and, for a new one, its model. Saves through
-// `createBot` / `updateBot` in one go; Delete when editing.
+// on (and moving an existing workspace to another desktop host), permissions
+// (projects, conversations, archived sessions; work directly, coordinate,
+// steer) with the access they add up to, instructions and, for a new one, its
+// model. Saves through `createBot` / `updateBot` in one go; Delete when editing.
 
 import SwiftUI
 
@@ -16,11 +16,15 @@ struct BotSettingsSheet: View {
     var onCreated: ((String) -> Void)?
     /// The workspace was deleted.
     var onDeleted: (() -> Void)?
+    /// The workspace moved to another host device: switch to `reply.newChatId`.
+    var onMigrated: ((MigrateBotReply) -> Void)?
 
     @State private var draft: BotSettingsDraft?
     @State private var busy = false
     @State private var error: String?
     @State private var confirmDelete = false
+    @State private var showMigration = false
+    @State private var migratedReply: MigrateBotReply?
     @State private var models: [ModelInfo] = []
     @State private var loadingModels = false
 
@@ -76,6 +80,18 @@ struct BotSettingsSheet: View {
                 "“\(model.bot(id: botId ?? "")?.name ?? "This workspace")” and its conversation will be permanently deleted. Your sessions are not affected."
             )
         }
+        .sheet(isPresented: $showMigration, onDismiss: handleMigrationDismiss) {
+            if let botId, let bot = model.bot(id: botId) {
+                BotMigrationSheet(bot: bot) { reply in
+                    migratedReply = reply
+                    onMigrated?(reply)
+                }
+            }
+        }
+    }
+
+    private func handleMigrationDismiss() {
+        if migratedReply != nil { dismiss() }
     }
 
     private var canSave: Bool {
@@ -86,6 +102,10 @@ struct BotSettingsSheet: View {
 
     private var hosts: [BotHostOption] {
         BotSettingsDraft.hosts(model.data?.devices ?? [], online: model.deviceOnline)
+    }
+
+    private func migrationHosts(excluding hostId: String) -> [BotHostOption] {
+        BotSettingsDraft.migrationHosts(model.data?.devices ?? [], currentHostId: hostId, online: model.deviceOnline)
     }
 
     private func seed() {
@@ -200,11 +220,50 @@ struct BotSettingsSheet: View {
     @ViewBuilder
     private func hostSection(_ draft: Binding<BotSettingsDraft>) -> some View {
         if editing {
+            let hostId = draft.wrappedValue.hostDeviceId ?? ""
+            let hostOnline = model.deviceOnline(hostId)
+            let destinations = migrationHosts(excluding: hostId)
+            let canOpenMigration = BotMigrationDraft.canOpenMigration(hosts: destinations) && !busy
             Section {
-                BotFact(label: "Runs on", value: model.deviceName(draft.wrappedValue.hostDeviceId ?? ""))
-                    .groupedRowStyle()
+                BotFact(label: "Runs on") {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(hostOnline ? Theme.success : Theme.textFaint)
+                            .frame(width: 7, height: 7)
+                            .accessibilityHidden(true)
+                        Text(model.deviceName(hostId))
+                        Text("· \(hostOnline ? "Online" : "Offline")")
+                            .foregroundStyle(hostOnline ? Theme.success : Theme.textMuted)
+                    }
+                }
+                .groupedRowStyle()
+                Button {
+                    showMigration = true
+                } label: {
+                    HStack {
+                        Text("Move to another device…")
+                            .foregroundStyle(canOpenMigration ? Theme.text : Theme.textFaint)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(Theme.textFaint)
+                    }
+                }
+                .disabled(!canOpenMigration)
+                .groupedRowStyle()
+                .accessibilityIdentifier("bot-settings-move-host")
+            } header: {
+                Text("Host")
             } footer: {
-                Text("A workspace stays on the device it was created on.")
+                if destinations.isEmpty {
+                    Text(
+                        "No other desktop devices are available. Sign in on another Mac or Linux device to move this workspace."
+                    )
+                } else if !destinations.contains(where: \.online) {
+                    Text("Bring another Mac or Linux device online to move this workspace.")
+                } else {
+                    Text("Move this workspace in place to another online Mac or Linux device.")
+                }
             }
         } else {
             Section {
@@ -244,7 +303,7 @@ struct BotSettingsSheet: View {
             } header: {
                 Text("Run on device")
             } footer: {
-                Text("Mac and Linux devices that are online. Fixed once created.")
+                Text("Mac and Linux devices that are online. You can move it to another device later.")
             }
         }
     }

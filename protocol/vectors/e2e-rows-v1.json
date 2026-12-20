@@ -1524,6 +1524,8 @@
           "plans",
           "sessionChoice",
           "topics",
+          "botRoomId",
+          "migratedAt",
           "e2e"
         ],
         "sealed": [

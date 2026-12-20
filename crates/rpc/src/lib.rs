@@ -398,6 +398,11 @@ pub mod methods {
     /// Create a bot hosted on the target device (unary): its private folder,
     /// its chat and its registry row; replies with the `Bot`.
     pub const CREATE_BOT: &str = "CreateBot";
+    /// Move an existing workspace to the target device in place (unary,
+    /// routed via `targetDeviceId` to the destination host): params
+    /// `{botId, forceOffline?, scope?}`; replies
+    /// `{bot, previousHostDeviceId, previousChatId, newChatId, warnings}`.
+    pub const MIGRATE_BOT: &str = "MigrateBot";
     /// The registry's bot rows (stream).
     pub const WATCH_BOTS: &str = "WatchBots";
     /// Every bot record (plans, notes, routines, tasks, activity, approvals,
@@ -816,6 +821,7 @@ pub mod methods {
             .chat_content(),
         // A bot is created on its host; its tools answer only there.
         MethodSpec::unary(CREATE_BOT).forwardable(),
+        MethodSpec::unary(MIGRATE_BOT).forwardable().chat_content(),
         MethodSpec::stream(WATCH_BOTS).chat_content(),
         MethodSpec::stream(WATCH_BOT_RECORDS).chat_content(),
         MethodSpec::unary(CREATE_BOT_INVITE).forwardable(),

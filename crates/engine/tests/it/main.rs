@@ -17,6 +17,7 @@ mod bots {
     mod agents;
     mod file_roots;
     mod memory;
+    mod migration;
     mod network;
     mod plan_body_watch;
     mod routines;

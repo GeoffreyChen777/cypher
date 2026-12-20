@@ -141,6 +141,7 @@ impl Bots {
     async fn run_topics_host(&self, cancel: tokio_util::sync::CancellationToken) {
         let workspace = self.inner.workspace.clone();
         let mut records = workspace.watch_bot_records();
+        let mut bot_rows = workspace.watch_bots();
         let mut sessions = workspace.watch_session_rows();
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -157,12 +158,14 @@ impl Bots {
                 () = cancel.cancelled() => return,
                 _ = tick.tick() => {}
                 changed = records.changed() => if changed.is_err() { return },
+                changed = bot_rows.changed() => if changed.is_err() { return },
                 changed = sessions.changed() => if changed.is_err() { return },
                 () = self.inner.topics.wake.notified() => {}
             }
             // Let a burst of writes land first.
             tokio::time::sleep(Duration::from_millis(500)).await;
             records.borrow_and_update();
+            bot_rows.borrow_and_update();
             sessions.borrow_and_update();
         }
     }
@@ -360,7 +363,7 @@ impl Bots {
 }
 
 /// `bot_id`'s topics, by `seq`.
-pub(super) fn segments(workspace: &WorkspaceHost, bot_id: &str) -> Vec<BotSegment> {
+pub(in crate::bots) fn segments(workspace: &WorkspaceHost, bot_id: &str) -> Vec<BotSegment> {
     let mut rows: Vec<BotSegment> = workspace
         .records::<BotSegment>(p::KIND_BOT_SEGMENTS)
         .into_iter()

@@ -31,7 +31,7 @@ pub type ContentGuard = Arc<dyn Fn(&str, &Value) -> bool + Send + Sync>;
 
 /// The answer to encrypted content asked for over a plaintext link
 /// (docs/design/e2e-chats.md §10.3).
-pub const E2E_REQUIRES_PAIRED: &str = "e2e_requires_paired";
+pub use cypher_proto::E2E_REQUIRES_PAIRED;
 
 pub struct RelayRpc {
     inner: Arc<dyn RpcService>,
@@ -213,6 +213,7 @@ mod tests {
                 methods::SEARCH_WORKSPACE_HISTORY,
                 serde_json::json!({"botId": "w-enc"}),
             ),
+            (methods::MIGRATE_BOT, serde_json::json!({"botId": "w-enc"})),
             (methods::GET_ENCRYPTION_STATE, serde_json::json!({})),
         ] {
             assert!(
@@ -229,6 +230,10 @@ mod tests {
             (
                 methods::WATCH_DOC_MESSAGES,
                 serde_json::json!({"chatId": "c-plain"}),
+            ),
+            (
+                methods::MIGRATE_BOT,
+                serde_json::json!({"botId": "w-plain"}),
             ),
             (
                 methods::OPEN_TERMINAL,

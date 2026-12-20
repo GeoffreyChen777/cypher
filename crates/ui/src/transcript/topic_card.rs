@@ -2343,6 +2343,45 @@ mod tests {
     }
 
     #[test]
+    fn host_transfer_divider_reads_moved_to_a_new_host() {
+        let bot = bot("b", "c2");
+        let prev = segment("c1", 1, "closed", "first", 1_000);
+        let cur = segment("c2", 2, "open", "hostTransfer", 2_000);
+        let lead = topic_lead(&bot, &[prev.clone(), cur], &[], None, NOW, &Utc);
+        let TopicLead::Divider(divider) = &lead[1] else {
+            panic!("expected divider for hostTransfer segment");
+        };
+        assert_eq!(divider.segment_id, "c2");
+        assert_eq!(divider.reason.as_deref(), Some("moved to a new host"));
+        assert_eq!(divider.digest_chat.as_deref(), Some("c2"));
+
+        // Before the new segment row arrives, the opening post still names the
+        // host transfer divider cleanly.
+        let post_entry = SessionMessageEntry {
+            id: "topic-c2".into(),
+            role: cypher_doc::MessageRole::Assistant,
+            created_at: 2_000,
+            parts: vec![MessagePart::Post {
+                id: "p".into(),
+                text: "Workspace moved from MacBook Pro to Linux Box.".into(),
+                from: cypher_proto::BotPost::Topic {
+                    segment_id: "c2".into(),
+                    prev_segment_id: Some("c1".into()),
+                    reason: SegmentReason::HostTransfer,
+                },
+            }],
+            ..crate::test_fixtures::entry()
+        };
+        let post = opening_post(&[post_entry], "c2");
+        assert_eq!(post, Some((2_000, SegmentReason::HostTransfer)));
+        let lead = topic_lead(&bot, &[prev], &[], post, NOW, &Utc);
+        let TopicLead::Divider(divider) = &lead[1] else {
+            panic!("expected divider from opening post");
+        };
+        assert_eq!(divider.reason.as_deref(), Some("moved to a new host"));
+    }
+
+    #[test]
     fn a_legacy_range_shows_only_its_entries() {
         let entries: Vec<SessionMessageEntry> = (0..6)
             .map(|i| SessionMessageEntry {

@@ -127,6 +127,7 @@ pub enum SegmentReason {
     Size,
     Owner,
     Migration,
+    HostTransfer,
     #[serde(other)]
     Unknown,
 }
@@ -139,6 +140,7 @@ impl SegmentReason {
             Self::Size => "size",
             Self::Owner => "owner",
             Self::Migration => "migration",
+            Self::HostTransfer => "hostTransfer",
             Self::Unknown => "unknown",
         }
     }
@@ -378,6 +380,7 @@ pub fn topic_divider_reason(segment: &BotSegment, prev: Option<&BotSegment>) -> 
         SegmentReason::Owner => Some("you started it".into()),
         // Ranges of the old chat are cut at its quiet stretches.
         SegmentReason::Migration => gap(),
+        SegmentReason::HostTransfer => Some("moved to a new host".into()),
         SegmentReason::First | SegmentReason::Unknown => None,
     }
 }

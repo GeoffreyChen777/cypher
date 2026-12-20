@@ -1545,6 +1545,8 @@ pub enum ActivityKind {
     /// The owner changed a plan's permission level (its host gave it to the
     /// plan's sessions).
     PlanLevelChanged,
+    /// The workspace moved to another host device.
+    HostMoved,
     #[serde(other)]
     Other,
 }
@@ -1560,7 +1562,8 @@ impl ActivityKind {
             | Self::WorkFailed
             | Self::WorkStopped
             | Self::ApprovalAsked
-            | Self::PlanLevelChanged => ActivityGroup::Plans,
+            | Self::PlanLevelChanged
+            | Self::HostMoved => ActivityGroup::Plans,
             Self::SessionStarted
             | Self::SessionSteered
             | Self::SessionAnswered

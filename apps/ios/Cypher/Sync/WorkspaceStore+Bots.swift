@@ -194,6 +194,28 @@ extension WorkspaceStore {
         }
     }
 
+    /// Move an existing workspace in place onto `targetDeviceId` (`MigrateBot`).
+    func migrateBot(
+        botId: String, targetDeviceId: String, forceOffline: Bool = false, scope: BotScope? = nil
+    ) async throws -> MigrateBotReply {
+        guard let bot = bot(id: botId) else {
+            throw BotActionError("This workspace no longer exists.", migrationCode: .notFound)
+        }
+        let name = botDeviceName(targetDeviceId)
+        if bot.hostDeviceId == targetDeviceId {
+            throw BotActionError("This workspace is already hosted on \(name).", migrationCode: .alreadyHost)
+        }
+        if let error = scope?.validationError { throw BotActionError(error) }
+        guard deviceOnline(targetDeviceId) else { throw BotActionError("\(name) is offline.") }
+        let request = MigrateBotRequest(botId: botId, forceOffline: forceOffline, scope: scope)
+        do {
+            return try await relayClient(for: targetDeviceId).call(
+                method: "MigrateBot", params: try jsonParams(request), timeoutSeconds: 45)
+        } catch {
+            throw BotActionError.fromMigration(error, device: name)
+        }
+    }
+
     func updateBot(
         botId: String, name: String, icon: String?, color: String?, instructions: String?,
         scope: BotScope, capabilities: BotCapabilities?, plans: PlanSettings?,

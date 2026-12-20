@@ -1673,6 +1673,8 @@ fn bot(id: &str, chat_id: &str) -> Bot {
         plans: Default::default(),
         session_choice: Default::default(),
         topics: Default::default(),
+        bot_room_id: None,
+        migrated_at: None,
     }
 }
 
@@ -1698,6 +1700,64 @@ fn bots_round_trip_update_and_survive_a_snapshot() {
     assert_eq!(edited.icon, None);
     assert_eq!(edited.scope.projects, cypher_proto::ProjectGrant::All);
     assert_eq!(edited.chat_id, "c1", "untouched fields keep their values");
+}
+
+#[test]
+fn transfer_bot_host_and_memory_store_host_round_trip_atomically() {
+    use cypher_proto as p;
+    let mut doc = RegistryDoc::new("dev-a");
+    doc.upsert_bot(&bot("b1", "c1")).unwrap();
+    let store_id = p::MemoryScope::Workspace {
+        bot_id: "b1".into(),
+    }
+    .store_id("");
+    let fields = serde_json::json!({
+        "id": store_id,
+        "scope": p::MemoryScope::Workspace { bot_id: "b1".into() },
+        "hostDeviceId": "dev-a",
+        "createdAt": 1_000,
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    doc.put_record(p::KIND_MEMORY_STORES, &store_id, fields)
+        .unwrap();
+
+    assert!(doc.set_bot_room_id("b1", "room-1").unwrap());
+    assert_eq!(
+        doc.bot("b1").unwrap().unwrap().bot_room_id.as_deref(),
+        Some("room-1")
+    );
+    assert!(!doc.set_bot_room_id("missing", "room-1").unwrap());
+    assert!(!doc.set_memory_store_host("mem-w-missing", "dev-b").unwrap());
+
+    let new_scope = p::BotScope {
+        projects: p::ProjectGrant::All,
+        ..Default::default()
+    };
+    assert!(
+        doc.transfer_bot_host(
+            "b1",
+            "dev-b",
+            "c2",
+            99_000,
+            Some("room-2"),
+            Some(&new_scope),
+        )
+        .unwrap()
+    );
+    assert!(doc.set_memory_store_host(&store_id, "dev-b").unwrap());
+
+    let reloaded = RegistryDoc::from_bytes(&doc.to_bytes().unwrap(), "dev-b").unwrap();
+    let moved = reloaded.bot("b1").unwrap().unwrap();
+    assert_eq!(moved.host_device_id, "dev-b");
+    assert_eq!(moved.chat_id, "c2");
+    assert_eq!(moved.migrated_at, Some(99_000));
+    assert_eq!(moved.bot_room_id.as_deref(), Some("room-2"));
+    assert_eq!(moved.scope.projects, p::ProjectGrant::All);
+    let moved_store: p::MemoryStore =
+        serde_json::from_value(reloaded.record(p::KIND_MEMORY_STORES, &store_id).unwrap()).unwrap();
+    assert_eq!(moved_store.host_device_id, "dev-b");
 }
 
 #[test]

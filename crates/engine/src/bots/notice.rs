@@ -130,6 +130,13 @@ fn prune_posted(posted: &mut BTreeMap<String, i64>, now_ms: i64) {
     posted.retain(|_, at| *at > now_ms - KEEP_POSTED_MS);
 }
 
+/// Whether a finished job predates (or coincides with) `bot.migrated_at`:
+/// the destination host's empty local `notices.json` must never replay stale
+/// pre-migration work or routine cards.
+pub(super) fn before_migration(bot: &Bot, ended_at: i64) -> bool {
+    bot.migrated_at.is_some_and(|at| ended_at <= at)
+}
+
 /// One ended job, as its workspace's chat is told.
 pub(super) struct Notice {
     /// The post's entry id: one per ended job.

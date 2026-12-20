@@ -366,6 +366,14 @@ final class BoardModelTests: XCTestCase {
                 ActivityParts(
                     verb: "Created worktree", subject: "swift-onyx", detail: "(cypher/swift-onyx) in invoice-demo")
             ),
+            (
+                "Moved workspace host from MacBook Pro to Linux Box",
+                ActivityParts(verb: "Moved host to", subject: "Linux Box", detail: "from MacBook Pro")
+            ),
+            (
+                "Moved workspace host from Lab: Mac to Go to Studio",
+                ActivityParts(verb: "Moved host to", subject: "Studio", detail: "from Lab: Mac to Go")
+            ),
             ("Something else entirely", ActivityParts(verb: "Something else entirely")),
             // Curly quotes read the same.
             (

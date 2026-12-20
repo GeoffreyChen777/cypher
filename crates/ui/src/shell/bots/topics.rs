@@ -74,13 +74,18 @@ impl Shell {
         from: &str,
         to: &str,
         reading: bool,
+        keep_terminal: bool,
         cx: &mut Context<Self>,
     ) {
         if let Some(draft) = self.closed_tabs.drafts.remove(from) {
             self.closed_tabs.drafts.insert(to.to_string(), draft);
         }
         if let Some(terminal) = self.closed_tabs.terminals.remove(from) {
-            self.closed_tabs.terminals.insert(to.to_string(), terminal);
+            if keep_terminal {
+                self.closed_tabs.terminals.insert(to.to_string(), terminal);
+            } else {
+                terminal.update(cx, |terminal, cx| terminal.close_all(cx));
+            }
         }
         if reading && self.board.panel.is_none() {
             let segment = {

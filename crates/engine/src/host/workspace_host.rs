@@ -340,10 +340,53 @@ impl WorkspaceHost {
     /// peer while its presence heartbeat is fresh. A plan question on an
     /// offline device waits for it (docs/design/plan-asks.md).
     pub fn device_online(&self, device_id: &str) -> bool {
-        device_id == self.inner.config.device_id
-            || lock(&self.inner.presence_seen)
-                .get(device_id)
-                .is_some_and(|at| now_ms().saturating_sub(*at) < presence::PRESENCE_FRESH_MS)
+        if device_id == self.inner.config.device_id {
+            return true;
+        }
+        let now = now_ms();
+        if lock(&self.inner.presence_seen)
+            .get(device_id)
+            .is_some_and(|at| now.saturating_sub(*at) < presence::PRESENCE_FRESH_MS)
+        {
+            return true;
+        }
+        lock(&self.inner.room)
+            .as_ref()
+            .and_then(|room| room.presence().get(device_id).copied())
+            .is_some_and(|at| now.saturating_sub(at) < presence::PRESENCE_FRESH_MS)
+    }
+
+    /// Tests: stamp or clear a peer device's cached presence timestamp so
+    /// offline/online gates can be tested deterministically without waiting
+    /// out the 45s presence window.
+    #[doc(hidden)]
+    pub fn set_device_presence_for_tests(&self, device_id: &str, seen_ms: Option<i64>) {
+        let mut seen = lock(&self.inner.presence_seen);
+        match seen_ms {
+            Some(at) => {
+                seen.insert(device_id.to_string(), at);
+            }
+            None => {
+                seen.remove(device_id);
+            }
+        }
+    }
+
+    /// Tests: inspect a row's wire representation (sealed fields sealed).
+    #[doc(hidden)]
+    pub fn raw_row_for_tests(&self, kind: &str, id: &str) -> Option<cypher_doc::RegistryRow> {
+        self.read(|doc| doc.raw_row(kind, id))
+    }
+
+    /// Tests: replicate one raw wire row (exact clocks and sealed envelopes)
+    /// from `other` into `self` without needing a network socket.
+    #[doc(hidden)]
+    pub fn sync_raw_row_from_for_tests(&self, other: &WorkspaceHost, kind: &str, id: &str) {
+        if let Some(row) = other.raw_row_for_tests(kind, id) {
+            self.mutate(|doc| {
+                doc.apply_rows(0, vec![row]);
+            });
+        }
     }
 
     /// Wire the "peer came back" signal (its presence heartbeats resumed) to a

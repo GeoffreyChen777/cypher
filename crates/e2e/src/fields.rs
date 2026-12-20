@@ -213,6 +213,8 @@ pub const SEALED_FIELDS: &[RowRule] = &[
             "plans",
             "sessionChoice",
             "topics",
+            "botRoomId",
+            "migratedAt",
             "e2e",
         ],
     },

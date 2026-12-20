@@ -1136,6 +1136,20 @@ impl RegistryDoc {
             .is_some_and(|e2e| e2e.state == cypher_e2e::RowState::On)
     }
 
+    /// Whether this device can both open and seal `kind/id` right now: `true`
+    /// for a plaintext row, or when the installed sealer unwraps at least one
+    /// read key and a write key for its `e2e` field.
+    pub fn can_open_and_seal_row(&self, kind: &str, id: &str) -> bool {
+        let Some(e2e) = self.row_e2e(kind, id) else {
+            return true;
+        };
+        let Some(sealer) = self.sealer.as_ref() else {
+            return false;
+        };
+        let keys = sealer.keys(kind, id, &e2e);
+        !keys.read.is_empty() && keys.write.is_some()
+    }
+
     /// Write the `e2e` field of a `chats`, `bots` or `memoryStores` row
     /// (only its host does, §3.4). `false` when the row doesn't exist.
     pub fn set_row_e2e(
@@ -2095,6 +2109,12 @@ impl RegistryDoc {
         if !bot.topics.is_default() {
             set.insert("topics".into(), serde_json::to_value(bot.topics)?);
         }
+        if let Some(room_id) = &bot.bot_room_id {
+            set.insert("botRoomId".into(), json!(room_id));
+        }
+        if let Some(migrated_at) = bot.migrated_at {
+            set.insert("migratedAt".into(), json!(migrated_at));
+        }
         if let (Some(sealer), None) = (&self.sealer, self.overlay_row_raw(KIND_BOTS, &bot.id))
             && let Some(e2e) = sealer.new_row(KIND_BOTS, &bot.id, false, None)
         {
@@ -2136,6 +2156,71 @@ impl RegistryDoc {
             bot_id,
             OpKind::Update,
             fields([("chatId", json!(chat_id))]),
+        );
+        Ok(true)
+    }
+
+    /// Record the synced Edge `BotRoom` id on `bot_id` (host backfill so a
+    /// future destination host can take over the room). `false` when no such row.
+    pub fn set_bot_room_id(&mut self, bot_id: &str, room_id: &str) -> Result<bool, DocError> {
+        if !self.row_exists(KIND_BOTS, bot_id) {
+            return Ok(false);
+        }
+        self.write(
+            KIND_BOTS,
+            bot_id,
+            OpKind::Update,
+            fields([("botRoomId", json!(room_id))]),
+        );
+        Ok(true)
+    }
+
+    /// Transfer a workspace (`bots` row) to a new host device and topic chat
+    /// atomically inside a batch. Keeps `BotUpdate` free of `host_device_id`
+    /// so normal LWW edits cannot bypass migration. `false` when no such row.
+    pub fn transfer_bot_host(
+        &mut self,
+        bot_id: &str,
+        host_device_id: &str,
+        chat_id: &str,
+        migrated_at: i64,
+        bot_room_id: Option<&str>,
+        scope: Option<&cypher_proto::BotScope>,
+    ) -> Result<bool, DocError> {
+        if !self.row_exists(KIND_BOTS, bot_id) {
+            return Ok(false);
+        }
+        let mut set = fields([
+            ("hostDeviceId", json!(host_device_id)),
+            ("chatId", json!(chat_id)),
+            ("migratedAt", json!(migrated_at)),
+        ]);
+        if let Some(room_id) = bot_room_id {
+            set.insert("botRoomId".into(), json!(room_id));
+        }
+        if let Some(scope) = scope {
+            set.insert("scope".into(), serde_json::to_value(scope)?);
+        }
+        self.write(KIND_BOTS, bot_id, OpKind::Update, set);
+        Ok(true)
+    }
+
+    /// Transfer a `memoryStores` row's `hostDeviceId` when present (so E2E
+    /// rekey and stub posting follow the workspace to its new host). `false`
+    /// when the store row does not exist yet.
+    pub fn set_memory_store_host(
+        &mut self,
+        store_id: &str,
+        host_device_id: &str,
+    ) -> Result<bool, DocError> {
+        if !self.row_exists(cypher_proto::KIND_MEMORY_STORES, store_id) {
+            return Ok(false);
+        }
+        self.write(
+            cypher_proto::KIND_MEMORY_STORES,
+            store_id,
+            OpKind::Update,
+            fields([("hostDeviceId", json!(host_device_id))]),
         );
         Ok(true)
     }

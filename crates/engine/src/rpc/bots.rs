@@ -20,6 +20,15 @@ pub(super) fn create_bot(rpc: &EngineRpc, params: serde_json::Value) -> Result<R
     RpcReply::value(&bot)
 }
 
+pub(super) async fn migrate_bot(
+    rpc: &EngineRpc,
+    params: serde_json::Value,
+) -> Result<RpcReply, RpcError> {
+    let request: cypher_proto::MigrateBotRequest = parse_params(strip_target(params))?;
+    let reply = rpc.bots()?.migrate_host(request).await.map_err(failed)?;
+    RpcReply::value(&reply)
+}
+
 /// `{text}`, or `{text, isError: true}` for a refusal or failure: still an
 /// answer the model should read, so it comes back as text, flagged so the
 /// bot tools extension returns it as an error result (the chat draws a

@@ -26,6 +26,16 @@ impl WorkspaceHost {
         self.read(|doc| doc.row_e2e(kind, id))
     }
 
+    /// Whether this device can both open and seal `kind/id` right now.
+    pub(crate) fn can_open_and_seal_row(&self, kind: &str, id: &str) -> bool {
+        self.read(|doc| doc.can_open_and_seal_row(kind, id))
+    }
+
+    /// Whether a sealer is currently attached to the registry replica.
+    pub(crate) fn has_sealer(&self) -> bool {
+        self.read(|doc| doc.has_sealer())
+    }
+
     /// Whether `chat_id`'s content lives in its `e2e1` room.
     pub fn chat_encrypted(&self, chat_id: &str) -> bool {
         self.read(|doc| doc.chat_encrypted(chat_id))

@@ -759,6 +759,39 @@ impl DocHost {
             || self.inner.store.has_snapshot(doc_id).unwrap_or(false)
     }
 
+    /// Best-effort catch-up pull for `chat_id` from Edge within `timeout`.
+    /// Returns `true` once the room client has heard from the server and
+    /// caught up to its `head_seq` (or when no Edge is configured and the doc
+    /// is already present locally). Never hangs if Edge is offline or the room
+    /// is stubbed.
+    pub(crate) async fn sync_doc_best_effort(
+        &self,
+        chat_id: &str,
+        timeout: std::time::Duration,
+    ) -> bool {
+        if !self.syncs() {
+            return self.has_doc(chat_id);
+        }
+        if self.open(chat_id).is_err() {
+            return false;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Some((_, stats)) = self.room_stats(chat_id) {
+                if stats.stubbed {
+                    return false;
+                }
+                if stats.server_known && stats.cursor >= stats.head_seq {
+                    return true;
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
     /// Ask an open chat to look again at which room it lives in (a
     /// conversion just switched it).
     pub(crate) fn recheck_room(&self, chat_id: &str) {
