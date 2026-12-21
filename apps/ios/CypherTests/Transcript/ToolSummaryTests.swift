@@ -119,16 +119,26 @@ final class ToolSummaryTests: XCTestCase {
             var seenDesktops: Set<String> = []
             var seenSfs: Set<String> = []
             for summaryItem in actualItems {
-                XCTAssertTrue(
-                    seenIds.insert(summaryItem.icon).inserted,
-                    "\(name): duplicate icon id \(summaryItem.icon)")
-                let resolved = catalogue.icon(summaryItem.icon)
-                XCTAssertTrue(
-                    seenDesktops.insert(resolved.desktop).inserted,
-                    "\(name): duplicate desktop SVG \(resolved.desktop)")
-                XCTAssertTrue(
-                    seenSfs.insert(resolved.sfSymbol).inserted,
-                    "\(name): duplicate SF Symbol \(resolved.sfSymbol)")
+                XCTAssertFalse(summaryItem.icons.isEmpty, "\(name): empty icons")
+                if summaryItem.kind == .tools {
+                    XCTAssertLessThanOrEqual(
+                        summaryItem.icons.count, summaryClusterMaxIcons,
+                        "\(name): cluster exceeded max icons")
+                } else {
+                    XCTAssertEqual(summaryItem.icons.count, 1, "\(name): non-tools item must have 1 icon")
+                }
+                for iconId in summaryItem.icons {
+                    XCTAssertTrue(
+                        seenIds.insert(iconId).inserted,
+                        "\(name): duplicate icon id \(iconId)")
+                    let resolved = catalogue.icon(iconId)
+                    XCTAssertTrue(
+                        seenDesktops.insert(resolved.desktop).inserted,
+                        "\(name): duplicate desktop SVG \(resolved.desktop)")
+                    XCTAssertTrue(
+                        seenSfs.insert(resolved.sfSymbol).inserted,
+                        "\(name): duplicate SF Symbol \(resolved.sfSymbol)")
+                }
             }
         }
     }
@@ -137,49 +147,49 @@ final class ToolSummaryTests: XCTestCase {
         XCTAssertEqual(toolGroupSummary([], thoughts: 0), "0 tools")
         XCTAssertEqual(
             toolGroupSummaryItems([], thoughts: 0),
-            [ToolSummaryItem(kind: .group, icon: "tool", count: 0, label: "0 tools")])
+            [ToolSummaryItem(kind: .tools, icons: ["tool"], count: 0, label: "0 tools")])
     }
 
     @MainActor
     func testNarrowSummaryHeaderFoldsTrailingItemsIntoOverflow() {
         let items: [ToolSummaryItem] = [
-            ToolSummaryItem(kind: .group, icon: "decision", count: 1, label: "Recorded a decision"),
-            ToolSummaryItem(kind: .group, icon: "terminal", count: 7, label: "Ran 7 commands"),
-            ToolSummaryItem(kind: .group, icon: "script", count: 6, label: "Ran 6 scripts"),
-            ToolSummaryItem(kind: .group, icon: "edit", count: 1, label: "Edited 1 file"),
-            ToolSummaryItem(kind: .group, icon: "file", count: 1, label: "Read 1 file"),
-            ToolSummaryItem(kind: .group, icon: "search", count: 1, label: "Searched 1 time"),
-            ToolSummaryItem(kind: .group, icon: "tasks", count: 1, label: "Updated tasks"),
-            ToolSummaryItem(kind: .thought, icon: "thought", count: 15, label: "15 thoughts"),
-            ToolSummaryItem(kind: .failed, icon: "failed", count: 1, label: "1 failed"),
-            ToolSummaryItem(kind: .outside, icon: "outside", count: 1, label: "1 outside the sandbox"),
-            ToolSummaryItem(kind: .blocked, icon: "blocked", count: 2, label: "2 blocked"),
+            ToolSummaryItem(
+                kind: .tools,
+                icons: ["terminal", "script", "decision"],
+                count: 18,
+                label:
+                    "Recorded a decision · ran 7 commands and 6 scripts · edited 1 file"
+                    + " · read 1 file · searched 1 time · updated tasks"),
+            ToolSummaryItem(kind: .thought, icons: ["thought"], count: 15, label: "15 thoughts"),
+            ToolSummaryItem(kind: .failed, icons: ["failed"], count: 1, label: "1 failed"),
+            ToolSummaryItem(kind: .outside, icons: ["outside"], count: 1, label: "1 outside the sandbox"),
+            ToolSummaryItem(kind: .blocked, icons: ["blocked"], count: 2, label: "2 blocked"),
+            ToolSummaryItem(kind: .denied, icons: ["denied"], count: 1, label: "1 denied"),
         ]
 
-        // Wide iPad / max content column fits every item.
+        // Wide iPad / max content column and standard iPhone portrait fit every capsule.
         let wideWidth = TranscriptView.maxContentWidth - 26
         XCTAssertEqual(
             SummaryHeaderMetrics.fitCount(items, availableWidth: wideWidth),
             items.count)
+        XCTAssertEqual(
+            SummaryHeaderMetrics.fitCount(items, availableWidth: 317),
+            items.count)
 
-        // Compact iPhone portrait width folds trailing items cleanly into `+N`.
-        let portraitShown = SummaryHeaderMetrics.fitCount(items, availableWidth: 317)
-        XCTAssertGreaterThanOrEqual(portraitShown, 4)
-        XCTAssertLessThan(portraitShown, items.count)
-
-        let narrowShown = SummaryHeaderMetrics.fitCount(items, availableWidth: 200)
+        // Very narrow split width folds trailing capsules cleanly into `+N`.
+        let narrowShown = SummaryHeaderMetrics.fitCount(items, availableWidth: 160)
         XCTAssertGreaterThanOrEqual(narrowShown, 1)
-        XCTAssertLessThan(narrowShown, portraitShown)
+        XCTAssertLessThan(narrowShown, items.count)
 
-        // Extremely narrow width still keeps the first item visible; empty stays 0.
+        // Extremely narrow width still keeps the first capsule visible; empty stays 0.
         XCTAssertEqual(SummaryHeaderMetrics.fitCount(items, availableWidth: 40), 1)
         XCTAssertEqual(SummaryHeaderMetrics.fitCount([], availableWidth: 317), 0)
 
-        // Separator appears only before the first status/permission badge.
+        // Separator appears only before the first status/permission capsule.
         for ix in items.indices {
             XCTAssertEqual(
                 SummaryHeaderMetrics.needsSeparator(in: items, at: ix),
-                ix == 8,
+                ix == 2,
                 "separator at index \(ix)")
         }
     }

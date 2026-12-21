@@ -52,8 +52,10 @@ pub(super) fn fold_work_run(
     let count = rows.len() - start;
     let mut version_hash = fnv1a(summary.as_bytes()) ^ count as u64;
     for item in items.iter() {
-        version_hash =
-            version_hash.rotate_left(7) ^ fnv1a(item.icon.as_bytes()) ^ (item.count as u64);
+        for icon_id in &item.icons {
+            version_hash = version_hash.rotate_left(7) ^ fnv1a(icon_id.as_bytes());
+        }
+        version_hash = version_hash.rotate_left(5) ^ (item.count as u64);
     }
     rows.insert(
         start,

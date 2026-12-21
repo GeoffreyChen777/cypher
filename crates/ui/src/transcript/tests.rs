@@ -543,14 +543,14 @@ fn thinking_between_tool_calls_folds_into_one_work_run() {
         items.as_slice(),
         &[
             cypher_proto::view::SummaryItem {
-                kind: cypher_proto::view::SummaryItemKind::Group,
-                icon: "terminal".into(),
+                kind: cypher_proto::view::SummaryItemKind::Tools,
+                icons: vec!["terminal".into()],
                 count: 3,
                 label: "Ran 3 commands".into(),
             },
             cypher_proto::view::SummaryItem {
                 kind: cypher_proto::view::SummaryItemKind::Thought,
-                icon: "thought".into(),
+                icons: vec!["thought".into()],
                 count: 3,
                 label: "3 thoughts".into(),
             },
@@ -611,11 +611,11 @@ fn the_mock_work_demo_settles_into_one_row() {
     };
     assert_eq!(summary.as_ref(), "Ran 10 commands · 8 thoughts · 1 failed");
     assert_eq!(items.len(), 3);
-    assert_eq!(items[0].icon, "terminal");
+    assert_eq!(items[0].icons, vec!["terminal"]);
     assert_eq!(items[0].count, 10);
-    assert_eq!(items[1].icon, "thought");
+    assert_eq!(items[1].icons, vec!["thought"]);
     assert_eq!(items[1].count, 8);
-    assert_eq!(items[2].icon, "failed");
+    assert_eq!(items[2].icons, vec!["failed"]);
     assert_eq!(items[2].count, 1);
 }
 
@@ -3647,12 +3647,14 @@ fn tool_summary_vectors_on_the_desktop_header() {
         assert_eq!(items, expected, "{name}: items");
         let mut rendered_svgs = std::collections::HashSet::new();
         for item in &items {
-            let path = super::render::summary_icon_path(&item.icon);
-            assert!(
-                rendered_svgs.insert(path),
-                "{name}: duplicate desktop SVG {path} for icon {}",
-                item.icon
-            );
+            assert!(!item.icons.is_empty(), "{name}: empty icons");
+            for icon_id in &item.icons {
+                let path = super::render::summary_icon_path(icon_id);
+                assert!(
+                    rendered_svgs.insert(path),
+                    "{name}: duplicate desktop SVG {path} for icon {icon_id}"
+                );
+            }
         }
     }
 }
@@ -3661,44 +3663,44 @@ fn tool_summary_vectors_on_the_desktop_header() {
 fn narrow_summary_header_folds_trailing_items_into_overflow() {
     use cypher_proto::view::{SummaryItem, SummaryItemKind};
 
-    let item = |kind, icon: &str, count, label: &str| SummaryItem {
+    let item = |kind, icons: &[&str], count, label: &str| SummaryItem {
         kind,
-        icon: icon.into(),
+        icons: icons.iter().map(|s| (*s).into()).collect(),
         count,
         label: label.into(),
     };
     let items = vec![
-        item(SummaryItemKind::Group, "decision", 1, "Recorded a decision"),
-        item(SummaryItemKind::Group, "terminal", 7, "Ran 7 commands"),
-        item(SummaryItemKind::Group, "script", 6, "Ran 6 scripts"),
-        item(SummaryItemKind::Group, "edit", 1, "Edited 1 file"),
-        item(SummaryItemKind::Group, "file", 1, "Read 1 file"),
-        item(SummaryItemKind::Group, "search", 1, "Searched 1 time"),
-        item(SummaryItemKind::Group, "tasks", 1, "Updated tasks"),
-        item(SummaryItemKind::Thought, "thought", 15, "15 thoughts"),
-        item(SummaryItemKind::Failed, "failed", 1, "1 failed"),
+        item(
+            SummaryItemKind::Tools,
+            &["terminal", "script", "decision"],
+            18,
+            "Recorded a decision · ran 7 commands and 6 scripts · edited 1 file · read 1 file · searched 1 time · updated tasks",
+        ),
+        item(SummaryItemKind::Thought, &["thought"], 15, "15 thoughts"),
+        item(SummaryItemKind::Failed, &["failed"], 1, "1 failed"),
         item(
             SummaryItemKind::Outside,
-            "outside",
+            &["outside"],
             1,
             "1 outside the sandbox",
         ),
-        item(SummaryItemKind::Blocked, "blocked", 2, "2 blocked"),
+        item(SummaryItemKind::Blocked, &["blocked"], 2, "2 blocked"),
+        item(SummaryItemKind::Denied, &["denied"], 1, "1 denied"),
     ];
-    // Standard desktop content column fits every item with room to spare.
+    // Standard desktop content column fits every capsule with room to spare.
     assert_eq!(
         super::chips::fit_summary_items(&items, MAX_CONTENT_WIDTH),
         items.len()
     );
-    // Narrow split pane folds trailing items cleanly into `+N` without clipping.
-    let shown = super::chips::fit_summary_items(&items, 260.0);
-    assert!(shown >= 4 && shown < items.len(), "shown={shown}");
+    // Narrow split pane folds trailing capsules cleanly into `+N` without clipping.
+    let shown = super::chips::fit_summary_items(&items, 180.0);
+    assert!(shown >= 1 && shown < items.len(), "shown={shown}");
     let hidden_tip = super::chips::summary_overflow_tooltip(&items[shown..]);
-    assert!(hidden_tip.contains("1 outside the sandbox"), "{hidden_tip}");
     assert!(hidden_tip.contains("2 blocked"), "{hidden_tip}");
-    // Even an extremely narrow column keeps the first item visible.
+    assert!(hidden_tip.contains("1 denied"), "{hidden_tip}");
+    // Even an extremely narrow column keeps the first capsule visible.
     assert_eq!(super::chips::fit_summary_items(&items, 40.0), 1);
-    assert_eq!(super::chips::fit_summary_items(&[], 260.0), 0);
+    assert_eq!(super::chips::fit_summary_items(&[], 180.0), 0);
 }
 
 /// protocol/vectors/turn-end-marks-v1.json (round 6 N5): a segment the

@@ -249,22 +249,24 @@ hover tooltips (Desktop) and VoiceOver (iOS). Lone thoughts (`Thought` / `Thinki
     desktop SVGs and iOS SF Symbols so neither client ever renders duplicate glyphs in a single header.
   - `protocol/vectors/tool-summary-v1.json`: adds top-level `"icons"` (`thought`, `failed`, `fallback`), `"icon"`
     on every `"outcomes"` row (`outside`, `blocked`, `denied`), and expected structured `"items"`
-    (`{"kind", "icon", "count", "label"}`) on every test case.
-- **Structured item collapsing (`run_summary_items` / `toolGroupSummaryItems`)**:
-  - Emit non-empty catalogue groups in table order (`kind: "group"`, `icon: group.icon`, phrase
-    `"{verb} {one|many}"`), honouring `countsKind` and `distinctBy: "path"`, followed by `thought`, `failed`
-    (excluding held calls), and `outcomes` (`outside` / `blocked` / `denied`, including `blockedFirst`).
-  - Fall back to `"{n} tools"` (`kind: "group"`, `icon: icons.fallback`) only when nothing else emitted.
-  - If an item's `icon` matches an earlier item, merge into the first occurrence (preserving first-seen order),
-    sum `count`, join lowercase phrases with `" · "`, and capitalise only the first character of `label`.
+    (`{"kind", "icons", "count", "label"}`) on every test case.
+- **Structured capsule clustering (`run_summary_items` / `toolGroupSummaryItems`)**:
+  - Counted tool groups (honouring `countsKind` and `distinctBy: "path"`) aggregate by canonical `group.icon`
+    and collapse into a single `tools` cluster capsule carrying up to 3 top icon ids (ranked by summed count
+    descending, tie-broken by first-seen catalogue order), the total counted tool calls, and the capitalised
+    `kind_segments` tooltip label.
+  - Followed by individual `thought`, `failed` (excluding held calls), and `outcomes` (`outside` / `blocked` /
+    `denied`, including `blockedFirst`) capsules, each carrying one icon in `icons`.
+  - Fall back to `"{n} tools"` (`kind: "tools"`, `icons: [icons.fallback]`) only when nothing else emitted.
 - **Rendering & narrow-width overflow**:
   - Desktop (`crates/ui/src/transcript/comments.rs` `summary_header`, `crates/ui/src/transcript/chips.rs`
     `fit_summary_items`) and iOS (`apps/ios/Cypher/Transcript/TranscriptRowViews.swift` `SummaryHeaderToggle`,
-    `SummaryHeaderStrip`, `SummaryHeaderMetrics`) share the same single-line 26px/26pt layout: neutral
-    `textMuted` ink (failures stay quiet in the header; `outside` takes the `warning` tint matching permission
-    badges), no pill borders/backgrounds, tabular/monospaced digits, a subtle vertical separator before the first
-    status/permission badge (`failed`, `outside`, `blocked`, `denied`), and trailing overflow folding cleanly into
-    `+N` without wrapping or clipping mid-number.
+    `SummaryHeaderStrip`, `SummaryHeaderMetrics`) share the same single-line 26px/26pt frameless-capsule layout:
+    whisper-soft neutral capsule fill (`~5.5%` ink opacity, no border), neutral `textMuted` ink (failures stay
+    quiet in the header; `outside` takes the `warning` tint matching permission badges), tabular/monospaced
+    digits shown only when `count >= 2` (omitting `1`), a subtle `·` dot separator before the first
+    status/permission capsule (`failed`, `outside`, `blocked`, `denied`), and trailing overflow folding cleanly
+    into a `+N` capsule at extreme narrow widths without wrapping or clipping mid-number.
   - On iOS, permission outcomes (`outside`, `blocked`, `denied`) render with `LineIconView` (`.shieldOut`,
     `.shieldKeyhole`, `.shieldCross`, matching `PermissionBadge`), groups/thoughts/failures use SF Symbols from
     `ToolCatalogue.shared.icon(id).sfSymbol`, and the toggle button sets `.accessibilityLabel(summary)` so

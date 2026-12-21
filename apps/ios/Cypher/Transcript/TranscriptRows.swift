@@ -523,8 +523,11 @@ enum TranscriptRowBuilder {
             let count = rows.count - start
             var versionHash = fnv1a(summary) ^ UInt64(count)
             for item in items {
+                for iconId in item.icons {
+                    versionHash = ((versionHash << 7) | (versionHash >> 57)) ^ fnv1a(iconId)
+                }
                 versionHash =
-                    ((versionHash << 7) | (versionHash >> 57)) ^ fnv1a(item.icon) ^ UInt64(max(0, item.count))
+                    ((versionHash << 5) | (versionHash >> 59)) ^ UInt64(max(0, item.count))
             }
             let activity = TranscriptRow(
                 id: "\(entry.id)#\(open.firstPart).activity",

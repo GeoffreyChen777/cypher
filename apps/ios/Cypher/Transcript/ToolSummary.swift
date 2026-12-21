@@ -24,33 +24,37 @@ extension RenderToolCall {
     }
 }
 
-/// What a structured summary-header item represents (cypher-proto
-/// `SummaryItemKind`), so UI can distinguish tool-group and thought counts
-/// from failure and permission-outcome badges.
+/// Maximum number of distinct top tool-category icons shown inside the
+/// combined `.tools` cluster capsule (cypher-proto `SUMMARY_CLUSTER_MAX_ICONS`).
+let summaryClusterMaxIcons = 3
+
+/// What a structured summary-header capsule represents (cypher-proto
+/// `SummaryItemKind`), so UI can distinguish tool-cluster and thought capsules
+/// from failure and permission-outcome capsules.
 enum ToolSummaryItemKind: String, Hashable, Decodable, Sendable {
-    case group
+    case tools
     case thought
     case failed
     case outside
     case blocked
     case denied
 
-    /// Whether this item is a status or permission badge (`failed`, `outside`,
-    /// `blocked`, `denied`), rather than a tool-group or thought count.
+    /// Whether this item is a status or permission capsule (`failed`, `outside`,
+    /// `blocked`, `denied`), rather than a tool-cluster or thought capsule.
     var isStatus: Bool {
         switch self {
         case .failed, .outside, .blocked, .denied: return true
-        case .group, .thought: return false
+        case .tools, .thought: return false
         }
     }
 
-    /// The permission outcome for an outcome badge, if any.
+    /// The permission outcome for an outcome capsule, if any.
     var outcome: ToolPermission.Outcome? {
         switch self {
         case .outside: return .outside
         case .blocked: return .blocked
         case .denied: return .denied
-        case .group, .thought, .failed: return nil
+        case .tools, .thought, .failed: return nil
         }
     }
 
@@ -60,21 +64,27 @@ enum ToolSummaryItemKind: String, Hashable, Decodable, Sendable {
         case .blocked: return .blocked
         case .denied: return .denied
         // Allowed has no row in tool-summary-v1.json `outcomes`.
-        case .allowed: return .group
+        case .allowed: return .tools
         }
     }
 }
 
-/// One compact `[icon] count` entry in a run or tool-group summary header
+/// One compact frameless capsule in a run or tool-group summary header
 /// (cypher-proto `SummaryItem`).
+///
+/// A `.tools` capsule carries up to `summaryClusterMaxIcons` top tool-category
+/// icon ids (ranked by summed count descending, tie-broken by catalogue order)
+/// plus the total counted tool calls; all other kinds carry a single icon.
+/// UI omits the numeral when `count == 1`.
 struct ToolSummaryItem: Hashable, Decodable, Sendable {
     let kind: ToolSummaryItemKind
-    /// An `icons` id from `protocol/vectors/tool-display-v1.json`.
-    let icon: String
+    /// Canonical `icons` ids from `protocol/vectors/tool-display-v1.json`
+    /// (`1...3` for `.tools`, `1` for all other kinds).
+    let icons: [String]
     let count: Int
-    /// Standalone human-readable label for accessibility (e.g. `"Ran 7 commands"`,
-    /// `"15 thoughts"`, `"1 outside the sandbox"`). When multiple groups share an
-    /// icon, their phrases are joined with `" · "`.
+    /// Standalone human-readable label for accessibility (e.g.
+    /// `"Ran 7 commands and 6 scripts · edited 1 file"`, `"15 thoughts"`,
+    /// `"1 outside the sandbox"`).
     let label: String
 }
 
@@ -164,74 +174,82 @@ func toolGroupSummary(_ tools: [ToolItem], thoughts: Int = 0) -> String {
     return capitalizeJoined(segments)
 }
 
-/// Structured `[icon] count` items for a run or tool-group summary header
+/// Structured capsule items for a run or tool-group summary header
 /// (`protocol/vectors/tool-summary-v1.json`, cypher-proto `run_summary_items`),
-/// preserving exact counting semantics and collapsing duplicate icon ids in
-/// first-seen order (summing counts and joining labels with `" · "`).
+/// preserving exact counting semantics:
+///
+/// 1. Counted tool groups merge by canonical icon and collapse into one `.tools`
+///    cluster capsule carrying up to `summaryClusterMaxIcons` top icons (count
+///    desc, tie-broken by first-seen catalogue order) and the total counted calls.
+/// 2. Followed by individual `.thought`, `.failed`, and outcome capsules when
+///    non-zero.
+/// 3. Falls back to `.tools` (`icons.fallback`, `"{n} tools"`) only when empty.
 func toolGroupSummaryItems(_ tools: [ToolItem], thoughts: Int = 0) -> [ToolSummaryItem] {
-    struct Pending {
-        let kind: ToolSummaryItemKind
-        let icon: String
-        var count: Int
-        var phrases: [String]
-    }
+    let catalogue = ToolCatalogue.shared
+    let counts = toolGroupCounts(tools)
 
-    var pending: [Pending] = []
-    func pushOrMerge(kind: ToolSummaryItemKind, icon: String, count: Int, phrase: String) {
-        if let ix = pending.firstIndex(where: { $0.icon == icon }) {
-            pending[ix].count += count
-            pending[ix].phrases.append(phrase)
+    // Aggregate counted tool groups by canonical icon id so groups sharing an
+    // icon sum before top-K ranking.
+    var iconBuckets: [(icon: String, count: Int, firstIx: Int)] = []
+    var totalTools = 0
+    for (groupIx, group) in catalogue.groups.enumerated() {
+        guard let n = counts[group.id], n > 0 else { continue }
+        totalTools += n
+        if let ix = iconBuckets.firstIndex(where: { $0.icon == group.icon }) {
+            iconBuckets[ix].count += n
         } else {
-            pending.append(Pending(kind: kind, icon: icon, count: count, phrases: [phrase]))
+            iconBuckets.append((icon: group.icon, count: n, firstIx: groupIx))
         }
     }
 
-    let catalogue = ToolCatalogue.shared
-    let counts = toolGroupCounts(tools)
-    for group in catalogue.groups {
-        guard let n = counts[group.id], n > 0 else { continue }
-        let words = n == 1 ? group.one : group.many.replacingOccurrences(of: "{n}", with: "\(n)")
-        pushOrMerge(kind: .group, icon: group.icon, count: n, phrase: "\(group.verb) \(words)")
+    var items: [ToolSummaryItem] = []
+    if totalTools > 0 {
+        iconBuckets.sort { a, b in
+            if a.count != b.count { return a.count > b.count }
+            return a.firstIx < b.firstIx
+        }
+        let topIcons = iconBuckets.prefix(summaryClusterMaxIcons).map(\.icon)
+        let label = capitalizeJoined(catalogue.segments(counts))
+        items.append(
+            ToolSummaryItem(kind: .tools, icons: topIcons, count: totalTools, label: label))
     }
     if thoughts > 0 {
-        pushOrMerge(
-            kind: .thought,
-            icon: ToolSummary.icons.thought,
-            count: thoughts,
-            phrase: thoughts == 1 ? "1 thought" : "\(thoughts) thoughts")
+        items.append(
+            ToolSummaryItem(
+                kind: .thought,
+                icons: [ToolSummary.icons.thought],
+                count: thoughts,
+                label: thoughts == 1 ? "1 thought" : "\(thoughts) thoughts"))
     }
     let failed = tools.filter { $0.isError && !$0.held }.count
     if failed > 0 {
-        pushOrMerge(
-            kind: .failed,
-            icon: ToolSummary.icons.failed,
-            count: failed,
-            phrase: "\(failed) failed")
+        items.append(
+            ToolSummaryItem(
+                kind: .failed,
+                icons: [ToolSummary.icons.failed],
+                count: failed,
+                label: "\(failed) failed"))
     }
     for row in ToolSummary.outcomes {
         let count = tools.filter {
             $0.permission?.outcome == row.outcome || (row.blockedFirst == true && $0.blockedFirst)
         }.count
         if count > 0 {
-            pushOrMerge(
-                kind: .fromOutcome(row.outcome),
-                icon: row.icon,
-                count: count,
-                phrase: "\(count) \(row.words)")
+            items.append(
+                ToolSummaryItem(
+                    kind: .fromOutcome(row.outcome),
+                    icons: [row.icon],
+                    count: count,
+                    label: "\(count) \(row.words)"))
         }
     }
-    if pending.isEmpty {
-        pushOrMerge(
-            kind: .group,
-            icon: ToolSummary.icons.fallback,
-            count: tools.count,
-            phrase: tools.count == 1 ? "1 tool" : "\(tools.count) tools")
+    if items.isEmpty {
+        items.append(
+            ToolSummaryItem(
+                kind: .tools,
+                icons: [ToolSummary.icons.fallback],
+                count: tools.count,
+                label: tools.count == 1 ? "1 tool" : "\(tools.count) tools"))
     }
-    return pending.map { item in
-        ToolSummaryItem(
-            kind: item.kind,
-            icon: item.icon,
-            count: item.count,
-            label: capitalizeJoined(item.phrases))
-    }
+    return items
 }

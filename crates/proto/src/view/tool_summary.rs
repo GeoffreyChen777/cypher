@@ -54,12 +54,17 @@ pub struct SummaryTool<'a> {
     pub blocked_first: bool,
 }
 
-/// What a structured summary-header item represents, so UI can distinguish
-/// tool-group and thought counts from failure and permission-outcome badges.
+/// Maximum number of distinct top tool-category icons shown inside the
+/// combined `Tools` cluster capsule.
+pub const SUMMARY_CLUSTER_MAX_ICONS: usize = 3;
+
+/// What a structured summary-header capsule represents, so UI can distinguish
+/// tool-cluster and thought capsules from failure and permission-outcome
+/// capsules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SummaryItemKind {
-    Group,
+    Tools,
     Thought,
     Failed,
     Outside,
@@ -69,7 +74,7 @@ pub enum SummaryItemKind {
 
 impl SummaryItemKind {
     /// Whether this item is a status or permission badge (`failed`, `outside`,
-    /// `blocked`, `denied`), rather than a tool-group or thought count.
+    /// `blocked`, `denied`), rather than a tool-cluster or thought capsule.
     pub fn is_status(self) -> bool {
         matches!(
             self,
@@ -77,13 +82,13 @@ impl SummaryItemKind {
         )
     }
 
-    /// The permission outcome for an outcome badge, if any.
+    /// The permission outcome for an outcome capsule, if any.
     pub fn outcome(self) -> Option<PermissionOutcome> {
         match self {
             Self::Outside => Some(PermissionOutcome::Outside),
             Self::Blocked => Some(PermissionOutcome::Blocked),
             Self::Denied => Some(PermissionOutcome::Denied),
-            Self::Group | Self::Thought | Self::Failed => None,
+            Self::Tools | Self::Thought | Self::Failed => None,
         }
     }
 
@@ -93,21 +98,27 @@ impl SummaryItemKind {
             PermissionOutcome::Blocked => Self::Blocked,
             PermissionOutcome::Denied => Self::Denied,
             // Allowed has no row in tool-summary-v1.json `outcomes`.
-            PermissionOutcome::Allowed => Self::Group,
+            PermissionOutcome::Allowed => Self::Tools,
         }
     }
 }
 
-/// One compact `[icon] count` entry in a run or tool-group summary header.
+/// One compact frameless capsule in a run or tool-group summary header.
+///
+/// A `Tools` capsule carries up to [`SUMMARY_CLUSTER_MAX_ICONS`] top
+/// tool-category icon ids (ranked by summed count descending, tie-broken by
+/// catalogue order) plus the total counted tool calls; all other kinds carry a
+/// single icon. UI hides the numeral when `count == 1`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SummaryItem {
     pub kind: SummaryItemKind,
-    /// An `icons` id from `protocol/vectors/tool-display-v1.json`.
-    pub icon: String,
+    /// Canonical `icons` ids from `protocol/vectors/tool-display-v1.json`
+    /// (`1..=3` for `Tools`, `1` for all other kinds).
+    pub icons: Vec<String>,
     pub count: usize,
     /// Standalone human-readable label for tooltips and accessibility (e.g.
-    /// `"Ran 7 commands"`, `"15 thoughts"`, `"1 outside the sandbox"`). When
-    /// multiple groups share an icon, their phrases are joined with `" · "`.
+    /// `"Ran 7 commands and 6 scripts · edited 1 file"`, `"15 thoughts"`,
+    /// `"1 outside the sandbox"`).
     pub label: String,
 }
 
@@ -155,84 +166,80 @@ pub fn run_summary(tools: &[SummaryTool<'_>], thoughts: usize) -> String {
     super::tool_chips::capitalize_joined(&segments)
 }
 
-/// Structured `[icon] count` items for a run or tool-group summary header,
-/// preserving exact counting semantics from `tool-summary-v1.json` and
-/// collapsing duplicate icon ids in first-seen order (summing counts and
-/// joining tooltip labels with `" · "`).
+/// Structured capsule items for a run or tool-group summary header, preserving
+/// exact counting semantics from `tool-summary-v1.json`:
+///
+/// 1. All counted tool groups merge by canonical icon and collapse into one
+///    `Tools` cluster capsule carrying up to [`SUMMARY_CLUSTER_MAX_ICONS`]
+///    top icons (count desc, tie-broken by first-seen catalogue order) and the
+///    total counted calls.
+/// 2. Followed by individual `Thought`, `Failed`, and `outcomes` (`Outside`,
+///    `Blocked`, `Denied`) capsules when non-zero.
+/// 3. Falls back to a single `Tools` capsule (`icons.fallback`, `"{n} tools"`)
+///    only when nothing else emitted.
 pub fn run_summary_items(tools: &[SummaryTool<'_>], thoughts: usize) -> Vec<SummaryItem> {
-    struct Pending {
-        kind: SummaryItemKind,
-        icon: &'static str,
-        count: usize,
-        phrases: Vec<String>,
-    }
+    let counted_calls: Vec<&ToolCall> = tools
+        .iter()
+        .filter(|t| row(t.outcome).is_none_or(|r| r.counts_kind))
+        .map(|t| t.call)
+        .collect();
+    let counts = super::tool_chips::group_counts(counted_calls.iter().copied());
 
-    let push_or_merge = |list: &mut Vec<Pending>,
-                         kind: SummaryItemKind,
-                         icon: &'static str,
-                         count: usize,
-                         phrase: String| {
-        if let Some(existing) = list.iter_mut().find(|item| item.icon == icon) {
-            existing.count += count;
-            existing.phrases.push(phrase);
-        } else {
-            list.push(Pending {
-                kind,
-                icon,
-                count,
-                phrases: vec![phrase],
-            });
-        }
-    };
-
-    let counts = super::tool_chips::group_counts(
-        tools
-            .iter()
-            .filter(|t| row(t.outcome).is_none_or(|r| r.counts_kind))
-            .map(|t| t.call),
-    );
-    let mut pending: Vec<Pending> = Vec::new();
-    for group in &super::tool_catalogue().groups {
+    // Aggregate counted tool groups by canonical icon id so groups sharing an
+    // icon sum before top-K ranking.
+    let mut icon_buckets: Vec<(&'static str, usize, usize)> = Vec::new();
+    let mut total_tools = 0usize;
+    for (group_ix, group) in super::tool_catalogue().groups.iter().enumerate() {
         let Some(&n) = counts.get(group.id.as_str()) else {
             continue;
         };
         if n == 0 {
             continue;
         }
-        let words = if n == 1 {
-            group.one.clone()
+        total_tools += n;
+        let icon = group.icon.as_str();
+        if let Some(existing) = icon_buckets.iter_mut().find(|(id, _, _)| *id == icon) {
+            existing.1 += n;
         } else {
-            group.many.replace("{n}", &n.to_string())
-        };
-        push_or_merge(
-            &mut pending,
-            SummaryItemKind::Group,
-            group.icon.as_str(),
-            n,
-            format!("{} {words}", group.verb),
-        );
+            icon_buckets.push((icon, n, group_ix));
+        }
+    }
+
+    let mut items: Vec<SummaryItem> = Vec::new();
+    if total_tools > 0 {
+        icon_buckets.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+        let top_icons: Vec<String> = icon_buckets
+            .into_iter()
+            .take(SUMMARY_CLUSTER_MAX_ICONS)
+            .map(|(icon, _, _)| icon.to_owned())
+            .collect();
+        let segments = super::tool_chips::kind_segments(counted_calls.into_iter());
+        items.push(SummaryItem {
+            kind: SummaryItemKind::Tools,
+            icons: top_icons,
+            count: total_tools,
+            label: super::tool_chips::capitalize_joined(&segments),
+        });
     }
     if thoughts > 0 {
-        push_or_merge(
-            &mut pending,
-            SummaryItemKind::Thought,
-            TABLE.icons.thought.as_str(),
-            thoughts,
-            super::tool_chips::plural(thoughts, "thought", "thoughts"),
-        );
+        items.push(SummaryItem {
+            kind: SummaryItemKind::Thought,
+            icons: vec![TABLE.icons.thought.clone()],
+            count: thoughts,
+            label: super::tool_chips::plural(thoughts, "thought", "thoughts"),
+        });
     }
     let failed = tools
         .iter()
         .filter(|t| t.is_error && !outcome_held(t.outcome))
         .count();
     if failed > 0 {
-        push_or_merge(
-            &mut pending,
-            SummaryItemKind::Failed,
-            TABLE.icons.failed.as_str(),
-            failed,
-            format!("{failed} failed"),
-        );
+        items.push(SummaryItem {
+            kind: SummaryItemKind::Failed,
+            icons: vec![TABLE.icons.failed.clone()],
+            count: failed,
+            label: format!("{failed} failed"),
+        });
     }
     for r in &TABLE.outcomes {
         let n = tools
@@ -240,33 +247,23 @@ pub fn run_summary_items(tools: &[SummaryTool<'_>], thoughts: usize) -> Vec<Summ
             .filter(|t| t.outcome == Some(r.outcome) || (r.blocked_first && t.blocked_first))
             .count();
         if n > 0 {
-            push_or_merge(
-                &mut pending,
-                SummaryItemKind::from_outcome(r.outcome),
-                r.icon.as_str(),
-                n,
-                format!("{n} {}", r.words),
-            );
+            items.push(SummaryItem {
+                kind: SummaryItemKind::from_outcome(r.outcome),
+                icons: vec![r.icon.clone()],
+                count: n,
+                label: format!("{n} {}", r.words),
+            });
         }
     }
-    if pending.is_empty() {
-        push_or_merge(
-            &mut pending,
-            SummaryItemKind::Group,
-            TABLE.icons.fallback.as_str(),
-            tools.len(),
-            super::tool_chips::plural(tools.len(), "tool", "tools"),
-        );
+    if items.is_empty() {
+        items.push(SummaryItem {
+            kind: SummaryItemKind::Tools,
+            icons: vec![TABLE.icons.fallback.clone()],
+            count: tools.len(),
+            label: super::tool_chips::plural(tools.len(), "tool", "tools"),
+        });
     }
-    pending
-        .into_iter()
-        .map(|item| SummaryItem {
-            kind: item.kind,
-            icon: item.icon.to_owned(),
-            count: item.count,
-            label: super::tool_chips::capitalize_joined(&item.phrases),
-        })
-        .collect()
+    items
 }
 
 #[cfg(test)]
@@ -375,22 +372,36 @@ mod tests {
             let mut seen_desktops = HashSet::new();
             let mut seen_sfs = HashSet::new();
             for item in &items {
-                assert!(
-                    seen_ids.insert(item.icon.as_str()),
-                    "{name}: duplicate icon id {}",
-                    item.icon
-                );
-                let resolved = crate::view::tool_icon(&item.icon);
-                assert!(
-                    seen_desktops.insert(resolved.desktop.as_str()),
-                    "{name}: duplicate desktop SVG {}",
-                    resolved.desktop
-                );
-                assert!(
-                    seen_sfs.insert(resolved.sf_symbol.as_str()),
-                    "{name}: duplicate SF Symbol {}",
-                    resolved.sf_symbol
-                );
+                assert!(!item.icons.is_empty(), "{name}: empty icons");
+                if item.kind == SummaryItemKind::Tools {
+                    assert!(
+                        item.icons.len() <= SUMMARY_CLUSTER_MAX_ICONS,
+                        "{name}: cluster exceeded max icons"
+                    );
+                } else {
+                    assert_eq!(
+                        item.icons.len(),
+                        1,
+                        "{name}: non-tools item must have 1 icon"
+                    );
+                }
+                for icon_id in &item.icons {
+                    assert!(
+                        seen_ids.insert(icon_id.as_str()),
+                        "{name}: duplicate icon id {icon_id}"
+                    );
+                    let resolved = crate::view::tool_icon(icon_id);
+                    assert!(
+                        seen_desktops.insert(resolved.desktop.as_str()),
+                        "{name}: duplicate desktop SVG {}",
+                        resolved.desktop
+                    );
+                    assert!(
+                        seen_sfs.insert(resolved.sf_symbol.as_str()),
+                        "{name}: duplicate SF Symbol {}",
+                        resolved.sf_symbol
+                    );
+                }
             }
         }
     }
@@ -400,8 +411,8 @@ mod tests {
         assert_eq!(
             run_summary_items(&[], 0),
             vec![SummaryItem {
-                kind: SummaryItemKind::Group,
-                icon: "tool".into(),
+                kind: SummaryItemKind::Tools,
+                icons: vec!["tool".into()],
                 count: 0,
                 label: "0 tools".into(),
             }]

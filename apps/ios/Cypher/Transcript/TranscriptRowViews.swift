@@ -502,22 +502,27 @@ struct ThoughtChipRow: View {
     }
 }
 
-/// Layout metrics and overflow folding for the compact single-line `[icon] count`
+/// Layout metrics and overflow folding for the compact single-line frameless-capsule
 /// summary header (mirroring Desktop's `fit_summary_items` in
 /// `crates/ui/src/transcript/chips.rs`), so narrow widths fold cleanly into `+N`
 /// without wrapping or clipping mid-number.
 enum SummaryHeaderMetrics {
     static let iconSize: CGFloat = 12
     static let sfSymbolPointSize: CGFloat = 11
-    static let pairGap: CGFloat = 3.5
-    static let itemGap: CGFloat = 10
-    static let separatorWidth: CGFloat = 1
-    static let separatorHeight: CGFloat = 10
-    /// Conservative width per tabular 12pt digit (Geist `tnum` is ~7.2pt) so
-    /// narrow widths fold into `+N` before ever clipping mid-number.
-    static let digitWidth: CGFloat = 8
-    static let fallbackIconWidth: CGFloat = 18
-    static let itemPad: CGFloat = 1.5
+    static let clusterIconGap: CGFloat = 2
+    static let pairGap: CGFloat = 4
+    static let pillHeight: CGFloat = 21
+    static let pillCornerRadius: CGFloat = 6
+    static let pillPadWithCount: CGFloat = 6.5
+    static let pillPadIconOnly: CGFloat = 5
+    static let itemGap: CGFloat = 5
+    /// Subtle `·` dot separator width between main capsules and status/permission capsules.
+    static let separatorWidth: CGFloat = 8
+    /// Conservative width per tabular 11.5pt digit so narrow widths fold into
+    /// `+N` before ever clipping mid-number.
+    static let digitWidth: CGFloat = 7.5
+    static let fallbackIconWidth: CGFloat = 16
+    static let itemPad: CGFloat = 1
 
     static func digitCount(_ n: Int) -> Int {
         let value = abs(n)
@@ -527,11 +532,11 @@ enum SummaryHeaderMetrics {
         return String(value).count
     }
 
-    static func iconWidth(for item: ToolSummaryItem) -> CGFloat {
-        if item.kind.outcome != nil {
+    static func singleIconWidth(iconId: String, isOutcome: Bool) -> CGFloat {
+        if isOutcome {
             return iconSize
         }
-        let symbol = ToolCatalogue.shared.icon(item.icon).sfSymbol
+        let symbol = ToolCatalogue.shared.icon(iconId).sfSymbol
         let config = UIImage.SymbolConfiguration(pointSize: sfSymbolPointSize, weight: .regular)
         if let width = UIImage(systemName: symbol, withConfiguration: config)?.size.width {
             return max(iconSize, ceil(width))
@@ -540,15 +545,23 @@ enum SummaryHeaderMetrics {
     }
 
     static func itemWidth(_ item: ToolSummaryItem) -> CGFloat {
-        iconWidth(for: item) + pairGap + CGFloat(digitCount(item.count)) * digitWidth + itemPad
+        let isOutcome = item.kind.outcome != nil
+        let ids = item.icons.isEmpty ? [ToolSummary.icons.fallback] : item.icons
+        let iconsWidth =
+            ids.reduce(CGFloat(0)) { $0 + singleIconWidth(iconId: $1, isOutcome: isOutcome) }
+            + CGFloat(max(0, ids.count - 1)) * clusterIconGap
+        let showCount = item.count > 1
+        let countWidth = showCount ? (pairGap + CGFloat(digitCount(item.count)) * digitWidth) : 0
+        let padX = (showCount || ids.count > 1) ? pillPadWithCount : pillPadIconOnly
+        return iconsWidth + countWidth + padX * 2 + itemPad
     }
 
     static func overflowWidth(hidden: Int) -> CGFloat {
-        CGFloat(1 + digitCount(hidden)) * digitWidth + 2
+        CGFloat(1 + digitCount(hidden)) * digitWidth + pillPadWithCount * 2 + itemPad
     }
 
-    /// Subtle vertical separator before the first status/permission badge
-    /// (`failed`, `outside`, `blocked`, `denied`) following a group or thought.
+    /// Subtle dot separator before the first status/permission capsule
+    /// (`failed`, `outside`, `blocked`, `denied`) following a tools or thought capsule.
     static func needsSeparator(in items: [ToolSummaryItem], at index: Int) -> Bool {
         index > 0 && items[index].kind.isStatus && !items[index - 1].kind.isStatus
     }
@@ -571,8 +584,8 @@ enum SummaryHeaderMetrics {
         return width
     }
 
-    /// How many leading items fit cleanly within `availableWidth` (the strip's
-    /// own width, excluding the chevron tile); trailing items fold into `+N`.
+    /// How many leading capsules fit cleanly within `availableWidth` (the strip's
+    /// own width, excluding the chevron tile); trailing capsules fold into `+N`.
     static func fitCount(
         _ items: [ToolSummaryItem],
         availableWidth: CGFloat,
@@ -597,7 +610,7 @@ enum SummaryHeaderMetrics {
     }
 }
 
-/// Shared compact single-line `[icon] count` summary header for both
+/// Shared compact single-line frameless-capsule summary header for both
 /// `ToolGroupView` and `.activity` work runs (desktop `summary_header` in
 /// `crates/ui/src/transcript/comments.rs`). Preserves the 26pt row height and
 /// exposes the full human-readable `summary` sentence to VoiceOver.
@@ -629,8 +642,8 @@ struct SummaryHeaderToggle: View {
     }
 }
 
-/// Single-line `[icon] count` strip that folds trailing items cleanly into `+N`
-/// at narrow widths without wrapping or clipping mid-number.
+/// Single-line frameless-capsule strip that folds trailing capsules cleanly into
+/// `+N` at narrow widths without wrapping or clipping mid-number.
 struct SummaryHeaderStrip: View {
     let items: [ToolSummaryItem]
     @State private var availableWidth: CGFloat?
@@ -648,21 +661,26 @@ struct SummaryHeaderStrip: View {
         HStack(spacing: SummaryHeaderMetrics.itemGap) {
             ForEach(Array(visible.enumerated()), id: \.offset) { ix, item in
                 if SummaryHeaderMetrics.needsSeparator(in: visible, at: ix) {
-                    Rectangle()
-                        .fill(Theme.textMuted.opacity(0.24))
-                        .frame(
-                            width: SummaryHeaderMetrics.separatorWidth,
-                            height: SummaryHeaderMetrics.separatorHeight)
+                    Text("·")
+                        .font(Theme.sans(11))
+                        .foregroundStyle(Theme.textFaint.opacity(0.65))
+                        .padding(.horizontal, 1.5)
+                        .fixedSize()
                 }
-                itemPair(item)
+                itemPill(item)
             }
             if hidden > 0 {
                 Text("+\(hidden)")
-                    .font(Theme.sans(12))
+                    .font(Theme.sans(11.5, weight: .medium))
                     .monospacedDigit()
                     .foregroundStyle(Theme.textFaint)
                     .lineLimit(1)
                     .fixedSize()
+                    .padding(.horizontal, SummaryHeaderMetrics.pillPadWithCount)
+                    .frame(height: SummaryHeaderMetrics.pillHeight)
+                    .background(
+                        whiteAlpha(0.055),
+                        in: RoundedRectangle(cornerRadius: SummaryHeaderMetrics.pillCornerRadius))
             }
         }
         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
@@ -676,28 +694,49 @@ struct SummaryHeaderStrip: View {
         }
     }
 
-    private func itemPair(_ item: ToolSummaryItem) -> some View {
+    private func itemPill(_ item: ToolSummaryItem) -> some View {
         // Failures stay quiet in the header (individual chips carry Theme.danger);
         // `outside` takes Theme.warning matching `PermissionBadge` and desktop.
-        let tint = item.kind == .outside ? Theme.warning : Theme.textMuted
+        let isOutside = item.kind == .outside
+        let tint = isOutside ? Theme.warning : Theme.textMuted
+        let iconTint = isOutside ? Theme.warning : Theme.textMuted.opacity(0.85)
+        let showCount = item.count > 1
+        let padX =
+            (showCount || item.icons.count > 1)
+            ? SummaryHeaderMetrics.pillPadWithCount
+            : SummaryHeaderMetrics.pillPadIconOnly
+
         return HStack(spacing: SummaryHeaderMetrics.pairGap) {
-            iconView(for: item, tint: tint)
-            Text("\(item.count)")
-                .font(Theme.sans(12))
-                .monospacedDigit()
-                .foregroundStyle(tint)
-                .lineLimit(1)
-                .fixedSize()
+            HStack(spacing: SummaryHeaderMetrics.clusterIconGap) {
+                ForEach(Array(item.icons.enumerated()), id: \.offset) { _, iconId in
+                    iconView(iconId: iconId, outcome: item.kind.outcome, tint: iconTint)
+                }
+            }
+            if showCount {
+                Text("\(item.count)")
+                    .font(Theme.sans(11.5, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(tint)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
         }
+        .padding(.horizontal, padX)
+        .frame(height: SummaryHeaderMetrics.pillHeight)
+        .background(
+            whiteAlpha(0.055),
+            in: RoundedRectangle(
+                cornerRadius: SummaryHeaderMetrics.pillCornerRadius)
+        )
         .fixedSize()
     }
 
     @ViewBuilder
-    private func iconView(for item: ToolSummaryItem, tint: Color) -> some View {
-        if let outcome = item.kind.outcome {
+    private func iconView(iconId: String, outcome: ToolPermission.Outcome?, tint: Color) -> some View {
+        if let outcome {
             LineIconView(PermissionBadge.icon(outcome), size: SummaryHeaderMetrics.iconSize, color: tint)
         } else {
-            Image(systemName: ToolCatalogue.shared.icon(item.icon).sfSymbol)
+            Image(systemName: ToolCatalogue.shared.icon(iconId).sfSymbol)
                 .font(.system(size: SummaryHeaderMetrics.sfSymbolPointSize, weight: .regular))
                 .foregroundStyle(tint)
                 .frame(

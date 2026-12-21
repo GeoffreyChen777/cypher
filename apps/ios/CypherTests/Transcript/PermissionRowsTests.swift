@@ -67,9 +67,9 @@ final class PermissionRowsTests: XCTestCase {
         XCTAssertEqual(
             toolGroupSummaryItems(tools),
             [
-                ToolSummaryItem(kind: .group, icon: "terminal", count: 2, label: "Ran 2 commands"),
-                ToolSummaryItem(kind: .outside, icon: "outside", count: 1, label: "1 outside the sandbox"),
-                ToolSummaryItem(kind: .blocked, icon: "blocked", count: 1, label: "1 blocked"),
+                ToolSummaryItem(kind: .tools, icons: ["terminal"], count: 2, label: "Ran 2 commands"),
+                ToolSummaryItem(kind: .outside, icons: ["outside"], count: 1, label: "1 outside the sandbox"),
+                ToolSummaryItem(kind: .blocked, icons: ["blocked"], count: 1, label: "1 blocked"),
             ])
     }
 
@@ -111,9 +111,9 @@ final class PermissionRowsTests: XCTestCase {
         XCTAssertEqual(
             toolGroupSummaryItems(Array(tools.prefix(2))),
             [
-                ToolSummaryItem(kind: .group, icon: "terminal", count: 1, label: "Ran 1 command"),
-                ToolSummaryItem(kind: .blocked, icon: "blocked", count: 1, label: "1 blocked"),
-                ToolSummaryItem(kind: .denied, icon: "denied", count: 1, label: "1 denied"),
+                ToolSummaryItem(kind: .tools, icons: ["terminal"], count: 1, label: "Ran 1 command"),
+                ToolSummaryItem(kind: .blocked, icons: ["blocked"], count: 1, label: "1 blocked"),
+                ToolSummaryItem(kind: .denied, icons: ["denied"], count: 1, label: "1 denied"),
             ])
         XCTAssertEqual(tools[0].status, .held)
         XCTAssertEqual(tools[2].permission?.outcome, .allowed)

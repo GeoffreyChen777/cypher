@@ -117,8 +117,8 @@ final class ThoughtFoldTests: XCTestCase {
         XCTAssertEqual(
             items,
             [
-                ToolSummaryItem(kind: .group, icon: "terminal", count: 3, label: "Ran 3 commands"),
-                ToolSummaryItem(kind: .thought, icon: "thought", count: 3, label: "3 thoughts"),
+                ToolSummaryItem(kind: .tools, icons: ["terminal"], count: 3, label: "Ran 3 commands"),
+                ToolSummaryItem(kind: .thought, icons: ["thought"], count: 3, label: "3 thoughts"),
             ])
         XCTAssertFalse(autoOpen)
         XCTAssertTrue(built[0].turnStart)

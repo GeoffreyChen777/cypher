@@ -1112,14 +1112,18 @@ fn summary_header(
         .overflow_hidden()
         .font_features(TABULAR_NUMS.clone());
 
+    let pill_bg = theme.text.opacity(0.055);
+    let pill_hover_bg = theme.text.opacity(0.09);
+
     for (ix, item) in visible.iter().enumerate() {
         if ix > 0 && item.kind.is_status() && !visible[ix - 1].kind.is_status() {
             strip = strip.child(
                 div()
-                    .w(px(SUMMARY_SEP_W))
-                    .h(px(10.0))
                     .flex_none()
-                    .bg(theme.text_muted.opacity(0.24)),
+                    .px(px(1.5))
+                    .text_size(px(11.0))
+                    .text_color(theme.text_faint.opacity(0.65))
+                    .child("·"),
             );
         }
         // Quiet even when children failed: failures still show destructive
@@ -1131,36 +1135,64 @@ fn summary_header(
         } else {
             theme.text_muted
         };
+        let icon_color = if is_outside {
+            theme.warning
+        } else {
+            theme.text_muted.opacity(0.85)
+        };
         let hover_color = if is_outside {
             theme.warning
         } else {
             theme.text
         };
+        let show_count = item.count > 1;
+        let pad_x = if show_count || item.icons.len() > 1 {
+            SUMMARY_PILL_PX_WITH_COUNT
+        } else {
+            SUMMARY_PILL_PX_ICON_ONLY
+        };
         let tip: SharedString = item.label.clone().into();
-        let count_text: SharedString = item.count.to_string().into();
-        strip = strip.child(
-            div()
-                .id(SharedString::from(format!("{row_id}-sum-{ix}")))
-                .flex_none()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(SUMMARY_PAIR_GAP))
-                .text_color(base_color)
-                .group_hover(group_name.clone(), move |s| s.text_color(hover_color))
-                .child(
-                    crate::kit::icons::icon(summary_icon_path(&item.icon))
-                        .size(px(SUMMARY_ICON_SIZE))
-                        .text_color(base_color)
-                        .group_hover(group_name.clone(), move |s| s.text_color(hover_color)),
-                )
-                .child(count_text)
-                .tooltip(move |_, cx| {
-                    cx.new(|_| MessageActionTooltip { text: tip.clone() })
-                        .into()
-                })
-                .tooltip_show_delay(Duration::from_millis(350)),
-        );
+        let mut icon_cluster = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(SUMMARY_CLUSTER_ICON_GAP));
+        for icon_id in &item.icons {
+            icon_cluster = icon_cluster.child(
+                crate::kit::icons::icon(summary_icon_path(icon_id))
+                    .size(px(SUMMARY_ICON_SIZE))
+                    .text_color(icon_color)
+                    .group_hover(group_name.clone(), move |s| s.text_color(hover_color)),
+            );
+        }
+        let mut pill = div()
+            .id(SharedString::from(format!("{row_id}-sum-{ix}")))
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(SUMMARY_PAIR_GAP))
+            .h(px(SUMMARY_PILL_HEIGHT))
+            .px(px(pad_x))
+            .rounded(px(SUMMARY_PILL_RADIUS))
+            .bg(pill_bg)
+            .text_size(px(11.5))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(base_color)
+            .group_hover(group_name.clone(), move |s| {
+                s.bg(pill_hover_bg).text_color(hover_color)
+            })
+            .child(icon_cluster)
+            .tooltip(move |_, cx| {
+                cx.new(|_| MessageActionTooltip { text: tip.clone() })
+                    .into()
+            })
+            .tooltip_show_delay(Duration::from_millis(350));
+        if show_count {
+            let count_text: SharedString = item.count.to_string().into();
+            pill = pill.child(count_text);
+        }
+        strip = strip.child(pill);
     }
 
     if !hidden.is_empty() {
@@ -1172,8 +1204,18 @@ fn summary_header(
             div()
                 .id(SharedString::from(format!("{row_id}-sum-more")))
                 .flex_none()
+                .flex()
+                .items_center()
+                .h(px(SUMMARY_PILL_HEIGHT))
+                .px(px(SUMMARY_PILL_PX_WITH_COUNT))
+                .rounded(px(SUMMARY_PILL_RADIUS))
+                .bg(pill_bg)
+                .text_size(px(11.5))
+                .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(faint)
-                .group_hover(group_name.clone(), move |s| s.text_color(muted))
+                .group_hover(group_name.clone(), move |s| {
+                    s.bg(pill_hover_bg).text_color(muted)
+                })
                 .child(overflow_label)
                 .tooltip(move |_, cx| {
                     cx.new(|_| MessageActionTooltip {

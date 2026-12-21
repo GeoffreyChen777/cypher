@@ -50,17 +50,23 @@ pub fn tools_summary_items(
     cypher_proto::view::run_summary_items(&as_summary_tools(tools), thoughts)
 }
 
-/// Layout metrics for the compact icon-based summary header (single 26px row).
-pub(super) const SUMMARY_ICON_SIZE: f32 = 12.0;
-pub(super) const SUMMARY_PAIR_GAP: f32 = 3.5;
-pub(super) const SUMMARY_ITEM_GAP: f32 = 10.0;
-pub(super) const SUMMARY_SEP_W: f32 = 1.0;
+/// Layout metrics for the compact frameless-capsule summary header (single 26px row).
+pub(super) const SUMMARY_ICON_SIZE: f32 = 12.5;
+pub(super) const SUMMARY_CLUSTER_ICON_GAP: f32 = 2.0;
+pub(super) const SUMMARY_PAIR_GAP: f32 = 4.0;
+pub(super) const SUMMARY_PILL_HEIGHT: f32 = 20.0;
+pub(super) const SUMMARY_PILL_RADIUS: f32 = 6.0;
+pub(super) const SUMMARY_PILL_PX_WITH_COUNT: f32 = 6.5;
+pub(super) const SUMMARY_PILL_PX_ICON_ONLY: f32 = 5.0;
+pub(super) const SUMMARY_ITEM_GAP: f32 = 5.0;
+/// Subtle `·` dot separator width between main capsules and status/permission capsules.
+pub(super) const SUMMARY_SEP_W: f32 = 8.0;
 /// Chevron box (8px) + gap after chevron (8px) + trailing padding (4px).
 pub(super) const SUMMARY_CHEVRON_OVERHEAD: f32 = super::render::CHEVRON_BOX + 8.0 + 4.0;
-/// Conservative width per tabular 12px digit (Geist `tnum` is ~7.2px) so a
-/// narrow pane folds into `+N` before ever clipping mid-number.
-const SUMMARY_DIGIT_W: f32 = 8.0;
-const SUMMARY_ITEM_PAD: f32 = 1.5;
+/// Conservative width per tabular 11.5px digit so a narrow pane folds into `+N`
+/// before ever clipping mid-number.
+const SUMMARY_DIGIT_W: f32 = 7.5;
+const SUMMARY_ITEM_PAD: f32 = 1.0;
 
 fn digit_count(n: usize) -> usize {
     if n < 10 {
@@ -75,14 +81,27 @@ fn digit_count(n: usize) -> usize {
 }
 
 fn summary_item_width(item: &cypher_proto::view::SummaryItem) -> f32 {
-    SUMMARY_ICON_SIZE
-        + SUMMARY_PAIR_GAP
-        + digit_count(item.count) as f32 * SUMMARY_DIGIT_W
-        + SUMMARY_ITEM_PAD
+    let n_icons = item.icons.len().max(1);
+    let icons_w =
+        n_icons as f32 * SUMMARY_ICON_SIZE + (n_icons - 1) as f32 * SUMMARY_CLUSTER_ICON_GAP;
+    let show_count = item.count > 1;
+    let count_w = if show_count {
+        SUMMARY_PAIR_GAP + digit_count(item.count) as f32 * SUMMARY_DIGIT_W
+    } else {
+        0.0
+    };
+    let pad_x = if show_count || n_icons > 1 {
+        SUMMARY_PILL_PX_WITH_COUNT
+    } else {
+        SUMMARY_PILL_PX_ICON_ONLY
+    };
+    icons_w + count_w + pad_x * 2.0 + SUMMARY_ITEM_PAD
 }
 
 fn summary_overflow_width(hidden: usize) -> f32 {
-    (1 + digit_count(hidden)) as f32 * SUMMARY_DIGIT_W + 2.0
+    (1 + digit_count(hidden)) as f32 * SUMMARY_DIGIT_W
+        + SUMMARY_PILL_PX_WITH_COUNT * 2.0
+        + SUMMARY_ITEM_PAD
 }
 
 fn summary_prefix_width(items: &[cypher_proto::view::SummaryItem], count: usize) -> f32 {
