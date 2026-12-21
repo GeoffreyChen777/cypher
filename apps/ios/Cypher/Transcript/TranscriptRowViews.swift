@@ -747,10 +747,62 @@ struct SummaryHeaderStrip: View {
     }
 }
 
-/// The toggle over folded rows — a translation's original, a thought
-/// (transcript.rs `render_fold_toggle`): a chevron tile and a quiet label,
-/// styled like a tool group's header. Toggling refolds the rows, which shows
-/// or hides the blocks below it.
+/// Compact frameless-capsule toggle for a standalone reasoning part
+/// (desktop `render_thought_toggle` in `crates/ui/src/transcript/comments.rs`):
+/// matches `SummaryHeaderToggle` with a single lightbulb capsule (and a
+/// running arc while streaming) while exposing `"Thought"` / `"Thinking…"` to
+/// VoiceOver.
+struct ThoughtHeaderToggle: View {
+    let open: Bool
+    let live: Bool
+    let toggle: () -> Void
+
+    var body: some View {
+        Button(action: toggle) {
+            HStack(spacing: 8) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Theme.textMuted)
+                    .rotationEffect(.degrees(open ? 90 : 0))
+                    .frame(width: 18, height: 18)
+                    .background(whiteAlpha(0.06), in: RoundedRectangle(cornerRadius: 5))
+                HStack(spacing: SummaryHeaderMetrics.pairGap) {
+                    Image(systemName: ToolCatalogue.shared.icon(ToolSummary.icons.thought).sfSymbol)
+                        .font(.system(size: SummaryHeaderMetrics.sfSymbolPointSize, weight: .regular))
+                        .foregroundStyle(Theme.textMuted.opacity(0.85))
+                        .frame(
+                            minWidth: SummaryHeaderMetrics.iconSize,
+                            minHeight: SummaryHeaderMetrics.iconSize,
+                            maxHeight: SummaryHeaderMetrics.iconSize)
+                    if live {
+                        RunningArcGlyph(size: SummaryHeaderMetrics.iconSize)
+                    }
+                }
+                .padding(
+                    .horizontal,
+                    live ? SummaryHeaderMetrics.pillPadWithCount : SummaryHeaderMetrics.pillPadIconOnly
+                )
+                .frame(height: SummaryHeaderMetrics.pillHeight)
+                .background(
+                    whiteAlpha(0.055),
+                    in: RoundedRectangle(cornerRadius: SummaryHeaderMetrics.pillCornerRadius)
+                )
+                .fixedSize()
+                Spacer(minLength: 0)
+            }
+            .frame(height: 26)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressWashButtonStyle(cornerRadius: 6))
+        .accessibilityLabel(live ? "Thinking…" : "Thought")
+        .accessibilityValue(open ? "Expanded" : "Collapsed")
+        .accessibilityIdentifier("thought-toggle")
+    }
+}
+
+/// The toggle over folded rows — a translation's original: a chevron tile and
+/// a quiet label, styled like a tool group's header. Toggling refolds the
+/// rows, which shows or hides the blocks below it.
 struct FoldToggle: View {
     let open: Bool
     let closedLabel: String
@@ -1027,8 +1079,6 @@ struct TypedInputBody: View {
 struct ToolStatusIcon: View {
     let status: ToolStatus
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
     /// One spinner turn. Linear, so the arc never appears to stall.
     static let spinPeriod: TimeInterval = 0.9
     private static let size: CGFloat = 12
@@ -1053,14 +1103,7 @@ struct ToolStatusIcon: View {
         case .started:
             Text("Started").font(Theme.sans(11)).foregroundStyle(Theme.textMuted).fixedSize()
         case .running:
-            TimelineView(.animation(paused: reduceMotion)) { timeline in
-                let turns = reduceMotion ? 0 : timeline.date.timeIntervalSinceReferenceDate / Self.spinPeriod
-                ZStack {
-                    stroked(StatusGlyph(track: true), Theme.textMuted).opacity(0.25)
-                    stroked(StatusGlyph(data: "M8 2.5a5.5 5.5 0 0 1 5.5 5.5"), Theme.textMuted)
-                }
-                .rotationEffect(.degrees(turns.truncatingRemainder(dividingBy: 1) * 360))
-            }
+            RunningArcGlyph(size: Self.size)
         }
     }
 
@@ -1079,6 +1122,34 @@ struct ToolStatusIcon: View {
         case .held: return "Held by permissions"
         case .started: return "Started in the background"
         }
+    }
+}
+
+/// The desktop's rotating status arc (`loaders::status_arc`), shared by
+/// `ToolStatusIcon` and live `ThoughtHeaderToggle` capsules (held still under
+/// Reduce Motion).
+struct RunningArcGlyph: View {
+    var size: CGFloat = 12
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(paused: reduceMotion)) { timeline in
+            let turns =
+                reduceMotion ? 0 : timeline.date.timeIntervalSinceReferenceDate / ToolStatusIcon.spinPeriod
+            ZStack {
+                stroked(StatusGlyph(track: true), Theme.textMuted).opacity(0.25)
+                stroked(StatusGlyph(data: "M8 2.5a5.5 5.5 0 0 1 5.5 5.5"), Theme.textMuted)
+            }
+            .rotationEffect(.degrees(turns.truncatingRemainder(dividingBy: 1) * 360))
+        }
+        .frame(width: size, height: size)
+    }
+
+    private func stroked(_ glyph: StatusGlyph, _ color: Color) -> some View {
+        glyph
+            .stroke(color, style: StrokeStyle(lineWidth: 1.6 * size / 16, lineCap: .round, lineJoin: .round))
+            .frame(width: size, height: size)
     }
 }
 

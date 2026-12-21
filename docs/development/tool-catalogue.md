@@ -235,10 +235,12 @@ Fallback cases (both clients test these):
 
 ## Compact icon-based summary headers
 
-Both tool-group headers and mixed work-run (`Activity`) headers render a compact single-line `[icon] count` strip
-derived from the shared vectors so dense runs scan at a glance while keeping the full human-readable sentence for
-hover tooltips (Desktop) and VoiceOver (iOS). Lone thoughts (`Thought` / `Thinking…`) and translation toggles
-(`Show original` / `Hide original`) remain plain-text fold toggles.
+Both tool-group headers, mixed work-run (`Activity`) headers, and standalone thought toggles render a compact
+single-line frameless-capsule strip derived from the shared vectors so dense runs scan at a glance while keeping
+the full human-readable sentence for hover tooltips (Desktop) and VoiceOver (iOS). Standalone thoughts render as
+a single lightbulb capsule (with the rotating status arc inside the capsule while streaming, keeping `"Thought"` /
+`"Thinking…"` for tooltips and VoiceOver); translation toggles (`Show original` / `Hide original`) remain
+plain-text fold toggles.
 
 - **Schema additions**:
   - `protocol/vectors/tool-display-v1.json`: every `groups[*]` row carries `"icon"` referencing an `icons` id, and
@@ -259,8 +261,9 @@ hover tooltips (Desktop) and VoiceOver (iOS). Lone thoughts (`Thought` / `Thinki
     `denied`, including `blockedFirst`) capsules, each carrying one icon in `icons`.
   - Fall back to `"{n} tools"` (`kind: "tools"`, `icons: [icons.fallback]`) only when nothing else emitted.
 - **Rendering & narrow-width overflow**:
-  - Desktop (`crates/ui/src/transcript/comments.rs` `summary_header`, `crates/ui/src/transcript/chips.rs`
-    `fit_summary_items`) and iOS (`apps/ios/Cypher/Transcript/TranscriptRowViews.swift` `SummaryHeaderToggle`,
+  - Desktop (`crates/ui/src/transcript/comments.rs` `summary_header` / `render_thought_toggle`,
+    `crates/ui/src/transcript/chips.rs` `fit_summary_items`) and iOS
+    (`apps/ios/Cypher/Transcript/TranscriptRowViews.swift` `SummaryHeaderToggle` / `ThoughtHeaderToggle`,
     `SummaryHeaderStrip`, `SummaryHeaderMetrics`) share the same single-line 26px/26pt frameless-capsule layout:
     whisper-soft neutral capsule fill (`~5.5%` ink opacity, no border), neutral `textMuted` ink (failures stay
     quiet in the header; `outside` takes the `warning` tint matching permission badges), tabular/monospaced

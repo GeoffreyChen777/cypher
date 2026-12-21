@@ -989,11 +989,7 @@ struct TranscriptView: View {
                         togglePins[row.id] = !open
                     }
                 } else {
-                    let label = live ? "Thinking…" : "Thought"
-                    FoldToggle(
-                        open: open, closedLabel: label,
-                        openLabel: label, identifier: "thought-toggle"
-                    ) {
+                    ThoughtHeaderToggle(open: open, live: live) {
                         togglePins[row.id] = !open
                     }
                 }

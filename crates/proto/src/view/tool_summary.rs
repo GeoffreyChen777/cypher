@@ -127,6 +127,11 @@ fn row(outcome: Option<PermissionOutcome>) -> Option<&'static OutcomeRow> {
     TABLE.outcomes.iter().find(|r| r.outcome == outcome)
 }
 
+/// Canonical icon id for thought capsules (`protocol/vectors/tool-summary-v1.json`).
+pub fn thought_icon_id() -> &'static str {
+    &TABLE.icons.thought
+}
+
 /// Whether permission control held the call back (blocked, denied): it did
 /// not fail on its own.
 pub fn outcome_held(outcome: Option<PermissionOutcome>) -> bool {
@@ -301,7 +306,8 @@ mod tests {
         // desktop and iOS never render duplicate glyphs in one header.
         let mut summary_icons: Vec<&str> =
             catalogue.groups.iter().map(|g| g.icon.as_str()).collect();
-        summary_icons.push(TABLE.icons.thought.as_str());
+        assert_eq!(thought_icon_id(), TABLE.icons.thought.as_str());
+        summary_icons.push(thought_icon_id());
         summary_icons.push(TABLE.icons.failed.as_str());
         summary_icons.push(TABLE.icons.fallback.as_str());
         for outcome in &TABLE.outcomes {

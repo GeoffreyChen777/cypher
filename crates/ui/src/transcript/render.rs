@@ -678,8 +678,7 @@ impl Transcript {
                 if *nested {
                     self.render_thought_chip(&row.id, open, *live, preview.clone(), theme, cx)
                 } else {
-                    let label = if *live { "Thinking…" } else { "Thought" };
-                    self.render_fold_toggle(&row.id, open, label.into(), theme, cx)
+                    self.render_thought_toggle(&row.id, open, *live, theme, cx)
                 }
             }
         }

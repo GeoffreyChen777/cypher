@@ -396,24 +396,75 @@ impl Transcript {
             .into_any_element()
     }
 
-    /// The toggle over folded rows (a translation's original, a thought): a
-    /// chevron tile and a quiet plain-text label. Clicking pins the other state
-    /// and rebuilds the rows, which shows or hides the rows below it.
-    pub(super) fn render_fold_toggle(
+    /// Compact frameless-capsule toggle over a standalone reasoning part
+    /// ([`RowKind::Thought`], `nested == false`): matches [`summary_header`]
+    /// with a single lightbulb capsule (and a running spinner arc while
+    /// streaming) while preserving `"Thought"` / `"Thinking…"` hover tooltips.
+    /// Clicking pins the other state and rebuilds the rows, which shows or
+    /// hides the thought blocks below it.
+    pub(super) fn render_thought_toggle(
         &self,
         row_id: &SharedString,
         open: bool,
-        label: SharedString,
+        live: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key = row_id.clone();
+        let group_name: SharedString = format!("{row_id}-thought-grp").into();
+        let label: SharedString = if live { "Thinking…" } else { "Thought" }.into();
+        let pill_tip = label.clone();
+        let chev_tip = label;
+        let pill_bg = theme.text.opacity(SUMMARY_PILL_BG_ALPHA);
+        let pill_hover_bg = theme.text.opacity(SUMMARY_PILL_HOVER_BG_ALPHA);
+        let icon_color = theme.text_muted.opacity(0.85);
+        let hover_color = theme.text;
+        let pad_x = if live {
+            SUMMARY_PILL_PX_WITH_COUNT
+        } else {
+            SUMMARY_PILL_PX_ICON_ONLY
+        };
+        let mut pill = div()
+            .id(SharedString::from(format!("{row_id}-thought-pill")))
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(SUMMARY_PAIR_GAP))
+            .h(px(SUMMARY_PILL_HEIGHT))
+            .px(px(pad_x))
+            .rounded(px(SUMMARY_PILL_RADIUS))
+            .bg(pill_bg)
+            .group_hover(group_name.clone(), move |s| s.bg(pill_hover_bg))
+            .child(
+                crate::kit::icons::icon(summary_icon_path(cypher_proto::view::thought_icon_id()))
+                    .size(px(SUMMARY_ICON_SIZE))
+                    .text_color(icon_color)
+                    .group_hover(group_name.clone(), move |s| s.text_color(hover_color)),
+            )
+            .tooltip(move |_, cx| {
+                cx.new(|_| MessageActionTooltip {
+                    text: pill_tip.clone(),
+                })
+                .into()
+            })
+            .tooltip_show_delay(Duration::from_millis(350));
+        if live {
+            pill = pill.child(crate::kit::loaders::status_arc(
+                theme.text_muted,
+                12.0,
+                cx.entity_id(),
+            ));
+        }
+
+        let chev_hover = theme.text;
         div()
             .w_full()
             .flex()
             .child(
                 div()
                     .id(SharedString::from(format!("{row_id}-toggle")))
+                    .group(group_name.clone())
                     .flex()
                     .flex_row()
                     .items_center()
@@ -421,9 +472,6 @@ impl Transcript {
                     .pr(px(4.0))
                     .h(px(26.0))
                     .cursor_pointer()
-                    .text_size(px(12.0))
-                    .text_color(theme.text_muted)
-                    .hover(|s| s.text_color(theme.text))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_pins.insert(key.clone(), !open);
                         // A local fold change: rebuild despite an unchanged
@@ -432,8 +480,23 @@ impl Transcript {
                         this.sync(cx);
                         cx.notify();
                     }))
-                    .child(fold_chevron(open, theme.text_muted.opacity(0.7)))
-                    .child(div().min_w_0().truncate().child(label)),
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{row_id}-chev")))
+                            .flex_none()
+                            .child(
+                                fold_chevron(open, theme.text_muted.opacity(0.7))
+                                    .group_hover(group_name, move |s| s.text_color(chev_hover)),
+                            )
+                            .tooltip(move |_, cx| {
+                                cx.new(|_| MessageActionTooltip {
+                                    text: chev_tip.clone(),
+                                })
+                                .into()
+                            })
+                            .tooltip_show_delay(Duration::from_millis(350)),
+                    )
+                    .child(pill),
             )
             .into_any_element()
     }
@@ -1112,8 +1175,8 @@ fn summary_header(
         .overflow_hidden()
         .font_features(TABULAR_NUMS.clone());
 
-    let pill_bg = theme.text.opacity(0.055);
-    let pill_hover_bg = theme.text.opacity(0.09);
+    let pill_bg = theme.text.opacity(SUMMARY_PILL_BG_ALPHA);
+    let pill_hover_bg = theme.text.opacity(SUMMARY_PILL_HOVER_BG_ALPHA);
 
     for (ix, item) in visible.iter().enumerate() {
         if ix > 0 && item.kind.is_status() && !visible[ix - 1].kind.is_status() {

@@ -3701,6 +3701,11 @@ fn narrow_summary_header_folds_trailing_items_into_overflow() {
     // Even an extremely narrow column keeps the first capsule visible.
     assert_eq!(super::chips::fit_summary_items(&items, 40.0), 1);
     assert_eq!(super::chips::fit_summary_items(&[], 180.0), 0);
+    // Standalone thought capsules resolve through the shared summary thought icon.
+    assert_eq!(
+        super::render::summary_icon_path(cypher_proto::view::thought_icon_id()),
+        crate::kit::icons::LIGHTBULB
+    );
 }
 
 /// protocol/vectors/turn-end-marks-v1.json (round 6 N5): a segment the

@@ -58,6 +58,8 @@ pub(super) const SUMMARY_PILL_HEIGHT: f32 = 20.0;
 pub(super) const SUMMARY_PILL_RADIUS: f32 = 6.0;
 pub(super) const SUMMARY_PILL_PX_WITH_COUNT: f32 = 6.5;
 pub(super) const SUMMARY_PILL_PX_ICON_ONLY: f32 = 5.0;
+pub(super) const SUMMARY_PILL_BG_ALPHA: f32 = 0.055;
+pub(super) const SUMMARY_PILL_HOVER_BG_ALPHA: f32 = 0.09;
 pub(super) const SUMMARY_ITEM_GAP: f32 = 5.0;
 /// Subtle `·` dot separator width between main capsules and status/permission capsules.
 pub(super) const SUMMARY_SEP_W: f32 = 8.0;
