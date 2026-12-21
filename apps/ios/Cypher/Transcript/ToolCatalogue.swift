@@ -17,6 +17,7 @@ struct ToolCatalogue: Decodable {
         let verb: String
         let one: String
         let many: String
+        let icon: String
         let distinctBy: String?
     }
 

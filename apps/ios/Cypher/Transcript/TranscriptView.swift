@@ -948,10 +948,10 @@ struct TranscriptView: View {
                     togglePins[row.id] = !open
                 }
 
-            case .activity(_, let summary, _):
+            case .activity(_, let summary, let items, _):
                 let open = TranscriptRowBuilder.isOpen(row, pins: togglePins)
-                FoldToggle(
-                    open: open, closedLabel: summary, openLabel: summary,
+                SummaryHeaderToggle(
+                    open: open, summary: summary, items: items,
                     identifier: "activity-toggle"
                 ) {
                     togglePins[row.id] = !open
@@ -989,11 +989,7 @@ struct TranscriptView: View {
                         togglePins[row.id] = !open
                     }
                 } else {
-                    let label = live ? "Thinking…" : "Thought"
-                    FoldToggle(
-                        open: open, closedLabel: label,
-                        openLabel: label, identifier: "thought-toggle"
-                    ) {
+                    ThoughtHeaderToggle(open: open, live: live) {
                         togglePins[row.id] = !open
                     }
                 }

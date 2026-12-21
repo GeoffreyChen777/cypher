@@ -29,7 +29,7 @@ enum RowKind {
     /// order (its tool groups, its thoughts and their blocks, all `nested`);
     /// they are dropped while it is closed. Open by default only while the
     /// run is the streaming tail, like a tool group.
-    case activity(rows: Int, summary: String, autoOpen: Bool)
+    case activity(rows: Int, summary: String, items: [ToolSummaryItem], autoOpen: Bool)
     /// Stands in for the start of an open work run that the tool call cap
     /// folds away ("Show 6 earlier tool calls and 3 thoughts"), or, once the
     /// reader revealed it (`tools == 0`), folds it back. `run` is the id of
@@ -519,12 +519,21 @@ enum TranscriptRowBuilder {
                 rows[ix].version ^= 1 << 61
             }
             let summary = toolGroupSummary(tools, thoughts: thoughts)
+            let items = toolGroupSummaryItems(tools, thoughts: thoughts)
             let count = rows.count - start
+            var versionHash = fnv1a(summary) ^ UInt64(count)
+            for item in items {
+                for iconId in item.icons {
+                    versionHash = ((versionHash << 7) | (versionHash >> 57)) ^ fnv1a(iconId)
+                }
+                versionHash =
+                    ((versionHash << 5) | (versionHash >> 59)) ^ UInt64(max(0, item.count))
+            }
             let activity = TranscriptRow(
                 id: "\(entry.id)#\(open.firstPart).activity",
-                version: (fnv1a(summary) ^ UInt64(count)) << 1 | (autoOpen ? 1 : 0),
+                version: (versionHash << 1) | (autoOpen ? 1 : 0),
                 turnStart: rows[start].turnStart,
-                kind: .activity(rows: count, summary: summary, autoOpen: autoOpen),
+                kind: .activity(rows: count, summary: summary, items: items, autoOpen: autoOpen),
                 entryId: entry.id, timestamp: nil, partKey: nil)
             rows[start].turnStart = false
             rows.insert(activity, at: start)
@@ -856,7 +865,7 @@ enum TranscriptRowBuilder {
     static func toggleSpan(_ kind: RowKind) -> (rows: Int, openByDefault: Bool)? {
         switch kind {
         case .translationOriginal(let rows), .thought(let rows, _, _): return (rows, false)
-        case .activity(let rows, _, let autoOpen): return (rows, autoOpen)
+        case .activity(let rows, _, _, let autoOpen): return (rows, autoOpen)
         default: return nil
         }
     }
@@ -1131,45 +1140,6 @@ enum TranscriptRowBuilder {
         }
         return hash << 1
     }
-}
-
-/// "Ran 3 commands · edited 2 files · 1 failed" (transcript.rs
-/// tool_group_summary). A work run counts its thoughts before any failures,
-/// then permission outcomes by protocol/vectors/tool-summary-v1.json
-/// (cypher-proto `run_summary`).
-func toolGroupSummary(_ tools: [ToolItem], thoughts: Int = 0) -> String {
-    // Each call counts under its tool catalogue group, in the catalogue's
-    // order (a workspace's acts lead: "Proposed a plan · read 2 sessions");
-    // an edit group counts distinct paths (view.rs `work_summary`).
-    let catalogue = ToolCatalogue.shared
-    var counts: [String: Int] = [:]
-    var seen: Set<String> = []
-    for tool in tools where ToolSummary.row(tool.permission?.outcome)?.countsKind ?? true {
-        let group = tool.call.toolDisplay.group
-        if catalogue.group(group)?.distinctBy == "path",
-            ["writeFile", "editFile", "applyPatch"].contains(tool.call.tag),
-            let path = tool.call.string("path")
-        {
-            guard seen.insert("\(group)\u{0}\(path)").inserted else { continue }
-        }
-        counts[group, default: 0] += 1
-    }
-    var segments = catalogue.segments(counts)
-    if thoughts > 0 { segments.append(thoughts == 1 ? "1 thought" : "\(thoughts) thoughts") }
-    // A call permission control held back is not a failure; outcomes count
-    // on their own, in the table's order.
-    let failed = tools.filter { $0.isError && !$0.held }.count
-    if failed > 0 { segments.append("\(failed) failed") }
-    for row in ToolSummary.outcomes {
-        let count = tools.filter {
-            $0.permission?.outcome == row.outcome || (row.blockedFirst == true && $0.blockedFirst)
-        }.count
-        if count > 0 { segments.append("\(count) \(row.words)") }
-    }
-    if segments.isEmpty { segments.append(tools.count == 1 ? "1 tool" : "\(tools.count) tools") }
-    guard var summary = segments.first else { return "\(tools.count) tools" }
-    summary = summary.prefix(1).uppercased() + summary.dropFirst()
-    return ([summary] + segments.dropFirst()).joined(separator: " · ")
 }
 
 /// The mark that closes an assistant segment (protocol/vectors/

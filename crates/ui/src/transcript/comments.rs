@@ -365,15 +365,16 @@ impl Transcript {
         })
     }
 
-    /// The toggle over folded rows (a translation's original, a thought, a
-    /// work run): a chevron tile and a quiet label, styled like a tool
-    /// group's header. Clicking pins the other state and rebuilds the rows,
-    /// which shows or hides the rows below it.
-    pub(super) fn render_fold_toggle(
+    /// The compact icon-based toggle over a mixed work run ([`RowKind::Activity`]):
+    /// a chevron tile and a single-line `[icon] count` strip with hover tooltips.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_activity_toggle(
         &self,
         row_id: &SharedString,
         open: bool,
-        label: SharedString,
+        summary: SharedString,
+        items: &[cypher_proto::view::SummaryItem],
+        column_width: f32,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -382,8 +383,88 @@ impl Transcript {
             .w_full()
             .flex()
             .child(
+                summary_header(row_id, "toggle", open, summary, items, column_width, theme)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_pins.insert(key.clone(), !open);
+                        // A local fold change: rebuild despite an unchanged
+                        // state revision.
+                        this.synced_revision = None;
+                        this.sync(cx);
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// Compact frameless-capsule toggle over a standalone reasoning part
+    /// ([`RowKind::Thought`], `nested == false`): matches [`summary_header`]
+    /// with a single lightbulb capsule (and a running spinner arc while
+    /// streaming) while preserving `"Thought"` / `"Thinking…"` hover tooltips.
+    /// Clicking pins the other state and rebuilds the rows, which shows or
+    /// hides the thought blocks below it.
+    pub(super) fn render_thought_toggle(
+        &self,
+        row_id: &SharedString,
+        open: bool,
+        live: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = row_id.clone();
+        let group_name: SharedString = format!("{row_id}-thought-grp").into();
+        let label: SharedString = if live { "Thinking…" } else { "Thought" }.into();
+        let pill_tip = label.clone();
+        let chev_tip = label;
+        let pill_bg = theme.text.opacity(SUMMARY_PILL_BG_ALPHA);
+        let pill_hover_bg = theme.text.opacity(SUMMARY_PILL_HOVER_BG_ALPHA);
+        let icon_color = theme.text_muted.opacity(0.85);
+        let hover_color = theme.text;
+        let pad_x = if live {
+            SUMMARY_PILL_PX_WITH_COUNT
+        } else {
+            SUMMARY_PILL_PX_ICON_ONLY
+        };
+        let mut pill = div()
+            .id(SharedString::from(format!("{row_id}-thought-pill")))
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(SUMMARY_PAIR_GAP))
+            .h(px(SUMMARY_PILL_HEIGHT))
+            .px(px(pad_x))
+            .rounded(px(SUMMARY_PILL_RADIUS))
+            .bg(pill_bg)
+            .group_hover(group_name.clone(), move |s| s.bg(pill_hover_bg))
+            .child(
+                crate::kit::icons::icon(summary_icon_path(cypher_proto::view::thought_icon_id()))
+                    .size(px(SUMMARY_ICON_SIZE))
+                    .text_color(icon_color)
+                    .group_hover(group_name.clone(), move |s| s.text_color(hover_color)),
+            )
+            .tooltip(move |_, cx| {
+                cx.new(|_| MessageActionTooltip {
+                    text: pill_tip.clone(),
+                })
+                .into()
+            })
+            .tooltip_show_delay(Duration::from_millis(350));
+        if live {
+            pill = pill.child(crate::kit::loaders::status_arc(
+                theme.text_muted,
+                12.0,
+                cx.entity_id(),
+            ));
+        }
+
+        let chev_hover = theme.text;
+        div()
+            .w_full()
+            .flex()
+            .child(
                 div()
                     .id(SharedString::from(format!("{row_id}-toggle")))
+                    .group(group_name.clone())
                     .flex()
                     .flex_row()
                     .items_center()
@@ -391,9 +472,6 @@ impl Transcript {
                     .pr(px(4.0))
                     .h(px(26.0))
                     .cursor_pointer()
-                    .text_size(px(12.0))
-                    .text_color(theme.text_muted)
-                    .hover(|s| s.text_color(theme.text))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_pins.insert(key.clone(), !open);
                         // A local fold change: rebuild despite an unchanged
@@ -402,8 +480,23 @@ impl Transcript {
                         this.sync(cx);
                         cx.notify();
                     }))
-                    .child(fold_chevron(open, theme.text_muted.opacity(0.7)))
-                    .child(div().min_w_0().truncate().child(label)),
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{row_id}-chev")))
+                            .flex_none()
+                            .child(
+                                fold_chevron(open, theme.text_muted.opacity(0.7))
+                                    .group_hover(group_name, move |s| s.text_color(chev_hover)),
+                            )
+                            .tooltip(move |_, cx| {
+                                cx.new(|_| MessageActionTooltip {
+                                    text: chev_tip.clone(),
+                                })
+                                .into()
+                            })
+                            .tooltip_show_delay(Duration::from_millis(350)),
+                    )
+                    .child(pill),
             )
             .into_any_element()
     }
@@ -572,6 +665,7 @@ impl Transcript {
             auto_open,
             nested,
             skip,
+            column_width,
         } = group;
         let fold = self.folds.get(row_id).copied().unwrap_or_default();
         let open = nested || fold.open.unwrap_or(auto_open);
@@ -618,14 +712,15 @@ impl Transcript {
                 })
                 .sum::<f32>();
         let target = if open { open_height } else { 0.0 };
-        let summary = tool_group_summary(tools);
+        let summary = SharedString::from(tool_group_summary(tools));
+        let items = tool_group_summary_items(tools);
         let frame = ToolGroupFrame {
             row_id,
             open_height,
             theme,
         };
 
-        let header = tool_group_header(&frame, open, auto_open, summary, cx);
+        let header = tool_group_header(&frame, open, auto_open, summary, &items, column_width, cx);
         let overflow = overflow_row.then(|| tool_overflow_row(&frame, hidden, cx));
         let chips = div()
             .pt(px(chips_top_pad))
@@ -677,7 +772,7 @@ impl Transcript {
         div()
             .flex()
             .flex_col()
-            .child(header)
+            .child(div().w_full().flex().child(header))
             .child(body)
             .into_any_element()
     }
@@ -1027,6 +1122,7 @@ pub(super) struct ToolGroupRow<'a> {
     pub(super) auto_open: bool,
     pub(super) nested: bool,
     pub(super) skip: usize,
+    pub(super) column_width: f32,
 }
 
 /// What a tool group's header, overflow row and chips share.
@@ -1049,13 +1145,198 @@ struct ChipPaint {
     highlight: Option<Arc<crate::changes::DiffHighlights>>,
 }
 
+/// Tabular numerals (`tnum`) for summary header counts.
+static TABULAR_NUMS: std::sync::LazyLock<gpui::FontFeatures> =
+    std::sync::LazyLock::new(|| gpui::FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
+
+/// Shared compact single-line `[icon] count` summary header for both
+/// [`RowKind::Activity`] and [`RowKind::ToolGroup`]. Preserves `h(px(26.0))`
+/// so analytic row heights and scroll math never shift.
+fn summary_header(
+    row_id: &SharedString,
+    id_suffix: &str,
+    open: bool,
+    full_summary: SharedString,
+    items: &[cypher_proto::view::SummaryItem],
+    column_width: f32,
+    theme: &Theme,
+) -> gpui::Stateful<gpui::Div> {
+    let group_name: SharedString = format!("{row_id}-sum-grp").into();
+    let shown = fit_summary_items(items, column_width);
+    let visible = &items[..shown];
+    let hidden = &items[shown..];
+
+    let mut strip = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(SUMMARY_ITEM_GAP))
+        .min_w_0()
+        .overflow_hidden()
+        .font_features(TABULAR_NUMS.clone());
+
+    let pill_bg = theme.text.opacity(SUMMARY_PILL_BG_ALPHA);
+    let pill_hover_bg = theme.text.opacity(SUMMARY_PILL_HOVER_BG_ALPHA);
+
+    for (ix, item) in visible.iter().enumerate() {
+        if ix > 0 && item.kind.is_status() && !visible[ix - 1].kind.is_status() {
+            strip = strip.child(
+                div()
+                    .flex_none()
+                    .px(px(1.5))
+                    .text_size(px(11.0))
+                    .text_color(theme.text_faint.opacity(0.65))
+                    .child("·"),
+            );
+        }
+        // Quiet even when children failed: failures still show destructive
+        // tint on the individual chips, while `outside` takes the warning tint
+        // matching `permission_badge`.
+        let is_outside = item.kind == cypher_proto::view::SummaryItemKind::Outside;
+        let base_color = if is_outside {
+            theme.warning
+        } else {
+            theme.text_muted
+        };
+        let icon_color = if is_outside {
+            theme.warning
+        } else {
+            theme.text_muted.opacity(0.85)
+        };
+        let hover_color = if is_outside {
+            theme.warning
+        } else {
+            theme.text
+        };
+        let show_count = item.count > 1;
+        let pad_x = if show_count || item.icons.len() > 1 {
+            SUMMARY_PILL_PX_WITH_COUNT
+        } else {
+            SUMMARY_PILL_PX_ICON_ONLY
+        };
+        let tip: SharedString = item.label.clone().into();
+        let mut icon_cluster = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(SUMMARY_CLUSTER_ICON_GAP));
+        for icon_id in &item.icons {
+            icon_cluster = icon_cluster.child(
+                crate::kit::icons::icon(summary_icon_path(icon_id))
+                    .size(px(SUMMARY_ICON_SIZE))
+                    .text_color(icon_color)
+                    .group_hover(group_name.clone(), move |s| s.text_color(hover_color)),
+            );
+        }
+        let mut pill = div()
+            .id(SharedString::from(format!("{row_id}-sum-{ix}")))
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(SUMMARY_PAIR_GAP))
+            .h(px(SUMMARY_PILL_HEIGHT))
+            .px(px(pad_x))
+            .rounded(px(SUMMARY_PILL_RADIUS))
+            .bg(pill_bg)
+            .text_size(px(11.5))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(base_color)
+            .group_hover(group_name.clone(), move |s| {
+                s.bg(pill_hover_bg).text_color(hover_color)
+            })
+            .child(icon_cluster)
+            .tooltip(move |_, cx| {
+                cx.new(|_| MessageActionTooltip { text: tip.clone() })
+                    .into()
+            })
+            .tooltip_show_delay(Duration::from_millis(350));
+        if show_count {
+            let count_text: SharedString = item.count.to_string().into();
+            pill = pill.child(count_text);
+        }
+        strip = strip.child(pill);
+    }
+
+    if !hidden.is_empty() {
+        let hidden_tip: SharedString = summary_overflow_tooltip(hidden).into();
+        let overflow_label: SharedString = format!("+{}", hidden.len()).into();
+        let faint = theme.text_faint;
+        let muted = theme.text_muted;
+        strip = strip.child(
+            div()
+                .id(SharedString::from(format!("{row_id}-sum-more")))
+                .flex_none()
+                .flex()
+                .items_center()
+                .h(px(SUMMARY_PILL_HEIGHT))
+                .px(px(SUMMARY_PILL_PX_WITH_COUNT))
+                .rounded(px(SUMMARY_PILL_RADIUS))
+                .bg(pill_bg)
+                .text_size(px(11.5))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(faint)
+                .group_hover(group_name.clone(), move |s| {
+                    s.bg(pill_hover_bg).text_color(muted)
+                })
+                .child(overflow_label)
+                .tooltip(move |_, cx| {
+                    cx.new(|_| MessageActionTooltip {
+                        text: hidden_tip.clone(),
+                    })
+                    .into()
+                })
+                .tooltip_show_delay(Duration::from_millis(350)),
+        );
+    }
+
+    let chev_hover = theme.text;
+    div()
+        .id(SharedString::from(format!("{row_id}-{id_suffix}")))
+        .group(group_name.clone())
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .pr(px(4.0))
+        .h(px(26.0))
+        .max_w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .cursor_pointer()
+        .text_size(px(12.0))
+        .text_color(theme.text_muted)
+        .hover(|s| s.text_color(theme.text))
+        .child(
+            // Flush with the text's left edge; the guide rail below hangs
+            // under it. Hovering the chevron reveals the full summary line.
+            div()
+                .id(SharedString::from(format!("{row_id}-chev")))
+                .flex_none()
+                .child(
+                    fold_chevron(open, theme.text_muted.opacity(0.7))
+                        .group_hover(group_name, move |s| s.text_color(chev_hover)),
+                )
+                .tooltip(move |_, cx| {
+                    cx.new(|_| MessageActionTooltip {
+                        text: full_summary.clone(),
+                    })
+                    .into()
+                })
+                .tooltip_show_delay(Duration::from_millis(350)),
+        )
+        .child(strip)
+}
+
 /// Header (zeron tool-group.tsx): a small chevron tile centered over the
-/// chips' guide rail, then the quiet 12px summary.
+/// chips' guide rail, then the compact `[icon] count` summary strip.
 fn tool_group_header(
     frame: &ToolGroupFrame<'_>,
     open: bool,
     auto_open: bool,
-    summary: String,
+    summary: SharedString,
+    items: &[cypher_proto::view::SummaryItem],
+    column_width: f32,
     cx: &mut Context<Transcript>,
 ) -> gpui::Stateful<gpui::Div> {
     let ToolGroupFrame {
@@ -1064,38 +1345,12 @@ fn tool_group_header(
         theme,
     } = *frame;
     let toggle_id = row_id.clone();
-    div()
-        .id(SharedString::from(format!("{row_id}-hdr")))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .pr(px(4.0))
-        .h(px(26.0))
-        .cursor_pointer()
-        .text_size(px(12.0))
-        // Quiet even when children failed: agents routinely have failed
-        // probes mid-work, and a red HEADER read as "this whole step
-        // broke" (user report). Failures still show on the individual
-        // chips (destructive tint, zeron tool-chip.tsx) and in the
-        // summary's "· N failed" count.
-        .text_color(theme.text_muted)
-        .hover(|s| s.text_color(theme.text))
-        .on_click(cx.listener(move |this, _, _, cx| {
+    summary_header(row_id, "hdr", open, summary, items, column_width, theme).on_click(cx.listener(
+        move |this, _, _, cx| {
             this.toggle_fold(toggle_id.clone(), open_height, auto_open);
             cx.notify();
-        }))
-        .child(
-            // Flush with the text's left edge; the guide rail below hangs
-            // under it.
-            fold_chevron(open, theme.text_muted.opacity(0.7)),
-        )
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .child(SharedString::from(summary)),
-        )
+        },
+    ))
 }
 
 /// The "Show N earlier tool calls" / "Show fewer tool calls" row over a

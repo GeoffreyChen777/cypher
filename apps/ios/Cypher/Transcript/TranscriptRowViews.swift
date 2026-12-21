@@ -411,26 +411,12 @@ struct ToolGroupView: View {
     }
 
     private var header: some View {
-        Button(action: toggle) {
-            HStack(spacing: 8) {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(Theme.textMuted)
-                    .rotationEffect(.degrees(open ? 90 : 0))
-                    .frame(width: 18, height: 18)
-                    .background(whiteAlpha(0.06), in: RoundedRectangle(cornerRadius: 5))
-                Text(toolGroupSummary(tools))
-                    .font(Theme.sans(12))
-                    .foregroundStyle(Theme.textMuted)
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-            }
-            .frame(height: 26)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(PressWashButtonStyle(cornerRadius: 6))
-        .accessibilityValue(open ? "Expanded" : "Collapsed")
-        .accessibilityIdentifier("tool-group-toggle")
+        SummaryHeaderToggle(
+            open: open,
+            summary: toolGroupSummary(tools),
+            items: toolGroupSummaryItems(tools),
+            identifier: "tool-group-toggle",
+            toggle: toggle)
     }
 }
 
@@ -516,10 +502,307 @@ struct ThoughtChipRow: View {
     }
 }
 
-/// The toggle over folded rows — a translation's original, a thought
-/// (transcript.rs `render_fold_toggle`): a chevron tile and a quiet label,
-/// styled like a tool group's header. Toggling refolds the rows, which shows
-/// or hides the blocks below it.
+/// Layout metrics and overflow folding for the compact single-line frameless-capsule
+/// summary header (mirroring Desktop's `fit_summary_items` in
+/// `crates/ui/src/transcript/chips.rs`), so narrow widths fold cleanly into `+N`
+/// without wrapping or clipping mid-number.
+enum SummaryHeaderMetrics {
+    static let iconSize: CGFloat = 12
+    static let sfSymbolPointSize: CGFloat = 11
+    static let clusterIconGap: CGFloat = 2
+    static let pairGap: CGFloat = 4
+    static let pillHeight: CGFloat = 21
+    static let pillCornerRadius: CGFloat = 6
+    static let pillPadWithCount: CGFloat = 6.5
+    static let pillPadIconOnly: CGFloat = 5
+    static let itemGap: CGFloat = 5
+    /// Subtle `·` dot separator width between main capsules and status/permission capsules.
+    static let separatorWidth: CGFloat = 8
+    /// Conservative width per tabular 11.5pt digit so narrow widths fold into
+    /// `+N` before ever clipping mid-number.
+    static let digitWidth: CGFloat = 7.5
+    static let fallbackIconWidth: CGFloat = 16
+    static let itemPad: CGFloat = 1
+
+    static func digitCount(_ n: Int) -> Int {
+        let value = abs(n)
+        if value < 10 { return 1 }
+        if value < 100 { return 2 }
+        if value < 1000 { return 3 }
+        return String(value).count
+    }
+
+    static func singleIconWidth(iconId: String, isOutcome: Bool) -> CGFloat {
+        if isOutcome {
+            return iconSize
+        }
+        let symbol = ToolCatalogue.shared.icon(iconId).sfSymbol
+        let config = UIImage.SymbolConfiguration(pointSize: sfSymbolPointSize, weight: .regular)
+        if let width = UIImage(systemName: symbol, withConfiguration: config)?.size.width {
+            return max(iconSize, ceil(width))
+        }
+        return fallbackIconWidth
+    }
+
+    static func itemWidth(_ item: ToolSummaryItem) -> CGFloat {
+        let isOutcome = item.kind.outcome != nil
+        let ids = item.icons.isEmpty ? [ToolSummary.icons.fallback] : item.icons
+        let iconsWidth =
+            ids.reduce(CGFloat(0)) { $0 + singleIconWidth(iconId: $1, isOutcome: isOutcome) }
+            + CGFloat(max(0, ids.count - 1)) * clusterIconGap
+        let showCount = item.count > 1
+        let countWidth = showCount ? (pairGap + CGFloat(digitCount(item.count)) * digitWidth) : 0
+        let padX = (showCount || ids.count > 1) ? pillPadWithCount : pillPadIconOnly
+        return iconsWidth + countWidth + padX * 2 + itemPad
+    }
+
+    static func overflowWidth(hidden: Int) -> CGFloat {
+        CGFloat(1 + digitCount(hidden)) * digitWidth + pillPadWithCount * 2 + itemPad
+    }
+
+    /// Subtle dot separator before the first status/permission capsule
+    /// (`failed`, `outside`, `blocked`, `denied`) following a tools or thought capsule.
+    static func needsSeparator(in items: [ToolSummaryItem], at index: Int) -> Bool {
+        index > 0 && items[index].kind.isStatus && !items[index - 1].kind.isStatus
+    }
+
+    static func prefixWidth(
+        _ items: [ToolSummaryItem],
+        count: Int,
+        measureItem: (ToolSummaryItem) -> CGFloat = itemWidth
+    ) -> CGFloat {
+        var width: CGFloat = 0
+        for ix in 0..<min(count, items.count) {
+            if ix > 0 {
+                width += itemGap
+                if needsSeparator(in: items, at: ix) {
+                    width += separatorWidth + itemGap
+                }
+            }
+            width += measureItem(items[ix])
+        }
+        return width
+    }
+
+    /// How many leading capsules fit cleanly within `availableWidth` (the strip's
+    /// own width, excluding the chevron tile); trailing capsules fold into `+N`.
+    static func fitCount(
+        _ items: [ToolSummaryItem],
+        availableWidth: CGFloat,
+        measureItem: (ToolSummaryItem) -> CGFloat = itemWidth,
+        measureOverflow: (Int) -> CGFloat = overflowWidth
+    ) -> Int {
+        if items.count <= 1 { return items.count }
+        let avail = max(0, availableWidth)
+        if prefixWidth(items, count: items.count, measureItem: measureItem) <= avail {
+            return items.count
+        }
+        for k in stride(from: items.count - 1, through: 1, by: -1) {
+            let hidden = items.count - k
+            let needed =
+                prefixWidth(items, count: k, measureItem: measureItem)
+                + itemGap + measureOverflow(hidden)
+            if needed <= avail {
+                return k
+            }
+        }
+        return 1
+    }
+}
+
+/// Shared compact single-line frameless-capsule summary header for both
+/// `ToolGroupView` and `.activity` work runs (desktop `summary_header` in
+/// `crates/ui/src/transcript/comments.rs`). Preserves the 26pt row height and
+/// exposes the full human-readable `summary` sentence to VoiceOver.
+struct SummaryHeaderToggle: View {
+    let open: Bool
+    let summary: String
+    let items: [ToolSummaryItem]
+    let identifier: String
+    let toggle: () -> Void
+
+    var body: some View {
+        Button(action: toggle) {
+            HStack(spacing: 8) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Theme.textMuted)
+                    .rotationEffect(.degrees(open ? 90 : 0))
+                    .frame(width: 18, height: 18)
+                    .background(whiteAlpha(0.06), in: RoundedRectangle(cornerRadius: 5))
+                SummaryHeaderStrip(items: items)
+            }
+            .frame(height: 26)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressWashButtonStyle(cornerRadius: 6))
+        .accessibilityLabel(summary)
+        .accessibilityValue(open ? "Expanded" : "Collapsed")
+        .accessibilityIdentifier(identifier)
+    }
+}
+
+/// Single-line frameless-capsule strip that folds trailing capsules cleanly into
+/// `+N` at narrow widths without wrapping or clipping mid-number.
+struct SummaryHeaderStrip: View {
+    let items: [ToolSummaryItem]
+    @State private var availableWidth: CGFloat?
+
+    /// Compact iPhone portrait strip width fallback before first layout
+    /// measurement (375pt screen - 32pt row padding - 18pt chevron - 8pt gap).
+    private static let fallbackWidth: CGFloat = 317
+
+    var body: some View {
+        let width = availableWidth ?? Self.fallbackWidth
+        let shown = SummaryHeaderMetrics.fitCount(items, availableWidth: width)
+        let visible = Array(items.prefix(shown))
+        let hidden = items.count - shown
+
+        HStack(spacing: SummaryHeaderMetrics.itemGap) {
+            ForEach(Array(visible.enumerated()), id: \.offset) { ix, item in
+                if SummaryHeaderMetrics.needsSeparator(in: visible, at: ix) {
+                    Text("·")
+                        .font(Theme.sans(11))
+                        .foregroundStyle(Theme.textFaint.opacity(0.65))
+                        .padding(.horizontal, 1.5)
+                        .fixedSize()
+                }
+                itemPill(item)
+            }
+            if hidden > 0 {
+                Text("+\(hidden)")
+                    .font(Theme.sans(11.5, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(Theme.textFaint)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .padding(.horizontal, SummaryHeaderMetrics.pillPadWithCount)
+                    .frame(height: SummaryHeaderMetrics.pillHeight)
+                    .background(
+                        whiteAlpha(0.055),
+                        in: RoundedRectangle(cornerRadius: SummaryHeaderMetrics.pillCornerRadius))
+            }
+        }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        .clipped()
+        .onGeometryChange(for: CGFloat.self) {
+            $0.size.width
+        } action: { newWidth in
+            if newWidth > 0, abs((availableWidth ?? 0) - newWidth) > 0.5 {
+                availableWidth = newWidth
+            }
+        }
+    }
+
+    private func itemPill(_ item: ToolSummaryItem) -> some View {
+        // Failures stay quiet in the header (individual chips carry Theme.danger);
+        // `outside` takes Theme.warning matching `PermissionBadge` and desktop.
+        let isOutside = item.kind == .outside
+        let tint = isOutside ? Theme.warning : Theme.textMuted
+        let iconTint = isOutside ? Theme.warning : Theme.textMuted.opacity(0.85)
+        let showCount = item.count > 1
+        let padX =
+            (showCount || item.icons.count > 1)
+            ? SummaryHeaderMetrics.pillPadWithCount
+            : SummaryHeaderMetrics.pillPadIconOnly
+
+        return HStack(spacing: SummaryHeaderMetrics.pairGap) {
+            HStack(spacing: SummaryHeaderMetrics.clusterIconGap) {
+                ForEach(Array(item.icons.enumerated()), id: \.offset) { _, iconId in
+                    iconView(iconId: iconId, outcome: item.kind.outcome, tint: iconTint)
+                }
+            }
+            if showCount {
+                Text("\(item.count)")
+                    .font(Theme.sans(11.5, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(tint)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+        }
+        .padding(.horizontal, padX)
+        .frame(height: SummaryHeaderMetrics.pillHeight)
+        .background(
+            whiteAlpha(0.055),
+            in: RoundedRectangle(
+                cornerRadius: SummaryHeaderMetrics.pillCornerRadius)
+        )
+        .fixedSize()
+    }
+
+    @ViewBuilder
+    private func iconView(iconId: String, outcome: ToolPermission.Outcome?, tint: Color) -> some View {
+        if let outcome {
+            LineIconView(PermissionBadge.icon(outcome), size: SummaryHeaderMetrics.iconSize, color: tint)
+        } else {
+            Image(systemName: ToolCatalogue.shared.icon(iconId).sfSymbol)
+                .font(.system(size: SummaryHeaderMetrics.sfSymbolPointSize, weight: .regular))
+                .foregroundStyle(tint)
+                .frame(
+                    minWidth: SummaryHeaderMetrics.iconSize,
+                    minHeight: SummaryHeaderMetrics.iconSize,
+                    maxHeight: SummaryHeaderMetrics.iconSize)
+        }
+    }
+}
+
+/// Compact frameless-capsule toggle for a standalone reasoning part
+/// (desktop `render_thought_toggle` in `crates/ui/src/transcript/comments.rs`):
+/// matches `SummaryHeaderToggle` with a single lightbulb capsule (and a
+/// running arc while streaming) while exposing `"Thought"` / `"Thinking…"` to
+/// VoiceOver.
+struct ThoughtHeaderToggle: View {
+    let open: Bool
+    let live: Bool
+    let toggle: () -> Void
+
+    var body: some View {
+        Button(action: toggle) {
+            HStack(spacing: 8) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Theme.textMuted)
+                    .rotationEffect(.degrees(open ? 90 : 0))
+                    .frame(width: 18, height: 18)
+                    .background(whiteAlpha(0.06), in: RoundedRectangle(cornerRadius: 5))
+                HStack(spacing: SummaryHeaderMetrics.pairGap) {
+                    Image(systemName: ToolCatalogue.shared.icon(ToolSummary.icons.thought).sfSymbol)
+                        .font(.system(size: SummaryHeaderMetrics.sfSymbolPointSize, weight: .regular))
+                        .foregroundStyle(Theme.textMuted.opacity(0.85))
+                        .frame(
+                            minWidth: SummaryHeaderMetrics.iconSize,
+                            minHeight: SummaryHeaderMetrics.iconSize,
+                            maxHeight: SummaryHeaderMetrics.iconSize)
+                    if live {
+                        RunningArcGlyph(size: SummaryHeaderMetrics.iconSize)
+                    }
+                }
+                .padding(
+                    .horizontal,
+                    live ? SummaryHeaderMetrics.pillPadWithCount : SummaryHeaderMetrics.pillPadIconOnly
+                )
+                .frame(height: SummaryHeaderMetrics.pillHeight)
+                .background(
+                    whiteAlpha(0.055),
+                    in: RoundedRectangle(cornerRadius: SummaryHeaderMetrics.pillCornerRadius)
+                )
+                .fixedSize()
+                Spacer(minLength: 0)
+            }
+            .frame(height: 26)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressWashButtonStyle(cornerRadius: 6))
+        .accessibilityLabel(live ? "Thinking…" : "Thought")
+        .accessibilityValue(open ? "Expanded" : "Collapsed")
+        .accessibilityIdentifier("thought-toggle")
+    }
+}
+
+/// The toggle over folded rows — a translation's original: a chevron tile and
+/// a quiet label, styled like a tool group's header. Toggling refolds the
+/// rows, which shows or hides the blocks below it.
 struct FoldToggle: View {
     let open: Bool
     let closedLabel: String
@@ -796,8 +1079,6 @@ struct TypedInputBody: View {
 struct ToolStatusIcon: View {
     let status: ToolStatus
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
     /// One spinner turn. Linear, so the arc never appears to stall.
     static let spinPeriod: TimeInterval = 0.9
     private static let size: CGFloat = 12
@@ -822,14 +1103,7 @@ struct ToolStatusIcon: View {
         case .started:
             Text("Started").font(Theme.sans(11)).foregroundStyle(Theme.textMuted).fixedSize()
         case .running:
-            TimelineView(.animation(paused: reduceMotion)) { timeline in
-                let turns = reduceMotion ? 0 : timeline.date.timeIntervalSinceReferenceDate / Self.spinPeriod
-                ZStack {
-                    stroked(StatusGlyph(track: true), Theme.textMuted).opacity(0.25)
-                    stroked(StatusGlyph(data: "M8 2.5a5.5 5.5 0 0 1 5.5 5.5"), Theme.textMuted)
-                }
-                .rotationEffect(.degrees(turns.truncatingRemainder(dividingBy: 1) * 360))
-            }
+            RunningArcGlyph(size: Self.size)
         }
     }
 
@@ -848,6 +1122,34 @@ struct ToolStatusIcon: View {
         case .held: return "Held by permissions"
         case .started: return "Started in the background"
         }
+    }
+}
+
+/// The desktop's rotating status arc (`loaders::status_arc`), shared by
+/// `ToolStatusIcon` and live `ThoughtHeaderToggle` capsules (held still under
+/// Reduce Motion).
+struct RunningArcGlyph: View {
+    var size: CGFloat = 12
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(paused: reduceMotion)) { timeline in
+            let turns =
+                reduceMotion ? 0 : timeline.date.timeIntervalSinceReferenceDate / ToolStatusIcon.spinPeriod
+            ZStack {
+                stroked(StatusGlyph(track: true), Theme.textMuted).opacity(0.25)
+                stroked(StatusGlyph(data: "M8 2.5a5.5 5.5 0 0 1 5.5 5.5"), Theme.textMuted)
+            }
+            .rotationEffect(.degrees(turns.truncatingRemainder(dividingBy: 1) * 360))
+        }
+        .frame(width: size, height: size)
+    }
+
+    private func stroked(_ glyph: StatusGlyph, _ color: Color) -> some View {
+        glyph
+            .stroke(color, style: StrokeStyle(lineWidth: 1.6 * size / 16, lineCap: .round, lineJoin: .round))
+            .frame(width: size, height: size)
     }
 }
 

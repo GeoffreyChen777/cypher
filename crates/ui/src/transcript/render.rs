@@ -500,6 +500,29 @@ impl Transcript {
         (top_gap, bottom_pad)
     }
 
+    /// Available content-column width (logical px) for single-line summary
+    /// header overflow folding.
+    fn summary_column_width(&self, wide: bool) -> f32 {
+        let pane_w = self
+            .viewport_size
+            .map(|(w, _)| w)
+            .filter(|w| *w > 0.0)
+            .or_else(|| {
+                let w = f32::from(self.list.viewport_bounds().size.width);
+                (w > 0.0).then_some(w)
+            });
+        let Some(pane_w) = pane_w else {
+            return MAX_CONTENT_WIDTH;
+        };
+        let gutter = if self.embedded { 28.0 } else { 96.0 };
+        let inner = (pane_w - gutter).max(0.0);
+        if wide {
+            inner
+        } else {
+            inner.min(MAX_CONTENT_WIDTH)
+        }
+    }
+
     /// The row's content, by kind.
     fn render_row_body(
         &mut self,
@@ -606,6 +629,7 @@ impl Transcript {
                     auto_open: *auto_open,
                     nested: *nested,
                     skip: *skip,
+                    column_width: self.summary_column_width(wide),
                 },
                 theme,
                 cx,
@@ -615,9 +639,17 @@ impl Transcript {
                 tools,
                 thoughts,
             } => self.render_run_overflow(&row.id, run, *tools, *thoughts, theme, cx),
-            RowKind::Activity { summary, .. } => {
+            RowKind::Activity { summary, items, .. } => {
                 let open = toggle_open(row, &self.toggle_pins);
-                self.render_fold_toggle(&row.id, open, summary.clone(), theme, cx)
+                self.render_activity_toggle(
+                    &row.id,
+                    open,
+                    summary.clone(),
+                    items,
+                    self.summary_column_width(wide),
+                    theme,
+                    cx,
+                )
             }
             RowKind::InputChip {
                 header,
@@ -646,8 +678,7 @@ impl Transcript {
                 if *nested {
                     self.render_thought_chip(&row.id, open, *live, preview.clone(), theme, cx)
                 } else {
-                    let label = if *live { "Thinking…" } else { "Thought" };
-                    self.render_fold_toggle(&row.id, open, label.into(), theme, cx)
+                    self.render_thought_toggle(&row.id, open, *live, theme, cx)
                 }
             }
         }
@@ -1539,12 +1570,18 @@ fn input_chip(header: SharedString, resolved: bool, permission: bool, theme: &Th
         .into_any_element()
 }
 
+/// The desktop SVG asset path for a catalogue icon id
+/// (`protocol/vectors/tool-display-v1.json`), falling back to `widget`.
+pub(super) fn summary_icon_path(icon_id: &str) -> &'static str {
+    let icon = cypher_proto::view::tool_icon(icon_id);
+    crate::kit::icons::by_name(&icon.desktop).unwrap_or(crate::kit::icons::WIDGET)
+}
+
 /// The glyph for a tool call: its tool catalogue row's icon
 /// (protocol/vectors/tool-display-v1.json), the generic tool glyph when the
 /// id has no registered SVG.
 pub(super) fn tool_icon_path(call: &ToolCall) -> &'static str {
-    let icon = cypher_proto::view::tool_icon(cypher_proto::view::tool_display(call).icon);
-    crate::kit::icons::by_name(&icon.desktop).unwrap_or(crate::kit::icons::WIDGET)
+    summary_icon_path(cypher_proto::view::tool_display(call).icon)
 }
 
 /// The box a fold toggle's chevron sits in, flush with the text column's

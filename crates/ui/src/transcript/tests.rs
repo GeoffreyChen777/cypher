@@ -531,6 +531,7 @@ fn thinking_between_tool_calls_folds_into_one_work_run() {
     let RowKind::Activity {
         rows: covered,
         summary,
+        items,
         auto_open,
     } = &rows[0].kind
     else {
@@ -538,6 +539,23 @@ fn thinking_between_tool_calls_folds_into_one_work_run() {
     };
     assert_eq!(*covered, 9);
     assert_eq!(summary.as_ref(), "Ran 3 commands · 3 thoughts");
+    assert_eq!(
+        items.as_slice(),
+        &[
+            cypher_proto::view::SummaryItem {
+                kind: cypher_proto::view::SummaryItemKind::Tools,
+                icons: vec!["terminal".into()],
+                count: 3,
+                label: "Ran 3 commands".into(),
+            },
+            cypher_proto::view::SummaryItem {
+                kind: cypher_proto::view::SummaryItemKind::Thought,
+                icons: vec!["thought".into()],
+                count: 3,
+                label: "3 thoughts".into(),
+            },
+        ]
+    );
     assert!(!auto_open);
     assert!(rows[0].turn_start);
     assert!(rows[1..10].iter().all(|r| is_nested(&r.kind)));
@@ -588,10 +606,17 @@ fn the_mock_work_demo_settles_into_one_row() {
     let mut rows = rows_for_entry(&entry, false, &mut parse);
     fold_closed_toggles(&mut rows, &Default::default());
     assert_eq!(rows.len(), 2);
-    let RowKind::Activity { summary, .. } = &rows[0].kind else {
+    let RowKind::Activity { summary, items, .. } = &rows[0].kind else {
         panic!("expected the work run's toggle");
     };
     assert_eq!(summary.as_ref(), "Ran 10 commands · 8 thoughts · 1 failed");
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].icons, vec!["terminal"]);
+    assert_eq!(items[0].count, 10);
+    assert_eq!(items[1].icons, vec!["thought"]);
+    assert_eq!(items[1].count, 8);
+    assert_eq!(items[2].icons, vec!["failed"]);
+    assert_eq!(items[2].count, 1);
 }
 
 #[test]
@@ -3438,6 +3463,36 @@ fn tool_display_icons_exist() {
         let icon = cypher_proto::view::tool_icon(&row.icon);
         assert_eq!(icon.id, row.icon, "{}", row.key);
     }
+    for group in &catalogue.groups {
+        let icon = cypher_proto::view::tool_icon(&group.icon);
+        assert_eq!(icon.id, group.icon, "group {}", group.id);
+        assert!(
+            crate::kit::icons::by_name(&icon.desktop).is_some(),
+            "group {}: icons/{}.svg is not registered in kit/icons.rs",
+            group.id,
+            icon.desktop
+        );
+    }
+    assert_eq!(
+        super::render::summary_icon_path("thought"),
+        crate::kit::icons::LIGHTBULB
+    );
+    assert_eq!(
+        super::render::summary_icon_path("failed"),
+        crate::kit::icons::CROSS
+    );
+    assert_eq!(
+        super::render::summary_icon_path("outside"),
+        crate::kit::icons::SHIELD_OUT
+    );
+    assert_eq!(
+        super::render::summary_icon_path("blocked"),
+        crate::kit::icons::SHIELD_KEYHOLE
+    );
+    assert_eq!(
+        super::render::summary_icon_path("denied"),
+        crate::kit::icons::SHIELD_CROSS
+    );
     // The chip's glyph is the row's: agy's image tool draws the gallery.
     let call = ToolCall::Unknown {
         name: "generate_image".into(),
@@ -3580,13 +3635,77 @@ fn tool_summary_vectors_on_the_desktop_header() {
             })
             .collect();
         let thoughts = case["thoughts"].as_u64().unwrap() as usize;
+        let name = case["name"].as_str().unwrap();
         assert_eq!(
             super::chips::tools_summary(&tools, thoughts),
             case["summary"].as_str().unwrap(),
-            "{}",
-            case["name"]
+            "{name}"
         );
+        let items = super::chips::tools_summary_items(&tools, thoughts);
+        let expected: Vec<cypher_proto::view::SummaryItem> =
+            serde_json::from_value(case["items"].clone()).unwrap();
+        assert_eq!(items, expected, "{name}: items");
+        let mut rendered_svgs = std::collections::HashSet::new();
+        for item in &items {
+            assert!(!item.icons.is_empty(), "{name}: empty icons");
+            for icon_id in &item.icons {
+                let path = super::render::summary_icon_path(icon_id);
+                assert!(
+                    rendered_svgs.insert(path),
+                    "{name}: duplicate desktop SVG {path} for icon {icon_id}"
+                );
+            }
+        }
     }
+}
+
+#[test]
+fn narrow_summary_header_folds_trailing_items_into_overflow() {
+    use cypher_proto::view::{SummaryItem, SummaryItemKind};
+
+    let item = |kind, icons: &[&str], count, label: &str| SummaryItem {
+        kind,
+        icons: icons.iter().map(|s| (*s).into()).collect(),
+        count,
+        label: label.into(),
+    };
+    let items = vec![
+        item(
+            SummaryItemKind::Tools,
+            &["terminal", "script", "decision"],
+            18,
+            "Recorded a decision · ran 7 commands and 6 scripts · edited 1 file · read 1 file · searched 1 time · updated tasks",
+        ),
+        item(SummaryItemKind::Thought, &["thought"], 15, "15 thoughts"),
+        item(SummaryItemKind::Failed, &["failed"], 1, "1 failed"),
+        item(
+            SummaryItemKind::Outside,
+            &["outside"],
+            1,
+            "1 outside the sandbox",
+        ),
+        item(SummaryItemKind::Blocked, &["blocked"], 2, "2 blocked"),
+        item(SummaryItemKind::Denied, &["denied"], 1, "1 denied"),
+    ];
+    // Standard desktop content column fits every capsule with room to spare.
+    assert_eq!(
+        super::chips::fit_summary_items(&items, MAX_CONTENT_WIDTH),
+        items.len()
+    );
+    // Narrow split pane folds trailing capsules cleanly into `+N` without clipping.
+    let shown = super::chips::fit_summary_items(&items, 180.0);
+    assert!(shown >= 1 && shown < items.len(), "shown={shown}");
+    let hidden_tip = super::chips::summary_overflow_tooltip(&items[shown..]);
+    assert!(hidden_tip.contains("2 blocked"), "{hidden_tip}");
+    assert!(hidden_tip.contains("1 denied"), "{hidden_tip}");
+    // Even an extremely narrow column keeps the first capsule visible.
+    assert_eq!(super::chips::fit_summary_items(&items, 40.0), 1);
+    assert_eq!(super::chips::fit_summary_items(&[], 180.0), 0);
+    // Standalone thought capsules resolve through the shared summary thought icon.
+    assert_eq!(
+        super::render::summary_icon_path(cypher_proto::view::thought_icon_id()),
+        crate::kit::icons::LIGHTBULB
+    );
 }
 
 /// protocol/vectors/turn-end-marks-v1.json (round 6 N5): a segment the
