@@ -929,6 +929,9 @@ impl RpcService for EngineRpc {
             methods::LIST_CHAT_FILE_ROOTS => {
                 Box::pin(files::list_chat_file_roots(self, params)).await
             }
+            methods::GRANT_CHAT_READ_ROOT => {
+                Box::pin(files::grant_chat_read_root(self, params)).await
+            }
             methods::SEARCH_FILES => Box::pin(files::search_files(self, params)).await,
             methods::SEARCH_GITHUB_ISSUES => {
                 Box::pin(github::search_github_issues(self, params)).await

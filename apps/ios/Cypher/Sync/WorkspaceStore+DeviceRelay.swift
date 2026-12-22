@@ -52,7 +52,7 @@ extension WorkspaceStore {
         return try await relayClient(for: deviceId).call(method: "ListFolders", params: params)
     }
 
-    /// Only the read-only browser's fixed RPC set, on the chat's host device.
+    /// Only the file browser and session-scoped read-root RPC set, on the chat's host device.
     func workspaceBrowserCall<T: Decodable & Sendable>(
         deviceId: String, method: String,
         params: [String: Any]
@@ -60,7 +60,7 @@ extension WorkspaceStore {
         guard
             [
                 "ListWorkspaceFiles", "ReadWorkspaceFile", "ReadWorkspaceFileChunk", "GetCheckoutDiff",
-                "ListChatFileRoots",
+                "ListChatFileRoots", "GrantChatReadRoot",
             ].contains(method)
         else {
             throw RelayError.notConnected

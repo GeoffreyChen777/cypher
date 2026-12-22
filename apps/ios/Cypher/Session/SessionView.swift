@@ -848,10 +848,21 @@ struct SessionView: View {
     }
 
     /// Where the transcript's images read local files: this chat's folders
-    /// on its host.
+    /// on its host, plus session-scoped read-only folder grants in live sessions.
     private func imageFiles(_ chat: Chat) -> TranscriptImageFiles {
-        TranscriptImageFiles(
-            scope: "\(chat.deviceId)\u{1}\(chat.id)\u{1}\(chat.cwd ?? "")",
+        let scope = "\(chat.deviceId)\u{1}\(chat.id)\u{1}\(chat.cwd ?? "")"
+        let canGrant = model.demo == nil && !(chat.cwd ?? "").isEmpty
+        var grantReadRoot: (@MainActor (String) async throws -> [WorkspaceBrowserSession.FileRoot])? = nil
+        if canGrant {
+            grantReadRoot = { [model] path in
+                let roots = try await WorkspaceBrowserSession(model: model, chat: chat).grantReadRoot(path: path)
+                ImageLoader.shared.forgetOutside(scope: scope)
+                FilePreviewLoader.shared.forgetOutside(scope: scope)
+                return roots
+            }
+        }
+        return TranscriptImageFiles(
+            scope: scope,
             context: { [model] in await WorkspaceBrowserSession(model: model, chat: chat).imageContext() },
             read: { [model] candidate in
                 try await WorkspaceBrowserSession(model: model, chat: chat).imageBytes(candidate)
@@ -859,7 +870,8 @@ struct SessionView: View {
             preview: { [model] candidate, limit, head in
                 try await WorkspaceBrowserSession(model: model, chat: chat).previewBytes(
                     candidate, limit: limit, head: head)
-            })
+            },
+            grantReadRoot: grantReadRoot)
     }
 
     /// Where a reply's pull request, issue and commit refs resolve: on the

@@ -208,4 +208,140 @@ final class WorkspaceFilesTests: XCTestCase {
             binary: false, truncated: false, stale: false)
         XCTAssertThrowsError(try huge.validated(checksum: "sha"))
     }
+
+    // MARK: File roots & session-scoped read-only grants
+
+    func testFileRootDecodingSupportsLegacyAndReadOnlyGrantPayloads() throws {
+        let json = """
+            [
+                {"name": "repo", "path": "/work/repo"},
+                {"spaceId": "api", "name": "api", "path": "/src/api"},
+                {"grantId": "grant-tmp", "readOnly": true, "name": "tmp", "path": "/private/tmp"},
+                {"grantId": "grant-only", "name": "shots", "path": "/private/tmp/shots"}
+            ]
+            """
+        let roots = try JSONDecoder().decode([WorkspaceBrowserSession.FileRoot].self, from: Data(json.utf8))
+        XCTAssertEqual(roots.count, 4)
+
+        XCTAssertNil(roots[0].spaceId)
+        XCTAssertNil(roots[0].grantId)
+        XCTAssertNil(roots[0].readOnly)
+        XCTAssertFalse(roots[0].isReadOnly)
+
+        XCTAssertEqual(roots[1].spaceId, "api")
+        XCTAssertNil(roots[1].grantId)
+        XCTAssertFalse(roots[1].isReadOnly)
+
+        XCTAssertNil(roots[2].spaceId)
+        XCTAssertEqual(roots[2].grantId, "grant-tmp")
+        XCTAssertEqual(roots[2].readOnly, true)
+        XCTAssertTrue(roots[2].isReadOnly)
+
+        // A root carrying grantId is read-only even if readOnly is omitted.
+        XCTAssertTrue(roots[3].isReadOnly)
+    }
+
+    func testReadOnlyRootsAreExcludedFromBrowsablePickersButIncludedInImageContext() {
+        let roots: [WorkspaceBrowserSession.FileRoot] = [
+            .init(name: "Billing", path: "/Users/alice/bots/billing"),
+            .init(spaceId: "api", name: "api", path: "/Users/alice/src/api"),
+            .init(grantId: "grant-tmp", readOnly: true, name: "tmp", path: "/private/tmp"),
+            .init(grantId: "grant-var", readOnly: true, name: "T", path: "/private/var/folders/ab/T"),
+        ]
+
+        let browsable = WorkspaceBrowserSession.browsableRoots(from: roots)
+        XCTAssertEqual(browsable.map(\.name), ["Billing", "api"])
+        XCTAssertTrue(browsable.allSatisfy { !$0.isReadOnly })
+
+        let context = WorkspaceBrowserSession.imageContext(cwd: "~/bots/billing", fileRoots: roots)
+        XCTAssertEqual(context.home, "/Users/alice")
+        XCTAssertTrue(context.roots.contains("/private/tmp"))
+        XCTAssertTrue(context.roots.contains("/tmp"))
+        XCTAssertTrue(context.roots.contains("/private/var/folders/ab/T"))
+        XCTAssertTrue(context.roots.contains("/var/folders/ab/T"))
+
+        // Read-only grant alone must never be mistaken for the default root when inferring home.
+        let grantOnly: [WorkspaceBrowserSession.FileRoot] = [
+            .init(grantId: "grant-tmp", readOnly: true, name: "tmp", path: "/private/tmp")
+        ]
+        XCTAssertNil(WorkspaceBrowserSession.imageContext(cwd: "~", fileRoots: grantOnly).home)
+    }
+
+    func testRootResolutionRoutesDefaultSpaceAndReadOnlyGrantIncludingMacOSAliases() throws {
+        let roots: [WorkspaceBrowserSession.FileRoot] = [
+            .init(name: "repo", path: "/Users/alice/code/repo"),
+            .init(spaceId: "api", name: "api", path: "/Users/alice/code/api"),
+            .init(grantId: "grant-tmp", readOnly: true, name: "tmp", path: "/private/tmp"),
+            .init(grantId: "grant-shots", readOnly: true, name: "shots", path: "/private/tmp/shots"),
+            .init(grantId: "grant-var", readOnly: true, name: "T", path: "/private/var/folders/ab/T"),
+        ]
+        let cwd = "~/code/repo"
+
+        XCTAssertEqual(
+            try WorkspaceBrowserSession.resolveRoot(
+                of: .init(root: "/Users/alice/code/repo", path: "a.png"), cwd: cwd, roots: roots),
+            .defaultRoot)
+        XCTAssertEqual(
+            try WorkspaceBrowserSession.resolveRoot(
+                of: .init(root: "/Users/alice/code/api", path: "b.png"), cwd: cwd, roots: roots),
+            .space("api"))
+        // Read-only grant (spaceId == nil, grantId != nil) must route as .grant, never .defaultRoot.
+        XCTAssertEqual(
+            try WorkspaceBrowserSession.resolveRoot(
+                of: .init(root: "/private/tmp", path: "shot.png"), cwd: cwd, roots: roots),
+            .grant("grant-tmp"))
+        XCTAssertEqual(
+            try WorkspaceBrowserSession.resolveRoot(
+                of: .init(root: "/tmp", path: "shot.png"), cwd: cwd, roots: roots),
+            .grant("grant-tmp"))
+        XCTAssertEqual(
+            try WorkspaceBrowserSession.resolveRoot(
+                of: .init(root: "/tmp/shots", path: "fig.png"), cwd: cwd, roots: roots),
+            .grant("grant-shots"))
+        XCTAssertEqual(
+            try WorkspaceBrowserSession.resolveRoot(
+                of: .init(root: "/var/folders/ab/T", path: "out.csv"), cwd: cwd, roots: roots),
+            .grant("grant-var"))
+
+        // Nested /private/tmp/shots wins over /private/tmp through ImageSource.classify.
+        let context = WorkspaceBrowserSession.imageContext(cwd: cwd, fileRoots: roots)
+        guard case .local(let candidates, .png) = ImageSource.classify("/tmp/shots/fig.png", context) else {
+            return XCTFail("Expected /tmp/shots/fig.png to resolve inside granted folder")
+        }
+        XCTAssertEqual(candidates, [.init(root: "/tmp/shots", path: "fig.png")])
+        XCTAssertEqual(
+            try WorkspaceBrowserSession.resolveRoot(of: candidates[0], cwd: cwd, roots: roots),
+            .grant("grant-shots"))
+
+        // Outside paths throw ImageLoadError.outside carrying the normalized path.
+        XCTAssertThrowsError(
+            try WorkspaceBrowserSession.resolveRoot(
+                of: .init(root: "/etc", path: "hosts.png"), cwd: cwd, roots: roots)
+        ) { error in
+            XCTAssertEqual(error as? ImageLoadError, .outside("/etc/hosts.png"))
+        }
+
+        // Defensive: a malformed readOnly root without grantId is never treated as defaultRoot.
+        let malformed: [WorkspaceBrowserSession.FileRoot] = [
+            .init(spaceId: nil, grantId: nil, readOnly: true, name: "bad", path: "/opt/bad")
+        ]
+        XCTAssertThrowsError(
+            try WorkspaceBrowserSession.resolveRoot(
+                of: .init(root: "/opt/bad", path: "x.png"), cwd: cwd, roots: malformed)
+        ) { error in
+            XCTAssertEqual(error as? ImageLoadError, .outside("/opt/bad/x.png"))
+        }
+
+        // RPC param emission keeps rootGrantId and rootSpaceId mutually exclusive.
+        let grantParams = WorkspaceBrowserSession.rootParams(rootSpaceId: nil, rootGrantId: "grant-tmp")
+        XCTAssertEqual(grantParams["rootGrantId"] as? String, "grant-tmp")
+        XCTAssertNil(grantParams["rootSpaceId"])
+        let spaceParams = WorkspaceBrowserSession.rootParams(rootSpaceId: "api", rootGrantId: nil)
+        XCTAssertEqual(spaceParams["rootSpaceId"] as? String, "api")
+        XCTAssertNil(spaceParams["rootGrantId"])
+        let exclusiveParams = WorkspaceBrowserSession.rootParams(rootSpaceId: "api", rootGrantId: "grant-tmp")
+        XCTAssertEqual(exclusiveParams["rootGrantId"] as? String, "grant-tmp")
+        XCTAssertNil(exclusiveParams["rootSpaceId"])
+        XCTAssertTrue(WorkspaceBrowserSession.rootParams().isEmpty)
+    }
 }

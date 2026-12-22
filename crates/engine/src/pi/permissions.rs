@@ -14,7 +14,9 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -106,6 +108,361 @@ const INERT_PROGRAMS: &[&str] = &[
     "cd", "pushd", "popd", "pwd", "true", "false", ":", "echo", "printf", "sleep", "test", "[",
     "exit", "return", "break", "continue", "wait", "shift",
 ];
+
+/// Cypher's built-in sensitive path patterns (credentials, private keys,
+/// secrets, browser stores, Cypher/Pi auth and transcripts). Kept in exact
+/// step with `DEFAULT_SENSITIVE` in `pi-runtime/policy/config.ts` (enforced by
+/// `default_sensitive_patterns_match_runtime_config`).
+pub const DEFAULT_SENSITIVE: &[&str] = &[
+    // Credentials in the home directory. In ~/.ssh the config, the known hosts
+    // and the public keys are not secret.
+    "~/.ssh/**",
+    "!~/.ssh/config",
+    "!~/.ssh/known_hosts",
+    "!~/.ssh/known_hosts.old",
+    "!~/.ssh/*.pub",
+    "~/.gnupg/**",
+    "~/.aws/**",
+    "~/.azure/**",
+    "~/.config/gcloud/**",
+    "~/.kube/**",
+    "~/.docker/config.json",
+    "~/.netrc",
+    "~/.npmrc",
+    "~/.pypirc",
+    "~/.config/gh/**",
+    "~/.git-credentials",
+    "~/.config/git/credentials",
+    "~/.config/sops/age/keys.txt",
+    "~/.android/adbkey",
+    "~/.gem/credentials",
+    "~/.m2/settings.xml",
+    "~/.m2/settings-security.xml",
+    "~/.config/glab-cli/config.yml",
+    "~/.config/configstore/*.json",
+    "~/.ngrok2/ngrok.yml",
+    "~/.config/ngrok/ngrok.yml",
+    "~/.cargo/credentials",
+    "~/.cargo/credentials.toml",
+    "~/.vault-token",
+    "~/.config/hub",
+    "~/.terraform.d/credentials.tfrc.json",
+    "~/.pgpass",
+    "~/.my.cnf",
+    "~/.s3cfg",
+    "~/.config/rclone/rclone.conf",
+    "~/.cache/huggingface/token",
+    "~/.huggingface/token",
+    "~/.claude/.credentials.json",
+    "~/.codex/auth.json",
+    "~/.config/op/**",
+    "~/.password-store/**",
+    "~/.local/share/keyrings/**",
+    "~/Library/Keychains/**",
+    "~/Library/Cookies/**",
+    "~/Library/Application Support/Google/Chrome/**",
+    "~/Library/Application Support/BraveSoftware/**",
+    "~/Library/Application Support/Microsoft Edge/**",
+    "~/Library/Application Support/Arc/**",
+    "~/Library/Application Support/Firefox/**",
+    "~/Library/Safari/**",
+    "~/.mozilla/**",
+    "~/.config/google-chrome/**",
+    "~/.config/chromium/**",
+    // A process's environment, as a file (Linux).
+    "/proc/*/environ",
+    "/proc/self/environ",
+    // Secrets in any project.
+    "**/.env",
+    "**/.env.*",
+    "!**/.env.example",
+    "!**/.env.sample",
+    "!**/.env.template",
+    "**/*.pem",
+    "**/*.key",
+    "**/id_rsa*",
+    "**/id_ed25519*",
+    "**/id_ecdsa*",
+    "**/*.p12",
+    "**/*.pfx",
+    "**/*.keystore",
+    "**/*.jks",
+    "**/.envrc",
+    "**/*.env",
+    "!**/*.example.env",
+    "!**/*.sample.env",
+    "**/*.p8",
+    "**/.dev.vars",
+    "**/service-account*.json",
+    "**/*-service-account.json",
+    // Cypher's and Pi's own credentials and other chats' transcripts. Not the
+    // files the user attached to a chat (`uploads/`): they are there to be read.
+    "~/.cypher*/session.json",
+    "~/.cypher*/*/session.json",
+    "~/.cypher*/github-account.json",
+    "~/.cypher*/*/github-account.json",
+    "~/.cypher*/profiles/**",
+    "~/.cypher*/*/profiles/**",
+    "~/.cypher*/orgs/**",
+    "~/.cypher*/*/orgs/**",
+    "!~/.cypher*/orgs/*/*/uploads/**",
+    "!~/.cypher*/*/orgs/*/*/uploads/**",
+    "!~/.cypher*/profiles/*/uploads/**",
+    "!~/.cypher*/*/profiles/*/uploads/**",
+    "~/.cypher*/pi-runtime/agent/auth.json",
+    "~/.cypher*/*/pi-runtime/agent/auth.json",
+    "~/.cypher*/pi-runtime/agent/mcp-auth.json",
+    "~/.cypher*/*/pi-runtime/agent/mcp-auth.json",
+    "~/.cypher*/pi-runtime/agent/sessions/**",
+    "~/.cypher*/*/pi-runtime/agent/sessions/**",
+    "~/.pi/agent/auth.json",
+    "~/.pi/agent/sessions/**",
+];
+
+struct CompiledSensitivePattern {
+    source: &'static str,
+    regex: Regex,
+    exception: bool,
+}
+
+/// Convert a glob fragment (matching `pi-runtime/policy/glob.ts` `globToRegExp`)
+/// into regex source without anchors. `leading_slash` notes whether the
+/// preceding character is `/` (so leading `**/` or `/**` behaves identically).
+fn push_glob_regex(out: &mut String, pattern: &str) {
+    let bytes = pattern.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = pattern[i..].chars().next().expect("valid utf-8 boundary");
+        let len = ch.len_utf8();
+        if ch == '*' {
+            if pattern[i + 1..].starts_with('*') {
+                let at_start = i == 0 || bytes[i - 1] == b'/';
+                let slash_after = pattern[i + 2..].starts_with('/');
+                if at_start && slash_after {
+                    // `**/` matches zero or more whole directories.
+                    out.push_str("(?:.*/)?");
+                    i += 3;
+                    continue;
+                }
+                if at_start && i + 2 == bytes.len() {
+                    // A trailing `/**` also matches the directory itself.
+                    if out.ends_with('/') {
+                        out.pop();
+                        out.push_str("(?:/.*)?");
+                    } else {
+                        out.push_str(".*");
+                    }
+                    i += 2;
+                    continue;
+                }
+                out.push_str(".*");
+                i += 2;
+                continue;
+            }
+            out.push_str("[^/]*");
+            i += 1;
+            continue;
+        }
+        if ch == '?' {
+            out.push_str("[^/]");
+            i += 1;
+            continue;
+        }
+        if ch == '['
+            && i + 2 <= bytes.len()
+            && let Some(rel_end) = pattern[i + 2..].find(']')
+        {
+            let end = i + 2 + rel_end;
+            let body = &pattern[i + 1..end];
+            out.push('[');
+            let body = if let Some(rest) = body.strip_prefix('!') {
+                out.push('^');
+                rest
+            } else {
+                body
+            };
+            for c in body.chars() {
+                if c == '\\' {
+                    out.push_str("\\\\");
+                } else {
+                    out.push(c);
+                }
+            }
+            out.push(']');
+            i = end + 1;
+            continue;
+        }
+        if matches!(
+            ch,
+            '\\' | '^' | '$' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+        i += len;
+    }
+}
+
+fn compile_sensitive_pattern(
+    pattern: &'static str,
+    home: &str,
+    case_insensitive: bool,
+) -> CompiledSensitivePattern {
+    let (exception, body) = match pattern.strip_prefix('!') {
+        Some(rest) => (true, rest),
+        None => (false, pattern),
+    };
+    let mut source = String::with_capacity(pattern.len() * 2 + home.len() + 16);
+    if case_insensitive {
+        source.push_str("(?i)");
+    }
+    source.push('^');
+    let home_trimmed = home.trim_end_matches('/');
+    if let Some(rest) = body.strip_prefix("~/") {
+        // Escape `home` literally so unusual characters in `$HOME` never act as
+        // glob wildcards, while compiling the pattern tail as a glob.
+        source.push_str(&regex::escape(home_trimmed));
+        let mut tail = String::with_capacity(rest.len() + 1);
+        tail.push('/');
+        tail.push_str(rest);
+        push_glob_regex(&mut source, &tail);
+    } else if body == "~" {
+        if home_trimmed.is_empty() {
+            source.push('/');
+        } else {
+            source.push_str(&regex::escape(home_trimmed));
+        }
+    } else if body.starts_with('/') {
+        push_glob_regex(&mut source, body);
+    } else if body.starts_with("**/") {
+        let anchored = format!("/{body}");
+        push_glob_regex(&mut source, &anchored);
+    } else {
+        let anchored = format!("/**/{body}");
+        push_glob_regex(&mut source, &anchored);
+    }
+    source.push('$');
+    CompiledSensitivePattern {
+        source: pattern,
+        regex: Regex::new(&source).expect("built-in sensitive pattern compiles"),
+        exception,
+    }
+}
+
+type CompiledSensitiveList = Arc<Vec<CompiledSensitivePattern>>;
+type SensitivePatternCache = Mutex<Option<(String, CompiledSensitiveList)>>;
+
+fn compiled_default_sensitive(home: &str) -> CompiledSensitiveList {
+    static CACHE: OnceLock<SensitivePatternCache> = OnceLock::new();
+    let case_insensitive = cfg!(target_os = "macos");
+    let slot = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((cached_home, compiled)) = guard.as_ref()
+        && cached_home == home
+    {
+        return compiled.clone();
+    }
+    let compiled: CompiledSensitiveList = Arc::new(
+        DEFAULT_SENSITIVE
+            .iter()
+            .map(|&pattern| compile_sensitive_pattern(pattern, home, case_insensitive))
+            .collect(),
+    );
+    *guard = Some((home.to_owned(), compiled.clone()));
+    compiled
+}
+
+fn normalize_path_str(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() && raw.starts_with('/') {
+        "/".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn path_is_under_components(path: &Path, root: &Path) -> bool {
+    let mut path_it = path.components();
+    for root_comp in root.components() {
+        let Some(path_comp) = path_it.next() else {
+            return false;
+        };
+        let same = if cfg!(target_os = "macos") {
+            path_comp
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&root_comp.as_os_str().to_string_lossy())
+        } else {
+            path_comp == root_comp
+        };
+        if !same {
+            return false;
+        }
+    }
+    true
+}
+
+/// First built-in sensitive pattern (`DEFAULT_SENSITIVE`) that matches `path`
+/// under `home`, respecting `!` exceptions — matching `pi-runtime/policy/paths.ts`
+/// (`matchPatterns` / `PathContext::classify`).
+///
+/// When `own_dir` is supplied and `path` lies inside it, positive patterns that
+/// cover `own_dir` itself (such as `~/.cypher*/orgs/**` covering a workspace's
+/// own folder) are skipped while file-level secret patterns (`.env`, keys, …)
+/// still apply.
+pub fn matching_sensitive_pattern(
+    path: &Path,
+    home: &Path,
+    own_dir: Option<&Path>,
+) -> Option<&'static str> {
+    let path_str = normalize_path_str(path);
+    let home_str = normalize_path_str(home);
+    let compiled = compiled_default_sensitive(&home_str);
+    let own_str = own_dir
+        .filter(|own| path_is_under_components(path, own))
+        .map(normalize_path_str);
+    let mut hit: Option<&'static str> = None;
+    for pattern in compiled.iter() {
+        if let Some(own) = own_str.as_deref()
+            && !pattern.exception
+            && pattern.regex.is_match(own)
+        {
+            continue;
+        }
+        if !pattern.regex.is_match(&path_str) {
+            continue;
+        }
+        if pattern.exception {
+            return None;
+        }
+        hit.get_or_insert(pattern.source);
+    }
+    hit
+}
+
+/// Check `path` against Cypher's built-in sensitive path rules using this host's
+/// home directory (checking both the canonicalized and raw `$HOME` so symlinked
+/// home roots such as macOS `/var` -> `/private/var` match reliably).
+pub fn matching_host_sensitive_pattern(
+    path: &Path,
+    own_dir: Option<&Path>,
+) -> Option<&'static str> {
+    let raw_home = cypher_env::home_dir();
+    let canon_home = std::fs::canonicalize(&raw_home).unwrap_or_else(|_| raw_home.clone());
+    matching_sensitive_pattern(path, &canon_home, own_dir).or_else(|| {
+        (canon_home != raw_home)
+            .then(|| matching_sensitive_pattern(path, &raw_home, own_dir))
+            .flatten()
+    })
+}
+
+/// Whether `path` matches Cypher's built-in sensitive path rules on this host.
+pub fn is_sensitive_path(path: &Path) -> bool {
+    matching_host_sensitive_pattern(path, None).is_some()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -1974,5 +2331,97 @@ mod tests {
         let root: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         assert_eq!(root["commands"].as_array().unwrap().len(), 40);
         assert_eq!(root["runtimeKey"], "runtime");
+    }
+
+    /// Keep Rust's `DEFAULT_SENSITIVE` in exact lockstep with the Runtime's
+    /// `DEFAULT_SENSITIVE` in `pi-runtime/policy/config.ts`.
+    #[test]
+    fn default_sensitive_patterns_match_runtime_config() {
+        let source = include_str!("../../../../pi-runtime/policy/config.ts");
+        let start = source
+            .find("export const DEFAULT_SENSITIVE: readonly string[] = [")
+            .expect("DEFAULT_SENSITIVE declaration");
+        let rest = &source[start..];
+        let body_start = rest.find('[').unwrap() + 1;
+        let body_end = rest[body_start..].find("];").unwrap() + body_start;
+        let runtime_patterns: Vec<String> = rest[body_start..body_end]
+            .lines()
+            .filter_map(|line| {
+                let trimmed = line.trim();
+                if !trimmed.starts_with('"') {
+                    return None;
+                }
+                let inner = trimmed.trim_end_matches(',');
+                serde_json::from_str::<String>(inner).ok()
+            })
+            .collect();
+        let rust_patterns: Vec<String> =
+            DEFAULT_SENSITIVE.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(rust_patterns, runtime_patterns);
+    }
+
+    #[test]
+    fn built_in_sensitive_matcher_blocks_secrets_and_respects_exceptions() {
+        let home = Path::new("/Users/tester");
+
+        // Sensitive files anywhere in a granted folder.
+        for path in [
+            "/tmp/shots/.env",
+            "/tmp/shots/sub/.env.local",
+            "/tmp/shots/prod.env",
+            "/tmp/shots/server.pem",
+            "/tmp/shots/private.key",
+            "/tmp/shots/id_rsa",
+            "/tmp/shots/id_ed25519",
+            "/tmp/shots/id_ecdsa",
+            "/tmp/shots/cert.p12",
+            "/tmp/shots/cert.pfx",
+            "/tmp/shots/app.keystore",
+            "/tmp/shots/app.jks",
+            "/tmp/shots/.envrc",
+            "/tmp/shots/AuthKey.p8",
+            "/tmp/shots/.dev.vars",
+            "/tmp/shots/service-account-prod.json",
+            "/tmp/shots/gcp-service-account.json",
+            "/Users/tester/.ssh/id_rsa",
+            "/Users/tester/.aws/credentials",
+            "/Users/tester/.gnupg/secring.gpg",
+            "/Users/tester/.kube/config",
+            "/Users/tester/Library/Keychains/login.keychain-db",
+            "/Users/tester/.config/gh/hosts.yml",
+            "/Users/tester/.cypher/orgs/org1/user1/docs.sqlite3",
+        ] {
+            assert!(
+                matching_sensitive_pattern(Path::new(path), home, None).is_some(),
+                "expected sensitive: {path}"
+            );
+        }
+
+        // Ordinary files and explicit safe template exceptions.
+        for path in [
+            "/tmp/shots/screenshot.png",
+            "/tmp/shots/notes.md",
+            "/tmp/shots/.env.example",
+            "/tmp/shots/.env.sample",
+            "/tmp/shots/.env.template",
+            "/tmp/shots/dev.example.env",
+            "/tmp/shots/dev.sample.env",
+            "/Users/tester/.cypher/worktrees/demo/wt-1/shot.png",
+        ] {
+            assert_eq!(
+                matching_sensitive_pattern(Path::new(path), home, None),
+                None,
+                "expected allowed: {path}"
+            );
+        }
+
+        // Workspace's own folder under ~/.cypher/orgs skips the broad orgs/**
+        // pattern for normal files, but still catches .env inside it.
+        let bot_dir = Path::new("/Users/tester/.cypher/orgs/org1/user1/bots/b1");
+        assert_eq!(
+            matching_sensitive_pattern(&bot_dir.join("notes.md"), home, Some(bot_dir)),
+            None
+        );
+        assert!(matching_sensitive_pattern(&bot_dir.join(".env"), home, Some(bot_dir)).is_some());
     }
 }

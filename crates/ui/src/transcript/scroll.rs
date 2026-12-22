@@ -860,6 +860,38 @@ impl Transcript {
 
     /// Rebuild rows from app state; splice minimal ranges into the list.
     pub(super) fn sync(&mut self, cx: &mut Context<Self>) {
+        // Track file-roots updates independently of transcript revisions so
+        // async `ListChatFileRoots` completion and `GrantChatReadRoot`
+        // immediately evict `.outside` image/preview/code-ref entries even
+        // when no transcript messages changed.
+        let (roots_chat, roots_rev, roots_ready) = {
+            let s = self.state.read(cx);
+            (
+                s.selected_chat.clone(),
+                s.file_roots_revision(),
+                s.all_file_roots().is_some(),
+            )
+        };
+        let next_roots_rev = (roots_chat.clone(), roots_rev);
+        match &self.synced_roots_revision {
+            Some((prev_chat, prev_rev)) if *prev_chat == roots_chat && *prev_rev != roots_rev => {
+                self.synced_roots_revision = Some(next_roots_rev);
+                if let Some(chat_id) = roots_chat.as_deref() {
+                    self.reload_outside_for_scope(chat_id, cx);
+                }
+            }
+            Some((prev_chat, _)) if *prev_chat != roots_chat => {
+                self.synced_roots_revision = Some(next_roots_rev);
+                if roots_ready && let Some(chat_id) = roots_chat.as_deref() {
+                    self.reload_outside_for_scope(chat_id, cx);
+                }
+            }
+            None => {
+                self.synced_roots_revision = Some(next_roots_rev);
+            }
+            _ => {}
+        }
+
         // Cheap gate first: every tile's context notifies on unrelated list
         // frames too; the rows only depend on what the revision covers.
         let (revision, memory_cards, plan_calls, known_commands, lead) = {

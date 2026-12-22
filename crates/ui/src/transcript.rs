@@ -332,6 +332,11 @@ pub struct Transcript {
     /// the chat's row or the local device id lands; so does the tool call
     /// cap, which [`cap_work_runs`] applies at build time.)
     synced_revision: Option<SyncedRevision>,
+    /// Last `(selected_chat, file_roots_revision)` observed by [`Self::sync`]:
+    /// when roots finish loading asynchronously or a read-only grant lands for
+    /// the current chat, `.outside` image/preview/code-ref entries are evicted
+    /// and re-requested automatically.
+    synced_roots_revision: Option<(Option<String>, u64)>,
     /// Hovered rail tick (grows + shows the preview card).
     rail_hover: Option<usize>,
     /// The replies' file-reference chips: the hovered one's preview card
@@ -623,6 +628,7 @@ impl Transcript {
             bottom_clearance: 0.0,
             viewport_size: None,
             synced_revision: None,
+            synced_roots_revision: None,
             rail_hover: None,
             code_refs: Default::default(),
             git_refs: Default::default(),

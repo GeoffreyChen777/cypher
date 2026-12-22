@@ -341,6 +341,24 @@ impl Transcript {
         }));
     }
 
+    /// Evict cached `Outside` and transient `"Loading…"` resolutions for
+    /// `chat_id` when its readable roots update (async `ListChatFileRoots` or
+    /// `GrantChatReadRoot`).
+    pub(super) fn evict_outside_code_refs(&mut self, chat_id: &str) -> usize {
+        let before = self.code_refs.resolutions.len();
+        self.code_refs.resolutions.retain(|key, resolved| {
+            if key.chat_id != chat_id {
+                return true;
+            }
+            match &resolved.resolution {
+                Resolution::Outside(_) => false,
+                Resolution::Failed(msg) if msg.as_ref() == "Loading…" => false,
+                _ => true,
+            }
+        });
+        before - self.code_refs.resolutions.len()
+    }
+
     /// Close the card (a scroll moved the chip, a chip was clicked, the
     /// pointer left). The chip's hover is forgotten too, so a pointer still
     /// over a chip opens it again on its next move.
@@ -677,6 +695,12 @@ impl Transcript {
             Resolution::Found(path) => path.clone(),
             _ => target.key.path.clone(),
         };
+        let is_read_only_grant = matches!(&resolution, Resolution::Found(path) if {
+            crate::files::link_contexts(self.state.read(cx))
+                .ok()
+                .and_then(|contexts| locate(&contexts, path))
+                .is_some_and(|(context, _, _)| context.root_grant_id.is_some())
+        });
         let shown_path = self.code_ref_shown(&open_path, cx);
         let header =
             self.code_ref_header(&shown_path, &open_path, code_ref, &resolution, &theme, cx);
@@ -690,6 +714,9 @@ impl Transcript {
             .text_size(px(10.5))
             .text_color(theme.text_faint)
             .child(match &resolution {
+                Resolution::Found(_) if is_read_only_grant => {
+                    "Granted folder (read-only) · click the reference to open"
+                }
                 Resolution::Found(_) => "Current project version · click the reference to open",
                 _ => "Project lookup",
             });
@@ -1126,7 +1153,7 @@ fn lookup_order(
     let Some(context) = contexts.contexts.first() else {
         return Err(Resolution::Missing);
     };
-    match links::resolve(path, &context.root) {
+    match roots::resolve_in_root(path, &context.root) {
         Ok(relative) => Ok(vec![(0, relative.clone(), relative)]),
         Err(outside) => Err(Resolution::Outside(outside)),
     }
@@ -1197,6 +1224,10 @@ async fn resolve(
     let wanted = path.trim_start_matches("./").trim_start_matches("../");
     let mut found: Vec<(&FilesContext, String, String)> = Vec::new();
     for (ix, context) in contexts.contexts.iter().enumerate() {
+        // SearchFiles rejects session-scoped read-only grants.
+        if context.root_grant_id.is_some() {
+            continue;
+        }
         let mut params = serde_json::Map::new();
         params.insert("chatId".into(), context.chat_id.clone().into());
         params.insert("query".into(), wanted.into());
@@ -1337,6 +1368,14 @@ impl Transcript {
                 )
             }
             Shown::Pending => (card_note(theme, "Loading…".into(), None), 2.0),
+            Shown::Outside(info) => (
+                card_note(
+                    theme,
+                    "Outside this project — not previewed.".into(),
+                    Some(info.path.into()),
+                ),
+                2.0,
+            ),
             Shown::Failed(reason) => (card_note(theme, reason, None), 2.0),
         })
     }
@@ -1440,6 +1479,8 @@ mod tests {
     fn contexts(multi: bool) -> LinkContexts {
         let root = |space: Option<&str>, name: &str, path: &str| cypher_proto::ChatFileRoot {
             space_id: space.map(str::to_owned),
+            grant_id: None,
+            read_only: false,
             name: name.into(),
             path: path.into(),
             checkout_id: None,
@@ -1449,6 +1490,7 @@ mod tests {
             cwd: "/data/bots/b".into(),
             target: None,
             root_space_id: root.space_id.clone(),
+            root_grant_id: root.grant_id.clone(),
             root: root.path.clone(),
         };
         let roots = if multi {
@@ -1580,5 +1622,59 @@ mod tests {
             2
         );
         assert_eq!(FileSnapshot::new("a.txt", content("")).line_count(), 1);
+    }
+
+    #[test]
+    fn granted_read_only_root_resolves_absolute_code_refs_with_root_grant_id() {
+        let roots = vec![
+            cypher_proto::ChatFileRoot {
+                space_id: None,
+                grant_id: None,
+                read_only: false,
+                name: "repo".into(),
+                path: "/work/repo".into(),
+                checkout_id: None,
+            },
+            cypher_proto::ChatFileRoot {
+                space_id: None,
+                grant_id: Some("grant-tmp".into()),
+                read_only: true,
+                name: "tmp".into(),
+                path: "/private/tmp".into(),
+                checkout_id: None,
+            },
+        ];
+        let contexts = LinkContexts {
+            contexts: roots
+                .iter()
+                .map(|root| FilesContext {
+                    chat_id: "c1".into(),
+                    cwd: "/work/repo".into(),
+                    target: None,
+                    root_space_id: root.space_id.clone(),
+                    root_grant_id: root.grant_id.clone(),
+                    root: root.path.clone(),
+                })
+                .collect(),
+            roots,
+        };
+        // Absolute path through /tmp symlink resolves into the /private/tmp grant.
+        assert_eq!(
+            lookup_order(&contexts, "/tmp/notes.rs"),
+            Ok(vec![(1, "notes.rs".into(), "/private/tmp/notes.rs".into())])
+        );
+        let (ctx, rel, shown) = locate(&contexts, "/private/tmp/notes.rs").unwrap();
+        assert_eq!(ctx.root_grant_id.as_deref(), Some("grant-tmp"));
+        assert_eq!(ctx.root_space_id, None);
+        assert_eq!((rel.as_str(), shown.as_str()), ("notes.rs", "tmp/notes.rs"));
+        // Relative paths skip read_only grants and only look in the writable root.
+        assert_eq!(
+            lookup_order(&contexts, "src/lib.rs"),
+            Ok(vec![(
+                0,
+                "src/lib.rs".into(),
+                "/work/repo/src/lib.rs".into()
+            )])
+        );
     }
 }

@@ -168,7 +168,13 @@ impl WorkspaceHost {
     /// The caller (rpc layer) tears down live runs / doc-host handles for the
     /// returned chat ids.
     pub fn delete_space(&self, space_id: &str) -> Result<DeletedSpace, EngineError> {
-        Ok(self.mutate(|doc| doc.delete_space(space_id))?)
+        let deleted = self.mutate(|doc| doc.delete_space(space_id))?;
+        for chat_id in &deleted.chat_ids {
+            if let Err(err) = self.inner.store.delete_chat_read_roots(chat_id) {
+                tracing::warn!(chat = %chat_id, error = %err, "delete_space read-root cleanup failed");
+            }
+        }
+        Ok(deleted)
     }
 
     /// Synced seen marker (any device; LWW + monotonic guard in the doc layer).
@@ -327,16 +333,27 @@ impl WorkspaceHost {
     }
 
     /// Tombstone: removes the chats (and session-status) row; the per-chat session
-    /// doc remains untouched.
+    /// doc remains untouched. Any host-local read-only folder grants for this chat
+    /// are pruned immediately.
     pub fn delete_chat(&self, chat_id: &str) -> Result<bool, EngineError> {
-        Ok(self.mutate(|doc| doc.delete_chat(chat_id))?)
+        let deleted = self.mutate(|doc| doc.delete_chat(chat_id))?;
+        if let Err(err) = self.inner.store.delete_chat_read_roots(chat_id) {
+            tracing::warn!(chat = %chat_id, error = %err, "delete_chat read-root cleanup failed");
+        }
+        Ok(deleted)
     }
 
     /// Tombstone a chat and every chat below it in one batch
     /// ([`cypher_doc::RegistryDoc::delete_chat_tree`]); the ids, the chat
-    /// first.
+    /// first. Prunes host-local read-only folder grants for each deleted chat.
     pub fn delete_chat_tree(&self, chat_id: &str) -> Result<Vec<String>, EngineError> {
-        Ok(self.mutate(|doc| doc.delete_chat_tree(chat_id))?)
+        let ids = self.mutate(|doc| doc.delete_chat_tree(chat_id))?;
+        for id in &ids {
+            if let Err(err) = self.inner.store.delete_chat_read_roots(id) {
+                tracing::warn!(chat = %id, error = %err, "delete_chat_tree read-root cleanup failed");
+            }
+        }
+        Ok(ids)
     }
 
     /// Sidebar freshness with an explicit timestamp: set the promoted Side
@@ -616,7 +633,15 @@ impl WorkspaceHost {
     /// Tombstone the bot with its chats and records; its chat ids (the bot
     /// chat first) when the bot existed.
     pub fn delete_bot(&self, bot_id: &str) -> Result<Option<Vec<String>>, EngineError> {
-        Ok(self.mutate(|doc| doc.delete_bot(bot_id))?)
+        let deleted = self.mutate(|doc| doc.delete_bot(bot_id))?;
+        if let Some(chat_ids) = &deleted {
+            for chat_id in chat_ids {
+                if let Err(err) = self.inner.store.delete_chat_read_roots(chat_id) {
+                    tracing::warn!(chat = %chat_id, error = %err, "delete_bot read-root cleanup failed");
+                }
+            }
+        }
+        Ok(deleted)
     }
 
     /// Backfill the synced Edge `BotRoom` id on `bot_id` (used by the host so

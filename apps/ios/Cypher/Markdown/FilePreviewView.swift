@@ -51,22 +51,27 @@ struct FilePreviewBlock: View {
     @Environment(\.transcriptImageFiles) private var files
     @Environment(\.openWorkspace) private var openWorkspace
     @State private var outcome: Result<LoadedFilePreview, FilePreviewError>?
+    @State private var outcomeKey: String?
     @State private var page: ArtifactPage?
     @State private var pdf: LoadedFilePreview?
     @State private var video: PlayingVideo?
     @State private var fetching = false
 
     private var name: String { FilePreview.fileName(src) }
+    private var mediaKey: String { "\(files?.scope ?? "")\u{1}\(src)" }
 
     var body: some View {
-        let current =
-            outcome
-            ?? FilePreviewLoader.shared.cached(src, files: files).map { .success($0) }
+        let reloadRevision = files.map { FilePreviewLoader.shared.outsideRevision(for: $0.scope) } ?? 0
+        let cachedOutcome: Result<LoadedFilePreview, FilePreviewError>? =
+            FilePreviewLoader.shared.cached(src, files: files).map { .success($0) }
             ?? FilePreviewLoader.shared.failure(src, files: files).map { .failure($0) }
+        let current = (outcomeKey == mediaKey ? outcome : nil) ?? cachedOutcome
         Group {
             switch current {
             case .success(let loaded):
                 loadedCard(loaded)
+            case .failure(.outside(let path)):
+                outsideCard(path: path)
             case .failure(let error):
                 FileCard {
                     FileCardRow(
@@ -81,8 +86,22 @@ struct FilePreviewBlock: View {
                 .accessibilityIdentifier("file-preview-loading")
             }
         }
-        .task(id: "\(files?.scope ?? "")\u{1}\(src)") {
-            if current == nil { await load() }
+        .task(id: "\(mediaKey)\u{1}\(reloadRevision)") {
+            let key = mediaKey
+            if case .success = outcome, outcomeKey == key { return }
+            if let hit = FilePreviewLoader.shared.cached(src, files: files) {
+                outcome = .success(hit)
+                outcomeKey = key
+                return
+            }
+            if let failure = FilePreviewLoader.shared.failure(src, files: files) {
+                outcome = .failure(failure)
+                outcomeKey = key
+                return
+            }
+            outcome = nil
+            outcomeKey = key
+            await load()
         }
         .fullScreenCover(item: $page) { ArtifactViewer(page: $0) }
         .fullScreenCover(item: $pdf) { PDFPreviewViewer(preview: $0) }
@@ -90,15 +109,60 @@ struct FilePreviewBlock: View {
     }
 
     private func load() async {
+        let key = mediaKey
         let result = await FilePreviewLoader.shared.load(src, kind: kind, files: files)
         guard !Task.isCancelled else { return }
         outcome = result
+        outcomeKey = key
     }
 
     private func retry() {
         FilePreviewLoader.shared.forget(src, files: files)
         outcome = nil
+        outcomeKey = nil
         Task { await load() }
+    }
+
+    private func outsideCard(path: String) -> some View {
+        let scope = files?.scope
+        let home = scope.flatMap {
+            FilePreviewLoader.shared.cachedHome(for: $0) ?? ImageLoader.shared.cachedHome(for: $0)
+        }
+        let canGrant = files?.grantReadRoot != nil
+        let folder = canGrant ? ImageSource.outsideFolder(path) : nil
+        let status: OutsideFolderGrantCoordinator.Status =
+            if let scope, let folder {
+                OutsideFolderGrantCoordinator.shared.status(scope: scope, folder: folder)
+            } else {
+                .idle
+            }
+        let presentation = OutsideCardPresentation(path: path, home: home, canGrant: canGrant, status: status)
+        return FileCard {
+            FileCardRow(symbol: kind.symbol, title: name, detail: presentation.subtitle)
+            if presentation.refusal != nil
+                || (presentation.showsAction && presentation.folder != nil && files?.grantReadRoot != nil)
+            {
+                VStack(alignment: .leading, spacing: 6) {
+                    if let refusal = presentation.refusal {
+                        Text(refusal)
+                            .font(Theme.sans(12, relativeTo: .caption))
+                            .foregroundStyle(Theme.textMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if presentation.showsAction, let folder = presentation.folder,
+                        let allowLabel = presentation.allowLabel, let scope, let grant = files?.grantReadRoot
+                    {
+                        OutsideAllowButton(label: allowLabel, granting: presentation.granting) {
+                            OutsideFolderGrantCoordinator.shared.requestGrant(
+                                scope: scope, folder: folder, grant: grant)
+                        }
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.bottom, 4)
+            }
+        }
+        .accessibilityIdentifier("file-preview-error")
     }
 
     // MARK: Loaded
@@ -189,14 +253,17 @@ struct FilePreviewBlock: View {
             guard !fetching else { return }
             fetching = true
             Task {
+                let key = mediaKey
                 let result = await FilePreviewLoader.shared.load(src, kind: kind, files: files, whole: true)
                 fetching = false
                 switch result {
                 case .success(let whole):
                     outcome = .success(whole)
+                    outcomeKey = key
                     video = whole.file.map(PlayingVideo.init)
                 case .failure(let error):
                     outcome = .failure(error)
+                    outcomeKey = key
                 }
             }
         default:
@@ -302,6 +369,7 @@ struct FileCardRow: View {
                     .font(Theme.sans(12, relativeTo: .caption))
                     .foregroundStyle(Theme.textMuted)
                     .lineLimit(2)
+                    .truncationMode(.middle)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             switch trailing {

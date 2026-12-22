@@ -94,7 +94,9 @@ final class WorkspaceBrowserSession {
         return try await call("ListWorkspaceFiles", path: path)
     }
 
-    func file(_ path: String) async throws -> WorkspaceFileContent {
+    func file(
+        _ path: String, rootSpaceId: String? = nil, rootGrantId: String? = nil
+    ) async throws -> WorkspaceFileContent {
         try check()
         guard WorkspaceFilePath.valid(path, allowRoot: false) else { throw WorkspaceBrowserError.invalidPath }
         if isDemo {
@@ -104,7 +106,8 @@ final class WorkspaceBrowserSession {
             guard let text = Self.demoText(path) else { throw WorkspaceBrowserError.invalidPath }
             return WorkspaceFileContent(text: text, bytes: UInt64(text.utf8.count), binary: false, truncated: false)
         }
-        return try await call("ReadWorkspaceFile", path: path)
+        return try await call(
+            "ReadWorkspaceFile", path: path, extra: Self.rootParams(rootSpaceId: rootSpaceId, rootGrantId: rootGrantId))
     }
 
     func changes(_ scope: WorkspaceChangesScope = .working) async throws -> WorkspaceChanges {
@@ -168,16 +171,16 @@ final class WorkspaceBrowserSession {
     /// `ReadWorkspaceFileChunk`. Refused past `limit`, and when the file is
     /// rewritten while it loads.
     func fileBytes(
-        _ path: String, limit: UInt64 = 24 * 1024 * 1024, rootSpaceId: String? = nil
+        _ path: String, limit: UInt64 = 24 * 1024 * 1024, rootSpaceId: String? = nil, rootGrantId: String? = nil
     ) async throws -> Data {
-        try await fileRead(path, limit: limit, head: false, rootSpaceId: rootSpaceId).data
+        try await fileRead(path, limit: limit, head: false, rootSpaceId: rootSpaceId, rootGrantId: rootGrantId).data
     }
 
     /// A file's bytes and its whole size. `head`: only its first `limit`
     /// bytes (a table preview), never refused for its size; else the whole
     /// file, refused past `limit`.
     func fileRead(
-        _ path: String, limit: UInt64, head: Bool, rootSpaceId: String? = nil
+        _ path: String, limit: UInt64, head: Bool, rootSpaceId: String? = nil, rootGrantId: String? = nil
     ) async throws -> (data: Data, size: UInt64) {
         try check()
         guard WorkspaceFilePath.valid(path, allowRoot: false) else { throw WorkspaceBrowserError.invalidPath }
@@ -200,8 +203,7 @@ final class WorkspaceBrowserSession {
         var data = Data()
         var offset: UInt64 = 0
         var modified: Int64?
-        var root: [String: Any] = [:]
-        if let rootSpaceId { root["rootSpaceId"] = rootSpaceId }
+        let root = Self.rootParams(rootSpaceId: rootSpaceId, rootGrantId: rootGrantId)
         while true {
             let chunk: Chunk = try await call(
                 "ReadWorkspaceFileChunk", path: path, extra: root.merging(["offset": offset]) { _, new in new })
@@ -217,51 +219,188 @@ final class WorkspaceBrowserSession {
         }
     }
 
+    /// Root-routing RPC parameters: `rootGrantId` and `rootSpaceId` are
+    /// mutually exclusive (`rootGrantId` takes precedence if both were passed).
+    nonisolated static func rootParams(rootSpaceId: String? = nil, rootGrantId: String? = nil) -> [String: Any] {
+        if let rootGrantId { return ["rootGrantId": rootGrantId] }
+        if let rootSpaceId { return ["rootSpaceId": rootSpaceId] }
+        return [:]
+    }
+
     // MARK: Images
 
     /// rpc `ChatFileRoot`: a folder the chat's files may be read in.
-    struct FileRoot: Decodable, Sendable {
-        /// nil for the chat's own folder; a granted project's space id.
-        var spaceId: String?
+    struct FileRoot: Decodable, Equatable, Sendable {
+        /// nil for the chat's own folder or a session-scoped read-only grant;
+        /// a granted project's space id otherwise.
+        var spaceId: String? = nil
+        /// Session-scoped read-only grant id (`GrantChatReadRoot`); nil for
+        /// the default root and granted workspace projects.
+        var grantId: String? = nil
+        /// True for session-scoped read-only folder grants; omitted by older hosts.
+        var readOnly: Bool? = nil
         var name: String
         /// Canonical absolute folder on the host.
         var path: String
+
+        var isReadOnly: Bool { readOnly == true || grantId != nil }
     }
 
-    /// The folders the chat may read (`ListChatFileRoots`): its own, then a
-    /// workspace's granted projects. Just the chat's folder for a host that
-    /// can't say.
-    func fileRoots() async -> [FileRoot] {
+    /// Which host root a candidate addresses on read RPCs.
+    enum RootTarget: Equatable, Sendable {
+        /// The chat's own folder (omit both `rootSpaceId` and `rootGrantId`).
+        case defaultRoot
+        /// A workspace's granted project (`rootSpaceId`).
+        case space(String)
+        /// A session-scoped read-only folder grant (`rootGrantId`).
+        case grant(String)
+
+        var spaceId: String? {
+            if case .space(let id) = self { return id }
+            return nil
+        }
+
+        var grantId: String? {
+            if case .grant(let id) = self { return id }
+            return nil
+        }
+    }
+
+    private struct RootCacheKey: Hashable {
+        let workspaceId: ObjectIdentifier
+        let scope: String
+    }
+
+    private static var cachedRoots: [RootCacheKey: (roots: [FileRoot], at: Date)] = [:]
+    private static var inFlightRoots: [RootCacheKey: Task<[FileRoot]?, Never>] = [:]
+    private static var rootGenerations: [RootCacheKey: UInt64] = [:]
+
+    private var rootCacheKey: RootCacheKey? {
+        guard let workspace, !isDemo else { return nil }
+        return RootCacheKey(
+            workspaceId: ObjectIdentifier(workspace),
+            scope: "\(chat.deviceId)\u{1}\(chat.id)\u{1}\(chat.cwd ?? "")")
+    }
+
+    /// The folders the chat may read (`ListChatFileRoots`): its own, a
+    /// workspace's granted projects, and persisted session-scoped read-only
+    /// grants. Just the chat's folder for a host that can't say.
+    func fileRoots(fresh: Bool = false) async -> [FileRoot] {
         guard !isDemo, (try? check()) != nil else { return [] }
-        let roots: [FileRoot]? = try? await call("ListChatFileRoots")
-        return roots ?? []
+        guard let key = rootCacheKey else { return [] }
+        if !fresh, let hit = Self.cachedRoots[key], hit.at.timeIntervalSinceNow > -60 {
+            return hit.roots
+        }
+        if !fresh, let running = Self.inFlightRoots[key] {
+            return await running.value ?? []
+        }
+        let generation = Self.rootGenerations[key, default: 0]
+        let task = Task<[FileRoot]?, Never> { [self] in
+            try? await call("ListChatFileRoots")
+        }
+        Self.inFlightRoots[key] = task
+        let fetched = await task.value
+        if Self.inFlightRoots[key] == task {
+            Self.inFlightRoots[key] = nil
+        }
+        if let fetched {
+            if Self.rootGenerations[key, default: 0] == generation {
+                Self.cachedRoots[key] = (fetched, Date())
+            }
+            return fetched
+        }
+        return Self.cachedRoots[key]?.roots ?? []
+    }
+
+    /// Browsable (writable) roots only: excludes session-scoped `readOnly`
+    /// grants so Files and Changes root pickers never show granted read-only
+    /// folders.
+    nonisolated static func browsableRoots(from roots: [FileRoot]) -> [FileRoot] {
+        roots.filter { !$0.isReadOnly }
+    }
+
+    func browsableFileRoots() async -> [FileRoot] {
+        Self.browsableRoots(from: await fileRoots())
+    }
+
+    /// Persist a session-scoped read-only folder grant on this chat's host
+    /// (`GrantChatReadRoot`), refresh the cached roots, and return the chat's
+    /// updated file roots.
+    func grantReadRoot(path: String) async throws -> [FileRoot] {
+        try check()
+        guard !isDemo, let workspace else { throw WorkspaceBrowserError.unavailable }
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("\0") else { throw WorkspaceBrowserError.invalidPath }
+        let roots: [FileRoot] = try await workspace.workspaceBrowserCall(
+            deviceId: chat.deviceId,
+            method: "GrantChatReadRoot",
+            params: ["chatId": chat.id, "path": trimmed])
+        try check()
+        if let key = rootCacheKey {
+            Self.rootGenerations[key, default: 0] &+= 1
+            Self.cachedRoots[key] = (roots, Date())
+        }
+        return roots
     }
 
     /// Where a chat image's local path resolves (`ImageSource.Context`): the
-    /// chat's folder as written, then each folder it may read. The host's
-    /// home is read off a `~` folder and its canonical path.
+    /// chat's folder as written, then each folder it may read (including
+    /// session-scoped read-only grants and macOS `/tmp` ↔ `/private/tmp`,
+    /// `/var` ↔ `/private/var` aliases).
     func imageContext() async -> ImageSource.Context {
         let cwd = chat.cwd ?? ""
         let roots = await fileRoots()
-        return Self.imageContext(cwd: cwd, roots: roots.map(\.path))
+        return Self.imageContext(cwd: cwd, fileRoots: roots)
     }
 
     nonisolated static func imageContext(cwd: String, roots: [String]) -> ImageSource.Context {
-        var home: String?
-        if cwd == "~" {
-            home = roots.first
-        } else if cwd.hasPrefix("~/"), let own = roots.first, own.hasSuffix(String(cwd.dropFirst())) {
-            home = String(own.dropLast(cwd.count - 1))
+        let home = roots.first.flatMap { inferHome(cwd: cwd, canonicalRoot: $0) }
+        return buildImageContext(cwd: cwd, rootPaths: roots, home: home)
+    }
+
+    nonisolated static func imageContext(cwd: String, fileRoots: [FileRoot]) -> ImageSource.Context {
+        let defaultRoot = fileRoots.first(where: { !$0.isReadOnly && $0.spaceId == nil })
+        let home = defaultRoot.flatMap { inferHome(cwd: cwd, canonicalRoot: $0.path) }
+        return buildImageContext(cwd: cwd, rootPaths: fileRoots.map(\.path), home: home)
+    }
+
+    private nonisolated static func buildImageContext(
+        cwd: String, rootPaths: [String], home: String?
+    ) -> ImageSource.Context {
+        var all: [String] = []
+        func appendWithAlias(_ path: String) {
+            guard !path.isEmpty else { return }
+            if !all.contains(path) { all.append(path) }
+            if let alias = ImageSource.macOSPathAlias(path), !all.contains(alias) {
+                all.append(alias)
+            }
         }
-        var all = cwd.isEmpty ? [] : [cwd]
-        for root in roots where !all.contains(root) { all.append(root) }
+        appendWithAlias(cwd)
+        for root in rootPaths { appendWithAlias(root) }
         return ImageSource.Context(cwd: cwd.isEmpty ? nil : cwd, roots: all, home: home)
     }
 
-    /// One candidate's bytes: in the chat's own folder, or in the granted
-    /// project whose folder it names.
+    /// Infer the remote host's home directory when `cwd` starts with `~/` (or
+    /// equals `~`) and `canonicalRoot` is the canonical default root returned
+    /// by `ListChatFileRoots` (matching desktop `roots::infer_home`).
+    nonisolated static func inferHome(cwd: String, canonicalRoot: String) -> String? {
+        let cwd = trimRoot(cwd)
+        let root = trimRoot(canonicalRoot)
+        guard root.hasPrefix("/") else { return nil }
+        if cwd == "~" { return root }
+        guard cwd.hasPrefix("~/") else { return nil }
+        let suffix = String(cwd.dropFirst())
+        guard root.hasSuffix(suffix) else { return nil }
+        let home = String(root.dropLast(suffix.count))
+        return (home.hasPrefix("/") && home.count > 1) ? home : nil
+    }
+
+    /// One candidate's bytes: in the chat's own folder, a granted project, or
+    /// a session-scoped read-only folder grant.
     func imageBytes(_ candidate: ImageSource.Candidate) async throws -> Data {
-        try await fileBytes(candidate.path, limit: ImageSource.maxBytes, rootSpaceId: rootSpace(of: candidate))
+        let target = try await rootTarget(of: candidate)
+        return try await fileBytes(
+            candidate.path, limit: ImageSource.maxBytes, rootSpaceId: target.spaceId, rootGrantId: target.grantId)
     }
 
     /// One candidate's bytes for a file preview (`TranscriptImageFiles.preview`),
@@ -269,24 +408,70 @@ final class WorkspaceBrowserSession {
     func previewBytes(
         _ candidate: ImageSource.Candidate, limit: UInt64, head: Bool
     ) async throws -> (data: Data, size: UInt64) {
-        try await fileRead(candidate.path, limit: limit, head: head, rootSpaceId: rootSpace(of: candidate))
+        let target = try await rootTarget(of: candidate)
+        return try await fileRead(
+            candidate.path, limit: limit, head: head, rootSpaceId: target.spaceId, rootGrantId: target.grantId)
     }
 
-    /// The granted project a candidate's root is (`rootSpaceId`); nil for
-    /// the chat's own folder. Throws `ImageLoadError.outside` for any other.
-    private func rootSpace(of candidate: ImageSource.Candidate) async throws -> String? {
+    /// The host root a candidate addresses: `.defaultRoot` for the chat's own
+    /// folder, `.space` for a workspace's granted project (`rootSpaceId`), or
+    /// `.grant` for a session-scoped read-only grant (`rootGrantId`). Throws
+    /// `ImageLoadError.outside` for any other.
+    private func rootTarget(of candidate: ImageSource.Candidate) async throws -> RootTarget {
         let cwd = chat.cwd ?? ""
-        if candidate.root == cwd || candidate.root == ImageSource.normalize(cwd) { return nil }
         let roots = await fileRoots()
-        let home = Self.imageContext(cwd: cwd, roots: roots.map(\.path)).home
-        let ownExpanded = home.map { ImageSource.normalize($0 + cwd.dropFirst()) }
-        if candidate.root == ownExpanded || roots.contains(where: { $0.path == candidate.root && $0.spaceId == nil }) {
-            return nil
+        do {
+            return try Self.resolveRoot(of: candidate, cwd: cwd, roots: roots)
+        } catch ImageLoadError.outside {
+            guard !isDemo else {
+                throw ImageLoadError.outside(Self.joinPath(root: candidate.root, path: candidate.path))
+            }
+            let fresh = await fileRoots(fresh: true)
+            return try Self.resolveRoot(of: candidate, cwd: cwd, roots: fresh)
         }
-        guard let space = roots.first(where: { $0.path == candidate.root })?.spaceId else {
-            throw ImageLoadError.outside
+    }
+
+    nonisolated static func resolveRoot(
+        of candidate: ImageSource.Candidate, cwd: String, roots: [FileRoot]
+    ) throws -> RootTarget {
+        let targetRoot = trimRoot(candidate.root)
+        // Exact path match first, then macOS /private/{tmp,var} <-> /{tmp,var} alias match.
+        let matched =
+            roots.first(where: { trimRoot($0.path) == targetRoot })
+            ?? roots.first(where: { ImageSource.sameFolder($0.path, targetRoot) })
+        if let matched {
+            if let grantId = matched.grantId { return .grant(grantId) }
+            if matched.readOnly == true {
+                throw ImageLoadError.outside(joinPath(root: targetRoot, path: candidate.path))
+            }
+            if let spaceId = matched.spaceId { return .space(spaceId) }
+            return .defaultRoot
         }
-        return space
+        if !cwd.isEmpty {
+            let normalizedCwd = cwd.hasPrefix("/") ? ImageSource.normalize(cwd) : trimRoot(cwd)
+            if targetRoot == trimRoot(cwd) || ImageSource.sameFolder(targetRoot, normalizedCwd) {
+                return .defaultRoot
+            }
+            if let home = imageContext(cwd: cwd, fileRoots: roots).home {
+                let expanded = cwd == "~" ? home : ImageSource.normalize(home + cwd.dropFirst())
+                if ImageSource.sameFolder(targetRoot, expanded) { return .defaultRoot }
+            }
+        }
+        throw ImageLoadError.outside(joinPath(root: targetRoot, path: candidate.path))
+    }
+
+    private nonisolated static func trimRoot(_ path: String) -> String {
+        if path == "/" { return "/" }
+        var out = path
+        while out.hasSuffix("/") { out.removeLast() }
+        return out
+    }
+
+    private nonisolated static func joinPath(root: String, path: String) -> String {
+        let base = trimRoot(root)
+        if path.isEmpty { return base }
+        if base == "/" { return "/\(path)" }
+        return "\(base)/\(path)"
     }
 
     /// Where a reference or link a reply wrote lands in this checkout

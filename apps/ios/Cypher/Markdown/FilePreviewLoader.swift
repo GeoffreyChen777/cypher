@@ -75,7 +75,9 @@ final class LoadedFilePreview: @unchecked Sendable {
 
 /// Why a file shows a neutral card saying so instead of its preview.
 enum FilePreviewError: Error, Equatable, LocalizedError {
-    case outside, noFiles, notFound, unreadable
+    case noFiles, notFound, unreadable
+    /// Outside every readable root for this chat (normalized absolute path).
+    case outside(String)
     case tooLarge(FilePreview.Kind)
     case failed(String)
 
@@ -100,7 +102,7 @@ enum FilePreviewError: Error, Equatable, LocalizedError {
 
     init(_ error: ImageLoadError, kind: FilePreview.Kind) {
         switch error {
-        case .outside: self = .outside
+        case .outside(let path): self = .outside(path)
         case .noFiles: self = .noFiles
         case .notFound: self = .notFound
         case .tooLarge: self = .tooLarge(kind)
@@ -125,6 +127,8 @@ final class FilePreviewLoader {
     private var failures: [String: FilePreviewError] = [:]
     private var inFlight: [String: Task<Result<LoadedFilePreview, FilePreviewError>, Never>] = [:]
     private var contexts: [String: (context: ImageSource.Context, at: Date)] = [:]
+    private var homes: [String: String] = [:]
+    private var scopeRevisions: [String: OutsideScopeRevision] = [:]
 
     init() {
         ready.countLimit = 32
@@ -148,6 +152,39 @@ final class FilePreviewLoader {
         failures[Self.key(src, files)] = nil
     }
 
+    /// Observable reload revision incremented whenever outside-folder grants
+    /// invalidate cached `.outside` failures for `scope`.
+    func outsideRevision(for scope: String) -> UInt64 {
+        revisionBox(for: scope).value
+    }
+
+    /// Last known host home folder for `scope` (for `~` abbreviation on cards).
+    func cachedHome(for scope: String) -> String? {
+        contexts[scope]?.context.home ?? homes[scope]
+    }
+
+    /// Evict all `.outside` failures and the cached root context for `scope`,
+    /// bumping its observable reload revision so every blocked file preview in
+    /// that chat reloads against updated roots.
+    func forgetOutside(scope: String) {
+        let prefix = "\(scope)\u{1}"
+        failures = failures.filter { key, error in
+            guard key.hasPrefix(prefix) else { return true }
+            if case .outside = error { return false }
+            return true
+        }
+        inFlight = inFlight.filter { key, _ in !key.hasPrefix(prefix) }
+        contexts[scope] = nil
+        revisionBox(for: scope).value &+= 1
+    }
+
+    private func revisionBox(for scope: String) -> OutsideScopeRevision {
+        if let existing = scopeRevisions[scope] { return existing }
+        let box = OutsideScopeRevision()
+        scopeRevisions[scope] = box
+        return box
+    }
+
     /// Load the preview of `src`, a file of `kind`; `whole` fetches a video
     /// past `videoFrameBytes` too (it was tapped).
     func load(
@@ -158,6 +195,7 @@ final class FilePreviewLoader {
             return .success(hit)
         }
         if !whole, let failure = failures[key] { return .failure(failure) }
+        let startRevision = files.map { outsideRevision(for: $0.scope) }
         let task: Task<Result<LoadedFilePreview, FilePreviewError>, Never>
         let flight = whole ? key + "\u{1}whole" : key
         if let running = inFlight[flight] {
@@ -167,13 +205,19 @@ final class FilePreviewLoader {
             inFlight[flight] = task
         }
         let result = await task.value
-        inFlight[flight] = nil
+        if inFlight[flight] == task { inFlight[flight] = nil }
         switch result {
         case .success(let loaded):
             ready.setObject(loaded, forKey: key as NSString)
             failures[key] = nil
         case .failure(let error):
-            if !Task.isCancelled, error != .failed("Cancelled") { failures[key] = error }
+            let staleOutside: Bool
+            if case .outside = error, let scope = files?.scope, outsideRevision(for: scope) != startRevision {
+                staleOutside = true
+            } else {
+                staleOutside = false
+            }
+            if !Task.isCancelled, error != .failed("Cancelled"), !staleOutside { failures[key] = error }
         }
         return result
     }
@@ -187,11 +231,14 @@ final class FilePreviewLoader {
         let candidates: [ImageSource.Candidate]
         switch ImageSource.candidates(path, context) {
         case .inside(let found): candidates = found
-        case .outside: return .failure(.outside)
+        case .outside(let outsidePath): return .failure(.outside(outsidePath))
         }
         let name = FilePreview.fileName(src)
         var last: FilePreviewError = .notFound
+        var seen = Set<String>()
         for candidate in candidates {
+            let dedupKey = "\(ImageSource.canonicalFolderKey(candidate.root))\u{1}\(candidate.path)"
+            guard seen.insert(dedupKey).inserted else { continue }
             do {
                 // A table reads its head; a video first only its size (its
                 // frame needs the whole file); the rest read whole, up to the cap.
@@ -226,8 +273,12 @@ final class FilePreviewLoader {
 
     private func context(for files: TranscriptImageFiles) async -> ImageSource.Context {
         if let hit = contexts[files.scope], hit.at.timeIntervalSinceNow > -60 { return hit.context }
+        let startRevision = outsideRevision(for: files.scope)
         let context = await files.context()
-        contexts[files.scope] = (context, Date())
+        if outsideRevision(for: files.scope) == startRevision {
+            contexts[files.scope] = (context, Date())
+        }
+        if let home = context.home { homes[files.scope] = home }
         return context
     }
 

@@ -434,4 +434,101 @@ enum ImageSource {
         }
         return String(bytes: bytes, encoding: .utf8)
     }
+
+    // MARK: Outside-folder grants
+
+    /// Maximum characters for the `<folder>` portion of `Allow <folder>` before
+    /// compacting deeply nested paths to `…/<leaf>` (desktop `image_source.rs`).
+    static let maxFolderLabelChars = 28
+
+    /// macOS symlink alias between `/private/tmp` ↔ `/tmp` and
+    /// `/private/var` ↔ `/var` (and paths underneath them).
+    static func macOSPathAlias(_ path: String) -> String? {
+        let trimmed = path == "/" ? "/" : trimTrailingSlashes(path)
+        for (canonical, alias) in [("/private/tmp", "/tmp"), ("/private/var", "/var")] {
+            if trimmed == canonical { return alias }
+            if trimmed.hasPrefix(canonical + "/") {
+                return alias + String(trimmed.dropFirst(canonical.count))
+            }
+            if trimmed == alias { return canonical }
+            if trimmed.hasPrefix(alias + "/") {
+                return canonical + String(trimmed.dropFirst(alias.count))
+            }
+        }
+        return nil
+    }
+
+    /// The containing folder path to request from `GrantChatReadRoot` for an
+    /// outside file path (as returned by `Kind.outside` or `Resolved.outside`).
+    ///
+    /// Returns nil when the path is not grantable (e.g. a relative path with no
+    /// chat folder, or a `~/..` traversal climbing above an unknown home).
+    static func outsideFolder(_ path: String) -> String? {
+        let trimmed = path == "/" ? "/" : trimTrailingSlashes(path)
+        guard !trimmed.isEmpty, trimmed != "/", trimmed != "~" else { return nil }
+        guard trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") else { return nil }
+        if trimmed.split(separator: "/").contains("..") { return nil }
+        guard let slash = trimmed.lastIndex(of: "/") else { return nil }
+        let parent = trimmed[..<slash]
+        return parent.isEmpty ? "/" : String(parent)
+    }
+
+    /// Readable display form of a granted/outside folder path: collapses macOS
+    /// `/private/tmp` → `/tmp` and `/private/var` → `/var`, and abbreviates a
+    /// known `home` prefix to `~`.
+    static func displayFolder(_ folder: String, home: String? = nil) -> String {
+        var display = folder == "/" ? "/" : trimTrailingSlashes(folder)
+        for (canonical, alias) in [("/private/tmp", "/tmp"), ("/private/var", "/var")] {
+            if display == canonical {
+                display = alias
+                break
+            }
+            if display.hasPrefix(canonical + "/") {
+                display = alias + String(display.dropFirst(canonical.count))
+                break
+            }
+        }
+        if let rawHome = home {
+            let normalizedHome = trimTrailingSlashes(rawHome)
+            if normalizedHome.hasPrefix("/"), normalizedHome.count > 1 {
+                if display == normalizedHome { return "~" }
+                if display.hasPrefix(normalizedHome + "/") {
+                    return "~" + String(display.dropFirst(normalizedHome.count))
+                }
+            }
+        }
+        return display
+    }
+
+    /// Concise folder portion for an `Allow <folder>` button: the full readable
+    /// path (with `/private/tmp` → `/tmp`, `$HOME` → `~`) up to 28 characters,
+    /// otherwise `…/<leaf>`.
+    static func shortFolderLabel(_ folder: String, home: String? = nil) -> String {
+        let display = displayFolder(folder, home: home)
+        if display.count <= maxFolderLabelChars { return display }
+        let leaf = display.split(separator: "/", omittingEmptySubsequences: false).last.map(String.init) ?? display
+        if !leaf.isEmpty, leaf != "~" { return "…/\(leaf)" }
+        return display
+    }
+
+    /// Full neutral button copy (`Allow /tmp`, `Allow ~/Desktop`, `Allow …/shots`).
+    static func allowFolderLabel(_ folder: String, home: String? = nil) -> String {
+        "Allow \(shortFolderLabel(folder, home: home))"
+    }
+
+    /// Whether two folder paths refer to the same directory (exact match or
+    /// macOS `/tmp` ↔ `/private/tmp` and `/var` ↔ `/private/var` alias).
+    static func sameFolder(_ a: String, _ b: String) -> Bool {
+        let normA = a == "/" ? "/" : trimTrailingSlashes(a)
+        let normB = b == "/" ? "/" : trimTrailingSlashes(b)
+        if normA == normB { return true }
+        return macOSPathAlias(normA) == normB
+    }
+
+    /// Canonical key that collapses `/private/tmp` → `/tmp` and
+    /// `/private/var` → `/var` (and trims trailing slashes) so per-folder
+    /// grant state deduplicates across both macOS spellings.
+    static func canonicalFolderKey(_ folder: String) -> String {
+        displayFolder(folder, home: nil)
+    }
 }

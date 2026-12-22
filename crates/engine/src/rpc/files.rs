@@ -1,6 +1,8 @@
 //! Workspace file access and mention search, jailed to a chat or space checkout
 //! (or, for a workspace's own chat, a project its scope grants).
 
+use std::path::{Path, PathBuf};
+
 use serde_json::Value;
 
 use super::*;
@@ -36,6 +38,11 @@ impl EngineRpc {
         &self,
         p: &FileSearchParams,
     ) -> Result<std::path::PathBuf, RpcError> {
+        if p.root_grant_id.is_some() {
+            return Err(RpcError::Failed(
+                "Read-only folder grants only allow reading files.".into(),
+            ));
+        }
         let local_device = self.doc_host.device_id();
         match (&p.chat_id, &p.space_id) {
             (Some(_), Some(_)) | (None, None) => Err(RpcError::BadParams(
@@ -208,18 +215,27 @@ impl EngineRpc {
         Ok((root, space))
     }
 
-    /// `ListChatFileRoots`: every folder the chat's file RPCs accept, the
-    /// default first. A chat with no browsable folder (a hidden workspace
-    /// thread, a damaged row) lists none.
+    /// `ListChatFileRoots`: every folder the chat's file RPCs accept:
+    /// 1. the chat's default root (if any),
+    /// 2. granted local project roots (for a workspace's own chat),
+    /// 3. persisted session-scoped read-only folder grants (for any chat).
     pub(super) async fn chat_file_roots(
         &self,
         chat_id: &str,
     ) -> Result<Vec<cypher_proto::ChatFileRoot>, RpcError> {
         let chat = self.local_chat(chat_id)?;
-        let bot = self.owner_workspace(&chat)?;
+        let base = self.chat_base_file_roots(&chat).await?;
+        self.chat_file_roots_from_base(&chat, base).await
+    }
+
+    async fn chat_base_file_roots(
+        &self,
+        chat: &cypher_proto::Chat,
+    ) -> Result<Vec<cypher_proto::ChatFileRoot>, RpcError> {
+        let bot = self.owner_workspace(chat)?;
         let mut roots = Vec::new();
         if let Ok(Ok(path)) =
-            tokio::time::timeout(ROOT_RESOLVE_TIMEOUT, self.default_file_root(&chat)).await
+            tokio::time::timeout(ROOT_RESOLVE_TIMEOUT, self.default_file_root(chat)).await
         {
             let name = match &bot {
                 Some(bot) => bot.name.clone(),
@@ -232,6 +248,8 @@ impl EngineRpc {
             };
             roots.push(cypher_proto::ChatFileRoot {
                 space_id: None,
+                grant_id: None,
+                read_only: false,
                 name,
                 path: path.to_string_lossy().into_owned(),
                 checkout_id: chat.checkout_id.clone(),
@@ -251,6 +269,8 @@ impl EngineRpc {
             let Ok(Some(path)) = resolved else { continue };
             projects.push(cypher_proto::ChatFileRoot {
                 space_id: Some(space.id.clone()),
+                grant_id: None,
+                read_only: false,
                 name: space.display_name().to_string(),
                 path: path.to_string_lossy().into_owned(),
                 checkout_id: space.checkout_id.clone(),
@@ -259,6 +279,141 @@ impl EngineRpc {
         projects.sort_by_cached_key(|root| (root.name.to_lowercase(), root.path.clone()));
         roots.extend(projects);
         Ok(roots)
+    }
+
+    async fn chat_file_roots_from_base(
+        &self,
+        chat: &cypher_proto::Chat,
+        mut roots: Vec<cypher_proto::ChatFileRoot>,
+    ) -> Result<Vec<cypher_proto::ChatFileRoot>, RpcError> {
+        let grants = self
+            .doc_host
+            .store()
+            .list_chat_read_roots(&chat.id)
+            .map_err(failed)?;
+        if grants.is_empty() {
+            return Ok(roots);
+        }
+        let worktrees_root = self.repos.worktrees_root();
+        let base_count = roots.len();
+        for grant in grants {
+            let stored = PathBuf::from(&grant.path);
+            let resolved =
+                tokio::time::timeout(ROOT_RESOLVE_TIMEOUT, self.repos.canonical_dir(&stored)).await;
+            let Ok(Some(canonical)) = resolved else {
+                continue;
+            };
+            if canonical != stored {
+                continue;
+            }
+            if validate_read_grant_dir_for_host(&canonical, None, Some(&worktrees_root)).is_err() {
+                continue;
+            }
+            if roots[..base_count]
+                .iter()
+                .any(|base| path_is_or_under(&canonical, Path::new(&base.path)))
+            {
+                continue;
+            }
+            let path = canonical.to_string_lossy().into_owned();
+            roots.push(cypher_proto::ChatFileRoot {
+                space_id: None,
+                grant_id: Some(grant.grant_id),
+                read_only: true,
+                name: folder_display_name(&path),
+                path,
+                checkout_id: None,
+            });
+        }
+        Ok(roots)
+    }
+
+    /// Resolve a persisted session-scoped read-only grant for `(chat_id, grant_id)`.
+    /// Cross-chat reuse is refused because lookup requires both `chat_id` and `grant_id`.
+    pub(super) async fn chat_read_grant_root(
+        &self,
+        chat_id: &str,
+        grant_id: &str,
+    ) -> Result<PathBuf, RpcError> {
+        let _chat = self.local_chat(chat_id)?;
+        let grant = self
+            .doc_host
+            .store()
+            .chat_read_root(chat_id, grant_id)
+            .map_err(failed)?
+            .ok_or_else(|| {
+                RpcError::Failed("Folder access has not been granted for this chat.".into())
+            })?;
+        let stored = PathBuf::from(&grant.path);
+        let canonical =
+            tokio::time::timeout(ROOT_RESOLVE_TIMEOUT, self.repos.canonical_dir(&stored))
+                .await
+                .map_err(|_| RpcError::Failed("Granted folder could not be reached.".into()))?
+                .filter(|resolved| resolved == &stored)
+                .ok_or_else(|| RpcError::Failed("Granted folder is no longer available.".into()))?;
+        let worktrees_root = self.repos.worktrees_root();
+        validate_read_grant_dir_for_host(&canonical, None, Some(&worktrees_root))
+            .map_err(RpcError::Failed)?;
+        Ok(canonical)
+    }
+
+    /// `GrantChatReadRoot`: persist a session-scoped read-only directory grant
+    /// on this host device and return the chat's updated `ListChatFileRoots`.
+    pub(super) async fn grant_chat_read_root(
+        &self,
+        p: &GrantChatReadRootParams,
+    ) -> Result<Vec<cypher_proto::ChatFileRoot>, RpcError> {
+        let chat = self.local_chat(&p.chat_id)?;
+        if p.path.trim().is_empty() || p.path.contains('\0') {
+            return Err(RpcError::BadParams("Path is required.".into()));
+        }
+        let expanded = PathBuf::from(expand_home(&p.path));
+        if !expanded.is_absolute() {
+            return Err(RpcError::BadParams("Path must be an absolute path.".into()));
+        }
+        let target_dir = tokio::time::timeout(ROOT_RESOLVE_TIMEOUT, async {
+            if let Some(dir) = self.repos.canonical_dir(&expanded).await {
+                return Some(dir);
+            }
+            let parent = expanded.parent()?;
+            self.repos.canonical_dir(parent).await
+        })
+        .await
+        .map_err(|_| RpcError::Failed("Timed out resolving folder on this device.".into()))?
+        .ok_or_else(|| RpcError::Failed("Folder does not exist on this device.".into()))?;
+
+        let workspace_own_dir = match self.owner_workspace(&chat)? {
+            Some(bot) => tokio::time::timeout(
+                ROOT_RESOLVE_TIMEOUT,
+                self.repos.canonical_dir(&self.bots()?.folder(&bot.id)),
+            )
+            .await
+            .ok()
+            .flatten(),
+            None => None,
+        };
+        let worktrees_root = self.repos.worktrees_root();
+        validate_read_grant_dir_for_host(
+            &target_dir,
+            workspace_own_dir.as_deref(),
+            Some(&worktrees_root),
+        )
+        .map_err(RpcError::Failed)?;
+
+        let base_roots = self.chat_base_file_roots(&chat).await?;
+        let already_covered = base_roots
+            .iter()
+            .any(|root| path_is_or_under(&target_dir, Path::new(&root.path)));
+        if !already_covered {
+            let canonical_str = target_dir
+                .to_str()
+                .ok_or_else(|| RpcError::Failed("Folder path is not valid UTF-8.".into()))?;
+            self.doc_host
+                .store()
+                .grant_chat_read_root(&p.chat_id, canonical_str)
+                .map_err(failed)?;
+        }
+        self.chat_file_roots_from_base(&chat, base_roots).await
     }
 
     /// Most-recent-first paths the current chat actually touched, followed by
@@ -327,6 +482,21 @@ pub(super) async fn workspace_file(
 ) -> Result<RpcReply, RpcError> {
     use crate::git::workspace_files::Op;
     let p: WorkspaceFileParams = parse_params(params)?;
+    if p.root_space_id.is_some() && p.root_grant_id.is_some() {
+        return Err(RpcError::BadParams(
+            "Specify at most one of rootSpaceId or rootGrantId.".into(),
+        ));
+    }
+    if p.root_grant_id.is_some()
+        && !matches!(
+            method,
+            methods::READ_WORKSPACE_FILE | methods::READ_WORKSPACE_FILE_CHUNK
+        )
+    {
+        return Err(RpcError::Failed(
+            "Read-only folder grants only allow reading files.".into(),
+        ));
+    }
     let needs = |value: Option<String>, what: &str| {
         value.ok_or_else(|| RpcError::BadParams(format!("{method} needs {what}")))
     };
@@ -376,9 +546,20 @@ pub(super) async fn workspace_file(
             Ok(())
         };
         same_checkout()?;
-        let root = rpc
-            .chat_file_root(&p.chat_id, p.root_space_id.as_deref())
-            .await?;
+        let root = if let Some(grant_id) = p.root_grant_id.as_deref() {
+            crate::git::workspace_files::validate_relative_file_path(&p.path).map_err(failed)?;
+            let root = rpc.chat_read_grant_root(&p.chat_id, grant_id).await?;
+            let target = root.join(&p.path);
+            if crate::pi::permissions::matching_host_sensitive_pattern(&target, None).is_some() {
+                return Err(RpcError::Failed(
+                    "Sensitive files cannot be read from a granted folder.".into(),
+                ));
+            }
+            root
+        } else {
+            rpc.chat_file_root(&p.chat_id, p.root_space_id.as_deref())
+                .await?
+        };
         same_checkout()?;
         let value = crate::git::workspace_files::run(root, p.path.clone(), op)
             .await
@@ -396,6 +577,14 @@ pub(super) async fn list_chat_file_roots(
 ) -> Result<RpcReply, RpcError> {
     let p: ChatParams = parse_params(params)?;
     RpcReply::value(&rpc.chat_file_roots(&p.chat_id).await?)
+}
+
+pub(super) async fn grant_chat_read_root(
+    rpc: &EngineRpc,
+    params: Value,
+) -> Result<RpcReply, RpcError> {
+    let p: GrantChatReadRootParams = parse_params(params)?;
+    RpcReply::value(&rpc.grant_chat_read_root(&p).await?)
 }
 
 pub(super) async fn search_files(rpc: &EngineRpc, params: Value) -> Result<RpcReply, RpcError> {
@@ -421,4 +610,186 @@ pub(super) async fn search_files(rpc: &EngineRpc, params: Value) -> Result<RpcRe
     .await
     .map_err(|_| RpcError::Failed("file search timed out".into()))??;
     RpcReply::value(&matches)
+}
+
+fn folder_display_name(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path)
+        .to_string()
+}
+
+fn component_eq(a: std::path::Component<'_>, b: std::path::Component<'_>) -> bool {
+    if cfg!(target_os = "macos") {
+        a.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+    } else {
+        a == b
+    }
+}
+
+fn path_eq(a: &Path, b: &Path) -> bool {
+    let mut ai = a.components();
+    let mut bi = b.components();
+    loop {
+        match (ai.next(), bi.next()) {
+            (Some(ac), Some(bc)) => {
+                if !component_eq(ac, bc) {
+                    return false;
+                }
+            }
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+fn path_is_or_under(path: &Path, root: &Path) -> bool {
+    let mut pi = path.components();
+    for rc in root.components() {
+        let Some(pc) = pi.next() else {
+            return false;
+        };
+        if !component_eq(pc, rc) {
+            return false;
+        }
+    }
+    true
+}
+
+fn path_strictly_under(path: &Path, root: &Path) -> bool {
+    path_is_or_under(path, root) && !path_eq(path, root)
+}
+
+fn canonical_or_raw(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn is_or_under_any(target: &Path, roots: &[&str]) -> bool {
+    roots.iter().any(|&raw| {
+        let p = Path::new(raw);
+        if path_is_or_under(target, p) {
+            return true;
+        }
+        let canon = canonical_or_raw(p);
+        canon != p && path_is_or_under(target, &canon)
+    })
+}
+
+/// Strictly reject overly broad or sensitive directories from being granted as
+/// session-scoped read-only roots (`GrantChatReadRoot`).
+///
+/// `canonical_dir` must already be an absolute canonical path. `home`,
+/// `workspace_own_dir`, and `worktrees_root` are parameterized so unit tests
+/// can validate every rule without touching the host's real home directory.
+pub(super) fn validate_read_grant_dir(
+    canonical_dir: &Path,
+    home: &Path,
+    workspace_own_dir: Option<&Path>,
+    worktrees_root: Option<&Path>,
+) -> Result<(), String> {
+    if !canonical_dir.is_absolute() {
+        return Err("Path must be an absolute path.".into());
+    }
+    if canonical_dir.parent().is_none() {
+        return Err("Cannot grant access to the filesystem root.".into());
+    }
+    if canonical_dir.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::Normal(name)
+                if name.to_string_lossy().eq_ignore_ascii_case(".git")
+        )
+    }) {
+        return Err("Cannot grant access to Git metadata.".into());
+    }
+
+    let canon_home = canonical_or_raw(home);
+    let homes: Vec<&Path> = if canon_home != home {
+        vec![canon_home.as_path(), home]
+    } else {
+        vec![home]
+    };
+
+    if homes.iter().any(|h| path_eq(canonical_dir, h)) {
+        return Err(
+            "Cannot grant access to the home folder. Grant a specific subfolder instead.".into(),
+        );
+    }
+
+    if is_or_under_any(canonical_dir, &["/etc", "/private/etc"]) {
+        return Err("Cannot grant access to system configuration folders.".into());
+    }
+    if is_or_under_any(canonical_dir, &["/System"]) {
+        return Err("Cannot grant access to system folders.".into());
+    }
+    if is_or_under_any(canonical_dir, &["/var/db", "/private/var/db"]) {
+        return Err("Cannot grant access to system database folders.".into());
+    }
+    if is_or_under_any(canonical_dir, &["/Library/Keychains"]) {
+        return Err("Cannot grant access to Keychains.".into());
+    }
+
+    for h in &homes {
+        if path_is_or_under(canonical_dir, &h.join("Library/Keychains")) {
+            return Err("Cannot grant access to Keychains.".into());
+        }
+        for (sub, label) in [
+            (".ssh", "~/.ssh"),
+            (".gnupg", "~/.gnupg"),
+            (".aws", "~/.aws"),
+            (".kube", "~/.kube"),
+        ] {
+            if path_is_or_under(canonical_dir, &h.join(sub)) {
+                return Err(format!("Cannot grant access to {label}."));
+            }
+        }
+    }
+
+    let canon_own = workspace_own_dir.map(canonical_or_raw);
+    let in_workspace_own = workspace_own_dir.is_some_and(|own| {
+        path_is_or_under(canonical_dir, own)
+            || canon_own
+                .as_deref()
+                .is_some_and(|c| path_is_or_under(canonical_dir, c))
+    });
+    let canon_worktrees = worktrees_root.map(canonical_or_raw);
+    for h in &homes {
+        let cypher_dir = h.join(".cypher");
+        if path_is_or_under(canonical_dir, &cypher_dir) {
+            let default_wt = cypher_dir.join("worktrees");
+            let in_default_wt = path_strictly_under(canonical_dir, &default_wt);
+            let in_configured_wt = worktrees_root.is_some_and(|wt| {
+                (path_is_or_under(wt, &cypher_dir) && path_strictly_under(canonical_dir, wt))
+                    || canon_worktrees.as_deref().is_some_and(|c| {
+                        path_is_or_under(c, &cypher_dir) && path_strictly_under(canonical_dir, c)
+                    })
+            });
+            if !in_workspace_own && !in_default_wt && !in_configured_wt {
+                return Err("Cannot grant access to Cypher's internal data folder.".into());
+            }
+        }
+    }
+
+    let own_ref = canon_own.as_deref().or(workspace_own_dir);
+    for h in &homes {
+        if crate::pi::permissions::matching_sensitive_pattern(canonical_dir, h, own_ref).is_some() {
+            return Err("Cannot grant access to a sensitive folder.".into());
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_read_grant_dir_for_host(
+    canonical_dir: &Path,
+    workspace_own_dir: Option<&Path>,
+    worktrees_root: Option<&Path>,
+) -> Result<(), String> {
+    let home = cypher_env::home_dir();
+    validate_read_grant_dir(canonical_dir, &home, workspace_own_dir, worktrees_root)
 }

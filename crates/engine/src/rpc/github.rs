@@ -41,6 +41,11 @@ pub(super) async fn get_github_issue(rpc: &EngineRpc, params: Value) -> Result<R
 /// itself answers quietly (`notFound` / `unavailable`).
 pub(super) async fn resolve_git_ref(rpc: &EngineRpc, params: Value) -> Result<RpcReply, RpcError> {
     let p: ResolveGitRefParams = parse_params(params)?;
+    if p.root_grant_id.is_some() {
+        return Err(RpcError::Failed(
+            "Read-only folder grants only allow reading files.".into(),
+        ));
+    }
     if !p.git_ref.is_valid() {
         return Err(RpcError::BadParams("invalid git reference".into()));
     }

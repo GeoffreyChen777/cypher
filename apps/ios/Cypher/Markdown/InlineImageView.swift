@@ -23,6 +23,7 @@ struct InlineImageBlock: View {
 
     @Environment(\.transcriptImageFiles) private var files
     @State private var outcome: Result<LoadedImage, ImageLoadError>?
+    @State private var outcomeKey: String?
     @State private var viewing: LoadedImage?
     @State private var page: ArtifactPage?
 
@@ -34,15 +35,20 @@ struct InlineImageBlock: View {
     /// path) its file name.
     private var name: String { alt.isEmpty || alt == src ? ImageLoader.fileName(src) : alt }
 
+    private var mediaKey: String { "\(files?.scope ?? "")\u{1}\(src)" }
+
     var body: some View {
-        let current =
-            outcome
-            ?? ImageLoader.shared.cached(src, files: files, size: .block).map { .success($0) }
+        let reloadRevision = files.map { ImageLoader.shared.outsideRevision(for: $0.scope) } ?? 0
+        let cachedOutcome: Result<LoadedImage, ImageLoadError>? =
+            ImageLoader.shared.cached(src, files: files, size: .block).map { .success($0) }
             ?? ImageLoader.shared.failure(src, files: files).map { .failure($0) }
+        let current = (outcomeKey == mediaKey ? outcome : nil) ?? cachedOutcome
         VStack(alignment: .leading, spacing: 6) {
             switch current {
             case .success(let image):
                 loaded(image)
+            case .failure(.outside(let path)):
+                outsideCard(path: path)
             case .failure(let error):
                 ImageErrorCard(
                     title: name, reason: error.localizedDescription,
@@ -50,6 +56,7 @@ struct InlineImageBlock: View {
                         ? {
                             ImageLoader.shared.forget(src, files: files)
                             outcome = nil
+                            outcomeKey = nil
                             Task { await load() }
                         } : nil)
             case nil:
@@ -65,8 +72,22 @@ struct InlineImageBlock: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .task(id: "\(files?.scope ?? "")\u{1}\(src)") {
-            if current == nil { await load() }
+        .task(id: "\(mediaKey)\u{1}\(reloadRevision)") {
+            let key = mediaKey
+            if case .success = outcome, outcomeKey == key { return }
+            if let hit = ImageLoader.shared.cached(src, files: files, size: .block) {
+                outcome = .success(hit)
+                outcomeKey = key
+                return
+            }
+            if let failure = ImageLoader.shared.failure(src, files: files) {
+                outcome = .failure(failure)
+                outcomeKey = key
+                return
+            }
+            outcome = nil
+            outcomeKey = key
+            await load()
         }
         .fullScreenCover(item: $viewing) { image in
             ImageViewer(image: image, src: src, title: name)
@@ -75,9 +96,37 @@ struct InlineImageBlock: View {
     }
 
     private func load() async {
+        let key = mediaKey
         let result = await ImageLoader.shared.load(src, files: files, size: .block)
         guard !Task.isCancelled else { return }
         outcome = result
+        outcomeKey = key
+    }
+
+    private func outsideCard(path: String) -> some View {
+        let scope = files?.scope
+        let home = scope.flatMap {
+            ImageLoader.shared.cachedHome(for: $0) ?? FilePreviewLoader.shared.cachedHome(for: $0)
+        }
+        let canGrant = files?.grantReadRoot != nil
+        let folder = canGrant ? ImageSource.outsideFolder(path) : nil
+        let status: OutsideFolderGrantCoordinator.Status =
+            if let scope, let folder {
+                OutsideFolderGrantCoordinator.shared.status(scope: scope, folder: folder)
+            } else {
+                .idle
+            }
+        let presentation = OutsideCardPresentation(path: path, home: home, canGrant: canGrant, status: status)
+        let onAllow: ((String) -> Void)? =
+            if let scope, let grant = files?.grantReadRoot {
+                { requestedFolder in
+                    OutsideFolderGrantCoordinator.shared.requestGrant(
+                        scope: scope, folder: requestedFolder, grant: grant)
+                }
+            } else {
+                nil
+            }
+        return ImageErrorCard(title: name, reason: presentation.subtitle, outside: presentation, onAllow: onAllow)
     }
 
     @ViewBuilder
@@ -176,11 +225,19 @@ struct AnimatedImageView: UIViewRepresentable {
     }
 }
 
-/// An image that could not be shown: what it was, and why, with a retry.
+/// An image that could not be shown: what it was, and why, with a retry or an
+/// inline neutral `Allow <folder>` action for files outside the session's roots.
 struct ImageErrorCard: View {
     let title: String
     let reason: String
-    var retry: (() -> Void)?
+    var retry: (() -> Void)? = nil
+    var outside: OutsideCardPresentation? = nil
+    var onAllow: ((String) -> Void)? = nil
+
+    private var hasInteractiveAction: Bool {
+        if retry != nil { return true }
+        return outside?.showsAction == true && outside?.folder != nil && outside?.allowLabel != nil && onAllow != nil
+    }
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -188,19 +245,35 @@ struct ImageErrorCard: View {
                 .font(.system(size: 14))
                 .foregroundStyle(Theme.textMuted)
                 .frame(width: 20, height: 20)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(Theme.sans(12.5, weight: .medium))
-                    .foregroundStyle(Theme.text.opacity(0.85))
-                    .lineLimit(2)
-                    .truncationMode(.middle)
-                Text(reason)
-                    .font(Theme.sans(12))
-                    .foregroundStyle(Theme.textMuted)
-                    .lineLimit(3)
+            VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(Theme.sans(12.5, weight: .medium))
+                        .foregroundStyle(Theme.text.opacity(0.85))
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                    Text(outside?.subtitle ?? reason)
+                        .font(Theme.sans(12))
+                        .foregroundStyle(Theme.textMuted)
+                        .lineLimit(outside != nil ? 2 : 3)
+                        .truncationMode(outside != nil ? .middle : .tail)
+                }
+                if let refusal = outside?.refusal {
+                    Text(refusal)
+                        .font(Theme.sans(12))
+                        .foregroundStyle(Theme.textMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let outside, outside.showsAction, let folder = outside.folder,
+                    let allowLabel = outside.allowLabel, let onAllow
+                {
+                    OutsideAllowButton(label: allowLabel, granting: outside.granting) {
+                        onAllow(folder)
+                    }
+                }
             }
             Spacer(minLength: 0)
-            if let retry {
+            if outside == nil, let retry {
                 Button(action: retry) {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 12, weight: .medium))
@@ -220,7 +293,7 @@ struct ImageErrorCard: View {
             RoundedRectangle(cornerRadius: InlineImageBlock.radius)
                 .strokeBorder(FileReferenceChip.hairline.swiftUI, lineWidth: 1)
         )
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: hasInteractiveAction ? .contain : .combine)
         .accessibilityIdentifier("inline-image-error")
     }
 }
@@ -255,6 +328,7 @@ struct ImageThumbnail: View {
     @State private var page: ArtifactPage?
 
     var body: some View {
+        let reloadRevision = files.map { ImageLoader.shared.outsideRevision(for: $0.scope) } ?? 0
         let shown = image ?? ImageLoader.shared.cached(src, files: files, size: .thumbnail)
         Group {
             if let shown {
@@ -281,7 +355,7 @@ struct ImageThumbnail: View {
                 .accessibilityIdentifier("tool-image-thumbnail")
             }
         }
-        .task(id: "\(files?.scope ?? "")\u{1}\(src)") {
+        .task(id: "\(files?.scope ?? "")\u{1}\(src)\u{1}\(reloadRevision)") {
             guard shown == nil, files != nil else { return }
             if case .success(let loaded) = await ImageLoader.shared.load(src, files: files, size: .thumbnail),
                 !Task.isCancelled

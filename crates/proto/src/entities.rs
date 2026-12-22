@@ -859,20 +859,33 @@ impl AppendSystemPrompt {
     pub const MAX_BYTES: usize = 64 * 1024;
 }
 
-/// One folder a chat's Files and Changes panels may open (`ListChatFileRoots`).
+/// One folder a chat's Files and Changes panels or read-only previews may open
+/// (`ListChatFileRoots`).
 ///
-/// A session has one: its checkout. A workspace's own chat has its private
+/// A session has its checkout first, plus any session-scoped read-only folder
+/// grants added via `GrantChatReadRoot`. A workspace's own chat has its private
 /// folder first, then each project its scope grants on the workspace's host
-/// device. The file RPCs address a project root by passing its `spaceId` as
-/// `rootSpaceId`; the path-addressed git RPCs take `path` as their `cwd`.
+/// device, then any session-scoped read-only folder grants. The file RPCs
+/// address a project root by passing its `spaceId` as `rootSpaceId`, or a
+/// read-only grant by passing its `grantId` as `rootGrantId`; the
+/// path-addressed git RPCs take `path` as their `cwd`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatFileRoot {
-    /// `None` for the chat's own folder (the default root); a granted
-    /// project's space id otherwise.
+    /// `None` for the chat's own folder (the default root) or a session-scoped
+    /// read-only grant; a granted project's space id otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space_id: Option<String>,
-    /// The project's display name; the workspace's name for its own folder.
+    /// Session-scoped read-only grant id (`GrantChatReadRoot`); `None` for the
+    /// default root and workspace project roots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
+    /// True for session-scoped read-only folder grants (`GrantChatReadRoot`).
+    /// Omitted on the wire when false so older clients see the exact previous shape.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+    /// The project's display name, the workspace's name for its own folder,
+    /// or the granted folder's basename.
     pub name: String,
     /// Canonical absolute folder on the chat's host device.
     pub path: String,
@@ -1169,6 +1182,8 @@ mod tests {
     fn chat_file_root_wire_is_camel_case_and_omits_the_default_root_id() {
         let own = ChatFileRoot {
             space_id: None,
+            grant_id: None,
+            read_only: false,
             name: "Billing".into(),
             path: "/data/bots/b1".into(),
             checkout_id: None,
@@ -1177,8 +1192,20 @@ mod tests {
             serde_json::to_value(&own).unwrap(),
             serde_json::json!({"name": "Billing", "path": "/data/bots/b1"})
         );
+        // Older wire payloads without `grantId` / `readOnly` deserialize cleanly.
+        assert_eq!(
+            serde_json::from_value::<ChatFileRoot>(serde_json::json!({
+                "name": "Billing",
+                "path": "/data/bots/b1"
+            }))
+            .unwrap(),
+            own
+        );
+
         let project = ChatFileRoot {
             space_id: Some("sp-1".into()),
+            grant_id: None,
+            read_only: false,
             name: "cypher".into(),
             path: "/src/cypher".into(),
             checkout_id: Some("c1".into()),
@@ -1186,9 +1213,34 @@ mod tests {
         let value = serde_json::to_value(&project).unwrap();
         assert_eq!(value["spaceId"], "sp-1");
         assert_eq!(value["checkoutId"], "c1");
+        assert!(value.get("grantId").is_none());
+        assert!(value.get("readOnly").is_none());
         assert_eq!(
             serde_json::from_value::<ChatFileRoot>(value).unwrap(),
             project
+        );
+
+        let granted = ChatFileRoot {
+            space_id: None,
+            grant_id: Some("grant-1".into()),
+            read_only: true,
+            name: "shots".into(),
+            path: "/tmp/shots".into(),
+            checkout_id: None,
+        };
+        let value = serde_json::to_value(&granted).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "grantId": "grant-1",
+                "readOnly": true,
+                "name": "shots",
+                "path": "/tmp/shots"
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<ChatFileRoot>(value).unwrap(),
+            granted
         );
     }
 

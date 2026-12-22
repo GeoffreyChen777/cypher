@@ -36,6 +36,8 @@ pub fn fallback_roots(chat: &Chat, name: &str) -> Vec<ChatFileRoot> {
         .iter()
         .map(|cwd| ChatFileRoot {
             space_id: None,
+            grant_id: None,
+            read_only: false,
             name: name.to_owned(),
             path: cwd.clone(),
             checkout_id: None,
@@ -45,12 +47,14 @@ pub fn fallback_roots(chat: &Chat, name: &str) -> Vec<ChatFileRoot> {
 
 /// The root a surface shows: the picked one while it is still listed (and
 /// `eligible`), else the first granted project, else the first root.
-/// `eligible` narrows the choice (Git: checkouts only).
+/// `eligible` narrows the choice (Git: checkouts only). Session-scoped
+/// `read_only` grants are never eligible for writable Files/Git pickers.
 pub fn pick<'a>(
     roots: &'a [ChatFileRoot],
     picked: Option<&RootId>,
     eligible: impl Fn(&ChatFileRoot) -> bool,
 ) -> Option<&'a ChatFileRoot> {
+    let eligible = |root: &ChatFileRoot| !root.read_only && eligible(root);
     if let Some(picked) = picked
         && let Some(root) = roots
             .iter()
@@ -64,6 +68,87 @@ pub fn pick<'a>(
         .or_else(|| roots.iter().find(|root| eligible(root)))
 }
 
+/// macOS symlink alias between `/private/tmp` ↔ `/tmp` and
+/// `/private/var` ↔ `/var` (and paths underneath them).
+///
+/// The engine canonicalizes roots (`/tmp` → `/private/tmp`), while chat replies
+/// usually name `/tmp/…` or `/var/…`. Matching both spellings lets links,
+/// images and file previews map back to the host's canonical `ChatFileRoot`.
+pub fn macos_path_alias(path: &str) -> Option<String> {
+    let trimmed = path.trim_end_matches('/');
+    for (canonical, alias) in [("/private/tmp", "/tmp"), ("/private/var", "/var")] {
+        if trimmed == canonical {
+            return Some(alias.to_owned());
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix(canonical)
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            return Some(format!("{alias}/{rest}"));
+        }
+        if trimmed == alias {
+            return Some(canonical.to_owned());
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix(alias)
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            return Some(format!("{canonical}/{rest}"));
+        }
+    }
+    None
+}
+
+/// Canonical length for nesting precedence so `/tmp/sub` and `/private/tmp/sub`
+/// compare identically against `/private/tmp` and `/tmp`.
+fn nesting_len(path: &str) -> usize {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed == "/tmp"
+        || trimmed.starts_with("/tmp/")
+        || trimmed == "/var"
+        || trimmed.starts_with("/var/")
+    {
+        trimmed.len() + "/private".len()
+    } else {
+        trimmed.len()
+    }
+}
+
+/// Resolve `path` inside `root_path`, also matching macOS `/private/tmp` ↔
+/// `/tmp` and `/private/var` ↔ `/var` aliases for absolute paths.
+pub fn resolve_in_root(path: &str, root_path: &str) -> Result<String, String> {
+    match links::resolve(path, root_path) {
+        Ok(relative) => Ok(relative),
+        Err(outside) => {
+            if path.starts_with('/')
+                && let Some(alias) = macos_path_alias(root_path)
+                && let Ok(relative) = links::resolve(path, &alias)
+            {
+                return Ok(relative);
+            }
+            Err(outside)
+        }
+    }
+}
+
+/// Infer a remote host's home directory when `cwd` starts with `~/` (or equals
+/// `~`) and `canonical_root` is the canonical default root returned by
+/// `ListChatFileRoots` (matching iOS `WorkspaceBrowserSession.imageContext`).
+pub fn infer_home(cwd: &str, canonical_root: &str) -> Option<String> {
+    let cwd = cwd.trim_end_matches('/');
+    let root = canonical_root.trim_end_matches('/');
+    if !root.starts_with('/') {
+        return None;
+    }
+    if cwd == "~" {
+        return Some(root.to_owned());
+    }
+    let rest = cwd.strip_prefix("~/")?;
+    let suffix = format!("/{rest}");
+    let home = root.strip_suffix(&suffix)?;
+    (home.starts_with('/') && home.len() > 1).then(|| home.to_owned())
+}
+
 /// The root an absolute `path` lies in (the innermost one when roots
 /// nest), with the path relative to it (`""` for the root itself). `None`
 /// outside every root.
@@ -71,18 +156,18 @@ pub fn containing<'a>(roots: &'a [ChatFileRoot], path: &str) -> Option<(&'a Chat
     roots
         .iter()
         .filter_map(|root| {
-            links::resolve(path, &root.path)
+            resolve_in_root(path, &root.path)
                 .ok()
                 .map(|relative| (root, relative))
         })
-        .max_by_key(|(root, _)| root.path.trim_end_matches('/').len())
+        .max_by_key(|(root, _)| nesting_len(&root.path))
 }
 
 /// Where a chat link's path may be, in the order to try: an absolute path
-/// only in the root it lies in; a relative one in the chat's own folder
-/// first, then each granted project, in list order (a `../` that climbs
-/// out of a root skips it). Indices into `roots`, with the path relative to
-/// that root.
+/// only in the root it lies in (writable or read-only grant); a relative one
+/// in the chat's own folder first, then each granted project, in list order
+/// (skipping `read_only` grants and any `../` that climbs out of a root).
+/// Indices into `roots`, with the path relative to that root.
 pub fn candidates(roots: &[ChatFileRoot], path: &str) -> Vec<(usize, String)> {
     if path.starts_with('/') {
         return containing(roots, path)
@@ -98,6 +183,7 @@ pub fn candidates(roots: &[ChatFileRoot], path: &str) -> Vec<(usize, String)> {
     roots
         .iter()
         .enumerate()
+        .filter(|(_, root)| !root.read_only)
         .filter_map(|(ix, root)| {
             links::resolve(path, &root.path)
                 .ok()
@@ -129,35 +215,53 @@ pub fn display(root: &ChatFileRoot, relative: &str) -> String {
 }
 
 /// What `ListChatFileRoots` was asked for: the chat, its host, and what
-/// decides the granted projects (the scope and the host's projects), so a
-/// scope edit or a project added on the host lists again. `None` when the
-/// chat is not a workspace's own chat.
+/// decides its base roots (for a workspace's own chat: its scope and host
+/// projects; for an ordinary coding session: its cwd and project). `None`
+/// for memory passes or chats without a folder.
 pub fn list_key(chat: &Chat, bots: &[Bot], spaces: &[cypher_proto::Space]) -> Option<String> {
-    if !is_workspace_chat(chat, bots) {
+    if is_workspace_chat(chat, bots) {
+        let bot = bots.iter().find(|bot| bot.chat_id == chat.id)?;
+        let mut granted: Vec<String> = spaces
+            .iter()
+            .filter(|space| {
+                space.device_id == bot.host_device_id && bot.scope.sees_space(&space.id)
+            })
+            .map(|space| {
+                format!(
+                    "{}={}@{}#{}",
+                    space.id,
+                    space.display_name(),
+                    space.path,
+                    space.checkout_id.as_deref().unwrap_or_default()
+                )
+            })
+            .collect();
+        granted.sort();
+        return Some(format!(
+            "workspace|{}|{}|{}|{}|{}",
+            chat.id,
+            chat.device_id,
+            chat.cwd.as_deref().unwrap_or_default(),
+            bot.name,
+            granted.join(",")
+        ));
+    }
+    if chat.is_memory_pass() {
         return None;
     }
-    let bot = bots.iter().find(|bot| bot.chat_id == chat.id)?;
-    let mut granted: Vec<String> = spaces
-        .iter()
-        .filter(|space| space.device_id == bot.host_device_id && bot.scope.sees_space(&space.id))
-        .map(|space| {
-            format!(
-                "{}={}@{}#{}",
-                space.id,
-                space.display_name(),
-                space.path,
-                space.checkout_id.as_deref().unwrap_or_default()
-            )
-        })
-        .collect();
-    granted.sort();
+    let cwd = chat.cwd.as_deref()?;
+    let space = chat
+        .space_id
+        .as_deref()
+        .and_then(|id| spaces.iter().find(|s| s.id == id));
     Some(format!(
-        "{}|{}|{}|{}|{}",
+        "session|{}|{}|{}|{}|{}|{}",
         chat.id,
         chat.device_id,
-        chat.cwd.as_deref().unwrap_or_default(),
-        bot.name,
-        granted.join(",")
+        cwd,
+        chat.space_id.as_deref().unwrap_or_default(),
+        chat.checkout_id.as_deref().unwrap_or_default(),
+        space.map(|s| s.path.as_str()).unwrap_or_default()
     ))
 }
 
@@ -170,6 +274,8 @@ mod tests {
     fn root(space: Option<&str>, name: &str, path: &str) -> ChatFileRoot {
         ChatFileRoot {
             space_id: space.map(str::to_owned),
+            grant_id: None,
+            read_only: false,
             name: name.into(),
             path: path.into(),
             checkout_id: space.map(|id| format!("co-{id}")),
@@ -377,7 +483,113 @@ mod tests {
             ..bot.clone()
         };
         assert_ne!(list_key(&chat, &[wider], &spaces).unwrap(), key);
-        // Not a workspace chat: nothing to list.
-        assert!(list_key(&test_fixtures::chat(), &[bot], &spaces).is_none());
+        // Not a workspace chat: a session without a folder has no list key,
+        // while a session with a folder lists its roots (including persisted
+        // read-only grants).
+        assert!(list_key(&test_fixtures::chat(), std::slice::from_ref(&bot), &spaces).is_none());
+        let session = Chat {
+            id: "sess-1".into(),
+            cwd: Some("/work/repo".into()),
+            space_id: Some("api".into()),
+            ..test_fixtures::chat()
+        };
+        let session_key = list_key(&session, std::slice::from_ref(&bot), &spaces).unwrap();
+        assert!(session_key.starts_with("session|sess-1|"));
+        let memory = Chat {
+            memory: Some(cypher_proto::MemoryChat {
+                store_id: "store-1".into(),
+                scope: cypher_proto::MemoryScope::You,
+                pass_id: "pass-1".into(),
+                topic: None,
+            }),
+            ..session
+        };
+        assert!(list_key(&memory, &[bot], &spaces).is_none());
+    }
+
+    #[test]
+    fn read_only_roots_are_excluded_from_pick_and_relative_candidates_but_match_absolute_paths() {
+        let mut list = roots();
+        list.push(ChatFileRoot {
+            space_id: None,
+            grant_id: Some("grant-tmp".into()),
+            read_only: true,
+            name: "tmp".into(),
+            path: "/private/tmp".into(),
+            checkout_id: Some("co-fake".into()),
+        });
+        // `pick` never returns a read_only root even if it is the only root.
+        assert!(pick(&list[3..], None, |_| true).is_none());
+        assert_eq!(pick(&list, Some(&None), |_| true).unwrap().name, "Billing");
+
+        // Relative candidates skip read_only roots.
+        assert_eq!(
+            candidates(&list, "src/main.rs"),
+            vec![
+                (0, "src/main.rs".to_string()),
+                (1, "src/main.rs".to_string()),
+                (2, "src/main.rs".to_string()),
+            ]
+        );
+
+        // Absolute paths match both canonical /private/tmp and symlink /tmp.
+        assert_eq!(
+            candidates(&list, "/tmp/shot.png"),
+            vec![(3, "shot.png".to_string())]
+        );
+        assert_eq!(
+            candidates(&list, "/private/tmp/shot.png"),
+            vec![(3, "shot.png".to_string())]
+        );
+        // Sibling prefixes and traversals are still rejected.
+        assert!(candidates(&list, "/tmp2/shot.png").is_empty());
+        assert!(candidates(&list, "/tmp/../etc/passwd").is_empty());
+
+        // Nested /private/tmp/shots wins over /private/tmp even via /tmp/shots.
+        list.push(ChatFileRoot {
+            space_id: None,
+            grant_id: Some("grant-shots".into()),
+            read_only: true,
+            name: "shots".into(),
+            path: "/private/tmp/shots".into(),
+            checkout_id: None,
+        });
+        let (found, rel) = containing(&list, "/tmp/shots/a.png").unwrap();
+        assert_eq!(found.grant_id.as_deref(), Some("grant-shots"));
+        assert_eq!(rel, "a.png");
+    }
+
+    #[test]
+    fn macos_aliases_and_remote_home_inference() {
+        assert_eq!(macos_path_alias("/private/tmp").as_deref(), Some("/tmp"));
+        assert_eq!(
+            macos_path_alias("/private/tmp/shots/").as_deref(),
+            Some("/tmp/shots")
+        );
+        assert_eq!(macos_path_alias("/tmp").as_deref(), Some("/private/tmp"));
+        assert_eq!(
+            macos_path_alias("/var/folders/x/T").as_deref(),
+            Some("/private/var/folders/x/T")
+        );
+        assert_eq!(
+            macos_path_alias("/private/var/folders/x/T").as_deref(),
+            Some("/var/folders/x/T")
+        );
+        assert_eq!(macos_path_alias("/Users/alice/Desktop"), None);
+
+        assert_eq!(
+            infer_home("~/code/app", "/Users/alice/code/app").as_deref(),
+            Some("/Users/alice")
+        );
+        assert_eq!(
+            infer_home("~/code/app/", "/Users/alice/code/app/").as_deref(),
+            Some("/Users/alice")
+        );
+        assert_eq!(
+            infer_home("~", "/Users/alice").as_deref(),
+            Some("/Users/alice")
+        );
+        assert_eq!(infer_home("/srv/app", "/srv/app"), None);
+        assert_eq!(infer_home("~/app", "/app"), None);
     }
 }

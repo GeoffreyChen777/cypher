@@ -23,6 +23,10 @@ struct TranscriptImageFiles {
     var preview:
         (@MainActor (_ candidate: ImageSource.Candidate, _ limit: UInt64, _ head: Bool) async throws -> (Data, UInt64))? =
             nil
+    /// Persists a session-scoped read-only folder grant (`GrantChatReadRoot`)
+    /// on the chat's host and invalidates outside caches; nil when granting is
+    /// unavailable (e.g. demo mode or a chat without a folder).
+    var grantReadRoot: (@MainActor (_ path: String) async throws -> [WorkspaceBrowserSession.FileRoot])? = nil
 }
 
 extension EnvironmentValues {
@@ -74,7 +78,9 @@ final class LoadedImage: @unchecked Sendable {
 
 /// Why an image shows its error placeholder instead.
 enum ImageLoadError: Error, Equatable, LocalizedError {
-    case notImage, insecure, unsupported, outside, noFiles, tooLarge, notFound, undecodable
+    case notImage, insecure, unsupported, noFiles, tooLarge, notFound, undecodable
+    /// Outside every readable root for this chat (normalized absolute path).
+    case outside(String)
     case failed(String)
 
     var errorDescription: String? {
@@ -120,6 +126,8 @@ final class ImageLoader {
     private var inFlight: [String: Task<Result<(Data, String), ImageLoadError>, Never>] = [:]
     private var decoding: [String: Task<LoadedImage?, Never>] = [:]
     private var contexts: [String: (context: ImageSource.Context, at: Date)] = [:]
+    private var homes: [String: String] = [:]
+    private var scopeRevisions: [String: OutsideScopeRevision] = [:]
 
     init() {
         decoded.totalCostLimit = 160 * 1024 * 1024
@@ -155,13 +163,20 @@ final class ImageLoader {
         let key = "\(base)\u{1}\(size.rawValue)"
         if let hit = decoded.object(forKey: key as NSString) { return .success(hit) }
         if let failure = failures[base] { return .failure(failure) }
+        let startRevision = files.map { outsideRevision(for: $0.scope) }
         let data: Data
         let name: String
         switch await fetch(src, key: base, files: files) {
         case .success(let fetched):
             (data, name) = fetched
         case .failure(let error):
-            if !Task.isCancelled, error != .failed("Cancelled") { failures[base] = error }
+            let staleOutside: Bool
+            if case .outside = error, let scope = files?.scope, outsideRevision(for: scope) != startRevision {
+                staleOutside = true
+            } else {
+                staleOutside = false
+            }
+            if !Task.isCancelled, error != .failed("Cancelled"), !staleOutside { failures[base] = error }
             return .failure(error)
         }
         let task: Task<LoadedImage?, Never>
@@ -187,6 +202,39 @@ final class ImageLoader {
     /// Forget a failed load, for a retry.
     func forget(_ src: String, files: TranscriptImageFiles?) {
         failures[Self.key(src, files)] = nil
+    }
+
+    /// Observable reload revision incremented whenever outside-folder grants
+    /// invalidate cached `.outside` failures for `scope`.
+    func outsideRevision(for scope: String) -> UInt64 {
+        revisionBox(for: scope).value
+    }
+
+    /// Last known host home folder for `scope` (for `~` abbreviation on cards).
+    func cachedHome(for scope: String) -> String? {
+        contexts[scope]?.context.home ?? homes[scope]
+    }
+
+    /// Evict all `.outside` failures and the cached root context for `scope`,
+    /// bumping its observable reload revision so every blocked image in that
+    /// chat reloads against updated roots.
+    func forgetOutside(scope: String) {
+        let prefix = "\(scope)\u{1}"
+        failures = failures.filter { key, error in
+            guard key.hasPrefix(prefix) else { return true }
+            if case .outside = error { return false }
+            return true
+        }
+        inFlight = inFlight.filter { key, _ in !key.hasPrefix(prefix) }
+        contexts[scope] = nil
+        revisionBox(for: scope).value &+= 1
+    }
+
+    private func revisionBox(for scope: String) -> OutsideScopeRevision {
+        if let existing = scopeRevisions[scope] { return existing }
+        let box = OutsideScopeRevision()
+        scopeRevisions[scope] = box
+        return box
     }
 
     /// The format a source's path or media type names, if any.
@@ -216,7 +264,7 @@ final class ImageLoader {
             inFlight[key] = task
         }
         let result = await task.value
-        inFlight[key] = nil
+        if inFlight[key] == task { inFlight[key] = nil }
         if case .success(let (data, _)) = result {
             bytes.setObject(data as NSData, forKey: key as NSString, cost: data.count)
         }
@@ -244,7 +292,10 @@ final class ImageLoader {
             switch ImageSource.classify(src, context) {
             case .local(let candidates, _):
                 var last: ImageLoadError = .notFound
+                var seen = Set<String>()
                 for candidate in candidates {
+                    let dedupKey = "\(ImageSource.canonicalFolderKey(candidate.root))\u{1}\(candidate.path)"
+                    guard seen.insert(dedupKey).inserted else { continue }
                     do {
                         let data = try await files.read(candidate)
                         guard UInt64(data.count) <= ImageSource.maxBytes else { return .failure(.tooLarge) }
@@ -257,8 +308,8 @@ final class ImageLoader {
                     }
                 }
                 return .failure(last)
-            case .outside:
-                return .failure(.outside)
+            case .outside(let path):
+                return .failure(.outside(path))
             default:
                 return .failure(.notImage)
             }
@@ -268,8 +319,12 @@ final class ImageLoader {
     /// The folders `files` resolves in, asked once a minute at most.
     private func context(for files: TranscriptImageFiles) async -> ImageSource.Context {
         if let hit = contexts[files.scope], hit.at.timeIntervalSinceNow > -60 { return hit.context }
+        let startRevision = outsideRevision(for: files.scope)
         let context = await files.context()
-        contexts[files.scope] = (context, Date())
+        if outsideRevision(for: files.scope) == startRevision {
+            contexts[files.scope] = (context, Date())
+        }
+        if let home = context.home { homes[files.scope] = home }
         return context
     }
 
