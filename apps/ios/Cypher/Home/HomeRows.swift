@@ -72,10 +72,18 @@ struct ScopeChips: View {
                     }
                 }
             }
+            .padding(.trailing, 12)
         }
-        // Chips start on the cards' edge (the inset-grouped section margin)
-        // but scroll out to the screen edge.
-        .contentMargins(.horizontal, Self.margin, for: .scrollContent)
+        // Stay cleanly within the inset-grouped section width so chips align
+        // with the cards' leading edge and never bleed past the trailing safe
+        // area under iPhone Duo's right status ring / Vertical Bar.
+        .mask {
+            HStack(spacing: 0) {
+                Color.black
+                LinearGradient(colors: [.black, .black.opacity(0)], startPoint: .leading, endPoint: .trailing)
+                    .frame(width: 12)
+            }
+        }
     }
 
     /// The inset-grouped section margin.

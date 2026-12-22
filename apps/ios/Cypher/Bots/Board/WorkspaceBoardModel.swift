@@ -85,6 +85,8 @@ enum WorkspaceBoardCard: String, CaseIterable, Hashable, Sendable {
     ) -> WorkspaceBoardCard? {
         guard let target else { return nil }
         switch target {
+        case .history:
+            return nil
         case .session:
             return .projects
         case .thread(let chatId, _):

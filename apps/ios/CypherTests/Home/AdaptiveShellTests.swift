@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import Cypher
 
@@ -353,5 +354,216 @@ final class AdaptiveShellTests: XCTestCase {
         controller.dismissDrawers()
         XCTAssertNil(controller.rightDetailTarget)
         XCTAssertFalse(controller.isRightPanelOpen)
+    }
+
+    // MARK: - Reopen target memory, history mapping, and reveal bridge
+
+    @MainActor
+    func testReopenTargetRemembersPerBotAndNeverReturnsOverview() {
+        let controller = TabletShellController(usableWidth: 1_194)
+
+        // Fresh workspace falls back to Needs you when needs > 0, else Activity.
+        XCTAssertEqual(
+            controller.reopenTarget(for: "bot-atlas", needsCount: 2),
+            .botPage(botId: "bot-atlas", page: .needsYou))
+        XCTAssertEqual(
+            controller.reopenTarget(for: "bot-atlas", needsCount: 0),
+            .botPage(botId: "bot-atlas", page: .activity))
+
+        // Opening a detail item stores it per workspace and survives closing.
+        let work = RightDetailTarget.botPage(botId: "bot-atlas", page: .workItem("w-42"))
+        controller.openRightDetail(work)
+        controller.closeRightDetail()
+        XCTAssertEqual(controller.reopenTarget(for: "bot-atlas", needsCount: 3), work)
+        XCTAssertEqual(
+            controller.reopenTarget(for: "bot-scout", needsCount: 1),
+            .botPage(botId: "bot-scout", page: .needsYou))
+
+        // Opening a second workspace's session keeps both workspaces independent.
+        let session = RightDetailTarget.session(chatId: "chat-ws-1", botId: "bot-scout")
+        controller.openRightDetail(session)
+        controller.closeRightDetail()
+        XCTAssertEqual(controller.reopenTarget(for: "bot-scout", needsCount: 0), session)
+        XCTAssertEqual(controller.reopenTarget(for: "bot-atlas", needsCount: 0), work)
+
+        // Overview is phone-only and must never overwrite or be returned by reopenTarget.
+        controller.openRightDetail(.botPage(botId: "bot-atlas", page: .overview))
+        XCTAssertEqual(controller.reopenTarget(for: "bot-atlas", needsCount: 0), work)
+        XCTAssertEqual(
+            TabletShellController.reopenTarget(
+                for: "bot-new",
+                lastTarget: .botPage(botId: "bot-new", page: .overview),
+                needsCount: 0),
+            .botPage(botId: "bot-new", page: .activity))
+        XCTAssertEqual(
+            TabletShellController.reopenTarget(
+                for: "bot-new",
+                lastTarget: .botPage(botId: "bot-new", page: .overview),
+                needsCount: 4),
+            .botPage(botId: "bot-new", page: .needsYou))
+
+        // Mismatched botId on lastTarget falls back cleanly.
+        XCTAssertEqual(
+            TabletShellController.reopenTarget(
+                for: "bot-other",
+                lastTarget: work,
+                needsCount: 0),
+            .botPage(botId: "bot-other", page: .activity))
+    }
+
+    @MainActor
+    func testRightDetailHistoryTargetAndRevealBridge() {
+        let target = RightDetailTarget.history(botId: "bot-atlas")
+        XCTAssertEqual(target.botId, "bot-atlas")
+        XCTAssertEqual(target.id, "history:bot-atlas")
+
+        // History search is owned by the canvas header, so no sidebar card takes the focused plate.
+        XCTAssertNil(WorkspaceBoardCard.cardOf(target))
+        let drawn: Set<WorkspaceBoardCard> = [.needs, .work, .routines, .projects, .connections, .utility]
+        XCTAssertNil(WorkspaceBoardCard.focusedCard(wanted: WorkspaceBoardCard.cardOf(target), drawn: drawn))
+
+        // Reveal bridge issues monotonically increasing tokens so repeating the same hit still fires.
+        let controller = TabletShellController(usableWidth: 883)
+        XCTAssertNil(controller.pendingReveal)
+        controller.revealTranscriptEntry("entry-1", in: "chat-bot-atlas")
+        let first = controller.pendingReveal
+        XCTAssertEqual(first?.chatId, "chat-bot-atlas")
+        XCTAssertEqual(first?.entryId, "entry-1")
+        XCTAssertEqual(first?.token, 1)
+
+        controller.revealTranscriptEntry("entry-1", in: "chat-bot-atlas")
+        XCTAssertEqual(controller.pendingReveal?.token, 2)
+        XCTAssertNotEqual(controller.pendingReveal, first)
+    }
+
+    func testTabletChatOpenActionRoutesWorkspaceSessionsAndThreadsVsRegularSessions() {
+        // Current workspace's own chat focuses the canvas rather than opening in right panel.
+        XCTAssertEqual(
+            TabletChatOpenAction.resolve(
+                chatId: "chat-atlas",
+                isWorkspaceChat: true,
+                isReadOnlyThread: false,
+                botId: "bot-atlas",
+                workspaceSessionBotId: nil,
+                activeBotId: "bot-atlas",
+                activeBotChatId: "chat-atlas"),
+            .focusCurrentWorkspaceChat)
+
+        // Another workspace's chat switches the center canvas to that workspace.
+        XCTAssertEqual(
+            TabletChatOpenAction.resolve(
+                chatId: "chat-scout",
+                isWorkspaceChat: true,
+                isReadOnlyThread: false,
+                botId: "bot-scout",
+                workspaceSessionBotId: nil,
+                activeBotId: "bot-atlas"),
+            .openWorkspaceInCanvas(botId: "bot-scout"))
+
+        // Read-only hidden thread opens in RightDetailHost as `.thread`.
+        XCTAssertEqual(
+            TabletChatOpenAction.resolve(
+                chatId: "thread-work-1",
+                isWorkspaceChat: false,
+                isReadOnlyThread: true,
+                botId: "bot-atlas",
+                workspaceSessionBotId: nil,
+                activeBotId: "bot-atlas"),
+            .openInRightPanel(.thread(chatId: "thread-work-1", botId: "bot-atlas")))
+
+        // Workspace-started session opens in RightDetailHost as `.session`.
+        XCTAssertEqual(
+            TabletChatOpenAction.resolve(
+                chatId: "chat-worker-1",
+                isWorkspaceChat: false,
+                isReadOnlyThread: false,
+                botId: nil,
+                workspaceSessionBotId: "bot-atlas",
+                activeBotId: "bot-atlas"),
+            .openInRightPanel(.session(chatId: "chat-worker-1", botId: "bot-atlas")))
+
+        // Regular user session opens in the center canvas.
+        XCTAssertEqual(
+            TabletChatOpenAction.resolve(
+                chatId: "chat-regular",
+                isWorkspaceChat: false,
+                isReadOnlyThread: false,
+                botId: nil,
+                workspaceSessionBotId: nil,
+                activeBotId: "bot-atlas"),
+            .openSessionInCanvas(chatId: "chat-regular"))
+    }
+
+    // MARK: - Duo iOS 27.1+ occlusion inset computation
+
+    func testOcclusionInsetsZeroOnStandardPhoneAndPad() {
+        // No occlusions -> zero.
+        XCTAssertEqual(
+            OcclusionInsets.compute(
+                bounds: CGRect(x: 0, y: 0, width: 1_194, height: 834),
+                safeAreaInsets: EdgeInsets(top: 24, leading: 0, bottom: 20, trailing: 0),
+                occlusions: []),
+            .zero)
+
+        // Standard iPhone Dynamic Island fully covered by top safe area -> zero.
+        XCTAssertEqual(
+            OcclusionInsets.compute(
+                bounds: CGRect(x: 0, y: 0, width: 393, height: 852),
+                safeAreaInsets: EdgeInsets(top: 59, leading: 0, bottom: 34, trailing: 0),
+                occlusions: [CGRect(x: 133, y: 11, width: 126, height: 37)]),
+            .zero)
+
+        // Standard iPhone landscape Dynamic Island fully covered by leading safe area -> zero.
+        XCTAssertEqual(
+            OcclusionInsets.compute(
+                bounds: CGRect(x: 0, y: 0, width: 852, height: 393),
+                safeAreaInsets: EdgeInsets(top: 0, leading: 59, bottom: 21, trailing: 59),
+                occlusions: [CGRect(x: 11, y: 133, width: 37, height: 126)]),
+            .zero)
+    }
+
+    func testOcclusionInsetsComputesExactDeltaWhenOcclusionIntrudesPastSafeArea() {
+        // Duo right Vertical Bar intruding 50pt when trailing safeAreaInset is 0.
+        let fullTrailing = OcclusionInsets.compute(
+            bounds: CGRect(x: 0, y: 0, width: 933, height: 669),
+            safeAreaInsets: EdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 0),
+            occlusions: [CGRect(x: 883, y: 80, width: 50, height: 509)])
+        XCTAssertEqual(fullTrailing, OcclusionInsets(top: 0, leading: 0, bottom: 0, trailing: 50))
+
+        // Partial safe area coverage (20pt already covered) -> only 30pt extra needed.
+        let partialTrailing = OcclusionInsets.compute(
+            bounds: CGRect(x: 0, y: 0, width: 933, height: 669),
+            safeAreaInsets: EdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 20),
+            occlusions: [CGRect(x: 883, y: 80, width: 50, height: 509)])
+        XCTAssertEqual(partialTrailing, OcclusionInsets(top: 0, leading: 0, bottom: 0, trailing: 30))
+
+        // Fully covered by trailing safe area -> zero extra inset.
+        let coveredTrailing = OcclusionInsets.compute(
+            bounds: CGRect(x: 0, y: 0, width: 933, height: 669),
+            safeAreaInsets: EdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 50),
+            occlusions: [CGRect(x: 883, y: 80, width: 50, height: 509)])
+        XCTAssertEqual(coveredTrailing, .zero)
+
+        // Top camera cutout protruding 12pt past top safe area + trailing rail intruding 44pt.
+        let combined = OcclusionInsets.compute(
+            bounds: CGRect(x: 0, y: 0, width: 883, height: 669),
+            safeAreaInsets: EdgeInsets(top: 20, leading: 0, bottom: 20, trailing: 0),
+            occlusions: [
+                CGRect(x: 420, y: 8, width: 24, height: 24),
+                CGRect(x: 839, y: 120, width: 44, height: 420),
+            ])
+        XCTAssertEqual(combined, OcclusionInsets(top: 12, leading: 0, bottom: 0, trailing: 44))
+
+        // Leading occlusion (rotated landscape) & empty/out-of-bounds rects ignored.
+        let leading = OcclusionInsets.compute(
+            bounds: CGRect(x: 0, y: 0, width: 883, height: 669),
+            safeAreaInsets: EdgeInsets(),
+            occlusions: [
+                .zero,
+                .null,
+                CGRect(x: 950, y: 0, width: 40, height: 400),
+                CGRect(x: 0, y: 100, width: 36, height: 400),
+            ])
+        XCTAssertEqual(leading, OcclusionInsets(top: 0, leading: 36, bottom: 0, trailing: 0))
     }
 }

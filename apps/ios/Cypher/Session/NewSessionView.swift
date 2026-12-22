@@ -17,6 +17,8 @@ struct NewSessionView: View {
     @Environment(\.splitColumns) private var splitColumns
     /// Active tablet shell controller; nil on `.compactStack` and standalone windows.
     @Environment(\.tabletShell) private var tabletShell
+    @Environment(\.adaptiveShellTier) private var shellTier
+    @Environment(\.duoOcclusionInsets) private var duoOcclusionInsets
     let spaceId: String
     @Binding var path: [Route]
     /// Set for a quick chat: the device it runs on, no project.
@@ -122,8 +124,33 @@ struct NewSessionView: View {
             }
     }
 
+    private var usesTabletCanvasHeader: Bool {
+        tabletShell != nil && shellTier.isTabletShell
+    }
+
+    private var headerSubtitle: String? {
+        if let quickDeviceId {
+            return "No project · \(model.deviceName(quickDeviceId))"
+        }
+        if let space {
+            return "\(space.displayName) · \(model.deviceName(space.deviceId))"
+        }
+        return nil
+    }
+
     private var layout: some View {
         VStack(spacing: 0) {
+            if usesTabletCanvasHeader, let tabletShell {
+                TabletCanvasHeader(
+                    shell: tabletShell,
+                    showBack: path.count > 1,
+                    onBack: path.count > 1 ? { if path.count > 1 { path.removeLast() } } : nil
+                ) {
+                    CanvasHeaderTitle(
+                        title: quickDeviceId == nil ? "New session" : "Quick chat",
+                        subtitle: headerSubtitle)
+                }
+            }
             // Canvas — tap dismisses the keyboard, like the old app.
             ZStack {
                 Theme.bg
@@ -186,6 +213,9 @@ struct NewSessionView: View {
             }
             .frame(maxWidth: TranscriptView.maxContentWidth)
             .frame(maxWidth: .infinity)
+            .padding(.leading, duoOcclusionInsets.leading)
+            .padding(.trailing, duoOcclusionInsets.trailing)
+            .padding(.bottom, duoOcclusionInsets.bottom)
         }
         .background(Theme.bg.ignoresSafeArea())
         .onGeometryChange(for: CGFloat.self) {
@@ -196,28 +226,23 @@ struct NewSessionView: View {
         .navigationTitle(quickDeviceId == nil ? "New session" : "Quick chat")  // feeds the back menu
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
-        .toolbar { titleToolbar }
+        .toolbar(usesTabletCanvasHeader ? .hidden : .automatic, for: .navigationBar)
+        .toolbar {
+            if !usesTabletCanvasHeader {
+                titleToolbar
+            }
+        }
     }
 
     @ToolbarContentBuilder
     private var titleToolbar: some ToolbarContent {
-        if let tabletShell, tabletShell.tier.isTabletShell, path.count <= 1 {
-            ToolbarItem(placement: .topBarLeading) {
-                SidebarToggleButton(shell: tabletShell)
-            }
-        }
         ToolbarItem(placement: .principal) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(quickDeviceId == nil ? "New session" : "Quick chat")
                     .font(Theme.sans(13, weight: .medium))
                     .foregroundStyle(Theme.text)
-                if let quickDeviceId {
-                    Text("No project · \(model.deviceName(quickDeviceId))")
-                        .font(Theme.sans(10.5))
-                        .foregroundStyle(Theme.textMuted.opacity(0.6))
-                        .lineLimit(1)
-                } else if let space {
-                    Text("\(space.displayName) · \(model.deviceName(space.deviceId))")
+                if let headerSubtitle {
+                    Text(headerSubtitle)
                         .font(Theme.sans(10.5))
                         .foregroundStyle(Theme.textMuted.opacity(0.6))
                         .lineLimit(1)
@@ -230,6 +255,7 @@ struct NewSessionView: View {
         }
         // Bare text on the bar, not a glass capsule.
         .sharedBackgroundVisibility(.hidden)
+        .duoAxisBehavior(.horizontalOnly)
     }
 
     private var catalogTaskKey: String {

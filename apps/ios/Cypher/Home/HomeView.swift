@@ -116,14 +116,16 @@ struct HomeView: View {
     private var measuredShell: some View {
         GeometryReader { proxy in
             let tier = AdaptiveShellTier(usableWidth: proxy.size.width)
+            let occlusionInsets = proxy.duoOcclusionInsets()
             Group {
                 if tier.isTabletShell {
-                    tabletLayout(tier: tier)
+                    tabletLayout(tier: tier, occlusionInsets: occlusionInsets)
                 } else {
-                    compactLayout
+                    compactLayout(occlusionInsets: occlusionInsets)
                 }
             }
             .environment(\.adaptiveShellTier, tier)
+            .environment(\.duoOcclusionInsets, occlusionInsets)
             .onChange(of: proxy.size.width, initial: true) { _, width in
                 shell.update(usableWidth: width)
             }
@@ -136,14 +138,17 @@ struct HomeView: View {
                     if inspector.shown { inspector.hide() }
                     shell.clearRightDetail()
                 }
+                shell.onOpenRoute = { route in
+                    open(route)
+                }
                 applyLaunch(tier: tier)
             }
         }
     }
 
-    private var compactLayout: some View {
+    private func compactLayout(occlusionInsets: OcclusionInsets) -> some View {
         NavigationStack(path: $path) {
-            compactSessionList
+            compactSessionList(occlusionInsets: occlusionInsets)
                 .navigationTitle(mode.title)
                 .navigationSubtitle(subtitle)
                 .navigationBarTitleDisplayMode(.large)
@@ -153,11 +158,12 @@ struct HomeView: View {
         }
     }
 
-    private func tabletLayout(tier: AdaptiveShellTier) -> some View {
+    private func tabletLayout(tier: AdaptiveShellTier, occlusionInsets: OcclusionInsets) -> some View {
         TabletShellView(
             shell: shell,
             liveTier: tier,
-            hasRightPanelContent: shell.rightDetailTarget != nil || inspector.shown
+            hasRightPanelContent: shell.rightDetailTarget != nil || inspector.shown,
+            occlusionInsets: occlusionInsets
         ) {
             tabletSidebarHeader
         } sidebarContent: {
@@ -167,7 +173,7 @@ struct HomeView: View {
                 detailPlaceholder
             }
         } rightPanel: {
-            tabletRightPanel
+            RightDetailHost(shell: shell, inspector: inspector, onOpenRoute: open)
         }
         .environment(\.tabletShell, shell)
         .onAppear {
@@ -208,84 +214,6 @@ struct HomeView: View {
         }
     }
 
-    @ViewBuilder
-    private var tabletRightPanel: some View {
-        if let target = shell.rightDetailTarget {
-            tabletRightDetail(for: target)
-        } else if let content = inspector.content {
-            content
-        }
-    }
-
-    @ViewBuilder
-    private func tabletRightDetail(for target: RightDetailTarget) -> some View {
-        switch target {
-        case .botPage(let botId, let page):
-            BotBoard(
-                botId: botId,
-                initial: page,
-                openChat: { chatId in
-                    openRightPanelChat(chatId, botId: botId)
-                },
-                close: {
-                    withAnimation(Motion.resize) {
-                        shell.closeRightDetail()
-                    }
-                }
-            )
-            .id(target.id)
-            .background(Theme.surface.ignoresSafeArea())
-            .environment(\.openBotChat, { chatId in openRightPanelChat(chatId, botId: botId) })
-            .environment(
-                \.openBotRoute,
-                { route in
-                    withAnimation(Motion.resize) {
-                        shell.closeRightDetail()
-                    }
-                    open(route)
-                }
-            )
-            .environment(
-                \.seedComposer,
-                { text in
-                    if let bot = model.bot(id: botId) {
-                        model.offerDraft(text, chatId: bot.chatId)
-                    }
-                })
-        case .session(let chatId, _):
-            RightPanelSessionHost(chatId: chatId, readOnlyThread: false) {
-                withAnimation(Motion.resize) {
-                    shell.closeRightDetail()
-                }
-            }
-            .id(target.id)
-        case .thread(let chatId, _):
-            RightPanelSessionHost(chatId: chatId, readOnlyThread: true) {
-                withAnimation(Motion.resize) {
-                    shell.closeRightDetail()
-                }
-            }
-            .id(target.id)
-        }
-    }
-
-    private func openRightPanelChat(_ chatId: String, botId: String) {
-        if let bot = model.bot(id: botId), bot.chatId == chatId {
-            withAnimation(Motion.resize) {
-                shell.closeRightDetail()
-            }
-            return
-        }
-        let isReadOnly = model.chat(id: chatId)?.isReadOnlyThread == true
-        let next: RightDetailTarget =
-            isReadOnly
-            ? .thread(chatId: chatId, botId: botId)
-            : .session(chatId: chatId, botId: botId)
-        withAnimation(Motion.resize) {
-            shell.openRightDetail(next)
-        }
-    }
-
     private var tabletSidebarHeader: some View {
         HStack(spacing: 6) {
             ContextSwitcher(
@@ -312,8 +240,8 @@ struct HomeView: View {
             .foregroundStyle(Theme.textMuted)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .frame(minHeight: 52)
+        .padding(.vertical, 7)
+        .frame(minHeight: TabletCanvasHeader<EmptyView, EmptyView>.minHeight)
     }
 
     // MARK: Keyboard commands
@@ -383,30 +311,32 @@ struct HomeView: View {
 
     /// The detail column with nothing selected.
     @ViewBuilder private var detailPlaceholder: some View {
-        Group {
-            if mode == .workspaces {
-                ContentUnavailableView {
-                    Label("No Workspace Selected", systemImage: HomeMode.workspaces.symbol)
-                } description: {
-                    Text("Pick a workspace from the list, or create a new one.")
-                } actions: {
-                    Button("New Workspace") { botSettings = BotSettingsTarget(botId: nil) }
-                        .buttonStyle(.glass)
-                        .disabled(model.devices.isEmpty)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Theme.bg.ignoresSafeArea())
-            } else {
-                sessionPlaceholder
-            }
-        }
-        .toolbar {
+        VStack(spacing: 0) {
             if shell.tier.isTabletShell {
-                ToolbarItem(placement: .topBarLeading) {
-                    SidebarToggleButton(shell: shell)
+                TabletCanvasHeader(shell: shell) {
+                    CanvasHeaderTitle(title: mode.title)
                 }
             }
+            Group {
+                if mode == .workspaces {
+                    ContentUnavailableView {
+                        Label("No Workspace Selected", systemImage: HomeMode.workspaces.symbol)
+                    } description: {
+                        Text("Pick a workspace from the list, or create a new one.")
+                    } actions: {
+                        Button("New Workspace") { botSettings = BotSettingsTarget(botId: nil) }
+                            .buttonStyle(.glass)
+                            .disabled(model.devices.isEmpty)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Theme.bg.ignoresSafeArea())
+                } else {
+                    sessionPlaceholder
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .toolbar(shell.tier.isTabletShell ? .hidden : .automatic, for: .navigationBar)
     }
 
     private var sessionPlaceholder: some View {
@@ -546,6 +476,7 @@ struct HomeView: View {
                 case .bot(let id):
                     mode = .workspaces
                     lastWorkspaceId = id
+                    applyTabletBoardLaunchSheet(botId: id)
                 case .chat, .space:
                     mode = .sessions
                     lastSessionRoute = route
@@ -561,6 +492,25 @@ struct HomeView: View {
             showNewSpace = true
         }
         applyWorkspaceLaunchSheet()
+    }
+
+    /// Launch rig on tablet/Duo: `-sheet board[:<spec>]` opens the workspace
+    /// page directly in `RightDetailHost` without waiting for a sheet push.
+    private func applyTabletBoardLaunchSheet(botId: String) {
+        guard model.demo != nil, let sheet = model.launchSheet else { return }
+        let spec =
+            sheet == "board"
+            ? "board:overview"
+            : sheet.replacingOccurrences(of: "board:needsYou", with: "board:needs")
+        guard let page = BotPage(launchSpec: spec, botId: botId) else { return }
+        model.launchSheet = nil
+        let effectivePage: BotPage =
+            if page == .overview {
+                (model.data?.needsYouCount(botId: botId) ?? 0) > 0 ? .needsYou : .activity
+            } else {
+                page
+            }
+        shell.openRightDetail(.botPage(botId: botId, page: effectivePage))
     }
 
     /// Lifecycle, notifications, preloading, and inspector synchronization
@@ -632,7 +582,7 @@ struct HomeView: View {
             }
     }
 
-    private var compactSessionList: some View {
+    private func compactSessionList(occlusionInsets: OcclusionInsets) -> some View {
         let options = effectiveOptions
         let chats = listedChats(options)
         let sections = options.sections(
@@ -678,6 +628,8 @@ struct HomeView: View {
                 }
             }
         }
+        .padding(.leading, occlusionInsets.leading)
+        .padding(.trailing, occlusionInsets.trailing)
         .scrollDismissesKeyboard(.immediately)
         .sessionActionPrompts(actions)
         .listStyle(.insetGrouped)
@@ -716,8 +668,6 @@ struct HomeView: View {
             } header: {
                 scopeHeader
                     .listRowInsets(EdgeInsets())
-                    // Out past the section margin to the screen edge.
-                    .padding(.horizontal, -ScopeChips.margin)
                     .textCase(nil)
             }
         }
@@ -840,10 +790,12 @@ struct HomeView: View {
         ToolbarItem(placement: .topBarLeading) {
             HomeModeSwitch(mode: $mode, needs: model.data?.needsYouTotal ?? 0)
         }
+        .duoAxisBehavior(.verticalPreferred)
         if mode == .sessions {
             ToolbarItem(placement: .topBarLeading) {
                 SessionListMenu(showsDevice: true)
             }
+            .duoAxisBehavior(.verticalPreferred)
         }
         // The search field scrolled away: search from here instead. Tinted
         // while a search is narrowing the list.
@@ -858,12 +810,14 @@ struct HomeView: View {
                 .accessibilityLabel("Search")
                 .accessibilityIdentifier("search-button")
             }
+            .duoAxisBehavior(.verticalPreferred)
         }
         ToolbarItem(placement: .topBarTrailing) {
             accountMenu
         }
         // The picture is the button, not a picture in a glass circle.
         .sharedBackgroundVisibility(model.profile == nil ? .automatic : .hidden)
+        .duoAxisBehavior(.verticalPreferred)
         // Account and New are unrelated: separate glass groups.
         ToolbarSpacer(.fixed, placement: .topBarTrailing)
         ToolbarItem(placement: .topBarTrailing) {
@@ -873,6 +827,7 @@ struct HomeView: View {
                 composeMenu
             }
         }
+        .duoAxisBehavior(.verticalPreferred)
     }
 
     private var showsNavigationError: Binding<Bool> {
@@ -1298,7 +1253,6 @@ struct HomeView: View {
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("open-project")
                 }
-                .padding(.horizontal, ScopeChips.margin)
             }
         }
     }

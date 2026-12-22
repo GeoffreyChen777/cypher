@@ -8,10 +8,15 @@ import SwiftUI
 struct SpaceView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.tabletShell) private var tabletShell
+    @Environment(\.adaptiveShellTier) private var shellTier
     let spaceId: String
     @Binding var path: [Route]
     @State private var actions = SessionActions()
     @StoredSessionListOptions private var listOptions
+
+    private var usesTabletCanvasHeader: Bool {
+        tabletShell != nil && shellTier.isTabletShell
+    }
 
     /// Home's view, minus its device filter: a project lives on one device.
     private var options: SessionListOptions {
@@ -25,55 +30,80 @@ struct SpaceView: View {
     }
 
     var body: some View {
-        List {
-            let chats = model.listedChats(in: spaceId, options: options)
-            let statusSlot = ChatRow.needsStatusSlot(chats, in: model)
-            // No header: the project title already names this list, and the
-            // first card then sits directly on the title's edge.
-            Section {
-                if chats.isEmpty {
-                    if model.chats(in: spaceId).isEmpty {
-                        emptyState
-                    } else {
-                        FilteredEmptyState()
+        VStack(spacing: 0) {
+            if usesTabletCanvasHeader, let tabletShell {
+                TabletCanvasHeader(
+                    shell: tabletShell,
+                    showBack: path.count > 1,
+                    onBack: path.count > 1 ? { if path.count > 1 { path.removeLast() } } : nil
+                ) {
+                    CanvasHeaderTitle(title: space?.displayName ?? "Project", subtitle: subtitle)
+                } trailing: {
+                    SessionListMenu()
+                        .font(.system(size: 14.5, weight: .medium))
+                        .foregroundStyle(Theme.textMuted)
+                        .frame(width: 30, height: 30)
+                        .buttonStyle(.plain)
+                        .hoverEffect(.highlight)
+                    CanvasHeaderIconButton(
+                        symbol: "square.and.pencil",
+                        label: "New session",
+                        disabled: space == nil
+                    ) {
+                        path.append(.newSession(spaceId: spaceId))
                     }
-                }
-                ForEach(chats) { chat in
-                    NavigationLink(value: Route.chat(chat.id)) {
-                        ChatRow(chat: chat, showLocation: false, statusSlot: statusSlot)
-                    }
-                    .groupedRowStyle()
-                    .sessionRowActions(chat)
                 }
             }
-            ArchivedSection(scope: .project(spaceId))
+            List {
+                let chats = model.listedChats(in: spaceId, options: options)
+                let statusSlot = ChatRow.needsStatusSlot(chats, in: model)
+                // No header: the project title already names this list, and the
+                // first card then sits directly on the title's edge.
+                Section {
+                    if chats.isEmpty {
+                        if model.chats(in: spaceId).isEmpty {
+                            emptyState
+                        } else {
+                            FilteredEmptyState()
+                        }
+                    }
+                    ForEach(chats) { chat in
+                        NavigationLink(value: Route.chat(chat.id)) {
+                            ChatRow(chat: chat, showLocation: false, statusSlot: statusSlot)
+                        }
+                        .groupedRowStyle()
+                        .sessionRowActions(chat)
+                    }
+                }
+                ArchivedSection(scope: .project(spaceId))
+            }
+            .sessionActionPrompts(actions)
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .background(Theme.surface.ignoresSafeArea())
         }
-        .sessionActionPrompts(actions)
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .background(Theme.surface.ignoresSafeArea())
         .navigationTitle(space?.displayName ?? "Project")
         .navigationSubtitle(subtitle)
         .navigationBarTitleDisplayMode(.large)
+        .toolbar(usesTabletCanvasHeader ? .hidden : .automatic, for: .navigationBar)
         .toolbar {
-            if let tabletShell, tabletShell.tier.isTabletShell, path.count <= 1 {
-                ToolbarItem(placement: .topBarLeading) {
-                    SidebarToggleButton(shell: tabletShell)
+            if !usesTabletCanvasHeader {
+                ToolbarItem(placement: .topBarTrailing) {
+                    SessionListMenu()
                 }
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                SessionListMenu()
-            }
-            // Compose lives bottom-trailing, in thumb reach (Mail, Notes).
-            ToolbarSpacer(.flexible, placement: .bottomBar)
-            ToolbarItem(placement: .bottomBar) {
-                Button {
-                    path.append(.newSession(spaceId: spaceId))
-                } label: {
-                    Image(systemName: "square.and.pencil")
+                .duoAxisBehavior(.verticalPreferred)
+                // Compose lives bottom-trailing, in thumb reach (Mail, Notes).
+                ToolbarSpacer(.flexible, placement: .bottomBar)
+                ToolbarItem(placement: .bottomBar) {
+                    Button {
+                        path.append(.newSession(spaceId: spaceId))
+                    } label: {
+                        Image(systemName: "square.and.pencil")
+                    }
+                    .accessibilityLabel("New session")
+                    .disabled(space == nil)
                 }
-                .accessibilityLabel("New session")
-                .disabled(space == nil)
+                .duoAxisBehavior(.verticalPreferred)
             }
         }
         .onAppear {

@@ -7,6 +7,8 @@ import SwiftUI
 
 struct BotView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.tabletShell) private var tabletShell
+    @Environment(\.adaptiveShellTier) private var shellTier
     let botId: String
     @Binding var path: [Route]
 
@@ -17,6 +19,10 @@ struct BotView: View {
     /// Explicit chat id override from `MigrateBotReply` until the synced
     /// `bots` row catches up from `from` to `to`.
     @State private var migratedChat: (from: String, to: String)?
+
+    private var usesTabletCanvasHeader: Bool {
+        tabletShell != nil && shellTier.isTabletShell
+    }
 
     var body: some View {
         Group {
@@ -36,9 +42,24 @@ struct BotView: View {
                     model.offerDraft(draft, chatId: new)
                 }
             } else {
-                ContentUnavailableView(
-                    "No Workspace", systemImage: "questionmark.square.dashed",
-                    description: Text("It may have been deleted on another device."))
+                VStack(spacing: 0) {
+                    if usesTabletCanvasHeader, let tabletShell {
+                        TabletCanvasHeader(
+                            shell: tabletShell,
+                            showBack: path.count > 1,
+                            onBack: path.count > 1 ? { if path.count > 1 { path.removeLast() } } : nil
+                        ) {
+                            CanvasHeaderTitle(title: "Workspace")
+                        }
+                    }
+                    ContentUnavailableView(
+                        "No Workspace", systemImage: "questionmark.square.dashed",
+                        description: Text("It may have been deleted on another device.")
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Theme.bg.ignoresSafeArea())
+                }
+                .toolbar(usesTabletCanvasHeader ? .hidden : .automatic, for: .navigationBar)
             }
         }
         .sheet(item: $botSettings) { target in

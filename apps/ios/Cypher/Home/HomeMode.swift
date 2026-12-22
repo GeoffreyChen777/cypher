@@ -62,19 +62,8 @@ struct HomeModeSwitch: View {
             .pickerStyle(.inline)
         } label: {
             Image(systemName: mode.symbol)
-                .overlay(alignment: .topTrailing) {
-                    if mode == .sessions, needs > 0 {
-                        Text("\(needs)")
-                            .font(.system(size: 10, weight: .bold))
-                            .monospacedDigit()
-                            .foregroundStyle(Theme.bg)
-                            .padding(.horizontal, 4)
-                            .frame(minWidth: 15, minHeight: 15)
-                            .background(Theme.warning, in: Capsule())
-                            .offset(x: 9, y: -8)
-                    }
-                }
         }
+        .badge(mode == .sessions && needs > 0 ? needs : 0)
         .accessibilityLabel("Show")
         .accessibilityValue(
             mode == .sessions && needs > 0

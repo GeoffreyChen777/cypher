@@ -11,6 +11,8 @@ struct HistorySearchView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     let bot: Bot
+    /// Close handler when hosted in the tablet Right Detail Panel; nil dismisses a sheet.
+    var onClose: (() -> Void)? = nil
     /// A chosen hit (or topic), for the presenter to land on.
     let jump: (TopicJump) -> Void
 
@@ -31,7 +33,10 @@ struct HistorySearchView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Close", systemImage: "xmark") { dismiss() }
+                    Button("Close", systemImage: "xmark") {
+                        if let onClose { onClose() } else { dismiss() }
+                    }
+                    .accessibilityIdentifier(onClose != nil ? "right-panel-close" : "history-close")
                 }
             }
             .searchable(
@@ -105,7 +110,9 @@ struct HistorySearchView: View {
     }
 
     private func choose(_ target: TopicJump) {
-        dismiss()
+        if onClose == nil {
+            dismiss()
+        }
         jump(target)
     }
 

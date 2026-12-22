@@ -309,6 +309,14 @@ struct AdaptiveShellState: Equatable, Sendable {
     }
 }
 
+/// Request from the Right Detail Panel (such as History Search) to scroll the
+/// center canvas chat to a specific entry in the current topic.
+struct PendingTranscriptReveal: Equatable, Hashable, Sendable {
+    let chatId: String
+    let entryId: String
+    let token: Int
+}
+
 /// Shared observable controller for the tablet shell, exposed through SwiftUI
 /// environment (`\.tabletShell`) so sidebars, canvas headers, and right-detail
 /// hosts coordinate cleanly across Steps 1–3.
@@ -318,13 +326,23 @@ final class TabletShellController {
     private(set) var state: AdaptiveShellState
     private(set) var usableWidth: CGFloat
     /// Active item presented in the Right Detail Panel outside the session's
-    /// own `DetailInspector` (board pages, workspace-started live sessions,
-    /// read-only threads). Bridged here for Step 2 and Step 3's unified host.
+    /// own `DetailInspector` (board pages, history search, workspace-started
+    /// live sessions, read-only threads).
     private(set) var rightDetailTarget: RightDetailTarget?
+    /// Most recently opened right-panel detail target per workspace so toggling
+    /// the right panel back open from the canvas header restores it.
+    private(set) var lastWorkspaceTargetByBot: [String: RightDetailTarget] = [:]
+    /// Latest history-search reveal request targeting a center canvas chat.
+    private(set) var pendingReveal: PendingTranscriptReveal?
+    @ObservationIgnored private var nextRevealToken = 0
 
     /// Notified when the shell itself dismisses an open right panel (for example
     /// tapping the scrim or opening the left drawer in `.portraitOverlay`).
     @ObservationIgnored var onRightPanelClosed: (() -> Void)?
+    /// Opens a primary route in the center canvas (switching sidebar context as
+    /// needed when regular sessions, projects, or other workspaces are opened
+    /// from links or the right panel).
+    @ObservationIgnored var onOpenRoute: ((Route) -> Void)?
 
     init(usableWidth: CGFloat = 0) {
         self.usableWidth = usableWidth
@@ -406,7 +424,48 @@ final class TabletShellController {
     /// item and dismissing a slide-over left drawer if open.
     func openRightDetail(_ target: RightDetailTarget) {
         rightDetailTarget = target
+        if case .botPage(_, .overview) = target {
+            // `BotOverviewPage` is phone-only and never stored as a tablet reopen target.
+        } else {
+            lastWorkspaceTargetByBot[target.botId] = target
+        }
         state.setRightPanelOpen(true)
+    }
+
+    /// Resolves which right-panel item to reopen for `botId` when the user
+    /// toggles the Right Detail Panel open from the canvas header: returns the
+    /// last opened detail target for this workspace, falling back to `.needsYou`
+    /// when items need attention else `.activity` (never `BotOverviewPage`).
+    func reopenTarget(for botId: String, needsCount: Int) -> RightDetailTarget {
+        Self.reopenTarget(
+            for: botId,
+            lastTarget: lastWorkspaceTargetByBot[botId],
+            needsCount: needsCount)
+    }
+
+    static func reopenTarget(
+        for botId: String,
+        lastTarget: RightDetailTarget?,
+        needsCount: Int
+    ) -> RightDetailTarget {
+        if let lastTarget, lastTarget.botId == botId {
+            if case .botPage(_, .overview) = lastTarget {
+                // Never reopen `BotOverviewPage` on tablet.
+            } else {
+                return lastTarget
+            }
+        }
+        return .botPage(botId: botId, page: needsCount > 0 ? .needsYou : .activity)
+    }
+
+    /// Requests that the center canvas session for `chatId` scroll to and
+    /// highlight `entryId` (used when picking a current-topic hit in History Search).
+    func revealTranscriptEntry(_ entryId: String, in chatId: String) {
+        nextRevealToken += 1
+        pendingReveal = PendingTranscriptReveal(
+            chatId: chatId,
+            entryId: entryId,
+            token: nextRevealToken)
     }
 
     /// Toggles `target` in the Right Detail Panel: tapping the already-open

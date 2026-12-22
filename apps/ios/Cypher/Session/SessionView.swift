@@ -67,6 +67,9 @@ struct SessionView: View {
     @Environment(\.tabletShell) private var tabletShell
     /// Current width-derived shell tier (`.compactStack` on compact phones and standalone windows).
     @Environment(\.adaptiveShellTier) private var shellTier
+    /// Extra occlusion clearance beyond safe area (zero on standard iPhone/iPad
+    /// and inside `TabletShellView` which already applies it).
+    @Environment(\.duoOcclusionInsets) private var duoOcclusionInsets
     /// Where the split layout shows this session's inspector.
     @Environment(\.detailInspector) private var detailInspector
     @State private var inspectorShown = false
@@ -96,6 +99,33 @@ struct SessionView: View {
     /// Narrower than this beside the inspector, the chat takes the
     /// sidebar's room instead.
     static let minimumChatWidth: CGFloat = 480
+
+    /// True when mounted in the tablet/Duo center canvas (`HomeView.tabletLayout`),
+    /// false on `.compactStack`, standalone `SessionWindow`, and inside
+    /// `RightDetailHost`'s hosted sessions (`tabletShell == nil`).
+    private var usesTabletCanvasHeader: Bool {
+        tabletShell != nil && shellTier.isTabletShell
+    }
+
+    private func parentSession(for chat: Chat) -> Chat? {
+        guard let relation = chat.child,
+            let parent = model.chat(id: relation.parentChatId),
+            parent.id != chat.id, parent.deviceId == chat.deviceId
+        else { return nil }
+        return parent
+    }
+
+    private func applyPendingReveal(_ pending: PendingTranscriptReveal?) {
+        guard let pending, pending.chatId == chatId, reveal?.token != pending.token else { return }
+        reveal = TranscriptReveal(entryId: pending.entryId, token: pending.token)
+    }
+
+    private func isFilesDestination(_ destination: WorkspaceDestination?) -> Bool {
+        switch destination {
+        case .files, .reference: true
+        case .changes, .round, nil: false
+        }
+    }
 
     private var chat: Chat? { model.chat(id: chatId) }
     private var ownRoute: Route { route ?? .chat(chatId) }
@@ -136,6 +166,9 @@ struct SessionView: View {
                 if docked, destination != nil { showInspector(.workspace) }
             }
             .onChange(of: inspectorKey, initial: true) { _, _ in publishInspector() }
+            .onChange(of: tabletShell?.pendingReveal) { _, pending in
+                applyPendingReveal(pending)
+            }
             .task(id: boardRequestKey) { await openRequestedBoard() }
             // §3.10: a chat that should be encrypted came without `e2e`;
             // its host, over Noise, says whether it really is plaintext.
@@ -154,6 +187,7 @@ struct SessionView: View {
             .onAppear {
                 model.sessionOnScreen(chatId)
                 publishInspector()
+                applyPendingReveal(tabletShell?.pendingReveal)
             }
             .onDisappear {
                 if path.last != ownRoute { commentDrafts.reset() }
@@ -168,31 +202,38 @@ struct SessionView: View {
     }
 
     private var chrome: some View {
-        Group {
-            if let chat, let store = model.sessionStore(for: chat) {
-                content(chat: chat, store: store)
-                    .onGeometryChange(for: CGSize.self) {
-                        $0.size
-                    } action: {
-                        viewWidth = $0.width
-                        viewHeight = $0.height
-                    }
-            } else {
-                VStack(spacing: 12) {
-                    CypherPulse()
-                    Text("Opening session…")
-                        .font(Theme.sans(12))
-                        .foregroundStyle(Theme.textFaint)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Theme.bg)
+        VStack(spacing: 0) {
+            if usesTabletCanvasHeader, let tabletShell {
+                tabletHeader(shell: tabletShell)
             }
+            Group {
+                if let chat, let store = model.sessionStore(for: chat) {
+                    content(chat: chat, store: store)
+                        .onGeometryChange(for: CGSize.self) {
+                            $0.size
+                        } action: {
+                            viewWidth = $0.width
+                            viewHeight = $0.height
+                        }
+                } else {
+                    VStack(spacing: 12) {
+                        CypherPulse()
+                        Text("Opening session…")
+                            .font(Theme.sans(12))
+                            .foregroundStyle(Theme.textFaint)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Theme.bg)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .navigationTitle(workspaceBot.map(\.name) ?? chat?.displayTitle ?? "Session")  // feeds the back menu
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
+        .toolbar(usesTabletCanvasHeader ? .hidden : .automatic, for: .navigationBar)
         .toolbar {
-            if let chat {
+            if !usesTabletCanvasHeader, let chat {
                 if let bot = workspaceBot {
                     workspaceToolbar(chat, bot: bot)
                 } else {
@@ -202,13 +243,200 @@ struct SessionView: View {
         }
     }
 
-    @ToolbarContentBuilder
-    private func sessionToolbar(_ chat: Chat) -> some ToolbarContent {
-        if let tabletShell, tabletShell.tier.isTabletShell, path.count <= 1 {
-            ToolbarItem(placement: .topBarLeading) {
-                SidebarToggleButton(shell: tabletShell)
+    @ViewBuilder
+    private func tabletHeader(shell: TabletShellController) -> some View {
+        let showBack = path.count > 1
+        let parent = chat.flatMap { parentSession(for: $0) }
+        TabletCanvasHeader(
+            shell: shell,
+            showBack: showBack,
+            onBack: showBack ? { if path.count > 1 { path.removeLast() } } : nil,
+            onReturnToParent: parent.map { parent in
+                { path = SessionNavigation.opening(parent.id, in: path) }
+            }
+        ) {
+            if let chat {
+                if let bot = workspaceBot {
+                    WorkspaceTitle(
+                        bot: bot,
+                        device: model.deviceName(bot.hostDeviceId),
+                        encryption: model.headerEncryptionBadge(for: chat))
+                } else {
+                    CanvasHeaderTitle(
+                        title: chat.displayTitle,
+                        subtitle: tabletSessionSubtitle,
+                        encryption: model.headerEncryptionBadge(for: chat),
+                        encryptionHost: model.deviceName(chat.deviceId))
+                }
+            } else {
+                CanvasHeaderTitle(title: "Session")
+            }
+        } trailing: {
+            if let chat {
+                if let bot = workspaceBot {
+                    tabletWorkspaceHeaderTrailing(chat, bot: bot, shell: shell)
+                } else if !chat.isReadOnlyThread {
+                    tabletSessionHeaderTrailing(chat)
+                }
             }
         }
+    }
+
+    @ViewBuilder
+    private func tabletWorkspaceHeaderTrailing(_ chat: Chat, bot: Bot, shell: TabletShellController) -> some View {
+        let needs = model.data?.needsYouCount(botId: bot.id) ?? 0
+        let historyActive = shell.isRightPanelOpen && shell.rightDetailTarget == .history(botId: bot.id)
+        let detailOpenForBot = shell.isRightPanelOpen && shell.rightDetailTarget?.botId == bot.id
+        CanvasHeaderIconButton(
+            symbol: "magnifyingglass",
+            label: "Search History",
+            active: historyActive,
+            identifier: "workspace-history",
+            shortcut: KeyboardShortcut("f", modifiers: [.command, .shift])
+        ) {
+            withAnimation(Motion.resize) {
+                shell.toggleRightDetail(.history(botId: bot.id))
+            }
+        }
+        CanvasHeaderIconButton(
+            symbol: "sidebar.trailing",
+            label: detailOpenForBot ? "Hide Details" : "Show Details",
+            value: needs > 0 ? WorkspaceChatText.needsYou(needs) : "",
+            active: detailOpenForBot,
+            showAttentionDot: !detailOpenForBot && needs > 0,
+            identifier: "workspace-board",
+            shortcut: KeyboardShortcut("i", modifiers: [.command, .option])
+        ) {
+            withAnimation(Motion.resize) {
+                if shell.isRightPanelOpen, shell.rightDetailTarget != nil {
+                    shell.closeRightDetail()
+                } else {
+                    shell.openRightDetail(shell.reopenTarget(for: bot.id, needsCount: needs))
+                }
+            }
+        }
+        CanvasHeaderMenuButton(label: "Workspace menu", identifier: "workspace-menu") {
+            workspaceMenuItems(chat, bot: bot)
+        }
+    }
+
+    @ViewBuilder
+    private func tabletSessionHeaderTrailing(_ chat: Chat) -> some View {
+        let showQuickButtons = viewWidth == 0 || viewWidth >= 540
+        let filesActive = inspectorShown && inspectorPane == .workspace && isFilesDestination(workspaceDestination)
+        let changesActive = inspectorShown && inspectorPane == .workspace && !isFilesDestination(workspaceDestination)
+        let sideChatActive = inspectorShown && inspectorPane == .sideChat && sideChat != nil
+
+        if showQuickButtons {
+            CanvasHeaderIconButton(
+                symbol: "folder",
+                label: "Files",
+                active: filesActive,
+                identifier: "header-inspector-files"
+            ) {
+                if filesActive {
+                    hideInspector()
+                } else {
+                    workspaceDestination = .files
+                    showInspector(.workspace)
+                }
+            }
+            CanvasHeaderIconButton(
+                symbol: "plus.forwardslash.minus",
+                label: "Changes",
+                active: changesActive,
+                identifier: "header-inspector-changes"
+            ) {
+                if changesActive {
+                    hideInspector()
+                } else {
+                    workspaceDestination = .changes
+                    showInspector(.workspace)
+                }
+            }
+        }
+        if sideChat != nil {
+            CanvasHeaderIconButton(
+                symbol: "bubble.left.and.text.bubble.right",
+                label: "Side Chat",
+                active: sideChatActive,
+                identifier: "header-inspector-side-chat"
+            ) {
+                if sideChatActive {
+                    hideInspector()
+                } else {
+                    showInspector(.sideChat)
+                }
+            }
+        }
+        CanvasHeaderIconButton(
+            symbol: "sidebar.trailing",
+            label: inspectorShown ? "Hide Inspector" : "Show Inspector",
+            active: inspectorShown,
+            identifier: "inspector-toggle",
+            shortcut: KeyboardShortcut("i", modifiers: [.command, .option])
+        ) {
+            toggleInspector()
+        }
+        CanvasHeaderMenuButton(label: "Session menu", identifier: "workspace-browser") {
+            sessionMenuItems(chat)
+        }
+    }
+
+    @ViewBuilder
+    private func sessionMenuItems(_ chat: Chat) -> some View {
+        Button("Files", systemImage: "folder") { workspaceDestination = .files }
+        Button("Changes", systemImage: "plus.forwardslash.minus") { workspaceDestination = .changes }
+        OpenInNewWindowItem(chatId: chat.id)
+        if !chat.isChild {
+            Divider()
+            Button("Rename…", systemImage: "pencil") { actions.rename(chat) }
+            if model.canEncrypt(chat) {
+                Button("Encrypt This Chat…", systemImage: "lock") { encrypting = chat }
+            } else if chat.encryptRequestedAt != nil, !chat.isEncrypted {
+                Button("Cancel Encryption", systemImage: "lock.open") {
+                    model.data?.cancelEncryptionRequest(chatId: chat.id)
+                }
+            }
+            if chat.archived {
+                Button("Unarchive", systemImage: "tray.and.arrow.up") {
+                    model.unarchive(chatId: chat.id)
+                }
+            } else {
+                Button("Archive", systemImage: "archivebox") {
+                    model.archive(chatId: chat.id)
+                    leave()
+                }
+            }
+            Button("Delete…", systemImage: "trash", role: .destructive) {
+                actions.delete(chat)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func workspaceMenuItems(_ chat: Chat, bot: Bot) -> some View {
+        Button("New Topic", systemImage: "arrow.counterclockwise") { newTopic(chat) }
+            .disabled(!canControl(chat))
+        Button("Decisions", systemImage: "flag") { openBoard(.decisions(segmentId: nil), botId: bot.id) }
+        Divider()
+        Button("Activity", systemImage: "waveform.path.ecg") { openBoard(.activity, botId: bot.id) }
+        Button("Memory", systemImage: "book.closed") {
+            openBoard(.memory(.workspace(botId: bot.id)), botId: bot.id)
+        }
+        Divider()
+        Button(bot.paused ? "Resume" : "Pause", systemImage: bot.paused ? "play" : "pause") {
+            setPaused(bot, !bot.paused)
+        }
+        Button("Settings…", systemImage: "slider.horizontal.3") {
+            presentBotSettings(bot.id)
+        }
+        Divider()
+        Button("Delete…", systemImage: "trash", role: .destructive) { deletingBot = bot }
+    }
+
+    @ToolbarContentBuilder
+    private func sessionToolbar(_ chat: Chat) -> some ToolbarContent {
         // Static, left-aligned session header — model/effort changes
         // moved into the composer's picker chips.
         // Static text belongs in the native title slot. Putting a
@@ -242,6 +470,7 @@ struct SessionView: View {
         }
         // Bare text on the bar, not a glass capsule.
         .sharedBackgroundVisibility(.hidden)
+        .duoAxisBehavior(.horizontalOnly)
         if docked, !chat.isReadOnlyThread {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
@@ -253,49 +482,22 @@ struct SessionView: View {
                 .accessibilityLabel(inspectorShown ? "Hide Inspector" : "Show Inspector")
                 .accessibilityIdentifier("inspector-toggle")
             }
+            .duoAxisBehavior(.verticalPreferred)
         }
         // A hidden thread is the workspace's own: nothing here applies.
         if !chat.isReadOnlyThread {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
-                    Button("Files", systemImage: "folder") { workspaceDestination = .files }
-                    Button("Changes", systemImage: "plus.forwardslash.minus") { workspaceDestination = .changes }
-                    OpenInNewWindowItem(chatId: chat.id)
-                    if !chat.isChild {
-                        Divider()
-                        Button("Rename…", systemImage: "pencil") { actions.rename(chat) }
-                        if model.canEncrypt(chat) {
-                            Button("Encrypt This Chat…", systemImage: "lock") { encrypting = chat }
-                        } else if chat.encryptRequestedAt != nil, !chat.isEncrypted {
-                            Button("Cancel Encryption", systemImage: "lock.open") {
-                                model.data?.cancelEncryptionRequest(chatId: chat.id)
-                            }
-                        }
-                        if chat.archived {
-                            Button("Unarchive", systemImage: "tray.and.arrow.up") {
-                                model.unarchive(chatId: chat.id)
-                            }
-                        } else {
-                            Button("Archive", systemImage: "archivebox") {
-                                model.archive(chatId: chat.id)
-                                leave()
-                            }
-                        }
-                        Button("Delete…", systemImage: "trash", role: .destructive) {
-                            actions.delete(chat)
-                        }
-                    }
+                    sessionMenuItems(chat)
                 } label: {
                     Image(systemName: "ellipsis")
                 }
                 .accessibilityLabel("Session menu")
                 .accessibilityIdentifier("workspace-browser")
             }
+            .duoAxisBehavior(.verticalPreferred)
         }
-        if let relation = chat.child,
-            let parent = model.chat(id: relation.parentChatId),
-            parent.id != chat.id, parent.deviceId == chat.deviceId
-        {
+        if let parent = parentSession(for: chat) {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     path = SessionNavigation.opening(parent.id, in: path)
@@ -304,6 +506,7 @@ struct SessionView: View {
                 }
                 .accessibilityLabel("Return to parent session")
             }
+            .duoAxisBehavior(.verticalPreferred)
         }
     }
 
@@ -323,11 +526,6 @@ struct SessionView: View {
 
     @ToolbarContentBuilder
     private func workspaceToolbar(_ chat: Chat, bot: Bot) -> some ToolbarContent {
-        if let tabletShell, tabletShell.tier.isTabletShell, path.count <= 1 {
-            ToolbarItem(placement: .topBarLeading) {
-                SidebarToggleButton(shell: tabletShell)
-            }
-        }
         ToolbarItem(placement: .principal) {
             WorkspaceTitle(
                 bot: bot, device: model.deviceName(bot.hostDeviceId),
@@ -342,6 +540,7 @@ struct SessionView: View {
             .frame(width: max(140, viewWidth - Self.workspaceHeaderChromeInset), alignment: .leading)
         }
         .sharedBackgroundVisibility(.hidden)
+        .duoAxisBehavior(.horizontalOnly)
         let needs = model.data?.needsYouCount(botId: bot.id) ?? 0
         ToolbarItem(placement: .topBarTrailing) {
             Button {
@@ -353,76 +552,49 @@ struct SessionView: View {
             .accessibilityLabel("Search History")
             .accessibilityIdentifier("workspace-history")
         }
+        .duoAxisBehavior(.verticalPreferred)
         ToolbarItem(placement: .topBarTrailing) {
             Button {
-                if let tabletShell, tabletShell.tier.isTabletShell {
-                    withAnimation(Motion.resize) {
-                        if tabletShell.rightDetailTarget != nil, tabletShell.isRightPanelOpen {
-                            tabletShell.closeRightDetail()
-                        } else {
-                            tabletShell.openRightDetail(
-                                .botPage(botId: bot.id, page: needs > 0 ? .needsYou : .activity))
-                        }
-                    }
-                } else if docked, boardDocked != nil, inspectorShown {
+                if docked, boardDocked != nil, inspectorShown {
                     hideInspector()
                 } else {
                     openBoard(.overview, botId: bot.id)
                 }
             } label: {
                 Image(systemName: docked ? "sidebar.trailing" : "square.grid.2x2")
-                    .overlay(alignment: .topTrailing) {
-                        // What needs you, as a small count.
-                        if needs > 0 {
-                            Text("\(needs)")
-                                .font(.system(size: 10, weight: .bold))
-                                .monospacedDigit()
-                                .foregroundStyle(Theme.bg)
-                                .padding(.horizontal, 4)
-                                .frame(minWidth: 15, minHeight: 15)
-                                .background(Theme.warning, in: Capsule())
-                                .offset(x: 9, y: -8)
-                        }
-                    }
             }
+            .badge(needs > 0 ? needs : 0)
             .keyboardShortcut("i", modifiers: [.command, .option])
             .accessibilityLabel("Overview")
             .accessibilityValue(needs > 0 ? WorkspaceChatText.needsYou(needs) : "")
             .accessibilityIdentifier("workspace-board")
         }
+        .duoAxisBehavior(.verticalPreferred)
         ToolbarItem(placement: .topBarTrailing) {
             Menu {
-                Button("New Topic", systemImage: "arrow.counterclockwise") { newTopic(chat) }
-                    .disabled(!canControl(chat))
-                Button("Decisions", systemImage: "flag") { openBoard(.decisions(segmentId: nil), botId: bot.id) }
-                Divider()
-                Button("Activity", systemImage: "waveform.path.ecg") { openBoard(.activity, botId: bot.id) }
-                Button("Memory", systemImage: "book.closed") {
-                    openBoard(.memory(.workspace(botId: bot.id)), botId: bot.id)
-                }
-                Divider()
-                Button(bot.paused ? "Resume" : "Pause", systemImage: bot.paused ? "play" : "pause") {
-                    setPaused(bot, !bot.paused)
-                }
-                Button("Settings…", systemImage: "slider.horizontal.3") {
-                    presentBotSettings(bot.id)
-                }
-                Divider()
-                Button("Delete…", systemImage: "trash", role: .destructive) { deletingBot = bot }
+                workspaceMenuItems(chat, bot: bot)
             } label: {
                 Image(systemName: "ellipsis")
             }
             .accessibilityLabel("Workspace menu")
             .accessibilityIdentifier("workspace-menu")
         }
+        .duoAxisBehavior(.verticalPreferred)
     }
 
     /// Opens a workspace's board at `page`: the right detail panel on tablet
-    /// tiers, the inspector in standalone iPad windows, or a sheet on phones.
+    /// tiers (never `BotOverviewPage`), the inspector in standalone iPad
+    /// windows, or a sheet on compact phones.
     private func openBoard(_ page: BotPage, botId: String) {
-        if let tabletShell, tabletShell.tier.isTabletShell {
+        if usesTabletCanvasHeader, let tabletShell {
+            let effectivePage: BotPage =
+                if page == .overview {
+                    (model.data?.needsYouCount(botId: botId) ?? 0) > 0 ? .needsYou : .activity
+                } else {
+                    page
+                }
             withAnimation(Motion.resize) {
-                tabletShell.openRightDetail(.botPage(botId: botId, page: page))
+                tabletShell.openRightDetail(.botPage(botId: botId, page: effectivePage))
             }
             return
         }
@@ -435,10 +607,39 @@ struct SessionView: View {
         }
     }
 
-    /// Opens a session on this screen's path; from the board's sheet, once
-    /// the sheet is gone (a path change during its dismissal can be
-    /// dropped). A workspace's own chat opens as the workspace.
+    /// Opens a session: on tablet/Duo, routes workspace-started sessions &
+    /// hidden threads to `RightDetailHost` and regular sessions / other
+    /// workspaces to the center canvas. On phones, pushes onto this path.
     private func openChat(_ id: String) {
+        if usesTabletCanvasHeader, let tabletShell {
+            let action = TabletChatOpenAction.resolve(
+                chat: model.chat(id: id),
+                chatId: id,
+                activeBotId: workspaceBot?.id,
+                activeBotChatId: workspaceBot?.chatId,
+                startedByWorkBotId: model.data?.startedBy(chatId: id)?.work.botId)
+            switch action {
+            case .focusCurrentWorkspaceChat:
+                return
+            case .openWorkspaceInCanvas(let botId):
+                if let onOpenRoute = tabletShell.onOpenRoute {
+                    onOpenRoute(.bot(botId))
+                } else {
+                    openRoute(.bot(botId))
+                }
+            case .openInRightPanel(let target):
+                withAnimation(Motion.resize) {
+                    tabletShell.openRightDetail(target)
+                }
+            case .openSessionInCanvas(let targetId):
+                if let onOpenRoute = tabletShell.onOpenRoute {
+                    onOpenRoute(.chat(targetId))
+                } else {
+                    openRoute(.chat(targetId))
+                }
+            }
+            return
+        }
         guard id != chatId else {
             boardSheet = nil
             return
@@ -601,12 +802,18 @@ struct SessionView: View {
         let spec =
             sheet == "board" ? "board:overview" : sheet.replacingOccurrences(of: "board:needsYou", with: "board:needs")
         if sheet == "bot-settings" {
+            if !usesTabletCanvasHeader {
+                try? await Task.sleep(for: .milliseconds(700))
+                guard !Task.isCancelled, model.launchSheet == sheet else { return }
+            }
             model.launchSheet = nil
-            try? await Task.sleep(for: .milliseconds(700))
             presentBotSettings(bot.id)
         } else if let page = BotPage(launchSpec: spec, botId: bot.id) {
+            if !usesTabletCanvasHeader {
+                try? await Task.sleep(for: .milliseconds(700))
+                guard !Task.isCancelled, model.launchSheet == sheet else { return }
+            }
             model.launchSheet = nil
-            try? await Task.sleep(for: .milliseconds(700))
             openBoard(page, botId: bot.id)
         }
     }
@@ -785,8 +992,15 @@ struct SessionView: View {
             detailInspector.withdraw(owner: chatId)
             return
         }
-        // A workspace's board takes the inspector's place.
-        if let board = boardDocked {
+        // On tablet/Duo tiers, workspace details are owned exclusively by
+        // `RightDetailHost` via `tabletShell.rightDetailTarget` (never `boardDocked`).
+        if usesTabletCanvasHeader {
+            guard workspaceBot == nil else {
+                detailInspector.withdraw(owner: chatId)
+                return
+            }
+        } else if let board = boardDocked {
+            // Standalone `SessionWindow` fallback when a workspace board docks.
             let panel = BotBoard(
                 botId: board.botId, initial: board.page, openChat: { openChat($0) }, close: hideInspector
             )
@@ -1048,6 +1262,16 @@ struct SessionView: View {
         }
     }
 
+    /// Tablet canvas header subtitle: includes checkout branch alongside
+    /// `project @ host` when present.
+    private var tabletSessionSubtitle: String? {
+        guard let base = subtitle else { return nil }
+        guard let chat, !chat.isScratch, !chat.isHiddenFromSessions,
+            let branch = chat.branch?.trimmingCharacters(in: .whitespacesAndNewlines), !branch.isEmpty
+        else { return base }
+        return "\(base) · \(branch)"
+    }
+
     private var locationSubtitle: String? {
         guard let chat else { return nil }
         if chat.isScratch { return "Quick chat @ \(model.deviceName(chat.deviceId))" }
@@ -1072,6 +1296,8 @@ struct SessionView: View {
         // TranscriptView) track a downward drag — with a sibling composer the
         // scroll view ends above the keyboard and the pan never engages it.
         return TranscriptView(store: store, chatId: chat.id, scroll: scroll)
+            .padding(.leading, duoOcclusionInsets.leading)
+            .padding(.trailing, duoOcclusionInsets.trailing)
             .environment(\.transcriptTopicLead, topicLead(chat))
             .environment(\.transcriptRevealEntry, reveal)
             // The registry row says this session HAS messages; an empty
@@ -1251,6 +1477,9 @@ struct SessionView: View {
                 // keeps the composer under the messages.
                 .frame(maxWidth: TranscriptView.maxContentWidth)
                 .frame(maxWidth: .infinity)
+                .padding(.leading, duoOcclusionInsets.leading)
+                .padding(.trailing, duoOcclusionInsets.trailing)
+                .padding(.bottom, duoOcclusionInsets.bottom)
                 // Report the inset's global top edge — the visual line the
                 // transcript's bottom pad should meet while pinned. Global
                 // frames stay honest when the keyboard's inset math doesn't
